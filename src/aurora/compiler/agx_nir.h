@@ -10,6 +10,7 @@
 #include "aurora/lib/agx_chip.h"
 #include "util/format/u_formats.h"
 
+struct nir_function_impl;
 struct nir_shader;
 struct nir_instr;
 struct nir_intrinsic_instr;
@@ -88,6 +89,10 @@ bool agx_nir_opt_select_load(struct nir_shader *shader);
 bool agx_nir_pair_record_loads(struct nir_shader *shader);
 bool agx_nir_fold_coord_mode(struct nir_shader *shader);
 bool agx_nir_unswitch_wrapped_coords(struct nir_shader *shader);
+bool agx_nir_unswitch_uniform_mode(struct nir_shader *shader);
+bool agx_nir_fuse_sum_addend(struct nir_shader *shader);
+bool agx_nir_share_linear_sums(struct nir_shader *shader);
+bool agx_nir_fold_pixel_center(struct nir_shader *shader);
 bool agx_nir_pipeline_link_reads(struct nir_shader *shader);
 bool agx_nir_opt_narrow_subword_loads(struct nir_shader *shader);
 bool agx_nir_opt_flatten_loads(struct nir_shader *shader, unsigned limit,
@@ -113,6 +118,8 @@ bool agx_nir_opt_affine_iv_sr_for_budget(struct nir_shader *shader,
                                          unsigned max_regs);
 bool agx_nir_opt_uniform_matmul(struct nir_shader *shader, bool preserve_scalar_dma);
 bool agx_nir_opt_loop_accumulators(struct nir_shader *shader);
+bool agx_nir_opt_unobserved_phis(struct nir_shader *shader);
+void agx_nir_mark_unobserved_phi_srcs(struct nir_function_impl *impl);
 bool agx_nir_opt_guard_alu(struct nir_shader *shader);
 /* Invoked by agx_nir_opt_guard_alu(); exported for unit tests. */
 bool agx_nir_opt_dedup_sqrt_rsq(struct nir_shader *shader);
@@ -525,7 +532,15 @@ bool agx_nir_lower_monolithic_msaa_agx2(struct nir_shader *shader, uint8_t nr_sa
 bool agx_nir_lower_denorm_preserve(struct nir_shader *shader);
 bool agx_nir_lower_fma_rte(struct nir_shader *shader, enum agx_chip chip);
 bool agx_nir_lower_ffma_weak(struct nir_shader *shader);
-bool agx_nir_lower_bitfield_u2f(struct nir_shader *shader, bool keep_u8_bytes);
+/* Which byte-aligned 8-bit fields agx_nir_lower_bitfield_u2f() leaves alone */
+enum agx_keep_u8 {
+   AGX_KEEP_U8_NONE,
+   AGX_KEEP_U8_CHEAP, /* those that are faster to convert on AGX3B */
+   AGX_KEEP_U8_ALL,
+};
+
+bool agx_nir_lower_bitfield_u2f(struct nir_shader *shader,
+                                enum agx_keep_u8 keep_u8);
 struct nir_def *agx_nir_fma_rte_fixup(struct nir_builder *b, struct nir_def *a,
                                     struct nir_def *c, struct nir_def *z,
                                     struct nir_def *native);

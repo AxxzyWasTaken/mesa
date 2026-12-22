@@ -625,17 +625,6 @@ agx3_plain_immediate(agx_index x)
           !x.discard;
 }
 
-/* A uniform comparand of the general select: a 16-bit half or an aligned
- * 32-bit word below the select's 8-bit uniform field, no modifiers. */
-static bool
-agx3_plain_uniform(agx_index x)
-{
-   return x.type == AGX_INDEX_UNIFORM && !x.memory && !x.abs && !x.neg &&
-          !x.kill && !x.cache && !x.discard && x.value < 256 &&
-          (x.size == AGX_SIZE_16 ||
-           (x.size == AGX_SIZE_32 && !(x.value & 1)));
-}
-
 /* A slot-1 uniform comparand of the general select: its field holds half
  * indices beyond 255 (corpus witness f53 = 382). */
 static bool
@@ -9304,19 +9293,51 @@ agx3_retire_select_waits(struct util_dynarray *emission,
    return false;
 }
 
+/* Slots an instruction can wait for */
+#define AGX3_WAIT_SLOTS 8u
+
+/* An operand of an instruction in a byte, 0 being none: counting the sources,
+ * then the destinations, the whole operand or one half of a 32-bit one */
+enum agx3_wait_part {
+   AGX3_WAIT_WHOLE,
+   AGX3_WAIT_LOW,
+   AGX3_WAIT_HIGH,
+   AGX3_NUM_WAIT_PARTS,
+};
+
+static uint8_t
+agx3_wait_operand(unsigned operand, enum agx3_wait_part part)
+{
+   const unsigned code = 1 + operand * AGX3_NUM_WAIT_PARTS + part;
+   assert(code <= UINT8_MAX);
+   return code;
+}
+
+static agx_index
+agx3_wait_operand_index(const agx_instr *I, uint8_t code)
+{
+   assert(code);
+   const unsigned s = (code - 1) / AGX3_NUM_WAIT_PARTS;
+   const enum agx3_wait_part part = (code - 1) % AGX3_NUM_WAIT_PARTS;
+   const agx_index operand = s < I->nr_srcs ? I->src[s]
+                                           : I->dest[s - I->nr_srcs];
+   return part == AGX3_WAIT_WHOLE
+             ? operand
+             : agx_register(operand.value + (part == AGX3_WAIT_HIGH),
+                            AGX_SIZE_16);
+}
+
 /* Find the exact scalar operand carrying a live scoreboard slot, including
  * the previous destination value for a write-after-write dependency or a
  * late-reading async op for a write-after-read dependency on the destination.
  * Search backward from each half of the operand to its latest physical-register
  * writer (the halves of a 32-bit operand may be written separately, as
  * constant-program input imports are); a synchronous overwrite terminates the
- * search for that half. */
-static bool
-agx3_find_select_wait_operand(const struct agx3_slot_instr *sl,
-                              const struct agx3_slot_result *res,
-                              unsigned consumer, const agx_instr *I,
-                              uint8_t slot, uint16_t pending_waits,
-                              agx_index *out)
+ * search for that half. Returns its agx3_wait_operand(), or 0. */
+static uint8_t
+agx3_find_wait_operand(const struct agx3_slot_instr *sl,
+                       const struct agx3_slot_result *res, unsigned consumer,
+                       const agx_instr *I, uint8_t slot, uint16_t pending_waits)
 {
    for (unsigned s = 0; s < I->nr_srcs + I->nr_dests; ++s) {
       const agx_index operand = s < I->nr_srcs ? I->src[s]
@@ -9355,10 +9376,9 @@ agx3_find_select_wait_operand(const struct agx3_slot_instr *sl,
           * `slot`: a 32-bit operand whose halves come from distinct async
           * producers must not touch the sibling half while its producer is
           * still pending on another scoreboard slot. */
-         *out = all_same_slot
-                   ? operand
-                   : agx_register(operand.value + match_idx, AGX_SIZE_16);
-         return true;
+         return agx3_wait_operand(s, all_same_slot ? AGX3_WAIT_WHOLE
+                                     : match_idx   ? AGX3_WAIT_HIGH
+                                                   : AGX3_WAIT_LOW);
       }
    }
 
@@ -9439,14 +9459,54 @@ agx3_find_select_wait_operand(const struct agx3_slot_instr *sl,
          for (unsigned k = 0; k < halves; ++k)
             all_same_slot &= half_war[k];
 
-         *out = all_same_slot
-                   ? operand
-                   : agx_register(operand.value + match_idx, AGX_SIZE_16);
-         return true;
+         return agx3_wait_operand(I->nr_srcs + d,
+                                  all_same_slot ? AGX3_WAIT_WHOLE
+                                  : match_idx   ? AGX3_WAIT_HIGH
+                                                : AGX3_WAIT_LOW);
       }
    }
 
-   return false;
+   return 0;
+}
+
+/* The instructions that may retire several slots one by one, each through an
+ * identity on the operand it belongs to */
+static bool
+agx3_waits_by_operand(enum agx_isa_encoding enc, const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_BITTEST_SELECT_AGX3:
+      return true;
+   case AGX_OPCODE_IADD:
+      return I->saturate || enc == AGX_ISA_ENCODING_AGX3B;
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_ASR:
+      return enc == AGX_ISA_ENCODING_AGX3B;
+   default:
+      return false;
+   }
+}
+
+/* Find the operand of every slot such an instruction waits for, retiring them
+ * from the lowest up. */
+static void
+agx3_find_wait_operands(enum agx_isa_encoding enc,
+                        const struct agx3_slot_instr *sl,
+                        const struct agx3_slot_result *res, unsigned consumer,
+                        const agx_instr *I,
+                        uint8_t wait_operand[AGX3_WAIT_SLOTS])
+{
+   uint16_t pending = res[consumer].wait_mask;
+   if (!agx3_waits_by_operand(enc, I) || util_bitcount(pending) < 2)
+      return;
+
+   assert(pending < (1u << AGX3_WAIT_SLOTS));
+   while (pending) {
+      const uint8_t slot = (uint8_t)ffs(pending);
+      wait_operand[slot - 1] =
+         agx3_find_wait_operand(sl, res, consumer, I, slot, pending);
+      pending &= (uint16_t)(pending - 1);
+   }
 }
 
 /*
@@ -9462,17 +9522,16 @@ agx3_find_select_wait_operand(const struct agx3_slot_instr *sl,
 static bool
 agx3_retire_extra_waits(struct util_dynarray *emission,
                         enum agx_isa_encoding enc,
-                        const struct agx3_slot_instr *sl,
-                        const struct agx3_slot_result *res,
-                        unsigned consumer, const agx_instr *I,
-                        uint16_t *wait)
+                        const uint8_t wait_operand[AGX3_WAIT_SLOTS],
+                        const agx_instr *I, uint16_t *wait)
 {
+   assert(agx3_waits_by_operand(enc, I));
    while (util_bitcount(*wait) > 1) {
       const uint16_t bit = *wait & (uint16_t)-(int16_t)*wait;
-      agx_index operand;
-      if (!agx3_find_select_wait_operand(sl, res, consumer, I,
-                                         (uint8_t)ffs(bit), *wait, &operand) ||
-          !agx3_retire_select_operand_wait(emission, enc, operand, bit))
+      const uint8_t operand = wait_operand[ffs(bit) - 1];
+      if (!operand ||
+          !agx3_retire_select_operand_wait(
+             emission, enc, agx3_wait_operand_index(I, operand), bit))
          return false;
       *wait &= (uint16_t)~bit;
    }
@@ -13593,8 +13652,597 @@ agx3_report_pack_failure(unsigned line)
    goto fail; \
 } while (0)
 
-bool
-agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
+/*
+ * agx3_pack_program() packs a program several times, and those attempts
+ * barely differ: how a break leaves its loop, say, changes the waits of a few
+ * instructions out of thousands. So an attempt keeps a trace of what it
+ * emitted, and a later one copies from it wherever both emit the same.
+ *
+ * Emission depends on the instructions, on the scoreboard plan (struct
+ * agx3_emit_plan, all that attempts change), and on what it hands from one
+ * block to the next (struct agx3_emit_mark). From a block where two attempts
+ * are in the same state they emit the same until their plans differ. That
+ * holds wherever the block starts: emission is position independent, as
+ * branches are resolved after it.
+ *
+ * It holds only while emission does not look at the slots of instructions it
+ * has passed: two attempts can wait for the same slots in the same state, yet
+ * have given them to different loads. Whatever it needs to know about those
+ * belongs in the plan, as wait_operand does.
+ */
+struct agx3_emit_plan {
+   uint16_t wait_mask, war_mask;
+   uint8_t slot, coord_slot;
+   uint8_t cf, cf_push, cf_pop, cf_break;
+   uint8_t cf_arm, cf_else, cf_loop, cf_drains;
+   /* agx3_find_wait_operands() */
+   uint8_t wait_operand[AGX3_WAIT_SLOTS];
+};
+static_assert(sizeof(struct agx3_emit_plan) == 14 + AGX3_WAIT_SLOTS,
+              "compared with memcmp()");
+
+typedef uint8_t agx3_output_order[AGX3_MAX_VERTEX_OUTPUTS];
+
+/* Every variable of agx3_pack_shared() that emitting one block changes and a
+ * later block reads. A new one belongs here. */
+#define AGX3_EMIT_STATE(X)                                                     \
+   X(struct agx3_staging_banks, staging_banks)                                 \
+   X(agx3_output_order, g17p_output_order)                                     \
+   X(const agx_instr *, g17p_deferred_zs_wait)                                 \
+   X(unsigned, k)                                                              \
+   X(unsigned, cf_depth)                                                       \
+   X(unsigned, loop_depth)                                                     \
+   X(unsigned, vertex_loads_seen)                                              \
+   X(unsigned, texture_ops_left)                                               \
+   X(unsigned, texture_samples_remaining)                                      \
+   X(unsigned, sample_group_members_remaining)                                 \
+   X(unsigned, tile_loads_left)                                                \
+   X(unsigned, tile_loads_seen)                                                \
+   X(unsigned, tile_stores_left)                                               \
+   X(unsigned, device_loads_left)                                              \
+   X(unsigned, g17p_link_packs_seen)                                           \
+   X(unsigned, g17p_mrt_stores_seen)                                           \
+   X(unsigned, g17p_zs_writes)                                                 \
+   X(unsigned, g17p_zs_staging)                                                \
+   X(unsigned, g17p_positions_staged)                                          \
+   X(unsigned, g17p_outputs_staged)                                            \
+   X(unsigned, mesh_vertex_fences)                                             \
+   X(uint16_t, outstanding)                                                    \
+   X(uint16_t, image_write_slots)                                              \
+   X(uint16_t, local_read_load_only_slots)                                     \
+   X(uint16_t, g18g_other_staging_end)                                         \
+   X(uint16_t, g18g_read_staging_end)                                          \
+   X(uint16_t, r0_waited)                                                      \
+   X(uint16_t, r0_issued)                                                      \
+   X(uint8_t, next_uvs_slot)                                                   \
+   X(bool, ray_query_acquired)                                                 \
+   X(bool, g17p_mrt_acquired)                                                  \
+   X(bool, g17p_colour_open)                                                   \
+   X(bool, g18g_image_write_placed)                                            \
+   X(bool, fragment_input_started)                                             \
+   X(bool, mesh_allocated)                                                     \
+   X(bool, mesh_indices_fenced)                                                \
+   X(bool, mesh_exports_pending)                                               \
+   X(bool, last_in_loop)
+
+#define AGX3_STATE_DECLARE(type, name) type name;
+struct agx3_emit_state {
+   AGX3_EMIT_STATE(AGX3_STATE_DECLARE)
+};
+#undef AGX3_STATE_DECLARE
+
+/* What emission appends or counts, and never reads back: attempts in the same
+ * state may have different totals. */
+enum agx3_emit_total {
+   AGX3_TOTAL_BYTES,
+   AGX3_TOTAL_FIXUPS,
+   AGX3_TOTAL_SPANS,
+   AGX3_TOTAL_COMPARES,
+   AGX3_TOTAL_UVS_RELOCS,
+   AGX3_TOTAL_VS_EVENTS,
+   AGX3_TOTAL_KEPT_LOOP_ENTRIES,
+   AGX3_TOTAL_JOINED_ARMS,
+   AGX3_TOTAL_JOINED_BREAKS,
+   AGX3_TOTAL_LOOP_CARRIERS,
+   AGX3_TOTAL_CARRIERS,
+   AGX3_TOTAL_CARRIERS_SEEN,
+   AGX3_TOTAL_DRAINS,
+   AGX3_TOTAL_LOOP_DRAINS,
+   AGX3_TOTAL_STAGING_COPIES,
+   AGX3_TOTAL_BREAKS,
+   AGX3_NUM_TOTALS,
+};
+
+/* What emission records in the context about the program so far */
+struct agx3_emit_record {
+   struct agx3_colour_link_info colour_link;
+   unsigned max_reg, staging_halfs;
+   bool staging_known, fltnorm_start;
+};
+
+/* Emission before a block, or at its end */
+struct agx3_emit_mark {
+   /* Ordinal of the block; the number of blocks at the end */
+   unsigned block;
+   struct agx3_emit_state state;
+   struct agx3_emit_record record;
+   /* The open control-flow levels, state.cf_depth of them */
+   const struct agx3_emit_level *levels;
+   /* Outermost level read since the previous mark, by its else or its pop */
+   unsigned reach;
+   uint16_t r0_inflight;
+   /* Wait of the block's first instruction, which a loop push extends */
+   uint16_t first_wait;
+   unsigned total[AGX3_NUM_TOTALS];
+};
+
+/* Fewest instructions between marks: what a difference costs to emit again,
+ * against about 1 KiB for each mark. A mark also needs the block before it to
+ * emit something, as a loop footer looks whether its loop is empty. */
+#define AGX3_MARK_INSTRS 64
+
+struct agx3_block_offsets {
+   off_t offset, last_offset, loop_exit_offset;
+};
+
+/* What a break added to the level it leaves */
+struct agx3_emit_break {
+   unsigned level;
+   struct agx3_emit_slots slots;
+};
+
+struct agx3_pack_trace {
+   bool valid;
+   unsigned count, cf_levels;
+   uint16_t lod_relay, output_staging_base;
+   const struct agx3_emit_plan *plan;
+   /* struct agx3_emit_mark; the last is the end of emission */
+   struct util_dynarray marks;
+   /* struct agx3_block_offsets of every block, in order */
+   struct util_dynarray blocks;
+   /* As emission left them */
+   struct util_dynarray bytes, fixups, spans, compares, uvs_relocs;
+   /* struct agx3_emit_break, in order */
+   struct util_dynarray breaks;
+   const struct agx_vs_event *vs_events;
+};
+
+/* How a pack carries scoreboard state across control flow, what it cost
+ * (its size, its wait carriers and those inside loops) and what it kept in
+ * flight. */
+struct agx3_cf_attempt {
+   bool join, keep_loop_entries, join_all_break_footers;
+   enum agx3_break_joins breaks;
+   unsigned size, carriers, loop_carriers;
+   unsigned loop_drains, drains;
+   unsigned joined_arms, joined_breaks, refused_breaks, kept_loop_entries;
+};
+
+/* One attempt's use of the others' traces */
+struct agx3_pack_share {
+   /* Owns the traces' plans and levels */
+   void *mem_ctx;
+   /* Trace to copy from, or NULL */
+   const struct agx3_pack_trace *base;
+   /* Where to keep this attempt's trace, or NULL */
+   struct agx3_pack_trace *record;
+   /* This attempt and the one it has to beat (agx3_cf_attempt_wins()), or
+    * NULL: once it cannot, the pack fails. */
+   const struct agx3_cf_attempt *attempt, *best;
+   bool wins_ties;
+};
+
+static void
+agx3_pack_trace_init(struct agx3_pack_trace *t, void *mem_ctx)
+{
+   *t = (struct agx3_pack_trace){0};
+   util_dynarray_init(&t->marks, mem_ctx);
+   util_dynarray_init(&t->blocks, mem_ctx);
+   util_dynarray_init(&t->bytes, mem_ctx);
+   util_dynarray_init(&t->fixups, mem_ctx);
+   util_dynarray_init(&t->spans, mem_ctx);
+   util_dynarray_init(&t->compares, mem_ctx);
+   util_dynarray_init(&t->uvs_relocs, mem_ctx);
+   util_dynarray_init(&t->breaks, mem_ctx);
+}
+
+/* What the pack so far cost. Every member only grows as emission proceeds. */
+static void
+agx3_cf_attempt_measure(const agx_context *ctx, unsigned size,
+                        struct agx3_cf_attempt *a)
+{
+   a->size = size;
+   a->carriers = agx3_native_stats.wait_carriers;
+   a->loop_carriers = ctx->agx3_loop_carriers;
+   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+       !ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE &&
+       ctx->out && ctx->out->uses_ray_traversal) {
+      a->loop_drains = agx3_native_stats.loop_cf_drains;
+      a->drains = agx3_native_stats.cf_drains;
+   }
+}
+
+/* Ray-traversal compute shaders measure loop drains as well as carriers.
+ * Prefer fewer loop drains because a wait attached to a branch can stall a
+ * loop without a separate carrier. For other shaders the drain fields stay
+ * zero.
+ */
+static bool
+agx3_cf_attempt_better(const struct agx3_cf_attempt *a,
+                       const struct agx3_cf_attempt *b)
+{
+   if (a->loop_drains != b->loop_drains)
+      return a->loop_drains < b->loop_drains;
+   if (a->loop_carriers != b->loop_carriers)
+      return a->loop_carriers < b->loop_carriers;
+   if (a->carriers != b->carriers)
+      return a->carriers < b->carriers;
+   if (a->drains != b->drains)
+      return a->drains < b->drains;
+   return a->size < b->size;
+}
+
+/* Whether `a` replaces `best`: when it is better, or, with `wins_ties`, no
+ * worse. */
+static bool
+agx3_cf_attempt_wins(const struct agx3_cf_attempt *a,
+                     const struct agx3_cf_attempt *best, bool wins_ties)
+{
+   if (a->join_all_break_footers &&
+       (a->loop_carriers > best->loop_carriers ||
+        a->carriers > best->carriers || a->drains > best->drains))
+      return false;
+   return agx3_cf_attempt_better(a, best) ||
+          (wins_ties && !agx3_cf_attempt_better(best, a));
+}
+
+/* Whether the pack so far already costs too much to win: its costs only grow
+ * from here. */
+static bool
+agx3_cf_attempt_lost(const agx_context *ctx, unsigned size,
+                     const struct agx3_pack_share *share)
+{
+   if (!share->best)
+      return false;
+   struct agx3_cf_attempt so_far = *share->attempt;
+   agx3_cf_attempt_measure(ctx, size, &so_far);
+   return !agx3_cf_attempt_wins(&so_far, share->best, share->wins_ties);
+}
+
+static struct agx3_emit_record
+agx3_emit_record(const agx_context *ctx)
+{
+   struct agx3_emit_record r;
+   memset(&r, 0, sizeof(r));
+   memcpy(&r.colour_link, &ctx->agx3_colour_link, sizeof(r.colour_link));
+   r.max_reg = ctx->max_reg;
+   r.staging_halfs = ctx->agx3_staging_halfs;
+   r.staging_known = ctx->agx3_staging_known;
+   r.fltnorm_start = ctx->agx3_fltnorm_start;
+   return r;
+}
+
+static void
+agx3_emit_totals(const agx_context *ctx, unsigned bytes,
+                 const struct util_dynarray *fixups,
+                 const struct util_dynarray *spans,
+                 const struct util_dynarray *compares, unsigned carriers_seen,
+                 const struct agx3_pack_trace *record,
+                 unsigned total[AGX3_NUM_TOTALS])
+{
+   total[AGX3_TOTAL_BYTES] = bytes;
+   total[AGX3_TOTAL_FIXUPS] =
+      util_dynarray_num_elements(fixups, struct agx3_branch_fixup);
+   total[AGX3_TOTAL_SPANS] =
+      util_dynarray_num_elements(spans, struct agx3_instr_span);
+   total[AGX3_TOTAL_COMPARES] =
+      util_dynarray_num_elements(compares, struct agx3_early_compare);
+   total[AGX3_TOTAL_UVS_RELOCS] = ctx->agx3_uvs_reloc_count;
+   total[AGX3_TOTAL_VS_EVENTS] = ctx->vs_schedule ? ctx->vs_schedule->count : 0;
+   total[AGX3_TOTAL_KEPT_LOOP_ENTRIES] = ctx->agx3_kept_loop_entries;
+   total[AGX3_TOTAL_JOINED_ARMS] = ctx->agx3_joined_arm_drains;
+   total[AGX3_TOTAL_JOINED_BREAKS] = ctx->agx3_joined_breaks;
+   total[AGX3_TOTAL_LOOP_CARRIERS] = ctx->agx3_loop_carriers;
+   total[AGX3_TOTAL_CARRIERS] = agx3_native_stats.wait_carriers;
+   total[AGX3_TOTAL_CARRIERS_SEEN] = carriers_seen;
+   total[AGX3_TOTAL_DRAINS] = agx3_native_stats.cf_drains;
+   total[AGX3_TOTAL_LOOP_DRAINS] = agx3_native_stats.loop_cf_drains;
+   total[AGX3_TOTAL_STAGING_COPIES] = agx3_native_stats.staging_copies;
+   total[AGX3_TOTAL_BREAKS] =
+      record ? util_dynarray_num_elements(&record->breaks,
+                                          struct agx3_emit_break) : 0;
+}
+
+static bool
+agx3_emit_level_equal(const struct agx3_emit_level *a,
+                      const struct agx3_emit_level *b)
+{
+   return a->arm == b->arm && a->has_else == b->has_else &&
+          a->loop == b->loop && a->has_break == b->has_break &&
+          (!a->arm || !memcmp(&a->at_if, &b->at_if, sizeof(a->at_if))) &&
+          (!a->has_else ||
+           !memcmp(&a->then_end, &b->then_end, sizeof(a->then_end))) &&
+          (!a->has_break || !memcmp(&a->breaks, &b->breaks, sizeof(a->breaks)));
+}
+
+/* Levels from the outermost to the last that differs */
+static unsigned
+agx3_emit_levels_differing(const struct agx3_emit_level *a,
+                           const struct agx3_emit_level *b, unsigned count)
+{
+   while (count && agx3_emit_level_equal(&a[count - 1], &b[count - 1]))
+      --count;
+   return count;
+}
+
+/* Whether emission proceeds alike from both marks, given the same plan, for as
+ * long as it does not read a level that differs */
+static bool
+agx3_emit_marks_equal(const struct agx3_emit_mark *a,
+                      const struct agx3_emit_mark *b)
+{
+   assert(a->block == b->block && a->state.k == b->state.k);
+   return a->r0_inflight == b->r0_inflight && a->first_wait == b->first_wait &&
+          /* The first bytes of a part can be special. */
+          !a->total[AGX3_TOTAL_BYTES] == !b->total[AGX3_TOTAL_BYTES] &&
+          a->total[AGX3_TOTAL_SPANS] == b->total[AGX3_TOTAL_SPANS] &&
+          a->total[AGX3_TOTAL_CARRIERS] - a->total[AGX3_TOTAL_CARRIERS_SEEN] ==
+             b->total[AGX3_TOTAL_CARRIERS] -
+                b->total[AGX3_TOTAL_CARRIERS_SEEN] &&
+          !memcmp(&a->state, &b->state, sizeof(a->state)) &&
+          !memcmp(&a->record, &b->record, sizeof(a->record));
+}
+
+/* The mark of `base` that emission, at `here` and the base's mark `at`, can go
+ * on from after copying what the base emitted between them; `at` if there is
+ * nothing to copy. *differs is the first instruction from the one before
+ * `here` on whose plan differs, kept between calls. *own_levels is how many of
+ * the outer levels are not the base's; they stay `here`'s. */
+static unsigned
+agx3_emit_skip(const struct agx3_pack_trace *base,
+               const struct agx3_emit_plan *plan,
+               const struct agx3_emit_mark *here, unsigned at,
+               unsigned *differs, unsigned *own_levels)
+{
+   const struct agx3_emit_mark *marks = base->marks.data;
+   const unsigned end =
+      util_dynarray_num_elements(&base->marks, struct agx3_emit_mark) - 1;
+   if (!agx3_emit_marks_equal(here, &marks[at]))
+      return at;
+   *own_levels = agx3_emit_levels_differing(here->levels, marks[at].levels,
+                                            here->state.cf_depth);
+
+   /* A control-flow instruction looks at the plan of the one before it. */
+   *differs = MAX2(*differs, here->state.k ? here->state.k - 1 : 0);
+   while (*differs < base->count &&
+          !memcmp(&plan[*differs], &base->plan[*differs], sizeof(*plan)))
+      ++*differs;
+
+   /* The part linker's offsets do not move with what is copied. */
+   const bool moved = here->total[AGX3_TOTAL_BYTES] !=
+                      marks[at].total[AGX3_TOTAL_BYTES];
+
+   unsigned to = at;
+   while (to < end) {
+      const struct agx3_emit_mark *next = &marks[to + 1];
+      /* A loop push looks at the plan of the instruction after it. */
+      if ((to + 1 < end ? next->state.k >= *differs
+                        : *differs < base->count) ||
+          next->reach < *own_levels ||
+          (moved && memcmp(&next->record.colour_link,
+                           &marks[at].record.colour_link,
+                           sizeof(next->record.colour_link))))
+         break;
+      ++to;
+   }
+
+   return to;
+}
+
+/* Append what `base` emitted between two marks, `moved` bytes further on. */
+static void
+agx3_emit_copy(agx_context *ctx, struct util_dynarray *emission,
+               struct util_dynarray *fixups, struct util_dynarray *spans,
+               struct util_dynarray *compares,
+               const struct agx3_pack_trace *base,
+               const struct agx3_emit_mark *from,
+               const struct agx3_emit_mark *to, off_t moved)
+{
+#define AGX3_COPIED(which) (to->total[which] - from->total[which])
+   const unsigned bytes = AGX3_COPIED(AGX3_TOTAL_BYTES);
+   if (bytes) {
+      memcpy(util_dynarray_grow_bytes(emission, 1, bytes),
+             (const uint8_t *)base->bytes.data + from->total[AGX3_TOTAL_BYTES],
+             bytes);
+   }
+
+   for (unsigned i = from->total[AGX3_TOTAL_FIXUPS];
+        i < to->total[AGX3_TOTAL_FIXUPS]; ++i) {
+      struct agx3_branch_fixup f =
+         *util_dynarray_element(&base->fixups, struct agx3_branch_fixup, i);
+      f.offset += moved;
+      util_dynarray_append(fixups, f);
+   }
+
+   for (unsigned i = from->total[AGX3_TOTAL_SPANS];
+        i < to->total[AGX3_TOTAL_SPANS]; ++i) {
+      struct agx3_instr_span s =
+         *util_dynarray_element(&base->spans, struct agx3_instr_span, i);
+      s.start += moved;
+      util_dynarray_append(spans, s);
+   }
+
+   for (unsigned i = from->total[AGX3_TOTAL_COMPARES];
+        i < to->total[AGX3_TOTAL_COMPARES]; ++i) {
+      struct agx3_early_compare c =
+         *util_dynarray_element(&base->compares, struct agx3_early_compare, i);
+      c.instr_start += moved;
+      c.compare_start += moved;
+      c.compare_end += moved;
+      util_dynarray_append(compares, c);
+   }
+
+   for (unsigned i = from->total[AGX3_TOTAL_UVS_RELOCS];
+        i < to->total[AGX3_TOTAL_UVS_RELOCS]; ++i) {
+      struct agx3_uvs_reloc r;
+      memcpy(&r,
+             (const uint8_t *)base->uvs_relocs.data + i * AGX3_UVS_RELOC_SIZE,
+             AGX3_UVS_RELOC_SIZE);
+      r.offset += moved;
+      memcpy(util_dynarray_grow_bytes(&ctx->agx3_uvs_relocs, 1,
+                                      AGX3_UVS_RELOC_SIZE),
+             &r, AGX3_UVS_RELOC_SIZE);
+   }
+   ctx->agx3_uvs_reloc_count += AGX3_COPIED(AGX3_TOTAL_UVS_RELOCS);
+
+   if (ctx->vs_schedule) {
+      struct agx_vs_schedule *s = ctx->vs_schedule;
+      for (unsigned i = from->total[AGX3_TOTAL_VS_EVENTS];
+           i < to->total[AGX3_TOTAL_VS_EVENTS]; ++i) {
+         struct agx_vs_event e = base->vs_events[i];
+         e.pos += moved;
+         s->events[s->count++] = e;
+      }
+   }
+
+   ctx->agx3_kept_loop_entries += AGX3_COPIED(AGX3_TOTAL_KEPT_LOOP_ENTRIES);
+   ctx->agx3_joined_arm_drains += AGX3_COPIED(AGX3_TOTAL_JOINED_ARMS);
+   ctx->agx3_joined_breaks += AGX3_COPIED(AGX3_TOTAL_JOINED_BREAKS);
+   ctx->agx3_loop_carriers += AGX3_COPIED(AGX3_TOTAL_LOOP_CARRIERS);
+   agx3_native_stats.wait_carriers += AGX3_COPIED(AGX3_TOTAL_CARRIERS);
+   agx3_native_stats.cf_drains += AGX3_COPIED(AGX3_TOTAL_DRAINS);
+   agx3_native_stats.loop_cf_drains += AGX3_COPIED(AGX3_TOTAL_LOOP_DRAINS);
+   agx3_native_stats.staging_copies += AGX3_COPIED(AGX3_TOTAL_STAGING_COPIES);
+#undef AGX3_COPIED
+
+   ctx->agx3_colour_link = to->record.colour_link;
+   ctx->max_reg = to->record.max_reg;
+   ctx->agx3_staging_halfs = to->record.staging_halfs;
+   ctx->agx3_staging_known = to->record.staging_known;
+   ctx->agx3_fltnorm_start = to->record.fltnorm_start;
+   agx3_r0_inflight = to->r0_inflight;
+}
+
+static void
+agx3_pack_trace_reset(struct agx3_pack_trace *t)
+{
+   t->valid = false;
+   util_dynarray_clear(&t->marks);
+   util_dynarray_clear(&t->blocks);
+   util_dynarray_clear(&t->bytes);
+   util_dynarray_clear(&t->fixups);
+   util_dynarray_clear(&t->spans);
+   util_dynarray_clear(&t->compares);
+   util_dynarray_clear(&t->uvs_relocs);
+   util_dynarray_clear(&t->breaks);
+}
+
+static void
+agx3_pack_trace_mark(struct agx3_pack_trace *t, void *mem_ctx,
+                     const struct agx3_emit_mark *here)
+{
+   struct agx3_emit_mark m = *here;
+   m.levels = ralloc_memdup(mem_ctx, here->levels,
+                            here->state.cf_depth * sizeof(*here->levels));
+   util_dynarray_append(&t->marks, m);
+}
+
+/* Bring `levels` from the base's mark `from` to the one after it, keeping the
+ * outer `own_levels`: they only gain what breaks add to them. */
+static void
+agx3_emit_copy_levels(struct agx3_emit_level *levels, unsigned own_levels,
+                      const struct agx3_pack_trace *base,
+                      const struct agx3_emit_mark *from)
+{
+   const struct agx3_emit_mark *to = from + 1;
+   if (own_levels) {
+      for (unsigned i = from->total[AGX3_TOTAL_BREAKS];
+           i < to->total[AGX3_TOTAL_BREAKS]; ++i) {
+         const struct agx3_emit_break *e =
+            util_dynarray_element(&base->breaks, struct agx3_emit_break, i);
+         if (e->level < own_levels) {
+            struct agx3_emit_level *L = &levels[e->level];
+            agx3_emit_slots_add(&L->breaks, &L->has_break, e->slots.outstanding,
+                                e->slots.image_writes, e->slots.r0_inflight,
+                                e->slots.local_read_load_only,
+                                &e->slots.staging);
+         }
+      }
+   }
+   assert(to->state.cf_depth >= own_levels);
+   if (to->state.cf_depth > own_levels) {
+      memcpy(levels + own_levels, to->levels + own_levels,
+             (to->state.cf_depth - own_levels) * sizeof(*levels));
+   }
+}
+
+/* Go on from the base's mark `to`, `here` being at `from`: bring `levels`
+ * there and, if there is a trace to keep, add the marks and breaks passed. */
+static void
+agx3_pack_trace_copy(struct agx3_pack_trace *t, void *mem_ctx,
+                     const struct agx3_pack_trace *base,
+                     const struct agx3_emit_mark *here, unsigned from,
+                     unsigned to, struct agx3_emit_level *levels,
+                     unsigned own_levels)
+{
+   const struct agx3_emit_mark *marks = base->marks.data;
+   const unsigned end =
+      util_dynarray_num_elements(&base->marks, struct agx3_emit_mark) - 1;
+   for (unsigned i = from + 1; i <= to; ++i) {
+      agx3_emit_copy_levels(levels, own_levels, base, &marks[i - 1]);
+      if (!t || i == end)
+         continue;
+      struct agx3_emit_mark m = marks[i];
+      if (own_levels) {
+         m.levels = ralloc_memdup(mem_ctx, levels,
+                                  m.state.cf_depth * sizeof(*levels));
+      }
+      for (unsigned c = 0; c < AGX3_NUM_TOTALS; ++c)
+         m.total[c] += here->total[c] - marks[from].total[c];
+      util_dynarray_append(&t->marks, m);
+   }
+
+   const unsigned first = marks[from].total[AGX3_TOTAL_BREAKS];
+   const unsigned count = marks[to].total[AGX3_TOTAL_BREAKS] - first;
+   if (t && count) {
+      memcpy(util_dynarray_grow(&t->breaks, struct agx3_emit_break, count),
+             util_dynarray_element(&base->breaks, struct agx3_emit_break, first),
+             count * sizeof(struct agx3_emit_break));
+   }
+}
+
+static void
+agx3_pack_trace_finish(struct agx3_pack_trace *t, agx_context *ctx,
+                       const struct util_dynarray *emission,
+                       unsigned initial_size,
+                       const struct util_dynarray *fixups,
+                       const struct util_dynarray *spans,
+                       const struct util_dynarray *compares)
+{
+   agx_foreach_block(ctx, block) {
+      const struct agx3_block_offsets o = {
+         .offset = block->offset,
+         .last_offset = block->last_offset,
+         .loop_exit_offset = block->loop_exit_offset,
+      };
+      util_dynarray_append(&t->blocks, o);
+   }
+   if (emission->size > initial_size) {
+      const unsigned bytes = emission->size - initial_size;
+      memcpy(util_dynarray_grow_bytes(&t->bytes, 1, bytes),
+             (const uint8_t *)emission->data + initial_size, bytes);
+   }
+   util_dynarray_append_dynarray(&t->fixups, fixups);
+   util_dynarray_append_dynarray(&t->spans, spans);
+   util_dynarray_append_dynarray(&t->compares, compares);
+   util_dynarray_append_dynarray(&t->uvs_relocs, &ctx->agx3_uvs_relocs);
+   t->vs_events = ctx->vs_schedule ? ctx->vs_schedule->events : NULL;
+   t->valid = true;
+}
+
+static bool
+agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
+                 const struct agx3_pack_share *share)
 {
    char *first_refusal = agx3_refusal_buffer(false);
    if (first_refusal)
@@ -16393,10 +17041,138 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       !ctx->is_preamble && !resource_count &&
       (ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE);
 
+   /* A consumer of a published texture looks up its producer's slot, which
+    * may lie anywhere before it: such programs share nothing. */
+   const struct agx3_pack_trace *base =
+      share && !resource_count ? share->base : NULL;
+   struct agx3_pack_trace *record =
+      share && !resource_count ? share->record : NULL;
+   struct agx3_emit_plan *plan =
+      ralloc_array(base || record ? share->mem_ctx : scratch,
+                   struct agx3_emit_plan, count ? count : 1);
+   if (!plan)
+      AGX3_PACK_FAIL();
+   for (unsigned i = 0; i < count; ++i) {
+      plan[i] = (struct agx3_emit_plan){
+         .wait_mask = res[i].wait_mask,
+         .war_mask = res[i].war_mask,
+         .slot = res[i].slot,
+         .coord_slot = native_coord_slots[i],
+         .cf = sl[i].cf,
+         .cf_push = sl[i].cf_push,
+         .cf_pop = sl[i].cf_pop,
+         .cf_break = sl[i].cf_break,
+         .cf_arm = sl[i].cf_arm,
+         .cf_else = sl[i].cf_else,
+         .cf_loop = sl[i].cf_loop,
+         .cf_drains = cf_drains[i],
+      };
+      agx3_find_wait_operands(enc, sl, res, i, ordered[i],
+                              plan[i].wait_operand);
+   }
+   if (base && (!base->valid || base->count != count ||
+                base->cf_levels != cf_levels ||
+                base->lod_relay != g17g_lod_relay ||
+                base->output_staging_base != g18g_output_staging_base))
+      base = NULL;
+   if (record)
+      agx3_pack_trace_reset(record);
+
+   /* The base's marks: the next one, and the first instruction whose plan
+    * differs. Blocks before copied_to came from the base. */
+   unsigned base_mark = 0, base_differs = 0, copied_to = 0;
+   off_t copied_by = 0, last_start = -1;
+   unsigned block_count = 0, last_mark_k = 0;
+   /* Outermost level read since the last mark */
+   unsigned reach = UINT_MAX;
+   struct agx3_emit_mark mark;
+
+#define AGX3_STATE_SAVE(type, name)                                            \
+   memcpy(&mark.state.name, &name, sizeof(name));
+#define AGX3_STATE_LOAD(type, name)                                            \
+   memcpy(&name, &mark.state.name, sizeof(name));
+#define AGX3_MARK_HERE() do {                                                  \
+   memset(&mark, 0, sizeof(mark));                                             \
+   mark.block = block_count;                                                   \
+   AGX3_EMIT_STATE(AGX3_STATE_SAVE)                                            \
+   mark.record = agx3_emit_record(ctx);                                        \
+   mark.levels = cf_level;                                                     \
+   mark.reach = reach;                                                         \
+   mark.r0_inflight = agx3_r0_inflight;                                        \
+   mark.first_wait = k < count ? res[k].wait_mask : 0;                         \
+   agx3_emit_totals(ctx, emission->size - initial_size, &fixups, &spans,       \
+                    &compares, carriers_seen, record, mark.total);             \
+} while (0)
+
    agx_foreach_block(ctx, block)
       block->offset = -1;
 
    agx_foreach_block(ctx, block) {
+      if (base) {
+         while (util_dynarray_element(&base->marks, struct agx3_emit_mark,
+                                      base_mark)->block < block_count)
+            ++base_mark;
+      }
+      const struct agx3_emit_mark *from =
+         base ? util_dynarray_element(&base->marks, struct agx3_emit_mark,
+                                      base_mark) : NULL;
+      if ((block_count > copied_to || !block_count) &&
+          last_start != (off_t)emission->size &&
+          (from ? from->block == block_count
+                : record && (!block_count ||
+                             k - last_mark_k >= AGX3_MARK_INSTRS))) {
+         last_mark_k = k;
+         AGX3_MARK_HERE();
+
+         if (agx3_cf_attempt_lost(ctx, emission->size - initial_size, share))
+            goto fail;
+         if (record)
+            agx3_pack_trace_mark(record, share->mem_ctx, &mark);
+         reach = UINT_MAX;
+
+         unsigned own_levels = 0;
+         const unsigned to =
+            from ? agx3_emit_skip(base, plan, &mark, base_mark, &base_differs,
+                                  &own_levels)
+                 : 0;
+         if (from && to != base_mark) {
+            const struct agx3_emit_mark *next =
+               util_dynarray_element(&base->marks, struct agx3_emit_mark, to);
+            copied_by = (off_t)mark.total[AGX3_TOTAL_BYTES] -
+                        (off_t)from->total[AGX3_TOTAL_BYTES];
+            agx3_emit_copy(ctx, emission, &fixups, &spans, &compares, base,
+                           from, next, copied_by);
+            agx3_pack_trace_copy(record, share->mem_ctx, base, &mark, base_mark,
+                                 to, cf_level, own_levels);
+
+            carriers_seen += next->total[AGX3_TOTAL_CARRIERS_SEEN] -
+                             from->total[AGX3_TOTAL_CARRIERS_SEEN];
+            mark.state = next->state;
+            AGX3_EMIT_STATE(AGX3_STATE_LOAD)
+            /* The base's end is no mark of this trace yet. */
+            if (to + 1 == util_dynarray_num_elements(&base->marks,
+                                                     struct agx3_emit_mark))
+               reach = next->reach;
+            if (k < count)
+               res[k].wait_mask = next->first_wait;
+            copied_to = next->block;
+            last_mark_k = k;
+         }
+      }
+      if (block_count < copied_to) {
+         const struct agx3_block_offsets *o = util_dynarray_element(
+            &base->blocks, struct agx3_block_offsets, block_count);
+         block->offset = o->offset + copied_by;
+         if (!list_is_empty(&block->instructions))
+            block->last_offset = o->last_offset + copied_by;
+         block->loop_exit_offset =
+            o->loop_exit_offset < 0 ? -1 : o->loop_exit_offset + copied_by;
+         block_count++;
+         continue;
+      }
+      block_count++;
+
+      last_start = emission->size;
       block->offset = emission->size;
       block->loop_exit_offset = -1;
       bool after_loop_backedge = false;
@@ -16462,7 +17238,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          const uint8_t slot = res[k].slot;
          uint16_t wait = res[k].wait_mask;
          const uint8_t native_coord_slot = native_coord_slots[instr_index];
+         const uint8_t *const wait_operand = plan[instr_index].wait_operand;
          k++;
+         ctx->agx3_packed_instrs++;
 
          /* Carriers since the previous instruction were its own. */
          if (last_in_loop)
@@ -16875,6 +17653,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                agx3_staging_forget(&staging_banks, cf_wait);
             }
             const struct agx3_slot_instr *cf_e = &sl[instr_index];
+            /* Another attempt may track an arm that this one does not. */
+            if (cf_e->cf_else && cf_depth)
+               reach = MIN2(reach, cf_depth - 1);
             if (cf_e->cf_else && cf_depth && cf_level[cf_depth - 1].arm) {
                struct agx3_emit_level *L = &cf_level[cf_depth - 1];
                agx3_emit_slots_capture(&L->then_end, outstanding,
@@ -16892,9 +17673,20 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                agx3_emit_slots_add(&L->breaks, &L->has_break, outstanding,
                                    image_write_slots, agx3_r0_inflight,
                                    local_read_load_only_slots, &staging_banks);
+               if (record) {
+                  struct agx3_emit_break *e =
+                     util_dynarray_grow(&record->breaks,
+                                        struct agx3_emit_break, 1);
+                  e->level = cf_depth - cf_e->cf_break;
+                  agx3_emit_slots_capture(&e->slots, outstanding,
+                                          image_write_slots, agx3_r0_inflight,
+                                          local_read_load_only_slots,
+                                          &staging_banks);
+               }
             }
             for (unsigned p = 0; p < cf_e->cf_pop && cf_depth; ++p) {
                const struct agx3_emit_level *L = &cf_level[--cf_depth];
+               reach = MIN2(reach, cf_depth);
                if (L->arm)
                   agx3_emit_slots_join(L->has_else ? &L->then_end : &L->at_if,
                                        &outstanding, &image_write_slots,
@@ -20616,7 +21408,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             /* The 10-byte G17P isel forms (ep 22 / ep 27) carry at most one
              * scoreboard wait bit. Retire any extra wait slots through operand
              * identities before encoding. */
-            if (!agx3_retire_extra_waits(emission, enc, sl, res, instr_index, I,
+            if (!agx3_retire_extra_waits(emission, enc, wait_operand, I,
                                          &d.wait_mask))
                AGX3_REFUSE(I);
             uint8_t bytes[AGX3_ISEL_MAX_LENGTH], len = 0;
@@ -22498,8 +23290,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             const enum agx3_alu_hint hints[2] = {
                agx3_post_ra_hint(a), agx3_post_ra_hint(b)};
             uint16_t w = wait;
-            if (!agx3_retire_extra_waits(emission, enc, sl, res, instr_index,
-                                         I, &w))
+            if (!agx3_retire_extra_waits(emission, enc, wait_operand, I, &w))
                AGX3_REFUSE(I);
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
             if (!agx3_alu_add_sat16(enc, dest.value, src, hints, !a.abs,
@@ -22532,8 +23323,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             const enum agx3_alu_hint hints[2] = {
                agx3_post_ra_hint(a), agx3_post_ra_hint(b)};
             uint16_t w = wait;
-            if (!agx3_retire_extra_waits(emission, enc, sl, res, instr_index,
-                                         I, &w))
+            if (!agx3_retire_extra_waits(emission, enc, wait_operand, I, &w))
                AGX3_REFUSE(I);
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
             if (!agx3_alu_addsub_sat16_m5(dest.value, src, hints, !a.abs,
@@ -22570,8 +23360,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
 
             uint16_t w = wait;
             if (enc == AGX_ISA_ENCODING_AGX3B &&
-                !agx3_retire_extra_waits(emission, enc, sl, res, instr_index,
-                                         I, &w))
+                !agx3_retire_extra_waits(emission, enc, wait_operand, I, &w))
                AGX3_REFUSE(I);
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
             bool encoded;
@@ -22916,8 +23705,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   AGX3_REFUSE(I);
 
                uint16_t w = wait;
-               if (!agx3_retire_extra_waits(emission, enc, sl, res,
-                                            instr_index, I, &w))
+               if (!agx3_retire_extra_waits(emission, enc, wait_operand, I, &w))
                   AGX3_REFUSE(I);
                const struct agx3_iadd_desc d = {
                   .dest = I->dest[0].value,
@@ -23072,8 +23860,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 agx_channels(bsrc) == 1) {
                uint16_t w = wait;
                if (shifted_half &&
-                   !agx3_retire_extra_waits(emission, enc, sl, res,
-                                            instr_index, I, &w))
+                   !agx3_retire_extra_waits(emission, enc, wait_operand, I, &w))
                   AGX3_REFUSE(I);
                const struct agx3_iadd_desc d = {
                   .dest_cache = true,
@@ -23135,8 +23922,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 (na.size == AGX_SIZE_16 || nb.size == AGX_SIZE_16)) {
                const bool b3 = enc == AGX_ISA_ENCODING_AGX3B;
                uint16_t w = wait;
-               if (b3 && !agx3_retire_extra_waits(emission, enc, sl, res,
-                                                  instr_index, I, &w))
+               if (b3 && !agx3_retire_extra_waits(emission, enc, wait_operand,
+                                                  I, &w))
                   AGX3_REFUSE(I);
                const struct agx3_iadd_desc d = {
                   .dest = I->dest[0].value,
@@ -23645,14 +24432,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                bool all_found = true;
                while (remaining) {
                   const uint16_t bit = remaining & (uint16_t)-(int16_t)remaining;
-                  const uint8_t producer_slot = (uint8_t)ffs(bit);
-                  agx_index operand;
-                  if (agx3_find_select_wait_operand(
-                         sl, res, instr_index, I, producer_slot, remaining,
-                         &operand)) {
+                  const uint8_t operand = wait_operand[ffs(bit) - 1];
+                  if (operand) {
                      assert(n_carriers < ARRAY_SIZE(carrier_bits));
                      carrier_bits[n_carriers] = bit;
-                     carrier_ops[n_carriers] = operand;
+                     carrier_ops[n_carriers] =
+                        agx3_wait_operand_index(I, operand);
                      n_carriers++;
                   } else {
                      all_found = false;
@@ -25807,8 +26592,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                agx3_post_ra_hint(value), agx3_post_ra_hint(shift),
             };
             uint16_t w = wait;
-            if (!agx3_retire_extra_waits(emission, enc, sl, res, instr_index,
-                                         I, &w))
+            if (!agx3_retire_extra_waits(emission, enc, wait_operand, I, &w))
                AGX3_REFUSE(I);
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], length = 0;
             if (!agx3_alu_asr_reg16(enc, dest.value, value.value, shift.value,
@@ -26771,6 +27555,25 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       }
    }
 
+   if (share && agx3_cf_attempt_lost(ctx, emission->size - initial_size,
+                                     share))
+      goto fail;
+
+   if (record) {
+      AGX3_MARK_HERE();
+      agx3_pack_trace_mark(record, share->mem_ctx, &mark);
+      record->count = count;
+      record->cf_levels = cf_levels;
+      record->lod_relay = g17g_lod_relay;
+      record->output_staging_base = g18g_output_staging_base;
+      record->plan = plan;
+      agx3_pack_trace_finish(record, ctx, emission, initial_size, &fixups,
+                             &spans, &compares);
+   }
+#undef AGX3_MARK_HERE
+#undef AGX3_STATE_LOAD
+#undef AGX3_STATE_SAVE
+
    if (enc == AGX_ISA_ENCODING_AGX3C && fragment_ray_query &&
        g17p_colourless_fragment && ray_query_acquired) {
       uint8_t release[AGX3_PIXEL_MAX_LENGTH], release_len;
@@ -26941,6 +27744,12 @@ fail:
 
 #undef AGX3_PACK_FAIL
 
+bool
+agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
+{
+   return agx3_pack_shared(ctx, emission, NULL);
+}
+
 /* G18G vertex outputs share the staging file with texture reads and are
  * staged from AGX3_G18G_READ_STAGING_LIMIT. When agx3_pack_binary() reports
  * reads that reach past it, pack once more with the outputs (and an
@@ -26975,40 +27784,35 @@ agx3_pack_restore(agx_context *ctx, const struct agx3_pack_restore *r)
    ctx->agx3_g18g_read_staging_end = 0;
 }
 
-/* How a pack carries scoreboard state across control flow, what it cost
- * (its size, its wait carriers and those inside loops) and what it kept in
- * flight. */
-struct agx3_cf_attempt {
-   bool join, keep_loop_entries, join_all_break_footers;
-   enum agx3_break_joins breaks;
-   unsigned size, carriers, loop_carriers;
-   unsigned loop_drains, drains;
-   unsigned joined_arms, joined_breaks, refused_breaks, kept_loop_entries;
+/* The attempts at one program: the best so far and the traces they share */
+struct agx3_cf_attempts {
+   agx_context *ctx;
+   struct util_dynarray *emission;
+   unsigned start;
+   struct agx3_pack_restore restore;
+   struct agx3_cf_attempt best;
+   /* Trace of `best`, and one for the attempt being made */
+   struct agx3_pack_trace *best_trace, *next_trace;
+   void *mem_ctx;
 };
 
 static bool
-agx3_pack_cf_attempt(agx_context *ctx, struct util_dynarray *emission,
-                     unsigned start, const struct agx3_pack_restore *r,
-                     struct agx3_cf_attempt *a)
+agx3_pack_cf_attempt(const struct agx3_cf_attempts *s,
+                     struct agx3_cf_attempt *a, struct agx3_pack_share *share)
 {
+   agx_context *ctx = s->ctx;
+   struct util_dynarray *emission = s->emission;
+   const unsigned start = s->start;
    emission->size = start;
-   agx3_pack_restore(ctx, r);
+   agx3_pack_restore(ctx, &s->restore);
    ctx->agx3_cf_drain_all = false;
    ctx->agx3_arm_join_off = !a->join;
    ctx->agx3_break_joins = a->breaks;
    ctx->agx3_loop_entry_drain_all = !a->keep_loop_entries;
    ctx->agx3_join_all_break_footers = a->join_all_break_footers;
-   if (!agx3_pack_binary(ctx, emission))
+   if (!agx3_pack_shared(ctx, emission, share))
       return false;
-   a->size = emission->size - start;
-   a->carriers = agx3_native_stats.wait_carriers;
-   a->loop_carriers = ctx->agx3_loop_carriers;
-   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
-       !ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE &&
-       ctx->out && ctx->out->uses_ray_traversal) {
-      a->loop_drains = agx3_native_stats.loop_cf_drains;
-      a->drains = agx3_native_stats.cf_drains;
-   }
+   agx3_cf_attempt_measure(ctx, emission->size - start, a);
    a->joined_arms = ctx->agx3_joined_arm_drains;
    a->joined_breaks = ctx->agx3_joined_breaks;
    a->refused_breaks = ctx->agx3_refused_breaks;
@@ -27016,59 +27820,61 @@ agx3_pack_cf_attempt(agx_context *ctx, struct util_dynarray *emission,
    return true;
 }
 
-/* Ray-traversal compute shaders measure loop drains as well as carriers.
- * Prefer fewer loop drains because a wait attached to a branch can stall a
- * loop without a separate carrier. For other shaders the drain fields stay
- * zero.
- */
+/* Pack `a` and keep it instead of the best when it is better, or, with
+ * `wins_ties`, no worse. Returns whether the emission holds the best. */
 static bool
-agx3_cf_attempt_better(const struct agx3_cf_attempt *a,
-                       const struct agx3_cf_attempt *b)
-{
-   if (a->loop_drains != b->loop_drains)
-      return a->loop_drains < b->loop_drains;
-   if (a->loop_carriers != b->loop_carriers)
-      return a->loop_carriers < b->loop_carriers;
-   if (a->carriers != b->carriers)
-      return a->carriers < b->carriers;
-   if (a->drains != b->drains)
-      return a->drains < b->drains;
-   return a->size < b->size;
-}
-
-/* Pack `a` and keep it instead of *best when it is better, or, with
- * `wins_ties`, no worse. Returns whether the emission holds *best. */
-static bool
-agx3_try_cf_attempt(agx_context *ctx, struct util_dynarray *emission,
-                    unsigned start, const struct agx3_pack_restore *r,
-                    struct agx3_cf_attempt a, struct agx3_cf_attempt *best,
+agx3_try_cf_attempt(struct agx3_cf_attempts *s, struct agx3_cf_attempt a,
                     bool wins_ties)
 {
-   if (!agx3_pack_cf_attempt(ctx, emission, start, r, &a) ||
-       (a.join_all_break_footers &&
-        (a.loop_carriers > best->loop_carriers || a.carriers > best->carriers ||
-         a.drains > best->drains)) ||
-       !(agx3_cf_attempt_better(&a, best) ||
-         (wins_ties && !agx3_cf_attempt_better(best, &a))))
+   struct agx3_pack_share share = {
+      .mem_ctx = s->mem_ctx,
+      .base = s->best_trace,
+      .record = s->next_trace,
+      .attempt = &a,
+      .best = &s->best,
+      .wins_ties = wins_ties,
+   };
+   if (!agx3_pack_cf_attempt(s, &a, &share) ||
+       !agx3_cf_attempt_wins(&a, &s->best, wins_ties))
       return false;
-   *best = a;
+   s->best = a;
+   SWAP(s->best_trace, s->next_trace);
    return true;
 }
 
 bool
 agx3_pack_program(agx_context *ctx, struct util_dynarray *emission)
 {
-   const struct agx3_pack_restore r = {
-      .staging_halfs = ctx->agx3_staging_halfs,
-      .max_reg = ctx->max_reg,
-      .uvs_reloc_count = ctx->agx3_uvs_reloc_count,
-      .uvs_relocs_size = ctx->agx3_uvs_relocs.size,
-      .colour_link = ctx->agx3_colour_link,
-      .staging_known = ctx->agx3_staging_known,
-      .fltnorm_start = ctx->agx3_fltnorm_start,
-      .g18_mixed_protocol = ctx->agx3_g18_mixed_protocol,
-   };
    const unsigned start = emission->size;
+   struct agx3_cf_attempts s = {
+      .ctx = ctx,
+      .emission = emission,
+      .start = start,
+      .restore = {
+         .staging_halfs = ctx->agx3_staging_halfs,
+         .max_reg = ctx->max_reg,
+         .uvs_reloc_count = ctx->agx3_uvs_reloc_count,
+         .uvs_relocs_size = ctx->agx3_uvs_relocs.size,
+         .colour_link = ctx->agx3_colour_link,
+         .staging_known = ctx->agx3_staging_known,
+         .fltnorm_start = ctx->agx3_fltnorm_start,
+         .g18_mixed_protocol = ctx->agx3_g18_mixed_protocol,
+      },
+      .best = {.join = true, .keep_loop_entries = true},
+   };
+   const struct agx3_pack_restore *const r = &s.restore;
+   struct agx3_cf_attempt *const best = &s.best;
+
+   /* Without control flow there is only one way to pack. */
+   struct agx3_pack_trace traces[2];
+   if (!ctx->key->fast_compile && !ctx->agx3_pack_unshared &&
+       !list_is_singular(&ctx->blocks)) {
+      s.mem_ctx = ralloc_context(ctx);
+      for (unsigned i = 0; i < ARRAY_SIZE(traces); ++i)
+         agx3_pack_trace_init(&traces[i], s.mem_ctx);
+      s.best_trace = &traces[0];
+      s.next_trace = &traces[1];
+   }
 
    /*
     * Joining an if's arms (agx3_slot_core.h) saves the drains at their ends
@@ -27084,60 +27890,64 @@ agx3_pack_program(agx_context *ctx, struct util_dynarray *emission)
     * cascades (an inner loop's entry keeps its state once its breaks join),
     * so where it made a break drain, try them all joined too.
     */
-   struct agx3_cf_attempt best = {.join = true, .keep_loop_entries = true};
-   if (agx3_pack_cf_attempt(ctx, emission, start, &r, &best)) {
+   struct agx3_pack_share share = {
+      .mem_ctx = s.mem_ctx, .record = s.best_trace,
+   };
+   if (agx3_pack_cf_attempt(&s, best, &share)) {
       if (ctx->key->fast_compile)
          return true;
       bool packed_best = true;
       struct agx3_cf_attempt a;
-      if (best.refused_breaks) {
-         a = best;
+      if (best->refused_breaks) {
+         a = *best;
          a.breaks = AGX3_BREAKS_JOIN_ALL;
-         packed_best = agx3_try_cf_attempt(ctx, emission, start, &r, a, &best,
-                                           false);
+         packed_best = agx3_try_cf_attempt(&s, a, false);
       }
-      if (best.joined_breaks) {
-         a = best;
+      if (best->joined_breaks) {
+         a = *best;
          a.breaks = AGX3_BREAKS_DRAIN;
-         packed_best = agx3_try_cf_attempt(ctx, emission, start, &r, a, &best,
-                                           false);
+         packed_best = agx3_try_cf_attempt(&s, a, false);
       }
-      if (best.joined_arms) {
+      if (best->joined_arms) {
          a = (struct agx3_cf_attempt){
             .join = false, .keep_loop_entries = true,
             .breaks = AGX3_BREAKS_DRAIN,
          };
-         packed_best = agx3_try_cf_attempt(ctx, emission, start, &r, a, &best,
-                                           false);
+         packed_best = agx3_try_cf_attempt(&s, a, false);
       }
-      if (best.kept_loop_entries) {
-         a = best;
+      if (best->kept_loop_entries) {
+         a = *best;
          a.keep_loop_entries = false;
-         packed_best = agx3_try_cf_attempt(ctx, emission, start, &r, a, &best,
-                                           true);
+         packed_best = agx3_try_cf_attempt(&s, a, true);
       }
-      if (best.loop_drains && best.join) {
+      if (best->loop_drains && best->join) {
          a = (struct agx3_cf_attempt){
             .join = true, .keep_loop_entries = true, .join_all_break_footers = true,
          };
-         packed_best = agx3_try_cf_attempt(ctx, emission, start, &r, a, &best,
-                                           false);
+         packed_best = agx3_try_cf_attempt(&s, a, false);
          if (ctx->agx3_refused_breaks) {
             a.breaks = AGX3_BREAKS_JOIN_ALL;
-            packed_best = agx3_try_cf_attempt(ctx, emission, start, &r, a, &best,
-                                              false);
+            packed_best = agx3_try_cf_attempt(&s, a, false);
          }
       }
-      if (packed_best ||
-          agx3_pack_cf_attempt(ctx, emission, start, &r, &best))
+      if (!packed_best) {
+         share = (struct agx3_pack_share){
+            .mem_ctx = s.mem_ctx, .base = s.best_trace,
+         };
+         packed_best = agx3_pack_cf_attempt(&s, best, &share);
+      }
+      if (packed_best) {
+         ralloc_free(s.mem_ctx);
          return true;
+      }
    }
+   ralloc_free(s.mem_ctx);
    emission->size = start;
 
    /* Results kept in flight into if arms can leave a consumer after the arm
     * waiting on generations no form of it can name together (a select's
     * two-slot rule). Draining at every boundary is the established form. */
-   agx3_pack_restore(ctx, &r);
+   agx3_pack_restore(ctx, r);
    ctx->agx3_cf_drain_all = true;
    ctx->agx3_join_all_break_footers = false;
    if (agx3_pack_binary(ctx, emission))
@@ -27149,7 +27959,7 @@ agx3_pack_program(agx_context *ctx, struct util_dynarray *emission)
                        AGX3_STAGED_WRITE_LIMIT)
       return false;
 
-   agx3_pack_restore(ctx, &r);
+   agx3_pack_restore(ctx, r);
    ctx->agx3_g18g_output_staging_floor = output_floor;
    const bool packed = agx3_pack_binary(ctx, emission);
    if (agx_compiler_debug & (AGX_DBG_SHADERS | AGX_DBG_REFUSE))

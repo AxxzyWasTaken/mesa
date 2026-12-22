@@ -9,7 +9,8 @@
  *
  * The IR is already a binary tree and so is our output, so this is a
  * relabelling rather than a rebuild: every internal node and every leaf is
- * independent, and one invocation handles one output node.
+ * independent, and one invocation handles one output node.  Only a build with
+ * inactive primitives encodes leaves from the node above them, see main().
  *
  * The IR internal array is ordered root-last; the output is ordered
  * root-first so that the root sits immediately after the header at a fixed
@@ -145,15 +146,16 @@ invert_affine(mat3x4 otw)
    return wto;
 }
 
+/* Encode the IR leaf at place index to place out_index of the output. */
 void
-encode_leaf(uint32_t index, uint32_t leaf_nodes_offset)
+encode_leaf(uint32_t index, uint32_t out_index, uint32_t leaf_nodes_offset)
 {
    uint32_t ir_size = ir_leaf_node_size();
    uint32_t out_size = output_leaf_node_size();
 
    VOID_REF ir_leaf = OFFSET(args.intermediate_bvh, index * ir_size);
    VOID_REF out_leaf =
-      OFFSET(args.output_bvh, leaf_nodes_offset + index * out_size);
+      OFFSET(args.output_bvh, leaf_nodes_offset + out_index * out_size);
 
    switch (args.geometry_type) {
    case VK_GEOMETRY_TYPE_TRIANGLES_KHR: {
@@ -198,7 +200,7 @@ encode_leaf(uint32_t index, uint32_t leaf_nodes_offset)
 
 void
 encode_internal(uint32_t index, uint32_t internal_count,
-                uint32_t leaf_nodes_offset)
+                uint32_t leaf_nodes_offset, bool gaps)
 {
    uint32_t ir_size = ir_leaf_node_size();
    uint32_t out_size = output_leaf_node_size();
@@ -234,6 +236,16 @@ encode_internal(uint32_t index, uint32_t internal_count,
 
       if (ir_child_offset < args.root_offset) {
          uint32_t leaf_index = ir_child_offset / ir_size;
+         if (gaps) {
+            uint32_t ir_index = leaf_index;
+            /* Serialization lists the bottom-level pointers of the first
+             * instance_count leaves, so instances close the gaps.  All others
+             * keep their place, where an update looks for them. */
+            if (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+               leaf_index =
+                  atomicAdd(DEREF(args.header).dst_leaf_node_offset, 1);
+            encode_leaf(ir_index, leaf_index, leaf_nodes_offset);
+         }
          DEREF(dst).children[child] =
             (leaf_nodes_offset + leaf_index * out_size) |
             output_leaf_node_type();
@@ -270,6 +282,14 @@ main()
    uint32_t leaf_nodes_offset =
       SIZEOF(hk_bvh_header) + internal_count * SIZEOF(hk_bvh_box_node);
 
+   /* The builder puts the leaf of primitive i at place i.  An inactive one, or
+    * one beyond the count of an indirect build, leaves a gap: whatever the
+    * scratch memory held before, with nothing to tell it from a leaf.  Only
+    * the tree knows the places in use, and it refers to each active leaf
+    * exactly once.  So with gaps a leaf is encoded along with the node above
+    * it.  Without them, the common case, every place is independent. */
+   bool gaps = leaf_count < args.leaf_node_bound;
+
    if (id == 0) {
       REF(hk_bvh_header) header = REF(hk_bvh_header)(args.output_bvh);
       REF(vk_ir_box_node) ir_root = REF(vk_ir_box_node)(
@@ -295,9 +315,9 @@ main()
    }
 
    if (id < internal_count)
-      encode_internal(id, internal_count, leaf_nodes_offset);
+      encode_internal(id, internal_count, leaf_nodes_offset, gaps);
 
    uint32_t leaf_id = id - args.internal_node_bound;
-   if (id >= args.internal_node_bound && leaf_id < leaf_count)
-      encode_leaf(leaf_id, leaf_nodes_offset);
+   if (!gaps && id >= args.internal_node_bound && leaf_id < leaf_count)
+      encode_leaf(leaf_id, leaf_id, leaf_nodes_offset);
 }

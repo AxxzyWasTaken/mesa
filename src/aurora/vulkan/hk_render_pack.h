@@ -171,7 +171,7 @@ struct hk_render_pack_edges {
    uint32_t head_seq;
 
    /* Tail, while recording: the last render pass instance ended as a
-    * continuation candidate (hk_m5_pass_merge_candidate()) in tail_stream,
+    * continuation candidate (hk_m5_pass_merge_refusal()) in tail_stream,
     * which then ended at tail_current in the chunk ending at tail_end, and
     * nothing but pipeline barriers of class tail_dep followed, as of
     * tail_next_seq and sync epoch tail_epoch. */

@@ -27,6 +27,32 @@ __wrap_agx_bo_import(struct agx_device *dev, int fd)
    return &shared_bo;
 }
 
+/* Vulkan, VkPhysicalDeviceMemoryProperties: a type whose flags are a strict
+ * subset of another type's flags must have the lower index. */
+static void
+check_memory_type_order(const struct hk_physical_device *pdev)
+{
+   for (unsigned x = 0; x < pdev->mem_type_count; x++) {
+      for (unsigned y = 0; y < x; y++) {
+         const VkMemoryPropertyFlags fx = pdev->mem_types[x].propertyFlags;
+         const VkMemoryPropertyFlags fy = pdev->mem_types[y].propertyFlags;
+         assert(fx == fy || (fx & fy) != fx);
+      }
+   }
+}
+
+/* The first type with all of `flags`, as vkd3d-proton picks one. */
+static VkMemoryPropertyFlags
+first_match(const struct hk_physical_device *pdev, VkMemoryPropertyFlags flags)
+{
+   for (unsigned i = 0; i < pdev->mem_type_count; i++) {
+      if ((pdev->mem_types[i].propertyFlags & flags) == flags)
+         return pdev->mem_types[i].propertyFlags;
+   }
+   assert(!"no matching memory type");
+   return 0;
+}
+
 /* expect_force_vendor is 0 when no force_vk_vendor override applies. */
 static void
 test_memory_types(const char *app, const char *engine, bool expect_dev_local,
@@ -54,12 +80,21 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
    const VkMemoryPropertyFlags uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-   assert(pdev.mem_types[0].propertyFlags ==
-          (uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
-   assert(pdev.mem_types[1].propertyFlags == uma);
+   const unsigned first_uma = expect_dev_local ? 1 : 0;
    if (expect_dev_local)
-      assert(pdev.mem_types[2].propertyFlags ==
+      assert(pdev.mem_types[0].propertyFlags ==
              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+   assert(pdev.mem_types[first_uma].propertyFlags == uma);
+   assert(pdev.mem_types[first_uma + 1].propertyFlags ==
+          (uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
+   check_memory_type_order(&pdev);
+
+   /* Uploads are write-combined; readbacks that ask for it stay cached. */
+   const VkMemoryPropertyFlags upload = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   assert(first_match(&pdev, upload) == uma);
+   assert(first_match(&pdev, upload | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ==
+          (uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
    for (unsigned i = 0; i < pdev.mem_type_count; i++)
       assert(pdev.mem_types[i].heapIndex == 0);
 
@@ -96,7 +131,7 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
       };
       hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
                                           &req_info, &req);
-      assert(req.memoryRequirements.memoryTypeBits == 0x3u);
+      assert(req.memoryRequirements.memoryTypeBits == 0x6u);
    }
 
    VkMemoryFdPropertiesKHR props = {
@@ -224,6 +259,7 @@ main(void)
       assert(pdev.mem_types[1].propertyFlags == uma);
       assert(pdev.mem_types[2].propertyFlags ==
              (uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
+      check_memory_type_order(&pdev);
 
       struct vk_features features = {0};
       struct vk_properties dev_props = {0};

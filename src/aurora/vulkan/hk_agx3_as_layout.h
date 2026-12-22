@@ -64,7 +64,9 @@ hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
 }
 /* The nonempty envelope publishes readiness at native AS byte0xa0. Empty
  * metadata clears that word and publishes NaN bounds so parent builders
- * discard references to empty BLAS. This is not a hardware empty-node ABI. */
+ * discard references to empty BLAS. This is not a hardware empty-node ABI.
+ * So does an envelope for bounds too wide for the nodes to encode, but with
+ * the size and offsets of the nonempty image. */
 static inline bool
 hk_agx3_as_layout_init(uint32_t leaves, struct hk_agx3_as_layout *out)
 {

@@ -56,6 +56,8 @@ jobs:
       TAG: ${{ matrix.tag }}
       FEDORA: ${{ matrix.fedora }}
       SUFFIX: ${{ matrix.suffix }}
+      # The builder keeps layers. Only a build without them updates the packages.
+      NO_CACHE: ${{ contains(fromJSON('["schedule","workflow_dispatch"]'), github.event_name) && '--no-cache' || '' }}
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -64,7 +66,7 @@ jobs:
 
       - name: Build image
         run: |
-          docker build \
+          docker build ${NO_CACHE} \
             --file .github/ci/Containerfile.mesa \
             ${FEDORA:+--build-arg "FEDORA=$FEDORA"} \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \

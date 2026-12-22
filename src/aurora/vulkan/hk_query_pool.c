@@ -9,7 +9,10 @@
 #include "hk_frame_anatomy.h"
 
 #include <errno.h>
+#include <poll.h>
+#include <unistd.h>
 #include <xf86drm.h>
+#include <sys/eventfd.h>
 
 #include "agx_compile.h"
 #include "agx_pack.h"
@@ -291,7 +294,7 @@ hk_cmd_write_as_properties_batch(
       if (!cs)
          return;
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-      hk_cdm_cache_flush(dev, cs);
+      hk_cdm_publish_flush(dev, cs);
 
       /* Acceleration-structure property pools have no kernel timestamp
        * binding (pool->handle), so publishing availability touches nothing the
@@ -517,7 +520,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    if (need_flush)
-      hk_cdm_cache_flush(dev, cs);
+      hk_cdm_publish_flush(dev, cs);
 
    perf_debug(cmd, "Queued writes");
 
@@ -717,7 +720,7 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
     * dEQP-VK.query_pool.occlusion_query.get_results_conservative_size_64_wait_query_without_availability_draw_triangles_discard
     */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   hk_cdm_cache_flush(dev, cs);
+   hk_cdm_publish_flush(dev, cs);
 
    perf_debug(cmd, "Queued write");
    if (agx_chip_native_agx3(dev->dev.chip)) {
@@ -742,7 +745,7 @@ hk_queue_write_pre_gfx(struct hk_cmd_buffer *cmd, uint64_t address,
 
    /* Make the producers' counters visible before the availability word, as
     * hk_queue_write() does. */
-   hk_cdm_cache_flush(hk_cmd_buffer_device(cmd), cs);
+   hk_cdm_publish_flush(hk_cmd_buffer_device(cmd), cs);
    libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, address,
                     value);
 }
@@ -1055,8 +1058,9 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    /* Use the same indexed batch as AGX2. The hardware counter heap is not
     * necessarily contiguous, so the kernel follows the pool's u16 remap.
     * Publishing availability is a separate operation when synthesizing
-    * multiview results: the helper's strong barrier makes every zero report
-    * visible before the following availability store. */
+    * multiview results: the helper's strong barrier, given memory scope
+    * below, makes every zero report visible before the following
+    * availability store. */
    const bool publish_available =
       set_available && hk_has_available(pool) &&
       hk_query_reset_publish_meta_fill(dev->dev.chip, pool->avail_shift);
@@ -1135,6 +1139,8 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    }
 
    if (publish_available) {
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_publish_flush(dev, cs);
       hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs,
          hk_query_available_addr(pool, first_index),
          (uint64_t)num_queries * hk_query_available_size(pool), 1);
@@ -1256,6 +1262,26 @@ host_zero_queries(struct hk_device *dev, struct hk_query_pool *pool,
    const size_t report_bytes = (size_t)num_queries * (size_t)pool->query_stride;
    char *report_dst = pool_map + hk_query_offset(pool, first_index);
    memset(report_dst, (has_avail || set_available) ? 0x00 : 0xff, report_bytes);
+}
+
+/* Whether renders count the pool's queries themselves, in their visibility
+ * counters or in their fragment and mesh shaders. Everything else is counted
+ * by compute work, whose results a flush in front of the availability store
+ * writes back. */
+static bool
+hk_query_counted_by_render(const struct hk_query_pool *pool)
+{
+   switch (pool->vk.query_type) {
+   case VK_QUERY_TYPE_OCCLUSION:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
+      return true;
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+      return pool->vk.pipeline_statistics &
+             (VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+              VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT);
+   default:
+      return false;
+   }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1389,12 +1415,13 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    uint16_t *oq_index = hk_pool_oq_index_ptr(pool);
    assert(oq_index || !occlusion_queries);
 
-   /* See hk_oq_submission_done(): only the native AGX3 path needs the
-    * submission point. */
-   if (occlusion_queries && agx_chip_native_agx3(dev->dev.chip)) {
+   /* See hk_oq_submission_done(): only the AGX3 paths need the submission
+    * point. */
+   if (pool->vk.query_count > 0 && hk_query_counted_by_render(pool) &&
+       agx_chip_agx3_path(dev->dev.chip)) {
       pool->oq_submit =
          vk_zalloc2(&dev->vk.alloc, pAllocator,
-                    sizeof(*pool->oq_submit) * occlusion_queries, 8,
+                    sizeof(*pool->oq_submit) * pool->vk.query_count, 8,
                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!pool->oq_submit) {
          hk_DestroyQueryPool(device, hk_query_pool_to_handle(pool), pAllocator);
@@ -1763,10 +1790,6 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       }
 
       cmd->state.gfx.dirty |= HK_DIRTY_OCCLUSION;
-      if (end && pool->oq_submit) {
-         const struct hk_oq_end oq_end = {.pool = pool, .query = query};
-         util_dynarray_append(&cmd->oq_ends, oq_end);
-      }
       graphics = true;
       break;
    }
@@ -1850,6 +1873,10 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    /* We need to set available=1 after the graphics work finishes. */
    if (end) {
       perf_debug(cmd, "Query ending, type %u", pool->vk.query_type);
+      if (pool->oq_submit) {
+         const struct hk_oq_end oq_end = {.pool = pool, .query = query};
+         util_dynarray_append(&cmd->oq_ends, oq_end);
+      }
       /* Renders of one queue may finish out of order: a query that spans
        * renders keeps the store, which waits on every render before it.
        * Only native AGX3 occlusion pools have a bound availability buffer
@@ -1987,7 +2014,7 @@ hk_query_note_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
 }
 
 /* The submission at point was refused before the kernel took it: its
- * occlusion queries are pending in no submission again. */
+ * queries are pending in no submission again. */
 void
 hk_query_forget_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
                        uint64_t point)
@@ -3315,22 +3342,33 @@ hk_query_stamps_note_untracked_access(struct hk_device *dev,
 }
 
 /*
- * A render's occlusion counts reach memory with its end-of-render cache
- * maintenance. The availability word is written by a compute stream that
- * the firmware starts once the render's fragment work is done, which can be
- * before that maintenance: the CPU then reads availability 1 and a count of
- * 0 that is right shortly after. The kernel signals a submission only
- * after the maintenance of all its renders, so a CPU read of an occlusion
- * result also requires the submission that ended the query.
+ * What a render counts (hk_query_counted_by_render()) reaches memory with its
+ * end-of-render cache maintenance. The availability word is written by a
+ * compute stream that the firmware starts once the render's fragment work is
+ * done, which can be before that maintenance: the CPU then reads availability
+ * 1 and a count of 0 that is right shortly after. The flush in that compute
+ * stream (hk_cdm_publish_flush()) cannot be relied on for this: on the M5 Max,
+ * about half of the fragment shader invocation counts still came too late.
+ * The kernel signals a submission only after the maintenance of all its
+ * renders, so a CPU read of such a result also requires the submission that
+ * ended the query.
  *
- * This is the native AGX3 firmware path: A18 Pro and M4 Pro both return
- * early zero counts. G13 and G14 read correct counts as soon as the
+ * This is the AGX3 firmware path: A18 Pro and M4 Pro both return early zero
+ * occlusion counts. G13 and G14 read correct counts as soon as the
  * availability word is set (0 of 51,200 reads wrong, where the A18 Pro
  * got 31), so they keep that cheaper and earlier check alone.
+ *
+ * A wait also ends once the kernel marks the query for its retired render
+ * (hk_cmd_end_query_stamped()): the result is final then, however long the
+ * rest of the submission runs.
+ *
+ * pending is what a read of several queries found incomplete so far, zero at
+ * first: queries of one submission share one syncobj query.
  */
 static VkResult
 hk_oq_submission_done(struct hk_device *dev, struct hk_query_pool *pool,
-                      uint32_t query, bool wait, bool *done)
+                      uint32_t query, bool wait, struct hk_oq_submit *pending,
+                      bool *done)
 {
    *done = true;
    if (!pool->oq_submit)
@@ -3349,13 +3387,33 @@ hk_oq_submission_done(struct hk_device *dev, struct hk_query_pool *pool,
    if (!point || point <= p_atomic_read(&queue->drm.signalled_value))
       return VK_SUCCESS;
 
+   /* A timeline reaches its points in order. */
+   if (!wait && queue == pending->queue && point >= pending->point) {
+      *done = false;
+      return VK_SUCCESS;
+   }
+
    uint32_t syncobj = queue->drm.syncobj;
+   long sleep_ns = 10000;
+   int done_fd = -1;
+   VkResult result = VK_SUCCESS;
 
    /* Bounded waits so a lost device is noticed; a hung submission ends in
     * the kernel's own timeout. */
    for (;;) {
-      int64_t timeout = wait ? (int64_t)os_time_get_absolute_timeout(100000000)
-                             : 0;
+      /* Nothing signals the mark of a retired render. While it may still
+       * come, sleep between looks at it and at the syncobj, as
+       * hk_query_wait_for_available() does. A short syncobj wait would not
+       * do: the kernel rounds it up to timer ticks, 1 to 2 ms at 1000 Hz.
+       * Once the queued store has written its 1, only the submission is
+       * left. */
+      const uint64_t mark =
+         wait && pool->avail_shift ? hk_query_available_value(pool, query) : 1;
+      if (mark > 1)
+         break;
+
+      int64_t timeout =
+         wait && mark ? (int64_t)os_time_get_absolute_timeout(100000000) : 0;
       /* WAIT_FOR_SUBMIT: the point is noted just before the submit ioctl. */
       int ret = drmSyncobjTimelineWait(dev->dev.fd, &syncobj, &point, 1,
                                        timeout,
@@ -3363,20 +3421,48 @@ hk_oq_submission_done(struct hk_device *dev, struct hk_query_pool *pool,
                                        NULL);
       if (ret == 0) {
          hk_queue_note_signalled(queue, point);
-         return VK_SUCCESS;
+         break;
       }
-      if (ret != -ETIME)
-         return vk_device_set_lost(&dev->vk,
-                                   "occlusion query submission wait: %d", ret);
+      if (ret != -ETIME) {
+         result =
+            vk_device_set_lost(&dev->vk, "query submission wait: %d", ret);
+         break;
+      }
       if (!wait) {
+         *pending = (struct hk_oq_submit){.queue = queue, .point = point};
          *done = false;
-         return VK_SUCCESS;
+         break;
       }
 
-      VkResult status = vk_device_check_status(&dev->vk);
-      if (status != VK_SUCCESS)
-         return status;
+      result = vk_device_check_status(&dev->vk);
+      if (result != VK_SUCCESS)
+         break;
+
+      if (!mark) {
+         /* The submission ends the sleep when it completes, also if the
+          * kernel does not have it yet. No flags: WAIT_AVAILABLE would end
+          * every sleep once the kernel has it. */
+         if (done_fd == -1) {
+            done_fd = eventfd(0, EFD_CLOEXEC);
+            if (done_fd < 0 ||
+                drmSyncobjEventfd(dev->dev.fd, syncobj, point, done_fd, 0)) {
+               if (done_fd >= 0)
+                  close(done_fd);
+               done_fd = -2;
+            }
+         }
+
+         /* ppoll() ignores a negative fd and just sleeps. A signal handler
+          * may end the sleep early, which only means another look. */
+         struct pollfd pfd = {.fd = done_fd, .events = POLLIN};
+         ppoll(&pfd, 1, &(struct timespec){.tv_nsec = sleep_ns}, NULL);
+         sleep_ns = MIN2(sleep_ns * 2, 250000);
+      }
    }
+
+   if (done_fd >= 0)
+      close(done_fd);
+   return result;
 }
 
 /* Whether every queue has completed all the work submitted to it: nothing
@@ -3505,12 +3591,12 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
    return vk_device_set_lost(&dev->vk, "query timeout");
 }
 
-/* Brief bounded userspace poll for native AGX3 occlusion query retirement
- * before sleeping in drmSyncobjTimelineWait(). Only returns true once the
- * result is guaranteed visible after end-of-render cache maintenance: either
- * the kernel wrote a retirement timestamp (> 1 in a 64-bit availability slot)
- * or the recorded submission timeline point has already signalled and the
- * query is available. */
+/* Brief bounded userspace poll for occlusion query retirement before sleeping
+ * in hk_oq_submission_done(). Only returns true once the result is guaranteed
+ * visible after end-of-render cache maintenance: either the kernel wrote a
+ * retirement timestamp (> 1 in a 64-bit availability slot) or the recorded
+ * submission timeline point has already signalled and the query is
+ * available. */
 static bool
 hk_oq_spin_until_retired(struct hk_device *dev, struct hk_query_pool *pool,
                          uint32_t query)
@@ -3602,6 +3688,7 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
    }
 
    VkResult status = VK_SUCCESS;
+   struct hk_oq_submit pending = {0};
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t query = firstQuery + i;
 
@@ -3610,8 +3697,8 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
       bool sub_waited = false;
       if (!available && wait) {
          /* Briefly spin for queries microseconds from retiring when kernel
-          * retirement timestamps are bound, then sleep in the kernel timeline
-          * wait for an in-flight occlusion submission. */
+          * retirement timestamps are bound, then sleep until the query's
+          * render retires or its submission completes. */
          if (pool->oq_submit) {
             if (pool->avail_shift &&
                 hk_oq_spin_until_retired(dev, pool, query)) {
@@ -3619,8 +3706,8 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
                sub_waited = true;
             } else {
                bool sub_done = false;
-               VkResult wait_res =
-                  hk_oq_submission_done(dev, pool, query, true, &sub_done);
+               VkResult wait_res = hk_oq_submission_done(
+                  dev, pool, query, true, &pending, &sub_done);
                if (wait_res != VK_SUCCESS)
                   return wait_res;
                available = hk_query_is_available(dev, pool, query);
@@ -3641,7 +3728,8 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
        * written after the end-of-render maintenance: no submission wait. */
       if (available && !sub_waited &&
           !(pool->avail_shift && hk_query_available_value(pool, query) > 1)) {
-         VkResult done = hk_oq_submission_done(dev, pool, query, wait, &available);
+         VkResult done = hk_oq_submission_done(dev, pool, query, wait, &pending,
+                                               &available);
          if (done != VK_SUCCESS)
             return done;
       }
@@ -3677,6 +3765,40 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
     * status after observing it too, including robust-index allocation failure. */
    VkResult device_status = vk_device_check_status(&dev->vk);
    return device_status == VK_SUCCESS ? status : device_status;
+}
+
+/* Allocate the table through which submission may redirect the queries of a
+ * timestamp copy (struct hk_stamp_redirect). The table belongs to the
+ * recording, so only a command buffer with one pending execution gets one;
+ * others, and copies that fail to allocate it, always read their queries. */
+static bool
+hk_alloc_stamp_redirect(struct hk_cmd_buffer *cmd,
+                        struct hk_query_pool *pool, uint32_t first_query,
+                        uint32_t count, struct hk_stamp_redirect *out,
+                        uint64_t *addr_out)
+{
+   if (pool->vk.query_type != VK_QUERY_TYPE_TIMESTAMP || !pool->handle ||
+       hk_has_available(pool) || count > HK_STAMP_REDIRECT_MAX_QUERIES ||
+       !hk_cmd_tracks_query_ranges(cmd) ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
+      return false;
+
+   const uint32_t size = count * sizeof(uint64_t);
+   struct agx_ptr table = hk_pool_alloc(cmd, size, sizeof(uint64_t));
+   if (!table.cpu)
+      return false;
+
+   memset(table.cpu, 0, size);
+   *out = (struct hk_stamp_redirect){
+      .table = table.cpu,
+      .handle = pool->handle,
+      .count = count,
+      .offset_B = hk_query_offset(pool, first_query),
+      .stride_B = pool->query_stride,
+   };
+   *addr_out = table.gpu;
+   return true;
 }
 
 static void
@@ -3771,6 +3893,14 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    const uint64_t dst_span_size =
       (uint64_t)(queryCount - 1) * stride + tuple_size;
 
+   /* A redirected copy also writes the queries it reads. */
+   struct hk_stamp_redirect redirect;
+   uint64_t redirect_addr = 0;
+   const bool redirectable = hk_alloc_stamp_redirect(
+      cmd, pool, firstQuery, queryCount, &redirect, &redirect_addr);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
    if (agx_chip_native_agx3(dev->dev.chip)) {
       /* The copy reads each counter through the pool's index table. Assign
        * the counters now even if their producers have not been recorded. */
@@ -3793,9 +3923,16 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          .reports_per_query = reports,
          .flags = flags,
          .availability_shift = pool->avail_shift,
+         .redirect = redirect_addr,
       };
 
-      hk_cmd_reserve_compute_attachment(cmd, info.dst_addr, dst_span_size);
+      const struct drm_asahi_attachment spans[2] = {
+         {.pointer = info.dst_addr, .size = dst_span_size},
+         {.pointer = hk_query_report_addr(dev, pool, firstQuery),
+          .size = (uint64_t)queryCount * pool->query_stride},
+      };
+      const uint32_t span_count = redirectable ? 2 : 1;
+      hk_cmd_reserve_compute_attachments(cmd, spans, span_count);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
 
@@ -3814,8 +3951,10 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          return;
 
       cs = cmd->current_cs.cs;
-      hk_drm_attachment_set_add(&cs->compute_attachments, info.dst_addr,
-         dst_span_size);
+      for (uint32_t i = 0; i < span_count; ++i) {
+         hk_drm_attachment_set_add(&cs->compute_attachments, spans[i].pointer,
+                                   spans[i].size);
+      }
    } else {
       struct libagx_copy_query_args info = {
          .availability = hk_has_available(pool) ? pool->bo->va->addr : 0,
@@ -3829,6 +3968,7 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          .reports_per_query = reports,
          .flags = flags,
          .availability_shift = pool->avail_shift,
+         .redirect = redirect_addr,
       };
 
       const unsigned variant = libagx_query_layout_variant(
@@ -3847,6 +3987,14 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    cs->stats.query_copy_dispatches++;
    cs->stats.query_copy_queries += queryCount;
    cs->stats.query_copy_counters += (uint64_t)queryCount * reports;
+   if (redirectable) {
+      if (!cs->stamp_redirects.data)
+         cs->stamp_redirects = UTIL_DYNARRAY_INIT;
+      /* On failure, the stream has a copy without a descriptor and
+       * submission leaves all of its queries alone. */
+      util_dynarray_append(&cs->stamp_redirects, redirect);
+      cmd->has_stamp_redirects = true;
+   }
 
    if (dev->host_qcopy_enabled) {
       if (hk_buffer_may_alias_qcopy_dst(dst_buffer))

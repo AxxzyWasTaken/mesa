@@ -37,9 +37,9 @@ struct hk_query_pool {
    unsigned oq_queries;
    bool oq_any_allocated;
 
-   /* Occlusion queries: the queue and timeline point of the latest
-    * submission that ended each query, point 0 if none since the last host
-    * reset. */
+   /* Queries that renders count (hk_query_counted_by_render()): the queue and
+    * timeline point of the latest submission that ended each query, point 0
+    * if none since the last host reset. */
    struct hk_oq_submit {
       struct hk_queue *queue;
       uint64_t point;

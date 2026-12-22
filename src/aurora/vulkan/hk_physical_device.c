@@ -456,6 +456,9 @@ hk_get_device_features(
 {
    const bool sparse = agx_chip_has_sparse_binding(dev->chip);
 
+   /* hk_depth_bounds_test_active() relies on stored depth being in [0, 1]. */
+   assert(!supported_extensions->EXT_depth_range_unrestricted);
+
    *features = (struct vk_features){
       /* Vulkan 1.0 */
       .robustBufferAccess = true,
@@ -486,7 +489,7 @@ hk_get_device_features(
       .depthClamp = true,
       .depthBiasClamp = true,
       .fillModeNonSolid = true,
-      .depthBounds = false,
+      .depthBounds = instance->drirc.misc.identity_depth_bounds,
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = true,
@@ -2149,10 +2152,6 @@ hk_codegen_env_hash(void)
       /* Offline prelinking only requests additional normal link keys. */
       if (name_len == strlen("BRL_PRELINK") && !strncmp(*e, "BRL_PRELINK", name_len))
          continue;
-      /* Worker count changes scheduling only, including serial replay. */
-      if (name_len == strlen("HK_RT_COMPILE_THREADS") &&
-          !strncmp(*e, "HK_RT_COMPILE_THREADS", name_len))
-         continue;
       bool skip = false;
       for (unsigned i = 0; i < ARRAY_SIZE(runtime_only) && !skip; ++i) {
          const size_t l = strlen(runtime_only[i]);
@@ -2476,6 +2475,13 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    memcpy(pdev->vk.properties.shaderBinaryUUID,
           pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
 
+   /* The application is known to create a biased sampler, but only after its
+    * pipelines. Compile them biased the first time. */
+   const struct hk_instance *instance = hk_physical_device_instance(pdev);
+   if (instance->drirc.performance.assume_lod_bias)
+      __atomic_fetch_or(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL,
+                        __ATOMIC_RELEASE);
+
 #ifdef ENABLE_SHADER_CACHE
    char renderer[10];
    ASSERTED int len =
@@ -2627,54 +2633,38 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
 {
    const struct hk_instance *instance = hk_physical_device_instance(pdev);
 
-   if (pdev->dev.aurora_v2 != NULL) {
-      /* On drm/aurora, expose pure DEVICE_LOCAL (non-HOST_VISIBLE) first so
-       * applications, DXVK, and vkd3d-proton selecting DEVICE_LOCAL without
-       * HOST_VISIBLE get GPU-cached private memory (PTE_ATTR_CACHED: full GPU
-       * L2 + SLC write-back), while HOST_VISIBLE requests select the coherent
-       * uncached WC/WB types below in strict-subset order. */
+   /* Vulkan requires a memory type to come before every type whose property
+    * flags are a strict superset of its own, and applications such as
+    * vkd3d-proton take the first type that has the flags they need. In this
+    * order a plain HOST_VISIBLE request is write-combined, and only a
+    * request that names HOST_CACHED gets CPU-cached memory.
+    *
+    * On drm/aurora, pure DEVICE_LOCAL (non-HOST_VISIBLE) memory is
+    * GPU-cached private memory (PTE_ATTR_CACHED: full GPU L2 + SLC
+    * write-back), so it is always exposed there. Elsewhere only the
+    * applications that need such a type get one. */
+   if (pdev->dev.aurora_v2 != NULL ||
+       instance->drirc.misc.device_local_only_memory_type) {
       pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
          .heapIndex = sysmem_heap_idx,
       };
-
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-   } else {
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-
-      if (instance->drirc.misc.device_local_only_memory_type) {
-         pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-            .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            .heapIndex = sysmem_heap_idx,
-         };
-      }
    }
+
+   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = sysmem_heap_idx,
+   };
+
+   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = sysmem_heap_idx,
+   };
 
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 }

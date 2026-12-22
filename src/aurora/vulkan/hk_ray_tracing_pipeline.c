@@ -39,6 +39,7 @@
  */
 
 #include "hk_ray_tracing_pipeline.h"
+#include "hk_rt_dedup.h"
 #include "hk_rt_inlining.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "aurora/lib/agx_bo.h"
@@ -412,6 +413,22 @@ struct hk_rt_const_slice {
    uint32_t size;
 };
 
+/* The sources of trace_ray, hit parameters and ray, in order. */
+#define HK_RT_TRACE_ARGS 11
+
+struct hk_rt_site_args {
+   nir_variable *vars[HK_RT_TRACE_ARGS];
+   /* Bit i: every trace site passes values[i] as argument i. */
+   uint32_t constant;
+   uint32_t values[HK_RT_TRACE_ARGS];
+   /* Ray flag bits known at every site. */
+   uint32_t flag_ones, flag_zeros;
+};
+
+/* A kernel that needs more instructions than this with every call inlined is
+ * built from continuations instead. */
+#define HK_RT_MAX_INLINED_INSTRS (1u << 20)
+
 struct hk_rt_compiler {
    struct hk_ray_tracing_pipeline *pipeline;
    VkPipelineCreateFlags2KHR flags;
@@ -464,6 +481,17 @@ struct hk_rt_compiler {
    struct hk_rt_callable_context *cont;
    nir_variable *cont_stack_limit;
    uint32_t cont_stack_size, cont_max_frame;
+
+   /* Shared trace site (hk_rt_share_trace_sites): only raygen is split into
+    * parts, which a loop around one trace site runs.  Every frame has a fixed
+    * place: raygen's, the callee's at callee_base, and at payload_window,
+    * relative to the callee, the payload of the trace in progress. */
+   bool shared_site;
+   uint32_t callee_base, payload_window, raygen_locals;
+   uint32_t shared_stack_size;
+   struct hk_rt_site_args site_args;
+   /* Payload offset in raygen's frame, by call index. */
+   struct util_dynarray site_payloads;
 
    struct hk_rt_stack_sizes sizes;
 };
@@ -3624,6 +3652,431 @@ hk_rt_cont_build(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_pop_loop(b, NULL);
 }
 
+/* ------------------------------------------------------------------------ */
+/* One trace site for all of raygen                                          */
+/* ------------------------------------------------------------------------ */
+
+/* Inlining copies every hit and miss shader to every trace site.  Share one
+ * site if that avoids at least this many NIR instructions, and at least a third
+ * of what the sites would hold otherwise. */
+#define HK_RT_SHARED_SITE_MIN_SAVING (32 * 1024)
+
+static uint64_t
+hk_rt_stage_instrs(const nir_shader *nir)
+{
+   uint64_t count = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl)
+         count += exec_list_length(&block->instr_list);
+   }
+   return count;
+}
+
+static bool
+hk_rt_shared_site_pays(uint64_t inlined, uint64_t shared)
+{
+   return inlined >= shared + HK_RT_SHARED_SITE_MIN_SAVING &&
+          shared * 3 <= inlined * 2;
+}
+
+/* Whether anything but a plain traceRayEXT leaves this stage. */
+static bool
+hk_rt_stage_calls_out(nir_shader *nir, bool raygen)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_trace_ray:
+            if (raygen)
+               break;
+            return true;
+         case nir_intrinsic_rt_trace_ray:
+         case nir_intrinsic_execute_callable:
+         case nir_intrinsic_rt_execute_callable:
+         case nir_intrinsic_hit_object_trace_ray:
+         case nir_intrinsic_hit_object_execute_shader:
+            return true;
+         default:
+            break;
+         }
+      }
+   }
+   return false;
+}
+
+/* Collect what all trace sites agree on, and how many NIR instructions their
+ * inlined callees would take.  False if a payload has no fixed place. */
+static bool
+hk_rt_scan_trace_sites(nir_shader *raygen, uint64_t ahit_instrs,
+                       uint64_t recursive_instrs, struct hk_rt_site_args *args,
+                       uint32_t *min_payload, uint64_t *inlined)
+{
+   bool first = true;
+   *inlined = 0;
+   *min_payload = UINT32_MAX;
+
+   nir_foreach_block(block, nir_shader_get_entrypoint(raygen)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_trace_ray)
+            continue;
+         if (!nir_src_is_const(intr->src[10]) || nir_src_as_uint(intr->src[10]) & 3)
+            return false;
+         *min_payload = MIN2(*min_payload, nir_src_as_uint(intr->src[10]));
+
+         const struct hk_m5_rt_flag_bits bits =
+            hk_m5_rt_analyze_flags(nir_get_scalar(intr->src[1].ssa, 0));
+         args->flag_ones = first ? bits.ones : args->flag_ones & bits.ones;
+         args->flag_zeros = first ? bits.zeros : args->flag_zeros & bits.zeros;
+
+         const bool no_ahit =
+            (bits.zeros & SpvRayFlagsNoOpaqueKHRMask) &&
+            (bits.ones & (SpvRayFlagsOpaqueKHRMask |
+                          SpvRayFlagsCullNoOpaqueKHRMask));
+         *inlined += no_ahit ? 0 : ahit_instrs;
+         *inlined += bits.ones & SpvRayFlagsSkipClosestHitShaderKHRMask
+                        ? 0 : recursive_instrs;
+
+         for (unsigned i = 0; i < HK_RT_TRACE_ARGS; ++i) {
+            const nir_def *def = intr->src[i].ssa;
+            const bool constant = def->num_components == 1 &&
+                                  def->bit_size == 32 &&
+                                  nir_src_is_const(intr->src[i]);
+            const uint32_t value = constant ? nir_src_as_uint(intr->src[i]) : 0;
+            if (first && constant) {
+               args->constant |= BITFIELD_BIT(i);
+               args->values[i] = value;
+            } else if (!constant || args->values[i] != value) {
+               args->constant &= ~BITFIELD_BIT(i);
+            }
+         }
+         first = false;
+      }
+   }
+   return !first;
+}
+
+/*
+ * A raygen with several trace sites inlines every hit and miss shader at each
+ * of them.  If those shaders are most of the kernel, split raygen at its traces
+ * instead and run the parts from a loop around a single trace site:
+ *
+ *    loop { part[pc](); if (!called) break; trace(); }
+ *
+ * Unlike continuations, which allow any stage to trace, this needs no stack:
+ * raygen and its callees keep their frames, so scratch offsets stay constant
+ * and the payload and hit attributes still end up in registers.
+ */
+static bool
+hk_rt_share_trace_sites(struct hk_rt_compiler *compiler, void *mem_ctx,
+                        const struct hk_ray_tracing_group *raygen_group)
+{
+   struct hk_ray_tracing_pipeline *pipeline = compiler->pipeline;
+   nir_shader *raygen = pipeline->stages[raygen_group->recursive_index]->nir;
+
+   if (!compiler->native_agx || hk_rt_stage_calls_out(raygen, true))
+      return false;
+
+   uint64_t instrs[2] = {0};
+   struct hk_rt_stack_sizes frames = {.closest_hit = HK_RAY_HIT_ATTRIBS_SIZE};
+   struct set *seen = _mesa_pointer_set_create(NULL);
+   bool calls_out = false;
+   for (uint32_t i = 0; i < pipeline->group_count; ++i) {
+      const struct hk_ray_tracing_group *g = &pipeline->groups[i];
+      const uint32_t indices[] = {g->recursive_index, g->ahit_index,
+                                  g->isec_index};
+      for (unsigned j = 0; j < ARRAY_SIZE(indices); ++j) {
+         if (indices[j] == VK_SHADER_UNUSED_KHR)
+            continue;
+         nir_shader *stage = pipeline->stages[indices[j]]->nir;
+         uint32_t *frame;
+         switch (stage->info.stage) {
+         case MESA_SHADER_CLOSEST_HIT:  frame = &frames.closest_hit; break;
+         case MESA_SHADER_MISS:         frame = &frames.miss; break;
+         case MESA_SHADER_ANY_HIT:      frame = &frames.any_hit; break;
+         case MESA_SHADER_INTERSECTION: frame = &frames.intersection; break;
+         default: continue;
+         }
+         if (_mesa_set_search(seen, stage))
+            continue;
+         _mesa_set_add(seen, stage);
+         *frame = MAX2(*frame, stage->scratch_size);
+         instrs[j > 0] += hk_rt_stage_instrs(stage);
+         calls_out |= hk_rt_stage_calls_out(stage, false);
+      }
+   }
+   _mesa_set_destroy(seen, NULL);
+   if (calls_out)
+      return false;
+
+   uint32_t min_payload;
+   uint64_t inlined;
+   struct hk_rt_site_args args = {0};
+   if (!hk_rt_scan_trace_sites(raygen, instrs[1], instrs[0], &args,
+                               &min_payload, &inlined))
+      return false;
+   const uint64_t shared = instrs[0] + instrs[1];
+   if (!hk_rt_shared_site_pays(inlined, shared))
+      return false;
+
+   struct hk_rt_callable_context *ctx =
+      rzalloc(mem_ctx, struct hk_rt_callable_context);
+   util_dynarray_init(&ctx->parts, ctx);
+   struct hash_table *objects =
+      _mesa_hash_table_create(ctx, _mesa_hash_string, _mesa_key_string_equal);
+
+   nir_shader *entry = nir_shader_clone(ctx, raygen);
+   NIR_PASS(_, entry, nir_shader_intrinsics_pass, hk_rt_cont_hoist_builtin,
+            nir_metadata_control_flow, &compiler->m5_rt);
+   unsigned object = 0;
+   nir_foreach_function_temp_variable(var, nir_shader_get_entrypoint(entry)) {
+      if (var->data.ray_query || var->data.hit_object)
+         var->name = ralloc_asprintf(entry, "hk.site.object%u", object++);
+   }
+
+   const nir_lower_shader_calls_options options = {
+      .address_format = nir_address_format_32bit_offset,
+      .stack_alignment = 16,
+      .localized_loads = true,
+   };
+   nir_shader **resumes = NULL;
+   uint32_t count = 0;
+   nir_lower_shader_calls(entry, &options, &resumes, &count, ctx);
+
+   /* Each part repeats all of raygen that may run after its trace. With traces
+    * in a loop, that can be more code than the callees save. If inlining is
+    * too long anyway, the choice is between these parts and continuations,
+    * which have the same parts and need a stack in memory. */
+   uint64_t parts = hk_rt_stage_instrs(entry);
+   for (unsigned j = 0; j < count; ++j)
+      parts += hk_rt_stage_instrs(resumes[j]);
+   if (!(args.constant & BITFIELD_BIT(10))) {
+      /* Around each trace, hk_rt_shared_site_copy_payload() copies the locals
+       * from the payload on, one word at a time with four instructions. */
+      parts += (uint64_t)count * 2 *
+               (raygen->scratch_size - MIN2(min_payload, raygen->scratch_size));
+   }
+   inlined += hk_rt_stage_instrs(raygen);
+   if (inlined <= HK_RT_MAX_INLINED_INSTRS &&
+       !hk_rt_shared_site_pays(inlined, parts + shared)) {
+      ralloc_free(ctx);
+      return false;
+   }
+
+   util_dynarray_init(&compiler->site_payloads, ctx);
+   if (!util_dynarray_resize_zero(&compiler->site_payloads, uint32_t, count))
+      return false;
+   for (unsigned j = 0; j <= count; ++j) {
+      nir_foreach_block(block, nir_shader_get_entrypoint(j ? resumes[j - 1] : entry)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_rt_trace_ray)
+               continue;
+            if (!nir_src_is_const(intr->src[10]))
+               return false;
+            *util_dynarray_element(&compiler->site_payloads, uint32_t,
+                                   nir_intrinsic_call_idx(intr)) =
+               nir_src_as_uint(intr->src[10]);
+         }
+      }
+   }
+
+   uint32_t frame = 0;
+   for (unsigned j = 0; j <= count; ++j)
+      frame = MAX2(frame, hk_rt_cont_part_frame(j ? resumes[j - 1] : entry));
+   for (unsigned j = 0; j <= count; ++j) {
+      struct hk_rt_callable_part *part = rzalloc(ctx, struct hk_rt_callable_part);
+      *part = (struct hk_rt_callable_part){
+         .nir = j ? resumes[j - 1] : entry,
+         .context = ctx, .pc = j, .resume_base = 1,
+      };
+      if (!hk_rt_cont_objects_local(part->nir, part->pc, objects))
+         return false;
+      part->nir->scratch_size = frame;
+      util_dynarray_append(&ctx->parts, part);
+      _mesa_hash_table_insert(compiler->callable_parts, part->nir, part);
+   }
+
+   /* An intersection shader and the any-hit shader it calls run together; the
+    * committed hit or miss shader takes their place. */
+   const uint32_t leaf = ALIGN_POT(
+      MAX3(ALIGN_POT(frames.intersection, 16) + frames.any_hit,
+           frames.closest_hit, frames.miss), 16);
+   compiler->callee_base = ALIGN_POT(frame, 16);
+   compiler->raygen_locals = ALIGN_POT(raygen->scratch_size, 4);
+   uint32_t window = 0;
+   if (args.constant & BITFIELD_BIT(10)) {
+      /* All payloads are in one place: use them there. */
+      compiler->payload_window = min_payload - compiler->callee_base;
+   } else {
+      compiler->payload_window = leaf;
+      window = ALIGN_POT(compiler->raygen_locals -
+                         MIN2(min_payload, compiler->raygen_locals), 16);
+   }
+   compiler->shared_stack_size = compiler->callee_base + leaf + window;
+   compiler->site_args = args;
+   compiler->cont = ctx;
+   return true;
+}
+
+/* Copy the locals from the payload on between raygen's frame and the window
+ * that callees see.  What else moves along is unchanged. */
+static void
+hk_rt_shared_site_copy_payload(nir_builder *b, struct hk_rt_compiler *compiler,
+                               uint32_t payload, bool to_window)
+{
+   if (compiler->site_args.constant & BITFIELD_BIT(10))
+      return;
+
+   nir_def *callee = nir_load_var(b, compiler->state.stack_ptr);
+   for (uint32_t off = payload; off < compiler->raygen_locals; off += 4) {
+      nir_def *own = nir_iadd_imm(b, callee,
+                                  (int32_t)(off - compiler->callee_base));
+      nir_def *window = nir_iadd_imm(
+         b, callee, compiler->payload_window + off - payload);
+      nir_store_scratch(
+         b, nir_load_scratch(b, 1, 32, to_window ? own : window, .align_mul = 4),
+         to_window ? window : own, .align_mul = 4, .write_mask = 0x1);
+   }
+}
+
+/* rt_trace_ray at the end of a raygen part. */
+static void
+hk_rt_shared_site_call(nir_builder *b, struct hk_rt_compiler *compiler,
+                       nir_intrinsic_instr *intr,
+                       const struct hk_rt_callable_part *part)
+{
+   struct hk_rt_callable_context *ctx = compiler->cont;
+   const struct hk_rt_site_args *args = &compiler->site_args;
+
+   hk_rt_shared_site_copy_payload(b, compiler, nir_src_as_uint(intr->src[10]),
+                                  true);
+   for (unsigned i = 0; i < 10; ++i) {
+      if (!(args->constant & BITFIELD_BIT(i)))
+         nir_store_var(b, args->vars[i], intr->src[i].ssa,
+                       BITFIELD_MASK(intr->src[i].ssa->num_components));
+   }
+   nir_store_var(b, ctx->pc,
+      nir_imm_int(b, part->resume_base + nir_intrinsic_call_idx(intr)), 0x1);
+   nir_store_var(b, ctx->called, nir_imm_true(b), 0x1);
+}
+
+/* The only trace site, reached through the trace_ray that
+ * hk_rt_shared_site_build() leaves in the loop. */
+static void
+hk_rt_shared_site_trace(nir_builder *b, struct hk_rt_compiler *compiler,
+                        nir_intrinsic_instr *intr)
+{
+   struct hk_rt_shader_state *state = &compiler->state;
+   const struct hk_rt_site_args *args = &compiler->site_args;
+
+   nir_def *flags = intr->src[1].ssa;
+   if (!(args->constant & BITFIELD_BIT(1))) {
+      flags = nir_ior_imm(b, nir_iand_imm(b, flags, ~args->flag_zeros),
+                          args->flag_ones);
+   }
+   nir_def *miss_index = nir_iand_imm(b, intr->src[5].ssa, 0xFFFF);
+
+   nir_store_var(b, state->shader_call_data_offset,
+                 nir_imm_int(b, compiler->payload_window), 0x1);
+   compiler->sizes.closest_hit =
+      MAX2(compiler->sizes.closest_hit, HK_RAY_HIT_ATTRIBS_SIZE);
+
+   hk_rt_emit_traversal(b, compiler, intr->src[0].ssa, flags, intr->src[2].ssa,
+                        nir_iand_imm(b, intr->src[3].ssa, 0xF),
+                        nir_iand_imm(b, intr->src[4].ssa, 0xF), miss_index,
+                        intr->src[6].ssa, intr->src[7].ssa, intr->src[8].ssa,
+                        intr->src[9].ssa, true);
+   nir_push_if(b, nir_inot(b, nir_load_var(b, state->traversal.hit)));
+   hk_rt_dispatch_miss(b, compiler, miss_index);
+   nir_pop_if(b, NULL);
+}
+
+/* Raygen continues after its trace `call`. */
+static void
+hk_rt_shared_site_resume(nir_builder *b, struct hk_rt_compiler *compiler,
+                         unsigned call)
+{
+   assert(call < util_dynarray_num_elements(&compiler->site_payloads, uint32_t));
+   hk_rt_shared_site_copy_payload(
+      b, compiler,
+      *util_dynarray_element(&compiler->site_payloads, uint32_t, call), false);
+}
+
+static void
+hk_rt_shared_site_build(nir_builder *b, struct hk_rt_compiler *compiler,
+                        const struct hk_ray_tracing_group *raygen_group,
+                        struct hk_sbt_entry raygen_entry)
+{
+   static const struct { const char *name; uint8_t components, bits; } arg[] = {
+      {"rt.site.as", 1, 64}, {"rt.site.flags", 1, 32}, {"rt.site.mask", 1, 32},
+      {"rt.site.sbt_offset", 1, 32}, {"rt.site.sbt_stride", 1, 32},
+      {"rt.site.miss", 1, 32}, {"rt.site.origin", 3, 32},
+      {"rt.site.tmin", 1, 32}, {"rt.site.dir", 3, 32}, {"rt.site.tmax", 1, 32},
+   };
+   struct hk_rt_shader_state *state = &compiler->state;
+   struct hk_rt_callable_context *ctx = compiler->cont;
+   struct hk_rt_site_args *args = &compiler->site_args;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(arg); ++i) {
+      args->vars[i] = nir_variable_create(
+         b->shader, nir_var_shader_temp,
+         glsl_vector_type(arg[i].bits == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT,
+                          arg[i].components), arg[i].name);
+   }
+   ctx->pc = nir_variable_create(b->shader, nir_var_shader_temp,
+                                 glsl_uint_type(), "rt.pc");
+   ctx->called = nir_variable_create(b->shader, nir_var_shader_temp,
+                                     glsl_bool_type(), "rt.called");
+
+   nir_store_var(b, state->stack_ptr,
+                 nir_iadd_imm(b, nir_load_var(b, state->stack_ptr),
+                              compiler->callee_base), 0x1);
+   nir_store_var(b, ctx->pc, nir_imm_int(b, 0), 0x1);
+
+   nir_push_if(b, nir_ieq_imm(b, raygen_entry.value,
+                              raygen_group->handle.index));
+   nir_push_loop(b);
+   {
+      nir_store_var(b, ctx->called, nir_imm_false(b), 0x1);
+      nir_store_var(b, state->shader_record_ptr,
+                    raygen_entry.shader_record_ptr, 0x1);
+      hk_rt_cont_dispatch(b, compiler, nir_load_var(b, ctx->pc),
+                          util_dynarray_begin(&ctx->parts),
+                          util_dynarray_num_elements(
+                             &ctx->parts, struct hk_rt_callable_part *));
+      nir_break_if(b, nir_inot(b, nir_load_var(b, ctx->called)));
+
+      nir_def *src[10];
+      for (unsigned i = 0; i < ARRAY_SIZE(src); ++i) {
+         src[i] = args->constant & BITFIELD_BIT(i)
+                     ? nir_imm_int(b, args->values[i])
+                     : nir_load_var(b, args->vars[i]);
+      }
+      nir_trace_ray(b, src[0], src[1], src[2], src[3], src[4], src[5], src[6],
+                    src[7], src[8], src[9], nir_imm_int(b, 0));
+   }
+   nir_pop_loop(b, NULL);
+   nir_pop_if(b, NULL);
+}
+
+/* The scratch frame of the stage being lowered. */
+static nir_def *
+hk_rt_frame(nir_builder *b, struct hk_rt_compiler *compiler)
+{
+   nir_def *frame = nir_load_var(b, compiler->state.stack_ptr);
+   if (compiler->shared_site &&
+       _mesa_hash_table_search(compiler->callable_functions, b->impl->function))
+      frame = nir_iadd_imm(b, frame, -(int32_t)compiler->callee_base);
+   return frame;
+}
+
 static bool
 hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -3676,6 +4129,9 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       if (compiler->continuation) {
          hk_rt_cont_trace(b, compiler, intr, part);
          break;
+      } else if (compiler->shared_site) {
+         hk_rt_shared_site_call(b, compiler, intr, part);
+         break;
       }
       hk_trace_ray(b, compiler, intr);
       nir_store_var(b, part->context->pc,
@@ -3684,11 +4140,15 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       break;
    }
    case nir_intrinsic_rt_resume:
+      if (compiler->shared_site)
+         hk_rt_shared_site_resume(b, compiler, nir_intrinsic_call_idx(intr));
       break;
    case nir_intrinsic_trace_ray:
       /* In continuation mode, only the scheduler's traversal marker. */
       if (compiler->continuation)
          hk_rt_cont_traverse(b, compiler, intr);
+      else if (compiler->shared_site)
+         hk_rt_shared_site_trace(b, compiler, intr);
       else
          hk_trace_ray(b, compiler, intr);
       break;
@@ -3882,13 +4342,11 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
     * its own frame. */
    case nir_intrinsic_load_scratch:
       nir_src_rewrite(&intr->src[0],
-                      nir_iadd(b, nir_load_var(b, state->stack_ptr),
-                               intr->src[0].ssa));
+                      nir_iadd(b, hk_rt_frame(b, compiler), intr->src[0].ssa));
       return true;
    case nir_intrinsic_store_scratch:
       nir_src_rewrite(&intr->src[1],
-                      nir_iadd(b, nir_load_var(b, state->stack_ptr),
-                               intr->src[1].ssa));
+                      nir_iadd(b, hk_rt_frame(b, compiler), intr->src[1].ssa));
       return true;
 
    case nir_intrinsic_load_ray_triangle_vertex_positions:
@@ -4224,8 +4682,6 @@ hk_park_ray_query_vars(nir_shader *nir, bool park)
    nir_progress(true, impl, nir_metadata_all);
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_partial_scratch_promo,
-                           "HK_M5_RT_PARTIAL_SCRATCH_PROMO", true)
 DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_scratch_stats,
                            "HK_M5_RT_SCRATCH_STATS", false)
 
@@ -4338,6 +4794,14 @@ hk_compile_ray_tracing_stages(
        * head it; the first line is the whole message. */
       NIR_PASS(_, nir, nir_lower_system_values);
 
+      /* Another part of hk_preprocess_nir_internal() these stages skip. */
+      bool clock = false;
+      NIR_PASS(clock, nir, hk_nir_lower_shader_clock);
+      if (clock) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+
       /* An outgoing ray payload (SpvStorageClassRayPayloadKHR) and an outgoing
        * callable payload arrive as nir_var_shader_temp
        * (`vtn_variables.c:1872-1875`), not function_temp, so they are NOT
@@ -4410,10 +4874,9 @@ hk_compile_ray_tracing_stages(
 
       const uint32_t stage_hit_fields = hk_rt_stage_scan_hit_fields(nir, true);
 
-      if ((agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C ||
-           agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D ||
-           hk_gen1_rt_chip(&dev->dev)) &&
-          debug_get_option_hk_m5_rt_partial_scratch_promo()) {
+      if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C ||
+          agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D ||
+          hk_gen1_rt_chip(&dev->dev)) {
          hk_rt_clamp_temp_array_derefs(nir);
       }
 
@@ -4799,6 +5262,7 @@ struct hk_rt_compile_job {
    struct hk_rt_kernel *kernel;
    uint32_t max_depth;
    uint32_t stage_bcsel_exp;
+   uint32_t keep_start, keep_end;
    bool continuation;
    bool global_stack;
    bool submitted;
@@ -4808,7 +5272,8 @@ struct hk_rt_compile_job {
 static void
 hk_rt_finalize_kernel_nir(struct hk_device *dev, nir_shader *shader,
                           bool continuation, bool global_stack,
-                          uint32_t max_depth, uint32_t stage_bcsel_exp)
+                          uint32_t max_depth, uint32_t stage_bcsel_exp,
+                          uint32_t keep_start, uint32_t keep_end)
 {
    hk_rt_optimize_nir(shader);
 
@@ -4831,7 +5296,12 @@ hk_rt_finalize_kernel_nir(struct hk_device *dev, nir_shader *shader,
       }
       const bool log_scratch_stats = debug_get_option_hk_m5_rt_scratch_stats();
       const uint32_t pre_scratch = shader->scratch_size;
-      if (!indirect) {
+      if (keep_start < keep_end) {
+         /* Promoting raygen's state across a trace too would only make the
+          * register allocator spill it again, around every hit shader. */
+         if (hk_nir_promote_scratch_except(shader, keep_start, keep_end))
+            hk_rt_optimize_nir(shader);
+      } else if (!indirect) {
          NIR_PASS(_, shader, nir_lower_scratch_to_var);
          hk_rt_optimize_nir(shader);
          if (log_scratch_stats &&
@@ -4845,8 +5315,7 @@ hk_rt_finalize_kernel_nir(struct hk_device *dev, nir_shader *shader,
                     max_depth, pre_scratch, shader->scratch_size,
                     shader->constant_data_size, stage_bcsel_exp);
          }
-      } else if (!continuation &&
-                 debug_get_option_hk_m5_rt_partial_scratch_promo()) {
+      } else if (!continuation) {
          if (hk_nir_promote_disjoint_scratch(shader))
             hk_rt_optimize_nir(shader);
       } else if (log_scratch_stats) {
@@ -4888,7 +5357,8 @@ hk_rt_compile_execute(void *data, void *global, int thread_index)
 
    hk_rt_finalize_kernel_nir(dev, job->info.nir, job->continuation,
                              job->global_stack, job->max_depth,
-                             job->stage_bcsel_exp);
+                             job->stage_bcsel_exp, job->keep_start,
+                             job->keep_end);
    job->result = hk_compile_shader(dev, &job->info, NULL,
                                    &dev->vk.enabled_features, NULL, &shader);
    if (job->result == VK_SUCCESS)
@@ -5028,6 +5498,12 @@ hk_compile_rt_kernel_as(
       }
    }
 
+   if (!deep && !try_continuations && raygen_group &&
+       !agx_chip_is_agx3d(dev->dev.chip)) {
+      compiler.shared_site =
+         hk_rt_share_trace_sites(&compiler, b->shader, raygen_group);
+   }
+
    if (agx_chip_is_agx3d(dev->dev.chip) &&
        hk_rt_estimate_stack_size(&compiler, pipeline,
                                  create_info->maxPipelineRayRecursionDepth) >
@@ -5121,6 +5597,8 @@ hk_compile_rt_kernel_as(
 
    if (compiler.continuation) {
       hk_rt_cont_build(b, &compiler, raygen_group, raygen_entry);
+   } else if (compiler.shared_site) {
+      hk_rt_shared_site_build(b, &compiler, raygen_group, raygen_entry);
    } else if (raygen_group) {
       nir_shader *stage = pipeline->stages[raygen_group->recursive_index]->nir;
       assert(stage->info.stage == MESA_SHADER_RAYGEN);
@@ -5269,7 +5747,7 @@ hk_compile_rt_kernel_as(
     */
    if ((hk_gen1_rt_chip(&dev->dev) ||
         hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) &&
-       !hk_rt_inlining_fits(b->shader, 1u << 20)) {
+       !hk_rt_inlining_fits(b->shader, HK_RT_MAX_INLINED_INSTRS)) {
       ralloc_free(b->shader);
       /* A shallow pipeline may have many trace sites. Rebuild it with
        * one copy of each stage, keeping the same expansion and stack
@@ -5310,13 +5788,16 @@ hk_compile_rt_kernel_as(
    const uint32_t stack_depth = compiler.has_hit_object_frame
       ? MAX2(create_info->maxPipelineRayRecursionDepth, 1u)
       : create_info->maxPipelineRayRecursionDepth;
-   const uint32_t stack_size = compiler.continuation ? compiler.cont_stack_size :
+   const uint32_t stack_size =
+      compiler.continuation ? compiler.cont_stack_size :
+      compiler.shared_site ? compiler.shared_stack_size :
       hk_rt_pipeline_stack_size(
          &compiler.sizes, stack_depth,
          compiler.callable_dispatch);
    uint32_t stack_base = 0, total_scratch = 0;
    if (!hk_rt_total_scratch_size(b->shader->scratch_size, stack_size,
-                                 compiler.continuation, &stack_base,
+                                 compiler.continuation || compiler.shared_site,
+                                 &stack_base,
                                  &total_scratch)) {
       const uint32_t own_scratch = b->shader->scratch_size;
       for (unsigned depth = 0; depth <= compiler.max_depth; ++depth)
@@ -5331,6 +5812,12 @@ hk_compile_rt_kernel_as(
                        "RT pipeline scratch (%u) + stack (%u) exceeds 32-bit limit",
                        own_scratch, stack_size);
    }
+
+   /* The state that a shared trace site saves for raygen. */
+   const uint32_t keep_start =
+      compiler.shared_site ? stack_base + compiler.raygen_locals : 0;
+   const uint32_t keep_end =
+      compiler.shared_site ? stack_base + compiler.callee_base : 0;
 
    b->shader->scratch_size = stack_base;
    NIR_PASS(_, b->shader, nir_inline_sysval,
@@ -5408,6 +5895,8 @@ hk_compile_rt_kernel_as(
       job->stage_bcsel_exp = stage_bcsel_exp;
       job->continuation = compiler.continuation;
       job->global_stack = compiler.global_stack;
+      job->keep_start = keep_start;
+      job->keep_end = keep_end;
       job->submitted = true;
       util_queue_fence_init(&job->fence);
       util_queue_add_job(&dev->rt_compile_queue, job, &job->fence,
@@ -5417,7 +5906,7 @@ hk_compile_rt_kernel_as(
 
    hk_rt_finalize_kernel_nir(dev, b->shader, compiler.continuation,
                              compiler.global_stack, compiler.max_depth,
-                             stage_bcsel_exp);
+                             stage_bcsel_exp, keep_start, keep_end);
    return hk_compile_shader(dev, &info, NULL, &dev->vk.enabled_features,
                             pAllocator, &kernel->shader);
 }
@@ -5519,6 +6008,44 @@ hk_rt_raygen_order_cmp(const void *a_ptr, const void *b_ptr)
 }
 
 /*
+ * Applications give each material its own hit shader even where the shaders
+ * differ only in a constant nobody reads.  Let such stages share one NIR
+ * shader: the dispatch at every trace site emits one body per distinct NIR
+ * shader.  The shader record does not depend on it.  Raygen stages select a
+ * kernel, and the function of an intersection stage has the any-hit shader of
+ * its group built in, so leave those alone.
+ */
+static void
+hk_rt_share_identical_stages(struct hk_ray_tracing_pipeline *pipeline)
+{
+   const uint32_t count = pipeline->stage_count;
+   nir_shader **nir = calloc(MAX2(count, 1), sizeof(*nir));
+   uint32_t *canonical = calloc(MAX2(count, 1), sizeof(*canonical));
+
+   if (nir && canonical) {
+      for (uint32_t i = 0; i < count; ++i) {
+         nir_shader *stage = pipeline->stages[i]->nir;
+         nir[i] = stage->info.stage == MESA_SHADER_RAYGEN ||
+                        stage->info.stage == MESA_SHADER_INTERSECTION
+                     ? NULL
+                     : stage;
+      }
+      hk_rt_find_identical_stages(nir, count, hk_rt_optimize_nir, canonical);
+
+      for (uint32_t i = 0; i < count; ++i) {
+         struct hk_rt_stage_nir *old = pipeline->stages[i];
+         struct hk_rt_stage_nir *shared = pipeline->stages[canonical[i]];
+         if (old == shared)
+            continue;
+         hk_rt_stage_nir_ref(&pipeline->stages[i], shared);
+         hk_rt_stage_nir_unref(old);
+      }
+   }
+   free(canonical);
+   free(nir);
+}
+
+/*
  * On G17P and M5, one kernel per ray-generation group.  A pipeline whose groups
  * name no raygen has nothing to compile; hk_cmd_trace_rays.c refuses to trace
  * with it.
@@ -5529,6 +6056,8 @@ hk_compile_ray_tracing_pipeline(
    const VkRayTracingPipelineCreateInfoKHR *create_info,
    const VkAllocationCallbacks *pAllocator)
 {
+   hk_rt_share_identical_stages(pipeline);
+
    if (!hk_rt_per_raygen_kernels(dev)) {
       struct hk_rt_kernel kernel = {0};
       VkResult result = hk_compile_rt_kernel(dev, pipeline, create_info,
@@ -6233,6 +6762,18 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
                container_of(shader, struct hk_api_shader, vk);
             pipeline->kernels[i].raygen_handle_index = handle;
             pipeline->kernel_count++;
+         }
+         /* Kernels stored before a biased sampler existed are having their
+          * LOD-bias twins built in parallel. That is this pipeline's compile,
+          * so help and wait for it, unless the application asked for none. */
+         if (!(pipeline->base.flags &
+               VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)) {
+            for (uint32_t i = 0; i < kernel_count; ++i) {
+               if (!hk_build_lod_bias_twin(dev, pipeline->kernels[i].shader)) {
+                  result = VK_ERROR_OUT_OF_HOST_MEMORY;
+                  goto done;
+               }
+            }
          }
       }
    }

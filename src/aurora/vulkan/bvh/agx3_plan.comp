@@ -2,14 +2,19 @@
  * SPDX-License-Identifier: MIT
  *
  * Convert a common binary BVH into independent native-node encoding jobs.
- * Collapse up to three binary levels into each wide inner node; stop early
- * at subtrees containing at most eight triangle records. Those subtrees
- * become one leaf cluster. A record holds one triangle, or two sibling
- * triangles that share an edge (phase 0 marks their parent as a pair).
- * Preserve the common builder's spatial partition and order. Built twice:
- * HK_AGX3_PLAN_PAIRS forms pairs (see hk_agx3_plan_args.pairs).
+ * Subtrees containing at most eight triangle records become one leaf cluster.
+ * A record holds one triangle, or two sibling triangles that share an edge
+ * (phase 0 marks their parent as a pair). Above the clusters, choose the
+ * binary nodes that become wide inner nodes by surface area where
+ * HK_AGX3B_PLAN_BY_AREA() says so (see collapse()), and elsewhere collapse up
+ * to three binary levels into each.
+ * Preserve the common builder's spatial partition and order. Built in variants:
+ * HK_AGX3_PLAN_PAIRS forms pairs (see hk_agx3_plan_args.pairs). The search by
+ * surface area needs twice the registers of the other phases, so it is only in
+ * HK_AGX3_PLAN_COLLAPSE_ONLY, which is that phase alone, and, for the fused
+ * planner, in HK_AGX3_PLAN_FUSED_AREA.
  * A global atomic allocator compacts jobs/child regions; it never changes
- * traversal order. The five phases are separated by dispatch barriers.
+ * traversal order. The phases are separated by dispatch barriers.
  * An update does not plan: it encodes from the retained jobs (see
  * hk_agx3_retained_job).
  */
@@ -18,6 +23,8 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
@@ -68,7 +75,8 @@ layout(push_constant) uniform CONSTS
 /* Single-workgroup shared scratch for small builds (node_bound <=
  * HK_AGX3_PLAN_FUSED_MAX_NODES). Lifetimes across phases are disjoint:
  *   s_parent:     written in phase 0 & 1 (atomicCompSwap), read in phase 2.
- *   s_leaf_count: written in phase 0 & 1 (by owner id), read in phase 2 & 3.
+ *   s_leaf_count: written in phase 0 & 1 (by owner id), read in phase 2 & 3;
+ *                 collapse() flags arrivals and solved nodes in between.
  *   s_job:        bits 16..17 hold pair flags written in phase 0 (read-only
  *                 after); bits 0..15 hold job id written in phase 2 by owner
  *                 id (0xffffu = none) and read in phase 3.
@@ -211,6 +219,338 @@ pair_flags(uint t0, uint t1)
 }
 #endif
 
+bool
+is_internal(uint index)
+{
+   return index - args.leaf_bound < internal_count;
+}
+
+/* Collapse by surface area.
+ *
+ * A ray visits a native node about as often as it hits the node's box, so a
+ * plan costs the summed surface area of its native nodes. collapse() finds the
+ * cheapest plan of the binary tree by dynamic programming, from the leaves up:
+ * for each budget of one to eight native nodes, how to cover a subtree with at
+ * most that many. A node either becomes a native node itself, which shares a
+ * budget of eight between its two children, or it shares its own budget
+ * between them. The best share for each budget is kept in the node's
+ * hk_agx3_plan_forest.
+ *
+ * Only the nodes above the leaf clusters are solved, as splitting a cluster of
+ * triangles spends more on vertex blocks than it saves. Instance records have
+ * none, so there every internal node is solved and a cluster is split whenever
+ * the node above it has children to spare.
+ *
+ * A node's budget then follows from those of the nodes above it, from one at
+ * the root: collapse_budget() resolves it independently for every node. */
+#define HK_AGX3_LEAF_COUNT 15u /* hk_agx3_plan_node.leaf_count without flags */
+#define HK_AGX3_ARRIVED    16u /* one of two solved children is ready */
+#define HK_AGX3_SOLVED     32u
+#define HK_AGX3_FOREST_CLUSTER   0x80000000u /* in first */
+#define HK_AGX3_FOREST_NATIVE_8  0x80000000u /* in parent */
+
+bool
+plan_by_area()
+{
+#if defined(HK_AGX3_PLAN_FUSED) && !defined(HK_AGX3_PLAN_FUSED_AREA)
+   return false;
+#else
+   return HK_AGX3B_PLAN_BY_AREA(args.build_flags, args.geometry_type);
+#endif
+}
+
+bool
+split_clusters()
+{
+   return args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+}
+
+#ifdef HK_AGX3_PLAN_FUSED
+#ifdef HK_AGX3_PLAN_PAIRS
+bool
+is_pair(uint index)
+{
+   return index >= args.leaf_bound &&
+          (s_job[index] & HK_AGX3_FUSED_PAIR) != 0u;
+}
+#endif
+#endif
+
+struct collapse_node {
+   uint parent;
+   uint leaf_count; /* with flags */
+   uvec2 child;
+   bool solve;
+};
+
+collapse_node
+load_collapse_node(uint index)
+{
+   collapse_node n;
+   n.parent = 0xffffffffu;
+   n.leaf_count = 1u;
+   n.child = uvec2(HK_AGX3_LINK_NONE);
+   n.solve = false;
+   if (!is_internal(index))
+      return n;
+#ifdef HK_AGX3_PLAN_FUSED
+   n.parent = s_parent[index];
+   n.leaf_count = s_leaf_count[index];
+   n.child = uvec2(s_child0[index], s_child1[index]);
+   bool both = max(n.child.x, n.child.y) != uint(HK_AGX3_FUSED_NO_CHILD);
+#ifdef HK_AGX3_PLAN_PAIRS
+   bool pair = is_pair(index);
+#else
+   bool pair = false;
+#endif
+#else
+   hk_agx3_plan_node node = DEREF(INDEX(hk_agx3_plan_node, args.nodes, index));
+   n.parent = node.parent;
+   n.leaf_count = node.leaf_count;
+   n.child = uvec2(node.depth, node.job) & HK_AGX3_LINK_INDEX;
+   bool both = max(n.child.x, n.child.y) < HK_AGX3_LINK_BAD;
+   bool pair = (node.depth & HK_AGX3_PLAN_PAIR) != 0u;
+#endif
+   n.solve = !pair && ((n.leaf_count & HK_AGX3_LEAF_COUNT) > 8u ||
+                       (split_clusters() && both));
+   return n;
+}
+
+REF(hk_agx3_plan_forest)
+plan_forest(uint index)
+{
+   return REF(hk_agx3_plan_forest)(
+      OFFSET(args.jobs, index * SIZEOF(hk_agx3_plan_forest)));
+}
+
+/* The cost and the native levels of a subtree by budget, less one. */
+struct forest {
+   float cost[8];
+   uint16_t height[8];
+};
+
+float
+half_area(uint index)
+{
+   REF(vk_ir_node) node =
+      REF(vk_ir_node)(OFFSET(args.intermediate_bvh, source_offset(index)));
+   vec3 d = max(DEREF(node).aabb.max - DEREF(node).aabb.min, vec3(0.0));
+   return d.x * (d.y + d.z) + d.y * d.z;
+}
+
+forest
+load_forest(uint index, bool solved)
+{
+   forest f;
+   if (solved) {
+      hk_agx3_plan_forest from = DEREF(plan_forest(index));
+      [[unroll]]
+      for (uint i = 0; i < 8; ++i) {
+         f.cost[i] = from.cost[i];
+         f.height[i] = uint16_t(from.height[i >> 1] >> ((i & 1u) * 16u));
+      }
+   } else {
+      /* A leaf or a cluster: one native node for any budget. */
+      float area = half_area(index);
+      [[unroll]]
+      for (uint i = 0; i < 8; ++i) {
+         f.cost[i] = area;
+         f.height[i] = uint16_t(1u);
+      }
+   }
+   return f;
+}
+
+/* Solve node `id` from the forests of its children, a that of the child with
+ * the greater index, so that the plan does not depend on their arrival. */
+forest
+solve(uint id, collapse_node node, forest a, forest b)
+{
+   /* The best split of every budget. An undefined cost compares false, which
+    * leaves an even split. */
+   float cost[9];
+   uint16_t share[9], height[9];
+   [[unroll]]
+   for (uint n = 2; n <= 8; ++n) {
+      uint k = n >> 1;
+      cost[n] = a.cost[k - 1] + b.cost[n - k - 1];
+      share[n] = uint16_t(k);
+      height[n] = max(a.height[k - 1], b.height[n - k - 1]);
+      [[unroll]]
+      for (uint j = 1; j < n; ++j) {
+         float c = a.cost[j - 1] + b.cost[n - j - 1];
+         bool better = c < cost[n];
+         cost[n] = better ? c : cost[n];
+         share[n] = better ? uint16_t(j) : share[n];
+         height[n] = better ? max(a.height[j - 1], b.height[n - j - 1]) : height[n];
+      }
+   }
+
+   /* One native node, or a split where the budget pays for one. Equal costs
+    * keep a cluster whole, but go for a wider node above the clusters, which
+    * keeps a tree of empty boxes shallow. */
+   bool cluster = (node.leaf_count & HK_AGX3_LEAF_COUNT) <= 8u;
+   float best = half_area(id) + (cluster ? 0.0 : cost[8]);
+   uint first = cluster ? 0u : uint(share[8]);
+   uint second = cluster ? 0u : 8u - first;
+   uint16_t levels =
+      cluster ? uint16_t(1u) : uint16_t(min(uint(height[8]) + 1u, 0xffffu));
+   bool native = true;
+   forest f;
+   f.cost[0] = best;
+   f.height[0] = levels;
+   hk_agx3_plan_forest record;
+   record.first_budgets = first;
+   record.second_budgets = second;
+   [[unroll]]
+   for (uint n = 2; n <= 8; ++n) {
+      bool better = cluster ? cost[n] < best : cost[n] <= best;
+      best = better ? cost[n] : best;
+      first = better ? uint(share[n]) : first;
+      second = better ? n - uint(share[n]) : second;
+      levels = better ? height[n] : levels;
+      native = native && !better;
+      f.cost[n - 1] = best;
+      f.height[n - 1] = levels;
+      record.first_budgets |= first << (n * 4u - 4u);
+      record.second_budgets |= second << (n * 4u - 4u);
+   }
+   record.first = max(node.child.x, node.child.y) |
+                  (cluster ? HK_AGX3_FOREST_CLUSTER : 0u);
+   record.parent = min(node.parent, HK_AGX3_LINK_NONE) |
+                   (native ? HK_AGX3_FOREST_NATIVE_8 : 0u);
+   [[unroll]]
+   for (uint i = 0; i < 8; ++i)
+      record.cost[i] = f.cost[i];
+   [[unroll]]
+   for (uint i = 0; i < 4; ++i)
+      record.height[i] =
+         uint(f.height[i * 2u]) | (uint(f.height[i * 2u + 1u]) << 16);
+   DEREF(plan_forest(id)) = record;
+   return f;
+}
+
+/* Solve the subtrees that end at internal node `id`, the lowest solved node of
+ * its part of the tree, and go up while the other child of the node above is
+ * ready: the second of two solved children to arrive goes on. */
+void
+collapse(uint id)
+{
+   collapse_node node = load_collapse_node(id);
+   if (!node.solve || load_collapse_node(node.child.x).solve ||
+       load_collapse_node(node.child.y).solve)
+      return;
+   uint greater = max(node.child.x, node.child.y);
+   forest a = load_forest(greater, false);
+   forest b = load_forest(min(node.child.x, node.child.y), false);
+   while (true) {
+      forest mine = solve(id, node, a, b);
+#ifdef HK_AGX3_PLAN_FUSED
+      atomicOr(s_leaf_count[id], HK_AGX3_SOLVED);
+#else
+      atomicOr(DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).leaf_count,
+               HK_AGX3_SOLVED);
+#endif
+      if (id == root_index()) {
+#ifdef HK_AGX3_PLAN_FUSED
+         atomicMax(s_depth, uint(mine.height[0]));
+#else
+         DEREF(args.state).depth = uint(mine.height[0]);
+#endif
+         return;
+      }
+      /* Phase 2 reports a node outside the tree. */
+      uint child = id;
+      id = node.parent;
+      if (!is_internal(id))
+         return;
+      node = load_collapse_node(id);
+      uint other = node.child.x == child ? node.child.y : node.child.x;
+      bool other_solved = load_collapse_node(other).solve;
+      if (other_solved) {
+         /* The arrival orders the first child's forest before this read. */
+#ifdef HK_AGX3_PLAN_FUSED
+         uint arrived = atomicAdd(
+            s_leaf_count[id], HK_AGX3_ARRIVED, gl_ScopeWorkgroup,
+            gl_StorageSemanticsBuffer | gl_StorageSemanticsShared,
+            gl_SemanticsAcquireRelease);
+#else
+         uint arrived = atomicAdd(
+            DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).leaf_count,
+            HK_AGX3_ARRIVED, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquireRelease);
+#endif
+         if ((arrived & HK_AGX3_ARRIVED) == 0u)
+            return;
+      }
+      forest theirs = load_forest(other, other_solved);
+      bool first = child > other;
+      [[unroll]]
+      for (uint i = 0; i < 8; ++i) {
+         a.cost[i] = first ? mine.cost[i] : theirs.cost[i];
+         a.height[i] = first ? mine.height[i] : theirs.height[i];
+         b.cost[i] = first ? theirs.cost[i] : mine.cost[i];
+         b.height[i] = first ? theirs.height[i] : mine.height[i];
+      }
+   }
+}
+
+/* The budgets that a solved node gives its children, its first child and its
+ * parent, with flags. */
+uvec4
+load_budgets(uint index)
+{
+   REF(hk_agx3_plan_forest) from = plan_forest(index);
+   return uvec4(DEREF(from).first_budgets, DEREF(from).second_budgets,
+                DEREF(from).first, DEREF(from).parent);
+}
+
+/* The budget of a solved node: zero inside a cluster. Sets whether the node
+ * becomes a native node and whether that is a cluster.
+ *
+ * Go up from the node with its budget as a function of the current node's, a
+ * nibble per budget. This ends at the root, whose budget is one, or as soon as
+ * the budget no longer depends on the nodes above. */
+uint
+collapse_budget(uint id, out bool native, out bool cluster)
+{
+   uint root = root_index(), cursor = id, budgets = 0x87654321u, steps = 0u;
+   uvec4 own = load_budgets(id), at = own;
+   while (cursor != root) {
+      /* A node inside a cluster may have no budget at all. */
+      if ((at.z & HK_AGX3_FOREST_CLUSTER) == 0u &&
+          budgets == (budgets & 15u) * 0x11111111u)
+         break;
+      uint parent = at.w & HK_AGX3_LINK_INDEX;
+      if (++steps > args.node_bound || !is_internal(parent)) {
+         fail(HK_AGX3_PLAN_CYCLE);
+         native = cluster = false;
+         return 0u;
+      }
+      at = load_budgets(parent);
+      uint shares = (at.z & HK_AGX3_LINK_INDEX) == cursor ? at.x : at.y;
+      uint next = 0u;
+      [[unroll]]
+      for (uint i = 0; i < 32; i += 4) {
+         uint share = bitfieldExtract(shares, int(i), 4);
+         uint budget = share == 0u ? 0u : (budgets >> (share * 4u - 4u)) & 15u;
+         next |= budget << i;
+      }
+      budgets = next;
+      cursor = parent;
+   }
+   uint budget = budgets & 15u;
+   cluster = (own.z & HK_AGX3_FOREST_CLUSTER) != 0u;
+   /* A split shares at most the budget, a native node eight or, as a cluster,
+    * nothing: only for a budget of eight does that take a flag. */
+   uint shift = (budget * 4u - 4u) & 31u;
+   uint shared_budget = ((own.x >> shift) & 15u) + ((own.y >> shift) & 15u);
+   native = budget != 0u &&
+            (shared_budget == 0u || shared_budget > budget ||
+             (own.w & HK_AGX3_FOREST_NATIVE_8) != 0u);
+   return budget;
+}
+
 #ifdef HK_AGX3_PLAN_FUSED
 /* link_index() for a phase that may record an error. ~0u without a child. */
 uint
@@ -221,15 +561,6 @@ source_index(uint ir_id)
       fail(HK_AGX3_PLAN_INDEX);
    return index >= HK_AGX3_LINK_BAD ? 0xffffffffu : index;
 }
-
-#ifdef HK_AGX3_PLAN_PAIRS
-bool
-is_pair(uint index)
-{
-   return index >= args.leaf_bound &&
-          (s_job[index] & HK_AGX3_FUSED_PAIR) != 0u;
-}
-#endif
 
 /* Every non-empty pending subtree contributes at least one leaf. Stop at
  * nine before pushing past this bounded stack, even for a skewed tree. A
@@ -377,6 +708,36 @@ count_fused(uint id)
       s_leaf_count[id] = count_leaves(id);
 }
 
+/* Whether a node gets a job in a plan by area. The depth of the tree is that
+ * of the root's forest; without one, the root is the only job. */
+bool
+select_by_area(uint id)
+{
+   uint root = root_index();
+   if (id >= args.node_bound)
+      return false;
+   uint parent = s_parent[id];
+   if (id != root && parent == 0xffffffffu) {
+      if (is_internal(id) && (s_leaf_count[id] & HK_AGX3_LEAF_COUNT) > 8u)
+         fail(HK_AGX3_PLAN_INDEX);
+      return false;
+   }
+   /* A leaf or cluster below the solved nodes follows its parent. */
+   bool solved = load_collapse_node(id).solve;
+   if (!solved && (id == root || !load_collapse_node(parent).solve))
+      return id == root;
+   uint from = solved ? id : parent;
+   if ((s_leaf_count[from] & HK_AGX3_SOLVED) == 0u) {
+      fail(HK_AGX3_PLAN_CYCLE);
+      return false;
+   }
+   if (!solved && !split_clusters())
+      return true;
+   bool native, cluster;
+   uint budget = collapse_budget(from, native, cluster);
+   return solved ? native : budget != 0u && !(native && cluster);
+}
+
 void
 classify_fused(uint id)
 {
@@ -384,7 +745,9 @@ classify_fused(uint id)
    bool allow_update = (args.build_flags & 1u) != 0u;
    bool selected = false;
    uint depth = 0u;
-   if (id < args.node_bound) {
+   if (plan_by_area()) {
+      selected = select_by_area(id);
+   } else if (id < args.node_bound) {
       uint parent = s_parent[id];
       uint leaf_count = s_leaf_count[id];
       bool active_node = (id == root) || (parent != 0xffffffffu);
@@ -463,11 +826,10 @@ emit_fused(uint id)
    if (id < args.node_bound) {
       my_job = s_job[id] & HK_AGX3_FUSED_NO_JOB;
       if (my_job != HK_AGX3_FUSED_NO_JOB) {
-         uint leaf_count = s_leaf_count[id];
+         uint leaf_count = s_leaf_count[id] & HK_AGX3_LEAF_COUNT;
          leaf = leaf_count <= 8u;
-         uint stack[9], level[9], sp = 1, steps = 0;
+         uint stack[9], sp = 1, steps = 0;
          stack[0] = id;
-         level[0] = 0;
          bool ok = true;
          while (sp != 0) {
             if (++steps > args.node_bound * 2u) {
@@ -475,15 +837,15 @@ emit_fused(uint id)
                ok = false;
                break;
             }
-            uint current = stack[--sp], d = level[sp];
+            uint current = stack[--sp];
+            /* An inner node's children are the next nodes down with a job. */
+            bool end = current < args.leaf_bound;
 #ifdef HK_AGX3_PLAN_PAIRS
-            bool end = leaf ? current < args.leaf_bound || is_pair(current)
-                            : current != id &&
-#else
-            bool end = leaf ? current < args.leaf_bound
-                            : current != id &&
+            end = end || (leaf && is_pair(current));
 #endif
-                                 (s_leaf_count[current] <= 8u || d == 3u);
+            end = end || (!leaf && current != id &&
+                          (s_job[current] & HK_AGX3_FUSED_NO_JOB) !=
+                             HK_AGX3_FUSED_NO_JOB);
             if (end) {
                if (count == 8) {
                   fail(HK_AGX3_PLAN_SHAPE);
@@ -501,8 +863,7 @@ emit_fused(uint id)
                      ok = false;
                      break;
                   }
-                  stack[sp] = c1;
-                  level[sp++] = d + 1;
+                  stack[sp++] = c1;
                }
                if (c0 != uint(HK_AGX3_FUSED_NO_CHILD)) {
                   if (sp == 9) {
@@ -510,8 +871,7 @@ emit_fused(uint id)
                      ok = false;
                      break;
                   }
-                  stack[sp] = c0;
-                  level[sp++] = d + 1;
+                  stack[sp++] = c0;
                }
             }
          }
@@ -662,13 +1022,26 @@ main()
    barrier();
 
    err |= s_error[2];
+   if (plan_by_area()) {
+      if (err == 0u) {
+         for (uint id = args.leaf_bound + tid; id < end_internal;
+              id += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
+            collapse(id);
+      }
+      controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                     gl_StorageSemanticsBuffer | gl_StorageSemanticsShared,
+                     gl_SemanticsAcquireRelease);
+   }
    error_phase = 3u;
    if (err == 0u) {
       for (uint base = 0u; base < args.node_bound;
            base += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
          classify_fused(base + tid);
    }
-   barrier();
+   /* The new jobs overwrite the forests that classify_fused() read. */
+   controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                  gl_StorageSemanticsBuffer | gl_StorageSemanticsShared,
+                  gl_SemanticsAcquireRelease);
 
    err |= s_error[3];
    error_phase = 4u;
@@ -703,12 +1076,6 @@ main()
 #define HK_AGX3_LINK_OPAQUE      0x80000000u
 #define HK_AGX3_LINK_MIXED       0xc0000000u
 #define HK_AGX3_LINK_PAIR_FLAGS  (HK_AGX3_PLAN_PAIR | HK_AGX3_PLAN_PAIR_OPAQUE)
-
-bool
-is_internal(uint index)
-{
-   return index - args.leaf_bound < internal_count;
-}
 
 uvec2
 node_links(uint index)
@@ -873,9 +1240,10 @@ assign_job(uint job, uint index, uint leaf_count)
 }
 
 /* Select the nodes that get a job: the root, the topmost nodes of at most
- * eight leaves, and every third level of the nodes above those. A leaf is
- * topmost exactly when its parent covers more than eight, so its parent
- * selects it. */
+ * eight leaves, and every third level of the nodes above those; or, in a plan
+ * by area, the nodes that their budget makes native. A leaf is topmost exactly
+ * when its parent covers more than eight, or has a budget and is no cluster,
+ * so its parent selects it. */
 void
 classify(uint id)
 {
@@ -889,10 +1257,23 @@ classify(uint id)
    if (valid) {
       node = DEREF(INDEX(hk_agx3_plan_node, args.nodes, id));
       links = uvec2(node.depth, node.job);
-      bool inner = node.leaf_count > 8u;
+      bool inner = (node.leaf_count & HK_AGX3_LEAF_COUNT) > 8u;
       bool active_node = (id == root) || (node.parent != 0xffffffffu);
       if (!active_node && inner)
          fail(HK_AGX3_PLAN_INDEX);
+      if (active_node && plan_by_area() && load_collapse_node(id).solve) {
+         active_node = false;
+         if ((node.leaf_count & HK_AGX3_SOLVED) == 0u) {
+            fail(HK_AGX3_PLAN_CYCLE);
+         } else {
+            /* The root's forest has the depth of the tree. */
+            bool cluster;
+            uint budget = collapse_budget(id, selected, cluster);
+            bool above = budget != 0u && !(selected && cluster);
+            leaf0 = above && (links.x & HK_AGX3_LINK_INDEX) < args.leaf_bound;
+            leaf1 = above && (links.y & HK_AGX3_LINK_INDEX) < args.leaf_bound;
+         }
+      }
       if (active_node && id != root && !inner &&
           DEREF(INDEX(hk_agx3_plan_node, args.nodes, node.parent)).leaf_count <= 8u)
          active_node = false;
@@ -950,7 +1331,7 @@ classify(uint id)
    DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job =
       selected ? job : 0xffffffffu;
    if (selected) {
-      assign_job(job, id, node.leaf_count);
+      assign_job(job, id, node.leaf_count & HK_AGX3_LEAF_COUNT);
       if (id == root)
          DEREF(INDEX(hk_agx3_leaf_job, args.jobs, job)).root_slot = 0u;
       ++job;
@@ -982,9 +1363,9 @@ checked_index(uint ir_id)
 }
 
 /* List the native children of a job's node as IR references, in the common
- * builder's order: the records of a leaf cluster, or the nodes that phase 2
- * selected up to three levels below an inner node. Returns their number, nine
- * for more than eight.
+ * builder's order: the records of a leaf cluster, or the next nodes down that
+ * phase 2 selected below an inner node. Returns their number, nine for more
+ * than eight.
  *
  * Phases 1 and 2 have checked the tree: a cluster has at most eight records,
  * which bounds the stack and the visits. */
@@ -992,8 +1373,8 @@ uint
 collect_children(uint id, bool leaf, out uint selected[8])
 {
    uint stack[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-   uint levels = 0u; /* of the pending nodes, four bits each */
-   uint sp = 0u, count = 0u, level = 0u;
+   uint sp = 0u, count = 0u;
+   bool top = true;
    uint current = source_offset(id) |
                   (id < args.leaf_bound ? 0u : uint(vk_ir_node_internal));
    for (uint i = 0; i < 8; ++i)
@@ -1008,10 +1389,9 @@ collect_children(uint id, bool leaf, out uint selected[8])
       REF(hk_agx3_plan_node) node = INDEX(hk_agx3_plan_node, args.nodes, index);
       REF(vk_ir_box_node) box =
          REF(vk_ir_box_node)(OFFSET(args.intermediate_bvh, offset));
-      uint leaf_count = DEREF(node).leaf_count;
+      uint job = DEREF(node).job;
       uint c0 = DEREF(box).children[0], c1 = DEREF(box).children[1];
-      bool end = !internal || (level != 0u && !leaf &&
-                               (level == 3u || leaf_count <= 8u));
+      bool end = !internal || (!top && !leaf && job != 0xffffffffu);
 #ifdef HK_AGX3_PLAN_PAIRS
       end = end || (leaf && (DEREF(node).depth & HK_AGX3_PLAN_PAIR) != 0u);
 #endif
@@ -1035,14 +1415,10 @@ collect_children(uint id, bool leaf, out uint selected[8])
          if (sp == 0u)
             return count;
          --sp;
-         level = bitfieldExtract(levels, int(sp * 4u), 4);
       } else {
-         level = min(level + 1u, 3u);
-         if (both) {
-            levels = bitfieldInsert(levels, level, int(sp * 4u), 4);
-            ++sp;
-         }
+         sp += uint(both);
       }
+      top = false;
       current = next;
    }
 }
@@ -1157,6 +1533,10 @@ main()
    uint id = gl_GlobalInvocationID.x;
 #endif
    internal_count = DEREF(args.header).ir_internal_node_count;
+#ifdef HK_AGX3_PLAN_COLLAPSE_ONLY
+   if (DEREF(args.state).error == 0)
+      collapse(id + args.leaf_bound);
+#else
    if (args.phase == 0) {
       initialize(id);
       return;
@@ -1173,5 +1553,6 @@ main()
       classify(id + args.leaf_bound);
    if (args.phase == 3)
       emit(id);
+#endif
 }
 #endif

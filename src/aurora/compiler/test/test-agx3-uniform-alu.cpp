@@ -3330,6 +3330,58 @@ TEST(AGX3UniformALU, M5LoopWeightedConstantPromotionAndRodataReuse)
    }
 }
 
+/* The ordinary round fills the uniform file with constants used once outside
+ * any loop. The late round's 0.25, read in a loop, still finds a slot,
+ * and the single-use constants take the slots it leaves. */
+TEST(AGX3UniformALU, HotLateConstantBeatsSingleUseConstants)
+{
+   for (enum agx_isa_encoding encoding :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = encoding;
+      key.dev.chip =
+         encoding == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G17P : AGX_CHIP_G17S;
+      key.promote_constants = true;
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->key = &key;
+      ctx->out = rzalloc(mem, struct agx_shader_info);
+      ctx->out->push_count = 480;
+      ctx->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *loop = agx_test_block(ctx);
+      loop->loop_header = true;
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+
+      /* 20 constants of one use each for 16 slots */
+      agx_index x = agx_temp(ctx, AGX_SIZE_32);
+      agx_instr *cold[20];
+      for (unsigned i = 0; i < ARRAY_SIZE(cold); ++i) {
+         agx_index c = agx_mov_imm(b, 32, fui(3.1415926f + i));
+         cold[i] = agx_fmul_to(b, agx_temp(ctx, AGX_SIZE_32), x, c);
+      }
+      agx_opt_promote_constants(ctx);
+
+      b->cursor = agx_after_block(loop);
+      agx_index quarter = agx_mov_imm(b, 32, fui(0.25f));
+      agx_instr *hot =
+         agx_fmul_to(b, agx_temp(ctx, AGX_SIZE_32), x, quarter);
+      agx_opt_promote_m5_float_constants(ctx);
+
+      EXPECT_EQ(hot->src[1].type, AGX_INDEX_UNIFORM) << "encoding " << encoding;
+      EXPECT_EQ(ctx->out->push_count, 512u);
+      unsigned nr = 0;
+      for (agx_instr *I : cold)
+         nr += I->src[1].type == AGX_INDEX_UNIFORM;
+      EXPECT_EQ(nr, 15u) << "encoding " << encoding;
+
+      ralloc_free(mem);
+   }
+}
+
 TEST(AGX3UniformALU, M5PromoteIselLeftConstantAndFcmpselAndFmaPair)
 {
    /* 1. ICMPSEL with constant in src[0] swaps comparands and reverses icond on

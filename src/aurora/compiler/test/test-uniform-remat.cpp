@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_test_spill.h"
 
 TEST(UniformRemat, ImmutableAlignedCopiesOnly)
 {
@@ -83,7 +84,7 @@ spill_sixteen_uniform_copies(agx_isa_encoding encoding, agx_chip chip,
    agx_stop(b);
    agx_compute_liveness(b->shader);
    EXPECT_GT(agx_calc_register_demand(b->shader, false), 24u);
-   agx_spill(b->shader, 24, false);
+   agx_test_spill(b->shader, 16);
    unsigned copies = 0, rematerialized = 0;
    bool used_copy = false;
    agx_foreach_instr_global(b->shader, I) {
@@ -152,7 +153,7 @@ TEST(UniformRemat, G18GSpillsUniformCopies)
    for (agx_index value : values)
       agx_unit_test(b, value);
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 24, false);
+   agx_test_spill(b->shader, 16);
    unsigned memory = 0;
    agx_foreach_instr_global(b->shader, I) {
       agx_foreach_src(I, s)
@@ -181,7 +182,7 @@ TEST(UniformRemat, UniformWritesKeepCapturedValuesInMemory)
    for (agx_index value : values)
       agx_unit_test(b, value);
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 24, false);
+   agx_test_spill(b->shader, 16);
    EXPECT_TRUE(b->shader->uniforms_written);
    unsigned memory = 0;
    agx_foreach_instr_global(b->shader, I) {
@@ -223,7 +224,7 @@ class UniformRematPressure : public testing::Test {
          agx_unit_test(b, pressure[i]);
 
       agx_compute_liveness(b->shader);
-      agx_spill(b->shader, 24, false);
+      agx_test_spill(b->shader, 16);
       agx_compute_liveness(b->shader);
       EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
    }
@@ -527,7 +528,7 @@ TEST(UniformRemat, AGX3BRepeatSharedFfmasFragmentAndCompute)
          agx_stop(b);
 
          agx_compute_liveness(b->shader);
-         agx_spill(b->shader, 24, false);
+         agx_test_spill(b->shader, 16);
          ASSERT_FALSE(b->shader->ra_failed);
          agx_validate(b->shader, "agx3b repeat_shared_ffmas");
 
@@ -570,7 +571,7 @@ TEST(UniformRemat, Agx2RematerializesUniformCopiesAndRepeatsScalarLoads)
 
       agx_compute_liveness(b->shader);
       ASSERT_GT(agx_calc_register_demand(b->shader, false), 24u);
-      agx_spill(b->shader, 24, false);
+      agx_test_spill(b->shader, 16);
       EXPECT_EQ(b->shader->scratch_size_B, 0u);
       agx_dce(b->shader, false);
       agx_validate(b->shader, "agx2 uniform remat");
@@ -609,7 +610,7 @@ TEST(UniformRemat, Agx2RematerializesUniformCopiesAndRepeatsScalarLoads)
    agx_stop(b);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 16, false);
+   agx_test_spill(b->shader, 8);
    EXPECT_EQ(b->shader->scratch_size_B, 0u);
    ralloc_free(mem);
 }
@@ -655,7 +656,7 @@ TEST(UniformRemat, Agx2RematScanSkipsInstructionsWithoutDestinations)
 
       agx_compute_liveness(b->shader);
       ASSERT_GT(agx_calc_register_demand(b->shader, false), 16u);
-      agx_spill(b->shader, 16, false);
+      agx_test_spill(b->shader, 8);
 
       /* Read-only scalar loads are still repeated instead of spilled. */
       EXPECT_EQ(b->shader->scratch_size_B, 0u);

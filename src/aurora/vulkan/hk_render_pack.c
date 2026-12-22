@@ -45,7 +45,7 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
        a->color_count > HK_RENDER_PACK_COLORS)
       return "geometry";
    /* The in-buffer continuation keeps multiview passes apart too
-    * (hk_m5_pass_merge_candidate()). */
+    * (hk_m5_pass_merge_refusal()). */
    if (a->view_mask)
       return "multiview";
 
@@ -1870,6 +1870,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    bool elided_diff = false;
    bool vtx_img_unsafe = false;
    uint64_t att_bloom = 0;
+   uint64_t read_img_bloom = 0;
    uint64_t vtx_img_bloom = 0;
    for (unsigned m = 0; m < count; ++m) {
       if (!members[m] || list_is_empty(&members[m]->control_streams) ||
@@ -1895,6 +1896,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       zls_elided_any |= item->render_pack_zls_elided_aspects;
       vtx_img_unsafe |= item->sync.vtx_img_unsafe;
       att_bloom |= item->sync.att_bloom;
+      read_img_bloom |= item->sync.read_img_bloom;
       vtx_img_bloom |= item->sync.vtx_img_bloom;
    }
    const uint8_t zls_restore = zls_elided_any & ~zls_elided_all;
@@ -1979,6 +1981,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.vtx_ubo = vtx_ubo;
    cs->sync.vtx_img_unsafe = vtx_img_unsafe;
    cs->sync.att_bloom = att_bloom;
+   cs->sync.read_img_bloom = read_img_bloom;
    cs->sync.vtx_img_bloom = vtx_img_bloom;
 
    /* Summed or joined over the members by hk_render_pack_add(). */
@@ -3218,6 +3221,7 @@ hk_render_pack_pre_cs_coalesce(
          merged.visible_completion = visible_completion;
          merged.overlap_precomp_end = NULL;
          merged.app_dispatch_end = NULL;
+         merged.pending_att_flush = false;
          merged.leading_barrier_end = NULL;
          merged.alias_sites = 0;
          merged.alias_pin = NULL;

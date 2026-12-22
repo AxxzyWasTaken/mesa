@@ -47,6 +47,9 @@ struct hk_eval_env {
    uint32_t base_wg[3];
    uint64_t (*ssa)[4];
    unsigned num_ssa;
+   /* Optional: evaluate an intrinsic for the test, or return false. */
+   bool (*intrinsic)(struct hk_eval_env *env, nir_intrinsic_instr *intr);
+   void *data;
 };
 
 static inline float
@@ -242,16 +245,24 @@ hk_eval_alu(struct hk_eval_env *env, const nir_alu_instr *alu)
                                                       : ((uint32_t)s0 != (uint32_t)s1);
             break;
          case nir_op_ilt:
-            r = (int32_t)(uint32_t)s0 < (int32_t)(uint32_t)s1;
+            r = (alu->src[0].src.ssa->bit_size == 64)
+                   ? ((int64_t)s0 < (int64_t)s1)
+                   : ((int32_t)(uint32_t)s0 < (int32_t)(uint32_t)s1);
             break;
          case nir_op_ige:
-            r = (int32_t)(uint32_t)s0 >= (int32_t)(uint32_t)s1;
+            r = (alu->src[0].src.ssa->bit_size == 64)
+                   ? ((int64_t)s0 >= (int64_t)s1)
+                   : ((int32_t)(uint32_t)s0 >= (int32_t)(uint32_t)s1);
             break;
          case nir_op_ult:
-            r = (uint32_t)s0 < (uint32_t)s1;
+            r = (alu->src[0].src.ssa->bit_size == 64)
+                   ? (s0 < s1)
+                   : ((uint32_t)s0 < (uint32_t)s1);
             break;
          case nir_op_uge:
-            r = (uint32_t)s0 >= (uint32_t)s1;
+            r = (alu->src[0].src.ssa->bit_size == 64)
+                   ? (s0 >= s1)
+                   : ((uint32_t)s0 >= (uint32_t)s1);
             break;
          case nir_op_imin:
             r = (uint32_t)MIN2((int32_t)(uint32_t)s0, (int32_t)(uint32_t)s1);
@@ -270,6 +281,13 @@ hk_eval_alu(struct hk_eval_env *env, const nir_alu_instr *alu)
             break;
          case nir_op_b2i32:
             r = (s0 & 1) ? 1u : 0u;
+            break;
+         case nir_op_usub_sat:
+            HK_EVAL_CHECK(bs == 32);
+            r = (uint32_t)s0 > (uint32_t)s1 ? (uint32_t)s0 - (uint32_t)s1 : 0;
+            break;
+         case nir_op_bit_count:
+            r = __builtin_popcountll(s0);
             break;
          case nir_op_find_lsb: {
             uint32_t v = (uint32_t)s0;
@@ -315,6 +333,7 @@ hk_eval_alu(struct hk_eval_env *env, const nir_alu_instr *alu)
             r = hk_eval_f2u(hk_eval_u2f((uint32_t)s0) * hk_eval_u2f((uint32_t)s1));
             break;
          case nir_op_ffma:
+         case nir_op_ffma_weak:
             r = hk_eval_f2u(fmaf(hk_eval_u2f((uint32_t)s0), hk_eval_u2f((uint32_t)s1),
                                  hk_eval_u2f((uint32_t)s2)));
             break;
@@ -354,6 +373,10 @@ hk_eval_alu(struct hk_eval_env *env, const nir_alu_instr *alu)
             break;
          case nir_op_f2i32:
             r = (uint32_t)(int32_t)hk_eval_u2f((uint32_t)s0);
+            break;
+         case nir_op_fdiv:
+            r = hk_eval_f2u(hk_eval_u2f((uint32_t)s0) /
+                            hk_eval_u2f((uint32_t)s1));
             break;
          case nir_op_frcp:
             r = hk_eval_f2u(1.0f / hk_eval_u2f((uint32_t)s0));
@@ -506,6 +529,8 @@ hk_eval_block(struct hk_eval_env *env, nir_block *block, nir_block **prev_block)
       }
       case nir_instr_type_intrinsic: {
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (env->intrinsic && env->intrinsic(env, intr))
+            break;
          switch (intr->intrinsic) {
          case nir_intrinsic_load_global_invocation_id:
             for (unsigned c = 0; c < 3; ++c)

@@ -150,4 +150,11 @@ bool hk_nir_lower_small_readonly_temp_arrays(struct nir_shader *shader,
  * (hk_nir_rt_scratch.c). */
 bool hk_nir_promote_disjoint_scratch(struct nir_shader *shader);
 
+/*
+ * The same, but bytes [keep_start, keep_end) stay in scratch even if every
+ * access to them has a constant offset, and the frame ends with them if nothing
+ * above them is left. */
+bool hk_nir_promote_scratch_except(struct nir_shader *shader,
+                                   uint32_t keep_start, uint32_t keep_end);
+
 #endif /* HK_NIR_RAY_TRACING_H */

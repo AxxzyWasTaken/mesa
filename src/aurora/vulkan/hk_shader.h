@@ -605,6 +605,11 @@ struct hk_shader {
    struct agx_shader_key g17p_mono_key;
    bool g17p_mono_preoptimized;
 
+   /* Set via __ATOMIC_RELEASE once a Tier 1 replacement shader is published,
+    * so queued Tier 0 inline-blend compiles (hk_fs_mono_job_run()) skip
+    * compiling a program that new draws will not use. */
+   bool tier1_superseded;
+
    /* Fragment NIR with eligible color subpass input attachments lowered to
     * fb_fetch_output load_output intrinsics, so fast-link can inline the
     * colour epilog and read on-chip tile memory directly. NULL if ineligible. */
@@ -1004,6 +1009,9 @@ struct hk_api_shader {
     * (hk_lod_bias_twin). */
    struct hk_border_source *lod_bias_source;
 
+   /* This shader's entry in hk_device::twin_prebuild, under its lock. */
+   struct hk_twin_prebuild *twin_prebuild;
+
    /* Compiled with software LOD-bias lowering that a device without a
     * matching biased sampler would have left out (serialized; refused there
     * so a cache never hands out a biased binary unneeded). */
@@ -1082,11 +1090,13 @@ struct hk_api_shader {
    struct hk_tensor_op_info tensor_op_info;
 
    /* Background Tier 1 re-optimization state for shaders initially compiled in
-    * Tier 0 fast-compile mode (HK_TIER0_REOPT). tier1_twin is published via
-    * __ATOMIC_RELEASE once the optimized Tier 1 binary is ready; tier0_origin
+    * Tier 0 fast-compile mode. tier1_twin is published via __ATOMIC_RELEASE
+    * once the optimized Tier 1 binary is ready; tier0_origin
     * points back from the Tier 1 twin to its owning Tier 0 shader so lazy
-    * emulation-twin checks still fire if device state changes later. */
+    * emulation-twin checks still fire if device state changes later.
+    * tier1_source is what the twin is compiled from, until it is published. */
    struct hk_tier1_reopt *tier1_reopt;
+   struct hk_tier1_source *tier1_source;
    struct hk_api_shader *tier1_twin;
    struct hk_api_shader *tier0_origin;
    bool is_tier0;
@@ -1284,6 +1294,22 @@ struct hk_api_shader *hk_sparse_bda_twin(struct hk_device *dev,
  * exists. Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_lod_bias_twin(struct hk_device *dev,
                                        struct hk_api_shader *obj);
+
+/* Build now the LOD-bias twin that dispatching a compute shader would build
+ * while recording. False if a twin it needs cannot be built. */
+bool hk_build_lod_bias_twin(struct hk_device *dev, struct hk_api_shader *obj);
+
+/* The LOD-bias twin of a ray tracing kernel or a large ray-query shader takes
+ * up to minutes to compile, and recording needs them one after another. So
+ * once a biased sampler exists, build those of every live large compute shader
+ * on dev->rt_compile_queue. Recording waits only for a twin whose build is
+ * running and builds one that has not started itself. */
+#define HK_TWIN_PREBUILD_MIN_CODE_B (128u * 1024u)
+
+void hk_twin_prebuild_init(struct hk_device *dev);
+void hk_twin_prebuild_finish(struct hk_device *dev);
+/* Call after setting a bit of hk_physical_device::lod_bias_emulation. */
+void hk_twin_prebuild_start(struct hk_device *dev);
 
 /* The long-texel-buffer twin of an AGX3 shader with a long_texel source,
  * built on first use once a > 2^28-element texel buffer view exists.
@@ -1495,6 +1521,10 @@ struct hk_linked_shader {
    /* The inline-blend program queued to replace this variant
     * (hk_fs_mono_queue_compile()), or NULL. */
    struct hk_fs_mono_job *mono_job;
+
+   /* Linked at pipeline creation without its inline-blend program: the first
+    * draw that uses this variant queues the compile. Under linked.lock. */
+   bool mono_on_draw;
 
    /* A specialized fragment executable may own a different constant program
     * and uniform layout. Its launch source lives as long as this executable. */
@@ -2091,6 +2121,8 @@ hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
 
 bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
                         unsigned nr_vbos, unsigned uniform_base);
+bool hk_lower_uvs_index_keep_tests_zs(nir_shader *s);
+bool hk_nir_fold_tests_zs(nir_shader *s, bool tests);
 
 bool hk_nir_version_aligned_robust_loops(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
@@ -2166,6 +2198,8 @@ VkResult hk_compile_meta_shader(struct hk_device *dev,
 
 void hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev,
                                 nir_shader *nir);
+
+bool hk_nir_lower_shader_clock(nir_shader *nir);
 
 void hk_api_shader_destroy(struct vk_device *vk_dev,
                            struct vk_shader *vk_shader,

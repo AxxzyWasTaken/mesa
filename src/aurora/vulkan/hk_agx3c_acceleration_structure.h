@@ -94,57 +94,41 @@ bool hk_m5_as_build_pending_try_queue(
    const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
    bool *flushed_prior_out);
 
-/* Match the phase numbers in agx3c_legacy_plan.comp. */
+/* Match the phase numbers in agx3c_legacy_plan.comp / hk_build_interface.h. */
 enum hk_m5_plan_phase {
    HK_M5_PLAN_INIT,
    HK_M5_PLAN_LINK,
    HK_M5_PLAN_CLASSIFY,
    HK_M5_PLAN_EMIT,
    HK_M5_PLAN_FINISH,
-   HK_M5_PLAN_EXPAND = 6,
-   HK_M5_PLAN_ADVANCE,
-   HK_M5_PLAN_DRAIN,
-   HK_M5_PLAN_PREFIX,
+   HK_M5_PLAN_COLLAPSE,
 };
-
-#define HK_M5_MAX_PARALLEL_WAVES 5
-#define HK_M5_PLAN_PREFIX_CAPACITY (8u * 8u * 8u)
 
 struct hk_m5_plan_schedule {
    uint8_t count;
-   uint8_t phase[3 + 2 * HK_M5_MAX_PARALLEL_WAVES];
+   uint8_t phase[6];
 };
+
+/* Choose native wide nodes by surface area for non-updatable builds that do
+ * not prefer fast build. Matches HK_AGX3_PLAN_BY_AREA(). */
+static inline bool
+hk_m5_plan_by_area(VkGeometryTypeKHR geometry_type,
+                   VkBuildAccelerationStructureFlagsKHR build_flags)
+{
+   (void)geometry_type;
+   return (build_flags &
+           (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)) == 0;
+}
 
 /* Updatable builds retain binary-collapse topology for refit; fast builds
  * select the same fixed-round binary-collapse planner without saving refit
- * metadata. Matches agx3c_legacy_plan.comp. */
+ * metadata. */
 static inline bool
-hk_m5_plan_use_binary_collapse(VkBuildAccelerationStructureFlagsKHR build_flags)
+hk_m5_plan_use_binary_collapse(VkGeometryTypeKHR geometry_type,
+                               VkBuildAccelerationStructureFlagsKHR build_flags)
 {
-   return (build_flags &
-           (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
-            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)) != 0;
-}
-
-/* Above one parallel expansion (512 * 8 leaves), the greedy planner
- * needs at least seven phases, including an indirect expansion for each
- * wave and a single-workgroup drain. Bound large TLAS builds to the five
- * direct phases of binary collapse. Leave BLAS topology and pairing alone.
- *
- * Only the private encoding push and its host schedule see this hint. The
- * common IR builder, Morton sort and retained metadata use the API flags.
- */
-static inline VkBuildAccelerationStructureFlagsKHR
-hk_m5_plan_encode_flags(VkGeometryTypeKHR geometry_type, uint32_t leaves,
-                        VkBuildAccelerationStructureFlagsKHR flags)
-{
-   if (geometry_type != VK_GEOMETRY_TYPE_INSTANCES_KHR ||
-       leaves <= HK_M5_PLAN_PREFIX_CAPACITY * 8u ||
-       hk_m5_plan_use_binary_collapse(flags))
-      return flags;
-
-   return (flags & ~VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) |
-          VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+   return !hk_m5_plan_by_area(geometry_type, build_flags);
 }
 
 /* Pair adjacent triangles only on multi-dispatch static trace-oriented BLASes.
@@ -158,7 +142,7 @@ hk_m5_plan_use_pairs(VkGeometryTypeKHR geometry_type, uint32_t node_bound,
 {
    return node_bound > fused_max_nodes &&
           geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
-          !hk_m5_plan_use_binary_collapse(build_flags);
+          hk_m5_plan_by_area(geometry_type, build_flags);
 }
 
 static inline bool
@@ -187,12 +171,11 @@ hk_m5_plan_homogeneous_opacity(
 }
 
 /* Schedule each build independently. Round i of all schedules shares one
- * barrier. Updatable and PREFER_FAST_BUILD plans use the fixed parallel
- * binary-collapse schedule, as do large TLASes. Other static builds run
- * greedy BVH8 expansion and drain any remaining skewed subtrees.
- */
+ * barrier. Fused builds finish in one workgroup; binary-collapse plans run
+ * five fixed direct phases; area-collapse plans insert HK_M5_PLAN_COLLAPSE
+ * between LINK and CLASSIFY for six fixed direct phases. */
 static inline struct hk_m5_plan_schedule
-hk_m5_schedule_plan(uint32_t leaves, bool fused, bool use_binary_collapse)
+hk_m5_schedule_plan(bool fused, bool by_area)
 {
    struct hk_m5_plan_schedule s = {0};
    s.phase[s.count++] = HK_M5_PLAN_INIT;
@@ -200,31 +183,16 @@ hk_m5_schedule_plan(uint32_t leaves, bool fused, bool use_binary_collapse)
       return s;
 
    s.phase[s.count++] = HK_M5_PLAN_LINK;
-   if (use_binary_collapse) {
-      s.phase[s.count++] = HK_M5_PLAN_CLASSIFY;
-      s.phase[s.count++] = HK_M5_PLAN_EMIT;
-      s.phase[s.count++] = HK_M5_PLAN_FINISH;
-      return s;
-   }
-
-   /* One workgroup can process the first three frontiers (1, 8, 64). */
-   uint32_t capacity = HK_M5_PLAN_PREFIX_CAPACITY;
-   if (leaves <= capacity) {
-      s.phase[s.count++] = HK_M5_PLAN_DRAIN;
-      return s;
-   }
-
-   s.phase[s.count++] = HK_M5_PLAN_PREFIX;
-   for (unsigned w = 0; w < HK_M5_MAX_PARALLEL_WAVES; w++) {
-      s.phase[s.count++] = HK_M5_PLAN_EXPAND;
-      capacity *= 8;
-      if (capacity >= leaves || w + 1 == HK_M5_MAX_PARALLEL_WAVES)
-         break;
-      s.phase[s.count++] = HK_M5_PLAN_ADVANCE;
-   }
-   s.phase[s.count++] = HK_M5_PLAN_DRAIN;
+   if (by_area)
+      s.phase[s.count++] = HK_M5_PLAN_COLLAPSE;
+   s.phase[s.count++] = HK_M5_PLAN_CLASSIFY;
+   s.phase[s.count++] = HK_M5_PLAN_EMIT;
+   s.phase[s.count++] = HK_M5_PLAN_FINISH;
    return s;
 }
+
+const uint32_t *hk_m5_agx3_plan_spirv(bool fused, bool pairs, bool area_or_collapse,
+                                      size_t *size_B);
 
 enum hk_m5_direct_refit_mode {
    HK_M5_DIRECT_REFIT_GENERIC,
@@ -254,6 +222,9 @@ hk_m5_encode_scratch_size(VkDevice _device,
 VkDeviceSize
 hk_m5_update_scratch_size(VkDevice device,
                           const struct vk_acceleration_structure_build_state *state);
+
+/* Whether the direct refit shader selects its sparse read path itself. */
+bool hk_m5_direct_refit_versions_reads(const struct hk_device *dev);
 
 struct nir_shader;
 VkResult

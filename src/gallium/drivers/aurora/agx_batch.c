@@ -505,6 +505,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->g17p_resolve_preserve = key->resolve != NULL;
    batch->g17g_mrt_resident = false;
    batch->g17p_resolve_blit_attached = false;
+   batch->agx2_late_resolve = false;
    batch->seqnum = ++ctx->batches.seqnum;
    batch->submit_seq = 0;
    batch->waited_flush_seqid = 0;
@@ -591,6 +592,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->resolve = 0;
    batch->feedback = 0;
    batch->elided_load_mask = 0;
+   batch->rt0_covered = false;
    memset(&batch->elided_tile_box, 0, sizeof(batch->elided_tile_box));
    memset(batch->uploaded_clear_color, 0, sizeof(batch->uploaded_clear_color));
    memset(batch->clear_color, 0, sizeof(batch->clear_color));
@@ -4642,6 +4644,8 @@ void
 agx_memory_barrier(struct pipe_context *pctx, unsigned flags)
 {
    struct agx_context *ctx = agx_context(pctx);
+   agx_finish_late_resolve(ctx);
+
    const bool shader =
       flags & (PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_IMAGE);
    const bool order_accesses = ctx->sib.anchored && shader;

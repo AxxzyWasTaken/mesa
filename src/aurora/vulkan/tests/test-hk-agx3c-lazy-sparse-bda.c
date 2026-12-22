@@ -40,6 +40,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/blob.h"
+#include "vk_pipeline.h"
 
 #define CHECK(x)                                                               \
    do {                                                                        \
@@ -621,6 +622,24 @@ compile_compute(struct hk_device *dev, nir_shader *nir)
    return compile_compute_with_layouts(dev, nir, 0, NULL);
 }
 
+/* Compile a built-in stage the way vk_meta does. */
+static struct hk_api_shader *
+compile_builtin(struct hk_device *dev,
+                const VkPipelineShaderStageCreateInfo *stage)
+{
+   struct vk_physical_device *pdev = dev->vk.physical;
+   const struct vk_device_shader_ops *ops = dev->vk.shader_ops;
+   const struct spirv_to_nir_options spirv =
+      ops->get_spirv_options(pdev, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+   const struct nir_shader_compiler_options *options =
+      ops->get_nir_options(pdev, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+   nir_shader *nir;
+   CHECK(vk_pipeline_shader_stage_to_nir(&dev->vk, 0, stage, &spirv, options,
+                                         NULL, &nir) == VK_SUCCESS);
+   ops->preprocess_nir(pdev, nir, &vk_robustness_disabled);
+   return compile_compute(dev, nir);
+}
+
 static void
 check_direct_refit(struct hk_device *dev)
 {
@@ -639,6 +658,9 @@ check_direct_refit(struct hk_device *dev)
       {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(f16), f16},
    };
 
+   const uint64_t saved_features = dev->dev.params.features;
+   CHECK(saved_features & DRM_ASAHI_FEATURE_SOFT_FAULTS);
+
    for (unsigned i = 0; i < ARRAY_SIZE(modules); i++) {
       const VkPipelineShaderStageCreateInfo stage = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -646,6 +668,31 @@ check_direct_refit(struct hk_device *dev)
          .stage = VK_SHADER_STAGE_COMPUTE_BIT,
          .pName = "main",
       };
+
+      /* With soft faults the refit takes the deferred twin: no guards until the
+       * device has a sparse residency buffer, the same shader as a device that
+       * never enabled the feature. */
+      CHECK(!hk_m5_direct_refit_versions_reads(dev));
+      struct hk_api_shader *lazy = compile_builtin(dev, &stage);
+      CHECK(lazy->sparse_bda_source != NULL && !lazy->sparse_bda_guarded);
+
+      dev->vk.enabled_features.sparseResidencyBuffer = false;
+      struct hk_api_shader *plain = compile_builtin(dev, &stage);
+      dev->vk.enabled_features.sparseResidencyBuffer = true;
+      CHECK(instrs(lazy) == instrs(plain));
+
+      p_atomic_set(&hk_device_physical(dev)->sparse_bda_residency, 1);
+      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, lazy);
+      CHECK(twin != NULL && twin->sparse_bda_guarded);
+      CHECK(instrs(twin) > instrs(lazy));
+      p_atomic_set(&hk_device_physical(dev)->sparse_bda_residency, 0);
+      hk_api_shader_destroy(&dev->vk, &plain->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &lazy->vk, &dev->vk.alloc);
+
+      /* Without soft faults the shader versions its own reads. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_SOFT_FAULTS;
+      hk_device_physical(dev)->dev.params.features = dev->dev.params.features;
+      CHECK(hk_m5_direct_refit_versions_reads(dev));
       nir_shader *nir;
       CHECK(hk_m5_direct_refit_stage_to_nir(&dev->vk, &stage, &nir) == VK_SUCCESS);
 
@@ -668,6 +715,8 @@ check_direct_refit(struct hk_device *dev)
       struct hk_api_shader *shader = compile_compute(dev, nir);
       CHECK(instrs(shader) > 0 && shader->sparse_bda_source == NULL);
       hk_api_shader_destroy(&dev->vk, &shader->vk, &dev->vk.alloc);
+      dev->dev.params.features = saved_features;
+      hk_device_physical(dev)->dev.params.features = saved_features;
    }
 }
 
@@ -2229,6 +2278,162 @@ check_native_lazy_border_late_layouts(enum agx_chip chip)
    free(instance);
 }
 
+/* Sample one texture in both arms of a branch, as game shaders do to filter
+ * near a surface and read a single texel otherwise. The size query orders the
+ * first arm differently, so tail merging can only sink the end of the arms:
+ * the border emulation moves below the branch while its condition stays
+ * behind and turns into a phi. */
+static nir_shader *
+build_branchy_sampled_2d_fragment_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy border tail merge");
+   b.shader->info.internal = false;
+
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
+                                          glsl_vec_type(3), "uv_select");
+   in->data.location = VARYING_SLOT_VAR0;
+   nir_def *coord = nir_load_var(&b, in);
+   nir_def *uv = nir_trim_vector(&b, coord, 2);
+
+   nir_variable *var = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "combined_sampler");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+
+   nir_def *texel[2];
+   nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, coord, 2), 0.5));
+   for (unsigned i = 0; i < ARRAY_SIZE(texel); ++i) {
+      if (i)
+         nir_push_else(&b, NULL);
+
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *arm_uv = uv;
+      if (i == 0) {
+         nir_def *size = nir_txs(&b, .texture_deref = deref);
+         arm_uv = nir_fadd(
+            &b, uv, nir_fdiv(&b, nir_imm_vec2(&b, 0.25f, 0.25f),
+                             nir_i2f32(&b, size)));
+      }
+
+      nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+      txl->op = nir_texop_txl;
+      txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txl->coord_components = 2;
+      txl->dest_type = nir_type_float32;
+      txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+      txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, arm_uv);
+      txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      nir_def_init(&txl->instr, &txl->def, 4, 32);
+      nir_builder_instr_insert(&b, &txl->instr);
+      texel[i] = &txl->def;
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, nir_if_phi(&b, texel[0], texel[1]), 0xf);
+   return b.shader;
+}
+
+static struct hk_api_shader *
+compile_branchy_fragment(struct hk_device *dev,
+                         struct vk_descriptor_set_layout *const *set_layouts)
+{
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = build_branchy_sampled_2d_fragment_shader(),
+      .robustness = &vk_robustness_disabled,
+      .set_layout_count = 1,
+      .set_layouts = set_layouts,
+   };
+   struct vk_shader *vk_shader = NULL;
+   VkResult res = hk_device_shader_ops.compile(
+      &dev->vk, 1, &info, NULL, &dev->vk.enabled_features, &dev->vk.alloc,
+      &vk_shader);
+   CHECK(res == VK_SUCCESS && vk_shader != NULL);
+   return container_of(vk_shader, struct hk_api_shader, vk);
+}
+
+/* Border emulation must stay removable from a fragment shader whose arms tail
+ * merging would otherwise combine before the variant is selected. */
+static void
+check_lazy_border_tail_merge(enum agx_chip chip)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+
+   instance->vk.base.type = VK_OBJECT_TYPE_INSTANCE;
+   instance->vk.base.client_visible = true;
+   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   list_inithead(&instance->vk.debug_report.callbacks);
+
+   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.params.num_clusters_total = 2;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->vk.properties.subgroupSize = 32;
+   pdev->vk.properties.minSubgroupSize = 32;
+   pdev->vk.properties.maxSubgroupSize = 32;
+   pdev->vk.properties.subgroupSupportedOperations = 0x1ff;
+   pdev->vk.properties.subgroupSupportedStages = VK_SHADER_STAGE_FRAGMENT_BIT;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat16 = true;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat32 = true;
+   memset(&pdev->vk.supported_features, 1, sizeof(pdev->vk.supported_features));
+   memset(&pdev->vk.supported_extensions, 1,
+          sizeof(pdev->vk.supported_extensions));
+
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.shader_ops = &hk_device_shader_ops;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.robustness_state = vk_robustness_disabled;
+   dev->vk.enabled_features.customBorderColors = true;
+   dev->dev = pdev->dev;
+   CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+
+   struct hk_descriptor_set_layout *layout = create_single_binding_layout(
+      pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   p_atomic_set(&pdev->border_emulation, 1);
+   struct hk_api_shader *eager = compile_branchy_fragment(dev, layouts);
+   CHECK(!eager->border_source);
+
+   p_atomic_set(&pdev->border_emulation, 0);
+   struct hk_api_shader *lazy = compile_branchy_fragment(dev, layouts);
+   fprintf(stderr, "chip %u border tail merge: emulated=%u, border-free=%u\n",
+           chip, instrs(eager), instrs(lazy));
+   CHECK(lazy->border_source && !lazy->border_emulating);
+   CHECK(instrs(lazy) < instrs(eager));
+
+   p_atomic_set(&pdev->border_emulation, 1);
+   struct hk_api_shader *twin = hk_border_twin(dev, lazy);
+   CHECK(twin && twin->border_emulating && !twin->border_source);
+   CHECK(instrs(twin) > instrs(lazy));
+
+   hk_api_shader_destroy(&dev->vk, &lazy->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &eager->vk, &dev->vk.alloc);
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, false);
+   free(layout);
+   free_fake_bos();
+   free(dev);
+   free(pdev);
+   free(instance);
+}
+
 static void
 check_g17s_residency(void)
 {
@@ -2270,6 +2475,12 @@ check_border_emulation(void)
    check_agx2_lazy_border_min_lod(AGX_CHIP_G14G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G17P);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G18G);
+   check_lazy_border_tail_merge(AGX_CHIP_G15G);
+   check_lazy_border_tail_merge(AGX_CHIP_G15S);
+   check_lazy_border_tail_merge(AGX_CHIP_G15C);
+   check_lazy_border_tail_merge(AGX_CHIP_G16G);
+   check_lazy_border_tail_merge(AGX_CHIP_G17P);
+   check_lazy_border_tail_merge(AGX_CHIP_G17S);
 }
 
 int

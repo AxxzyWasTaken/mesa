@@ -13,6 +13,10 @@
  * much of the per-draw render state a native AGX3 chip builds again:
  *
  *   plain            nothing
+ *   multi            nothing, 256 draws per vkCmdDrawMultiEXT
+ *   multi-indexed    nothing, 256 draws per vkCmdDrawMultiIndexedEXT
+ *   multi-push       a push constant before each vkCmdDrawMultiIndexedEXT of
+ *                    4 draws
  *   base-instance    nothing, but the vertex shader reads gl_BaseInstance,
  *                    so every draw republishes its render state
  *   restart-enable   primitive restart enable: dynamic state the bind tail
@@ -22,6 +26,9 @@
  *   stencil-ref      the stencil reference, which the bind tail holds
  *   viewport         the viewport
  *   indexed          nothing, vkCmdDrawIndexed
+ *   count            nothing, 256 draws per vkCmdDrawIndexedIndirectCount
+ *   count-base       the same with a vertex shader that reads
+ *                    gl_BaseInstance, so every record needs a vertex program
  *
  * Each round records `draws` draws; the result is the fastest and the median
  * round. Compare two drivers by alternating runs of this program.
@@ -48,8 +55,14 @@
 
 #define SIZE 256
 
+/* What DXVK submits at most with one multi-draw. */
+#define MULTI_DRAWS 256
+
 enum scenario {
    PLAIN,
+   MULTI,
+   MULTI_INDEXED,
+   MULTI_PUSH,
    BASE_INSTANCE,
    RESTART_ENABLE,
    BLEND_CONSTANTS,
@@ -57,12 +70,16 @@ enum scenario {
    STENCIL_REF,
    VIEWPORT,
    INDEXED,
+   COUNT,
+   COUNT_BASE,
    SCENARIOS,
 };
 
 static const char *names[SCENARIOS] = {
-   "plain",          "base-instance",  "restart-enable", "blend-constants",
+   "plain",          "multi",          "multi-indexed",  "multi-push",
+   "base-instance",  "restart-enable", "blend-constants",
    "push-constants", "stencil-ref",    "viewport",       "indexed",
+   "count",          "count-base",
 };
 
 static VkDevice dev;
@@ -275,8 +292,18 @@ main(int argc, char **argv)
    VkPhysicalDeviceProperties props;
    vkGetPhysicalDeviceProperties(phys, &props);
 
+   VkPhysicalDeviceMultiDrawFeaturesEXT multi_draw = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT,
+      .multiDraw = VK_TRUE,
+   };
+   VkPhysicalDeviceVulkan12Features features12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = &multi_draw,
+      .drawIndirectCount = VK_TRUE,
+   };
    VkPhysicalDeviceVulkan13Features features13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &features12,
       .dynamicRendering = VK_TRUE,
    };
    const float priority = 1.0f;
@@ -290,8 +317,23 @@ main(int argc, char **argv)
       .pNext = &features13,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue_info,
+      .enabledExtensionCount = 1,
+      .ppEnabledExtensionNames =
+         (const char *[]){VK_EXT_MULTI_DRAW_EXTENSION_NAME},
    };
    CHECK(vkCreateDevice(phys, &device_info, NULL, &dev));
+
+   const PFN_vkCmdDrawMultiEXT draw_multi =
+      (PFN_vkCmdDrawMultiEXT)vkGetDeviceProcAddr(dev, "vkCmdDrawMultiEXT");
+   const PFN_vkCmdDrawMultiIndexedEXT draw_multi_indexed =
+      (PFN_vkCmdDrawMultiIndexedEXT)vkGetDeviceProcAddr(
+         dev, "vkCmdDrawMultiIndexedEXT");
+   VkMultiDrawInfoEXT multi_info[MULTI_DRAWS];
+   VkMultiDrawIndexedInfoEXT multi_indexed_info[MULTI_DRAWS];
+   for (unsigned i = 0; i < MULTI_DRAWS; ++i) {
+      multi_info[i] = (VkMultiDrawInfoEXT){(i & 63) * 4, 4};
+      multi_indexed_info[i] = (VkMultiDrawIndexedInfoEXT){i * 4, 4, 0};
+   }
 
    const VkImageView color = attachment(
       VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
@@ -324,6 +366,24 @@ main(int argc, char **argv)
    CHECK(vkMapMemory(dev, index_memory, 0, VK_WHOLE_SIZE, 0, (void **)&indices));
    for (unsigned i = 0; i < 2048; ++i)
       indices[i] = i & 3;
+
+   /* MULTI_DRAWS commands, then the count: only the GPU reads them. */
+   const VkBufferCreateInfo indirect_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = MULTI_DRAWS * sizeof(VkDrawIndexedIndirectCommand) + 4,
+      .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+   };
+   VkBuffer indirect_buffer;
+   VkDeviceMemory indirect_memory;
+   CHECK(vkCreateBuffer(dev, &indirect_info, NULL, &indirect_buffer));
+   vkGetBufferMemoryRequirements(dev, indirect_buffer, &reqs);
+   const VkMemoryAllocateInfo indirect_alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = reqs.size,
+      .memoryTypeIndex = memory_type(reqs.memoryTypeBits, 0),
+   };
+   CHECK(vkAllocateMemory(dev, &indirect_alloc, NULL, &indirect_memory));
+   CHECK(vkBindBufferMemory(dev, indirect_buffer, indirect_memory, 0));
 
    const VkPushConstantRange push_range = {
       .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
@@ -402,7 +462,8 @@ main(int argc, char **argv)
          CHECK(vkBeginCommandBuffer(cmd, &begin));
          vkCmdBeginRendering(cmd, &rendering);
          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                           s == BASE_INSTANCE ? base_instance : plain);
+                           s == BASE_INSTANCE || s == COUNT_BASE ? base_instance
+                                                                : plain);
          const VkViewport viewport = {0, 0, SIZE - 1, SIZE, 0.0f, 1.0f};
          const float constants[4] = {0.5f, 0.5f, 0.5f, 0.5f};
          const float offset[4] = {0};
@@ -419,6 +480,33 @@ main(int argc, char **argv)
 
          const uint64_t start = now_ns();
          for (unsigned d = 0; d < draws; ++d) {
+            if (s == COUNT || s == COUNT_BASE) {
+               const unsigned n =
+                  draws - d < MULTI_DRAWS ? draws - d : MULTI_DRAWS;
+               vkCmdDrawIndexedIndirectCount(
+                  cmd, indirect_buffer, 0, indirect_buffer,
+                  MULTI_DRAWS * sizeof(VkDrawIndexedIndirectCommand), n,
+                  sizeof(VkDrawIndexedIndirectCommand));
+               d += n - 1;
+               continue;
+            }
+            if (s == MULTI || s == MULTI_INDEXED || s == MULTI_PUSH) {
+               const unsigned batch = s == MULTI_PUSH ? 4 : MULTI_DRAWS;
+               const unsigned n = draws - d < batch ? draws - d : batch;
+               if (s == MULTI_PUSH) {
+                  const float o[4] = {(d & 63) / 256.0f, (d >> 6) / 256.0f};
+                  vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT,
+                                     0, 16, o);
+               }
+               if (s == MULTI)
+                  draw_multi(cmd, n, multi_info, 1, 0, sizeof(*multi_info));
+               else
+                  draw_multi_indexed(cmd, n, multi_indexed_info, 1, 0,
+                                     sizeof(*multi_indexed_info), NULL);
+               d += n - 1;
+               continue;
+            }
+
             switch (s) {
             case RESTART_ENABLE:
                vkCmdSetPrimitiveRestartEnable(cmd, d & 1);

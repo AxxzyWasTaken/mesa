@@ -29,7 +29,6 @@ enum agx_compiler_dbg {
    AGX_DBG_NOSCHED     = BITFIELD_BIT(10),
    AGX_DBG_SPILL       = BITFIELD_BIT(11),
    AGX_DBG_NOPROMOTE   = BITFIELD_BIT(12),
-   AGX_DBG_LATECOV     = BITFIELD_BIT(13),
    AGX_DBG_REFUSE      = BITFIELD_BIT(14),
    AGX_DBG_BINARIES    = BITFIELD_BIT(15),
    /* Keep K in order in 16x16 16-bit cooperative matrix operands, and B

@@ -1,0 +1,1118 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * Shaders whose Tier 1 compile a program did not wait for (run under the no-op
+ * DRM shim, one run per chip). Each run below is an instance and a device of
+ * its own on one shader cache directory. An interrupted run holds the
+ * background compiles back until its device is gone, which cancels them, so it
+ * leaves only Tier 0 shaders behind.
+ */
+#include <ftw.h>
+#include <string.h>
+#include <unistd.h>
+#include "util/disk_cache.h"
+#include "util/os_time.h"
+#include "vulkan/runtime/vk_shader.h"
+#include "compiler/agx_compile.h"
+#include "hk_agx3_vdm_decode.h"
+#include "hk_cmd_buffer.h"
+#include "hk_device.h"
+#include "hk_physical_device.h"
+#include "hk_shader.h"
+#include "hk_tier1_recovery_shaders.h"
+
+#define CHECK(cond)                                                            \
+   do {                                                                        \
+      if (!(cond))                                                             \
+         fail(__LINE__, #cond);                                                \
+   } while (0)
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
+
+#define NUM_SEEDS 24
+#define FS_SEED   1000
+
+static const char *step = "start";
+static char *cache_dir;
+
+static int
+remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+   return remove(path);
+}
+
+static void
+remove_cache_dir(void)
+{
+   if (cache_dir)
+      nftw(cache_dir, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+   free(cache_dir);
+   cache_dir = NULL;
+}
+
+static void NORETURN
+fail(int line, const char *cond)
+{
+   fprintf(stderr, "%s:%d (%s): %s\n", __FILE__, line, step, cond);
+   remove_cache_dir();
+   /* exit() waits for the background compiles, which can be held back. */
+   _exit(1);
+}
+
+/* What the compiler did, counted for the thread that creates the pipelines and
+ * for the others. */
+static __thread bool app_thread;
+static unsigned app_compiles, other_compiles;
+static bool refuse_tier1;
+/* While set, no background compile of a compute shader gets any further. */
+static bool hold_compute;
+
+static bool
+begin_compile(const nir_shader *nir, const struct agx_shader_key *key)
+{
+   p_atomic_inc(app_thread ? &app_compiles : &other_compiles);
+   while (!app_thread && nir->info.stage == MESA_SHADER_COMPUTE &&
+          p_atomic_read(&hold_compute))
+      os_time_sleep(1000);
+   return !refuse_tier1 || key->fast_compile || app_thread;
+}
+
+__typeof__(agx_compile_shader_nir) __real_agx_compile_shader_nir,
+                                   __wrap_agx_compile_shader_nir;
+bool
+__wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                              struct agx_shader_part *out)
+{
+   return begin_compile(nir, key) &&
+          __real_agx_compile_shader_nir(nir, key, out);
+}
+
+__typeof__(agx_compile_shader_nir_capture) __real_agx_compile_shader_nir_capture,
+                                           __wrap_agx_compile_shader_nir_capture;
+bool
+__wrap_agx_compile_shader_nir_capture(nir_shader *nir, struct agx_shader_key *key,
+                                      struct agx_shader_part *out,
+                                      struct blob *blob)
+{
+   return begin_compile(nir, key) &&
+          __real_agx_compile_shader_nir_capture(nir, key, out, blob);
+}
+
+__typeof__(agx_compile_shader_nir_capture_ex)
+   __real_agx_compile_shader_nir_capture_ex,
+   __wrap_agx_compile_shader_nir_capture_ex;
+bool
+__wrap_agx_compile_shader_nir_capture_ex(nir_shader *nir,
+                                         struct agx_shader_key *key,
+                                         struct agx_shader_part *out,
+                                         struct blob *blob, nir_shader **post_opt)
+{
+   return begin_compile(nir, key) && __real_agx_compile_shader_nir_capture_ex(
+                                        nir, key, out, blob, post_opt);
+}
+
+/* One run of a program. */
+static struct {
+   VkInstance instance;
+   VkDevice device;
+   struct hk_device *dev;
+   PFN_vkGetDeviceProcAddr gdpa;
+   VkCommandPool pool;
+   VkCommandBuffer cmd;
+   VkPipelineLayout layout;
+   VkShaderModule cs, vs, fs;
+   VkPipelineCache cache;
+   bool paused;
+} run;
+
+#define PROC(name) ((PFN_vk##name)run.gdpa(run.device, "vk" #name))
+
+enum run_kind {
+   INTERRUPTED, /* no background compile finishes */
+   NORMAL,
+   REPLAY,
+};
+
+static void
+begin_run(enum run_kind kind, const void *cache_data, size_t cache_size)
+{
+   PFN_vkGetInstanceProcAddr gipa = vk_icdGetInstanceProcAddr;
+   const VkApplicationInfo app = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3,
+      .pApplicationName = kind == REPLAY ? "fossilize_replay" : "test",
+   };
+   const VkInstanceCreateInfo instance_info = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
+   };
+   CHECK(((PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance"))(
+            &instance_info, NULL, &run.instance) == VK_SUCCESS);
+   uint32_t count = 1;
+   VkPhysicalDevice pdev;
+   CHECK(((PFN_vkEnumeratePhysicalDevices)gipa(
+            run.instance, "vkEnumeratePhysicalDevices"))(run.instance, &count,
+                                                         &pdev) >= VK_SUCCESS &&
+         count == 1);
+
+   const float priority = 1.0f;
+   const VkDeviceQueueCreateInfo queue = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueCount = 1, .pQueuePriorities = &priority,
+   };
+   VkPhysicalDeviceVulkan13Features vk13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .dynamicRendering = VK_TRUE, .pipelineCreationCacheControl = VK_TRUE,
+   };
+   VkPhysicalDeviceVulkan12Features vk12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = &vk13, .bufferDeviceAddress = VK_TRUE,
+   };
+   VkPhysicalDeviceShaderObjectFeaturesEXT shader_object = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
+      .pNext = &vk12, .shaderObject = VK_TRUE,
+   };
+   VkPhysicalDevicePipelineBinaryFeaturesKHR pipeline_binary = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR,
+      .pNext = &shader_object, .pipelineBinaries = VK_TRUE,
+   };
+   VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,
+      .pNext = &pipeline_binary, .maintenance5 = VK_TRUE,
+   };
+   VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT identifier = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT,
+      .pNext = &maintenance5, .shaderModuleIdentifier = VK_TRUE,
+   };
+   VkPhysicalDevicePipelineRobustnessFeaturesEXT robustness = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT,
+      .pNext = &identifier, .pipelineRobustness = VK_TRUE,
+   };
+   const char *extensions[] = {
+      VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
+      VK_KHR_PIPELINE_BINARY_EXTENSION_NAME,
+      VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
+      VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME,
+      VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
+   };
+   const VkDeviceCreateInfo device_info = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &robustness,
+      .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
+      .enabledExtensionCount = ARRAY_SIZE(extensions),
+      .ppEnabledExtensionNames = extensions,
+   };
+   CHECK(((PFN_vkCreateDevice)gipa(run.instance, "vkCreateDevice"))(
+            pdev, &device_info, NULL, &run.device) == VK_SUCCESS);
+   run.gdpa = (PFN_vkGetDeviceProcAddr)gipa(run.instance, "vkGetDeviceProcAddr");
+   run.dev = hk_device_from_handle(run.device);
+   CHECK(run.dev->reopt.enabled == (kind != REPLAY));
+
+   run.paused = kind == INTERRUPTED;
+   if (run.paused) {
+      mtx_lock(&run.dev->reopt.pause_mtx);
+      run.dev->reopt.pause_count++;
+      mtx_unlock(&run.dev->reopt.pause_mtx);
+   }
+
+   const VkCommandPoolCreateInfo pool_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+   };
+   CHECK(PROC(CreateCommandPool)(run.device, &pool_info, NULL, &run.pool) ==
+         VK_SUCCESS);
+   const VkCommandBufferAllocateInfo cmd_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = run.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   CHECK(PROC(AllocateCommandBuffers)(run.device, &cmd_info, &run.cmd) ==
+         VK_SUCCESS);
+
+   const VkPipelineLayoutCreateInfo layout_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges =
+         &(VkPushConstantRange){VK_SHADER_STAGE_COMPUTE_BIT, 0, 8},
+   };
+   CHECK(PROC(CreatePipelineLayout)(run.device, &layout_info, NULL,
+                                    &run.layout) == VK_SUCCESS);
+   const struct {
+      const uint32_t *code;
+      size_t size;
+      VkShaderModule *module;
+   } modules[] = {
+      {hk_tier1_recovery_comp, sizeof(hk_tier1_recovery_comp), &run.cs},
+      {hk_tier1_recovery_vert, sizeof(hk_tier1_recovery_vert), &run.vs},
+      {hk_tier1_recovery_frag, sizeof(hk_tier1_recovery_frag), &run.fs},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(modules); i++) {
+      const VkShaderModuleCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = modules[i].size, .pCode = modules[i].code,
+      };
+      CHECK(PROC(CreateShaderModule)(run.device, &info, NULL,
+                                     modules[i].module) == VK_SUCCESS);
+   }
+   const VkPipelineCacheCreateInfo cache_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      .initialDataSize = cache_size, .pInitialData = cache_data,
+   };
+   CHECK(PROC(CreatePipelineCache)(run.device, &cache_info, NULL, &run.cache) ==
+         VK_SUCCESS);
+
+   p_atomic_set(&app_compiles, 0);
+   p_atomic_set(&other_compiles, 0);
+}
+
+static void
+end_run(void)
+{
+   PFN_vkGetInstanceProcAddr gipa = vk_icdGetInstanceProcAddr;
+   PROC(DestroyPipelineCache)(run.device, run.cache, NULL);
+   PROC(DestroyShaderModule)(run.device, run.cs, NULL);
+   PROC(DestroyShaderModule)(run.device, run.vs, NULL);
+   PROC(DestroyShaderModule)(run.device, run.fs, NULL);
+   PROC(DestroyPipelineLayout)(run.device, run.layout, NULL);
+   PROC(DestroyCommandPool)(run.device, run.pool, NULL);
+   PROC(DestroyDevice)(run.device, NULL);
+   ((PFN_vkDestroyInstance)gipa(run.instance, "vkDestroyInstance"))(run.instance,
+                                                                    NULL);
+   memset(&run, 0, sizeof(run));
+}
+
+static void
+finish_background(void)
+{
+   CHECK(!run.paused);
+   util_queue_finish(&run.dev->reopt.queue);
+   util_queue_finish(&run.dev->reopt.recover_queue);
+}
+
+/* The runs after this one start from an empty cache. */
+static void
+new_cache_dir(void)
+{
+   remove_cache_dir();
+   const char *tmp = getenv("TMPDIR");
+   CHECK(asprintf(&cache_dir, "%s/hk-tier1-XXXXXX", tmp ? tmp : "/tmp") > 0);
+   CHECK(mkdtemp(cache_dir));
+   setenv("MESA_SHADER_CACHE_DIR", cache_dir, 1);
+}
+
+/* How to create a pipeline, besides its seed. */
+struct how {
+   VkPipelineCreateFlags flags;
+   VkPipelineCreateFlags2KHR flags2;
+   const VkPipelineShaderStageModuleIdentifierCreateInfoEXT *identifier;
+   const VkPipelineBinaryInfoKHR *binaries;
+   const VkPipelineRobustnessCreateInfoEXT *robustness;
+};
+
+#define SPEC(seed)                                                             \
+   &(VkSpecializationInfo)                                                     \
+   {                                                                           \
+      1, &(VkSpecializationMapEntry){0, 0, 4}, 4, &(uint32_t){seed}            \
+   }
+
+static VkResult
+create_compute(uint32_t seed, struct how how, VkPipeline *out)
+{
+   const VkPipelineCreateFlags2CreateInfoKHR flags2 = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+      .pNext = how.binaries, .flags = how.flags2 | how.flags,
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .pNext = how.flags2 ? &flags2 : (const void *)how.binaries,
+      .flags = how.flags, .layout = run.layout,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = how.identifier ? how.identifier : (const void *)how.robustness,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = how.identifier || how.binaries ? VK_NULL_HANDLE : run.cs,
+         .pName = "main", .pSpecializationInfo = SPEC(seed),
+      },
+   };
+   return PROC(CreateComputePipelines)(run.device, run.cache, 1, &info, NULL, out);
+}
+
+static VkResult
+create_graphics(struct how how, VkPipeline *out)
+{
+   const VkPipelineShaderStageCreateInfo stages[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = run.vs, .pName = "main",
+      }, {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = run.fs,
+         .pName = "main", .pSpecializationInfo = SPEC(FS_SEED),
+      },
+   };
+   const VkPipelineRenderingCreateInfo rendering = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &(VkFormat){VK_FORMAT_R8G8B8A8_UNORM},
+   };
+   const VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT,
+                                     VK_DYNAMIC_STATE_SCISSOR};
+   const VkGraphicsPipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &rendering, .flags = how.flags, .layout = run.layout,
+      .stageCount = 2, .pStages = stages,
+      .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      },
+      .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      },
+      .pViewportState = &(VkPipelineViewportStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1, .scissorCount = 1,
+      },
+      .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .lineWidth = 1.0f,
+      },
+      .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      },
+      .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1,
+         .pAttachments = &(VkPipelineColorBlendAttachmentState){
+            .colorWriteMask = 0xf,
+         },
+      },
+      .pDynamicState = &(VkPipelineDynamicStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .dynamicStateCount = 2, .pDynamicStates = dynamic,
+      },
+   };
+   return PROC(CreateGraphicsPipelines)(run.device, run.cache, 1, &info, NULL,
+                                        out);
+}
+
+/* The shader of a pipeline as a dispatch uses it: Tier 1 if there is one. */
+static struct hk_api_shader *
+dispatched(VkPipeline pipeline)
+{
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(PROC(BeginCommandBuffer)(run.cmd, &begin) == VK_SUCCESS);
+   PROC(CmdBindPipeline)(run.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   PROC(CmdPushConstants)(run.cmd, run.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8,
+                          &(uint64_t){0});
+   PROC(CmdDispatch)(run.cmd, 1, 1, 1);
+   struct hk_api_shader *shader =
+      hk_cmd_buffer_from_handle(run.cmd)->state.cs.shader;
+   CHECK(PROC(EndCommandBuffer)(run.cmd) == VK_SUCCESS);
+   CHECK(shader);
+   return shader;
+}
+
+static struct hk_api_shader *
+tier0_of(struct hk_api_shader *shader)
+{
+   return shader->tier0_origin ? shader->tier0_origin : shader;
+}
+
+static struct hk_api_shader *
+compute_shader(VkPipeline pipeline)
+{
+   return tier0_of(dispatched(pipeline));
+}
+
+static struct hk_api_shader *
+fragment_shader(VkPipeline pipeline)
+{
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(PROC(BeginCommandBuffer)(run.cmd, &begin) == VK_SUCCESS);
+   PROC(CmdBindPipeline)(run.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   struct hk_api_shader *shader =
+      hk_cmd_buffer_from_handle(run.cmd)->state.gfx.shaders[MESA_SHADER_FRAGMENT];
+   CHECK(PROC(EndCommandBuffer)(run.cmd) == VK_SUCCESS);
+   CHECK(shader);
+   return tier0_of(shader);
+}
+
+/* Still Tier 0, with (recovering) or without a compile of Tier 1 to come. */
+static bool
+is_fast(struct hk_api_shader *shader, bool recovering)
+{
+   return shader->is_tier0 && !p_atomic_read(&shader->tier1_twin) &&
+          (shader->tier1_reopt != NULL) == recovering;
+}
+
+/* Tier 1 was built after shader was created or loaded in Tier 0. */
+static bool
+is_recovered(struct hk_api_shader *shader)
+{
+   return shader->is_tier0 && p_atomic_read(&shader->tier1_twin);
+}
+
+struct code {
+   void *data;
+   size_t size;
+};
+
+static struct code
+copy_code(struct hk_api_shader *shader)
+{
+   const struct hk_shader *s = &shader->variants[0];
+   struct code code = {malloc(s->code_size), s->code_size};
+   CHECK(code.data && code.size);
+   memcpy(code.data, s->code_ptr, code.size);
+   return code;
+}
+
+static bool
+has_code(struct hk_api_shader *shader, struct code code)
+{
+   const struct hk_shader *s = &shader->variants[0];
+   return s->code_size == code.size && !memcmp(s->code_ptr, code.data, code.size);
+}
+
+static void
+destroy(VkPipeline pipeline)
+{
+   PROC(DestroyPipeline)(run.device, pipeline, NULL);
+}
+
+static VkShaderEXT
+create_object(VkShaderCodeTypeEXT type, const void *code, size_t size,
+              uint32_t seed)
+{
+   const VkShaderCreateInfoEXT info = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+      .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .codeType = type, .codeSize = size,
+      .pCode = code, .pName = "main", .pSpecializationInfo = SPEC(seed),
+   };
+   VkShaderEXT handle;
+   CHECK(PROC(CreateShadersEXT)(run.device, 1, &info, NULL, &handle) ==
+         VK_SUCCESS);
+   return handle;
+}
+
+static struct hk_api_shader *
+object_shader(VkShaderEXT handle)
+{
+   return container_of(vk_shader_from_handle(handle), struct hk_api_shader, vk);
+}
+
+static struct code reference[NUM_SEEDS], reference_fs;
+
+/* What a run that compiles everything up front makes of the shaders. */
+static void
+make_references(void)
+{
+   step = "references";
+   new_cache_dir();
+   begin_run(REPLAY, NULL, 0);
+   for (unsigned i = 0; i < NUM_SEEDS; i++) {
+      VkPipeline p;
+      CHECK(create_compute(i, (struct how){0}, &p) == VK_SUCCESS);
+      CHECK(!compute_shader(p)->is_tier0);
+      reference[i] = copy_code(compute_shader(p));
+      destroy(p);
+   }
+   VkPipeline p;
+   CHECK(create_graphics((struct how){0}, &p) == VK_SUCCESS);
+   CHECK(!fragment_shader(p)->is_tier0);
+   reference_fs = copy_code(fragment_shader(p));
+   destroy(p);
+   end_run();
+}
+
+/* What the interrupted run leaves with an application that stores it. */
+static struct {
+   void *cache;
+   size_t cache_size;
+   void *object;
+   size_t object_size;
+   void *binary;
+   size_t binary_size;
+   VkPipelineBinaryKeyKHR binary_key;
+   VkShaderModuleIdentifierEXT identifier;
+} app;
+
+/* The first run, which creates everything and exits. */
+static void
+interrupted_run(void)
+{
+   step = "interrupted run";
+   new_cache_dir();
+   begin_run(INTERRUPTED, NULL, 0);
+   VkPipeline p[NUM_SEEDS], gfx;
+   for (unsigned i = 0; i < NUM_SEEDS; i++) {
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+      CHECK(is_fast(compute_shader(p[i]), true));
+   }
+   CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
+   CHECK(is_fast(fragment_shader(gfx), true));
+   CHECK(app_compiles);
+
+   app.identifier.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+   PROC(GetShaderModuleIdentifierEXT)(run.device, run.cs, &app.identifier);
+
+   CHECK(PROC(GetPipelineCacheData)(run.device, run.cache, &app.cache_size,
+                                    NULL) == VK_SUCCESS);
+   app.cache = malloc(app.cache_size);
+   CHECK(PROC(GetPipelineCacheData)(run.device, run.cache, &app.cache_size,
+                                    app.cache) == VK_SUCCESS);
+
+   const VkShaderEXT object =
+      create_object(VK_SHADER_CODE_TYPE_SPIRV_EXT, hk_tier1_recovery_frag,
+                    sizeof(hk_tier1_recovery_frag), FS_SEED + 1);
+   CHECK(is_fast(object_shader(object), true));
+   CHECK(PROC(GetShaderBinaryDataEXT)(run.device, object, &app.object_size,
+                                      NULL) == VK_SUCCESS);
+   app.object = malloc(app.object_size);
+   CHECK(PROC(GetShaderBinaryDataEXT)(run.device, object, &app.object_size,
+                                      app.object) == VK_SUCCESS);
+   PROC(DestroyShaderEXT)(run.device, object, NULL);
+
+   VkPipeline captured;
+   const struct how capture = {
+      .flags2 = VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR,
+   };
+   CHECK(create_compute(0, capture, &captured) == VK_SUCCESS);
+   const VkPipelineBinaryCreateInfoKHR binary_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR,
+      .pipeline = captured,
+   };
+   VkPipelineBinaryKHR binary;
+   VkPipelineBinaryHandlesInfoKHR handles = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR,
+      .pipelineBinaryCount = 1, .pPipelineBinaries = &binary,
+   };
+   CHECK(PROC(CreatePipelineBinariesKHR)(run.device, &binary_info, NULL,
+                                         &handles) == VK_SUCCESS);
+   const VkPipelineBinaryDataInfoKHR data_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR,
+      .pipelineBinary = binary,
+   };
+   app.binary_key.sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR;
+   CHECK(PROC(GetPipelineBinaryDataKHR)(run.device, &data_info, &app.binary_key,
+                                        &app.binary_size, NULL) == VK_SUCCESS);
+   app.binary = malloc(app.binary_size);
+   CHECK(PROC(GetPipelineBinaryDataKHR)(run.device, &data_info, &app.binary_key,
+                                        &app.binary_size, app.binary) ==
+         VK_SUCCESS);
+   PROC(DestroyPipelineBinaryKHR)(run.device, binary, NULL);
+   destroy(captured);
+
+   for (unsigned i = 0; i < NUM_SEEDS; i++) {
+      CHECK(is_fast(compute_shader(p[i]), true));
+      destroy(p[i]);
+   }
+   destroy(gfx);
+   end_run();
+}
+
+/* A shader in Tier 0 is a shader: with FAIL_ON_PIPELINE_COMPILE_REQUIRED the
+ * pipeline is created, without a compile on this thread, and its Tier 1 is
+ * queued. That is also all there is if the program has only the identifier of
+ * the module. One that is not in the cache still fails. This run is
+ * interrupted as well, which leaves the shaders for the next one. */
+static void
+compile_required_run(void)
+{
+   step = "FAIL_ON_PIPELINE_COMPILE_REQUIRED";
+   const struct how how = {
+      .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+   };
+   begin_run(INTERRUPTED, NULL, 0);
+   VkPipeline p[NUM_SEEDS], gfx, other;
+   for (unsigned i = 0; i < NUM_SEEDS; i++) {
+      struct how by = how;
+      const VkPipelineShaderStageModuleIdentifierCreateInfoEXT identifier = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT,
+         .identifierSize = app.identifier.identifierSize,
+         .pIdentifier = app.identifier.identifier,
+      };
+      if (i & 1)
+         by.identifier = &identifier;
+      CHECK(create_compute(i, by, &p[i]) == VK_SUCCESS);
+      CHECK(is_fast(compute_shader(p[i]), true));
+   }
+   CHECK(create_graphics(how, &gfx) == VK_SUCCESS);
+   CHECK(is_fast(fragment_shader(gfx), true));
+   CHECK(!app_compiles && !other_compiles);
+   /* New shaders still have all of their budget. */
+   CHECK(!p_atomic_read(&run.dev->reopt.pending_jobs));
+
+   CHECK(create_compute(NUM_SEEDS, how, &other) == VK_PIPELINE_COMPILE_REQUIRED &&
+         !other && !app_compiles);
+
+   for (unsigned i = 0; i < NUM_SEEDS; i++)
+      destroy(p[i]);
+   destroy(gfx);
+   end_run();
+}
+
+/* A run that lasts gets all of Tier 1, in the background. */
+static void
+recovering_run(void)
+{
+   step = "recovering run";
+   begin_run(NORMAL, NULL, 0);
+   VkPipeline p[NUM_SEEDS], gfx;
+   for (unsigned i = 0; i < NUM_SEEDS; i++)
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+   CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
+   finish_background();
+   unsigned recovered = 0;
+   for (unsigned i = 0; i < NUM_SEEDS; i++)
+      recovered += is_recovered(compute_shader(p[i]));
+   if (recovered != NUM_SEEDS)
+      fprintf(stderr, "%u of %u shaders in Tier 1\n", recovered, NUM_SEEDS);
+   CHECK(recovered == NUM_SEEDS);
+   CHECK(!app_compiles && other_compiles);
+   for (unsigned i = 0; i < NUM_SEEDS; i++) {
+      CHECK(dispatched(p[i]) == compute_shader(p[i])->tier1_twin);
+      CHECK(has_code(dispatched(p[i]), reference[i]));
+      destroy(p[i]);
+   }
+   CHECK(is_recovered(fragment_shader(gfx)));
+   CHECK(has_code(fragment_shader(gfx)->tier1_twin, reference_fs));
+   destroy(gfx);
+   end_run();
+}
+
+/* And leaves them for the next, which has nothing to compile. */
+static void
+warm_run(void)
+{
+   step = "warm run";
+   begin_run(NORMAL, NULL, 0);
+   for (unsigned i = 0; i < NUM_SEEDS; i++) {
+      VkPipeline p;
+      CHECK(create_compute(i, (struct how){0}, &p) == VK_SUCCESS);
+      CHECK(!compute_shader(p)->is_tier0 && !compute_shader(p)->tier1_reopt);
+      CHECK(has_code(compute_shader(p), reference[i]));
+      destroy(p);
+   }
+   VkPipeline gfx;
+   CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
+   CHECK(!fragment_shader(gfx)->is_tier0);
+   CHECK(has_code(fragment_shader(gfx), reference_fs));
+   destroy(gfx);
+   finish_background();
+   CHECK(!app_compiles && !other_compiles);
+   end_run();
+}
+
+/* The application kept the binaries, and the disk cache is empty or off. There
+ * is no SPIR-V to compile, so they must load as they are. */
+static void
+application_binaries(bool disk_cache)
+{
+   step = disk_cache ? "application binaries" : "application binaries, no cache";
+   new_cache_dir();
+   setenv("MESA_SHADER_CACHE_DISABLE", disk_cache ? "false" : "true", 1);
+   begin_run(NORMAL, app.cache, app.cache_size);
+
+   const struct how how = {
+      .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+   };
+   VkPipeline p[NUM_SEEDS];
+   for (unsigned i = 0; i < NUM_SEEDS; i++)
+      CHECK(create_compute(i, how, &p[i]) == VK_SUCCESS);
+
+   const VkShaderEXT object =
+      create_object(VK_SHADER_CODE_TYPE_BINARY_EXT, app.object, app.object_size,
+                    FS_SEED + 1);
+
+   const VkPipelineBinaryDataKHR data = {app.binary_size, app.binary};
+   const VkPipelineBinaryKeysAndDataKHR keys = {
+      .binaryCount = 1, .pPipelineBinaryKeys = &app.binary_key,
+      .pPipelineBinaryData = &data,
+   };
+   const VkPipelineBinaryCreateInfoKHR binary_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR,
+      .pKeysAndDataInfo = &keys,
+   };
+   VkPipelineBinaryKHR binary;
+   VkPipelineBinaryHandlesInfoKHR handles = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR,
+      .pipelineBinaryCount = 1, .pPipelineBinaries = &binary,
+   };
+   CHECK(PROC(CreatePipelineBinariesKHR)(run.device, &binary_info, NULL,
+                                         &handles) == VK_SUCCESS);
+   const VkPipelineBinaryInfoKHR binaries = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
+      .binaryCount = 1, .pPipelineBinaries = &binary,
+   };
+   const VkPipelineCache cache = run.cache;
+   run.cache = VK_NULL_HANDLE;
+   VkPipeline from_binary;
+   CHECK(create_compute(0, (struct how){.binaries = &binaries}, &from_binary) ==
+         VK_SUCCESS);
+   run.cache = cache;
+
+   finish_background();
+   CHECK(!app_compiles);
+   for (unsigned i = 0; i < NUM_SEEDS; i++) {
+      CHECK(is_recovered(compute_shader(p[i])));
+      CHECK(has_code(dispatched(p[i]), reference[i]));
+      destroy(p[i]);
+   }
+   CHECK(is_recovered(object_shader(object)));
+   PROC(DestroyShaderEXT)(run.device, object, NULL);
+   CHECK(has_code(dispatched(from_binary), reference[0]));
+   destroy(from_binary);
+   PROC(DestroyPipelineBinaryKHR)(run.device, binary, NULL);
+   end_run();
+   setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);
+}
+
+/* A run that creates one pipeline and lets the background finish. */
+static struct hk_api_shader *
+begin_one(enum run_kind kind, VkPipeline *p)
+{
+   begin_run(kind, NULL, 0);
+   CHECK(create_compute(0, (struct how){0}, p) == VK_SUCCESS);
+   if (kind == NORMAL)
+      finish_background();
+   return compute_shader(*p);
+}
+
+static void
+end_one(VkPipeline p)
+{
+   destroy(p);
+   end_run();
+}
+
+/* A replay has no background compiles. It repairs the cache as it loads. */
+static void
+replay(void)
+{
+   step = "replay";
+   new_cache_dir();
+   VkPipeline p;
+   CHECK(is_fast(begin_one(INTERRUPTED, &p), true));
+   end_one(p);
+
+   struct hk_api_shader *shader = begin_one(REPLAY, &p);
+   CHECK(is_recovered(shader) && has_code(dispatched(p), reference[0]));
+   end_one(p);
+
+   /* It does so once. */
+   shader = begin_one(REPLAY, &p);
+   CHECK(!shader->is_tier0 && !app_compiles);
+   end_one(p);
+
+   shader = begin_one(NORMAL, &p);
+   CHECK(!shader->is_tier0 && !app_compiles && !other_compiles);
+   end_one(p);
+}
+
+/* The robustness of a pipeline selects the NIR options, which its cache entry
+ * does not have. */
+static void
+robust_pipelines(void)
+{
+   step = "robust pipelines";
+   static const VkPipelineRobustnessBufferBehaviorEXT behaviors[] = {
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+   };
+   new_cache_dir();
+   for (enum run_kind kind = INTERRUPTED; kind <= NORMAL; kind++) {
+      begin_run(kind, NULL, 0);
+      for (unsigned i = 0; i < ARRAY_SIZE(behaviors); i++) {
+         const VkPipelineRobustnessCreateInfoEXT robustness = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT,
+            .storageBuffers = behaviors[i], .uniformBuffers = behaviors[i],
+         };
+         VkPipeline p;
+         CHECK(create_compute(i, (struct how){.robustness = &robustness}, &p) ==
+               VK_SUCCESS);
+         if (kind == INTERRUPTED) {
+            CHECK(is_fast(compute_shader(p), true));
+         } else {
+            finish_background();
+            CHECK(is_recovered(compute_shader(p)) && !app_compiles);
+         }
+         destroy(p);
+      }
+      end_run();
+   }
+}
+
+/* A run loads as many shaders in Tier 0 as the queue takes, and Tier 1 is so
+ * slow that none of them is done before the run is. Its new shaders get theirs
+ * regardless, and none is compiled in full on this thread. The device then goes
+ * away with the others still queued. */
+static void
+new_shaders_with_backlog(void)
+{
+   step = "new shaders with a backlog";
+   enum { OLD = HK_REOPT_MAX_PENDING_JOBS, NEW = OLD * 9 / 8 };
+   VkPipeline p[OLD];
+   VkShaderEXT objects[NEW];
+   begin_run(NORMAL, NULL, 0);
+   p_atomic_set(&hold_compute, true);
+   for (unsigned i = 0; i < OLD; i++)
+      CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == OLD);
+   CHECK(!app_compiles);
+
+   /* The speed of the workers is not under test, so let them catch up, but not
+    * forever: if they are stuck, the rest below is compiled in full. */
+   const int64_t deadline = os_time_get_nano() + 30 * INT64_C(1000000000);
+   unsigned full = 0;
+   for (unsigned i = 0; i < NEW; i++) {
+      while (p_atomic_read(&run.dev->reopt.pending_jobs) >=
+                HK_REOPT_MAX_PENDING_JOBS &&
+             os_time_get_nano() < deadline)
+         os_time_sleep(1000);
+      objects[i] =
+         create_object(VK_SHADER_CODE_TYPE_SPIRV_EXT, hk_tier1_recovery_frag,
+                       sizeof(hk_tier1_recovery_frag), FS_SEED + 2 + i);
+      full += !object_shader(objects[i])->is_tier0;
+   }
+   if (full) {
+      fprintf(stderr, "%u of %u new shaders compiled in full on this thread\n",
+              full, NEW);
+   }
+   CHECK(!full);
+   util_queue_finish(&run.dev->reopt.queue);
+   for (unsigned i = 0; i < NEW; i++) {
+      CHECK(is_recovered(object_shader(objects[i])));
+      PROC(DestroyShaderEXT)(run.device, objects[i], NULL);
+   }
+   CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == OLD);
+
+   for (unsigned i = 0; i < OLD; i++) {
+      CHECK(is_fast(compute_shader(p[i]), true));
+      destroy(p[i]);
+   }
+   p_atomic_set(&hold_compute, false);
+   end_run();
+}
+
+/* More shaders than the queue takes. Those left out load as well, and later
+ * runs get to them. */
+static void
+many_shaders(void)
+{
+   step = "many shaders";
+   enum { HALF = HK_REOPT_MAX_PENDING_JOBS * 5 / 8, ALL = 2 * HALF };
+   const struct how how = {
+      .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+   };
+   VkPipeline p[ALL];
+   new_cache_dir();
+   for (unsigned first = 0; first < ALL; first += HALF) {
+      begin_run(INTERRUPTED, NULL, 0);
+      for (unsigned i = first; i < first + HALF; i++) {
+         CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
+         CHECK(is_fast(compute_shader(p[i]), true));
+         destroy(p[i]);
+      }
+      end_run();
+   }
+
+   unsigned queued = 0;
+   begin_run(INTERRUPTED, NULL, 0);
+   for (unsigned i = 0; i < ALL; i++) {
+      CHECK(create_compute(i, how, &p[i]) == VK_SUCCESS);
+      queued += is_fast(compute_shader(p[i]), true);
+   }
+   CHECK(queued == HK_REOPT_MAX_PENDING_JOBS && !app_compiles);
+   for (unsigned i = 0; i < ALL; i++)
+      destroy(p[i]);
+   end_run();
+
+   new_shaders_with_backlog();
+   step = "many shaders";
+
+   unsigned fast = ALL;
+   for (unsigned run_nr = 0; fast && run_nr < 3; run_nr++) {
+      fast = 0;
+      begin_run(NORMAL, NULL, 0);
+      for (unsigned i = 0; i < ALL; i++)
+         CHECK(create_compute(i, how, &p[i]) == VK_SUCCESS);
+      finish_background();
+      for (unsigned i = 0; i < ALL; i++) {
+         fast += is_fast(compute_shader(p[i]), false);
+         destroy(p[i]);
+      }
+      CHECK(!app_compiles);
+      end_run();
+   }
+   CHECK(!fast);
+}
+
+/* If the compiler refuses Tier 1, Tier 0 stays, and later runs know. */
+static void
+refused(enum run_kind kind)
+{
+   step = "refused";
+   new_cache_dir();
+   VkPipeline p;
+   CHECK(is_fast(begin_one(INTERRUPTED, &p), true));
+   end_one(p);
+
+   begin_run(kind, NULL, 0);
+   refuse_tier1 = true;
+   app_thread = kind != REPLAY;
+   CHECK(create_compute(0, (struct how){0}, &p) == VK_SUCCESS);
+   app_thread = true;
+   if (kind == NORMAL)
+      finish_background();
+   refuse_tier1 = false;
+   struct hk_api_shader *shader = compute_shader(p);
+   CHECK(is_fast(shader, true) && other_compiles);
+   end_one(p);
+
+   for (unsigned i = 0; i < 2; i++) {
+      shader = begin_one(i ? NORMAL : REPLAY, &p);
+      CHECK(is_fast(shader, false) && !app_compiles && !other_compiles);
+      end_one(p);
+   }
+}
+
+/* The cache drops entries one by one, and can damage them. */
+static void
+lost_entry(bool damaged)
+{
+   step = damaged ? "damaged entry" : "evicted entry";
+   new_cache_dir();
+   VkPipeline p;
+   cache_key key;
+   memcpy(key, begin_one(NORMAL, &p)->tier1_cache_key, sizeof(key));
+   end_one(p);
+
+   CHECK(!begin_one(NORMAL, &p)->is_tier0);
+   struct disk_cache *cache = run.dev->vk.physical->disk_cache;
+   disk_cache_remove(cache, key);
+   if (damaged) {
+      static const uint8_t garbage[256] = {1};
+      disk_cache_put(cache, key, garbage, sizeof(garbage), NULL);
+      disk_cache_wait_for_idle(cache);
+   }
+   end_one(p);
+
+   CHECK(is_recovered(begin_one(NORMAL, &p)) && !app_compiles);
+   end_one(p);
+   CHECK(!begin_one(NORMAL, &p)->is_tier0 && !other_compiles);
+   end_one(p);
+}
+
+static VkResult
+load(const struct blob *blob, size_t size, struct vk_shader **out)
+{
+   struct blob_reader reader;
+   blob_reader_init(&reader, blob->data, size);
+   *out = NULL;
+   return run.dev->vk.shader_ops->deserialize(
+      &run.dev->vk, &reader, hk_shader_binary_version(run.dev->dev.chip), NULL,
+      out);
+}
+
+/* A binary with the wrong key, as from a device with other features enabled,
+ * loads and stays in Tier 0. One that ends early does not load. */
+static void
+foreign_binary(void)
+{
+   step = "foreign binary";
+   new_cache_dir();
+   VkPipeline p;
+   struct hk_api_shader *shader = begin_one(INTERRUPTED, &p);
+   struct blob blob, again;
+   blob_init(&blob);
+   blob_init(&again);
+   CHECK(shader->vk.ops->serialize(&run.dev->vk, &shader->vk, &blob));
+   struct vk_shader *loaded;
+   CHECK(load(&blob, blob.size, &loaded) == VK_SUCCESS);
+   CHECK(is_fast(container_of(loaded, struct hk_api_shader, vk), true));
+   CHECK(loaded->ops->serialize(&run.dev->vk, loaded, &again));
+   CHECK(again.size == blob.size && !memcmp(again.data, blob.data, blob.size));
+   loaded->ops->destroy(&run.dev->vk, loaded, NULL);
+   blob_finish(&again);
+
+   uint8_t *key = memmem(blob.data, blob.size, shader->tier1_cache_key,
+                         sizeof(shader->tier1_cache_key));
+   CHECK(key);
+   const size_t key_offset = key - blob.data;
+   end_one(p);
+
+   begin_run(NORMAL, NULL, 0);
+   for (size_t size = key_offset; size < blob.size;
+        size += MAX2((blob.size - size) / 3, 1)) {
+      CHECK(load(&blob, size, &loaded) != VK_SUCCESS && !loaded);
+   }
+
+   /* The compile inputs follow the key: the size of the NIR, a byte of bits,
+    * the flags and the robustness. One that is not valid is not used. */
+   const size_t robustness =
+      align(align(key_offset + sizeof(cache_key), 4) + 5, 4) + 4;
+   static const size_t bools[] = {
+      offsetof(struct vk_pipeline_robustness_state, null_uniform_buffer_descriptor),
+      offsetof(struct vk_pipeline_robustness_state, null_storage_buffer_descriptor),
+      offsetof(struct vk_pipeline_robustness_state, shader_64bit_indexing),
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(bools); i++) {
+      uint8_t *byte = &blob.data[robustness + bools[i]];
+      const uint8_t old = *byte;
+      CHECK(old <= 1);
+      *byte = 0x80;
+      CHECK(load(&blob, blob.size, &loaded) == VK_SUCCESS);
+      CHECK(is_fast(container_of(loaded, struct hk_api_shader, vk), false));
+      loaded->ops->destroy(&run.dev->vk, loaded, NULL);
+      *byte = old;
+   }
+
+   key[0] ^= 1;
+   CHECK(load(&blob, blob.size, &loaded) == VK_SUCCESS);
+   finish_background();
+   shader = container_of(loaded, struct hk_api_shader, vk);
+   CHECK(is_fast(shader, true) && !app_compiles && !other_compiles);
+   size_t stored;
+   CHECK(!disk_cache_get(run.dev->vk.physical->disk_cache, key, &stored));
+   loaded->ops->destroy(&run.dev->vk, loaded, NULL);
+   end_run();
+   blob_finish(&blob);
+}
+
+int
+main(void)
+{
+   app_thread = true;
+   setenv("MESA_SHADER_CACHE_DISABLE", "false", 1);
+
+   make_references();
+   interrupted_run();
+   compile_required_run();
+   recovering_run();
+   warm_run();
+   application_binaries(true);
+   application_binaries(false);
+   replay();
+   robust_pipelines();
+   many_shaders();
+   refused(NORMAL);
+   refused(REPLAY);
+   lost_entry(false);
+   lost_entry(true);
+   foreign_binary();
+
+   for (unsigned i = 0; i < NUM_SEEDS; i++)
+      free(reference[i].data);
+   free(reference_fs.data);
+   free(app.cache);
+   free(app.object);
+   free(app.binary);
+   remove_cache_dir();
+   puts("hk_tier1_recovery passed");
+   return 0;
+}

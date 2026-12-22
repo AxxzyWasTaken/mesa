@@ -1,0 +1,15 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+/* Large enough for a Tier 0 compile, and different code for every seed. */
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint seed = 1;
+layout(buffer_reference, std430) buffer Words { uvec4 v[]; };
+layout(push_constant) uniform Push { Words words; };
+#define STEP(n) a = (a ^ (a >> 13)) * (b | n); b = (b + a.yzwx) ^ (b << (n & 7u)) ^ seed;
+#define STEP4(n) STEP(n) STEP(n + 1u) STEP(n + 2u) STEP(n + 3u)
+void main()
+{
+   uvec4 a = words.v[gl_GlobalInvocationID.x], b = a.wzyx;
+   STEP4(1u) STEP4(5u) STEP4(9u) STEP4(13u) STEP4(17u)
+   words.v[gl_GlobalInvocationID.x] = a ^ b;
+}

@@ -29,6 +29,7 @@
 
 #include <c11/threads.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/memfd.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -270,6 +271,27 @@ drm_shim_ioctl_gem_close(int fd, unsigned long request, void *arg)
 }
 
 static int
+drm_shim_ioctl_prime_handle_to_fd(int fd, unsigned long request, void *arg)
+{
+   struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
+   struct drm_prime_handle *prime = arg;
+
+   struct shim_bo *bo = drm_shim_bo_lookup(shim_fd, prime->handle);
+   if (!bo)
+      return -ENOENT;
+   drm_shim_bo_put(bo);
+
+   int out_fd = fcntl(shim_device.mem_fd,
+                      (prime->flags & DRM_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD,
+                      0);
+   if (out_fd < 0)
+      return -errno;
+
+   prime->fd = out_fd;
+   return 0;
+}
+
+static int
 drm_shim_ioctl_syncobj_create(int fd, unsigned long request, void *arg)
 {
    struct drm_syncobj_create *create = arg;
@@ -290,6 +312,7 @@ ioctl_fn_t core_ioctls[] = {
    [_IOC_NR(DRM_IOCTL_GET_UNIQUE)] = drm_shim_ioctl_get_unique,
    [_IOC_NR(DRM_IOCTL_GET_CAP)] = drm_shim_ioctl_get_cap,
    [_IOC_NR(DRM_IOCTL_GEM_CLOSE)] = drm_shim_ioctl_gem_close,
+   [_IOC_NR(DRM_IOCTL_PRIME_HANDLE_TO_FD)] = drm_shim_ioctl_prime_handle_to_fd,
    [_IOC_NR(DRM_IOCTL_SYNCOBJ_CREATE)] = drm_shim_ioctl_syncobj_create,
    [_IOC_NR(DRM_IOCTL_SYNCOBJ_DESTROY)] = drm_shim_ioctl_stub,
    [_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)] = drm_shim_ioctl_stub,

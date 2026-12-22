@@ -7,9 +7,9 @@
 #version 460
 
 #ifdef MORTON_SORT_PACKED64
-#define VK_USED_BUILD_FLAGS VK_PACKED_64BIT_BUILD_FLAGS
+#define VK_USED_BUILD_FLAGS (VK_PACKED_64BIT_BUILD_FLAGS | VK_BUILD_FLAG_UNIFORM_MORTON)
 #else
-#define VK_USED_BUILD_FLAGS VK_BUILD_FLAG_64BIT_KEYS
+#define VK_USED_BUILD_FLAGS (VK_BUILD_FLAG_64BIT_KEYS | VK_BUILD_FLAG_UNIFORM_MORTON)
 #endif
 #include "vk_bvh_helpers.h"
 
@@ -623,7 +623,7 @@ main()
       vec3 bvh_max = vec3(from_emulated_float(DEREF(args.header).max_bounds[0]),
                           from_emulated_float(DEREF(args.header).max_bounds[1]),
                           from_emulated_float(DEREF(args.header).max_bounds[2]));
-      vec3 bvh_inv_extent = vec3(1.0) / (bvh_max - bvh_min);
+      vec3 bvh_inv_extent = vec3(1.0) / morton_extent(bvh_max - bvh_min);
 
       KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD];
       uint32_t wg_base = cur_wg_id * KEYVALS_PER_WG;

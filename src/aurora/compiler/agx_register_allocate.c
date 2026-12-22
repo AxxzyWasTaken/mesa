@@ -2596,12 +2596,21 @@ pick_phi_edge_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
  * register of its first allocated member, which need not be where the incoming
  * values ended up, so this takes precedence over the web. Loop headers do not
  * know their back edge yet and keep following the web.
+ *
+ * An edge after which nothing reads the phi has an undef source, which agrees
+ * with any register.
  */
 static bool
 pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
 {
-   if (I->op != AGX_OPCODE_PHI ||
-       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
+   if (I->op != AGX_OPCODE_PHI)
+      return false;
+
+   bool unread_edge = false;
+   agx_foreach_src(I, s)
+      unread_edge |= I->src[s].type == AGX_INDEX_UNDEF;
+
+   if (!unread_edge && !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
       return false;
 
    enum ra_class cls = ra_class_for_index(I->dest[0]);
@@ -2689,6 +2698,66 @@ pick_phi_unclaimed(struct ra_ctx *rctx, agx_instr *I, unsigned d,
    }
 
    return false;
+}
+
+/*
+ * A vector that is only split into channels joins no phi web itself, but its
+ * channels may: the arms of an if that load different vectors merge channel by
+ * channel. If the webs of the channels already have registers, put the vector
+ * where most of its channels line up with them. Any other place costs a copy
+ * per channel, and a swap when several vectors trade places.
+ */
+static bool
+pick_split_phi_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
+                        unsigned count, unsigned align, unsigned *out)
+{
+   const agx_index idx = I->dest[d];
+   const enum ra_class cls = ra_class_for_index(idx);
+   const agx_instr *split = rctx->src_to_collect_phi[idx.value];
+   if (!split || split->op != AGX_OPCODE_SPLIT)
+      return false;
+
+   const unsigned minimum = dest_minimum(rctx, I, d);
+   const unsigned limit = MIN2(dest_limit(rctx, I, d), rctx->bound[cls]);
+   unsigned bases[8], votes[8], nr = 0;
+
+   agx_foreach_dest(split, i) {
+      if (split->dest[i].type != AGX_INDEX_NORMAL ||
+          ra_class_for_index(split->dest[i]) != cls)
+         continue;
+
+      const struct phi_web_node *web =
+         &rctx->phi_web[phi_web_find(rctx->phi_web, split->dest[i].value)];
+      const unsigned offset = i * agx_size_align_16(split->dest[i].size);
+      if (!web->assigned || web->reg < offset)
+         continue;
+
+      const unsigned base = web->reg - offset;
+      if (base < minimum || base + count > limit || base % align ||
+          BITSET_TEST_COUNT(rctx->used_regs[cls], base, count))
+         continue;
+
+      unsigned k = 0;
+      while (k < nr && bases[k] != base)
+         ++k;
+      if (k == nr) {
+         if (nr == ARRAY_SIZE(bases))
+            continue;
+         bases[nr] = base;
+         votes[nr++] = 0;
+      }
+      votes[k]++;
+   }
+
+   unsigned best = 0;
+   for (unsigned k = 1; k < nr; ++k) {
+      if (votes[k] > votes[best])
+         best = k;
+   }
+
+   if (nr)
+      *out = bases[best];
+   return nr > 0;
 }
 
 static unsigned
@@ -2858,6 +2927,10 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
          }
       }
    }
+
+   unsigned split_reg;
+   if (pick_split_phi_affinity(rctx, I, d, count, align, &split_reg))
+      return split_reg;
 
    unsigned collect_reg;
    if (pick_collect_affinity(rctx, I, d, count, align, &collect_reg))
@@ -3447,9 +3520,9 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       BITSET_SET_COUNT(used_regs_gpr, 0, reserved_size(rctx->shader));
 
    /* Reserve bottom registers as temporaries for parallel copy lowering */
-   if (rctx->shader->has_spill_pcopy_reserved) {
-      BITSET_SET_COUNT(used_regs_gpr, 0, 8);
-   }
+   if (rctx->shader->has_spill_pcopy_reserved &&
+       agx_has_spill_pcopy_prefix(rctx->shader))
+      BITSET_SET_COUNT(used_regs_gpr, 0, AGX2_SPILL_PCOPY_PREFIX);
 
    /* Assign phis whose incoming values all arrive in one free register first,
     * so that no phi before them in the block can take that register. The loop
@@ -3943,6 +4016,125 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    }
 }
 
+/* Spill slots, in halves, above those RA assigned, in which a phi edge may save
+ * registers it needs for its copies */
+struct edge_save_slots {
+   unsigned base;
+   unsigned bound;
+
+   /* Most 32-bit registers any edge saves */
+   unsigned used;
+};
+
+/*
+ * Emit the parallel copy of a phi edge with registers that are free there. The
+ * successor's live-ins are exactly the phi destinations and this block's
+ * live-outs, so an aligned pair that holds no live-out and that no copy touches
+ * is free on the edge. Copies to memory need one or two such pairs. If RA
+ * filled the file, save the registers they borrow to spill slots around the
+ * copies.
+ */
+static void
+emit_edge_copies(agx_context *ctx, agx_block *block, agx_builder *b,
+                 struct agx_copy *copies, unsigned nr, unsigned max_regs,
+                 const uint8_t *ncomps, struct edge_save_slots *save)
+{
+   const unsigned bound = MIN2(max_regs, (unsigned)AGX_NUM_REGS);
+   const unsigned first = ALIGN_POT(reserved_size(ctx), 2);
+   BITSET_DECLARE(touched, AGX_NUM_REGS) = {0};
+   BITSET_DECLARE(live_out, AGX_NUM_REGS) = {0};
+
+   for (unsigned i = 0; i < nr; ++i) {
+      const unsigned w = agx_size_align_16(copies[i].src.size);
+
+      /* RA gives a value that stays put a phi when the other edge moves it.
+       * It is live here, but its register can be saved. */
+      if (!copies[i].dest_mem && copies[i].src.type == AGX_INDEX_REGISTER &&
+          !copies[i].src.memory && copies[i].src.value == copies[i].dest &&
+          !copies[i].src.abs && !copies[i].src.neg) {
+         BITSET_SET_COUNT(live_out, copies[i].dest, w);
+         continue;
+      }
+
+      if (!copies[i].dest_mem)
+         BITSET_SET_COUNT(touched, copies[i].dest, w);
+      if (copies[i].src.type == AGX_INDEX_REGISTER && !copies[i].src.memory)
+         BITSET_SET_COUNT(touched, copies[i].src.value, w);
+   }
+
+   /* The copies go ahead of the control flow that ends the block */
+   agx_foreach_instr_in_block_rev(block, I) {
+      if (!instr_after_logical_end(I))
+         break;
+      agx_foreach_src(I, s) {
+         if (I->src[s].type == AGX_INDEX_REGISTER && !I->src[s].memory)
+            BITSET_SET_COUNT(touched, I->src[s].value,
+                             agx_index_size_16(I->src[s]));
+      }
+   }
+
+   const uint32_t *out = block->reg_to_ssa_out[RA_GPR];
+   for (unsigned r = 0; r < bound; ++r) {
+      if (out[r] != ~0u)
+         BITSET_SET_COUNT(live_out, r,
+                          MIN2((unsigned)ncomps[out[r]], AGX_NUM_REGS - r));
+   }
+
+   struct agx_pcopy_temps temps = {
+      .gpr = agx_null(),
+      .mem = {agx_null(), agx_null()},
+   };
+   const unsigned nr_mem = agx_parallel_copies_mem_temps(copies, nr);
+   unsigned found = 0;
+
+   for (unsigned r = first; r + 2 <= bound && found < MAX2(nr_mem, 1); r += 2) {
+      /* Breaking a register cycle is no reason to use more registers */
+      if (r + 1 > ctx->max_reg && found >= nr_mem)
+         break;
+      if (BITSET_TEST_COUNT(touched, r, 2) || BITSET_TEST_COUNT(live_out, r, 2))
+         continue;
+
+      agx_index reg = agx_register(r, AGX_SIZE_32);
+      if (agx_is_null(temps.gpr))
+         temps.gpr = reg;
+      if (found < nr_mem) {
+         temps.mem[found] = reg;
+         ctx->max_reg = MAX2(ctx->max_reg, r + 1);
+      }
+      found++;
+   }
+
+   unsigned nr_saved = 0;
+   for (unsigned r = first; r + 2 <= bound && found < nr_mem; r += 2) {
+      if (BITSET_TEST_COUNT(touched, r, 2) ||
+          !BITSET_TEST_COUNT(live_out, r, 2))
+         continue;
+
+      temps.mem[found++] = agx_register(r, AGX_SIZE_32);
+      ctx->max_reg = MAX2(ctx->max_reg, r + 1);
+      nr_saved++;
+   }
+
+   /* Every register is an operand of the copies, or there is no room to save
+    * one. Allocate again with a smaller budget. */
+   if (found < nr_mem ||
+       (nr_saved && save->base + nr_saved * 2 > save->bound)) {
+      ctx->ra_failed = true;
+      return;
+   }
+
+   save->used = MAX2(save->used, nr_saved);
+   for (unsigned i = 0; i < nr_saved; ++i)
+      agx_mov_to(b, agx_memory_register(save->base + i * 2, AGX_SIZE_32),
+                 temps.mem[nr_mem - nr_saved + i]);
+
+   agx_emit_parallel_copies_temps(b, copies, nr, &temps);
+
+   for (unsigned i = 0; i < nr_saved; ++i)
+      agx_mov_to(b, temps.mem[nr_mem - nr_saved + i],
+                 agx_memory_register(save->base + i * 2, AGX_SIZE_32));
+}
+
 /*
  * Lower phis to parallel copies at the logical end of a given block. If a block
  * needs parallel copies inserted, a successor of the block has a phi node. To
@@ -3954,7 +4146,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
  */
 static void
 agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
-                           unsigned max_regs, const uint8_t *ncomps)
+                           unsigned max_regs, const uint8_t *ncomps,
+                           struct edge_save_slots *save_slots)
 {
    bool any_succ = false;
    unsigned nr_phi = 0;
@@ -3993,6 +4186,10 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
          agx_index dest = phi->dest[0];
          agx_index src = phi->src[pred_index];
 
+         /* Nothing reads the phi after this edge, so leave it as it is */
+         if (src.type == AGX_INDEX_UNDEF)
+            continue;
+
          if (src.type == AGX_INDEX_IMMEDIATE)
             src.size = dest.size;
 
@@ -4023,51 +4220,12 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
          }
       }
 
-      /* A register pair holding no value live out of this block and touched
-       * by no copy is free on this edge: the successor's live-ins are exactly
-       * the phi destinations plus this block's live-outs.  Stay inside the
-       * allocated file so the register count is unchanged. */
-      agx_index temp = agx_null();
-      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-          block->reg_to_ssa_out[RA_GPR]) {
-         const uint32_t *out = block->reg_to_ssa_out[RA_GPR];
-         BITSET_DECLARE(live_out_gpr, AGX_NUM_REGS) = {0};
-         const unsigned bound = MIN2(max_regs, (unsigned)AGX_NUM_REGS);
-         for (unsigned r = 0; r < bound; ++r) {
-            if (out[r] != ~0u) {
-               const unsigned nr = MIN2((unsigned)ncomps[out[r]],
-                                        (unsigned)AGX_NUM_REGS - r);
-               BITSET_SET_COUNT(live_out_gpr, r, nr);
-            }
-         }
-         const unsigned top = MIN2(ctx->max_reg + 1, bound);
-         for (unsigned reg = ALIGN_POT(reserved_size(ctx), 2);
-              reg + 2 <= top; reg += 2) {
-            if (BITSET_TEST(live_out_gpr, reg) ||
-                BITSET_TEST(live_out_gpr, reg + 1))
-               continue;
-
-            bool touched = false;
-            for (unsigned j = 0; j < nr_phi && !touched; ++j) {
-               const unsigned w = agx_size_align_16(copies[j].src.size);
-               if (!copies[j].dest_mem && copies[j].dest < reg + 2 &&
-                   copies[j].dest + w > reg)
-                  touched = true;
-               if (copies[j].src.type == AGX_INDEX_REGISTER &&
-                   !copies[j].src.memory && copies[j].src.value < reg + 2 &&
-                   copies[j].src.value + w > reg)
-                  touched = true;
-            }
-            if (touched)
-               continue;
-
-            temp = agx_register(reg, AGX_SIZE_32);
-            break;
-         }
-      }
-
-      agx_emit_parallel_copies_temp(&b, copies, nr_phi, temp);
+      if (!agx_has_spill_pcopy_prefix(ctx) &&
+          block->reg_to_ssa_out[RA_GPR])
+         emit_edge_copies(ctx, block, &b, copies, i, max_regs, ncomps,
+                          save_slots);
+      else
+         agx_emit_parallel_copies(&b, copies, i);
 
       if (copies != stack_copies)
          free(copies);
@@ -4813,7 +4971,7 @@ agx_ra(agx_context *ctx)
       max_possible_regs =
          ROUND_DOWN_TO(max_possible_regs - MIN2(ctx->ra_budget_cut,
                                                 max_possible_regs / 2),
-                       ctx->ra_budget_cut < 16 ? ra_file_alignment(ctx) : 16);
+                       16);
 
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.
@@ -6193,9 +6351,18 @@ agx_ra(agx_context *ctx)
    }
 
    /* Insert parallel copies lowering phi nodes and exports */
+   struct edge_save_slots save_slots = {
+      .base = ALIGN_POT(mem_slot_count, 2),
+      .bound = mem_bound,
+   };
    agx_foreach_block(ctx, block) {
-      agx_insert_parallel_copies(ctx, block, max_regs, ncomps);
+      agx_insert_parallel_copies(ctx, block, max_regs, ncomps, &save_slots);
    }
+   if (ctx->ra_failed)
+      goto cleanup;
+   if (save_slots.used)
+      ctx->scratch_size_B =
+         ctx->spill_base_B + (save_slots.base + save_slots.used * 2) * 2;
 
    lower_exports(ctx);
 

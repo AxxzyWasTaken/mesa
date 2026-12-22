@@ -1035,11 +1035,11 @@ TEST(OptLicm, PackSamplerLodRespectsConstrainedSamplerBank)
                 expect_hoist ? 0u : nr_packs);
    };
 
-   /* 55 packs: 8 reserved + 4 coords + 110 packed + 4 bank_width = 126 <= 128.
-    * 58 packs: 8 reserved + 4 coords + 116 packed + 4 bank_width = 132 > 128
+   /* 59 packs: 4 coords + 118 packed + 4 bank_width = 126 <= 128.
+    * 62 packs: 4 coords + 124 packed + 4 bank_width = 132 > 128
     * (still well below 160 total halves with 8-half sample vec4). */
-   ASSERT_NO_FATAL_FAILURE(run_case(55, true));
-   ASSERT_NO_FATAL_FAILURE(run_case(58, false));
+   ASSERT_NO_FATAL_FAILURE(run_case(59, true));
+   ASSERT_NO_FATAL_FAILURE(run_case(62, false));
 }
 
 /* On G18G, a 64-half-constrained coordinate value also occupies the enclosing
@@ -1629,20 +1629,20 @@ TEST(OptLicm, IncrementalDomCseMatchesFreshLivenessAndBankTightening)
    agx_block_add_successor(b_use, b_merge);
 
    /* b0 defines c0 = mov u0 (used only by ALU in b_sib -> limit 128 on G18G)
-    * and safe0 = mov u2 (safe to merge). Also 27 G18G 64-half-constrained
-    * coords (54 halves + 8 reserved = 62 halves live in b_sib; + width 2 = 64). */
+    * and safe0 = mov u2 (safe to merge). Also 31 G18G 64-half-constrained
+    * coords (62 halves live in b_sib; + width 2 = 64). */
    b->cursor = agx_after_block(b0);
    agx_index c0 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
    agx_index safe0 = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
-   agx_index coords[27];
-   for (unsigned i = 0; i < 27; ++i)
+   agx_index coords[31];
+   for (unsigned i = 0; i < 31; ++i)
       coords[i] = agx_mov(b, agx_uniform(10 + 2 * i, AGX_SIZE_32));
 
    /* b_sib uses c0 as plain ALU (so c0 is already live across b_sib) and uses
-    * all 27 64-half coords as G18G texture loads (filling the 64-half bank). */
+    * all 31 64-half coords as G18G texture loads (filling the 64-half bank). */
    b->cursor = agx_after_block(b_sib);
    agx_index sib_acc = agx_iadd(b, c0, safe0, 0);
-   for (unsigned i = 0; i < 27; ++i) {
+   for (unsigned i = 0; i < 31; ++i) {
       agx_index t = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
       agx_texture_load_to(b, t, coords[i], agx_immediate(0), agx_immediate(0),
                           agx_immediate(0), agx_immediate(0), agx_null(),

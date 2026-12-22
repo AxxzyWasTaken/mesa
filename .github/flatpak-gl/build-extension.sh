@@ -1,6 +1,9 @@
 #!/bin/bash
 # build-extension.sh BRANCH REPO [WORKDIR]
 #
+# AURORA_STATE_DIR, if set, is flatpak-builder's state directory. Kept between
+# builds, it reuses the finished helper modules and ccache's compiler results.
+#
 # Builds org.freedesktop.Platform.GL.aurora//BRANCH for aarch64 from the Mesa
 # archive AURORA_MESA_ARCHIVE of commit AURORA_MESA_COMMIT and exports it to
 # the local OSTree repository REPO. Needs flatpak and flatpak-builder, and the
@@ -26,14 +29,15 @@ libva_sha256=${AURORA_LIBVA_SHA256:?its archive checksum is required}
 [[ $commit =~ ^[0-9a-f]{40}$ && $sha256 =~ ^[0-9a-f]{64}$ && $archive == /* ]]
 [[ $libva_commit =~ ^[0-9a-f]{40}$ && $libva_sha256 =~ ^[0-9a-f]{64}$ ]]
 mkdir -p "$work"
+state=${AURORA_STATE_DIR:-$work/state}
 manifest=$work/org.freedesktop.Platform.GL.aurora.yml
 sed -e "s/@BRANCH@/$branch/g" -e "s/@COMMIT@/$commit/g" -e "s/@SHA256@/$sha256/g" \
   -e "s|@ARCHIVE@|$archive|g" \
   -e "s/@LIBVA_COMMIT@/$libva_commit/g" -e "s/@LIBVA_SHA256@/$libva_sha256/g" \
   "$here/org.freedesktop.Platform.GL.aurora.yml.in" > "$manifest"
-flatpak-builder --arch=aarch64 --disable-rofiles-fuse --force-clean \
+flatpak-builder --arch=aarch64 --ccache --disable-rofiles-fuse --force-clean \
   ${AURORA_BUILD_JOBS:+--jobs=$AURORA_BUILD_JOBS} \
-  --state-dir="$work/state" "$work/build" "$manifest"
+  --state-dir="$state" "$work/build" "$manifest"
 python3 - "$work/build/metadata" <<'PY'
 import sys
 path = sys.argv[1]
@@ -55,6 +59,9 @@ if [[ ! -e $dri/aurora_dri.so ]]; then
   ln -s asahi_dri.so "$dri/aurora_dri.so"
 fi
 echo "$commit" > "$work/build/files/.aurora-mesa-commit"
+# The other branch may be exporting to the same repository.
+exec 9> "$repo.lock"
+flock 9
 flatpak build-export --runtime --files=files --arch=aarch64 \
   --subject="Aurora Mesa $commit for $branch" "$repo" "$work/build" "$branch"
 flatpak build-update-repo "$repo"

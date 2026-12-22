@@ -248,30 +248,24 @@ struct hk_device {
    uint32_t qcopy_alias_gen;
 
    /* Host-CPU async query copy controls and fast-path atomic counters.
-    * host_qcopy_enabled is computed once at device creation from HK_HOST_QCOPY
-    * and hk_queue_host_qcopy_supported() so non-AGX3-path chips pay zero
+    * host_qcopy_enabled is computed once at device creation from
+    * hk_queue_host_qcopy_supported() so non-AGX3-path chips pay zero
     * tracking overhead. When host_qcopy_inflight == 0, submits and teardown
     * skip all host-qcopy worker locks. host_qcopy_signal_inflight counts only
     * jobs that own deferred user output signals (excluding pure ts_alias jobs
     * whose signals stayed on the kernel submit). */
    bool host_qcopy_enabled;
    bool host_qcopy_stats;
-   /* Submit-time detachment of deferred graphics-scoped leading timestamps
-    * onto barrier-only CDM carriers (or preceding untimestamped streams) so
-    * TA(B) can overlap 3D(A). Controlled by HK_LEAD_TS_DETACH (default on). */
-   bool lead_ts_detach_enabled;
    bool ts_alias_pack_enabled;
-   bool empty_cdm_coalesce_enabled;
    int32_t host_qcopy_inflight;
    int32_t host_qcopy_signal_inflight;
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */
    uint32_t host_qcopy_event_submits;
 
-   /* Host-CPU timestamp query reset elision controls (HK_HOST_QRESET=0
-    * disables both leading-prefix CB elision and mid-submit stream stripping).
-    * Atomic diagnostic counters are updated only when host_qreset_stats is
-    * true. */
+   /* Host-CPU timestamp query reset elision controls: leading-prefix CB
+    * elision and mid-submit stream stripping. Atomic diagnostic counters are
+    * updated only when host_qreset_stats is true. */
    bool host_qreset_enabled;
    bool host_qreset_stats;
    struct {
@@ -379,7 +373,7 @@ struct hk_device {
    uint32_t compute_kick_queues;
 
    /* Background Tier 1 re-optimization queue for shaders initially compiled
-    * in Tier 0 fast-compile mode (HK_TIER0_REOPT). */
+    * in Tier 0 fast-compile mode. */
    struct {
       struct util_queue queue;
       bool initialized;
@@ -387,6 +381,16 @@ struct hk_device {
       uint32_t stopping;
       uint32_t pending_jobs;
       uint64_t pending_bytes;
+      /* The same for shaders loaded in Tier 0, see hk_tier1_recover(). There
+       * can be hundreds as soon as a program starts. New shaders must not wait
+       * behind them: once pending_jobs is at its limit, the application's
+       * thread compiles Tier 1. */
+      struct util_queue recover_queue;
+      uint32_t recover_jobs;
+      uint64_t recover_bytes;
+      /* A replay without the queue, which exits as soon as it has created its
+       * pipelines: build a missing Tier 1 while loading the shader. */
+      bool replay;
       mtx_t pause_mtx;
       cnd_t pause_cnd;
       uint32_t pause_count;
@@ -548,10 +552,29 @@ struct hk_device {
    struct util_queue fs_mono_queue;
    bool fs_mono_queue_ok;
 
+   /* Pipeline creation compiles the inline-blend program itself instead of
+    * leaving it to the first draw: a replay warms the disk cache and never
+    * draws (hk_device_is_replay(), BRL_PRELINK=fragment). */
+   bool fs_mono_at_creation;
+
    /* Shared by simultaneous pipeline builds. Only used for independent
     * backends within one multi-raygen pipeline. */
    struct util_queue rt_compile_queue;
    bool rt_compile_queue_ok;
+
+   /* Large compute shaders whose LOD-bias twin is built ahead of recording
+    * (hk_twin_prebuild_start()). The feeder's one thread hands the builds to
+    * rt_compile_queue, which blocks when full, so that both kinds of compile
+    * share its limit on workers and memory. */
+   struct {
+      simple_mtx_t lock;
+      /* hk_twin_prebuild::link, largest first: no bias needs a twin yet. */
+      struct list_head waiting;
+      struct util_queue feeder;
+      uint32_t min_code_B;
+      bool stopping;
+      bool ok;
+   } twin_prebuild;
    struct hk_internal_shaders kernels;
    struct hk_api_shader *null_fs;
 
@@ -789,11 +812,6 @@ enum hk_perftest {
    HK_PERF_NOBARRIER = BITFIELD_BIT(2),
    HK_PERF_NOBATCH = BITFIELD_BIT(3),
    HK_PERF_NOROBUST = BITFIELD_BIT(4),
-   /* Keep only the preceding launch's weak ordering barrier at pure
-    * compute/transfer pipeline barriers in the same CDM stream instead of
-    * upgrading it to a strong cache flush, when memory is unaliased and no
-    * host or pending graphics transfer dependency is involved. */
-   HK_PERF_WEAKBARRIER = BITFIELD_BIT(5),
    /* Force the full CDM barrier word on every chip (perftest only). */
    HK_PERF_FULLCDMBARRIER = BITFIELD_BIT(11),
    /* Precompile additional fragment links during offline pipeline replay. */
@@ -1184,29 +1202,35 @@ hk_is_fossilize_name(const char *name)
                    !strcasecmp(name, "fossilize-replay"));
 }
 
+/* Whether the process creates pipelines to fill the shader cache. Replay can
+ * retain the game's application info. */
+static inline bool
+hk_device_is_replay(const struct vk_app_info *app, const char *process)
+{
+   return hk_is_fossilize_name(process) ||
+          hk_is_fossilize_name(app->app_name) ||
+          hk_is_fossilize_name(app->engine_name);
+}
+
 static inline bool
 hk_device_tier0_reopt_requested(const struct vk_app_info *app,
                                 const char *process)
 {
-   /* Replay can retain the game's application info. Compile Tier 1 up front
-    * so the pipeline cache gets the optimized binary even if teardown cancels
-    * queued work. An explicit HK_TIER0_REOPT still takes precedence.
+   /* In a replay, compile Tier 1 up front so the pipeline cache gets the
+    * optimized binary even if teardown cancels queued work.
     */
-   const bool replay = hk_is_fossilize_name(process) ||
-                       hk_is_fossilize_name(app->app_name) ||
-                       hk_is_fossilize_name(app->engine_name);
-   return debug_get_bool_option("HK_TIER0_REOPT", !replay);
+   return !hk_device_is_replay(app, process);
 }
 
 /* Whether a device may use Tier 0 fast-compile mode and background Tier 1
- * re-optimization (HK_TIER0_REOPT). Both agx_shader_key::fast_compile and the
- * background reopt queue/binary cache are chip-agnostic across all admitted
- * chips (AGX2, AGX3B, AGX3C, AGX3D). */
+ * re-optimization. Both agx_shader_key::fast_compile and the background reopt
+ * queue/binary cache are chip-agnostic across all admitted chips (AGX2, AGX3B,
+ * AGX3C, AGX3D). */
 static inline bool
-hk_device_tier0_reopt_supported(enum agx_chip chip, bool env_enabled,
+hk_device_tier0_reopt_supported(enum agx_chip chip, bool requested,
                                 uint64_t compiler_debug)
 {
-   return agx_chip_is_admitted(chip) && env_enabled &&
+   return agx_chip_is_admitted(chip) && requested &&
           !(compiler_debug &
             (AGX_DBG_SHADERDB | AGX_DBG_SHADERS | AGX_DBG_NOOPT));
 }

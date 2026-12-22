@@ -2884,9 +2884,45 @@ expand_small_readonly_scratch_loads(nir_shader *shader, nir_function_impl *impl,
    return false;
 }
 
+/* The end of the last scratch word used, or the whole frame if some access has
+ * no constant offset. */
+static uint32_t
+used_scratch_end(nir_shader *shader)
+{
+   uint32_t end = 0;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const bool is_store =
+               intr->intrinsic == nir_intrinsic_store_scratch;
+            if (!is_store && intr->intrinsic != nir_intrinsic_load_scratch)
+               continue;
+            const nir_src offset = intr->src[is_store ? 1 : 0];
+            const nir_def *value = is_store ? intr->src[0].ssa : &intr->def;
+            if (!nir_src_is_const(offset))
+               return shader->scratch_size;
+            end = MAX2(end, nir_src_as_uint(offset) +
+                               value->num_components * value->bit_size / 8);
+         }
+      }
+   }
+   return MIN2(ALIGN_POT(end, 4), shader->scratch_size);
+}
+
 bool
 hk_nir_promote_disjoint_scratch(nir_shader *shader)
 {
+   return hk_nir_promote_scratch_except(shader, 0, 0);
+}
+
+bool
+hk_nir_promote_scratch_except(nir_shader *shader, uint32_t keep_start,
+                              uint32_t keep_end)
+{
+   const bool keeps = keep_start < keep_end;
    const bool log_stats = debug_get_option_hk_m5_rt_scratch_stats();
    const uint32_t scratch_in_B = shader->scratch_size;
    const char *sname = shader->info.name ? shader->info.name : "rt";
@@ -2928,7 +2964,7 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
       }
       return folded;
    }
-   if (!indirect) {
+   if (!indirect && !keeps) {
       NIR_PASS(_, shader, nir_lower_scratch_to_var);
       if (log_stats) {
          unsigned cld, cst, dld, dst, cvst;
@@ -2950,6 +2986,9 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
    BITSET_WORD *tainted = rzalloc_array(mem_ctx, BITSET_WORD, bwords);
    BITSET_WORD *static_used = rzalloc_array(mem_ctx, BITSET_WORD, bwords);
    struct hash_table *range_ht = _mesa_pointer_hash_table_create(mem_ctx);
+
+   if (keeps)
+      taint_byte_range(tainted, num_words, keep_start, keep_end);
 
    unsigned pre_c_ld = 0, pre_c_st = 0, pre_d_ld = 0, pre_d_st = 0;
    unsigned strided_tainted = 0, interval_tainted = 0;
@@ -3228,6 +3267,8 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
 
    if (!shader_has_scratch(shader, NULL))
       shader->scratch_size = 0;
+   else if (keeps)
+      shader->scratch_size = used_scratch_end(shader);
 
    if (log_stats) {
       unsigned post_c_ld, post_c_st, post_d_ld, post_d_st, post_cvst;

@@ -34,15 +34,6 @@ publication_covers(agx_index available, agx_index required)
 }
 
 static bool
-overlaps_register(agx_index a, agx_index b)
-{
-   return a.type == AGX_INDEX_REGISTER && b.type == AGX_INDEX_REGISTER &&
-          a.memory == b.memory &&
-          a.value < b.value + agx_index_size_16(b) &&
-          b.value < a.value + agx_index_size_16(a);
-}
-
-static bool
 dest_overlaps_register(const agx_instr *I, unsigned d, agx_index b)
 {
    const agx_index a = I->dest[d];

@@ -6,7 +6,6 @@
 #include "compiler/list.h"
 #include "compiler/nir/nir_builder.h"
 #include "agx_compiler.h"
-#include "agx_debug.h"
 #include "agx_nir.h"
 #include "nir.h"
 #include "nir_builder_opcodes.h"
@@ -1171,8 +1170,7 @@ lower_sample_mask_deferred(nir_shader *shader, bool uniform_tests,
     * shaders stay on the update at the end. */
    early_update &= !early && !writes_zs && !shader->info.writes_memory &&
                    !shader->info.fs.uses_sample_shading &&
-                   !cf_list_has(&impl->body, lane_state_instr) &&
-                   !(agx_get_compiler_debug() & AGX_DBG_LATECOV);
+                   !cf_list_has(&impl->body, lane_state_instr);
    nir_def *a2c_slot = NULL;
    const bool split =
       early_update &&

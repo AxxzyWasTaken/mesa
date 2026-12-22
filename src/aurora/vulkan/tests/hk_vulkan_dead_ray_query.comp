@@ -1,0 +1,41 @@
+#version 460
+/* The ray query runs only for QUERY == 1: a loop of QUERY iterations, or a
+ * branch on QUERY with -DBRANCH. The optimizer proves it dead for QUERY == 0.
+ */
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint QUERY = 0;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT as;
+layout(set = 0, binding = 1, std430) buffer Out { uint o[]; };
+
+uint
+trace()
+{
+   rayQueryEXT q;
+   rayQueryInitializeEXT(q, as, gl_RayFlagsOpaqueEXT, 0xff, vec3(0), 0.0,
+                         vec3(0, 0, 1), 100.0);
+   while (rayQueryProceedEXT(q))
+      ;
+   return rayQueryGetIntersectionTypeEXT(q, true);
+}
+
+void
+main()
+{
+   uint hit = 0u;
+#if defined(UNREAD)
+   /* The query runs, but nothing reads anything of it. */
+   rayQueryEXT q;
+   rayQueryInitializeEXT(q, as, gl_RayFlagsOpaqueEXT, 0xff, vec3(0), 0.0,
+                         vec3(0, 0, 1), 100.0);
+   rayQueryProceedEXT(q);
+#elif defined(BRANCH)
+   if (QUERY != 0u)
+      hit = trace();
+#else
+   for (uint i = 0u; i < QUERY; ++i)
+      hit += trace();
+#endif
+   o[gl_GlobalInvocationID.x] = 0x600d0000u + hit;
+}

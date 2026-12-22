@@ -517,6 +517,8 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
    struct agx_context *ctx = agx_context(pctx);
    int fd = -1, ret;
 
+   agx_finish_late_resolve(ctx);
+
    if (value) {
       agx_msg("unsupported non-zero server-wait fence value %" PRIu64 "\n",
               value);

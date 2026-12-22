@@ -73,7 +73,9 @@ delta(uint32_t index)
    }
 }
 
+#ifndef SEARCH_RADIUS
 #define SEARCH_RADIUS 16
+#endif
 
 shared uint32_t node_ids[SUBGROUP_SIZE];
 shared vk_aabb node_aabbs[SUBGROUP_SIZE];

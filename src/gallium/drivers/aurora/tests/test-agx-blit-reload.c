@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "pipe/p_context.h"
@@ -417,6 +418,470 @@ check_disjoint_blit_merge(struct pipe_context *pipe)
    pipe_resource_reference(&dst, NULL);
 }
 
+static int (*submit)(struct agx_device *, struct drm_asahi_submit *,
+                     struct agx_submit_virt *);
+static struct drm_asahi_cmd_render renders[16];
+static unsigned render_count;
+
+static int
+capture_submit(struct agx_device *dev, struct drm_asahi_submit *args,
+               struct agx_submit_virt *virt)
+{
+   const uint8_t *data = (const uint8_t *)(uintptr_t)args->cmdbuf;
+   for (size_t at = 0;
+        at + sizeof(struct drm_asahi_cmd_header) <= args->cmdbuf_size;) {
+      const struct drm_asahi_cmd_header *h = (const void *)(data + at);
+      if (h->cmd_type == DRM_ASAHI_CMD_RENDER) {
+         CHECK(render_count < ARRAY_SIZE(renders));
+         memset(&renders[render_count], 0, sizeof(renders[0]));
+         memcpy(&renders[render_count++], h + 1,
+                MIN2((size_t)h->size, sizeof(renders[0])));
+      }
+      at += sizeof(*h) + h->size;
+   }
+   return submit(dev, args, virt);
+}
+
+/* Final end-of-tile programs built so far that resolve instead of storing */
+static unsigned
+resolve_programs(struct agx_context *ctx)
+{
+   unsigned count = 0;
+   hash_table_foreach(ctx->bg_eot.ht, entry) {
+      const struct agx_bg_eot_key *key = entry->key;
+      count += key->resolve_mask != 0;
+   }
+   return count;
+}
+
+struct resolve_images {
+   struct pipe_resource *seed, *ms, *dst;
+   struct pipe_blit_info blit;
+};
+
+static struct resolve_images
+create_resolve_images(struct pipe_screen *screen, enum pipe_format format)
+{
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .width0 = 128,
+      .height0 = 64,
+      .depth0 = 1,
+      .format = format,
+      .array_size = 1,
+      .nr_samples = 1,
+      .nr_storage_samples = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   };
+   const struct pipe_box box = {.width = 128, .height = 64, .depth = 1};
+   struct resolve_images img = {
+      .seed = screen->resource_create(screen, &templ),
+      .dst = screen->resource_create(screen, &templ),
+   };
+   templ.nr_samples = templ.nr_storage_samples = 4;
+   img.ms = screen->resource_create(screen, &templ);
+   CHECK(img.seed && img.dst && img.ms);
+   agx_resource_set_valid(agx_resource(img.seed), 0);
+
+   img.blit = (struct pipe_blit_info){
+      .src = {.resource = img.ms, .format = format, .box = box},
+      .dst = {.resource = img.dst, .format = format, .box = box},
+      .mask = PIPE_MASK_RGBA,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+      /* As glBlitFramebuffer() does without a condition */
+      .render_condition_enable = true,
+   };
+   return img;
+}
+
+static void
+release_resolve_images(struct pipe_context *pipe, struct resolve_images *img)
+{
+   struct pipe_framebuffer_state empty = {0};
+   pipe->set_framebuffer_state(pipe, &empty);
+   pipe_resource_reference(&img->seed, NULL);
+   pipe_resource_reference(&img->ms, NULL);
+   pipe_resource_reference(&img->dst, NULL);
+}
+
+/* Draw to the whole multisample image, leaving its batch open */
+static struct agx_batch *
+draw_multisample(struct pipe_context *pipe, const struct resolve_images *img,
+                 bool clear)
+{
+   const struct pipe_framebuffer_state fb = {
+      .width = 128,
+      .height = 64,
+      .nr_cbufs = 1,
+      .cbufs[0] = {.texture = img->ms, .format = img->ms->format},
+   };
+   const union pipe_color_union color = {.f = {0.1f, 0.2f, 0.3f, 1.0f}};
+   pipe->set_framebuffer_state(pipe, &fb);
+   if (clear)
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0, 0, NULL, &color, 0.0, 0);
+
+   struct pipe_blit_info blit = img->blit;
+   blit.src.resource = img->seed;
+   blit.dst.resource = img->ms;
+   pipe->blit(pipe, &blit);
+
+   struct agx_batch *batch =
+      agx_writer_get(agx_context(pipe), agx_resource(img->ms)->bo->handle);
+   CHECK(batch && agx_batch_is_active(batch) && batch->draws);
+   CHECK(batch->key.nr_cbufs == 1 && batch->key.cbufs[0].texture == img->ms);
+   CHECK(batch->resolve & PIPE_CLEAR_COLOR0);
+   return batch;
+}
+
+static void
+begin_resolve_with(struct pipe_context *pipe, const struct resolve_images *img,
+                   bool clear)
+{
+   pipe->flush(pipe, NULL, 0);
+   render_count = 0;
+   struct agx_batch *batch = draw_multisample(pipe, img, clear);
+   CHECK(render_count == 0);
+
+   pipe->blit(pipe, &img->blit);
+
+   /* Nothing is decided yet */
+   CHECK(agx_context(pipe)->late_resolve.src.resource == img->ms);
+   CHECK(agx_batch_is_active(batch) && !batch->key.resolve);
+   CHECK(render_count == 0);
+}
+
+static void
+begin_resolve(struct pipe_context *pipe, const struct resolve_images *img)
+{
+   begin_resolve_with(pipe, img, true);
+}
+
+/* The first render drew the samples: did it store them or resolve them? */
+static void
+check_stored(void)
+{
+   CHECK(render_count >= 2 && renders[0].samples == 4);
+   CHECK(renders[0].eot.usc == renders[0].partial_eot.usc);
+   CHECK(renders[1].samples == 1);
+}
+
+static void
+check_resolved(void)
+{
+   CHECK(render_count >= 1 && renders[0].samples == 4);
+   CHECK(renders[0].eot.usc != renders[0].partial_eot.usc);
+   CHECK(renders[0].flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES);
+}
+
+static void
+check_not_deferred(struct pipe_context *pipe, const struct resolve_images *img,
+                   const struct pipe_blit_info *blit)
+{
+   draw_multisample(pipe, img, true);
+   pipe->blit(pipe, blit);
+   CHECK(!agx_context(pipe)->late_resolve.src.resource);
+   pipe->flush(pipe, NULL, 0);
+}
+
+static void
+check_late_resolve(struct pipe_context *pipe)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct pipe_screen *screen = pipe->screen;
+   struct agx_device *dev = agx_device(screen);
+   struct agx_batch *batch;
+
+   if (!agx_chip_is_agx2(dev->chip) && !agx_chip_native_agx3(dev->chip))
+      return;
+
+   struct resolve_images img =
+      create_resolve_images(screen, PIPE_FORMAT_R8G8B8A8_UNORM);
+
+   if (agx_chip_native_agx3(dev->chip)) {
+      /* AGX3 still attaches its resolve at the blit and keeps the samples */
+      batch = draw_multisample(pipe, &img, true);
+      pipe->blit(pipe, &img.blit);
+      CHECK(!ctx->late_resolve.src.resource);
+      CHECK(agx_batch_is_active(batch) && batch->key.resolve == img.dst);
+      CHECK(batch->g17p_resolve_preserve && !batch->agx2_late_resolve);
+      pipe->flush(pipe, NULL, 0);
+      release_resolve_images(pipe, &img);
+      return;
+   }
+
+   submit = dev->ops.submit;
+   dev->ops.submit = capture_submit;
+
+   /* No invalidate: the samples are stored and the old blit runs */
+   begin_resolve(pipe, &img);
+   pipe->flush(pipe, NULL, 0);
+   CHECK(render_count == 2);
+   check_stored();
+   CHECK(resolve_programs(ctx) == 0);
+
+   /* Invalidated: one render that resolves and does not store the samples.
+    * Invalidating something else first does not matter. */
+   begin_resolve(pipe, &img);
+   batch = agx_writer_get(ctx, agx_resource(img.ms)->bo->handle);
+   pipe->invalidate_resource(pipe, img.seed);
+   CHECK(ctx->late_resolve.src.resource == img.ms);
+   agx_resource_set_valid(agx_resource(img.seed), 0);
+   pipe->invalidate_resource(pipe, img.ms);
+   CHECK(!ctx->late_resolve.src.resource && !ctx->late_resolve.dst.resource);
+   CHECK(agx_batch_is_active(batch) && batch->agx2_late_resolve);
+   CHECK(batch->key.resolve == img.dst && ctx->batch != batch);
+   CHECK(!(batch->resolve & PIPE_CLEAR_COLOR0));
+   CHECK(agx_writer_get(ctx, agx_resource(img.dst)->bo->handle) == batch);
+   pipe->flush(pipe, NULL, 0);
+   CHECK(render_count == 1);
+   check_resolved();
+   CHECK(resolve_programs(ctx) == 1);
+
+   /* The next pass without a clear must not load the discarded samples. What it
+    * does not draw is undefined, so its resolve is not deferred. */
+   CHECK(!agx_resource_valid(agx_resource(img.ms), 0));
+   batch = draw_multisample(pipe, &img, false);
+   CHECK(!(batch->load & PIPE_CLEAR_COLOR0));
+   pipe->blit(pipe, &img.blit);
+   CHECK(!ctx->late_resolve.src.resource);
+   pipe->flush(pipe, NULL, 0);
+   CHECK(agx_resource_valid(agx_resource(img.ms), 0));
+
+   /* With contents that are still valid, a draw that replaces all of them
+    * without a clear resolves late too. */
+   begin_resolve_with(pipe, &img, false);
+   pipe->invalidate_resource(pipe, img.ms);
+   pipe->flush(pipe, NULL, 0);
+   CHECK(render_count == 1);
+   check_resolved();
+
+   /* Depth that is invalidated too, in either order, is still stored for a
+    * partial render, but the next pass does not load it. */
+   struct pipe_resource depth_templ = *img.ms;
+   depth_templ.format = PIPE_FORMAT_Z32_FLOAT;
+   depth_templ.bind = PIPE_BIND_DEPTH_STENCIL;
+   for (unsigned depth_first = 0; depth_first < 2; ++depth_first) {
+      struct pipe_resource *depth = screen->resource_create(screen, &depth_templ);
+      CHECK(depth);
+      const struct pipe_framebuffer_state fb = {
+         .width = 128,
+         .height = 64,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = img.ms, .format = img.ms->format},
+         .zsbuf = {.texture = depth, .format = depth->format},
+      };
+      const union pipe_color_union color = {.f = {0.1f, 0.2f, 0.3f, 1.0f}};
+      pipe->flush(pipe, NULL, 0);
+      pipe->set_framebuffer_state(pipe, &fb);
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, 0, 0, NULL,
+                  &color, 1.0, 0);
+      batch = agx_writer_get(ctx, agx_resource(img.ms)->bo->handle);
+      CHECK(batch && agx_batch_is_active(batch));
+      /* The blit only waits for a batch with draws, so pretend one. */
+      batch->draws = MAX2(batch->draws, 1);
+      pipe->blit(pipe, &img.blit);
+      CHECK(ctx->late_resolve.src.resource == img.ms);
+      pipe->invalidate_resource(pipe, depth_first ? depth : img.ms);
+      pipe->invalidate_resource(pipe, depth_first ? img.ms : depth);
+      CHECK(agx_batch_is_active(batch) && batch->agx2_late_resolve);
+      CHECK(batch->resolve & PIPE_CLEAR_DEPTH);
+      CHECK(!agx_resource_valid(agx_resource(depth), 0));
+      pipe->flush(pipe, NULL, 0);
+      pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){0});
+      pipe_resource_reference(&depth, NULL);
+   }
+
+   /* Reading the source: a second resolve of it to another image */
+   struct resolve_images other =
+      create_resolve_images(screen, PIPE_FORMAT_R8G8B8A8_UNORM);
+   struct pipe_blit_info again = img.blit;
+   again.dst.resource = other.dst;
+   begin_resolve(pipe, &img);
+   pipe->blit(pipe, &again);
+   pipe->invalidate_resource(pipe, img.ms);
+   pipe->flush(pipe, NULL, 0);
+   CHECK(render_count == 3);
+   check_stored();
+
+   /* Reading the destination, before and after the decision */
+   for (unsigned invalidate = 0; invalidate < 2; ++invalidate) {
+      struct pipe_transfer *transfer = NULL;
+      begin_resolve(pipe, &img);
+      if (invalidate)
+         pipe->invalidate_resource(pipe, img.ms);
+      CHECK(pipe->texture_map(pipe, img.dst, 0, PIPE_MAP_READ,
+                              &img.blit.dst.box, &transfer));
+      if (invalidate)
+         check_resolved();
+      else
+         check_stored();
+      pipe->texture_unmap(pipe, transfer);
+   }
+
+   /* Drawing to the source again, before and after the decision */
+   for (unsigned invalidate = 0; invalidate < 2; ++invalidate) {
+      begin_resolve(pipe, &img);
+      if (invalidate)
+         pipe->invalidate_resource(pipe, img.ms);
+      batch = draw_multisample(pipe, &img, true);
+      CHECK(!batch->agx2_late_resolve && !batch->key.resolve);
+      pipe->flush(pipe, NULL, 0);
+      if (invalidate)
+         check_resolved();
+      else
+         check_stored();
+   }
+
+   /* Pausing the queries: the recorded blit must not turn them on again */
+   struct pipe_framebuffer_state none = {0};
+   begin_resolve(pipe, &img);
+   pipe->set_active_query_state(pipe, false);
+   CHECK(!ctx->late_resolve.src.resource);
+   pipe->set_framebuffer_state(pipe, &none);
+   CHECK(!ctx->active_queries);
+   pipe->set_active_query_state(pipe, true);
+   pipe->flush(pipe, NULL, 0);
+   check_stored();
+
+   /* Shapes that must not wait */
+   struct pipe_blit_info blit = img.blit;
+   blit.src.box.width = blit.dst.box.width = 64;
+   check_not_deferred(pipe, &img, &blit);
+   blit = img.blit;
+   blit.scissor_enable = true;
+   blit.scissor = (struct pipe_scissor_state){0, 0, 32, 16};
+   check_not_deferred(pipe, &img, &blit);
+
+   struct resolve_images bgra =
+      create_resolve_images(screen, PIPE_FORMAT_B8G8R8A8_UNORM);
+   check_not_deferred(pipe, &bgra, &bgra.blit);
+
+   /* A resolve still waiting when its images are released */
+   begin_resolve(pipe, &other);
+   release_resolve_images(pipe, &other);
+   pipe->flush(pipe, NULL, 0);
+   check_stored();
+
+   dev->ops.submit = submit;
+   release_resolve_images(pipe, &bgra);
+   release_resolve_images(pipe, &img);
+}
+
+static struct drm_asahi_cmd_render msaa_render;
+static unsigned msaa_renders;
+
+static int
+capture_msaa_render(struct agx_device *dev, struct drm_asahi_submit *args,
+                    struct agx_submit_virt *virt)
+{
+   const uint8_t *data = (const uint8_t *)(uintptr_t)args->cmdbuf;
+   for (size_t at = 0;
+        at + sizeof(struct drm_asahi_cmd_header) <= args->cmdbuf_size;) {
+      const struct drm_asahi_cmd_header *h = (const void *)(data + at);
+      if (h->cmd_type == DRM_ASAHI_CMD_RENDER) {
+         struct drm_asahi_cmd_render render = {0};
+         memcpy(&render, h + 1, MIN2((size_t)h->size, sizeof(render)));
+         if (render.samples == 4) {
+            msaa_render = render;
+            ++msaa_renders;
+         }
+      }
+      at += sizeof(*h) + h->size;
+   }
+   return submit(dev, args, virt);
+}
+
+/* End-of-tile programs built so far that store the samples and resolve them */
+static unsigned
+store_and_resolve_programs(struct agx_context *ctx)
+{
+   unsigned count = 0;
+   hash_table_foreach(ctx->bg_eot.ht, entry) {
+      const struct agx_bg_eot_key *key = entry->key;
+      count += key->op[0] == AGX_EOT_STORE && key->tib.nr_samples == 4 &&
+               key->multisample_store && key->store_and_resolve;
+   }
+   return count;
+}
+
+/* A 4x image resolved by glBlitFramebuffer() and then invalidated. The final
+ * end-of-tile program writes only the resolved image, but a partial render
+ * must also store the samples, because the rest of the render reloads them. It
+ * must resolve too: tiles without later geometry may not run the final one.
+ */
+static void
+check_partial_store_after_invalidated_resolve(struct pipe_context *pipe)
+{
+   struct pipe_screen *screen = pipe->screen;
+   struct agx_context *ctx = agx_context(pipe);
+   struct agx_device *dev = agx_device(screen);
+   if (!agx_chip_native_agx3(dev->chip))
+      return;
+
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .width0 = 128,
+      .height0 = 64,
+      .depth0 = 1,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .array_size = 1,
+      .nr_samples = 1,
+      .nr_storage_samples = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   };
+   struct pipe_resource *seed = screen->resource_create(screen, &templ);
+   struct pipe_resource *dst = screen->resource_create(screen, &templ);
+   templ.nr_samples = templ.nr_storage_samples = 4;
+   struct pipe_resource *ms = screen->resource_create(screen, &templ);
+   CHECK(seed && dst && ms);
+   agx_resource_set_valid(agx_resource(seed), 0);
+
+   const struct pipe_box box = {.width = 128, .height = 64, .depth = 1};
+   const struct pipe_framebuffer_state fb = {
+      .width = 128,
+      .height = 64,
+      .nr_cbufs = 1,
+      .cbufs[0] = {.texture = ms, .format = templ.format},
+   };
+   const union pipe_color_union color = {.f = {0.1f, 0.2f, 0.3f, 1.0f}};
+   struct pipe_blit_info blit = {
+      .src = {.resource = seed, .format = templ.format, .box = box},
+      .dst = {.resource = ms, .format = templ.format, .box = box},
+      .mask = PIPE_MASK_RGBA,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+
+   pipe->flush(pipe, NULL, 0);
+   submit = dev->ops.submit;
+   dev->ops.submit = capture_msaa_render;
+
+   pipe->set_framebuffer_state(pipe, &fb);
+   pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0, 0, NULL, &color, 0.0, 0);
+   pipe->blit(pipe, &blit);
+   struct agx_batch *batch = agx_writer_get(ctx, agx_resource(ms)->bo->handle);
+   CHECK(batch && agx_batch_is_active(batch) && batch->draws);
+
+   blit.src.resource = ms;
+   blit.dst.resource = dst;
+   pipe->blit(pipe, &blit);
+   CHECK(agx_batch_is_active(batch) && batch->key.resolve == dst);
+   pipe->invalidate_resource(pipe, ms);
+   CHECK(!batch->g17p_resolve_preserve);
+   const unsigned both = store_and_resolve_programs(ctx);
+
+   pipe->flush(pipe, NULL, 0);
+   CHECK(msaa_renders == 1);
+   CHECK(msaa_render.partial_eot.usc != msaa_render.eot.usc);
+   CHECK(store_and_resolve_programs(ctx) == both + 1);
+
+   dev->ops.submit = submit;
+   struct pipe_framebuffer_state empty = {0};
+   pipe->set_framebuffer_state(pipe, &empty);
+   pipe_resource_reference(&seed, NULL);
+   pipe_resource_reference(&ms, NULL);
+   pipe_resource_reference(&dst, NULL);
+}
+
 int
 main(void)
 {
@@ -443,8 +908,10 @@ main(void)
    check_format(pipe, PIPE_FORMAT_Z24_UNORM_S8_UINT, 0, 1, 1);
    check_format(pipe, PIPE_FORMAT_R8G8B8X8_UNORM, 0, 1, 1);
    check_disjoint_blit_merge(pipe);
+   check_partial_store_after_invalidated_resolve(pipe);
 
    pipe->draw_vbo = draw;
+   check_late_resolve(pipe);
    pipe->destroy(pipe);
    screen->destroy(screen);
    driDestroyOptionInfo(&info);

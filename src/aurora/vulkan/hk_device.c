@@ -105,7 +105,6 @@ static const struct debug_named_value hk_perf_options[] = {
    {"nobarrier", HK_PERF_NOBARRIER,"Ignore pipeline barriers"},
    {"nobatch",   HK_PERF_NOBATCH,  "Disable submission batching"},
    {"norobust",  HK_PERF_NOROBUST, "Disable robustness"},
-   {"weakbarrier", HK_PERF_WEAKBARRIER, "Keep ordering-only barriers between compute dispatches"},
    {"fullcdmbarrier", HK_PERF_FULLCDMBARRIER,
     "Force the full CDM barrier word on every chip"},
    DEBUG_NAMED_VALUE_END
@@ -116,7 +115,8 @@ static const struct debug_named_value hk_perf_options[] = {
  */
 static const struct debug_named_value hk_prelink_options[] = {
    {"fragment", HK_PERF_PRELINKFS,
-    "Prelink static fragment state on pipeline cache hits during replay"},
+    "Prelink static fragment state, inline-blend programs included, at "
+    "pipeline creation and on pipeline cache hits, for replay"},
    {"unusedr8", HK_PERF_PRELINKR8,
     "Also prelink masked unused color slots with R8 UNORM during replay"},
    DEBUG_NAMED_VALUE_END
@@ -1353,10 +1353,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->host_qreset_enabled = hk_queue_host_qreset_supported(&dev->dev);
    dev->host_qreset_stats =
       dev->host_qreset_enabled && (dev->dev.debug & AGX_DBG_PERF) != 0;
-   dev->lead_ts_detach_enabled = true;
    dev->ts_alias_pack_enabled =
       hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled);
-   dev->empty_cdm_coalesce_enabled = true;
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
    simple_mtx_init(&dev->host_seq.lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
@@ -1625,12 +1623,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       &dev->fs_mono_queue, "hk_fs_mono", 64, mono_threads,
       UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
       NULL);
+   dev->fs_mono_at_creation =
+      HK_PERF(dev, PRELINKFS) ||
+      hk_device_is_replay(&instance->vk.app_info, util_get_process_name());
 
    /* Limit the backlog to one ready shader. Each worker may hold a very
     * large NIR and the caller can prepare another while the queue drains.
     * Never invoke application allocation callbacks from these threads.
     * Only spin up the pool on chips that compile per-raygen kernels when
-    * VK_KHR_ray_tracing_pipeline is enabled; default scales by system RAM
+    * VK_KHR_ray_tracing_pipeline is enabled; the count scales by system RAM
     * (10/8/4/2/1 workers for >=96/48/24/12/<12 GiB) so high-memory Macs
     * compile multi-raygen pipelines fast without exhausting RAM on 16 GiB
     * machines. */
@@ -1638,27 +1639,24 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
        agx_chip_is_admitted(dev->dev.chip) &&
        !agx_chip_is_agx3d(dev->dev.chip) &&
        dev->vk.alloc.pfnAllocation == vk_default_allocator()->pfnAllocation) {
-      const int64_t rt_threads_opt =
-         debug_get_num_option("HK_RT_COMPILE_THREADS", -1);
-      unsigned default_workers = 1;
+      unsigned workers = 1;
       uint64_t total_ram_B = 0;
       if (os_get_total_physical_memory(&total_ram_B)) {
          if (total_ram_B >= (96ull << 30))
-            default_workers = 10;
+            workers = 10;
          else if (total_ram_B >= (48ull << 30))
-            default_workers = 8;
+            workers = 8;
          else if (total_ram_B >= (24ull << 30))
-            default_workers = 4;
+            workers = 4;
          else if (total_ram_B >= (12ull << 30))
-            default_workers = 2;
+            workers = 2;
       }
-      const unsigned req_workers =
-         rt_threads_opt < 0 ? default_workers
-                            : (unsigned)CLAMP(rt_threads_opt, 0, 16);
-      const unsigned workers = MIN2(util_get_cpu_caps()->nr_cpus, req_workers);
+      workers = MIN2(util_get_cpu_caps()->nr_cpus, workers);
       if (workers > 1)
          dev->rt_compile_queue_ok = util_queue_init(
             &dev->rt_compile_queue, "hk:rt", 1, workers, 0, dev);
+      if (dev->rt_compile_queue_ok)
+         hk_twin_prebuild_init(dev);
    }
 
    const bool tier0_requested = hk_device_tier0_reopt_requested(
@@ -1667,17 +1665,25 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
                                        agx_get_compiler_debug())) {
       const unsigned nr_cpus = util_get_cpu_caps()->nr_cpus;
       const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
-      if (util_queue_init(&dev->reopt.queue, "hk:reopt", 512, reopt_threads,
-                          UTIL_QUEUE_INIT_RESIZE_IF_FULL |
-                             UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
-                          NULL)) {
+      const unsigned reopt_flags = UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                                   UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY;
+      const bool queue_ok =
+         util_queue_init(&dev->reopt.queue, "hk:reopt", 512, reopt_threads,
+                         reopt_flags, NULL);
+      if (queue_ok && util_queue_init(&dev->reopt.recover_queue, "hk:recover",
+                                      512, 1, reopt_flags, NULL)) {
          mtx_init(&dev->reopt.pause_mtx, mtx_plain);
          cnd_init(&dev->reopt.pause_cnd);
          dev->reopt.pause_count = 0;
          dev->reopt.initialized = true;
          dev->reopt.enabled = true;
+      } else if (queue_ok) {
+         util_queue_destroy(&dev->reopt.queue);
       }
    }
+   dev->reopt.replay =
+      !dev->reopt.initialized &&
+      hk_device_is_replay(&instance->vk.app_info, util_get_process_name());
 
    return VK_SUCCESS;
 
@@ -1796,12 +1802,15 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       mtx_unlock(&dev->reopt.pause_mtx);
       dev->reopt.enabled = false;
       util_queue_finish(&dev->reopt.queue);
+      util_queue_finish(&dev->reopt.recover_queue);
       util_queue_destroy(&dev->reopt.queue);
+      util_queue_destroy(&dev->reopt.recover_queue);
       cnd_destroy(&dev->reopt.pause_cnd);
       mtx_destroy(&dev->reopt.pause_mtx);
       dev->reopt.initialized = false;
    }
 
+   hk_twin_prebuild_finish(dev);
    if (dev->rt_compile_queue_ok)
       util_queue_destroy(&dev->rt_compile_queue);
 

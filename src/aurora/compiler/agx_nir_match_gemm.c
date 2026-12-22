@@ -1272,36 +1272,6 @@ match_ilt_uniform(nir_scalar cmp, nir_scalar *val_out, nir_scalar *lim_out)
 }
 
 static bool
-unwrap_byte_shift2(nir_scalar s, nir_scalar *elem_out)
-{
-   s = nir_scalar_chase_movs(s);
-   if (!nir_scalar_is_alu(s))
-      return false;
-   nir_op op = nir_scalar_alu_op(s);
-   if (op == nir_op_ishl) {
-      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
-      if (nir_scalar_is_const(sh) && nir_scalar_as_uint(sh) == 2) {
-         *elem_out = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
-         return true;
-      }
-      return false;
-   }
-   if (op == nir_op_imadshl_agx) {
-      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
-      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      nir_scalar c = nir_scalar_chase_alu_src(s, 2);
-      nir_scalar sh = nir_scalar_chase_alu_src(s, 3);
-      if (nir_scalar_is_const(sh) && nir_scalar_as_uint(sh) == 2 &&
-          ((nir_scalar_is_const(a) && nir_scalar_as_uint(a) == 0) ||
-           (nir_scalar_is_const(b) && nir_scalar_as_uint(b) == 0))) {
-         *elem_out = nir_scalar_chase_movs(c);
-         return true;
-      }
-   }
-   return false;
-}
-
-static bool
 block_inside_loop(const nir_block *block, const nir_loop *target)
 {
    for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {

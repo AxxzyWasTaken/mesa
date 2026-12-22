@@ -27,10 +27,15 @@
  *
  * This maps NaN -> 0.0 while preserving every finite and +-Inf coordinate
  * bit-for-bit (preserving REPEAT, MIRRORED_REPEAT, CLAMP_TO_EDGE on +-Inf,
- * and negative coordinates). A lightweight per-function (NaN, +Inf, -Inf)
- * dataflow pass skips standard interpolated-UV / UBO / fsat / clamped
- * coordinates so normal 2D and finite-clamped 3D LUT lookups incur zero extra
- * instructions while still sanitizing unclamped or Inf-to-NaN chains.
+ * and negative coordinates).
+ *
+ * A per-function (NaN, +Inf, -Inf) dataflow analysis skips coordinates that
+ * cannot be NaN: interpolated UVs, uniforms, fsat and clamps. It tracks every
+ * vector component on its own, through ALU instructions and phis, so a finite
+ * component is not checked because another one of its vector may be NaN.
+ *
+ * Inputs and uniforms are assumed to hold finite values, and arithmetic on
+ * finite values is assumed not to overflow.
  */
 
 enum {
@@ -50,59 +55,66 @@ float_nf_state(double v)
    return 0;
 }
 
+/* What each component of each SSA def may hold. */
+struct nf_state {
+   uint8_t *comp;   /* NF_* bits, for all components of all defs */
+   uint32_t *first; /* def index -> its first component in comp */
+};
+
+static uint8_t *
+def_nf_state(const struct nf_state *state, const nir_def *def)
+{
+   return &state->comp[state->first[def->index]];
+}
+
 static uint8_t
-load_const_nf_state(const nir_load_const_instr *lc)
+src_nf_state(const nir_src *src, unsigned comp, const struct nf_state *state)
+{
+   return def_nf_state(state, src->ssa)[comp];
+}
+
+static uint8_t
+load_const_nf_state(const nir_load_const_instr *lc, unsigned comp)
 {
    if (lc->def.bit_size != 16 && lc->def.bit_size != 32 &&
        lc->def.bit_size != 64)
       return 0;
 
+   return float_nf_state(
+      nir_const_value_as_float(lc->value[comp], lc->def.bit_size));
+}
+
+/* The state of the source components that component comp of the result reads:
+ * one for a per-component source, all of them for a sized one (fdot). */
+static uint8_t
+alu_src_nf_state(const nir_alu_instr *alu, unsigned src, unsigned comp,
+                 const struct nf_state *state)
+{
+   const uint8_t *def = def_nf_state(state, alu->src[src].src.ssa);
+   const unsigned size = nir_op_infos[alu->op].input_sizes[src];
+   if (size == 0)
+      return def[alu->src[src].swizzle[comp]];
+
    uint8_t s = 0;
-   for (unsigned i = 0; i < lc->def.num_components; i++)
-      s |= float_nf_state(nir_const_value_as_float(lc->value[i], lc->def.bit_size));
+   for (unsigned c = 0; c < size; c++)
+      s |= def[alu->src[src].swizzle[c]];
    return s;
 }
 
 static uint8_t
-scalar_nf_state(nir_def *def, unsigned comp, const uint8_t *state)
+alu_srcs_nf_union(const nir_alu_instr *alu, unsigned comp,
+                  const struct nf_state *state, unsigned first_src)
 {
-   nir_scalar s = nir_scalar_resolved(def, comp);
-   if (nir_def_instr(s.def)->type == nir_instr_type_load_const) {
-      if (s.def->bit_size != 16 && s.def->bit_size != 32 &&
-          s.def->bit_size != 64)
-         return 0;
-      return float_nf_state(nir_scalar_as_float(s));
-   }
-   return state[s.def->index];
-}
-
-static uint8_t
-alu_src_nf_state(const nir_alu_instr *alu, unsigned src_idx,
-                 const uint8_t *state)
-{
-   const unsigned comps = nir_ssa_alu_instr_src_components(alu, src_idx);
    uint8_t s = 0;
-   for (unsigned c = 0; c < comps; c++) {
-      s |= scalar_nf_state(alu->src[src_idx].src.ssa,
-                           alu->src[src_idx].swizzle[c], state);
-   }
-   return s;
-}
-
-static uint8_t
-alu_srcs_nf_union(const nir_alu_instr *alu, const uint8_t *state,
-                  unsigned first_src)
-{
-   const nir_op_info *info = &nir_op_infos[alu->op];
-   uint8_t s = 0;
-   for (unsigned i = first_src; i < info->num_inputs; i++)
-      s |= alu_src_nf_state(alu, i, state);
+   for (unsigned i = first_src; i < nir_op_infos[alu->op].num_inputs; i++)
+      s |= alu_src_nf_state(alu, i, comp, state);
    return s;
 }
 
 /* NIR fmin/fmax lower to IEEE minNum/maxNum on AGX: if either operand is
  * non-NaN, the result is never NaN, and clamping both sides with finite
- * bounds eliminates both NaN and +-Inf. */
+ * bounds eliminates both NaN and +-Inf. NIR only promises that for an
+ * instruction with nir_fp_preserve_nan, see preserve_clamped_nan(). */
 static uint8_t
 fmax_nf_state(uint8_t a, uint8_t b)
 {
@@ -126,8 +138,12 @@ fmin_nf_state(uint8_t a, uint8_t b)
 }
 
 static uint8_t
-alu_nf_state(const nir_alu_instr *alu, const uint8_t *state)
+alu_nf_state(const nir_alu_instr *alu, unsigned comp,
+             const struct nf_state *state)
 {
+   if (nir_op_is_vec(alu->op))
+      return src_nf_state(&alu->src[comp].src, alu->src[comp].swizzle[0], state);
+
    switch (alu->op) {
    /* Always produces a finite float (on AGX, fsat(NaN) == 0.0 and
     * fsat(+-Inf) == 0.0 / 1.0). */
@@ -176,24 +192,24 @@ alu_nf_state(const nir_alu_instr *alu, const uint8_t *state)
 
    case nir_op_fmax:
    case nir_op_fmax_agx:
-      return fmax_nf_state(alu_src_nf_state(alu, 0, state),
-                           alu_src_nf_state(alu, 1, state));
+      return fmax_nf_state(alu_src_nf_state(alu, 0, comp, state),
+                           alu_src_nf_state(alu, 1, comp, state));
 
    case nir_op_fmin:
    case nir_op_fmin_agx:
-      return fmin_nf_state(alu_src_nf_state(alu, 0, state),
-                           alu_src_nf_state(alu, 1, state));
+      return fmin_nf_state(alu_src_nf_state(alu, 0, comp, state),
+                           alu_src_nf_state(alu, 1, comp, state));
 
    case nir_op_fclamp_pos:
-      return fmax_nf_state(alu_src_nf_state(alu, 0, state), 0);
+      return fmax_nf_state(alu_src_nf_state(alu, 0, comp, state), 0);
 
    case nir_op_fabs: {
-      const uint8_t s = alu_src_nf_state(alu, 0, state);
+      const uint8_t s = alu_src_nf_state(alu, 0, comp, state);
       return (s & NF_NAN) | ((s & (NF_POS_INF | NF_NEG_INF)) ? NF_POS_INF : 0);
    }
 
    case nir_op_fneg: {
-      const uint8_t s = alu_src_nf_state(alu, 0, state);
+      const uint8_t s = alu_src_nf_state(alu, 0, comp, state);
       return (s & NF_NAN) | ((s & NF_POS_INF) ? NF_NEG_INF : 0) |
              ((s & NF_NEG_INF) ? NF_POS_INF : 0);
    }
@@ -203,16 +219,10 @@ alu_nf_state(const nir_alu_instr *alu, const uint8_t *state)
    case nir_op_fcsel:
    case nir_op_fcsel_gt:
    case nir_op_fcsel_ge:
-      return alu_srcs_nf_union(alu, state, 1);
+      return alu_srcs_nf_union(alu, comp, state, 1);
 
    /* Component-wise passthrough / rounding preserves exact non-finite kinds. */
    case nir_op_mov:
-   case nir_op_vec2:
-   case nir_op_vec3:
-   case nir_op_vec4:
-   case nir_op_vec5:
-   case nir_op_vec8:
-   case nir_op_vec16:
    case nir_op_ffloor:
    case nir_op_fceil:
    case nir_op_ftrunc:
@@ -222,7 +232,7 @@ alu_nf_state(const nir_alu_instr *alu, const uint8_t *state)
    case nir_op_f2f16_rtz:
    case nir_op_f2f32:
    case nir_op_f2f64:
-      return alu_srcs_nf_union(alu, state, 0);
+      return alu_srcs_nf_union(alu, comp, state, 0);
 
    /* Arithmetic stays finite on finite inputs (normal UV scale/bias math),
     * but any +-Inf input can produce NaN (Inf - Inf, 0 * Inf, ffract(Inf)). */
@@ -242,7 +252,7 @@ alu_nf_state(const nir_alu_instr *alu, const uint8_t *state)
    case nir_op_fdot2_replicated:
    case nir_op_fdot3_replicated:
    case nir_op_fdot4_replicated:
-      return alu_srcs_nf_union(alu, state, 0) ? NF_ALL : 0;
+      return alu_srcs_nf_union(alu, comp, state, 0) ? NF_ALL : 0;
 
    default:
       /* Bitcasts, unpacks, and other integer-to-bit ops may produce arbitrary
@@ -252,7 +262,8 @@ alu_nf_state(const nir_alu_instr *alu, const uint8_t *state)
 }
 
 static uint8_t
-intrinsic_nf_state(const nir_intrinsic_instr *intr, const uint8_t *state)
+intrinsic_nf_state(const nir_intrinsic_instr *intr, unsigned comp,
+                   const struct nf_state *state)
 {
    switch (intr->intrinsic) {
    /* Standard rasterizer inputs, UBO/constant/preamble loads, and system
@@ -299,7 +310,7 @@ intrinsic_nf_state(const nir_intrinsic_instr *intr, const uint8_t *state)
    case nir_intrinsic_reduce:
    case nir_intrinsic_inclusive_scan:
    case nir_intrinsic_exclusive_scan:
-      return state[intr->src[0].ssa->index] ? NF_ALL : 0;
+      return src_nf_state(&intr->src[0], comp, state) ? NF_ALL : 0;
 
    /* Pure lane moves preserve exact non-finite kinds from src[0]. */
    case nir_intrinsic_quad_broadcast:
@@ -312,7 +323,7 @@ intrinsic_nf_state(const nir_intrinsic_instr *intr, const uint8_t *state)
    case nir_intrinsic_shuffle_xor:
    case nir_intrinsic_shuffle_up:
    case nir_intrinsic_shuffle_down:
-      return state[intr->src[0].ssa->index];
+      return src_nf_state(&intr->src[0], comp, state);
 
    default:
       /* SSBO, global, shared, scratch, image, and local-pixel loads may
@@ -322,22 +333,23 @@ intrinsic_nf_state(const nir_intrinsic_instr *intr, const uint8_t *state)
 }
 
 static uint8_t
-instr_nf_state(const nir_instr *instr, const uint8_t *state)
+instr_nf_state(const nir_instr *instr, unsigned comp,
+               const struct nf_state *state)
 {
    switch (instr->type) {
    case nir_instr_type_load_const:
-      return load_const_nf_state(nir_instr_as_load_const(instr));
+      return load_const_nf_state(nir_instr_as_load_const(instr), comp);
    case nir_instr_type_alu:
-      return alu_nf_state(nir_instr_as_alu(instr), state);
+      return alu_nf_state(nir_instr_as_alu(instr), comp, state);
    case nir_instr_type_intrinsic:
-      return intrinsic_nf_state(nir_instr_as_intrinsic(instr), state);
+      return intrinsic_nf_state(nir_instr_as_intrinsic(instr), comp, state);
    case nir_instr_type_tex:
       return NF_ALL;
    case nir_instr_type_phi: {
       const nir_phi_instr *phi = nir_instr_as_phi(instr);
       uint8_t s = 0;
       nir_foreach_phi_src(src, phi)
-         s |= state[src->src.ssa->index];
+         s |= src_nf_state(&src->src, comp, state);
       return s;
    }
    case nir_instr_type_undef:
@@ -345,6 +357,38 @@ instr_nf_state(const nir_instr *instr, const uint8_t *state)
    default:
       return 0;
    }
+}
+
+/* Without nir_fp_preserve_nan the result of a clamp is undefined for a NaN
+ * operand, and nir_opt_algebraic may drop it: fmax(fsqrt(x), 0.0) becomes
+ * fsqrt(x). The analysis counts on the clamp to remove the NaN, so make it a
+ * requirement, which takes no instruction, unlike checking the coordinate. */
+static bool
+preserve_clamped_nan(nir_alu_instr *alu, const struct nf_state *state)
+{
+   switch (alu->op) {
+   case nir_op_fsat:
+   case nir_op_fclamp_pos:
+   case nir_op_fmin:
+   case nir_op_fmax:
+   case nir_op_fmin_agx:
+   case nir_op_fmax_agx:
+      break;
+   default:
+      return false;
+   }
+
+   if (nir_alu_instr_is_nan_preserve(alu))
+      return false;
+
+   for (unsigned c = 0; c < alu->def.num_components; c++) {
+      if (alu_srcs_nf_union(alu, c, state, 0) & NF_NAN) {
+         alu->fp_math_ctrl |= nir_fp_preserve_nan;
+         return true;
+      }
+   }
+
+   return false;
 }
 
 static bool
@@ -395,24 +439,45 @@ lower_impl(nir_function_impl *impl)
    if (!has_candidate_tex)
       return nir_no_progress(impl);
 
-   uint8_t *state = calloc(impl->ssa_alloc, sizeof(*state));
-   if (!state)
+   struct nf_state state = {
+      .first = malloc(impl->ssa_alloc * sizeof(*state.first)),
+   };
+   unsigned num_comps = 0;
+   if (state.first) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (def) {
+               state.first[def->index] = num_comps;
+               num_comps += def->num_components;
+            }
+         }
+      }
+      state.comp = calloc(num_comps, sizeof(*state.comp));
+   }
+   if (!state.comp) {
+      free(state.first);
       return nir_no_progress(impl);
+   }
 
+   /* States only gain bits, so this ends, loop phis included. */
    bool changed;
    do {
       changed = false;
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             nir_def *def = nir_instr_def(instr);
-            if (!def || state[def->index] == NF_ALL)
+            if (!def)
                continue;
 
-            const uint8_t next =
-               state[def->index] | instr_nf_state(instr, state);
-            if (next != state[def->index]) {
-               state[def->index] = next;
-               changed = true;
+            uint8_t *comps = def_nf_state(&state, def);
+            for (unsigned c = 0; c < def->num_components; c++) {
+               if (comps[c] == NF_ALL)
+                  continue;
+
+               const uint8_t next = comps[c] | instr_nf_state(instr, c, &state);
+               changed |= next != comps[c];
+               comps[c] = next;
             }
          }
       }
@@ -423,6 +488,13 @@ lower_impl(nir_function_impl *impl)
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr_safe(instr, block) {
+         if (instr->type == nir_instr_type_alu) {
+            /* The checks this loop inserts are never visited: they go before
+             * the current instruction. */
+            progress |= preserve_clamped_nan(nir_instr_as_alu(instr), &state);
+            continue;
+         }
+
          if (instr->type != nir_instr_type_tex)
             continue;
 
@@ -449,7 +521,7 @@ lower_impl(nir_function_impl *impl)
 
          uint32_t sanitize_mask = 0;
          for (unsigned i = 0; i < spatial_comps; i++) {
-            if (scalar_nf_state(coord, i, state) & NF_NAN)
+            if (def_nf_state(&state, coord)[i] & NF_NAN)
                sanitize_mask |= BITFIELD_BIT(i);
          }
 
@@ -472,7 +544,8 @@ lower_impl(nir_function_impl *impl)
       }
    }
 
-   free(state);
+   free(state.comp);
+   free(state.first);
 
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }

@@ -2078,6 +2078,65 @@ TEST_F(Agx3bComputeOccupancySchedule, Agx3bFlatVertexOverlapsWithinOccupancyStep
    EXPECT_EQ(run_vertex(90, &peak_hi), 1u);
 }
 
+/* A trial may add a control-flow drain outside loops for every four stack
+ * accesses it saves, and one for any smaller saving. A drain in a loop is never
+ * worth it.
+ */
+TEST_F(Agx3bComputeOccupancySchedule, SpillSavingsPayForStraightLineDrains)
+{
+   struct agx_shader_info base = {};
+   base.nr_gprs = 192;
+   base.stats.instrs = base.stats.native = 3700;
+   base.stats.spills = 20;
+   base.stats.fills = 23;
+   base.scratch_size = 80;
+
+   struct agx_shader_info cand = base;
+   cand.stats.spills = 15;
+   cand.stats.fills = 14;
+   cand.scratch_size = 60;
+   cand.stats.cf_drains = 3;
+   EXPECT_TRUE(agx_m5_sampled_sched_better(&base, &cand));
+
+   cand.stats.cf_drains = 4;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand));
+
+   cand.stats.cf_drains = 1;
+   cand.stats.loop_cf_drains = 1;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand));
+
+   cand.stats.loop_cf_drains = 0;
+   cand.stats.spills = 20;
+   cand.stats.fills = 22;
+   EXPECT_TRUE(agx_m5_sampled_sched_better(&base, &cand));
+   cand.stats.cf_drains = 2;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand));
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, SpillSavingWaitSlack)
+{
+   struct agx_shader_info base = {};
+   base.stats.spills = 21;
+   base.stats.fills = 25;
+   base.scratch_size = 80;
+
+   struct agx_shader_info cand = base;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 0u);
+
+   cand.scratch_size = 76;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 1u);
+   cand.stats.fills = 24;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 1u);
+   cand.stats.spills = cand.stats.fills = 1;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 11u);
+   cand.stats.spills = cand.stats.fills = 0;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 11u);
+
+   /* More stack accesses never buy a wait, whatever the frame size. */
+   cand.stats.fills = 47;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 0u);
+}
+
 /* AGX3B occupancy lifting steps beyond 2 tiers while each trial remains clean,
  * and allows bounded scoreboard wait-carrier slack (1 per 512 native
  * instructions, clamped to [2, 32]) only when spills, scratch, loop drains and
@@ -2299,6 +2358,57 @@ TEST_F(Agx3bComputeOccupancySchedule, PureLocalLoadBlockStaysInOccupancyStep)
          EXPECT_GT(after, 104);
       }
    }
+}
+
+/* The same block when more is live than any occupancy step holds, in a program
+ * that will spill. There is no step to stay in, but it must still schedule.
+ */
+TEST_F(Agx3bComputeOccupancySchedule, PureLocalLoadBlockPastTheFile)
+{
+   struct agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, 64);
+   agx_context *ctx = b->shader;
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *body = agx_test_block(ctx);
+   body->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, body);
+   agx_block_add_successor(body, body);
+   agx_block_add_successor(body, exit);
+
+   b->cursor = agx_after_block(entry);
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 160; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   b->cursor = agx_after_block(body);
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_local_load_to(b, v, agx_immediate(i * 16), agx_immediate(0),
+                        AGX_FORMAT_I32, 0xf);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+   agx_jmp_exec_any(b, body);
+
+   b->cursor = agx_after_block(exit);
+   agx_index out = acc;
+   for (agx_index v : held)
+      out = agx_fadd(b, out, v);
+   agx_unit_test(b, out);
+   agx_stop(b);
+
+   const int before = block_peak_halves(ctx, body);
+   ASSERT_GT(before, (int)agx_max_registers_for_occupancy(1));
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after scheduling past the file");
 }
 
 /* A single tap plus a buffer read misses both multi-read thresholds.

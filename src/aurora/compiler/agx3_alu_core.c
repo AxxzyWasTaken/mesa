@@ -1063,26 +1063,20 @@ agx3_alu_float_reg(enum agx_isa_encoding enc, enum agx3_alu_op op,
          ov[n++] = (struct agx3_field_kv){f->wait[i], 1};
 
    if (enc == AGX_ISA_ENCODING_AGX3C) {
-      static const uint8_t add_eps[] = {0, 1, 2, 3};
-      static const uint8_t mul_eps[] = {0, 1, 2, 4, 5, 3};
-      static const uint8_t fma_eps[] = {0, 1, 2, 3, 4, 5, 6, 7};
-      const uint8_t *eps = op == AGX3_ALU_FMA ? fma_eps
-                           : op == AGX3_ALU_FMUL ? mul_eps : add_eps;
-      const unsigned count_eps = op == AGX3_ALU_FMA ? 8
-                                 : op == AGX3_ALU_FMUL ? 6 : 4;
-      for (unsigned i = 0; i < count_eps; ++i)
-         if (agx3_bind_compose(enc, f->mnemonic, eps[i], base, nb, ov, n,
-                               out, len))
-            return true;
-      return false;
+      /* FMUL tries its longest encoding, point 3, last. */
+      const bool mul = op == AGX3_ALU_FMUL;
+      const unsigned last = op == AGX3_ALU_FMA ? 7 : mul ? 5 : 3;
+      return agx3_bind_compose_ep_range(enc, f->mnemonic, 0, last,
+                                        mul ? 3 : -1, 0, false, base, nb, ov,
+                                        n, out, len) ||
+             (mul && agx3_bind_compose(enc, f->mnemonic, 3, base, nb, ov, n,
+                                       out, len));
    }
 
    const unsigned first = op == AGX3_ALU_FMA ? 2 : 0;
    const unsigned last = op == AGX3_ALU_FMA ? 3 : 1;
-   for (unsigned ep = first; ep <= last; ++ep)
-      if (agx3_bind_compose(enc, f->mnemonic, ep, base, nb, ov, n, out, len))
-         return true;
-   return false;
+   return agx3_bind_compose_ep_range(enc, f->mnemonic, first, last, -1, 0,
+                                     false, base, nb, ov, n, out, len);
 }
 
 bool
@@ -6987,22 +6981,9 @@ agx3_alu_fcmp_select32_gpu1(const struct agx3_fsel32_gpu1_desc *d,
                       src[0] == src[2] && src[1] == src[3] &&
                       (d->condition == 1 || d->condition == 2);
    if (uniforms || clamp) {
-      uint8_t best[AGX3_ALU_MAX_LENGTH], best_len = 0;
-      for (unsigned ep = 0; ep < 8; ++ep) {
-         uint8_t bytes[AGX3_ALU_MAX_LENGTH], size;
-         if (agx3_bind_compose(AGX_ISA_ENCODING_AGX3C,
-                               fself ? AGX3_MN_fself32 : AGX3_MN_fseli32, ep,
-                               base, 12, fields, n, bytes, &size) &&
-             (!best_len || size < best_len)) {
-            memcpy(best, bytes, size);
-            best_len = size;
-         }
-      }
-      if (!best_len)
-         return false;
-      memcpy(out, best, best_len);
-      *len = best_len;
-      return true;
+      return agx3_bind_compose_shortest(
+         AGX_ISA_ENCODING_AGX3C, fself ? AGX3_MN_fself32 : AGX3_MN_fseli32, 0,
+         7, base, 12, fields, n, out, len);
    }
    return agx3_bind_compose(AGX_ISA_ENCODING_AGX3C,
                             fself ? AGX3_MN_fself32 : AGX3_MN_fseli32, 4, base, 12,
@@ -7273,11 +7254,9 @@ agx3_alu_fcmp_select16_gpu1(const struct agx3_fsel32_gpu1_desc *d,
    }
    for (unsigned i = 0; i < 8; ++i)
       fields[n++] = (struct agx3_field_kv){78 + i, !!(d->wait_mask & (1u << i))};
-   for (unsigned ep = 0; ep < 16; ++ep)
-      if (agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, AGX3_MN_fseli16, ep, base,
-                             sizeof(base) / sizeof(base[0]), fields, n, out, len))
-         return true;
-   return false;
+   return agx3_bind_compose_ep_range(
+      AGX_ISA_ENCODING_AGX3C, AGX3_MN_fseli16, 0, 15, -1, 0, false, base,
+      sizeof(base) / sizeof(base[0]), fields, n, out, len);
 }
 
 bool

@@ -13,6 +13,8 @@
  * corpus, so the second runs on a memo full of colliding entries. Each result
  * is compared with agx3_compose()/agx3_compose_apple_order() on the same
  * vector, and an encoding-point composition with the instruction's own bytes.
+ * The vectors of agx3c are also composed at each choice of encoding points the
+ * encoders make, on the tables of agx3c and agx3b.
  * A last one composes a different mnemonic from a remembered field vector, so
  * a memo that did not key on the mnemonic fails.
  */
@@ -27,6 +29,7 @@
 
 #include "agx3_binder.h"
 #include "agx3_compose/agx3_decode.h"
+#include "agx3_isel_core.h"
 #include "aurora/isa/disasm.h"
 
 static unsigned long checks, failures;
@@ -52,6 +55,117 @@ bind_compare(enum agx_isa_encoding enc, enum agx3_mnemonic mnemonic, int ep,
       fail("binder refused", name, at, mnemonic);
    else if (len != ref_len || memcmp(out, ref, len))
       fail("binder differs from the table walk", name, at, mnemonic);
+}
+
+struct composed {
+   uint8_t bytes[2 * AGX3_MAX_WORDS];
+   uint8_t len; /* 0 if nothing takes the fields */
+};
+
+/* Walk the table at each encoding point from first_ep to last_ep but skip_ep,
+ * for the first or the shortest form below max_length (0: any) that takes the
+ * fields. */
+static struct composed
+walk_points(const agx3_table *t, enum agx3_mnemonic mnemonic,
+            const uint64_t fields[AGX3_MAX_FIELDS], unsigned first_ep,
+            unsigned last_ep, int skip_ep, unsigned max_length, bool shortest)
+{
+   struct composed found = {.len = 0};
+   for (unsigned ep = first_ep; ep <= last_ep; ++ep) {
+      const int32_t form = agx3_form_index(t, mnemonic, (uint8_t)ep);
+      if ((int)ep == skip_ep || form < 0)
+         continue;
+      const uint8_t size = t->forms[form].size;
+      uint8_t ref[2 * AGX3_MAX_WORDS];
+      if ((max_length && size >= max_length) ||
+          (found.len && size >= found.len) ||
+          !agx3_compose(t, form, fields, ref))
+         continue;
+      memcpy(found.bytes, ref, size);
+      found.len = size;
+      if (!shortest)
+         break;
+   }
+   return found;
+}
+
+static bool
+same(const struct composed *a, const struct composed *b)
+{
+   return a->len == b->len && !memcmp(a->bytes, b->bytes, a->len);
+}
+
+/* How often each way to pick an encoding point picked another one than the
+ * first that takes the fields */
+static unsigned long picked_shorter, picked_capped, picked_point3_last;
+
+/* Compose one field vector in each way the encoders pick between encoding
+ * points, and compare with walking the table at each point. */
+static void
+bind_compare_points(enum agx_isa_encoding enc, enum agx3_mnemonic mnemonic,
+                    const uint64_t fields[AGX3_MAX_FIELDS],
+                    const struct agx3_field_kv *kv, unsigned n,
+                    const char *name, size_t at)
+{
+   const agx3_table *t =
+      enc == AGX_ISA_ENCODING_AGX3B ? &agx3b_table : &agx3c_table;
+   struct composed out = {.len = 0};
+
+   const struct composed first =
+      walk_points(t, mnemonic, fields, 0, 35, -1, 0, false);
+   checks++;
+   if (agx3_bind_compose_ep_range(enc, mnemonic, 0, 35, -1, 0, false, kv, n,
+                                  NULL, 0, out.bytes, &out.len) !=
+          (first.len != 0) ||
+       !same(&out, &first))
+      fail("first encoding differs from the table walk", name, at, mnemonic);
+
+   const struct composed shortest =
+      walk_points(t, mnemonic, fields, 0, 35, -1, 0, true);
+   out.len = 0;
+   checks++;
+   if (agx3_bind_compose_shortest(enc, mnemonic, 0, 35, kv, n, NULL, 0,
+                                  out.bytes, &out.len) !=
+          (shortest.len != 0) ||
+       !same(&out, &shortest))
+      fail("shortest encoding differs from the table walk", name, at,
+           mnemonic);
+   picked_shorter += !same(&shortest, &first);
+
+   /* The integer selects take nothing longer than their buffer. */
+   const unsigned max_length = AGX3_ISEL_MAX_LENGTH + 1;
+   const struct composed capped =
+      walk_points(t, mnemonic, fields, 0, 35, -1, max_length, false);
+   out.len = 0;
+   checks++;
+   if (agx3_bind_compose_ep_range(enc, mnemonic, 0, 35, -1, max_length, false,
+                                  kv, n, NULL, 0, out.bytes, &out.len) !=
+          (capped.len != 0) ||
+       !same(&out, &capped))
+      fail("first encoding below a length differs from the table walk", name,
+           at, mnemonic);
+   picked_capped += !same(&capped, &first);
+
+   /* The float multiplies try points 0 to 5, point 3 last. */
+   struct composed last =
+      walk_points(t, mnemonic, fields, 0, 5, 3, 0, false);
+   if (!last.len)
+      last = walk_points(t, mnemonic, fields, 3, 3, -1, 0, false);
+   const bool bound =
+      agx3_bind_compose_ep_range(enc, mnemonic, 0, 5, 3, 0, false, kv, n, NULL,
+                                 0, out.bytes, &out.len) ||
+      agx3_bind_compose(enc, mnemonic, 3, kv, n, NULL, 0, out.bytes, &out.len);
+   if (!bound)
+      out.len = 0;
+   checks++;
+   if (!same(&out, &last))
+      fail("encoding with point 3 last differs from the table walk", name, at,
+           mnemonic);
+   if (last.len) {
+      const struct composed in_order =
+         walk_points(t, mnemonic, fields, 0, 5, -1, 0, false);
+      picked_point3_last += !same(&last, &in_order);
+   }
 }
 
 /* The first agx3c instruction of the corpus that composes in Apple's order. */
@@ -90,6 +204,12 @@ check_text(const char *name, const uint8_t *code, size_t size, bool g18g)
             else
                bind_compare(enc, mnemonic, t->forms[form].ep, kv, nkv, ref, n,
                           name, i);
+            bind_compare_points(AGX_ISA_ENCODING_AGX3C, mnemonic, fields, kv,
+                                nkv, name, i);
+            /* There are no native agx3b texts. Its table shares the mnemonics
+             * and fields, so it takes some of these vectors as well. */
+            bind_compare_points(AGX_ISA_ENCODING_AGX3B, mnemonic, fields, kv,
+                                nkv, name, i);
          }
 
          const int32_t apple = agx3_compose_apple_order(t, mnemonic, fields, ref);
@@ -283,8 +403,8 @@ check_other_mnemonic(void)
 static void
 check_out_len_aliasing(void)
 {
-   /* AGX3B is never touched by the g17g/g18g corpus above, so distinct AGX3B
-    * copy instructions start guaranteed cold in the global memo table. */
+   /* Runs before anything else, so distinct copy instructions start guaranteed
+    * cold in the global memo table. */
    const agx3_table *t = &agx3b_table;
    const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3B;
    const enum agx3_mnemonic mn = AGX3_MN_copy;
@@ -529,6 +649,8 @@ main(int argc, char **argv)
       return 1;
    }
 
+   check_out_len_aliasing();
+
    unsigned texts = 0;
    for (unsigned pass = 0; pass < 2; ++pass)
       texts = check_corpus(argv[1]);
@@ -540,9 +662,11 @@ main(int argc, char **argv)
       fprintf(stderr, "no agx3c sample for the reused name check\n");
       return 1;
    }
-   check_out_len_aliasing();
 
    printf("%u native texts, %lu compositions, %lu failures\n", texts, checks,
           failures);
+   printf("picked another encoding point than the first: %lu shorter, %lu "
+          "below a length, %lu with point 3 last\n",
+          picked_shorter, picked_capped, picked_point3_last);
    return failures ? 1 : 0;
 }

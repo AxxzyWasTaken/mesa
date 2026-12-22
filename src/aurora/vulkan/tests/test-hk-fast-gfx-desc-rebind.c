@@ -489,7 +489,7 @@ bind_initial_and_arm(struct test_fixture *f, bool use_descbuf)
       .index_buffer = gfx->index.buffer.addr,
       .index_buffer_range_B = gfx->index.buffer.range,
    };
-   hk_agx3_arm_direct_draw_fast(cmd, &f->cs, 0, draw, false, false, false,
+   hk_agx3_arm_direct_draw_fast(cmd, &f->cs, draw, false, false, false,
                                 false);
 }
 
@@ -772,40 +772,40 @@ test_declines_and_guardrails(void)
    /* Arm declines desc_rebind_ready on combined samplers, VS image reads,
     * gen1_fragment_rq, and local_read_nir. */
    fs->info.agx3_combined_sampler_valid = true;
-   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
    CHECK(fast->valid && !fast->desc_rebind_ready);
    fs->info.agx3_combined_sampler_valid = false;
 
    hw_vs->info.reads_images = true;
-   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
    CHECK(fast->valid && !fast->desc_rebind_ready);
    hw_vs->info.reads_images = false;
 
    fs->info.agx3_gen1_fragment_rq = true;
-   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
    CHECK(fast->valid && !fast->desc_rebind_ready);
    fs->info.agx3_gen1_fragment_rq = false;
 
    fs->local_read_nir = (void *)0x1;
-   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
    CHECK(fast->valid && !fast->desc_rebind_ready);
    fs->local_read_nir = NULL;
 
    /* Hoist-requested / hoisted preamble declines arming direct_draw_fast. */
    gfx->g17p_hoist_preamble_requested = true;
-   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
    CHECK(!fast->valid);
    gfx->g17p_hoist_preamble_requested = false;
 
    /* Host-evaluated fragment uniforms decline arming direct_draw_fast so push
     * constant updates always re-run the host evaluator before root upload. */
    gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 1;
-   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
    CHECK(!fast->valid);
    gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 0;
 
    /* Re-arm cleanly. */
-   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
    CHECK(fast->valid && fast->desc_rebind_ready);
 
    /* Even if already armed, a host-evaluated FS declines fast direct-draw
@@ -1293,7 +1293,7 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       .index_buffer = gfx->index.buffer.addr,
       .index_buffer_range_B = gfx->index.buffer.range,
    };
-   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, arm_draw, false, false, false,
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, arm_draw, false, false, false,
                                 false);
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
    CHECK(fast->valid && fast->desc_rebind_ready);
@@ -1394,15 +1394,18 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
     *    gfx->g17p_bind_tail_memo.raster_fragment_control when a fallible step
     *    after hk_g17p_emit_viewport_ppp_update() fails. */
    {
-      hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, arm_draw, false, false, false,
+      hk_agx3_arm_direct_draw_fast(cmd, &f.cs, arm_draw, false, false, false,
                                    false);
       CHECK(fast->valid && fast->desc_rebind_ready);
       const uint32_t saved_rc =
          gfx->g17p_bind_tail_memo.raster_fragment_control;
-      const bool saved_needs_bt = fast->needs_bind_tail_on_vdm_update;
-      const uint32_t saved_ds_off = fast->draw_state_offset;
-      fast->needs_bind_tail_on_vdm_update = true;
-      fast->draw_state_offset = 0;
+      /* A dirty vertex buffer that the descriptor rebind cannot translate
+       * makes it decline after the PPP updates were emitted. */
+      const uint32_t saved_vb_attribs = fast->vb_attribs_read;
+      const uint8_t saved_vb_slots = fast->vb_slot_count;
+      fast->vb_attribs_read = 1;
+      fast->vb_slot_count = 0;
+      gfx->dirty |= HK_DIRTY_VB;
 
       VkDescriptorSet s1a = hk_descriptor_set_to_handle(&f.set1_a);
       hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -1418,8 +1421,9 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       CHECK(f.cs.g17p_bind_tail.depth_bias_enable);
       CHECK(gfx->g17p_bind_tail_memo.raster_fragment_control == saved_rc);
 
-      fast->needs_bind_tail_on_vdm_update = saved_needs_bt;
-      fast->draw_state_offset = saved_ds_off;
+      gfx->dirty &= ~HK_DIRTY_VB;
+      fast->vb_attribs_read = saved_vb_attribs;
+      fast->vb_slot_count = saved_vb_slots;
       dyn->rs.depth_bias.enable = true;
       vk_dynamic_graphics_state_clear_dirty(dyn);
    }
@@ -1792,7 +1796,7 @@ test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier(void)
       .index_buffer = gfx->index.buffer.addr,
       .index_buffer_range_B = gfx->index.buffer.range,
    };
-   hk_agx3_arm_direct_draw_fast(cmd, &r4, 0, arm_draw, false, false, false,
+   hk_agx3_arm_direct_draw_fast(cmd, &r4, arm_draw, false, false, false,
                                 false);
    CHECK(fast->valid && fast->desc_rebind_ready);
    hk_note_pre_raster_images_ex(cmd, &r4, true);

@@ -1259,7 +1259,7 @@ TEST(G17PMod3RA, SpillStoreWarCooldownAvoidsImmediateReuseWithinHwm)
     * inside AGX3B's top occupancy tier (192 halves), leaving free
     * non-cooling 32-bit registers below the tier ceiling when STACK_STORE
     * runs. */
-   const unsigned N = 92;
+   const unsigned N = 96;
    agx_index vals[N];
    agx_index cur = agx_mov_imm(b, 32, 0x3f800000u);
    for (unsigned i = 0; i < N; ++i) {

@@ -71,6 +71,11 @@ bvh_shaders = [
     'hploc_internal_shuffle',
     [ 'HPLOC_SHUFFLE_SEARCH=1' ]
   ],
+  [
+    'hploc_internal.comp',
+    'hploc_internal_short',
+    [ 'HPLOC_SHUFFLE_SEARCH=1', 'SEARCH_RADIUS=5' ]
+  ],
 ]
 
 spirv_include_dir = dir_source_root + '/src/compiler/spirv'

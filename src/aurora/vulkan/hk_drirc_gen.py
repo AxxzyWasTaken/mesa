@@ -91,6 +91,16 @@ def declare_options():
           "are decoded from 16-bit unsigned integers via u * (2/65535) - 1, "
           "avoiding NaN from quantization overshoot on unit-length XY vectors",
           c_name="clamp_unorm16_unit_z_sqrt"),
+        B("hk_identity_depth_bounds", False,
+          "Report the depthBounds feature for applications that require it "
+          "but only use bounds covering [0, 1], which pass every sample. "
+          "Tighter bounds are not implemented: a draw that needs them fails "
+          "its command buffer",
+          c_name="identity_depth_bounds"),
+        B("hk_force_nan_preserve_min_max", False,
+          "Treat FMin/FMax/FClamp like NMin/NMax/NClamp, which return the "
+          "other operand for a NaN",
+          c_name="force_nan_preserve_min_max"),
     ]
 
     debug_options = []
@@ -99,6 +109,10 @@ def declare_options():
         drirc_gen.DrircInt("hk_submit_batch_size", 0, 0, 64,
           "Maximum GPU commands per kernel submission "
           "(0 uses the driver default)", c_name="submit_batch_size"),
+        B("hk_assume_lod_bias", False,
+          "Compile shaders for samplers with a LOD bias from the start "
+          "instead of after the application creates the first one",
+          c_name="assume_lod_bias"),
     ]
 
     drirc_gen.add_common_vk_options(debug_options, features_options, misc_options,

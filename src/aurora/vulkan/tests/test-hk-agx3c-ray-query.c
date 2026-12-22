@@ -400,6 +400,68 @@ check_disjoint_hw_traversal(const struct hk_m5_rt_hw_config *hw)
    return true;
 }
 
+/* The SCS load an address is computed from in the given block. With a needle,
+ * only that load counts. */
+static bool
+def_uses_scs_load(nir_def *def, const nir_block *block, const nir_def *needle)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      return instr->block == block && (!needle || needle == def) &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_scs_indexed_agx;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+      if (def_uses_scs_load(alu->src[i].src.ssa, block, needle))
+         return true;
+   }
+   return false;
+}
+
+/* The leaf and the instance flags must issue together. The instance pointer is
+ * therefore the first of the four SCS reads in the entry block (the scheduler
+ * keeps them in order), and no global load waits for a later SCS read. */
+static bool
+check_tri_loads_issue_together(nir_shader *nir)
+{
+   nir_block *start = nir_start_block(nir_shader_get_entrypoint(nir));
+   nir_def *first_scs = NULL;
+   unsigned scs_loads = 0;
+   nir_foreach_instr(instr, start) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_scs_indexed_agx)
+         continue;
+      if (!first_scs)
+         first_scs = &intr->def;
+      ++scs_loads;
+   }
+   CHECK(scs_loads == 4);
+
+   unsigned loads = 0, from_first = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_global)
+            continue;
+         ++loads;
+         CHECK(block != start);
+         CHECK(!def_uses_scs_load(intr->src[0].ssa, block, NULL));
+         from_first += def_uses_scs_load(intr->src[0].ssa, start, first_scs);
+      }
+   }
+   /* Four leaf quarters and the instance flags; only the flags need s6. */
+   CHECK(loads == 5);
+   CHECK(from_first == 1);
+   return true;
+}
+
 static bool
 check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
 {
@@ -407,6 +469,8 @@ check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
    nir_validate_shader(nir, name);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_dce);
+   if (!strncmp(name, "tri", 3))
+      CHECK(check_tri_loads_issue_together(nir));
    agx_preprocess_nir(nir);
 
    struct agx_shader_key key = {
@@ -4485,7 +4549,8 @@ check_instance_transform_loads(const struct hk_m5_rt_hw_config *hw)
    CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
    nir_validate_shader(b.shader, "after instance transform loads lowering");
 
-   unsigned vec4_wto_loads = 0;
+   unsigned vec4_wto_loads = 0, transform_offset_loads = 0;
+   unsigned inline_sbt_loads = 0;
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -4495,8 +4560,25 @@ check_instance_transform_loads(const struct hk_m5_rt_hw_config *hw)
              intr->def.num_components == 4 &&
              nir_intrinsic_align_mul(intr) == 16)
             vec4_wto_loads++;
+         if (intr->intrinsic != nir_intrinsic_load_global)
+            continue;
+         nir_scalar addr = nir_scalar_resolved(intr->src[0].ssa, 0);
+         if (!nir_scalar_is_alu(addr) ||
+             nir_scalar_alu_op(addr) != nir_op_iadd)
+            continue;
+         nir_scalar offset = nir_scalar_chase_alu_src(addr, 1);
+         if (!nir_scalar_is_const(offset))
+            continue;
+         transform_offset_loads += nir_scalar_as_uint(offset) == 104 &&
+                                   intr->def.num_components == 2;
+         inline_sbt_loads += nir_scalar_as_uint(offset) == 112 &&
+                             intr->def.num_components == 1;
       }
    }
+   /* The SBT word comes straight from the instance record. Only
+    * object-to-world follows the offset to the transform entry. */
+   CHECK(inline_sbt_loads == 1);
+   CHECK(transform_offset_loads == 1);
    /* 3 vec4 loads from WTO (CSE'd between object_ray_origin and direction) +
     * 1 vec4 AS root bounds load = >= 3 aligned vec4 loads. */
    CHECK(vec4_wto_loads >= 3);
