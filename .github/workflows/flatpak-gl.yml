@@ -20,6 +20,7 @@ on:
   pull_request:
     paths:
       - .github/flatpak-gl/**
+      - .github/oci-cache/**
       - .github/workflows/flatpak-gl.yml
 
 permissions:
@@ -61,7 +62,7 @@ jobs:
     name: build (${{ matrix.commit }})
     needs: plan
     if: needs.plan.outputs.payloads != '[]'
-    # The free hosted runner is enough: about 30 minutes for both runtimes.
+    # The free hosted runner is enough, with the build state of the last run.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     permissions:
@@ -81,6 +82,7 @@ jobs:
       AURORA_LIBVA_COMMIT: ${{ matrix.libva }}
       AURORA_LIBVA_SHA256: ${{ matrix.libva_sha256 }}
       IMAGE: ghcr.io/aurora-silicon/mesa-ci:flatpak-gl-${{ matrix.commit }}
+      CACHE: ghcr.io/aurora-silicon/mesa-build-cache:flatpak-gl
     steps:
       - uses: actions/checkout@v4
         with:
@@ -97,18 +99,28 @@ jobs:
             echo "$IMAGE exists"
             echo "yes=true" >> "$GITHUB_OUTPUT"
           fi
+      # Only a cache that this workflow attested on aurora-wip is used.
+      - name: Restore the build state
+        if: steps.published.outputs.yes != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          .github/oci-cache/oci-cache restore "$CACHE" "$RUNNER_TEMP/gl-work/state" \
+            --repo "$GITHUB_REPOSITORY" --workflow flatpak-gl.yml --source-ref refs/heads/aurora-wip
       - name: Build both runtime branches
         if: steps.published.outputs.yes != 'true'
         run: |
           set -euo pipefail
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          mkdir -p out
+          mkdir -p out "$RUNNER_TEMP/gl-work"
           docker run --rm --privileged -v "$PWD:/src" -w /src \
+            -v "$RUNNER_TEMP/gl-work:/var/tmp/gl-work" \
             -e AURORA_LIBVA_COMMIT -e AURORA_LIBVA_SHA256 \
             registry.fedoraproject.org/fedora:44 \
             bash .github/flatpak-gl/build-payload.sh "$COMMIT" out/flatpak-gl.tar
-          sudo chown -R "$(id -u):$(id -g)" out
+          sudo chown -R "$(id -u):$(id -g)" out "$RUNNER_TEMP/gl-work"
       - name: Attest the payload
         if: steps.published.outputs.yes != 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/aurora-wip'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -128,6 +140,33 @@ jobs:
             --tag "$IMAGE" out
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE"
+      # The payload is out by now: a cache problem can't hold it back.
+      - name: Pack the build state
+        id: pack
+        if: steps.published.outputs.yes != 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/aurora-wip'
+        continue-on-error: true
+        run: |
+          .github/oci-cache/oci-cache pack "$RUNNER_TEMP/gl-work/state" "$RUNNER_TEMP/packed"
+          test -f "$RUNNER_TEMP/packed/manifest.json"
+      - name: Attest the build state
+        id: attest-state
+        if: steps.pack.outcome == 'success'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/packed/manifest.json
+      - name: Save the build state
+        if: steps.attest-state.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          .github/oci-cache/oci-cache push "$RUNNER_TEMP/packed" "$CACHE"
+          # Keep the newest three; a running job may still read the previous one.
+          versions=orgs/aurora-silicon/packages/container/mesa-build-cache/versions
+          gh api "$versions?per_page=100" -q 'sort_by(.created_at) | reverse | .[3:][].id' |
+            while read -r id; do gh api -X DELETE "$versions/$id"; done
       - name: Keep the pull request's payload
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
