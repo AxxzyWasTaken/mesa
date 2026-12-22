@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_sampler.h"
+#include "hk_shader.h"
 
 #include <math.h>
 
@@ -447,6 +448,8 @@ hk_CreateSampler(VkDevice device,
          if ((prev & lod_bias_bit) == 0)
             hk_lod_bias_emulation_remember(pdev);
       }
+      if (lod_bias_bit)
+         hk_twin_prebuild_start(dev);
    }
 
    /* Sanity check the noborder setting. There's no way to recover from it being

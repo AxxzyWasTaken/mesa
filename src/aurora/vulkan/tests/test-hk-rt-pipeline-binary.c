@@ -163,6 +163,18 @@ __wrap_hk_compile_shader(struct hk_device *dev,
    return VK_SUCCESS;
 }
 
+static unsigned twin_builds, fail_twin;
+
+bool __wrap_hk_build_lod_bias_twin(struct hk_device *dev,
+                                   struct hk_api_shader *obj);
+
+bool
+__wrap_hk_build_lod_bias_twin(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   CHECK(obj);
+   return ++twin_builds != fail_twin;
+}
+
 void __wrap_hk_api_shader_destroy(struct vk_device *dev,
                                   struct vk_shader *shader,
                                   const VkAllocationCallbacks *alloc);
@@ -1240,9 +1252,12 @@ main(int argc, char **argv)
       mci.pStages = NULL;
       unsigned prev_b = backends, prev_t = translations;
       VkPipeline mr;
+      twin_builds = 0;
       CHECK(create(VK_NULL_HANDLE, &mci, &mr) == VK_SUCCESS);
       CHECK(backends == prev_b && translations == prev_t);
       CHECK(restored == prev_res + 2);
+      /* Both kernels are restored first, then their LOD-bias twins built. */
+      CHECK(twin_builds == 2);
       struct hk_ray_tracing_pipeline *r =
          hk_ray_tracing_pipeline_from_handle(mr);
       CHECK(r->shader == NULL && r->kernel_count == 2);
@@ -1252,6 +1267,21 @@ main(int argc, char **argv)
             p->kernels[1].raygen_handle_index);
 
       destroy(mr);
+
+      /* An application that wants no compile does not wait for one. */
+      mci.flags |= FAIL;
+      twin_builds = 0;
+      CHECK(create(VK_NULL_HANDLE, &mci, &mr) == VK_SUCCESS);
+      CHECK(twin_builds == 0);
+      destroy(mr);
+      mci.flags &= ~FAIL;
+
+      fail_twin = 2;
+      const unsigned prev_destroys = shader_destroys;
+      CHECK(create(VK_NULL_HANDLE, &mci, &mr) == VK_ERROR_OUT_OF_HOST_MEMORY);
+      CHECK(mr == VK_NULL_HANDLE && shader_destroys == prev_destroys + 2);
+      fail_twin = 0;
+
       destroy(mp);
       vk_common_DestroyPipelineBinaryKHR(device, bin, &alloc);
       vk_common_DestroyShaderModule(device, rgen_mod, NULL);

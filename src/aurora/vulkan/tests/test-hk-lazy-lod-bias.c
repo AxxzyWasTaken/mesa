@@ -6,9 +6,11 @@
  * 9-tap shadow PCF instruction-count savings, hk_CreateSampler trigger
  * behavior, commutativity with minLod and custom-border twins, binary
  * serialize/deserialize promotion and rejection, disable_lazy_lod_bias,
- * and non-Gen4 chip invariance (G16G, G17P, G17S, G18G).
+ * non-Gen4 chip invariance (G16G, G17P, G17S, G18G), and building the twins
+ * of compute shaders ahead of recording.
  */
 
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +34,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_serialize.h"
 #include "util/blob.h"
+#include "util/disk_cache.h"
 
 #define CHECK(x)                                                               \
    do {                                                                        \
@@ -51,6 +54,33 @@ static struct fake_code_bo fake_code_storage[512];
 static unsigned fake_code_next;
 static struct hk_rc_sampler fake_sampler_entry;
 
+/* While closed, stops compiles on other threads at their first upload. */
+static struct {
+   thrd_t main;
+   mtx_t lock;
+   cnd_t cond;
+   bool closed;
+   unsigned stopped;
+} gate;
+
+static void
+gate_set(bool closed)
+{
+   mtx_lock(&gate.lock);
+   gate.closed = closed;
+   cnd_broadcast(&gate.cond);
+   mtx_unlock(&gate.lock);
+}
+
+static void
+gate_wait_stopped(unsigned count)
+{
+   mtx_lock(&gate.lock);
+   while (gate.stopped != count)
+      cnd_wait(&gate.cond, &gate.lock);
+   mtx_unlock(&gate.lock);
+}
+
 static void
 free_fake_bos(void)
 {
@@ -64,14 +94,24 @@ free_fake_bos(void)
 static struct agx_bo *
 alloc_fake_bo(struct agx_device *dev, size_t size)
 {
+   mtx_lock(&gate.lock);
+   if (gate.closed && !thrd_equal(thrd_current(), gate.main)) {
+      gate.stopped++;
+      cnd_broadcast(&gate.cond);
+      while (gate.closed)
+         cnd_wait(&gate.cond, &gate.lock);
+      gate.stopped--;
+   }
    CHECK(fake_code_next < ARRAY_SIZE(fake_code_storage));
+   const unsigned index = fake_code_next++;
+   mtx_unlock(&gate.lock);
    const size_t alloc_size = size ? ALIGN_POT(size, 4096) : 4096;
-   struct fake_code_bo *slot = &fake_code_storage[fake_code_next++];
+   struct fake_code_bo *slot = &fake_code_storage[index];
    memset(slot, 0, sizeof(*slot));
    slot->data = calloc(1, alloc_size);
    CHECK(slot->data);
    slot->va.addr =
-      dev->shader_base + 0x100000 + (uint64_t)fake_code_next * 0x100000;
+      dev->shader_base + 0x100000 + (uint64_t)(index + 1) * 0x100000;
    slot->va.size_B = alloc_size;
    slot->bo.dev = dev;
    slot->bo.va = &slot->va;
@@ -920,6 +960,212 @@ test_agx3_hw_bias_chip(enum agx_chip chip)
    destroy_fake_device(instance, pdev, dev);
 }
 
+static struct hk_api_shader *
+compile_txl_compute(struct hk_device *dev,
+                    struct vk_descriptor_set_layout *const *layouts)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "txl_cs");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *var = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "tex");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+
+   nir_def *id = nir_u2f32(&b, nir_load_global_invocation_id(&b, 32));
+   nir_deref_instr *deref = nir_build_deref_var(&b, var);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->op = nir_texop_txl;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_channels(&b, id, 0x3));
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, id, 2));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x10000));
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_COMPUTE,
+      .nir = b.shader,
+      .robustness = &dev->vk.robustness_state,
+      .set_layout_count = 1,
+      .set_layouts = layouts,
+   };
+   struct vk_shader *vk_shader = NULL;
+   CHECK(hk_device_shader_ops.compile(
+            &dev->vk, 1, &info, NULL, &dev->vk.enabled_features,
+            &dev->vk.alloc, &vk_shader) == VK_SUCCESS);
+   return container_of(vk_shader, struct hk_api_shader, vk);
+}
+
+static void
+drain_prebuilds(struct hk_device *dev)
+{
+   util_queue_finish(&dev->twin_prebuild.feeder);
+   util_queue_finish(&dev->rt_compile_queue);
+}
+
+/* The twin exists already: asking for it compiles nothing. */
+static void
+check_prebuilt(struct hk_device *dev, struct hk_api_shader *shader)
+{
+   CHECK(!shader->twin_prebuild);
+   const unsigned uploads = fake_code_next;
+   struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
+   CHECK(twin && twin != shader && twin->lod_bias_emulating);
+   CHECK(fake_code_next == uploads);
+}
+
+static int
+remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+   return remove(path);
+}
+
+static void
+test_twin_prebuild(enum agx_chip chip)
+{
+   struct hk_instance *instance = NULL;
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = NULL;
+   init_fake_device(chip, &instance, &pdev, &dev);
+   glsl_type_singleton_init_or_ref();
+   struct hk_descriptor_set_layout *layout = create_sampled_layout(pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   /* Two builds run, a third is in the queue and the feeder holds a fourth. */
+   CHECK(util_queue_init(&dev->rt_compile_queue, "test", 1, 2, 0, dev));
+   dev->rt_compile_queue_ok = true;
+   hk_twin_prebuild_init(dev);
+   CHECK(dev->twin_prebuild.ok);
+
+   /* Small shaders keep building their twins on first use. */
+   struct hk_api_shader *small = compile_txl_compute(dev, layouts);
+   CHECK(small->lod_bias_source && !small->twin_prebuild);
+   destroy_shader(dev, small);
+   dev->twin_prebuild.min_code_B = 0;
+
+   /* Without a biased sampler nothing is built. */
+   struct hk_api_shader *s[5];
+   for (unsigned i = 0; i < ARRAY_SIZE(s); ++i) {
+      s[i] = compile_txl_compute(dev, layouts);
+      CHECK(s[i]->lod_bias_source && s[i]->twin_prebuild);
+   }
+   unsigned uploads = fake_code_next;
+   drain_prebuilds(dev);
+   CHECK(fake_code_next == uploads && s[0]->twin_prebuild);
+   destroy_shader(dev, s[4]);
+
+   /* The first one starts the builds and does not wait for them. */
+   gate_set(true);
+   VkSampler sampler = VK_NULL_HANDLE;
+   const VkSamplerCreateInfo bias_info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .mipLodBias = -0.5f,
+   };
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &bias_info, NULL,
+                          &sampler) == VK_SUCCESS);
+   gate_wait_stopped(2);
+
+   /* Destroy a shader whose build runs and one whose build is queued. */
+   destroy_shader(dev, s[1]);
+   CHECK(s[1]->twin_prebuild);
+   destroy_shader(dev, s[3]);
+   gate_set(false);
+   drain_prebuilds(dev);
+   check_prebuilt(dev, s[0]);
+   check_prebuilt(dev, s[2]);
+
+   /* From now on shaders compile biased. */
+   struct hk_api_shader *biased = compile_txl_compute(dev, layouts);
+   CHECK(biased->lod_bias_emulating && !biased->twin_prebuild);
+   destroy_shader(dev, biased);
+
+   /* Loading an unbiased binary leaves the compile to the workers, or to the
+    * thread that needs the twin first. */
+   gate_set(true);
+   struct hk_api_shader *loaded[4];
+   uploads = fake_code_next;
+   for (unsigned i = 0; i < ARRAY_SIZE(loaded); ++i) {
+      CHECK(roundtrip_shader(dev, s[0], &loaded[i]) == VK_SUCCESS);
+      CHECK(loaded[i]->lod_bias_source && !loaded[i]->lod_bias_emulating &&
+            loaded[i]->twin_prebuild);
+   }
+   gate_wait_stopped(2);
+   CHECK(hk_build_lod_bias_twin(dev, loaded[3]));
+   gate_set(false);
+   drain_prebuilds(dev);
+   for (unsigned i = 0; i < ARRAY_SIZE(loaded); ++i) {
+      check_prebuilt(dev, loaded[i]);
+      destroy_shader(dev, loaded[i]);
+   }
+
+   /* Small ones are still promoted while loading. */
+   dev->twin_prebuild.min_code_B = UINT32_MAX;
+   CHECK(roundtrip_shader(dev, s[0], &small) == VK_SUCCESS);
+   CHECK(small->lod_bias_emulating && !small->twin_prebuild);
+   destroy_shader(dev, small);
+   dev->twin_prebuild.min_code_B = 0;
+
+   /* So are those whose twin an earlier build left in the disk cache. */
+   char dir[] = "/tmp/hk-twin-prebuild-XXXXXX";
+   CHECK(mkdtemp(dir));
+   setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+   pdev->vk.disk_cache = disk_cache_create("hk-twins", "test", 0);
+   if (pdev->vk.disk_cache) {
+      struct hk_api_shader *miss = NULL, *hit = NULL;
+      CHECK(roundtrip_shader(dev, s[0], &miss) == VK_SUCCESS);
+      CHECK(!miss->lod_bias_emulating);
+      drain_prebuilds(dev);
+      check_prebuilt(dev, miss);
+      disk_cache_wait_for_idle(pdev->vk.disk_cache);
+      CHECK(roundtrip_shader(dev, s[0], &hit) == VK_SUCCESS);
+      CHECK(hit->lod_bias_emulating && !hit->twin_prebuild);
+      destroy_shader(dev, miss);
+      destroy_shader(dev, hit);
+      disk_cache_destroy(pdev->vk.disk_cache);
+      pdev->vk.disk_cache = NULL;
+   }
+   nftw(dir, remove_entry, 8, FTW_DEPTH | FTW_PHYS);
+
+   /* Device teardown drops builds that did not start. Shaders in all states
+    * may be destroyed after it. */
+   gate_set(true);
+   for (unsigned i = 0; i < ARRAY_SIZE(loaded); ++i)
+      CHECK(roundtrip_shader(dev, s[0], &loaded[i]) == VK_SUCCESS);
+   gate_wait_stopped(2);
+   p_atomic_set(&pdev->lod_bias_emulation, 0);
+   struct hk_api_shader *waiting = compile_txl_compute(dev, layouts);
+   CHECK(waiting->twin_prebuild);
+   gate_set(false);
+   hk_twin_prebuild_finish(dev);
+   CHECK(!dev->twin_prebuild.ok);
+   util_queue_destroy(&dev->rt_compile_queue);
+   for (unsigned i = 0; i < ARRAY_SIZE(loaded); ++i) {
+      CHECK(!loaded[i]->twin_prebuild);
+      destroy_shader(dev, loaded[i]);
+   }
+   destroy_shader(dev, waiting);
+
+   hk_DestroySampler(hk_device_to_handle(dev), sampler, NULL);
+   destroy_shader(dev, s[2]);
+   destroy_shader(dev, s[0]);
+   glsl_type_singleton_decref();
+   free(layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
 static nir_shader *
 build_2d_sampled_gs(void)
 {
@@ -1491,6 +1737,10 @@ test_post_desc_lod_bias_bcsel_and_g15_lod(void)
 int
 main(void)
 {
+   gate.main = thrd_current();
+   mtx_init(&gate.lock, mtx_plain);
+   cnd_init(&gate.cond);
+
    test_post_desc_lod_bias_bcsel_and_g15_lod();
 
    /* Verify post-desc AGX3 hw-bias bcsel emits exactly 2 global loads (bias +
@@ -1547,6 +1797,8 @@ main(void)
    test_agx3_hw_bias_chip(AGX_CHIP_G17P);
    test_agx3_hw_bias_chip(AGX_CHIP_G17S);
    test_agx3_hw_bias_chip(AGX_CHIP_G18G);
+   test_twin_prebuild(AGX_CHIP_G17P);
+   test_twin_prebuild(AGX_CHIP_G17S);
 
    printf("PASS hk_lazy_lod_bias_test\n");
    return 0;

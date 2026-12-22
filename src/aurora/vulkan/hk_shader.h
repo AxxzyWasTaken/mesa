@@ -1009,6 +1009,9 @@ struct hk_api_shader {
     * (hk_lod_bias_twin). */
    struct hk_border_source *lod_bias_source;
 
+   /* This shader's entry in hk_device::twin_prebuild, under its lock. */
+   struct hk_twin_prebuild *twin_prebuild;
+
    /* Compiled with software LOD-bias lowering that a device without a
     * matching biased sampler would have left out (serialized; refused there
     * so a cache never hands out a biased binary unneeded). */
@@ -1289,6 +1292,22 @@ struct hk_api_shader *hk_sparse_bda_twin(struct hk_device *dev,
  * exists. Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_lod_bias_twin(struct hk_device *dev,
                                        struct hk_api_shader *obj);
+
+/* Build now the LOD-bias twin that dispatching a compute shader would build
+ * while recording. False if a twin it needs cannot be built. */
+bool hk_build_lod_bias_twin(struct hk_device *dev, struct hk_api_shader *obj);
+
+/* The LOD-bias twin of a ray tracing kernel or a large ray-query shader takes
+ * up to minutes to compile, and recording needs them one after another. So
+ * once a biased sampler exists, build those of every live large compute shader
+ * on dev->rt_compile_queue. Recording waits only for a twin whose build is
+ * running and builds one that has not started itself. */
+#define HK_TWIN_PREBUILD_MIN_CODE_B (128u * 1024u)
+
+void hk_twin_prebuild_init(struct hk_device *dev);
+void hk_twin_prebuild_finish(struct hk_device *dev);
+/* Call after setting a bit of hk_physical_device::lod_bias_emulation. */
+void hk_twin_prebuild_start(struct hk_device *dev);
 
 /* The long-texel-buffer twin of an AGX3 shader with a long_texel source,
  * built on first use once a > 2^28-element texel buffer view exists.
