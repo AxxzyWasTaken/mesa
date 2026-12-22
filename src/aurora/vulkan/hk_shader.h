@@ -1090,8 +1090,8 @@ struct hk_api_shader {
    struct hk_tensor_op_info tensor_op_info;
 
    /* Background Tier 1 re-optimization state for shaders initially compiled in
-    * Tier 0 fast-compile mode (HK_TIER0_REOPT). tier1_twin is published via
-    * __ATOMIC_RELEASE once the optimized Tier 1 binary is ready; tier0_origin
+    * Tier 0 fast-compile mode. tier1_twin is published via __ATOMIC_RELEASE
+    * once the optimized Tier 1 binary is ready; tier0_origin
     * points back from the Tier 1 twin to its owning Tier 0 shader so lazy
     * emulation-twin checks still fire if device state changes later.
     * tier1_source is what the twin is compiled from, until it is published. */

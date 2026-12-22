@@ -2,7 +2,7 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * Host tests for cross-chip HK_TIER0_REOPT eligibility and fast_compile
+ * Host tests for cross-chip Tier 0 eligibility and fast_compile
  * backend compilation across AGX2 (G13/G14), AGX3B (G15/G16/G17P), AGX3C
  * (M5), and AGX3D (G18G).
  */
@@ -46,7 +46,6 @@ test_tier0_reopt_policy(void)
       "Fossilize-Replay",
    };
 
-   unsetenv("HK_TIER0_REOPT");
    CHECK(hk_device_tier0_reopt_requested(&game, "game.exe"));
    CHECK(hk_device_tier0_reopt_requested(&unnamed, NULL));
    CHECK(hk_device_tier0_reopt_requested(&game, "fossilize-replay-helper"));
@@ -58,14 +57,6 @@ test_tier0_reopt_policy(void)
       CHECK(!hk_device_tier0_reopt_requested(&app, NULL));
       CHECK(!hk_device_tier0_reopt_requested(&engine, "wrapper"));
    }
-
-   setenv("HK_TIER0_REOPT", "1", 1);
-   CHECK(hk_device_tier0_reopt_requested(&game, "fossilize_replay"));
-   CHECK(hk_device_tier0_reopt_requested(&game, "game.exe"));
-   setenv("HK_TIER0_REOPT", "0", 1);
-   CHECK(!hk_device_tier0_reopt_requested(&game, "fossilize_replay"));
-   CHECK(!hk_device_tier0_reopt_requested(&game, "game.exe"));
-   unsetenv("HK_TIER0_REOPT");
 }
 
 static void
