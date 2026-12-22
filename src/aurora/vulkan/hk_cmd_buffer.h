@@ -2204,6 +2204,10 @@ struct hk_graphics_state {
    uint32_t linked_dirty;
    struct hk_linked_shader *linked[MESA_SHADER_STAGES];
 
+   /* The uniform block of the last vertex [0] and fragment [1] program with
+    * Gen1 native ray queries (hk_g17p_graphics_uniform_ranges()). */
+   struct agx3_ioto_uniform_range gen1_rq_range[2];
+
    /* Effective AGX_PASS_TYPE_* selected for the active draw (hk_partial_mrt_hsr). */
    uint8_t effective_fragment_pass_type;
 
@@ -5920,6 +5924,10 @@ struct hk_lazy_twin_site {
    const void *root_cpu;
    uint32_t root_size;
 
+   /* The uniform block that recording uploaded for a graphics program with
+    * Gen1 native ray queries. The twin's program loads the same one. */
+   struct agx3_ioto_uniform_range rq_range;
+
    union {
       struct {
          uint64_t texture_pointers;
@@ -6090,6 +6098,10 @@ bool hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
                                    struct hk_api_shader *vs_twin,
                                    struct hk_api_shader *fs_twin,
                                    struct hk_lazy_twin_staged_patch *out);
+bool hk_fill_fast_link_key_fs(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
+                              struct hk_shader *hw_vs,
+                              struct hk_fast_link_key_fs *key,
+                              bool report_errors);
 bool hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
                                       struct hk_lazy_twin_patch_alloc *alloc,
                                       const struct hk_lazy_twin_site *site,
@@ -6102,6 +6114,10 @@ void hk_m5_note_render_stage_resource(const struct hk_device *dev,
                                       struct hk_cs *cs, bool fragment,
                                       uint32_t primary_B,
                                       uint32_t secondary_B);
+void hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                   enum hk_lazy_twin_site_kind kind,
+                                   void *record,
+                                   const struct hk_g17p_vdm_update_key *key);
 void hk_cmd_note_fs_lazy_twin_site(
    struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    enum hk_lazy_twin_site_kind kind, void *record,
