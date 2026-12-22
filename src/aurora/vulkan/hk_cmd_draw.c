@@ -11540,10 +11540,19 @@ hk_m5_mesh_per_vertex_active(const struct hk_cmd_buffer *cmd)
    return true;
 }
 
+/* A G17P mesh shader with ray queries has no other program to draw with. */
+static inline bool
+hk_mesh_rays_in_compute(const struct hk_cmd_buffer *cmd)
+{
+   struct hk_api_shader *mesh = cmd->state.gfx.shaders[MESA_SHADER_MESH];
+   return mesh && hk_main_mesh_variant(mesh)->info.mesh.rays_in_compute;
+}
+
 static inline bool
 hk_mesh_sw_active(const struct hk_cmd_buffer *cmd)
 {
-   return hk_conservative_rast_mesh_active(cmd) ||
+   return hk_mesh_rays_in_compute(cmd) ||
+          hk_conservative_rast_mesh_active(cmd) ||
           hk_m5_mesh_per_vertex_active(cmd);
 }
 
@@ -11583,6 +11592,37 @@ hk_gs_queries_active(struct hk_cmd_buffer *cmd)
    return (cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags &
            gs_queries) ||
           hk_prims_generated_active(cmd);
+}
+
+/* Arguments of the kernel that writes the stipple record of every line for
+ * hk_nir_passthrough_gs_line_stipple(): a line list, with the table in the
+ * geometry heap. */
+static struct libagx_line_stipple_setup_args
+hk_line_stipple_setup_args(struct hk_cmd_buffer *cmd, uint64_t vertex_params,
+                           uint64_t geometry_params)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const VkViewport *vp = &dyn->vp.viewports[0];
+   const float vp_scale_x = vp->width * 0.5f;
+   const float vp_scale_y = vp->height * 0.5f;
+   const int rounded_width = MAX2((int)floorf(dyn->rs.line.width + 0.5f), 1);
+
+   return (struct libagx_line_stipple_setup_args){
+      .out_table_ptr = cmd->state.gfx.descriptors.root.draw.line_stipple_buf,
+      .heap = hk_heap(cmd),
+      .vp = vertex_params,
+      .gp = geometry_params,
+      .flags = (vk_rasterization_state_depth_clip_enable(&dyn->rs) ? 8u : 0u) |
+               (dyn->vp.depth_clip_negative_one_to_one ? 16u : 0u) |
+               ((rounded_width & 1) == 0 ? 32u : 0u),
+      .orig_mode = MESA_PRIM_LINES,
+      .stipple_period = 16u * MAX2(dyn->rs.line.stipple.factor, 1u),
+      .vp_scale_x = fui(vp_scale_x),
+      .vp_scale_y = fui(vp_scale_y),
+      .vp_trans_x = fui(vp->x + vp_scale_x),
+      .vp_trans_y = fui(vp->y + vp_scale_y),
+   };
 }
 
 static __attribute__((hot)) struct agx_draw
@@ -11708,48 +11748,26 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (line_stipple) {
          const struct vk_dynamic_graphics_state *dyn =
             &cmd->vk.dynamic_graphics_state;
-         const VkViewport *vp = &dyn->vp.viewports[0];
-         const float vp_scale_x = vp->width * 0.5f;
-         const float vp_scale_y = vp->height * 0.5f;
-         const float vp_trans_x = vp->x + vp_scale_x;
-         const float vp_trans_y = vp->y + vp_scale_y;
-
          const bool is_strip = orig_mode == MESA_PRIM_LINE_STRIP ||
                                orig_mode == MESA_PRIM_LINE_STRIP_ADJACENCY;
          const bool is_adj = orig_mode == MESA_PRIM_LINES_ADJACENCY ||
                              orig_mode == MESA_PRIM_LINE_STRIP_ADJACENCY;
          const bool orig_restart = orig_draw_in.restart && is_strip;
-         const int rounded_width =
-            MAX2((int)floorf(dyn->rs.line.width + 0.5f), 1);
-         const bool even_line_width = (rounded_width & 1) == 0;
-         uint32_t ls_flags =
-            (is_strip ? 1u : 0u) | (is_adj ? 2u : 0u) |
-            (orig_restart ? 4u : 0u) |
-            (vk_rasterization_state_depth_clip_enable(&dyn->rs) ? 8u : 0u) |
-            (dyn->vp.depth_clip_negative_one_to_one ? 16u : 0u) |
-            (even_line_width ? 32u : 0u);
 
-         struct libagx_line_stipple_setup_args ls = {
-            .out_table_ptr = desc->root.draw.line_stipple_buf,
-            .fixed_table = fixed_table,
-            .heap = hk_heap(cmd),
-            .vp = vertex_params,
-            .gp = geometry_params,
-            .orig_index_buffer = orig_restart ? orig_draw_ind.index_buffer : 0,
-            .orig_draw = orig_restart ? orig_draw_ind.b.ptr : 0,
-            .orig_index_buffer_range_el =
-               orig_restart ? agx_draw_index_range_el(orig_draw_ind) : 0,
-            .orig_index_size_B =
-               orig_restart ? agx_index_size_to_B(orig_draw_ind.index_size) : 0,
-            .orig_restart_index = dyn->ia.primitive_restart_index,
-            .flags = ls_flags,
-            .orig_mode = orig_mode,
-            .stipple_period = 16u * MAX2(dyn->rs.line.stipple.factor, 1u),
-            .vp_scale_x = fui(vp_scale_x),
-            .vp_scale_y = fui(vp_scale_y),
-            .vp_trans_x = fui(vp_trans_x),
-            .vp_trans_y = fui(vp_trans_y),
-         };
+         struct libagx_line_stipple_setup_args ls =
+            hk_line_stipple_setup_args(cmd, vertex_params, geometry_params);
+         ls.fixed_table = fixed_table;
+         ls.flags |= (is_strip ? 1u : 0u) | (is_adj ? 2u : 0u) |
+                     (orig_restart ? 4u : 0u);
+         ls.orig_mode = orig_mode;
+         ls.orig_restart_index = dyn->ia.primitive_restart_index;
+         if (orig_restart) {
+            ls.orig_index_buffer = orig_draw_ind.index_buffer;
+            ls.orig_draw = orig_draw_ind.b.ptr;
+            ls.orig_index_buffer_range_el =
+               agx_draw_index_range_el(orig_draw_ind);
+            ls.orig_index_size_B = agx_index_size_to_B(orig_draw_ind.index_size);
+         }
 
          libagx_line_stipple_setup_struct(cmd, agx_1d(64),
                                           AGX_BARRIER_ALL | AGX_PREGFX, ls);
@@ -24733,7 +24751,7 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
       return;
 
    const bool conservative = hk_conservative_rast_mesh_active(cmd);
-   if (!conservative && !hk_m5_mesh_per_vertex_active(cmd)) {
+   if (!hk_mesh_sw_active(cmd)) {
       if (gfx->conservative_gs != NULL) {
          gfx->conservative_gs = NULL;
          gfx->shaders_dirty |=
@@ -24797,9 +24815,12 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
    }
 
    VkResult result;
-   struct hk_api_shader *cons_gs = hk_meta_shader(
-      dev, conservative ? HK_META_GS_CONSERVATIVE : HK_META_GS_NATIVE, key,
-      &result);
+   struct hk_api_shader *cons_gs =
+      hk_meta_shader(dev,
+                     conservative                  ? HK_META_GS_CONSERVATIVE
+                     : hk_line_stipple_active(cmd) ? HK_META_GS_LINE_STIPPLE
+                                                   : HK_META_GS_NATIVE,
+                     key, &result);
    if (!cons_gs) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
@@ -29519,10 +29540,14 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    }
 
    const uint16_t *mwg = mesh_sw->b.info.workgroup_size;
-   const bool mesh_cons_batch = hk_mesh_cons_batchable(
-      dev->dev.chip, task_sw != NULL,
-      mesh_sw->b.info.uses_ray_traversal ||
-         cons_main->b.info.uses_ray_traversal);
+   /* The stipple records are written between the mesh and geometry kernels,
+    * which a batch leaves no room for. */
+   const bool line_stipple = hk_line_stipple_active(cmd);
+   const bool mesh_cons_batch =
+      !line_stipple &&
+      hk_mesh_cons_batchable(dev->dev.chip, task_sw != NULL,
+                             mesh_sw->b.info.uses_ray_traversal ||
+                                cons_main->b.info.uses_ray_traversal);
 
    if (mesh_cons_batch) {
       cmd->mesh_cons_batch.recording = true;
@@ -29600,6 +29625,14 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
          sw_prim);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
+
+      if (line_stipple) {
+         libagx_line_stipple_setup_struct(
+            cmd, agx_1d(64), AGX_BARRIER_ALL | AGX_PREGFX,
+            hk_line_stipple_setup_args(cmd, vp2.gpu, gp2.gpu));
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+      }
 
       ccs = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
       if (!ccs)

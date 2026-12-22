@@ -4697,6 +4697,19 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
             local_size.x == 64 && local_size.y == 1 && local_size.z == 1 &&
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
+      } else if (agx_is_indirect(grid) &&
+                 (s->info.stage == MESA_SHADER_TASK ||
+                  s->info.stage == MESA_SHADER_MESH)) {
+         /* The task kernel's grid is in GPU memory when the draw's is
+          * (hk_dispatch_task_kernel()), and that of the compute mesh variant
+          * always is (hk_draw_mesh_conservative()). As above, nothing in the
+          * query context depends on the grid; it is sized from the API
+          * workgroup, as for an application's indirect dispatch. */
+         valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
+            grid.mode == (s->info.stage == MESA_SHADER_TASK
+                             ? AGX_CDM_MODE_INDIRECT_GLOBAL
+                             : AGX_CDM_MODE_INDIRECT_LOCAL) &&
+            hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid) && !internal_graphics &&
                  cmd->state.cs.descriptors.root.cs.trace_rays_addr == 0) {
          /* Application indirect dispatches (vkCmdDispatchIndirect, and

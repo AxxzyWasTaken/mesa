@@ -1,0 +1,63 @@
+#version 460
+/* A line, or a triangle with -DTRIANGLE, whose shading value waits for a ray
+ * query. The structure is a null descriptor, which every query misses, so the
+ * picture is the same with QUERY off. -DR32UI and -DRGBA8UI also store to an
+ * image, -DTEXTURE samples one, and -DPAYLOAD reads what the task shader
+ * wrote. */
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_ray_query : require
+layout(local_size_x = 4) in;
+#ifdef TRIANGLE
+#define VERTICES 3
+layout(triangles, max_vertices = VERTICES, max_primitives = 1) out;
+#else
+#define VERTICES 2
+layout(lines, max_vertices = VERTICES, max_primitives = 1) out;
+#endif
+layout(constant_id = 0) const bool QUERY = true;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT as;
+#if defined(R32UI)
+layout(set = 0, binding = 1, r32ui) uniform writeonly uimage2D img;
+#elif defined(RGBA8UI)
+layout(set = 0, binding = 2, rgba8ui) uniform writeonly uimage2D img;
+#elif defined(TEXTURE)
+layout(set = 0, binding = 3) uniform sampler2D tex;
+#elif defined(PAYLOAD)
+struct Payload { vec4 unused; float shade[4]; };
+taskPayloadSharedEXT Payload payload;
+#endif
+layout(location = 0) out float shade[];
+
+void main() {
+   uint hit = 0u;
+   if (QUERY) {
+      rayQueryEXT q;
+      rayQueryInitializeEXT(q, as, gl_RayFlagsOpaqueEXT, 0xff, vec3(0), 0.0,
+                            vec3(0, 0, 1), 100.0);
+      while (rayQueryProceedEXT(q))
+         ;
+      hit = rayQueryGetIntersectionTypeEXT(q, true);
+   }
+   float value = hit == 0u ? 1.0 : 0.25;
+#if defined(R32UI) || defined(RGBA8UI)
+   imageStore(img, ivec2(gl_LocalInvocationIndex, 0), uvec4(hit + 7u));
+#elif defined(TEXTURE)
+   value *= textureLod(tex, vec2(0.5), 0.0).x;
+#elif defined(PAYLOAD)
+   value *= payload.shade[gl_LocalInvocationIndex];
+#endif
+   SetMeshOutputsEXT(VERTICES, 1);
+   if (gl_LocalInvocationIndex < VERTICES) {
+      float x = gl_LocalInvocationIndex == 0u ? -1.0 : 1.0;
+      gl_MeshVerticesEXT[gl_LocalInvocationIndex].gl_Position =
+         vec4(x, gl_LocalInvocationIndex == 2u ? -1.0 : 0.5 * x, 0, 1);
+      shade[gl_LocalInvocationIndex] = value;
+   }
+   if (gl_LocalInvocationIndex == 0u) {
+#ifdef TRIANGLE
+      gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+#else
+      gl_PrimitiveLineIndicesEXT[0] = uvec2(0, 1);
+#endif
+   }
+}

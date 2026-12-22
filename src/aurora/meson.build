@@ -175,6 +175,27 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Draws of mesh shaders with ray queries, on kernels that admit both: what
+  # hk_gen1_mesh_query cannot see without a device.
+  foreach chip : ['g16g-mesh', 'g17p']
+    test(
+      'hk-' + chip + '-gen1-mesh-query-draw',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_gen1_mesh_query_draw_test,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # A Wayland surface is supported exactly when it has a format to list: the
   # compositor setups of KWin compositing in software, on the M3 Pro identity
   # where vkcube crashed on one.
