@@ -72,6 +72,14 @@ extern "C" {
 #define AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS  16u
 #define AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B 192u
 
+/* An RT kernel of more than INSTRS instructions that still has SPILL_OPS
+ * allocator spills with the largest budget keeps that budget. A smaller budget
+ * spills more and so hardly ever wins, and each budget is a whole back end run
+ * of ten seconds or more for a kernel of this size.
+ */
+#define AGX_RT_HOPELESS_INSTRS    65536u
+#define AGX_RT_HOPELESS_SPILL_OPS 256u
+
 struct agx_shader_info;
 bool agx_m5_compute_retry_needed(bool rt, unsigned tier,
                                  const struct agx_shader_info *current);
@@ -80,6 +88,7 @@ bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
                                      const struct agx_shader_info *trial);
 bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
+bool agx_rt_budget_hopeless(const struct agx_shader_info *info);
 bool agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
                                       const struct agx_shader_info *trial,
                                       unsigned default_budget);

@@ -1520,6 +1520,21 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
       &agx3b_wide, &narrow, AGX_AGX3B_RT_REGISTER_BUDGET));
 }
 
+TEST(M5ComputeRegisterRetry, OnlyGiantSpillingKernelsSkipBudgets)
+{
+   agx_shader_info info = {};
+   info.stats.instrs = AGX_RT_HOPELESS_INSTRS + 1;
+   info.ra_spill_ops = AGX_RT_HOPELESS_SPILL_OPS;
+   EXPECT_TRUE(agx_rt_budget_hopeless(&info));
+
+   info.ra_spill_ops = AGX_RT_HOPELESS_SPILL_OPS - 1;
+   EXPECT_FALSE(agx_rt_budget_hopeless(&info));
+
+   info.ra_spill_ops = 100000;
+   info.stats.instrs = AGX_RT_HOPELESS_INSTRS;
+   EXPECT_FALSE(agx_rt_budget_hopeless(&info));
+}
+
 TEST(M5ComputeRegisterRetry, SampleBatchMustRemoveScratch)
 {
    agx_shader_info serial = {};

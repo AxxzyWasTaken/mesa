@@ -28801,6 +28801,25 @@ agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
 }
 
 static bool
+agx_nir_exceeds_instrs(nir_function_impl *impl, unsigned limit)
+{
+   unsigned count = 0;
+   nir_foreach_block(block, impl) {
+      count += exec_list_length(&block->instr_list);
+      if (count > limit)
+         return true;
+   }
+   return false;
+}
+
+bool
+agx_rt_budget_hopeless(const struct agx_shader_info *info)
+{
+   return info->stats.instrs > AGX_RT_HOPELESS_INSTRS &&
+          info->ra_spill_ops >= AGX_RT_HOPELESS_SPILL_OPS;
+}
+
+static bool
 agx_compile_function_with_rt_budget_retries(
    nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
    struct util_dynarray *binary, struct agx_shader_info *out,
@@ -28813,6 +28832,42 @@ agx_compile_function_with_rt_budget_retries(
    const struct agx_shader_info initial_out = *out;
    const struct agx_shader_key initial_key = *key;
    const unsigned prefix = binary->size;
+   const unsigned max_regs =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+         ? AGX3B_NUM_REGS
+         : (key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
+   static const unsigned tiers[] = { 160, 176, 184, 192, 208 };
+
+   /* Every budget costs a giant kernel a whole back end. Ask the largest one
+    * first: if even that spills a lot, a smaller one hardly ever wins. */
+   unsigned top_tier = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(tiers); ++i) {
+      if (tiers[i] > budget && tiers[i] <= max_regs)
+         top_tier = tiers[i];
+   }
+   if (retry_rt_budgets && top_tier &&
+       agx_nir_exceeds_instrs(impl, AGX_RT_HOPELESS_INSTRS)) {
+      const bool initial_shifted =
+         did_select_shifted_half ? *did_select_shifted_half : false;
+      const bool ok = agx_compile_function_nir_ex(
+         nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
+         top_tier, opt_select_shifted_half, did_select_shifted_half, 0, false,
+         AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
+         hoist_max_dist_out, attempt, snap, NULL);
+      if (ok && agx_rt_budget_hopeless(out) &&
+          (attempt->ra_file_alignment == 0 ||
+           top_tier % attempt->ra_file_alignment == 0)) {
+         if (selected_budget_out)
+            *selected_budget_out = top_tier;
+         return true;
+      }
+      binary->size = prefix;
+      *out = initial_out;
+      *key = initial_key;
+      if (did_select_shifted_half)
+         *did_select_shifted_half = initial_shifted;
+   }
+
    bool compiled = agx_compile_function_nir_ex(
       nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
       budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
@@ -28821,11 +28876,6 @@ agx_compile_function_with_rt_budget_retries(
    unsigned ra_file_align = attempt->ra_file_alignment;
    unsigned selected_budget = budget;
 
-   const unsigned max_regs =
-      key->dev.encoding == AGX_ISA_ENCODING_AGX3B
-         ? AGX3B_NUM_REGS
-         : (key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
-   static const unsigned tiers[] = { 160, 176, 184, 192, 208 };
    for (unsigned i = 0; retry_rt_budgets && i < ARRAY_SIZE(tiers); ++i) {
       const unsigned tier = tiers[i];
       if (tier <= budget || tier > max_regs)
