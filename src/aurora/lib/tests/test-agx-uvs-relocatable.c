@@ -13,6 +13,8 @@
  * time, and linking places each varying in the range of the fragment shader's
  * qualifier. The same holds with the layer written as a varying and its
  * fixed-function copy sent to zero by a root table flag.
+ *
+ * Clip and cull distances go to the range of their qualifier too.
  */
 
 static nir_shader *
@@ -234,6 +236,263 @@ check_const_offset_subvec4(bool linked_mode)
    return ok;
 }
 
+/* What the fragment shader does with gl_ClipDistance[0], gl_CullDistance[0]. */
+enum distance_read {
+   DISTANCE_UNREAD,
+   DISTANCE_SMOOTH,
+   DISTANCE_LINEAR,
+   DISTANCE_FLAT,
+   DISTANCE_READS,
+};
+
+enum distance_link {
+   LINK_PIPELINE, /* the stages are compiled together */
+   LINK_SEPARATE, /* a relocatable vertex shader, linked at draw time */
+   LINK_GL,       /* as the GL driver, which has no flat distances */
+   DISTANCE_LINKS,
+};
+
+/* The varyings: a smooth one, a flat one and the distances. The vertex shader
+ * copies attribute i to varying i, the fragment shader varying i to colour i. */
+static const struct {
+   gl_varying_slot slot;
+   unsigned comps;
+} distance_vars[] = {
+   {VARYING_SLOT_VAR0, 2},
+   {VARYING_SLOT_VAR1, 1},
+   {VARYING_SLOT_CLIP_DIST0, 2},
+};
+
+static nir_shader *
+build_distance_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "dist vs");
+   nir_def *zero = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i <= ARRAY_SIZE(distance_vars); ++i) {
+      const bool pos = i == ARRAY_SIZE(distance_vars);
+      const unsigned comps = pos ? 4 : distance_vars[i].comps;
+      nir_def *value = nir_load_input(
+         &b, comps, 32, zero, .base = i, .dest_type = nir_type_float32,
+         .io_semantics = {.location = VERT_ATTRIB_GENERIC0 + i,
+                          .num_slots = 1});
+      nir_store_output(&b, value, zero, .src_type = nir_type_float32,
+                       .io_semantics = {.location = pos ? VARYING_SLOT_POS
+                                                        : distance_vars[i].slot,
+                                        .num_slots = 1});
+   }
+   b.shader->info.clip_distance_array_size = 1;
+   b.shader->info.cull_distance_array_size = 1;
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static nir_shader *
+build_distance_fs(enum distance_read read)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "dist fs");
+   nir_def *zero = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(distance_vars); ++i) {
+      const enum distance_read mode = i == 0   ? DISTANCE_SMOOTH
+                                      : i == 1 ? DISTANCE_FLAT
+                                               : read;
+      const nir_io_semantics sem = {.location = distance_vars[i].slot,
+                                    .num_slots = 1};
+      const unsigned comps = distance_vars[i].comps;
+      nir_def *value;
+      if (mode == DISTANCE_UNREAD) {
+         continue;
+      } else if (mode == DISTANCE_FLAT) {
+         value = nir_load_input(&b, comps, 32, zero, .io_semantics = sem,
+                                .dest_type = nir_type_float32);
+      } else {
+         nir_def *bary = nir_load_barycentric_pixel(
+            &b, 32,
+            .interp_mode = mode == DISTANCE_LINEAR ? INTERP_MODE_NOPERSPECTIVE
+                                                   : INTERP_MODE_SMOOTH);
+         value = nir_load_interpolated_input(&b, comps, 32, bary, zero,
+                                             .io_semantics = sem,
+                                             .dest_type = nir_type_float32);
+      }
+      nir_store_output(
+         &b, value, zero, .src_type = nir_type_float32,
+         .io_semantics = {.location = FRAG_RESULT_DATA0 + i, .num_slots = 1});
+   }
+   b.shader->info.clip_distance_array_size = 1;
+   b.shader->info.cull_distance_array_size = 1;
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static void
+optimize_distance_shader(nir_shader *s, void *data)
+{
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, s, nir_opt_copy_prop);
+      NIR_PASS(progress, s, nir_opt_constant_folding);
+      NIR_PASS(progress, s, nir_opt_cse);
+      NIR_PASS(progress, s, nir_opt_dce);
+   } while (progress);
+}
+
+/* The UVS index that the vertex shader stores component c of attribute i to,
+ * among the varyings or among the clip distances, or -1. */
+static int
+stored_uvs_index(nir_shader *vs, const struct agx_unlinked_uvs_layout *layout,
+                 unsigned i, unsigned c, bool clip)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(vs)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_uvs_agx ||
+             !nir_src_is_const(store->src[1]))
+            continue;
+         const nir_scalar value =
+            nir_scalar_chase_movs(nir_get_scalar(store->src[0].ssa, 0));
+         if (!nir_scalar_is_intrinsic(value) ||
+             nir_scalar_intrinsic_op(value) != nir_intrinsic_load_input)
+            continue;
+         nir_intrinsic_instr *load = nir_def_as_intrinsic(value.def);
+         const unsigned index = nir_src_as_uint(store->src[1]);
+         if (nir_intrinsic_io_semantics(load).location ==
+                VERT_ATTRIB_GENERIC0 + i &&
+             nir_intrinsic_component(load) + value.comp == c &&
+             (index >= layout->group_offs[UVS_CLIP_DIST]) == clip)
+            return index;
+      }
+   }
+   return -1;
+}
+
+/* The varying component that the fragment shader writes to component c of
+ * colour i. Linking can move it. */
+static bool
+fragment_input(nir_shader *fs, unsigned i, unsigned c, unsigned *slot,
+               unsigned *component)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(fs)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_output ||
+             nir_intrinsic_io_semantics(store).location !=
+                FRAG_RESULT_DATA0 + i)
+            continue;
+         const nir_scalar value =
+            nir_scalar_chase_movs(nir_get_scalar(store->src[0].ssa, c));
+         if (!nir_scalar_is_intrinsic(value))
+            return false;
+         nir_intrinsic_instr *load = nir_def_as_intrinsic(value.def);
+         *slot = nir_intrinsic_io_semantics(load).location;
+         *component = nir_intrinsic_component(load) + value.comp;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* The shade model of a flat binding of the distances, and whether its words are
+ * among the flat ones of the vertex. */
+static bool
+check_flat_binding(struct agx_varyings_vs *linked, unsigned user_size,
+                   unsigned smooth, unsigned flat, unsigned provoking,
+                   enum agx_shade_model shade_model)
+{
+   struct agx_varyings_fs fs = {
+      .nr_cf = 2,
+      .nr_bindings = 1,
+      .bindings[0] = {.slot = VARYING_SLOT_CLIP_DIST0, .count = 2},
+   };
+   uint8_t table[AGX_CF_BINDING_HEADER_LENGTH + AGX_CF_BINDING_LENGTH] = {0};
+   bool generate_primitive_id;
+   agx_link_varyings_vs_fs(table, linked, user_size, &fs, provoking, 0,
+                           &generate_primitive_id);
+   agx_unpack(NULL, table + AGX_CF_BINDING_HEADER_LENGTH, CF_BINDING, cfg);
+
+   /* W comes before the varyings of each vertex. */
+   return cfg.shade_model == shade_model && cfg.components == 2 &&
+          cfg.base_slot >= 1 + smooth && cfg.base_slot + 2 <= 1 + smooth + flat;
+}
+
+/* The clipper interpolates the smooth and linear words of the vertex and copies
+ * the flat ones, so distances that are read flat must be among the latter
+ * (issue #3664). Any other read leaves them where they are. The vertex shader
+ * must store each word where the fragment shader finds it. */
+static bool
+check_distance_qualifiers(enum distance_read read, enum distance_link link)
+{
+   nir_shader *vs = build_distance_vs(), *fs = build_distance_fs(read);
+   if (link != LINK_SEPARATE) {
+      nir_shader *stages[] = {vs, fs};
+      nir_opt_varyings_bulk(stages, ARRAY_SIZE(stages), true, UINT32_MAX,
+                            UINT32_MAX, optimize_distance_shader, NULL, NULL);
+      agx_nir_link_unread_distances(vs,
+                                    link == LINK_GL ? 0 : fs->info.inputs_read);
+   }
+
+   agx_nir_link_unread_distances(fs, fs->info.inputs_read);
+   const uint64_t linear = fs->info.linear_varyings;
+   uint64_t flat = ~(linear | fs->info.perspective_varyings);
+   if (link == LINK_GL)
+      flat &= fs->info.inputs_read & ~AGX_DISTANCE_SLOTS;
+
+   NIR_PASS(_, vs, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
+   NIR_PASS(_, vs, agx_nir_lower_cull_distance_vs);
+   struct agx_unlinked_uvs_layout layout = {0};
+   agx_nir_lower_uvs(vs, &layout, false, link == LINK_SEPARATE, -1);
+   optimize_distance_shader(vs, NULL);
+
+   struct agx_varyings_vs linked;
+   uint8_t map[AGX3_UVS_RELOC_MAP_SIZE];
+   agx_assign_uvs(&linked, &layout, flat, linear);
+   agx_uvs_relocation_map(&layout, flat, linear, map);
+
+   bool ok = layout.relocatable == (link == LINK_SEPARATE);
+   for (unsigned i = 0; i < ARRAY_SIZE(distance_vars); ++i) {
+      const bool distance = distance_vars[i].slot == VARYING_SLOT_CLIP_DIST0;
+      for (unsigned c = 0; c < distance_vars[i].comps; ++c) {
+         const int index = stored_uvs_index(vs, &layout, i, c, false);
+         unsigned slot = distance_vars[i].slot, component = c;
+         if (!distance || read != DISTANCE_UNREAD)
+            ok &= fragment_input(fs, i, c, &slot, &component);
+         ok &= index >= 0 && map[index] == linked.slots[slot] + component;
+      }
+   }
+   /* The clipper always gets the clip distance, and no cull distance. */
+   ok &= stored_uvs_index(vs, &layout, 2, 0, true) ==
+         layout.group_offs[UVS_CLIP_DIST];
+   ok &= stored_uvs_index(vs, &layout, 2, 1, true) == -1;
+
+   /* agx_nir_lower_cull_distance_vs() adds a linear word. */
+   unsigned smooth = 2, num_flat = 1, num_linear = 1;
+   if (read == DISTANCE_LINEAR)
+      num_linear += 2;
+   else if (read == DISTANCE_FLAT && link != LINK_GL)
+      num_flat += 2;
+   else
+      smooth += 2;
+   agx_unpack(NULL, &linked.counts_32, VARYING_COUNTS, counts);
+   ok &= counts.smooth == smooth && counts.flat == num_flat &&
+         counts.linear == num_linear;
+
+   if (read == DISTANCE_FLAT && link != LINK_GL) {
+      ok &= check_flat_binding(&linked, layout.user_size, smooth, num_flat, 0,
+                               AGX_SHADE_MODEL_FLAT_VERTEX_0);
+      ok &= check_flat_binding(&linked, layout.user_size, smooth, num_flat, 2,
+                               AGX_SHADE_MODEL_FLAT_VERTEX_2);
+   }
+
+   ralloc_free(vs);
+   ralloc_free(fs);
+   return ok;
+}
+
 /* Writing only element 1 of a varying array yields a single written varying
  * slot (single_vary=true): store_uvs_agx must target group_offs[UVS_VARYINGS]
  * without adding offset * 4 past layout.size. */
@@ -402,6 +661,14 @@ main(void)
    if (!check_const_offset_clip_cull(4) || !check_const_offset_clip_cull(6)) {
       fprintf(stderr, "const offset clip/cull distance: FAIL\n");
       ok = false;
+   }
+   for (unsigned i = 0; i < DISTANCE_READS * DISTANCE_LINKS; ++i) {
+      const unsigned read = i / DISTANCE_LINKS, link = i % DISTANCE_LINKS;
+      if (!check_distance_qualifiers(read, link)) {
+         fprintf(stderr, "distance qualifiers, read %u, link %u: FAIL\n", read,
+                 link);
+         ok = false;
+      }
    }
    glsl_type_singleton_decref();
    return ok ? 0 : 1;

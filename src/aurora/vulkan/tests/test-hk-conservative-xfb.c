@@ -1112,6 +1112,9 @@ test_cull_distance(void)
       {large, 3, 3, 4, {1, -1, -1}, 1225, {-1.025f, 0.979f}},
       {large, 4, 4, 5, {-1, 2, -1}, 1225, {-0.988f, 2.006f}},
       {large, 4, 4, 5, {-1, -2, -3}, 0},
+      /* Clip distances, the second of which cuts the triangle. */
+      {large, 3, 3, 1, {1, 2, 3}, 1225, {1.017f, 3.021f}},
+      {large, 4, 4, 2, {1, -1, -1}, 325, {-0.023f, 0.979f}},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -1170,6 +1173,11 @@ test_cull_distance(void)
          if (read && cases[i].range[1] != 0.0f) {
             CHECK(fabsf(range[cases[i].plane][0] - cases[i].range[0]) <= 2e-3f);
             CHECK(fabsf(range[cases[i].plane][1] - cases[i].range[1]) <= 2e-3f);
+         }
+         /* A flat read gets the first vertex anywhere (issue #3665). */
+         for (unsigned v = 0; !read && v < r->tris * 3; ++v) {
+            CHECK(!memcmp(r->tri[v / 3][v % 3].dist, verts[0].dist,
+                          sizeof(float) * (cases[i].clips + cases[i].culls)));
          }
 
          static const unsigned order[] = {0, 1, 2};
