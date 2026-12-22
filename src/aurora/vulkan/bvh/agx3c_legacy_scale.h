@@ -19,14 +19,22 @@ m5_root_inv_step(uint exponent)
 
 /* The 128-byte header at +64 of a nonempty image, each word written once.
  * Offsets are from the image; tables that a structure does not have point at
- * its descriptor. */
+ * its descriptor.
+ *
+ * A structure whose bounds the nodes cannot encode is not live. Like an empty
+ * one it has NaN bounds and no readiness or ID, so rays and instances never
+ * enter it, but its size and offsets are real: its metadata is behind the
+ * image, instance encoding finds its tables, and a copy leaves room for an
+ * update that brings it back within range. */
 void
-m5_write_header(uint64_t image, bool instances, uint64_t size, vec3 lo, vec3 hi,
-                uint64_t transforms, uint64_t descriptor, uint64_t pointers,
-                uint resource_id, uint opaque_build_word)
+m5_write_header(uint64_t image, bool live, bool instances, uint64_t size,
+                vec3 lo, vec3 hi, uint64_t transforms, uint64_t descriptor,
+                uint64_t pointers, uint resource_id, uint opaque_build_word)
 {
    uint64_t h = image + 64ul;
-   uvec3 lo_bits = floatBitsToUint(lo), hi_bits = floatBitsToUint(hi);
+   uvec3 lo_bits = live ? floatBitsToUint(lo) : uvec3(0x7fc00000u);
+   uvec3 hi_bits = live ? floatBitsToUint(hi) : uvec3(0x7fc00000u);
+   uint id = live ? max(resource_id, 1u) : 0u;
    uvec2 t = unpackUint2x32(transforms), d = unpackUint2x32(descriptor);
    store128(h, uvec4(instances ? 0x8300f032u : 0x2300f032u, 0x08000000u,
                      unpackUint2x32(size)));
@@ -35,9 +43,8 @@ m5_write_header(uint64_t image, bool instances, uint64_t size, vec3 lo, vec3 hi,
    store128(h + 48ul, uvec4(d, d));
    store128(h + 64ul, uvec4(unpackUint2x32(pointers), t));
    store128(h + 80ul, uvec4(unpackUint2x32(image), t));
-   store128(h + 96ul, uvec4(1u, 0u, 0u, 0u));
-   store128(h + 112ul, uvec4(resource_id != 0u ? resource_id : 1u, 0u,
-                             opaque_build_word, 0x01000000u));
+   store128(h + 96ul, uvec4(live ? 1u : 0u, 0u, 0u, 0u));
+   store128(h + 112ul, uvec4(id, 0u, opaque_build_word, 0x01000000u));
 }
 
 /* Use the reciprocal estimate only to locate an integer quotient. Its exact

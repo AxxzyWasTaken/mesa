@@ -15,6 +15,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 
 #include "hk_build_interface.h"
+#include "agx3_node.h"
 
 layout(local_size_x = 64) in;
 #ifdef HK_AGX3_ENVELOPE_BATCHED
@@ -31,22 +32,10 @@ layout(push_constant) uniform CONSTS
 #endif
 
 void
-store32(uint64_t address, uint value)
-{
-   DEREF(REF(uint32_t)(address)) = value;
-}
-
-void
 store64(uint64_t address, uint64_t value)
 {
    store32(address, uint(value));
    store32(address + 4ul, uint(value >> 32));
-}
-
-void
-store128(uint64_t address, uvec4 value)
-{
-   DEREF(REF(uvec4)(address)) = value;
 }
 
 /* Use the reciprocal estimate only to locate an integer quotient. Its exact
@@ -202,6 +191,9 @@ main()
    uint64_t descriptor_offset = instances
       ? pointer_offset + 16ul * uint64_t(job.leaf_bound) : tail;
    uint64_t size = descriptor_offset + 184ul;
+   uint version = args.reserved == 2 ? 2u : 3u;
+   uint64_t pointers = instances ? pointer_offset : tail;
+   uint opaque_build_word = instances ? 0x41d00000u : job.opaque_build_word;
    uint status = 0;
    if (job.end_slot < 3 || job.primitive_count == 0 || job.node_count == 0 ||
        job.depth == 0)
@@ -209,6 +201,8 @@ main()
    if (job.output_bvh == 0 || (job.output_bvh & 63ul) != 0 ||
        job.output_bvh >= (1ul << 48) || size > (1ul << 48) - job.output_bvh)
       status |= HK_AGX3_LEAF_RANGE;
+   /* From here on only the bounds can be refused. */
+   bool placed = status == 0;
    vec3 lo = DEREF(job.bounds).aabb.min, hi = DEREF(job.bounds).aabb.max;
    precise vec3 extent = hi - lo;
    for (uint a = 0; a < 3; ++a) {
@@ -231,29 +225,17 @@ main()
       status |= HK_AGX3_LEAF_RANGE;
    if (status != 0) {
       DEREF(INDEX(uint32_t, args.status, id)) = status;
+      if (placed) {
+         gen1_write_header(job.output_bvh, false, instances, version, size, lo,
+                           hi, transform_offset, descriptor_offset, pointers,
+                           job.resource_id, opaque_build_word);
+         publish_metadata(job, size);
+      }
       return;
    }
-   uint64_t h = job.output_bvh + 64ul;
-   for (uint i = 0; i < 8; ++i)
-      store128(h + uint64_t(i) * 16ul, uvec4(0u));
-   store64(h, (instances ? 0x080000008000f032ul : 0x080000002000f032ul) |
-               (uint64_t(args.reserved == 2 ? 2 : 3) << 24));
-   store64(h + 8ul, size);
-   for (uint a = 0; a < 3; ++a) {
-      store32(h + 16ul + uint64_t(a) * 4ul, floatBitsToUint(lo[a]));
-      store32(h + 28ul + uint64_t(a) * 4ul, floatBitsToUint(hi[a]));
-   }
-   for (uint i = 40; i <= 88; i += 8) {
-      uint64_t offset = tail;
-      if (instances)
-         offset = (i == 48 || i == 56) ? descriptor_offset :
-                  i == 64 ? pointer_offset : transform_offset;
-      store64(h + uint64_t(i), i == 80 ? job.output_bvh : offset);
-   }
-   store32(h + 96ul, 1);
-   store32(h + 112ul, job.resource_id != 0 ? job.resource_id : 1);
-   store32(h + 120ul, instances ? 0x41d00000u : job.opaque_build_word);
-   store32(h + 124ul, 0x01000000);
+   gen1_write_header(job.output_bvh, true, instances, version, size, lo, hi,
+                     transform_offset, descriptor_offset, pointers,
+                     job.resource_id, opaque_build_word);
 
    /* Both 46-word loops are unrolled, past the compiler's limit, so that
     * every descriptor access has a constant index. */

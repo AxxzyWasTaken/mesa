@@ -736,6 +736,8 @@ finish_refit_envelope(uint64_t retained, uint jobs, uint64_t bounds,
    uint64_t descriptor_offset = instances
       ? pointer_offset + 16ul * uint64_t(leaf_bound) : tail;
    uint64_t size = descriptor_offset + 184ul;
+   uint64_t pointers = instances ? pointer_offset : tail;
+   uint opaque_build_word = instances ? 0x41d00000u : 0u;
    uint status = 0u;
    if (saved.end_slot < 3u || active_leaves == 0u || jobs == 0u ||
        saved.depth == 0u)
@@ -743,6 +745,8 @@ finish_refit_envelope(uint64_t retained, uint jobs, uint64_t bounds,
    if (output_bvh == 0ul || (output_bvh & 63ul) != 0ul ||
        output_bvh >= (1ul << 48) || size > (1ul << 48) - output_bvh)
       status |= HK_AGX3_LEAF_RANGE;
+   /* From here on only the bounds can be refused. */
+   bool placed = status == 0u;
 
    vk_aabb root_bounds = DEREF(INDEX(vk_aabb, bounds, jobs - 1u));
    vec3 lo = root_bounds.min, hi = root_bounds.max;
@@ -753,26 +757,18 @@ finish_refit_envelope(uint64_t retained, uint jobs, uint64_t bounds,
       status |= HK_AGX3_LEAF_RANGE;
    if (status != 0u) {
       DEREF(envelope_status) = status;
+      if (placed) {
+         gen1_write_header(output_bvh, false, instances, 2u, size, lo, hi,
+                           transform_offset, descriptor_offset, pointers,
+                           resource_id, opaque_build_word);
+         publish_refit_metadata(jobs, size, output_bvh);
+      }
       return;
    }
 
-   uint64_t h = output_bvh + 64ul;
-   uint64_t h0 = (instances ? 0x080000008000f032ul : 0x080000002000f032ul) |
-                 (uint64_t(2u) << 24);
-   uint64_t off40 = instances ? transform_offset : tail;
-   uint64_t off48 = instances ? descriptor_offset : tail;
-   uint64_t off64 = instances ? pointer_offset : tail;
-   store128(h, uvec4(unpackUint2x32(h0), unpackUint2x32(size)));
-   store128(h + 16ul, uvec4(floatBitsToUint(lo.x), floatBitsToUint(lo.y),
-                            floatBitsToUint(lo.z), floatBitsToUint(hi.x)));
-   store128(h + 32ul, uvec4(floatBitsToUint(hi.y), floatBitsToUint(hi.z),
-                            unpackUint2x32(off40)));
-   store128(h + 48ul, uvec4(unpackUint2x32(off48), unpackUint2x32(off48)));
-   store128(h + 64ul, uvec4(unpackUint2x32(off64), unpackUint2x32(off40)));
-   store128(h + 80ul, uvec4(unpackUint2x32(output_bvh), unpackUint2x32(off40)));
-   store128(h + 96ul, uvec4(1u, 0u, 0u, 0u));
-   store128(h + 112ul, uvec4(resource_id != 0u ? resource_id : 1u,
-                             0u, instances ? 0x41d00000u : 0u, 0x01000000u));
+   gen1_write_header(output_bvh, true, instances, 2u, size, lo, hi,
+                     transform_offset, descriptor_offset, pointers, resource_id,
+                     opaque_build_word);
 
    uint64_t d = output_bvh + descriptor_offset;
    if (instances) {

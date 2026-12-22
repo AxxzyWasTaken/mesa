@@ -117,6 +117,40 @@ store_aabb(uint64_t address, vec3 lo, vec3 hi)
    DEREF(REF(vk_aabb)(address)).max = hi;
 }
 
+/* The 128-byte header at +64 of a nonempty image, each word written once.
+ * Offsets are from the image; tables that a structure does not have point at
+ * its descriptor.
+ *
+ * A structure whose bounds the nodes cannot encode is not live. Like an empty
+ * one it has NaN bounds and no readiness, so rays and instances never enter
+ * it. It keeps its size, so that a copy leaves room for an update that brings
+ * it back within range, but its descriptor counts no primitives: serialization
+ * would look for a record of each instance, which a failed node did not write.
+ * The rest of the descriptor belongs to a live structure. */
+void
+gen1_write_header(uint64_t image, bool live, bool instances, uint version,
+                  uint64_t size, vec3 lo, vec3 hi, uint64_t transforms,
+                  uint64_t descriptor, uint64_t pointers, uint resource_id,
+                  uint opaque_build_word)
+{
+   uint64_t h = image + 64ul;
+   uvec3 lo_bits = live ? floatBitsToUint(lo) : uvec3(0x7fc00000u);
+   uvec3 hi_bits = live ? floatBitsToUint(hi) : uvec3(0x7fc00000u);
+   uvec2 t = unpackUint2x32(transforms), d = unpackUint2x32(descriptor);
+   store128(h, uvec4((instances ? 0x8000f032u : 0x2000f032u) | (version << 24),
+                     0x08000000u, unpackUint2x32(size)));
+   store128(h + 16ul, uvec4(lo_bits, hi_bits.x));
+   store128(h + 32ul, uvec4(hi_bits.yz, t));
+   store128(h + 48ul, uvec4(d, d));
+   store128(h + 64ul, uvec4(unpackUint2x32(pointers), t));
+   store128(h + 80ul, uvec4(unpackUint2x32(image), t));
+   store128(h + 96ul, uvec4(live ? 1u : 0u, 0u, 0u, 0u));
+   store128(h + 112ul, uvec4(max(resource_id, 1u), 0u, opaque_build_word,
+                             0x01000000u));
+   if (!live)
+      store32(image + descriptor, 0u);
+}
+
 /* Bounds a refit leaves for a job that failed: its ancestors fail too. */
 #define HK_AGX3_FAILED_BOUNDS vec3(uintBitsToFloat(0x7fc00000u))
 
