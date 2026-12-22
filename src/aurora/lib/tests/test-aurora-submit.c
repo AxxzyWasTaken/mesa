@@ -3852,6 +3852,7 @@ test_g18_hal400_features(void)
       bool expect_base;
       bool expect_wide_tile;
    } cases[] = {
+      {200, 65536, false, false},
       {300, 65536, false, false},
       {300, 131072, false, false},
       {400, 65536, true, false},
@@ -3874,14 +3875,16 @@ test_g18_hal400_features(void)
       assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
              sizeof(params));
       const uint64_t base_bits = DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS |
-                                 DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE |
-                                 DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+                                 DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE;
       const uint64_t wide_bits = DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES |
                                  DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B;
       assert((params.features & base_bits) ==
              (cases[i].expect_base ? base_bits : 0));
       assert((params.features & wide_bits) ==
              (cases[i].expect_wide_tile ? wide_bits : 0));
+      /* No feat_compat bit is set: HAL300 and later take ZLS bit 0 anyway. */
+      assert(!!(params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY) ==
+             (cases[i].hal_gen >= 300));
       teardown_device_and_queue(&dev);
    }
 }
