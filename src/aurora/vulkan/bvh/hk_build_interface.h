@@ -646,7 +646,8 @@ struct hk_soft_refit_ir_args {
    VOID_REF intermediate_bvh;
    VOID_REF output_bvh;
    REF(uint32_t) counters;
-   REF(vk_ir_header) header;
+   /* The leaf pass's node id per place, VK_BVH_INVALID_NODE without a leaf. */
+   VOID_REF ids;
    uint32_t geometry_type;
    uint32_t leaf_node_bound;
 };

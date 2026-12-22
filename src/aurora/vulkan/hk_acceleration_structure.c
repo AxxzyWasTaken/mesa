@@ -1947,7 +1947,7 @@ hk_cmd_refit_soft(VkCommandBuffer commandBuffer, struct vk_device *device,
             .intermediate_bvh = scratch + state->scratch.ir_offset,
             .output_bvh = vk_acceleration_structure_get_va(dst),
             .counters = hk_soft_refit_counters_addr(state),
-            .header = scratch + state->scratch.header_offset,
+            .ids = scratch + state->scratch.sort_buffer_offset[0],
             .geometry_type = vk_get_as_geometry_type(state->build_info),
             .leaf_node_bound = state->leaf_node_count,
          };

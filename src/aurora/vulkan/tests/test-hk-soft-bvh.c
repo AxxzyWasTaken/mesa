@@ -1,0 +1,707 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * Execute the production shaders of the software BVH format (hk_bvh.h) on a
+ * Vulkan CPU device (Lavapipe): encoding, refit from IR leaves, serialization
+ * and deserialization of structures with inactive primitives anywhere. Every
+ * active leaf must be in the tree, once and complete, and nothing may be
+ * written outside of the structure's size. All memory is filled first, so
+ * whatever a shader takes from the place of an inactive leaf shows: once with
+ * a value that is wrong everywhere, once with zeros, which can pass for a leaf
+ * and for the number of its parent.
+ */
+
+#undef NDEBUG
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bvh/hk_build_interface.h"
+#include "util/macros.h"
+#include "util/u_math.h"
+
+#define VK_OK(expr) do { \
+   VkResult status = (expr); \
+   if (status != VK_SUCCESS) { \
+      fprintf(stderr, "%s failed (%d)\n", #expr, status); \
+      abort(); \
+   } \
+} while (0)
+
+static const uint32_t encode_spv[] = {
+#include "bvh/hk_encode.spv.h"
+};
+static const uint32_t refit_spv[] = {
+#include "bvh/hk_bvh_soft_refit_ir.spv.h"
+};
+static const uint32_t copy_spv[] = {
+#include "bvh/hk_bvh_soft_copy.spv.h"
+};
+
+enum {
+   MAX_LEAVES = 200,
+   PUSH_BYTES = 128,
+   GUARD_BYTES = 256,
+   IMAGE_BYTES = 64 * 1024,
+   /* Regions of the one buffer. */
+   HEADER = 0,
+   IDS = 0x1000,
+   COUNTERS = 0x2000,
+   IR = 0x10000,
+   IMAGE = 0x30000,
+   BLOB = IMAGE + IMAGE_BYTES,
+   COPY = BLOB + IMAGE_BYTES,
+   ARENA_BYTES = COPY + IMAGE_BYTES,
+};
+
+#define BLAS(i)       (UINT64_C(0x1000000) + (i) * 256)
+#define MOVED_BLAS(i) (UINT64_C(0x7000000) + (i) * 256)
+
+struct context {
+   VkInstance instance;
+   VkPhysicalDevice physical;
+   VkDevice device;
+   VkQueue queue;
+   VkCommandPool pool;
+   VkCommandBuffer cmd;
+   VkBuffer buffer;
+   VkDeviceMemory memory;
+   VkPipelineLayout layout;
+   VkPipeline encode, refit, copy;
+   uint8_t *map;
+   uint64_t address;
+   uint8_t fill;
+};
+
+static VkPipeline
+make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
+{
+   const VkShaderModuleCreateInfo module_info = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = bytes,
+      .pCode = spv,
+   };
+   VkShaderModule module;
+   VK_OK(vkCreateShaderModule(ctx->device, &module_info, NULL, &module));
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = module,
+         .pName = "main",
+      },
+      .layout = ctx->layout,
+   };
+   VkPipeline pipeline;
+   VK_OK(vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &info, NULL,
+                                  &pipeline));
+   vkDestroyShaderModule(ctx->device, module, NULL);
+   return pipeline;
+}
+
+static bool
+select_device(struct context *ctx)
+{
+   VkPhysicalDevice devices[16];
+   uint32_t count = ARRAY_SIZE(devices);
+   if (vkEnumeratePhysicalDevices(ctx->instance, &count, devices) < 0)
+      return false;
+
+   for (uint32_t i = 0; i < count; ++i) {
+      VkPhysicalDeviceVulkan12Features f12 = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      };
+      VkPhysicalDeviceFeatures2 features = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+         .pNext = &f12,
+      };
+      VkPhysicalDeviceProperties props;
+      vkGetPhysicalDeviceProperties(devices[i], &props);
+      if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU ||
+          props.apiVersion < VK_API_VERSION_1_2)
+         continue;
+      vkGetPhysicalDeviceFeatures2(devices[i], &features);
+      if (!features.features.shaderInt16 || !features.features.shaderInt64 ||
+          !f12.shaderInt8 || !f12.bufferDeviceAddress || !f12.scalarBlockLayout)
+         continue;
+      printf("Executing the software BVH shaders on %s\n", props.deviceName);
+      ctx->physical = devices[i];
+      return true;
+   }
+   return false;
+}
+
+static bool
+init(struct context *ctx)
+{
+   const VkApplicationInfo app = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .apiVersion = VK_API_VERSION_1_2,
+   };
+   const VkInstanceCreateInfo instance_info = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app,
+   };
+   if (vkCreateInstance(&instance_info, NULL, &ctx->instance) != VK_SUCCESS)
+      return false;
+   if (!select_device(ctx)) {
+      vkDestroyInstance(ctx->instance, NULL);
+      return false;
+   }
+
+   /* Queue family 0 of a CPU device has compute. */
+   const float priority = 1.0f;
+   const VkDeviceQueueCreateInfo queue_info = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueCount = 1,
+      .pQueuePriorities = &priority,
+   };
+   const VkPhysicalDeviceVulkan12Features f12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .shaderInt8 = VK_TRUE,
+      .bufferDeviceAddress = VK_TRUE,
+      .scalarBlockLayout = VK_TRUE,
+   };
+   const VkPhysicalDeviceFeatures features = {
+      .shaderInt16 = VK_TRUE,
+      .shaderInt64 = VK_TRUE,
+   };
+   const VkDeviceCreateInfo device_info = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &f12,
+      .queueCreateInfoCount = 1,
+      .pQueueCreateInfos = &queue_info,
+      .pEnabledFeatures = &features,
+   };
+   VK_OK(vkCreateDevice(ctx->physical, &device_info, NULL, &ctx->device));
+   vkGetDeviceQueue(ctx->device, 0, 0, &ctx->queue);
+
+   const VkCommandPoolCreateInfo pool_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+   };
+   VK_OK(vkCreateCommandPool(ctx->device, &pool_info, NULL, &ctx->pool));
+   const VkCommandBufferAllocateInfo cmd_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = ctx->pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VK_OK(vkAllocateCommandBuffers(ctx->device, &cmd_info, &ctx->cmd));
+
+   const VkBufferCreateInfo buffer_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = ARENA_BYTES,
+      .usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+   };
+   VK_OK(vkCreateBuffer(ctx->device, &buffer_info, NULL, &ctx->buffer));
+   VkMemoryRequirements req;
+   VkPhysicalDeviceMemoryProperties mem;
+   vkGetBufferMemoryRequirements(ctx->device, ctx->buffer, &req);
+   vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mem);
+   const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   uint32_t type = 0;
+   while (type < mem.memoryTypeCount &&
+          (!(req.memoryTypeBits & (1u << type)) ||
+           (mem.memoryTypes[type].propertyFlags & want) != want))
+      ++type;
+   assert(type < mem.memoryTypeCount);
+   const VkMemoryAllocateFlagsInfo flags = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+   };
+   const VkMemoryAllocateInfo memory_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &flags,
+      .allocationSize = req.size,
+      .memoryTypeIndex = type,
+   };
+   VK_OK(vkAllocateMemory(ctx->device, &memory_info, NULL, &ctx->memory));
+   VK_OK(vkBindBufferMemory(ctx->device, ctx->buffer, ctx->memory, 0));
+   VK_OK(vkMapMemory(ctx->device, ctx->memory, 0, VK_WHOLE_SIZE, 0,
+                     (void **)&ctx->map));
+   const VkBufferDeviceAddressInfo address_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+      .buffer = ctx->buffer,
+   };
+   ctx->address = vkGetBufferDeviceAddress(ctx->device, &address_info);
+
+   const VkPushConstantRange push = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = PUSH_BYTES,
+   };
+   const VkPipelineLayoutCreateInfo layout_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &push,
+   };
+   VK_OK(vkCreatePipelineLayout(ctx->device, &layout_info, NULL, &ctx->layout));
+   ctx->encode = make_pipeline(ctx, encode_spv, sizeof(encode_spv));
+   ctx->refit = make_pipeline(ctx, refit_spv, sizeof(refit_spv));
+   ctx->copy = make_pipeline(ctx, copy_spv, sizeof(copy_spv));
+   return true;
+}
+
+static void
+fini(struct context *ctx)
+{
+   vkDestroyPipeline(ctx->device, ctx->encode, NULL);
+   vkDestroyPipeline(ctx->device, ctx->refit, NULL);
+   vkDestroyPipeline(ctx->device, ctx->copy, NULL);
+   vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
+   vkDestroyBuffer(ctx->device, ctx->buffer, NULL);
+   vkFreeMemory(ctx->device, ctx->memory, NULL);
+   vkDestroyCommandPool(ctx->device, ctx->pool, NULL);
+   vkDestroyDevice(ctx->device, NULL);
+   vkDestroyInstance(ctx->instance, NULL);
+}
+
+/* All shaders here have workgroups of 64. */
+static void
+run(struct context *ctx, VkPipeline pipeline, const void *args, uint32_t bytes,
+    uint32_t invocations)
+{
+   assert(bytes <= PUSH_BYTES);
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   VK_OK(vkBeginCommandBuffer(ctx->cmd, &begin));
+   vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      bytes, args);
+   vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(invocations, 64), 1, 1);
+   VK_OK(vkEndCommandBuffer(ctx->cmd));
+   const VkSubmitInfo submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &ctx->cmd,
+   };
+   VK_OK(vkQueueSubmit(ctx->queue, 1, &submit, VK_NULL_HANDLE));
+   VK_OK(vkQueueWaitIdle(ctx->queue));
+}
+
+struct build {
+   VkGeometryTypeKHR type;
+   bool update;
+   uint32_t leaves;
+   bool active[MAX_LEAVES];
+   uint32_t active_count;
+   uint32_t ir_stride, out_stride, node_type;
+   /* As the driver computes them, see hk_as_size(). */
+   uint32_t internal_bound, parent_table_offset, size;
+};
+
+static vk_aabb
+leaf_box(uint32_t i, float shift)
+{
+   return (vk_aabb){
+      .min = {2.0f * i + shift, shift, -1.0f},
+      .max = {2.0f * i + shift + 1.0f, shift + 1.0f, 1.0f},
+   };
+}
+
+/* The leaf pass writes the leaf of primitive i at its place. */
+static void
+write_leaf(struct context *ctx, const struct build *b, uint32_t place,
+           uint32_t i, vk_aabb box)
+{
+   uint8_t *leaf = ctx->map + IR + place * b->ir_stride;
+   ((uint32_t *)(ctx->map + IDS))[place] =
+      (place * b->ir_stride) | b->node_type;
+   if (b->type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+      *(struct vk_ir_triangle_node *)leaf = (struct vk_ir_triangle_node){
+         .base.aabb = box,
+         .coords = {{box.min.x, box.min.y, box.min.z},
+                    {box.max.x, box.min.y, box.max.z},
+                    {box.min.x, box.max.y, box.min.z}},
+         .triangle_id = i,
+         .geometry_id_and_flags = 7,
+      };
+   } else if (b->type == VK_GEOMETRY_TYPE_AABBS_KHR) {
+      *(struct vk_ir_aabb_node *)leaf = (struct vk_ir_aabb_node){
+         .base.aabb = box,
+         .primitive_id = i,
+         .geometry_id_and_flags = 7,
+      };
+   } else {
+      *(struct vk_ir_instance_node *)leaf = (struct vk_ir_instance_node){
+         .base.aabb = box,
+         .base_ptr = BLAS(i),
+         .custom_instance_and_mask = 0xff000000u | i,
+         .otw_matrix.values = {{1, 0, 0, 2.0f * i}, {0, 1, 0, 0}, {0, 0, 1, 0}},
+         .instance_id = i,
+      };
+   }
+}
+
+/* Nothing is written for an inactive primitive but its id. */
+static void
+write_leaves(struct context *ctx, const struct build *b, float shift)
+{
+   for (uint32_t i = 0; i < b->leaves; ++i) {
+      if (b->active[i])
+         write_leaf(ctx, b, i, i, leaf_box(i, shift));
+      else
+         ((uint32_t *)(ctx->map + IDS))[i] = VK_BVH_INVALID_NODE;
+   }
+}
+
+static vk_aabb
+merge(vk_aabb a, vk_aabb b)
+{
+   return (vk_aabb){
+      .min = {MIN2(a.min.x, b.min.x), MIN2(a.min.y, b.min.y), MIN2(a.min.z, b.min.z)},
+      .max = {MAX2(a.max.x, b.max.x), MAX2(a.max.y, b.max.y), MAX2(a.max.z, b.max.z)},
+   };
+}
+
+/* Internal nodes over the active leaves in random order, children first and
+ * the root last, as every builder leaves them. Returns their number. */
+static uint32_t
+write_tree(struct context *ctx, const struct build *b)
+{
+   const uint32_t root_offset = b->leaves * b->ir_stride;
+   uint32_t open[MAX_LEAVES], count = 0, nodes = 0;
+   for (uint32_t i = 0; i < b->leaves; ++i) {
+      if (b->active[i])
+         open[count++] = (i * b->ir_stride) | b->node_type;
+   }
+   do {
+      uint32_t children[2] = {VK_BVH_INVALID_NODE, VK_BVH_INVALID_NODE};
+      vk_aabb box = {0};
+      for (unsigned c = 0; c < 2 && count; ++c) {
+         const uint32_t pick = rand() % count;
+         children[c] = open[pick];
+         open[pick] = open[--count];
+         const vk_aabb child =
+            ((struct vk_ir_node *)(ctx->map + IR + (children[c] & ~3u)))->aabb;
+         box = c ? merge(box, child) : child;
+      }
+      const uint32_t offset =
+         root_offset + nodes++ * sizeof(struct vk_ir_box_node);
+      *(struct vk_ir_box_node *)(ctx->map + IR + offset) = (struct vk_ir_box_node){
+         .base.aabb = box,
+         .children = {children[0], children[1]},
+      };
+      open[count++] = offset | vk_ir_node_internal;
+   } while (count > 1);
+   return nodes;
+}
+
+static void
+check_box(vk_aabb outer, vk_aabb box)
+{
+   const float *a = (const float *)&outer, *b = (const float *)&box;
+   for (unsigned i = 0; i < 6; ++i)
+      assert(fabsf(a[i] - b[i]) < 1e-2f && (i < 3 ? a[i] <= b[i] : a[i] >= b[i]));
+}
+
+/* Walks the structure at image and checks everything a ray can reach. */
+static vk_aabb
+check_node(const struct build *b, const uint8_t *image, uint32_t reference,
+           float shift, bool moved, bool *seen)
+{
+   const struct hk_bvh_header *header = (const void *)image;
+   const uint32_t offset = reference & ~3u;
+   if ((reference & 3u) != hk_bvh_node_internal) {
+      const uint32_t place = (offset - header->leaf_nodes_offset) / b->out_stride;
+      assert(offset >= header->leaf_nodes_offset &&
+             (offset - header->leaf_nodes_offset) % b->out_stride == 0 &&
+             offset + b->out_stride <=
+                (b->update ? b->parent_table_offset : b->size));
+      uint32_t i;
+      if (b->type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+         const struct hk_bvh_triangle_node *leaf = (const void *)(image + offset);
+         assert((reference & 3u) == hk_bvh_node_triangle);
+         i = leaf->primitive_id;
+         assert(leaf->geometry_id_and_flags == 7 && i < b->leaves &&
+                leaf->coords[1][0] == leaf_box(i, shift).max.x);
+      } else if (b->type == VK_GEOMETRY_TYPE_AABBS_KHR) {
+         const struct hk_bvh_aabb_node *leaf = (const void *)(image + offset);
+         assert((reference & 3u) == hk_bvh_node_aabb);
+         i = leaf->primitive_id;
+         assert(leaf->geometry_id_and_flags == 7 && i < b->leaves &&
+                leaf->bounds.max.x == leaf_box(i, shift).max.x);
+      } else {
+         const struct hk_bvh_instance_node *leaf = (const void *)(image + offset);
+         assert((reference & 3u) == hk_bvh_node_instance);
+         i = leaf->instance_id;
+         assert(i < b->leaves && place < b->active_count);
+         assert(leaf->bvh_ptr == (moved ? MOVED_BLAS(i) : BLAS(i)));
+         assert(leaf->custom_instance_and_mask == (0xff000000u | i));
+         assert(leaf->wto_matrix.values[0][3] == -2.0f * i);
+      }
+      assert(b->active[i] && !seen[i]);
+      seen[i] = true;
+      /* An update finds a leaf by its primitive. Without inactive primitives
+       * every leaf has the place of its primitive. */
+      if (b->type != VK_GEOMETRY_TYPE_INSTANCES_KHR ||
+          b->active_count == b->leaves)
+         assert(place == i);
+      return leaf_box(i, shift);
+   }
+
+   const struct hk_bvh_box_node *node = (const void *)(image + offset);
+   assert(offset + sizeof(*node) <= header->leaf_nodes_offset);
+   vk_aabb box = {0};
+   bool any = false;
+   for (unsigned c = 0; c < 2; ++c) {
+      if (node->children[c] == HK_BVH_INVALID_NODE)
+         continue;
+      const vk_aabb child =
+         check_node(b, image, node->children[c], shift, moved, seen);
+      check_box(node->bounds[c], child);
+      box = any ? merge(box, child) : child;
+      any = true;
+   }
+   return box;
+}
+
+static void
+check_structure(const struct context *ctx, const struct build *b,
+                const uint8_t *image, float shift, bool moved)
+{
+   const struct hk_bvh_header *header = (const void *)image;
+   bool seen[MAX_LEAVES] = {0};
+   const vk_aabb box =
+      check_node(b, image, HK_BVH_ROOT_NODE, shift, moved, seen);
+   assert(!memcmp(seen, b->active, b->leaves));
+   check_box(header->bounds, box);
+   assert(header->compacted_size == b->size);
+   assert(header->instance_count ==
+          (b->type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? b->active_count : 0));
+   for (unsigned i = 0; i < GUARD_BYTES; ++i)
+      assert(image[b->size + i] == ctx->fill);
+}
+
+static void
+test_serialization(struct context *ctx, const struct build *b)
+{
+   const struct hk_bvh_header *header = (const void *)(ctx->map + IMAGE);
+   const uint32_t bytes = header->serialization_size;
+   assert(bytes == sizeof(struct vk_accel_struct_serialization_header) +
+                      8 * header->instance_count + b->size);
+   assert(bytes + GUARD_BYTES <= IMAGE_BYTES);
+
+   struct hk_soft_copy_args args = {
+      .src = ctx->address + IMAGE,
+      .dst = ctx->address + BLOB,
+      .mode = HK_SOFT_COPY_SERIALIZE,
+   };
+   for (args.pass = 0; args.pass < 2; ++args.pass)
+      run(ctx, ctx->copy, &args, sizeof(args), b->size / 16);
+   for (unsigned i = 0; i < GUARD_BYTES; ++i)
+      assert(ctx->map[BLOB + ALIGN_POT(bytes, 16) + i] == ctx->fill);
+
+   /* The application moves every bottom-level structure and says so. */
+   struct vk_accel_struct_serialization_header *blob =
+      (void *)(ctx->map + BLOB);
+   assert(blob->instance_count == header->instance_count &&
+          blob->deserialization_size == b->size);
+   bool seen[MAX_LEAVES] = {0};
+   for (uint32_t i = 0; i < blob->instance_count; ++i) {
+      const uint64_t index = (blob->instances[i] - BLAS(0)) / 256;
+      assert(index < b->leaves && blob->instances[i] == BLAS(index) &&
+             b->active[index] && !seen[index]);
+      seen[index] = true;
+      blob->instances[i] = MOVED_BLAS(index);
+   }
+
+   args.src = ctx->address + BLOB;
+   args.dst = ctx->address + COPY;
+   args.mode = HK_SOFT_COPY_DESERIALIZE;
+   for (args.pass = 0; args.pass < 2; ++args.pass)
+      run(ctx, ctx->copy, &args, sizeof(args), b->size / 16);
+   check_structure(ctx, b, ctx->map + COPY, 0.0f, true);
+}
+
+/* Update the structure from the leaves at the first places. */
+static void
+refit(struct context *ctx, const struct build *b, uint32_t places)
+{
+   memset(ctx->map + COUNTERS, 0, b->internal_bound * sizeof(uint32_t));
+   const struct hk_soft_refit_ir_args args = {
+      .intermediate_bvh = ctx->address + IR,
+      .output_bvh = ctx->address + IMAGE,
+      .counters = ctx->address + COUNTERS,
+      .ids = ctx->address + IDS,
+      .geometry_type = b->type,
+      .leaf_node_bound = places,
+   };
+   run(ctx, ctx->refit, &args, sizeof(args), places);
+}
+
+static void
+test_build(struct context *ctx, struct build *b, uint8_t fill)
+{
+   ctx->fill = fill;
+   switch (b->type) {
+   case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
+      b->ir_stride = sizeof(struct vk_ir_triangle_node);
+      b->out_stride = sizeof(struct hk_bvh_triangle_node);
+      b->node_type = vk_ir_node_triangle;
+      break;
+   case VK_GEOMETRY_TYPE_AABBS_KHR:
+      b->ir_stride = sizeof(struct vk_ir_aabb_node);
+      b->out_stride = sizeof(struct hk_bvh_aabb_node);
+      b->node_type = vk_ir_node_aabb;
+      break;
+   default:
+      b->ir_stride = sizeof(struct vk_ir_instance_node);
+      b->out_stride = sizeof(struct hk_bvh_instance_node);
+      b->node_type = vk_ir_node_instance;
+      break;
+   }
+   b->active_count = 0;
+   for (uint32_t i = 0; i < b->leaves; ++i)
+      b->active_count += b->active[i];
+   b->internal_bound = MAX2(b->leaves, 2) - 1;
+   b->size = sizeof(struct hk_bvh_header) +
+             ALIGN_POT(b->internal_bound * sizeof(struct hk_bvh_box_node) +
+                          b->leaves * b->out_stride,
+                       HK_BVH_NODE_PREFETCH_SIZE);
+   b->parent_table_offset = b->update ? b->size : 0;
+   if (b->update)
+      b->size += (b->internal_bound + b->leaves) * sizeof(uint32_t);
+   assert(b->size + GUARD_BYTES <= IMAGE_BYTES);
+
+   memset(ctx->map, ctx->fill, ARENA_BYTES);
+   write_leaves(ctx, b, 0.0f);
+   struct vk_ir_header *ir_header = (void *)(ctx->map + HEADER);
+   *ir_header = (struct vk_ir_header){
+      .active_leaf_count = b->active_count,
+      .ir_internal_node_count = write_tree(ctx, b),
+   };
+   const struct hk_encode_args encode = {
+      .intermediate_bvh = ctx->address + IR,
+      .output_bvh = ctx->address + IMAGE,
+      .header = ctx->address + HEADER,
+      .root_offset = b->leaves * b->ir_stride,
+      .internal_node_bound = b->internal_bound,
+      .leaf_node_bound = b->leaves,
+      .geometry_type = b->type,
+      .as_size = b->size,
+      .parent_table_offset = b->parent_table_offset,
+   };
+   run(ctx, ctx->encode, &encode, sizeof(encode), b->internal_bound + b->leaves);
+   check_structure(ctx, b, ctx->map + IMAGE, 0.0f, false);
+
+   if (b->type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+      test_serialization(ctx, b);
+
+   if (b->update) {
+      const float shift = 0.5f;
+      memset(ctx->map + IR, ctx->fill, IMAGE - IR);
+      write_leaves(ctx, b, shift);
+      refit(ctx, b, b->leaves);
+      if (b->active_count)
+         check_structure(ctx, b, ctx->map + IMAGE, shift, false);
+   }
+}
+
+/* An indirect update counts places by the maximum of each geometry. When the
+ * structure was built directly, the leaves of the second geometry then come
+ * later than in the structure, some behind its last place. Those must not be
+ * written anywhere or widen a box, and a direct update must still work. */
+static void
+test_larger_update(struct context *ctx, VkGeometryTypeKHR type, uint32_t first,
+                   uint32_t second, uint32_t unused, uint8_t fill)
+{
+   struct build b = {.type = type, .update = true, .leaves = first + second};
+   memset(b.active, true, b.leaves);
+   test_build(ctx, &b, fill);
+
+   const uint8_t *image = ctx->map + IMAGE;
+   const uint32_t table_bytes = b.size - b.parent_table_offset;
+   uint8_t table[8 * MAX_LEAVES];
+   assert(table_bytes <= sizeof(table));
+   memcpy(table, image + b.parent_table_offset, table_bytes);
+
+   const float far_away = 1e6f;
+   const uint32_t places = b.leaves + unused;
+   memset(ctx->map + IR, ctx->fill, IMAGE - IR);
+   memset(ctx->map + IDS, 0xff, places * sizeof(uint32_t));
+   for (uint32_t i = 0; i < b.leaves; ++i) {
+      const uint32_t place = i < first ? i : i + unused;
+      write_leaf(ctx, &b, place, i,
+                 leaf_box(i, place < b.leaves ? 0.5f : far_away));
+   }
+   refit(ctx, &b, places);
+   assert(!memcmp(table, image + b.parent_table_offset, table_bytes));
+   for (unsigned i = 0; i < GUARD_BYTES; ++i)
+      assert(image[b.size + i] == ctx->fill);
+   const struct hk_bvh_header *header = (const void *)image;
+   const struct hk_bvh_box_node *nodes = (const void *)(header + 1);
+   assert(header->bounds.max.x < far_away);
+   for (uint32_t i = 0; i < header->internal_node_count; ++i)
+      for (unsigned c = 0; c < 2; ++c)
+         assert(!(nodes[i].bounds[c].max.x >= far_away));
+
+   write_leaves(ctx, &b, 0.25f);
+   refit(ctx, &b, b.leaves);
+   check_structure(ctx, &b, image, 0.25f, false);
+}
+
+int
+main(void)
+{
+   struct context ctx = {0};
+   if (!init(&ctx)) {
+      printf("Skipping: no Vulkan CPU device with the required features\n");
+      return 77;
+   }
+
+   static const struct {
+      VkGeometryTypeKHR type;
+      bool update;
+   } kinds[] = {
+      {VK_GEOMETRY_TYPE_TRIANGLES_KHR, false},
+      {VK_GEOMETRY_TYPE_TRIANGLES_KHR, true},
+      {VK_GEOMETRY_TYPE_AABBS_KHR, false},
+      {VK_GEOMETRY_TYPE_AABBS_KHR, true},
+      {VK_GEOMETRY_TYPE_INSTANCES_KHR, false},
+   };
+   unsigned builds = 0;
+   for (unsigned k = 0; k < ARRAY_SIZE(kinds); ++k) {
+      struct build b = {.type = kinds[k].type, .update = kinds[k].update};
+      /* Every pattern of up to six primitives, then larger builds in which
+       * from none to nearly all are inactive. */
+      for (b.leaves = 0; b.leaves <= 6; ++b.leaves) {
+         for (uint32_t pattern = 0; pattern < 1u << b.leaves; ++pattern) {
+            for (uint32_t i = 0; i < b.leaves; ++i)
+               b.active[i] = pattern >> i & 1;
+            test_build(&ctx, &b, 0xcd);
+            test_build(&ctx, &b, 0);
+            builds += 2;
+         }
+      }
+      for (unsigned round = 0; round < 40; ++round) {
+         b.leaves = round < 4 ? MAX_LEAVES : 7 + rand() % (MAX_LEAVES - 6);
+         for (uint32_t i = 0; i < b.leaves; ++i)
+            b.active[i] = rand() % 8 >= round % 8;
+         test_build(&ctx, &b, 0xcd);
+         test_build(&ctx, &b, 0);
+         builds += 2;
+      }
+   }
+   static const uint32_t firsts[] = {1, 5}, seconds[] = {1, 2, 10},
+                         unused[] = {1, 5, 40};
+   for (unsigned i = 0; i < 2 * 3 * 3 * 4; ++i) {
+      test_larger_update(&ctx,
+                         i & 1 ? VK_GEOMETRY_TYPE_AABBS_KHR
+                               : VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                         firsts[i / 4 % 2], seconds[i / 8 % 3], unused[i / 24],
+                         i & 2 ? 0 : 0xcd);
+      ++builds;
+   }
+   printf("hk_soft_bvh: %u builds right\n", builds);
+   fini(&ctx);
+   return 0;
+}
