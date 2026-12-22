@@ -31,10 +31,11 @@
  *    and aligned). Constant-offset, in-bounds, read-only loads through a valid
  *    4x32 ACCESS_BUFFER_DESCRIPTOR_AGX descriptor that fit within
  *    AGX_ZERO_PAGE_SIZE are instead guarded by the descriptor bound
- *    (`desc.z >= offset + bytes`) onto AGX_ZERO_PAGE_ADDRESS and marked
- *    ACCESS_CAN_SPECULATE, preserving uniformity so preamble hoisting still
- *    fires when `c1` is divergent. Otherwise their address is redirected to
- *    AGX_ZERO_PAGE_ADDRESS when `!c1`, as in agx_nir_opt_flatten_loads().
+ *    (`desc.z > offset`, see match_buffer_desc_const_addr()) onto
+ *    AGX_ZERO_PAGE_ADDRESS and marked ACCESS_CAN_SPECULATE, preserving
+ *    uniformity so preamble hoisting still fires when `c1` is divergent.
+ *    Otherwise their address is redirected to AGX_ZERO_PAGE_ADDRESS when
+ *    `!c1`, as in agx_nir_opt_flatten_loads().
  *
  * 2. Independent prefix hoisting across pure `if`s:
  *
@@ -585,11 +586,26 @@ def_all_uses_are_alu(const nir_def *def)
    return true;
 }
 
+/* No GPU page is smaller, so an aligned block of this size never spans two. */
+#define MIN_GPU_PAGE_SIZE 4096u
+
+/* Whether all bytes of a load lie in one naturally aligned block of a page:
+ * when one of them may be read, reading the others cannot fault. */
+static bool
+load_in_one_page_block(const nir_intrinsic_instr *intr)
+{
+   const unsigned block =
+      MIN2(MAX2(nir_intrinsic_align_mul(intr), 1), MIN_GPU_PAGE_SIZE);
+   const unsigned start = nir_intrinsic_align_offset(intr) & (block - 1);
+   return start + load_bytes(intr) <= block;
+}
+
+/* The components to load when only one of them is read, or 0. */
 static unsigned
 buffer_desc_used_components(const nir_intrinsic_instr *intr)
 {
    const nir_component_mask_t read_mask = nir_def_components_read(&intr->def);
-   if (read_mask == 0)
+   if (util_bitcount(read_mask) != 1)
       return 0;
 
    const unsigned used = util_last_bit(read_mask);
@@ -600,10 +616,21 @@ buffer_desc_used_components(const nir_intrinsic_instr *intr)
    return used;
 }
 
+/* Match a load at a constant offset into a buffer descriptor's range, and find
+ * how much of the range must exist (*bound_out, from the start of the buffer)
+ * for the load to read the buffer and not the zero page.
+ *
+ * The load may have merged reads that the shader makes on different paths, so
+ * a range that holds the component read here may end before one read only on
+ * another path. The redirect must not replace a component that is in range. If
+ * the load cannot cross a page, testing its first byte is enough: either that
+ * byte is in range and the whole load is mapped, or no component is in range.
+ * A load that may cross a page has to be tested to the end of what the shader
+ * reads of it, which is only right when that is a single component. */
 static nir_intrinsic_instr *
 match_buffer_desc_const_addr(nir_def *addr, const nir_intrinsic_instr *intr,
                              nir_def **base_out, uint64_t *off_out,
-                             unsigned *used_comps_out)
+                             unsigned *used_comps_out, uint32_t *bound_out)
 {
    const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
    const bool read_only =
@@ -615,7 +642,9 @@ match_buffer_desc_const_addr(nir_def *addr, const nir_intrinsic_instr *intr,
        (acc & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
       return NULL;
 
-   const unsigned used_comps = buffer_desc_used_components(intr);
+   const bool one_block = load_in_one_page_block(intr);
+   const unsigned used_comps = one_block ? intr->def.num_components
+                                         : buffer_desc_used_components(intr);
    const unsigned bytes = used_comps * DIV_ROUND_UP(intr->def.bit_size, 8);
    if (bytes == 0 || bytes > AGX_ZERO_PAGE_SIZE)
       return NULL;
@@ -662,6 +691,7 @@ match_buffer_desc_const_addr(nir_def *addr, const nir_intrinsic_instr *intr,
    *base_out = cur;
    *off_out = off;
    *used_comps_out = used_comps;
+   *bound_out = (uint32_t)off + (one_block ? 1 : bytes);
    return desc;
 }
 
@@ -842,16 +872,16 @@ try_fuse_nested_guard(nir_builder *b, nir_if *outer)
             nir_def *desc_base = NULL;
             uint64_t desc_off = 0;
             unsigned used_comps = 0;
+            uint32_t bound_B = 0;
             nir_intrinsic_instr *desc = match_buffer_desc_const_addr(
-               addr, intr, &desc_base, &desc_off, &used_comps);
+               addr, intr, &desc_base, &desc_off, &used_comps, &bound_B);
             if (desc) {
                if (used_comps < intr->def.num_components) {
                   intr->num_components = used_comps;
                   intr->def.num_components = used_comps;
                }
-               const uint32_t end_B = (uint32_t)(desc_off + load_bytes(intr));
                nir_def *in_bounds =
-                  nir_uge_imm(b, nir_channel(b, &desc->def, 2), end_B);
+                  nir_uge_imm(b, nir_channel(b, &desc->def, 2), bound_B);
                nir_def *safe_base = nir_bcsel(
                   b, in_bounds, desc_base,
                   nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));

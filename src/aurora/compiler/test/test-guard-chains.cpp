@@ -2230,18 +2230,36 @@ TEST(GuardChains, NestedGuardPreservesUniformBufferDescLoad)
     * ACCESS_BUFFER_DESCRIPTOR_AGX descriptor hoisted out of a divergent outer
     * guard must guard on the uniform descriptor bound (desc.z >= end) rather
     * than the divergent outer condition, preserving uniformity for preamble
-    * promotion and marking ACCESS_CAN_SPECULATE. */
+    * promotion and marking ACCESS_CAN_SPECULATE.
+    *
+    * The bound must not ask for more of the buffer than the shader reads on
+    * every path. Component .x (mode 6: .z) is read before the inner guard and
+    * the others only under it, so a range that ends after .x is valid. */
    /* Modes:
-    * 0: full vec4 read -> uniform bound desc.z >= offset + 16
+    * 0: vec4 read under the inner guard -> first byte, desc.z >= offset + 1
     * 1: non-descriptor binding (ACCESS_BUFFER_BINDING_AGX) -> divergent guard
     * 2: writable load_global -> divergent guard
     * 3: offset == AGX_ZERO_PAGE_SIZE -> divergent guard
     * 4: missing ACCESS_IN_BOUNDS -> divergent guard
-    * 5: widened vec4 with only .x read -> shrunk to 1 comp, bound offset + 4
-    * 6: widened vec4 with .z read -> shrunk to 3 comps, bound offset + 12
-    * 7: widened vec4 with partial-mask store use (non-ALU) -> divergent guard
+    * 5: widened vec4 with only .x read -> first byte, not shrunk
+    * 6: widened vec4 with only .z read -> first byte, not shrunk
+    * 7: widened vec4 with partial-mask store use (non-ALU) -> first byte
+    * 8: only .w read under the inner guard -> first byte
+    *
+    * A 4-byte aligned vec4 may cross a page, so its first byte does not cover
+    * the rest:
+    * 9: only .x read -> shrunk to 1 comp, bound offset + 4
+    * 10: only .z read -> shrunk to 3 comps, bound offset + 12
+    * 11: partial-mask store use (non-ALU) -> divergent guard
+    * 12: .x read, .w read under the inner guard -> divergent guard
+    * 13: vec4 at offset 24 of a 16-byte aligned buffer -> divergent guard
     */
-   for (unsigned mode = 0; mode < 8; ++mode) {
+   for (unsigned mode = 0; mode < 14; ++mode) {
+      const bool may_cross_page = mode >= 9;
+      const bool only_x = mode == 5 || mode == 9;
+      const bool only_z = mode == 6 || mode == 10;
+      const bool partial_store = mode == 7 || mode == 11;
+      const bool nested_w = mode == 8 || mode == 12;
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "guard-uniform-desc");
       b.shader->info.workgroup_size[0] = 32;
@@ -2259,7 +2277,11 @@ TEST(GuardChains, NestedGuardPreservesUniformBufferDescLoad)
          &b, 4, 32, desc_addr, .access = desc_acc, .align_mul = 16);
       nir_def *base = nir_pack_64_2x32_split(
          &b, nir_channel(&b, desc, 0), nir_channel(&b, desc, 1));
-      const uint64_t off = mode == 3 ? AGX_ZERO_PAGE_SIZE : 16u;
+      const uint64_t off = mode == 3    ? AGX_ZERO_PAGE_SIZE
+                           : mode == 13 ? 24u
+                                        : 16u;
+      const unsigned align_mul = may_cross_page && mode != 13 ? 4 : 16;
+      const unsigned align_offset = mode == 13 ? 8 : 0;
       nir_def *addr = nir_iadd_imm(&b, base, off);
 
       nir_push_if(&b, outer_cond);
@@ -2278,18 +2300,19 @@ TEST(GuardChains, NestedGuardPreservesUniformBufferDescLoad)
                       : (gl_access_qualifier)(ACCESS_CAN_REORDER |
                                               ACCESS_IN_BOUNDS);
          loaded = nir_load_global_constant(
-            &b, 4, 32, addr, .access = load_acc, .align_mul = 16);
+            &b, 4, 32, addr, .access = load_acc, .align_mul = align_mul,
+            .align_offset = align_offset);
       }
       nir_def *inner_cond =
-         nir_ult(&b, tid, nir_channel(&b, loaded, mode == 6 ? 2 : 0));
+         nir_ult(&b, tid, nir_channel(&b, loaded, only_z ? 2 : 0));
       nir_push_if(&b, inner_cond);
-      if (mode == 5) {
+      if (only_x) {
          nir_store_global(&b, nir_channel(&b, loaded, 0), out_base,
                           .write_mask = 0x1, .align_mul = 4);
-      } else if (mode == 6) {
-         nir_store_global(&b, nir_channel(&b, loaded, 2), out_base,
-                          .write_mask = 0x1, .align_mul = 4);
-      } else if (mode == 7) {
+      } else if (only_z || nested_w) {
+         nir_store_global(&b, nir_channel(&b, loaded, only_z ? 2 : 3),
+                          out_base, .write_mask = 0x1, .align_mul = 4);
+      } else if (partial_store) {
          nir_store_global(&b, loaded, out_base, .write_mask = 0x1,
                           .align_mul = 16);
       } else {
@@ -2318,9 +2341,10 @@ TEST(GuardChains, NestedGuardPreservesUniformBufferDescLoad)
       }
       ASSERT_NE(target, nullptr) << "mode=" << mode;
 
-      if (mode == 0 || mode == 5 || mode == 6) {
-         const unsigned exp_comps = mode == 5 ? 1u : (mode == 6 ? 3u : 4u);
-         const uint32_t exp_end = (uint32_t)(off + exp_comps * 4u);
+      if (mode == 0 || (mode >= 5 && mode <= 10)) {
+         const unsigned exp_comps = !may_cross_page ? 4u : only_x ? 1u : 3u;
+         const uint32_t exp_end =
+            (uint32_t)off + (may_cross_page ? exp_comps * 4u : 1u);
          EXPECT_FALSE(target->def.divergent) << "mode=" << mode;
          EXPECT_NE(nir_intrinsic_access(target) & ACCESS_CAN_SPECULATE, 0u)
             << "mode=" << mode;
