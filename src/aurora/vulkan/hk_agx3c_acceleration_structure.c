@@ -496,6 +496,19 @@ version_refit_reads(nir_shader *nir)
                                        nir_metadata_none, NULL);
 }
 
+/* Without soft faults every refit read needs a residency check, so the shader
+ * carries both read paths and picks one at execution time. With soft faults
+ * only stores and atomics need checks. The deferred sparse twin covers those as
+ * it does for the other builder shaders, and keeps the refit free of them until
+ * the device has a sparse residency buffer. */
+bool
+hk_m5_direct_refit_versions_reads(const struct hk_device *dev)
+{
+   return dev->vk.enabled_features.sparseResidencyBuffer &&
+          agx_chip_g17_m5(dev->dev.chip) &&
+          !hk_sparse_buffer_unmapped(&dev->dev);
+}
+
 VkResult
 hk_m5_direct_refit_stage_to_nir(struct vk_device *device,
                                 const VkPipelineShaderStageCreateInfo *stage,
@@ -564,8 +577,7 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
    };
    const bool direct_refit = spv == agx3_direct_refit_spv ||
       spv == agx3_direct_refit_f32_spv || spv == agx3_direct_refit_f16_spv;
-   if (direct_refit && dev->vk.enabled_features.sparseResidencyBuffer &&
-       agx_chip_g17_m5(dev->dev.chip)) {
+   if (direct_refit && hk_m5_direct_refit_versions_reads(dev)) {
       result = hk_m5_direct_refit_stage_to_nir(&dev->vk, &pipeline_info.stage,
                                                &builtin.nir);
       if (result != VK_SUCCESS)

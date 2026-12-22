@@ -40,6 +40,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/blob.h"
+#include "vk_pipeline.h"
 
 #define CHECK(x)                                                               \
    do {                                                                        \
@@ -621,6 +622,24 @@ compile_compute(struct hk_device *dev, nir_shader *nir)
    return compile_compute_with_layouts(dev, nir, 0, NULL);
 }
 
+/* Compile a built-in stage the way vk_meta does. */
+static struct hk_api_shader *
+compile_builtin(struct hk_device *dev,
+                const VkPipelineShaderStageCreateInfo *stage)
+{
+   struct vk_physical_device *pdev = dev->vk.physical;
+   const struct vk_device_shader_ops *ops = dev->vk.shader_ops;
+   const struct spirv_to_nir_options spirv =
+      ops->get_spirv_options(pdev, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+   const struct nir_shader_compiler_options *options =
+      ops->get_nir_options(pdev, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+   nir_shader *nir;
+   CHECK(vk_pipeline_shader_stage_to_nir(&dev->vk, 0, stage, &spirv, options,
+                                         NULL, &nir) == VK_SUCCESS);
+   ops->preprocess_nir(pdev, nir, &vk_robustness_disabled);
+   return compile_compute(dev, nir);
+}
+
 static void
 check_direct_refit(struct hk_device *dev)
 {
@@ -639,6 +658,9 @@ check_direct_refit(struct hk_device *dev)
       {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(f16), f16},
    };
 
+   const uint64_t saved_features = dev->dev.params.features;
+   CHECK(saved_features & DRM_ASAHI_FEATURE_SOFT_FAULTS);
+
    for (unsigned i = 0; i < ARRAY_SIZE(modules); i++) {
       const VkPipelineShaderStageCreateInfo stage = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -646,6 +668,31 @@ check_direct_refit(struct hk_device *dev)
          .stage = VK_SHADER_STAGE_COMPUTE_BIT,
          .pName = "main",
       };
+
+      /* With soft faults the refit takes the deferred twin: no guards until the
+       * device has a sparse residency buffer, the same shader as a device that
+       * never enabled the feature. */
+      CHECK(!hk_m5_direct_refit_versions_reads(dev));
+      struct hk_api_shader *lazy = compile_builtin(dev, &stage);
+      CHECK(lazy->sparse_bda_source != NULL && !lazy->sparse_bda_guarded);
+
+      dev->vk.enabled_features.sparseResidencyBuffer = false;
+      struct hk_api_shader *plain = compile_builtin(dev, &stage);
+      dev->vk.enabled_features.sparseResidencyBuffer = true;
+      CHECK(instrs(lazy) == instrs(plain));
+
+      p_atomic_set(&hk_device_physical(dev)->sparse_bda_residency, 1);
+      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, lazy);
+      CHECK(twin != NULL && twin->sparse_bda_guarded);
+      CHECK(instrs(twin) > instrs(lazy));
+      p_atomic_set(&hk_device_physical(dev)->sparse_bda_residency, 0);
+      hk_api_shader_destroy(&dev->vk, &plain->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &lazy->vk, &dev->vk.alloc);
+
+      /* Without soft faults the shader versions its own reads. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_SOFT_FAULTS;
+      hk_device_physical(dev)->dev.params.features = dev->dev.params.features;
+      CHECK(hk_m5_direct_refit_versions_reads(dev));
       nir_shader *nir;
       CHECK(hk_m5_direct_refit_stage_to_nir(&dev->vk, &stage, &nir) == VK_SUCCESS);
 
@@ -668,6 +715,8 @@ check_direct_refit(struct hk_device *dev)
       struct hk_api_shader *shader = compile_compute(dev, nir);
       CHECK(instrs(shader) > 0 && shader->sparse_bda_source == NULL);
       hk_api_shader_destroy(&dev->vk, &shader->vk, &dev->vk.alloc);
+      dev->dev.params.features = saved_features;
+      hk_device_physical(dev)->dev.params.features = saved_features;
    }
 }
 
