@@ -758,12 +758,18 @@ struct agx_batch {
     * PROCESS_EMPTY_TILES restores batch->load |= elided_load_mask. */
    uint32_t elided_load_mask;
    struct pipe_scissor_state elided_tile_box;
+   /* RT0 is not loaded because the first draw replaces every pixel of it */
+   bool rt0_covered;
    bool initialized;
 
    /* Only a loader-provided resolve may seed the multisample tile reload. */
    bool g17p_resolve_reload;
    bool g17p_resolve_preserve;
    bool g17p_resolve_blit_attached;
+
+   /* AGX2: the final end-of-tile program resolves RT0 into key.resolve and
+    * does not store the samples (agx_late_resolve_invalidate). */
+   bool agx2_late_resolve;
 
    /* M5: every colour attachment of this multi-attachment batch stays in the
     * tilebuffer, moved by the multi-target tile programs
@@ -1431,6 +1437,10 @@ struct agx_context {
 
    struct blitter_context *blitter;
    struct asahi_blitter compute_blitter;
+
+   /* A multisample resolve the application asked for that has not run yet, see
+    * agx_defer_resolve(). Owns its resources; src.resource is NULL if none. */
+   struct pipe_blit_info late_resolve;
 
    /* Map of GEM handle to (batch index + 1) that (conservatively) writes that
     * BO, or 0 if no writer.
@@ -2399,6 +2409,20 @@ void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
 
 void agx_blit_render(struct pipe_context *pipe,
                      const struct pipe_blit_info *info);
+
+void agx_run_late_resolve(struct agx_context *ctx);
+
+void agx_late_resolve_invalidate(struct agx_context *ctx,
+                                 struct pipe_resource *resource);
+
+/* Run the deferred resolve, if any. Every pipe_context entry point that can
+ * touch a texture, start or end a batch, or order work calls this first. */
+static inline void
+agx_finish_late_resolve(struct agx_context *ctx)
+{
+   if (unlikely(ctx->late_resolve.src.resource))
+      agx_run_late_resolve(ctx);
+}
 
 bool agx_g18_msaa4_storage(const struct agx_device *dev,
                            const struct agx_resource *rsrc,
