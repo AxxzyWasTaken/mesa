@@ -783,7 +783,8 @@ test_compute_resources_refusals(void)
    teardown_device_and_queue(&dev);
 }
 
-/* 7. DRM_ASAHI_FEATURE_COMPUTE_RESOURCES follows the kernel's feat_compat bit. */
+/* 7. DRM_ASAHI_FEATURE_COMPUTE_RESOURCES and DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM
+ * follow the kernel's feat_compat bits. */
 static void
 test_compute_resources_feature(void)
 {
@@ -797,12 +798,15 @@ test_compute_resources_feature(void)
       m.info.gpu_generation = 17;
       m.info.gpu_variant = 'S';
       m.info.hal_generation = 300;
-      m.info.feat_compat = with ? DRM_AURORA_FEAT_COMPUTE_RESOURCES : 0;
+      m.info.feat_compat = with ? DRM_AURORA_FEAT_COMPUTE_RESOURCES |
+                                     DRM_AURORA_FEAT_IDLE_VM_RECLAIM
+                                : 0;
 
       struct drm_asahi_params_global params;
       assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
              sizeof(params));
       assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES) == with);
+      assert(!!(params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM) == with);
       assert(!!(dev.aurora_v2->info.feat_compat &
                 DRM_AURORA_FEAT_COMPUTE_RESOURCES) == with);
       teardown_device_and_queue(&dev);
