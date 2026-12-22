@@ -1853,21 +1853,11 @@ TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
    key.no_preamble = true;
    key.reserved_preamble = 16;
 
-   /* Pin RT budget at 184h (disabling step_up) so only retry_remat can lift
-    * the fixed-frame RT shader from the 184h (576t) tier to <= 160h (640t). */
-   const char *prev_env = getenv("HK_M5_RT_REG_BUDGET");
-   std::string saved_env = prev_env ? prev_env : "";
-   setenv("HK_M5_RT_REG_BUDGET", "184", 1);
-
+   /* The budget and rematerialization retries must lift the fixed-frame RT
+    * shader from the 184h (576t) tier to <= 160h (640t). */
    struct agx_shader_part part = {};
-   bool ok = agx_compile_shader_nir(b.shader, &key, &part);
-
-   if (prev_env)
-      setenv("HK_M5_RT_REG_BUDGET", saved_env.c_str(), 1);
-   else
-      unsetenv("HK_M5_RT_REG_BUDGET");
-
-   ASSERT_TRUE(ok) << agx_last_compile_refusal();
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+      << agx_last_compile_refusal();
    EXPECT_TRUE(part.info.uses_ray_traversal);
    EXPECT_EQ(part.info.spill_base_B, 512u);
    EXPECT_EQ(part.info.ra_spill_ops, 0u);

@@ -29059,22 +29059,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       (m5_main || g18g_main || (agx3b_main && key->has_scratch)) &&
       nir->info.stage == MESA_SHADER_COMPUTE &&
       out->uses_ray_traversal;
-   const unsigned rt_max_regs =
-      agx3b_main ? AGX3B_NUM_REGS
-                 : (g18g_main ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
    const unsigned rt_default_budget =
       agx3b_main ? AGX_AGX3B_RT_REGISTER_BUDGET
                  : AGX_M5_RT_DEFAULT_REGISTER_BUDGET;
-   const int64_t rt_budget_opt =
-      cap_rt ? debug_get_num_option("HK_M5_RT_REG_BUDGET", 0) : 0;
-   const unsigned rt_budget =
-      !cap_rt ? 0
-              : (rt_budget_opt > 0
-                    ? CLAMP((unsigned)rt_budget_opt, 64u, rt_max_regs)
-                    : rt_default_budget);
+   const unsigned rt_budget = cap_rt ? rt_default_budget : 0;
    const bool retry_rt_budgets =
-      cap_rt && rt_budget_opt <= 0 &&
-      !(agx_compiler_debug & AGX_DBG_SPILL);
+      cap_rt && !(agx_compiler_debug & AGX_DBG_SPILL);
 
    if (key->fast_compile) {
       const struct agx_shader_info saved_out = *out;
