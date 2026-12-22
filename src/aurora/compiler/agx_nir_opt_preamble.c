@@ -1601,13 +1601,12 @@ agx_nir_export_select_flags_as_halves(nir_shader *nir, bool branches)
  * reads past it never runs, and reading past the end of the allocation faults.
  *
  * The descriptor says how much is bound, so read the zero page instead when the
- * load would leave the binding. That costs nothing on a path that really runs,
+ * load starts past it. That costs nothing on a path that really runs,
  * and it is added only to the loads that do move: a load left in the main
  * program stays under its branch, as it was.
  */
 static nir_intrinsic_instr *
-speculative_descriptor(const nir_intrinsic_instr *load, unsigned *start_out,
-                       unsigned *end_out)
+speculative_descriptor(const nir_intrinsic_instr *load, unsigned *start_out)
 {
    if ((load->intrinsic != nir_intrinsic_load_agx &&
         load->intrinsic != nir_intrinsic_load_constant_agx) ||
@@ -1662,7 +1661,6 @@ speculative_descriptor(const nir_intrinsic_instr *load, unsigned *start_out,
       return NULL;
 
    *start_out = (unsigned)start_B;
-   *end_out = (unsigned)((uint64_t)start_B + size_B);
    return desc;
 }
 
@@ -1743,8 +1741,8 @@ allow_speculative_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
 {
    struct speculative_load_state *state = data;
    const unsigned halves = load->def.num_components * 2;
-   unsigned start, end;
-   nir_intrinsic_instr *desc = speculative_descriptor(load, &start, &end);
+   unsigned start;
+   nir_intrinsic_instr *desc = speculative_descriptor(load, &start);
    if (load->instr.block->cf_node.parent->type == nir_cf_node_function ||
        !desc || (!state->soft_fault && def_feeds_bounds_check(&load->def, desc, 0)) ||
        (nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE) ||
@@ -1769,9 +1767,8 @@ has_speculative_load_candidate(const nir_shader *nir, bool soft_fault)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            unsigned start, end;
-            nir_intrinsic_instr *desc =
-               speculative_descriptor(intr, &start, &end);
+            unsigned start;
+            nir_intrinsic_instr *desc = speculative_descriptor(intr, &start);
             if (desc && !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) &&
                 (soft_fault || !def_feeds_bounds_check(&intr->def, desc, 0)))
                return true;
@@ -1821,23 +1818,26 @@ static bool
 guard_speculative_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
 {
    const bool soft_fault = *(const bool *)data;
-   unsigned start, end;
-   nir_intrinsic_instr *desc = speculative_descriptor(load, &start, &end);
+   unsigned start;
+   nir_intrinsic_instr *desc = speculative_descriptor(load, &start);
    if (!desc || !(nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE))
       return false;
    if (!soft_fault && def_feeds_bounds_check(&load->def, desc, 0))
       return false;
 
-   /* On soft-fault targets, widened robust buffer loads can be partially
-    * in-bounds (start < bound < end) with per-word bounds_agx zeroing OOB
-    * tail lanes while soft-fault absorbs any unmapped tail bytes. Guarding on
-    * bound > start preserves every strictly in-bounds word while still
-    * redirecting null descriptors (bound == 0) and wholly OOB reads to
-    * AGX_ZERO_PAGE_ADDRESS. */
+   /* The range may end inside the load. CSE merges reads that the shader makes
+    * on different paths, of which it may take only the one that is in range,
+    * and widened robust loads zero each word past the end with a bounds_agx of
+    * its own. So test only the first byte: every word in range is then read
+    * from the buffer, while null descriptors (bound == 0) and loads wholly out
+    * of range go to AGX_ZERO_PAGE_ADDRESS.
+    *
+    * If the first byte is in range, the load ends at most 15 bytes past the
+    * range. Past the end of the allocation those bytes soft fault or, without
+    * soft faults, read the zeroes mapped behind it (agx_va::guard_bound). */
    b->cursor = nir_before_instr(&load->instr);
    nir_def *bound = nir_channel(b, &desc->def, 2);
-   nir_def *in_bounds =
-      soft_fault ? nir_ugt_imm(b, bound, start) : nir_uge_imm(b, bound, end);
+   nir_def *in_bounds = nir_ugt_imm(b, bound, start);
    nir_src_rewrite(&load->src[0],
                    nir_bcsel(b, in_bounds, load->src[0].ssa,
                              nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS)));

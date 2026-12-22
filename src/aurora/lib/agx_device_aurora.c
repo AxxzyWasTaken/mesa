@@ -297,9 +297,13 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    if (info.caps & DRM_AURORA_CAP_SOFT_FAULTS)
       f |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
    if (m5_commands) {
+      /* The Aurora ring checks ZLS bit 0 only on Classic. Kernels with this
+       * command set accept depth-only passes even without
+       * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY. */
       f |= DRM_ASAHI_FEATURE_COMPUTE_MATRIX |
            DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
-           DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS;
+           DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
+           DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
    } else if (info.hal_generation >= 200 &&
               agx_aurora_v2_narrows_render_prior(info.feat_compat)) {
       /* A HAL200 kernel reports exact render prefixes and attachment lists
@@ -377,11 +381,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
     * and 96 KiB (48 B/sample) layered 2x/4x MSAA tiles with scaled
     * isp_sample_ctrl. */
    if (info.hal_generation >= 400) {
-      /* The Aurora ring checks ZLS bit 0 only on Classic. HAL400 accepts
-       * depth-only passes even without DRM_AURORA_FEAT_ZLS_DEPTH_ONLY. */
       f |= DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS |
-           DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE |
-           DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+           DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE;
       if (info.max_tile_buffer_bytes >= 131072) {
          f |= DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES |
               DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B;
@@ -468,6 +469,19 @@ create_ok:
    bo->handle = bo->uapi_handle = gc.handle;
    bo->prime_fd = -1;
    bo->va = va;
+
+   /* GEM_CREATE maps only the BO itself. */
+   if ((gc.flags & DRM_AURORA_GEM_BIND_ON_CREATE) &&
+       agx_va_needs_zero_guard(dev, va) &&
+       agx_va_bind_zero_guard(dev, va, false)) {
+      /* As above, a VM that has failed refuses every bind: keep the BO. */
+      int32_t vm_err = 0;
+      if (agx_aurora_v2_vm_failed(dev, &vm_err) && vm_err != 0)
+         return bo;
+
+      agx_bo_free(dev, bo);
+      return NULL;
+   }
    return bo;
 }
 

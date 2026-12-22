@@ -85,6 +85,13 @@ fit_root(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
        * Compare in world coordinates to avoid a divide in the retry. */
       while (e < 255u && extent > 127.0 * step(e))
          ++e;
+      /* The extent can round down onto that boundary, with the top grid
+       * line below the maximum. The next step always has room for it. */
+      if (e < 255u) {
+         precise float top = base[a] + 127.0 * step(e);
+         if (top < hi[a])
+            ++e;
+      }
       if (e == 255u)
          return false;
       exponent[a] = e;

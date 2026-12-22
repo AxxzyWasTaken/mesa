@@ -87,7 +87,11 @@ struct hk_mesh_info {
     * together always agree. */
    bool m5_no_grid_record;
 
-   
+   /* G17P: the shader has ray queries, which only its compute variant
+    * (HK_MESH_VARIANT_SW) runs. The hardware variant holds the interface with
+    * the fragment shader and must not be drawn with. */
+   bool rays_in_compute;
+
    /* Task payload slot footprint in bytes:
     * - G17P: software-task ring entry stride
     *   (LIBAGX_TASK_ENTRY_PAYLOAD_B + ALIGN_POT(task_payload_size, 16)).

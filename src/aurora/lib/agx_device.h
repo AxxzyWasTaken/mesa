@@ -970,7 +970,13 @@ agx_g18_graphics_scratch(const struct agx_device *dev)
 
 /* Classic and AGX3D submission can reject ZLS bit 0 even on eligible
  * passes. The backend folds implicit support into the device features.
- * Keep the existing G17 path, which predates the feature bit. */
+ *
+ * Two drm/asahi runtimes drive the M5. The G17 one takes the bit without a
+ * feature of its own, and always reports its render resource lists. The older
+ * one for firmware 25G76 compares the depth control word with the values it
+ * knows and refuses the submission (ENOTSUPP). It reports neither.
+ *
+ * Keep the existing G17P path, which predates the feature bit. */
 static inline bool
 agx_has_zls_depth_only(const struct agx_device *dev)
 {
@@ -980,6 +986,10 @@ agx_has_zls_depth_only(const struct agx_device *dev)
    if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC ||
        agx_chip_is_agx3d(dev->chip))
       return dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+
+   if (agx_chip_g17_m5(dev->chip))
+      return (dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY) ||
+             agx_m5_render_resources(dev);
 
    return true;
 }
