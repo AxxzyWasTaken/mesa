@@ -1,0 +1,23 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+/* The launch ends the invocation, from inside the loop when start is even and
+ * behind it when start is odd. */
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) buffer Words { uint zero, start, result; };
+layout(set = 0, binding = 1, r32ui) uniform coherent uimage2D image;
+
+void main()
+{
+   uint x = start;
+   for (uint i = 0u; ; ++i) {
+      if (x == 6u) {
+         result = x;
+         EmitMeshTasksEXT(1, 1, 1);
+      }
+      x += imageLoad(image, ivec2(i & 1u, 0)).x;
+      if (x > 6u)
+         break;
+   }
+   result = x * 16u + imageLoad(image, ivec2(int(zero), 0)).x;
+   EmitMeshTasksEXT(1, 1, 1);
+}

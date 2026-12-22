@@ -853,6 +853,63 @@ TEST_F(DemoteEarlyKill, M5UpdatesEarlyAfterLastDemote)
    }
 }
 
+/* The rest of an if whose discard gets the update behind it moves to a second
+ * if, away from a descriptor handle made ahead of the discard. What it reads
+ * through that descriptor still has to name it. */
+TEST_F(DemoteEarlyKill, SplitIfKeepsDescriptorHandles)
+{
+   for (bool m5 : {false, true}) {
+      SCOPED_TRACE(m5);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "handles");
+      b.shader->info.fs.uses_discard = true;
+      b.shader->info.fs.needs_coarse_quad_helper_invocations = true;
+      nir_def *xy = nir_load_frag_coord(&b);
+      nir_def *x = nir_channel(&b, xy, 0), *y = nir_channel(&b, xy, 1);
+
+      nir_if *nif = nir_push_if(&b, nir_flt(&b, x, y));
+      nir_def *offset = nir_iadd_imm(&b, nir_f2i32(&b, x), 64);
+      nir_def *image = agx_test_bindless_image_agx(&b, offset, 2);
+      nir_def *sampler = nir_bindless_sampler_agx(&b, offset,
+                                                  nir_imm_intN_t(&b, 5, 16));
+      auto sample = [&](nir_def *at) {
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->coord_components = 2;
+         tex->dest_type = nir_type_float32;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                           nir_vec2(&b, at, y));
+         tex->src[1] =
+            nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         return nir_channel(&b, &tex->def, 0);
+      };
+      nir_def *v = sample(x);
+      nir_demote_if(&b, nir_flt_imm(&b, v, 0.5));
+      v = nir_ddx(&b, sample(lighting(&b, v)));
+      nir_pop_if(&b, nif);
+      agx_test_store_output(&b, nir_if_phi(&b, v, y), nir_imm_int(&b, 0),
+                            nir_type_float32, FRAG_RESULT_DATA0);
+
+      agx_nir_lower_discard_zs_emit(b.shader);
+      if (m5)
+         agx_nir_lower_sample_mask_deferred_m5(b.shader, true);
+      else
+         agx_nir_lower_sample_mask_deferred_g17p(b.shader, NULL);
+      nir_validate_shader(b.shader, "split if with descriptor handles");
+
+      const struct agx_test_handles n = agx_test_count_handles(b.shader);
+      EXPECT_EQ(n.phi_srcs, 0u);
+      /* Both samples kept a texture and a sampler of their own. */
+      EXPECT_EQ(n.count, 4u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST_F(DemoteEarlyKill, M5KeepsUpdateLateWhereObservable)
 {
    EXPECT_FALSE(lower_m5(SUBGROUP_AFTER));

@@ -120,6 +120,7 @@ bool agx_nir_opt_uniform_matmul(struct nir_shader *shader, bool preserve_scalar_
 bool agx_nir_opt_loop_accumulators(struct nir_shader *shader);
 bool agx_nir_opt_unobserved_phis(struct nir_shader *shader);
 void agx_nir_mark_unobserved_phi_srcs(struct nir_function_impl *impl);
+bool agx_nir_rematerialize_handles_in_use_blocks(struct nir_function_impl *impl);
 bool agx_nir_opt_guard_alu(struct nir_shader *shader);
 /* Invoked by agx_nir_opt_guard_alu(); exported for unit tests. */
 bool agx_nir_opt_dedup_sqrt_rsq(struct nir_shader *shader);

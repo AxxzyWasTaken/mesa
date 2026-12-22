@@ -404,6 +404,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Descriptors used on both sides of a split shader (mesa#3700): a padded M5
+  # mesh workgroup around a barrier, a task launch inside a loop, a discard in
+  # an if.
+  foreach chip : ['g17p', 'g16g-mesh', 'g17s-kernel']
+    test(
+      'hk-' + chip + '-descriptor-handles',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_descriptor_handles,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Ray tracing pipeline binaries: an exported binary creates the pipeline
   # again; one whose shader groups were edited and resealed is refused.
   # G17P with a kernel that admits render ray queries has ray tracing

@@ -22883,6 +22883,9 @@ hk_shared_base_to_offset(nir_builder *b, nir_intrinsic_instr *intr,
 void
 hk_g17p_lower_task_kernel(nir_shader *nir)
 {
+   /* The launch ends the invocation. Lowering that return inside a loop
+    * repairs SSA. */
+   agx_nir_rematerialize_handles_in_use_blocks(nir_shader_get_entrypoint(nir));
    NIR_PASS(_, nir, nir_lower_task_shader,
             (nir_lower_task_shader_options){
                .payload_to_shared_for_atomics = true,

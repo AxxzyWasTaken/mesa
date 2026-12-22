@@ -6299,6 +6299,185 @@ TEST(NativeForms, M5TaskPaddedNestedBarrierWaitsForNoPaddingLane)
    }
 }
 
+enum m5_handle_use {
+   M5_HANDLE_IMAGE_STORE,
+   M5_HANDLE_IMAGE_LOAD,
+   M5_HANDLE_IMAGE_ATOMIC,
+   M5_HANDLE_TEXTURE,
+   M5_HANDLE_USES,
+};
+
+/* Use a descriptor at coordinate x and return what it read, or x. */
+static nir_def *
+m5_use_handle(nir_builder *b, enum m5_handle_use use, nir_def *image,
+              nir_def *sampler, nir_def *x)
+{
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *coord = nir_vec4(b, x, zero, zero, zero);
+   switch (use) {
+   case M5_HANDLE_IMAGE_STORE:
+      nir_bindless_image_store(b, image, coord, zero, nir_vec4(b, x, x, x, x),
+                               zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .access = ACCESS_COHERENT,
+                               .src_type = nir_type_uint32);
+      return x;
+   case M5_HANDLE_IMAGE_LOAD:
+      return nir_channel(b, agx_test_bindless_image_load(b, 4, 32, image, coord,
+         zero, zero, GLSL_SAMPLER_DIM_2D, PIPE_FORMAT_R32_UINT, ACCESS_COHERENT,
+         nir_type_uint32), 0);
+   case M5_HANDLE_IMAGE_ATOMIC:
+      return nir_bindless_image_atomic(b, 32, image, coord, zero, x,
+                                       .image_dim = GLSL_SAMPLER_DIM_2D,
+                                       .format = PIPE_FORMAT_R32_UINT,
+                                       .access = ACCESS_COHERENT,
+                                       .atomic_op = nir_atomic_op_iadd);
+   default: {
+      nir_tex_instr *tex = nir_tex_instr_create(b->shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_uint32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                       nir_u2f32(b, nir_vec2(b, x, zero)));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(b, &tex->instr);
+      return nir_channel(b, &tex->def, 0);
+   }
+   }
+}
+
+static void
+m5_workgroup_barrier(nir_builder *b)
+{
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_image);
+}
+
+/* The mask around the API body of a padded workgroup is split at a top-level
+ * barrier, so a descriptor handle made ahead of the barrier no longer
+ * dominates the uses behind it. They need a handle of their own: a phi of
+ * handles names no descriptor (mesa#3700). */
+TEST(NativeForms, M5MeshPaddedBarrierKeepsDescriptorHandles)
+{
+   const struct { unsigned threads, vertices; } sizes[] = {
+      {1, 3}, {16, 32}, {3, 3}, {32, 32}};
+   for (auto size : sizes) {
+      for (unsigned first = 0; first < M5_HANDLE_USES; ++first) {
+         for (unsigned second = 0; second < M5_HANDLE_USES; ++second) {
+            for (bool dynamic : {false, true}) {
+               SCOPED_TRACE(testing::Message()
+                            << size.threads << " invocations, "
+                            << size.vertices << " vertices, uses " << first
+                            << " and " << second << ", dynamic " << dynamic);
+               nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
+                  &agx_nir_options, "mesh handles across a barrier");
+               b.shader->info.workgroup_size[0] = size.threads;
+               b.shader->info.workgroup_size[1] =
+                  b.shader->info.workgroup_size[2] = 1;
+               b.shader->info.mesh.max_vertices_out = size.vertices;
+               b.shader->info.mesh.max_primitives_out = 1;
+               b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+               b.shader->info.io_lowered = true;
+               b.shader->info.outputs_written =
+                  VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES;
+               b.shader->info.per_primitive_outputs =
+                  VARYING_BIT_PRIMITIVE_INDICES;
+
+               nir_def *offset = dynamic
+                  ? nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x2000000))
+                  : nir_imm_int(&b, 64);
+               nir_def *image = agx_test_bindless_image_agx(&b, offset, 2);
+               nir_def *sampler = nir_bindless_sampler_agx(&b,
+                  nir_imm_int(&b, 32), nir_imm_intN_t(&b, 5, 16));
+               nir_def *x = nir_load_local_invocation_index(&b);
+               x = m5_use_handle(&b, (enum m5_handle_use)first, image, sampler, x);
+               m5_workgroup_barrier(&b);
+               x = m5_use_handle(&b, (enum m5_handle_use)second, image, sampler, x);
+               nir_set_vertex_and_primitive_count(&b,
+                  nir_iadd_imm(&b, nir_iand_imm(&b, x, 0), 3),
+                  nir_imm_int(&b, 1), nir_imm_int(&b, 0));
+
+               bool lowered = agx_nir_lower_m5_mesh_triangle_probe(b.shader);
+               EXPECT_TRUE(lowered);
+               if (lowered) {
+                  nir_validate_shader(b.shader, "mesh handles across a barrier");
+                  EXPECT_EQ(b.shader->info.workgroup_size[0], size.vertices);
+                  const struct agx_test_handles n =
+                     agx_test_count_handles(b.shader);
+                  EXPECT_EQ(n.phi_srcs, 0u);
+                  /* One handle still serves an unpadded body. */
+                  if (size.threads == size.vertices) {
+                     EXPECT_EQ(n.count, 2u);
+                  } else {
+                     EXPECT_GE(n.count, 3u);
+                  }
+               }
+               ralloc_free(b.shader);
+            }
+         }
+      }
+   }
+}
+
+/* The same split in a padded task shader, and a launch inside a loop: the
+ * launch ends the invocation, and once that return is a break, a handle made
+ * behind it no longer dominates the code after the loop. */
+TEST(NativeForms, M5TaskKeepsDescriptorHandles)
+{
+   for (unsigned threads : {1u, 2u, 3u, 32u}) {
+      for (unsigned use = 0; use < M5_HANDLE_USES; ++use) {
+         for (bool loop : {false, true}) {
+            SCOPED_TRACE(testing::Message() << threads << " invocations, use "
+                                            << use << ", loop " << loop);
+            nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TASK,
+               &agx_nir_options, "task handles");
+            b.shader->info.workgroup_size[0] = threads;
+            b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+            nir_def *x = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x2000000));
+            nir_def *image, *sampler;
+            auto handles = [&]() {
+               image = agx_test_bindless_image_agx(&b, nir_imm_int(&b, 64), 2);
+               sampler = nir_bindless_sampler_agx(&b, nir_imm_int(&b, 32),
+                                                  nir_imm_intN_t(&b, 5, 16));
+            };
+            if (loop) {
+               nir_loop *l = nir_push_loop(&b);
+               nir_push_if(&b, nir_ieq_imm(&b, nir_load_global(&b, 1, 32,
+                                 nir_imm_int64(&b, 0x2000040)), 7));
+               nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1));
+               nir_jump(&b, nir_jump_halt);
+               nir_pop_if(&b, NULL);
+               handles();
+               x = m5_use_handle(&b, (enum m5_handle_use)use, image, sampler, x);
+               nir_break_if(&b, nir_ult_imm(&b, x, 100));
+               nir_pop_loop(&b, l);
+            } else {
+               handles();
+               x = m5_use_handle(&b, (enum m5_handle_use)use, image, sampler, x);
+               m5_workgroup_barrier(&b);
+            }
+            x = m5_use_handle(&b, (enum m5_handle_use)use, image, sampler, x);
+            nir_launch_mesh_workgroups(&b,
+               nir_vec3(&b, x, nir_imm_int(&b, 1), nir_imm_int(&b, 1)));
+
+            bool lowered = agx_nir_lower_m5_task(b.shader, 0, false);
+            EXPECT_TRUE(lowered);
+            if (lowered) {
+               nir_validate_shader(b.shader, "task handles");
+               EXPECT_EQ(agx_test_count_handles(b.shader).phi_srcs, 0u);
+            }
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 TEST(NativeForms, M5MeshPaddedNestedBarrierWaitsForNoPaddingLane)
 {
    /* 1x1x1024 takes the same path without padding: its barriers still order

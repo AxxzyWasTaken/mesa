@@ -164,6 +164,39 @@ agx_test_bindless_image_agx(nir_builder *b, nir_def *handle, unsigned desc_set)
    return def;
 }
 
+/* Descriptor handles in the shader, and how many phi sources name one. A handle
+ * names a descriptor only to the instructions that use it directly, so nothing
+ * can use such a phi. */
+struct agx_test_handles {
+   unsigned count, phi_srcs;
+};
+
+static inline bool
+agx_test_is_handle(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+   return op == nir_intrinsic_bindless_image_agx ||
+          op == nir_intrinsic_bindless_sampler_agx;
+}
+
+static inline struct agx_test_handles
+agx_test_count_handles(nir_shader *s)
+{
+   struct agx_test_handles n = {0, 0};
+   nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+      nir_foreach_instr(instr, block) {
+         n.count += agx_test_is_handle(instr);
+         if (instr->type != nir_instr_type_phi)
+            continue;
+         nir_foreach_phi_src(src, nir_instr_as_phi(instr))
+            n.phi_srcs += agx_test_is_handle(nir_def_instr(src->src.ssa));
+      }
+   }
+   return n;
+}
+
 static inline nir_def *
 agx_test_load_global_constant(nir_builder *b, unsigned num_components,
                               unsigned bit_size, nir_def *addr,

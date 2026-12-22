@@ -85,6 +85,62 @@ count_payload_accesses(nir_shader *s)
    return n;
 }
 
+/* for (;;) { if (go) EmitMeshTasksEXT(1, 1, 1); x = load(image); if (x) break; }
+ * EmitMeshTasksEXT(load(image), 1, 1);
+ *
+ * The launch ends the invocation. Once that is a break, the handle made behind
+ * it no longer dominates the load after the loop, which must not read a phi of
+ * handles: nothing names the descriptor there.
+ */
+static void
+check_launch_in_loop_keeps_handles(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TASK,
+      &agx_nir_options, "task launch in a loop");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_push_if(&b, nir_ine_imm(&b, nir_load_draw_id(&b), 0));
+   nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1));
+   nir_pop_if(&b, NULL);
+   nir_def *image = nir_bindless_image_agx(&b, nir_imm_int(&b, 64));
+   nir_def *x = zero;
+   for (unsigned i = 0; i < 2; ++i) {
+      x = nir_channel(&b, nir_bindless_image_load(&b, 4, 32, image,
+         nir_vec4(&b, x, zero, zero, zero), zero, zero,
+         .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R32_UINT,
+         .access = ACCESS_COHERENT, .dest_type = nir_type_uint32), 0);
+      if (i == 0) {
+         nir_break_if(&b, nir_ine_imm(&b, x, 0));
+         nir_pop_loop(&b, loop);
+      }
+   }
+   nir_launch_mesh_workgroups(&b, nir_vec3(&b, x, nir_imm_int(&b, 1),
+                                           nir_imm_int(&b, 1)));
+   nir_validate_shader(b.shader, "task launch in a loop");
+
+   hk_g17p_lower_task_kernel(b.shader);
+   nir_validate_shader(b.shader, "task launch in a loop, lowered");
+
+   unsigned loads = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_bindless_image_load)
+            continue;
+         nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
+         CHECK(handle && handle->intrinsic == nir_intrinsic_bindless_image_agx);
+         loads++;
+      }
+   }
+   CHECK(loads == 2);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -113,7 +169,10 @@ main(void)
    nir_validate_shader(s, "after agx_preprocess_nir_native");
 
    ralloc_free(s);
+
+   check_launch_in_loop_keeps_handles();
+
    glsl_type_singleton_decref();
-   printf("G17P task kernel lowering: 1 passed\n");
+   printf("G17P task kernel lowering: 2 passed\n");
    return 0;
 }

@@ -88,6 +88,7 @@ libasahi_agx_files = files(
   'agx_nir_share_bounds.c',
   'agx_nir_lower_frag_sidefx.c',
   'agx_nir_lower_sample_mask.c',
+  'agx_nir_rematerialize_handles.c',
   'agx_nir_lower_discard_zs_emit.c',
   'agx_nir_lower_interpolation.c',
   'agx_nir_lower_agx3b_combined_sampler.c',

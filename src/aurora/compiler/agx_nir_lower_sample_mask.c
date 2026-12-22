@@ -1223,6 +1223,7 @@ lower_sample_mask_deferred(nir_shader *shader, bool uniform_tests,
 
    nir_progress(true, impl, nir_metadata_none);
    if (split) {
+      agx_nir_rematerialize_handles_in_use_blocks(impl);
       nir_repair_ssa_impl(impl);
       nir_lower_reg_intrinsics_to_ssa_impl(impl);
    }

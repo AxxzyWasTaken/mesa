@@ -1,6 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT */
 #include "agx_compile.h"
+#include "agx_nir.h"
 #include "agx_nir_agx3c_mesh.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
@@ -75,8 +76,10 @@ m5_mask_padded_body(nir_function_impl *entry, unsigned threads)
          start = nir_after_instr(&barriers[k]->instr);
    }
    free(barriers);
-   if (count)
+   if (count) {
+      agx_nir_rematerialize_handles_in_use_blocks(entry);
       nir_repair_ssa_impl(entry);
+   }
 }
 
 bool
@@ -1823,8 +1826,12 @@ agx_nir_lower_m5_task(nir_shader *s, unsigned max_payload_B, bool grid_record)
             }
          }
       }
-      if (halts)
+      if (halts) {
+         /* Lowering a return inside a loop repairs SSA. */
+         agx_nir_rematerialize_handles_in_use_blocks(
+            nir_shader_get_entrypoint(s));
          NIR_PASS(_, s, nir_lower_returns);
+      }
    }
    /* A payload-free object publishes the grid of invocation 0 from
     * registers, like Apple's mesh-only passthrough object: no threadgroup
