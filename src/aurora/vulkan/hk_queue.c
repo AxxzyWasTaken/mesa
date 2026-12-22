@@ -15945,7 +15945,7 @@ struct hk_pack_cache_entry {
    uint64_t hash;
    uint64_t lru_tick;
    uint32_t n;
-   uint16_t render_kinds;
+   uint32_t render_state;
    bool atomics;
    bool has_atomics;
    bool alias_scope;
@@ -15973,13 +15973,22 @@ struct hk_pack_cache {
    unsigned scratch_cap;
 };
 
+/* What the planner takes from the queue (hk_pack_describe_submit()). */
+static uint32_t
+hk_pack_cache_render_state(const struct hk_sync_queue *sync)
+{
+   static_assert(HK_SYNC_NUM_KINDS <= 16, "two kind masks in one word");
+   return hk_sync_queue_kinds(sync, HK_SYNC_VDM) |
+          (uint32_t)hk_sync_queue_carried(sync, HK_SYNC_VDM) << 16;
+}
+
 static uint64_t
-hk_pack_cache_hash(uint32_t n, uint16_t render_kinds, bool atomics,
+hk_pack_cache_hash(uint32_t n, uint32_t render_state, bool atomics,
                    bool alias_scope, bool sparse_used, bool frame_anatomy,
                    struct vk_command_buffer *const *cmds, uint64_t *gens_out)
 {
    uint64_t h = 0xcbf29ce484222325ull;
-   const uint64_t meta = ((uint64_t)n << 24) | ((uint64_t)render_kinds << 8) |
+   const uint64_t meta = ((uint64_t)n << 40) | ((uint64_t)render_state << 8) |
                          ((uint64_t)sparse_used << 3) |
                          ((uint64_t)atomics << 2) |
                          ((uint64_t)alias_scope << 1) |
@@ -16043,7 +16052,7 @@ hk_pack_cache_fini(struct hk_device *dev, struct hk_queue *queue)
 
 static struct hk_pack_cache_entry *
 hk_pack_cache_lookup(struct hk_queue *queue, uint64_t hash, uint32_t n,
-                     uint16_t render_kinds, bool atomics, bool alias_scope,
+                     uint32_t render_state, bool atomics, bool alias_scope,
                      bool sparse_used, bool frame_anatomy,
                      struct vk_command_buffer *const *cmds,
                      const uint64_t *gens)
@@ -16054,7 +16063,7 @@ hk_pack_cache_lookup(struct hk_queue *queue, uint64_t hash, uint32_t n,
    for (unsigned i = 0; i < HK_PACK_CACHE_ENTRIES; ++i) {
       struct hk_pack_cache_entry *e = &cache->entries[i];
       if (!e->valid || e->hash != hash || e->n != n ||
-          e->render_kinds != render_kinds || e->atomics != atomics ||
+          e->render_state != render_state || e->atomics != atomics ||
           e->alias_scope != alias_scope || e->sparse_used != sparse_used ||
           e->frame_anatomy != frame_anatomy)
          continue;
@@ -16083,7 +16092,7 @@ hk_pack_clone_dynarray(struct util_dynarray *dst,
 
 static struct hk_pack_cache_entry *
 hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
-                    uint64_t hash, uint32_t n, uint16_t render_kinds,
+                    uint64_t hash, uint32_t n, uint32_t render_state,
                     bool atomics, bool alias_scope, bool sparse_used,
                     bool frame_anatomy, struct vk_command_buffer *const *cmds,
                     const uint64_t *gens, struct hk_packed_runs *runs)
@@ -16205,7 +16214,7 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
    e->hash = hash;
    e->lru_tick = ++cache->tick;
    e->n = n;
-   e->render_kinds = render_kinds;
+   e->render_state = render_state;
    e->atomics = atomics;
    e->has_atomics = runs->has_atomics;
    e->alias_scope = alias_scope;
@@ -16274,7 +16283,7 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       u_rwlock_rdlock(&dev->host_alias.patch_lock);
 
    const uint32_t n = submit->command_buffer_count;
-   const uint16_t render_kinds = hk_sync_queue_kinds(&queue->sync, HK_SYNC_VDM);
+   const uint32_t render_state = hk_pack_cache_render_state(&queue->sync);
    const bool atomics = allow_atomics &&
       hk_pack_atomics_allowed_cached(dev, queue, &done_cache, submit);
    const bool alias_scope = hk_cdm_alias_scope(dev);
@@ -16287,11 +16296,11 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    if (submit == original && !submit->is_protected &&
        n <= HK_PACK_CACHE_MAX_CMDS) {
       cache_hash =
-         hk_pack_cache_hash(n, render_kinds, atomics, alias_scope, sparse_used,
+         hk_pack_cache_hash(n, render_state, atomics, alias_scope, sparse_used,
                             frame_anatomy, submit->command_buffers, stack_gens);
       if (cache_hash) {
          cached_entry = hk_pack_cache_lookup(
-            queue, cache_hash, n, render_kinds, atomics, alias_scope,
+            queue, cache_hash, n, render_state, atomics, alias_scope,
             sparse_used, frame_anatomy, submit->command_buffers, stack_gens);
       }
    }
@@ -16309,7 +16318,7 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
           (uint64_t)runs.bo_total + runs.ioto_total + runs.root_total <=
              HK_PACK_CACHE_MAX_TOTAL_BO_BYTES) {
          cached_entry = hk_pack_cache_store(
-            dev, queue, cache_hash, n, render_kinds, atomics, alias_scope,
+            dev, queue, cache_hash, n, render_state, atomics, alias_scope,
             sparse_used, frame_anatomy, submit->command_buffers, stack_gens,
             &runs);
          if (cached_entry)

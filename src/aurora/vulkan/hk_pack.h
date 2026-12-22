@@ -106,6 +106,12 @@ struct hk_pack_member {
     * kinds are no wait. */
    uint16_t render_waits;
    uint16_t render_tail[HK_SYNC_NUM_KINDS];
+   /* The classes those dependencies chain with (hk_sync_chain_kinds()), and
+    * the classes whose requirement carried in from before this command buffer
+    * adds a render wait (hk_sync_queue_carried()). */
+   uint16_t chain_waits;
+   uint16_t chain_tail[HK_SYNC_NUM_KINDS];
+   uint16_t carried;
    /* The render subqueue ran work before this command buffer. */
    bool render_ran;
    /* Pure vkCmdResetQueryPool compute stream (only packs with other

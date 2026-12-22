@@ -209,6 +209,20 @@ hk_sync_full_kinds(uint16_t kinds)
              : kinds;
 }
 
+/* The classes whose carried requirements a dependency on the kinds in prior
+ * takes over. What earlier command buffers made work of those kinds wait for
+ * comes before this dependency's first scope, so it comes before its second
+ * scope too, whether or not such work was recorded in between: COPY ->
+ * FRAGMENT at the end of one command buffer and FRAGMENT -> COPY at the start
+ * of the next order the two copies. barrier_source_dependencies_from_req()
+ * does the same within a command buffer. Timestamps and query resets are in
+ * no pipeline barrier's scope and start no chain. */
+static inline uint16_t
+hk_sync_chain_kinds(uint16_t prior)
+{
+   return hk_sync_full_kinds(prior & ~(HK_SYNC_STAMP | HK_SYNC_QRESET));
+}
+
 /* Subqueue index: 0 render (VDM), 1 compute (CDM). */
 enum hk_sync_sq {
    HK_SYNC_VDM = 0,
@@ -1771,6 +1785,12 @@ bool hk_sync_resolve_submit(struct hk_queue *queue,
  * hk_sync_cmd_kinds() for those after it in the submission. A driver-added
  * flush opening the payload (first_cdm_is_flush) is not counted. */
 uint16_t hk_sync_queue_kinds(const struct hk_sync_queue *q, unsigned sq);
+
+/* The classes whose requirement carried on subqueue sq goes beyond the one
+ * that compute and transfer streams of the next submission both take anyway.
+ * Only through these does a chain (hk_sync_chain_kinds()) add a wait to such a
+ * stream. */
+uint16_t hk_sync_queue_carried(const struct hk_sync_queue *q, unsigned sq);
 
 /* The barrier fields of the compute command that ends a submission with the
  * host flush its command buffers deferred (hk_sync_defer_host_flush()),

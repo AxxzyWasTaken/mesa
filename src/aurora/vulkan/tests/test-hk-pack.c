@@ -1057,6 +1057,87 @@ test_folds(void)
      cs->sync.dep[HK_SYNC_VDM].prior & HK_SYNC_GFX);
 }
 
+/* A dependency chain between members, or from before the packet, as between
+ * separate command buffers (hk_sync_chain_kinds()). */
+static void
+test_chains(void)
+{
+   const unsigned gfx = __builtin_ctz(HK_SYNC_GFX);
+   struct hk_cs *cs;
+
+   /* COMPUTE -> COPY, then COPY -> COMPUTE and COPY -> graphics in the next
+    * member, with no copy: the dispatches before the packet come first, and
+    * later graphics follows the packet. */
+   struct hk_cmd_buffer *members[2] = {plain(1), new_cmd()};
+   hk_sync_barrier(members[0], HK_SYNC_COMPUTE, HK_SYNC_XFER);
+   hk_sync_barrier(members[1], HK_SYNC_XFER, HK_SYNC_COMPUTE);
+   add_plain(members[1], 1);
+   hk_sync_barrier(members[1], HK_SYNC_XFER, HK_SYNC_GFX);
+   struct hk_cmd_buffer *packet =
+      pack_planned("chained members form one packet", members, 2, &cs);
+   T("a member's chain reaches the work before the packet",
+     cs->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_COMPUTE);
+   T("a chain that leads to a member makes later work wait for the packet",
+     packet->sync.req[gfx][HK_SYNC_CDM].cut == cs);
+
+   /* The second link in a command buffer without streams. */
+   struct hk_cmd_buffer *bridge = new_cmd();
+   hk_sync_barrier(bridge, HK_SYNC_XFER, HK_SYNC_GFX);
+   struct hk_cmd_buffer *first[1] = {plain(1)};
+   hk_sync_barrier(first[0], HK_SYNC_COMPUTE, HK_SYNC_XFER);
+   packet = pack(first, 1, &cs);
+   const uint16_t preceding = cs->sync.kind;
+   T("nothing but the chain makes graphics wait",
+     !packet->sync.req[gfx][HK_SYNC_CDM].cut);
+   hk_pack_fold_empty_member(packet, cs, bridge, &preceding);
+   T("a chain through a barrier-only member keeps the wait for the packet",
+     packet->sync.req[gfx][HK_SYNC_CDM].cut == cs);
+
+   /* A chain inside the run that leads to a render the first member already
+    * waits for adds nothing; one to a render it does not wait for does. */
+   for (unsigned waits = 0; waits < 2; ++waits) {
+      struct hk_cmd_buffer *run[3] = {
+         waits ? after_render() : plain(1), plain(1), new_cmd()};
+      hk_sync_barrier(run[0], HK_SYNC_GFX, HK_SYNC_XFER);
+      hk_sync_barrier(run[2], HK_SYNC_XFER, HK_SYNC_COMPUTE);
+      add_plain(run[2], 1);
+      struct hk_pack_run runs[3];
+      unsigned count;
+      plan_on(run, 3, HK_SYNC_GFX, false, runs, &count);
+      T("a chain joins a packet only if its first member has the render wait",
+        runs_are(runs, count, 1, (unsigned[]){0},
+                 (unsigned[]){waits ? 3 : 2}));
+   }
+
+   /* After a render, a chain can add a render wait the first member does not
+    * have. That member starts a packet of its own; without such a wait the
+    * chain costs no packing. */
+   for (unsigned every = 0; every < 2; ++every) {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *render[1] = {new_cmd()};
+      add(render[0], false);
+      hk_sync_barrier(render[0], HK_SYNC_GFX,
+                      every ? HK_SYNC_ALL : HK_SYNC_XFER);
+      T("render before the chain resolves", resolve(q, render, 1));
+
+      struct hk_cmd_buffer *chain[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         chain[i] = plain(1);
+         hk_sync_barrier(chain[i], HK_SYNC_COMPUTE | HK_SYNC_XFER,
+                         HK_SYNC_COMPUTE | HK_SYNC_XFER);
+      }
+      struct hk_pack_run runs[4];
+      unsigned count;
+      plan_queue(q, chain, 4, false, runs, &count);
+      if (every)
+         T("a chain every stream waits for anyway forms one packet",
+           runs_are(runs, count, 1, (unsigned[]){0}, (unsigned[]){4}));
+      else
+         T("a chain that adds a render wait starts a packet after it",
+           runs_are(runs, count, 1, (unsigned[]){1}, (unsigned[]){3}));
+   }
+}
+
 /* Randomized: packed and unpacked submissions resolve with no wait dropped,
  * and no packet waits for more render work than its first member did. */
 static uint32_t rng_state;
@@ -3109,6 +3190,7 @@ main(int argc, char **argv)
    test_dependencies(false);
    test_dependencies(true);
    test_folds();
+   test_chains();
    test_forget(false);
    test_forget(true);
    test_forget_history();

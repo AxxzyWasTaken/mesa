@@ -4186,6 +4186,175 @@ test_barrier_chains_without_work(void)
      compute->sync.dep[HK_SYNC_CDM].cut == copy);
 }
 
+/* The latest compute-subqueue command a stream waits for, as an ordinal of its
+ * queue, or 0. base is the ordinal its submission started at. */
+static uint64_t
+cdm_wait(const struct hk_cs *cs, uint64_t base)
+{
+   const struct hk_sync_resolved *r = &cs->sync.resolved;
+   return r->barrier[HK_SYNC_CDM] != DRM_ASAHI_BARRIER_NONE
+             ? base + r->barrier[HK_SYNC_CDM]
+             : r->prior[HK_SYNC_CDM];
+}
+
+static struct hk_cs *
+add_copy(struct hk_cmd_buffer *cmd)
+{
+   cmd->sync.kind_override = HK_SYNC_XFER;
+   struct hk_cs *copy = add(cmd, true);
+   cmd->sync.kind_override = 0;
+   return copy;
+}
+
+/* A dependency chain whose links are in different command buffers. One command
+ * buffer ends with COPY -> FRAGMENT_SHADER after an upload; a later one starts
+ * with FRAGMENT_SHADER -> COPY and writes the same image again. No draw is
+ * between them, so only the chain orders the two copies. */
+static void
+test_barrier_chains_across_command_buffers(void)
+{
+   enum { DIRECT, EMPTY_BETWEEN, LINK_BETWEEN, DISJOINT, DISJOINT_BETWEEN, N };
+   static const char *const names[N] = {
+      "a chain across command buffers orders the copies",
+      "a chain survives an empty command buffer",
+      "a chain goes through a command buffer with only a barrier",
+      "disjoint scopes across command buffers form no chain",
+      "disjoint barriers of one command buffer do not chain",
+   };
+
+   for (unsigned separate = 0; separate < 2; ++separate) {
+      for (unsigned c = 0; c < N; ++c) {
+         struct hk_queue *q = new_queue(true);
+         struct hk_cmd_buffer *cmds[3] = {new_cmd(), new_cmd(), new_cmd()};
+
+         add_copy(cmds[0]);
+         hk_sync_barrier(cmds[0], HK_SYNC_XFER,
+                         c == LINK_BETWEEN ? HK_SYNC_COMPUTE
+                                           : HK_SYNC_GFX_FRAG);
+         if (c == LINK_BETWEEN) {
+            hk_sync_barrier(cmds[1], HK_SYNC_COMPUTE, HK_SYNC_GFX_FRAG);
+         } else if (c == DISJOINT_BETWEEN) {
+            /* COMPUTE -> COPY comes first, so FRAGMENT -> COMPUTE does not
+             * lead to a copy. */
+            hk_sync_barrier(cmds[1], HK_SYNC_COMPUTE, HK_SYNC_XFER);
+            hk_sync_barrier(cmds[1], HK_SYNC_GFX, HK_SYNC_COMPUTE);
+         }
+
+         if (c != DISJOINT_BETWEEN)
+            hk_sync_barrier(cmds[2],
+                            c == DISJOINT ? HK_SYNC_COMPUTE : HK_SYNC_GFX,
+                            HK_SYNC_XFER);
+         struct hk_cs *copy = add_copy(cmds[2]);
+
+         uint64_t base = 0;
+         if (separate) {
+            for (unsigned i = 0; i < 3; ++i) {
+               base = q->sync.submitted[HK_SYNC_CDM];
+               T("chained submission resolves", submit(q, cmds[i]));
+            }
+         } else {
+            T("chained command buffers resolve",
+              hk_sync_resolve_submit(q, cmds, 3, false, false, 0, NULL));
+         }
+
+         const bool waits = c <= LINK_BETWEEN;
+         T(names[c], cdm_wait(copy, base) == (waits ? 1 : 0));
+      }
+   }
+
+   /* The legacy prefixes of one submission. */
+   struct hk_queue *q = new_queue(false);
+   struct hk_cmd_buffer *cmds[2] = {new_cmd(), new_cmd()};
+   add_copy(cmds[0]);
+   hk_sync_barrier(cmds[0], HK_SYNC_XFER, HK_SYNC_GFX_FRAG);
+   hk_sync_barrier(cmds[1], HK_SYNC_GFX, HK_SYNC_XFER);
+   struct hk_cs *copy = add_copy(cmds[1]);
+   T("legacy chained command buffers resolve",
+     hk_sync_resolve_submit(q, cmds, 2, false, false, 0, NULL));
+   T("a legacy chain across command buffers orders the copies",
+     copy->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+
+   /* An upload that later compute reads, then a draw that does not depend on
+    * it: the vertex half stays free of the upload. */
+   q = new_queue(true);
+   cmds[0] = new_cmd();
+   cmds[1] = new_cmd();
+   add_copy(cmds[0]);
+   hk_sync_barrier(cmds[0], HK_SYNC_XFER, HK_SYNC_COMPUTE);
+   hk_sync_barrier(cmds[1], HK_SYNC_GFX, HK_SYNC_GFX);
+   struct hk_cs *draw = add(cmds[1], false);
+   T("unrelated graphics after a carried upload resolves",
+     hk_sync_resolve_submit(q, cmds, 2, false, false, 0, NULL));
+   T("graphics does not wait for an upload no chain leads to",
+     cdm_wait(draw, 0) == 0);
+
+   /* Color output -> compute, then compute -> vertex input: the vertex half
+    * follows the render too, also when it is narrowed by the images its
+    * shaders read. */
+   for (unsigned images = 0; images < 2; ++images) {
+      q = new_queue(true);
+      cmds[0] = new_cmd();
+      cmds[1] = new_cmd();
+      add(cmds[0], false);
+      hk_sync_barrier(cmds[0], HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      hk_sync_barrier(cmds[1], HK_SYNC_COMPUTE, HK_SYNC_GFX);
+      draw = add(cmds[1], false);
+      draw->sync.vtx_images = images;
+      draw->sync.vtx_img_bloom = images;
+      T("render chain through compute resolves",
+        submit(q, cmds[0]) && submit(q, cmds[1]));
+      T("a chain through compute orders the renders",
+        draw->sync.resolved.prior[HK_SYNC_VDM] == 1);
+      T("a chain through compute orders the vertex half",
+        draw->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+   }
+
+   /* A layout transition names its chains itself: its first scope and what
+    * earlier barriers of its command buffer lead to it. */
+   const VkImageMemoryBarrier2 copy_to_compute = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   VkImageMemoryBarrier2 none_to_compute = copy_to_compute;
+   none_to_compute.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+   for (unsigned merged = 0; merged < 2; ++merged) {
+      const VkImageMemoryBarrier2 *bar =
+         merged ? &none_to_compute : &copy_to_compute;
+      const VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = bar,
+      };
+      q = new_queue(true);
+      cmds[0] = timestamp_cmd(AGX_CHIP_G17S, true);
+      cmds[1] = timestamp_cmd(AGX_CHIP_G17S, true);
+      add(cmds[0], false)->stats.cmds = 1;
+      struct hk_cs *waiter;
+      if (merged) {
+         /* The dispatch the transition joins chains with the copies. */
+         hk_sync_barrier(cmds[0], HK_SYNC_GFX, HK_SYNC_XFER);
+         hk_sync_barrier(cmds[1], HK_SYNC_XFER, HK_SYNC_COMPUTE);
+         waiter = add(cmds[1], true);
+         waiter->stats.cmds = 1;
+         struct hk_cs *clear = transition(cmds[1], &info, bar, false, false);
+         hk_sync_merge(cmds[1], waiter, clear);
+         list_del(&clear->node);
+      } else {
+         hk_sync_barrier(cmds[0], HK_SYNC_GFX, HK_SYNC_COMPUTE);
+         hk_sync_barrier(cmds[1], HK_SYNC_COMPUTE, HK_SYNC_XFER);
+         waiter = transition(cmds[1], &info, bar, false, false);
+      }
+      T("transition at the end of a chain resolves",
+        submit(q, cmds[0]) && submit(q, cmds[1]));
+      T(merged ? "a dispatch keeps its chain when a transition joins it"
+               : "a transition takes the chain that leads to its first scope",
+        waiter->sync.resolved.prior[HK_SYNC_VDM] == 1);
+   }
+}
+
 /* Differential check of production resolution and history, including ring
  * wrap, retired points, mixed engines, empty buffers and multi-buffer fallback.
  * The two queues consume the same immutable recordings in the same order.
@@ -14134,6 +14303,7 @@ main(void)
    test_draw_indirect_scope();
    test_m5_as_update_barrier();
    test_barrier_chains_without_work();
+   test_barrier_chains_across_command_buffers();
    test_multiview_layer_preservation();
    test_compute_clear_layer_preservation();
    test_compute_clear_complete_writes();
@@ -15519,13 +15689,22 @@ main(void)
         rm3->sync.dep[HK_SYNC_VDM].cut == rm1 && rm3->sync.dep[HK_SYNC_VDM].cut != rm2);
 
       /* Cross-submit mixed batch preserves exact matching ordinal 1. */
+      struct hk_queue *mq = new_queue(true);
+      T("mixed cross-submit producer", submit(mq, s1));
       struct hk_cmd_buffer *s4 = new_cmd();
       hk_cmd_buffer_device(s4)->load_hazard_frag = true;
       hk_sync_pipeline_barrier_info(s4, &dep_mixed_cdm_att, true);
       struct hk_cs *r_mixed = add_pass(s4, bloom_other);
-      T("mixed cross-submit consumer", submit(vq, s4));
+      T("mixed cross-submit consumer", submit(mq, s4));
       T("cross-submit mixed COMPUTE buffer + attachment barrier resolves ordinal 1",
         r_mixed->sync.resolved.prior[HK_SYNC_VDM] == 1);
+
+      /* On the queue above, s3 made compute wait for the fragment work of
+       * both renders: its FRAGMENT -> COMPUTE and the COMPUTE -> FRAGMENT
+       * here form a chain, which no attachment narrows. */
+      T("mixed cross-submit chained consumer", submit(vq, s4));
+      T("a chain through an earlier submission waits for its latest render",
+        r_mixed->sync.resolved.prior[HK_SYNC_VDM] == 2);
 
       /* WS38: TRANSFER image barrier skips pure buffer transfer and unrelated image transfer. */
       struct hk_cmd_buffer *cbx = new_cmd();
