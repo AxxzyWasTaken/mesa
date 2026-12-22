@@ -80,6 +80,9 @@ bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
                                      const struct agx_shader_info *trial);
 bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
+bool agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
+                                      const struct agx_shader_info *trial,
+                                      unsigned default_budget);
 bool agx_m5_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
                                          const struct agx_shader_info *trial);
 bool agx_m5_sample_batch_worthwhile(const struct agx_shader_info *current,

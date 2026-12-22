@@ -1509,6 +1509,14 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
    agx_shader_info fits = wide;
    fits.nr_gprs = 160;
    EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&fits, &narrow));
+
+   /* AGX3B default RT budget is 144 GPRs, so a 152-GPR shader qualifies when
+    * checked against AGX_AGX3B_RT_REGISTER_BUDGET even though <= 160. */
+   struct agx_shader_info agx3b_wide = wide;
+   agx3b_wide.nr_gprs = 152;
+   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&agx3b_wide, &narrow));
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(
+      &agx3b_wide, &narrow, AGX_AGX3B_RT_REGISTER_BUDGET));
 }
 
 TEST(M5ComputeRegisterRetry, SampleBatchMustRemoveScratch)
