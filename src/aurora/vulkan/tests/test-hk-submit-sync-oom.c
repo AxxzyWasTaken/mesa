@@ -6,6 +6,9 @@
  * preflight (before DRM queue replacement or synchronization state changes)
  * so host OOM on >28 waits stays retryable, and that split submissions reuse
  * that storage for per-chunk pinned completion syncobjs without allocating.
+ *
+ * The same recorded submissions show what a compute command without a launch
+ * carries on G18, whose kernel can refuse one that does not describe itself.
  */
 #undef NDEBUG
 #include <assert.h>
@@ -13,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 
 #include "aurora/lib/agx_bo.h"
@@ -291,6 +295,7 @@ struct recorded_submit {
    uint32_t in_sync_count;
    uint32_t out_sync_count;
    uint32_t cmdbuf_size;
+   uint8_t cmdbuf[1024];
    struct drm_asahi_sync syncs[64];
 };
 
@@ -336,6 +341,10 @@ mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    r->in_sync_count = submit->in_sync_count;
    r->out_sync_count = submit->out_sync_count;
    r->cmdbuf_size = submit->cmdbuf_size;
+   if (submit->cmdbuf_size <= sizeof(r->cmdbuf)) {
+      memcpy(r->cmdbuf, (const void *)(uintptr_t)submit->cmdbuf,
+             submit->cmdbuf_size);
+   }
    const unsigned total = submit->in_sync_count + submit->out_sync_count;
    CHECK(total <= ARRAY_SIZE(r->syncs));
    if (total) {
@@ -904,6 +913,116 @@ test_preflight_scratch_oom_preserves_retryable_state(bool use_summary)
           use_summary ? "summary" : "stream-walk");
 }
 
+/* The only hardware command of a recorded submission, which must be compute. */
+static const struct drm_asahi_cmd_header *
+only_compute_command(const struct recorded_submit *r)
+{
+   const struct drm_asahi_cmd_header *found = NULL;
+   CHECK(r->cmdbuf_size <= sizeof(r->cmdbuf));
+   for (size_t at = 0; at < r->cmdbuf_size;) {
+      const struct drm_asahi_cmd_header *h = (const void *)(r->cmdbuf + at);
+      CHECK(h->cmd_type != DRM_ASAHI_CMD_RENDER);
+      if (h->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
+         CHECK(!found);
+         found = h;
+      }
+      at += sizeof(*h) + h->size;
+   }
+   CHECK(found);
+   return found;
+}
+
+enum no_launch_command {
+   /* The flush queue_submit_recordings() appends for a command buffer that
+    * holds only a barrier to host reads. */
+   DEFERRED_HOST_FLUSH,
+   /* A recorded stream that holds only a flush. */
+   RECORDED_FLUSH,
+   /* A recorded stream with a launch whose resources are not known. */
+   UNDESCRIBED_LAUNCH,
+};
+
+/* After a small resource-described dispatch the G18 kernel keeps a pool
+ * smaller than the one it assumes for a compute command without a
+ * description, and refuses such a command with ENOTSUPP. */
+static void
+run_no_launch_case(const char *name, enum no_launch_command which,
+                   uint64_t extra_features, bool described)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G18G,
+                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                   DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS | extra_features);
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cmd;
+   struct hk_cs cs;
+   uint8_t stream[64 + HK_PACK_CDM_TERMINATE_MAX + HK_CS_SPACE_PADDING];
+   init_packable_cdm_cmd(&f.dev, &pool, &cmd, &cs, stream, sizeof(stream));
+   if (which == DEFERRED_HOST_FLUSH) {
+      list_inithead(&cmd.control_streams);
+      cmd.sync.host_flush_kinds = HK_SYNC_COMPUTE;
+      /* The queue's latest compute work, which the flush has to follow. */
+      f.queue->sync.last_absolute[ffs(HK_SYNC_COMPUTE) - 1][HK_SYNC_CDM] =
+         f.queue->sync.submitted[HK_SYNC_CDM];
+   } else if (which == RECORDED_FLUSH) {
+      cs.stats.cmds = cs.stats.calls = 0;
+      cs.stats.flushes = 1;
+      cs.pack_dispatches = 0;
+      cs.pack_threads = cs.pack_static_work = 0;
+   }
+
+   struct vk_command_buffer *cmds[1] = {&cmd.vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cmds,
+   };
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   CHECK(recorded_count == 1);
+
+   const struct drm_asahi_cmd_header *h = only_compute_command(&recorded[0]);
+   const struct drm_asahi_cmd_compute_with_prior *base = (const void *)(h + 1);
+   CHECK(!!(base->legacy.flags & DRM_ASAHI_COMPUTE_G18_RESOURCES) ==
+         described);
+   CHECK(base->legacy.cdm_ctrl_stream_end > base->legacy.cdm_ctrl_stream_base);
+   if (which == DEFERRED_HOST_FLUSH) {
+      /* It still waits for the three compute commands before it. */
+      CHECK(base->legacy.cdm_ctrl_stream_base ==
+            f.queue->host_flush_bo->va->addr);
+      CHECK(base->prior_cdm == 3 && base->prior_vdm == 0);
+   }
+   if (described) {
+      const struct drm_asahi_cmd_compute_g18 *g18 = (const void *)(h + 1);
+      const struct drm_asahi_g18_compute_resources least = {
+         .version = 2,
+         .flags = 1,
+         .registers_16 = 1,
+         .local_size = {1, 1, 1},
+      };
+      CHECK(h->size == sizeof(*g18));
+      CHECK(!memcmp(&g18->resources, &least, sizeof(least)));
+   } else {
+      CHECK(h->size == sizeof(*base));
+   }
+
+   vk_object_base_finish(&cmd.vk.base);
+   fixture_finish(&f);
+   printf("no-launch command (%s): PASS\n", name);
+}
+
+static void
+test_no_launch_commands_describe_g18_resources(void)
+{
+   const uint64_t res = DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+
+   run_no_launch_case("host flush, no feature", DEFERRED_HOST_FLUSH, 0, false);
+   run_no_launch_case("host flush", DEFERRED_HOST_FLUSH, res, true);
+   run_no_launch_case("recorded flush, no feature", RECORDED_FLUSH, 0, false);
+   run_no_launch_case("recorded flush", RECORDED_FLUSH, res, true);
+   /* A launch must not claim the demand of a command without one. */
+   run_no_launch_case("undescribed launch", UNDESCRIBED_LAUNCH, res, false);
+}
+
 int
 main(void)
 {
@@ -911,6 +1030,7 @@ main(void)
    test_preflight_scratch_oom_preserves_retryable_state(false);
    test_preflight_scratch_oom_preserves_retryable_state(true);
    test_submit_refusal_restores_sync_state();
+   test_no_launch_commands_describe_g18_resources();
 
    /* 1. Legacy split: chunk 0 (in only -> save/restore out[0]),
     *    chunk 1 (neither in nor out -> pending only),

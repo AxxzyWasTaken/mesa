@@ -5523,6 +5523,21 @@ hk_queue_point_published(struct hk_device *dev, struct hk_queue *queue,
    return ret != -ETIME;
 }
 
+/* The G18 resources a recorded compute stream submits with, or NULL for the
+ * plain command: those its launches merged, or for a stream that holds only
+ * flushes or timestamps those of a command without a launch. */
+static const struct drm_asahi_g18_compute_resources *
+hk_queue_stream_g18_resources(const struct agx_device *dev,
+                              const struct hk_cs *cs)
+{
+   if (cs->g18_compute_resources.version)
+      return &cs->g18_compute_resources;
+
+   return !cs->stats.cmds && hk_queue_g18_describes_no_launch(dev)
+             ? &hk_queue_no_launch_g18_resources
+             : NULL;
+}
+
 #define HK_QUEUE_SUBMIT_PAYLOAD_MAX_RETAIN (64u * 1024u)
 
 static inline void
@@ -5634,12 +5649,14 @@ hk_queue_emit_deferred_heap_reset(
    }
    struct drm_asahi_cmd_compute_g18 g18;
    struct drm_asahi_cmd_header g18_header = header;
-   if (dcs->g18_compute_resources.version &&
+   const struct drm_asahi_g18_compute_resources *g18_resources =
+      hk_queue_stream_g18_resources(&dev->dev, dcs);
+   if (g18_resources &&
        hk_drm_compute_command_g18_pack_priors(
           dev->dev.params.features, &cmd.legacy,
           queue->sync.exact_prior ? cmd.prior_vdm : 0,
           queue->sync.exact_prior ? cmd.prior_cdm : 0,
-          &dcs->g18_compute_resources, &g18, &g18_header.size)) {
+          g18_resources, &g18, &g18_header.size)) {
       util_dynarray_append(payload, g18_header);
       util_dynarray_append_array(payload, uint8_t, &g18, g18_header.size);
       (*nr_cdm)++;
@@ -7663,8 +7680,9 @@ check_ts_aliases:
       };
       if (queue->sync.exact_prior)
          header.size = sizeof(cmd);
-      util_dynarray_append(payload, header);
-      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
+      hk_queue_append_flush_command(dev->dev.params.features,
+                                    hk_queue_g18_describes_no_launch(&dev->dev),
+                                    header, &cmd, payload);
       nr_cdm++;
    }
 
@@ -8214,12 +8232,14 @@ check_ts_aliases:
             }
             struct drm_asahi_cmd_compute_g18 g18;
             struct drm_asahi_cmd_header g18_header = header;
-            if (cs->g18_compute_resources.version &&
+            const struct drm_asahi_g18_compute_resources *g18_resources =
+               hk_queue_stream_g18_resources(&dev->dev, cs);
+            if (g18_resources &&
                 hk_drm_compute_command_g18_pack_priors(
                    dev->dev.params.features, &cmd.legacy,
                    queue->sync.exact_prior ? cmd.prior_vdm : 0,
                    queue->sync.exact_prior ? cmd.prior_cdm : 0,
-                   &cs->g18_compute_resources, &g18, &g18_header.size)) {
+                   g18_resources, &g18, &g18_header.size)) {
                if (cs->m5_native_rq && dev->m5_rt.enabled)
                   hk_m5_rt_fill_compute(dev, &g18.base);
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES
@@ -8700,8 +8720,9 @@ check_ts_aliases:
          hk_frame_anatomy_note(dev, "host flush kinds=0x%x barrier=%u,%u",
                                host_flush_kinds, header.vdm_barrier,
                                header.cdm_barrier);
-      util_dynarray_append(payload, header);
-      util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
+      hk_queue_append_flush_command(dev->dev.params.features,
+                                    hk_queue_g18_describes_no_launch(&dev->dev),
+                                    header, &cmd, payload);
       nr_cdm++;
    }
 

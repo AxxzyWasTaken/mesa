@@ -653,15 +653,23 @@ hk_queue_host_qreset_supported(const struct agx_device *dev)
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
 }
 
-/* The fixed timestamp packet has no resource suffix. On drm/asahi a
- * smaller pool retained after a resource-described launch can reject it.
- * The Aurora ring handles packets without resources independently. Keep
- * this check out of stamp ordering and host visibility decisions. */
+/* Whether a compute command without a launch must describe its resources too
+ * (hk_queue_no_launch_g18_resources). On drm/asahi a smaller pool retained
+ * after a resource-described launch can reject a command without them. The
+ * Aurora ring handles packets without resources independently. */
+static inline bool
+hk_queue_g18_describes_no_launch(const struct agx_device *dev)
+{
+   return agx_g18_compute_resources(dev) && !dev->aurora_v2;
+}
+
+/* The fixed timestamp packet has no resource suffix. Keep this check out of
+ * stamp ordering and host visibility decisions. */
 static inline bool
 hk_queue_ts_carrier_allowed(const struct agx_device *dev)
 {
    return hk_ts_carrier_supported(dev->chip) &&
-          (dev->aurora_v2 || !agx_g18_compute_resources(dev));
+          !hk_queue_g18_describes_no_launch(dev);
 }
 
 /* Whether a device may pack aliased end-timestamps onto a producing stream and
