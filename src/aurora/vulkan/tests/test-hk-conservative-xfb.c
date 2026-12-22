@@ -1035,9 +1035,7 @@ sim_shade(const struct sim_result *r, const struct sim_vertex *read,
          pixel_weights(read, p, want);
          for (unsigned c = 0; c < dists; ++c) {
             const float value = distance_at(v, weight, c);
-            /* Clip distances stay on their side of the plane (#3544). */
-            if (c >= r->clips)
-               CHECK(fabs(value - distance_at(read, want, c)) <= 2e-3);
+            CHECK(fabs(value - distance_at(read, want, c)) <= 2e-3);
             range[c][0] = MIN2(range[c][0], value);
             range[c][1] = MAX2(range[c][1], value);
          }
@@ -1158,7 +1156,8 @@ test_cull_distance(void)
          struct sim_result *r = &result[0];
          sim_run_draw(&draw, r);
 
-         /* The bound vertex program must not test each emitted triangle. */
+         /* The bound vertex program must not test each emitted triangle, nor
+          * clip it (#3623). */
          float range[8][2];
          const struct sim_pixels drawn = sim_shade(
             r, read ? verts : NULL, cases[i].clips + cases[i].culls, range);
@@ -1167,7 +1166,7 @@ test_cull_distance(void)
                     first, read, xfb, pixel_count(&drawn));
          }
          CHECK(pixel_count(&drawn) == cases[i].pixels);
-         CHECK(r->clips == cases[i].clips && r->culls == 0);
+         CHECK(r->clips == 0 && r->culls == 0);
          if (read && cases[i].range[1] != 0.0f) {
             CHECK(fabsf(range[cases[i].plane][0] - cases[i].range[0]) <= 2e-3f);
             CHECK(fabsf(range[cases[i].plane][1] - cases[i].range[1]) <= 2e-3f);
@@ -1445,7 +1444,7 @@ test_selection(void)
    CHECK(GS == capture && chained && is_conservative(chained));
    CHECK(!hk_main_gs_variant(chained)->info.gs.xfb);
    CHECK(hk_bound_hw_vs(gfx) == &chained->variants[HK_GS_VARIANT_RAST]);
-   CHECK(hk_bound_hw_vs(gfx)->info.clip_distance_array_size == 3);
+   CHECK(hk_bound_hw_vs(gfx)->info.clip_distance_array_size == 0);
    CHECK(hk_bound_hw_vs(gfx)->info.cull_distance_array_size == 0);
    CHECK(gfx->shaders_dirty & gs_dirty);
 

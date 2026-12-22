@@ -1,0 +1,30 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+#version 450
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 3, max_primitives = 1) out;
+layout(push_constant) uniform Push {
+   vec4 pos[3];
+   vec4 plane;
+};
+out gl_MeshPerVertexEXT {
+   vec4 gl_Position;
+   float gl_ClipDistance[CLIPS];
+} gl_MeshVerticesEXT[];
+
+void main()
+{
+   SetMeshOutputsEXT(3, 1);
+   for (int v = 0; v < 3; ++v) {
+      vec4 p = pos[v];
+      gl_MeshVerticesEXT[v].gl_Position = vec4(p.xyz * p.w, p.w);
+      for (int i = 0; i < CLIPS; ++i)
+         gl_MeshVerticesEXT[v].gl_ClipDistance[i] = p.w;
+      gl_MeshVerticesEXT[v].gl_ClipDistance[CLIPS - 1] =
+         dot(plane.xyz, vec3(p.xy, 1)) * p.w;
+   }
+   gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+}

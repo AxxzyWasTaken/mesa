@@ -943,6 +943,36 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # The conservative geometry shader clips by up to eight distances and has to
+  # fit in the registers on M5 and M6: without support in the kernel, their
+  # compute launches and vertex shaders cannot have scratch memory. The shim does
+  # not take a submission for M6.
+  foreach chip, mode : {
+    'g13g' : '--shim',
+    'g16g' : '--shim',
+    'g17s' : '--shim',
+    'g18g' : '--record',
+  }
+    test(
+      'hk-' + chip + '-conservative-clip',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_conservative_clip,
+        mode,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
   # Indexed vec4 UBO element-bounds lowering: compile and submit across
   # null, non-64-byte-aligned, nonzero-offset and 64 KiB UBO bindings.
   foreach chip : ['g14g', 'g17s']

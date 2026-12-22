@@ -2646,6 +2646,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_conservative_clip = executable(
+    'hk-vulkan-conservative-clip',
+    files('tests/hk_vulkan_conservative_clip.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   brl_vulkan_ubo_element_bounds = executable(
     'brl-vulkan-ubo-element-bounds',
     files('tests/brl_vulkan_ubo_element_bounds.c'),
@@ -3260,6 +3269,14 @@ if with_tests
     timeout : 30, suite : ['asahi'])
   test('hk_gs_direct_overflow', executable('hk_gs_direct_overflow_test',
     files('tests/test-hk-gs-direct-overflow.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
+  test('hk_conservative_clip', executable('hk_conservative_clip_test',
+    files('tests/test-hk-conservative-clip.c'),
     hk_entrypoints[0],
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
