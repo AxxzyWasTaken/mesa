@@ -15215,6 +15215,9 @@ hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
    struct hk_fs_mono_job *job = data;
    struct hk_device *dev = job->dev;
    struct hk_shader *shader = job->shader;
+
+   if (__atomic_load_n(&shader->tier1_superseded, __ATOMIC_ACQUIRE))
+      return;
    /* The key is immutable once published. */
    const struct hk_fast_link_key_fs *key = &job->split->fast_key.fs;
 
@@ -15257,6 +15260,8 @@ hk_fs_mono_queue_compile(struct hk_device *dev, struct hk_shader *shader,
                          struct hk_linked_shader *split, bool uniform_blend)
 {
    simple_mtx_assert_locked(&shader->linked.lock);
+   if (__atomic_load_n(&shader->tier1_superseded, __ATOMIC_ACQUIRE))
+      return;
    struct hk_fs_mono_job *job = rzalloc(split, struct hk_fs_mono_job);
    if (!job)
       return;

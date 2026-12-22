@@ -605,6 +605,11 @@ struct hk_shader {
    struct agx_shader_key g17p_mono_key;
    bool g17p_mono_preoptimized;
 
+   /* Set via __ATOMIC_RELEASE once a Tier 1 replacement shader is published,
+    * so queued Tier 0 inline-blend compiles (hk_fs_mono_job_run()) skip
+    * compiling a program that new draws will not use. */
+   bool tier1_superseded;
+
    /* Fragment NIR with eligible color subpass input attachments lowered to
     * fb_fetch_output load_output intrinsics, so fast-link can inline the
     * colour epilog and read on-chip tile memory directly. NULL if ineligible. */

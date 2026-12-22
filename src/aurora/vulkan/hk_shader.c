@@ -21182,6 +21182,9 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
       opt->lod_bias_source = orig->lod_bias_source;
       opt->long_texel_source = orig->long_texel_source;
       hk_api_shader_update_fast_bind(opt);
+      for (unsigned i = 0; i < hk_api_num_variants(orig); i++)
+         __atomic_store_n(&orig->variants[i].tier1_superseded, true,
+                          __ATOMIC_RELEASE);
       __atomic_store_n(&orig->tier1_twin, opt, __ATOMIC_RELEASE);
       opt = NULL;
    }
