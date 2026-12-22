@@ -97,6 +97,16 @@ agx_aurora_v2_narrows_render_prior(uint64_t feat_compat)
    return (feat_compat & required) == required;
 }
 
+/* Whether the kernel drives the GPU with HAL300 firmware's command set (stock's
+ * m5_commands): M5 and later, and the A18 Pro on 27.2, which keeps its HAL200
+ * silicon and hal_generation. */
+static inline bool
+agx_aurora_v2_m5_commands(const struct drm_aurora_device_info *info)
+{
+   return info->hal_generation >= 300 ||
+          info->sched_tier >= DRM_AURORA_TIER_SKSM_HAL300;
+}
+
 static inline bool
 agx_aurora_render_prior(const struct agx_device *dev)
 {
