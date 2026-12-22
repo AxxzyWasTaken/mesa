@@ -462,7 +462,10 @@ TYPE(vk_prefix_scan_partition, 4);
 #define VK_BUILD_FLAG_NO_HEADER_BOUNDS (1 << 4)
 #define VK_BUILD_FLAG_PACKED_64BIT_KEYS (1 << 5)
 #define VK_BUILD_FLAG_PACKED_64BIT_MORTON17 (1 << 6)
-#define VK_BUILD_FLAG_COUNT 7
+/* Quantize Morton codes against the longest side of the scene box on every
+ * axis instead of each axis against its own side. */
+#define VK_BUILD_FLAG_UNIFORM_MORTON (1 << 7)
+#define VK_BUILD_FLAG_COUNT 8
 
 #define VK_PACKED_64BIT_BUILD_FLAGS (VK_BUILD_FLAG_PACKED_64BIT_KEYS | VK_BUILD_FLAG_PACKED_64BIT_MORTON17)
 
@@ -493,7 +496,8 @@ struct leaf_morton_args {
    uint32_t leaf_count;
 };
 
-#define VK_MORTON_BUILD_FLAGS (VK_BUILD_FLAG_64BIT_KEYS | VK_PACKED_64BIT_BUILD_FLAGS)
+#define VK_MORTON_BUILD_FLAGS (VK_BUILD_FLAG_64BIT_KEYS | VK_PACKED_64BIT_BUILD_FLAGS | \
+                               VK_BUILD_FLAG_UNIFORM_MORTON)
 
 struct morton_sort_args {
    VOID_REF bvh;

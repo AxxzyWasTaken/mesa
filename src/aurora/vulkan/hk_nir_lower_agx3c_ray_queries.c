@@ -90,9 +90,7 @@ static const unsigned m5_box_shift[6] = {57, 50, 43, 36, 29, 22};
 #define M5_INST_CUSTOM_B     96u
 #define M5_INST_INDEX_B      100u
 #define M5_INST_TRANSFORM_B  104u /* signed offset to the transform entry */
-/* Transform entry: object-to-world (4 columns of 3), then the SBT record
- * offset and flags word. */
-#define M5_XFORM_SBT_B 48u
+#define M5_INST_SBT_B        112u /* SBT record offset and flags word */
 
 #define M5_INST_FACING_CULL_DISABLE (1u << 0)
 #define M5_INST_FLIP_FACING         (1u << 1)
@@ -2849,7 +2847,7 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    case nir_ray_query_value_intersection_instance_id:
       return m5_load_instance(b, instance, M5_INST_INDEX_B, 1);
    case nir_ray_query_value_intersection_instance_sbt_index: {
-      return nir_iand_imm(b, m5_load_transform_entry(b, instance, M5_XFORM_SBT_B, 1, 16),
+      return nir_iand_imm(b, m5_load_instance(b, instance, M5_INST_SBT_B, 1),
                           0xffffff);
    }
    case nir_ray_query_value_intersection_object_ray_origin: {

@@ -496,6 +496,19 @@ version_refit_reads(nir_shader *nir)
                                        nir_metadata_none, NULL);
 }
 
+/* Without soft faults every refit read needs a residency check, so the shader
+ * carries both read paths and picks one at execution time. With soft faults
+ * only stores and atomics need checks. The deferred sparse twin covers those as
+ * it does for the other builder shaders, and keeps the refit free of them until
+ * the device has a sparse residency buffer. */
+bool
+hk_m5_direct_refit_versions_reads(const struct hk_device *dev)
+{
+   return dev->vk.enabled_features.sparseResidencyBuffer &&
+          agx_chip_g17_m5(dev->dev.chip) &&
+          !hk_sparse_buffer_unmapped(&dev->dev);
+}
+
 VkResult
 hk_m5_direct_refit_stage_to_nir(struct vk_device *device,
                                 const VkPipelineShaderStageCreateInfo *stage,
@@ -564,8 +577,7 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
    };
    const bool direct_refit = spv == agx3_direct_refit_spv ||
       spv == agx3_direct_refit_f32_spv || spv == agx3_direct_refit_f16_spv;
-   if (direct_refit && dev->vk.enabled_features.sparseResidencyBuffer &&
-       agx_chip_g17_m5(dev->dev.chip)) {
+   if (direct_refit && hk_m5_direct_refit_versions_reads(dev)) {
       result = hk_m5_direct_refit_stage_to_nir(&dev->vk, &pipeline_info.stage,
                                                &builtin.nir);
       if (result != VK_SUCCESS)
@@ -1396,7 +1408,7 @@ hk_m5_native_build_config(VkDevice device,
     * so no build here takes the fused leaf+Morton path that 64-bit keys rule
     * out. When the leaf count fits in 16-bit indices (<= 65534, reserving
     * 0xFFFF for VK_BVH_INVALID_NODE), pack the Morton code and leaf index
-    * into 8 bytes. This keeps workgroup sort storage at 8 KiB. The runtime
+    * into 8 bytes. This keeps workgroup sort storage at 16 KiB. The runtime
     * can use an extra Morton bit per axis when the leaf index fits in 13 bits.
     * Larger TLAS builds use the 12-byte 21-bit/axis key64_id_pair path. */
    if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
@@ -1405,6 +1417,11 @@ hk_m5_native_build_config(VkDevice device,
          state->config.packed_u64_keys = true;
       else
          state->config.u64_keys = true;
+      /* A world is much wider than it is tall. Cells squashed to its shape put
+       * instances that are far apart on the ground next to each other in the
+       * sort, out of reach of the few neighbours H-PLOC looks at. */
+      state->config.uniform_morton =
+         state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    }
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
@@ -2428,7 +2445,7 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
       /* Borealis's BVH node formats do not store propagated cull flags. */
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
-      .morton_sort_kvs_per_thread = 2,
+      .morton_sort_kvs_per_thread = dev->m5_native_as ? 4 : 2,
       .propagate_cull_flags = false,
       /* The native builder refits updates (hk_update_batched). Without
        * this, the common code reports the build scratch size for updates,
@@ -2436,6 +2453,7 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
        * update scratch. */
       .has_update = dev->m5_native_as,
       .hploc_shuffle_max_leaves = dev->m5_native_as ? 4096 : 0,
+      .hploc_short_search_tlas = dev->m5_native_as,
       /* Sort Morton keys one dispatch per pass, matching GEN1, so later
        * workgroups never spin on earlier ones without forward-progress
        * guarantees. */

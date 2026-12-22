@@ -223,6 +223,9 @@ VkDeviceSize
 hk_m5_update_scratch_size(VkDevice device,
                           const struct vk_acceleration_structure_build_state *state);
 
+/* Whether the direct refit shader selects its sparse read path itself. */
+bool hk_m5_direct_refit_versions_reads(const struct hk_device *dev);
+
 struct nir_shader;
 VkResult
 hk_m5_direct_refit_stage_to_nir(struct vk_device *device,
