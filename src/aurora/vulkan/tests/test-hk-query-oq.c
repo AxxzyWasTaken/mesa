@@ -420,6 +420,14 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    (void)cs;
 }
 
+/* Nothing here defers an attachment dependency. */
+void
+hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   assert(!cs || !cs->pending_att_flush);
+}
+
 bool
 hk_cdm_visibility_flush_needed(const struct hk_device *dev,
                                const struct hk_cs *cs, bool memory)

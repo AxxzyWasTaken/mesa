@@ -1663,6 +1663,7 @@ hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
 {
    return hk_sync_can_reuse_fs2cs_cs_ex(cmd, from, cs, NULL);
 }
+bool hk_sync_dependency_is_color_att_only(const VkDependencyInfo *info);
 bool hk_sync_dependency_is_disjoint_att_only(struct hk_cmd_buffer *cmd,
                                              const VkDependencyInfo *info,
                                              uint64_t dirty_bloom);
