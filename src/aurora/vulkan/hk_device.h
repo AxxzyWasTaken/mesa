@@ -557,6 +557,20 @@ struct hk_device {
     * backends within one multi-raygen pipeline. */
    struct util_queue rt_compile_queue;
    bool rt_compile_queue_ok;
+
+   /* Large compute shaders whose LOD-bias twin is built ahead of recording
+    * (hk_twin_prebuild_start()). The feeder's one thread hands the builds to
+    * rt_compile_queue, which blocks when full, so that both kinds of compile
+    * share its limit on workers and memory. */
+   struct {
+      simple_mtx_t lock;
+      /* hk_twin_prebuild::link, largest first: no bias needs a twin yet. */
+      struct list_head waiting;
+      struct util_queue feeder;
+      uint32_t min_code_B;
+      bool stopping;
+      bool ok;
+   } twin_prebuild;
    struct hk_internal_shaders kernels;
    struct hk_api_shader *null_fs;
 

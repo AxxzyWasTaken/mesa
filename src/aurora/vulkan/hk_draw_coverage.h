@@ -415,8 +415,9 @@ hk_cover_bind(struct hk_device *dev, struct hk_cover_input *input,
       rejected = mem->cover_reject != NULL;
       if (!rejected) {
          miss = "bounds";
-         list_for_each_entry(struct hk_buffer, buf, &mem->buffer_va_binds,
-                             va_bind_link) {
+         uinterval_tree_foreach(struct hk_buffer, buf,
+                                hk_va_bind_units(offset, offset + 1),
+                                &mem->buffer_va_binds, va_bind_node) {
             if (original - base < buf->va_bind_lo ||
                 offset >= buf->va_bind_hi ||
                 range.range > buf->va_bind_hi - offset)

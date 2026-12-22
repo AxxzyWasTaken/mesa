@@ -4338,6 +4338,14 @@ hk_compile_ray_tracing_stages(
        * head it; the first line is the whole message. */
       NIR_PASS(_, nir, nir_lower_system_values);
 
+      /* Another part of hk_preprocess_nir_internal() these stages skip. */
+      bool clock = false;
+      NIR_PASS(clock, nir, hk_nir_lower_shader_clock);
+      if (clock) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+
       /* An outgoing ray payload (SpvStorageClassRayPayloadKHR) and an outgoing
        * callable payload arrive as nir_var_shader_temp
        * (`vtn_variables.c:1872-1875`), not function_temp, so they are NOT
@@ -6233,6 +6241,18 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
                container_of(shader, struct hk_api_shader, vk);
             pipeline->kernels[i].raygen_handle_index = handle;
             pipeline->kernel_count++;
+         }
+         /* Kernels stored before a biased sampler existed are having their
+          * LOD-bias twins built in parallel. That is this pipeline's compile,
+          * so help and wait for it, unless the application asked for none. */
+         if (!(pipeline->base.flags &
+               VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)) {
+            for (uint32_t i = 0; i < kernel_count; ++i) {
+               if (!hk_build_lod_bias_twin(dev, pipeline->kernels[i].shader)) {
+                  result = VK_ERROR_OUT_OF_HOST_MEMORY;
+                  goto done;
+               }
+            }
          }
       }
    }

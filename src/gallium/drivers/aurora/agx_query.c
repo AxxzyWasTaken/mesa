@@ -457,6 +457,8 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
    struct agx_context *ctx = agx_context(pctx);
    struct agx_query *query = (struct agx_query *)pquery;
 
+   agx_finish_late_resolve(ctx);
+
    switch (query->type) {
    case PIPE_QUERY_OCCLUSION_COUNTER:
    case PIPE_QUERY_OCCLUSION_PREDICATE:
@@ -531,6 +533,8 @@ agx_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
    struct agx_context *ctx = agx_context(pctx);
    struct agx_device *dev = agx_device(pctx->screen);
    struct agx_query *query = (struct agx_query *)pquery;
+
+   agx_finish_late_resolve(ctx);
 
    switch (query->type) {
    case PIPE_QUERY_OCCLUSION_COUNTER:
@@ -1039,6 +1043,10 @@ agx_has_active_query_or_streamout(const struct agx_context *ctx)
 static void
 agx_set_active_query_state(struct pipe_context *pipe, bool enable)
 {
+   /* The recorded blit ends by turning the queries back on, so it must not run
+    * while they are paused. */
+   agx_finish_late_resolve(agx_context(pipe));
+
    struct agx_context *ctx = agx_context(pipe);
 
    if (ctx->active_queries == enable)
@@ -1205,6 +1213,8 @@ agx_render_condition(struct pipe_context *pipe, struct pipe_query *query,
                      bool condition, enum pipe_render_cond_flag mode)
 {
    struct agx_context *ctx = agx_context(pipe);
+
+   agx_finish_late_resolve(ctx);
 
    ctx->cond_query = query;
    ctx->cond_cond = condition;

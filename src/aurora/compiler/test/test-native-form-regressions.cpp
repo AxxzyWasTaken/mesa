@@ -11487,6 +11487,72 @@ TEST(NativeForms, ImadshlZeroFactorCompiles)
    }
 }
 
+/* A sign change that no user absorbs leaves the pipe that FADD, FMUL and FFMA
+ * share, unless the addition does something else or has to flush. Graphics
+ * shaders keep the addition, which needs no mask. */
+TEST(NativeForms, M5SignMovesAreIntegerOperations)
+{
+   enum { PLAIN, SATURATE, HALF, FLUSH, GRAPHICS, AGX3D };
+
+   for (unsigned mode = PLAIN; mode <= AGX3D; ++mode) {
+      for (unsigned sign = 1; sign < 4; ++sign) {
+         SCOPED_TRACE(mode);
+         SCOPED_TRACE(sign);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = mode == AGX3D ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+         key.dev.emit_agx3d = mode == AGX3D;
+         b->shader->key = &key;
+         b->shader->stage =
+            mode == GRAPHICS ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         if (mode == FLUSH)
+            b->shader->nir->info.float_controls_execution_mode =
+               FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+
+         agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index src = x;
+         src.abs = sign & 1;
+         src.neg = sign & 2;
+         agx_index out = agx_temp(b->shader,
+                                  mode == HALF ? AGX_SIZE_16 : AGX_SIZE_32);
+         agx_instr *move = agx_fmov_to(b, out, src);
+         move->saturate = mode == SATURATE;
+         agx_unit_test(b, out);
+
+         agx_lower_m5_sign_moves(b->shader);
+
+         unsigned moves = 0;
+         agx_instr *integer = NULL;
+         agx_foreach_instr_global(b->shader, I) {
+            moves += I->op == AGX_OPCODE_FADD;
+            if (I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_BITOP)
+               integer = I;
+         }
+         EXPECT_EQ(moves, mode == PLAIN ? 0u : 1u);
+         if (mode != PLAIN) {
+            EXPECT_EQ(integer, nullptr);
+         } else {
+            ASSERT_NE(integer, nullptr);
+            EXPECT_TRUE(agx_is_equiv(integer->dest[0], out));
+            EXPECT_TRUE(agx_is_equiv(integer->src[0], x));
+
+            /* -x adds the sign bit, |x| clears it and -|x| sets it. */
+            const agx_instr *mask = agx_prev_op(integer);
+            ASSERT_EQ(mask->op, AGX_OPCODE_MOV_IMM);
+            EXPECT_EQ(mask->imm, sign == 1 ? 0x7fffffffu : 0x80000000u);
+            EXPECT_EQ(integer->op,
+                      sign == 2 ? AGX_OPCODE_IADD : AGX_OPCODE_BITOP);
+            if (sign != 2)
+               EXPECT_EQ(integer->truth_table, sign == 1 ? 0x8u : 0xeu);
+         }
+         ralloc_free(mem);
+      }
+   }
+}
+
 TEST(NativeForms, AGX3CNegatedCompareMirroring)
 {
    const enum agx_fcond conds[] = {

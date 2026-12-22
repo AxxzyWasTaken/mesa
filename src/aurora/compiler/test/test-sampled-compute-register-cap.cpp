@@ -1914,11 +1914,14 @@ TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtBudgetClimb)
 {
    glsl_type_singleton_init_or_ref();
    struct agx_shader_info first = {}, retried = {};
-   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(74, 0, false, &first));
-   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(74, 0, true, &retried));
+   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(80, 0, false, &first));
+   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(80, 0, true, &retried));
 
+   /* A few spills are cheaper than the threads a larger budget loses, and do
+    * not start the climb. If this fails, the shader needs a new size. */
    ASSERT_GT(first.ra_spill_ops, 0u);
    ASSERT_LE(first.nr_gprs, 160u);
+   ASSERT_TRUE(agx_m5_compute_retry_needed(true, 176, &first));
 
    EXPECT_EQ(retried.ra_spill_ops, 0u);
    EXPECT_EQ(retried.ra_spill_bytes, 0u);

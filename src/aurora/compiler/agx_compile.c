@@ -5968,6 +5968,77 @@ agx_m5_find_comparand(const struct util_dynarray *comparands, agx_index src)
    return agx_null();
 }
 
+/* The integer forms below need masks and moves of their own. Vertex and fragment
+ * shaders gained no time from them, and some lost threads to the registers. */
+static bool
+agx_m5_integer_signs(const agx_context *ctx)
+{
+   return !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+          ctx->stage != MESA_SHADER_VERTEX &&
+          ctx->stage != MESA_SHADER_FRAGMENT;
+}
+
+/* |x|, -x or -|x| as a move. FADD, FMUL and FFMA share one pipe on M5 while
+ * bitwise operations issue beside it, so do not spend an addition of -0.0 on a
+ * change of the sign bit. Adding the sign bit as an integer flips it, and unlike
+ * an exclusive or that reads its constant from a uniform. Clearing or setting it
+ * needs a mask in a register.
+ *
+ * FADD also flushes a denormal, so keep it where the shader asks for that.
+ */
+static void
+agx_m5_sign_move_to(agx_builder *b, agx_index dst, agx_index src)
+{
+   assert(src.abs || src.neg);
+
+   if (!agx_m5_integer_signs(b->shader) ||
+       (b->shader->nir &&
+        nir_is_denorm_flush_to_zero(
+           b->shader->nir->info.float_controls_execution_mode, 32)) ||
+       src.type != AGX_INDEX_NORMAL || src.memory ||
+       src.size != AGX_SIZE_32 || dst.size != AGX_SIZE_32) {
+      agx_fmov_to(b, dst, src);
+      return;
+   }
+
+   const bool absolute = src.abs, negate = src.neg;
+   src.abs = src.neg = false;
+
+   if (!absolute) {
+      agx_iadd_to(b, dst, src, agx_mov_imm(b, 32, UINT32_C(0x80000000)), 0);
+   } else if (negate) {
+      agx_bitop_to(b, dst, src, agx_mov_imm(b, 32, UINT32_C(0x80000000)),
+                   0xe /* OR */);
+   } else {
+      agx_bitop_to(b, dst, src, agx_mov_imm(b, 32, UINT32_C(0x7fffffff)),
+                   0x8 /* AND */);
+   }
+}
+
+/* Moves that only change the sign and that no user could absorb. */
+void
+agx_lower_m5_sign_moves(agx_context *ctx)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       !agx_m5_integer_signs(ctx))
+      return;
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op != AGX_OPCODE_FADD || !agx_is_equiv(I->src[1], agx_negzero()) ||
+          I->saturate || I->round_toward_zero || I->nr_dests != 1 ||
+          I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].memory ||
+          I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
+          !(I->src[0].abs || I->src[0].neg) ||
+          I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
+          I->src[0].size != AGX_SIZE_32)
+         continue;
+
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_m5_sign_move_to(&b, I->dest[0], I->src[0]);
+      agx_remove_instruction(I);
+   }
+}
+
 /* A fragment shader that reads a varying array at a run-time index computes
  * its coefficient index as dest16 = imm + (index << 2), because the ITERPROJ
  * coefficient operand is sixteen bits wide. AGX3B's shifted add writes a
@@ -6056,7 +6127,7 @@ agx_lower_m5_alu_operands(agx_context *ctx)
             if (agx_is_null(plain)) {
                agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
                plain = agx_temp(ctx, src.size);
-               agx_fmov_to(&b, plain, src);
+               agx_m5_sign_move_to(&b, plain, src);
                util_dynarray_append(
                   &comparands,
                   ((struct agx_m5_comparand){.source = src, .plain = plain}));
@@ -10693,24 +10764,231 @@ agx_nir_is_isolated_lowest_bit(nir_def *def)
    return false;
 }
 
-static agx_instr *
-agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, agx_index value)
+/* Whether y != 0 implies x != 0: y is x, possibly with more bits masked. */
+static bool
+agx_nir_nonzero_implies(nir_scalar y, nir_scalar x, unsigned depth)
 {
-   /* FT1 on G17P exposes a non-architectural logarithmic intermediate. Find
-    * the top bit with the grounded integer forms: smear the top bit downward
-    * with immediate SRL + OR, count the resulting prefix with native POPCOUNT,
-    * then subtract one. Zero smears/counts to zero and therefore returns -1
-    * without a compare or select. */
+   if (nir_scalar_equal(y, x))
+      return true;
+
+   return depth && nir_scalar_is_alu(y) &&
+          nir_scalar_alu_op(y) == nir_op_iand &&
+          (agx_nir_nonzero_implies(nir_scalar_chase_alu_src(y, 0), x,
+                                   depth - 1) ||
+           agx_nir_nonzero_implies(nir_scalar_chase_alu_src(y, 1), x,
+                                   depth - 1));
+}
+
+/* Whether x is nonzero wherever the condition has this value. */
+static bool
+agx_nir_cond_proves_nonzero(nir_scalar cond, bool value, nir_scalar x,
+                            unsigned depth)
+{
+   if (!depth || !nir_scalar_is_alu(cond))
+      return false;
+
+   nir_scalar src[3];
+   const nir_op op = nir_scalar_alu_op(cond);
+   for (unsigned i = 0; i < MIN2(nir_op_infos[op].num_inputs, 3); ++i) {
+      if (nir_op_infos[op].input_sizes[i])
+         return false;
+      src[i] = nir_scalar_chase_alu_src(cond, i);
+   }
+
+#define PROVES(s, v) agx_nir_cond_proves_nonzero(s, v, x, depth - 1)
+#define IS_BOOL(s, v) (nir_scalar_is_const(s) && nir_scalar_as_bool(s) == (v))
+#define IS_ZERO(s) (nir_scalar_is_const(s) && nir_scalar_as_uint(s) == 0)
+   switch (op) {
+   case nir_op_inot:
+      return PROVES(src[0], !value);
+   case nir_op_iand:
+      return value && (PROVES(src[0], true) || PROVES(src[1], true));
+   case nir_op_ior:
+      return !value && (PROVES(src[0], false) || PROVES(src[1], false));
+   case nir_op_bcsel:
+      /* a ? b : false is a && b, and a ? true : b is a || b. */
+      if (value && IS_BOOL(src[2], false))
+         return PROVES(src[0], true) || PROVES(src[1], true);
+      if (!value && IS_BOOL(src[1], true))
+         return PROVES(src[0], false) || PROVES(src[2], false);
+      return false;
+   case nir_op_ine:
+   case nir_op_ieq:
+      return value == (op == nir_op_ine) &&
+             ((IS_ZERO(src[0]) && agx_nir_nonzero_implies(src[1], x, 2)) ||
+              (IS_ZERO(src[1]) && agx_nir_nonzero_implies(src[0], x, 2)));
+   case nir_op_ult:
+      /* Nothing is below zero, so a < b also needs b != 0. */
+      return value && agx_nir_nonzero_implies(src[1], x, 2);
+   default:
+      return false;
+   }
+#undef PROVES
+#undef IS_BOOL
+#undef IS_ZERO
+}
+
+/* Whether every path to the end of the block has tested x and found it
+ * nonzero. Conditions dominate the block if it is inside an arm of their if,
+ * or after an if whose other arm leaves the enclosing list. */
+static bool
+agx_nir_block_proves_nonzero(nir_block *block, nir_scalar x)
+{
+   for (nir_cf_node *node = &block->cf_node;
+        node && node->type != nir_cf_node_function; node = node->parent) {
+      nir_cf_node *first = node;
+
+      for (nir_cf_node *prev = nir_cf_node_prev(node); prev;
+           prev = nir_cf_node_prev(prev)) {
+         first = prev;
+         if (prev->type != nir_cf_node_if)
+            continue;
+
+         nir_if *nif = nir_cf_node_as_if(prev);
+         nir_scalar cond = nir_get_scalar(nif->condition.ssa, 0);
+         if ((nir_block_ends_in_jump(nir_if_last_then_block(nif)) &&
+              agx_nir_cond_proves_nonzero(cond, false, x, 3)) ||
+             (nir_block_ends_in_jump(nir_if_last_else_block(nif)) &&
+              agx_nir_cond_proves_nonzero(cond, true, x, 3)))
+            return true;
+      }
+
+      if (node->parent && node->parent->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node->parent);
+         const bool then = first == &nir_if_first_then_block(nif)->cf_node;
+         if (agx_nir_cond_proves_nonzero(nir_get_scalar(nif->condition.ssa, 0),
+                                         then, x, 3))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Whether x is known to be nonzero at the end of the block. */
+static bool
+agx_nir_is_nonzero(nir_scalar x, nir_block *block)
+{
+   if (nir_scalar_is_const(x))
+      return nir_scalar_as_uint(x) != 0;
+   if (agx_nir_block_proves_nonzero(block, x))
+      return true;
+
+   /* A loop that peels bits off a mask tests the mask before the loop and at
+    * the bottom, not its phi. */
+   if (!nir_def_is_phi(x.def))
+      return false;
+
+   nir_foreach_phi_src(phi_src, nir_def_as_phi(x.def)) {
+      nir_scalar src = nir_get_scalar(phi_src->src.ssa, x.comp);
+      if (nir_scalar_equal(src, x))
+         continue;
+      if (nir_scalar_is_const(src)
+             ? nir_scalar_as_uint(src) == 0
+             : !agx_nir_block_proves_nonzero(phi_src->pred, src))
+         return false;
+   }
+   return true;
+}
+
+static nir_scalar
+agx_nir_alu_src_scalar(const nir_alu_src *src)
+{
+   return nir_get_scalar(src->src.ssa, src->swizzle[0]);
+}
+
+/* The x of x & -x, which is zero exactly if x is. */
+static const nir_alu_src *
+agx_nir_lowest_bit_source(nir_def *def)
+{
+   assert(agx_nir_is_isolated_lowest_bit(def));
+   const nir_alu_instr *and = nir_def_as_alu(def);
+   nir_scalar a = agx_nir_alu_src_scalar(&and->src[0]);
+   nir_scalar b = agx_nir_alu_src_scalar(&and->src[1]);
+   const bool b_negates_a =
+      nir_scalar_is_alu(b) && nir_scalar_alu_op(b) == nir_op_ineg &&
+      nir_scalar_equal(nir_scalar_chase_alu_src(b, 0), a);
+   return &and->src[b_negates_a ? 0 : 1];
+}
+
+/*
+ * Bit scans on AGX3B. FT1 on G17P exposes a non-architectural logarithmic
+ * intermediate, so use the grounded integer and conversion forms.
+ *
+ * The index of the top bit is the exponent of the value as a float. Rounding
+ * could carry a value like 0x1ffffff into the next power of two, so first
+ * clear the bit below the top one: x & ~(x >> 1) keeps the top bit and is at
+ * most 1.5 times it. Zero converts to exponent field 0; saturate it to
+ * return -1, unless the value is known to be nonzero.
+ *
+ * lower_find_lsb's x & -x has at most one bit set, whose index is the number
+ * of zeros below it: popcount(~x & (x - 1)).
+ */
+static agx_instr *
+agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, nir_alu_instr *instr,
+                        agx_index value)
+{
    assert(value.size == AGX_SIZE_32 && dst.size == AGX_SIZE_32);
+   const nir_scalar src = agx_nir_alu_src_scalar(&instr->src[0]);
+   nir_block *block = instr->instr.block;
 
-   agx_index scan = value;
-   static const unsigned smear_shifts[] = {1, 2, 4, 8, 16};
-   for (unsigned i = 0; i < ARRAY_SIZE(smear_shifts); ++i)
-      scan = agx_or(b, scan, agx_g17p_ushr_imm(b, scan, smear_shifts[i]));
+   if (agx_nir_is_isolated_lowest_bit(src.def)) {
+      const nir_alu_src *whole = agx_nir_lowest_bit_source(src.def);
+      const bool nonzero =
+         agx_nir_is_nonzero(src, block) ||
+         agx_nir_is_nonzero(agx_nir_alu_src_scalar(whole), block);
+      /* Another use keeps x & -x around, and its popcount(b - 1) is short. */
+      const bool shared = !list_is_singular(&src.def->uses);
+      agx_index x = shared ? value : agx_alu_src_index(b, *whole);
 
-   agx_index count = agx_temp(b->shader, AGX_SIZE_32);
-   agx_popcount_to(b, count, scan);
-   return agx_iadd_to(b, dst, count, agx_neg(agx_immediate(1)), 0);
+      agx_index below = agx_iadd(b, x, agx_neg(agx_immediate(1)), 0);
+      agx_index zeros = below;
+      if (!shared) {
+         zeros = agx_temp(b->shader, AGX_SIZE_32);
+         agx_bitop_to(b, zeros, below, x, 0x2 /* ANDC */);
+      }
+
+      if (nonzero)
+         return agx_popcount_to(b, dst, zeros);
+
+      /* x - 1 is already the -1 that ufind_msb returns for zero. */
+      agx_index count = agx_temp(b->shader, AGX_SIZE_32);
+      agx_popcount_to(b, count, zeros);
+      return agx_icmpsel_to(b, dst, x, agx_zero(), below, count,
+                            AGX_ICOND_UEQ);
+   }
+
+   agx_index top = agx_temp(b->shader, AGX_SIZE_32);
+   agx_bitop_to(b, top, value, agx_g17p_ushr_imm(b, value, 1), 0x2 /* ANDC */);
+
+   agx_index flt = agx_temp(b->shader, AGX_SIZE_32);
+   agx_convert_to(b, flt, agx_immediate(AGX_CONVERT_U32_TO_F), top,
+                  AGX_ROUND_RTE);
+   agx_index exponent = agx_g17p_ushr_imm(b, flt, 23);
+
+   if (agx_nir_is_nonzero(src, block))
+      return agx_iadd_to(b, dst, exponent, agx_neg(agx_immediate(127)), 0);
+
+   agx_index index1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_iadd_to(b, index1, agx_abs(exponent),
+               agx_neg(agx_abs(agx_immediate(126))), 0)->saturate = true;
+   return agx_iadd_to(b, dst, index1, agx_neg(agx_immediate(1)), 0);
+}
+
+/* Whether the value is the index of a set bit, so within 0...31. */
+static bool
+agx_nir_is_bit_index(nir_scalar index, nir_block *block)
+{
+   if (!nir_scalar_is_alu(index) ||
+       nir_scalar_alu_op(index) != nir_op_ufind_msb)
+      return false;
+
+   const nir_scalar x = nir_scalar_chase_alu_src(index, 0);
+   return x.def->bit_size == 32 &&
+          (agx_nir_is_nonzero(x, block) ||
+           (agx_nir_is_isolated_lowest_bit(x.def) &&
+            agx_nir_is_nonzero(
+               agx_nir_alu_src_scalar(agx_nir_lowest_bit_source(x.def)),
+               block)));
 }
 
 static agx_instr *
@@ -10835,21 +11113,19 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       return agx_popcount_to(b, dst, s0);
    case nir_op_ufind_msb:
       if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          src_sz == 32) {
-         /* find_lsb arrives lowered as ufind_msb(x & -x): at most one bit
-          * set, so its index is popcount(b - 1). b - 1 is already -1 for
-          * b == 0, the result ufind_msb needs there. */
-         if (agx_nir_is_isolated_lowest_bit(instr->src[0].src.ssa)) {
-            agx_index below = agx_iadd(b, s0, agx_neg(agx_immediate(1)), 0);
-            agx_index count = agx_temp(b->shader, AGX_SIZE_32);
-            agx_popcount_to(b, count, below);
-            return agx_icmpsel_to(b, dst, s0, agx_zero(), below, count,
-                                  AGX_ICOND_UEQ);
-         }
-         return agx_emit_g17p_ufind_msb(b, dst, s0);
-      }
+          src_sz == 32)
+         return agx_emit_g17p_ufind_msb(b, dst, instr, s0);
       return agx_ffs_to(b, dst, s0);
-      BINOP(iand, and);
+   case nir_op_iand:
+      /* Shift counts are masked to five bits; a bit index already is. */
+      for (unsigned i = 0; sz == 32 && i < 2; ++i) {
+         if (nir_src_is_const(instr->src[1 - i].src) &&
+             (nir_alu_src_as_uint(instr->src[1 - i]) & 31) == 31 &&
+             agx_nir_is_bit_index(agx_nir_alu_src_scalar(&instr->src[i]),
+                                  instr->instr.block))
+            return agx_mov_to(b, dst, i ? s1 : s0);
+      }
+      return agx_and_to(b, dst, s0, s1);
       BINOP(ior, or);
       BINOP(ixor, xor);
    case nir_op_interleave:
@@ -16075,7 +16351,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  unsigned m5_unroll_factor, unsigned *m5_unroll_widest,
                  bool shifted_index, bool *shifted_index_fired,
                  bool allow_coarse_ubo, bool fast_compile,
-                 bool clamp_unorm16_unit_z_sqrt,
+                 bool clamp_unorm16_unit_z_sqrt, bool graphics_kernel,
                  unsigned *coarse_main_instrs_out)
 {
    if (coarse_main_instrs_out)
@@ -16084,6 +16360,10 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * Pro). Lowerings that depend on the instruction set, rather than on one
     * part's measured tuning, key on it instead of on the G17P part. */
    const bool agx3b = byte_indices;
+   /* Reassociation for the FP32 pipe of M5. Not for positions, which must not
+    * differ between the shaders that compute them. */
+   const bool m5_compute_math = m5 && !g18_scans && !graphics_kernel &&
+                                nir->info.stage == MESA_SHADER_COMPUTE;
    const bool agx2_compute =
       !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
       !nir->info.ray_queries;
@@ -16690,6 +16970,19 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                   (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
 
+   /* The scale has collected its constant factors now. */
+   if (m5_compute_math) {
+      bool centers = false;
+      NIR_PASS(centers, nir, agx_nir_fold_pixel_center);
+      if (centers) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    if (has_loops) {
       agx_factor_loop_mac(nir);
 
@@ -17046,6 +17339,18 @@ pre_preamble:
       }
    }
 
+   /* After the selects of trivial if-else statements exist and before
+    * multiply-adds are fused.
+    */
+   if (m5_compute_math && !fast_compile && !nir->info.internal) {
+      bool unswitched = false;
+      NIR_PASS(unswitched, nir, agx_nir_unswitch_uniform_mode);
+      if (unswitched) {
+         pre_fuse_dirty = true;
+         nir_divergence_analysis(nir);
+      }
+   }
+
    /* We need to lower fmin/fmax again after nir_opt_algebraic_late due to f2fmp
     * wackiness. This is usually a no-op but is required for correctness in
     * GLES.
@@ -17055,6 +17360,16 @@ pre_preamble:
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
       NIR_PASS(late_progress, nir, agx_nir_clamp_unorm16_unit_z);
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
+   if (m5_compute_math && !nir->info.internal) {
+      bool fused = false;
+      NIR_PASS(fused, nir, agx_nir_fuse_sum_addend);
+      NIR_PASS(fused, nir, agx_nir_share_linear_sums);
+      if (fused) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx2_late || agx3b || m5);
 
    /* AGX fp32 arithmetic and 32-bit int->fp32 conversions round to nearest
@@ -22769,6 +23084,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    agx_lower_agx3_mixed_width_unary(ctx);
    AGX_PASS(ctx, agx_lower_agx3_g18g_half_icmpsel);
    agx_lower_agx3_shifted_iadd_dest(ctx);
+   agx_lower_m5_sign_moves(ctx);
    agx_lower_m5_alu_operands(ctx);
 
    /* Before materialization, which lowers the SIGNEXT this introduces. */
@@ -32031,7 +32347,8 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
          epilog_has_alu, preamble_newly_enabled,
          m5_unroll_factor, m5_unroll_widest, shifted_index,
          shifted_index_fired, allow_coarse_ubo, key->fast_compile,
-         key->clamp_unorm16_unit_z_sqrt, &coarse_main_instrs);
+         key->clamp_unorm16_unit_z_sqrt, key->graphics_kernel,
+         &coarse_main_instrs);
       if (post_opt_nir_out && !form_preamble) {
          *post_opt_nir_out = nir_shader_clone(NULL, nir);
          /* nir->options may point at the stack-local agx3_options until it

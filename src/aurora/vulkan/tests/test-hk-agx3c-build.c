@@ -1276,6 +1276,20 @@ check_root_bounds(struct context *ctx)
             lo[a] = random_float(seed, scale);
             hi[a] = lo[a] + fabsf(random_float(seed + 3, scale - (int)(j % 9)));
          }
+         if (j % 4 == 0) {
+            /* End one axis just above the top grid line of its smallest step.
+             * The extent rounds down to 127 steps there, so only the next
+             * step reaches the maximum. Keep the maximum a normal number
+             * where the grid ends at zero: shaders may flush denormals. */
+            const float s = ldexpf(1.0f, (int)(j / 4 % 97) - 48);
+            const float base = s * ((int)(hash(j) % 127) - 190);
+            const float top = base + 127 * s;
+            const unsigned a = j / 4 % 3;
+            lo[a] = base + c * s;
+            hi[a] = c + 1 < jobs[j].child_count
+                       ? lo[a] + s
+                       : fmaxf(nextafterf(top, INFINITY), top + s * 0x1p-20f);
+         }
          memcpy(&box->min, lo, sizeof(lo));
          memcpy(&box->max, hi, sizeof(hi));
          jobs[j].triangle_offsets[c] = (j * 8 + c) * sizeof(*boxes);

@@ -587,6 +587,8 @@ hk_sync_image_bloom(uint64_t key)
 struct hk_sync_vdm_att {
    uint64_t ordinal;
    uint64_t att_bloom;
+   /* hk_sync_stream::read_img_bloom. */
+   uint64_t read_img_bloom;
    /* The render's written_atts are complete (atts_exact, no memory writes). */
    bool atts_exact;
    struct hk_sync_att_list written_atts;
@@ -736,6 +738,11 @@ struct hk_sync_stream {
     * render started, applied retroactively if an in-pass query/timestamp
     * requires execution ordering. */
    struct hk_cs *att_barrier_fallback;
+   /* hk_sync_state::barrier_skip when this graphics stream was created or last
+    * continued (hk_sync_merge_rendering()): the stream waits for the part of
+    * it that its attachments conflict with, and for all of it once it writes
+    * other memory (hk_sync_note_memory_write()). */
+   struct hk_cs *skip_fallback[HK_SYNC_NUM_SQ];
    /* Render-start USC cache invalidate bit was cleared in place because an
     * ordered earlier render in this command buffer already invalidated USC
     * with no intervening memory writes or compute streams. */
@@ -1004,6 +1011,15 @@ struct hk_sync_state {
     * renders and folded into req[HK_SYNC_GFX_FRAG][VDM] on non-attachment
     * barriers, timestamps, events, and command buffer end. */
    struct hk_cs *att_barrier_vdm;
+   /* The latest stream that a narrowed image barrier left out of a graphics
+    * requirement. An image barrier limits its memory dependency to the
+    * image, but its execution dependency covers all work in its source
+    * stages. The renders and copies it leaves out cannot have written the
+    * image, but they may still read what later work overwrites. Compute and
+    * transfer destinations wait for all of them; graphics work waits for
+    * those it may overwrite (barrier_skip_wait()). Folded into
+    * req[HK_SYNC_GFX_FRAG] at the end of the command buffer. */
+   struct hk_cs *barrier_skip[HK_SYNC_NUM_SQ];
    /* Bounded deferred table for non-aliasing attachment -> shader-read
     * (FRAGMENT_SHADER, optionally also pre-rasterization HK_SYNC_GFX_IMG)
     * image barriers. Entries stay deferred until a draw's read_img_bloom or
@@ -1616,6 +1632,7 @@ void hk_sync_pass_footprint_va(struct hk_cmd_buffer *cmd, const void *image,
                                uint64_t va_start, uint64_t va_end);
 void hk_sync_pass_footprint_inexact(struct hk_cmd_buffer *cmd);
 void hk_sync_fold_att_barrier(struct hk_cmd_buffer *cmd);
+void hk_sync_fold_barrier_skip(struct hk_cmd_buffer *cmd);
 void hk_sync_fold_cdm_ro_img_barriers(struct hk_cmd_buffer *cmd);
 void hk_sync_frag_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                          uint64_t read_bloom);
@@ -1663,6 +1680,7 @@ hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
 {
    return hk_sync_can_reuse_fs2cs_cs_ex(cmd, from, cs, NULL);
 }
+bool hk_sync_dependency_is_color_att_only(const VkDependencyInfo *info);
 bool hk_sync_dependency_is_disjoint_att_only(struct hk_cmd_buffer *cmd,
                                              const VkDependencyInfo *info,
                                              uint64_t dirty_bloom);

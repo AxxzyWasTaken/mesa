@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,7 +106,64 @@ check_draw_time_cases(void)
    /* Depth bounds test disables read-only early rejection. */
    ds = base_ds();
    ds.depth.bounds_test.enable = true;
+   ds.depth.bounds_test.max = 0.5f;
    CHECK(!hk_g17p_ds_allows_read_only_early_reject(&ds, true, false));
+
+   /* Unless its bounds pass every sample. */
+   ds.depth.bounds_test.max = 1.0f;
+   CHECK(hk_g17p_ds_allows_read_only_early_reject(&ds, true, false));
+}
+
+static void
+check_depth_bounds_active(void)
+{
+   static const struct {
+      float min, max;
+      bool active;
+   } cases[] = {
+      {0.0f, 1.0f, false},  {-0.0f, 1.0f, false}, {-1.0f, 2.0f, false},
+      {0.0f, 0.0f, true},   {1.0f, 1.0f, true},   {0.25f, 0.75f, true},
+      {0x1p-149f, 1.0f, true}, {0.0f, 0x1.fffffep-1f, true},
+      {NAN, 1.0f, true},    {0.0f, NAN, true},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct vk_depth_stencil_state ds = base_ds();
+      ds.depth.bounds_test.min = cases[i].min;
+      ds.depth.bounds_test.max = cases[i].max;
+      CHECK(!hk_depth_bounds_test_active(&ds));
+      ds.depth.bounds_test.enable = true;
+      CHECK(hk_depth_bounds_test_active(&ds) == cases[i].active);
+   }
+}
+
+/* Static bounds [0, 1] must select the same fragment variant as no bounds
+ * test, whatever the other state, and dynamic bounds must decide nothing. */
+static void
+check_static_identity_bounds(void)
+{
+   for (unsigned bits = 0; bits < (1u << 4); ++bits) {
+      struct vk_multisample_state ms = {
+         .rasterization_samples = VK_SAMPLE_COUNT_1_BIT,
+      };
+      struct vk_depth_stencil_state ds = base_ds();
+      ds.depth.test_enable = bits & 1;
+      ds.depth.write_enable = bits & 2;
+      ds.depth.compare_op =
+         bits & 4 ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_LESS;
+      ds.stencil.test_enable = bits & 8;
+      struct vk_graphics_pipeline_state state = {.ms = &ms, .ds = &ds};
+      const bool off = hk_g17p_static_no_early_reject(&state);
+
+      ds.depth.bounds_test.enable = true;
+      ds.depth.bounds_test.max = 1.0f;
+      CHECK(hk_g17p_static_no_early_reject(&state) == off);
+
+      ds.depth.bounds_test.min = 0.5f;
+      CHECK(hk_g17p_static_no_early_reject(&state));
+
+      BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_BOUNDS);
+      CHECK(hk_g17p_static_no_early_reject(&state) == off);
+   }
 }
 
 /* Exhaustively verify the safety invariant: whenever static_no_early_reject()
@@ -341,6 +399,8 @@ int
 main(void)
 {
    check_draw_time_cases();
+   check_depth_bounds_active();
+   check_static_identity_bounds();
    check_static_dynamic_consistency();
    check_static_tests_variant_switch();
    check_reads_dst_helpers();

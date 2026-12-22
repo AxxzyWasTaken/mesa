@@ -73,16 +73,6 @@ finite(float x)
 }
 
 float
-origin_down(float x)
-{
-   uint bits = floatBitsToUint(x);
-   uint upper_bits = bits >> 16;
-   if ((bits & 0x80000000u) != 0 && (bits & 65535u) != 0)
-      ++upper_bits;
-   return uintBitsToFloat(upper_bits << 16);
-}
-
-float
 step_exp(uint exponent)
 {
    return uintBitsToFloat(exponent << 23);
@@ -103,6 +93,13 @@ root_exponent(float base, float hi)
    /* At the 127 boundary, scaling by this power of two is exact. */
    while (e < 255u && extent > 127.0 * step_exp(e))
       ++e;
+   /* The extent can round down onto that boundary, with the top grid line
+    * below the maximum. The next step always has room for it. */
+   if (e < 255u) {
+      precise float top = base + 127.0 * step_exp(e);
+      if (top < hi)
+         ++e;
+   }
    return e;
 }
 
@@ -264,10 +261,12 @@ write_envelope(hk_m5_direct_refit_task task, vec3 lo, vec3 hi, bool force_empty)
        job.output_bvh >= (1ul << 48) ||
        size + LIBAGX_M5_AS_METADATA_BYTES > (1ul << 48) - job.output_bvh)
       status |= HK_AGX3_LEAF_RANGE;
+   /* From here on only the bounds can be refused. */
+   bool placed = status == 0;
    for (uint a = 0; a < 3; ++a) {
       if (isnan(lo[a]) || isinf(lo[a]) || isnan(hi[a]) || isinf(hi[a]))
          status |= HK_AGX3_LEAF_NONFINITE;
-      if (lo[a] > hi[a])
+      if (lo[a] > hi[a] || root_overflows(lo[a], hi[a]))
          status |= HK_AGX3_LEAF_RANGE;
    }
    uint inverse_bits = m5_envelope_scale(lo, hi);
@@ -275,10 +274,15 @@ write_envelope(hk_m5_direct_refit_task task, vec3 lo, vec3 hi, bool force_empty)
       status |= HK_AGX3_LEAF_RANGE;
    if (status != 0) {
       DEREF(task.envelope_status) = status;
+      if (placed) {
+         m5_write_header(job.output_bvh, false, false, size, lo, hi, tail, tail,
+                         tail, job.resource_id, job.opaque_build_word);
+         DEREF(REF(libagx_m5_as_metadata)(job.output_bvh + size)) = metadata;
+      }
       return;
    }
 
-   m5_write_header(job.output_bvh, false, size, lo, hi, tail, tail, tail,
+   m5_write_header(job.output_bvh, true, false, size, lo, hi, tail, tail, tail,
                    job.resource_id, job.opaque_build_word);
 
    uint64_t descriptor = job.output_bvh + tail;

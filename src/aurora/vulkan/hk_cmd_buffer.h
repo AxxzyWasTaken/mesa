@@ -129,7 +129,7 @@ struct hk_g17p_bind_tail_dyn_state {
    bool depth_bias_exact;
    bool depth_test_enable;
    bool depth_write_enable;
-   bool depth_bounds_test_enable;
+   bool depth_bounds_test_active;
    bool stencil_test_enable;
 };
 
@@ -300,7 +300,7 @@ struct hk_root_descriptor_table {
          uint32_t _pad_line_stipple;
 
          /* Secondary poly_vertex_params pointer for chained conservative
-          * rasterization (user GS rast_sw or compute mesh -> conservative GS). */
+          * rasterization (GS rast_sw or compute mesh -> conservative GS). */
          uint64_t conservative_vp;
 
          /* Vertex attribute base addresses, indexed by compacted slot. */
@@ -2380,9 +2380,10 @@ struct hk_graphics_state {
 
    bool generate_primitive_id;
 
-   /* Chained conservative overestimate passthrough GS for user triangle GS
-    * (and compute mesh shaders). When non-NULL, hk_bound_hw_vs() returns its
-    * rasterization variant and pre-graphics feeds it via conservative_stage2_*. */
+   /* Chained conservative overestimate passthrough GS for user triangle GS,
+    * transform feedback passthroughs and compute mesh shaders. When non-NULL,
+    * hk_bound_hw_vs() returns its rasterization variant and pre-graphics feeds
+    * it via conservative_stage2_*. */
    struct hk_api_shader *conservative_gs;
    uint64_t conservative_stage1_vp;
    uint64_t conservative_stage1_gp;
@@ -2939,6 +2940,18 @@ struct hk_cs {
     * materializing the strong flush; PBE transfers, texture consumers, app
     * compute dispatches, and stream close flush immediately. */
    bool pending_xfer_requires_global_store;
+   /* AGX3 CDM: a dependency from color attachment output to color attachment
+    * output was recorded after work of this stream and emitted no record
+    * (hk_cdm_defer_att_barrier()). Only a later write of the same attachment
+    * memory can depend on it: a pass that joins the stream compares its
+    * attachments with those of the earlier ones (hk_fs2cs_order_in_stream()).
+    * Anything else in the stream, the next dependency of another kind and the
+    * end of the stream take the strong flush. Cleared on any strong flush. */
+   bool pending_att_flush;
+   /* AGX3 CDM: later work waits for this stream through a dependency that did
+    * not come with a flush of the stream: the driver's own, or one recorded
+    * where no flush could be decided. Cleared on any strong flush. */
+   bool unflushed_cut;
    /* AGX3 CDM: set alongside pending_ssbo_image_flush when a deferred
     * pure_ssbo_weak barrier covers indirect argument reads (DRAW_INDIRECT /
     * ALL_GRAPHICS / ALL_COMMANDS with INDIRECT_COMMAND_READ / MEMORY_READ, or
@@ -2947,8 +2960,9 @@ struct hk_cs {
 
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
-    * flushes hk_cdm_visibility_flush() asks for, and on M5 also the driver's
-    * own (hk_cdm_cache_flush()). A patch site written later
+    * flushes hk_cdm_visibility_flush() asks for, those before a store the
+    * host polls included (hk_cdm_publish_flush()), and on M5 also the
+    * driver's own (hk_cdm_cache_flush()). A patch site written later
     * (struct hk_alias_site) does not move it. */
    void *memory_flush_end;
 
@@ -4363,6 +4377,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_att_flush = false;
+      a->unflushed_cut = true;
    } else {
       void *link_end =
          hk_cmd_buffer_emit_cs_jump(a->cmd, a->current, b->addr, false);
@@ -4386,6 +4402,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_att_flush = false;
+      a->unflushed_cut = true;
    }
 
    a->alias_sites += b->alias_sites;
@@ -5815,6 +5833,13 @@ bool hk_cmd_alias_scope(struct hk_cmd_buffer *cmd);
  * the stream's last record as a patch site, or, without such a record,
  * flushes with memory scope now. */
 void hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+
+/* An attachment dependency that emits nothing in the open compute stream
+ * until something that can depend on it follows (hk_cs::pending_att_flush),
+ * and the flush it left out. */
+void hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+bool hk_cdm_defer_att_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                              const VkDependencyInfo *dep);
 
 /* Before emitting an AGX3 compute dispatch: if a prior pure-SSBO barrier
  * deferred its visibility flush and this dispatch consumes images/texels/
@@ -7676,7 +7701,7 @@ hk_bound_fs(struct hk_cmd_buffer *cmd)
           dyn->ms.rasterization_samples, dyn->ms.alpha_to_coverage_enable,
           dyn->ds.depth.test_enable, dyn->ds.depth.write_enable,
           dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS,
-          dyn->ds.depth.bounds_test.enable, dyn->ds.stencil.test_enable,
+          hk_depth_bounds_test_active(&dyn->ds), dyn->ds.stencil.test_enable,
           hk_stencil_face_writes(&dyn->ds.stencil.front) ||
              hk_stencil_face_writes(&dyn->ds.stencil.back),
           dyn->ds.stencil.front.op.compare == VK_COMPARE_OP_ALWAYS &&
@@ -9188,6 +9213,18 @@ void brl_discard_init_record(struct hk_cmd_buffer *cmd,
 void hk_cdm_visibility_flush(struct hk_device *dev, struct hk_cs *cs,
                              bool memory);
 
+/* The flush before a store that tells the host to read memory earlier work
+ * in the stream wrote: a query's availability, or an event. The host polls
+ * that store while the submission is still running, so nothing but this
+ * flush makes the memory visible to it. Ordering is not enough: a strong
+ * flush without memory scope leaves the results in the GPU's caches, and the
+ * host sees the store before them. */
+static inline void
+hk_cdm_publish_flush(struct hk_device *dev, struct hk_cs *cs)
+{
+   hk_cdm_visibility_flush(dev, cs, true);
+}
+
 /* The AGX3 strong flush record hk_cdm_visibility_flush(dev, cs, memory)
  * appends, for a stream the driver builds outside a command buffer. False
  * where the chip has no grounded encoding. */
@@ -9339,6 +9376,14 @@ hk_agx2_shader_uses_images(const struct hk_shader *s,
           s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
           s->b.info.uses_txf || (linked && linked->b.uses_txf) ||
           s->b.info.uses_ray_traversal;
+}
+
+/* Whether a dispatch is known at record time to launch nothing. */
+static inline bool
+hk_grid_is_empty_direct(struct agx_grid grid)
+{
+   return !agx_is_indirect(grid) &&
+          (!grid.count[0] || !grid.count[1] || !grid.count[2]);
 }
 
 static inline void

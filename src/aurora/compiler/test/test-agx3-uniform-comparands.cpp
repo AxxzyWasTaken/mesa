@@ -1114,6 +1114,7 @@ TEST_F(AGX3UniformComparands, FragmentConstantsLeaveRoomForSpillingEpilog)
    agx_unit_test(b, r);
 
    agx_opt_promote_constants(ctx);
+   agx_opt_promote_m5_float_constants(ctx);
    agx_lower_uniform_sources(ctx);
    ASSERT_EQ(ctx->out->rodata.base_uniform, 252u);
    ASSERT_EQ(ctx->out->rodata.size_16, 248u);

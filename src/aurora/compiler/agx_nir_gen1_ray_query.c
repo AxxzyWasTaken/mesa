@@ -2553,7 +2553,9 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       (shader->info.stage == MESA_SHADER_VERTEX ||
        shader->info.stage == MESA_SHADER_TESS_CTRL ||
        shader->info.stage == MESA_SHADER_TESS_EVAL ||
-       shader->info.stage == MESA_SHADER_GEOMETRY);
+       shader->info.stage == MESA_SHADER_GEOMETRY ||
+       shader->info.stage == MESA_SHADER_TASK ||
+       shader->info.stage == MESA_SHADER_MESH);
    if (!layout || (!fragment && !kernel && shader->info.stage != MESA_SHADER_COMPUTE) ||
        (!fragment && !kernel && (shader->info.workgroup_size_variable ||
         !shader->info.workgroup_size[0] || !shader->info.workgroup_size[1] ||

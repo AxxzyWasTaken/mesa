@@ -758,12 +758,18 @@ struct agx_batch {
     * PROCESS_EMPTY_TILES restores batch->load |= elided_load_mask. */
    uint32_t elided_load_mask;
    struct pipe_scissor_state elided_tile_box;
+   /* RT0 is not loaded because the first draw replaces every pixel of it */
+   bool rt0_covered;
    bool initialized;
 
    /* Only a loader-provided resolve may seed the multisample tile reload. */
    bool g17p_resolve_reload;
    bool g17p_resolve_preserve;
    bool g17p_resolve_blit_attached;
+
+   /* AGX2: the final end-of-tile program resolves RT0 into key.resolve and
+    * does not store the samples (agx_late_resolve_invalidate). */
+   bool agx2_late_resolve;
 
    /* M5: every colour attachment of this multi-attachment batch stays in the
     * tilebuffer, moved by the multi-target tile programs
@@ -1432,6 +1438,10 @@ struct agx_context {
    struct blitter_context *blitter;
    struct asahi_blitter compute_blitter;
 
+   /* A multisample resolve the application asked for that has not run yet, see
+    * agx_defer_resolve(). Owns its resources; src.resource is NULL if none. */
+   struct pipe_blit_info late_resolve;
+
    /* Map of GEM handle to (batch index + 1) that (conservatively) writes that
     * BO, or 0 if no writer.
     */
@@ -1854,6 +1864,12 @@ struct agx_resource {
     */
    uint64_t desc_generation;
 
+   /* Per-batch sequence number (batch->seq) of the most recent full-surface
+    * in-place decompression of this Gen9 shared compressed resource. Cleared
+    * whenever a compressed write targets this resource in the same batch.
+    */
+   uint64_t last_shared_decompress_seq;
+
    /* Import-only AVD Apple Interchange (AX12/AX03) video plane state.
     * rsrc->bo holds the linear shadow texture seen by descriptors; src_bo
     * holds the imported compressed dma-buf decoded on GPU before sampling. */
@@ -1883,6 +1899,7 @@ agx_resource(struct pipe_resource *pctx)
 static inline void
 agx_resource_bump_desc_generation(struct agx_resource *rsrc)
 {
+   p_atomic_set(&rsrc->last_shared_decompress_seq, 0);
    p_atomic_inc(&rsrc->desc_generation);
    struct pipe_screen *pscreen = rsrc->base.b.screen;
    if (pscreen && p_atomic_read(&pscreen->num_contexts) > 1)
@@ -1967,6 +1984,24 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
 {
    return agx_resource_is_shared(rsrc) && rsrc->layout.compressed &&
           rsrc->layout.tiling == AIL_TILING_INTERCHANGE;
+}
+
+/* Whether the resource is a Gen9 shared/shareable GPU-tiled compressed colour
+ * image. Its backing BO cannot be reallocated in agx_decompress() (which would
+ * detach it from peer/display dma-buf holders); instead, writable shader-image
+ * bindings, incompatible-class views, feedback loops, and spilled render
+ * targets decompress it in place via libagx_agx3_decompress. Strictly gated to
+ * AGX_DESCRIPTOR_GENERATION_9 so AGX2 (G13/G14) and Gen10 stay unchanged.
+ */
+static inline bool
+agx_resource_is_gen9_shared_compressed(const struct agx_resource *rsrc)
+{
+   return agx_resource_is_shared(rsrc) && rsrc->layout.compressed &&
+          rsrc->layout.tiling == AIL_TILING_GPU &&
+          !util_format_is_depth_or_stencil(rsrc->layout.format) &&
+          agx_chip_descriptor_generation(
+             agx_device(rsrc->base.b.screen)->chip) ==
+             AGX_DESCRIPTOR_GENERATION_9;
 }
 
 static inline bool
@@ -2374,6 +2409,20 @@ void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
 
 void agx_blit_render(struct pipe_context *pipe,
                      const struct pipe_blit_info *info);
+
+void agx_run_late_resolve(struct agx_context *ctx);
+
+void agx_late_resolve_invalidate(struct agx_context *ctx,
+                                 struct pipe_resource *resource);
+
+/* Run the deferred resolve, if any. Every pipe_context entry point that can
+ * touch a texture, start or end a batch, or order work calls this first. */
+static inline void
+agx_finish_late_resolve(struct agx_context *ctx)
+{
+   if (unlikely(ctx->late_resolve.src.resource))
+      agx_run_late_resolve(ctx);
+}
 
 bool agx_g18_msaa4_storage(const struct agx_device *dev,
                            const struct agx_resource *rsrc,

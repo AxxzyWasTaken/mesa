@@ -2137,6 +2137,79 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    hk_api_shader_destroy(&dev->vk, &vs->vk, &dev->vk.alloc);
 }
 
+/* Bounds that cover [0, 1] must leave the pass's depth/stencil tracking, and
+ * so its load and store, exactly as without the test. */
+static void
+check_identity_depth_bounds(struct hk_device *dev)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_cs *cs = calloc(1, sizeof(*cs));
+   CHECK(cmd && cs);
+   cmd->vk.base.device = &dev->vk;
+   struct hk_rendering_state *r = &cmd->state.gfx.render;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const VkImageAspectFlags z = VK_IMAGE_ASPECT_DEPTH_BIT;
+   const VkImageAspectFlags s = VK_IMAGE_ASPECT_STENCIL_BIT;
+   r->active_depth = r->active_stencil = true;
+   r->depth_att.vk_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   r->stencil_att.vk_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   r->g17p_zls_elide_mask = z | s;
+
+   /* Every depth test, write, compare and stencil state. */
+   for (unsigned bits = 0; bits < (1u << 4); ++bits) {
+      dyn->ds.depth.test_enable = bits & 1;
+      dyn->ds.depth.write_enable = bits & 2;
+      dyn->ds.depth.compare_op =
+         bits & 4 ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_GREATER;
+      dyn->ds.stencil.test_enable = bits & 8;
+
+      VkImageAspectFlags touched[3], written[3];
+      struct hk_g17p_bind_tail_dyn_state snap[3];
+      memset(snap, 0, sizeof(snap));
+      for (unsigned i = 0; i < 3; ++i) {
+         dyn->ds.depth.bounds_test.enable = i > 0;
+         dyn->ds.depth.bounds_test.min = i == 2 ? 0.125f : 0.0f;
+         dyn->ds.depth.bounds_test.max = 1.0f;
+         CHECK(hk_draw_needs_depth_bounds_test(r, dyn) == (i == 2));
+         r->g17p_zls_touched = r->g17p_zls_written = 0;
+         hk_g17p_note_depth_use(cmd);
+         touched[i] = r->g17p_zls_touched;
+         written[i] = r->g17p_zls_written;
+         hk_g17p_bind_tail_dyn_capture(dyn, &snap[i]);
+      }
+      CHECK(touched[0] == touched[1] && written[0] == written[1]);
+      CHECK(touched[2] == (touched[0] | z) && written[2] == written[0]);
+      CHECK(!memcmp(&snap[0], &snap[1], sizeof(snap[0])));
+      CHECK(memcmp(&snap[0], &snap[2], sizeof(snap[0])));
+   }
+
+   /* A pass whose only depth use is [0, 1] bounds loads and stores no depth. */
+   dyn->ds.depth.test_enable = dyn->ds.stencil.test_enable = false;
+   dyn->ds.depth.bounds_test.min = 0.0f;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   list_inithead(&cmd->control_streams);
+   list_addtail(&cs->node, &cmd->control_streams);
+   r->zls_first_cs = cs;
+   cs->type = HK_CS_VDM;
+   cs->cr.depth.buffer = 0x10000;
+   agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = cfg.z_store = true;
+   }
+   hk_g17p_zls_elide(cmd, r->g17p_zls_elide_mask & ~r->g17p_zls_touched);
+   agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zls);
+   CHECK(!zls.z_load && !zls.z_store && !cs->cr.depth.buffer);
+
+   /* Without a depth attachment the test passes whatever the bounds. */
+   dyn->ds.depth.bounds_test.min = 0.5f;
+   CHECK(hk_draw_needs_depth_bounds_test(r, dyn));
+   r->active_depth = false;
+   CHECK(!hk_draw_needs_depth_bounds_test(r, dyn));
+
+   free(cs);
+   free(cmd);
+}
+
 static void
 check_chip(enum agx_chip chip, unsigned clusters)
 {
@@ -2159,6 +2232,7 @@ check_chip(enum agx_chip chip, unsigned clusters)
    dev->dev = pdev->dev;
    cmd->vk.base.device = &dev->vk;
    check_later_stream_draw(cmd);
+   check_identity_depth_bounds(dev);
    if (agx_chip_agx3_path(chip)) {
       for (unsigned mode = FIXED_1X; mode <= FORCE_SAMPLE; ++mode) {
          check_depth_only_variant(dev, cmd, mode);
@@ -3086,6 +3160,198 @@ check_agx2_early_reject(enum agx_chip chip)
    free(instance);
 }
 
+/* A fragment shader that reads color input attachment 0, discards and writes
+ * color 0, compiled with a descriptor set layout holding that attachment. */
+static struct hk_api_shader *
+local_read_fs(struct hk_device *dev)
+{
+   const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+   struct hk_descriptor_set_layout *set = calloc(
+      1, sizeof(*set) + sizeof(struct hk_descriptor_set_binding_layout));
+   CHECK(set);
+   set->vk.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT;
+   set->descriptor_generation = generation;
+   set->native_sampler_indices = agx_chip_native_agx3(dev->dev.chip);
+   set->binding_count = 1;
+   set->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+      .stage_flags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .array_size = 1,
+      .stride = hk_sampled_image_descriptor_layout(generation).stride,
+   };
+   set->non_variable_descriptor_buffer_size = set->binding[0].stride;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "local read cutout");
+   b.shader->info.internal = false;
+   nir_variable *ia = nir_variable_create(
+      b.shader, nir_var_image,
+      glsl_image_type(GLSL_SAMPLER_DIM_SUBPASS, false, GLSL_TYPE_FLOAT), "ia");
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+   nir_demote_if(&b, nir_flt_imm(&b, x, 16.0f));
+   nir_def *prior = nir_image_deref_input_attachment_load(
+      &b, 4, 32, &nir_build_deref_var(&b, ia)->def, nir_imm_ivec2(&b, 0, 0),
+      nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+      .image_dim = GLSL_SAMPLER_DIM_SUBPASS, .dest_type = nir_type_float32,
+      .base = 0, .range = 1);
+   nir_store_var(&b, out, nir_vec4(&b, nir_channel(&b, prior, 2),
+                                   nir_channel(&b, prior, 1),
+                                   nir_channel(&b, prior, 0),
+                                   nir_imm_float(&b, 0.5f)), 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct vk_descriptor_set_layout *layouts[] = {&set->vk};
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+      .set_layout_count = 1,
+      .set_layouts = layouts,
+   };
+   struct hk_api_shader *fs = NULL;
+   CHECK(hk_compile_shader(dev, &info, NULL, &dev->vk.enabled_features,
+                           &dev->vk.alloc, &fs) == VK_SUCCESS);
+   free(set);
+   return fs;
+}
+
+static bool
+same_part(const struct agx_shader_part *a, const struct agx_shader_part *b)
+{
+   return a->info.main_size == b->info.main_size &&
+          !memcmp((const uint8_t *)a->binary + a->info.main_offset,
+                  (const uint8_t *)b->binary + b->info.main_offset,
+                  a->info.main_size);
+}
+
+/* A blended cutout with a read-only stencil test rejects hidden fragments in
+ * its prolog. That must not cost it the tile-read program: the draw follows a
+ * by-region barrier in the same pass, and any other program makes the driver
+ * split the pass to read the attachment from memory (issue #3554). */
+static void
+check_local_read_early_reject(enum agx_chip chip)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+
+   const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+   const struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
+      dev, &format, sizeof(format), 1, 1, false, false, BITFIELD_BIT(0));
+   struct vk_dynamic_graphics_state dyn;
+   vk_dynamic_graphics_state_init(&dyn);
+   dyn.ms.rasterization_samples = 1;
+   dyn.ms.sample_mask = 1;
+   dyn.cb.attachment_count = 1;
+   dyn.cb.color_write_enables = 1;
+   dyn.cb.attachments[0] = (struct vk_color_blend_attachment_state){
+      .blend_enable = true,
+      .src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA,
+      .dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+      .color_blend_op = VK_BLEND_OP_ADD,
+      .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+      .dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
+      .alpha_blend_op = VK_BLEND_OP_ADD,
+      .write_mask = 0xf,
+   };
+   dyn.ds.depth.test_enable = false;
+   dyn.ds.depth.bounds_test.enable = false;
+   dyn.ds.stencil.front.op.compare = VK_COMPARE_OP_EQUAL;
+   dyn.ds.stencil.back.op.compare = VK_COMPARE_OP_EQUAL;
+   dyn.ds.stencil.front.op.pass = dyn.ds.stencil.back.op.pass =
+      VK_STENCIL_OP_KEEP;
+   dyn.ds.stencil.front.op.fail = dyn.ds.stencil.back.op.fail =
+      VK_STENCIL_OP_KEEP;
+   dyn.ds.stencil.front.op.depth_fail = dyn.ds.stencil.back.op.depth_fail =
+      VK_STENCIL_OP_KEEP;
+   const struct hk_fs_link_inputs in = {
+      .dyn = &dyn,
+      .tib = &tib,
+      .color_formats = &format,
+      .color_formats_stride = sizeof(format),
+      .color_att_count = 1,
+      .active_color_mask = 1,
+      .stencil_attachment = true,
+   };
+
+   struct hk_api_shader *api = local_read_fs(dev);
+   struct hk_shader *fs = hk_fs_variant(api, 1);
+   CHECK(fs->local_read_nir);
+
+   for (unsigned tested = 0; tested < 2; ++tested) {
+      dyn.ds.stencil.test_enable = tested;
+      struct hk_fast_link_key_fs key;
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
+      /* The early reject itself has to stay. */
+      CHECK(key.prolog.run_zs_tests == tested);
+      CHECK(key.epilog.link.already_ran_zs == tested);
+      CHECK(key.local_read.enabled);
+
+      struct hk_linked_shader *linked = hk_get_fast_linked(dev, fs, &key);
+      CHECK(linked && linked->uses_local_read_tile);
+      agx_unpack(NULL, &linked->b.fragment_control, FRAGMENT_CONTROL, fc);
+      CHECK(fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
+   }
+
+   /* With the tests already run the program only kills, so it may not be the
+    * one that runs them. */
+   {
+      struct hk_fast_link_key_fs key;
+      CHECK(hk_fs_link_key_build(dev, fs, &in, &key, true));
+      BITSET_DECLARE(partitions, AGX_G17P_MAX_BYTES_PER_SAMPLE);
+      hk_fs_tile_partitions(dev, &key.epilog, partitions);
+      struct agx_shader_part *parts[2];
+      for (unsigned i = 0; i < ARRAY_SIZE(parts); ++i) {
+         key.epilog.link.already_ran_zs = i;
+         parts[i] = hk_g17p_local_read_inline_epilog_part(
+            dev, fs, &key.epilog, &key.local_read, partitions);
+         CHECK(parts[i]);
+      }
+      CHECK(!same_part(parts[0], parts[1]));
+      for (unsigned i = 0; i < ARRAY_SIZE(parts); ++i) {
+         free(parts[i]->binary);
+         ralloc_free(parts[i]);
+      }
+   }
+
+   /* Any other prolog still rules the tile-read program out. */
+   for (unsigned i = 0; i < 3; ++i) {
+      struct hk_fs_link_inputs other = in;
+      other.statistics = i == 0;
+      other.cull_distance_size = i == 1;
+      other.line_stipple = i == 2;
+      struct hk_fast_link_key_fs key;
+      CHECK(hk_fs_link_key_build(dev, fs, &other, &key, true));
+      CHECK(!key.local_read.enabled);
+   }
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
+   while (bo_count)
+      free(bos[--bo_count].bo._map);
+   free(dev);
+   free(pdev);
+   mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+   free(instance);
+}
+
 int
 main(void)
 {
@@ -3096,6 +3362,12 @@ main(void)
    check_agx2_early_reject(AGX_CHIP_G16G);
    check_agx2_early_reject(AGX_CHIP_G17P);
    check_agx2_early_reject(AGX_CHIP_G17G);
+   check_local_read_early_reject(AGX_CHIP_G13G);
+   check_local_read_early_reject(AGX_CHIP_G14G);
+   check_local_read_early_reject(AGX_CHIP_G15G);
+   check_local_read_early_reject(AGX_CHIP_G16G);
+   check_local_read_early_reject(AGX_CHIP_G17P);
+   check_local_read_early_reject(AGX_CHIP_G17G);
    check_chip(AGX_CHIP_G13G, 1);
    check_chip(AGX_CHIP_G14G, 1);
    check_chip(AGX_CHIP_G15S, 2);

@@ -2992,6 +2992,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    }
 
    hk_sync_fold_att_barrier(cmd);
+   hk_sync_fold_barrier_skip(cmd);
    hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_render_pack_end_cmd(cmd);
    if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
@@ -3781,6 +3782,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
     * a boundary only when the destination scope can name it.
     */
    if (cmd->sync.in_pass) {
+      hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
       uint16_t src_kinds, dst_kinds;
       hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
                             &src_kinds, &dst_kinds);
@@ -3832,6 +3834,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_dispatch_imm_writes(cmd, cs);
       cs = cmd->current_cs.cs;
    }
+   const bool defer_att =
+      !init && hk_cdm_defer_att_barrier(cmd, cs, pDependencyInfo);
+   if (!defer_att)
+      hk_cdm_flush_deferred_att(cmd, cs);
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool gfx_open = cmd->current_cs.gfx ||
                          cmd->current_cs.pre_gfx ||
@@ -3941,7 +3947,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             dst_kinds && !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
             !hk_sync_xfer_pending(&cmd->sync));
    const bool weak_alias_ok = !alias_scope || no_cache_flush;
-   if (cs && (!fs2cs_stream || no_cache_flush || disjoint_fs2cs_att_only) &&
+   if (defer_att) {
+      /* No record and no change to what the next launch may overlap: the next
+       * pass, launch or dependency decides (hk_cdm_defer_att_barrier()). */
+      if (hk_cdm_visibility_flush_needed(dev, cs, false))
+         cs->pending_att_flush = true;
+   } else if (cs &&
+       (!fs2cs_stream || no_cache_flush || disjoint_fs2cs_att_only) &&
        weak_only && weak_alias_ok && weak_scope_ok &&
        !hk_sync_dependency_has_host_access(pDependencyInfo) &&
        (cs->current == cs->weak_barrier_end ||
@@ -4083,6 +4095,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                  hk_sync_image_class(cmd));
+   /* The dependency was dealt with in the stream above: it is flushed or
+    * pending_att_flush stands for it. */
+   if (cs && cs == cmd->current_cs.cs &&
+       (defer_att || cs->current == cs->strong_flush_end))
+      cs->unflushed_cut = false;
 
    if (init)
       brl_discard_init_record(cmd, pDependencyInfo, init_dst);

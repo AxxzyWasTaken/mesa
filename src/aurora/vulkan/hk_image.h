@@ -16,6 +16,7 @@
 #include "vk_format.h"
 #include "vk_image.h"
 #include "util/list.h"
+#include "util/rb_tree.h"
 
 /* Because small images can end up with an array_stride_B that is less than
  * the sparse block size (in bytes), we have to set SINGLE_MIPTAIL_BIT when
@@ -189,11 +190,11 @@ struct hk_image {
    bool alias_fd;
 
    /* Live non-disjoint image VA interval tracking on va_bind_mem->image_va_binds
-    * for exact ALIAS_BIT att_bloom (hk_sync.c). List linkage and va_bind_mem are
+    * for exact ALIAS_BIT att_bloom (hk_sync.c). Tree linkage and va_bind_mem are
     * protected by hk_device::image_va_binds_lock; has_va_alias is monotonic
     * atomic (0 -> 1 on any overlapping or untracked image bind on the same
     * VkDeviceMemory). */
-   struct list_head va_bind_link;
+   struct uinterval_node va_bind_node;
    uint64_t va_bind_lo;
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;

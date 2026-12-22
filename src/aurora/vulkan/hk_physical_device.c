@@ -456,6 +456,9 @@ hk_get_device_features(
 {
    const bool sparse = agx_chip_has_sparse_binding(dev->chip);
 
+   /* hk_depth_bounds_test_active() relies on stored depth being in [0, 1]. */
+   assert(!supported_extensions->EXT_depth_range_unrestricted);
+
    *features = (struct vk_features){
       /* Vulkan 1.0 */
       .robustBufferAccess = true,
@@ -486,7 +489,7 @@ hk_get_device_features(
       .depthClamp = true,
       .depthBiasClamp = true,
       .fillModeNonSolid = true,
-      .depthBounds = false,
+      .depthBounds = instance->drirc.misc.identity_depth_bounds,
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = true,
@@ -2475,6 +2478,13 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
                      pdev->vk.properties.pipelineCacheUUID, &disk_cache_id);
    memcpy(pdev->vk.properties.shaderBinaryUUID,
           pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+
+   /* The application is known to create a biased sampler, but only after its
+    * pipelines. Compile them biased the first time. */
+   const struct hk_instance *instance = hk_physical_device_instance(pdev);
+   if (instance->drirc.performance.assume_lod_bias)
+      __atomic_fetch_or(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL,
+                        __ATOMIC_RELEASE);
 
 #ifdef ENABLE_SHADER_CACHE
    char renderer[10];

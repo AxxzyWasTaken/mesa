@@ -2,11 +2,15 @@
  * SPDX-License-Identifier: MIT
  */
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <gtest/gtest.h>
+#include "agx3_compose/agx3_decode.h"
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
 extern "C" {
+#include "aurora/isa/disasm.h"
 #include "agx_nir.h"
 }
 
@@ -443,13 +447,19 @@ TEST(FminmaxSignedZero, DeferredLoweringUsesOutputNoSignedZero)
             ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
             free(out.binary);
 
-            if (nsz_out) {
-               EXPECT_GT(count(b.shader, nir_op_fsat), 0u);
-               EXPECT_EQ(count(b.shader, nir_op_flt), 0u);
-            } else {
-               EXPECT_EQ(count(b.shader, nir_op_fsat), 0u);
-               EXPECT_GT(count(b.shader, nir_op_flt), 0u);
+            EXPECT_GT(count(b.shader, nir_op_fsat), 0u);
+            EXPECT_EQ(count(b.shader, nir_op_flt), 0u);
+            bool saw_sz_fsat = false;
+            nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type == nir_instr_type_alu &&
+                      nir_instr_as_alu(instr)->op == nir_op_fsat &&
+                      nir_alu_instr_is_signed_zero_preserve(
+                         nir_instr_as_alu(instr)))
+                     saw_sz_fsat = true;
+               }
             }
+            EXPECT_EQ(saw_sz_fsat, !nsz_out);
             ralloc_free(b.shader);
          }
 
@@ -505,51 +515,304 @@ TEST(FminmaxSignedZero, DeferredLoweringUsesOutputNoSignedZero)
             ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
             free(out.binary);
 
-            if (nsz_out) {
-               EXPECT_GT(count(b.shader, nir_op_fsat), 0u);
-               EXPECT_EQ(count(b.shader, nir_op_flt), 0u);
-            } else {
-               EXPECT_EQ(count(b.shader, nir_op_fsat), 0u);
-               EXPECT_GT(count(b.shader, nir_op_flt), 0u);
+            EXPECT_GT(count(b.shader, nir_op_fsat), 0u);
+            EXPECT_EQ(count(b.shader, nir_op_flt), 0u);
+            bool saw_sz_fsat = false;
+            nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type == nir_instr_type_alu &&
+                      nir_instr_as_alu(instr)->op == nir_op_fsat &&
+                      nir_alu_instr_is_signed_zero_preserve(
+                         nir_instr_as_alu(instr)))
+                     saw_sz_fsat = true;
+               }
             }
+            EXPECT_EQ(saw_sz_fsat, !nsz_out);
             ralloc_free(b.shader);
          }
       }
    }
 }
 
-/* Compute shaders also defer preserve_signed_zero minmax lowering to
- * agx_run_nir_prelude() and lower surviving preserve_signed_zero fsat cleanly. */
+static bool
+binary_has_fadd_sat_zero(const struct agx_shader_part *part,
+                         const struct agx_device_key *dev, bool neg_zero)
+{
+   if (!part->binary || !part->info.binary_size)
+      return false;
+
+   if (dev->encoding == AGX_ISA_ENCODING_AGX2) {
+      char *disasm = nullptr;
+      size_t disasm_len = 0;
+      FILE *fp = open_memstream(&disasm, &disasm_len);
+      if (!fp)
+         return false;
+      bool err = agx2_disassemble((uint8_t *)part->binary, part->info.binary_size, fp);
+      fclose(fp);
+      bool found = false;
+      if (!err && disasm) {
+         const char *needle = neg_zero ? ", -0.0, sat" : ", 0.0, sat";
+         const char *cur = disasm;
+         while ((cur = strstr(cur, "fadd")) != nullptr) {
+            const char *eol = strchr(cur, '\n');
+            std::string line =
+               eol ? std::string(cur, eol - cur) : std::string(cur);
+            if (line.find(needle) != std::string::npos) {
+               found = true;
+               break;
+            }
+            cur = eol ? eol + 1 : cur + 4;
+         }
+      }
+      free(disasm);
+      return found;
+   }
+
+   const bool is_3d = dev->emit_agx3d;
+   const bool is_3c = dev->encoding == AGX_ISA_ENCODING_AGX3C && !is_3d;
+   const agx3_table *tbl =
+      is_3d ? &agx3d_table : (is_3c ? &agx3c_table : &agx3b_table);
+   const auto instr_len_fn =
+      is_3d ? agx3d_instr_length
+            : (is_3c ? agx3c_instr_length : agx3b_instr_length);
+
+   const uint8_t *code = (const uint8_t *)part->binary;
+   const size_t size = part->info.binary_size;
+   const uint64_t want_imm = neg_zero ? 0x80u : 0x00u;
+
+   for (size_t off = 0; off < size;) {
+      int len = instr_len_fn(code + off, size - off, nullptr);
+      if (len <= 0 || off + (size_t)len > size)
+         break;
+      uint64_t f[AGX3_MAX_FIELDS] = {};
+      if (agx3_decode(tbl, code + off, (size_t)len, AGX3_MN_f32add, f) >= 0 &&
+          f[14] == 1u) {
+         if ((f[25] == 1u && f[17] == want_imm) ||
+             (f[42] == 1u && f[34] == want_imm)) {
+            return true;
+         }
+      }
+      off += (size_t)len;
+   }
+   return false;
+}
+
+static bool
+binary_has_fmul_sat(const struct agx_shader_part *part,
+                    const struct agx_device_key *dev)
+{
+   if (!part->binary || !part->info.binary_size)
+      return false;
+
+   if (dev->encoding == AGX_ISA_ENCODING_AGX2) {
+      char *disasm = nullptr;
+      size_t disasm_len = 0;
+      FILE *fp = open_memstream(&disasm, &disasm_len);
+      if (!fp)
+         return false;
+      bool err = agx2_disassemble((uint8_t *)part->binary, part->info.binary_size, fp);
+      fclose(fp);
+      bool found = false;
+      if (!err && disasm) {
+         const char *cur = disasm;
+         while ((cur = strstr(cur, "fmul")) != nullptr) {
+            const char *eol = strchr(cur, '\n');
+            std::string line =
+               eol ? std::string(cur, eol - cur) : std::string(cur);
+            if (line.find(", sat") != std::string::npos) {
+               found = true;
+               break;
+            }
+            cur = eol ? eol + 1 : cur + 4;
+         }
+      }
+      free(disasm);
+      return found;
+   }
+
+   const bool is_3d = dev->emit_agx3d;
+   const bool is_3c = dev->encoding == AGX_ISA_ENCODING_AGX3C && !is_3d;
+   const agx3_table *tbl =
+      is_3d ? &agx3d_table : (is_3c ? &agx3c_table : &agx3b_table);
+   const auto instr_len_fn =
+      is_3d ? agx3d_instr_length
+            : (is_3c ? agx3c_instr_length : agx3b_instr_length);
+
+   const uint8_t *code = (const uint8_t *)part->binary;
+   const size_t size = part->info.binary_size;
+
+   for (size_t off = 0; off < size;) {
+      int len = instr_len_fn(code + off, size - off, nullptr);
+      if (len <= 0 || off + (size_t)len > size)
+         break;
+      uint64_t f[AGX3_MAX_FIELDS] = {};
+      if (agx3_decode(tbl, code + off, (size_t)len, AGX3_MN_f32mul, f) >= 0 &&
+          f[14] == 1u) {
+         return true;
+      }
+      off += (size_t)len;
+   }
+   return false;
+}
+
+/* Compute shaders keep 32-bit preserve_signed_zero fsat intact so the backend
+ * emits plain fadd.sat(x, -0.0) (and folds .sat into producers like fmul.sat)
+ * across AGX2, AGX3B, AGX3C, and AGX3D, while 16-bit preserve_signed_zero fsat
+ * still lowers via fmin/fmax. */
 TEST(FminmaxSignedZero, ComputeDefersAndPreservesSignedZero)
 {
-   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+   struct cfg {
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+   };
+   const cfg cfgs[] = {
+      {AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2, false},
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true},
+   };
+
+   for (const cfg &c : cfgs) {
+      for (bool denorm_preserve : {false, true}) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "deferred compute sz");
+         if (denorm_preserve) {
+            b.shader->info.float_controls_execution_mode =
+               FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
+         }
+         nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+         nir_def *c0 = nir_fmax(&b, x, nir_imm_float(&b, 0.0f));
+         nir_def_as_alu(c0)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+         nir_def *c1 = nir_fmin(&b, c0, nir_imm_float(&b, 1.0f));
+         nir_def_as_alu(c1)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+         nir_store_global(&b, c1, agx_test_load_preamble(&b, 1, 64, 2));
+
+         if (c.chip == AGX_CHIP_G18G)
+            agx_preprocess_nir_g18g(b.shader);
+         else if (c.enc == AGX_ISA_ENCODING_AGX3C)
+            agx_preprocess_nir_m5_chip(b.shader, c.chip);
+         else if (c.enc == AGX_ISA_ENCODING_AGX3B)
+            agx_preprocess_nir_native(b.shader, c.chip);
+         else
+            agx_preprocess_nir(b.shader);
+
+         struct agx_shader_key key = {};
+         key.dev.encoding = c.enc;
+         key.dev.chip = c.chip;
+         key.dev.emit_agx3d = c.emit_agx3d;
+         key.no_preamble = true;
+         key.reserved_preamble = 8;
+         struct agx_shader_part out = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+
+         /* AGX3B and AGX3C defer signed-zero fmin/fmax past preprocess so
+          * nir_opt_algebraic folds fmin(fmax(x, 0.0), 1.0) into fsat(x),
+          * which the backend emits as plain fadd.sat(x, -0.0). */
+         if (agx_chip_agx3bc_path(c.chip)) {
+            EXPECT_GT(count(b.shader, nir_op_fsat), 0u);
+            EXPECT_EQ(count(b.shader, nir_op_flt), 0u);
+            EXPECT_TRUE(binary_has_fadd_sat_zero(&out, &key.dev, true));
+            EXPECT_FALSE(binary_has_fadd_sat_zero(&out, &key.dev, false));
+         }
+         free(out.binary);
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* Direct 32-bit fsat stays nir_op_fsat across all targets and uses plain
+    * fadd.sat(x, -0.0) whether or not preserve_signed_zero is set, and folds
+    * .sat into producer fmul instructions. */
+   for (const cfg &c : cfgs) {
+      for (bool preserve_sz : {true, false}) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fp32 fsat");
+         nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+         nir_def *sat = nir_fsat(&b, x);
+         if (preserve_sz)
+            nir_def_as_alu(sat)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+         nir_store_global(&b, sat, agx_test_load_preamble(&b, 1, 64, 2));
+
+         EXPECT_FALSE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
+         EXPECT_EQ(count(b.shader, nir_op_fsat), 1u);
+         EXPECT_EQ(count(b.shader, nir_op_flt), 0u);
+
+         if (c.chip == AGX_CHIP_G18G)
+            agx_preprocess_nir_g18g(b.shader);
+         else if (c.enc == AGX_ISA_ENCODING_AGX3C)
+            agx_preprocess_nir_m5_chip(b.shader, c.chip);
+         else if (c.enc == AGX_ISA_ENCODING_AGX3B)
+            agx_preprocess_nir_native(b.shader, c.chip);
+         else
+            agx_preprocess_nir(b.shader);
+
+         struct agx_shader_key key = {};
+         key.dev.encoding = c.enc;
+         key.dev.chip = c.chip;
+         key.dev.emit_agx3d = c.emit_agx3d;
+         key.no_preamble = true;
+         key.reserved_preamble = 8;
+         struct agx_shader_part out = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+         EXPECT_EQ(count(b.shader, nir_op_fsat), 1u);
+         EXPECT_TRUE(binary_has_fadd_sat_zero(&out, &key.dev, true));
+         EXPECT_FALSE(binary_has_fadd_sat_zero(&out, &key.dev, false));
+         free(out.binary);
+         ralloc_free(b.shader);
+      }
+
+      /* Producer folding: preserve_signed_zero fsat(fmul(x, y)) folds .sat
+       * directly onto fmul.sat without emitting a separate fadd.sat. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fp32 sz fmul fsat");
+         nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+         nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+         nir_def *prod = nir_fmul(&b, x, y);
+         nir_def_as_alu(prod)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+         nir_def *sat = nir_fsat(&b, prod);
+         nir_def_as_alu(sat)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+         nir_store_global(&b, sat, agx_test_load_preamble(&b, 1, 64, 4));
+
+         EXPECT_FALSE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
+         if (c.chip == AGX_CHIP_G18G)
+            agx_preprocess_nir_g18g(b.shader);
+         else if (c.enc == AGX_ISA_ENCODING_AGX3C)
+            agx_preprocess_nir_m5_chip(b.shader, c.chip);
+         else if (c.enc == AGX_ISA_ENCODING_AGX3B)
+            agx_preprocess_nir_native(b.shader, c.chip);
+         else
+            agx_preprocess_nir(b.shader);
+
+         struct agx_shader_key key = {};
+         key.dev.encoding = c.enc;
+         key.dev.chip = c.chip;
+         key.dev.emit_agx3d = c.emit_agx3d;
+         key.no_preamble = true;
+         key.reserved_preamble = 8;
+         struct agx_shader_part out = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+         EXPECT_TRUE(binary_has_fmul_sat(&out, &key.dev));
+         EXPECT_FALSE(binary_has_fadd_sat_zero(&out, &key.dev, true));
+         EXPECT_FALSE(binary_has_fadd_sat_zero(&out, &key.dev, false));
+         free(out.binary);
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 16-bit preserve_signed_zero fsat still lowers to fmin(fmax(x, 0.0), 1.0). */
+   {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "deferred compute sz");
-      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
-      nir_def *c0 = nir_fmax(&b, x, nir_imm_float(&b, 0.0f));
-      nir_def_as_alu(c0)->fp_math_ctrl = nir_fp_preserve_signed_zero;
-      nir_def *c1 = nir_fmin(&b, c0, nir_imm_float(&b, 1.0f));
-      nir_def_as_alu(c1)->fp_math_ctrl = nir_fp_preserve_signed_zero;
-      nir_store_global(&b, c1, agx_test_load_preamble(&b, 1, 64, 2));
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp16 sz fsat");
+      nir_def *x = agx_test_load_preamble(&b, 1, 16, 0);
+      nir_def *sat = nir_fsat(&b, x);
+      nir_def_as_alu(sat)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_store_global(&b, sat, agx_test_load_preamble(&b, 1, 64, 2));
 
-      if (chip == AGX_CHIP_G17S)
-         agx_preprocess_nir_m5_chip(b.shader, chip);
-      else
-         agx_preprocess_nir_native(b.shader, chip);
-
-      struct agx_shader_key key = {};
-      key.dev.encoding = chip == AGX_CHIP_G17S
-                            ? AGX_ISA_ENCODING_AGX3C
-                            : AGX_ISA_ENCODING_AGX3B;
-      key.dev.chip = chip;
-      key.no_preamble = true;
-      key.reserved_preamble = 8;
-      struct agx_shader_part out = {};
-      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
-      free(out.binary);
-
+      EXPECT_TRUE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
       EXPECT_EQ(count(b.shader, nir_op_fsat), 0u);
-      EXPECT_GT(count(b.shader, nir_op_flt), 0u);
+      EXPECT_EQ(count(b.shader, nir_op_fmax), 1u);
+      EXPECT_EQ(count(b.shader, nir_op_fmin), 1u);
       ralloc_free(b.shader);
    }
 }

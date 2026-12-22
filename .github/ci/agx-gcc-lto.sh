@@ -15,7 +15,10 @@ meson setup build-gcc \
   -Dplatforms= -Dglx=disabled -Dbuild-tests=true \
   -Doptimization=2 -Ddebug=false -Db_ndebug=true
 ninja -C build-gcc -j "$(nproc)" src/aurora/compiler/agx_tests
-meson test -C build-gcc --no-rebuild --print-errorlogs agx_tests
+# The timeout only catches hangs. On a slow runner the tests take almost all of
+# the default, so give them 3x, as mesa-arm64.sh does.
+meson test -C build-gcc --no-rebuild --timeout-multiplier 3 \
+  --print-errorlogs agx_tests
 
 # asahi.yml skips this script for pull requests that only change sources
 # agx_tests does not use. Check that list against what the build really read.
