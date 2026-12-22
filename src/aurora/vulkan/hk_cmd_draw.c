@@ -6455,13 +6455,19 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
          return false;
       }
       if (info->pNext != NULL || info->colorAttachmentCount > HK_MAX_RTS ||
-          (info->pDepthAttachment && info->pDepthAttachment->pNext != NULL) ||
-          (info->pStencilAttachment && info->pStencilAttachment->pNext != NULL)) {
+          (info->pDepthAttachment &&
+           info->pDepthAttachment->imageView != VK_NULL_HANDLE &&
+           !hk_pass_merge_att_pnext_is_noop(info->pDepthAttachment->pNext)) ||
+          (info->pStencilAttachment &&
+           info->pStencilAttachment->imageView != VK_NULL_HANDLE &&
+           !hk_pass_merge_att_pnext_is_noop(info->pStencilAttachment->pNext))) {
          hk_frame_anatomy_note(dev, "pass-merge end: deferred-color state");
          return false;
       }
       for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
-         if (info->pColorAttachments[i].pNext != NULL) {
+         if (info->pColorAttachments[i].imageView != VK_NULL_HANDLE &&
+             !hk_pass_merge_att_pnext_is_noop(
+                info->pColorAttachments[i].pNext)) {
             hk_frame_anatomy_note(dev, "pass-merge end: deferred-color pNext");
             return false;
          }
@@ -6644,16 +6650,22 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       dc->draws_before = cs->stats.cmds;
       dc->info = *info;
       dc->info.pNext = NULL;
-      memcpy(dc->color_atts, info->pColorAttachments,
-             info->colorAttachmentCount * sizeof(dc->color_atts[0]));
+      for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+         dc->color_atts[i] = info->pColorAttachments[i];
+         dc->color_atts[i].pNext = NULL;
+      }
       dc->info.pColorAttachments = dc->color_atts;
       dc->has_depth = info->pDepthAttachment != NULL;
-      if (dc->has_depth)
+      if (dc->has_depth) {
          dc->depth_att = *info->pDepthAttachment;
+         dc->depth_att.pNext = NULL;
+      }
       dc->info.pDepthAttachment = dc->has_depth ? &dc->depth_att : NULL;
       dc->has_stencil = info->pStencilAttachment != NULL;
-      if (dc->has_stencil)
+      if (dc->has_stencil) {
          dc->stencil_att = *info->pStencilAttachment;
+         dc->stencil_att.pNext = NULL;
+      }
       dc->info.pStencilAttachment = dc->has_stencil ? &dc->stencil_att : NULL;
 
       dc->saved_resume_current = m->resume_current;

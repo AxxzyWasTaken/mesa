@@ -9,6 +9,7 @@
 #include "hk_sync.h"
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 /* Whether intra-command-buffer render-pass continuation and pass merging are
  * enabled on this chip. Shared across AGX2 (G13/G14), native AGX3B
@@ -677,6 +678,43 @@ hk_pass_merge_slot_continues(const struct hk_pass_merge_att_desc *next,
    if (has_resolve)
       *resolving = true;
    return NULL;
+}
+
+/* Whether a VkRenderingAttachmentInfo::pNext chain contains only no-op
+ * structures whose omission leaves hk_begin_rendering() behavior identical.
+ * Mesa's vk_common_CmdBeginRenderPass() always chains a stack-allocated
+ * VkRenderingAttachmentFlagsInfoKHR (typically with flags == 0) onto each
+ * attachment; allowing no-op chains lets deferred-color continuations snapshot
+ * the attachment with pNext = NULL instead of holding stack pointers or
+ * rejecting every vkCmdBeginRenderPass() caller. */
+static inline bool
+hk_pass_merge_att_pnext_is_noop(const void *pNext)
+{
+   const void *cur = pNext;
+   while (cur != NULL) {
+      VkBaseInStructure hdr;
+      memcpy(&hdr, cur, sizeof(hdr));
+      switch (hdr.sType) {
+      case VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR: {
+         VkRenderingAttachmentFlagsInfoKHR f;
+         memcpy(&f, cur, sizeof(f));
+         if (f.flags != 0)
+            return false;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT: {
+         VkAttachmentFeedbackLoopInfoEXT loop;
+         memcpy(&loop, cur, sizeof(loop));
+         if (loop.feedbackLoopEnable)
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+      cur = hdr.pNext;
+   }
+   return true;
 }
 
 /* Evaluate whether `next` may continue `prev` in the same tile pass, allowing

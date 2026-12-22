@@ -980,6 +980,50 @@ main(void)
             NULL);
    }
 
+   /* Attachment pNext no-op classifier (vk_common_CmdBeginRenderPass always
+    * chains VkRenderingAttachmentFlagsInfoKHR with flags == 0). */
+   {
+      CHECK(hk_pass_merge_att_pnext_is_noop(NULL));
+
+      VkRenderingAttachmentFlagsInfoKHR flags_zero = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
+         .flags = 0,
+      };
+      CHECK(hk_pass_merge_att_pnext_is_noop(&flags_zero));
+
+      VkRenderingAttachmentFlagsInfoKHR flags_nonzero = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
+         .flags = VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT,
+      };
+      CHECK(!hk_pass_merge_att_pnext_is_noop(&flags_nonzero));
+
+      VkAttachmentFeedbackLoopInfoEXT fb_false = {
+         .sType = VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT,
+         .feedbackLoopEnable = VK_FALSE,
+      };
+      CHECK(hk_pass_merge_att_pnext_is_noop(&fb_false));
+
+      VkAttachmentFeedbackLoopInfoEXT fb_true = {
+         .sType = VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT,
+         .feedbackLoopEnable = VK_TRUE,
+      };
+      CHECK(!hk_pass_merge_att_pnext_is_noop(&fb_true));
+
+      /* Chained no-op structs pass; chaining a non-noop or unknown fails. */
+      flags_zero.pNext = &fb_false;
+      CHECK(hk_pass_merge_att_pnext_is_noop(&flags_zero));
+
+      flags_zero.pNext = &fb_true;
+      CHECK(!hk_pass_merge_att_pnext_is_noop(&flags_zero));
+
+      VkBaseInStructure unknown = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      };
+      flags_zero.pNext = &unknown;
+      CHECK(!hk_pass_merge_att_pnext_is_noop(&flags_zero));
+      CHECK(!hk_pass_merge_att_pnext_is_noop(&unknown));
+   }
+
    printf("hk_pass_merge policy: %u checks passed\n", checks);
    return 0;
 }
