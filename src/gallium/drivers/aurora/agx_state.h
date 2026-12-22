@@ -1854,6 +1854,12 @@ struct agx_resource {
     */
    uint64_t desc_generation;
 
+   /* Per-batch sequence number (batch->seq) of the most recent full-surface
+    * in-place decompression of this Gen9 shared compressed resource. Cleared
+    * whenever a compressed write targets this resource in the same batch.
+    */
+   uint64_t last_shared_decompress_seq;
+
    /* Import-only AVD Apple Interchange (AX12/AX03) video plane state.
     * rsrc->bo holds the linear shadow texture seen by descriptors; src_bo
     * holds the imported compressed dma-buf decoded on GPU before sampling. */
@@ -1883,6 +1889,7 @@ agx_resource(struct pipe_resource *pctx)
 static inline void
 agx_resource_bump_desc_generation(struct agx_resource *rsrc)
 {
+   p_atomic_set(&rsrc->last_shared_decompress_seq, 0);
    p_atomic_inc(&rsrc->desc_generation);
    struct pipe_screen *pscreen = rsrc->base.b.screen;
    if (pscreen && p_atomic_read(&pscreen->num_contexts) > 1)
@@ -1967,6 +1974,24 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
 {
    return agx_resource_is_shared(rsrc) && rsrc->layout.compressed &&
           rsrc->layout.tiling == AIL_TILING_INTERCHANGE;
+}
+
+/* Whether the resource is a Gen9 shared/shareable GPU-tiled compressed colour
+ * image. Its backing BO cannot be reallocated in agx_decompress() (which would
+ * detach it from peer/display dma-buf holders); instead, writable shader-image
+ * bindings, incompatible-class views, feedback loops, and spilled render
+ * targets decompress it in place via libagx_agx3_decompress. Strictly gated to
+ * AGX_DESCRIPTOR_GENERATION_9 so AGX2 (G13/G14) and Gen10 stay unchanged.
+ */
+static inline bool
+agx_resource_is_gen9_shared_compressed(const struct agx_resource *rsrc)
+{
+   return agx_resource_is_shared(rsrc) && rsrc->layout.compressed &&
+          rsrc->layout.tiling == AIL_TILING_GPU &&
+          !util_format_is_depth_or_stencil(rsrc->layout.format) &&
+          agx_chip_descriptor_generation(
+             agx_device(rsrc->base.b.screen)->chip) ==
+             AGX_DESCRIPTOR_GENERATION_9;
 }
 
 static inline bool
