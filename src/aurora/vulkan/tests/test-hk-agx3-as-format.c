@@ -1486,6 +1486,17 @@ main(void)
       }
    }
 
+   /* A fused update's prepare has nothing of the leaf pass to wait for: no
+    * arrival counters where the leaf ids are, and its state past them. */
+   for (uint32_t leaves = 1; leaves <= 2 * HK_AGX3_REFIT_FUSED_MAX_LEAVES; ++leaves) {
+      assert(hk_agx3_refit_orders_leaves_before_prepare(leaves) ==
+             (leaves > HK_AGX3_REFIT_FUSED_MAX_LEAVES));
+      struct hk_agx3_as_layout l;
+      assert(hk_gen1_as_layout_init(leaves, &l));
+      /* The runtime aligns the ids to 16 bytes, the driver its scratch to 8. */
+      assert(l.nodes == 0 && l.state >= 8 + (uint64_t)leaves * sizeof(uint32_t));
+   }
+
    /* Direct leaf-job refit dispatch sizing and single-geometry triangle fast
     * path predicates. */
    assert(hk_agx3_refit_direct_leaf_invocations(0) == 32u);

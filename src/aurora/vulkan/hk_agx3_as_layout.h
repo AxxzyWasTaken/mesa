@@ -148,6 +148,20 @@ hk_agx3_refit_prepare_threads(uint32_t leaf_bound, uint32_t node_bound,
    return (uint32_t)((threads + group - 1) & ~(group - 1));
 }
 
+/* Whether an update that generated IR leaves must order them before prepare.
+ *
+ * The leaf pass writes the IR leaves, the header's active leaf count and the
+ * leaf ids, which share the start of the encode scratch with prepare's arrival
+ * counters. A fused update has no counters, launch geometries or envelope job
+ * for prepare to write, and its refit state lies past the ids, so prepare
+ * neither reads nor overwrites anything of the leaf pass. The barrier behind
+ * prepare orders the leaves before the encoder that reads them. */
+static inline bool
+hk_agx3_refit_orders_leaves_before_prepare(uint32_t leaf_node_count)
+{
+   return !hk_agx3_refit_fused_all(leaf_node_count);
+}
+
 static inline uint32_t
 hk_agx3_refit_direct_leaf_invocations(uint32_t leaf_node_count)
 {

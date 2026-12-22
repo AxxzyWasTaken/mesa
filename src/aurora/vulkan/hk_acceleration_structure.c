@@ -2999,6 +2999,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                        VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
    };
    bool any;
+   bool any_leaves = false;
    bool any_prepare = false;
    bool any_place = false;
    bool any_unfused = false;
@@ -3101,10 +3102,14 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
       result = vk_cmd_build_as_leaves(commandBuffer, device, meta, build_args, state);
       if (result != VK_SUCCESS)
          goto out;
-      any = true;
+      any_leaves = true;
+      any |= hk_agx3_refit_orders_leaves_before_prepare(state->leaf_node_count);
    }
    if (any)
       vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+   /* An update with leaves is never direct, so the barrier behind prepare
+    * always follows them. */
+   assert(!any_leaves || any_prepare);
 
    const uint32_t max_wg_x = device->physical->properties.maxComputeWorkGroupCount[0];
    bool batch_direct[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};

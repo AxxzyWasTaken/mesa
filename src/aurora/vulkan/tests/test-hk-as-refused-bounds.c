@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "bvh/hk_build_interface.h"
+#include "hk_agx3_as_layout.h"
 #include "libagx/agx3c_as_metadata.h"
 #include "libagx/gen1_as_metadata.h"
 #include "util/macros.h"
@@ -1038,6 +1039,55 @@ test_gen1_refit_grids(struct context *ctx)
    }
 }
 
+/* A fused update prepares while its leaf pass still runs: prepare may touch
+ * neither the header, nor the leaf ids at the start of the encode scratch, nor
+ * anything else there but its own state. */
+static void
+test_gen1_fused_prepare(struct context *ctx)
+{
+   enum { CLUSTERS = 2, HEADER_BYTES = 256 };
+   ctx->used = 0;
+   struct as as = create_gen1_refit(ctx, CLUSTERS);
+   struct hk_agx3_as_layout layout;
+   assert(hk_gen1_as_layout_init(CLUSTERS, &layout));
+   assert(!hk_agx3_refit_orders_leaves_before_prepare(CLUSTERS));
+   static_assert(sizeof(struct vk_ir_header) <= HEADER_BYTES, "header room");
+   const size_t bytes = HEADER_BYTES + layout.encode_bytes;
+   uint8_t *scratch = reserve(ctx, bytes);
+   uint8_t *expect = malloc(bytes);
+   assert(expect);
+   memset(scratch, 0xa5, bytes);
+   memset(expect, 0xa5, bytes);
+   /* As hk_agx3_fill_refit_args() has it for a fused update. */
+   const uint64_t encode = va(ctx, scratch) + HEADER_BYTES;
+   const struct hk_agx3_refit_args prepare = {
+      .metadata = va(ctx, as.metadata), .header = va(ctx, scratch),
+      .refit = encode + layout.state, .bounds = encode + layout.jobs,
+      .output_bvh = va(ctx, as.image), .status = encode + layout.node_status,
+      .leaf_bound = as.leaf_bound, .node_bound = as.jobs,
+      .phase = HK_AGX3_REFIT_PREPARE, .geometry_type = as.type,
+      .level = HK_AGX3_REFIT_LEVELS,
+   };
+   begin(ctx);
+   dispatch(ctx, GEN1_REFIT, &prepare, sizeof(prepare), 1);
+   submit(ctx);
+
+   set_scope("Gen1 prepare of a fused update");
+   const struct hk_agx3_refit_state state = {
+      .dispatch = {1, 1, 1}, .job_count = as.jobs,
+      .retained = va(ctx, as.image) + as.retained_offset, .end_slot = as.end_slot,
+   };
+   memcpy(expect + HEADER_BYTES + layout.state, &state, sizeof(state));
+   for (size_t i = 0; i < bytes; ++i) {
+      if (scratch[i] != expect[i]) {
+         check(false, "byte %zu of the scratch is 0x%02x, not 0x%02x", i,
+               scratch[i], expect[i]);
+         break;
+      }
+   }
+   free(expect);
+}
+
 /* The M5 refit straight from vertices, which writes its envelope last. */
 struct m5_refit {
    struct hk_m5_direct_refit_task *task;
@@ -1202,8 +1252,10 @@ main(void)
       if (ctx.can_encode)
          test_refits(&ctx, family);
    }
-   if (ctx.can_encode)
+   if (ctx.can_encode) {
       test_gen1_refit_grids(&ctx);
+      test_gen1_fused_prepare(&ctx);
+   }
 
    finish(&ctx);
    printf("%u checks failed\n", failures);
