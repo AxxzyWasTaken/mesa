@@ -514,6 +514,38 @@ check_os_riscv_support(void)
 }
 #endif
 
+void
+util_cpu_detect_big_cpus(const uint64_t *caps, unsigned num_cpus,
+                         int16_t *nr_big_cpus, uint16_t *big_cpu_capacity,
+                         uint16_t *big_cpu_min_clamp)
+{
+   *nr_big_cpus = 0;
+   *big_cpu_capacity = 0;
+   *big_cpu_min_clamp = 0;
+
+   if (!caps || !num_cpus)
+      return;
+
+   uint64_t big_cap = 0;
+   for (unsigned i = 0; i < num_cpus; i++)
+      big_cap = MAX2(caps[i], big_cap);
+
+   unsigned num_big_cpus = 0;
+   uint64_t max_small_cap = 0;
+   for (unsigned i = 0; i < num_cpus; i++) {
+      if (caps[i] >= big_cap / 2)
+         num_big_cpus++;
+      else
+         max_small_cap = MAX2(max_small_cap, caps[i]);
+   }
+
+   *nr_big_cpus = num_big_cpus;
+   if (num_big_cpus && num_big_cpus < num_cpus) {
+      *big_cpu_capacity = MIN2(big_cap / 2, UINT16_MAX);
+      *big_cpu_min_clamp = MIN2(max_small_cap + 1, UINT16_MAX);
+   }
+}
+
 static void
 get_cpu_topology(bool zen)
 {
@@ -523,39 +555,32 @@ get_cpu_topology(bool zen)
    memset(util_cpu_caps.cpu_to_L3, 0xff, sizeof(util_cpu_caps.cpu_to_L3));
 
 #if DETECT_OS_LINUX
-   uint64_t big_cap = 0;
-   unsigned num_big_cpus = 0;
    uint64_t *caps = malloc(sizeof(uint64_t) * util_cpu_caps.max_cpus);
-   bool fail = false;
-   for (unsigned i = 0; caps && i < util_cpu_caps.max_cpus; i++) {
+   bool fail = !caps;
+   for (unsigned i = 0; !fail && i < util_cpu_caps.max_cpus; i++) {
       char name[PATH_MAX];
       snprintf(name, sizeof(name), "/sys/devices/system/cpu/cpu%u/cpu_capacity", i);
       size_t size = 0;
       char *cap = os_read_file(name, &size);
       if (!cap) {
-         num_big_cpus = 0;
          fail = true;
          break;
       }
       errno = 0;
       caps[i] = strtoull(cap, NULL, 10);
       free(cap);
-      if (errno) {
+      if (errno || !caps[i]) {
          fail = true;
          break;
       }
-      big_cap = MAX2(caps[i], big_cap);
    }
    if (!fail) {
-      for (unsigned i = 0; caps && i < util_cpu_caps.max_cpus; i++) {
-         if (caps[i] >= big_cap / 2)
-            num_big_cpus++;
-      }
+      util_cpu_detect_big_cpus(caps, util_cpu_caps.max_cpus,
+                               &util_cpu_caps.nr_big_cpus,
+                               &util_cpu_caps.big_cpu_capacity,
+                               &util_cpu_caps.big_cpu_min_clamp);
    }
    free(caps);
-   util_cpu_caps.nr_big_cpus = num_big_cpus;
-   if (num_big_cpus && num_big_cpus < util_cpu_caps.max_cpus)
-      util_cpu_caps.big_cpu_capacity = MIN2(big_cap / 2, UINT16_MAX);
 #endif
 
 #if DETECT_ARCH_X86 || DETECT_ARCH_X86_64
