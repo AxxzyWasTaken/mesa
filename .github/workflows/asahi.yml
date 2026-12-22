@@ -9,21 +9,31 @@ on:
     paths-ignore:
       - '.github/ci/Containerfile.mesa'
       - '.github/workflows/ci-image.yml'
+      - '.github/workflows/overlay-build.yml'
       - '.github/flatpak-gl/**'
       - '.github/workflows/flatpak-gl.yml'
       - '.github/workflows/pr-*.yml'
       - '.github/workflows/aurora-agent-policy.yml'
+      - '.github/aurora/**'
       - '.github/CODEOWNERS'
+      - '.gitlab-ci/**'
+      - '.gitlab-ci.yml'
+      - 'docs/**'
       - '**.md'
   pull_request:
     paths-ignore:
       - '.github/ci/Containerfile.mesa'
       - '.github/workflows/ci-image.yml'
+      - '.github/workflows/overlay-build.yml'
       - '.github/flatpak-gl/**'
       - '.github/workflows/flatpak-gl.yml'
       - '.github/workflows/pr-*.yml'
       - '.github/workflows/aurora-agent-policy.yml'
+      - '.github/aurora/**'
       - '.github/CODEOWNERS'
+      - '.gitlab-ci/**'
+      - '.gitlab-ci.yml'
+      - 'docs/**'
       - '**.md'
   workflow_dispatch:
 
@@ -55,8 +65,37 @@ jobs:
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 120
+    env:
+      # Sources that agx_tests, all that gcc-lto builds, does not use, except for
+      # the headers in the second pattern. agx-gcc-lto.sh fails if it uses more.
+      AGX_TESTS_UNUSED: '^(src/(gallium|vulkan)/|src/aurora/(vulkan|drm-shim|tools|ci)/)'
+      AGX_TESTS_USED: '^src/aurora/vulkan/hk_nir_[^/]*\.h$'
     steps:
+      # The job still reports success, so its check never stays pending. If this
+      # step fails, the build runs.
+      - name: Skip gcc-lto if the pull request cannot change agx_tests
+        if: matrix.compiler == 'gcc'
+        id: scope
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { base, head } = context.payload.pull_request;
+            const { data } = await github.rest.repos.compareCommitsWithBasehead({
+              ...context.repo, basehead: `${base.sha}...${head.sha}`,
+            });
+            const unused = new RegExp(process.env.AGX_TESTS_UNUSED);
+            const used = new RegExp(process.env.AGX_TESTS_USED);
+            // GitHub lists at most 300 files.
+            const paths = new Set(data.files.flatMap(f => [f.filename, f.previous_filename ?? f.filename]));
+            const needed = [...paths].filter(p => !unused.test(p) || used.test(p));
+            const skip = data.files.length > 0 && data.files.length < 300 && !needed.length;
+            core.info(`${data.files.length} changed files, agx_tests may use: ${needed.join(' ') || 'none'}`);
+            core.setOutput('skip', skip);
+            if (skip) core.notice('gcc-lto not built: agx_tests uses none of the changed files');
+
       - name: Check out
+        if: steps.scope.outputs.skip != 'true'
         uses: actions/checkout@v4
         with:
           # Test the submitted GCC input independently of the Clang merge build.
@@ -77,11 +116,11 @@ jobs:
         run: bash .github/ci/mesa-arm64.sh
 
       - name: Test the AGX compiler with Fedora GCC and LTO
-        if: matrix.compiler == 'gcc'
+        if: matrix.compiler == 'gcc' && steps.scope.outputs.skip != 'true'
         run: bash .github/ci/agx-gcc-lto.sh
 
       - name: Upload GCC test results
-        if: always() && matrix.compiler == 'gcc'
+        if: always() && matrix.compiler == 'gcc' && steps.scope.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: agx-gcc-lto-${{ github.event.pull_request.head.sha }}
