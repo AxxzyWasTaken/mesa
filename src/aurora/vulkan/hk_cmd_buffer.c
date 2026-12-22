@@ -4020,11 +4020,22 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
         !(dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
           dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
           dev->vk.enabled_extensions.EXT_descriptor_buffer))) {
-      /* Optimal image writes in this open CDM stream cannot legally alias a
+      /* cdm_stream_has_images covers all PBE writes: optimal image writes, but
+       * also storage texel buffer writes.
+       *
+       * Optimal image writes in this open CDM stream cannot legally alias a
        * VkBuffer without an UNDEFINED layout transition. A pure
        * VkBufferMemoryBarrier2 (plus any batched image barriers carrying no
-       * availability or visibility work) therefore does not publish prior
-       * optimal image writes. Keep cdm_stream_has_images set so any later
+       * availability or visibility work) therefore does not publish them.
+       *
+       * Texel buffer writes do write a VkBuffer, and this barrier does publish
+       * them. The weak record is enough because later launches of the stream
+       * see PBE writes at the same address without a cache flush. That is
+       * measured, not derived: brl-vulkan-texel-store-barrier found no stale
+       * read on G16G and G17C. It has not run on G15, G17P, G17G or G17S. If it
+       * fails on a chip, that chip must flush here after texel buffer writes.
+       *
+       * Keep cdm_stream_has_images set so any later
        * VkImageMemoryBarrier2, VkMemoryBarrier2, or stream close flushes them,
        * and mark linear_img_deferred_ro_tex so late linear-image/buffer alias
        * creation patches this weak barrier site to strong. */
