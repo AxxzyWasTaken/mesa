@@ -156,17 +156,17 @@ static void finish_second(struct stream *s){
  * non-opaque triangles under COMMIT_OPAQUE are cleanly ignored without touching
  * the instance mask at 1792.
  *
- * Omitting the non-opaque enqueue arm (ops 450..588) also removes the
+ * Omitting the non-opaque enqueue arm (ops 440..578) also removes the
  * scoreboard waits on that path for the asynchronous SCS loads issued at ops
- * 168 (slot 2 -> r18) and 169 (slot 3 -> r74), which are consumed right after
- * the merge at ops 591/596/597. Replace op 589 (clr r19, exclusive to the
- * non-opaque arm; op 449 branches past it to op 590) with a 16-bit
- * `r19 = r19 & 0` carrying wait mask 0x3f so r18/r74 are drained before op 591
+ * 169 (slot 2 -> r18) and 170 (slot 3 -> r74), which are consumed right after
+ * the merge at ops 581/586/587. Replace op 579 (clr r19, exclusive to the
+ * non-opaque arm; op 439 branches past it to op 580) with a 16-bit
+ * `r19 = r19 & 0` carrying wait mask 0x3f so r18/r74 are drained before op 581
  * without adding instructions to the opaque fast path.
  *
- * Only the queue full check and its if/else frame (ops 609..617 and 626)
- * are queue handling. Keep ops 618..625: op 606 loads the default leaf
- * action 0x4000, op 619 selects its replacement and ops 620..625
+ * Only the queue full check and its if/else frame (ops 599..607 and 616)
+ * are queue handling. Keep ops 608..615: op 596 loads the default leaf
+ * action 0x4000, op 609 selects its replacement and ops 610..615
  * conditionally update the hit word at query offset 260. Skipping them
  * left every finished leaf at 0x4000, and traversal measurably ended at
  * the first leaf it finished. */
@@ -175,8 +175,8 @@ static void finish_second(struct stream *s){
 static bool
 agx3b_triangle_compact_skip(unsigned j)
 {
-   return (j >= 450u && j <= 588u) || (j >= 609u && j <= 617u) ||
-          j == 626u;
+   return (j >= 440u && j <= 578u) || (j >= 599u && j <= 607u) ||
+          j == 616u;
 }
 
 static void body(struct stream *s,bool corrected,bool compact){
@@ -187,7 +187,7 @@ static void body(struct stream *s,bool corrected,bool compact){
   if(corrected&&op->offset==620)prepare_policy(s,false);
   if(corrected&&op->offset==1096)prepare_second(s);
   uint8_t bytes[16],n;
-  if(compact&&j==589u){
+  if(compact&&j==579u){
    RT_ENSURE(agx3_alu_bit_imm(AGX_ISA_ENCODING_AGX3B,AGX3_ALU_BAND,true,19,19,0,AGX3_ALU_HINT_NONE,0x3f,bytes,&n));
    append(s,bytes,n,"compact-drain-scoreboard",op->offset);
    continue;
