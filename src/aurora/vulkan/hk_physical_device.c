@@ -2479,6 +2479,13 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    memcpy(pdev->vk.properties.shaderBinaryUUID,
           pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
 
+   /* The application is known to create a biased sampler, but only after its
+    * pipelines. Compile them biased the first time. */
+   const struct hk_instance *instance = hk_physical_device_instance(pdev);
+   if (instance->drirc.performance.assume_lod_bias)
+      __atomic_fetch_or(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL,
+                        __ATOMIC_RELEASE);
+
 #ifdef ENABLE_SHADER_CACHE
    char renderer[10];
    ASSERTED int len =
