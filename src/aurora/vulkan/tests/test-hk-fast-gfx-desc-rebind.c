@@ -1399,10 +1399,13 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       CHECK(fast->valid && fast->desc_rebind_ready);
       const uint32_t saved_rc =
          gfx->g17p_bind_tail_memo.raster_fragment_control;
-      const bool saved_needs_bt = fast->needs_bind_tail_on_vdm_update;
-      const uint32_t saved_ds_off = fast->draw_state_offset;
-      fast->needs_bind_tail_on_vdm_update = true;
-      fast->draw_state_offset = 0;
+      /* A dirty vertex buffer that the descriptor rebind cannot translate
+       * makes it decline after the PPP updates were emitted. */
+      const uint32_t saved_vb_attribs = fast->vb_attribs_read;
+      const uint8_t saved_vb_slots = fast->vb_slot_count;
+      fast->vb_attribs_read = 1;
+      fast->vb_slot_count = 0;
+      gfx->dirty |= HK_DIRTY_VB;
 
       VkDescriptorSet s1a = hk_descriptor_set_to_handle(&f.set1_a);
       hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -1418,8 +1421,9 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       CHECK(f.cs.g17p_bind_tail.depth_bias_enable);
       CHECK(gfx->g17p_bind_tail_memo.raster_fragment_control == saved_rc);
 
-      fast->needs_bind_tail_on_vdm_update = saved_needs_bt;
-      fast->draw_state_offset = saved_ds_off;
+      gfx->dirty &= ~HK_DIRTY_VB;
+      fast->vb_attribs_read = saved_vb_attribs;
+      fast->vb_slot_count = saved_vb_slots;
       dyn->rs.depth_bias.enable = true;
       vk_dynamic_graphics_state_clear_dirty(dyn);
    }
