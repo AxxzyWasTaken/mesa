@@ -240,4 +240,14 @@ TEST_F(LinearSums, Precise)
    check(agx_nir_share_linear_sums, false, 0);
 }
 
+TEST_F(Fp32Pipe, PixelCenter)
+{
+   nir_def *x = nir_u2f32(&b, id);
+   nir_def *scale = input();
+   output(nir_fadd_imm(&b, nir_fmul(&b, nir_fadd_imm(&b, x, 0.5), scale), -1.0));
+   check(agx_nir_fold_pixel_center, true, 1e-6);
+   EXPECT_EQ(count(b.shader, nir_op_fadd), 2u);
+   EXPECT_FALSE(agx_nir_fold_pixel_center(b.shader));
+}
+
 } // namespace

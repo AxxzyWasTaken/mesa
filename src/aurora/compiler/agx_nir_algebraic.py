@@ -544,6 +544,15 @@ fold_pixel_coord = [
     (('f2i32_sat', ('fadd', ('u2f32', 'a@16'), 0.5)), ('u2u32', a)),
 ]
 
+# Normalized device coordinates of a pixel centre, (x + 0.5) * scale + bias:
+# scale the half with the constants. x is an integer, so the addition this
+# saves was exact below 2^23.
+fold_pixel_center = [
+    (('~fadd', ('~fmul(is_used_once)',
+                ('~fadd(is_used_once)', 'a@32(is_integral)', 0.5), b), '#c'),
+     ('fadd', ('fmul', a, b), ('fadd', ('fmul', b, 0.5), c))),
+]
+
 # AGX_G17P_EXTRACT16_BFE: nir_opt_algebraic turns `x >> 16` into
 # extract_u16(x, 1), so the generic iand(ushr(a, b), mask) -> ubfe fusion never
 # sees `(x >> 16) & mask`; the late lowering then produces
@@ -1099,6 +1108,8 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
                                       opt_selects).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_pixel_coord",
                                       fold_pixel_coord).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_pixel_center",
+                                      fold_pixel_center).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_ineg_add",
                                       fold_ineg_add).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_extract16_bfe",

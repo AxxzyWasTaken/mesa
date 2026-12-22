@@ -16761,6 +16761,19 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                   (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
 
+   /* The scale has collected its constant factors now. */
+   if (m5 && !g18_scans && nir->info.stage == MESA_SHADER_COMPUTE) {
+      bool centers = false;
+      NIR_PASS(centers, nir, agx_nir_fold_pixel_center);
+      if (centers) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    if (has_loops) {
       agx_factor_loop_mac(nir);
 
