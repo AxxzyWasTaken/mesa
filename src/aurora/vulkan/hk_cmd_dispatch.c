@@ -8882,7 +8882,16 @@ static void
 dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                           struct agx_grid grid, bool in_threads)
 {
-   if (agx_is_shader_empty(&s->b))
+   /* The root already holds the base group and the group count of this
+    * dispatch, and the fast path does not write them. It must not take the
+    * next dispatch unless this one launches and arms it again below. */
+   cmd->g17p_cs_fast.valid = false;
+
+   /* Nothing to launch, so do not open a stream either: it would take a
+    * pending timestamp as its start stamp, which keeps it in the submission,
+    * and M3 and M4 never complete a stream without a launch
+    * (hk_cdm_stream_completes()). */
+   if (agx_is_shader_empty(&s->b) || hk_grid_is_empty_direct(grid))
       return;
 
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;

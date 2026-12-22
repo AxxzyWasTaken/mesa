@@ -9341,6 +9341,14 @@ hk_agx2_shader_uses_images(const struct hk_shader *s,
           s->b.info.uses_ray_traversal;
 }
 
+/* Whether a dispatch is known at record time to launch nothing. */
+static inline bool
+hk_grid_is_empty_direct(struct agx_grid grid)
+{
+   return !agx_is_indirect(grid) &&
+          (!grid.count[0] || !grid.count[1] || !grid.count[2]);
+}
+
 static inline void
 hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_shader *s, struct agx_grid grid,

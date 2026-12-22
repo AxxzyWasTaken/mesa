@@ -236,13 +236,6 @@ hk_tess_batch_stage(struct hk_cmd_buffer *cmd, enum hk_tess_stage stage)
                               batch->dropped_mem, stage, allow_drop);
 }
 
-static bool
-grid_is_empty_direct(struct agx_grid grid)
-{
-   return !agx_is_indirect(grid) &&
-          (!grid.count[0] || !grid.count[1] || !grid.count[2]);
-}
-
 static void
 stage_batch_dispatch_shader(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
                             void **dropped, bool *dropped_mem,
@@ -250,7 +243,7 @@ stage_batch_dispatch_shader(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
                             struct hk_shader *shader, struct agx_grid grid,
                             struct agx_workgroup wg, bool m5)
 {
-   if (agx_is_shader_empty(&shader->b) || grid_is_empty_direct(grid))
+   if (agx_is_shader_empty(&shader->b) || hk_grid_is_empty_direct(grid))
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);

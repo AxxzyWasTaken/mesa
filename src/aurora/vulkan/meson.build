@@ -2545,6 +2545,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_timestamp_zero_dispatch = executable(
+    'hk-vulkan-timestamp-zero-dispatch',
+    files('tests/hk_vulkan_timestamp_zero_dispatch.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   brl_vulkan_ubo_element_bounds = executable(
     'brl-vulkan-ubo-element-bounds',
     files('tests/brl_vulkan_ubo_element_bounds.c'),

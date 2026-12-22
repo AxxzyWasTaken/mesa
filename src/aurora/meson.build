@@ -829,6 +829,29 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A zero-size dispatch must not change what is submitted. After a timestamp
+  # it left a compute stream without a launch, which M3 (G15) and base M4
+  # (G16G) never complete.
+  foreach chip : ['g15g', 'g15s', 'g15c', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-timestamp-zero-dispatch',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_timestamp_zero_dispatch,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Indexed vec4 UBO element-bounds lowering: compile and submit across
   # null, non-64-byte-aligned, nonzero-offset and 64 KiB UBO bindings.
   foreach chip : ['g14g', 'g17s']
