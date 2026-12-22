@@ -18,6 +18,8 @@
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_layout.h"
 #include "libagx/agx3c_as_metadata.h"
+#include "util/macros.h"
+#include "util/u_math.h"
 #include "vulkan/runtime/bvh/vk_bvh_defines.h"
 
 #define VK_OK(expr) do { \
@@ -34,18 +36,34 @@ static const uint32_t plan_spv[] = {
 static const uint32_t plan_pairs_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_pairs.spv.h"
 };
+static const uint32_t plan_collapse_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_collapse.spv.h"
+};
 static const uint32_t plan_fused_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_fused.spv.h"
 };
+static const uint32_t plan_fused_area_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_fused_area.spv.h"
+};
 static const uint32_t node_spv[] = {
 #include "bvh/hk_agx3c_legacy_leaf.spv.h"
+};
+static const uint32_t node_pairs_spv[] = {
+#include "bvh/hk_agx3c_legacy_leaf_pairs.spv.h"
 };
 static const uint32_t envelope_spv[] = {
 #include "bvh/hk_agx3c_legacy_envelope.spv.h"
 };
 
-enum { ARENA_BYTES = 32 * 1024 * 1024 };
-enum planner { PLAN, PLAN_PAIRS, PLAN_FUSED, PLAN_COUNT };
+enum { ARENA_BYTES = 64 * 1024 * 1024 };
+enum planner {
+   PLAN,
+   PLAN_PAIRS,
+   PLAN_COLLAPSE,
+   PLAN_FUSED,
+   PLAN_FUSED_AREA,
+   PLAN_COUNT,
+};
 
 struct context {
    VkInstance instance;
@@ -57,7 +75,7 @@ struct context {
    VkBuffer buffer;
    VkDeviceMemory memory;
    VkPipelineLayout layout;
-   VkPipeline plan[PLAN_COUNT], node, envelope;
+   VkPipeline plan[PLAN_COUNT], node, node_pairs, envelope;
    uint8_t *map;
    uint64_t address;
    size_t used;
@@ -301,11 +319,18 @@ init(struct context *ctx)
    ctx->plan[PLAN] = make_pipeline(ctx, plan_spv, sizeof(plan_spv));
    ctx->plan[PLAN_PAIRS] =
       make_pipeline(ctx, plan_pairs_spv, sizeof(plan_pairs_spv));
+   ctx->plan[PLAN_COLLAPSE] =
+      make_pipeline(ctx, plan_collapse_spv, sizeof(plan_collapse_spv));
    ctx->plan[PLAN_FUSED] =
       make_pipeline(ctx, plan_fused_spv, sizeof(plan_fused_spv));
+   ctx->plan[PLAN_FUSED_AREA] =
+      make_pipeline(ctx, plan_fused_area_spv, sizeof(plan_fused_area_spv));
    ctx->envelope = make_pipeline(ctx, envelope_spv, sizeof(envelope_spv));
-   if (ctx->can_encode)
+   if (ctx->can_encode) {
       ctx->node = make_pipeline(ctx, node_spv, sizeof(node_spv));
+      ctx->node_pairs =
+         make_pipeline(ctx, node_pairs_spv, sizeof(node_pairs_spv));
+   }
    return true;
 }
 
@@ -316,6 +341,7 @@ fini(struct context *ctx)
       vkDestroyPipeline(ctx->device, ctx->plan[i], NULL);
    vkDestroyPipeline(ctx->device, ctx->envelope, NULL);
    vkDestroyPipeline(ctx->device, ctx->node, NULL);
+   vkDestroyPipeline(ctx->device, ctx->node_pairs, NULL);
    vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
    vkUnmapMemory(ctx->device, ctx->memory);
    vkDestroyBuffer(ctx->device, ctx->buffer, NULL);
@@ -336,6 +362,7 @@ fini(struct context *ctx)
 #define IMAGE_ADDRESS UINT64_C(0x1234567400)
 
 enum shape { BALANCED, RANDOM, SKEWED };
+enum bounds_mode { BOUNDS_NORMAL, BOUNDS_POINT, BOUNDS_UNDEFINED };
 enum opacity {
    OPAQUE,      /* every geometry is opaque, and the build says so */
    UNHINTED,    /* as OPAQUE, but the build does not say so */
@@ -354,11 +381,13 @@ struct node {
 /* A common binary BVH: nodes [0, leaves) are leaves, then internal ones. */
 struct tree {
    VkGeometryTypeKHR type;
+   enum shape shape;
+   enum bounds_mode bounds;
    enum opacity opacity;
    uint32_t leaves, active, internals, node_bound, slot_bound;
    uint32_t *numbers; /* internal nodes in shuffled order, the root last */
    struct node *nodes;
-   uint64_t ir, header;
+   uint64_t ir, header, dummy_blas;
    struct vk_ir_header *header_map;
    uint8_t *ir_map;
 };
@@ -406,7 +435,8 @@ root_id(const struct tree *t)
    return t->leaves + t->internals - 1;
 }
 
-/* Small integer coordinates, so that every box area is exact in a float. */
+/* Small coordinates with varied box extents so SAH collapse differs from
+ * fixed 3-level binary collapse and exercises cluster splitting on TLAS. */
 static void
 make_leaf(struct tree *t, uint32_t id)
 {
@@ -434,11 +464,42 @@ make_leaf(struct tree *t, uint32_t id)
       memcpy(n->lo, lo, sizeof(lo));
       memcpy(n->hi, hi, sizeof(hi));
    } else {
+      const float scale = (id % 11 == 5) ? 40.0f : 4.0f;
       for (unsigned a = 0; a < 3; ++a) {
-         n->lo[a] = hash(id * 6 + a) % 256;
-         n->hi[a] = n->lo[a] + hash(id * 6 + 3 + a) % 16;
+         n->lo[a] = (float)(hash(id * 6 + a) % 256);
+         n->hi[a] = n->lo[a] + (float)(1 + hash(id * 6 + 3 + a) % (uint32_t)scale);
+      }
+      if (t->type == AABBS) {
+         struct vk_ir_aabb_node *ir =
+            (struct vk_ir_aabb_node *)(t->ir_map + node_offset(t, id));
+         ir->primitive_id = id;
+         ir->geometry_id_and_flags = n->opaque ? VK_GEOMETRY_OPAQUE : 0;
+      } else {
+         struct vk_ir_instance_node *ir =
+            (struct vk_ir_instance_node *)(t->ir_map + node_offset(t, id));
+         ir->otw_matrix.values[0][0] = 1.0f;
+         ir->otw_matrix.values[1][1] = 1.0f;
+         ir->otw_matrix.values[2][2] = 1.0f;
+         ir->base_ptr = t->dummy_blas;
+         ir->custom_instance_and_mask = (id & 0xffffffu) | (0xffu << 24);
+         ir->sbt_offset_and_flags = 0;
+         ir->instance_id = id;
       }
    }
+
+   if (t->bounds == BOUNDS_POINT) {
+      /* Collapse every leaf to the origin so every node box has area zero
+       * and every plan has identical zero cost. */
+      for (unsigned a = 0; a < 3; ++a)
+         n->lo[a] = n->hi[a] = 0.0f;
+   } else if (t->bounds == BOUNDS_UNDEFINED && id % 37 == 11) {
+      n->hi[id % 3] = (id & 1) ? INFINITY : NAN;
+   }
+
+   struct vk_ir_node *base =
+      (struct vk_ir_node *)(t->ir_map + node_offset(t, id));
+   memcpy(&base->aabb.min, n->lo, sizeof(n->lo));
+   memcpy(&base->aabb.max, n->hi, sizeof(n->hi));
 }
 
 static uint32_t
@@ -460,8 +521,10 @@ make_subtree(struct tree *t, enum shape shape, uint32_t first, uint32_t count)
       .opacities = l->opacities | r->opacities,
    };
    for (unsigned i = 0; i < 3; ++i) {
-      n->lo[i] = l->lo[i] < r->lo[i] ? l->lo[i] : r->lo[i];
-      n->hi[i] = l->hi[i] > r->hi[i] ? l->hi[i] : r->hi[i];
+      n->lo[i] = (isnan(l->lo[i]) || isnan(r->lo[i])) ? NAN
+                 : l->lo[i] < r->lo[i] ? l->lo[i] : r->lo[i];
+      n->hi[i] = (isnan(l->hi[i]) || isnan(r->hi[i])) ? NAN
+                 : l->hi[i] > r->hi[i] ? l->hi[i] : r->hi[i];
    }
    return id;
 }
@@ -479,13 +542,15 @@ write_box(struct tree *t, uint32_t id)
 }
 
 static void
-make_tree(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
-          enum shape shape, enum opacity opacity, uint32_t leaves, uint32_t active)
+make_tree_ex(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
+             enum shape shape, enum bounds_mode bounds, enum opacity opacity,
+             uint32_t leaves, uint32_t active)
 {
    struct hk_agx3_as_layout layout;
    assert(active && active <= leaves && hk_agx3_as_layout_init(leaves, &layout));
    *t = (struct tree){
-      .type = type, .opacity = opacity, .leaves = leaves, .active = active,
+      .type = type, .shape = shape, .bounds = bounds, .opacity = opacity,
+      .leaves = leaves, .active = active,
       .node_bound = layout.node_bound, .slot_bound = layout.slot_bound,
    };
    ctx->used = 0;
@@ -497,6 +562,13 @@ make_tree(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
    t->header_map = alloc_arena(ctx, sizeof(*t->header_map), 64, &t->header);
    memset(t->ir_map, 0, bytes);
    memset(t->header_map, 0, sizeof(*t->header_map));
+   if (type == INSTANCES) {
+      /* Dummy valid BLAS image header for native instance encoding. */
+      uint32_t *blas = alloc_arena(ctx, 1024, 1024, &t->dummy_blas);
+      memset(blas, 0, 1024);
+      blas[160 / 4] = 1u; /* ready word */
+      blas[176 / 4] = 1u; /* resource id */
+   }
 
    const uint32_t internals = active > 1 ? active - 1 : 1;
    for (uint32_t i = 0; i < internals; ++i)
@@ -521,6 +593,13 @@ make_tree(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
       write_box(t, leaves + i);
    t->header_map->active_leaf_count = active;
    t->header_map->ir_internal_node_count = internals;
+}
+
+static void
+make_tree(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
+          enum shape shape, enum opacity opacity, uint32_t leaves, uint32_t active)
+{
+   make_tree_ex(ctx, t, type, shape, BOUNDS_NORMAL, opacity, leaves, active);
 }
 
 static void
@@ -582,34 +661,80 @@ model_binary(const struct tree *t, uint32_t id, unsigned level, uint32_t *out,
    return model_binary(t, t->nodes[id].child[1], level + 1, out, count);
 }
 
-static float
-model_area(const struct tree *t, uint32_t id)
+static double
+reference_area(const struct tree *t, uint32_t id)
 {
    const struct node *n = &t->nodes[id];
-   const float x = n->hi[0] - n->lo[0], y = n->hi[1] - n->lo[1],
-               z = n->hi[2] - n->lo[2];
-   return is_cluster(t, id) ? -1.0f : x * (y + z) + y * z;
+   const double dx = fmax((double)n->hi[0] - (double)n->lo[0], 0.0);
+   const double dy = fmax((double)n->hi[1] - (double)n->lo[1], 0.0);
+   const double dz = fmax((double)n->hi[2] - (double)n->lo[2], 0.0);
+   return dx * (dy + dz) + dy * dz;
 }
 
-static uint32_t
-model_greedy(const struct tree *t, uint32_t id, uint32_t *out)
+static void
+reference_cost_rec(const struct tree *t, uint32_t id, double (*cost)[9],
+                   bool *computed)
 {
-   uint32_t count = 1;
-   out[0] = id;
-   while (count < 8) {
-      uint32_t best = 0;
-      for (uint32_t i = 1; i < count; ++i)
-         if (model_area(t, out[i]) > model_area(t, out[best]))
-            best = i;
-      if (model_area(t, out[best]) < 0.0f)
-         break;
-      const struct node *n = &t->nodes[out[best]];
-      memmove(&out[best + 2], &out[best + 1], (count - best - 1) * sizeof(*out));
-      out[best] = n->child[0];
-      out[best + 1] = n->child[1];
-      ++count;
+   if (computed[id])
+      return;
+   computed[id] = true;
+   const bool split = t->type == INSTANCES;
+   const bool cluster = is_cluster(t, id);
+   const double area = reference_area(t, id);
+   if (id < t->leaves || t->nodes[id].child[1] == NONE || (cluster && !split)) {
+      for (unsigned i = 1; i <= 8; ++i)
+         cost[id][i] = area;
+      return;
    }
-   return count;
+   const uint32_t c0 = t->nodes[id].child[0], c1 = t->nodes[id].child[1];
+   reference_cost_rec(t, c0, cost, computed);
+   reference_cost_rec(t, c1, cost, computed);
+   const double *a = cost[c0], *b = cost[c1];
+   double best[9];
+   for (unsigned i = 2; i <= 8; ++i) {
+      best[i] = INFINITY;
+      for (unsigned j = 1; j < i; ++j)
+         best[i] = MIN2(best[i], a[j] + b[i - j]);
+   }
+   cost[id][1] = cluster ? area : area + best[8];
+   for (unsigned i = 2; i <= 8; ++i)
+      cost[id][i] = MIN2(cost[id][i - 1], best[i]);
+}
+
+/* The least summed half-area of the native nodes of any valid BVH8 collapse.
+ * Only instance clusters may be split. */
+static double
+reference_cost(const struct tree *t)
+{
+   double (*cost)[9] = calloc(t->node_bound, sizeof(*cost));
+   bool *computed = calloc(t->node_bound, sizeof(*computed));
+   assert(cost && computed);
+   const uint32_t root = root_id(t);
+   reference_cost_rec(t, root, cost, computed);
+   const double result = cost[root][1];
+   free(cost);
+   free(computed);
+   return result;
+}
+
+/* Take the children of an inner node over `id` from its job: whatever nodes
+ * they are, they must cover every leaf once and in the builder's order,
+ * without splitting non-instance leaf clusters. */
+static void
+planned_children(const struct tree *t, const struct hk_agx3_leaf_job *job,
+                 uint32_t id, bool top, uint32_t *out, uint32_t *count)
+{
+   assert(*count < job->child_count);
+   if (!top && job->triangle_offsets[*count] == node_offset(t, id)) {
+      out[(*count)++] = id;
+      return;
+   }
+   assert(id >= t->leaves);
+   assert(t->type == INSTANCES || !is_cluster(t, id));
+   for (unsigned c = 0; c < 2; ++c) {
+      assert(t->nodes[id].child[c] != NONE);
+      planned_children(t, job, t->nodes[id].child[c], false, out, count);
+   }
 }
 
 struct plan {
@@ -623,12 +748,14 @@ struct plan {
    uint32_t *slot_job; /* the job encoded at each root slot */
    bool *slot_used;
    uint32_t visited, slots;
+   double cost;
 };
 
 static bool
-binary_collapse(uint32_t flags)
+plan_by_area(VkGeometryTypeKHR type, uint32_t flags)
 {
-   return (flags & (UPDATE | FAST_BUILD)) != 0;
+   (void)type;
+   return HK_AGX3_PLAN_BY_AREA(flags, type);
 }
 
 static void
@@ -659,54 +786,69 @@ submit(struct context *ctx)
 static void
 run(struct context *ctx, struct plan *p)
 {
-   /* As hk_m5_schedule_plan(). */
-   enum { INIT, LINK, CLASSIFY, EMIT, FINISH, EXPAND = 6, ADVANCE, DRAIN, PREFIX };
-   uint32_t phase[16], phases = 0;
-   phase[phases++] = INIT;
-   if (p->planner != PLAN_FUSED) {
-      phase[phases++] = LINK;
-      if (binary_collapse(p->flags)) {
-         phase[phases++] = CLASSIFY;
-         phase[phases++] = EMIT;
-         phase[phases++] = FINISH;
-      } else {
-         if (p->args.leaf_bound > 512) {
-            phase[phases++] = PREFIX;
-            phase[phases++] = EXPAND;
-            for (uint32_t n = 4096; n < p->args.leaf_bound; n *= 8) {
-               phase[phases++] = ADVANCE;
-               phase[phases++] = EXPAND;
-            }
-         }
-         phase[phases++] = DRAIN;
-      }
+   const bool by_area = plan_by_area(p->args.geometry_type, p->flags);
+   const bool fused =
+      p->planner == PLAN_FUSED || p->planner == PLAN_FUSED_AREA;
+
+   if (fused) {
+      VkPipeline pipe = by_area ? ctx->plan[PLAN_FUSED_AREA]
+                                : ctx->plan[PLAN_FUSED];
+      begin(ctx, pipe);
+      struct hk_agx3_plan_args push = p->args;
+      push.phase = 0;
+      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                         sizeof(push), &push);
+      vkCmdDispatch(ctx->cmd, 1, 1, 1);
+      const VkMemoryBarrier barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+      };
+      vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL,
+                           0, NULL);
+      submit(ctx);
+      return;
    }
+
+   /* Fixed direct phases as hk_m5_schedule_plan(): 5 for binary collapse,
+    * 6 (with HK_AGX3_PLAN_COLLAPSE between LINK and CLASSIFY) for SAH DP. */
+   uint32_t phase[6], phases = 0;
+   phase[phases++] = 0; /* INIT */
+   phase[phases++] = 1; /* LINK */
+   if (by_area)
+      phase[phases++] = HK_AGX3_PLAN_COLLAPSE;
+   phase[phases++] = 2; /* CLASSIFY */
+   phase[phases++] = 3; /* EMIT */
+   phase[phases++] = 4; /* FINISH */
 
    begin(ctx, ctx->plan[p->planner]);
    for (uint32_t i = 0; i < phases; ++i) {
+      VkPipeline pipe = phase[i] == HK_AGX3_PLAN_COLLAPSE
+                           ? ctx->plan[PLAN_COLLAPSE]
+                           : ctx->plan[p->planner];
+      vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
       struct hk_agx3_plan_args push = p->args;
       push.phase = phase[i];
       vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                          sizeof(push), &push);
+      const uint32_t internal_threads =
+         push.node_bound > push.leaf_bound
+            ? push.node_bound - push.leaf_bound : 1;
       const uint32_t threads =
-         p->planner == PLAN_FUSED ? 1
-         : phase[i] == LINK       ? push.node_bound - push.leaf_bound
-         : phase[i] <= EMIT       ? push.node_bound
-                                  : 1;
-      if (phase[i] == EXPAND)
-         vkCmdDispatchIndirect(ctx->cmd, ctx->buffer,
-                               push.state - ctx->address + HK_AGX3_PLAN_ENCODE_DISPATCH);
-      else
-         vkCmdDispatch(ctx->cmd, (threads + 63) / 64, 1, 1);
+         phase[i] == 4 ? 1
+         : (phase[i] == 1 || phase[i] == 2 || phase[i] == HK_AGX3_PLAN_COLLAPSE)
+            ? internal_threads
+            : push.node_bound;
+      vkCmdDispatch(ctx->cmd, (threads + 63) / 64, 1, 1);
       const VkMemoryBarrier barrier = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
          .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
          .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                          VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+                          VK_ACCESS_HOST_READ_BIT,
       };
       vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                              VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
                               VK_PIPELINE_STAGE_HOST_BIT,
                            0, 1, &barrier, 0, NULL, 0, NULL);
    }
@@ -756,13 +898,19 @@ check_job(const struct tree *t, struct plan *p, uint32_t id, uint32_t j)
 {
    assert(j < p->state->job_count);
    const struct hk_agx3_leaf_job *job = &p->jobs[j];
+   assert(job->child_count >= 1 && job->child_count <= 8);
    const bool leaf = is_cluster(t, id);
-   uint32_t child[8];
-   const uint32_t count = leaf ? model_records(t, id, child, 0)
-                          : binary_collapse(p->flags)
-                             ? model_binary(t, id, 0, child, 0)
-                             : model_greedy(t, id, child);
+   const bool by_area = plan_by_area(t->type, p->flags);
+   uint32_t child[8], count = 0;
+   if (leaf) {
+      count = model_records(t, id, child, 0);
+   } else if (by_area) {
+      planned_children(t, job, id, true, child, &count);
+   } else {
+      count = model_binary(t, id, 0, child, 0);
+   }
    ++p->visited;
+   p->cost += reference_area(t, id);
    assert(job->intermediate_bvh == t->ir && job->output_bvh == IMAGE_ADDRESS);
    assert(job->child_count == count);
    assert(job->node_kind == (!leaf                  ? HK_AGX3_NODE_INNER
@@ -839,6 +987,16 @@ check_plan(struct context *ctx, const struct tree *t, enum planner planner,
    assert(e->resource_id == 7 && e->geometry_type == t->type);
    assert(e->leaf_bound == t->leaves);
 
+   if (plan_by_area(t->type, flags) && t->bounds != BOUNDS_UNDEFINED) {
+      const double best = reference_cost(t);
+      assert(fabs(p.cost - best) <= best * 1e-5 + 1e-6);
+      if (t->bounds == BOUNDS_POINT) {
+         assert(best == 0.0 && p.cost == 0.0);
+         if (t->shape == BALANCED)
+            assert(depth <= util_logbase2_ceil(t->active) / 2 + 1);
+      }
+   }
+
    if (flags & UPDATE) {
       uint32_t *parent = malloc(t->node_bound * sizeof(*parent)), planned = 0;
       assert(parent);
@@ -860,11 +1018,12 @@ check_plan(struct context *ctx, const struct tree *t, enum planner planner,
 }
 
 static void
-check_tree(struct context *ctx, VkGeometryTypeKHR type, enum shape shape,
-           enum opacity opacity, uint32_t leaves, uint32_t active)
+check_tree_ex(struct context *ctx, VkGeometryTypeKHR type, enum shape shape,
+              enum bounds_mode bounds, enum opacity opacity, uint32_t leaves,
+              uint32_t active)
 {
    struct tree t;
-   make_tree(ctx, &t, type, shape, opacity, leaves, active);
+   make_tree_ex(ctx, &t, type, shape, bounds, opacity, leaves, active);
    const uint32_t flags[] = {0, UPDATE, FAST_BUILD, UPDATE | FAST_BUILD};
    for (unsigned f = 0; f < 4; ++f) {
       check_plan(ctx, &t, PLAN, flags[f]);
@@ -877,6 +1036,13 @@ check_tree(struct context *ctx, VkGeometryTypeKHR type, enum shape shape,
       check_plan(ctx, &t, PLAN_PAIRS, 0);
    }
    free_tree(&t);
+}
+
+static void
+check_tree(struct context *ctx, VkGeometryTypeKHR type, enum shape shape,
+           enum opacity opacity, uint32_t leaves, uint32_t active)
+{
+   check_tree_ex(ctx, type, shape, BOUNDS_NORMAL, opacity, leaves, active);
 }
 
 /* A plan that fails encodes nothing, whatever it had queued. */
@@ -893,14 +1059,21 @@ check_failure(struct context *ctx, const struct tree *t, enum planner planner,
    assert(p.envelope->primitive_count == 0);
    assert(p.envelope->opaque_build_word ==
           (error == HK_AGX3_PLAN_EMPTY ? HK_AGX3_PLAN_EMPTY : 0));
+   if (error == HK_AGX3_PLAN_EMPTY && (flags & UPDATE)) {
+      for (uint32_t id = 0; id < t->node_bound; ++id) {
+         assert(p.nodes[id].parent == NONE);
+         assert(p.nodes[id].job == NONE);
+      }
+   }
    ctx->used = mark;
 }
 
 static void
-check_failures(struct context *ctx, enum planner planner, uint32_t flags)
+check_failures(struct context *ctx, VkGeometryTypeKHR type,
+               enum planner planner, uint32_t flags)
 {
    struct tree t;
-   make_tree(ctx, &t, TRIANGLES, RANDOM, OPAQUE, 100, 100);
+   make_tree(ctx, &t, type, RANDOM, OPAQUE, 100, 100);
    const uint32_t root = root_id(&t);
 
    /* No active leaf. */
@@ -923,9 +1096,9 @@ check_failures(struct context *ctx, enum planner planner, uint32_t flags)
    check_failure(ctx, &t, planner, flags, HK_AGX3_PLAN_INDEX);
    write_box(&t, root);
 
-   /* The root drops the larger of its subtrees, whose nodes then have no way
-    * up to it. */
-   if (binary_collapse(flags)) {
+   /* The root drops the larger of its subtrees, leaving a single internal
+    * child and unreachable nodes. Caught by both binary and SAH planners. */
+   {
       const uint32_t *child = t.nodes[root].child;
       const unsigned larger =
          t.nodes[child[0]].records > t.nodes[child[1]].records ? 0 : 1;
@@ -934,26 +1107,26 @@ check_failures(struct context *ctx, enum planner planner, uint32_t flags)
       write_box(&t, root);
    }
 
-   /* Every node has the next one as both of its children. The greedy planner
-    * does not look for a second parent, but must still stop. */
+   /* Every node has the next one as both of its children (DAG / duplicate
+    * parent). Caught by every planner. */
    for (uint32_t i = 0; i < t.internals; ++i) {
       struct node *n = &t.nodes[t.leaves + i];
       n->child[0] = n->child[1] = i ? t.leaves + i - 1 : 0;
       write_box(&t, t.leaves + i);
    }
-   check_failure(ctx, &t, planner, flags,
-                 planner != PLAN_FUSED && !binary_collapse(flags)
-                    ? HK_AGX3_PLAN_ALLOCATION : HK_AGX3_PLAN_SHAPE);
+   check_failure(ctx, &t, planner, flags, HK_AGX3_PLAN_SHAPE);
    free_tree(&t);
 
-   /* Beside the tree, two nodes that are each other's only child. The root
-    * stays the last node. */
-   make_tree(ctx, &t, TRIANGLES, RANDOM, OPAQUE, 100, 50);
+   /* Beside the tree, two internal nodes that each point to the other AND an
+    * inactive leaf (so both pass the 2-child check and form a real cycle).
+    * The root stays the last node. */
+   make_tree(ctx, &t, type, RANDOM, OPAQUE, 100, 50);
    const uint32_t a = root_id(&t), b = a + 1;
    t.nodes[a + 2] = t.nodes[a];
    t.nodes[a].child[0] = b;
+   t.nodes[a].child[1] = 50;
    t.nodes[b].child[0] = a;
-   t.nodes[a].child[1] = t.nodes[b].child[1] = NONE;
+   t.nodes[b].child[1] = 51;
    for (uint32_t i = a; i <= a + 2; ++i)
       write_box(&t, i);
    t.internals += 2;
@@ -1144,6 +1317,712 @@ check_root_bounds(struct context *ctx)
    }
 }
 
+struct spatial_item {
+   uint32_t id;
+   float c[3];
+};
+
+static uint32_t g_sort_axis;
+
+static int
+cmp_spatial_item(const void *pa, const void *pb)
+{
+   const struct spatial_item *a = pa, *b = pb;
+   if (a->c[g_sort_axis] < b->c[g_sort_axis])
+      return -1;
+   if (a->c[g_sort_axis] > b->c[g_sort_axis])
+      return 1;
+   return a->id < b->id ? -1 : a->id > b->id ? 1 : 0;
+}
+
+static uint32_t
+make_spatial_subtree(struct tree *t, struct spatial_item *items, uint32_t count)
+{
+   if (count == 1)
+      return items[0].id;
+   float lo[3] = {INFINITY, INFINITY, INFINITY};
+   float hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+   for (uint32_t i = 0; i < count; ++i) {
+      for (unsigned a = 0; a < 3; ++a) {
+         if (items[i].c[a] < lo[a]) lo[a] = items[i].c[a];
+         if (items[i].c[a] > hi[a]) hi[a] = items[i].c[a];
+      }
+   }
+   uint32_t axis = 0;
+   if (hi[1] - lo[1] > hi[axis] - lo[axis]) axis = 1;
+   if (hi[2] - lo[2] > hi[axis] - lo[axis]) axis = 2;
+   g_sort_axis = axis;
+   qsort(items, count, sizeof(*items), cmp_spatial_item);
+
+   /* Mildly asymmetric spatial split mirrors H-PLOC / LBVH trees so SAH DP
+    * finds strictly better 8-way collapses than fixed 3-level binary collapse. */
+   const uint32_t split = count <= 3 ? count / 2
+                          : (count * (1u + (hash(count ^ items[0].id) % 3u))) / 4u;
+   const uint32_t left = CLAMP(split, 1u, count - 1u);
+   const uint32_t a = make_spatial_subtree(t, items, left);
+   const uint32_t b = make_spatial_subtree(t, items + left, count - left);
+   const uint32_t id = t->leaves + t->numbers[t->internals++];
+   struct node *n = &t->nodes[id];
+   const struct node *l = &t->nodes[a], *r = &t->nodes[b];
+   *n = (struct node){
+      .child = {a, b},
+      .records = l->records + r->records,
+      .opacities = l->opacities | r->opacities,
+   };
+   for (unsigned k = 0; k < 3; ++k) {
+      n->lo[k] = fminf(l->lo[k], r->lo[k]);
+      n->hi[k] = fmaxf(l->hi[k], r->hi[k]);
+   }
+   return id;
+}
+
+static void
+make_spatial_tree(struct context *ctx, struct tree *t, VkGeometryTypeKHR type,
+                  uint32_t count)
+{
+   struct hk_agx3_as_layout layout;
+   assert(count >= 16 && hk_agx3_as_layout_init(count, &layout));
+   *t = (struct tree){
+      .type = type, .shape = RANDOM, .bounds = BOUNDS_NORMAL, .opacity = OPAQUE,
+      .leaves = count, .active = count,
+      .node_bound = layout.node_bound, .slot_bound = layout.slot_bound,
+   };
+   ctx->used = 0;
+   t->nodes = calloc(layout.node_bound, sizeof(*t->nodes));
+   t->numbers = calloc(count, sizeof(*t->numbers));
+   assert(t->nodes && t->numbers);
+   const size_t bytes = node_offset(t, layout.node_bound);
+   t->ir_map = alloc_arena(ctx, bytes, 64, &t->ir);
+   t->header_map = alloc_arena(ctx, sizeof(*t->header_map), 64, &t->header);
+   memset(t->ir_map, 0, bytes);
+   memset(t->header_map, 0, sizeof(*t->header_map));
+   if (type == INSTANCES) {
+      uint32_t *blas = alloc_arena(ctx, 1024, 1024, &t->dummy_blas);
+      memset(blas, 0, 1024);
+      blas[160 / 4] = 1u;
+      blas[176 / 4] = 1u;
+   }
+
+   const uint32_t internals = count - 1;
+   for (uint32_t i = 0; i < internals; ++i)
+      t->numbers[i] = i;
+
+   for (uint32_t i = 0; i < count; ++i) {
+      struct node *n = &t->nodes[i];
+      *n = (struct node){.child = {NONE, NONE}, .records = 1, .opaque = true, .opacities = 1};
+      if (type == TRIANGLES) {
+         const uint32_t q = i / 2;
+         const uint32_t cluster = q % 16;
+         const float cx = 40.0f * (cluster % 4) + (float)(hash(q * 3 + 0) % 24);
+         const float cy = 40.0f * (cluster / 4) + (float)(hash(q * 3 + 1) % 24);
+         const float cz = (float)(hash(q * 3 + 2) % 32);
+         const float sz = (q % 13 == 0) ? 8.0f : 1.5f;
+         const float v[4][3] = {
+            {cx, cy, cz},
+            {cx + sz, cy, cz + 0.5f},
+            {cx, cy + sz, cz - 0.5f},
+            {cx + sz, cy + sz, cz},
+         };
+         const unsigned corners[2][3] = {{0, 1, 2}, {3, 2, 1}};
+         struct vk_ir_triangle_node *ir =
+            (struct vk_ir_triangle_node *)(t->ir_map + node_offset(t, i));
+         for (unsigned k = 0; k < 3; ++k)
+            memcpy(ir->coords[k], v[corners[i & 1][k]], sizeof(ir->coords[k]));
+         ir->triangle_id = i;
+         ir->geometry_id_and_flags = VK_GEOMETRY_OPAQUE;
+         for (unsigned a = 0; a < 3; ++a) {
+            n->lo[a] = fminf(v[corners[i & 1][0]][a],
+                             fminf(v[corners[i & 1][1]][a], v[corners[i & 1][2]][a]));
+            n->hi[a] = fmaxf(v[corners[i & 1][0]][a],
+                             fmaxf(v[corners[i & 1][1]][a], v[corners[i & 1][2]][a]));
+         }
+      } else {
+         /* Clustered city-block boxes with mixed landmark and prop sizes. */
+         const uint32_t blk = i % 16;
+         const float bx = 60.0f * (blk % 4), by = 60.0f * (blk / 4);
+         const float ext = (i % 19 == 0) ? 28.0f : (i % 7 == 0) ? 8.0f : 2.0f;
+         n->lo[0] = bx + (float)(hash(i * 6 + 0) % 40);
+         n->lo[1] = by + (float)(hash(i * 6 + 1) % 40);
+         n->lo[2] = (float)(hash(i * 6 + 2) % 40);
+         n->hi[0] = n->lo[0] + ext * (0.5f + (float)(hash(i * 6 + 3) % 16) / 16.0f);
+         n->hi[1] = n->lo[1] + ext * (0.5f + (float)(hash(i * 6 + 4) % 16) / 16.0f);
+         n->hi[2] = n->lo[2] + ext * (0.5f + (float)(hash(i * 6 + 5) % 16) / 16.0f);
+         if (type == AABBS) {
+            struct vk_ir_aabb_node *ir =
+               (struct vk_ir_aabb_node *)(t->ir_map + node_offset(t, i));
+            ir->primitive_id = i;
+            ir->geometry_id_and_flags = VK_GEOMETRY_OPAQUE;
+         } else {
+            struct vk_ir_instance_node *ir =
+               (struct vk_ir_instance_node *)(t->ir_map + node_offset(t, i));
+            ir->otw_matrix.values[0][0] = 1.0f;
+            ir->otw_matrix.values[1][1] = 1.0f;
+            ir->otw_matrix.values[2][2] = 1.0f;
+            ir->base_ptr = t->dummy_blas;
+            ir->custom_instance_and_mask = (i & 0xffffffu) | (0xffu << 24);
+            ir->instance_id = i;
+         }
+      }
+      struct vk_ir_node *base =
+         (struct vk_ir_node *)(t->ir_map + node_offset(t, i));
+      memcpy(&base->aabb.min, n->lo, sizeof(n->lo));
+      memcpy(&base->aabb.max, n->hi, sizeof(n->hi));
+   }
+
+   /* For triangles, group each quad (2q, 2q+1) as a leaf pair first so
+    * PLAN_PAIRS pairs every quad cleanly. */
+   const uint32_t item_count = type == TRIANGLES ? count / 2 : count;
+   struct spatial_item *items = calloc(item_count, sizeof(*items));
+   assert(items);
+   for (uint32_t i = 0; i < item_count; ++i) {
+      if (type == TRIANGLES) {
+         const uint32_t a = i * 2, b = i * 2 + 1;
+         const uint32_t pid = t->leaves + t->numbers[t->internals++];
+         struct node *pn = &t->nodes[pid];
+         *pn = (struct node){
+            .child = {a, b}, .records = 2, .opacities = 1,
+         };
+         for (unsigned k = 0; k < 3; ++k) {
+            pn->lo[k] = fminf(t->nodes[a].lo[k], t->nodes[b].lo[k]);
+            pn->hi[k] = fmaxf(t->nodes[a].hi[k], t->nodes[b].hi[k]);
+         }
+         items[i].id = pid;
+         for (unsigned k = 0; k < 3; ++k)
+            items[i].c[k] = 0.5f * (pn->lo[k] + pn->hi[k]);
+      } else {
+         items[i].id = i;
+         for (unsigned k = 0; k < 3; ++k)
+            items[i].c[k] = 0.5f * (t->nodes[i].lo[k] + t->nodes[i].hi[k]);
+      }
+   }
+   make_spatial_subtree(t, items, item_count);
+   free(items);
+   assert(t->internals == internals);
+   for (uint32_t i = 0; i < internals; ++i)
+      write_box(t, count + i);
+   t->header_map->active_leaf_count = count;
+   t->header_map->ir_internal_node_count = internals;
+}
+
+static bool
+ray_aabb_hit(const float o[3], const float inv_d[3], float tmin, float tmax,
+             const float lo[3], const float hi[3], float *t_near_out)
+{
+   float t0 = tmin, t1 = tmax;
+   for (unsigned a = 0; a < 3; ++a) {
+      float a0 = (lo[a] - o[a]) * inv_d[a];
+      float a1 = (hi[a] - o[a]) * inv_d[a];
+      if (a0 > a1) { float tmp = a0; a0 = a1; a1 = tmp; }
+      if (a0 > t0) t0 = a0;
+      if (a1 < t1) t1 = a1;
+      if (t0 > t1) return false;
+   }
+   *t_near_out = t0;
+   return true;
+}
+
+static bool
+ray_tri_hit(const float o[3], const float d[3], float tmin, float tmax,
+            const float p0[3], const float p1[3], const float p2[3],
+            float *t_out)
+{
+   const float e1[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+   const float e2[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+   const float h[3] = {
+      d[1] * e2[2] - d[2] * e2[1],
+      d[2] * e2[0] - d[0] * e2[2],
+      d[0] * e2[1] - d[1] * e2[0],
+   };
+   const float det = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+   if (fabsf(det) < 1e-12f)
+      return false;
+   const float inv = 1.0f / det;
+   const float s[3] = {o[0] - p0[0], o[1] - p0[1], o[2] - p0[2]};
+   const float u = inv * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]);
+   if (u < 0.0f || u > 1.0f)
+      return false;
+   const float q[3] = {
+      s[1] * e1[2] - s[2] * e1[1],
+      s[2] * e1[0] - s[0] * e1[2],
+      s[0] * e1[1] - s[1] * e1[0],
+   };
+   const float v = inv * (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]);
+   if (v < 0.0f || u + v > 1.0f)
+      return false;
+   const float t = inv * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
+   if (t < tmin || t > tmax)
+      return false;
+   *t_out = t;
+   return true;
+}
+
+static void
+decode_node_header(const uint64_t *node, uint32_t *kind_out, uint32_t *count_out,
+                   uint32_t *child_slot_out, float base[3], float step[3])
+{
+   const uint32_t w7 = (uint32_t)(node[7] & 0xffffu);
+   if ((w7 & 0xff00u) == 0x1f00u) {
+      *kind_out = HK_AGX3_NODE_INNER;
+      *count_out = (w7 & 0xffu) ? (w7 & 0xffu) : 8u;
+   } else if ((w7 & 0xff00u) == 0x1a00u) {
+      *kind_out = HK_AGX3_NODE_INSTANCES;
+      *count_out = (w7 & 0x3fu) == 0x3fu ? 8u : ((w7 & 0x3fu) >> 3);
+   } else if ((w7 & 0xffc0u) == 0x18c0u) {
+      *kind_out = HK_AGX3_NODE_AABBS;
+      *count_out = (w7 & 0x3fu) == 0x3fu ? 8u : ((w7 & 0x3fu) >> 3);
+   } else if ((w7 & 0x40c0u) == 0x40c0u) {
+      *kind_out = HK_AGX3_NODE_LEAF;
+      *count_out = (w7 & 0x3fu) == 0x3fu ? 8u : ((w7 & 0x3fu) >> 3);
+   } else {
+      fprintf(stderr, "Unexpected native node word7: 0x%04x\n", w7);
+      abort();
+   }
+   assert(*count_out >= 1u && *count_out <= 8u);
+   *child_slot_out =
+      (((uint32_t)(node[5] & 0xffffu)) << 16) | (uint32_t)(node[6] & 0xffffu);
+   const uint32_t exp[3] = {
+      (uint32_t)((node[0] >> 8) & 0xffu),
+      (uint32_t)((node[4] >> 8) & 0xffu),
+      (uint32_t)(node[4] & 0xffu),
+   };
+   for (unsigned a = 0; a < 3; ++a) {
+      const uint32_t bits = (uint32_t)(node[a + 1] & 0xffffu) << 16;
+      memcpy(&base[a], &bits, sizeof(bits));
+      assert(exp[a] >= 1u && exp[a] <= 249u);
+      step[a] = ldexpf(1.0f, (int)exp[a] - 127);
+   }
+}
+
+static void
+decode_child_bounds(uint64_t w, const float base[3], const float step[3],
+                    float lo[3], float hi[3])
+{
+   const uint32_t qlo[3] = {
+      (uint32_t)((w >> 57) & 0x7fu),
+      (uint32_t)((w >> 50) & 0x7fu),
+      (uint32_t)((w >> 43) & 0x7fu),
+   };
+   const uint32_t qhi[3] = {
+      (uint32_t)((w >> 36) & 0x7fu),
+      (uint32_t)((w >> 29) & 0x7fu),
+      (uint32_t)((w >> 22) & 0x7fu),
+   };
+   for (unsigned a = 0; a < 3; ++a) {
+      assert(qlo[a] <= qhi[a] && qhi[a] <= 127u);
+      lo[a] = base[a] + (float)qlo[a] * step[a];
+      hi[a] = base[a] + (float)qhi[a] * step[a];
+   }
+}
+
+static void
+validate_native_subtree(const struct tree *t, const uint8_t *image,
+                        uint32_t end_slot, uint32_t slot, bool *seen,
+                        float sub_lo[3], float sub_hi[3])
+{
+   assert(slot < end_slot);
+   const uint64_t *node = (const uint64_t *)(image + (size_t)slot * 64u);
+   uint32_t kind, count, child_slot;
+   float base[3], step[3];
+   decode_node_header(node, &kind, &count, &child_slot, base, step);
+   for (unsigned a = 0; a < 3; ++a) {
+      sub_lo[a] = INFINITY;
+      sub_hi[a] = -INFINITY;
+   }
+
+   for (uint32_t c = 0; c < count; ++c) {
+      float clo[3], chi[3];
+      decode_child_bounds(node[c], base, step, clo, chi);
+      if (kind == HK_AGX3_NODE_INNER) {
+         float glo[3], ghi[3];
+         validate_native_subtree(t, image, end_slot, child_slot + c, seen,
+                                 glo, ghi);
+         for (unsigned a = 0; a < 3; ++a) {
+            assert(clo[a] <= glo[a] && chi[a] >= ghi[a]);
+            if (glo[a] < sub_lo[a]) sub_lo[a] = glo[a];
+            if (ghi[a] > sub_hi[a]) sub_hi[a] = ghi[a];
+         }
+      } else if (kind == HK_AGX3_NODE_INSTANCES) {
+         assert(t->type == INSTANCES);
+         assert(child_slot + 2u * c + 2u <= end_slot);
+         const uint32_t *rec =
+            (const uint32_t *)(image + (size_t)(child_slot + 2u * c) * 64u);
+         assert(rec[0] == 26u && rec[1] == 1u && rec[3] == 0xffu);
+         const uint32_t id = rec[25];
+         assert(id < t->active && !seen[id]);
+         seen[id] = true;
+         for (unsigned a = 0; a < 3; ++a) {
+            assert(clo[a] <= t->nodes[id].lo[a] && chi[a] >= t->nodes[id].hi[a]);
+            if (t->nodes[id].lo[a] < sub_lo[a]) sub_lo[a] = t->nodes[id].lo[a];
+            if (t->nodes[id].hi[a] > sub_hi[a]) sub_hi[a] = t->nodes[id].hi[a];
+         }
+      } else if (kind == HK_AGX3_NODE_AABBS) {
+         assert(t->type == AABBS);
+         const uint32_t *rec =
+            (const uint32_t *)(image + (size_t)child_slot * 64u +
+                               (size_t)c * HK_AGX3_M5_AABB_RECORD_B);
+         assert(rec[0] == 0x18u);
+         float rlo[3], rhi[3];
+         memcpy(rlo, &rec[1], sizeof(rlo));
+         memcpy(rhi, &rec[4], sizeof(rhi));
+         const uint32_t id = rec[8];
+         assert(id < t->active && !seen[id]);
+         seen[id] = true;
+         for (unsigned a = 0; a < 3; ++a) {
+            assert(rlo[a] == t->nodes[id].lo[a] && rhi[a] == t->nodes[id].hi[a]);
+            assert(clo[a] <= rlo[a] && chi[a] >= rhi[a]);
+            if (rlo[a] < sub_lo[a]) sub_lo[a] = rlo[a];
+            if (rhi[a] > sub_hi[a]) sub_hi[a] = rhi[a];
+         }
+      } else {
+         assert(kind == HK_AGX3_NODE_LEAF && t->type == TRIANGLES);
+         const uint32_t blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
+         assert(child_slot + blocks + c < end_slot);
+         const uint32_t *rec =
+            (const uint32_t *)(image + (size_t)(child_slot + blocks + c) * 64u);
+         assert((rec[0] & 0x40u) != 0u);
+         const uint32_t prim0 = rec[14] & 0x3fffffffu;
+         const uint32_t prim1 = rec[15] & 0x3fffffffu;
+         assert(prim0 < t->active && !seen[prim0]);
+         seen[prim0] = true;
+         for (unsigned a = 0; a < 3; ++a) {
+            assert(clo[a] <= t->nodes[prim0].lo[a] &&
+                   chi[a] >= t->nodes[prim0].hi[a]);
+            if (t->nodes[prim0].lo[a] < sub_lo[a]) sub_lo[a] = t->nodes[prim0].lo[a];
+            if (t->nodes[prim0].hi[a] > sub_hi[a]) sub_hi[a] = t->nodes[prim0].hi[a];
+         }
+         if (prim1 != prim0) {
+            assert(prim1 < t->active && !seen[prim1]);
+            seen[prim1] = true;
+            for (unsigned a = 0; a < 3; ++a) {
+               assert(clo[a] <= t->nodes[prim1].lo[a] &&
+                      chi[a] >= t->nodes[prim1].hi[a]);
+               if (t->nodes[prim1].lo[a] < sub_lo[a]) sub_lo[a] = t->nodes[prim1].lo[a];
+               if (t->nodes[prim1].hi[a] > sub_hi[a]) sub_hi[a] = t->nodes[prim1].hi[a];
+            }
+         }
+      }
+   }
+}
+
+struct ray_hit {
+   uint32_t prim;
+   float t;
+   uint64_t visits;
+};
+
+static struct ray_hit
+trace_native_bvh(const struct tree *t, const uint8_t *image,
+                 const float o[3], const float d[3], float tmax)
+{
+   const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+   struct ray_hit hit = {.prim = NONE, .t = tmax, .visits = 0};
+   uint32_t stack_slot[128];
+   float stack_t[128];
+   uint32_t sp = 1;
+   stack_slot[0] = 0;
+   stack_t[0] = 0.0f;
+
+   while (sp > 0) {
+      --sp;
+      if (stack_t[sp] > hit.t)
+         continue;
+      ++hit.visits;
+      const uint64_t *node =
+         (const uint64_t *)(image + (size_t)stack_slot[sp] * 64u);
+      uint32_t kind, count, child_slot;
+      float base[3], step[3];
+      decode_node_header(node, &kind, &count, &child_slot, base, step);
+
+      if (kind == HK_AGX3_NODE_INNER) {
+         uint32_t h_slots[8];
+         float h_ts[8];
+         uint32_t nh = 0;
+         for (uint32_t c = 0; c < count; ++c) {
+            float clo[3], chi[3], tn;
+            decode_child_bounds(node[c], base, step, clo, chi);
+            if (ray_aabb_hit(o, inv_d, 0.0f, hit.t, clo, chi, &tn)) {
+               h_slots[nh] = child_slot + c;
+               h_ts[nh] = tn;
+               ++nh;
+            }
+         }
+         /* Push farthest first so nearest is popped first. */
+         for (uint32_t i = 0; i < nh; ++i)
+            for (uint32_t j = i + 1; j < nh; ++j)
+               if (h_ts[j] > h_ts[i]) {
+                  float ft = h_ts[i]; h_ts[i] = h_ts[j]; h_ts[j] = ft;
+                  uint32_t fs = h_slots[i]; h_slots[i] = h_slots[j]; h_slots[j] = fs;
+               }
+         for (uint32_t i = 0; i < nh; ++i) {
+            assert(sp < ARRAY_SIZE(stack_slot));
+            stack_slot[sp] = h_slots[i];
+            stack_t[sp] = h_ts[i];
+            ++sp;
+         }
+      } else {
+         for (uint32_t c = 0; c < count; ++c) {
+            float clo[3], chi[3], tn;
+            decode_child_bounds(node[c], base, step, clo, chi);
+            if (!ray_aabb_hit(o, inv_d, 0.0f, hit.t, clo, chi, &tn))
+               continue;
+            if (kind == HK_AGX3_NODE_INSTANCES) {
+               const uint32_t *rec =
+                  (const uint32_t *)(image + (size_t)(child_slot + 2u * c) * 64u);
+               const uint32_t id = rec[25];
+               float th;
+               if (ray_aabb_hit(o, inv_d, 0.0f, hit.t, t->nodes[id].lo,
+                                t->nodes[id].hi, &th) &&
+                   (th < hit.t || (th == hit.t && id < hit.prim))) {
+                  hit.t = th;
+                  hit.prim = id;
+               }
+            } else if (kind == HK_AGX3_NODE_AABBS) {
+               const uint32_t *rec =
+                  (const uint32_t *)(image + (size_t)child_slot * 64u +
+                                     (size_t)c * HK_AGX3_M5_AABB_RECORD_B);
+               float rlo[3], rhi[3], th;
+               memcpy(rlo, &rec[1], sizeof(rlo));
+               memcpy(rhi, &rec[4], sizeof(rhi));
+               const uint32_t id = rec[8];
+               if (ray_aabb_hit(o, inv_d, 0.0f, hit.t, rlo, rhi, &th) &&
+                   (th < hit.t || (th == hit.t && id < hit.prim))) {
+                  hit.t = th;
+                  hit.prim = id;
+               }
+            } else {
+               const uint32_t blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
+               const uint32_t *rec =
+                  (const uint32_t *)(image + (size_t)(child_slot + blocks + c) * 64u);
+               float x[4], y[4], z[4];
+               memcpy(x, &rec[1], sizeof(x));
+               memcpy(y, &rec[5], sizeof(y));
+               memcpy(z, &rec[9], sizeof(z));
+               const float p0[3] = {x[0], y[0], z[0]};
+               const float p1[3] = {x[1], y[1], z[1]};
+               const float p2[3] = {x[2], y[2], z[2]};
+               const float p3[3] = {x[3], y[3], z[3]};
+               const uint32_t prim0 = rec[14] & 0x3fffffffu;
+               const uint32_t prim1 = rec[15] & 0x3fffffffu;
+               float th;
+               if (ray_tri_hit(o, d, 0.0f, hit.t, p0, p1, p2, &th) &&
+                   (th < hit.t || (th == hit.t && prim0 < hit.prim))) {
+                  hit.t = th;
+                  hit.prim = prim0;
+               }
+               if (prim1 != prim0 &&
+                   ray_tri_hit(o, d, 0.0f, hit.t, p2, p1, p3, &th) &&
+                   (th < hit.t || (th == hit.t && prim1 < hit.prim))) {
+                  hit.t = th;
+                  hit.prim = prim1;
+               }
+            }
+         }
+      }
+   }
+   return hit;
+}
+
+static struct ray_hit
+trace_bruteforce(const struct tree *t, const float o[3], const float d[3],
+                 float tmax)
+{
+   const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+   struct ray_hit hit = {.prim = NONE, .t = tmax, .visits = 0};
+   for (uint32_t i = 0; i < t->active; ++i) {
+      float th;
+      if (t->type == TRIANGLES) {
+         const struct vk_ir_triangle_node *ir =
+            (const struct vk_ir_triangle_node *)(t->ir_map + node_offset(t, i));
+         if (ray_tri_hit(o, d, 0.0f, hit.t, ir->coords[0], ir->coords[1],
+                         ir->coords[2], &th) &&
+             (th < hit.t || (th == hit.t && i < hit.prim))) {
+            hit.t = th;
+            hit.prim = i;
+         }
+      } else {
+         if (ray_aabb_hit(o, inv_d, 0.0f, hit.t, t->nodes[i].lo,
+                          t->nodes[i].hi, &th) &&
+             (th < hit.t || (th == hit.t && i < hit.prim))) {
+            hit.t = th;
+            hit.prim = i;
+         }
+      }
+   }
+   return hit;
+}
+
+static uint8_t *
+encode_native_image(struct context *ctx, const struct tree *t,
+                    enum planner planner, uint32_t flags, uint32_t *jobs_out,
+                    uint32_t *end_slot_out)
+{
+   struct hk_agx3_as_layout layout;
+   assert(hk_agx3_as_layout_init(t->leaves, &layout));
+   const size_t img_bytes =
+      layout.as_bytes + (t->type == INSTANCES ? (size_t)t->leaves * 80u : 0u) +
+      LIBAGX_M5_AS_METADATA_BYTES;
+   uint64_t img_gpu = 0;
+   uint8_t *img = alloc_arena(ctx, img_bytes, 1024, &img_gpu);
+   memset(img, 0xee, img_bytes);
+
+   struct plan p = {
+      .planner = planner,
+      .flags = flags,
+      .args = {
+         .intermediate_bvh = t->ir,
+         .header = t->header,
+         .output_bvh = img_gpu,
+         .root_offset = node_offset(t, t->leaves),
+         .leaf_bound = t->leaves,
+         .node_bound = t->node_bound,
+         .slot_bound = t->slot_bound,
+         .resource_id = 7,
+         .geometry_type = t->type,
+         .build_flags = flags,
+         .homogeneous_opacity = 1u,
+      },
+   };
+   const size_t nodes_bytes = t->node_bound * sizeof(*p.nodes);
+   const size_t jobs_bytes = t->node_bound * sizeof(*p.jobs);
+   p.nodes = alloc_arena(ctx, nodes_bytes, 64, &p.args.nodes);
+   p.jobs = alloc_arena(ctx, jobs_bytes, 64, &p.args.jobs);
+   p.envelope = alloc_arena(ctx, sizeof(*p.envelope), 64, &p.args.envelope);
+   p.state = alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &p.args.state);
+   memset(p.nodes, 0xcc, nodes_bytes);
+   memset(p.jobs, 0xdd, jobs_bytes);
+   memset(p.envelope, 0xbb, sizeof(*p.envelope));
+   memset(p.state, 0xaa, HK_AGX3_M5_PLAN_TAIL_B);
+   run(ctx, &p);
+
+   assert(p.state->error == 0u && p.state->job_count > 0u);
+   const uint32_t jobs = p.state->job_count;
+   uint64_t status_gpu = 0, env_status_gpu = 0;
+   uint32_t *status = alloc_arena(ctx, jobs * sizeof(uint32_t), 64, &status_gpu);
+   uint32_t *env_status = alloc_arena(ctx, 64, 64, &env_status_gpu);
+   memset(status, 0xff, jobs * sizeof(uint32_t));
+   *env_status = NONE;
+
+   const struct hk_agx3_leaf_args leaf_push = {
+      .jobs = p.args.jobs,
+      .status = status_gpu,
+      .job_count = jobs,
+      .counts = p.args.state,
+      .leaf_bound = t->leaves,
+   };
+   begin(ctx, planner == PLAN_PAIRS ? ctx->node_pairs : ctx->node);
+   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      sizeof(leaf_push), &leaf_push);
+   vkCmdDispatch(ctx->cmd,
+                 (jobs + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) /
+                    HK_AGX3_NODE_JOBS_PER_GROUP,
+                 1, 1);
+   const VkMemoryBarrier bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+   };
+   vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                           VK_PIPELINE_STAGE_HOST_BIT,
+                        0, 1, &bar, 0, NULL, 0, NULL);
+
+   const struct hk_m5_envelope_args env_push = {
+      .jobs = p.args.envelope,
+      .status = env_status_gpu,
+      .job_count = 1,
+   };
+   vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->envelope);
+   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      sizeof(env_push), &env_push);
+   vkCmdDispatch(ctx->cmd, 1, 1, 1);
+   submit(ctx);
+
+   assert(*env_status == 0u);
+   for (uint32_t j = 0; j < jobs; ++j)
+      assert(status[j] == HK_AGX3_LEAF_SUCCESS);
+   *jobs_out = jobs;
+   *end_slot_out = p.state->next_slot;
+   return img;
+}
+
+static void
+check_end_to_end_native(struct context *ctx, const char *label,
+                        VkGeometryTypeKHR type, enum planner planner,
+                        uint32_t sah_flags, uint32_t count)
+{
+   struct tree t;
+   make_spatial_tree(ctx, &t, type, count);
+   if (planner == PLAN_PAIRS)
+      pair_records(&t, root_id(&t));
+
+   const size_t mark = ctx->used;
+   uint32_t sah_jobs = 0, sah_end = 0, bin_jobs = 0, bin_end = 0;
+   uint8_t *sah_img =
+      encode_native_image(ctx, &t, planner, sah_flags, &sah_jobs, &sah_end);
+   uint8_t *bin_img =
+      encode_native_image(ctx, &t, PLAN, UPDATE, &bin_jobs, &bin_end);
+
+   /* Decode both native GPU BVH8 images, verify 7-bit quantized child bounds
+    * tightly enclose every leaf and every primitive is reached exactly once. */
+   for (unsigned k = 0; k < 2; ++k) {
+      bool *seen = calloc(t.active, sizeof(bool));
+      assert(seen);
+      float slo[3], shi[3];
+      validate_native_subtree(&t, k == 0 ? sah_img : bin_img,
+                              k == 0 ? sah_end : bin_end, 0, seen, slo, shi);
+      for (uint32_t i = 0; i < t.active; ++i)
+         assert(seen[i]);
+      free(seen);
+   }
+
+   /* Trace 2000 rays through both encoded native GPU images and brute force,
+    * verifying 100% hit equivalence and node-visit reduction. */
+   const uint32_t root = root_id(&t);
+   const float *rlo = t.nodes[root].lo, *rhi = t.nodes[root].hi;
+   uint64_t sah_visits = 0, bin_visits = 0, hits = 0;
+   enum { RAYS = 2000 };
+   for (uint32_t r = 0; r < RAYS; ++r) {
+      float o[3], dst[3], d[3];
+      const uint32_t target = hash(r * 17 + 3) % t.active;
+      for (unsigned a = 0; a < 3; ++a) {
+         const float u0 = (float)(hash(r * 11 + a) & 0xffffu) / 65535.0f;
+         const float u1 = (float)(hash(r * 11 + 3 + a) & 0xffffu) / 65535.0f;
+         o[a] = rlo[a] + (rhi[a] - rlo[a]) * (u0 * 1.4f - 0.2f);
+         dst[a] = t.nodes[target].lo[a] +
+                  (t.nodes[target].hi[a] - t.nodes[target].lo[a]) * u1;
+         d[a] = dst[a] - o[a];
+         if (fabsf(d[a]) < 1e-4f)
+            d[a] = d[a] < 0.0f ? -1e-4f : 1e-4f;
+      }
+      const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+      d[0] /= len; d[1] /= len; d[2] /= len;
+
+      const struct ray_hit bf = trace_bruteforce(&t, o, d, 1e9f);
+      const struct ray_hit sah = trace_native_bvh(&t, sah_img, o, d, 1e9f);
+      const struct ray_hit bin = trace_native_bvh(&t, bin_img, o, d, 1e9f);
+      assert((sah.prim == NONE) == (bf.prim == NONE));
+      assert((bin.prim == NONE) == (bf.prim == NONE));
+      if (bf.prim != NONE) {
+         assert(sah.prim == bf.prim || fabsf(sah.t - bf.t) <= 1e-4f);
+         assert(bin.prim == bf.prim || fabsf(bin.t - bf.t) <= 1e-4f);
+         ++hits;
+      }
+      sah_visits += sah.visits;
+      bin_visits += bin.visits;
+   }
+   assert(hits > RAYS / 2);
+   const double pct = 100.0 * ((double)sah_visits - (double)bin_visits) /
+                      (double)bin_visits;
+   printf("  native GPU BVH8 %-20s: bin_jobs=%4u sah_jobs=%4u "
+          "bin_visits=%.2f sah_visits=%.2f (%+.2f%%) hits=%lu/%u\n",
+          label, bin_jobs, sah_jobs, (double)bin_visits / RAYS,
+          (double)sah_visits / RAYS, pct, (unsigned long)hits, RAYS);
+   assert(sah_visits < bin_visits);
+
+   ctx->used = mark;
+   free_tree(&t);
+}
+
 int
 main(void)
 {
@@ -1165,28 +2044,62 @@ main(void)
             for (enum opacity o = UNHINTED; types[g] == TRIANGLES && o <= HINT_WINS; ++o)
                check_tree(&ctx, types[g], shape, o, sizes[s], sizes[s]);
          }
+
+   /* Large BLAS & TLAS coverage: specifically verifying TLAS builds > 4096
+    * instances (10k-36k) without PREFER_FAST_BUILD stay on optimal SAH DP
+    * collapse with instance-cluster splitting. */
    check_tree(&ctx, TRIANGLES, RANDOM, MIXED, 20000, 20000);
    check_tree(&ctx, TRIANGLES, BALANCED, OPAQUE, 5000, 4500);
-   check_tree(&ctx, INSTANCES, RANDOM, OPAQUE, 20000, 19000);
+   check_tree(&ctx, AABBS, RANDOM, OPAQUE, 5000, 4800);
+   check_tree(&ctx, INSTANCES, RANDOM, OPAQUE, 2000, 2000);
    check_tree(&ctx, INSTANCES, BALANCED, OPAQUE, 4097, 4097);
+   check_tree(&ctx, INSTANCES, RANDOM, OPAQUE, 10000, 9500);
+   check_tree(&ctx, INSTANCES, RANDOM, OPAQUE, 20000, 19000);
+   check_tree(&ctx, INSTANCES, RANDOM, OPAQUE, 36000, 36000);
 
-   check_failures(&ctx, PLAN_PAIRS, 0);
-   for (unsigned f = 0; f < 2; ++f) {
-      const enum planner planner = f ? PLAN_FUSED : PLAN;
-      check_failures(&ctx, planner, 0);
-      check_failures(&ctx, planner, UPDATE);
-      check_failures(&ctx, planner, FAST_BUILD);
+   /* Degenerate bounds (zero-area points and INF/NaN) across fused and
+    * multi-phase builds, triangles (paired/unpaired) and instances. */
+   const uint32_t degen_sizes[] = {300, 1500};
+   for (unsigned i = 0; i < ARRAY_SIZE(degen_sizes); ++i) {
+      for (enum shape shape = BALANCED; shape <= SKEWED; ++shape) {
+         check_tree_ex(&ctx, TRIANGLES, shape, BOUNDS_POINT, OPAQUE,
+                       degen_sizes[i], degen_sizes[i]);
+         check_tree_ex(&ctx, INSTANCES, shape, BOUNDS_POINT, OPAQUE,
+                       degen_sizes[i], degen_sizes[i]);
+         check_tree_ex(&ctx, TRIANGLES, shape, BOUNDS_UNDEFINED, OPAQUE,
+                       degen_sizes[i], degen_sizes[i]);
+         check_tree_ex(&ctx, INSTANCES, shape, BOUNDS_UNDEFINED, OPAQUE,
+                       degen_sizes[i], degen_sizes[i]);
+      }
+   }
+
+   /* Malformed tree rejection across all planner variants and both BLAS & TLAS. */
+   check_failures(&ctx, TRIANGLES, PLAN_PAIRS, 0);
+   for (unsigned g = 0; g < 2; ++g) {
+      const VkGeometryTypeKHR type = g ? INSTANCES : TRIANGLES;
+      for (unsigned f = 0; f < 2; ++f) {
+         const enum planner planner = f ? PLAN_FUSED : PLAN;
+         check_failures(&ctx, type, planner, 0);
+         check_failures(&ctx, type, planner, UPDATE);
+         check_failures(&ctx, type, planner, FAST_BUILD);
+      }
    }
 
    check_envelope(&ctx, TRIANGLES, 0);
    check_envelope(&ctx, TRIANGLES, 9);
    check_envelope(&ctx, AABBS, 9);
    check_envelope(&ctx, INSTANCES, 9);
-   if (ctx.can_encode)
+   if (ctx.can_encode) {
       check_root_bounds(&ctx);
-   else
+      check_end_to_end_native(&ctx, "TLAS 2k", INSTANCES, PLAN, 0, 2000);
+      check_end_to_end_native(&ctx, "BLAS 1k tris", TRIANGLES, PLAN, 0, 1024);
+      check_end_to_end_native(&ctx, "BLAS 1k pairs", TRIANGLES, PLAN_PAIRS,
+                              0, 1024);
+      check_end_to_end_native(&ctx, "BLAS 512 AABBs", AABBS, PLAN, 0, 512);
+   } else {
       printf("Skipping node encoding: no subgroup of eight lanes with "
              "clustered and shuffle operations\n");
+   }
 
    printf("hk_agx3c_build: all plans and images match the model\n");
    fini(&ctx);

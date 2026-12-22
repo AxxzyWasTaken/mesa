@@ -801,10 +801,38 @@ struct hk_m5_envelope_args {
 struct hk_agx3_plan_node {
    uint32_t parent;
    uint32_t leaf_count; /* saturated at nine */
-   /* Between phases 0 and 2 the multi-phase GEN1 planner keeps an internal
-    * node's child links in these two words (see agx3_plan.comp). */
+   /* Between phases 0 and 2 the multi-phase planner keeps an internal node's
+    * child links in these two words (see agx3_plan.comp /
+    * agx3c_legacy_plan.comp). */
    uint32_t depth;
    uint32_t job;
+};
+
+/* A plan by area chooses the binary nodes that become native inner nodes by
+ * surface area. An update refits the tree level by level and so needs whole
+ * levels of three; and any build that prefers fast build keeps binary collapse
+ * so per-frame rebuilds do not pay the extra planner cost. */
+#define HK_AGX3_PLAN_BUILD_ALLOW_UPDATE      1u
+#define HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD 8u
+#define HK_AGX3_PLAN_BY_AREA(build_flags, geometry_type)                        \
+   (((build_flags) & (HK_AGX3_PLAN_BUILD_ALLOW_UPDATE |                         \
+                      HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD)) == 0u)
+
+/* The phase of a plan by area between phases 1 and 2, over the internal
+ * nodes. */
+#define HK_AGX3_PLAN_COLLAPSE 5u
+
+/* How a subtree of a plan by area is covered with at most 1..8 native nodes.
+ * It lies at the subtree's plan index in the jobs: phase 2 still reads the
+ * first 16 bytes, while it writes only the words of new jobs after those. */
+struct hk_agx3_plan_forest {
+   /* Of the budgets of the two children, a nibble for each budget. */
+   uint32_t first_budgets;
+   uint32_t second_budgets;
+   uint32_t first; /* plan index of the first child; flag */
+   uint32_t parent; /* plan index; flag */
+   uint32_t height[4]; /* native levels by budget, 16 bits each */
+   float cost[8];
 };
 
 struct hk_agx3_plan_state {
@@ -833,6 +861,7 @@ struct hk_agx3_plan_state {
 
 #ifdef VULKAN
 TYPE(hk_agx3_plan_node, 4);
+TYPE(hk_agx3_plan_forest, 4);
 TYPE(hk_agx3_plan_state, 4);
 #endif
 
