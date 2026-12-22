@@ -29,7 +29,8 @@
  * extracts and conversions issue at a fraction of the rate of bitwise ops
  * and FP adds: in a throughput loop, 4-bit fields unpack 1.8x faster this
  * way (bitfield extract, u2f32, fadd -8 as in llama.cpp's Q4_0), 1.6x
- * without the fadd, and masked fields that need no shift 1.25x. Other
+ * without the fadd, and masked fields that need no shift 1.25x. On G16G and
+ * G15G, whole bytes gain or lose by position, see keep_byte(). Other
  * generations are unmeasured. The rewrite issues up to one instruction more
  * per field, which is a loss where extracts and conversions run at full rate.
  */
@@ -166,6 +167,147 @@ only_constant_add(nir_def *def, unsigned *src)
    return nir_scalar_is_const(c) ? add : NULL;
 }
 
+/*
+ * Which byte of *word the unsigned value v is, or -1. Shaders reach the bytes
+ * of a word in many ways, so follow v through shifts, masks, extracts and size
+ * changes to the word that all of them read.
+ */
+static int
+match_byte(nir_scalar v, nir_scalar *word)
+{
+   /* The value is this field of v, zero-extended. */
+   unsigned bit = 0, width = v.def->bit_size;
+
+   for (;;) {
+      v = nir_scalar_chase_movs(v);
+      if (!nir_scalar_is_alu(v) ||
+          nir_op_infos[nir_scalar_alu_op(v)].input_sizes[0] != 0)
+         break;
+
+      const nir_op op = nir_scalar_alu_op(v);
+      unsigned first = 0, size = v.def->bit_size;
+      nir_scalar x = nir_scalar_chase_alu_src(v, 0);
+
+      switch (op) {
+      case nir_op_u2u8:
+      case nir_op_u2u16:
+      case nir_op_u2u32:
+         size = MIN2(size, x.def->bit_size);
+         break;
+      case nir_op_i2i8:
+      case nir_op_i2i16:
+      case nir_op_i2i32:
+         /* Below the copies of the sign bit */
+         if (bit + width > x.def->bit_size)
+            goto done;
+         break;
+      case nir_op_pack_32_2x16_split:
+         if (bit < 16 && bit + width > 16)
+            goto done;
+         if (bit >= 16) {
+            x = nir_scalar_chase_alu_src(v, 1);
+            bit -= 16;
+         }
+         size = 16;
+         break;
+      case nir_op_unpack_32_2x16_split_x:
+         break;
+      case nir_op_unpack_32_2x16_split_y:
+         first = 16;
+         break;
+      case nir_op_iand:
+      case nir_op_ushr:
+      case nir_op_ubfe:
+      case nir_op_ubitfield_extract:
+      case nir_op_extract_u8:
+      case nir_op_extract_u16: {
+         nir_scalar c = nir_scalar_chase_alu_src(v, 1);
+         if (op == nir_op_iand && nir_scalar_is_const(x))
+            SWAP(x, c);
+         if (!nir_scalar_is_const(c))
+            goto done;
+
+         const uint64_t k = nir_scalar_as_uint(c);
+         if (op == nir_op_iand) {
+            /* Only a mask that keeps the low bits of the field */
+            const uint64_t mask = (k >> bit) & BITFIELD64_MASK(width);
+            if (!mask || (mask & (mask + 1)))
+               goto done;
+            size = bit + util_last_bit64(mask);
+         } else if (op == nir_op_ushr) {
+            first = k & (size - 1);
+            size -= first;
+         } else if (op == nir_op_extract_u8 || op == nir_op_extract_u16) {
+            size = op == nir_op_extract_u8 ? 8 : 16;
+            first = k * size;
+         } else {
+            nir_scalar w = nir_scalar_chase_alu_src(v, 2);
+            if (!nir_scalar_is_const(w) || k >= 32 ||
+                nir_scalar_as_uint(w) > 32 - k)
+               goto done;
+            first = k;
+            size = nir_scalar_as_uint(w);
+         }
+         break;
+      }
+      default:
+         goto done;
+      }
+
+      if (bit >= size)
+         return -1;
+      width = MIN2(width, size - bit);
+      bit += first;
+      v = x;
+   }
+
+done:
+   *word = v;
+   return width == 8 && bit % 8 == 0 ? bit / 8 : -1;
+}
+
+static int
+match_byte_to_float(nir_instr *instr, nir_scalar *word)
+{
+   if (instr->type != nir_instr_type_alu)
+      return -1;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_u2f32 || alu->def.num_components != 1)
+      return -1;
+
+   return match_byte(
+      nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]), word);
+}
+
+static uint64_t
+word_key(nir_scalar word)
+{
+   /* Zero is not a valid key. */
+   return ((uint64_t)word.def->index + 1) * NIR_MAX_VEC_COMPONENTS + word.comp;
+}
+
+/* Collect the bytes of each word that are converted, as a mask. */
+static struct hash_table_u64 *
+gather_converted_bytes(nir_function_impl *impl)
+{
+   struct hash_table_u64 *bytes = _mesa_hash_table_u64_create(NULL);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_scalar word;
+         const int byte = match_byte_to_float(instr, &word);
+         if (byte < 0)
+            continue;
+
+         const uint64_t key = word_key(word);
+         uintptr_t mask = (uintptr_t)_mesa_hash_table_u64_search(bytes, key);
+         mask |= BITFIELD_BIT(byte);
+         _mesa_hash_table_u64_insert(bytes, key, (void *)mask);
+      }
+   }
+   return bytes;
+}
+
 /* a - b, if that is a float (or zero) that no denorm flush changes */
 static bool
 exact_sub(double a, double b, float *out)
@@ -250,8 +392,56 @@ fold_bias_into_mul(nir_builder *b, nir_src *use, nir_def *v, nir_def *biased,
 
 struct bitfield_u2f_ctx {
    struct hash_table *ranges;
-   bool keep_u8_bytes;
+   struct hash_table_u64 *bytes; /* for AGX_KEEP_U8_CHEAP */
+   enum agx_keep_u8 keep_u8;
 };
+
+/* Whether a float-to-integer conversion makes this value. */
+static bool
+is_float_to_int(nir_scalar s)
+{
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   return op == nir_op_f2i32 || op == nir_op_f2u32;
+}
+
+/*
+ * Whether converting a byte directly is faster on AGX3B, where extracts and
+ * conversions are slow and and/or/fadd are fast. Time of the lowered form
+ * against the conversion, in compute loops on G15G and G16G:
+ *
+ *    both bytes of a half      +31%   they share one normflt
+ *    byte 2                    +19%   bit 23 is not in the mantissa, so the
+ *                                     lowered form needs an extract
+ *    byte 1 alone              -17%   the conversion needs an extract
+ *    byte 0 alone              +10%
+ *       plus a constant         -3%   the fadd takes the bias
+ *       of a converted float   -22%   no conversion waits for another
+ *
+ * Byte 3 is never lowered.
+ */
+static bool
+keep_byte(struct bitfield_u2f_ctx *ctx, nir_instr *instr, bool folds_into_add)
+{
+   nir_scalar word;
+   const int byte = match_byte_to_float(instr, &word);
+   if (byte < 0)
+      return false;
+
+   const uintptr_t converted =
+      (uintptr_t)_mesa_hash_table_u64_search(ctx->bytes, word_key(word));
+   if (converted & BITFIELD_BIT(byte ^ 1))
+      return true;
+
+   /* A 16-bit value has to be widened first, which costs more than the add
+    * saves. */
+   if (word.def->bit_size == 16)
+      folds_into_add = false;
+
+   return byte == 2 || (byte == 0 && !folds_into_add && !is_float_to_int(word));
+}
 
 static bool
 lower(nir_builder *b, nir_instr *instr, void *data)
@@ -277,7 +467,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
     * mask/or/fadd mantissa sequence starves that path and adds instructions
     * and constant-register pressure; keep them intact while still lowering
     * sub-byte (e.g. Q4 nibble) and non-byte-aligned fields. */
-   if (ctx->keep_u8_bytes && f.native_u8_byte)
+   if (ctx->keep_u8 == AGX_KEEP_U8_ALL && f.native_u8_byte)
       return false;
 
    const float bias = (float)(1u << (23 - f.shift));
@@ -290,6 +480,10 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       if (!exact_sub(nir_scalar_as_float(c), bias, &folded))
          add = NULL;
    }
+
+   if (ctx->keep_u8 == AGX_KEEP_U8_CHEAP && f.native_u8_byte &&
+       keep_byte(ctx, instr, add != NULL))
+      return false;
 
    b->cursor = nir_before_instr(&alu->instr);
    nir_def *x = nir_mov_scalar(b, f.x);
@@ -328,7 +522,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
 }
 
 bool
-agx_nir_lower_bitfield_u2f(nir_shader *shader, bool keep_u8_bytes)
+agx_nir_lower_bitfield_u2f(nir_shader *shader, enum agx_keep_u8 keep_u8)
 {
    /* nir_unsigned_upper_bound() caches by SSA index, which every
     * implementation numbers from zero, so each gets a table of its own.
@@ -337,12 +531,18 @@ agx_nir_lower_bitfield_u2f(nir_shader *shader, bool keep_u8_bytes)
    nir_foreach_function_impl(impl, shader) {
       struct bitfield_u2f_ctx ctx = {
          .ranges = NULL,
-         .keep_u8_bytes = keep_u8_bytes,
+         .keep_u8 = keep_u8,
       };
+      if (keep_u8 == AGX_KEEP_U8_CHEAP) {
+         nir_index_ssa_defs(impl);
+         ctx.bytes = gather_converted_bytes(impl);
+      }
       progress |= nir_function_instructions_pass(
          impl, lower, nir_metadata_control_flow, &ctx);
       if (ctx.ranges)
          _mesa_hash_table_destroy(ctx.ranges, NULL);
+      if (ctx.bytes)
+         _mesa_hash_table_u64_destroy(ctx.bytes);
    }
    return progress;
 }

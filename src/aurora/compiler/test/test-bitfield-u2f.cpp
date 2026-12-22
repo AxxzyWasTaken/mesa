@@ -98,7 +98,8 @@ check(const u2f_case &c, unsigned input_bits)
                                                   &agx_nir_options, "%s", c.name);
    nir_def *input = agx_test_load_preamble(&b, 1, input_bits, 0);
    nir_def *keep = nir_mov(&b, c.build(&b, input));
-   EXPECT_EQ(agx_nir_lower_bitfield_u2f(b.shader, false), c.lowered) << c.name;
+   EXPECT_EQ(agx_nir_lower_bitfield_u2f(b.shader, AGX_KEEP_U8_NONE), c.lowered)
+      << c.name;
    if (c.lowered) {
       EXPECT_EQ(count(b.shader, nir_op_u2f32), 0u) << c.name;
    }
@@ -236,7 +237,8 @@ TEST(BitfieldU2F, OnlyWellDefinedFields)
       nir_mov(&b, nir_u2f32(&b, nir_ubitfield_extract(&b, x,
                                                       nir_imm_int(&b, c.offset),
                                                       nir_imm_int(&b, c.width))));
-      EXPECT_EQ(agx_nir_lower_bitfield_u2f(b.shader, false), c.lowered)
+      EXPECT_EQ(agx_nir_lower_bitfield_u2f(b.shader, AGX_KEEP_U8_NONE),
+                c.lowered)
          << "offset " << c.offset << " width " << c.width;
       nir_validate_shader(b.shader, "ubfe");
       ralloc_free(b.shader);
@@ -262,7 +264,7 @@ TEST(BitfieldU2F, RangesStayInTheirImplementation)
    nir_store_preamble(&p, nir_u2f32(&p, nir_ushr_imm(&p, unbounded, 4)), .base = 0);
    ASSERT_EQ(bounded->index, unbounded->index);
 
-   EXPECT_TRUE(agx_nir_lower_bitfield_u2f(b.shader, false));
+   EXPECT_TRUE(agx_nir_lower_bitfield_u2f(b.shader, AGX_KEEP_U8_NONE));
    EXPECT_EQ(count(nir_shader_get_entrypoint(b.shader), nir_op_u2f32), 0u);
    EXPECT_EQ(count(preamble, nir_op_u2f32), 1u);
    nir_validate_shader(b.shader, "two");
@@ -378,24 +380,26 @@ TEST(BitfieldU2F, KeepU8BytesForNativeByteConvert)
        true},
    };
    for (const auto &c : cases) {
-      /* Without keep_u8_bytes, every case lowers cleanly. */
+      /* With AGX_KEEP_U8_NONE, every case lowers cleanly. */
       {
          nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                         &agx_nir_options, "%s", c.name);
          nir_def *x = agx_test_load_preamble(&b, 1, c.input_bits, 0);
          nir_mov(&b, c.build(&b, x));
-         EXPECT_TRUE(agx_nir_lower_bitfield_u2f(b.shader, false)) << c.name;
+         EXPECT_TRUE(agx_nir_lower_bitfield_u2f(b.shader, AGX_KEEP_U8_NONE))
+            << c.name;
          EXPECT_EQ(count(b.shader, nir_op_u2f32), 0u) << c.name;
          nir_validate_shader(b.shader, c.name);
          ralloc_free(b.shader);
       }
-      /* With keep_u8_bytes, native byte extracts survive intact. */
+      /* With AGX_KEEP_U8_ALL, native byte extracts survive intact. */
       {
          nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                         &agx_nir_options, "%s", c.name);
          nir_def *x = agx_test_load_preamble(&b, 1, c.input_bits, 0);
          nir_mov(&b, c.build(&b, x));
-         EXPECT_EQ(agx_nir_lower_bitfield_u2f(b.shader, true), c.lowered_with_keep)
+         EXPECT_EQ(agx_nir_lower_bitfield_u2f(b.shader, AGX_KEEP_U8_ALL),
+                   c.lowered_with_keep)
             << c.name;
          EXPECT_EQ(count(b.shader, nir_op_u2f32), c.lowered_with_keep ? 0u : 1u)
             << c.name;
@@ -502,6 +506,163 @@ TEST(BitfieldU2F, BoundedUnsignedLayer)
    }
 }
 
+/* The ways a shader reaches byte i of a word */
+static nir_def *
+byte_of(nir_builder *b, nir_def *x, unsigned i, unsigned form)
+{
+   if (form == 0)
+      return nir_ubitfield_extract_imm(b, x, 8 * i, 8);
+   if (i == 3)
+      return nir_ushr_imm(b, x, 24);
+   if (form == 1)
+      return nir_iand_imm(b, nir_ushr_imm(b, x, 8 * i), 0xff);
+   nir_def *half = nir_extract_u16(b, x, nir_imm_int(b, i / 2));
+   return i & 1 ? nir_ubfe_imm(b, x, 8 * i, 8) : nir_iand_imm(b, half, 0xff);
+}
+
+/* AGX3B keeps byte 2 and both bytes of a half. It lowers a lone byte 1, and a
+ * lone byte 0 if a constant is added or the word was a float. Every set of
+ * bytes, in every form. */
+TEST(BitfieldU2F, KeepCheapBytes)
+{
+   for (unsigned form = 0; form < 3; ++form) {
+      for (unsigned set = 0; set < 64; ++set) {
+         SCOPED_TRACE(testing::Message() << "form " << form << " set " << set);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "cheap bytes");
+         nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+         /* The same bytes of another word don't count as neighbours. */
+         nir_def *other = agx_test_load_preamble(&b, 1, 32, 2);
+         const bool from_float = set & 32;
+         if (from_float) {
+            x = nir_f2i32(&b, x);
+            other = nir_f2u32(&b, other);
+         }
+         const bool add = set & 16;
+         unsigned kept = 0;
+         for (unsigned i = 0; i < 4; ++i) {
+            const bool in_x = set & (1u << i);
+            const bool neighbour_in_x = set & (1u << (i ^ 1));
+            nir_def *f = nir_u2f32(&b, byte_of(&b, in_x ? x : other, i, form));
+            nir_mov(&b, add ? nir_fadd_imm(&b, f, 0.5) : f);
+            kept += i >= 2 || in_x == neighbour_in_x ||
+                    (i == 0 && !add && !from_float);
+         }
+         agx_nir_lower_bitfield_u2f(b.shader, AGX_KEEP_U8_CHEAP);
+         EXPECT_EQ(count(b.shader, nir_op_u2f32), kept);
+         nir_validate_shader(b.shader, "cheap bytes");
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+enum byte_source {
+   WORD,
+   CONVERTED_FLOAT,
+   WIDENED_HALF,
+   UNPACKED_HALF,
+   SIGNED_HALF,
+   EXTRACTED_FIELD,
+   PACKED_HALVES,
+};
+
+/* Conversions in an AGX3B program that converts this set of bytes */
+static void
+count_agx3b_conversions(unsigned set, float add, enum byte_source source,
+                        unsigned *int2flt, unsigned *normflt)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "bytes");
+   nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+   const bool half = source == WIDENED_HALF || source == SIGNED_HALF ||
+                     source == PACKED_HALVES;
+   nir_def *q = nir_load_global(&b, 1, half ? 16 : 32, addr);
+   if (source == CONVERTED_FLOAT)
+      q = nir_f2i32(&b, q);
+   else if (source == WIDENED_HALF)
+      q = nir_u2u32(&b, q);
+   else if (source == SIGNED_HALF)
+      q = nir_i2i32(&b, q);
+   else if (source == EXTRACTED_FIELD)
+      q = nir_ubitfield_extract_imm(&b, q, 8, 16);
+   else if (source == PACKED_HALVES)
+      q = nir_pack_32_2x16_split(&b, q, nir_iadd_imm(&b, q, 1));
+   for (unsigned i = 0; i < 4; ++i) {
+      if (!(set & (1u << i)))
+         continue;
+      nir_def *byte =
+         source < WIDENED_HALF ? nir_ubitfield_extract_imm(&b, q, 8 * i, 8)
+         : i == 0              ? nir_iand_imm(&b, q, 0xff)
+         : source == WIDENED_HALF
+            ? nir_ushr_imm(&b, q, 8)
+            : nir_ushr_imm(&b, nir_unpack_32_2x16_split_x(&b, q), 8);
+      nir_def *f = nir_u2f32(&b, byte);
+      if (add)
+         f = nir_fadd_imm(&b, f, add);
+      nir_store_global(&b, f, nir_iadd_imm(&b, addr, 16 + 4 * i),
+                       .align_mul = 4);
+   }
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+   agx_preprocess_nir(b.shader);
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+   *int2flt = *normflt = 0;
+   for (size_t off = 0; off < part.info.main_size;) {
+      const char *display = nullptr;
+      signed len =
+         agx3b_instr_length(code + off, part.info.main_size - off, &display);
+      ASSERT_GT(len, 0) << "at offset " << off;
+      *int2flt += display && strncmp(display, "int2flt", 7) == 0;
+      *normflt += display && strncmp(display, "normflt", 7) == 0;
+      off += (size_t)len;
+   }
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(BitfieldU2F, AGX3BConvertsOnlyCheapBytes)
+{
+   const struct {
+      unsigned set;
+      float add;
+      enum byte_source source;
+      unsigned int2flt, normflt;
+   } cases[] = {
+      {0x1, 0.0f, WORD, 1, 0},         /* alone */
+      {0x1, 0.5f, WORD, 0, 0},         /* the add takes the bias */
+      {0x1, 0.5f, WIDENED_HALF, 1, 0}, /* widening it costs more */
+      {0x1, 0.5f, SIGNED_HALF, 1, 0},
+      {0x1, 0.5f, PACKED_HALVES, 1, 0},
+      {0x1, 0.0f, EXTRACTED_FIELD, 0, 0}, /* byte 1, extracted either way */
+      {0x1, 0.0f, CONVERTED_FLOAT, 0, 0}, /* a second conversion would wait */
+      {0x2, 0.0f, WORD, 0, 0},
+      {0x4, 0.0f, WORD, 1, 0},
+      {0x5, 0.0f, WORD, 2, 0}, /* two halves */
+      {0x3, 0.0f, WORD, 0, 1}, /* pairs */
+      {0xf, 0.0f, WORD, 0, 2},
+      {0x3, 0.0f, WIDENED_HALF, 0,
+       1}, /* a pair, one byte read before widening */
+      {0x3, 0.0f, UNPACKED_HALF, 0,
+       1}, /* a pair, one byte read from the word */
+   };
+   for (const auto &c : cases) {
+      SCOPED_TRACE(testing::Message() << "bytes " << c.set << " add " << c.add
+                                      << " source " << c.source);
+      unsigned int2flt = ~0u, normflt = ~0u;
+      count_agx3b_conversions(c.set, c.add, c.source, &int2flt, &normflt);
+      EXPECT_EQ(int2flt, c.int2flt);
+      EXPECT_EQ(normflt, c.normflt);
+   }
+}
+
 /* A field converted, scaled and offset in a loop, as in a color conversion. The
  * loop pass must not distribute the bias when that rounds. */
 TEST(BitfieldU2F, LoopReassociationStaysExact)
@@ -554,7 +715,7 @@ TEST(BitfieldU2F, LoopReassociationStaysExact)
       nir_pop_loop(&b, loop);
       nir_validate_shader(b.shader, "before");
 
-      EXPECT_TRUE(agx_nir_lower_bitfield_u2f(b.shader, false));
+      EXPECT_TRUE(agx_nir_lower_bitfield_u2f(b.shader, AGX_KEEP_U8_NONE));
       agx_nir_reassociate_loop_invariant_fma(b.shader);
       nir_opt_dce(b.shader);
       nir_validate_shader(b.shader, "after");
@@ -588,7 +749,7 @@ TEST(BitfieldU2F, NoOpAndHighShiftLazyRangeTable)
       nir_mov(&b, res);
 
       nir_metadata_invalidate(b.shader);
-      EXPECT_FALSE(agx_nir_lower_bitfield_u2f(b.shader, false));
+      EXPECT_FALSE(agx_nir_lower_bitfield_u2f(b.shader, AGX_KEEP_U8_NONE));
       EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
       nir_validate_shader(b.shader, "bitfield_u2f noop");
       ralloc_free(b.shader);
