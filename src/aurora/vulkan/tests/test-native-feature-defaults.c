@@ -40,7 +40,9 @@ test_zls_depth_only(void)
       {AGX_CHIP_G16G, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
       {AGX_CHIP_G17P, 0, true},
       {AGX_CHIP_G17S, 0, true},
-      {AGX_CHIP_G18G, 0, true},
+      {AGX_CHIP_G18G, 0, false},
+      {AGX_CHIP_G18G, DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES, false},
+      {AGX_CHIP_G18G, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
    };
    static const struct {
       bool eligible, no_depth, stencil, color, writes_memory;

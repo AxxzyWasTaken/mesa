@@ -2476,15 +2476,9 @@ agx_apply_zls_depth_only(const struct agx_device *dev,
    /* Match Borealis hk_apply_zls_depth_only(): set ZLS_CONTROL bit 0 on
     * single-sample depth-only passes with no colour or stencil attachments
     * (tib=0B) and no graphics shader memory writes. */
-   if (!agx_chip_zls_depth_only(dev->chip) ||
+   if (!agx_has_zls_depth_only(dev) ||
        tib->nr_samples != 1 || !c->depth.base || c->stencil.base ||
        batch->m5_shader_writes || agx_render_has_color_attachments(fb, tib))
-      return;
-
-   /* Older Classic-submission (G15/G16) kernels reject bit 0 even for eligible
-    * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
-   if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
-       !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
       return;
 
    agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);

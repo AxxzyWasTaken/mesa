@@ -364,8 +364,11 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
     * and 96 KiB (48 B/sample) layered 2x/4x MSAA tiles with scaled
     * isp_sample_ctrl. */
    if (info.hal_generation >= 400) {
+      /* The Aurora ring checks ZLS bit 0 only on Classic. HAL400 accepts
+       * depth-only passes even without DRM_AURORA_FEAT_ZLS_DEPTH_ONLY. */
       f |= DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS |
-           DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE;
+           DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE |
+           DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
       if (info.max_tile_buffer_bytes >= 131072) {
          f |= DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES |
               DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B;

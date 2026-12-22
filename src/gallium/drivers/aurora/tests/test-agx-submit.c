@@ -3273,12 +3273,12 @@ run_zls_depth_only_checks(struct pipe_screen *screen)
       CHECK(!!(coalesced_log[0].render_zls_ctrl[0] & 1ull) == chip_eligible);
    }
 
-   /* 2. Negative: missing DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY clears bit 0 on gated AGX3B. */
+   /* 2. Without the feature, only the existing G17 paths keep bit 0. */
    dev->params.features = saved_features & ~DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
-   {
+   for (unsigned i = 0; i < ARRAY_SIZE(depths); ++i) {
       struct pipe_framebuffer_state fb = {
          .width = 64, .height = 64, .layers = 1, .nr_cbufs = 0,
-         .zsbuf = {.texture = z32, .format = z32->format},
+         .zsbuf = {.texture = depths[i], .format = depths[i]->format},
       };
       pctx->set_framebuffer_state(pctx, &fb);
       coalesced_calls = 0;
@@ -3287,7 +3287,7 @@ run_zls_depth_only_checks(struct pipe_screen *screen)
       pctx->flush(pctx, NULL, 0);
       CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
       const bool expect_without_feat =
-         chip_eligible &&
+         chip_eligible && !agx_chip_is_agx3d(dev->chip) &&
          agx_chip_submission_model(dev->chip) != AGX_SUBMISSION_MODEL_CLASSIC;
       CHECK(!!(coalesced_log[0].render_zls_ctrl[0] & 1ull) == expect_without_feat);
    }

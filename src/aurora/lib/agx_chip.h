@@ -2303,8 +2303,8 @@ agx_chip_has_fragment_shader_barycentric(enum agx_chip chip)
 
 /* Single-sample depth-only render passes (no colour or stencil attachments, no
  * shader memory writes) may set ZLS_CONTROL bit 0 (zls.unknown_0 = true) on
- * AGX3 path chips (G15/G16/G17/G18). Classic-submission chips (G15G/S/C and
- * G16G) additionally require DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY at submit time. */
+ * AGX3 path chips (G15/G16/G17/G18). Check agx_has_zls_depth_only() for
+ * backend support at submit time. */
 static inline bool
 agx_chip_zls_depth_only(enum agx_chip chip)
 {

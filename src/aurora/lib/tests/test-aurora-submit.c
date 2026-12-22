@@ -3376,7 +3376,8 @@ test_g18_hal400_features(void)
       assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
              sizeof(params));
       const uint64_t base_bits = DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS |
-                                 DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE;
+                                 DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE |
+                                 DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
       const uint64_t wide_bits = DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES |
                                  DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B;
       assert((params.features & base_bits) ==
