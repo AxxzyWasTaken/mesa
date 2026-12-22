@@ -484,6 +484,54 @@ conservative_unclipped(nir_shader *s, const float xyw[3][3], unsigned first)
    return pixels;
 }
 
+/* A flat read gets the value of one vertex in the whole triangle, for a clip
+ * distance (issue #3665) as for a cull distance. It changes neither the pixels
+ * nor the other slot, which can be read smooth. */
+static void
+test_conservative_flat_distance_read(void)
+{
+   nir_shader *s = conservative_gs();
+   for (unsigned test = 0; test < TRI_SHAPES * 3; ++test) {
+      const unsigned shape = test / 3, first = test % 3;
+      struct cons_run run = conservative_triangle(shape, first);
+      /* The first plane cuts the triangle, the others do not. */
+      for (unsigned v = 0; v < 3; ++v) {
+         for (unsigned c = 0; c < DIST_ALL; ++c)
+            run.in[v].dist[c] = run.in[v].pos[0] + c;
+      }
+
+      flat_mask = 0;
+      struct cons_run smooth = run;
+      conservative_run(s, &smooth);
+      CHECK(smooth.count >= 3);
+      const struct cons_pixels pixels = conservative_pixels(s, &smooth);
+
+      for (unsigned slots = 0; slots < 4; ++slots) {
+         flat_mask = (slots & 1 ? VARYING_BIT_CLIP_DIST0 : 0) |
+                     (slots & 2 ? VARYING_BIT_CLIP_DIST1 : 0);
+         conservative_run(s, &run);
+         CHECK(run.count == smooth.count);
+         for (unsigned v = 0; v < run.count; ++v) {
+            const struct cons_vertex *out = &run.out[v];
+            const float x = out->pos[0];
+            const float tolerance = 1e-3f * MAX2(fabsf(x), 1.0f);
+            for (unsigned c = 0; c < DIST_ALL; ++c) {
+               if (shape == TRI_UNCHANGED)
+                  CHECK(out->dist[c] == run.in[v].dist[c]);
+               else if (slots & BITFIELD_BIT(c / 4))
+                  CHECK(out->dist[c] == run.in[0].dist[c]);
+               else
+                  CHECK(fabsf(out->dist[c] - (x + c)) <= tolerance);
+            }
+         }
+         const struct cons_pixels drawn = conservative_pixels(s, &run);
+         CHECK(!memcmp(&drawn, &pixels, sizeof(drawn)));
+      }
+   }
+   ralloc_free(s);
+   flat_mask = UINT64_MAX;
+}
+
 enum clip_side {
    CLIP_INSIDE,    /* no vertex is clipped: every pixel stays */
    CLIP_OUTSIDE,   /* no area is left: no pixel stays */
@@ -910,6 +958,7 @@ main(void)
    test_per_vertex_non_triangles_keep_sw_mesh();
    test_conservative_clip_distance();
    test_conservative_cull_distance();
+   test_conservative_flat_distance_read();
    test_conservative_clip_side();
    test_conservative_clip_special();
    test_conservative_cull_whole_triangle();
