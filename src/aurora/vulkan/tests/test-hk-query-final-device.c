@@ -16,13 +16,43 @@
  * then, so its result needs no completed submission, and a read that waits
  * for the query ends there. It also ends as soon as the submission completes,
  * not only at its next look, and leaves no file descriptor behind.
+ *
+ * Another thread can submit while a read waits. The test stops the read at
+ * each of its looks at shared memory in turn, and submits there.
  */
 #include "c11/threads.h"
 #include "util/os_time.h"
-#include "hk_device.h"
-#include "hk_query_oq.h"
-#include "hk_query_pool.h"
-#include "hk_queue.h"
+#include "util/u_atomic.h"
+
+/* Compile the query code into the test, to see its looks at shared memory, its
+ * stores and its sleeps, and to end its spins early. */
+static void before_look(const volatile void *address);
+static void after_store(const volatile void *address);
+static void before_sleep(void);
+static int64_t spin_clock(void);
+
+#pragma push_macro("p_atomic_read")
+#pragma push_macro("p_atomic_set")
+#undef p_atomic_read
+#undef p_atomic_set
+#define p_atomic_read(v)                                                       \
+   ({                                                                          \
+      before_look(v);                                                          \
+      __atomic_load_n((v), __ATOMIC_ACQUIRE);                                  \
+   })
+#define p_atomic_set(v, value)                                                 \
+   ({                                                                          \
+      __atomic_store_n((v), (value), __ATOMIC_RELEASE);                        \
+      after_store(v);                                                          \
+   })
+#define os_time_get_nano spin_clock
+#define thrd_sleep(duration, remaining)                                        \
+   (before_sleep(), thrd_sleep(duration, remaining))
+#include "../hk_query_pool.c"
+#undef thrd_sleep
+#undef os_time_get_nano
+#pragma pop_macro("p_atomic_set")
+#pragma pop_macro("p_atomic_read")
 
 #undef NDEBUG
 #include <assert.h>
@@ -142,6 +172,98 @@ retire(void *data)
    os_time_sleep(5000);
    p_atomic_set(retiring, RETIRED);
    return 0;
+}
+
+/* The read that a submission of another thread overlaps: it stops before its
+ * look number `at`, until the submission is there and the GPU marked the
+ * query. */
+static struct {
+   bool armed;
+   unsigned at, looks, sleeps;
+   int64_t skipped_ns;
+   struct hk_query_pool *pool;
+   VkCommandBuffer cb;
+   /* Whether the render retires, instead of a store marking the query. */
+   bool retires;
+   /* Whether the read saw no submission and did not look at the mark since,
+    * and whether it was stopped like that. */
+   bool saw_none, between;
+   /* Whether the read was stopped, and looked at the mark since. */
+   bool stopped, saw_mark;
+} overlap;
+
+/* Reads that start while a submission replaces the one of a query, one after
+ * each store that does it. */
+static struct replaced_read {
+   thrd_t thread;
+   unsigned looks;
+   bool returned, available;
+} replaced[4];
+static unsigned nr_replaced;
+static struct hk_query_pool *replaced_pool;
+static _Thread_local struct replaced_read *replaced_self;
+
+static int submit_overlapping(void *data);
+static int read_replaced(void *data);
+
+static void
+before_look(const volatile void *address)
+{
+   if (replaced_self)
+      p_atomic_inc(&replaced_self->looks);
+   const bool mark = overlap.pool && address == overlap.pool->bo_map;
+   if (overlap.stopped)
+      overlap.saw_mark |= mark;
+   if (!overlap.armed)
+      return;
+
+   struct hk_oq_submit *s = &overlap.pool->oq_submit[0];
+   if (overlap.looks++ == overlap.at) {
+      overlap.armed = false;
+      overlap.between = mark && overlap.saw_none;
+      thrd_t thread;
+      CHECK(thrd_create(&thread, submit_overlapping, NULL) == thrd_success);
+      thrd_join(thread, NULL);
+      overlap.stopped = true;
+      overlap.saw_mark = mark;
+   } else if (address == &s->point) {
+      overlap.saw_none = !s->point;
+   } else if (mark) {
+      overlap.saw_none = false;
+   }
+}
+
+static void
+after_store(const volatile void *address)
+{
+   if (!replaced_pool || (address != &replaced_pool->oq_submit[0].point &&
+                          address != &replaced_pool->oq_submit[0].queue))
+      return;
+
+   CHECK(nr_replaced < ARRAY_SIZE(replaced));
+   struct replaced_read *r = &replaced[nr_replaced++];
+   *r = (struct replaced_read){0};
+   CHECK(thrd_create(&r->thread, read_replaced, r) == thrd_success);
+   /* It returns, or keeps looking until the submission is replaced. */
+   while (!p_atomic_read(&r->returned) && p_atomic_read(&r->looks) < 1000)
+      thrd_yield();
+}
+
+static void
+before_sleep(void)
+{
+   if (overlap.armed)
+      overlap.sleeps++;
+}
+
+/* Spins end when they first look at the clock: a waiting read then always
+ * takes the same looks. */
+static int64_t
+spin_clock(void)
+{
+   if (overlap.armed)
+      overlap.skipped_ns += 20000;
+   return os_time_get_nano() + overlap.skipped_ns;
 }
 
 int __real_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
@@ -317,10 +439,8 @@ submit(VkCommandBuffer cb)
                            VK_NULL_HANDLE) == VK_SUCCESS);
 }
 
-/* Submit c, let the GPU mark it available, and read it with flags. What e says
- * happens while the read waits. */
-static bool
-check(const struct query_case *c, VkQueryResultFlags flags, enum event e)
+static VkQueryPool
+create_pool(const struct query_case *c)
 {
    const VkQueryPoolCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -330,9 +450,14 @@ check(const struct query_case *c, VkQueryResultFlags flags, enum event e)
    };
    VkQueryPool handle;
    CHECK(PROC(CreateQueryPool)(device, &info, NULL, &handle) == VK_SUCCESS);
-   VK_FROM_HANDLE(hk_query_pool, q, handle);
    PROC(ResetQueryPool)(device, handle, 0, QUERIES);
+   return handle;
+}
 
+/* Count query 0 of the pool, after a reset if it was used before. */
+static VkCommandBuffer
+record(const struct query_case *c, VkQueryPool handle, bool reset)
+{
    VkCommandBuffer cb;
    const VkCommandBufferAllocateInfo cai = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -345,6 +470,8 @@ check(const struct query_case *c, VkQueryResultFlags flags, enum event e)
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
    };
    CHECK(PROC(BeginCommandBuffer)(cb, &bi) == VK_SUCCESS);
+   if (reset)
+      PROC(CmdResetQueryPool)(cb, handle, 0, 1);
    if (c->type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT)
       PROC(CmdBeginQueryIndexedEXT)(cb, handle, 0, 0, 0);
    else
@@ -357,6 +484,17 @@ check(const struct query_case *c, VkQueryResultFlags flags, enum event e)
    else
       PROC(CmdEndQuery)(cb, handle, 0);
    CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   return cb;
+}
+
+/* Submit c, let the GPU mark it available, and read it with flags. What e says
+ * happens while the read waits. */
+static bool
+check(const struct query_case *c, VkQueryResultFlags flags, enum event e)
+{
+   VkQueryPool handle = create_pool(c);
+   VK_FROM_HANDLE(hk_query_pool, q, handle);
+   VkCommandBuffer cb = record(c, handle, false);
 
    running = true;
    running_point = 0;
@@ -439,6 +577,180 @@ check(const struct query_case *c, VkQueryResultFlags flags, enum event e)
 
    CHECK(PROC(DeviceWaitIdle)(device) == VK_SUCCESS);
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyQueryPool)(device, handle, NULL);
+   return ok;
+}
+
+/* The other thread: submit, and let the GPU mark the query while the
+ * submission runs. The counts are there only if the render retired. */
+static int
+submit_overlapping(void *data)
+{
+   struct hk_query_pool *q = overlap.pool;
+   CHECK(!q->oq_submit[0].point);
+   running = true;
+   running_point = queue->drm.timeline_value + 1;
+   submit(overlap.cb);
+   CHECK(running && q->oq_submit[0].point >= running_point);
+
+   for (unsigned i = 0; i < nr_counts; ++i)
+      counts[i] = overlap.retires ? COUNT : 0;
+   if (q->avail_shift)
+      p_atomic_set((uint64_t *)q->bo_map, overlap.retires ? RETIRED : 1);
+   else
+      p_atomic_set((uint32_t *)q->bo_map, 1);
+   return 0;
+}
+
+/* Wait for a query that another thread submits during the read, once at each
+ * look that the read takes until then. If a store marks the query, the read
+ * returns the counts, so only once the submission completed. If its render
+ * retires, the read returns them while the submission runs on, and without a
+ * look at it.
+ *
+ * An idle M5 does not wait for a query that nothing submitted ends
+ * (hk_query_wait_for_available()). There the read may also find the query not
+ * ready, but only if its last look at the mark came before the submission.
+ *
+ * With spin_only, call the spin at the start of such a read by itself. It does
+ * not wait for the submission, so it must not say that the query is done. */
+static bool
+check_overlapping(const struct query_case *c, bool retires, bool spin_only)
+{
+   VkQueryPool handle = create_pool(c);
+   VK_FROM_HANDLE(hk_query_pool, q, handle);
+   CHECK(q->oq_submit && (q->avail_shift || !(retires || spin_only)));
+   VkCommandBuffer cb = record(c, handle, false);
+
+   if (c->type == VK_QUERY_TYPE_OCCLUSION)
+      CHECK(hk_ensure_occlusion_query(dev, q, 0) == VK_SUCCESS);
+   counts = (uint64_t *)hk_query_report_map(dev, q, 0);
+   nr_counts = c->stats ? util_bitcount(c->stats) : 1;
+   const uint64_t final = (uint64_t)nr_counts * COUNT;
+
+   const bool gives_up = !spin_only && agx_chip_hal300_path(dev->dev.chip);
+
+   /* Once a read sleeps between its looks, it only repeats them. */
+   unsigned stops = 0, between = 0, missed = 0, wrong = 0;
+   bool sleeping = false;
+   while (!sleeping) {
+      PROC(ResetQueryPool)(device, handle, 0, QUERIES);
+      event = NOTHING;
+      looks = 0;
+      memset(&overlap, 0, sizeof(overlap));
+      overlap.at = stops;
+      overlap.pool = q;
+      overlap.cb = cb;
+      overlap.retires = retires;
+      overlap.armed = true;
+
+      uint64_t sum = 0;
+      bool available;
+      if (spin_only)
+         available = hk_oq_spin_until_retired(dev, q, 0);
+      else
+         available =
+            read_query(handle, nr_counts, VK_QUERY_RESULT_WAIT_BIT, &sum);
+      overlap.pool = NULL;
+
+      /* It was over before that look. */
+      if (overlap.armed) {
+         overlap.armed = false;
+         CHECK(!available && (spin_only || gives_up));
+         break;
+      }
+
+      const bool miss = gives_up && !overlap.saw_mark;
+      bool ok;
+      if (spin_only || miss)
+         ok = !available && running;
+      else if (retires)
+         ok = available && sum == final && running && !looks;
+      else
+         ok = available && sum == final && !running;
+      if (!ok && !wrong++)
+         printf("FAIL %-24s stopped at look %u%s: %s, count %llu, %s\n",
+                c->name, stops, overlap.between ? " after no submission" : "",
+                available ? "available" : "not ready", (unsigned long long)sum,
+                running ? "running" : "completed");
+      stops++;
+      between += overlap.between;
+      missed += miss;
+      sleeping = overlap.sleeps >= 3;
+
+      complete();
+      CHECK(PROC(DeviceWaitIdle)(device) == VK_SUCCESS);
+   }
+
+   /* The spin looks at the mark first, so only the read has such a stop. */
+   const bool ok = !wrong && stops - missed > 16 && (spin_only || between);
+   printf("%s %-24s %-5s submitted during it, %s: %u stops, %u after no "
+          "submission, %u too late, %u wrong\n",
+          ok ? "ok  " : "FAIL", c->name, spin_only ? "spin" : "wait",
+          retires ? "retired" : "stored", stops, between, missed, wrong);
+
+   nr_counts = 0;
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyQueryPool)(device, handle, NULL);
+   return ok;
+}
+
+static int
+read_replaced(void *data)
+{
+   struct replaced_read *r = data;
+   replaced_self = r;
+   uint64_t sum;
+   r->available =
+      read_query(hk_query_pool_to_handle(replaced_pool), 1, 0, &sum);
+   p_atomic_set(&r->returned, true);
+   return 0;
+}
+
+/* A submission resets and ends a query again while an earlier one that ended
+ * it still runs, with its mark set. Whatever a read finds in between, neither
+ * is complete. */
+static bool
+check_replaced(void)
+{
+   const struct query_case *c = &cases[0];
+   VkQueryPool handle = create_pool(c);
+   VK_FROM_HANDLE(hk_query_pool, q, handle);
+   VkCommandBuffer cbs[2] = {record(c, handle, false), record(c, handle, true)};
+
+   counts = (uint64_t *)hk_query_report_map(dev, q, 0);
+   nr_counts = 1;
+   event = NOTHING;
+   running = true;
+   running_point = queue->drm.timeline_value + 1;
+   submit(cbs[0]);
+   p_atomic_set((uint32_t *)q->bo_map, 1);
+
+   nr_replaced = 0;
+   replaced_pool = q;
+   submit(cbs[1]);
+   for (unsigned i = 0; i < nr_replaced; ++i)
+      thrd_join(replaced[i].thread, NULL);
+   replaced_pool = NULL;
+
+   bool ok = nr_replaced && running;
+   for (unsigned i = 0; i < nr_replaced; ++i)
+      ok &= !replaced[i].available;
+   printf("%s submission replaced: %u reads, available", ok ? "ok  " : "FAIL",
+          nr_replaced);
+   for (unsigned i = 0; i < nr_replaced; ++i)
+      printf(" %u", replaced[i].available);
+   printf("\n");
+
+   complete();
+   uint64_t sum;
+   if (!read_query(handle, 1, 0, &sum) || sum != COUNT) {
+      printf("FAIL submission replaced: not ready once completed\n");
+      ok = false;
+   }
+   nr_counts = 0;
+   CHECK(PROC(DeviceWaitIdle)(device) == VK_SUCCESS);
+   PROC(FreeCommandBuffers)(device, pool, 2, cbs);
    PROC(DestroyQueryPool)(device, handle, NULL);
    return ok;
 }
@@ -670,6 +982,18 @@ main(void)
       for (enum event e = RETIRES; e <= NO_EVENTFD; ++e)
          ok &= check(&cases[i], VK_QUERY_RESULT_WAIT_BIT, e);
    }
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      if (!cases[i].render || !agx_chip_agx3_path(dev->dev.chip))
+         continue;
+      ok &= check_overlapping(&cases[i], false, false);
+      if (cases[i].type == VK_QUERY_TYPE_OCCLUSION &&
+          hk_oq_render_stamps_supported(&dev->dev))
+         ok &= check_overlapping(&cases[i], false, true);
+      if (cases[i].retires && hk_oq_render_stamps_supported(&dev->dev))
+         ok &= check_overlapping(&cases[i], true, false);
+   }
+   if (agx_chip_agx3_path(dev->dev.chip))
+      ok &= check_replaced();
    ok &= check_several();
    if (hk_oq_render_stamps_supported(&dev->dev))
       ok &= check_lost();

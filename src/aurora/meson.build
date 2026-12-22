@@ -129,7 +129,8 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   endforeach
 
   # A query that a render counts reads as available only once its submission
-  # completed; one that compute work counts, as soon as the GPU marks it.
+  # completed; one that compute work counts, as soon as the GPU marks it. That
+  # also holds if another thread submits while the read waits.
   foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
     test(
       'hk-' + chip + '-query-final',
