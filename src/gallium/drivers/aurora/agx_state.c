@@ -13828,11 +13828,18 @@ agx_g17p_build_mixed_bg_eot(struct agx_batch *batch,
          if (sampler_size != AGX_GALLIUM_SAMPLER_AGX3_SIZE)
             agx_rejected_unless_oom(batch, "mixed MRT sampler geometry",
                                     (struct asahi_bg_eot){0});
-         struct agx_ptr sampler =
-            agx_pool_alloc_aligned(&batch->pool, sampler_size, 64);
+         /* Staged multisample texel fetches select sampler one. Ordinary
+          * reloads use zero; both entries have the native txf state. */
+         const unsigned sampler_count = samples > 1 ? 2 : 1;
+         struct agx_ptr sampler = agx_pool_alloc_aligned(
+            &batch->pool, sampler_count * sampler_size, 64);
          if (!agx_gallium_pack_g17p_txf_sampler(dev->chip, sampler.cpu))
             agx_rejected_unless_oom(batch, "mixed MRT sampler",
                                     (struct asahi_bg_eot){0});
+
+         if (sampler_count > 1)
+            memcpy((uint8_t *)sampler.cpu + sampler_size, sampler.cpu,
+                   sampler_size);
 
          const uint64_t pointers[2] = {textures.gpu, sampler.gpu};
          const uint64_t table = agx_pool_upload_aligned(
