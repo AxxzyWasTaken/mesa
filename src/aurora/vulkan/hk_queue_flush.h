@@ -58,6 +58,20 @@ hk_ts_carrier_supported(enum agx_chip chip)
           hk_ts_carrier_uses_launch(chip);
 }
 
+/* Whether the GPU completes a compute stream with these contents. A flush or a
+ * timestamp is enough only where the chip completes a barrier-only stream: the
+ * others need a launch (hk_ts_carrier_uses_launch()). `carrier` is set for a
+ * stream that runs queue->ts_carrier_bo, whose launch no counter shows. */
+static inline bool
+hk_cdm_stream_completes(enum agx_chip chip, unsigned launches,
+                        unsigned flushes, bool timestamp, bool carrier)
+{
+   if (launches || carrier)
+      return true;
+
+   return !hk_ts_carrier_uses_launch(chip) && (flushes || timestamp);
+}
+
 /* Byte length of the CDM control stream written at offset 0 of
  * queue->ts_carrier_bo (excluding HK_CS_SPACE_PADDING). */
 static inline size_t

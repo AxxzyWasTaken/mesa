@@ -186,6 +186,19 @@ test_chip_capability_matrix(void)
       CHECK(hk_ts_carrier_stream_len(chip) ==
             (expect_launch ? 48u : 8u));
 
+      /* A launch, or the queue's own carrier, completes everywhere. A flush
+       * or a timestamp alone does not where the carrier needs a launch. */
+      CHECK(hk_cdm_stream_completes(chip, 1, 0, false, false));
+      CHECK(hk_cdm_stream_completes(chip, 1, 1, true, false));
+      CHECK(hk_cdm_stream_completes(chip, 0, 0, true, true));
+      CHECK(!hk_cdm_stream_completes(chip, 0, 0, false, false));
+      CHECK(hk_cdm_stream_completes(chip, 0, 1, false, false) ==
+            !expect_launch);
+      CHECK(hk_cdm_stream_completes(chip, 0, 0, true, false) ==
+            !expect_launch);
+      CHECK(hk_cdm_stream_completes(chip, 0, 1, true, false) ==
+            !expect_launch);
+
       struct hk_device dev;
       init_test_dev(&dev, chip);
 

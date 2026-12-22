@@ -5590,7 +5590,8 @@ hk_queue_emit_deferred_heap_reset(
           header.cdm_barrier <= *nr_cdm);
 
    perf_debug(dcmd, "%u: Submitting deferred heap-reset CDM", di);
-   assert(dcs->stats.cmds > 0 || dcs->stats.flushes > 0);
+   assert(hk_cdm_stream_completes(dev->dev.chip, dcs->stats.cmds,
+                                  dcs->stats.flushes, false, false));
    asahi_append_compute_attachments(dev, payload, dcs);
    if (hk_queue_compute_resources(dev)) {
       if (dcs->compute_resources.size > UINT16_MAX) {
@@ -8116,8 +8117,11 @@ check_ts_aliases:
                   cs->stats.query_reset_queries, cs->stats.query_reset_flushes);
             }
 
-            assert(cs->stats.cmds > 0 || cs->stats.flushes > 0 ||
-                   cs->timestamp.end.handle || cs->timestamp.start.handle);
+            assert(hk_cdm_stream_completes(
+               dev->dev.chip, cs->stats.cmds, cs->stats.flushes,
+               cs->timestamp.end.handle || cs->timestamp.start.handle,
+               queue->ts_carrier_bo &&
+                  cs->addr == queue->ts_carrier_bo->va->addr));
 
             asahi_append_compute_attachments(dev, payload, cs);
             if (hk_queue_compute_resources(dev)) {
