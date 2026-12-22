@@ -1507,6 +1507,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->render_pack_undef_alias_va);
    util_dynarray_fini(&cmd->render_pack_undef_alias_images);
    util_dynarray_fini(&cmd->oq_ends);
+   util_dynarray_fini(&cmd->event_cmds);
    hk_release_oq_segments(cmd);
    util_dynarray_fini(&cmd->oq_segments);
    util_dynarray_fini(&cmd->oq_merges);
@@ -1674,6 +1675,8 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    if (cmd->m5_pushed_images)
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
    util_dynarray_clear(&cmd->oq_ends);
+   util_dynarray_clear(&cmd->event_cmds);
+   cmd->host_waits = 0;
    cmd->ts_qreset_inline_count = 0;
    cmd->ts_qreset_overflow = false;
    hk_release_oq_segments(cmd);

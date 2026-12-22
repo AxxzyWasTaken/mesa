@@ -196,6 +196,7 @@ static const struct drm_asahi_params_global params_g16s_as = {
  * shader and command-stream paths can be exercised without hardware.
  * ASAHI_SHIM_RENDER_RAY_QUERY=1 adds the render ray query feature of kernels
  * that admit them, which G17P ray tracing pipelines need (shim_features()).
+ * ASAHI_SHIM_INDEPENDENT_QUEUES=1 adds the independent queues of current ones.
  */
 static const struct drm_asahi_params_global params_g17p = {
    .features = DRM_ASAHI_FEATURE_SOFT_FAULTS |
@@ -1622,6 +1623,9 @@ shim_features(void)
     * pipelines need; the shim executes nothing either way. */
    if (shim_env_on("ASAHI_SHIM_RENDER_RAY_QUERY"))
       features |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
+   if (shim_params() == &params_g17p &&
+       shim_env_on("ASAHI_SHIM_INDEPENDENT_QUEUES"))
+      features |= DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES;
    /* An M5 kernel without the compressed multisample ZLS opt-in, as the
     * M5 Max (J775c) kernel reports its features: its render validation, and
     * so the M5 submission gate, then refuses a single-layer multisample
@@ -1723,7 +1727,8 @@ asahi_ioctl_get_param(int fd, unsigned long request, void *arg)
          gp->size = sizeof(limits);
          return 0;
       }
-      if (shim_g17_runtime() && shim_params() != &params_g17p) {
+      if (shim_g17_runtime() &&
+          (shim_features() & DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES)) {
          if (gp->size < sizeof(queue_limits_g17)) {
             errno = EINVAL;
             return -1;

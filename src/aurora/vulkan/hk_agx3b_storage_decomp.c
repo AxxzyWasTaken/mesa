@@ -3561,9 +3561,12 @@ build_intra_cb_slice(struct hk_cmd_buffer *slice, struct hk_cs *cs_buf,
       slice->sync.has_gpu_query_reset = source->sync.has_gpu_query_reset;
       slice->sync.host_flush_kinds = source->sync.host_flush_kinds;
       slice->state.uses_events = source->state.uses_events;
-      /* Borrow read-only view of source->oq_ends for submission tracking;
-       * hk_g17p_storage_submit_retire clears it without freeing. */
+      /* Borrow read-only views of source->oq_ends and event_cmds for
+       * submission tracking; hk_g17p_storage_submit_retire clears them
+       * without freeing. */
       slice->oq_ends = source->oq_ends;
+      slice->event_cmds = source->event_cmds;
+      slice->host_waits = source->host_waits;
    }
    if (is_last) {
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
@@ -4169,6 +4172,7 @@ hk_g17p_storage_submit_retire(struct hk_device *dev, struct hk_queue *queue,
 
    for (uint32_t i = 0; i < ctx->slice_count; ++i) {
       ctx->slices[i].oq_ends = (struct util_dynarray)UTIL_DYNARRAY_INIT;
+      ctx->slices[i].event_cmds = (struct util_dynarray)UTIL_DYNARRAY_INIT;
       util_dynarray_fini(&ctx->slices[i].sync_pass_records);
    }
    free(ctx->slices);
