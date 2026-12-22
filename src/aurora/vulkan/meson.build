@@ -114,6 +114,8 @@ hk_files = files(
   'hk_nir_shared_zero_init.h',
   'hk_nir_ray_tracing.c',
   'hk_ray_tracing_core.c',
+  'hk_rt_dedup.c',
+  'hk_rt_dedup.h',
   'hk_rt_inlining.c',
   'hk_ray_tracing_core.h',
   'hk_ray_tracing_pipeline.c',
@@ -1271,6 +1273,12 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args]),
     suite : ['asahi'])
+  test('hk_rt_dedup', executable('hk_rt_dedup_test',
+    files('tests/test-hk-rt-dedup.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'])
   test('hk_rt_inlining', executable('hk_rt_inlining_test',
     files('tests/test-hk-rt-inlining.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

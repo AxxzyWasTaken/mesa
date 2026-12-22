@@ -39,6 +39,7 @@
  */
 
 #include "hk_ray_tracing_pipeline.h"
+#include "hk_rt_dedup.h"
 #include "hk_rt_inlining.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "aurora/lib/agx_bo.h"
@@ -5519,6 +5520,44 @@ hk_rt_raygen_order_cmp(const void *a_ptr, const void *b_ptr)
 }
 
 /*
+ * Applications give each material its own hit shader even where the shaders
+ * differ only in a constant nobody reads.  Let such stages share one NIR
+ * shader: the dispatch at every trace site emits one body per distinct NIR
+ * shader.  The shader record does not depend on it.  Raygen stages select a
+ * kernel, and the function of an intersection stage has the any-hit shader of
+ * its group built in, so leave those alone.
+ */
+static void
+hk_rt_share_identical_stages(struct hk_ray_tracing_pipeline *pipeline)
+{
+   const uint32_t count = pipeline->stage_count;
+   nir_shader **nir = calloc(MAX2(count, 1), sizeof(*nir));
+   uint32_t *canonical = calloc(MAX2(count, 1), sizeof(*canonical));
+
+   if (nir && canonical) {
+      for (uint32_t i = 0; i < count; ++i) {
+         nir_shader *stage = pipeline->stages[i]->nir;
+         nir[i] = stage->info.stage == MESA_SHADER_RAYGEN ||
+                        stage->info.stage == MESA_SHADER_INTERSECTION
+                     ? NULL
+                     : stage;
+      }
+      hk_rt_find_identical_stages(nir, count, hk_rt_optimize_nir, canonical);
+
+      for (uint32_t i = 0; i < count; ++i) {
+         struct hk_rt_stage_nir *old = pipeline->stages[i];
+         struct hk_rt_stage_nir *shared = pipeline->stages[canonical[i]];
+         if (old == shared)
+            continue;
+         hk_rt_stage_nir_ref(&pipeline->stages[i], shared);
+         hk_rt_stage_nir_unref(old);
+      }
+   }
+   free(canonical);
+   free(nir);
+}
+
+/*
  * On G17P and M5, one kernel per ray-generation group.  A pipeline whose groups
  * name no raygen has nothing to compile; hk_cmd_trace_rays.c refuses to trace
  * with it.
@@ -5529,6 +5568,8 @@ hk_compile_ray_tracing_pipeline(
    const VkRayTracingPipelineCreateInfoKHR *create_info,
    const VkAllocationCallbacks *pAllocator)
 {
+   hk_rt_share_identical_stages(pipeline);
+
    if (!hk_rt_per_raygen_kernels(dev)) {
       struct hk_rt_kernel kernel = {0};
       VkResult result = hk_compile_rt_kernel(dev, pipeline, create_info,
