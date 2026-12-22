@@ -166,8 +166,9 @@ struct hk_rt_stack_sizes {
  * a closest-hit or miss shader is another inlined copy at a higher stack
  * pointer.  So the worst case is one raygen frame, then for the first level of
  * recursion either a closest-hit frame, a miss frame, or an intersection frame
- * with an any-hit frame stacked on it, then for every further level either a
- * closest-hit or a miss frame (an intersection shader cannot itself trace).
+ * (rounded up to 16 bytes) with an any-hit frame stacked on it, then for every
+ * further level either a closest-hit or a miss frame (an intersection shader
+ * cannot itself trace).
  * The callable frames sit on top.  Only raygen, closest-hit, miss and callable
  * shaders can call a callable, so when `callables_nest` is false (no callable
  * stage calls another) a call chain stacks at most one callable frame.  When

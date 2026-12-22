@@ -368,6 +368,21 @@ check_pipeline_stack_callables(void)
 }
 
 static void
+check_pipeline_stack_intersection(void)
+{
+   /* The any-hit frame starts at the next multiple of 16 bytes above the
+    * intersection shader's. */
+   const struct hk_rt_stack_sizes sizes = {
+      .raygen = 8,
+      .any_hit = 36,
+      .closest_hit = 96,
+      .intersection = 52,
+   };
+   assert(hk_rt_pipeline_stack_size(&sizes, 1, false) == 8 + 64 + 36);
+   assert(hk_rt_pipeline_stack_size(&sizes, 2, false) == 8 + 64 + 36 + 96);
+}
+
+static void
 check_cont_stack_overflow(void)
 {
    uint32_t max_frame = 0;
@@ -460,6 +475,8 @@ main(int argc, char **argv)
          check_pipeline_stack_overflow();
       else if (!strcmp(argv[1], "--check-pipeline-stack-callables"))
          check_pipeline_stack_callables();
+      else if (!strcmp(argv[1], "--check-pipeline-stack-intersection"))
+         check_pipeline_stack_intersection();
       else if (!strcmp(argv[1], "--check-cont-stack-overflow"))
          check_cont_stack_overflow();
       else if (!strcmp(argv[1], "--check-cont-null-max-frame"))
@@ -479,6 +496,7 @@ main(int argc, char **argv)
    check_rebase_overflow();
    check_pipeline_stack_overflow();
    check_pipeline_stack_callables();
+   check_pipeline_stack_intersection();
    check_cont_stack_overflow();
    check_cont_null_max_frame();
    check_total_scratch_overflow();

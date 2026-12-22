@@ -1505,6 +1505,48 @@ hk_native_commit_report(nir_builder *b, struct hk_rt_compiler *compiler,
    }
 }
 
+/*
+ * Call the any-hit shader on a hit that an intersection shader reports.  The
+ * intersection shader goes on afterwards with its locals, so the any-hit shader
+ * gets a frame above them, with a copy of the hit attributes, which it can only
+ * read.  Like the offsets in hk_native_commit_report(), the ones here are
+ * relative to the intersection shader's frame.
+ */
+static void
+hk_rt_call_any_hit_from_isec(nir_builder *b, struct hk_rt_compiler *compiler,
+                             nir_shader *ahit)
+{
+   struct hk_rt_shader_state *state = &compiler->state;
+   const uint32_t isec_size =
+      hk_rt_function_stack_size(compiler, b->impl->function);
+   assert(isec_size >= HK_RAY_HIT_ATTRIBS_SIZE);
+
+   /* Without locals on both sides, they can use the same frame. */
+   if (isec_size == HK_RAY_HIT_ATTRIBS_SIZE ||
+       ahit->scratch_size == HK_RAY_HIT_ATTRIBS_SIZE) {
+      hk_call_ray_tracing_stage(b, compiler, ahit, false);
+      return;
+   }
+
+   const uint32_t frame = ALIGN_POT(isec_size, 16);
+   for (unsigned i = 0; i < HK_RAY_HIT_ATTRIBS_SIZE; i += 4) {
+      nir_store_scratch(
+         b, nir_load_scratch(b, 1, 32, nir_imm_int(b, i), .align_mul = 4),
+         nir_imm_int(b, frame + i), .align_mul = 4, .write_mask = 0x1);
+   }
+
+   nir_def *stack_ptr = nir_load_var(b, state->stack_ptr);
+   nir_def *payload = nir_load_var(b, state->shader_call_data_offset);
+   nir_store_var(b, state->stack_ptr, nir_iadd_imm(b, stack_ptr, frame), 0x1);
+   nir_store_var(b, state->shader_call_data_offset,
+                 nir_iadd_imm(b, payload, -(int32_t)frame), 0x1);
+
+   hk_call_ray_tracing_stage(b, compiler, ahit, false);
+
+   nir_store_var(b, state->stack_ptr, stack_ptr, 0x1);
+   nir_store_var(b, state->shader_call_data_offset, payload, 0x1);
+}
+
 static bool
 hk_lower_isec_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *data)
 {
@@ -1546,7 +1588,7 @@ hk_lower_isec_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *data)
 
          nir_push_if(b, nir_inot(b, nir_load_var(b, state->opaque)));
          {
-            hk_call_ray_tracing_stage(b, compiler, isec_state->ahit, false);
+            hk_rt_call_any_hit_from_isec(b, compiler, isec_state->ahit);
          }
          nir_pop_if(b, NULL);
 

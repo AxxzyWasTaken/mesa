@@ -170,6 +170,12 @@ mul_sat_u64(uint64_t a, uint64_t b)
    return a && b > UINT64_MAX / a ? UINT64_MAX : a * b;
 }
 
+static uint64_t
+align16_u64(uint64_t x)
+{
+   return add_sat_u64(x, 15u) & ~UINT64_C(15);
+}
+
 static uint32_t
 clamp_u32(uint64_t x)
 {
@@ -185,7 +191,7 @@ hk_rt_pipeline_stack_size(const struct hk_rt_stack_sizes *sizes,
 
    const uint64_t first_level =
       max3_u64(sizes->closest_hit, sizes->miss,
-               (uint64_t)sizes->intersection + (uint64_t)sizes->any_hit);
+               align16_u64(sizes->intersection) + sizes->any_hit);
    const uint64_t deeper_level = max2_u64(sizes->closest_hit, sizes->miss);
 
    uint64_t total = sizes->raygen;
@@ -204,12 +210,6 @@ hk_rt_pipeline_stack_size(const struct hk_rt_stack_sizes *sizes,
                                           sizes->callable));
 
    return clamp_u32(total);
-}
-
-static uint64_t
-align16_u64(uint64_t x)
-{
-   return add_sat_u64(x, 15u) & ~UINT64_C(15);
 }
 
 uint32_t
