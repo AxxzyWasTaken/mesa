@@ -277,7 +277,7 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
    /* As stock reports them: AS builds and mesh output where the kernel takes
     * AS_BUILD and keeps mesh renders apart (Classic, HAL200), whole-attachment
-    * renders on HAL300 (and on HAL200 with two render pairs, below). The
+    * renders on HAL300 (and where prefixes are narrowed, below). The
     * HAL300 command set has no AS-build flag, and refuses one. A Classic
     * kernel refuses MESH_OUTPUT renders while it reports no bound on the mesh
     * workgroups in flight (M3 Max); a HAL200 SKSM kernel takes them either
@@ -304,15 +304,17 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
            DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
            DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
            DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
-   } else if (info.hal_generation >= 200 &&
-              agx_aurora_v2_narrows_render_prior(info.feat_compat)) {
-      /* A HAL200 kernel reports exact render prefixes and attachment lists
-       * only while its queues may run renders on two render pairs. Ask for
-       * whole-attachment renders and shader-write markers then, so that
-       * prefixes past disjoint renders can be narrowed without skipping
-       * memory-writing shaders (agx_aurora_v2_submit()): with a prefix of one,
-       * every dependent render waits for the other pair as well. Both packet
-       * flags stay HAL300's. */
+   } else if (agx_aurora_v2_narrows_render_prior(info.feat_compat)) {
+      /* A HAL200 kernel reports both exact render prefixes and attachment
+       * lists only while its queues may run renders on two render pairs, and a
+       * Classic one wherever it resolves the prefixes. Ask for whole-attachment
+       * renders and shader-write markers then, so that prefixes past disjoint
+       * renders can be narrowed without skipping memory-writing shaders
+       * (agx_aurora_v2_submit()): with a prefix of one, every dependent render
+       * waits for the newest one, on the other pair as well. A partial render
+       * runs without its fragment waits, so these kernels make tiling that
+       * names a render wait for the later of the two prefixes. Both packet
+       * flags stay with HAL300's command set. */
       f |= DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
            DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS;
    }
@@ -1589,17 +1591,17 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             rflags |= DRM_AURORA_RENDER_DBIAS_IS_INT;
          if (r.flags & DRM_ASAHI_RENDER_FEW_PRIMITIVES)
             rflags |= DRM_AURORA_RENDER_FEW_PRIMITIVES;
-         /* HAL200 kernels refuse both flags, which this backend asks for there
-          * only to narrow prefixes (render_footprint_from_cmd()). */
-         const bool hal200 = st->info.hal_generation >= 200 &&
-                             !agx_aurora_v2_m5_commands(&st->info);
-         if ((r.flags & DRM_ASAHI_RENDER_SHADER_WRITES) && !hal200)
+         /* Only HAL300's command set takes these two flags. Elsewhere this
+          * backend asks for them just to narrow prefixes
+          * (render_footprint_from_cmd()). */
+         const bool m5_commands = agx_aurora_v2_m5_commands(&st->info);
+         if ((r.flags & DRM_ASAHI_RENDER_SHADER_WRITES) && m5_commands)
             rflags |= DRM_AURORA_RENDER_SHADER_WRITES;
          if (r.flags & DRM_ASAHI_RENDER_VERTEX_SCRATCH)
             rflags |= DRM_AURORA_RENDER_VERTEX_SCRATCH;
          if (r.flags & DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING)
             rflags |= DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
-         if ((r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS) && !hal200)
+         if ((r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS) && m5_commands)
             rflags |= DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
          if (r.flags & DRM_ASAHI_RENDER_MESH_OUTPUT)
             rflags |= DRM_AURORA_RENDER_MESH_OUTPUT;

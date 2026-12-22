@@ -885,6 +885,7 @@ test_flags_and_features(void)
    uint8_t ring_buf[TEST_RING_BYTES];
    struct mock_kick_ctx m;
    setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.hal_generation = 300;
 
    uint8_t cmdbuf[2 * sizeof(struct drm_asahi_cmd_header) +
                   sizeof(struct drm_asahi_cmd_render) +
@@ -1038,13 +1039,12 @@ test_flags_and_features(void)
    m.info.sched_tier = 0;
    m.info.max_mesh_workgroups = 0;
 
-   /* HAL200 asks for whole-attachment renders only from a kernel with exact
-    * render prefixes and attachment lists (two render pairs), to narrow
-    * prefixes; Classic never does. */
-   const uint64_t two_pairs = DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
-                              DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+   /* Classic and HAL200 ask for whole-attachment renders only from a kernel
+    * with exact render prefixes and attachment lists, to narrow prefixes. */
+   const uint64_t narrows = DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
+                            DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
    const uint64_t pair_feats[] = {0, DRM_AURORA_FEAT_EXACT_RENDER_PRIOR,
-                                  DRM_AURORA_FEAT_RENDER_ATTACHMENTS, two_pairs};
+                                  DRM_AURORA_FEAT_RENDER_ATTACHMENTS, narrows};
    for (unsigned h = 0; h < 2; h++) {
       for (unsigned i = 0; i < ARRAY_SIZE(pair_feats); i++) {
          m.info.size = sizeof(m.info);
@@ -1056,10 +1056,10 @@ test_flags_and_features(void)
                 sizeof(params));
          assert(!!(params.features &
                    DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS) ==
-                (h && pair_feats[i] == two_pairs));
+                (pair_feats[i] == narrows));
          assert(!!(params.features &
                    DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES) ==
-                (h && pair_feats[i] == two_pairs));
+                (pair_feats[i] == narrows));
          assert(!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS));
       }
    }
@@ -3027,15 +3027,22 @@ test_other_pair_render_prior(void)
       {SPLIT_LEGACY, 1, 1},
    };
 
-   /* HAL200 (two render pairs) narrows as HAL300 does, but the packet
-    * keeps the whole-attachment flag to HAL300's command set, which HAL200
-    * silicon runs too on 27.2. */
-   for (unsigned c = 0; c < 3 * ARRAY_SIZE(cases); ++c) {
+   /* HAL200 (two render pairs) and Classic narrow as HAL300 does, but the
+    * packet keeps the whole-attachment and shader-write flags to HAL300's
+    * command set, which HAL200 silicon runs too on 27.2. */
+   static const struct {
+      uint32_t hal, tier;
+   } devs[] = {
+      {300, DRM_AURORA_TIER_SKSM_HAL200},
+      {200, DRM_AURORA_TIER_SKSM_HAL200},
+      {200, DRM_AURORA_TIER_SKSM_HAL300},
+      {200, DRM_AURORA_TIER_CLASSIC},
+      {100, DRM_AURORA_TIER_CLASSIC},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(devs) * ARRAY_SIZE(cases); ++c) {
       const unsigned i = c % ARRAY_SIZE(cases);
-      const uint32_t hal = c < ARRAY_SIZE(cases) ? 300 : 200;
-      const uint32_t tier = c < 2 * ARRAY_SIZE(cases)
-                               ? DRM_AURORA_TIER_SKSM_HAL200
-                               : DRM_AURORA_TIER_SKSM_HAL300;
+      const uint32_t hal = devs[c / ARRAY_SIZE(cases)].hal;
+      const uint32_t tier = devs[c / ARRAY_SIZE(cases)].tier;
       const bool m5_commands = hal == 300 || tier == DRM_AURORA_TIER_SKSM_HAL300;
       const unsigned mode = cases[i].mode;
       struct agx_device dev;
