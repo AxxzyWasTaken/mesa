@@ -2231,7 +2231,17 @@ TEST(GuardChains, NestedGuardPreservesUniformBufferDescLoad)
     * guard must guard on the uniform descriptor bound (desc.z >= end) rather
     * than the divergent outer condition, preserving uniformity for preamble
     * promotion and marking ACCESS_CAN_SPECULATE. */
-   for (unsigned mode = 0; mode < 5; ++mode) {
+   /* Modes:
+    * 0: full vec4 read -> uniform bound desc.z >= offset + 16
+    * 1: non-descriptor binding (ACCESS_BUFFER_BINDING_AGX) -> divergent guard
+    * 2: writable load_global -> divergent guard
+    * 3: offset == AGX_ZERO_PAGE_SIZE -> divergent guard
+    * 4: missing ACCESS_IN_BOUNDS -> divergent guard
+    * 5: widened vec4 with only .x read -> shrunk to 1 comp, bound offset + 4
+    * 6: widened vec4 with .z read -> shrunk to 3 comps, bound offset + 12
+    * 7: widened vec4 with partial-mask store use (non-ALU) -> divergent guard
+    */
+   for (unsigned mode = 0; mode < 8; ++mode) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "guard-uniform-desc");
       b.shader->info.workgroup_size[0] = 32;
@@ -2270,9 +2280,22 @@ TEST(GuardChains, NestedGuardPreservesUniformBufferDescLoad)
          loaded = nir_load_global_constant(
             &b, 4, 32, addr, .access = load_acc, .align_mul = 16);
       }
-      nir_def *inner_cond = nir_ult(&b, tid, nir_channel(&b, loaded, 0));
+      nir_def *inner_cond =
+         nir_ult(&b, tid, nir_channel(&b, loaded, mode == 6 ? 2 : 0));
       nir_push_if(&b, inner_cond);
-      nir_store_global(&b, loaded, out_base, .write_mask = 0xf, .align_mul = 16);
+      if (mode == 5) {
+         nir_store_global(&b, nir_channel(&b, loaded, 0), out_base,
+                          .write_mask = 0x1, .align_mul = 4);
+      } else if (mode == 6) {
+         nir_store_global(&b, nir_channel(&b, loaded, 2), out_base,
+                          .write_mask = 0x1, .align_mul = 4);
+      } else if (mode == 7) {
+         nir_store_global(&b, loaded, out_base, .write_mask = 0x1,
+                          .align_mul = 16);
+      } else {
+         nir_store_global(&b, loaded, out_base, .write_mask = 0xf,
+                          .align_mul = 16);
+      }
       nir_pop_if(&b, NULL);
       nir_pop_if(&b, NULL);
 
@@ -2295,9 +2318,33 @@ TEST(GuardChains, NestedGuardPreservesUniformBufferDescLoad)
       }
       ASSERT_NE(target, nullptr) << "mode=" << mode;
 
-      if (mode == 0) {
-         EXPECT_FALSE(target->def.divergent);
-         EXPECT_NE(nir_intrinsic_access(target) & ACCESS_CAN_SPECULATE, 0u);
+      if (mode == 0 || mode == 5 || mode == 6) {
+         const unsigned exp_comps = mode == 5 ? 1u : (mode == 6 ? 3u : 4u);
+         const uint32_t exp_end = (uint32_t)(off + exp_comps * 4u);
+         EXPECT_FALSE(target->def.divergent) << "mode=" << mode;
+         EXPECT_NE(nir_intrinsic_access(target) & ACCESS_CAN_SPECULATE, 0u)
+            << "mode=" << mode;
+         EXPECT_EQ(target->def.num_components, exp_comps) << "mode=" << mode;
+         EXPECT_EQ(target->num_components, exp_comps) << "mode=" << mode;
+
+         bool found_bound = false;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_uge && nir_src_is_const(alu->src[1].src)) {
+                  nir_scalar lhs =
+                     nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+                  if (lhs.def == desc && lhs.comp == 2) {
+                     EXPECT_EQ(nir_src_as_uint(alu->src[1].src), exp_end)
+                        << "mode=" << mode;
+                     found_bound = true;
+                  }
+               }
+            }
+         }
+         EXPECT_TRUE(found_bound) << "mode=" << mode;
       } else {
          EXPECT_TRUE(target->def.divergent) << "mode=" << mode;
          EXPECT_EQ(nir_intrinsic_access(target) & ACCESS_CAN_SPECULATE, 0u)

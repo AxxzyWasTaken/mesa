@@ -574,9 +574,36 @@ match_suffix_identity_alu(const nir_alu_instr *alu, const nir_block *suffix_bloc
    return false;
 }
 
+static bool
+def_all_uses_are_alu(const nir_def *def)
+{
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use) ||
+          nir_src_use_instr(use)->type != nir_instr_type_alu)
+         return false;
+   }
+   return true;
+}
+
+static unsigned
+buffer_desc_used_components(const nir_intrinsic_instr *intr)
+{
+   const nir_component_mask_t read_mask = nir_def_components_read(&intr->def);
+   if (read_mask == 0)
+      return 0;
+
+   const unsigned used = util_last_bit(read_mask);
+   if (used < intr->def.num_components &&
+       (!def_all_uses_are_alu(&intr->def) || used > 4))
+      return 0;
+
+   return used;
+}
+
 static nir_intrinsic_instr *
 match_buffer_desc_const_addr(nir_def *addr, const nir_intrinsic_instr *intr,
-                             nir_def **base_out, uint64_t *off_out)
+                             nir_def **base_out, uint64_t *off_out,
+                             unsigned *used_comps_out)
 {
    const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
    const bool read_only =
@@ -588,7 +615,8 @@ match_buffer_desc_const_addr(nir_def *addr, const nir_intrinsic_instr *intr,
        (acc & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
       return NULL;
 
-   const unsigned bytes = load_bytes(intr);
+   const unsigned used_comps = buffer_desc_used_components(intr);
+   const unsigned bytes = used_comps * DIV_ROUND_UP(intr->def.bit_size, 8);
    if (bytes == 0 || bytes > AGX_ZERO_PAGE_SIZE)
       return NULL;
 
@@ -611,7 +639,7 @@ match_buffer_desc_const_addr(nir_def *addr, const nir_intrinsic_instr *intr,
       cur = alu->src[1 - ci].src.ssa;
    }
 
-   if (!fits_zero_page(intr, off))
+   if (off > AGX_ZERO_PAGE_SIZE - bytes || off != aligned_from(intr, off))
       return NULL;
 
    nir_alu_instr *pack = nir_def_as_alu_or_null(cur);
@@ -633,6 +661,7 @@ match_buffer_desc_const_addr(nir_def *addr, const nir_intrinsic_instr *intr,
 
    *base_out = cur;
    *off_out = off;
+   *used_comps_out = used_comps;
    return desc;
 }
 
@@ -812,9 +841,14 @@ try_fuse_nested_guard(nir_builder *b, nir_if *outer)
             nir_def *addr = intr->src[0].ssa;
             nir_def *desc_base = NULL;
             uint64_t desc_off = 0;
-            nir_intrinsic_instr *desc =
-               match_buffer_desc_const_addr(addr, intr, &desc_base, &desc_off);
+            unsigned used_comps = 0;
+            nir_intrinsic_instr *desc = match_buffer_desc_const_addr(
+               addr, intr, &desc_base, &desc_off, &used_comps);
             if (desc) {
+               if (used_comps < intr->def.num_components) {
+                  intr->num_components = used_comps;
+                  intr->def.num_components = used_comps;
+               }
                const uint32_t end_B = (uint32_t)(desc_off + load_bytes(intr));
                nir_def *in_bounds =
                   nir_uge_imm(b, nir_channel(b, &desc->def, 2), end_B);
