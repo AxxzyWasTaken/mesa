@@ -5968,6 +5968,77 @@ agx_m5_find_comparand(const struct util_dynarray *comparands, agx_index src)
    return agx_null();
 }
 
+/* The integer forms below need masks and moves of their own. Vertex and fragment
+ * shaders gained no time from them, and some lost threads to the registers. */
+static bool
+agx_m5_integer_signs(const agx_context *ctx)
+{
+   return !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+          ctx->stage != MESA_SHADER_VERTEX &&
+          ctx->stage != MESA_SHADER_FRAGMENT;
+}
+
+/* |x|, -x or -|x| as a move. FADD, FMUL and FFMA share one pipe on M5 while
+ * bitwise operations issue beside it, so do not spend an addition of -0.0 on a
+ * change of the sign bit. Adding the sign bit as an integer flips it, and unlike
+ * an exclusive or that reads its constant from a uniform. Clearing or setting it
+ * needs a mask in a register.
+ *
+ * FADD also flushes a denormal, so keep it where the shader asks for that.
+ */
+static void
+agx_m5_sign_move_to(agx_builder *b, agx_index dst, agx_index src)
+{
+   assert(src.abs || src.neg);
+
+   if (!agx_m5_integer_signs(b->shader) ||
+       (b->shader->nir &&
+        nir_is_denorm_flush_to_zero(
+           b->shader->nir->info.float_controls_execution_mode, 32)) ||
+       src.type != AGX_INDEX_NORMAL || src.memory ||
+       src.size != AGX_SIZE_32 || dst.size != AGX_SIZE_32) {
+      agx_fmov_to(b, dst, src);
+      return;
+   }
+
+   const bool absolute = src.abs, negate = src.neg;
+   src.abs = src.neg = false;
+
+   if (!absolute) {
+      agx_iadd_to(b, dst, src, agx_mov_imm(b, 32, UINT32_C(0x80000000)), 0);
+   } else if (negate) {
+      agx_bitop_to(b, dst, src, agx_mov_imm(b, 32, UINT32_C(0x80000000)),
+                   0xe /* OR */);
+   } else {
+      agx_bitop_to(b, dst, src, agx_mov_imm(b, 32, UINT32_C(0x7fffffff)),
+                   0x8 /* AND */);
+   }
+}
+
+/* Moves that only change the sign and that no user could absorb. */
+void
+agx_lower_m5_sign_moves(agx_context *ctx)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       !agx_m5_integer_signs(ctx))
+      return;
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op != AGX_OPCODE_FADD || !agx_is_equiv(I->src[1], agx_negzero()) ||
+          I->saturate || I->round_toward_zero || I->nr_dests != 1 ||
+          I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].memory ||
+          I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
+          !(I->src[0].abs || I->src[0].neg) ||
+          I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
+          I->src[0].size != AGX_SIZE_32)
+         continue;
+
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_m5_sign_move_to(&b, I->dest[0], I->src[0]);
+      agx_remove_instruction(I);
+   }
+}
+
 /* A fragment shader that reads a varying array at a run-time index computes
  * its coefficient index as dest16 = imm + (index << 2), because the ITERPROJ
  * coefficient operand is sixteen bits wide. AGX3B's shifted add writes a
@@ -6056,7 +6127,7 @@ agx_lower_m5_alu_operands(agx_context *ctx)
             if (agx_is_null(plain)) {
                agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
                plain = agx_temp(ctx, src.size);
-               agx_fmov_to(&b, plain, src);
+               agx_m5_sign_move_to(&b, plain, src);
                util_dynarray_append(
                   &comparands,
                   ((struct agx_m5_comparand){.source = src, .plain = plain}));
@@ -22769,6 +22840,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    agx_lower_agx3_mixed_width_unary(ctx);
    AGX_PASS(ctx, agx_lower_agx3_g18g_half_icmpsel);
    agx_lower_agx3_shifted_iadd_dest(ctx);
+   agx_lower_m5_sign_moves(ctx);
    agx_lower_m5_alu_operands(ctx);
 
    /* Before materialization, which lowers the SIGNEXT this introduces. */
