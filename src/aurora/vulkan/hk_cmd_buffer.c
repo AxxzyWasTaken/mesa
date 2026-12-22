@@ -2992,6 +2992,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    }
 
    hk_sync_fold_att_barrier(cmd);
+   hk_sync_fold_barrier_skip(cmd);
    hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_render_pack_end_cmd(cmd);
    if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
