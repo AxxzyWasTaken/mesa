@@ -3950,14 +3950,23 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    wl_surface_commit(wsi_wl_surface->wayland_surface.wrapper);
    wl_display_flush(wsi_wl_surface->display->wl_display);
 
-   if (!queue_dispatched && wsi_chain->image_info.explicit_sync) {
-      wl_display_dispatch_queue_pending(wsi_wl_surface->display->wl_display,
-                                        wsi_wl_surface->display->queue);
-   }
-
    memset(&chain->timing_request, 0, sizeof(chain->timing_request));
 
-   return VK_SUCCESS;
+   if (!queue_dispatched && wsi_chain->image_info.explicit_sync) {
+      /* Read and dispatch display->queue without blocking. Under explicit
+       * sync, acquire_next_image waits on the DRM syncobj instead of Wayland
+       * events, and dispatch_pending alone never reads from the socket, so
+       * compositor surface_dmabuf_feedback updates (such as fullscreen
+       * scanout tranches) can sit unread when no other thread pumps wl_display.
+       */
+      struct timespec timeout = {0, 0};
+      if (wl_display_dispatch_queue_timeout(wsi_wl_surface->display->wl_display,
+                                            wsi_wl_surface->display->queue,
+                                            &timeout) == -1)
+         return VK_ERROR_OUT_OF_DATE_KHR;
+   }
+
+   return chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
 }
 
 static void
