@@ -103,6 +103,13 @@ root_exponent(float base, float hi)
    /* At the 127 boundary, scaling by this power of two is exact. */
    while (e < 255u && extent > 127.0 * step_exp(e))
       ++e;
+   /* The extent can round down onto that boundary, with the top grid line
+    * below the maximum. The next step always has room for it. */
+   if (e < 255u) {
+      precise float top = base + 127.0 * step_exp(e);
+      if (top < hi)
+         ++e;
+   }
    return e;
 }
 

@@ -459,6 +459,9 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
    struct agx_device *dev = agx_device(pscreen);
    struct pipe_resource *cur = pt;
 
+   if (ctx)
+      agx_finish_late_resolve(agx_context(threaded_context_unwrap_sync(ctx)));
+
    /* Even though asahi doesn't support multi-planar formats, we
     * can get here through GBM, which does. Walk the list of planes
     * to find the right one.
@@ -767,6 +770,36 @@ agx_g17p_private_compression_allowed(const struct agx_device *dev,
    return false;
 }
 
+/* Gen9 (AGX3B: G15/G16/G17P) shared GPU_TILED_COMPRESSED colour images,
+ * admitted only when explicit DRM modifiers are negotiated
+ * (agx_select_modifier_from_list()). Prefer uncompressed GPU_TILED below
+ * 65536 texels (256x256 equivalent) when an uncompressed fallback modifier is
+ * also in the caller's list, so real Wayland window/compositor surfaces
+ * compress while small shared pixmaps (e.g. 130x130 XWayland/glamor surfaces)
+ * stay on the direct CPU twiddle upload fast path; honour explicit
+ * compressed-only requests down to the 16x16 hardware minimum. Feedback loops,
+ * spilled MRT targets, writable shader images, and incompatible-class views
+ * decompress in place via libagx_agx3_decompress without swapping rsrc->bo.
+ */
+#define AGX_G17P_SHARED_COMPRESS_MIN_TEXELS (65536u)
+
+static bool
+agx_g17p_shared_compression_allowed(const struct agx_device *dev,
+                                    const struct pipe_resource *templ,
+                                    bool allow_small)
+{
+   return agx_chip_gen9_color_compression(dev->chip) &&
+          templ->target == PIPE_TEXTURE_2D && templ->last_level == 0 &&
+          templ->depth0 == 1 && templ->array_size == 1 &&
+          templ->nr_samples <= 1 && templ->width0 >= 16 &&
+          templ->height0 >= 16 &&
+          (allow_small || (uint64_t)templ->width0 * templ->height0 >=
+                             AGX_G17P_SHARED_COMPRESS_MIN_TEXELS) &&
+          agx_g17p_compression_color_format(templ->format) &&
+          !(templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET |
+                            PIPE_BIND_SHARED | PIPE_BIND_SCANOUT));
+}
+
 /* The colour formats the Gen10 compressed 2x/4x multisample PBE encodes
  * (agx_pbe_agx3_2d_multisample_pack(), matching hk_m5_msaa_color_compression_format()):
  * 4-byte (R32 UINT/FLOAT, RG16 FLOAT, RGB10A2 UNORM, RGBA8/BGRA8 UNORM/SNORM/sRGB)
@@ -930,7 +963,8 @@ agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
 }
 
 static bool
-agx_compression_allowed(const struct agx_resource *pres)
+agx_compression_allowed(const struct agx_resource *pres,
+                        bool explicit_modifiers, bool allow_small_shared)
 {
    const struct agx_device *dev = agx_device(pres->base.b.screen);
    const enum agx_descriptor_generation generation =
@@ -944,18 +978,20 @@ agx_compression_allowed(const struct agx_resource *pres)
 
    /* Compression changes both the image allocation and every write
     * descriptor of it. AGX2 handles any compressed image, decompressing in
-    * place where needed (agx_gallium_shared_compression_supported()). AGX3
-    * has no in-place decompression, so it compresses only the private images
-    * that never need it: those admitted by agx_chip_gen9_color_compression()
-    * (G16G/G17P colour) and AGX_CAP_GEN9_2D_COMPRESSION (G17P depth), and by
-    * AGX_CAP_GEN10_2D_COMPRESSION (M5 colour and depth).
+    * place where needed (agx_gallium_shared_compression_supported()). On AGX3,
+    * Gen9 admits private images plus explicit-modifier single-level 2D shared
+    * GPU_TILED_COMPRESSED colour images (decompressed in place via
+    * libagx_agx3_decompress when needed), while Gen10 remains private-only.
     */
    if (agx_gallium_descriptor_generation_is_agx3(generation)) {
       if (!agx_g17p_private_compression_allowed(dev, &pres->base.b) &&
+          !(explicit_modifiers &&
+            agx_g17p_shared_compression_allowed(dev, &pres->base.b,
+                                                allow_small_shared)) &&
           !agx_g17p_private_depth_compression_allowed(dev, &pres->base.b) &&
           !agx_gen10_private_compression_allowed(dev, &pres->base.b) &&
           !agx_gen10_private_depth_compression_allowed(dev, &pres->base.b)) {
-         rsrc_debug(pres, "No compression: outside the private AGX3 policy\n");
+         rsrc_debug(pres, "No compression: outside the AGX3 policy\n");
          return false;
       }
    } else if (!agx_gallium_shared_compression_supported(generation)) {
@@ -1010,7 +1046,16 @@ static uint64_t
 agx_select_modifier_from_list(const struct agx_resource *pres,
                               const uint64_t *modifiers, int count)
 {
-   if (agx_twiddled_allowed(pres) && agx_compression_allowed(pres) &&
+   const bool has_fallback =
+      (agx_twiddled_allowed(pres) &&
+       drm_find_modifier(DRM_FORMAT_MOD_APPLE_GPU_TILED, modifiers, count)) ||
+      (agx_interchange_allowed(pres) &&
+       drm_find_modifier(DRM_FORMAT_MOD_APPLE_INTERCHANGE, modifiers, count)) ||
+      (agx_linear_allowed(pres) &&
+       drm_find_modifier(DRM_FORMAT_MOD_LINEAR, modifiers, count));
+
+   if (agx_twiddled_allowed(pres) &&
+       agx_compression_allowed(pres, true, !has_fallback) &&
        drm_find_modifier(DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED, modifiers,
                          count))
       return DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED;
@@ -1052,7 +1097,7 @@ agx_select_best_modifier(const struct agx_resource *pres)
    }
 
    if (agx_twiddled_allowed(pres)) {
-      if (agx_compression_allowed(pres))
+      if (agx_compression_allowed(pres, false, false))
          return DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED;
       else
          return DRM_FORMAT_MOD_APPLE_GPU_TILED;
@@ -1833,6 +1878,10 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
    const bool off_driver_thread =
       usage & (TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_THREAD_SAFE);
 
+   /* Buffers cannot alias a resolve, and may be mapped off the driver thread */
+   if (resource->target != PIPE_BUFFER && !off_driver_thread)
+      agx_finish_late_resolve(ctx);
+
    if (!off_driver_thread && agx_stage_buffer_write(ctx, rsrc, usage, box)) {
       /* Match the destination's alignment within 16 bytes so the copy can
        * be vectorized.
@@ -2065,6 +2114,7 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
    }
 
    usage |= PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE;
+   agx_finish_late_resolve(agx_context(pctx));
    agx_prepare_for_map(agx_context(pctx), rsrc, level, usage, box, false);
 
    for (unsigned z = 0; z < box->depth; ++z) {
@@ -2086,6 +2136,10 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
    struct pipe_resource *prsrc = transfer->resource;
    struct agx_resource *rsrc = (struct agx_resource *)prsrc;
    unsigned usage = transfer->usage;
+
+   if (prsrc->target != PIPE_BUFFER &&
+       !(usage & (TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_THREAD_SAFE)))
+      agx_finish_late_resolve(agx_context(pctx));
 
    if (trans->staging.rsrc && prsrc->target == PIPE_BUFFER) {
       /* A staged buffer write, see agx_stage_buffer_write */
@@ -2165,6 +2219,8 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
           const union pipe_color_union *color, double depth, unsigned stencil)
 {
    struct agx_context *ctx = agx_context(pctx);
+
+   agx_finish_late_resolve(ctx);
 
    /* G17G clears a layer at a time, as it draws (agx_g17g_bind_layer). */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
@@ -2299,6 +2355,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    }
    assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) &&
           !agx_resource_is_shared_interchange(rsrc) &&
+          !agx_resource_is_gen9_shared_compressed(rsrc) &&
           "cannot swap BOs if shared");
 
    int level;
@@ -2340,13 +2397,16 @@ void
 agx_decompress(struct agx_context *ctx, struct agx_resource *rsrc,
                const char *reason)
 {
-   /* A shared compressed Interchange resource cannot be reallocated to a new
-    * BO: swapping rsrc->bo would detach it from the display or peer holding
-    * the dma-buf. Callers fail closed at descriptor upload instead.
+   /* A shared compressed Interchange or Gen9 GPU-tiled resource cannot be
+    * reallocated to a new BO: swapping rsrc->bo would detach it from the
+    * display or peer holding the dma-buf. Gen9 GPU-tiled callers decompress in
+    * place via libagx_agx3_decompress, while Interchange fails closed. Kept
+    * strictly scoped so AGX2 (G13/G14) and Gen10 keep parent behavior.
     */
-   if (agx_resource_is_shared_interchange(rsrc)) {
+   if (agx_resource_is_shared_interchange(rsrc) ||
+       agx_resource_is_gen9_shared_compressed(rsrc)) {
       perf_debug_ctx(
-         ctx, "Refusing to reallocate shared interchange resource due to %s",
+         ctx, "Refusing to reallocate shared compressed resource due to %s",
          reason);
       return;
    }
@@ -2367,6 +2427,8 @@ static void
 agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
 {
    struct agx_resource *rsrc = agx_resource(pres);
+
+   agx_finish_late_resolve(agx_context(pctx));
 
    /* Imported AVD Interchange planes keep their shared dma-buf in
     * rsrc->interchange.src_bo while rsrc->bo is a private linear decode
@@ -2720,7 +2782,7 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    /* A direct resolve also writes a different image: loaded or cleared
     * samples in tiles without geometry must reach that destination even if
     * the multisample source attachment was subsequently invalidated. */
-   if ((batch->clear & batch->resolve) ||
+   if ((batch->clear & batch->resolve) || batch->agx2_late_resolve ||
        (agx_chip_native_agx3(dev->chip) && batch->key.resolve &&
         ((batch->load | batch->clear) & PIPE_CLEAR_COLOR0)))
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
@@ -2764,6 +2826,8 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_screen *screen = agx_screen(ctx->base.screen);
+
+   agx_finish_late_resolve(ctx);
 
    agx_flush_all(ctx, "Gallium flush");
 
@@ -2978,7 +3042,9 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
    struct asahi_bg_eot pipeline_background_partial =
       agx_build_bg_eot(batch, false, true);
 
-   bool has_discarded_rt = false;
+   /* A late resolve still stores and reloads the samples when the tiler heap
+    * fills up, so its partial program always differs from the final one. */
+   bool has_discarded_rt = batch->agx2_late_resolve;
    if (!agx_chip_hal300_path(dev->chip)) {
       for (unsigned rt = 0; rt < batch->key.nr_cbufs; ++rt) {
          const uint32_t rt_bit = PIPE_CLEAR_COLOR0 << rt;
@@ -3146,6 +3212,7 @@ agx_emit_fast_clear_surface(struct agx_batch *batch, struct agx_resource *rsrc,
                      util_logbase2(blocksize_B),
                      util_logbase2(layout->sample_count_sa), c[0], c[1], c[2],
                      c[3], word);
+   p_atomic_set(&rsrc->last_shared_decompress_seq, 0);
 }
 
 /* Convert a full-extent compressed clear-only render batch into a
@@ -3326,6 +3393,8 @@ agx_destroy_context(struct pipe_context *pctx)
    struct agx_context *ctx = agx_context(pctx);
    struct agx_screen *screen = agx_screen(pctx->screen);
 
+   agx_finish_late_resolve(ctx);
+
    p_atomic_dec(&pctx->screen->num_contexts);
 
    /* Batch state needs to be freed on completion, and we don't want to yank
@@ -3410,12 +3479,25 @@ agx_destroy_context(struct pipe_context *pctx)
    ralloc_free(ctx);
 }
 
+/* Whether @batch drew the source of a late resolve, recorded or decided. Any
+ * further draw first submits it, or starts another batch. */
+static bool
+agx_batch_in_late_resolve(const struct agx_context *ctx,
+                          const struct agx_batch *batch)
+{
+   return batch->agx2_late_resolve ||
+          (ctx->late_resolve.src.resource && batch->key.nr_cbufs == 1 &&
+           batch->key.cbufs[0].texture == ctx->late_resolve.src.resource);
+}
+
 static void
 agx_invalidate_resource(struct pipe_context *pctx,
                         struct pipe_resource *resource)
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_resource *rsrc = agx_resource(resource);
+
+   agx_late_resolve_invalidate(ctx, resource);
 
    /* Handle the glInvalidateFramebuffer case, including batches whose
     * ctx->batch pointer was cleared after attaching a direct MSAA resolve.
@@ -3427,7 +3509,11 @@ agx_invalidate_resource(struct pipe_context *pctx,
    if (!batch || !agx_batch_is_active(batch) || !batch->initialized)
       batch = ctx->batch;
 
-   if (batch && batch->key.zsbuf.texture == resource) {
+   /* A late resolve keeps its depth store: there is only one ZLS control for
+    * the final and the partial renders, and a partial render may have to reload
+    * the depth. */
+   if (batch && batch->key.zsbuf.texture == resource &&
+       !agx_batch_in_late_resolve(ctx, batch)) {
       batch->resolve &= ~PIPE_CLEAR_DEPTHSTENCIL;
       ctx->dirty |= AGX_DIRTY_ZS;
    }
@@ -3459,10 +3545,14 @@ agx_invalidate_resource(struct pipe_context *pctx,
     * subsequent draw in that same batch will not re-run agx_batch_init_state()
     * to re-mark data_valid; marking AGX_DIRTY_BLEND/ZS above ensures a later
     * draw in the same batch still re-enables end-of-tile store.
+    *
+    * A batch with a late resolve takes no more draws, so the next pass must
+    * not load what was invalidated here. The samples are not even stored.
     */
    if (rsrc->bo) {
       struct agx_batch *writer = agx_writer_get(ctx, rsrc->bo->handle);
-      if (!writer || !agx_batch_is_active(writer)) {
+      if (!writer || !agx_batch_is_active(writer) ||
+          agx_batch_in_late_resolve(ctx, writer)) {
          BITSET_OR(rsrc->invalidated_levels, rsrc->invalidated_levels,
                    rsrc->data_valid);
          BITSET_ZERO(rsrc->data_valid);
@@ -3508,6 +3598,7 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
                    int clear_value_size)
 {
    assert(clear_value_size > 0);
+   agx_finish_late_resolve(agx_context(pipe));
    if (clear_value_size <= 16 && util_is_power_of_two_nonzero(clear_value_size)) {
       union pipe_color_union color;
       bool aligned_16 = util_is_aligned(offset, 16) && util_is_aligned(size, 16);
@@ -4328,7 +4419,8 @@ agx_dmabuf_modifier_external_only(struct pipe_screen *screen, uint64_t modifier,
       return true;
 
    return agx_gallium_dmabuf_modifier_external_only(
-      agx_chip_descriptor_generation(agx_device(screen)->chip), modifier);
+      agx_chip_descriptor_generation(agx_device(screen)->chip), modifier,
+      format);
 }
 
 /* The modifiers of agx_best_modifiers the device can use for this format.

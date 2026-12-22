@@ -646,7 +646,8 @@ struct hk_soft_refit_ir_args {
    VOID_REF intermediate_bvh;
    VOID_REF output_bvh;
    REF(uint32_t) counters;
-   REF(vk_ir_header) header;
+   /* The leaf pass's node id per place, VK_BVH_INVALID_NODE without a leaf. */
+   VOID_REF ids;
    uint32_t geometry_type;
    uint32_t leaf_node_bound;
 };
@@ -817,6 +818,13 @@ struct hk_agx3_plan_node {
 #define HK_AGX3_PLAN_BY_AREA(build_flags, geometry_type)                        \
    (((build_flags) & (HK_AGX3_PLAN_BUILD_ALLOW_UPDATE |                         \
                       HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD)) == 0u)
+
+/* On AGX3B, top level builds still plan by area under PREFER_FAST_BUILD: all
+ * rays traverse the TLAS and it has far fewer nodes than bottom level builds. */
+#define HK_AGX3B_PLAN_BY_AREA(build_flags, geometry_type)                       \
+   (((build_flags) & HK_AGX3_PLAN_BUILD_ALLOW_UPDATE) == 0u &&                  \
+    ((geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR ||                       \
+     ((build_flags) & HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD) == 0u))
 
 /* The phase of a plan by area between phases 1 and 2, over the internal
  * nodes. */

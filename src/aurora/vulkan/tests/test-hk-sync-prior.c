@@ -11114,6 +11114,81 @@ test_m5_fs2cs_compute_coalesce_for_chip(enum agx_chip chip)
       hk_sync_end_rendering(cmd, false);
    }
 
+   /* 1b2. The same for passes on subresources of one image, which is all that
+    *      stands between a deferred attachment dependency and its flush: a
+    *      pass that joined the stream earlier is compared by the bytes of its
+    *      data and of its metadata, not by mip level or layer, and anything
+    *      whose bytes are not known counts as an overlap. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(chip, true);
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      const int img = 1;
+      const VkRect2D area = {.extent = {64, 64}};
+      const struct {
+         const char *name;
+         uint32_t level, layer;
+         uint64_t sub[2], meta[2];
+         bool exact, overlaps, join;
+      } passes[] = {
+         {"first mip", 0, 0, {0x100000, 0x110000}, {0x170000, 0x170800},
+          true, false, true},
+         {"next mip", 1, 0, {0x110000, 0x114000}, {0x170800, 0x170a00},
+          true, false, true},
+         {"other layer", 0, 1, {0x120000, 0x130000}, {0x171000, 0x171800},
+          true, false, true},
+         {"mip of a pass that joined", 1, 0, {0x110000, 0x114000},
+          {0x170800, 0x170a00}, true, true, false},
+         {"mip that shares only metadata", 2, 0, {0x114000, 0x115000},
+          {0x170980, 0x170b00}, true, true, false},
+         {"mip that shares only data", 3, 0, {0x113f80, 0x115000},
+          {0x170b00, 0x170b80}, true, true, false},
+         {"mip of unknown bytes", 4, 0, {0, 0}, {0, 0}, true, true, false},
+         {"image of unknown address", 5, 0, {0, 0}, {0, 0}, false, true,
+          false},
+      };
+      struct hk_cs *cs = NULL;
+      for (unsigned i = 0; i < ARRAY_SIZE(passes); ++i) {
+         hk_sync_begin_rendering(cmd, false);
+         hk_sync_pass_footprint_va_spans(
+            cmd, &img, passes[i].level, passes[i].layer, passes[i].layer + 1,
+            64, 64, area, false, false, passes[i].exact, true, false, 0x100000,
+            0x180000, passes[i].sub[0], passes[i].sub[1], passes[i].meta[0],
+            passes[i].meta[1]);
+         hk_sync_pass_footprints_done(cmd);
+         struct hk_cs *vdm = test_alloc(sizeof(*vdm));
+         vdm->type = HK_CS_VDM;
+         list_addtail(&vdm->node, &cmd->control_streams);
+         cmd->current_cs.gfx = vdm;
+         hk_sync_stream_created(cmd, vdm, &cmd->current_cs.gfx, false);
+         if (!cs) {
+            const struct list_head *before = cmd->control_streams.prev;
+            cmd->sync.kind_override = HK_SYNC_GFX;
+            cs = add(cmd, true);
+            cmd->sync.kind_override = 0;
+            cmd->current_cs.cs = cs;
+            cs->stats.cmds = 1;
+            hk_sync_pass_fill(cmd, &img, passes[i].level, passes[i].layer,
+                              passes[i].layer + 1);
+            hk_sync_replace_render(cmd, vdm, before);
+         } else {
+            bool overlaps = !passes[i].overlaps;
+            T(passes[i].name,
+              hk_sync_can_reuse_fs2cs_cs_ex(cmd, vdm, cs, &overlaps) &&
+                 overlaps == passes[i].overlaps);
+            if (passes[i].join) {
+               hk_sync_pass_fill(cmd, &img, passes[i].level, passes[i].layer,
+                                 passes[i].layer + 1);
+               hk_sync_replace_render_into_cs(cmd, vdm, cs, HK_SYNC_GFX);
+            }
+         }
+         if (!passes[i].join)
+            hk_sync_forget_stream(cmd, vdm);
+         list_del(&vdm->node);
+         cmd->current_cs.gfx = NULL;
+         hk_sync_end_rendering(cmd, false);
+      }
+   }
+
    /* 1c. Leading TOP_OF_PIPE start timestamp on an FS2CS render transfers
     *     onto the replacement CDM stream (clearing from->timestamp.start so
     *     hk_sync_forget_stream() does not re-pend it), and a following FS2CS

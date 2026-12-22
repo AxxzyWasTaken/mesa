@@ -12798,6 +12798,60 @@ hk_tes_ray_queries_in_compute(const struct hk_device *dev)
           dev->gen1_native_rq && dev->gen1_native_graphics_rq;
 }
 
+/* Whether a G17P mesh shader gets a compute variant (HK_MESH_VARIANT_SW):
+ * conservative rasterization of triangles needs one, and the hardware mesh
+ * stage has no query context, so ray queries run in one, as those of a TES do.
+ */
+static bool
+hk_gen1_mesh_wants_compute(const struct hk_device *dev, const nir_shader *nir,
+                           uint8_t conservative_mode)
+{
+   return agx_chip_gen1_mesh(dev->dev.chip) &&
+          nir->info.stage == MESA_SHADER_MESH &&
+          ((nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
+            conservative_mode != 0) ||
+           (nir->info.ray_queries > 0 && hk_tes_ray_queries_in_compute(dev)));
+}
+
+/* Take the lowered ray queries out of the hardware variant of a mesh shader
+ * that only draws through its compute variant. The variant still has to
+ * compile, so what the traversal returned becomes a value the compiler cannot
+ * reason about, and the loops waiting for it keep their exits. */
+static bool
+hk_drop_gen1_ray_query(nir_builder *b, nir_intrinsic_instr *intr,
+                       UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_preamble:
+   case nir_intrinsic_load_scs_agx:
+   case nir_intrinsic_load_scs_base_agx:
+   case nir_intrinsic_load_scs_indexed_agx:
+   case nir_intrinsic_load_scs_register_agx:
+   case nir_intrinsic_load_scs_uniform_agx:
+   case nir_intrinsic_load_scs_thread_index_agx:
+   case nir_intrinsic_load_scs_batch_index_agx:
+   case nir_intrinsic_load_scs_ray_index_agx: {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *opaque = nir_u2uN(b, nir_load_local_invocation_index(b),
+                                 intr->def.bit_size);
+      nir_def_replace(&intr->def,
+                      nir_replicate(b, opaque, intr->def.num_components));
+      return true;
+   }
+   case nir_intrinsic_intersect_ray_gen1_agx:
+   case nir_intrinsic_continue_ray_gen1_agx:
+   case nir_intrinsic_rt_scs_barrier_agx:
+   case nir_intrinsic_store_scs_agx:
+   case nir_intrinsic_store_scs_base_agx:
+   case nir_intrinsic_store_scs_indexed_agx:
+   case nir_intrinsic_store_scs_uniform_agx:
+      nir_instr_remove(&intr->instr);
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* A uniform buffer does not change during a draw or dispatch. */
 static bool
 hk_ubo_loads_reorderable(nir_builder *b, nir_intrinsic_instr *intr,
@@ -16431,16 +16485,25 @@ hk_nir_has_tex(const nir_shader *nir)
 }
 
 static bool
-hk_fold_tests_zs(nir_builder *b, nir_intrinsic_instr *intr,
-                 UNUSED void *data)
+hk_fold_tests_zs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   const bool *tests = data;
    if (intr->intrinsic != nir_intrinsic_load_shader_part_tests_zs_agx)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
    nir_def_replace(&intr->def,
-                   nir_imm_intN_t(b, UINT16_MAX, intr->def.bit_size));
+                   nir_imm_intN_t(b, !tests || *tests ? UINT16_MAX : 0,
+                                  intr->def.bit_size));
    return true;
+}
+
+/* Fix whether this shader part runs the depth/stencil tests. */
+bool
+hk_nir_fold_tests_zs(nir_shader *s, bool tests)
+{
+   return nir_shader_intrinsics_pass(s, hk_fold_tests_zs,
+                                     nir_metadata_control_flow, &tests);
 }
 
 /* Whether a function writes external memory, by the predicate
@@ -18129,10 +18192,15 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                nir->info.stage == MESA_SHADER_TESS_CTRL ||
                nir->info.stage == MESA_SHADER_TESS_EVAL ||
                nir->info.stage == MESA_SHADER_MESH ||
-               sw_stage == MESA_SHADER_TASK)) {
+               (native_agx3 && nir->info.stage == MESA_SHADER_COMPUTE &&
+                sw_stage != MESA_SHADER_COMPUTE))) {
       /* Poly executes geometry variants through CDM, so they use the native
-       * indexed texture/sampler heaps just like compute shaders; so does the
-       * G17P software task kernel. Metal has no
+       * indexed texture/sampler heaps just like compute shaders. So do the
+       * kernels of graphics stages whose NIR is a compute shader by now: the
+       * task kernel, the compute variant of a mesh shader and the software
+       * raster variant of a geometry shader. The compute branch below would
+       * bind their images and textures through the descriptors of a dispatch,
+       * which hk_dispatch_g17p_native() refuses for graphics. Metal has no
        * geometry stage, but its indexed explicit-level vertex witness emits
        * the same register-operand SMP form selected after this rewrite. The
        * VDM-launched mesh program takes the heaps in uniform halves 0..7 like
@@ -20354,7 +20422,9 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.set_count = set_count;
    meta.agx3_root_uniform = root;
 
-   NIR_PASS(_, nir, hk_lower_uvs_index, MESA_SHADER_FRAGMENT, 0, 0);
+   /* The draw key decides which part tests (see
+    * hk_g17p_local_read_inline_epilog_part()). */
+   NIR_PASS(_, nir, hk_lower_uvs_index_keep_tests_zs);
    meta.agx3_uses_root = hk_nir_uses_root(nir);
    meta.agx3_root_reads =
       hk_nir_root_reads(nir, &meta.agx3_dynbuf_reads,
@@ -21771,7 +21841,11 @@ static void
 hk_lower_mesh_sw_task_record(nir_shader *nir)
 {
    NIR_PASS(_, nir, hk_g17p_mesh_default_counts);
-   if (!nir->info.io_lowered) {
+   /* Lower the payload unless hk_lower_nir() did, which gives it a size.
+    * io_lowered does not tell: hk_preprocess_nir() sets it and leaves the
+    * payload in variables, and a load lowered after the rewrite below reads
+    * undef. */
+   if (nir->info.task_payload_size == 0) {
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
                nir_var_mem_task_payload, shared_var_info);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_task_payload,
@@ -23074,15 +23148,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        hk_nir_reads_intrinsic(nir, nir_intrinsic_load_num_workgroups));
 
    if (!mesh_sw_nir && !nir->info.io_lowered && !nir->info.internal &&
-       nir->info.stage == MESA_SHADER_MESH &&
-       nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
-       agx_chip_gen1_mesh(dev->dev.chip) &&
-       (twin_of
-           ? twin_of->conservative_rast_mode
-           : hk_conservative_rast_mode(
-                dev->vk.enabled_extensions.EXT_conservative_rasterization ||
-                   state == NULL,
-                state, MESA_SHADER_MESH)) != 0) {
+       hk_gen1_mesh_wants_compute(
+          dev, nir,
+          twin_of
+             ? twin_of->conservative_rast_mode
+             : hk_conservative_rast_mode(
+                  dev->vk.enabled_extensions.EXT_conservative_rasterization ||
+                     state == NULL,
+                  state, MESA_SHADER_MESH))) {
       mesh_sw_nir = nir_shader_clone(nir, nir);
    }
 
@@ -24029,6 +24102,24 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
           coverage_updates || agx_nir_needs_sample_count(nir));
    }
 
+   /* The compute variant of a mesh shader has every emulation compiled in and
+    * keeps all outputs, so a shader that only draws with it needs no twin. */
+   const bool rays_in_compute = nir->info.stage == MESA_SHADER_MESH &&
+                                agx_chip_gen1_mesh(dev->dev.chip) &&
+                                hk_nir_has_ray_query(nir);
+   if (rays_in_compute) {
+      free(border_nir);
+      free(sparse_bda_nir);
+      free(lod_bias_nir);
+      free(long_texel_nir);
+      free(min_lod_nir);
+      free(minmax_nir);
+      free(mesh_nir);
+      border_nir = sparse_bda_nir = lod_bias_nir = long_texel_nir = NULL;
+      min_lod_nir = minmax_nir = mesh_nir = NULL;
+      need_border_source = false;
+   }
+
    const unsigned sample_variant_count = sample_variants
       ? (agx_chip_g17_m5(dev->dev.chip) ? 4 : 3) : 0;
    size_t size = hk_api_shader_size(info->stage, sample_variant_count);
@@ -24248,6 +24339,18 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
            per_vertex_slots != 0 ||
            (keep_mesh_source && hk_may_meet_per_vertex(dev, vk_features)))) {
          mesh_sw_nir = nir_shader_clone(nir, nir);
+      }
+      if (rays_in_compute) {
+         /* Cloned before the interface was linked, which must see the same
+          * outputs in both variants. */
+         if (!mesh_sw_nir) {
+            ralloc_free(nir);
+            hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         shader->info.mesh.rays_in_compute = true;
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_drop_gen1_ray_query,
+                  nir_metadata_control_flow, NULL);
       }
       if (agx_chip_g17_m5(dev->dev.chip))
          NIR_PASS(_, nir, agx_nir_m5_canonicalize_empty_mesh);
@@ -24631,6 +24734,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             mesh_sw_nir->info.workgroup_size[1],
             mesh_sw_nir->info.workgroup_size[2],
          };
+         /* The mesh queries, as in the hardware variant. The task kernel
+          * counts the invocations of the workgroups it launches. */
+         NIR_PASS(_, mesh_sw_nir, hk_lower_mesh_queries, !mesh_has_task);
          if (hk_nir_lower_mesh_sw(mesh_sw_nir, mesh_has_task,
                                   hk_root_descriptor_offset(draw.conservative_vp),
                                   &sw_staging_stride_B)) {
@@ -24664,6 +24770,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             mesh_sw->info.cull_distance_array_size = sw_cull_size;
          } else {
             ralloc_free(mesh_sw_nir);
+            if (rays_in_compute) {
+               hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+               return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                                "mesh shader with ray queries does not fit a "
+                                "compute kernel");
+            }
          }
          mesh_sw_nir = NULL;
       }
@@ -27591,13 +27703,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          vs_reads_external_memory[i] = hk_shader_reads_external_memory(nir);
          vs_reads_ubo[i] = hk_shader_reads_ubo(nir);
       }
-      if (nir->info.stage == MESA_SHADER_MESH &&
-          nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
-          agx_chip_gen1_mesh(dev->dev.chip) &&
-          hk_conservative_rast_mode(
-             dev->vk.enabled_extensions.EXT_conservative_rasterization ||
-                state == NULL,
-             state, MESA_SHADER_MESH) != 0) {
+      if (hk_gen1_mesh_wants_compute(
+             dev, nir,
+             hk_conservative_rast_mode(
+                dev->vk.enabled_extensions.EXT_conservative_rasterization ||
+                   state == NULL,
+                state, MESA_SHADER_MESH))) {
          mesh_sw_nirs[i] = nir_shader_clone(NULL, nir);
          if (mesh_sw_nirs[i])
             any_mesh_sw = true;

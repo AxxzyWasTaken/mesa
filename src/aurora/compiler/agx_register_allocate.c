@@ -2700,6 +2700,66 @@ pick_phi_unclaimed(struct ra_ctx *rctx, agx_instr *I, unsigned d,
    return false;
 }
 
+/*
+ * A vector that is only split into channels joins no phi web itself, but its
+ * channels may: the arms of an if that load different vectors merge channel by
+ * channel. If the webs of the channels already have registers, put the vector
+ * where most of its channels line up with them. Any other place costs a copy
+ * per channel, and a swap when several vectors trade places.
+ */
+static bool
+pick_split_phi_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
+                        unsigned count, unsigned align, unsigned *out)
+{
+   const agx_index idx = I->dest[d];
+   const enum ra_class cls = ra_class_for_index(idx);
+   const agx_instr *split = rctx->src_to_collect_phi[idx.value];
+   if (!split || split->op != AGX_OPCODE_SPLIT)
+      return false;
+
+   const unsigned minimum = dest_minimum(rctx, I, d);
+   const unsigned limit = MIN2(dest_limit(rctx, I, d), rctx->bound[cls]);
+   unsigned bases[8], votes[8], nr = 0;
+
+   agx_foreach_dest(split, i) {
+      if (split->dest[i].type != AGX_INDEX_NORMAL ||
+          ra_class_for_index(split->dest[i]) != cls)
+         continue;
+
+      const struct phi_web_node *web =
+         &rctx->phi_web[phi_web_find(rctx->phi_web, split->dest[i].value)];
+      const unsigned offset = i * agx_size_align_16(split->dest[i].size);
+      if (!web->assigned || web->reg < offset)
+         continue;
+
+      const unsigned base = web->reg - offset;
+      if (base < minimum || base + count > limit || base % align ||
+          BITSET_TEST_COUNT(rctx->used_regs[cls], base, count))
+         continue;
+
+      unsigned k = 0;
+      while (k < nr && bases[k] != base)
+         ++k;
+      if (k == nr) {
+         if (nr == ARRAY_SIZE(bases))
+            continue;
+         bases[nr] = base;
+         votes[nr++] = 0;
+      }
+      votes[k]++;
+   }
+
+   unsigned best = 0;
+   for (unsigned k = 1; k < nr; ++k) {
+      if (votes[k] > votes[best])
+         best = k;
+   }
+
+   if (nr)
+      *out = bases[best];
+   return nr > 0;
+}
+
 static unsigned
 pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
 {
@@ -2867,6 +2927,10 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
          }
       }
    }
+
+   unsigned split_reg;
+   if (pick_split_phi_affinity(rctx, I, d, count, align, &split_reg))
+      return split_reg;
 
    unsigned collect_reg;
    if (pick_collect_affinity(rctx, I, d, count, align, &collect_reg))

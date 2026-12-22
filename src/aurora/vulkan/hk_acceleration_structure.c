@@ -125,6 +125,22 @@ static const uint32_t agx3_plan_fused_pairs_spv[] = {
 #include "bvh/hk_agx3_gen1_plan_fused_pairs.spv.h"
 };
 
+static const uint32_t agx3_plan_fused_area_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_fused_area.spv.h"
+};
+
+static const uint32_t agx3_plan_fused_pairs_area_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_fused_pairs_area.spv.h"
+};
+
+static const uint32_t agx3_plan_collapse_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_collapse.spv.h"
+};
+
+static const uint32_t agx3_plan_collapse_batched_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_collapse_batched.spv.h"
+};
+
 static const uint32_t agx3_plan_batched_spv[] = {
 #include "bvh/hk_agx3_gen1_plan_batched.spv.h"
 };
@@ -833,6 +849,10 @@ hk_gen1_upload_as_table(struct hk_cmd_buffer *cmd)
 }
 
 static_assert(sizeof(struct hk_agx3_leaf_job) == 64, "native node job ABI");
+static_assert(sizeof(struct hk_agx3_plan_forest) == sizeof(struct hk_agx3_leaf_job) &&
+                 offsetof(struct hk_agx3_plan_forest, height) <=
+                    offsetof(struct hk_agx3_leaf_job, root_slot),
+              "plan forests lie in the jobs, clear of the words phase 2 writes");
 static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");
 static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "native envelope job ABI");
 static_assert(sizeof(struct hk_agx3_envelope_args) == 64, "native envelope push ABI");
@@ -1067,8 +1087,8 @@ static void hk_agx3_dispatch_batched_phase(VkCommandBuffer, struct vk_device *,
                                            uint32_t, uint32_t, uint32_t,
                                            uint32_t);
 
-/* Threads of a build's plan phase: fused plans run all phases in one
- * workgroup at phase 0. */
+/* Threads of a build's plan phase, none if the build goes without it: fused
+ * plans run all phases in one workgroup at phase 0. */
 static uint32_t
 hk_agx3_plan_threads(const struct hk_agx3_plan_args *args, unsigned phase)
 {
@@ -1076,19 +1096,26 @@ hk_agx3_plan_threads(const struct hk_agx3_plan_args *args, unsigned phase)
       return HK_AGX3_PLAN_FUSED_GROUP_SIZE;
    if (phase == 4)
       return 1;
-   /* Phases 1 and 2 run over the internal nodes. */
-   if (phase == 1 || phase == 2)
+   if (phase == HK_AGX3_PLAN_COLLAPSE &&
+       !HK_AGX3B_PLAN_BY_AREA(args->build_flags, args->geometry_type))
+      return 0;
+   /* Phases 1 and 2 and the collapse between them run over the internal
+    * nodes. */
+   if (phase == 1 || phase == 2 || phase == HK_AGX3_PLAN_COLLAPSE)
       return args->node_bound > args->leaf_bound
                 ? args->node_bound - args->leaf_bound : 1;
    return args->node_bound;
 }
 
-/* The build's plan program: plain, pairs, fused or fused pairs (0..3). */
+/* The build's plan program: plain, pairs, fused, fused pairs, and the last two
+ * by area (0..5). The multi-phase programs plan both ways. */
 static unsigned
 hk_agx3_plan_stage(const struct hk_agx3_plan_args *args)
 {
-   return (args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES ? 2 : 0) +
-          (args->pairs ? 1 : 0);
+   const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+   const bool by_area =
+      HK_AGX3B_PLAN_BY_AREA(args->build_flags, args->geometry_type);
+   return (fused ? by_area ? 4 : 2 : 0) + (args->pairs ? 1 : 0);
 }
 
 struct hk_agx3_build_item {
@@ -1116,11 +1143,17 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       STAGE_PLAN_PAIRS,
       STAGE_PLAN_FUSED,
       STAGE_PLAN_FUSED_PAIRS,
+      STAGE_PLAN_FUSED_AREA,
+      STAGE_PLAN_FUSED_PAIRS_AREA,
       /* The multi-phase plan stages again, batched over builds. Fused plans
        * stay one launch per build: they overlap without barriers already, and
        * batched they were slower (args from memory instead of push constants). */
       STAGE_PLAN_BATCHED,
       STAGE_PLAN_PAIRS_BATCHED,
+      STAGE_PLAN_COUNT = STAGE_PLAN_BATCHED,
+      /* The collapse phase of the multi-phase plans. */
+      STAGE_COLLAPSE = STAGE_PLAN_PAIRS_BATCHED + 1,
+      STAGE_COLLAPSE_BATCHED,
       STAGE_NODE,
       STAGE_NODE_INSTANCES,
       STAGE_NODE_PAIRS,
@@ -1130,8 +1163,10 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    };
    static_assert(STAGE_PLAN == 0 && STAGE_PLAN_PAIRS == 1 && STAGE_PLAN_FUSED == 2 &&
                     STAGE_PLAN_FUSED_PAIRS == 3 &&
-                    STAGE_PLAN_BATCHED == STAGE_PLAN + 4 &&
-                    STAGE_PLAN_PAIRS_BATCHED == STAGE_PLAN_PAIRS + 4,
+                    STAGE_PLAN_FUSED_AREA == 4 &&
+                    STAGE_PLAN_FUSED_PAIRS_AREA == 5 &&
+                    STAGE_PLAN_PAIRS_BATCHED ==
+                       STAGE_PLAN_BATCHED + STAGE_PLAN_PAIRS,
                  "hk_agx3_plan_stage() order");
    static const struct {
       const char *name;
@@ -1151,6 +1186,21 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                                   agx3_plan_fused_pairs_spv,
                                   sizeof(agx3_plan_fused_pairs_spv),
                                   sizeof(struct hk_agx3_plan_args)},
+      [STAGE_PLAN_FUSED_AREA] = {"hk-agx3-plan-fused-area",
+                                 agx3_plan_fused_area_spv,
+                                 sizeof(agx3_plan_fused_area_spv),
+                                 sizeof(struct hk_agx3_plan_args)},
+      [STAGE_PLAN_FUSED_PAIRS_AREA] = {"hk-agx3-plan-fused-pairs-area",
+                                       agx3_plan_fused_pairs_area_spv,
+                                       sizeof(agx3_plan_fused_pairs_area_spv),
+                                       sizeof(struct hk_agx3_plan_args)},
+      [STAGE_COLLAPSE] = {"hk-agx3-plan-collapse", agx3_plan_collapse_spv,
+                          sizeof(agx3_plan_collapse_spv),
+                          sizeof(struct hk_agx3_plan_args)},
+      [STAGE_COLLAPSE_BATCHED] = {"hk-agx3-plan-collapse-batched",
+                                  agx3_plan_collapse_batched_spv,
+                                  sizeof(agx3_plan_collapse_batched_spv),
+                                  sizeof(struct hk_agx3_plan_batch_args)},
       [STAGE_PLAN_BATCHED] = {"hk-agx3-plan-batched", agx3_plan_batched_spv,
                               sizeof(agx3_plan_batched_spv),
                               sizeof(struct hk_agx3_plan_batch_args)},
@@ -1186,11 +1236,12 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    code[STAGE_NODE_PAIRS] = leaf->node_pairs;
 
    uint32_t needed_mask = 0;
-   uint32_t plan_count[STAGE_PLAN_FUSED_PAIRS + 1] = {0};
+   uint32_t plan_count[STAGE_PLAN_COUNT] = {0};
    /* Workgroups of a batched plan's widest phase (phase 0: node_bound). */
-   uint64_t plan_groups[STAGE_PLAN_FUSED_PAIRS + 1] = {0};
+   uint64_t plan_groups[STAGE_PLAN_COUNT] = {0};
    uint32_t step_batch_env_count[2] = {0, 0};
    bool any_unfused = false;
+   uint32_t collapse_mask = 0; /* plan stages with a collapse phase */
    bool any_need_step_barrier = false;
    for (uint32_t i = 0; i < count; ++i) {
       const struct hk_agx3_plan_args *args = &items[i].plan;
@@ -1198,6 +1249,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
       const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
       any_unfused |= !fused;
+      if (!fused && hk_agx3_plan_threads(args, HK_AGX3_PLAN_COLLAPSE))
+         collapse_mask |= 1u << hk_agx3_plan_stage(args);
       any_need_step_barrier |= instances && !fused;
       if (instances && !fused)
          needed_mask |= 1u << STAGE_ENVELOPE;
@@ -1227,13 +1280,16 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       }
    }
 
-   bool plan_batched[STAGE_PLAN_FUSED_PAIRS + 1] = {false};
-   for (unsigned st = 0; st <= STAGE_PLAN_FUSED_PAIRS; ++st) {
+   bool plan_batched[STAGE_PLAN_COUNT] = {false};
+   for (unsigned st = 0; st < STAGE_PLAN_COUNT; ++st) {
       plan_batched[st] = st <= STAGE_PLAN_PAIRS && plan_count[st] > 1 &&
                          plan_count[st] <= UINT32_MAX / sizeof(struct hk_agx3_plan_args) &&
                          plan_groups[st] <= max_wg_x;
       if (plan_count[st])
          needed_mask |= 1u << (plan_batched[st] ? st + STAGE_PLAN_BATCHED : st);
+      if (collapse_mask & (1u << st))
+         needed_mask |= 1u << (plan_batched[st] ? STAGE_COLLAPSE_BATCHED
+                                                : STAGE_COLLAPSE);
    }
 
    VkPipeline pipeline[STAGE_COUNT] = {0};
@@ -1285,10 +1341,15 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
     * phase 0 of the multi-phase builds so they share the phase-0 barrier
     * without adding an extra barrier; all-fused batches stop after phase 0. */
    unsigned bound_stage = STAGE_COUNT;
-   const unsigned plan_phases = any_unfused ? 5 : 1;
-   for (unsigned phase = 0; phase < plan_phases; ++phase) {
-      for (unsigned st = 0; st <= STAGE_PLAN_FUSED_PAIRS; ++st) {
-         if (!plan_count[st] || (phase > 0 && st >= STAGE_PLAN_FUSED))
+   static const uint8_t phase_order[] = {0, 1, HK_AGX3_PLAN_COLLAPSE, 2, 3, 4};
+   for (unsigned p = 0; p < (any_unfused ? ARRAY_SIZE(phase_order) : 1); ++p) {
+      const unsigned phase = phase_order[p];
+      const bool collapse = phase == HK_AGX3_PLAN_COLLAPSE;
+      if (collapse && !collapse_mask)
+         continue;
+      for (unsigned st = 0; st < STAGE_PLAN_COUNT; ++st) {
+         if (!plan_count[st] || (phase > 0 && st >= STAGE_PLAN_FUSED) ||
+             (collapse && !(collapse_mask & (1u << st))))
             continue;
          if (plan_batched[st]) {
             struct agx_ptr ends =
@@ -1306,7 +1367,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                group_ends[t++] = cursor;
             }
             assert(t == plan_count[st]);
-            const unsigned stage = st + STAGE_PLAN_BATCHED;
+            const unsigned stage =
+               collapse ? STAGE_COLLAPSE_BATCHED : st + STAGE_PLAN_BATCHED;
             hk_agx3_dispatch_batched_phase(
                command_buffer, &dev->vk, pipeline[stage], layout[stage],
                plan_tasks[st], ends.gpu, plan_count[st], cursor, 64, phase,
@@ -1316,8 +1378,9 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          }
          for (uint32_t i = 0; i < count; ++i) {
             const struct hk_agx3_plan_args *args = &items[i].plan;
-            const unsigned stage = hk_agx3_plan_stage(args);
-            if (stage != st)
+            const unsigned stage = collapse ? STAGE_COLLAPSE : st;
+            const uint32_t threads = hk_agx3_plan_threads(args, phase);
+            if (hk_agx3_plan_stage(args) != st || !threads)
                continue;
             if (bound_stage != stage) {
                vk_common_CmdBindPipeline(command_buffer,
@@ -1330,11 +1393,10 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
             vk_common_CmdPushConstants(command_buffer, layout[stage],
                                        VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push),
                                        &push);
-            hk_cmd_dispatch_unaligned(command_buffer,
-                                      hk_agx3_plan_threads(args, phase), 1, 1);
+            hk_cmd_dispatch_unaligned(command_buffer, threads, 1, 1);
          }
       }
-      const bool last_phase = phase + 1 == plan_phases;
+      const bool last_phase = phase == 4 || !any_unfused;
       const bool need_indirect =
          hk_agx3_plan_barrier_needs_indirect(last_phase, any_unfused);
       vk_common_CmdPipelineBarrier(
@@ -1947,7 +2009,7 @@ hk_cmd_refit_soft(VkCommandBuffer commandBuffer, struct vk_device *device,
             .intermediate_bvh = scratch + state->scratch.ir_offset,
             .output_bvh = vk_acceleration_structure_get_va(dst),
             .counters = hk_soft_refit_counters_addr(state),
-            .header = scratch + state->scratch.header_offset,
+            .ids = scratch + state->scratch.sort_buffer_offset[0],
             .geometry_type = vk_get_as_geometry_type(state->build_info),
             .leaf_node_bound = state->leaf_node_count,
          };
@@ -3718,6 +3780,19 @@ hk_agx3b_native_build_config(VkDevice device,
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
+   /* Sort instances by 64-bit Morton keys: placed across a world-sized box,
+    * they share cells at 8 bits per axis, and the sort leaves those in arbitrary
+    * order. A build small enough for the fused leaf and Morton pass, which has
+    * 32-bit keys only, has few to share. Updates do not sort. */
+   if (dev->g17p_native_as &&
+       state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
+       state->leaf_node_count > LEAF_MORTON_WORKGROUP_SIZE) {
+      if (state->leaf_node_count <= VK_PACKED64_MAX_LEAVES)
+         state->config.packed_u64_keys = true;
+      else
+         state->config.u64_keys = true;
+   }
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
 }

@@ -10764,24 +10764,231 @@ agx_nir_is_isolated_lowest_bit(nir_def *def)
    return false;
 }
 
-static agx_instr *
-agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, agx_index value)
+/* Whether y != 0 implies x != 0: y is x, possibly with more bits masked. */
+static bool
+agx_nir_nonzero_implies(nir_scalar y, nir_scalar x, unsigned depth)
 {
-   /* FT1 on G17P exposes a non-architectural logarithmic intermediate. Find
-    * the top bit with the grounded integer forms: smear the top bit downward
-    * with immediate SRL + OR, count the resulting prefix with native POPCOUNT,
-    * then subtract one. Zero smears/counts to zero and therefore returns -1
-    * without a compare or select. */
+   if (nir_scalar_equal(y, x))
+      return true;
+
+   return depth && nir_scalar_is_alu(y) &&
+          nir_scalar_alu_op(y) == nir_op_iand &&
+          (agx_nir_nonzero_implies(nir_scalar_chase_alu_src(y, 0), x,
+                                   depth - 1) ||
+           agx_nir_nonzero_implies(nir_scalar_chase_alu_src(y, 1), x,
+                                   depth - 1));
+}
+
+/* Whether x is nonzero wherever the condition has this value. */
+static bool
+agx_nir_cond_proves_nonzero(nir_scalar cond, bool value, nir_scalar x,
+                            unsigned depth)
+{
+   if (!depth || !nir_scalar_is_alu(cond))
+      return false;
+
+   nir_scalar src[3];
+   const nir_op op = nir_scalar_alu_op(cond);
+   for (unsigned i = 0; i < MIN2(nir_op_infos[op].num_inputs, 3); ++i) {
+      if (nir_op_infos[op].input_sizes[i])
+         return false;
+      src[i] = nir_scalar_chase_alu_src(cond, i);
+   }
+
+#define PROVES(s, v) agx_nir_cond_proves_nonzero(s, v, x, depth - 1)
+#define IS_BOOL(s, v) (nir_scalar_is_const(s) && nir_scalar_as_bool(s) == (v))
+#define IS_ZERO(s) (nir_scalar_is_const(s) && nir_scalar_as_uint(s) == 0)
+   switch (op) {
+   case nir_op_inot:
+      return PROVES(src[0], !value);
+   case nir_op_iand:
+      return value && (PROVES(src[0], true) || PROVES(src[1], true));
+   case nir_op_ior:
+      return !value && (PROVES(src[0], false) || PROVES(src[1], false));
+   case nir_op_bcsel:
+      /* a ? b : false is a && b, and a ? true : b is a || b. */
+      if (value && IS_BOOL(src[2], false))
+         return PROVES(src[0], true) || PROVES(src[1], true);
+      if (!value && IS_BOOL(src[1], true))
+         return PROVES(src[0], false) || PROVES(src[2], false);
+      return false;
+   case nir_op_ine:
+   case nir_op_ieq:
+      return value == (op == nir_op_ine) &&
+             ((IS_ZERO(src[0]) && agx_nir_nonzero_implies(src[1], x, 2)) ||
+              (IS_ZERO(src[1]) && agx_nir_nonzero_implies(src[0], x, 2)));
+   case nir_op_ult:
+      /* Nothing is below zero, so a < b also needs b != 0. */
+      return value && agx_nir_nonzero_implies(src[1], x, 2);
+   default:
+      return false;
+   }
+#undef PROVES
+#undef IS_BOOL
+#undef IS_ZERO
+}
+
+/* Whether every path to the end of the block has tested x and found it
+ * nonzero. Conditions dominate the block if it is inside an arm of their if,
+ * or after an if whose other arm leaves the enclosing list. */
+static bool
+agx_nir_block_proves_nonzero(nir_block *block, nir_scalar x)
+{
+   for (nir_cf_node *node = &block->cf_node;
+        node && node->type != nir_cf_node_function; node = node->parent) {
+      nir_cf_node *first = node;
+
+      for (nir_cf_node *prev = nir_cf_node_prev(node); prev;
+           prev = nir_cf_node_prev(prev)) {
+         first = prev;
+         if (prev->type != nir_cf_node_if)
+            continue;
+
+         nir_if *nif = nir_cf_node_as_if(prev);
+         nir_scalar cond = nir_get_scalar(nif->condition.ssa, 0);
+         if ((nir_block_ends_in_jump(nir_if_last_then_block(nif)) &&
+              agx_nir_cond_proves_nonzero(cond, false, x, 3)) ||
+             (nir_block_ends_in_jump(nir_if_last_else_block(nif)) &&
+              agx_nir_cond_proves_nonzero(cond, true, x, 3)))
+            return true;
+      }
+
+      if (node->parent && node->parent->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node->parent);
+         const bool then = first == &nir_if_first_then_block(nif)->cf_node;
+         if (agx_nir_cond_proves_nonzero(nir_get_scalar(nif->condition.ssa, 0),
+                                         then, x, 3))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Whether x is known to be nonzero at the end of the block. */
+static bool
+agx_nir_is_nonzero(nir_scalar x, nir_block *block)
+{
+   if (nir_scalar_is_const(x))
+      return nir_scalar_as_uint(x) != 0;
+   if (agx_nir_block_proves_nonzero(block, x))
+      return true;
+
+   /* A loop that peels bits off a mask tests the mask before the loop and at
+    * the bottom, not its phi. */
+   if (!nir_def_is_phi(x.def))
+      return false;
+
+   nir_foreach_phi_src(phi_src, nir_def_as_phi(x.def)) {
+      nir_scalar src = nir_get_scalar(phi_src->src.ssa, x.comp);
+      if (nir_scalar_equal(src, x))
+         continue;
+      if (nir_scalar_is_const(src)
+             ? nir_scalar_as_uint(src) == 0
+             : !agx_nir_block_proves_nonzero(phi_src->pred, src))
+         return false;
+   }
+   return true;
+}
+
+static nir_scalar
+agx_nir_alu_src_scalar(const nir_alu_src *src)
+{
+   return nir_get_scalar(src->src.ssa, src->swizzle[0]);
+}
+
+/* The x of x & -x, which is zero exactly if x is. */
+static const nir_alu_src *
+agx_nir_lowest_bit_source(nir_def *def)
+{
+   assert(agx_nir_is_isolated_lowest_bit(def));
+   const nir_alu_instr *and = nir_def_as_alu(def);
+   nir_scalar a = agx_nir_alu_src_scalar(&and->src[0]);
+   nir_scalar b = agx_nir_alu_src_scalar(&and->src[1]);
+   const bool b_negates_a =
+      nir_scalar_is_alu(b) && nir_scalar_alu_op(b) == nir_op_ineg &&
+      nir_scalar_equal(nir_scalar_chase_alu_src(b, 0), a);
+   return &and->src[b_negates_a ? 0 : 1];
+}
+
+/*
+ * Bit scans on AGX3B. FT1 on G17P exposes a non-architectural logarithmic
+ * intermediate, so use the grounded integer and conversion forms.
+ *
+ * The index of the top bit is the exponent of the value as a float. Rounding
+ * could carry a value like 0x1ffffff into the next power of two, so first
+ * clear the bit below the top one: x & ~(x >> 1) keeps the top bit and is at
+ * most 1.5 times it. Zero converts to exponent field 0; saturate it to
+ * return -1, unless the value is known to be nonzero.
+ *
+ * lower_find_lsb's x & -x has at most one bit set, whose index is the number
+ * of zeros below it: popcount(~x & (x - 1)).
+ */
+static agx_instr *
+agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, nir_alu_instr *instr,
+                        agx_index value)
+{
    assert(value.size == AGX_SIZE_32 && dst.size == AGX_SIZE_32);
+   const nir_scalar src = agx_nir_alu_src_scalar(&instr->src[0]);
+   nir_block *block = instr->instr.block;
 
-   agx_index scan = value;
-   static const unsigned smear_shifts[] = {1, 2, 4, 8, 16};
-   for (unsigned i = 0; i < ARRAY_SIZE(smear_shifts); ++i)
-      scan = agx_or(b, scan, agx_g17p_ushr_imm(b, scan, smear_shifts[i]));
+   if (agx_nir_is_isolated_lowest_bit(src.def)) {
+      const nir_alu_src *whole = agx_nir_lowest_bit_source(src.def);
+      const bool nonzero =
+         agx_nir_is_nonzero(src, block) ||
+         agx_nir_is_nonzero(agx_nir_alu_src_scalar(whole), block);
+      /* Another use keeps x & -x around, and its popcount(b - 1) is short. */
+      const bool shared = !list_is_singular(&src.def->uses);
+      agx_index x = shared ? value : agx_alu_src_index(b, *whole);
 
-   agx_index count = agx_temp(b->shader, AGX_SIZE_32);
-   agx_popcount_to(b, count, scan);
-   return agx_iadd_to(b, dst, count, agx_neg(agx_immediate(1)), 0);
+      agx_index below = agx_iadd(b, x, agx_neg(agx_immediate(1)), 0);
+      agx_index zeros = below;
+      if (!shared) {
+         zeros = agx_temp(b->shader, AGX_SIZE_32);
+         agx_bitop_to(b, zeros, below, x, 0x2 /* ANDC */);
+      }
+
+      if (nonzero)
+         return agx_popcount_to(b, dst, zeros);
+
+      /* x - 1 is already the -1 that ufind_msb returns for zero. */
+      agx_index count = agx_temp(b->shader, AGX_SIZE_32);
+      agx_popcount_to(b, count, zeros);
+      return agx_icmpsel_to(b, dst, x, agx_zero(), below, count,
+                            AGX_ICOND_UEQ);
+   }
+
+   agx_index top = agx_temp(b->shader, AGX_SIZE_32);
+   agx_bitop_to(b, top, value, agx_g17p_ushr_imm(b, value, 1), 0x2 /* ANDC */);
+
+   agx_index flt = agx_temp(b->shader, AGX_SIZE_32);
+   agx_convert_to(b, flt, agx_immediate(AGX_CONVERT_U32_TO_F), top,
+                  AGX_ROUND_RTE);
+   agx_index exponent = agx_g17p_ushr_imm(b, flt, 23);
+
+   if (agx_nir_is_nonzero(src, block))
+      return agx_iadd_to(b, dst, exponent, agx_neg(agx_immediate(127)), 0);
+
+   agx_index index1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_iadd_to(b, index1, agx_abs(exponent),
+               agx_neg(agx_abs(agx_immediate(126))), 0)->saturate = true;
+   return agx_iadd_to(b, dst, index1, agx_neg(agx_immediate(1)), 0);
+}
+
+/* Whether the value is the index of a set bit, so within 0...31. */
+static bool
+agx_nir_is_bit_index(nir_scalar index, nir_block *block)
+{
+   if (!nir_scalar_is_alu(index) ||
+       nir_scalar_alu_op(index) != nir_op_ufind_msb)
+      return false;
+
+   const nir_scalar x = nir_scalar_chase_alu_src(index, 0);
+   return x.def->bit_size == 32 &&
+          (agx_nir_is_nonzero(x, block) ||
+           (agx_nir_is_isolated_lowest_bit(x.def) &&
+            agx_nir_is_nonzero(
+               agx_nir_alu_src_scalar(agx_nir_lowest_bit_source(x.def)),
+               block)));
 }
 
 static agx_instr *
@@ -10906,21 +11113,19 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       return agx_popcount_to(b, dst, s0);
    case nir_op_ufind_msb:
       if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          src_sz == 32) {
-         /* find_lsb arrives lowered as ufind_msb(x & -x): at most one bit
-          * set, so its index is popcount(b - 1). b - 1 is already -1 for
-          * b == 0, the result ufind_msb needs there. */
-         if (agx_nir_is_isolated_lowest_bit(instr->src[0].src.ssa)) {
-            agx_index below = agx_iadd(b, s0, agx_neg(agx_immediate(1)), 0);
-            agx_index count = agx_temp(b->shader, AGX_SIZE_32);
-            agx_popcount_to(b, count, below);
-            return agx_icmpsel_to(b, dst, s0, agx_zero(), below, count,
-                                  AGX_ICOND_UEQ);
-         }
-         return agx_emit_g17p_ufind_msb(b, dst, s0);
-      }
+          src_sz == 32)
+         return agx_emit_g17p_ufind_msb(b, dst, instr, s0);
       return agx_ffs_to(b, dst, s0);
-      BINOP(iand, and);
+   case nir_op_iand:
+      /* Shift counts are masked to five bits; a bit index already is. */
+      for (unsigned i = 0; sz == 32 && i < 2; ++i) {
+         if (nir_src_is_const(instr->src[1 - i].src) &&
+             (nir_alu_src_as_uint(instr->src[1 - i]) & 31) == 31 &&
+             agx_nir_is_bit_index(agx_nir_alu_src_scalar(&instr->src[i]),
+                                  instr->instr.block))
+            return agx_mov_to(b, dst, i ? s1 : s0);
+      }
+      return agx_and_to(b, dst, s0, s1);
       BINOP(ior, or);
       BINOP(ixor, xor);
    case nir_op_interleave:

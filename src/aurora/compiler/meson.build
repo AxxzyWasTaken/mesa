@@ -965,6 +965,7 @@ if with_tests
          'test/test-dce-device-load.cpp',
          'test/test-opt-licm.cpp',
          'test/test-licm-cutset.cpp',
+         'test/test-ra-split-phi.cpp',
          'test/test-liveness.cpp',
          'test/test-agx3b-mod3-ra.cpp',
          'test/test-nir-integer-licm.cpp',

@@ -59,10 +59,12 @@
 #include "compiler/nir/nir_xfb_info.h"
 #include "compiler/glsl_types.h"
 
+#include "aurora/libagx/compression.h"
 #include "aurora/vulkan/hk_agx3b_meta_copy_core.h"
 #include "agx_native_descriptor.h"
 #include "agx_public.h"
 #include "agx_state.h"
+#include "libagx_shaders.h"
 
 static bool
 check_g17p_sampler_bias_record(void)
@@ -535,6 +537,119 @@ build_image_store_cs(void)
    return b.shader;
 }
 
+static nir_shader *
+build_image_load_r32ui_cs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "shared r32ui image load test");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_images = 1;
+   b.shader->info.num_ssbos = 1;
+   BITSET_SET(b.shader->info.images_used, 0);
+
+   nir_def *val = nir_image_load(&b, 4, 32, nir_imm_int(&b, 0),
+                                 nir_imm_ivec4(&b, 0, 0, 0, 0),
+                                 nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                 .image_dim = GLSL_SAMPLER_DIM_2D,
+                                 .format = PIPE_FORMAT_R32_UINT,
+                                 .dest_type = nir_type_uint32);
+   nir_store_ssbo(&b, nir_channel(&b, val, 0), nir_imm_int(&b, 0),
+                  nir_imm_int(&b, 0), .write_mask = 0x1, .align_mul = 4);
+   return b.shader;
+}
+
+static nir_shader *
+build_ssbo_write_cs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "unrelated ssbo write test");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 1;
+
+   nir_store_ssbo(&b, nir_imm_int(&b, 0x12345678), nir_imm_int(&b, 0),
+                  nir_imm_int(&b, 0), .write_mask = 0x1, .align_mul = 4);
+   return b.shader;
+}
+
+/* Count how many libagx_agx3_decompress dispatches were recorded into @b for
+ * @rsrc with the exact metadata/body/tile_uncompressed/dimensions/pack_mode
+ * arguments, scanning only pool bytes actually allocated by @b. */
+static unsigned
+batch_count_agx3_decompress(struct agx_context *ctx, struct agx_batch *b,
+                            struct agx_resource *rsrc,
+                            uint32_t expected_pack_mode)
+{
+   if (!b || !b->cdm.bo ||
+       b->cdm.current <= (uint8_t *)agx_bo_map(b->cdm.bo))
+      return 0;
+
+   struct agx_precompiled_shader *decomp_cs =
+      agx_get_precompiled(&ctx->bg_eot, LIBAGX_AGX3_DECOMPRESS(0, 0));
+   if (!decomp_cs || !decomp_cs->bo ||
+       !_mesa_set_search(b->bo_list.set, decomp_cs->bo))
+      return 0;
+
+   const uint64_t base = agx_map_gpu(rsrc);
+   const uint64_t want_meta = base + rsrc->layout.metadata_offset_B;
+   const uint64_t want_body = base + ail_get_layer_level_B(&rsrc->layout, 0, 0);
+   const uint64_t want_tile = ail_tile_mode_uncompressed(rsrc->layout.format);
+   const uint32_t want_w = rsrc->layout.width_px;
+   const uint32_t want_h = rsrc->layout.height_px;
+   unsigned count = 0;
+
+   util_dynarray_foreach(&b->pool.bos, struct agx_bo *, bo_ptr) {
+      struct agx_bo *bo = *bo_ptr;
+      const uint8_t *data = agx_bo_map(bo);
+      const size_t used =
+         (bo == b->pool.transient_bo) ? b->pool.transient_offset : bo->size;
+      if (!data || used < sizeof(struct libagx_agx3_decompress_args))
+         continue;
+
+      const size_t limit = used - sizeof(struct libagx_agx3_decompress_args);
+      for (size_t off = 0; off <= limit;) {
+         struct libagx_agx3_decompress_args args;
+         memcpy(&args, data + off, sizeof(args));
+         if (args.metadata == want_meta && args.body == want_body &&
+             args.tile_uncompressed == want_tile &&
+             args.level_width_px == want_w && args.level_height_px == want_h &&
+             args.pack_mode == expected_pack_mode) {
+            ++count;
+            off += sizeof(args);
+         } else {
+            off += 4;
+         }
+      }
+   }
+
+   return count;
+}
+
+static bool
+batch_has_agx3_decompress(struct agx_context *ctx, struct agx_batch *b,
+                          struct agx_resource *rsrc,
+                          uint32_t expected_pack_mode)
+{
+   return batch_count_agx3_decompress(ctx, b, rsrc, expected_pack_mode) > 0;
+}
+
+static const void *
+pool_lookup_gpu(struct agx_pool *pool, uint64_t gpu_addr, size_t len)
+{
+   util_dynarray_foreach(&pool->bos, struct agx_bo *, bo_ptr) {
+      struct agx_bo *bo = *bo_ptr;
+      if (!bo || !bo->va || gpu_addr < bo->va->addr)
+         continue;
+      const uint64_t off = gpu_addr - bo->va->addr;
+      if (off + len <= bo->size)
+         return (const uint8_t *)agx_bo_map(bo) + off;
+   }
+   return NULL;
+}
+
 static bool
 has_rejected_active_batch(struct agx_context *ctx)
 {
@@ -567,16 +682,32 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
       ok = false;
    }
 
+   const enum agx_descriptor_generation desc_gen =
+      agx_chip_descriptor_generation(dev->chip);
+   const bool gen9_shared_comp = agx_chip_gen9_color_compression(dev->chip);
    ext_only = false;
    const bool comp_ok = screen->is_dmabuf_modifier_supported(
       screen, DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
       PIPE_FORMAT_B8G8R8A8_UNORM, &ext_only);
-   const bool want_comp_ext = !agx_gallium_shared_compression_supported(
-      agx_chip_descriptor_generation(dev->chip));
+   const bool want_comp_ext =
+      !agx_gallium_shared_compression_supported(desc_gen) && !gen9_shared_comp;
    if (!comp_ok || ext_only != want_comp_ext) {
       fprintf(stderr,
-              "GPU_TILED_COMPRESSED support=%d ext_only=%d on %s (want 1, %d)\n",
+              "GPU_TILED_COMPRESSED BGRA8 support=%d ext_only=%d on %s (want 1, %d)\n",
               comp_ok, ext_only, agx_chip_name(dev->chip), want_comp_ext);
+      ok = false;
+   }
+   /* Formats outside Gen9 shared colour compression (e.g. 16-byte RGBA32)
+    * remain external-only on Gen9/Gen10 and renderable on AGX2. */
+   ext_only = false;
+   const bool comp_16b_ok = screen->is_dmabuf_modifier_supported(
+      screen, DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+      PIPE_FORMAT_R32G32B32A32_FLOAT, &ext_only);
+   const bool want_16b_ext = !agx_gallium_shared_compression_supported(desc_gen);
+   if (!comp_16b_ok || ext_only != want_16b_ext) {
+      fprintf(stderr,
+              "GPU_TILED_COMPRESSED RGBA32F support=%d ext_only=%d on %s (want 1, %d)\n",
+              comp_16b_ok, ext_only, agx_chip_name(dev->chip), want_16b_ext);
       ok = false;
    }
 
@@ -1126,6 +1257,1313 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
          }
       }
       pipe_resource_reference(&tb, NULL);
+   }
+
+   /* Gen9 shared GPU_TILED_COMPRESSED: explicit-modifier Wayland/GBM surfaces
+    * get compressed GPU tiling with initialized uncompressed metadata (zero
+    * #FF00FF), in-place libagx_agx3_decompress on texture feedback loops
+    * (without swapping rsrc->bo or rejecting the batch), clean 0->1->0
+    * oscillation back to compressed EOT, void-alpha X8/X2 fast-clear
+    * exclusion, and fail-closed incompatible view / writable image guards. */
+   {
+      const uint64_t comp_mods[] = {
+         DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+         DRM_FORMAT_MOD_APPLE_GPU_TILED,
+         DRM_FORMAT_MOD_LINEAR,
+      };
+      struct pipe_resource sh_templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+         .width0 = 256,
+         .height0 = 256,
+         .depth0 = 1,
+         .array_size = 1,
+         .bind = PIPE_BIND_SHARED | PIPE_BIND_RENDER_TARGET |
+                 PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *sh = screen->resource_create_with_modifiers(
+         screen, &sh_templ, comp_mods, ARRAY_SIZE(comp_mods));
+      if (!sh) {
+         fprintf(stderr, "failed to allocate shared GPU_TILED_COMPRESSED on %s\n",
+                 agx_chip_name(dev->chip));
+         ok = false;
+      } else {
+         struct agx_resource *sh_rsrc = agx_resource(sh);
+         const uint64_t want_sh_mod =
+            (agx_gallium_shared_compression_supported(desc_gen) ||
+             gen9_shared_comp)
+               ? DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED
+               : DRM_FORMAT_MOD_APPLE_GPU_TILED;
+         if (sh_rsrc->modifier != want_sh_mod) {
+            fprintf(stderr,
+                    "shared explicit-mod BGRA8 modifier %#llx on %s (want %#llx)\n",
+                    (unsigned long long)sh_rsrc->modifier,
+                    agx_chip_name(dev->chip), (unsigned long long)want_sh_mod);
+            ok = false;
+         }
+
+         /* Gen7/Gen8 (AGX2) and Gen10 must never match the Gen9 shared guard. */
+         if (!gen9_shared_comp && agx_resource_is_gen9_shared_compressed(sh_rsrc)) {
+            fprintf(stderr,
+                    "agx_resource_is_gen9_shared_compressed unexpectedly true on %s\n",
+                    agx_chip_name(dev->chip));
+            ok = false;
+         }
+
+         /* AGX2 (G13/G14) feedback-loop reload and spilled-RT descriptors must
+          * remain 100% bit-identical to normal compressed reloads (strictly
+          * untouched by Gen9 shared-compressed no_compress gating). */
+         if (agx_gallium_descriptor_generation_is_agx2(desc_gen) &&
+             sh_rsrc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
+            nir_builder agx2_fb_fs_b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "agx2_fb_tex_fs");
+            nir_tex_instr *agx2_tex =
+               nir_tex_instr_create(agx2_fb_fs_b.shader, 1);
+            agx2_tex->op = nir_texop_tex;
+            agx2_tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            agx2_tex->dest_type = nir_type_float32;
+            agx2_tex->coord_components = 2;
+            agx2_tex->texture_index = 0;
+            agx2_tex->sampler_index = 0;
+            agx2_tex->src[0] = nir_tex_src_for_ssa(
+               nir_tex_src_coord, nir_imm_vec2(&agx2_fb_fs_b, 0.5f, 0.5f));
+            nir_def_init(&agx2_tex->instr, &agx2_tex->def, 4, 32);
+            nir_builder_instr_insert(&agx2_fb_fs_b, &agx2_tex->instr);
+            nir_store_output(&agx2_fb_fs_b, &agx2_tex->def,
+                             nir_imm_int(&agx2_fb_fs_b, 0), .write_mask = 0xf,
+                             .io_semantics.location = FRAG_RESULT_DATA0);
+            agx2_fb_fs_b.shader->info.textures_used[0] = 0x1;
+            agx2_fb_fs_b.shader->info.samplers_used[0] = 0x1;
+            nir_shader_gather_info(agx2_fb_fs_b.shader,
+                                   nir_shader_get_entrypoint(agx2_fb_fs_b.shader));
+            struct pipe_shader_state agx2_fb_fs_st = {
+               .type = PIPE_SHADER_IR_NIR,
+               .ir.nir = agx2_fb_fs_b.shader,
+            };
+            void *agx2_fb_fs_cso = pctx->create_fs_state(pctx, &agx2_fb_fs_st);
+
+            struct pipe_sampler_state agx2_smp = {
+               .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+               .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+               .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+               .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+               .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+            };
+            void *agx2_smp_cso = pctx->create_sampler_state(pctx, &agx2_smp);
+            struct pipe_sampler_view agx2_sv_templ = {
+               .target = PIPE_TEXTURE_2D,
+               .format = sh->format,
+               .swizzle_r = PIPE_SWIZZLE_X,
+               .swizzle_g = PIPE_SWIZZLE_Y,
+               .swizzle_b = PIPE_SWIZZLE_Z,
+               .swizzle_a = PIPE_SWIZZLE_W,
+            };
+            struct pipe_sampler_view *agx2_sv =
+               pctx->create_sampler_view(pctx, sh, &agx2_sv_templ);
+
+            struct pipe_framebuffer_state agx2_fb = {
+               .width = 256,
+               .height = 256,
+               .layers = 1,
+               .samples = 1,
+               .nr_cbufs = 1,
+               .cbufs[0] = {.texture = sh, .format = PIPE_FORMAT_B8G8R8A8_UNORM},
+            };
+            struct pipe_framebuffer_state agx2_empty_fb = {0};
+            struct pipe_viewport_state agx2_vp = {
+               .scale = {128, 128, 0.5},
+               .translate = {128, 128, 0.5},
+            };
+            const union pipe_color_union agx2_clear = {
+               .f = {0.2f, 0.4f, 0.6f, 1.0f},
+            };
+            const struct pipe_draw_info agx2_dinfo = {
+               .mode = MESA_PRIM_TRIANGLES,
+               .instance_count = 1,
+            };
+            const struct pipe_draw_start_count_bias agx2_draw = {.count = 3};
+
+            pctx->flush(pctx, NULL, 0);
+            pctx->set_framebuffer_state(pctx, &agx2_fb);
+            pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &agx2_clear, 0.0,
+                        0);
+            pctx->flush(pctx, NULL, 0);
+
+            pctx->bind_vs_state(pctx, vs_cso);
+            pctx->bind_blend_state(pctx, blend_cso);
+            pctx->bind_rasterizer_state(pctx, rast_cso);
+            pctx->bind_depth_stencil_alpha_state(pctx, dsa_cso);
+            pctx->bind_vertex_elements_state(pctx, ve_cso);
+            pctx->set_viewport_states(pctx, 0, 1, &agx2_vp);
+            pctx->set_sample_mask(pctx, ~0u);
+
+            uint8_t agx2_bg_descs[2][AGX_TEXTURE_LENGTH] = {0};
+            bool agx2_bg_ok = agx2_fb_fs_cso && agx2_smp_cso && agx2_sv;
+            for (unsigned step = 0; step < 2 && agx2_bg_ok; ++step) {
+               const bool is_fb = (step == 1);
+               pctx->bind_fs_state(pctx, is_fb ? agx2_fb_fs_cso : fs_cso);
+               if (is_fb) {
+                  pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 1,
+                                            &agx2_smp_cso);
+                  pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 1, 0,
+                                          &agx2_sv);
+               } else {
+                  pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 0, 1,
+                                          NULL);
+                  pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 0,
+                                            NULL);
+               }
+               pctx->draw_vbo(pctx, &agx2_dinfo, 0, NULL, &agx2_draw, 1);
+
+               struct agx_batch *b = ctx->batch;
+               const bool want_fb = is_fb;
+               if (!b || !(b->load & PIPE_CLEAR_COLOR0) ||
+                   !!(b->feedback & PIPE_CLEAR_COLOR0) != want_fb) {
+                  fprintf(stderr,
+                          "AGX2 reload step %u on %s: batch=%p load=%#x fb=%#x\n",
+                          step, agx_chip_name(dev->chip), (void *)b,
+                          b ? b->load : 0u, b ? b->feedback : 0u);
+                  agx2_bg_ok = false;
+               } else {
+                  struct asahi_bg_eot bg = agx_build_bg_eot(b, false, false);
+                  const void *usc_ptr = pool_lookup_gpu(
+                     &b->pipeline_pool, bg.usc, AGX_USC_TEXTURE_LENGTH);
+                  if (!usc_ptr) {
+                     fprintf(stderr,
+                             "AGX2 reload step %u on %s: bg.usc=%#" PRIx64
+                             " not found in pipeline_pool\n",
+                             step, agx_chip_name(dev->chip), bg.usc);
+                     agx2_bg_ok = false;
+                  } else {
+                     agx_unpack(NULL, usc_ptr, USC_TEXTURE, tex_cmd);
+                     const void *tex_ptr = pool_lookup_gpu(
+                        &b->pool, tex_cmd.buffer, AGX_TEXTURE_LENGTH);
+                     if (!tex_ptr) {
+                        fprintf(stderr,
+                                "AGX2 reload step %u on %s: tex buffer=%#" PRIx64
+                                " not found in pool\n",
+                                step, agx_chip_name(dev->chip), tex_cmd.buffer);
+                        agx2_bg_ok = false;
+                     } else {
+                        memcpy(agx2_bg_descs[step], tex_ptr,
+                               AGX_TEXTURE_LENGTH);
+                     }
+                  }
+               }
+               pctx->flush(pctx, NULL, 0);
+            }
+
+            if (agx2_bg_ok) {
+               agx_unpack(NULL, agx2_bg_descs[1], TEXTURE, unpacked);
+               const uint64_t want_meta_va =
+                  agx_map_gpu(sh_rsrc) + sh_rsrc->layout.metadata_offset_B;
+               if (memcmp(agx2_bg_descs[0], agx2_bg_descs[1],
+                          AGX_TEXTURE_LENGTH) != 0 ||
+                   !unpacked.compressed || !unpacked.extended ||
+                   unpacked.acceleration_buffer != want_meta_va) {
+                  fprintf(stderr,
+                          "AGX2 feedback-loop BG reload descriptor diverged on "
+                          "%s: eq=%d compressed=%d extended=%d meta=%#" PRIx64
+                          " (want %#" PRIx64 ")\n",
+                          agx_chip_name(dev->chip),
+                          memcmp(agx2_bg_descs[0], agx2_bg_descs[1],
+                                 AGX_TEXTURE_LENGTH) == 0,
+                          unpacked.compressed, unpacked.extended,
+                          unpacked.acceleration_buffer, want_meta_va);
+                  agx2_bg_ok = false;
+               }
+            }
+
+            /* Also verify AGX2 spilled-RT texture descriptors stay compressed
+             * and bit-identical under feedback loops (agx_state.c:8305). */
+            struct pipe_resource *extra_rts[4] = {0};
+            struct pipe_resource extra_templ = {
+               .target = PIPE_TEXTURE_2D,
+               .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+               .width0 = 256,
+               .height0 = 256,
+               .depth0 = 1,
+               .array_size = 1,
+               .bind = PIPE_BIND_RENDER_TARGET,
+            };
+            bool agx2_spill_ok = agx2_bg_ok;
+            for (unsigned e = 0; e < ARRAY_SIZE(extra_rts); ++e) {
+               extra_rts[e] = screen->resource_create(screen, &extra_templ);
+               if (!extra_rts[e])
+                  agx2_spill_ok = false;
+            }
+            if (agx2_spill_ok) {
+               struct pipe_framebuffer_state spill_fb = {
+                  .width = 256,
+                  .height = 256,
+                  .layers = 1,
+                  .samples = 1,
+                  .nr_cbufs = 5,
+                  .cbufs[0] = {.texture = sh,
+                               .format = PIPE_FORMAT_B8G8R8A8_UNORM},
+               };
+               for (unsigned e = 0; e < ARRAY_SIZE(extra_rts); ++e) {
+                  spill_fb.cbufs[e + 1] = (struct pipe_surface){
+                     .texture = extra_rts[e],
+                     .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                  };
+               }
+               pctx->set_framebuffer_state(pctx, &spill_fb);
+               pctx->clear(pctx,
+                           PIPE_CLEAR_COLOR0 | PIPE_CLEAR_COLOR1 |
+                              PIPE_CLEAR_COLOR2 | PIPE_CLEAR_COLOR3 |
+                              PIPE_CLEAR_COLOR4,
+                           0xf, 0, NULL, &agx2_clear, 0.0, 0);
+               pctx->flush(pctx, NULL, 0);
+
+               uint8_t agx2_spill_descs[2][AGX_TEXTURE_LENGTH] = {0};
+               for (unsigned step = 0; step < 2 && agx2_spill_ok; ++step) {
+                  const bool is_fb = (step == 1);
+                  pctx->bind_fs_state(pctx, is_fb ? agx2_fb_fs_cso : fs_cso);
+                  if (is_fb) {
+                     pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 1,
+                                               &agx2_smp_cso);
+                     pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 1,
+                                             0, &agx2_sv);
+                  } else {
+                     pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 0,
+                                             1, NULL);
+                     pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 0,
+                                               NULL);
+                  }
+                  pctx->draw_vbo(pctx, &agx2_dinfo, 0, NULL, &agx2_draw, 1);
+
+                  struct agx_batch *b = ctx->batch;
+                  if (!b || !agx_tilebuffer_spills(&b->tilebuffer_layout) ||
+                      !!(b->feedback & PIPE_CLEAR_COLOR0) != is_fb) {
+                     fprintf(stderr,
+                             "AGX2 spilled-RT step %u on %s: batch=%p spill=%d "
+                             "fb=%#x\n",
+                             step, agx_chip_name(dev->chip), (void *)b,
+                             b ? agx_tilebuffer_spills(&b->tilebuffer_layout)
+                               : -1,
+                             b ? b->feedback : 0u);
+                     agx2_spill_ok = false;
+                  } else {
+                     struct asahi_bg_eot bg = agx_build_bg_eot(b, false, false);
+                     const void *usc_ptr = pool_lookup_gpu(
+                        &b->pipeline_pool, bg.usc, AGX_USC_TEXTURE_LENGTH);
+                     if (!usc_ptr) {
+                        fprintf(stderr,
+                                "AGX2 spilled-RT step %u on %s: bg.usc=%#" PRIx64
+                                " not found in pipeline_pool\n",
+                                step, agx_chip_name(dev->chip), bg.usc);
+                        agx2_spill_ok = false;
+                     } else {
+                        agx_unpack(NULL, usc_ptr, USC_TEXTURE, tex_cmd);
+                        const void *tex_ptr = pool_lookup_gpu(
+                           &b->pool, tex_cmd.buffer, AGX_TEXTURE_LENGTH);
+                        if (!tex_ptr) {
+                           fprintf(stderr,
+                                   "AGX2 spilled-RT step %u on %s: tex "
+                                   "buffer=%#" PRIx64 " not found in pool\n",
+                                   step, agx_chip_name(dev->chip),
+                                   tex_cmd.buffer);
+                           agx2_spill_ok = false;
+                        } else {
+                           memcpy(agx2_spill_descs[step], tex_ptr,
+                                  AGX_TEXTURE_LENGTH);
+                        }
+                     }
+                  }
+                  pctx->flush(pctx, NULL, 0);
+               }
+
+               if (agx2_spill_ok) {
+                  agx_unpack(NULL, agx2_spill_descs[1], TEXTURE, unpacked);
+                  if (memcmp(agx2_spill_descs[0], agx2_spill_descs[1],
+                             AGX_TEXTURE_LENGTH) != 0 ||
+                      !unpacked.compressed || !unpacked.extended) {
+                     fprintf(stderr,
+                             "AGX2 feedback-loop spilled-RT descriptor "
+                             "diverged on %s: eq=%d compressed=%d "
+                             "extended=%d\n",
+                             agx_chip_name(dev->chip),
+                             memcmp(agx2_spill_descs[0], agx2_spill_descs[1],
+                                    AGX_TEXTURE_LENGTH) == 0,
+                             unpacked.compressed, unpacked.extended);
+                     agx2_spill_ok = false;
+                  }
+               }
+            }
+
+            if (!agx2_bg_ok || !agx2_spill_ok)
+               ok = false;
+
+            pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+            pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 0, NULL);
+            pctx->set_framebuffer_state(pctx, &agx2_empty_fb);
+            for (unsigned e = 0; e < ARRAY_SIZE(extra_rts); ++e)
+               pipe_resource_reference(&extra_rts[e], NULL);
+            pipe_sampler_view_reference(&agx2_sv, NULL);
+            if (agx2_smp_cso)
+               pctx->delete_sampler_state(pctx, agx2_smp_cso);
+            if (agx2_fb_fs_cso)
+               pctx->delete_fs_state(pctx, agx2_fb_fs_cso);
+         }
+
+         if (gen9_shared_comp &&
+             sh_rsrc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
+            struct agx_bo *orig_bo = sh_rsrc->bo;
+
+            /* Fresh Gen9 shared compressed metadata must be initialized to the
+             * format's uncompressed subtile mode (never 0x00 / #FF00FF). */
+            const uint8_t *map = agx_bo_map(sh_rsrc->bo);
+            const uint8_t want_meta =
+               ail_subtile_uncompressed_mode(sh_rsrc->layout.format);
+            bool meta_ok = map != NULL && sh_rsrc->layout.compressed &&
+                           sh_rsrc->layout.tiling == AIL_TILING_GPU &&
+                           sh_rsrc->layout.metadata_offset_B > 0 &&
+                           sh_rsrc->layout.size_B >
+                              sh_rsrc->layout.metadata_offset_B &&
+                           want_meta != 0;
+            if (meta_ok) {
+               const size_t meta_size =
+                  (size_t)(sh_rsrc->layout.size_B -
+                           sh_rsrc->layout.metadata_offset_B);
+               const uint8_t *meta = map + sh_rsrc->layout.metadata_offset_B;
+               for (size_t m = 0; m < meta_size; ++m) {
+                  if (meta[m] != want_meta) {
+                     meta_ok = false;
+                     break;
+                  }
+               }
+            }
+            if (!meta_ok) {
+               fprintf(stderr,
+                       "shared Gen9 GPU_TILED_COMPRESSED metadata init failed on %s\n",
+                       agx_chip_name(dev->chip));
+               ok = false;
+            }
+
+            /* Direct agx_decompress() and incompatible agx_legalize_compression()
+             * must NEVER swap rsrc->bo on shared GPU_TILED_COMPRESSED. */
+            agx_legalize_compression(ctx, sh_rsrc, PIPE_FORMAT_R32_UINT);
+            agx_decompress(ctx, sh_rsrc, "test shared gpu_tiled_compressed");
+            if (sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
+               fprintf(stderr,
+                       "shared Gen9 GPU_TILED_COMPRESSED BO swapped on agx_decompress\n");
+               ok = false;
+            }
+
+            /* Incompatible RT view (R32_UINT on BGRA8) must decompress in place
+             * via libagx_agx3_decompress without rejecting the batch or
+             * swapping rsrc->bo, and mark feedback for uncompressed EOT store. */
+            pctx->flush(pctx, NULL, 0);
+            struct pipe_framebuffer_state bad_fb = {
+               .width = 256,
+               .height = 256,
+               .layers = 1,
+               .samples = 1,
+               .nr_cbufs = 1,
+               .cbufs[0] = {.texture = sh, .format = PIPE_FORMAT_R32_UINT},
+            };
+            pctx->set_framebuffer_state(pctx, &bad_fb);
+            const union pipe_color_union clear_u32 = {.ui = {1, 0, 0, 0}};
+            pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &clear_u32, 0.0,
+                        0);
+            struct agx_batch *rt_batch = ctx->batch;
+            const bool sh_rt_rejected = has_rejected_active_batch(ctx);
+            const bool sh_rt_decomp = batch_has_agx3_decompress(
+               ctx, rt_batch, sh_rsrc, LIBAGX_AGX3_DECOMPRESS_R8G8B8A8);
+            const bool sh_rt_fb =
+               rt_batch && (rt_batch->feedback & PIPE_CLEAR_COLOR0);
+            pctx->flush(pctx, NULL, 0);
+            struct pipe_framebuffer_state empty_fb = {0};
+            pctx->set_framebuffer_state(pctx, &empty_fb);
+            if (sh_rt_rejected || !sh_rt_decomp || !sh_rt_fb ||
+                sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
+               fprintf(stderr,
+                       "shared Gen9 GPU_TILED_COMPRESSED R32_UINT RT: "
+                       "rejected=%d decomp=%d fb=%d bo_same=%d compressed=%d\n",
+                       sh_rt_rejected, sh_rt_decomp, sh_rt_fb,
+                       sh_rsrc->bo == orig_bo, sh_rsrc->layout.compressed);
+               ok = false;
+            }
+
+            /* Writable shader imageStore (including after an unrelated compute
+             * dispatch in the same batch) and R32_UINT read-only imageLoad must
+             * decompress in place via libagx_agx3_decompress without dropping
+             * the batch or swapping rsrc->bo. */
+            struct pipe_compute_state cs_templ = {
+               .ir_type = PIPE_SHADER_IR_NIR,
+               .prog = build_image_store_cs(),
+            };
+            void *store_cs = pctx->create_compute_state(pctx, &cs_templ);
+            struct pipe_compute_state load_templ = {
+               .ir_type = PIPE_SHADER_IR_NIR,
+               .prog = build_image_load_r32ui_cs(),
+            };
+            void *load_cs = pctx->create_compute_state(pctx, &load_templ);
+            struct pipe_compute_state ssbo_templ = {
+               .ir_type = PIPE_SHADER_IR_NIR,
+               .prog = build_ssbo_write_cs(),
+            };
+            void *ssbo_cs = pctx->create_compute_state(pctx, &ssbo_templ);
+            struct pipe_resource ssbo_buf_templ = {
+               .target = PIPE_BUFFER,
+               .format = PIPE_FORMAT_R8_UNORM,
+               .width0 = 256,
+               .height0 = 1,
+               .depth0 = 1,
+               .array_size = 1,
+               .bind = PIPE_BIND_SHADER_BUFFER,
+            };
+            struct pipe_resource *ssbo_buf =
+               screen->resource_create(screen, &ssbo_buf_templ);
+            if (!store_cs || !load_cs || !ssbo_cs || !ssbo_buf) {
+               ok = false;
+            } else {
+               struct pipe_shader_buffer sb = {
+                  .buffer = ssbo_buf,
+                  .buffer_offset = 0,
+                  .buffer_size = 256,
+               };
+               struct pipe_image_view iv = {
+                  .resource = sh,
+                  .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                  .shader_access = PIPE_IMAGE_ACCESS_WRITE,
+               };
+               const struct pipe_grid_info grid = {
+                  .block = {1, 1, 1},
+                  .grid = {1, 1, 1},
+               };
+
+               /* Unrelated SSBO dispatch followed by imageStore in same batch. */
+               pctx->set_shader_buffers(pctx, MESA_SHADER_COMPUTE, 0, 1, &sb,
+                                        0x1);
+               pctx->bind_compute_state(pctx, ssbo_cs);
+               pctx->launch_grid(pctx, &grid);
+
+               pctx->bind_compute_state(pctx, store_cs);
+               pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 1, 0, &iv);
+               pctx->launch_grid(pctx, &grid);
+               struct agx_batch *cs_batch = ctx->batch;
+               const bool sh_cs_rejected = has_rejected_active_batch(ctx);
+               const bool sh_cs_decomp = batch_has_agx3_decompress(
+                  ctx, cs_batch, sh_rsrc, LIBAGX_AGX3_DECOMPRESS_R8G8B8A8);
+               const bool kept_prior_ssbo =
+                  cs_batch &&
+                  _mesa_set_search(cs_batch->bo_list.set,
+                                   agx_resource(ssbo_buf)->bo) != NULL;
+               pctx->flush(pctx, NULL, 0);
+               if (sh_cs_rejected || !sh_cs_decomp || !kept_prior_ssbo ||
+                   sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
+                  fprintf(stderr,
+                          "shared Gen9 GPU_TILED_COMPRESSED imageStore: "
+                          "rejected=%d decomp=%d prior=%d bo_same=%d "
+                          "compressed=%d\n",
+                          sh_cs_rejected, sh_cs_decomp, kept_prior_ssbo,
+                          sh_rsrc->bo == orig_bo, sh_rsrc->layout.compressed);
+                  ok = false;
+               }
+
+               /* Incompatible R32_UINT read-only imageLoad must decompress in
+                * place and mark sh_rsrc->bo written without dropping batch. */
+               struct pipe_image_view iv_r32 = {
+                  .resource = sh,
+                  .format = PIPE_FORMAT_R32_UINT,
+                  .shader_access = PIPE_IMAGE_ACCESS_READ,
+               };
+               pctx->bind_compute_state(pctx, load_cs);
+               pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 1, 0,
+                                       &iv_r32);
+               pctx->launch_grid(pctx, &grid);
+               struct agx_batch *ld_batch = ctx->batch;
+               const bool ld_rejected = has_rejected_active_batch(ctx);
+               const bool ld_decomp = batch_has_agx3_decompress(
+                  ctx, ld_batch, sh_rsrc, LIBAGX_AGX3_DECOMPRESS_R8G8B8A8);
+               const bool ld_written =
+                  ld_batch &&
+                  agx_writer_get(ctx, sh_rsrc->bo->handle) == ld_batch;
+               pctx->flush(pctx, NULL, 0);
+               if (ld_rejected || !ld_decomp || !ld_written ||
+                   sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
+                  fprintf(stderr,
+                          "shared Gen9 GPU_TILED_COMPRESSED R32_UINT imageLoad: "
+                          "rejected=%d decomp=%d written=%d bo_same=%d "
+                          "compressed=%d\n",
+                          ld_rejected, ld_decomp, ld_written,
+                          sh_rsrc->bo == orig_bo, sh_rsrc->layout.compressed);
+                  ok = false;
+               }
+
+               /* Alternating compute shaders on the same Gen9 shared compressed
+                * image in ONE batch must dedupe libagx_agx3_decompress to a
+                * single dispatch, and re-run it if a compressed upload writes
+                * the image in the same batch. */
+               {
+                  pctx->flush(pctx, NULL, 0);
+                  struct agx_batch *alt_batch = NULL;
+                  bool alt_same_batch = true;
+                  for (unsigned k = 0; k < 6; ++k) {
+                     if ((k & 1u) == 0) {
+                        pctx->bind_compute_state(pctx, store_cs);
+                        pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 1,
+                                                0, &iv);
+                     } else {
+                        pctx->bind_compute_state(pctx, load_cs);
+                        pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 1,
+                                                0, &iv_r32);
+                     }
+                     pctx->launch_grid(pctx, &grid);
+                     if (!alt_batch)
+                        alt_batch = ctx->batch;
+                     else if (ctx->batch != alt_batch)
+                        alt_same_batch = false;
+                  }
+                  const bool alt_rejected = has_rejected_active_batch(ctx);
+                  const unsigned alt_count = batch_count_agx3_decompress(
+                     ctx, alt_batch, sh_rsrc, LIBAGX_AGX3_DECOMPRESS_R8G8B8A8);
+                  if (!alt_batch || !alt_same_batch || alt_rejected ||
+                      alt_count != 1 ||
+                      p_atomic_read(&sh_rsrc->last_shared_decompress_seq) !=
+                         alt_batch->seq) {
+                     fprintf(stderr,
+                             "shared Gen9 alternating compute dedupe failed on "
+                             "%s: batch=%p same=%d rej=%d count=%u (want 1) "
+                             "seq=%" PRIu64 " (want %" PRIu64 ")\n",
+                             agx_chip_name(dev->chip), (void *)alt_batch,
+                             alt_same_batch, alt_rejected, alt_count,
+                             p_atomic_read(&sh_rsrc->last_shared_decompress_seq),
+                             alt_batch ? alt_batch->seq : UINT64_C(0));
+                     ok = false;
+                  }
+
+                  /* Intervening compressed upload in the same compute batch
+                   * via agx_image_copy_buffer_block() must invalidate the
+                   * per-batch dedupe so a subsequent imageStore re-decompresses
+                   * (count == 2), while a follow-up alternating imageLoad
+                   * stays deduped at count == 2. */
+                  if (alt_batch && alt_same_batch &&
+                      hk_g17p_block_mip_supported(dev->chip)) {
+                     struct pipe_resource upload_templ = {
+                        .target = PIPE_BUFFER,
+                        .format = PIPE_FORMAT_R8_UNORM,
+                        .width0 = 256 * 256 * 4,
+                        .height0 = 1,
+                        .depth0 = 1,
+                        .array_size = 1,
+                        .bind = PIPE_BIND_SAMPLER_VIEW,
+                     };
+                     struct pipe_resource *upload_buf =
+                        screen->resource_create(screen, &upload_templ);
+                     if (!upload_buf) {
+                        ok = false;
+                     } else {
+                        const struct pipe_box full_box = {
+                           .x = 0,
+                           .y = 0,
+                           .z = 0,
+                           .width = 256,
+                           .height = 256,
+                           .depth = 1,
+                        };
+                        agx_image_copy_buffer(pctx, sh, upload_buf, 0, 256 * 4,
+                                              0, 0, &full_box);
+                        const bool post_upload_same = (ctx->batch == alt_batch);
+                        const uint64_t seq_after_upload =
+                           p_atomic_read(&sh_rsrc->last_shared_decompress_seq);
+
+                        pctx->bind_compute_state(pctx, store_cs);
+                        pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 1,
+                                                0, &iv);
+                        pctx->launch_grid(pctx, &grid);
+
+                        pctx->bind_compute_state(pctx, load_cs);
+                        pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 1,
+                                                0, &iv_r32);
+                        pctx->launch_grid(pctx, &grid);
+
+                        const bool post_re_same = (ctx->batch == alt_batch);
+                        const bool post_re_rej = has_rejected_active_batch(ctx);
+                        const unsigned post_re_count =
+                           batch_count_agx3_decompress(
+                              ctx, alt_batch, sh_rsrc,
+                              LIBAGX_AGX3_DECOMPRESS_R8G8B8A8);
+                        if (!post_upload_same || seq_after_upload != 0 ||
+                            !post_re_same || post_re_rej ||
+                            post_re_count != 2 || sh_rsrc->bo != orig_bo ||
+                            !sh_rsrc->layout.compressed) {
+                           fprintf(stderr,
+                                   "shared Gen9 compressed-upload invalidation "
+                                   "failed on %s: same=%d/%d seq_after=%" PRIu64
+                                   " rej=%d count=%u (want 2) bo_same=%d "
+                                   "compressed=%d\n",
+                                   agx_chip_name(dev->chip), post_upload_same,
+                                   post_re_same, seq_after_upload, post_re_rej,
+                                   post_re_count, sh_rsrc->bo == orig_bo,
+                                   sh_rsrc->layout.compressed);
+                           ok = false;
+                        }
+                        pipe_resource_reference(&upload_buf, NULL);
+                     }
+                  }
+                  pctx->flush(pctx, NULL, 0);
+               }
+
+               pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+               pctx->set_shader_buffers(pctx, MESA_SHADER_COMPUTE, 0, 0, NULL,
+                                        0);
+               pctx->bind_compute_state(pctx, NULL);
+            }
+            if (store_cs)
+               pctx->delete_compute_state(pctx, store_cs);
+            if (load_cs)
+               pctx->delete_compute_state(pctx, load_cs);
+            if (ssbo_cs)
+               pctx->delete_compute_state(pctx, ssbo_cs);
+            pipe_resource_reference(&ssbo_buf, NULL);
+
+            /* Feedback-loop in-place libagx_agx3_decompress + 0->1->0
+             * oscillation:
+             *   Pass 0: normal draw -> VDM only, no CDM, feedback=0.
+             *   Pass 1: feedback loop (sample sh while rendering sh) ->
+             *           dispatches libagx_agx3_decompress (cdm!=NULL,
+             *           vdm!=NULL, feedback!=0, !rejected, bo unchanged).
+             *   Pass 2: normal draw again (sampler unbound) -> returns to
+             *           compressed EOT (cdm==NULL, feedback==0, !rejected). */
+            nir_builder fb_fs_b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "shared_fb_tex_fs");
+            nir_tex_instr *tex = nir_tex_instr_create(fb_fs_b.shader, 1);
+            tex->op = nir_texop_tex;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->texture_index = 0;
+            tex->sampler_index = 0;
+            tex->src[0] = nir_tex_src_for_ssa(
+               nir_tex_src_coord, nir_imm_vec2(&fb_fs_b, 0.5f, 0.5f));
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&fb_fs_b, &tex->instr);
+            nir_store_output(&fb_fs_b, &tex->def, nir_imm_int(&fb_fs_b, 0),
+                             .write_mask = 0xf,
+                             .io_semantics.location = FRAG_RESULT_DATA0);
+            fb_fs_b.shader->info.textures_used[0] = 0x1;
+            fb_fs_b.shader->info.samplers_used[0] = 0x1;
+            nir_shader_gather_info(
+               fb_fs_b.shader, nir_shader_get_entrypoint(fb_fs_b.shader));
+            struct pipe_shader_state fb_fs_st = {.type = PIPE_SHADER_IR_NIR,
+                                                 .ir.nir = fb_fs_b.shader};
+            void *fb_fs_cso = pctx->create_fs_state(pctx, &fb_fs_st);
+
+            struct pipe_sampler_state smp = {
+               .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+               .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+               .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+               .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+               .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+            };
+            void *smp_cso = pctx->create_sampler_state(pctx, &smp);
+            struct pipe_sampler_view sv_templ = {
+               .target = PIPE_TEXTURE_2D,
+               .format = sh->format,
+               .swizzle_r = PIPE_SWIZZLE_X,
+               .swizzle_g = PIPE_SWIZZLE_Y,
+               .swizzle_b = PIPE_SWIZZLE_Z,
+               .swizzle_a = PIPE_SWIZZLE_W,
+            };
+            struct pipe_sampler_view *sv =
+               pctx->create_sampler_view(pctx, sh, &sv_templ);
+
+            struct pipe_framebuffer_state sh_fb = {
+               .width = 256,
+               .height = 256,
+               .layers = 1,
+               .samples = 1,
+               .nr_cbufs = 1,
+               .cbufs[0] = {.texture = sh, .format = PIPE_FORMAT_B8G8R8A8_UNORM},
+            };
+            struct pipe_viewport_state vp = {.scale = {128, 128, 0.5},
+                                             .translate = {128, 128, 0.5}};
+            const union pipe_color_union clear_col = {
+               .f = {0.2f, 0.4f, 0.6f, 1.0f},
+            };
+            const struct pipe_draw_info dinfo = {.mode = MESA_PRIM_TRIANGLES,
+                                                 .instance_count = 1};
+            const struct pipe_draw_start_count_bias draw = {.count = 3};
+
+            pctx->set_framebuffer_state(pctx, &sh_fb);
+            pctx->bind_vs_state(pctx, vs_cso);
+            pctx->bind_blend_state(pctx, blend_cso);
+            pctx->bind_rasterizer_state(pctx, rast_cso);
+            pctx->bind_depth_stencil_alpha_state(pctx, dsa_cso);
+            pctx->bind_vertex_elements_state(pctx, ve_cso);
+            pctx->set_viewport_states(pctx, 0, 1, &vp);
+            pctx->set_sample_mask(pctx, ~0u);
+
+            for (unsigned step = 0; step < 3; ++step) {
+               const bool is_fb_step = (step == 1);
+               pctx->bind_fs_state(pctx, is_fb_step ? fb_fs_cso : fs_cso);
+               if (is_fb_step) {
+                  pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 1,
+                                            &smp_cso);
+                  pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 1, 0,
+                                          &sv);
+               } else {
+                  pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 0, 1,
+                                          NULL);
+                  pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 0,
+                                            NULL);
+               }
+               if (step == 0)
+                  pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &clear_col,
+                              0.0, 0);
+               pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw, 1);
+
+               struct agx_batch *b = ctx->batch;
+               const bool rej = has_rejected_active_batch(ctx);
+               const bool has_cdm = b && b->cdm.bo != NULL;
+               const bool has_decomp = batch_has_agx3_decompress(
+                  ctx, b, sh_rsrc, LIBAGX_AGX3_DECOMPRESS_R8G8B8A8);
+               const bool has_vdm = b && b->vdm.bo != NULL;
+               const bool has_fb = b && (b->feedback & PIPE_CLEAR_COLOR0);
+               pctx->flush(pctx, NULL, 0);
+
+               if (rej || !has_vdm || has_cdm != is_fb_step ||
+                   has_decomp != is_fb_step || has_fb != is_fb_step ||
+                   sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
+                  fprintf(stderr,
+                          "shared Gen9 GPU_TILED_COMPRESSED 0->1->0 step %u "
+                          "failed on %s: rej=%d vdm=%d cdm=%d decomp=%d fb=%d "
+                          "bo_same=%d compressed=%d\n",
+                          step, agx_chip_name(dev->chip), rej, has_vdm, has_cdm,
+                          has_decomp, has_fb, sh_rsrc->bo == orig_bo,
+                          sh_rsrc->layout.compressed);
+                  ok = false;
+               }
+            }
+
+            /* Incompatible R32_UINT render-target draws (both plain single-RT
+             * and mixed multi-target) on BGRA8 shared compressed image must
+             * decompress in place, mark feedback, build BG/EOT tile programs
+             * without agx_build_bg_eot() rejecting the batch, and submit
+             * cleanly without swapping rsrc->bo. */
+            {
+               nir_builder u32_fs_b = nir_builder_init_simple_shader(
+                  MESA_SHADER_FRAGMENT, &agx_nir_options, "shared_r32ui_rt_fs");
+               nir_store_output(
+                  &u32_fs_b, nir_imm_ivec4(&u32_fs_b, 0x11223344, 0, 0, 0),
+                  nir_imm_int(&u32_fs_b, 0), .write_mask = 0x1,
+                  .io_semantics.location = FRAG_RESULT_DATA0);
+               nir_shader_gather_info(
+                  u32_fs_b.shader, nir_shader_get_entrypoint(u32_fs_b.shader));
+               struct pipe_shader_state u32_fs_st = {
+                  .type = PIPE_SHADER_IR_NIR,
+                  .ir.nir = u32_fs_b.shader,
+               };
+               void *u32_fs_cso = pctx->create_fs_state(pctx, &u32_fs_st);
+
+               nir_builder mrt_fs_b = nir_builder_init_simple_shader(
+                  MESA_SHADER_FRAGMENT, &agx_nir_options,
+                  "shared_r32ui_mrt_rt_fs");
+               for (unsigned rt = 0; rt < 2; ++rt) {
+                  nir_store_output(
+                     &mrt_fs_b,
+                     nir_imm_vec4(&mrt_fs_b, 0.25f, 0.5f, 0.75f, 1.0f),
+                     nir_imm_int(&mrt_fs_b, 0), .write_mask = 0xf,
+                     .io_semantics.location = FRAG_RESULT_DATA0 + rt);
+               }
+               nir_store_output(
+                  &mrt_fs_b, nir_imm_ivec4(&mrt_fs_b, 0x55667788, 0, 0, 0),
+                  nir_imm_int(&mrt_fs_b, 0), .write_mask = 0x1,
+                  .io_semantics.location = FRAG_RESULT_DATA2);
+               nir_shader_gather_info(
+                  mrt_fs_b.shader,
+                  nir_shader_get_entrypoint(mrt_fs_b.shader));
+               struct pipe_shader_state mrt_fs_st = {
+                  .type = PIPE_SHADER_IR_NIR,
+                  .ir.nir = mrt_fs_b.shader,
+               };
+               void *mrt_fs_cso = pctx->create_fs_state(pctx, &mrt_fs_st);
+
+               pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 0, 1,
+                                       NULL);
+               pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 0,
+                                         NULL);
+
+               /* (a) Plain single-RT draw to R32_UINT view of BGRA8 shared.
+                * Build both BG and EOT tile programs before flush (flush
+                * resets batch->native_rejected) so any agx_build_bg_eot()
+                * rejection is caught directly. */
+               struct pipe_framebuffer_state r32ui_fb = {
+                  .width = 256,
+                  .height = 256,
+                  .layers = 1,
+                  .samples = 1,
+                  .nr_cbufs = 1,
+                  .cbufs[0] = {.texture = sh, .format = PIPE_FORMAT_R32_UINT},
+               };
+               pctx->set_framebuffer_state(pctx, &r32ui_fb);
+               pctx->bind_fs_state(pctx, u32_fs_cso);
+               pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw, 1);
+               struct agx_batch *plain_b = ctx->batch;
+               const bool plain_decomp = batch_has_agx3_decompress(
+                  ctx, plain_b, sh_rsrc, LIBAGX_AGX3_DECOMPRESS_R8G8B8A8);
+               const bool plain_fb =
+                  plain_b && (plain_b->feedback & PIPE_CLEAR_COLOR0);
+               const bool plain_load =
+                  plain_b && (plain_b->load & PIPE_CLEAR_COLOR0);
+               const bool plain_resolve =
+                  plain_b && (plain_b->resolve & PIPE_CLEAR_COLOR0);
+               const bool plain_vdm = plain_b && plain_b->vdm.bo != NULL;
+               struct asahi_bg_eot plain_bg =
+                  plain_b ? agx_build_bg_eot(plain_b, false, false)
+                          : (struct asahi_bg_eot){0};
+               struct asahi_bg_eot plain_pbg =
+                  plain_b ? agx_build_bg_eot(plain_b, false, true)
+                          : (struct asahi_bg_eot){0};
+               struct asahi_bg_eot plain_eot =
+                  plain_b ? agx_build_bg_eot(plain_b, true, false)
+                          : (struct asahi_bg_eot){0};
+               struct asahi_bg_eot plain_peot =
+                  plain_b ? agx_build_bg_eot(plain_b, true, true)
+                          : (struct asahi_bg_eot){0};
+               const bool plain_rej =
+                  !plain_b || plain_b->native_rejected ||
+                  plain_b->render_dropped || !plain_bg.usc || !plain_pbg.usc ||
+                  !plain_eot.usc || !plain_peot.usc;
+               pctx->flush(pctx, NULL, 0);
+               if (plain_rej || !plain_vdm || !plain_decomp || !plain_fb ||
+                   !plain_load || !plain_resolve || sh_rsrc->bo != orig_bo ||
+                   !sh_rsrc->layout.compressed) {
+                  fprintf(stderr,
+                          "shared Gen9 R32_UINT plain draw failed on %s: "
+                          "rej=%d bg=%#" PRIx64 " pbg=%#" PRIx64 " eot=%#" PRIx64
+                          " peot=%#" PRIx64 " load=%d res=%d vdm=%d decomp=%d "
+                          "fb=%d bo_same=%d compressed=%d\n",
+                          agx_chip_name(dev->chip), plain_rej, plain_bg.usc,
+                          plain_pbg.usc, plain_eot.usc, plain_peot.usc,
+                          plain_load, plain_resolve, plain_vdm, plain_decomp,
+                          plain_fb, sh_rsrc->bo == orig_bo,
+                          sh_rsrc->layout.compressed);
+                  ok = false;
+               }
+
+               /* (b) Mixed multi-target draw with R32_UINT view of BGRA8
+                *     shared on cbufs[2] (exercises mixed BG reload and EOT
+                *     store with no_compress alongside RGBA32F/RGBA16F RTs). */
+               struct pipe_resource *aux_rts[2] = {0};
+               const enum pipe_format aux_fmts[2] = {
+                  PIPE_FORMAT_R32G32B32A32_FLOAT,
+                  PIPE_FORMAT_R16G16B16A16_FLOAT,
+               };
+               struct pipe_framebuffer_state mrt_fb = {
+                  .width = 256,
+                  .height = 256,
+                  .layers = 1,
+                  .samples = 1,
+                  .nr_cbufs = 3,
+               };
+               bool aux_ok = true;
+               for (unsigned rt = 0; rt < 2; ++rt) {
+                  struct pipe_resource aux_templ = {
+                     .target = PIPE_TEXTURE_2D,
+                     .format = aux_fmts[rt],
+                     .width0 = 256,
+                     .height0 = 256,
+                     .depth0 = 1,
+                     .array_size = 1,
+                     .nr_samples = 1,
+                     .nr_storage_samples = 1,
+                     .bind = PIPE_BIND_RENDER_TARGET,
+                  };
+                  aux_rts[rt] = screen->resource_create(screen, &aux_templ);
+                  if (!aux_rts[rt])
+                     aux_ok = false;
+                  mrt_fb.cbufs[rt] = (struct pipe_surface){
+                     .texture = aux_rts[rt],
+                     .format = aux_fmts[rt],
+                  };
+               }
+               mrt_fb.cbufs[2] = (struct pipe_surface){
+                  .texture = sh,
+                  .format = PIPE_FORMAT_R32_UINT,
+               };
+               if (aux_ok) {
+                  pctx->set_framebuffer_state(pctx, &mrt_fb);
+                  pctx->clear(pctx, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_COLOR1, 0xf,
+                              0, NULL, &clear_col, 0.0, 0);
+                  pctx->bind_fs_state(pctx, mrt_fs_cso);
+                  pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw, 1);
+                  struct agx_batch *mrt_b = ctx->batch;
+                  const bool mrt_decomp = batch_has_agx3_decompress(
+                     ctx, mrt_b, sh_rsrc, LIBAGX_AGX3_DECOMPRESS_R8G8B8A8);
+                  const bool mrt_fb_bit =
+                     mrt_b && (mrt_b->feedback & PIPE_CLEAR_COLOR2);
+                  const bool mrt_load =
+                     mrt_b && (mrt_b->load & PIPE_CLEAR_COLOR2);
+                  const bool mrt_resolve =
+                     mrt_b && (mrt_b->resolve & PIPE_CLEAR_COLOR2);
+                  const bool mrt_spilled =
+                     mrt_b && mrt_b->tilebuffer_layout.spilled[2];
+                  const bool mrt_vdm = mrt_b && mrt_b->vdm.bo != NULL;
+                  struct asahi_bg_eot mrt_bg =
+                     mrt_b ? agx_build_bg_eot(mrt_b, false, false)
+                           : (struct asahi_bg_eot){0};
+                  struct asahi_bg_eot mrt_pbg =
+                     mrt_b ? agx_build_bg_eot(mrt_b, false, true)
+                           : (struct asahi_bg_eot){0};
+                  struct asahi_bg_eot mrt_eot =
+                     mrt_b ? agx_build_bg_eot(mrt_b, true, false)
+                           : (struct asahi_bg_eot){0};
+                  struct asahi_bg_eot mrt_peot =
+                     mrt_b ? agx_build_bg_eot(mrt_b, true, true)
+                           : (struct asahi_bg_eot){0};
+                  const bool mrt_rej =
+                     !mrt_b || mrt_b->native_rejected ||
+                     mrt_b->render_dropped || !mrt_bg.usc || !mrt_pbg.usc ||
+                     !mrt_eot.usc || !mrt_peot.usc;
+                  pctx->flush(pctx, NULL, 0);
+                  if (mrt_rej || mrt_spilled || !mrt_vdm || !mrt_decomp ||
+                      !mrt_fb_bit || !mrt_load || !mrt_resolve ||
+                      sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
+                     fprintf(stderr,
+                             "shared Gen9 R32_UINT mixed MRT draw failed on %s: "
+                             "rej=%d bg=%#" PRIx64 " pbg=%#" PRIx64 " eot=%#" PRIx64
+                             " peot=%#" PRIx64 " sp=%d load=%d res=%d vdm=%d "
+                             "decomp=%d fb=%d bo_same=%d compressed=%d\n",
+                             agx_chip_name(dev->chip), mrt_rej, mrt_bg.usc,
+                             mrt_pbg.usc, mrt_eot.usc, mrt_peot.usc,
+                             mrt_spilled, mrt_load, mrt_resolve, mrt_vdm,
+                             mrt_decomp, mrt_fb_bit, sh_rsrc->bo == orig_bo,
+                             sh_rsrc->layout.compressed);
+                     ok = false;
+                  }
+               } else {
+                  ok = false;
+               }
+               struct pipe_framebuffer_state zero_fb = {0};
+               pctx->set_framebuffer_state(pctx, &zero_fb);
+               for (unsigned rt = 0; rt < 2; ++rt)
+                  pipe_resource_reference(&aux_rts[rt], NULL);
+               pctx->bind_fs_state(pctx, NULL);
+               if (u32_fs_cso)
+                  pctx->delete_fs_state(pctx, u32_fs_cso);
+               if (mrt_fs_cso)
+                  pctx->delete_fs_state(pctx, mrt_fs_cso);
+            }
+
+            /* Incompatible R32_UINT sampled texture view of BGRA8 shared
+             * compressed image must decompress in place via
+             * libagx_agx3_decompress without dropping the batch or swapping
+             * rsrc->bo. */
+            {
+               struct pipe_resource dst_templ = {
+                  .target = PIPE_TEXTURE_2D,
+                  .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                  .width0 = 64,
+                  .height0 = 64,
+                  .depth0 = 1,
+                  .array_size = 1,
+                  .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+               };
+               struct pipe_resource *dst =
+                  screen->resource_create(screen, &dst_templ);
+               struct pipe_sampler_view r32_sv_templ = {
+                  .target = PIPE_TEXTURE_2D,
+                  .format = PIPE_FORMAT_R32_UINT,
+                  .swizzle_r = PIPE_SWIZZLE_X,
+                  .swizzle_g = PIPE_SWIZZLE_Y,
+                  .swizzle_b = PIPE_SWIZZLE_Z,
+                  .swizzle_a = PIPE_SWIZZLE_W,
+               };
+               struct pipe_sampler_view *r32_sv =
+                  pctx->create_sampler_view(pctx, sh, &r32_sv_templ);
+               if (!dst || !r32_sv) {
+                  ok = false;
+               } else {
+                  struct pipe_framebuffer_state dst_fb = {
+                     .width = 64,
+                     .height = 64,
+                     .layers = 1,
+                     .samples = 1,
+                     .nr_cbufs = 1,
+                     .cbufs[0] = {.texture = dst,
+                                  .format = PIPE_FORMAT_B8G8R8A8_UNORM},
+                  };
+                  pctx->set_framebuffer_state(pctx, &dst_fb);
+                  pctx->bind_fs_state(pctx, fb_fs_cso);
+                  pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 1,
+                                            &smp_cso);
+                  pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 1, 0,
+                                          &r32_sv);
+                  pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw, 1);
+                  struct agx_batch *sv_batch = ctx->batch;
+                  const bool sv_rej = has_rejected_active_batch(ctx);
+                  const bool sv_decomp = batch_has_agx3_decompress(
+                     ctx, sv_batch, sh_rsrc, LIBAGX_AGX3_DECOMPRESS_R8G8B8A8);
+                  pctx->flush(pctx, NULL, 0);
+                  pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 0, 1,
+                                          NULL);
+                  pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 0,
+                                            NULL);
+                  pctx->set_framebuffer_state(pctx, &empty_fb);
+                  if (sv_rej || !sv_decomp || sh_rsrc->bo != orig_bo ||
+                      !sh_rsrc->layout.compressed) {
+                     fprintf(stderr,
+                             "shared Gen9 GPU_TILED_COMPRESSED R32_UINT "
+                             "sampler view failed on %s: rej=%d decomp=%d "
+                             "bo_same=%d compressed=%d\n",
+                             agx_chip_name(dev->chip), sv_rej, sv_decomp,
+                             sh_rsrc->bo == orig_bo,
+                             sh_rsrc->layout.compressed);
+                     ok = false;
+                  }
+               }
+               pipe_sampler_view_reference(&r32_sv, NULL);
+               pipe_resource_reference(&dst, NULL);
+            }
+
+            /* Shared compressed INTERCHANGE feedback loop must STILL fail
+             * closed (agx_decompress_inplace only supports AIL_TILING_GPU). */
+            if (want_ix) {
+               struct pipe_resource *ix_fb_res =
+                  screen->resource_create_with_modifiers(
+                     screen, &ix_templ, display_mods, ARRAY_SIZE(display_mods));
+               if (!ix_fb_res) {
+                  ok = false;
+               } else {
+                  struct agx_resource *ix_fb_rsrc = agx_resource(ix_fb_res);
+                  struct agx_bo *ix_orig_bo = ix_fb_rsrc->bo;
+                  struct pipe_sampler_view ix_sv_templ = {
+                     .target = PIPE_TEXTURE_2D,
+                     .format = ix_fb_res->format,
+                     .swizzle_r = PIPE_SWIZZLE_X,
+                     .swizzle_g = PIPE_SWIZZLE_Y,
+                     .swizzle_b = PIPE_SWIZZLE_Z,
+                     .swizzle_a = PIPE_SWIZZLE_W,
+                  };
+                  struct pipe_sampler_view *ix_sv =
+                     pctx->create_sampler_view(pctx, ix_fb_res, &ix_sv_templ);
+                  struct pipe_framebuffer_state ix_loop_fb = {
+                     .width = 256,
+                     .height = 256,
+                     .layers = 1,
+                     .samples = 1,
+                     .nr_cbufs = 1,
+                     .cbufs[0] = {.texture = ix_fb_res,
+                                  .format = PIPE_FORMAT_B8G8R8A8_UNORM},
+                  };
+                  pctx->set_framebuffer_state(pctx, &ix_loop_fb);
+                  pctx->bind_fs_state(pctx, fb_fs_cso);
+                  pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 1,
+                                            &smp_cso);
+                  pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 1, 0,
+                                          &ix_sv);
+                  pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw, 1);
+                  const bool ix_fb_rej = has_rejected_active_batch(ctx);
+                  pctx->flush(pctx, NULL, 0);
+                  pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 0, 1,
+                                          NULL);
+                  pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 0,
+                                            NULL);
+                  pctx->set_framebuffer_state(pctx, &empty_fb);
+                  pipe_sampler_view_reference(&ix_sv, NULL);
+                  if (!ix_fb_rej || ix_fb_rsrc->bo != ix_orig_bo ||
+                      !ix_fb_rsrc->layout.compressed) {
+                     fprintf(stderr,
+                             "shared INTERCHANGE feedback loop did not fail "
+                             "closed on %s: rej=%d bo_same=%d compressed=%d\n",
+                             agx_chip_name(dev->chip), ix_fb_rej,
+                             ix_fb_rsrc->bo == ix_orig_bo,
+                             ix_fb_rsrc->layout.compressed);
+                     ok = false;
+                  }
+                  pipe_resource_reference(&ix_fb_res, NULL);
+               }
+            }
+
+            pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+            pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 0, NULL);
+            pctx->set_framebuffer_state(pctx, &empty_fb);
+            pipe_sampler_view_reference(&sv, NULL);
+            pctx->delete_sampler_state(pctx, smp_cso);
+            pctx->delete_fs_state(pctx, fb_fs_cso);
+
+            /* Void-alpha X8/X2 shared GPU_TILED_COMPRESSED must NOT convert
+             * full-extent clears to libagx_fast_clear() CDM. */
+            const enum pipe_format void_fmts[] = {
+               PIPE_FORMAT_B8G8R8X8_UNORM,
+               PIPE_FORMAT_B10G10R10X2_UNORM,
+            };
+            for (unsigned vf = 0; vf < ARRAY_SIZE(void_fmts); ++vf) {
+               struct pipe_resource vt = sh_templ;
+               vt.format = void_fmts[vf];
+               struct pipe_resource *vr = screen->resource_create_with_modifiers(
+                  screen, &vt, comp_mods, ARRAY_SIZE(comp_mods));
+               if (!vr || agx_resource(vr)->modifier !=
+                             DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
+                  fprintf(stderr,
+                          "void-alpha %s did not get shared GPU_TILED_COMPRESSED\n",
+                          util_format_name(void_fmts[vf]));
+                  ok = false;
+                  pipe_resource_reference(&vr, NULL);
+                  continue;
+               }
+               struct pipe_framebuffer_state vfb = {
+                  .width = 256,
+                  .height = 256,
+                  .layers = 1,
+                  .samples = 1,
+                  .nr_cbufs = 1,
+                  .cbufs[0] = {.texture = vr, .format = void_fmts[vf]},
+               };
+               pctx->set_framebuffer_state(pctx, &vfb);
+               pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &clear_col,
+                           0.0, 0);
+               struct agx_batch *vbatch = ctx->batch;
+               if (!vbatch || agx_try_fast_clear_batch(ctx, vbatch) ||
+                   vbatch->vdm.bo == NULL || vbatch->cdm.bo != NULL ||
+                   has_rejected_active_batch(ctx)) {
+                  fprintf(stderr,
+                          "void-alpha shared %s unexpectedly took fast-clear or "
+                          "rejected\n",
+                          util_format_name(void_fmts[vf]));
+                  ok = false;
+               }
+               pctx->flush(pctx, NULL, 0);
+               pctx->set_framebuffer_state(pctx, &empty_fb);
+               pipe_resource_reference(&vr, NULL);
+            }
+
+            /* Contrasting cutoff & negative allocations on Gen9:
+             * - Modifier-less shared stays LINEAR.
+             * - Below 65536 texels (130x130, 256x255) or <16px edge (8192x8)
+             *   stays plain GPU_TILED so small XWayland/glamor shared pixmaps
+             *   stay on the direct CPU twiddle upload fast path (0 staging blits).
+             * - At/above 65536 texels (256x256 above, 512x256 below) gets
+             *   GPU_TILED_COMPRESSED.
+             * - Unsupported bind, 16-byte format, mipmapped, and MSAA shared
+             *   allocations fall back to GPU_TILED. */
+            struct pipe_resource *modless =
+               screen->resource_create(screen, &sh_templ);
+            if (!modless || agx_resource(modless)->modifier != DRM_FORMAT_MOD_LINEAR) {
+               fprintf(stderr, "modifier-less shared BGRA8 did not stay LINEAR\n");
+               ok = false;
+            }
+            pipe_resource_reference(&modless, NULL);
+
+            /* Compressed-only modifier list on 200x200 (>= 16x16, < 65536
+             * texels) must still succeed when no fallback modifier is offered,
+             * matching is_dmabuf_modifier_supported(). */
+            {
+               const uint64_t comp_only[] = {
+                  DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+               };
+               struct pipe_resource med = sh_templ;
+               med.width0 = 200;
+               med.height0 = 200;
+               struct pipe_resource *mr = screen->resource_create_with_modifiers(
+                  screen, &med, comp_only, ARRAY_SIZE(comp_only));
+               if (!mr || agx_resource(mr)->modifier !=
+                             DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
+                  fprintf(stderr,
+                          "shared Gen9 200x200 compressed-only got %p mod %#llx\n",
+                          (void *)mr,
+                          mr ? (unsigned long long)agx_resource(mr)->modifier : 0ull);
+                  ok = false;
+               }
+               pipe_resource_reference(&mr, NULL);
+            }
+
+            /* 512x256 (131072 >= 65536 texels) gets GPU_TILED_COMPRESSED. */
+            {
+               struct pipe_resource wide = sh_templ;
+               wide.width0 = 512;
+               wide.height0 = 256;
+               struct pipe_resource *wr = screen->resource_create_with_modifiers(
+                  screen, &wide, comp_mods, ARRAY_SIZE(comp_mods));
+               if (!wr || agx_resource(wr)->modifier !=
+                             DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
+                  fprintf(stderr,
+                          "shared Gen9 512x256 got mod %#llx (want GPU_TILED_COMPRESSED)\n",
+                          wr ? (unsigned long long)agx_resource(wr)->modifier : 0ull);
+                  ok = false;
+               }
+               pipe_resource_reference(&wr, NULL);
+            }
+
+            /* 130x130 (16900 < 65536 texels) stays GPU_TILED and takes 64
+             * direct CPU twiddle uploads with zero GPU staging blit batches. */
+            {
+               struct pipe_resource small = sh_templ;
+               small.width0 = 130;
+               small.height0 = 130;
+               struct pipe_resource *sr = screen->resource_create_with_modifiers(
+                  screen, &small, comp_mods, ARRAY_SIZE(comp_mods));
+               if (!sr ||
+                   agx_resource(sr)->modifier != DRM_FORMAT_MOD_APPLE_GPU_TILED ||
+                   agx_resource(sr)->layout.compressed) {
+                  fprintf(stderr,
+                          "shared Gen9 130x130 got mod %#llx compressed=%d (want GPU_TILED)\n",
+                          sr ? (unsigned long long)agx_resource(sr)->modifier : 0ull,
+                          sr ? agx_resource(sr)->layout.compressed : -1);
+                  ok = false;
+               } else {
+                  struct agx_resource *sr_rsrc = agx_resource(sr);
+                  pctx->flush(pctx, NULL, 0);
+                  uint8_t tile[16 * 16 * 4];
+                  memset(tile, 0x5a, sizeof(tile));
+                  for (unsigned k = 0; k < 64; ++k) {
+                     struct pipe_box box = {
+                        .x = (int)((k % 8) * 16),
+                        .y = (int)((k / 8) * 16),
+                        .z = 0,
+                        .width = 16,
+                        .height = 16,
+                        .depth = 1,
+                     };
+                     pctx->texture_subdata(pctx, sr, 0, PIPE_MAP_WRITE, &box,
+                                           tile, 16 * 4, 0);
+                     if (agx_writer_get(ctx, sr_rsrc->bo->handle) != NULL ||
+                         ctx->batch != NULL) {
+                        fprintf(stderr,
+                                "shared Gen9 130x130 upload %u fell back to GPU blit\n",
+                                k);
+                        ok = false;
+                        break;
+                     }
+                  }
+               }
+               pipe_resource_reference(&sr, NULL);
+            }
+
+            struct pipe_resource neg_cases[7] = {
+               sh_templ, sh_templ, sh_templ, sh_templ, sh_templ, sh_templ,
+               sh_templ,
+            };
+            neg_cases[0].width0 = 15;
+            neg_cases[1].width0 = 256;
+            neg_cases[1].height0 = 255; /* 65280 < 65536 texels */
+            neg_cases[2].width0 = 8192;
+            neg_cases[2].height0 = 8; /* >= 65536 texels but < 16px edge */
+            neg_cases[3].bind |= PIPE_BIND_SHADER_IMAGE;
+            neg_cases[4].format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+            neg_cases[5].last_level = 1;
+            neg_cases[6].nr_samples = 4;
+            neg_cases[6].nr_storage_samples = 4;
+            for (unsigned nc = 0; nc < ARRAY_SIZE(neg_cases); ++nc) {
+               struct pipe_resource *nr = screen->resource_create_with_modifiers(
+                  screen, &neg_cases[nc], comp_mods, ARRAY_SIZE(comp_mods));
+               if (!nr ||
+                   agx_resource(nr)->modifier != DRM_FORMAT_MOD_APPLE_GPU_TILED) {
+                  fprintf(stderr,
+                          "shared Gen9 negative case %u got mod %#llx (want GPU_TILED)\n",
+                          nc,
+                          nr ? (unsigned long long)agx_resource(nr)->modifier : 0ull);
+                  ok = false;
+               }
+               pipe_resource_reference(&nr, NULL);
+            }
+         }
+         pipe_resource_reference(&sh, NULL);
+      }
    }
 
    pctx->bind_vs_state(pctx, NULL);
