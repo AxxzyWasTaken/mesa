@@ -17040,6 +17040,7 @@ hk_cmd_note_fs_lazy_twin_site(
       .root_size = use_lazy_fs_root
                       ? gfx->lazy_fs_root_size
                       : (use_fs_root ? gfx->fs_root_size : gfx->root_size),
+      .rq_range = gfx->gen1_rq_range[1],
       .fs = {
          .link_key = gfx->fast_link_fs.key,
          .samples = MAX2(cmd->vk.dynamic_graphics_state.ms.rasterization_samples,
@@ -20870,7 +20871,7 @@ enum hk_g17p_bind_tail_match {
    HK_G17P_BIND_TAIL_ELIDED,
 };
 
-static void
+void
 hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               enum hk_lazy_twin_site_kind kind, void *record,
                               const struct hk_g17p_vdm_update_key *key)
@@ -20903,6 +20904,7 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .root_gpu = gfx->root,
       .root_cpu = gfx->root_cpu,
       .root_size = gfx->root_size,
+      .rq_range = gfx->gen1_rq_range[0],
       .vs = {
          .link_key = gfx->fast_link_vs.key,
          .use_only_linked = use_only_linked,
