@@ -214,3 +214,91 @@ TEST_F(InsertWaits, SmartWaitsLinearOnLongIndependentLoadBlock)
    }
    EXPECT_GT(total_waits, 0u);
 }
+
+enum class SampleCase { Independent, Dependent, Full, Boundary };
+
+static void
+check_masked_sample(void *mem_ctx, SampleCase scenario)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G13G;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem_ctx, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   /* The coordinates die at the sample. Replacing them with its result
+    * lets the floor overwrite the unused Y channel while X is pending.
+    *
+    * At the boundary, keep h0..95 live. Demand counts both the coordinates
+    * and the result (108 halves). Sharing h96..103 keeps the shader in the
+    * 104-half tier.
+    */
+   bool boundary = scenario == SampleCase::Boundary;
+   unsigned base = boundary ? 96 : 0;
+   agx_index phys = agx_register(base, AGX_SIZE_32);
+   phys.channels_m1 = 1;
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_preload_to(b, coords, phys);
+
+   /* For a full file, block each remaining aligned vector with a scalar. */
+   agx_index live[48];
+   unsigned nr_live = boundary ? ARRAY_SIZE(live) :
+                      (scenario == SampleCase::Full ? 12 : 1);
+   for (unsigned i = 0; i < nr_live; ++i) {
+      unsigned reg = boundary ? 2 * i : 8 * (i + 1);
+      live[i] = agx_preload(b, agx_register(reg, AGX_SIZE_32));
+   }
+
+   agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_sample_to(b, tex, coords, agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), agx_immediate(0), agx_null(),
+                         AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0x1, false, false,
+                         false, AGX_GATHER_NONE, false);
+   agx_instr *split = agx_split(b, 4, tex);
+   split->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+   for (unsigned i = 1; i < 4; ++i)
+      split->dest[i] = agx_null();
+
+   agx_index tmp = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index input =
+      scenario == SampleCase::Dependent ? split->dest[0] : live[0];
+   agx_instr *alu = agx_floor_to(b, tmp, input);
+   agx_instr *use = agx_unit_test(b, split->dest[0]);
+   agx_unit_test(b, tmp);
+   for (unsigned i = 0; i < nr_live; ++i)
+      agx_unit_test(b, live[i]);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   agx_insert_waits(b->shader);
+   agx_block *block = agx_start_block(b->shader);
+   bool move = scenario == SampleCase::Independent;
+   EXPECT_EQ(count_waits_before(block, alu), move ? 0u : 1u);
+   EXPECT_EQ(count_waits_before(block, use), 1u);
+   if (!move)
+      EXPECT_EQ(use->src[0].value, base);
+   EXPECT_LE(b->shader->max_reg + 1, 104u);
+}
+
+TEST_F(InsertWaits, MaskedSampleLeavesRoomForIndependentArithmetic)
+{
+   check_masked_sample(mem_ctx, SampleCase::Independent);
+}
+
+TEST_F(InsertWaits, MaskedSampleKeepsFirstFitForImmediateUse)
+{
+   check_masked_sample(mem_ctx, SampleCase::Dependent);
+}
+
+TEST_F(InsertWaits, MaskedSampleKeepsFirstFitWhenFull)
+{
+   check_masked_sample(mem_ctx, SampleCase::Full);
+}
+
+TEST_F(InsertWaits, MaskedSampleKeepsOccupancyAtBoundary)
+{
+   check_masked_sample(mem_ctx, SampleCase::Boundary);
+}

@@ -1928,6 +1928,45 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
    return best_reg;
 }
 
+/* AGX2 compute groups outstanding loads by first use in agx_insert_waits.
+ * A sample writing only X still occupies its whole vector on the scoreboard.
+ * If the split frees Y and the next independent scalar reuses it, the wait
+ * moves up to the sample. Leave the low coordinate registers for that scalar
+ * when another sample destination fits the same static occupancy budget.
+ */
+static bool
+avoid_sample_coordinate_reuse(struct ra_ctx *rctx, agx_instr *I, unsigned reg)
+{
+   if (I->mask != 1 || rctx->shader->stage != MESA_SHADER_COMPUTE ||
+       rctx->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2 ||
+       I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
+       rctx->ssa_to_reg[I->src[0].value] != reg ||
+       I->link.next == &rctx->block->instructions)
+      return false;
+
+   agx_instr *split = list_entry(I->link.next, agx_instr, link);
+   if (split->op != AGX_OPCODE_SPLIT || !split->src[0].kill ||
+       !agx_is_equiv(split->src[0], I->dest[0]) || split->nr_dests < 2 ||
+       agx_is_null(split->dest[0]) || !agx_is_null(split->dest[1]) ||
+       split->link.next == &rctx->block->instructions)
+      return false;
+
+   agx_instr *next = list_entry(split->link.next, agx_instr, link);
+   if (next->nr_dests != 1 || next->dest[0].type != AGX_INDEX_NORMAL ||
+       next->dest[0].memory || agx_channels(next->dest[0]) != 1 ||
+       next->dest[0].size != agx_split_width(split))
+      return false;
+
+   agx_foreach_ssa_src(next, s) {
+      if (agx_is_equiv(next->src[s], split->dest[0]))
+         return false;
+   }
+
+   /* An earlier hole already keeps the scalar out of the pending result. */
+   unsigned width = agx_size_align_16(agx_split_width(split)), unused;
+   return !find_regs_simple(rctx, RA_GPR, width, width, 0, reg, &unused);
+}
+
 static unsigned
 find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
           unsigned align)
@@ -1955,6 +1994,19 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
       return transient;
    }
    if (simple) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && cls == RA_GPR &&
+          avoid_sample_coordinate_reuse(rctx, I, reg)) {
+         /* Demand may count both the killed coordinates and the result.
+          * Stay within the tier reached by first fit, even if the file is
+          * larger.
+          */
+         unsigned used = MAX2(*rctx->count[cls], reg + count);
+         unsigned cap = MIN2(limit, agx_round_registers(used));
+         unsigned other;
+         if (find_regs_simple(rctx, cls, count, align, reg + count, cap, &other))
+            reg = other;
+      }
+
       if (cls == RA_GPR &&
           (rctx->g17p_coread || rctx->loop_phi_targets ||
            rctx->has_spill_store_cool)) {
