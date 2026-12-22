@@ -6047,6 +6047,10 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
                          prev_cs ? (prev_cs->stats.cmds - dc.draws_before) : 0);
    perf_debug(cmd, "Materializing deferred colour attachments in fresh stream");
 
+   /* A dependency recorded since the continuation can add waits to prev_cs
+    * that the restored sync state lacks, and it advances the sync epoch. The
+    * handles and the alias count miss a second end stamp that became a pending
+    * copy of the first. */
    const bool can_restore_prev =
       !had_next_draws && prev_cs &&
       prev_cs->current == dc.saved_resume_current &&
@@ -6054,6 +6058,7 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
       prev_cs->timestamp.start.handle == dc.saved_ts_start &&
       prev_cs->timestamp.end.handle == dc.saved_ts_end &&
       prev_cs->timestamp.vtx_end.handle == dc.saved_ts_vtx_end &&
+      cmd->sync.epoch == dc.saved_sync_epoch &&
       hk_cs_end_alias_count(prev_cs) == dc.saved_end_alias_count &&
       !cmd->current_cs.pre_gfx && !cmd->current_cs.post_gfx &&
       !cmd->uses_heap && !cmd->sync.in_pass_marker_cs;
@@ -7198,6 +7203,9 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       }
    }
    hk_sync_first_render_stream(cmd, cs);
+   /* The continuation itself advances the epoch up to here. */
+   if (deferred_color_mask)
+      cmd->m5_deferred_color.saved_sync_epoch = cmd->sync.epoch;
 
    /* The per-instance state hk_begin_rendering() resets. */
    if (info->colorAttachmentCount > 0) {

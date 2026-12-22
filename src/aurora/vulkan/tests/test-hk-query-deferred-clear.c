@@ -16,7 +16,8 @@
 
 /* Record the clear's launch on a CPU-backed stream. The driver still drops
  * the retained render, recycles it, selects the fill program and ends the
- * compute stream before acquiring the query stream.
+ * compute stream before acquiring the query stream. A launch that copies
+ * pending timestamps is recorded too.
  */
 void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                 enum agx_barrier barrier, enum libagx_program idx,
@@ -29,10 +30,15 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            enum agx_barrier barrier, enum libagx_program idx,
                            void *data, size_t data_size)
 {
-   assert(idx == LIBAGX_FILL_UINT4);
    assert(!cmd->state.query_reset_recording);
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true);
    assert(cs);
+   if (idx == LIBAGX_COPY_TIMESTAMPS) {
+      assert(cs->sync.kind & HK_SYNC_STAMP);
+      cs->stats.cmds++;
+      return;
+   }
+   assert(idx == LIBAGX_FILL_UINT4);
    assert(!(cs->sync.kind & HK_SYNC_STAMP));
    cs->stats.cmds++;
    last_fill_cs = cs;
@@ -3327,6 +3333,198 @@ test_lazy_general_deferred_clear_vdm(void)
    util_dynarray_fini(&cmd.render_pack_undef_alias_images);
 }
 
+/* Pass 1 draws and carries an end timestamp. Pass 2 keeps its depth attachment
+ * and defers its unwritten colour attachment, so it continues pass 1's render
+ * stream until something writes that colour. A dispatch with no barrier comes
+ * first: only an ALL_COMMANDS timestamp orders anything after it.
+ *
+ * pass1_copies end timestamps of pass 1 are pending copies when pass 2 begins,
+ * and pass 2 writes pass2_stamps timestamps before the colour is written.
+ */
+static void
+test_deferred_color_restore_after_timestamp(unsigned pass1_copies,
+                                            unsigned pass2_stamps)
+{
+   struct hk_physical_device pdev = {0};
+   pdev.queue_family_count = 1;
+   pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device dev = {0};
+   dev.vk.physical = &pdev.vk;
+   dev.dev.chip = AGX_CHIP_G17S;
+
+   struct hk_cmd_pool pool = {0};
+   list_inithead(&pool.free_cs);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.pool = &pool.vk;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[1024 * 1024];
+   cmd.uploader.main.base = 0x1100000000ull;
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.streams.base = 0x1200000000ull;
+   cmd.uploader.streams.map = stream_buf;
+   cmd.uploader.streams.capacity = sizeof(stream_buf);
+   cmd.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_render_pack_reset(&cmd.render_pack);
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&cmd);
+
+   struct hk_device_memory local_mem = {0};
+   struct hk_image color_img[2];
+   struct hk_image_view color_view[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(color_img); ++i) {
+      color_img[i] = make_clear_test_image(
+         &local_mem, 0x10000000ull * (i + 1), 0x400000, 512, 512,
+         VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1, 1);
+      color_view[i] = make_clear_test_view(&color_img[i], VK_IMAGE_VIEW_TYPE_2D,
+                                           VK_FORMAT_R16G16B16A16_SFLOAT,
+                                           VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+   }
+   struct hk_image depth_img = make_clear_test_image(
+      &local_mem, 0x30000000, 0x400000, 512, 512, VK_FORMAT_D32_SFLOAT,
+      VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
+      1, 1);
+   depth_img.planes[0].layout.depth_px = 1;
+   struct hk_image_view depth_view = make_clear_test_view(
+      &depth_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT,
+      VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0);
+
+   const VkRenderingAttachmentInfo depth_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&depth_view),
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingAttachmentInfo color_att[2];
+   VkRenderingInfo pass[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(pass); ++i) {
+      color_att[i] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&color_view[i]),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      pass[i] = (VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {512, 512}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_att[i],
+         .pDepthAttachment = &depth_att,
+      };
+
+      /* Synthetic tile programs, so that no shader is compiled. */
+      const enum pipe_format format = PIPE_FORMAT_R16G16B16A16_FLOAT;
+      cmd.state.gfx.render.tilebuffer = agx_build_tilebuffer_layout_resident(
+         &format, 1, 1, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+      cmd.state.gfx.render.cr.layers = 1;
+      hk_g17p_bg_eot_cache_get(&cmd, &pass[i], false)->valid_variants = 0xf;
+   }
+
+   struct hk_cs *dispatch = hk_cmd_buffer_get_cs(&cmd, true);
+   assert(dispatch);
+   dispatch->stats.cmds++;
+   hk_cmd_buffer_end_compute(&cmd);
+
+   hk_CmdBeginRendering(cb, &pass[0]);
+   struct hk_cs *first = cmd.current_cs.gfx;
+   assert(first && !vk_command_buffer_has_error(&cmd.vk));
+   first->stats.cmds++;
+   cmd.state.gfx.render.color_written = 0x1;
+   struct agx_timestamp_req stamp[2 + HK_SYNC_STAMP_COPIES];
+   assert(1 + pass1_copies + pass2_stamps <= ARRAY_SIZE(stamp));
+   for (unsigned i = 0; i < ARRAY_SIZE(stamp); ++i) {
+      stamp[i] = (struct agx_timestamp_req){
+         .addr = 0x1000 + i * 8,
+         .handle = 1,
+         .offset_B = i * 8,
+      };
+   }
+   unsigned stamps = 0;
+   for (unsigned i = 0; i < 1 + pass1_copies; ++i) {
+      hk_sync_write_timestamp(&cmd,
+                              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              stamp[stamps++]);
+   }
+   const VkRenderingEndInfoKHR end = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+   };
+   hk_CmdEndRendering2KHR(cb, &end);
+   assert(first->timestamp.end.handle == stamp[0].handle);
+   assert(first->sync.dep[HK_SYNC_CDM].cut == NULL);
+
+   hk_CmdBeginRendering(cb, &pass[1]);
+   assert(cmd.current_cs.gfx == first);
+   assert(cmd.state.gfx.render.deferred_color_mask == 0x1);
+   assert(cmd.sync.stamp_copy_count == pass1_copies);
+
+   /* The render has an end stamp already: these are pending copies of it, and
+    * the render has to wait for the dispatch. A full batch launches, and the
+    * count starts again.
+    */
+   for (unsigned i = 0; i < pass2_stamps; ++i) {
+      hk_sync_write_timestamp(&cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                              stamp[stamps++]);
+   }
+   const unsigned copies = pass1_copies + pass2_stamps;
+   const unsigned pending =
+      copies > HK_SYNC_STAMP_COPIES ? copies - HK_SYNC_STAMP_COPIES : copies;
+   assert(cmd.sync.stamp_copy_count == pending);
+   if (pass2_stamps)
+      assert(first->sync.dep[HK_SYNC_CDM].cut == dispatch);
+
+   /* The first command that writes the colour gives pass 2 its own stream. */
+   hk_m5_materialize_deferred_colors(&cmd, NULL);
+   assert(!vk_command_buffer_has_error(&cmd.vk));
+   struct hk_cs *second = cmd.current_cs.gfx;
+   assert(second && second != first);
+   assert(cmd.state.gfx.render.deferred_color_mask == 0);
+
+   if (pass2_stamps) {
+      assert(first->sync.dep[HK_SYNC_CDM].cut == dispatch);
+      assert(second->sync.dep[HK_SYNC_VDM].cut == first);
+
+      /* The last copy is still pending, and launches after the render. */
+      assert(cmd.sync.stamp_copy_count == pending);
+      const struct hk_stamp_copy *copy = &cmd.sync.stamp_copies[pending - 1];
+      assert(copy->src.addr == stamp[0].addr);
+      assert(copy->dst.addr == stamp[stamps - 1].addr);
+      hk_sync_flush_stamp_copies(&cmd);
+      assert(!vk_command_buffer_has_error(&cmd.vk));
+      assert(cmd.sync.stamp_copy_count == 0);
+      struct hk_cs *launch =
+         list_last_entry(&cmd.control_streams, struct hk_cs, node);
+      assert(launch->type == HK_CS_CDM && launch != dispatch);
+      assert(launch->sync.dep[HK_SYNC_VDM].cut);
+      assert(launch->sync.dep[HK_SYNC_VDM].cut->sync.seq >= first->sync.seq);
+   } else {
+      /* With no timestamp the first render is restored, with no new wait. */
+      assert(!first->m5_continued_pass);
+      assert(first->sync.dep[HK_SYNC_CDM].cut == NULL);
+   }
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd.sync_pass_records);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_images);
+}
+
 int
 main(void)
 {
@@ -3342,5 +3540,9 @@ main(void)
    test_local_att_narrowing_and_chaining();
    test_disjoint_multi_clear_accumulation();
    test_lazy_general_deferred_clear_vdm();
+   test_deferred_color_restore_after_timestamp(0, 0);
+   test_deferred_color_restore_after_timestamp(1, 0);
+   test_deferred_color_restore_after_timestamp(0, 1);
+   test_deferred_color_restore_after_timestamp(1, HK_SYNC_STAMP_COPIES);
    return 0;
 }
