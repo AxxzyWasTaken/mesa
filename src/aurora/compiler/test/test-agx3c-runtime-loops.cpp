@@ -3207,10 +3207,80 @@ TEST(M5RuntimeLoops, Agx3bOuterSpillsKeepUnrolledInnerLoop)
    EXPECT_EQ(out.info.nr_gprs, (unsigned)AGX3B_NUM_REGS);
    EXPECT_GT(out.info.ra_spill_ops, 0u);
    EXPECT_EQ(out.info.innermost_loop_ra_spill_ops, 0u);
+   EXPECT_EQ(out.info.loop_ra_spill_ops, 0u);
    /* Runtime loop unrolling keeps multiple ffma iterations in the loop body;
     * falling back to compact factor 1 would leave only 1. */
    EXPECT_GE(count_alu_in_loops(post_opt, nir_op_ffma), 4u);
    ralloc_free(post_opt);
+   free(out.binary);
+   ralloc_free(b.shader);
+}
+
+/* The same spills around an inner loop count as loop spills once an outer loop
+ * repeats them, but not as innermost ones. */
+TEST(M5RuntimeLoops, SpillsInOuterLoopCountAsLoopSpills)
+{
+   nir_builder b = compute_shader("outer_loop_spills");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *in_ptr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *jv = nir_local_variable_create(b.impl, glsl_uint_type(), "j");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "a");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, gid, 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, i, n));
+
+      nir_def *live[104];
+      nir_def *row = nir_ishl_imm(&b, nir_iadd(&b, gid, i), 9);
+      for (unsigned k = 0; k < ARRAY_SIZE(live); ++k)
+         live[k] = nir_load_global(
+            &b, 1, 32,
+            nir_iadd(&b, in_ptr, nir_u2u64(&b, nir_iadd_imm(&b, row, 4 * k))),
+            .align_mul = 4);
+
+      nir_store_var(&b, jv, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *j = nir_load_var(&b, jv);
+         nir_break_if(&b, nir_uge(&b, j, n));
+         nir_def *a = nir_ixor(&b, nir_imul(&b, nir_load_var(&b, acc), j), n);
+         nir_store_global(
+            &b, a, nir_iadd(&b, out_ptr, nir_u2u64(&b, nir_ishl_imm(&b, j, 2))),
+            .align_mul = 4);
+         nir_store_var(&b, acc, a, 1);
+         nir_store_var(&b, jv, nir_iadd_imm(&b, j, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *sum = nir_load_var(&b, acc);
+      for (unsigned k = 0; k < ARRAY_SIZE(live); ++k)
+         sum = nir_ixor(&b, sum, live[k]);
+      nir_store_var(&b, acc, sum, 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+   nir_store_global(&b, nir_load_var(&b, acc), out_ptr, .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G17P);
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17P;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.has_scratch = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   struct agx_shader_part out = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+   EXPECT_GT(out.info.ra_spill_ops, 0u);
+   EXPECT_EQ(out.info.loop_ra_spill_ops, out.info.ra_spill_ops);
+   EXPECT_LT(out.info.innermost_loop_ra_spill_ops, out.info.ra_spill_ops);
    free(out.binary);
    ralloc_free(b.shader);
 }

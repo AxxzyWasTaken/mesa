@@ -743,3 +743,48 @@ TEST_F(PreamblePriority, SurvivingBranchInsideLoopBeatsOuterColdAndPreLoop)
       ralloc_free(b.shader);
    }
 }
+
+/* A ray kernel that repeats one load at many sites four ifs deep saves more
+ * than one top-level load does, so that load wins the last uniforms. */
+static nir_shader *
+repeated_deep_load_shader(bool traces_rays)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "repeat");
+   for (unsigned i = 0; i < 280; ++i)
+      consume(&b, ubo_load(&b, 1, 4096 + 4 * i));
+
+   nir_def *id = nir_load_local_invocation_index(&b);
+   if (traces_rays) {
+      nir_enter_query_agx(&b);
+      nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
+                            nir_imm_int64(&b, 0x200), nir_imm_int(&b, 0),
+                            nir_imm_int(&b, 0), id);
+   }
+
+   /* Sibling branches, so that no copy dominates another. */
+   for (unsigned i = 0; i < 200; ++i) {
+      for (unsigned depth = 0; depth < 4; ++depth)
+         nir_push_if(&b, nir_ieq_imm(&b, id, 4 * i + depth));
+      consume(&b, nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
+                               nir_imm_int(&b, 16),
+                               .access = ACCESS_CAN_SPECULATE,
+                               .align_mul = 4, .range = 1 << 16));
+      for (unsigned depth = 0; depth < 4; ++depth)
+         nir_pop_if(&b, NULL);
+   }
+   return b.shader;
+}
+
+TEST_F(PreamblePriority, RepeatedDeepLoadWinsInAGX3CRayKernels)
+{
+   for (bool traces_rays : {false, true}) {
+      SCOPED_TRACE(traces_rays);
+      nir_shader *s = repeated_deep_load_shader(traces_rays);
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(s, sizes, true, true, NULL));
+      EXPECT_EQ(main_loads(s, 2), traces_rays ? 0u : 200u);
+      EXPECT_GT(main_loads(s, 1), 0u);
+      ralloc_free(s);
+   }
+}

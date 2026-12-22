@@ -58,6 +58,20 @@ extern "C" {
  */
 #define AGX_M5_RT_STEP_UP_BUDGETS {144u, 128u, 112u, 104u}
 
+/* An M5 RT kernel that cannot hold the 640-thread tier within that bound may
+ * still run at 832 threads if fewer than LOOP_OPS of its allocator spills are
+ * in loops. Straight-line spills run at most once per thread, while the extra
+ * threads hide traversal and texture latency for the whole program. On M5 Max a
+ * reflection kernel ran 15 % faster this way than at 576 threads with almost no
+ * spills. Such kernels still have 8 or 9 spill ops in a traversal loop at this
+ * point, which later rematerialization removes, so do not apply
+ * INNER_LOOP_SPILL_OPS here. A kernel that spilled throughout its bounce loop
+ * ran slower at each step down.
+ */
+#define AGX_M5_RT_STRAIGHT_SPILL_BUDGET    128u
+#define AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS  16u
+#define AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B 192u
+
 struct agx_shader_info;
 bool agx_m5_compute_retry_needed(bool rt, unsigned tier,
                                  const struct agx_shader_info *current);
@@ -66,6 +80,10 @@ bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
                                      const struct agx_shader_info *trial);
 bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
+bool agx_m5_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
+                                         const struct agx_shader_info *trial);
+bool agx_m5_sample_batch_worthwhile(const struct agx_shader_info *current,
+                                    const struct agx_shader_info *trial);
 bool agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                         const struct agx_shader_info *trial);
 bool agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,

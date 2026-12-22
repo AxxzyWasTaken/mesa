@@ -1460,6 +1460,96 @@ TEST(M5ComputeRegisterRetry, TraversalThresholds)
       agx_m5_compute_retry_worthwhile(true, 208, &trial184, &trial208_tiny));
 }
 
+TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
+{
+   agx_shader_info wide = {};
+   wide.nr_gprs = 184;
+   wide.ra_spill_ops = 2;
+   wide.ra_spill_bytes = 4;
+   wide.device_loads = 800;
+   wide.stats.instrs = 12500;
+   wide.stats.native = 13200;
+   wide.stats.texture_operations = 95;
+
+   agx_shader_info narrow = wide;
+   narrow.nr_gprs = 128;
+   narrow.ra_spill_ops = 106;
+   narrow.ra_spill_bytes = 120;
+   narrow.device_loads = 820;
+   narrow.stats.native = 13660;
+   EXPECT_TRUE(agx_m5_rt_straight_spill_worthwhile(&wide, &narrow));
+
+   agx_shader_info bad = narrow;
+   bad.loop_ra_spill_ops = AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS;
+   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+
+   /* A few loop spills are fine: later rematerialization can remove them. */
+   agx_shader_info few = narrow;
+   few.loop_ra_spill_ops = few.innermost_loop_ra_spill_ops = 9;
+   EXPECT_TRUE(agx_m5_rt_straight_spill_worthwhile(&wide, &few));
+
+   bad = narrow;
+   bad.ra_spill_bytes = AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B + 4;
+   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+
+   bad = narrow;
+   bad.ra_spill_ops = bad.stats.instrs / 64 + 1;
+   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+
+   bad = narrow;
+   bad.device_loads = 900;
+   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+
+   /* 176 and 184 halves admit the same threads. */
+   bad = narrow;
+   bad.nr_gprs = 176;
+   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+
+   /* A kernel already at the default budget keeps its schedule. */
+   agx_shader_info fits = wide;
+   fits.nr_gprs = 160;
+   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&fits, &narrow));
+}
+
+TEST(M5ComputeRegisterRetry, SampleBatchMustRemoveScratch)
+{
+   agx_shader_info serial = {};
+   serial.nr_gprs = 136;
+   serial.ra_spill_ops = 35;
+   serial.stats.spills = 16;
+   serial.stats.fills = 19;
+   serial.stats.scratch = 60;
+   serial.stats.native = 2273;
+   serial.stats.carriers = 3;
+   serial.stats.texture_operations = 50;
+   serial.nonloop_sample_overlaps = 7;
+   serial.nonloop_sample_issue_dist = 205;
+
+   agx_shader_info batched = serial;
+   batched.nr_gprs = 176;
+   batched.ra_spill_ops = 0;
+   batched.stats.spills = batched.stats.fills = batched.stats.scratch = 0;
+   batched.nonloop_sample_overlaps = 85;
+   batched.nonloop_sample_issue_dist = 1478;
+   EXPECT_TRUE(agx_m5_sample_batch_worthwhile(&serial, &batched));
+
+   agx_shader_info bad = batched;
+   bad.stats.fills = 1;
+   EXPECT_FALSE(agx_m5_sample_batch_worthwhile(&serial, &bad));
+   bad = batched;
+   bad.stats.scratch = 4;
+   EXPECT_FALSE(agx_m5_sample_batch_worthwhile(&serial, &bad));
+   bad = batched;
+   bad.device_loads++;
+   EXPECT_FALSE(agx_m5_sample_batch_worthwhile(&serial, &bad));
+   bad = batched;
+   bad.nonloop_sample_overlaps = 37;
+   EXPECT_FALSE(agx_m5_sample_batch_worthwhile(&serial, &bad));
+   bad = batched;
+   bad.nonloop_sample_issue_dist = 409;
+   EXPECT_FALSE(agx_m5_sample_batch_worthwhile(&serial, &bad));
+}
+
 /* End-to-end M5 RT compute shader with >= 64 B mandatory fixed NIR payload
  * scratch and zero allocator spills: must NOT step up past 160 halves to 512
  * threads and CAN step down to <= 144 / <= 128 halves (704 / 832 threads). */
