@@ -139,3 +139,6 @@ foreach s : bvh_shaders
     depend_files: vk_bvh_includes
   )
 endforeach
+
+# Drivers reuse the name bvh_spv for their own shaders.
+vk_bvh_spv = bvh_spv

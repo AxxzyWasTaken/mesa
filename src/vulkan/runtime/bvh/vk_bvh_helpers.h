@@ -82,6 +82,26 @@ aabb_half_surface_area(vk_aabb aabb)
    return diagonal.x * diagonal.y + diagonal.y * diagonal.z + diagonal.x * diagonal.z;
 }
 
+/* The sum of two finite bounds can overflow. Halve them first then, but only
+ * then: the halves of the smallest normal floats can flush to zero. This has to
+ * be precise, as NIR otherwise factors the 0.5 back out of the sum. */
+vec3
+aabb_center(vk_aabb aabb)
+{
+   precise vec3 sum = aabb.min + aabb.max;
+   precise vec3 sum_of_halves = aabb.min * 0.5 + aabb.max * 0.5;
+   return mix(sum * 0.5, sum_of_halves, isinf(sum));
+}
+
+/* Half the size of a box, which can overflow in the same way. */
+vec3
+aabb_half_extent(vk_aabb aabb)
+{
+   precise vec3 size = aabb.max - aabb.min;
+   precise vec3 difference_of_halves = aabb.max * 0.5 - aabb.min * 0.5;
+   return mix(size * 0.5, difference_of_halves, isinf(size));
+}
+
 /* Just a wrapper for 3 uints. */
 struct triangle_indices {
    uint32_t index[3];

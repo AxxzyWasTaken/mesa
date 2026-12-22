@@ -53,8 +53,11 @@ morton_code(uint32_t x, uint32_t y, uint32_t z)
 uint32_t
 lbvh_key(float x01, float y01, float z01)
 {
+   /* Precise, or the compiler scales before it divides by the size of the scene,
+    * which overflows in a large one. */
+   precise vec3 cell = vec3(x01, y01, z01) * 255.0;
    /* To sort all valid nodes before invalid ones, we do min(0xfffffffe). */
-   return min(morton_code(uint32_t(x01 * 255.0), uint32_t(y01 * 255.0), uint32_t(z01 * 255.0)) << 8, 0xfffffffeu);
+   return min(morton_code(uint32_t(cell.x), uint32_t(cell.y), uint32_t(cell.z)) << 8, 0xfffffffeu);
 }
 
 void
@@ -210,7 +213,7 @@ main(void)
 
    key32_id_pair kv = key32_id_pair(0xFFFFFFFFu, 0xFFFFFFFFu);
    if (id != VK_BVH_INVALID_NODE) {
-      vec3 center = (bounds.min + bounds.max) * 0.5;
+      vec3 center = aabb_center(bounds);
       vec3 normalized_center = (center - sh_bvh_min) / sh_bvh_extent;
       uint32_t key = lbvh_key(normalized_center.x, normalized_center.y, normalized_center.z);
       kv = key32_id_pair(id, key);

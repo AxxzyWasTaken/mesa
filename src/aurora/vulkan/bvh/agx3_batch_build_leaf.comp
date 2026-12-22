@@ -48,6 +48,8 @@ hk_m5_fine_instance_bounds(uint64_t image, mat3x4 otw_matrix)
                                     LIBAGX_M5_NODE_LO_Z(w.y)) * grid;
       precise vec3 hi = base + vec3(LIBAGX_M5_NODE_HI_X(w.y), LIBAGX_M5_NODE_HI_Y(w.x, w.y),
                                     LIBAGX_M5_NODE_HI_Z(w.x)) * grid;
+      /* The grid line above a child close to FLT_MAX can be infinite. */
+      hi = min(hi, uintBitsToFloat(0x7f7fffffu));
       vk_aabb child = calculate_instance_node_bounds(vk_aabb(lo, hi), otw_matrix);
       fine.min = min(fine.min, child.min);
       fine.max = max(fine.max, child.max);

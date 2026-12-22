@@ -145,14 +145,23 @@ calculate_instance_node_bounds(vk_aabb blas_aabb, mat3x4 otw_matrix)
    vk_aabb aabb;
 
    /* https://zeux.io/2010/10/17/aabb-from-obb-with-component-wise-abs */
-   vec3 blas_aabb_center = (blas_aabb.min + blas_aabb.max) * 0.5;
-   vec3 blas_aabb_extent = (blas_aabb.max - blas_aabb.min) * 0.5;
-
-   vec3 new_center = vec4(blas_aabb_center, 1.0) * otw_matrix;
-   vec3 new_extent = blas_aabb_extent * mat_abs(mat3(otw_matrix));
+   vec3 new_center = vec4(aabb_center(blas_aabb), 1.0) * otw_matrix;
+   vec3 new_extent = aabb_half_extent(blas_aabb) * mat_abs(mat3(otw_matrix));
 
    aabb.min = new_center - new_extent;
    aabb.max = new_center + new_extent;
+
+   /* Rounding can move a face close to FLT_MAX to infinity. Do not use min() and
+    * max() here: they would make the NaN bounds of an empty BLAS finite. */
+   const float flt_max = uintBitsToFloat(0x7f7fffffu);
+   for (uint32_t i = 0; i < 3; i++) {
+      if (isinf(new_center[i]) || isinf(new_extent[i]))
+         continue;
+      if (isinf(aabb.min[i]))
+         aabb.min[i] = -flt_max;
+      if (isinf(aabb.max[i]))
+         aabb.max[i] = flt_max;
+   }
 
    return aabb;
 }

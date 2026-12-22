@@ -53,14 +53,18 @@ morton_code64(uint64_t x, uint64_t y, uint64_t z)
 uint32_t
 lbvh_key(float x01, float y01, float z01)
 {
+   /* Precise, or the compiler scales before it divides by the size of the scene,
+    * which overflows in a large one. */
+   precise vec3 cell = vec3(x01, y01, z01) * 255.0;
    /* To sort all valid nodes before invalid ones, we do min(0xfffffffe). */
-   return min(morton_code(uint32_t(x01 * 255.0), uint32_t(y01 * 255.0), uint32_t(z01 * 255.0)) << 8, 0xfffffffeu);
+   return min(morton_code(uint32_t(cell.x), uint32_t(cell.y), uint32_t(cell.z)) << 8, 0xfffffffeu);
 }
 
 uint64_t
 lbvh_key64(float x01, float y01, float z01)
 {
-   return morton_code64(uint64_t(x01 * float(0x1fffff)), uint64_t(y01 * float(0x1fffff)), uint64_t(z01 * float(0x1fffff)));
+   precise vec3 cell = vec3(x01, y01, z01) * float(0x1fffff); /* as in lbvh_key() */
+   return morton_code64(uint64_t(cell.x), uint64_t(cell.y), uint64_t(cell.z));
 }
 
 vec3
@@ -68,7 +72,7 @@ calculate_normalized_center(VOID_REF bvh, uint32_t id, vec3 bvh_min, vec3 bvh_in
 {
    uint32_t offset = (id == VK_BVH_INVALID_NODE) ? 0 : ir_id_to_offset(id);
    vk_aabb bounds = DEREF(REF(vk_ir_node)OFFSET(bvh, offset)).aabb;
-   vec3 center = (bounds.min + bounds.max) * 0.5;
+   vec3 center = aabb_center(bounds);
    return (center - bvh_min) * bvh_inv_extent;
 }
 
