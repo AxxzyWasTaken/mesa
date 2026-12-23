@@ -995,16 +995,45 @@ test_agx3_war_and_layout_barrier_flushes(void)
          assert(!f.cs.pending_ssbo_image_flush);
       }
 
-      /* With an unflushed transfer write on the stream, COPY/TRANSFER barrier
-       * MUST flush immediately and clear has_unflushed_xfer_write. */
+      /* With an unflushed coherent transfer write on an SSBO-only stream
+       * (!cdm_stream_has_images), weak_ssbo_chip defers the flush onto
+       * pending_xfer_visibility_flush + pending_xfer_requires_global_store so
+       * later pure-SSBO dispatches and coherent buffer transfers stay weak
+       * while an image/indirect consumer still materializes the strong flush.
+       * When cdm_stream_has_images is set (image/PBE transfer write) or on
+       * non-weak_ssbo_chip, it MUST flush immediately and clear
+       * has_unflushed_xfer_write. */
       agx3_reset_cs_with_weak_barrier(&f);
       f.cmd.state.cs.cdm_stream_has_images = false;
+      f.cmd.sync.xfer_any = &f.cs;
+      f.cs.has_unflushed_xfer_write = true;
+      hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
+      if (weak_ssbo_chip) {
+         assert(f.cs.strong_flush_end == NULL);
+         assert(f.cs.pending_xfer_visibility_flush);
+         assert(f.cs.pending_xfer_requires_global_store);
+         assert(f.cs.has_unflushed_xfer_write);
+         /* A subsequent image/indirect consumer materializes the strong flush. */
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert(!f.cs.pending_xfer_visibility_flush);
+         assert(!f.cs.pending_xfer_requires_global_store);
+         assert(!f.cs.has_unflushed_xfer_write);
+      } else {
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert(f.cs.pending_ssbo_barrier_end == NULL);
+         assert(!f.cs.pending_ssbo_image_flush);
+         assert(!f.cs.has_unflushed_xfer_write);
+      }
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = true;
       f.cmd.sync.xfer_any = &f.cs;
       f.cs.has_unflushed_xfer_write = true;
       hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
       assert(f.cs.strong_flush_end == f.cs.current);
       assert(f.cs.pending_ssbo_barrier_end == NULL);
       assert(!f.cs.pending_ssbo_image_flush);
+      assert(!f.cs.pending_xfer_visibility_flush);
       assert(!f.cs.has_unflushed_xfer_write);
       f.cmd.sync.xfer_any = NULL;
 
@@ -7423,6 +7452,7 @@ test_agx3_coherent_xfer_pure_ssbo_compute_deferral(void)
       unsigned gen;
       unsigned clusters;
    } chips[] = {
+      {AGX_CHIP_G16G, 16, 1},
       {AGX_CHIP_G17P, 16, 2},
       {AGX_CHIP_G17S, 17, 2},
       {AGX_CHIP_G17C, 17, 4},
@@ -7539,6 +7569,62 @@ test_agx3_coherent_xfer_pure_ssbo_compute_deferral(void)
       assert(f.cs.stats.flushes == 1);
       assert(!f.cs.pending_xfer_visibility_flush);
       assert(!f.cs.pending_xfer_requires_global_store);
+
+      /* 4. Batched D3D12-style VkMemoryBarrier2 carrying explicit read-only
+       *    and coherent shader-write srcAccessMask bits alongside
+       *    TRANSFER_WRITE stays weak across consecutive global-store
+       *    transfers and pure-SSBO dispatches, flushing only on an image
+       *    consumer. */
+      const VkMemoryBarrier2 batched_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                         VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                         VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                         VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_COPY_BIT,
+         .srcAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                          VK_ACCESS_2_INDEX_READ_BIT |
+                          VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                          VK_ACCESS_2_UNIFORM_READ_BIT |
+                          VK_ACCESS_2_SHADER_READ_BIT |
+                          VK_ACCESS_2_SHADER_WRITE_BIT |
+                          VK_ACCESS_2_TRANSFER_READ_BIT |
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_COPY_BIT,
+         .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                          VK_ACCESS_2_SHADER_READ_BIT |
+                          VK_ACCESS_2_SHADER_WRITE_BIT |
+                          VK_ACCESS_2_TRANSFER_READ_BIT |
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      };
+      const VkDependencyInfo batched_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &batched_mb,
+      };
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      hk_sync_note_xfer_write(&f.cmd, &f.cs);
+      hk_CmdPipelineBarrier2(cb, &batched_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_xfer_visibility_flush);
+      assert(f.cs.pending_xfer_requires_global_store);
+
+      f.cmd.state.xfer_global_store_recording = true;
+      f.cmd.in_meta = true;
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      f.cmd.in_meta = false;
+      f.cmd.state.xfer_global_store_recording = false;
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_xfer_visibility_flush);
+
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cs.pending_xfer_visibility_flush);
 
       util_dynarray_fini(&f.cmd.alias_sites);
       fixture_fini(&f);

@@ -4388,6 +4388,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       else if (!alias_scope)
          hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && cs->has_unflushed_xfer_write &&
+              !fs2cs_stream &&
               !cmd->state.cs.cdm_stream_has_images &&
               agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
               (!alias_scope || one_address_xfer) &&
