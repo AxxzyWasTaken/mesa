@@ -2909,9 +2909,6 @@ rpack_pre_cs_chip_boundary(const struct hk_device *dev,
       return true;
    }
 
-   if (hk_cdm_caches_pending(dev))
-      return false;
-
    if (visible_completion_out)
       *visible_completion_out = false;
    return true;

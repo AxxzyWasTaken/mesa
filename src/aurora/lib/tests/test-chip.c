@@ -122,7 +122,6 @@ static unsigned checks;
    ROW(agx_chip_hal300_path(c), "0000 00000 0000 001111 1 0")                   \
    ROW(agx_chip_agx3_path(c), "0000 01110 0100 101111 1 0")                     \
    ROW(agx_chip_agx3bc_path(c), "0000 01110 0100 101111 0 0")                   \
-   ROW(agx_chip_cdm_caches_pending(c), "0000 00000 0000 010000 0 0")            \
    ROW(agx_chip_uses_attachment_hints(c), "0000 01110 0100 100000 1 0")         \
    ROW(agx_chip_uses_indexed_sampler_path(c), "0000 01110 0100 100000 1 0")     \
    ROW(agx_chip_direct_compute_uniform_dma(c), "0000 01110 0100 100000 1 0")    \

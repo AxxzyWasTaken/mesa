@@ -787,9 +787,6 @@ test_boundary(void)
    dev->dev.chip = AGX_CHIP_G15S;
    T("G15S: strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
-   dev->dev.chip = AGX_CHIP_G17A;
-   T("G17A: HAL200, caches pending, no boundary",
-     hk_pack_boundary(dev) == HK_PACK_BOUNDARY_NONE);
    dev->dev.chip = AGX_CHIP_G13X;
    T("G13X: AGX2 strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
