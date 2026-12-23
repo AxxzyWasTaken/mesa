@@ -212,6 +212,8 @@ libagx_draw_indirect_byte_count(global VkDrawIndirectCommand *out,
  * object workgroup; patch its object thread counts before the render runs and
  * publish whether the draw executes, which the task shader checks on entry
  * (a disabled draw keeps one workgroup, which launches no mesh children).
+ * Without a flag, the grid is that of a software task record, empty for a
+ * disabled draw, and the record itself says so (libagx_task_setup).
  */
 KERNEL(1)
 libagx_m5_task_dispatch(global uint32_t *record, global uint32_t *flag,
@@ -229,7 +231,8 @@ libagx_m5_task_dispatch(global uint32_t *record, global uint32_t *flag,
    record[0] = enabled ? grid[0] * local_x : local_x;
    record[1] = enabled ? grid[1] * local_y : local_y;
    record[2] = enabled ? grid[2] * local_z : local_z;
-   *flag = enabled ? 1 : 0;
+   if (flag)
+      *flag = enabled ? 1 : 0;
 }
 
 /* Account for one view's task dispatch. An indirect or conditional draw

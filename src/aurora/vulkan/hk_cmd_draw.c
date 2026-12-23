@@ -29638,8 +29638,54 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
 
 /* A known grid's entries are allocated at recording (a large allocation gets
  * its own BO); a grid only the GPU knows allocates them from the geometry
- * heap. */
+ * heap. So does every grid of a command buffer that may be pending twice at
+ * once: with entries allocated at recording, one submission would write those
+ * that another still reads. Submissions to a queue that use the same heap slot
+ * wait for each other (hk_sync_heap_slot_used()). */
 #define HK_TASK_POOL_ENTRIES_B (1u << 30)
+
+/* Allocate the record of a software task draw. mesh_threads: invocations of a
+ * mesh workgroup, for the task kernel to count, or 0 if the mesh shader counts
+ * them itself. *pool_entries: the entries are allocated too, otherwise
+ * libagx_task_setup takes them from the geometry heap. Returns 0 with the
+ * command buffer's error set on failure. */
+static uint64_t
+hk_upload_task_record(struct hk_cmd_buffer *cmd, const struct hk_shader *task,
+                      uint32_t mesh_threads, const uint32_t *cpu_grid,
+                      bool *pool_entries)
+{
+   struct libagx_task_record rec = {
+      .stride_B = task->info.mesh.payload_size_B,
+      .mesh_threads = mesh_threads,
+   };
+   const uint64_t tasks = cpu_grid
+      ? (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] : 0;
+   *pool_entries =
+      cpu_grid && tasks * rec.stride_B <= HK_TASK_POOL_ENTRIES_B &&
+      !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+   if (*pool_entries) {
+      struct agx_ptr entries = hk_pool_alloc(cmd, tasks * rec.stride_B, 16);
+      if (!entries.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return 0;
+      }
+      /* Pool memory is recycled from earlier command buffers. A task entry
+       * must not carry an earlier draw's bytes into this one: start every
+       * entry, its payload included, from zero, as a fresh allocation does.
+       */
+      memset(entries.cpu, 0, tasks * rec.stride_B);
+      rec.entries = entries.gpu;
+      rec.task_count = tasks;
+      for (unsigned i = 0; i < 3; ++i)
+         rec.dispatch[i] = cpu_grid[i];
+   } else if (!hk_cmd_ensure_geometry_heap(cmd)) {
+      return 0;
+   }
+   const uint64_t record = hk_pool_upload(cmd, &rec, sizeof(rec), 16);
+   if (!record)
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   return record;
+}
 
 /* The software task stage's pre-graphics work for one draw: resolve the grid
  * on the GPU if needed, then run the task kernel. Uses the uploaded root. */
@@ -29649,6 +29695,10 @@ hk_dispatch_task_kernel(struct hk_cmd_buffer *cmd, struct hk_shader *task,
                         uint32_t draw_id, uint64_t count_address,
                         bool conditional, bool gpu_setup, bool pool_entries)
 {
+   /* Flushing the draw may have split the render pass and given up the heap
+    * that hk_upload_task_record() leased. */
+   if (!pool_entries && !hk_cmd_ensure_geometry_heap(cmd))
+      return;
    struct hk_cs *ccs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
    if (!ccs)
@@ -29707,41 +29757,15 @@ hk_draw_mesh_sw_task(struct hk_cmd_buffer *cmd, uint64_t grid,
 
    const bool conditional = hk_conditional_render_is_active(
       &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
-   struct libagx_task_record rec = {
-      .stride_B = task->info.mesh.payload_size_B,
-      .mesh_threads = mesh_info->local_size[0] * mesh_info->local_size[1] *
-                      mesh_info->local_size[2],
-   };
-   const uint64_t tasks = cpu_grid
-      ? (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] : 0;
-   const bool pool_entries =
-      cpu_grid &&
-      !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
-      tasks * rec.stride_B <= HK_TASK_POOL_ENTRIES_B;
+   bool pool_entries;
+   const uint64_t record = hk_upload_task_record(
+      cmd, task,
+      mesh_info->local_size[0] * mesh_info->local_size[1] *
+         mesh_info->local_size[2],
+      cpu_grid, &pool_entries);
+   if (!record)
+      return;
    const bool gpu_setup = !pool_entries || count_address || conditional;
-   if (pool_entries) {
-      struct agx_ptr entries = hk_pool_alloc(cmd, tasks * rec.stride_B, 16);
-      if (!entries.cpu) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-      /* Pool memory is recycled from earlier command buffers. A task entry
-       * must not carry an earlier draw's bytes into this one: start every
-       * entry, its payload included, from zero, as a fresh allocation does.
-       */
-      memset(entries.cpu, 0, tasks * rec.stride_B);
-      rec.entries = entries.gpu;
-      rec.task_count = tasks;
-      for (unsigned i = 0; i < 3; ++i)
-         rec.dispatch[i] = cpu_grid[i];
-   }
-   if (!pool_entries && !hk_cmd_ensure_geometry_heap(cmd))
-      return;
-   const uint64_t record = hk_pool_upload(cmd, &rec, sizeof(rec), 16);
-   if (!record) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
 
    struct hk_descriptor_state *desc = &gfx->descriptors;
    desc->root.mesh_task_flag = record;
@@ -30034,34 +30058,14 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    struct hk_shader *task_sw = NULL;
    if (task_api) {
       task_sw = hk_sw_task_variant(task_api);
-      struct libagx_task_record rec = {
-         .stride_B = task_sw->info.mesh.payload_size_B,
-         .mesh_threads = mesh_sw->info.mesh.local_size[0] *
-                         mesh_sw->info.mesh.local_size[1] *
-                         mesh_sw->info.mesh.local_size[2],
-      };
-      const uint64_t tasks =
-         cpu_grid ? (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] : 0;
-      task_pool_entries =
-         cpu_grid && tasks * rec.stride_B <= HK_TASK_POOL_ENTRIES_B;
-      task_gpu_setup = !task_pool_entries || count_address || conditional;
-      if (task_pool_entries) {
-         struct agx_ptr entries = hk_pool_alloc(cmd, tasks * rec.stride_B, 16);
-         if (!entries.cpu) {
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-            return;
-         }
-         memset(entries.cpu, 0, tasks * rec.stride_B);
-         rec.entries = entries.gpu;
-         rec.task_count = tasks;
-         for (unsigned i = 0; i < 3; ++i)
-            rec.dispatch[i] = cpu_grid[i];
-      }
-      task_record = hk_pool_upload(cmd, &rec, sizeof(rec), 16);
-      if (!task_record) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      task_record = hk_upload_task_record(
+         cmd, task_sw,
+         mesh_sw->info.mesh.local_size[0] * mesh_sw->info.mesh.local_size[1] *
+            mesh_sw->info.mesh.local_size[2],
+         cpu_grid, &task_pool_entries);
+      if (!task_record)
          return;
-      }
+      task_gpu_setup = !task_pool_entries || count_address || conditional;
    }
 
    struct agx_ptr vp2 =
@@ -30388,11 +30392,18 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
    const struct hk_mesh_info *mesh_info =
       &hk_main_mesh_variant(gfx->shaders[MESA_SHADER_MESH])->info.mesh;
    const struct hk_shader *task = task_api ? &task_api->variants[0] : NULL;
+   /* The object of a task shader that writes memory replays the record of the
+    * task kernel, which runs once ahead of the render and leaves the mesh
+    * invocations for the mesh shader to count. The record then takes the place
+    * of the flag below (hk_build_m5_task_replay()). */
+   struct hk_shader *task_kernel = task && task->info.mesh.m5_task_replay
+      ? &task_api->variants[HK_TASK_VARIANT_SW] : NULL;
+   bool task_pool_entries = false;
    /* A task draw whose grid, draw count or predicate lives in GPU memory is
     * recorded with one object workgroup; libagx_m5_task_dispatch patches the
     * object thread counts before the render and publishes whether the draw
     * executes (hk_m5_task_predicate). */
-   const bool task_gpu_dispatch = task_api &&
+   bool task_gpu_dispatch = task_api &&
       (!cpu_grid || count_address || conditional);
    uint64_t task_flag = 0;
    if (task) {
@@ -30404,13 +30415,21 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
        * out, and those are only drawn together (hk_m5_no_grid_record()). */
       assert(task->info.mesh.m5_no_grid_record ==
              mesh_info->m5_no_grid_record);
-      if (task_gpu_dispatch) {
+      if (task_kernel) {
+         task_flag = hk_upload_task_record(cmd, task_kernel, 0, cpu_grid,
+                                           &task_pool_entries);
+         if (!task_flag)
+            return;
+         task_gpu_dispatch |= !task_pool_entries;
+      } else if (task_gpu_dispatch) {
          struct agx_ptr flag = hk_pool_alloc(cmd, 4, 4);
          if (!flag.cpu) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
             return;
          }
          task_flag = flag.gpu;
+      }
+      if (task_gpu_dispatch) {
          for (unsigned i = 0; i < 3; ++i)
             gfx->mesh.task_grid[i] = 1;
       } else {
@@ -30492,7 +30511,22 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
       return;
    }
    cs->current += AGX_VDM_MESH_DISPATCH_LENGTH;
-   if (task_gpu_dispatch) {
+   if (task_kernel) {
+      hk_dispatch_task_kernel(cmd, task_kernel, task_flag, grid, cpu_grid,
+                              draw_id, count_address, conditional,
+                              task_gpu_dispatch, task_pool_entries);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      if (task_gpu_dispatch) {
+         /* libagx_task_setup resolved the draw count, the predicate and the
+          * heap allocation into the grid of the task kernel. */
+         libagx_m5_task_dispatch(
+            cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, dispatch_threads, 0,
+            task_flag + offsetof(struct libagx_task_record, dispatch), 0, 0,
+            draw_id, false, task->b.info.workgroup_size[0],
+            task->b.info.workgroup_size[1], task->b.info.workgroup_size[2]);
+      }
+   } else if (task_gpu_dispatch) {
       libagx_m5_task_dispatch(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
                               dispatch_threads, task_flag, grid, count_address,
                               conditional ? cmd->state.conditional.address : 0,
@@ -30502,7 +30536,8 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
                               task->b.info.workgroup_size[1],
                               task->b.info.workgroup_size[2]);
    }
-   if (task && !cmd->in_meta) {
+   /* The task kernel counts its own invocations. */
+   if (task && !task_kernel && !cmd->in_meta) {
       uint64_t stat = hk_pipeline_stat_addr(
          cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
       if (hk_stat_enabled(stat)) {

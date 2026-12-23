@@ -729,7 +729,8 @@ enum hk_task_variant {
    /* Native object shader (M5) or software compute task kernel (G17P/G18G). */
    HK_TASK_VARIANT_MAIN,
 
-   /* M5 software compute task kernel for conservative mesh rasterization. */
+   /* M5 software compute task kernel, for a task shader that writes memory
+    * (hk_mesh_info::m5_task_replay) and for conservative mesh rasterization. */
    HK_TASK_VARIANT_SW,
 
    HK_TASK_VARIANTS,
@@ -738,7 +739,7 @@ enum hk_task_variant {
 /* clang-format off */
 static const char *hk_task_variant_name[] = {
    [HK_TASK_VARIANT_MAIN] = "Main",
-   [HK_TASK_VARIANT_SW] = "Conservative SW",
+   [HK_TASK_VARIANT_SW] = "Software",
 };
 /* clang-format on */
 

@@ -709,11 +709,12 @@ main(int argc, char **argv)
    }
    /* Simultaneous-use direct software-task draws must allocate task entries
     * from the geometry heap so overlapping submissions are ordered and cannot
-    * overwrite each other's payloads, while one-time direct recordings stay
-    * on pool entries without the heap. */
+    * overwrite each other's payloads, while one-time direct recordings keep
+    * pool entries. Conservative rasterization launches the task kernel from a
+    * path of its own. */
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       const struct test_case *t = &cases[i];
-      if (!t->task || t->conservative || t->stipple)
+      if (!t->task)
          continue;
       VkPipeline pipeline = create_pipeline(t, layout, false);
       for (unsigned sim = 0; sim < 2; ++sim) {

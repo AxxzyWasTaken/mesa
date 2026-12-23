@@ -375,6 +375,26 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Draws of task shaders that write memory, on both M5 kernels with task
+  # shaders: what hk_m5_task_writes cannot see without a device.
+  foreach chip : ['g17s-kernel', 'g17s-task']
+    test(
+      'hk-' + chip + '-task-writes-draw',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_m5_task_writes_draw_test,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # A Wayland surface is supported exactly when it has a format to list: the
   # compositor setups of KWin compositing in software, on the M3 Pro identity
   # where vkcube crashed on one.
