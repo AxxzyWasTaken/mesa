@@ -160,6 +160,60 @@ since mesa#2562, without a hardware row for each capability. The J516c rows
 there cover sparse buffers, the varying interface width and mesh shaders;
 compression, compressed scanout and queued PBE copies have none.
 
+Vulkan features on AGX2 (M1, M2)
+--------------------------------
+
+AGX2 parts share one ISA and one command stream, so these features are on for
+all of them. They were tested on G13G (M1) first. What has run on the others:
+
+* G13X (M1 Pro) and G14G (M2), mesa#2813, no failure: memory budget,
+  conditional rendering, dynamic attachment feedback loops, packed 4:2:2
+  YCbCr, YCbCr image arrays, separate depth/stencil access, patch list
+  restart, availability and visibility chains, 16-bit float atomics, shared
+  64-bit float atomics, local read of depth/stencil, line stipple, and the
+  denormal and rounding modes.
+* G14X (M2 Pro, M2 Max, M2 Ultra): enabled by mesa#2831 with host tests only.
+  No CTS row for any feature in this section.
+
+These have a CTS row on G13G only. G13X, G14G and G14X still need one:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Feature
+     - G13G row
+     - CTS cases
+   * - ``ycbcr2plane444Formats``
+     - mesa#2335
+     - ``dEQP-VK.ycbcr.*2plane_444*``
+   * - ``borderColorSwizzleFromImage``
+     - mesa#2324
+     - ``dEQP-VK.*border_swizzle*``, ``dEQP-VK.*border_color_swizzle*``
+   * - ``shaderStorageImageMultisample``
+     - mesa#2336
+     - ``dEQP-VK.image.*multisample*``,
+       ``dEQP-VK.image.extend_operands_spirv1p4.*``,
+       ``dEQP-VK.image.qualifiers.*``
+   * - ``variableMultisampleRate``
+     - mesa#2265
+     - ``dEQP-VK.pipeline.*.multisample.variable_rate.*``
+   * - ``variableSampleLocations``
+     - mesa#2312
+     - ``dEQP-VK.pipeline.*sample_locations*``
+   * - ``sparseImageFloat32Atomics``
+     - mesa#2313
+     - ``dEQP-VK.image.atomic_operations.*``
+   * - ``cooperativeMatrixRobustBufferAccess``
+     - mesa#2327
+     - ``dEQP-VK.api.*cooperative_matrix*``,
+       ``dEQP-VK.compute.pipeline.cooperative_matrix.khr_r.*``
+   * - ``unifiedImageLayouts``
+     - mesa#2307
+     - ``dEQP-VK.*unified_image_layouts*``, ``dEQP-VK.*general_layout*``
+   * - ``shaderSharedInt64Atomics``
+     - mesa#2321
+     - ``dEQP-VK.glsl.atomic_operations.*64bit_compute_shared``
+
 Gates kept, with evidence
 -------------------------
 

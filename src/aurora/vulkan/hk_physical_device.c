@@ -429,9 +429,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_vertex_input_dynamic_state = true,
       /* Multi-plane 2-plane 4:4:4 formats (8/10/12/16-bit) and 2D array YCbCr
        * views reuse the existing multi-plane descriptor, is_array lowering,
-       * and 10/12-bit plane UNORM range restoration paths (native AGX3, M5,
-       * G18G, and hardware-verified G13G); other AGX2 parts stay off until
-       * qualified on their hardware. */
+       * and 10/12-bit plane UNORM range restoration paths. */
       .EXT_ycbcr_2plane_444_formats = agx_chip_has_ycbcr_2plane_444(dev->chip),
       .EXT_ycbcr_image_arrays = agx_chip_has_ycbcr_image_arrays(dev->chip),
       .EXT_zero_initialize_device_memory = true,
@@ -506,10 +504,7 @@ hk_get_device_features(
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       /* Multisampled storage images use the native multisampled texture for
-       * reads and a linear 2D buffer PBE with Gen9 tile-geometry sideband for
-       * writes on native AGX3 (G15/G16/G17P). AGX2 keeps its existing gate
-       * (vertex shader CTS timeout) and HAL300 chips (M5, G18G) stay off until
-       * qualified on their hardware. */
+       * reads and a linear 2D buffer PBE for writes. */
       .shaderStorageImageMultisample =
          agx_chip_has_storage_image_multisample(dev->chip),
       .shaderStorageImageReadWithoutFormat = true,
@@ -1039,9 +1034,6 @@ hk_get_device_features(
          agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderImageFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderImageFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      /* Sparse R32_SFLOAT image atomics are qualified on native AGX3, M5,
-       * G13G (M1), and G18G (M6); other AGX2 parts stay off until verified on
-       * hardware. */
       .sparseImageFloat32Atomics =
          supported_extensions->EXT_shader_atomic_float && sparse &&
          agx_chip_has_sparse_image_float32_atomics(dev->chip),
@@ -1988,9 +1980,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .sampleLocationCoordinateRange[0] = 0.0f,
       .sampleLocationCoordinateRange[1] = 0.9375f,
       .sampleLocationSubPixelBits = 4,
-      /* Qualified on native AGX3, M5, G13G (AGX2), and G18G kernels
-       * advertising DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS; other AGX2 parts
-       * stay off until qualified on hardware. */
+      /* On G18G only with a kernel that advertises
+       * DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS. */
       .variableSampleLocations = hk_dev_has_variable_sample_locations(dev),
 
       /* VK_EXT_shader_object */
