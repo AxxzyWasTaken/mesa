@@ -97,6 +97,10 @@ static bool
 propagate_across_edge(nir_block *pred, nir_block *succ,
                       struct live_defs_state *state)
 {
+   /* Only phi sources and destinations need an edge-specific copy. */
+   if (!nir_first_phi_in_block(succ))
+      return u_sparse_bitset_merge(&pred->live_out, &succ->live_in);
+
    struct u_sparse_bitset *live = &state->tmp_live;
    u_sparse_bitset_dup(live, &succ->live_in);
 
