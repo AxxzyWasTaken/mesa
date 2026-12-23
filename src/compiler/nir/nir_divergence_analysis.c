@@ -393,6 +393,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_abort_buffer_size:
    case nir_intrinsic_load_samples_log2_agx:
    case nir_intrinsic_load_sample_positions_agx:
+   case nir_intrinsic_load_sample_positions_hi_agx:
+   case nir_intrinsic_load_api_sample_mask_agx:
    case nir_intrinsic_load_active_subgroup_count_agx:
    case nir_intrinsic_load_depth_never_agx:
    case nir_intrinsic_load_is_first_fan_agx:
