@@ -1738,7 +1738,8 @@ lower_uvs_index_to_preamble(nir_builder *b, nir_intrinsic_instr *intr,
 
 /* Each output value of build_vertex_outputs() depends on a preamble word of its
  * own, its tag. A value that both sides of a branch compute has two. The four
- * inputs of that branch have tags as well. */
+ * inputs of that branch have tags as well, and so has the word that the write
+ * mask of a store leaves out. */
 enum output_tag {
    TAG_POS = 0,
    TAG_WORD = 3,
@@ -1746,7 +1747,8 @@ enum output_tag {
    TAG_ELSE = 6,
    TAG_DOUBLE = 7,
    TAG_INPUT = 15,
-   TAG_COUNT = 19,
+   TAG_UNWRITTEN = 19,
+   TAG_COUNT = 20,
 };
 #define TAG_PREAMBLE_BASE 16
 #define NUM_USER_OUTPUTS 6
@@ -1775,7 +1777,7 @@ output_tags(unsigned slot, unsigned c)
    case VARYING_SLOT_POS:
       return c < 3 ? BITFIELD_BIT(TAG_POS + c) : 0;
    case VARYING_SLOT_VAR0:
-      return BITFIELD_BIT(TAG_WORD + c);
+      return BITFIELD_BIT(TAG_WORD + c / 2);
    case VARYING_SLOT_VAR1:
       return BITFIELD_BIT(TAG_THEN) | BITFIELD_BIT(TAG_ELSE);
    default:
@@ -1783,13 +1785,25 @@ output_tags(unsigned slot, unsigned c)
    }
 }
 
-/* Store value as nir_lower_io() does, which splits a double at the store. */
-static void
+/* Store value as nir_lower_io() does, which splits a double at the store. Every
+ * second slot has the other two instructions that split one. */
+static nir_intrinsic_instr *
 store_vertex_output(nir_builder *b, unsigned slot, nir_def *value)
 {
    const bool is_pos = slot == VARYING_SLOT_POS;
-   value = nir_bitcast_vector(b, value, 32);
-   nir_store_output(b, value,
+   if (value->bit_size == 64 && (slot & 1)) {
+      const unsigned num_halves = 2 * value->num_components;
+      nir_def *halves[4];
+      for (unsigned c = 0; c < num_halves; ++c) {
+         nir_def *whole = nir_channel(b, value, c / 2);
+         halves[c] = c & 1 ? nir_unpack_64_2x32_split_y(b, whole)
+                           : nir_unpack_64_2x32_split_x(b, whole);
+      }
+      value = nir_vec(b, halves, num_halves);
+   } else {
+      value = nir_bitcast_vector(b, value, 32);
+   }
+   return nir_store_output(b, value,
       nir_imm_int(b, is_pos ? 0 : slot - VARYING_SLOT_VAR0),
       .write_mask = nir_component_mask(value->num_components),
       .src_type = is_pos ? nir_type_float32 : nir_type_uint32,
@@ -1815,6 +1829,7 @@ build_vertex_outputs(mesa_shader_stage stage, bool nested_store)
    nir_def *words[TAG_THEN];
    for (unsigned tag = 0; tag < ARRAY_SIZE(words); ++tag)
       words[tag] = load_tagged(&b, addr, 32, tag);
+   nir_def *unwritten = load_tagged(&b, addr, 32, TAG_UNWRITTEN);
    nir_def *in = nir_load_global(&b, 1, 64, addr, .align_mul = 8);
 
    b.fp_math_ctrl = nir_fp_exact;
@@ -1839,7 +1854,9 @@ build_vertex_outputs(mesa_shader_stage stage, bool nested_store)
    store_vertex_output(&b, VARYING_SLOT_POS,
       nir_vec4(&b, words[TAG_POS], words[TAG_POS + 1], words[TAG_POS + 2],
                nir_imm_float(&b, 1.0f)));
-   store_vertex_output(&b, VARYING_SLOT_VAR0, nir_vec(&b, &words[TAG_WORD], 2));
+   nir_intrinsic_instr *store = store_vertex_output(&b, VARYING_SLOT_VAR0,
+      nir_vec3(&b, words[TAG_WORD], unwritten, words[TAG_WORD + 1]));
+   nir_intrinsic_set_write_mask(store, 0x5);
    store_vertex_output(&b, VARYING_SLOT_VAR1, branch);
    for (unsigned i = 0; i < 4; ++i) {
       nir_def *pair = nir_vec(&b, &doubles[2 * i], 2);
@@ -1920,14 +1937,17 @@ check_output_values(nir_shader *nir)
          const unsigned n =
             is_pos ? NUM_USER_OUTPUTS : slot - VARYING_SLOT_VAR0;
          CHECK(is_pos || n < NUM_USER_OUTPUTS);
-         for (unsigned i = 0; i < intr->num_components; ++i) {
+         u_foreach_bit(i, nir_intrinsic_write_mask(intr)) {
             const unsigned c = nir_intrinsic_component(intr) + i;
             nir_scalar s = nir_scalar_resolved(intr->src[0].ssa, i);
             CHECK(!(seen & BITFIELD_BIT(4 * n + c)));
             seen |= BITFIELD_BIT(4 * n + c);
             CHECK(!is_pos || c != 3 ||
                   (nir_scalar_is_const(s) && nir_scalar_as_float(s) == 1.0));
-            if (nir_scalar_is_alu(s)) {
+            /* Only a double is an ALU result: it is split at its store. */
+            const bool is_double = !is_pos && n > 0;
+            CHECK(nir_scalar_is_alu(s) == is_double);
+            if (is_double) {
                const nir_op op = nir_scalar_alu_op(s);
                CHECK(op == (c & 1 ? nir_op_unpack_64_2x32_split_y
                                   : nir_op_unpack_64_2x32_split_x) ||
@@ -1938,12 +1958,13 @@ check_output_values(nir_shader *nir)
          }
       }
    }
-   CHECK(seen == 0xfffff33);
+   CHECK(seen == 0xfffff35);
 }
 
 /* A register of the loop is a phi of its first block. Each output value has to
  * be in one word of them, or in two if it is a double: not a second time for
- * the halves that are stored, nor for the place where main stored it. */
+ * the halves that are stored, nor for the place where main stored it. The word
+ * that is not written has to be in none. */
 static void
 check_held_outputs(nir_shader *nir, nir_loop *loop)
 {
