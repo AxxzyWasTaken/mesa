@@ -2232,22 +2232,9 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
 
    agx_finish_late_resolve(ctx);
 
-   /* Look at the render condition once for the whole clear. The rest calls
-    * agx_clear() again or draws, and that would look again: a query that the
-    * app doesn't wait for can finish in between, and a part of the clear would
-    * be left out. Look before getting the batch: waiting for the query can
-    * submit it. */
-   if (unlikely(ctx->cond_query)) {
-      if (!agx_render_condition_check(ctx))
-         return;
-
-      struct pipe_query *cond_query = ctx->cond_query;
-      ctx->cond_query = NULL;
-      agx_clear(pctx, buffers, color_clear_mask, stencil_clear_mask,
-                scissor_state, color, depth, stencil);
-      ctx->cond_query = cond_query;
+   /* Look before getting the batch: waiting for the query can submit it. */
+   if (unlikely(!agx_render_condition_check(ctx)))
       return;
-   }
 
    /* G17G clears a layer at a time, as it draws (agx_g17g_bind_layer). */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&

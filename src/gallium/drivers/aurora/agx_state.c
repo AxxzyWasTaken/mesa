@@ -20215,10 +20215,6 @@ agx_draw_patches_split(struct agx_context *ctx,
    struct pipe_draw_info part = *info;
    struct pipe_draw_start_count_bias part_draw = *draw;
 
-   /* The render condition holds for the whole draw, checked once. */
-   struct pipe_query *cond_query = ctx->cond_query;
-   ctx->cond_query = NULL;
-
    for (unsigned i = 0; i < info->instance_count;) {
       part.instance_count = MIN2(instance_step, info->instance_count - i);
 
@@ -20240,7 +20236,6 @@ agx_draw_patches_split(struct agx_context *ctx,
 
    ctx->tess_split.first_patch = 0;
    ctx->tess_split.first_instance = 0;
-   ctx->cond_query = cond_query;
 }
 
 /* Multi-draws (glMultiDrawElements*, Sodium's terrain) arrive as one

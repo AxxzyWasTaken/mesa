@@ -6,8 +6,8 @@
  * cleared at the start of the render. The other ones are cleared by a draw, and
  * that draw can submit the batch. Under the no-op DRM shim, check for each way
  * to submit it that the renders still have the first kind of clear, with its
- * values. Check too that a clear is done as a whole if it depends on a query
- * that finishes in the middle of it. */
+ * values. Check too that a clear, a draw and a blit are done as a whole if they
+ * depend on a query that finishes in the middle of them. */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,15 +121,15 @@ finish_before_draw(struct pipe_context *pctx, const struct pipe_stencil_ref ref)
 
 static void (*real_set_framebuffer_state)(
    struct pipe_context *, const struct pipe_framebuffer_state *);
-static unsigned layers_cleared;
+static unsigned parts_done;
 
-/* M5 clears each layer in a framebuffer of its own, and then binds the next. */
+/* Each part has its own framebuffer, and the next one is bound after it. */
 static void
-finish_after_layer(struct pipe_context *pctx,
-                   const struct pipe_framebuffer_state *fb)
+finish_after_part(struct pipe_context *pctx,
+                  const struct pipe_framebuffer_state *fb)
 {
    const struct agx_batch *batch = agx_context(pctx)->batch;
-   if (batch && batch->clear == C0 && ++layers_cleared == 1)
+   if (batch && (batch->clear || batch->draws) && ++parts_done == 1)
       finish_query(pctx);
    real_set_framebuffer_state(pctx, fb);
 }
@@ -154,17 +154,19 @@ create_vs(struct pipe_context *pctx)
 }
 
 static void *
-create_fs(struct pipe_context *pctx)
+create_fs(struct pipe_context *pctx, unsigned colors)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   &agx_nir_options, "color");
-   nir_store_output(&b, nir_imm_vec4(&b, 0.25, 0.5, 0.75, 1.0),
-                    nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
-                    .src_type = nir_type_float32,
-                    .io_semantics = {
-                       .location = FRAG_RESULT_DATA0,
-                       .num_slots = 1,
-                    });
+   for (unsigned i = 0; i < colors; ++i) {
+      nir_store_output(&b, nir_imm_vec4(&b, 0.25, 0.5, 0.75, 1.0),
+                       nir_imm_int(&b, 0), .base = i, .write_mask = 0xf,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {
+                          .location = FRAG_RESULT_DATA0 + i,
+                          .num_slots = 1,
+                       });
+   }
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return pctx->create_fs_state(
       pctx, &(struct pipe_shader_state){.type = PIPE_SHADER_IR_NIR,
@@ -173,7 +175,7 @@ create_fs(struct pipe_context *pctx)
 
 static struct pipe_surface
 create_surface(struct pipe_screen *screen, enum pipe_format format,
-               unsigned bind, unsigned layers)
+               unsigned bind, unsigned layers, unsigned samples)
 {
    const struct pipe_resource templ = {
       .target = layers > 1 ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D,
@@ -182,6 +184,8 @@ create_surface(struct pipe_screen *screen, enum pipe_format format,
       .height0 = HEIGHT,
       .depth0 = 1,
       .array_size = layers,
+      .nr_samples = samples,
+      .nr_storage_samples = samples,
       .bind = PIPE_BIND_SAMPLER_VIEW | bind,
    };
    struct pipe_resource *image = screen->resource_create(screen, &templ);
@@ -207,9 +211,9 @@ test(struct pipe_context *pctx, enum submitted_by by, void *write_depth,
       .height = HEIGHT,
       .nr_cbufs = 1,
       .cbufs[0] = create_surface(pctx->screen, PIPE_FORMAT_R8G8B8A8_UNORM,
-                                 PIPE_BIND_RENDER_TARGET, 1),
+                                 PIPE_BIND_RENDER_TARGET, 1, 1),
       .zsbuf = create_surface(pctx->screen, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
-                              PIPE_BIND_DEPTH_STENCIL, 1),
+                              PIPE_BIND_DEPTH_STENCIL, 1, 1),
    };
    /* The draw doesn't write or load this color, only depth. So the clear of the
     * color is one at the start of the render. */
@@ -293,7 +297,7 @@ test(struct pipe_context *pctx, enum submitted_by by, void *write_depth,
    pctx->clear(pctx, buffers, ~0u, 0xff, NULL, &color, CLEAR_DEPTH,
                CLEAR_STENCIL);
    pctx->set_stencil_ref = real_set_stencil_ref;
-   CHECK(!running_query && ctx->cond_query == query);
+   CHECK(!running_query);
 
    /* The case does what it says. */
    const bool goes_on = ctx->batch && ctx->batch->seq == seq;
@@ -338,20 +342,46 @@ test(struct pipe_context *pctx, enum submitted_by by, void *write_depth,
    return ok;
 }
 
+/* The driver or the state tracker does each of these in two parts. */
+enum operation {
+   CLEAR_BUFFERS,
+   CLEAR_LAYERS,
+   DRAW,
+   BLIT,
+};
+
+static const char *const operations[] = {
+   [CLEAR_BUFFERS] = "color and depth are cleared one after the other",
+   [CLEAR_LAYERS] = "a clear of two layers",
+   [DRAW] = "a draw to two multisampled colors",
+   [BLIT] = "a blit of depth and stencil",
+};
+
 static bool
-test_layers(struct pipe_context *pctx, void *no_depth)
+test_parts(struct pipe_context *pctx, enum operation op, void *no_depth)
 {
-   context = "the query finishes between two layers";
+   context = operations[op];
    struct pipe_framebuffer_state one = {
       .width = WIDTH,
       .height = HEIGHT,
       .nr_cbufs = 1,
       .cbufs[0] = create_surface(pctx->screen, PIPE_FORMAT_R8G8B8A8_UNORM,
-                                 PIPE_BIND_RENDER_TARGET, 1),
+                                 PIPE_BIND_RENDER_TARGET, 1, 1),
    };
-   struct pipe_framebuffer_state two = one;
-   two.cbufs[0] = create_surface(pctx->screen, PIPE_FORMAT_R8G8B8A8_UNORM,
-                                 PIPE_BIND_RENDER_TARGET, 2);
+   struct pipe_surface color[2], zs[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      color[i] = create_surface(pctx->screen, PIPE_FORMAT_R8G8B8A8_UNORM,
+                                PIPE_BIND_RENDER_TARGET,
+                                op == CLEAR_LAYERS ? 2 : 1, op == DRAW ? 4 : 1);
+      zs[i] = create_surface(pctx->screen, PIPE_FORMAT_Z24_UNORM_S8_UINT,
+                             PIPE_BIND_DEPTH_STENCIL, 1, 1);
+   }
+   struct pipe_framebuffer_state fb = one;
+   fb.cbufs[0] = color[0];
+   if (op == DRAW)
+      fb.cbufs[fb.nr_cbufs++] = color[1];
+   if (op == CLEAR_BUFFERS)
+      fb.zsbuf = zs[0];
    pctx->bind_depth_stencil_alpha_state(pctx, no_depth);
    num_renders = 0;
 
@@ -367,28 +397,58 @@ test_layers(struct pipe_context *pctx, void *no_depth)
    pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
    CHECK(pctx->end_query(pctx, query));
 
-   pctx->set_framebuffer_state(pctx, &two);
+   pctx->set_framebuffer_state(pctx, &fb);
    pctx->render_condition(pctx, query, false, PIPE_RENDER_COND_NO_WAIT);
 
-   layers_cleared = 0;
+   const union pipe_color_union clear_color = {.f = {0.1, 0.2, 0.3, 0.4}};
+   const struct pipe_box box = {.width = WIDTH, .height = HEIGHT, .depth = 1};
+   const struct pipe_blit_info blit = {
+      .src = {.resource = zs[0].texture, .box = box, .format = zs[0].format},
+      .dst = {.resource = zs[1].texture, .box = box, .format = zs[1].format},
+      .mask = PIPE_MASK_ZS,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+      .render_condition_enable = true,
+   };
+
+   parts_done = 0;
    running_query = query;
    real_set_framebuffer_state = pctx->set_framebuffer_state;
-   pctx->set_framebuffer_state = finish_after_layer;
-   const union pipe_color_union color = {.f = {0.1, 0.2, 0.3, 0.4}};
-   pctx->clear(pctx, C0, ~0u, 0, NULL, &color, 0.0, 0);
+   pctx->set_framebuffer_state = finish_after_part;
+   switch (op) {
+   case CLEAR_BUFFERS:
+      /* As glClear() does if only one of the two needs a draw */
+      pctx->clear(pctx, C0, ~0u, 0, NULL, &clear_color, 0.0, 0);
+      finish_query(pctx);
+      pctx->clear(pctx, Z, 0, 0, NULL, &clear_color, CLEAR_DEPTH, 0);
+      parts_done =
+         util_bitcount(agx_context(pctx)->batch->clear & (C0 | Z));
+      break;
+   case CLEAR_LAYERS:
+      pctx->clear(pctx, C0, ~0u, 0, NULL, &clear_color, 0.0, 0);
+      break;
+   case DRAW:
+      pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+      break;
+   case BLIT:
+      pctx->blit(pctx, &blit);
+      break;
+   }
    pctx->set_framebuffer_state = real_set_framebuffer_state;
    CHECK(!running_query);
    pctx->flush(pctx, NULL, 0);
 
-   const bool ok = layers_cleared == 2;
-   printf("%s: %s: %u layers of 2 cleared\n", ok ? "ok" : "FAIL", context,
-          layers_cleared);
+   const bool ok = parts_done == 2;
+   printf("%s: %s: the query finishes in between, %u parts of 2 done\n",
+          ok ? "ok" : "FAIL", context, parts_done);
 
    pctx->render_condition(pctx, NULL, false, PIPE_RENDER_COND_WAIT);
    pctx->destroy_query(pctx, query);
    pctx->set_framebuffer_state(pctx, &(struct pipe_framebuffer_state){0});
    pipe_resource_reference(&one.cbufs[0].texture, NULL);
-   pipe_resource_reference(&two.cbufs[0].texture, NULL);
+   for (unsigned i = 0; i < 2; ++i) {
+      pipe_resource_reference(&color[i].texture, NULL);
+      pipe_resource_reference(&zs[i].texture, NULL);
+   }
    return ok;
 }
 
@@ -413,13 +473,15 @@ main(void)
    real_submit = dev->ops.submit;
    dev->ops.submit = capture_submit;
 
-   void *vs = create_vs(pctx), *fs = create_fs(pctx);
+   const bool m5 = agx_chip_g17_m5(dev->chip);
+   void *vs = create_vs(pctx), *fs = create_fs(pctx, m5 ? 2 : 1);
    void *ve = pctx->create_vertex_elements_state(pctx, 0, NULL);
    void *rs = pctx->create_rasterizer_state(
       pctx, &(struct pipe_rasterizer_state){
                .fill_front = PIPE_POLYGON_MODE_FILL,
                .fill_back = PIPE_POLYGON_MODE_FILL,
                .cull_face = PIPE_FACE_NONE,
+               .multisample = true,
                .depth_clip_near = true,
                .depth_clip_far = true,
             });
@@ -451,14 +513,20 @@ main(void)
    bool ok = true;
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       /* Only M5 has this limit. */
-      if (i == PRIMITIVE_LIMIT && !agx_chip_g17_m5(dev->chip))
+      if (i == PRIMITIVE_LIMIT && !m5)
          continue;
       pctx->bind_blend_state(pctx, i == CONDITION_NEW_COLOR ? no_color : blend);
       ok &= test(pctx, i, write_depth, no_depth);
    }
-   /* The other chips clear all layers in one render. */
-   if (agx_chip_g17_m5(dev->chip))
-      ok &= test_layers(pctx, no_depth);
+   ok &= test_parts(pctx, CLEAR_BUFFERS, no_depth);
+   /* The other chips do these two in one render. */
+   if (m5) {
+      ok &= test_parts(pctx, CLEAR_LAYERS, no_depth);
+      ok &= test_parts(pctx, DRAW, no_depth);
+   }
+   /* M1 and M2 blit depth and stencil at once. */
+   if (agx_chip_command_stream_generation(dev->chip) != AGX_CS_GENERATION_AGX2)
+      ok &= test_parts(pctx, BLIT, no_depth);
    context = "";
 
    dev->ops.submit = real_submit;

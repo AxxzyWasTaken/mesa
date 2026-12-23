@@ -156,7 +156,7 @@ check_format(struct pipe_context *pipe, enum pipe_format format, unsigned level,
       CHECK(query && pipe->begin_query(pipe, query) &&
             pipe->end_query(pipe, query));
       pipe->render_condition(pipe, query, true, PIPE_RENDER_COND_WAIT);
-      check_blit(pipe, &blit, depth ? PIPE_CLEAR_DEPTH : PIPE_CLEAR_COLOR0);
+      check_blit(pipe, &blit, 0);
       pipe->render_condition(pipe, NULL, false, PIPE_RENDER_COND_WAIT);
       pipe->destroy_query(pipe, query);
       blit = full;
