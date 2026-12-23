@@ -274,48 +274,13 @@ init_hit_vars(void *ctx, nir_shader *shader, unsigned n, const char *base,
       rq_variable_create(ctx, shader, n, glsl_uint64_t_type(), base, "_leaf_tag");
 }
 
-static unsigned
-rq_var_array_size(const nir_variable *var)
-{
-   return glsl_type_is_array(var->type) ? glsl_get_aoa_size(var->type) : 1;
-}
-
-static nir_variable *
-flatten_rq_deref(nir_builder *b, nir_deref_instr *deref, nir_def **out_index)
-{
-   nir_def *index = NULL;
-   unsigned stride = 1;
-
-   while (deref->deref_type == nir_deref_type_array) {
-      nir_deref_instr *parent = nir_deref_instr_parent(deref);
-      nir_def *arr_index = deref->arr.index.ssa;
-
-      if (!index) {
-         index = arr_index;
-      } else {
-         if (arr_index->bit_size != index->bit_size)
-            arr_index = nir_u2uN(b, arr_index, index->bit_size);
-         nir_def *scaled =
-            stride == 1 ? arr_index : nir_imul_imm(b, arr_index, stride);
-         index = nir_iadd(b, index, scaled);
-      }
-
-      stride *= glsl_get_length(parent->type);
-      deref = parent;
-   }
-
-   assert(deref->deref_type == nir_deref_type_var);
-   *out_index = index;
-   return deref->var;
-}
-
 static struct m5_rq_vars *
 create_rq_vars(void *ctx, nir_shader *shader, nir_variable *query, bool use_hw,
                const struct m5_rq_site *site, bool needs_sw, bool eager_launch,
                bool cand_in_scs, bool shared_sw, bool short_stack)
 {
    struct m5_rq_vars *vars = rzalloc(ctx, struct m5_rq_vars);
-   unsigned n = rq_var_array_size(query);
+   unsigned n = hk_rq_array_size(query);
    unsigned sw_n = shared_sw ? 1u : n;
    const char *name = query->name ? query->name : "rq";
    const struct glsl_type *vec3 = glsl_vector_type(GLSL_TYPE_FLOAT, 3);
@@ -4364,7 +4329,7 @@ add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
       use_hw && !needs_sw &&
       site.needs_candidates &&
       !is_array;
-   const unsigned n = rq_var_array_size(var);
+   const unsigned n = hk_rq_array_size(var);
    const bool shared_sw =
       needs_sw && !use_hw && n > 1 && m5_single_proceed_index(shader, var, NULL);
    if (needs_sw) {
@@ -4488,12 +4453,12 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
    unsigned total_queries = 0;
    nir_foreach_variable_in_list(var, &shader->variables) {
       if (var->data.ray_query)
-         total_queries += rq_var_array_size(var);
+         total_queries += hk_rq_array_size(var);
    }
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_variable_in_list(var, &impl->locals) {
          if (var->data.ray_query)
-            total_queries += rq_var_array_size(var);
+            total_queries += hk_rq_array_size(var);
       }
    }
    unsigned next_qid = 0;
@@ -4662,7 +4627,7 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
          b.cursor = nir_before_instr(&intr->instr);
          nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
          nir_def *index = NULL;
-         nir_variable *var = flatten_rq_deref(&b, deref, &index);
+         nir_variable *var = hk_rq_flatten_deref(&b, deref, &index);
          nir_def *def = NULL;
          switch (intr->intrinsic) {
          case nir_intrinsic_rq_initialize: {
