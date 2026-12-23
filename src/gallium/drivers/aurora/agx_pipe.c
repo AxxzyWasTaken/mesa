@@ -2538,6 +2538,14 @@ agx_render_has_color_attachments(const struct pipe_framebuffer_state *fb,
    return false;
 }
 
+/* The depth and stencil planes that a batch loads, clears, draws or stores. */
+static unsigned
+agx_batch_used_zs(const struct agx_batch *batch)
+{
+   return (batch->load | batch->clear | batch->draw | batch->resolve) &
+          PIPE_CLEAR_DEPTHSTENCIL;
+}
+
 static void
 agx_apply_zls_depth_only(const struct agx_device *dev,
                          const struct agx_batch *batch,
@@ -2615,6 +2623,17 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
 
       if (zsres->separate_stencil)
          sres = zsres->separate_stencil;
+
+      /* If the hardware splits the render because the tiler heap is full, the
+       * kernel stores every plane that has an address. A plane the batch
+       * doesn't use isn't loaded either, so its contents would be lost. Leave
+       * it out.
+       */
+      const unsigned used = agx_batch_used_zs(batch);
+      if (!(used & PIPE_CLEAR_DEPTH))
+         zres = NULL;
+      if (!(used & PIPE_CLEAR_STENCIL))
+         sres = NULL;
 
       unsigned level = zsbuf->level;
       unsigned first_layer = zsbuf->first_layer;

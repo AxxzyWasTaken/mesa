@@ -1510,6 +1510,48 @@ check_draw_elision(void)
                captured_renders[0].bg_partial_rsrc_spec_hi);
       }
 
+      /* (f) Only the depth and stencil planes that a draw uses are attached: the
+       *     kernel stores every attached plane if the hardware splits the
+       *     render, and an unused one isn't loaded before. */
+      struct pipe_resource *zss256 = create_rt_format(
+         screen, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, 256, 256, 1);
+      agx_resource_set_valid(agx_resource(zss256), 0);
+      struct pipe_depth_stencil_alpha_state z_test = base_zs, s_test = base_zs;
+      z_test.depth_enabled = true;
+      z_test.depth_func = PIPE_FUNC_LEQUAL;
+      s_test.stencil[0].enabled = true;
+      s_test.stencil[0].func = PIPE_FUNC_EQUAL;
+      s_test.stencil[0].valuemask = 0xff;
+      void *const uses[] = {
+         zs_cso,
+         pctx->create_depth_stencil_alpha_state(pctx, &z_test),
+         pctx->create_depth_stencil_alpha_state(pctx, &s_test),
+      };
+      struct pipe_framebuffer_state fb256_zs = fb256;
+      fb256_zs.zsbuf.texture = zss256;
+      fb256_zs.zsbuf.format = zss256->format;
+      for (unsigned use = 0; use < ARRAY_SIZE(uses); ++use) {
+         pctx->set_framebuffer_state(pctx, &fb256_zs);
+         pctx->bind_rasterizer_state(pctx, rs_sc_on);
+         pctx->bind_blend_state(pctx, bl_op_cso);
+         pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+         pctx->set_scissor_states(pctx, 0, 1, &aligned_ss);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+         pctx->bind_depth_stencil_alpha_state(pctx, uses[use]);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         reset_captured_renders();
+         pctx->flush(pctx, NULL, 0);
+         CHECK(captured_render_count == 1);
+         CHECK((captured_renders[0].depth.base != 0) == (use == 1));
+         CHECK((captured_renders[0].stencil.base != 0) == (use == 2));
+      }
+      pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+      pctx->delete_depth_stencil_alpha_state(pctx, uses[1]);
+      pctx->delete_depth_stencil_alpha_state(pctx, uses[2]);
+      pctx->set_framebuffer_state(pctx, &fb256);
+      pipe_resource_reference(&zss256, NULL);
+
       /* 5. Discarded/invalidated colour attachment final EOT store suppression:
        *    (a) Draw -> invalidate_resource(rt256) -> final EOT skips store
        *        (rsrc_spec differs from partial_eot), while partial_eot STILL
