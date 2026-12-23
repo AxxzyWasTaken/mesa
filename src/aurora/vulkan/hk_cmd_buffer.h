@@ -5805,6 +5805,8 @@ struct hk_cmd_buffer {
       bool has_head_vdm_edge;
       bool has_tail_vdm_edge;
       bool has_single_stream;
+      /* Geometry heap slots the streams use (hk_sync_heap_slots()). */
+      uint8_t heap_slots;
    } submit_summary;
 
    /* AGX2 reduced-word CDM barrier records emitted while no sparse resource

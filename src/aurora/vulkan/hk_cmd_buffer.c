@@ -2752,6 +2752,7 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
 
    list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
       summary.sq_count[hk_sync_sq(cs)]++;
+      summary.heap_slots |= hk_sync_heap_slots(&cs->sync);
       if (unlikely(hk_cs_end_alias_count(cs) > 0))
          summary.has_ts_alias = true;
       if (cs->type == HK_CS_VDM) {

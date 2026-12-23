@@ -3066,16 +3066,98 @@ hk_other_queue_in_flight(struct hk_device *dev, struct hk_queue *other)
    return done < submitted;
 }
 
+/* Wait for a point of another queue's timeline. The kernel refuses two points
+ * of one timeline in a submission, so a second wait raises the first. */
 static void
 hk_drm_insert_timeline_wait(struct drm_asahi_sync *syncs, unsigned *wait_count,
                             unsigned tail, uint32_t syncobj, uint64_t point)
 {
+   for (unsigned i = 0; i < *wait_count; ++i) {
+      if (syncs[i].sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ &&
+          syncs[i].handle == syncobj) {
+         syncs[i].timeline_value = MAX2(syncs[i].timeline_value, point);
+         return;
+      }
+   }
+
    memmove(&syncs[*wait_count + 1], &syncs[*wait_count], tail * sizeof(*syncs));
    syncs[(*wait_count)++] = (struct drm_asahi_sync){
       .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
       .handle = syncobj,
       .timeline_value = point,
    };
+}
+
+/* Geometry heap slots across queues.
+ *
+ * All queues share the slots, and a recording keeps the slots it was given.
+ * Two queues therefore use one slot when a simultaneous-use command buffer is
+ * pending on both, or when the ring hands a slot out again. hk_sync orders
+ * the uses of a slot within one queue. Between queues, a submission waits on
+ * the GPU for the last submission that used any of its slots, unless that
+ * one has completed.
+ *
+ * A submission holds the locks of its slots, taken in ascending order, from
+ * here until the kernel has it and it is recorded as their last user. So two
+ * threads cannot both miss each other's submission, and a recorded point is
+ * always one the kernel can wait for. Waits only name submissions the kernel
+ * already has, so they cannot form a cycle.
+ */
+static void
+hk_heap_slots_lock(struct hk_device *dev, uint8_t slots)
+{
+   u_foreach_bit(s, slots)
+      simple_mtx_lock(&dev->heap_slot_users[s].lock);
+}
+
+static void
+hk_heap_slots_unlock(struct hk_device *dev, uint8_t slots)
+{
+   u_foreach_bit(s, slots)
+      simple_mtx_unlock(&dev->heap_slot_users[s].lock);
+}
+
+/* Append the waits to syncs. Returns whether there are any, and sets
+ * *external if one of them may depend on the host or on external work. */
+static bool
+hk_heap_slots_wait(struct hk_device *dev, const struct hk_queue *queue,
+                   uint8_t slots, struct drm_asahi_sync *syncs,
+                   unsigned *wait_count, bool *external)
+{
+   bool waits = false;
+
+   u_foreach_bit(s, slots) {
+      struct hk_heap_slot_user *user = &dev->heap_slot_users[s];
+      simple_mtx_assert_locked(&user->lock);
+      if (!user->queue || user->queue == queue)
+         continue;
+
+      uint64_t done = 0;
+      if (hk_queue_query_progress(dev, user->queue, user->point, NULL,
+                                  &done) &&
+          done >= user->point)
+         continue;
+
+      hk_drm_insert_timeline_wait(syncs, wait_count, 0,
+                                  user->queue->drm.syncobj, user->point);
+      *external |= user->external;
+      waits = true;
+   }
+
+   return waits;
+}
+
+static void
+hk_heap_slots_set_user(struct hk_device *dev, struct hk_queue *queue,
+                       uint8_t slots, bool external)
+{
+   u_foreach_bit(s, slots) {
+      struct hk_heap_slot_user *user = &dev->heap_slot_users[s];
+      simple_mtx_assert_locked(&user->lock);
+      user->queue = queue;
+      user->point = queue->drm.timeline_value;
+      user->external = external;
+   }
 }
 
 static bool
@@ -6336,7 +6418,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                               const struct hk_submit_rt_stacks *rt_stacks,
                               struct hk_queue_done_cache *done_cache,
                               bool allow_gpu_waits, bool *untouched,
-                              bool *packed_atomic_retry)
+                              bool *packed_atomic_retry,
+                              uint8_t *heap_slots_locked)
 {
    struct hk_queue_done_cache local_cache = {0};
    if (!done_cache)
@@ -6388,6 +6471,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    bool need_vs_scratch = false;
    bool need_fs_scratch = false;
    bool need_cs_scratch = false;
+   uint8_t heap_slots = 0;
    size_t est_payload_bytes = 1024;
    const bool check_render_rq =
       hk_queue_legacy_render_rq(dev);
@@ -6410,6 +6494,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          recorded_sq_count[HK_SYNC_VDM] += s->sq_count[HK_SYNC_VDM];
          recorded_sq_count[HK_SYNC_CDM] += s->sq_count[HK_SYNC_CDM];
          est_payload_bytes += s->est_payload_bytes;
+         heap_slots |= s->heap_slots;
          if (unlikely(s->has_ts_alias))
             has_ts_alias_candidates = true;
          if (dev->host_qcopy_enabled && unlikely(s->has_host_qcopy))
@@ -6431,6 +6516,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       } else {
          list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
             recorded_sq_count[hk_sync_sq(cs)]++;
+            heap_slots |= hk_sync_heap_slots(&cs->sync);
             if (unlikely(hk_cs_end_alias_count(cs) > 0))
                has_ts_alias_candidates = true;
             if (unlikely(check_uts) && !uts_cs && cs->unordered_start_ts &&
@@ -6517,6 +6603,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       *untouched = !bound;
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
+   /* One backing queue runs all the heap's users: hk_sync orders them. */
+   if (dev->heap_slot_reuse_enabled)
+      heap_slots = 0;
 
    uint32_t sq_count[HK_SYNC_NUM_SQ] = {
       [HK_SYNC_VDM] = recorded_sq_count[HK_SYNC_VDM],
@@ -7356,7 +7445,8 @@ check_ts_aliases:
     * timeline wait, queue timeline signal, optional in-place pending
     * binary completion signal, and optional async-submit status binary
     * syncobj (single-ioctl and split-submission paths), plus up to one
-    * cross-queue packed-atomic timeline wait per other non-emulated queue.
+    * timeline wait per other non-emulated queue, which the geometry heap
+    * slots and packed atomics share (hk_drm_insert_timeline_wait()).
     * Use a stack buffer for the common <= 32-sync case to avoid VLA/alloca
     * overhead and stack risk, and allocate any heap fallback before queue
     * replacement or synchronization state changes so host OOM stays retryable. */
@@ -7504,15 +7594,31 @@ check_ts_aliases:
       };
    }
 
+   /* Other queues' work in this submission's geometry heap slots. These are
+    * input syncs like the application's: they go in before the first command
+    * chains the others (chain_first) and before the vertex halves are
+    * ordered (wait_blocks_vtx). */
+   bool heap_slots_wait = false;
+   bool heap_slots_external = false;
+   if (unlikely(heap_slots)) {
+      hk_heap_slots_lock(dev, heap_slots);
+      *heap_slots_locked = heap_slots;
+      heap_slots_wait = hk_heap_slots_wait(dev, queue, heap_slots, syncs,
+                                           &wait_count, &heap_slots_external);
+   }
+
    /* Check whether all waits of this submission are host-signalled or pure
     * device-internal GPU waits BEFORE hk_gpu_waits_take() consumes binary
     * wait records. Skip the external-wait query when this submission carries
-    * no signals, since external_wait_in_flight only governs signal purity. */
+    * no signals and uses no heap slots, since external_wait_in_flight only
+    * governs the purity of what others wait for. */
    const bool external_wait_in_flight =
-      submit->signal_count > 0 && hk_queue_has_pending_external_wait(dev, queue);
+      (submit->signal_count > 0 || heap_slots) &&
+      hk_queue_has_pending_external_wait(dev, queue);
    const bool waits_gpu_internal =
-      hk_queue_waits_known_internal(queue, submit) ||
-      hk_submit_waits_host_or_gpu_internal(dev, submit);
+      !heap_slots_external &&
+      (hk_queue_waits_known_internal(queue, submit) ||
+       hk_submit_waits_host_or_gpu_internal(dev, submit));
    const bool pure_gpu_internal =
       !external_wait_in_flight && waits_gpu_internal && !any_uses_events && !bound;
 
@@ -7522,7 +7628,7 @@ check_ts_aliases:
     * changing external_wait_point or pure_gpu_internal semantics. */
    uint64_t ext_wait_new_point = 0;
    const bool ext_wait_tracked =
-      !waits_gpu_internal &&
+      !waits_gpu_internal && !heap_slots_external &&
       hk_queue_track_external_waits(dev, queue, submit, &ext_wait_new_point);
 
    bool wait_skip_stack[64];
@@ -7540,7 +7646,7 @@ check_ts_aliases:
                                                submit->wait_count, wait_skip);
    }
 
-   bool wait_blocks_vtx = own_wait >= 0;
+   bool wait_blocks_vtx = own_wait >= 0 || heap_slots_wait;
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       const VkPipelineStageFlags2 wait_stages = submit->waits[i].stage_mask;
       const bool stages_block_vtx =
@@ -9025,6 +9131,12 @@ check_ts_aliases:
       else
          u_rwlock_rdunlock(&dev->pack_atomics_lock);
    }
+   if (unlikely(heap_slots)) {
+      if (result == VK_SUCCESS)
+         hk_heap_slots_set_user(dev, queue, heap_slots, !pure_gpu_internal);
+      hk_heap_slots_unlock(dev, heap_slots);
+      *heap_slots_locked = 0;
+   }
    if (refused) {
       if (hk_queue_point_published(dev, queue, first_chunk_point)) {
          /* An older kernel fenced the outputs with its error. */
@@ -9132,6 +9244,28 @@ check_ts_aliases:
    return result;
 }
 
+/* queue_submit_recordings_inner(), releasing the geometry heap slots it still
+ * holds when it returns before the kernel has the submission. */
+static VkResult
+queue_submit_recordings_heap(struct hk_device *dev, struct hk_queue *queue,
+                             struct vk_queue_submit *submit,
+                             const struct vk_queue_submit *original,
+                             struct agx_bo *const *extra_bos,
+                             unsigned extra_bo_count, bool has_packed_bos,
+                             const struct hk_submit_rt_stacks *rt_stacks,
+                             struct hk_queue_done_cache *done_cache,
+                             bool allow_gpu_waits, bool *untouched,
+                             bool *packed_atomic_retry)
+{
+   uint8_t heap_slots_locked = 0;
+   VkResult result = queue_submit_recordings_inner(
+      dev, queue, submit, original, extra_bos, extra_bo_count, has_packed_bos,
+      rt_stacks, done_cache, allow_gpu_waits, untouched, packed_atomic_retry,
+      &heap_slots_locked);
+   hk_heap_slots_unlock(dev, heap_slots_locked);
+   return result;
+}
+
 static VkResult
 queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                         struct vk_queue_submit *submit,
@@ -9157,7 +9291,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
 
    if (likely(!any_rt_replay)) {
-      return queue_submit_recordings_inner(
+      return queue_submit_recordings_heap(
          dev, queue, submit, original, extra_bos, extra_bo_count,
          extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched,
          packed_atomic_retry);
@@ -9171,7 +9305,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
 
    if (!rt_stacks.count) {
-      return queue_submit_recordings_inner(
+      return queue_submit_recordings_heap(
          dev, queue, submit, original, extra_bos, extra_bo_count,
          extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched,
          packed_atomic_retry);
@@ -9194,7 +9328,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       memcpy(merged, extra_bos, (size_t)extra_bo_count * sizeof(*merged));
    memcpy(merged + extra_bo_count, rt_stacks.bos, sizeof(rt_stacks.bos));
 
-   VkResult result = queue_submit_recordings_inner(
+   VkResult result = queue_submit_recordings_heap(
       dev, queue, submit, original, merged, merged_count, extra_bo_count != 0,
       &rt_stacks, done_cache, allow_gpu_waits, untouched, packed_atomic_retry);
    hk_submit_rt_stacks_fini(dev, &rt_stacks);
