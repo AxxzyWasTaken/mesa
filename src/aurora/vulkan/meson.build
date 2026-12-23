@@ -2961,15 +2961,15 @@ if with_tests
   hk_vulkan_geometry_ray_query_spv = []
   foreach name, args : {
     'vert' : ['-S', 'vert', '-DVERT=1'],
+    'vert_query' : ['-S', 'vert', '-DVERT=1', '-DQUERY=1'],
     'tesc' : ['-S', 'tesc', '-DTESC=1'],
     'tesc_query' : ['-S', 'tesc', '-DTESC=1', '-DQUERY=1'],
     'tese' : ['-S', 'tese', '-DTESE=1'],
     'tese_query' : ['-S', 'tese', '-DTESE=1', '-DQUERY=1'],
     'tese_array3' : ['-S', 'tese', '-DTESE=1', '-DQUERIES=3u'],
     'tese_array17' : ['-S', 'tese', '-DTESE=1', '-DQUERIES=17u'],
+    'geom' : ['-S', 'geom', '-DGEOM=1'],
     'geom_query' : ['-S', 'geom', '-DGEOM=1', '-DQUERY=1'],
-    'geom_tess_query' : ['-S', 'geom', '-DGEOM=1', '-DQUERY=1',
-                         '-DTESSELLATED=1'],
     'geom_array3' : ['-S', 'geom', '-DGEOM=1', '-DQUERIES=3u'],
     'geom_array17' : ['-S', 'geom', '-DGEOM=1', '-DQUERIES=17u'],
     'frag' : ['-S', 'frag', '-DFRAG=1'],

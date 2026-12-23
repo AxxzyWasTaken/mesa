@@ -2,14 +2,20 @@
  * SPDX-License-Identifier: MIT
  *
  * Ray queries in tessellation and geometry shaders, with direct and indirect
- * draws (issue #3971). The driver runs these stages as compute kernels. In an
- * indirect draw, and in every draw of a geometry shader behind tessellation or
- * with primitive restart, the size of such a kernel is known only on the GPU.
- * The CTS has ray queries in these stages with direct draws only.
+ * draws (issue #3971), and in vertex shaders ahead of them (issue #3992). The
+ * driver runs these stages as compute kernels. In an indirect draw, and in
+ * every draw of a geometry shader behind tessellation or with primitive
+ * restart, the size of such a kernel is known only on the GPU. The CTS has ray
+ * queries in these stages with direct draws only.
  *
- * Every case draws eight columns over the whole target. The one triangle of the
- * scene is above the left four. Each stage with a query traces a ray per patch
- * or triangle.
+ * There are 32 columns over the whole target: a vertex kernel for all of them
+ * has more than one workgroup of 64 threads. The one triangle of the scene is
+ * above the left half. Each stage with a query traces a ray per vertex, patch
+ * or triangle. The draw with a count buffer leaves out the last 8 columns: only
+ * a record behind the count has them.
+ *
+ * For conservative rasterization the driver adds a geometry shader of its own,
+ * and so runs a vertex shader without any stage behind it as a kernel too.
  *
  * A geometry shader runs twice, and each run traces its own rays:
  * - The geometry kernel writes the index buffer. It alone decides whether a
@@ -17,9 +23,10 @@
  * - The replay is the vertex program of the draw that follows. It alone gives
  *   the pixels their value.
  * So a pixel that is missing or drawn wrongly is the kernel's fault, and one
- * with a wrong value the replay's. The control and the evaluation shader run
- * once, and the value shows their rays. A miss multiplies it by 1/2 in the
- * control shader, by 1/4 in the evaluation shader and by 1/16 in the replay.
+ * with a wrong value the replay's. The vertex, control and evaluation shaders
+ * run once, and the value shows their rays. A miss multiplies it by 1/256 in
+ * the vertex shader, by 1/2 in the control shader, by 1/4 in the evaluation
+ * shader and by 1/16 in the replay.
  *
  * With --arrays only the cases run that pick a ray query from an array with a
  * variable index (issue #3972). An array of 3 becomes selects, one of 17 goes
@@ -43,14 +50,15 @@
 #include <vulkan/vulkan.h>
 
 #include "hk_vulkan_geometry_ray_query_vert.spv.h"
+#include "hk_vulkan_geometry_ray_query_vert_query.spv.h"
 #include "hk_vulkan_geometry_ray_query_tesc.spv.h"
 #include "hk_vulkan_geometry_ray_query_tesc_query.spv.h"
 #include "hk_vulkan_geometry_ray_query_tese.spv.h"
 #include "hk_vulkan_geometry_ray_query_tese_query.spv.h"
 #include "hk_vulkan_geometry_ray_query_tese_array3.spv.h"
 #include "hk_vulkan_geometry_ray_query_tese_array17.spv.h"
+#include "hk_vulkan_geometry_ray_query_geom.spv.h"
 #include "hk_vulkan_geometry_ray_query_geom_query.spv.h"
-#include "hk_vulkan_geometry_ray_query_geom_tess_query.spv.h"
 #include "hk_vulkan_geometry_ray_query_geom_array3.spv.h"
 #include "hk_vulkan_geometry_ray_query_geom_array17.spv.h"
 #include "hk_vulkan_geometry_ray_query_frag.spv.h"
@@ -66,7 +74,7 @@
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define SIZE          64u
-#define COLUMNS       8u
+#define COLUMNS       32u
 #define CLEAR         -1.0f
 #define STALE         -2.0f /* What the target holds before a draw. */
 #define TIMEOUT_NS    UINT64_C(20000000000)
@@ -89,9 +97,11 @@ enum emit {
 
 static const struct {
    const char *name;
+   struct shader vert; /* One without a query if not set. */
    struct shader tesc, tese, geom;
    enum emit emit;
    bool restart;        /* Indexed strips, with a restart after each column. */
+   bool conservative;   /* Overestimate the triangles. */
    const char *shading; /* What traces the rays that the value shows. */
    float hit, miss;     /* Left and right half of the target. */
    uint32_t queries;    /* Size of the array: array_sum() is the value. */
@@ -148,7 +158,7 @@ static const struct {
       .name = "geometry behind tessellation, always emits",
       .tesc = SHADER(tesc_spv),
       .tese = SHADER(tese_spv),
-      .geom = SHADER(geom_tess_query_spv),
+      .geom = SHADER(geom_query_spv),
       .shading = "replay",
       .hit = 1.0f,
       .miss = 1.0f / 16,
@@ -157,7 +167,7 @@ static const struct {
       .name = "geometry behind tessellation, emits on a hit",
       .tesc = SHADER(tesc_spv),
       .tese = SHADER(tese_spv),
-      .geom = SHADER(geom_tess_query_spv),
+      .geom = SHADER(geom_query_spv),
       .emit = EMIT_ON_HIT,
       .shading = "replay",
       .hit = 1.0f,
@@ -167,7 +177,7 @@ static const struct {
       .name = "geometry behind tessellation, emits on a miss",
       .tesc = SHADER(tesc_spv),
       .tese = SHADER(tese_spv),
-      .geom = SHADER(geom_tess_query_spv),
+      .geom = SHADER(geom_query_spv),
       .emit = EMIT_ON_MISS,
       .shading = "replay",
       .hit = CLEAR,
@@ -177,10 +187,54 @@ static const struct {
       .name = "all three stages, always emits",
       .tesc = SHADER(tesc_query_spv),
       .tese = SHADER(tese_query_spv),
-      .geom = SHADER(geom_tess_query_spv),
+      .geom = SHADER(geom_query_spv),
       .shading = "control kernel, evaluation kernel or replay",
       .hit = 1.0f,
       .miss = 1.0f / 128,
+   },
+   {
+      .name = "vertex ahead of tessellation",
+      .vert = SHADER(vert_query_spv),
+      .tesc = SHADER(tesc_spv),
+      .tese = SHADER(tese_spv),
+      .shading = "vertex kernel",
+      .hit = 1.0f,
+      .miss = 1.0f / 256,
+   },
+   {
+      .name = "vertex ahead of geometry",
+      .vert = SHADER(vert_query_spv),
+      .geom = SHADER(geom_spv),
+      .shading = "vertex kernel",
+      .hit = 1.0f,
+      .miss = 1.0f / 256,
+   },
+   {
+      .name = "vertex ahead of geometry with restart",
+      .vert = SHADER(vert_query_spv),
+      .geom = SHADER(geom_spv),
+      .restart = true,
+      .shading = "vertex kernel",
+      .hit = 1.0f,
+      .miss = 1.0f / 256,
+   },
+   {
+      .name = "vertex with conservative rasterization",
+      .vert = SHADER(vert_query_spv),
+      .conservative = true,
+      .shading = "vertex kernel",
+      .hit = 1.0f,
+      .miss = 1.0f / 256,
+   },
+   {
+      .name = "all four stages, always emits",
+      .vert = SHADER(vert_query_spv),
+      .tesc = SHADER(tesc_query_spv),
+      .tese = SHADER(tese_query_spv),
+      .geom = SHADER(geom_query_spv),
+      .shading = "vertex, control or evaluation kernel, or replay",
+      .hit = 1.0f,
+      .miss = 1.0f / 32768,
    },
    {
       .name = "tessellation evaluation, array of 3 queries",
@@ -212,14 +266,41 @@ static const struct {
    },
 };
 
+enum draw {
+   DRAW_DIRECT,
+   DRAW_INDIRECT,
+   DRAW_COUNT, /* RECORD_LEFT and RECORD_RIGHT, their number in a buffer. */
+   DRAW_EMPTY, /* An indirect draw without vertices. */
+   DRAW_KINDS,
+};
+
+static const char *const draw_names[DRAW_KINDS] = {
+   [DRAW_DIRECT] = "direct draw",
+   [DRAW_INDIRECT] = "indirect draw",
+   [DRAW_COUNT] = "indirect draws with a count buffer",
+   [DRAW_EMPTY] = "empty indirect draw",
+};
+
 struct push {
    uint64_t scene;
    uint32_t corners;
 };
 
+/* The indirect draws in the buffer. The draw with a count may take all from
+ * RECORD_LEFT on, but the count is 2. */
+enum record {
+   RECORD_ALL,
+   RECORD_EMPTY,
+   RECORD_LEFT,
+   RECORD_RIGHT, /* The right half without its last 8 columns. */
+   RECORD_REST,  /* Those columns: the count leaves this record out. */
+   RECORDS,
+};
+
 struct draws {
-   VkDrawIndirectCommand plain;
-   VkDrawIndexedIndirectCommand indexed;
+   VkDrawIndirectCommand plain[RECORDS];
+   VkDrawIndexedIndirectCommand indexed[RECORDS];
+   uint32_t count;
 };
 
 struct buffer {
@@ -483,6 +564,7 @@ add_stage(VkPipelineShaderStageCreateInfo *stages, uint32_t *count,
    };
 }
 
+/* Prints the error if there is one, so that the other cases still run. */
 static VkPipeline
 create_pipeline(VkPipelineLayout layout, unsigned c)
 {
@@ -496,7 +578,8 @@ create_pipeline(VkPipelineLayout layout, unsigned c)
       .dataSize = sizeof(emit),
       .pData = &emit,
    };
-   add_stage(stages, &stage_count, VK_SHADER_STAGE_VERTEX_BIT, vert, NULL);
+   add_stage(stages, &stage_count, VK_SHADER_STAGE_VERTEX_BIT,
+             cases[c].vert.code ? cases[c].vert : vert, NULL);
    add_stage(stages, &stage_count, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
              cases[c].tesc, NULL);
    add_stage(stages, &stage_count, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
@@ -531,8 +614,15 @@ create_pipeline(VkPipelineLayout layout, unsigned c)
       .scissorCount = 1,
       .pScissors = &(VkRect2D){{0, 0}, {SIZE, SIZE}},
    };
+   const VkPipelineRasterizationConservativeStateCreateInfoEXT conservative = {
+      .sType =
+         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT,
+      .conservativeRasterizationMode =
+         VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT,
+   };
    const VkPipelineRasterizationStateCreateInfo rasterization = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .pNext = cases[c].conservative ? &conservative : NULL,
       .cullMode = VK_CULL_MODE_NONE,
       .lineWidth = 1,
    };
@@ -549,7 +639,7 @@ create_pipeline(VkPipelineLayout layout, unsigned c)
          },
    };
    VkPipeline pipeline;
-   CHECK(vkCreateGraphicsPipelines(
+   const VkResult result = vkCreateGraphicsPipelines(
       dev, VK_NULL_HANDLE, 1,
       &(VkGraphicsPipelineCreateInfo){
          .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -565,9 +655,14 @@ create_pipeline(VkPipelineLayout layout, unsigned c)
          .pColorBlendState = &blend,
          .layout = layout,
       },
-      NULL, &pipeline));
+      NULL, &pipeline);
    for (uint32_t i = 0; i < stage_count; ++i)
       vkDestroyShaderModule(dev, stages[i].module, NULL);
+   if (result != VK_SUCCESS) {
+      printf("%s: FAIL, vkCreateGraphicsPipelines returned %d\n", cases[c].name,
+             result);
+      return VK_NULL_HANDLE;
+   }
    return pipeline;
 }
 
@@ -600,6 +695,37 @@ make_stale(VkQueue queue, VkCommandBuffer cmd, VkImage image)
    submit(queue, cmd);
 }
 
+static void
+record_draw(VkCommandBuffer cmd, VkBuffer args, const struct draws *draws,
+            bool indexed, enum draw draw)
+{
+   const uint32_t stride =
+      indexed ? sizeof(draws->indexed[0]) : sizeof(draws->plain[0]);
+   const VkDeviceSize records =
+      indexed ? offsetof(struct draws, indexed) : offsetof(struct draws, plain);
+   const enum record first = draw == DRAW_COUNT   ? RECORD_LEFT
+                             : draw == DRAW_EMPTY ? RECORD_EMPTY
+                                                  : RECORD_ALL;
+   const VkDeviceSize offset = records + first * stride;
+
+   if (draw == DRAW_DIRECT && indexed)
+      vkCmdDrawIndexed(cmd, draws->indexed[first].indexCount, 1, 0, 0, 0);
+   else if (draw == DRAW_DIRECT)
+      vkCmdDraw(cmd, draws->plain[first].vertexCount, 1, 0, 0);
+   else if (draw == DRAW_COUNT && indexed)
+      vkCmdDrawIndexedIndirectCount(cmd, args, offset, args,
+                                    offsetof(struct draws, count),
+                                    RECORDS - first, stride);
+   else if (draw == DRAW_COUNT)
+      vkCmdDrawIndirectCount(cmd, args, offset, args,
+                             offsetof(struct draws, count), RECORDS - first,
+                             stride);
+   else if (indexed)
+      vkCmdDrawIndexedIndirect(cmd, args, offset, 1, stride);
+   else
+      vkCmdDrawIndirect(cmd, args, offset, 1, stride);
+}
+
 /* wanted() in the shader. */
 static float
 array_sum(uint32_t queries, uint32_t column)
@@ -611,27 +737,39 @@ array_sum(uint32_t queries, uint32_t column)
 }
 
 static float
-expected(unsigned c, uint32_t pixel)
+expected(unsigned c, enum draw draw, uint32_t pixel)
 {
    const uint32_t x = pixel % SIZE;
+   if (draw == DRAW_EMPTY || (draw == DRAW_COUNT && x >= SIZE / 4 * 3))
+      return CLEAR;
    if (cases[c].queries)
       return array_sum(cases[c].queries, x * COLUMNS / SIZE);
    return x < SIZE / 2 ? cases[c].hit : cases[c].miss;
 }
 
+/* An overestimated column may cover a pixel of the one beside it. That shows
+ * where the two do not have the same value. */
+static bool
+ambiguous(unsigned c, enum draw draw, uint32_t pixel)
+{
+   const uint32_t x = pixel % SIZE;
+   return cases[c].conservative && x > 0 && x < SIZE - 1 &&
+          expected(c, draw, x - 1) != expected(c, draw, x + 1);
+}
+
 /* Print the result of a case and which program is at fault. */
 static bool
-check_pixels(const float *pixels, unsigned c)
+check_pixels(const float *pixels, unsigned c, enum draw draw)
 {
    uint32_t stale = 0, coverage = 0, value = 0, first = 0;
    for (uint32_t i = 0; i < SIZE * SIZE; ++i) {
-      if (pixels[i] == expected(c, i))
+      if (pixels[i] == expected(c, draw, i) || ambiguous(c, draw, i))
          continue;
       if (!stale && !coverage && !value)
          first = i;
       if (pixels[i] == STALE)
          ++stale;
-      else if ((pixels[i] == CLEAR) != (expected(c, i) == CLEAR))
+      else if ((pixels[i] == CLEAR) != (expected(c, draw, i) == CLEAR))
          ++coverage;
       else
          ++value;
@@ -649,7 +787,7 @@ check_pixels(const float *pixels, unsigned c)
    if (value)
       printf(", %u with a wrong value (%s)", value, cases[c].shading);
    printf(", pixel %u,%u is %g and not %g\n", first % SIZE, first / SIZE,
-          pixels[first], expected(c, first));
+          pixels[first], expected(c, draw, first));
    return false;
 }
 
@@ -732,6 +870,7 @@ main(int argc, char **argv)
    VkPhysicalDeviceVulkan12Features vk12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = &accel,
+      .drawIndirectCount = VK_TRUE,
       .bufferDeviceAddress = VK_TRUE,
    };
    const VkPhysicalDeviceVulkan13Features vk13 = {
@@ -744,6 +883,7 @@ main(int argc, char **argv)
       VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
       VK_KHR_RAY_QUERY_EXTENSION_NAME,
       VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+      VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME,
    };
    CHECK(vkCreateDevice(
       pdev,
@@ -848,17 +988,37 @@ main(int argc, char **argv)
       if (arrays != (cases[c].queries != 0))
          continue;
       const VkPipeline pipeline = create_pipeline(layout, c);
+      if (!pipeline) {
+         ++failed;
+         continue;
+      }
       const bool indexed = cases[c].restart;
       push.corners = cases[c].tesc.code || indexed ? 4 : 6;
+      const uint32_t vertices = COLUMNS * push.corners;
+      const uint32_t index_count = ARRAY_SIZE(strips);
       const struct draws draws = {
-         .plain = {.vertexCount = COLUMNS * push.corners, .instanceCount = 1},
-         .indexed = {.indexCount = ARRAY_SIZE(strips), .instanceCount = 1},
+         .plain =
+            {
+               [RECORD_ALL] = {vertices, 1, 0, 0},
+               [RECORD_EMPTY] = {0, 1, 0, 0},
+               [RECORD_LEFT] = {vertices / 2, 1, 0, 0},
+               [RECORD_RIGHT] = {vertices / 4, 1, vertices / 2, 0},
+               [RECORD_REST] = {vertices / 4, 1, vertices / 4 * 3, 0},
+            },
+         .indexed =
+            {
+               [RECORD_ALL] = {index_count, 1, 0, 0, 0},
+               [RECORD_EMPTY] = {0, 1, 0, 0, 0},
+               [RECORD_LEFT] = {index_count / 2, 1, 0, 0, 0},
+               [RECORD_RIGHT] = {index_count / 4, 1, index_count / 2, 0, 0},
+               [RECORD_REST] = {index_count / 4, 1, index_count / 4 * 3, 0, 0},
+            },
+         .count = 2,
       };
       memcpy(args.map, &draws, sizeof(draws));
 
-      for (unsigned indirect = 0; indirect < (arrays ? 1u : 2u); ++indirect) {
-         printf("%s, %s draw: ", cases[c].name,
-                indirect ? "indirect" : "direct");
+      for (enum draw draw = 0; draw < (arrays ? 1 : DRAW_KINDS); ++draw) {
+         printf("%s, %s: ", cases[c].name, draw_names[draw]);
          fflush(stdout);
          if (!shim)
             make_stale(queue, cmd, image);
@@ -900,17 +1060,7 @@ main(int argc, char **argv)
          vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0,
                             sizeof(push), &push);
          vkCmdBindIndexBuffer(cmd, indices.buffer, 0, VK_INDEX_TYPE_UINT32);
-         if (indexed && indirect)
-            vkCmdDrawIndexedIndirect(cmd, args.buffer,
-                                     offsetof(struct draws, indexed), 1,
-                                     sizeof(draws.indexed));
-         else if (indexed)
-            vkCmdDrawIndexed(cmd, draws.indexed.indexCount, 1, 0, 0, 0);
-         else if (indirect)
-            vkCmdDrawIndirect(cmd, args.buffer, offsetof(struct draws, plain),
-                              1, sizeof(draws.plain));
-         else
-            vkCmdDraw(cmd, draws.plain.vertexCount, 1, 0, 0);
+         record_draw(cmd, args.buffer, &draws, indexed, draw);
          vkCmdEndRendering(cmd);
 
          barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -938,7 +1088,7 @@ main(int argc, char **argv)
          } else {
             memset(pixels.map, 0, SIZE * SIZE * 4);
             submit(queue, cmd);
-            ok = check_pixels(pixels.map, c);
+            ok = check_pixels(pixels.map, c, draw);
          }
          failed += !ok;
       }

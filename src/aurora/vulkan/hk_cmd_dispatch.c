@@ -5007,7 +5007,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_gen1_ray_query_scs_layout_for(!rq_compact);
       struct hk_gen1_rt_indirect_contract contract;
       if (agx_is_indirect(grid) &&
-          (s->info.stage == MESA_SHADER_TESS_CTRL ||
+          (s->info.stage == MESA_SHADER_VERTEX ||
+           s->info.stage == MESA_SHADER_TESS_CTRL ||
            s->info.stage == MESA_SHADER_TESS_EVAL ||
            s->info.stage == MESA_SHADER_GEOMETRY)) {
          /* Poly's kernels for these stages have a grid that the driver wrote
@@ -5018,8 +5019,10 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * launch, and SCS slots are addressed by resident warp/lane,
           * independent of the grid.
           *
-          * A vertex shader ahead of them stays refused below: no draw has
-          * been checked with its kernel on such a grid yet. */
+          * The vertex kernel runs ahead of the others, on a grid of vertices
+          * by instances. Both launches use the same variant, whose queries are
+          * lowered for a kernel (agx_nir_gen1_ray_query_for_kernel()) and not
+          * for the render that the hardware variant runs in. */
          const unsigned threads = s->info.stage == MESA_SHADER_TESS_CTRL
                                      ? s->info.tess.tcs_output_patch_size
                                      : 64;
