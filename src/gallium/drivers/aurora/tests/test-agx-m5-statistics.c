@@ -7,11 +7,13 @@
  * With a geometry shader, and with tessellation if the draw module has LLVM,
  * the draw module runs these stages on the CPU. So the results are right under
  * the no-op DRM shim, too. For other draws a kernel counts on the GPU, which
- * does not run here: check that it is launched, and that the draw stays.
+ * does not run here: check that it is launched, and that the draw stays. With
+ * rasterizer discard, that kernel is all that is left of the draw.
  */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
@@ -20,6 +22,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "poly/tessellator.h"
 #include "util/driconf.h"
 #include "util/u_dynarray.h"
 #include "util/u_inlines.h"
@@ -215,6 +218,44 @@ static void (*real_draw_vbo)(struct pipe_context *,
 static bool nested;
 static unsigned hw_draws, lost_draws, kernels;
 
+/* The query of query_draw(), the draws that let a kernel write to it, and those
+ * where it is a kernel that tessellates */
+static struct agx_query *active_query;
+static unsigned counted_draws, tess_counted_draws;
+
+/*
+ * Whether the kernels that tessellate got the address of the active query. For
+ * the evaluation shader it is in their parameters, for the clipper it is an
+ * argument that follows the address of these parameters.
+ */
+static bool
+tess_kernels_count(struct agx_batch *batch)
+{
+   const uint64_t params = batch->uniforms.tess_params;
+   const uint64_t query = active_query->ptr.gpu;
+
+   util_dynarray_foreach(&batch->pool.bos, struct agx_bo *, it) {
+      struct agx_bo *bo = *it;
+      const uint8_t *map = agx_bo_map(bo);
+      CHECK(map);
+
+      if (params >= bo->va->addr && params < bo->va->addr + bo->size) {
+         struct poly_tess_params p;
+         memcpy(&p, map + (params - bo->va->addr), sizeof(p));
+         if (p.statistic == query)
+            return true;
+      }
+
+      uint64_t args[3];
+      for (size_t i = 0; i + sizeof(args) <= bo->size; i += 4) {
+         memcpy(args, map + i, sizeof(args));
+         if (args[0] == params && (args[1] == query || args[2] == query))
+            return true;
+      }
+   }
+   return false;
+}
+
 static void
 hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
               unsigned drawid_offset,
@@ -226,13 +267,21 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    real_draw_vbo(pctx, info, drawid_offset, indirect, draws, num_draws);
 
    if (!nested) {
-      const struct agx_batch *batch = agx_context(pctx)->batch;
+      const struct agx_context *ctx = agx_context(pctx);
+      struct agx_batch *batch = ctx->batch;
+      const bool discard = ctx->rast->base.rasterizer_discard;
       hw_draws++;
-      lost_draws += !batch || !batch->draws || batch->draws_refused ||
-                    batch->native_rejected;
+      lost_draws += !batch || (!batch->draws && !discard) ||
+                    batch->draws_refused || batch->native_rejected;
       if (batch) {
          kernels += util_dynarray_num_elements(&batch->cdm_dispatch,
                                                struct agx_cdm_dispatch);
+         if (active_query) {
+            const unsigned i = agx_batch_idx(batch);
+            counted_draws +=
+               active_query->writer_generation[i] == ctx->batches.generation[i];
+            tess_counted_draws += ctx->in_tess && tess_kernels_count(batch);
+         }
       }
    }
    nested = true;
@@ -247,8 +296,10 @@ query_draw(struct pipe_context *pctx, unsigned type, unsigned index,
    struct pipe_query *query = pctx->create_query(pctx, type, index);
    CHECK(query && pctx->begin_query(pctx, query));
 
-   hw_draws = lost_draws = kernels = 0;
+   hw_draws = lost_draws = kernels = counted_draws = tess_counted_draws = 0;
+   active_query = (struct agx_query *)query;
    pctx->draw_vbo(pctx, info, 0, NULL, &draw, 1);
+   active_query = NULL;
    CHECK(pctx->end_query(pctx, query));
 
    union pipe_query_result result = {0};
@@ -394,7 +445,22 @@ test_gpu_stages(struct pipe_context *pctx, const char *name,
                            counters[i] == PIPE_STAT_QUERY_C_PRIMITIVES;
       expect(name, "number of kernels", kernels,
              tess_kernels + !(tess && clipper));
+      expect(name, "number of draws whose tessellation counts",
+             tess_counted_draws, tess && clipper);
    }
+
+   if (tess) {
+      query_draw(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
+                 PIPE_STAT_QUERY_DS_INVOCATIONS, info, count);
+      expect(name, "number of draws whose tessellation counts",
+             tess_counted_draws, 1);
+   }
+
+   /* The kernels that tessellate count these, too. Without them the CPU does. */
+   query_draw(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0, info, count);
+   expect(name, "number of draws on the GPU", hw_draws, passes);
+   expect(name, "number of draws whose kernels count generated primitives",
+          counted_draws, tess);
 }
 
 /* One query for more draws than the compute stream of a batch has room for: it
@@ -497,11 +563,14 @@ main(void)
       .rt[1].colormask = 0xf,
    };
    const struct pipe_depth_stencil_alpha_state depth = {0};
+   struct pipe_rasterizer_state discard = rast;
+   discard.rasterizer_discard = true;
    void *cso_rast = pctx->create_rasterizer_state(pctx, &rast);
+   void *cso_discard = pctx->create_rasterizer_state(pctx, &discard);
    void *cso_blend = pctx->create_blend_state(pctx, &blend);
    void *cso_depth = pctx->create_depth_stencil_alpha_state(pctx, &depth);
    void *cso_ve = pctx->create_vertex_elements_state(pctx, 0, NULL);
-   CHECK(cso_rast && cso_blend && cso_depth && cso_ve);
+   CHECK(cso_rast && cso_discard && cso_blend && cso_depth && cso_ve);
    pctx->bind_rasterizer_state(pctx, cso_rast);
    pctx->bind_blend_state(pctx, cso_blend);
    pctx->bind_depth_stencil_alpha_state(pctx, cso_depth);
@@ -562,6 +631,10 @@ main(void)
       .mode = MESA_PRIM_PATCHES,
       .instance_count = 2,
    };
+   const struct pipe_draw_info patches_3x = {
+      .mode = MESA_PRIM_PATCHES,
+      .instance_count = 3,
+   };
 
    test_gpu_stages(pctx, "vertex shader", &triangles, 6, 1);
    test_gpu_stages(pctx, "vertex shader, indices", &indexed, 6, 1);
@@ -572,12 +645,25 @@ main(void)
    bind_targets(pctx, ms, 2);
    test_gpu_stages(pctx, "vertex shader, two attachments", &triangles, 6, 2);
    test_many_draws(pctx, "many draws, two attachments", &triangles, 6, 2);
+
+   /* Nothing is drawn, so once for both attachments. */
+   pctx->bind_rasterizer_state(pctx, cso_discard);
+   test_gpu_stages(pctx, "discard, two attachments", &triangles, 6, 1);
    bind_targets(pctx, &rt, 1);
+   test_gpu_stages(pctx, "discard", &triangles, 6, 1);
+   test_gpu_stages(pctx, "discard, indices", &indexed, 6, 1);
+   test_gpu_stages(pctx, "discard, restart", &restart, 7, 1);
+   test_many_draws(pctx, "many draws, discard", &triangles, 6, 1);
+   pctx->bind_rasterizer_state(pctx, cso_rast);
 
    if (!cpu_tess) {
       /* The driver adds the control shader. */
       pctx->bind_tes_state(pctx, tes);
       test_gpu_stages(pctx, "tessellation on the GPU", &patches, 8, 1);
+      bind_targets(pctx, ms, 2);
+      test_gpu_stages(pctx, "tessellation on the GPU, two attachments",
+                      &patches_3x, 8, 2);
+      bind_targets(pctx, &rt, 1);
       pctx->bind_tes_state(pctx, NULL);
    }
 
@@ -644,6 +730,7 @@ main(void)
    pctx->delete_gs_state(pctx, gs);
    pctx->delete_gs_state(pctx, stream_gs);
    pctx->delete_rasterizer_state(pctx, cso_rast);
+   pctx->delete_rasterizer_state(pctx, cso_discard);
    pctx->delete_blend_state(pctx, cso_blend);
    pctx->delete_depth_stencil_alpha_state(pctx, cso_depth);
    pctx->delete_vertex_elements_state(pctx, cso_ve);
