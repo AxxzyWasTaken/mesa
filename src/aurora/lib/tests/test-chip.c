@@ -16,7 +16,6 @@
 #include "agx_ioto_core.h"
 #include "agx_ioto_load_core.h"
 #include "agx_ioto_preshader_core.h"
-#include "agx_ioto_profile_core.h"
 #include "agx_ioto_program_core.h"
 #include "agx_ioto_state_core.h"
 #include "agx_ppp.h"
@@ -265,8 +264,6 @@ static unsigned checks;
    ROW(agx_chip_ioto_generation(c), "0000 01111 0111 102222 0 0")               \
    ROW(agx_ioto_target_supported(c), "0000 01111 0111 101111 0 0")              \
    ROW(agx_ioto_load_target_encoding(c), "0000 01111 0111 102222 0 0")          \
-   ROW(agx_ioto_profile_control_supported(c), "0000 01111 0111 101111 0 0")     \
-   ROW(agx_ioto_profile_control_size(c), "0000 04444 0444 406666 0 0")          \
    ROW(ioto_preshader_generation(c), "0000 01111 0111 102222 0 0")              \
    ROW(ioto_state_generation(c), "0000 01111 0111 102222 0 0")                  \
    ROW(ioto_program_inline_lddev(c), "0000 01111 0111 100000 0 0")              \
