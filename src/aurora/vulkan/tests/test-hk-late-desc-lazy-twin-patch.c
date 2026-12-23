@@ -975,7 +975,6 @@ test_graphics_vs_fs_patching(enum agx_chip chip)
                .sw_index_size_B = 0,
             },
          },
-         .use_only_linked = false,
          .draw_path = AGX_VDM_STATE_UPDATE_DRAW_DIRECT_NONINDEXED,
          .rasterization_enabled = true,
          .provoking = 0,

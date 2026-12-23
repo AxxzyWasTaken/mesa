@@ -20917,12 +20917,12 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
-   struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
-   const bool use_only_linked = hw_vs != sw_vs || !gfx->fast_link_vs.valid;
-   uint64_t flat = 0, linear = 0;
-   if (use_only_linked && hw_vs && hw_vs->info.uvs.relocatable)
-      hk_uvs_fs_masks(cmd, hw_vs, &flat, &linear);
+
+   /* The twin is linked with the key of this draw's vertex shader. Without
+    * tessellation, geometry and mesh shaders that shader is the hardware
+    * vertex program, and every path here has linked it. */
+   assert(gfx->fast_link_vs.valid);
+   assert(hk_bound_hw_vs(gfx) == hk_bound_sw_vs(gfx));
 
    struct hk_lazy_twin_site site = {
       .kind = kind,
@@ -20943,9 +20943,6 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .rq_range = gfx->gen1_rq_range[0],
       .vs = {
          .link_key = gfx->fast_link_vs.key,
-         .use_only_linked = use_only_linked,
-         .uvs_flat = flat,
-         .uvs_linear = linear,
          .draw_params = gfx->draw_params,
          .draw_id_ptr = gfx->draw_id_ptr,
       },
@@ -34199,13 +34196,8 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
 
       struct hk_fast_link_key_vs vs_key = site->vs.link_key;
       struct hk_linked_shader *linked_vs =
-         site->vs.use_only_linked
-            ? (twin_vs->info.uvs.relocatable
-                  ? hk_only_linked_for_fs(dev, twin_vs, site->vs.uvs_flat,
-                                          site->vs.uvs_linear)
-                  : twin_vs->only_linked)
-            : hk_get_fast_linked_slow(dev, twin_vs, &vs_key, 0, false,
-                                      false, HK_FS_MONO_QUEUE);
+         hk_get_fast_linked_slow(dev, twin_vs, &vs_key, 0, false, false,
+                                 HK_FS_MONO_QUEUE);
       if (!linked_vs || !linked_vs->b.bo || !linked_vs->b.bo->va)
          return false;
 
