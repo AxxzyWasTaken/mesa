@@ -18385,17 +18385,14 @@ static void
 hk_update_first_fan(struct hk_cmd_buffer *cmd)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const enum mesa_prim prim =
       (gfx->shaders[MESA_SHADER_MESH] && !gfx->conservative_gs)
          ? gfx->shaders[MESA_SHADER_MESH]->variants[0].info.mesh.prim
          : hk_rast_prim(cmd);
    const unsigned topology = translate_hw_primitive_topology(prim);
    const bool first_fan =
-      (!gfx->shaders[MESA_SHADER_MESH] &&
-       hk_provoking_selector(&cmd->vk.dynamic_graphics_state, topology) == 1) ||
-      (!agx_chip_clipped_barycentrics(dev->dev.chip) &&
-       topology == AGX_PRIMITIVE_POINTS);
+      !gfx->shaders[MESA_SHADER_MESH] &&
+      hk_provoking_selector(&cmd->vk.dynamic_graphics_state, topology) == 1;
    if (first_fan == gfx->first_fan)
       return;
 
@@ -21804,26 +21801,18 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_DIRTY(RS_PROVOKING_VERTEX) ||
        gt_dirty || vgt_dirty || IS_SHADER_DIRTY(MESH) || topology_changed) {
       unsigned provoking = hk_provoking_selector(dyn, gfx->topology);
-      const uint16_t root_provoking =
-         (!agx_chip_clipped_barycentrics(dev->dev.chip) &&
-          gfx->topology == AGX_PRIMITIVE_POINTS)
-            ? 3
-            : provoking;
 
       if (provoking != gfx->provoking) {
          gfx->provoking = provoking;
          gfx->dirty |= HK_DIRTY_PROVOKING;
       }
-      if (root_provoking != gfx->descriptors.root.draw.provoking) {
-         gfx->descriptors.root.draw.provoking = root_provoking;
+      if (provoking != gfx->descriptors.root.draw.provoking) {
+         gfx->descriptors.root.draw.provoking = provoking;
          hk_root_mark_dirty(&gfx->descriptors);
       }
    }
    /* hk_bound_fs() chose the fragment form for this selector. */
-   assert(gfx->first_fan ==
-          (gfx->provoking == 1 ||
-           (!agx_chip_clipped_barycentrics(dev->dev.chip) &&
-            gfx->topology == AGX_PRIMITIVE_POINTS)));
+   assert(gfx->first_fan == (gfx->provoking == 1));
 
    /* Attachmentless sample count initialization and variableMultisampleRate
     * mid-pass transitions are handled early in hk_flush_gfx_state(), before

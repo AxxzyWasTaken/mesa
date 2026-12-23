@@ -1257,7 +1257,6 @@ test_gen4_per_vertex_gs_twin(enum agx_chip chip)
    struct hk_device *dev = NULL;
    init_fake_device(chip, &instance, &pdev, &dev);
    CHECK(agx_chip_sampler_generation(chip) == AGX_SAMPLER_GENERATION_GEN4);
-   CHECK(agx_chip_clipped_barycentrics(chip));
 
    struct hk_descriptor_set_layout *layout = create_sampled_layout(pdev);
    struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};

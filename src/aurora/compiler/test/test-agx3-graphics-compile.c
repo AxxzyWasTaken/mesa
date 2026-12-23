@@ -730,7 +730,7 @@ fs_lower(nir_shader *s)
 {
    NIR_PASS(_, s, agx_nir_lower_discard_zs_emit);
    NIR_PASS(_, s, agx_nir_lower_sample_mask);
-   NIR_PASS(_, s, agx_nir_lower_interpolation, false, true);
+   NIR_PASS(_, s, agx_nir_lower_interpolation, false);
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_driver_sysvals,
             nir_metadata_control_flow, NULL);
 }
@@ -10732,7 +10732,7 @@ test_agx3_native_interpolate_at_offset_pixel_coord(void)
                                    nir_imm_float(&b, 0.0f),
                                    nir_imm_float(&b, 1.0f)));
 
-      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true, true);
+      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true);
 
       bool saw_pixel_coord = false;
       bool saw_frag_coord = false;
@@ -10800,7 +10800,7 @@ test_agx2_interpolate_at_offset_uses_cf_constant_marker(void)
       .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
    fs_store_colour(&b, nir_vec4(&b, val, val, val, nir_imm_float(&b, 1.0f)));
 
-   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false, true);
+   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false);
 
    bool saw_fisnormal = false;
    bool saw_exp_mask = false;
@@ -11015,7 +11015,7 @@ test_g17p_barycentric_coords(void)
       agx_preprocess_nir(b.shader);
       NIR_PASS(_, b.shader, agx_nir_lower_discard_zs_emit);
       NIR_PASS(_, b.shader, agx_nir_lower_sample_mask);
-      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true, true);
+      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true);
       NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_driver_sysvals,
                nir_metadata_control_flow, NULL);
 
@@ -11047,8 +11047,7 @@ test_g17p_barycentric_coords(void)
    return true;
 }
 
-/* Where agx_chip_clipped_barycentrics() is false (the HAL300 path),
- * PerVertexKHR inputs reach the compiler and read explicit-vertex flat
+/* PerVertexKHR inputs that reach the compiler read explicit-vertex flat
  * bindings. */
 static bool
 test_explicit_vertex_inputs(void)
@@ -11164,17 +11163,17 @@ test_explicit_vertex_inputs(void)
       free(part.binary);
    }
 
-   /* 4. Unclipped (HAL300) barycentric coords still rotate for first-provoking
-    * triangle fans via load_is_first_fan_agx. */
+   /* 4. Barycentric coords rotate for first-provoking triangle fans via
+    * load_is_first_fan_agx. */
    for (unsigned persp = 0; persp < 2; ++persp) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-hal300-bary-fan");
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-bary-fan");
       nir_def *bc = nir_load_barycentric_coord_pixel(
          &b, 32,
          .interp_mode = persp ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE);
       fs_store_colour(&b, nir_pad_vec4(&b, bc));
       nir_shader *s = b.shader;
-      NIR_PASS(_, s, agx_nir_lower_interpolation, true, false);
+      NIR_PASS(_, s, agx_nir_lower_interpolation, true);
 
       bool saw_first_fan = false;
       nir_foreach_block(blk, nir_shader_get_entrypoint(s)) {
@@ -11187,7 +11186,7 @@ test_explicit_vertex_inputs(void)
       }
       ralloc_free(s);
       if (!saw_first_fan) {
-         fprintf(stderr, "hal300 bary persp=%u missing load_is_first_fan_agx\n",
+         fprintf(stderr, "bary persp=%u missing load_is_first_fan_agx\n",
                  persp);
          return false;
       }
@@ -11205,7 +11204,7 @@ test_explicit_vertex_inputs(void)
          .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
       fs_store_colour(&b, nir_pad_vec4(&b, v));
       nir_shader *s = b.shader;
-      NIR_PASS(_, s, agx_nir_lower_interpolation, true, false);
+      NIR_PASS(_, s, agx_nir_lower_interpolation, true);
 
       bool saw_fan = false, saw_point = false, saw_last = false;
       nir_foreach_block(blk, nir_shader_get_entrypoint(s)) {

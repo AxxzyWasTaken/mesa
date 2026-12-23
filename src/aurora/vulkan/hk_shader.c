@@ -1579,21 +1579,9 @@ static bool
 hk_may_meet_per_vertex(const struct hk_device *dev,
                        const struct vk_features *features)
 {
-   if (!agx_chip_clipped_barycentrics(dev->dev.chip))
-      return false;
    return features ? features->fragmentShaderBarycentric
                    : dev->vk.physical->supported_features
                         .fragmentShaderBarycentric;
-}
-
-/* The slots of a fragment shader's PerVertexKHR inputs that it reads from
- * what the stage before stored; with explicit-vertex flat bindings
- * (agx_chip_clipped_barycentrics()), none. */
-static uint64_t
-hk_fs_per_vertex_inputs(const struct hk_device *dev, nir_shader *nir)
-{
-   return agx_chip_clipped_barycentrics(dev->dev.chip)
-             ? agx_nir_per_vertex_inputs(nir) : 0;
 }
 
 /* A shader object applies the remap wherever it is supported. A pipeline
@@ -15293,11 +15281,11 @@ hk_g17p_lower_is_first_fan(nir_builder *b, nir_intrinsic_instr *intr,
 
 /* Whether a fragment compile with this key folds load_is_first_fan_agx and
  * load_is_point_agx to false. Only a draw that rasterizes a triangle fan with
- * the first vertex provoking (hk_provoking_selector() == 1) or points with
- * explicit-vertex PerVertexKHR bindings on HAL300 needs those selects, so on
- * AGX3 a fragment main folds them to false and those draws bind
- * hk_shader::first_fan_variant, compiled with first_fan_select (hk_bound_fs()).
- * AGX2 keeps the draw-time select. */
+ * the first vertex provoking (hk_provoking_selector() == 1) needs the first-fan
+ * select, and no draw needs the point select (PerVertexKHR inputs read what the
+ * stage before stored), so on AGX3 a fragment main folds them to false and those
+ * draws bind hk_shader::first_fan_variant, compiled with first_fan_select
+ * (hk_bound_fs()). AGX2 keeps the draw-time select. */
 static bool
 hk_fs_folds_first_fan(const struct hk_device *dev, const union hk_key *key)
 {
@@ -18118,7 +18106,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          (nir->info.inputs_read & VARYING_BIT_LAYER) ||
          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_LAYER_ID);
       /* A mesh shader's fragment twin read them already. */
-      shader->info.fs.per_vertex_inputs = hk_fs_per_vertex_inputs(dev, nir);
+      shader->info.fs.per_vertex_inputs = agx_nir_per_vertex_inputs(nir);
       if (shader->info.fs.per_vertex_inputs) {
          /* And the weight varyings (hk_lower_fs_barycentric_weights()). */
          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -18678,8 +18666,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * SR28 is the compute grid-Z register and does not hold a fragment
        * layer on this generation. */
       NIR_PASS(_, nir, agx_nir_lower_interpolation,
-               agx_chip_agx3_path(dev->dev.chip),
-               agx_chip_clipped_barycentrics(dev->dev.chip));
+               agx_chip_agx3_path(dev->dev.chip));
       /* Fold the first-provoking-fan coefficient select. Unless the pipeline
        * rules such draws out, hk_compile_nir() then also compiles the select
        * form for them (hk_shader::first_fan_variant). */
@@ -19547,12 +19534,8 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
    /* The main part folds the first-provoking-fan select. Unless the pipeline
     * rules those draws out, keep the NIR to compile their form if it did. */
    nir_shader *fan_nir = NULL;
-   const bool may_need_point_select =
-      sw_stage == MESA_SHADER_FRAGMENT &&
-      !agx_chip_clipped_barycentrics(dev->dev.chip) &&
-      agx_nir_per_vertex_inputs(nir) != 0;
    if (sw_stage == MESA_SHADER_FRAGMENT && hk_fs_folds_first_fan(dev, key) &&
-       (!key->fs.static_non_first_fan || may_need_point_select))
+       !key->fs.static_non_first_fan)
       fan_nir = nir_shader_clone(NULL, nir);
 
    VkResult result = hk_compile_nir_impl(dev, pAllocator, nir, shader_flags,
@@ -20441,19 +20424,13 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    if (!nir->info.fs.uses_sample_shading)
       NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
 
-   const bool may_need_point_select =
-      !agx_chip_clipped_barycentrics(dev->dev.chip) &&
-      agx_nir_per_vertex_inputs(nir) != 0;
-   NIR_PASS(_, nir, agx_nir_lower_interpolation, true,
-            agx_chip_clipped_barycentrics(dev->dev.chip));
+   NIR_PASS(_, nir, agx_nir_lower_interpolation, true);
    /* This program stands in for `shader`, so it may read C directly only
-    * where `shader` itself is never bound for a first-provoking fan or
-    * HAL300 point PerVertexKHR draw: the pipeline rules those draws out or
-    * they bind its first_fan_variant. */
+    * where `shader` itself is never bound for a first-provoking fan draw: the
+    * pipeline rules those draws out or they bind its first_fan_variant. */
    hk_fs_lower_first_fan(dev, nir,
                          hk_fs_folds_first_fan(dev, key) &&
-                            ((key->fs.static_non_first_fan &&
-                              !may_need_point_select) ||
+                            (key->fs.static_non_first_fan ||
                              shader->first_fan_variant),
                          NULL);
 
@@ -24450,12 +24427,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
       /* After interstage linking, which would drop an input that no
        * previous stage writes, and before the sample lowering. */
-      if (hk_fs_per_vertex_inputs(dev, nir)) {
+      if (agx_nir_per_vertex_inputs(nir)) {
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                   hk_lower_fs_barycentric_weights, nir_metadata_control_flow,
                   NULL);
       }
-      if (lr_nir && hk_fs_per_vertex_inputs(dev, lr_nir)) {
+      if (lr_nir && agx_nir_per_vertex_inputs(lr_nir)) {
          NIR_PASS(_, lr_nir, nir_shader_intrinsics_pass,
                   hk_lower_fs_barycentric_weights, nir_metadata_control_flow,
                   NULL);
@@ -28764,7 +28741,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    uint64_t fs_per_vertex_slots = 0;
    for (uint32_t i = 0; i < shader_count; i++) {
       if (shaders[i]->info.stage == MESA_SHADER_FRAGMENT)
-         fs_per_vertex_slots = hk_fs_per_vertex_inputs(dev, shaders[i]);
+         fs_per_vertex_slots = agx_nir_per_vertex_inputs(shaders[i]);
    }
    const bool fs_per_vertex = fs_per_vertex_slots != 0;
 

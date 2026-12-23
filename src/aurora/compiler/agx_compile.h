@@ -91,9 +91,10 @@ struct agx_varyings_fs {
    /* Whether gl_FragCoord.z is read */
    bool reads_z;
 
-   /* Whether the barycentric coordinates are read. Linked, whether they are
-    * read from the two words the clipper adds after W and Z: agx_fast_link()
-    * clears it where agx_chip_clipped_barycentrics() is false. */
+   /* Whether the barycentric coordinates are read, from the two words the
+    * clipper adds after W and Z. OUTPUT_SELECT bit 22 makes it interpolate
+    * them like a varying on every generation (measured on G17P, G15G, G17G,
+    * and G18G). */
    bool reads_barycentrics;
 
    /* Coefficient register bindings */
@@ -944,10 +945,8 @@ bool agx_nir_lower_sample_mask_one_update(nir_shader *s);
 bool agx_nir_lower_sample_mask_one_update_m5(nir_shader *s);
 bool agx_nir_lower_sample_mask_deferred_g17p(nir_shader *s, bool *a2c_in_main);
 bool agx_nir_lower_sample_mask_deferred_m5(nir_shader *s, bool early_update);
-/* clipped_barycentrics: agx_chip_clipped_barycentrics() */
 bool agx_nir_share_center_w(nir_shader *s, unsigned samples);
-bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying,
-                                 bool clipped_barycentrics);
+bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying);
 /* The slots of the PerVertexKHR inputs. */
 uint64_t agx_nir_per_vertex_inputs(nir_shader *s);
 

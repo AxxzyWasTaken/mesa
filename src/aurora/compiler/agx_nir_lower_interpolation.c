@@ -279,8 +279,7 @@ linear_hw_weights(nir_builder *b, nir_intrinsic_instr *intr, nir_def *bary)
 }
 
 static nir_def *
-lower_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intr,
-                        bool clipped_barycentrics)
+lower_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intr)
 {
    bool perspective =
       nir_intrinsic_interp_mode(intr) != INTERP_MODE_NOPERSPECTIVE;
@@ -288,19 +287,16 @@ lower_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intr,
       b, intr, perspective ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE);
 
    /* Hardware AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD provides 2 components
-    * (u, v); reconstruct the third weight as (1 - u - v). Without
-    * agx_chip_clipped_barycentrics(), read the rasterizer's linear/perspective
-    * planes directly. For at_offset, the emitted load_interpolated_input is
-    * lowered immediately on the next iteration of nir_shader_lower_instructions().
+    * (u, v); reconstruct the third weight as (1 - u - v). For at_offset, the
+    * emitted load_interpolated_input is lowered immediately on the next
+    * iteration of nir_shader_lower_instructions().
     */
    nir_def *uv =
-      (perspective || !clipped_barycentrics)
+      perspective
          ? nir_load_interpolated_input(
               b, 2, 32, bary, nir_imm_int(b, 0), .component = 0,
               .dest_type = nir_type_float32,
-              .io_semantics = {.location = perspective
-                                              ? AGX_BARYCENTRIC_PERSP_SLOT
-                                              : AGX_BARYCENTRIC_LINEAR_SLOT,
+              .io_semantics = {.location = AGX_BARYCENTRIC_PERSP_SLOT,
                                .num_slots = 1})
          : linear_hw_weights(b, intr, bary);
 
@@ -889,19 +885,14 @@ interpolate_channel(nir_builder *b, nir_intrinsic_instr *load,
    }
 }
 
-struct lower_options {
-   bool layer_as_varying;
-   bool clipped_barycentrics;
-};
-
 static nir_def *
 lower(nir_builder *b, nir_instr *instr, void *data)
 {
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   const struct lower_options *opts = data;
+   const bool *layer_as_varying = data;
 
    if (is_barycentric_coord_intrinsic(intr->intrinsic))
-      return lower_barycentric_coord(b, intr, opts->clipped_barycentrics);
+      return lower_barycentric_coord(b, intr);
 
    /* Each component is loaded separated */
    nir_def *values[NIR_MAX_VEC_COMPONENTS] = {NULL};
@@ -909,7 +900,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       if (is_per_vertex_input_intrinsic(intr->intrinsic))
          values[i] = lower_per_vertex_channel(b, intr, i);
       else
-         values[i] = interpolate_channel(b, intr, i, opts->layer_as_varying);
+         values[i] = interpolate_channel(b, intr, i, *layer_as_varying);
    }
 
    return nir_vec(b, values, intr->def.num_components);
@@ -960,14 +951,13 @@ agx_nir_share_center_w(nir_shader *s, unsigned samples)
 }
 
 bool
-agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying,
-                            bool clipped_barycentrics)
+agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying)
 {
    assert(s->info.stage == MESA_SHADER_FRAGMENT);
 
    bool progress = canonicalize_barycentric_srcs(s);
-   struct lower_options opts = {layer_as_varying, clipped_barycentrics};
-   progress |= nir_shader_lower_instructions(s, needs_lower, lower, &opts);
+   progress |=
+      nir_shader_lower_instructions(s, needs_lower, lower, &layer_as_varying);
    return progress;
 }
 
