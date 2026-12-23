@@ -2491,8 +2491,10 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
 void
 hk_device_finish_accel_struct_state(struct hk_device *dev)
 {
-   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5) {
+      hk_gen1_rq_finish(dev);
       return;
+   }
    hk_host_as_device_finish(dev);
    hk_m5_rt_finish(dev);
    bool table_unmapped = true;
