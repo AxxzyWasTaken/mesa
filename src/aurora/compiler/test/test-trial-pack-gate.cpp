@@ -23,9 +23,10 @@ extern "C" {
  * trial. */
 
 /* Every value in live is loaded up front and read both inside and after the
- * loop, so no schedule can take the program below that many registers. */
+ * loop, so no schedule can take the program below that many registers. The
+ * loop also reads nr_consts distinct constants, for promotion to uniforms. */
 static nir_shader *
-build_shader(mesa_shader_stage stage, unsigned nr_live)
+build_shader(mesa_shader_stage stage, unsigned nr_live, unsigned nr_consts = 0)
 {
    nir_builder b = nir_builder_init_simple_shader(stage, &agx_nir_options,
                                                   "trial_pack_gate");
@@ -67,6 +68,10 @@ build_shader(mesa_shader_stage stage, unsigned nr_live)
       nir_intrinsic_set_access(nir_def_as_intrinsic(vec), ACCESS_NON_WRITEABLE);
       for (unsigned k = 0; k < live.size(); ++k)
          acc = nir_ffma(&b, acc, nir_channel(&b, vec, k % 4), live[k]);
+      for (unsigned k = 0; k < nr_consts; ++k) {
+         acc = nir_ffma(&b, acc, nir_imm_float(&b, 1.1f + 0.37f * k),
+                        live[k % live.size()]);
+      }
       nir_store_var(&b, acc_var, acc, 1);
       nir_store_var(&b, iter_var, nir_iadd_imm(&b, i, 1), 1);
    }
@@ -95,10 +100,31 @@ build_shader(mesa_shader_stage stage, unsigned nr_live)
 /* Compile and count the programs packed on the way, through the line that
  * AGX_MESA_DEBUG=binaries prints for each. */
 static unsigned
+count_packed(nir_shader *nir, agx_shader_key key,
+             agx_shader_info *info = NULL)
+{
+   setenv("AGX_MESA_DEBUG", "binaries,internal", 1);
+   testing::internal::CaptureStderr();
+   agx_shader_part part = {};
+   const bool ok = agx_compile_shader_nir(nir, &key, &part);
+   fflush(stderr);
+   const std::string log = testing::internal::GetCapturedStderr();
+   if (info)
+      *info = part.info;
+   free(part.binary);
+   ralloc_free(nir);
+
+   unsigned packed = 0;
+   for (size_t at = 0; (at = log.find("AGX3 binary:", at)) != std::string::npos;
+        ++at)
+      packed++;
+   return ok ? packed : 0;
+}
+
+static unsigned
 count_packed(mesa_shader_stage stage, unsigned nr_live,
              enum agx_isa_encoding encoding, enum agx_chip chip)
 {
-   nir_shader *nir = build_shader(stage, nr_live);
    agx_shader_key key = {};
    key.dev.encoding = encoding;
    key.dev.chip = chip;
@@ -109,20 +135,7 @@ count_packed(mesa_shader_stage stage, unsigned nr_live,
       BITSET_SET(key.g17p_tile_partitions, 0);
    }
 
-   setenv("AGX_MESA_DEBUG", "binaries,internal", 1);
-   testing::internal::CaptureStderr();
-   agx_shader_part part = {};
-   const bool ok = agx_compile_shader_nir(nir, &key, &part);
-   fflush(stderr);
-   const std::string log = testing::internal::GetCapturedStderr();
-   free(part.binary);
-   ralloc_free(nir);
-
-   unsigned packed = 0;
-   for (size_t at = 0; (at = log.find("AGX3 binary:", at)) != std::string::npos;
-        ++at)
-      packed++;
-   return ok ? packed : 0;
+   return count_packed(build_shader(stage, nr_live), key);
 }
 
 /* The debug flags are read once per process, so count in a fresh one and hand
@@ -148,4 +161,41 @@ TEST(TrialPackGateDeathTest, DiscardedTrialsAreNotPacked)
                          AGX_CHIP_G17P, 4);
    EXPECT_PACKED_AT_MOST(MESA_SHADER_FRAGMENT, 66, AGX_ISA_ENCODING_AGX3C,
                          AGX_CHIP_G17S, 4);
+}
+
+/* Exit code: 0 if both preamble caps pack the same number of programs. */
+static int
+compare_preamble_caps(void)
+{
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   key.reserved_preamble = 16;
+   key.promote_constants = true;
+   key.has_scratch = true;
+
+   agx_shader_info info = {};
+   const unsigned both =
+      count_packed(build_shader(MESA_SHADER_COMPUTE, 140, 230), key, &info);
+
+   /* An explicit cap of 480 halves leaves nothing to compare against. */
+   key.max_preamble_uniforms = 480;
+   const unsigned one =
+      count_packed(build_shader(MESA_SHADER_COMPUTE, 140, 230), key);
+
+   /* The shader must spill, and its constants must fill the uniform file */
+   if (!one || info.ra_spill_ops == 0 || info.push_count <= 448)
+      return 1;
+
+   return both == one ? 0 : 2;
+}
+
+TEST(TrialPackGateDeathTest, UnreachedPreambleCapIsNotCompiledTwice)
+{
+   GTEST_FLAG_SET(death_test_style, "threadsafe");
+
+   /* AGX3C compares a spilling program with a full uniform file against one
+    * whose preamble is capped at 480 halves. Here promoted constants fill the
+    * file and the preamble is far below the cap, so both are the same. */
+   EXPECT_EXIT(_exit(compare_preamble_caps()), testing::ExitedWithCode(0), "");
 }

@@ -181,6 +181,11 @@ struct spill_block {
    uint32_t cycles;
    bool in_loop;
 
+   /* Loop headers: values read in the loop, and the loop's own peak pressure.
+    * Set by the first loop_room_for_live_through() call. */
+   BITSET_WORD *loop_used;
+   unsigned loop_peak;
+
    /* Next-use maps at the start/end of the block */
    struct next_uses next_use_in;
    struct next_uses next_use_out;
@@ -3285,6 +3290,10 @@ min_algorithm(struct spill_ctx *ctx)
  * the loop's own peak pressure leaves for the others, which are live through
  * the loop. Rematerializable values are evicted first, so they count only
  * where an instruction reads or writes them.
+ *
+ * Every enclosing loop dry-runs this loop's blocks before the real pass gets to
+ * them. Until then the real pass has only changed blocks before the header, and
+ * nothing read here depends on those, so one walk serves every call.
  */
 
 static bool
@@ -3309,9 +3318,17 @@ is_evictable_post_loop_repeat(const struct spill_ctx *ctx, unsigned v,
 }
 
 static unsigned
-loop_room_for_live_through(struct spill_ctx *ctx, BITSET_WORD *used)
+loop_room_for_live_through(struct spill_ctx *ctx, const BITSET_WORD **out_used)
 {
    agx_block *header = ctx->block;
+   struct spill_block *hsb = spill_block(ctx, header);
+   if (hsb->loop_used) {
+      *out_used = hsb->loop_used;
+      return ctx->k > hsb->loop_peak ? ctx->k - hsb->loop_peak : 0;
+   }
+
+   BITSET_WORD *used =
+      rzalloc_array(ctx->memctx, BITSET_WORD, BITSET_WORDS(ctx->n));
    unsigned last = header->index;
    agx_foreach_predecessor(header, pred) {
       last = MAX2(last, (*pred)->index);
@@ -3415,6 +3432,9 @@ loop_room_for_live_through(struct spill_ctx *ctx, BITSET_WORD *used)
    util_dynarray_fini(&touched);
    free(live);
    free(through);
+   hsb->loop_used = used;
+   hsb->loop_peak = peak;
+   *out_used = used;
    return ctx->k > peak ? ctx->k - peak : 0;
 }
 
@@ -3449,12 +3469,11 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    /* Sort by next-use distance */
    util_qsort_r(candidates, j, sizeof(struct candidate), cmp_dist, ctx);
 
-   BITSET_WORD *used = NULL;
+   const BITSET_WORD *used = NULL;
    BITSET_WORD *pre_W = NULL;
    unsigned room = 0;
    if (!ctx->remat_only) {
-      used = BITSET_CALLOC(ctx->n);
-      room = loop_room_for_live_through(ctx, used);
+      room = loop_room_for_live_through(ctx, &used);
       /* Carry a value not read inside the loop only if it is already resident
        * on entry from a forward predecessor; filling an already-spilled
        * live-through value on the preheader edge wastes a fill and ties up
@@ -3519,7 +3538,6 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    assert(ctx->nW <= ctx->k ||
           (ctx->remat_only && ctx->nW <= AGX_NUM_REGS));
    free(pre_W);
-   free(used);
 }
 
 /*

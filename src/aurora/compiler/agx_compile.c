@@ -23,6 +23,7 @@
 #include "util/half_float.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/mesa-blake3.h"
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "agx_builder.h"
@@ -32384,6 +32385,59 @@ agx_nir_has_bounds_agx(const nir_shader *nir)
    return false;
 }
 
+/* Hash everything agx_compile_backend() compiles from, so that a caller about
+ * to compile a variant of a shader can tell whether it would get the same
+ * program again. NIR serializes neither SSA numbers nor divergence, and passes
+ * in the backend can read both, so add them. The preamble cap is left out:
+ * nothing after agx_optimize_nir() reads it. Returns false if out of memory. */
+static bool
+agx_hash_backend_input(nir_shader *nir, const struct agx_shader_key *key,
+                       const struct agx_shader_info *info,
+                       bool post_opt_progress, blake3_hash hash)
+{
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, false);
+
+   nir_foreach_function_impl(impl, nir) {
+      blob_write_uint32(&blob, impl->ssa_alloc);
+
+      nir_foreach_block(block, impl) {
+         blob_write_uint8(&blob, block->divergent);
+
+         nir_cf_node *parent = block->cf_node.parent;
+         if (parent->type == nir_cf_node_loop) {
+            const nir_loop *loop = nir_cf_node_as_loop(parent);
+            blob_write_uint8(&blob, loop->divergent_continue);
+            blob_write_uint8(&blob, loop->divergent_break);
+         }
+
+         nir_foreach_instr(instr, block) {
+            const nir_def *def = nir_instr_def(instr);
+            if (def) {
+               blob_write_uint32(&blob, def->index);
+               blob_write_uint8(&blob, def->divergent);
+               blob_write_uint8(&blob, def->loop_invariant);
+            }
+         }
+      }
+   }
+
+   struct agx_shader_key uncapped = *key;
+   uncapped.max_preamble_uniforms = 0;
+   blob_write_bytes(&blob, &uncapped, sizeof(uncapped));
+   blob_write_bytes(&blob, info, sizeof(*info));
+   blob_write_uint8(&blob, post_opt_progress);
+
+   const bool ok = !blob.out_of_memory;
+   if (ok)
+      _mesa_blake3_compute(blob.data, blob.size, hash);
+   blob_finish(&blob);
+   return ok;
+}
+
+/* If known_input is set and the backend would be handed that same input again,
+ * set *same_input and return false without compiling. */
 static bool
 agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
                             struct agx_shader_part *out,
@@ -32400,7 +32454,8 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
                             bool *shifted_index_fired,
                             const struct agx_pre_unroll_state *pre_unroll,
                             bool *cprog_rejected,
-                            bool allow_coarse_ubo)
+                            bool allow_coarse_ubo,
+                            const uint8_t *known_input, bool *same_input)
 {
    const bool pre_unroll_ok = pre_unroll && pre_unroll->valid;
    if (cprog_rejected)
@@ -32609,13 +32664,28 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
 
    nir->options = original_options;
 
+   /* The comparison against the unsplit baseline compiles more than this input,
+    * so equal inputs say nothing about its result. */
+   const bool compare_coarse = pre_coarse_clone && coarse_main_instrs > 1024u;
+   blake3_hash input;
+   const bool have_input =
+      !compare_coarse && (known_input || pre_preamble_480_clone) &&
+      agx_hash_backend_input(nir, key, info, post_opt_progress, input);
+   if (have_input && known_input &&
+       !memcmp(input, known_input, sizeof(input))) {
+      *same_input = true;
+      ralloc_free(pre_preamble_480_clone);
+      ralloc_free(pre_coarse_clone);
+      return false;
+   }
+
    bool ok = agx_compile_backend(nir, key, out, post_opt_progress, uses_scs,
                                  opt_select_shifted_half, cprog_rejected);
 
    /* When coarse UBO bounds whole-body splitting fired on a large shader
     * (> 1024 instructions), verify it did not regress occupancy, scratch size,
     * or spill count against the unsplit baseline. */
-   if (pre_coarse_clone && coarse_main_instrs > 1024u) {
+   if (compare_coarse) {
       struct agx_shader_key base_key = saved_key;
       struct agx_shader_part base_out = {0};
       struct blob base_blob;
@@ -32632,7 +32702,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
          false, epilog_has_alu, preamble_newly_enabled, m5_unroll_factor,
          m5_unroll_widest ? &base_widest : NULL, opt_select_shifted_half,
          shifted_index, shifted_index_fired ? &base_shifted : NULL, pre_unroll,
-         cprog_rejected ? &base_cprog_rejected : NULL, false);
+         cprog_rejected ? &base_cprog_rejected : NULL, false, NULL, NULL);
 
       const bool coarse_cprog_bad =
          cprog_rejected && *cprog_rejected && !base_cprog_rejected;
@@ -32673,7 +32743,10 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
    /* When the expanded 504-half AGX3C general preamble budget still leaves a
     * spilling shader (above the 480-half threshold), compare against the
     * legacy 480-half cap and roll back if the wider budget added spills at
-    * unchanged occupancy or lost occupancy. */
+    * unchanged occupancy or lost occupancy. Promoted constants are part of
+    * push_count, so this also gets here with a preamble that never came near
+    * either cap. Both caps then lead to the same backend input, and the first
+    * program stands. */
    if (pre_preamble_480_clone && ok &&
        (!cprog_rejected || !*cprog_rejected) &&
        out->info.push_count > 448u &&
@@ -32688,6 +32761,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       unsigned base_widest = 0;
       bool base_shifted = false;
       bool base_cprog_rejected = false;
+      bool same_input = false;
 
       const bool base_ok = agx_compile_shader_nir_core(
          pre_preamble_480_clone, &base_key, &base_out,
@@ -32696,9 +32770,10 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
          false, epilog_has_alu, preamble_newly_enabled, m5_unroll_factor,
          m5_unroll_widest ? &base_widest : NULL, opt_select_shifted_half,
          shifted_index, shifted_index_fired ? &base_shifted : NULL, pre_unroll,
-         cprog_rejected ? &base_cprog_rejected : NULL, allow_coarse_ubo);
+         cprog_rejected ? &base_cprog_rejected : NULL, allow_coarse_ubo,
+         have_input ? input : NULL, &same_input);
 
-      if (base_ok && !base_cprog_rejected &&
+      if (!same_input && base_ok && !base_cprog_rejected &&
           agx_agx3c_preamble_480_should_rollback(&base_out.info, &out->info)) {
          free(out->binary);
          *out = base_out;
@@ -32754,7 +32829,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       pre_preamble_optimized, post_opt_skip, epilog_has_alu,
       preamble_newly_enabled, m5_unroll_factor, m5_unroll_widest,
       opt_select_shifted_half, shifted_index, shifted_index_fired, pre_unroll,
-      cprog_rejected, !key->fast_compile);
+      cprog_rejected, !key->fast_compile, NULL, NULL);
 }
 
 static bool
