@@ -15801,6 +15801,47 @@ hk_nir_vs_instance_index_only(nir_shader *nir, unsigned base_instance_uniform,
    return true;
 }
 
+/* Record hk_shader_info::output_components, before the stores of the outputs
+ * are lowered to memory. */
+static void
+hk_gather_output_components(nir_shader *nir, struct hk_shader_info *info)
+{
+   memset(info->output_components, 0, sizeof(info->output_components));
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_output &&
+                intr->intrinsic != nir_intrinsic_store_per_vertex_output &&
+                intr->intrinsic != nir_intrinsic_store_per_primitive_output)
+               continue;
+
+            const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            const nir_src *offset = nir_get_io_offset_src(intr);
+            const unsigned end = nir_intrinsic_component(intr) +
+                                 util_last_bit(nir_intrinsic_write_mask(intr));
+
+            /* An array indexed at run time can write any of its slots. */
+            unsigned first = sem.location, count = sem.num_slots;
+            if (nir_src_is_const(*offset)) {
+               first += nir_src_as_uint(*offset);
+               count = 1;
+            }
+            const unsigned last =
+               MIN2(first + count, ARRAY_SIZE(info->output_components));
+            for (unsigned slot = first; slot < last; ++slot) {
+               info->output_components[slot] =
+                  MAX2(info->output_components[slot], end);
+            }
+         }
+      }
+   }
+}
+
 static void
 hk_lower_hw_vs(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader,
                bool kill_psiz, bool layer_as_varying, bool default_layer,
@@ -18778,6 +18819,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                         hk_root_descriptor_offset(draw.no_attachments));
          outputs = nir->info.outputs_written;
       } else {
+         hk_gather_output_components(nir, &shader->info);
          NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
          nir->info.stage = MESA_SHADER_COMPUTE;
          memset(&nir->info.cs, 0, sizeof(nir->info.cs));
@@ -25220,6 +25262,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          /* The mesh queries, as in the hardware variant. The task kernel
           * counts the invocations of the workgroups it launches. */
          NIR_PASS(_, mesh_sw_nir, hk_lower_mesh_queries, !mesh_has_task);
+         hk_gather_output_components(mesh_sw_nir,
+                                     &hk_sw_mesh_variant(obj)->info);
          if (hk_nir_lower_mesh_sw(mesh_sw_nir, mesh_has_task,
                                   hk_root_descriptor_offset(draw.conservative_vp),
                                   &sw_staging_stride_B)) {
@@ -25450,6 +25494,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          rast_sw_shader->info.cull_distance_array_size =
             rast_sw->info.cull_distance_array_size;
          rast_sw_shader->info.gs = count_variant->info.gs;
+         hk_gather_output_components(rast_sw, &rast_sw_shader->info);
          NIR_PASS(_, rast_sw, hk_nir_lower_gs_rast_sw,
                   hk_root_descriptor_offset(draw.conservative_vp));
          agx_preprocess_nir_for_encoding(rast_sw, gs_encoding);

@@ -25200,6 +25200,63 @@ hk_added_gs_words(const struct poly_passthrough_gs_key *key, uint64_t outputs,
    return words;
 }
 
+/* The words that the hardware vertex program of an added geometry shader has
+ * beside its outputs. Line stipple has a vec2 of its own
+ * (AGX_LINE_STIPPLE_SLOT), and the fragment shader tests one word for each cull
+ * distance (agx_nir_lower_cull_distance_vs()). Dilation leaves no lines and
+ * does the test itself. */
+static unsigned
+hk_added_gs_driver_words(const struct poly_passthrough_gs_key *key,
+                         bool conservative, bool line_stipple)
+{
+   if (conservative)
+      return 0;
+   return key->cull_distance_array_size + (line_stipple ? 2 : 0);
+}
+
+/* Set the size of each output that a geometry shader added by the driver passes
+ * on from `last`, the software variant of the stage before it.
+ *
+ * A user output counts as a vec4 whatever its size, so that most draws share a
+ * few shaders. But 32 vec3 would take 128 words then, more than the hardware
+ * interpolates, instead of 96. If those of the last added shader do not fit,
+ * pass on only the components that are written (issue #3770). `outputs` and
+ * `per_vertex` are as for hk_added_gs_words(), and `extra` the words that the
+ * shader needs beside them. */
+static void
+hk_added_gs_set_components(struct poly_passthrough_gs_key *key,
+                           const struct hk_shader *last, uint64_t outputs,
+                           uint64_t per_vertex, unsigned extra)
+{
+   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; ++i) {
+      unsigned num_comps = 0;
+      switch (i) {
+      case VARYING_SLOT_TESS_LEVEL_OUTER:
+      case VARYING_SLOT_TESS_LEVEL_INNER:
+      case VARYING_SLOT_BOUNDING_BOX1:
+         num_comps = 4;
+         break;
+      default:
+         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
+         break;
+      }
+      key->output_components[i] = num_comps ?: 4;
+
+      /* We don't care about VS varying types in AGX, just set everything to
+       * uint32 to improve cache hits. */
+      key->output_types[i] = nir_type_uint32;
+   }
+
+   if (hk_added_gs_words(key, outputs, per_vertex) + extra <=
+       HK_MAX_INTERPOLATED_WORDS)
+      return;
+
+   /* An output without a store left is undefined, but can still be read. */
+   const uint8_t *written = last->info.output_components;
+   u_foreach_bit64(slot, key->outputs & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32))
+      key->output_components[slot] = MAX2(written[slot], 1);
+}
+
 /* Let the first geometry shader that the driver adds pass gl_PrimitiveID on if
  * the fragment shader reads it: the index of the patch, which the last stage
  * writes after tessellation (poly_nir_write_tes_patch_id()), or that of the
@@ -25243,21 +25300,8 @@ hk_conservative_gs_after(struct hk_cmd_buffer *cmd, struct hk_api_shader *gs,
              ? 2
              : 0),
    };
-   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-      unsigned num_comps = 0;
-      switch (i) {
-      case VARYING_SLOT_TESS_LEVEL_OUTER:
-      case VARYING_SLOT_TESS_LEVEL_INNER:
-      case VARYING_SLOT_BOUNDING_BOX1:
-         num_comps = 4;
-         break;
-      default:
-         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-         break;
-      }
-      key->output_components[i] = num_comps ?: 4;
-      key->output_types[i] = nir_type_uint32;
-   }
+   hk_added_gs_set_components(key, rast_sw, key->outputs, per_vertex,
+                              !!(key->outputs & VARYING_BIT_PRIMITIVE_ID));
 
    VkResult result;
    struct hk_api_shader *cons = hk_meta_shader(
@@ -25393,32 +25437,16 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    if (!xfb_outputs)
       key->outputs &= ~per_vertex;
 
-   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-      unsigned num_comps = 0;
-      switch (i) {
-         case VARYING_SLOT_TESS_LEVEL_OUTER:
-         case VARYING_SLOT_TESS_LEVEL_INNER:
-         case VARYING_SLOT_BOUNDING_BOX1:
-            num_comps = 4;
-            break;
-         default:
-            num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-            break;
-      }
-      key->output_components[i] = num_comps ?: 4;
-
-      /* We don't care about VS varying types in AGX, just set everything to
-       * uint32 to improve cache hits. */
-      key->output_types[i] = nir_type_uint32;
-   }
-
-   /* The chained stage does not pass on what is read per vertex. Line stipple
-    * has a vec2 of its own (AGX_LINE_STIPPLE_SLOT). */
-   const uint64_t chained_outputs = key->outputs & ~per_vertex;
-   const unsigned words = hk_added_gs_words(
-      key, capture_first ? chained_outputs : key->outputs, per_vertex);
+   /* The chained stage does not pass on what is read per vertex. */
+   const uint64_t passed_outputs =
+      capture_first ? key->outputs & ~per_vertex : key->outputs;
+   const unsigned driver_words =
+      hk_added_gs_driver_words(key, conservative, line_stipple);
+   hk_added_gs_set_components(key, last_sw, passed_outputs, per_vertex,
+                              driver_words + hk_fs_reads_primitive_id(gfx));
    hk_added_gs_set_primitive_id(
-      gfx, key, words + (line_stipple && !conservative ? 2 : 0));
+      gfx, key,
+      hk_added_gs_words(key, passed_outputs, per_vertex) + driver_words);
 
    if (xfb_outputs) {
       typed_memcpy(key->xfb_stride, last_sw->info.xfb_stride,
@@ -25511,28 +25539,18 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
              ? 2
              : 0),
    };
-   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-      unsigned num_comps = 0;
-      switch (i) {
-      case VARYING_SLOT_TESS_LEVEL_OUTER:
-      case VARYING_SLOT_TESS_LEVEL_INNER:
-      case VARYING_SLOT_BOUNDING_BOX1:
-         num_comps = 4;
-         break;
-      default:
-         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-         break;
-      }
-      key->output_components[i] = num_comps ?: 4;
-      key->output_types[i] = nir_type_uint32;
-   }
+   const bool line_stipple = !conservative && hk_line_stipple_active(cmd);
+   hk_added_gs_set_components(
+      key, mesh_sw, key->outputs, per_vertex,
+      hk_added_gs_driver_words(key, conservative, line_stipple) +
+         !!(key->outputs & VARYING_BIT_PRIMITIVE_ID));
 
    VkResult result;
    struct hk_api_shader *cons_gs =
       hk_meta_shader(dev,
-                     conservative                  ? HK_META_GS_CONSERVATIVE
-                     : hk_line_stipple_active(cmd) ? HK_META_GS_LINE_STIPPLE
-                                                   : HK_META_GS_NATIVE,
+                     conservative   ? HK_META_GS_CONSERVATIVE
+                     : line_stipple ? HK_META_GS_LINE_STIPPLE
+                                    : HK_META_GS_NATIVE,
                      key, &result);
    if (!cons_gs) {
       vk_command_buffer_set_error(&cmd->vk, result);

@@ -955,6 +955,113 @@ round_trip_shader(struct fixture *f, struct hk_api_shader *shader)
    return container_of(deser, struct hk_api_shader, vk);
 }
 
+/* A vertex or evaluation shader with user outputs of several sizes. */
+static nir_shader *
+build_sized_outputs(mesa_shader_stage stage)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(stage, &agx_nir_options, "sized outputs");
+   b.shader->info.internal = false;
+
+   nir_def *value;
+   if (stage == MESA_SHADER_TESS_EVAL) {
+      b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+      b.shader->info.tess.tcs_vertices_out = 3;
+      b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+      value = nir_channel(&b, nir_load_tess_coord(&b), 0);
+   } else {
+      value = nir_u2f32(&b, nir_load_vertex_id(&b));
+   }
+
+   const struct {
+      unsigned location, component;
+      const struct glsl_type *type;
+   } outputs[] = {
+      {VARYING_SLOT_POS, 0, glsl_vec4_type()},
+      {VARYING_SLOT_VAR0, 0, glsl_vec4_type()},
+      {VARYING_SLOT_VAR1, 0, glsl_vec_type(3)},
+      {VARYING_SLOT_VAR2, 1, glsl_vec2_type()},
+      {VARYING_SLOT_VAR3, 0, glsl_float_type()},
+      /* Only one of these two is written, but which is not known here. */
+      {VARYING_SLOT_VAR4, 0, glsl_array_type(glsl_vec_type(3), 2, 0)},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(outputs); ++i) {
+      nir_variable *var = nir_variable_create(b.shader, nir_var_shader_out,
+                                              outputs[i].type, NULL);
+      var->data.location = outputs[i].location;
+      var->data.location_frac = outputs[i].component;
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      if (glsl_type_is_array(outputs[i].type)) {
+         deref = nir_build_deref_array(
+            &b, deref, nir_iand_imm(&b, nir_f2u32(&b, value), 1));
+      }
+      const unsigned comps = glsl_get_vector_elements(deref->type);
+      nir_store_deref(&b, deref,
+                      nir_replicate(&b, nir_fadd_imm(&b, value, i + 1), comps),
+                      BITFIELD_MASK(comps));
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+/* The software variant of the last vertex stage records how many components it
+ * writes of each output, for the geometry shaders that the driver adds after it
+ * (issue #3770). */
+static void
+test_output_components(enum agx_chip chip)
+{
+   static const uint8_t expected[] = {4, 3, 3, 1, 3, 3};
+   static const mesa_shader_stage stages[] = {MESA_SHADER_VERTEX,
+                                              MESA_SHADER_TESS_EVAL};
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
+      struct fixture f;
+      fixture_init(&f, chip);
+
+      /* The runtime preprocesses every shader before it compiles it. That
+       * also removes the run-time index into the output array. */
+      nir_shader *nir = build_sized_outputs(stages[i]);
+      hk_device_shader_ops.preprocess_nir(&f.pdev->vk, nir,
+                                          &vk_robustness_disabled);
+
+      struct vk_shader_compile_info info = {
+         .stage = stages[i],
+         .next_stage_mask =
+            VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+         .nir = nir,
+         .robustness = &vk_robustness_disabled,
+      };
+      struct vk_shader *out = NULL;
+      VkResult res = hk_device_shader_ops.compile(&f.dev->vk, 1, &info, NULL,
+                                                  &f.dev->vk.enabled_features,
+                                                  &f.dev->vk.alloc, &out);
+      CHECK(res == VK_SUCCESS && out);
+
+      struct hk_api_shader *shader =
+         container_of(out, struct hk_api_shader, vk);
+      struct hk_api_shader *loaded = round_trip_shader(&f, shader);
+      const struct hk_api_shader *both[] = {shader, loaded};
+      for (unsigned j = 0; j < ARRAY_SIZE(both); ++j) {
+         const struct hk_shader *sw = &both[j]->variants[HK_VS_VARIANT_SW];
+         const uint8_t *comps = sw->info.output_components;
+         CHECK(sw->compiled && comps[VARYING_SLOT_POS] == 4);
+         for (unsigned var = 0; var < 32; ++var) {
+            const unsigned slot = VARYING_SLOT_VAR0 + var;
+            const unsigned want =
+               var < ARRAY_SIZE(expected) ? expected[var] : 0;
+            if (comps[slot] != want) {
+               fprintf(stderr, "chip %u stage %u copy %u output %u: %u\n", chip,
+                       stages[i], j, var, comps[slot]);
+            }
+            CHECK(comps[slot] == want);
+            CHECK(!!(sw->b.info.outputs & BITFIELD64_BIT(slot)) == (want != 0));
+         }
+      }
+      vk_shader_destroy(&f.dev->vk, &loaded->vk, &f.dev->vk.alloc);
+      vk_shader_destroy(&f.dev->vk, out, &f.dev->vk.alloc);
+      fixture_fini(&f);
+   }
+}
+
 static void
 test_e2e_compile_and_bind(enum agx_chip chip)
 {
@@ -1521,6 +1628,17 @@ test_generated_gs_keys(void)
    out->offset = 4;
    CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
    CHECK(memcmp(first, next, n));
+   out->offset = 0;
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(!memcmp(first, next, n));
+
+   /* The size of any output makes another shader (issue #3770). */
+   for (unsigned slot = 0; slot < NUM_TOTAL_VARYING_SLOTS; ++slot) {
+      gs->output_components[slot] = 3;
+      CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+      CHECK(memcmp(first, next, n));
+      gs->output_components[slot] = 0;
+   }
    free(next);
    free(first);
    free(gs);
@@ -1648,6 +1766,8 @@ main(void)
    const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G14G};
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
       test_e2e_compile_and_bind(chips[i]);
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
+      test_output_components(chips[i]);
 
 #ifdef ENABLE_SHADER_CACHE
    test_generated_gs_keys();
