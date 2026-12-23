@@ -8794,23 +8794,6 @@ TEST(NativeForms, AGX3HalfImmediateMultiplyReachesPacker)
          }
       }
    }
-
-   /* Also verify explicit AGX_ISA_ENCODING_AGX3D materializes the pure half
-    * immediate multiply before reaching the G18G encoder. */
-   {
-      void *mem = ralloc_context(NULL);
-      agx_builder *b = agx_test_builder(mem);
-      agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3D;
-      key.dev.chip = AGX_CHIP_G18G;
-      b->shader->key = &key;
-      agx_instr *mul = agx_imad_to(b, agx_register(4, AGX_SIZE_16),
-                                   agx_register(2, AGX_SIZE_16),
-                                   agx_immediate(7), agx_zero(), 0);
-      agx_materialize_agx3_alu_constants(b->shader);
-      EXPECT_EQ(mul->src[1].type, AGX_INDEX_NORMAL);
-      ralloc_free(mem);
-   }
 }
 
 TEST(NativeForms, HalfMultiplyMaterializationPreservesOtherDomains)

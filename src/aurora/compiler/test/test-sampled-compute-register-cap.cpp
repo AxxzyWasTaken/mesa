@@ -52,7 +52,6 @@ TEST(SampledComputeRegisterCap, DerivedFromFileAndOccupancy)
    /* AGX3D also has static TPS and a 252-half file; launches without
     * optional_spills keep the cap off. */
    EXPECT_EQ(cap_for(AGX_ISA_ENCODING_AGX3C, true), 160u);
-   EXPECT_EQ(cap_for(AGX_ISA_ENCODING_AGX3D), 160u);
 
    /* No register file, no cap. */
    EXPECT_EQ(cap_for(AGX_ISA_ENCODING_UNKNOWN), 0u);
@@ -61,7 +60,6 @@ TEST(SampledComputeRegisterCap, DerivedFromFileAndOccupancy)
    EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3C), 144u);
    EXPECT_EQ(agx_occupancy_for_register_count(144).max_threads, 704u);
    EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3C, true), 144u);
-   EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3D), 144u);
    EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX2), 0u);
    EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3B), 0u);
    EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_UNKNOWN), 0u);

@@ -274,22 +274,19 @@ TEST(G17PMod3RA, NonG17PAndPreambleGating)
 {
    /* Verify mod-3 tie-breaking, loop_phi_targets, and rmw_web stay strictly
     * gated on the AGX3B/AGX3C encodings and non-preamble shaders: disabled on
-    * AGX3D (G18G), on AGX2 (G13G), and on G17P/M5
-    * preambles. Use the same k/pad0/pad1/m loop that AGX3B and M5 resolve to 0
-    * conflicts and confirm it stays untouched (k=r1, m=r4) when gated off. */
-   for (unsigned mode = 0; mode < 4; ++mode) {
+    * AGX2 (G13G) and on G17P/M5 preambles. Use the same k/pad0/pad1/m loop
+    * that AGX3B and M5 resolve to 0 conflicts and confirm it stays untouched
+    * (k=r1, m=r4) when gated off. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
       nir_builder nb = make_compute_shader("g17p-mod3-gating");
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
       struct agx_shader_info out = {};
       if (mode == 0) {
-         key.dev.chip = AGX_CHIP_G18G;
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3D;
-      } else if (mode == 1) {
          key.dev.chip = AGX_CHIP_G13G;
          key.dev.encoding = AGX_ISA_ENCODING_AGX2;
-      } else if (mode == 2) {
+      } else if (mode == 1) {
          key.dev.chip = AGX_CHIP_G17P;
          key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
          b->shader->is_preamble = true;
@@ -353,8 +350,9 @@ TEST(G17PMod3RA, NonG17PAndPreambleGating)
 
 TEST(G17PMod3RA, M5ResolvesMod3Conflicts)
 {
-   /* Verify native AGX3 (G15, G16G) and M5 (G17G, G17S, G17C) resolve the
-    * same co-read loop to zero mod-3 bank conflicts without spilling. */
+   /* Verify native AGX3 (G15, G16G), M5 (G17G, G17S, G17C) and M6 (G18G,
+    * which compiles as AGX3C) resolve the same co-read loop to zero mod-3
+    * bank conflicts without spilling. */
    const enum agx_chip cap_chips[] = {
       AGX_CHIP_G15G,
       AGX_CHIP_G15S,
@@ -363,15 +361,16 @@ TEST(G17PMod3RA, M5ResolvesMod3Conflicts)
       AGX_CHIP_G17G,
       AGX_CHIP_G17S,
       AGX_CHIP_G17C,
+      AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cap_chips); ++i) {
+      SCOPED_TRACE(agx_chip_name(cap_chips[i]));
       nir_builder nb = make_compute_shader("m5-mod3-loop");
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
       struct agx_shader_info out = {};
-      key.dev.chip = cap_chips[i];
-      key.dev.encoding = agx_chip_isa_encoding(cap_chips[i]);
+      agx_device_key_set_target(&key.dev, cap_chips[i]);
       b->shader->key = &key;
       b->shader->out = &out;
       b->shader->nir = nb.shader;

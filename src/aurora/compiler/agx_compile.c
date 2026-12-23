@@ -10418,8 +10418,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * requires an addend. Keep a pure half multiply in the witnessed
        * register domain instead of passing an unencodable immediate to the
        * packer. The low-half product has the same modulo-2^16 value. */
-      if ((agx_isa_is_agx3(ctx->key->dev.encoding) ||
-           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3D) &&
+      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_IMAD && I->nr_dests == 1 && I->nr_srcs == 3 &&
           I->dest[0].size == AGX_SIZE_16 && I->shift == 0 && !I->saturate &&
           agx_channels(I->dest[0]) == 1 &&

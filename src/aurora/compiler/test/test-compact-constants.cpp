@@ -557,13 +557,11 @@ TEST_F(CompactConstants, PromoteConstantsRejectsNarrowSlotFor64BitRead)
 
 TEST_F(CompactConstants, Agx3WideOnlyFloatOpsKeepWordConstant)
 {
-   for (enum agx_isa_encoding enc :
-        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C,
-         AGX_ISA_ENCODING_AGX3D}) {
-      SCOPED_TRACE(enc);
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
       agx_builder *b = agx_test_builder(mem_ctx);
       agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
-      key->dev.encoding = enc;
+      agx_device_key_set_target(&key->dev, chip);
       b->shader->key = key;
 
       agx_index x32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
