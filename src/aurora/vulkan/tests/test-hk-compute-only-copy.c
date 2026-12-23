@@ -1409,6 +1409,10 @@ test_zero_init_compressed_transition(enum agx_chip chip)
       uint16_t all_src = 0, all_dst = 0;
       brl_sync_image_barrier_kinds(&all, hk_sync_image_class(cmd), &all_src,
                                    &all_dst);
+      /* With what later barriers can chain from. HK_SYNC_COMPUTE stands for
+       * HK_SYNC_CHAIN_COMPUTE. */
+      assert(all_dst & HK_SYNC_COMPUTE);
+      all_dst |= HK_SYNC_CHAIN_INPUT | HK_SYNC_CHAIN_GEOM;
       bar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
       assert(brl_discard_init_prepare(cmd, &dep, 0, &dst_kinds));
       assert(dst_kinds == all_dst);

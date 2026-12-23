@@ -65,6 +65,10 @@ enum stage {
    COMPUTE,
    COPY,
    ALL,
+   /* Not in the exhaustive pairs of barriers, which stop at ALL. */
+   GRAPHICS,
+   /* Only in cases of their own: builds are HK_SYNC_COMPUTE as well. */
+   BUILD_COPY,
    NR_STAGES
 };
 static const struct {
@@ -85,8 +89,46 @@ static const struct {
    [COMPUTE] = {"COMPUTE", S(COMPUTE_SHADER), A(SHADER_WRITE), A(SHADER_READ)},
    [COPY] = {"COPY", S(COPY), A(TRANSFER_WRITE), A(TRANSFER_READ)},
    [ALL] = {"ALL", S(ALL_COMMANDS), A(MEMORY_WRITE), A(MEMORY_READ)},
+   [GRAPHICS] = {"ALL_GRAPHICS", S(ALL_GRAPHICS), A(MEMORY_WRITE),
+                 A(MEMORY_READ)},
+   [BUILD_COPY] = {"BUILD|COPY",
+                   VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                      S(COPY),
+                   A(MEMORY_WRITE), A(MEMORY_READ)},
 #undef S
 #undef A
+};
+
+/* The stages of a barrier's first scope with the logically earlier ones, and of
+ * its second scope with the logically later ones (Vulkan 1.3, 7.1.2). Two
+ * barriers form a chain if they share a stage of the second scope of one and
+ * the first scope of the other. */
+enum {
+   LINK_INDIRECT = 1 << 0,
+   LINK_VERTEX = 1 << 1,
+   LINK_FRAGMENT = 1 << 2,
+   LINK_COLOR = 1 << 3,
+   LINK_COMPUTE = 1 << 4,
+   LINK_COPY = 1 << 5,
+   LINK_BUILD = 1 << 6,
+   LINK_TO_VERTEX = LINK_INDIRECT | LINK_VERTEX,
+   LINK_TO_FRAGMENT = LINK_TO_VERTEX | LINK_FRAGMENT,
+   LINK_GRAPHICS = LINK_TO_FRAGMENT | LINK_COLOR,
+   LINK_ALL = LINK_GRAPHICS | LINK_COMPUTE | LINK_COPY | LINK_BUILD,
+};
+static const struct {
+   uint8_t first, second;
+} links[] = {
+   [FRAGMENT] = {LINK_TO_FRAGMENT, LINK_FRAGMENT | LINK_COLOR},
+   [COLOR] = {LINK_GRAPHICS, LINK_COLOR},
+   [VERTEX] = {LINK_TO_VERTEX, LINK_GRAPHICS & ~LINK_INDIRECT},
+   [VERTEX_FRAGMENT] = {LINK_TO_FRAGMENT, LINK_GRAPHICS & ~LINK_INDIRECT},
+   [COMPUTE] = {LINK_INDIRECT | LINK_COMPUTE, LINK_COMPUTE},
+   [COPY] = {LINK_COPY, LINK_COPY},
+   [ALL] = {LINK_ALL, LINK_ALL},
+   /* Draw indirect is the first stage of a dispatch as well. */
+   [GRAPHICS] = {LINK_GRAPHICS, LINK_GRAPHICS | LINK_COMPUTE},
+   [BUILD_COPY] = {LINK_BUILD | LINK_COPY, LINK_BUILD | LINK_COPY},
 };
 
 /* The render before the run draws to the first image, those in the run to the
@@ -623,11 +665,12 @@ print_program(const struct program *p)
           p->later_samples ? " sampling render" : "");
 }
 
-/* Whether barriers make what work `from` wrote visible to the vertex shaders
- * of render `to`, which only read one image. The last barrier of the chain has
- * to name that image or all memory. */
+/* Whether a chain of barriers orders the vertex shaders of render `to` after
+ * work `from`. If they only read `image` (0: any), the last barrier has to name
+ * that image or all memory to make what the work wrote visible to them. */
 static bool
-image_visible(const struct program *p, unsigned from, unsigned to)
+vertex_follows(const struct program *p, unsigned from, unsigned to,
+               uint8_t image)
 {
    struct {
       unsigned work;
@@ -655,28 +698,25 @@ image_visible(const struct program *p, unsigned from, unsigned to)
 #undef BARRIER
    assert(n <= ARRAY_SIZE(steps));
 
-   const uint8_t image = to == RENDER_AFTER ? 2 : 1;
-   const uint16_t kind =
-      from == COPY_BEFORE ? HK_SYNC_XFER
+   const uint8_t stages =
+      from == COPY_BEFORE ? LINK_COPY
       : from == DISPATCH_BEFORE ||
             (from >= MEMBER_DISPATCH && from < MEMBER_DISPATCH + MAX_MEMBERS)
-         ? HK_SYNC_COMPUTE
-         : HK_SYNC_GFX;
-   uint16_t after = from < MEMBER ? kind : 0;
+         ? LINK_COMPUTE
+         : LINK_GRAPHICS;
+   uint8_t after = from < MEMBER ? stages : 0;
    for (unsigned i = 0; i < n; ++i) {
       if (steps[i].work == 1 + to)
          return false;
       if (steps[i].work == 1 + from)
-         after = kind;
+         after = stages;
       const struct barrier *b = &steps[i].barrier;
-      if (!b->set || !(hk_sync_kinds_src(scopes[b->src].stages) & after))
+      if (!b->set || !(links[b->src].first & after))
          continue;
-      const uint16_t kinds = hk_sync_kinds_dst(scopes[b->dst].stages);
-      if ((kinds & HK_SYNC_GFX) && (!b->image || b->image == image))
+      after |= links[b->dst].second;
+      if ((links[b->dst].second & LINK_VERTEX) &&
+          (!image || !b->image || b->image == image))
          return true;
-      after |= kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER);
-      if (kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG))
-         after |= HK_SYNC_GFX;
    }
    return false;
 }
@@ -709,7 +749,7 @@ lost_waits(const struct program *p, const struct result *unpacked,
          if (half && (member ? p->m[w - MEMBER].known
                              : w == RENDER_AFTER && p->later_known)) {
             u_foreach_bit(o, need & ~packed->waits[w][half]) {
-               if (!image_visible(p, o, w)) {
+               if (!vertex_follows(p, o, w, member ? 1 : 2)) {
                   need &= ~BITFIELD_BIT(o);
                   ++*other_image;
                }
@@ -722,6 +762,19 @@ lost_waits(const struct program *p, const struct result *unpacked,
          u_foreach_bit(o, need & merged) {
             if (!writes || !ordered(p, o - MEMBER, w - MEMBER))
                need &= ~BITFIELD_BIT(o);
+         }
+         /* On its own, a vertex half that waits for another member also comes
+          * after what that member waits for. Where one render need not order
+          * the two, it only has to if barriers lead from there to the vertex
+          * shaders. */
+         if (half) {
+            uint16_t through = 0;
+            u_foreach_bit(o, unpacked->waits[w][half] & merged & ~need)
+               through |= unpacked->waits[o][0];
+            u_foreach_bit(o, need & through & ~packed->waits[w][half]) {
+               if (!vertex_follows(p, o, w, 0))
+                  need &= ~BITFIELD_BIT(o);
+            }
          }
          const uint16_t missing = need & ~packed->waits[w][half];
          if (!missing)
@@ -1090,6 +1143,98 @@ test_dispatches(struct hk_device *dev)
      t.packed == t.programs && !t.lost);
 }
 
+/* ALL_GRAPHICS includes draw indirect, the first stage of a dispatch, so a
+ * barrier to it chains to a later one from the compute shader. No kind of work
+ * stands for that link (HK_SYNC_CHAIN_COMPUTE). */
+static void
+test_all_graphics(struct hk_device *dev)
+{
+   struct program p = {.count = 2};
+   p.m[0].tail[0] = (struct barrier)B(COPY, GRAPHICS);
+   p.m[1].tail[0] = (struct barrier)B(COMPUTE, COPY);
+   struct tally t = {0};
+   check(dev, &p, &t);
+   T("a chain through ALL_GRAPHICS to compute leaves the renders one",
+     t.packed == t.programs);
+   T("which keeps every wait", !t.lost);
+   /* The copy before the run is the last work in front of the later one. */
+   p.copy_first = false;
+   T("and a later copy waits for the copy before the run",
+     run(dev, &p, true).waits[COPY_AFTER][0] & BITFIELD_BIT(COPY_BEFORE));
+
+   /* The first link comes before the run, which has to keep that the second one
+    * starts at the compute shader. */
+   p = (struct program){.count = 2, .before = B(COPY, GRAPHICS)};
+   p.m[0].tail[0] = (struct barrier)B(COMPUTE, COPY);
+   t = (struct tally){0};
+   check(dev, &p, &t);
+   T("the same chain from before the run leaves them one",
+     t.packed == t.programs && !t.lost);
+   p.copy_first = false;
+   T("and the later copy waits as well",
+     run(dev, &p, true).waits[COPY_AFTER][0] & BITFIELD_BIT(COPY_BEFORE));
+
+   /* The second member's dispatch would move in front of the first link. */
+   p = (struct program){.count = 2};
+   p.m[0].tail[0] = (struct barrier)B(COPY, GRAPHICS);
+   p.m[1].first = (struct barrier)B(COMPUTE, COMPUTE);
+   p.m[1].dispatch = true;
+   t = (struct tally){0};
+   check(dev, &p, &t);
+   T("a dispatch behind such a chain does not move before it",
+     !t.packed && !t.lost);
+
+   /* Its barrier names copies, and as a build is compute work also what copies
+    * wait for. But only the compute shader goes on to the render before the
+    * run. */
+   p = (struct program){.count = 2, .before = B(FRAGMENT, GRAPHICS)};
+   p.m[0].tail[0] = (struct barrier)B(COMPUTE, COPY);
+   p.m[1].first = (struct barrier)B(BUILD_COPY, COMPUTE);
+   p.m[1].dispatch = true;
+   t = (struct tally){0};
+   const struct result r = check(dev, &p, &t);
+   T("nor does one that names the work of a chain and not its stage",
+     !t.packed && !t.lost);
+   T("which waits for the start of the chain",
+     r.waits[MEMBER_DISPATCH + 1][0] & BITFIELD_BIT(RENDER_BEFORE));
+}
+
+/* What the vertex half of the second render waits for through chains. */
+static void
+test_vertex_chains(struct hk_device *dev)
+{
+   /* The memory that the render before the run wrote, through compute. */
+   struct program p = {.count = 2};
+   p.m[0].tail[0] = (struct barrier)B(FRAGMENT, COMPUTE);
+   p.m[1].head[0] = (struct barrier)B(COMPUTE, ALL);
+   struct tally t = {0};
+   struct result r = check(dev, &p, &t);
+   T("a chain through compute to a vertex half leaves the renders one",
+     t.packed == t.programs && !t.lost);
+   T("and that half waits for the memory written before the run",
+     r.waits[MEMBER + 1][1] & BITFIELD_BIT(RENDER_BEFORE));
+
+   /* The first render waits for the dispatch before the run, in its vertex
+    * stage or at its attachments. Only from the former does a barrier from the
+    * vertex stage go on. */
+   for (unsigned chain = 0; chain < 2; ++chain) {
+      p = (struct program){.count = 2};
+      p.m[0].head[0] = (struct barrier)B(ALL, COLOR);
+      if (chain)
+         p.m[0].head[0].dst = VERTEX_FRAGMENT;
+      p.m[1].head[0] = (struct barrier){true, VERTEX, VERTEX_FRAGMENT, 1};
+      p.m[1].samples = true;
+      t = (struct tally){0};
+      r = check(dev, &p, &t);
+      T(chain ? "so does a chain through it"
+              : "barriers without a chain in the vertex stage leave them one",
+        t.packed == t.programs && !t.lost);
+      T(chain ? "which holds the vertex half of the second"
+              : "and do not hold the vertex half of the second",
+        !(r.waits[MEMBER + 1][1] & BITFIELD_BIT(DISPATCH_BEFORE)) == !chain);
+   }
+}
+
 /* The packed render takes over a timestamp between its members, which waits
  * like work of every class. */
 static void
@@ -1187,11 +1332,11 @@ rnd(unsigned n)
 
 /* A barrier in half of the places or fewer, so that runs form. */
 static struct barrier
-random_barrier(unsigned sparse, bool image)
+random_barrier(unsigned sparse, bool image, unsigned nr_stages)
 {
    if (rnd(2 * sparse))
       return (struct barrier){0};
-   const enum stage src = rnd(NR_STAGES), dst = rnd(NR_STAGES);
+   const enum stage src = rnd(nr_stages), dst = rnd(nr_stages);
    struct barrier b = B(src, dst);
    if (image && rnd(4)) {
       b.image = 1 + rnd(2);
@@ -1201,48 +1346,50 @@ random_barrier(unsigned sparse, bool image)
 }
 
 static struct program
-random_program(bool images)
+random_program(bool images, unsigned nr_stages)
 {
    struct program p = {.count = 2 + (rnd(4) != 0)};
    const unsigned sparse = 1 + rnd(3);
-   p.before = random_barrier(sparse, images);
+   p.before = random_barrier(sparse, images, nr_stages);
    for (unsigned i = 0; i < p.count; ++i) {
       struct member *m = &p.m[i];
       m->dispatch = !rnd(4);
       if (m->dispatch)
-         m->first = random_barrier(sparse, images);
-      m->head[0] = random_barrier(sparse, images);
-      m->head[1] = random_barrier(2 * sparse, images);
+         m->first = random_barrier(sparse, images, nr_stages);
+      m->head[0] = random_barrier(sparse, images, nr_stages);
+      m->head[1] = random_barrier(2 * sparse, images, nr_stages);
       m->writes = !rnd(4);
       m->samples = images && !rnd(3);
       m->known = m->samples && rnd(2);
-      m->tail[0] = random_barrier(sparse, images);
-      m->tail[1] = random_barrier(2 * sparse, images);
+      m->tail[0] = random_barrier(sparse, images, nr_stages);
+      m->tail[1] = random_barrier(2 * sparse, images, nr_stages);
       if (i + 1 < p.count && !rnd(4)) {
-         m->bridge = random_barrier(1, images);
+         m->bridge = random_barrier(1, images, nr_stages);
          m->stamp = rnd(2);
          m->stamp_first = rnd(2);
-         m->stage = rnd(NR_STAGES);
+         m->stage = rnd(nr_stages);
       }
    }
-   p.later = random_barrier(1, images);
+   p.later = random_barrier(1, images, nr_stages);
    p.later_samples = images && rnd(2);
    p.later_known = p.later_samples && rnd(2);
    return p;
 }
 
 static void
-test_random(struct hk_device *dev, unsigned count, bool images)
+test_random(struct hk_device *dev, unsigned count, bool images,
+            unsigned nr_stages)
 {
    struct tally t[MAX_MEMBERS + 1] = {0};
    for (unsigned i = 0; i < count; ++i) {
-      struct program p = random_program(images);
+      struct program p = random_program(images, nr_stages);
       check(dev, &p, &t[p.count]);
    }
    for (unsigned n = 2; n <= MAX_MEMBERS; ++n) {
-      printf("random programs of %u members%s: %u, %u in one render, %u lose a "
-             "wait, %u drop one for another image\n",
-             n, images ? " with image barriers" : "", t[n].programs,
+      printf("random programs of %u members%s%s: %u, %u in one render, %u lose "
+             "a wait, %u drop one for another image\n",
+             n, images ? " with image barriers" : "",
+             nr_stages > GRAPHICS ? " and ALL_GRAPHICS" : "", t[n].programs,
              t[n].packed, t[n].lost, t[n].other_image);
       T("packing random programs loses no wait", !t[n].lost);
       T("and forms runs of all of their renders", t[n].packed);
@@ -1283,11 +1430,15 @@ main(int argc, char **argv)
       test_three_members(dev);
       test_one_command_buffer(dev);
       test_dispatches(dev);
+      test_all_graphics(dev);
+      test_vertex_chains(dev);
       test_timestamp(dev);
       test_pairs(dev, 2, true);
       test_pairs(dev, 3, true);
-      test_random(dev, 20000, false);
-      test_random(dev, 20000, true);
+      test_random(dev, 20000, false, GRAPHICS);
+      test_random(dev, 20000, true, GRAPHICS);
+      test_random(dev, 20000, false, GRAPHICS + 1);
+      test_random(dev, 20000, true, GRAPHICS + 1);
    }
    free(arena);
    free(dev);

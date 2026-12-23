@@ -714,6 +714,40 @@ test_merging(enum scope scope)
            hk_sync_tails_chain(&tails, inside, barriers));
       }
    }
+
+   /* Builds are compute work, so a barrier from them and copies names all the
+    * work that COMPUTE -> COPY made copies wait for. But only the compute shader
+    * goes on to what ALL_GRAPHICS waits for since before the first member. */
+   for (unsigned shader = 0; shader < 2 && scope == MEMORY; ++shader) {
+      struct hk_cmd_buffer *a = new_cmd(dev), *b = new_cmd(dev);
+      barrier(a, scope, COMPUTE, COPIES);
+      finish(a);
+      const VkMemoryBarrier2 from_copies = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask =
+            VK_PIPELINE_STAGE_2_COPY_BIT |
+            (shader ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                    : VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+      };
+      const VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &from_copies,
+      };
+      hk_sync_pipeline_barrier_info(b, &info, true);
+      struct hk_cs *dispatch = record(b, DISPATCH, 0);
+      finish(b);
+      const uint16_t inside[] = {HK_SYNC_GFX, 0};
+      struct hk_sync_tails tails = {0};
+      hk_sync_note_tails(&tails, a);
+      T(shader ? "a dispatch that names the stage of a chain can move before it"
+               : "one that names its work and not its stage cannot",
+        hk_sync_stream_chains(&tails, inside, dispatch,
+                              BITFIELD_MASK(HK_SYNC_NUM_SQ)) == !shader);
+   }
 }
 
 int

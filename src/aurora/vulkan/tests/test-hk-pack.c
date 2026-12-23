@@ -1049,6 +1049,44 @@ test_full_classes(void)
      cs->sync.dep[HK_SYNC_VDM].prior & HK_SYNC_GFX);
 }
 
+/* A member's COMPUTE -> graphics tail chains through the packet as it does
+ * through separate command buffers: the fragment half of a later render waits
+ * for the render behind the member before it, the vertex half only if that
+ * render wrote memory. */
+static void
+test_vertex_half_tail(bool exact)
+{
+   for (unsigned i = 0; i < 4; ++i) {
+      const bool writes = i & 1, packed = i & 2;
+      struct hk_cmd_buffer *c[4];
+      for (unsigned m = 0; m < ARRAY_SIZE(c); ++m) {
+         c[m] = new_cmd();
+         c[m]->vk.base.device = &dev_with(AGX_CHIP_G16G, 0)->vk;
+      }
+      struct hk_cs *render = add(c[0], false);
+      if (writes)
+         hk_sync_note_memory_write(c[0], render);
+      add_plain(c[1], 1);
+      hk_sync_barrier(c[1], HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      add_plain(c[2], 1);
+      hk_sync_barrier(c[2], HK_SYNC_COMPUTE, HK_SYNC_GFX);
+      struct hk_cs *draw = add(c[3], false);
+
+      struct hk_cs *cs;
+      struct hk_cmd_buffer *folded[] = {c[0], pack(c + 1, 2, &cs), c[3]};
+      T(packed ? "a render after a packet resolves"
+               : "a render after separate members resolves",
+        packed ? resolve(new_queue(exact), folded, 3)
+               : resolve(new_queue(exact), c, 4));
+      T("a chain through members orders the fragment half",
+        draw->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+      T("a chain through members orders the vertex half after memory writes",
+        draw->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              (writes ? 1 : DRM_ASAHI_BARRIER_NONE) &&
+           draw->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+   }
+}
+
 /* M5: where memory has no second address, a command buffer recorded as
  * {dispatch, COMPUTE -> COMPUTE barrier} ends with the application's strong
  * flush without memory scope. Those streams are members too (the packet's
@@ -1217,6 +1255,27 @@ test_folds(void)
      cs->sync.dep[HK_SYNC_VDM].prior & HK_SYNC_GFX);
 }
 
+/* A barrier for all memory between two sets of stages. */
+static void
+stage_barrier(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
+              VkPipelineStageFlags2 dst)
+{
+   const VkMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = src,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = dst,
+      .dstAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   const VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &bar,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &info, false);
+}
+
 /* A dependency chain between members, or from before the packet, as between
  * separate command buffers (hk_sync_chain_kinds()). */
 static void
@@ -1252,6 +1311,39 @@ test_chains(void)
    hk_pack_fold_empty_member(packet, cs, bridge, &preceding);
    T("a chain through a barrier-only member keeps the wait for the packet",
      packet->sync.req[gfx][HK_SYNC_CDM].cut == cs);
+
+   /* Copy work, then COPY -> first at the end of its member and second -> COPY
+    * in the next: later copies follow the packet if the two form a chain. */
+   const VkPipelineStageFlags2 shaders =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 first, second;
+      bool chain;
+   } links[] = {
+      {"members chain through draw indirect",
+       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, true},
+      {"members chain from vertex input to the vertex shader",
+       VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, true},
+      {"members do not chain from the shaders to index input", shaders,
+       VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(links); ++i) {
+      struct hk_cmd_buffer *run[2] = {new_cmd(), new_cmd()};
+      run[0]->sync.kind_override = HK_SYNC_XFER;
+      add_plain(run[0], 1);
+      run[0]->sync.kind_override = 0;
+      stage_barrier(run[0], VK_PIPELINE_STAGE_2_COPY_BIT, links[i].first);
+      stage_barrier(run[1], links[i].second, VK_PIPELINE_STAGE_2_COPY_BIT);
+      add_plain(run[1], 1);
+      packet = pack(run, 2, &cs);
+      T(links[i].name, (packet->sync.req[__builtin_ctz(HK_SYNC_XFER)]
+                                        [HK_SYNC_CDM].cut == cs) ==
+                          links[i].chain);
+   }
 
    /* On AGX3 the vertex half of later graphics follows only the renders of a
     * chain that wrote memory. */
@@ -3367,6 +3459,8 @@ main(int argc, char **argv)
    test_forget(true);
    test_forget_history();
    test_full_classes();
+   test_vertex_half_tail(true);
+   test_vertex_half_tail(false);
    test_random();
    test_history();
    test_compute_pair_stream_safety();
