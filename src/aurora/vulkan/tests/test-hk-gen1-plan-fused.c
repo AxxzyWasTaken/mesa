@@ -1342,6 +1342,7 @@ struct retained {
    const struct tree *tree;
    const struct hk_agx3_retained_state *state;
    const struct hk_agx3_retained_job *records;
+   const uint32_t *level_counts; /* inner jobs of the first HK_AGX3_REFIT_LEVELS */
    uint64_t gpu;
    uint32_t *node; /* plan index by retained id */
 };
@@ -1393,6 +1394,7 @@ save_jobs(struct context *ctx, const struct tree *tree,
    saved->tree = tree;
    saved->state = state;
    saved->records = records;
+   saved->level_counts = table;
    saved->node = malloc(jobs * sizeof(*saved->node));
    bool *placed = calloc(jobs, sizeof(*placed)), *listed = calloc(jobs, sizeof(*listed));
    assert(saved->node && placed && listed);
@@ -1478,16 +1480,17 @@ run_update(struct context *ctx, const struct retained *saved,
 {
    const struct hk_agx3_retained_state *state = saved->state;
    const uint32_t jobs = state->job_count;
-   uint64_t refit_gpu, counters_gpu, bounds_gpu, status_gpu, dispatch_gpu;
+   uint64_t refit_gpu, counters_gpu, bounds_gpu, status_gpu, grids_gpu;
    struct hk_agx3_refit_state *refit = alloc_arena(ctx, sizeof(*refit), 8, &refit_gpu);
    uint32_t *counters = alloc_arena(ctx, jobs * sizeof(*counters), 4, &counters_gpu);
    struct vk_aabb *bounds = alloc_arena(ctx, jobs * sizeof(*bounds), 8, &bounds_gpu);
    uint32_t *status = alloc_arena(ctx, (jobs + 1) * sizeof(*status), 4, &status_gpu);
-   uint32_t *dispatch =
-      alloc_arena(ctx, HK_AGX3_REFIT_LEVELS * 12, 8, &dispatch_gpu);
+   uint32_t (*grids)[HK_AGX3_REFIT_GRID_BYTES / 4] =
+      alloc_arena(ctx, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids), 8, &grids_gpu);
    memset(counters, 0xa5, jobs * sizeof(*counters));
    memset(bounds, 0xff, jobs * sizeof(*bounds)); /* NaN */
    memset(status, 0xff, (jobs + 1) * sizeof(*status));
+   memset(grids, 0xa5, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids));
 
    struct hk_agx3_refit_args args = {
       .retained = saved->gpu, .header = plan->header, .refit = refit_gpu,
@@ -1495,13 +1498,31 @@ run_update(struct context *ctx, const struct retained *saved,
       .output_bvh = plan->output_bvh, .root_offset = plan->root_offset,
       .leaf_bound = plan->leaf_bound, .node_bound = plan->node_bound,
       .phase = HK_AGX3_REFIT_PREPARE, .geometry_type = plan->geometry_type,
-      .status = status_gpu, .levels = top ? 0 : dispatch_gpu, .level = levels,
+      .status = status_gpu, .grids = top ? 0 : grids_gpu, .level = levels,
    };
    run_refit(ctx, ctx->refit, &args, sizeof(args), 1);
    const bool deeper = state->deepest_level >= levels;
    assert(refit->job_count == jobs && refit->retained == saved->gpu);
-   assert(refit->propagate[0] ==
-          (deeper ? DIV_ROUND_UP(state->leaf_jobs, HK_AGX3_REFIT_GROUP_SIZE) : 0));
+   assert(refit->dispatch[0] ==
+          DIV_ROUND_UP(state->leaf_jobs, HK_AGX3_NODE_JOBS_PER_GROUP));
+   /* The launch geometries of every indirect pass: the command processor
+    * fetches all of them, so those that launch nothing are written too. */
+   for (uint32_t g = 0; !top && g < HK_AGX3_REFIT_GRID_COUNT; ++g) {
+      const uint32_t local_x = g == HK_AGX3_REFIT_GRID_ENCODE
+                                  ? HK_AGX3_REFIT_ENCODE_GROUP_SIZE
+                                  : HK_AGX3_REFIT_GROUP_SIZE;
+      uint32_t groups = 0;
+      if (g == HK_AGX3_REFIT_GRID_ENCODE)
+         groups = refit->dispatch[0];
+      else if (g == HK_AGX3_REFIT_GRID_PROPAGATE)
+         groups = deeper ? DIV_ROUND_UP(state->leaf_jobs, local_x) : 0;
+      else if (g - HK_AGX3_REFIT_GRID_LEVEL < levels)
+         groups = DIV_ROUND_UP(saved->level_counts[g - HK_AGX3_REFIT_GRID_LEVEL],
+                               local_x / 8);
+      const uint32_t want[] = {groups * local_x, 1, 1, local_x, 1, 1};
+      static_assert(sizeof(want) == sizeof(*grids), "Six words a geometry");
+      assert(memcmp(grids[g], want, sizeof(want)) == 0);
+   }
 
    for (uint32_t id = 0; id < state->leaf_jobs; ++id)
       bounds[saved->records[id].position] = *node_bounds(saved->tree, saved->node[id]);
@@ -1522,7 +1543,7 @@ run_update(struct context *ctx, const struct retained *saved,
       if (deeper) {
          args.phase = HK_AGX3_REFIT_PROPAGATE;
          run_refit(ctx, ctx->refit_propagate, &args, sizeof(args),
-                   refit->propagate[0]);
+                   grids[HK_AGX3_REFIT_GRID_PROPAGATE][0] / HK_AGX3_REFIT_GROUP_SIZE);
       }
       /* Propagation stops at the levels that follow one by one. */
       for (uint32_t id = state->leaf_jobs; id < jobs; ++id)
@@ -1530,7 +1551,8 @@ run_update(struct context *ctx, const struct retained *saved,
                 (retained_level(&saved->records[id]) >= levels));
       args.phase = HK_AGX3_REFIT_INNER;
       for (args.level = levels; args.level-- > 0;) {
-         const uint32_t groups = dispatch[args.level * 3];
+         const uint32_t groups = grids[HK_AGX3_REFIT_GRID_LEVEL + args.level][0] /
+                                 HK_AGX3_REFIT_GROUP_SIZE;
          if (groups)
             run_refit(ctx, ctx->refit_inner, &args, sizeof(args), groups);
       }

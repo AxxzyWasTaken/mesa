@@ -7,6 +7,9 @@
  * is live only over nodes that were written, and bounds that do not fit still
  * leave a header, one that nothing enters and that an update can bring back.
  *
+ * The launch geometries that a large Gen1 update prepares for itself are checked
+ * here too: the command processor consumes them unseen, stale ones as well.
+ *
  * Every row is checked before the test fails, so its output lists all of the
  * rows that a change breaks.
  */
@@ -21,6 +24,7 @@
 #include <string.h>
 
 #include "bvh/hk_build_interface.h"
+#include "hk_agx3_as_layout.h"
 #include "libagx/agx3c_as_metadata.h"
 #include "libagx/gen1_as_metadata.h"
 #include "util/macros.h"
@@ -53,6 +57,9 @@ static const uint32_t gen1_instances_spv[] = {
 static const uint32_t gen1_envelope_spv[] = {
 #include "bvh/hk_agx3_gen1_envelope.spv.h"
 };
+static const uint32_t gen1_refit_spv[] = {
+#include "bvh/hk_agx3_refit.spv.h"
+};
 static const uint32_t gen1_refit_encode_spv[] = {
 #include "bvh/hk_agx3_refit_encode.spv.h"
 };
@@ -65,8 +72,8 @@ static const uint32_t gen1_refit_top_spv[] = {
 
 enum pipe {
    M5_NODE, M5_ENVELOPE, M5_REFIT,
-   GEN1_NODE, GEN1_INSTANCES, GEN1_ENVELOPE, GEN1_REFIT_ENCODE, GEN1_REFIT_INNER,
-   GEN1_REFIT_TOP,
+   GEN1_NODE, GEN1_INSTANCES, GEN1_ENVELOPE, GEN1_REFIT, GEN1_REFIT_ENCODE,
+   GEN1_REFIT_INNER, GEN1_REFIT_TOP,
    PIPE_COUNT,
 };
 
@@ -81,6 +88,7 @@ static const struct {
    [GEN1_NODE] = {gen1_node_spv, sizeof(gen1_node_spv), true},
    [GEN1_INSTANCES] = {gen1_instances_spv, sizeof(gen1_instances_spv), true},
    [GEN1_ENVELOPE] = {gen1_envelope_spv, sizeof(gen1_envelope_spv), false},
+   [GEN1_REFIT] = {gen1_refit_spv, sizeof(gen1_refit_spv), true},
    [GEN1_REFIT_ENCODE] = {gen1_refit_encode_spv, sizeof(gen1_refit_encode_spv), true},
    [GEN1_REFIT_INNER] = {gen1_refit_inner_spv, sizeof(gen1_refit_inner_spv), true},
    [GEN1_REFIT_TOP] = {gen1_refit_top_spv, sizeof(gen1_refit_top_spv), true},
@@ -974,6 +982,123 @@ create_gen1_refit(struct context *ctx, uint32_t clusters)
    return as;
 }
 
+/* What prepare leaves for the indirect launches of an update of two leaf jobs
+ * under one inner job, which encodes `levels` levels by level. */
+static void
+test_gen1_refit_grids(struct context *ctx)
+{
+   static const uint32_t levels[] = {0, 1, 4, HK_AGX3_REFIT_LEVELS};
+   for (unsigned t = 0; t < 2 * ARRAY_SIZE(levels); ++t) {
+      const uint32_t level = levels[t / 2];
+      const bool indirect = !(t & 1);
+      ctx->used = 0;
+      struct as as = create_gen1_refit(ctx, 2);
+      struct hk_agx3_refit_state *refit = reserve(ctx, sizeof(*refit));
+      uint32_t *counters = reserve(ctx, 64);
+      uint32_t (*grids)[6] = reserve(ctx, (HK_AGX3_REFIT_GRID_COUNT + 1) * sizeof(*grids));
+      static_assert(sizeof(*grids) == HK_AGX3_REFIT_GRID_BYTES, "six words");
+      memset(grids, 0xff, (HK_AGX3_REFIT_GRID_COUNT + 1) * sizeof(*grids));
+      memset(counters, 0xff, 64);
+      const struct hk_agx3_refit_args prepare = {
+         .metadata = va(ctx, as.metadata), .refit = va(ctx, refit),
+         .counters = va(ctx, counters), .output_bvh = va(ctx, as.image),
+         .grids = indirect ? va(ctx, grids) : 0, .leaf_bound = as.leaf_bound,
+         .node_bound = as.jobs, .phase = HK_AGX3_REFIT_PREPARE,
+         .geometry_type = as.type, .level = level,
+      };
+      begin(ctx);
+      dispatch(ctx, GEN1_REFIT, &prepare, sizeof(prepare), 1);
+      submit(ctx);
+
+      set_scope("Gen1 prepare of %u levels%s", level, indirect ? "" : ", no grids");
+      check(refit->dispatch[0] == 1 && refit->job_count == as.jobs &&
+               refit->retained == va(ctx, as.image) + as.retained_offset &&
+               refit->end_slot == as.end_slot,
+            "refit state is wrong");
+      check(counters[0] == (level ? UINT32_MAX : 0), "arrival counter is %u", counters[0]);
+      for (uint32_t g = 0; g <= HK_AGX3_REFIT_GRID_COUNT; ++g) {
+         uint32_t expect[6];
+         memset(expect, 0xff, sizeof(expect));
+         if (indirect && g < HK_AGX3_REFIT_GRID_COUNT) {
+            /* One workgroup of leaf jobs; propagation only when the inner job
+             * is past the levels, its level's launch only when it is not. */
+            const uint32_t local = g == HK_AGX3_REFIT_GRID_ENCODE
+                                      ? HK_AGX3_REFIT_ENCODE_GROUP_SIZE
+                                      : HK_AGX3_REFIT_GROUP_SIZE;
+            const bool launch = g == HK_AGX3_REFIT_GRID_ENCODE      ? true
+                                : g == HK_AGX3_REFIT_GRID_PROPAGATE ? !level
+                                : g == HK_AGX3_REFIT_GRID_LEVEL     ? level
+                                                                    : false;
+            const uint32_t grid[6] = {launch ? local : 0, 1, 1, local, 1, 1};
+            memcpy(expect, grid, sizeof(expect));
+         }
+         check(!memcmp(grids[g], expect, sizeof(expect)),
+               "grid %u is {%u, %u, %u, %u, %u, %u}", g, grids[g][0], grids[g][1],
+               grids[g][2], grids[g][3], grids[g][4], grids[g][5]);
+      }
+   }
+}
+
+/* A fused update prepares while its leaf pass still runs: prepare may touch
+ * neither the header, nor the leaf ids at the start of the encode scratch, nor
+ * anything else there but its own state. An unfused one prepares while the
+ * direct encoder runs: it may touch its counters and launch geometries too, but
+ * neither the bounds nor the statuses, which are the encoder's. */
+static void
+test_gen1_prepare_writes(struct context *ctx, bool fused)
+{
+   enum { CLUSTERS = 2, HEADER_BYTES = 256 };
+   ctx->used = 0;
+   struct as as = create_gen1_refit(ctx, CLUSTERS);
+   struct hk_agx3_as_layout layout;
+   assert(hk_gen1_as_layout_init(CLUSTERS, &layout));
+   static_assert(sizeof(struct vk_ir_header) <= HEADER_BYTES, "header room");
+   const size_t bytes = HEADER_BYTES + layout.encode_bytes;
+   uint8_t *scratch = reserve(ctx, bytes);
+   uint8_t *expect = malloc(bytes);
+   assert(expect);
+   memset(scratch, 0xa5, bytes);
+   memset(expect, 0xa5, bytes);
+   /* As hk_agx3_fill_refit_args() has it, with the inner job left to
+    * propagation when unfused. */
+   const uint64_t encode = va(ctx, scratch) + HEADER_BYTES;
+   const struct hk_agx3_refit_args prepare = {
+      .metadata = va(ctx, as.metadata), .header = va(ctx, scratch),
+      .refit = encode + layout.state, .bounds = encode + layout.jobs,
+      .output_bvh = va(ctx, as.image), .status = encode + layout.node_status,
+      .leaf_bound = as.leaf_bound, .node_bound = as.jobs,
+      .phase = HK_AGX3_REFIT_PREPARE, .geometry_type = as.type,
+      .counters = fused ? 0 : encode + layout.nodes,
+      .grids = fused ? 0 : encode + layout.refit_grids,
+      .level = fused ? HK_AGX3_REFIT_LEVELS : 0,
+   };
+   begin(ctx);
+   dispatch(ctx, GEN1_REFIT, &prepare, sizeof(prepare), 1);
+   submit(ctx);
+
+   set_scope("Gen1 prepare of %s update", fused ? "a fused" : "an unfused");
+   const struct hk_agx3_refit_state state = {
+      .dispatch = {1, 1, 1}, .job_count = as.jobs,
+      .retained = va(ctx, as.image) + as.retained_offset, .end_slot = as.end_slot,
+   };
+   memcpy(expect + HEADER_BYTES + layout.state, &state, sizeof(state));
+   if (!fused) {
+      memset(expect + HEADER_BYTES + layout.nodes, 0, as.jobs * sizeof(uint32_t));
+      /* test_gen1_refit_grids() checks what these hold. */
+      memcpy(expect + HEADER_BYTES + layout.refit_grids,
+             scratch + HEADER_BYTES + layout.refit_grids,
+             HK_AGX3_REFIT_GRID_COUNT * HK_AGX3_REFIT_GRID_BYTES);
+   }
+   for (size_t i = 0; i < bytes; ++i) {
+      if (scratch[i] != expect[i]) {
+         check(false, "byte %zu of the scratch is 0x%02x, not 0x%02x", i,
+               scratch[i], expect[i]);
+         break;
+      }
+   }
+   free(expect);
+}
+
 /* The M5 refit straight from vertices, which writes its envelope last. */
 struct m5_refit {
    struct hk_m5_direct_refit_task *task;
@@ -1137,6 +1262,11 @@ main(void)
       test_wide_tlas(&ctx, family);
       if (ctx.can_encode)
          test_refits(&ctx, family);
+   }
+   if (ctx.can_encode) {
+      test_gen1_refit_grids(&ctx);
+      test_gen1_prepare_writes(&ctx, true);
+      test_gen1_prepare_writes(&ctx, false);
    }
 
    finish(&ctx);

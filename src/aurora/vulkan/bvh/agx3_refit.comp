@@ -6,7 +6,7 @@
  *   image, numbered leaf-first (preserving child order and encoded bytes) with
  *   the top levels of inner jobs indexed by level.
  * - PREPARE: locate/copy retained jobs, clear arrival counters, and emit refit
- *   state, per-level dispatches, and the envelope job.
+ *   state, the launch geometry of every indirect pass, and the envelope job.
  * - PROPAGATE/INNER: encode deep inner nodes bottom-up via device-scope arrival
  *   counters (separate from leaf encoding so arrivals order full-node stores),
  *   then encode top levels 8 lanes per job.
@@ -51,6 +51,19 @@ hk_agx3_refit_args args;
 layout(local_size_x = HK_AGX3_REFIT_GROUP_SIZE) in;
 layout(push_constant) uniform CONSTS { hk_agx3_refit_args args; };
 #endif
+
+/* Write the launch geometry of `groups` workgroups of `local_x` threads. Zero
+ * workgroups launch nothing. */
+void
+store_grid(uint64_t address, uint groups, uint local_x)
+{
+   store32(address, groups * local_x);
+   store32(address + 4ul, 1u);
+   store32(address + 8ul, 1u);
+   store32(address + 12ul, local_x);
+   store32(address + 16ul, 1u);
+   store32(address + 20ul, 1u);
+}
 
 #ifdef HK_AGX3_REFIT_DIRECT_GRID
 shared uint s_subgroup_totals[HK_AGX3_REFIT_TOP_GROUP_SIZE / 32u];
@@ -111,11 +124,8 @@ main()
                         gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
       }
    }
-   if (tid == 0u) {
-      store32(grid.dispatch, running);
-      store32(grid.dispatch + 4ul, 1u);
-      store32(grid.dispatch + 8ul, 1u);
-   }
+   if (tid == 0u)
+      store_grid(grid.grid, running, HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
 }
 #else /* !HK_AGX3_REFIT_DIRECT_GRID */
 
@@ -381,26 +391,30 @@ prepare(uint id, uint stride)
    refit.dispatch[2] = 1u;
    refit.job_count = jobs;
    refit.retained = args.copy != 0u ? args.retained : source;
-   /* Propagation only for inner jobs past the levels. */
-   refit.propagate[0] = saved.deepest_level >= args.level
-      ? (leaves + HK_AGX3_REFIT_GROUP_SIZE - 1u) / HK_AGX3_REFIT_GROUP_SIZE : 0u;
-   refit.propagate[1] = 1u;
-   refit.propagate[2] = 1u;
    refit.end_slot = saved.end_slot;
+   refit.padding = 0u;
    DEREF(REF(hk_agx3_refit_state)(args.refit)) = refit;
-   /* Workgroups of HK_AGX3_REFIT_GROUP_SIZE / 8 jobs for each level the
-    * update encodes by level, all from this thread: a small structure runs
-    * fewer threads than there are levels, and a level left unwritten would
-    * dispatch whatever the scratch held. */
-   if (args.levels != 0ul) {
+   /* The command processor fetches these as they are, so this one thread
+    * writes them all, empty ones included: a small structure runs fewer
+    * threads than there are levels, and a grid left unwritten would launch
+    * whatever the scratch held. */
+   if (args.grids != 0ul) {
+      store_grid(args.grids + uint64_t(HK_AGX3_REFIT_GRID_ENCODE * HK_AGX3_REFIT_GRID_BYTES),
+                 refit.dispatch[0], HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
+      /* One thread per leaf job, and only for inner jobs past the levels. */
+      uint propagate = saved.deepest_level >= args.level
+         ? (leaves + HK_AGX3_REFIT_GROUP_SIZE - 1u) / HK_AGX3_REFIT_GROUP_SIZE : 0u;
+      store_grid(args.grids + uint64_t(HK_AGX3_REFIT_GRID_PROPAGATE * HK_AGX3_REFIT_GRID_BYTES),
+                 propagate, HK_AGX3_REFIT_GROUP_SIZE);
+      /* Workgroups of HK_AGX3_REFIT_GROUP_SIZE / 8 jobs for each level the
+       * update encodes by level. */
       uint64_t table = level_table(source, jobs);
       const uint per_group = HK_AGX3_REFIT_GROUP_SIZE / 8u;
-      for (uint l = 0; l < args.level && l < HK_AGX3_REFIT_LEVELS; ++l) {
-         uint count = min(DEREF(INDEX(uint32_t, table, l)), jobs);
-         uint64_t dispatch = args.levels + uint64_t(l) * 12ul;
-         store32(dispatch, (count + per_group - 1u) / per_group);
-         store32(dispatch + 4ul, 1u);
-         store32(dispatch + 8ul, 1u);
+      for (uint l = 0; l < HK_AGX3_REFIT_LEVELS; ++l) {
+         uint count = l < args.level ? min(DEREF(INDEX(uint32_t, table, l)), jobs) : 0u;
+         store_grid(args.grids +
+                       uint64_t((HK_AGX3_REFIT_GRID_LEVEL + l) * HK_AGX3_REFIT_GRID_BYTES),
+                    (count + per_group - 1u) / per_group, HK_AGX3_REFIT_GROUP_SIZE);
       }
    }
 
