@@ -66,8 +66,13 @@ static const struct test {
    /* Follows a pass that only has the depth image. From G15 on the driver
     * merges the two: the clear of the color goes into its stream. */
    bool follows;
-   /* A buffer marker in the pass, and a first stream without draws. */
+   /* A buffer marker or a timestamp in the pass, and a first stream without
+    * draws. */
    bool marker;
+   bool timestamp;
+   /* Resumes a suspended pass. In the same command buffer the driver goes on in
+    * the stream of the suspended pass. */
+   enum { NOT_RESUMED, SAME_BUFFER, NEXT_BUFFER } resumes;
 } tests[] = {
    {"depth not stored", C | Z, Z, C},
    {"stencil not stored", C | S, S, C},
@@ -96,6 +101,10 @@ static const struct test {
    {"color stored, second pass", C | Z, C, C | Z, .follows = true},
    {"depth not stored, marker", C | Z, Z, C, .marker = true},
    {"nothing stored, marker", C | ZS, C | ZS, 0, .marker = true},
+   {"depth not stored, timestamp", C | Z, Z, C, .timestamp = true},
+   {"nothing stored, timestamp", C | ZS, C | ZS, 0, .timestamp = true},
+   {"nothing stored, resumed", C | ZS, C | ZS, 0, .resumes = SAME_BUFFER},
+   {"nothing stored, next buffer", C | ZS, C | ZS, 0, .resumes = NEXT_BUFFER},
 };
 
 struct target {
@@ -175,6 +184,26 @@ create_marker_buffer(void)
          VK_SUCCESS);
 }
 
+static VkQueryPool query_pool;
+
+static VkCommandBuffer
+begin_command_buffer(VkCommandPool pool)
+{
+   const VkCommandBufferAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer cb;
+   CHECK(PROC(AllocateCommandBuffers)(device, &alloc, &cb) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
+   return cb;
+}
+
 /* Whether a stream is still part of the command buffer. */
 static bool
 recorded(struct hk_cmd_buffer *cmd, const struct hk_cs *stream)
@@ -230,7 +259,7 @@ check_pass(VkCommandPool pool, const struct test *t,
    const VkRenderingAttachmentInfo color_att = attachment(t, color.view, C);
    const VkRenderingAttachmentInfo z_att = attachment(t, zs.view, Z);
    const VkRenderingAttachmentInfo s_att = attachment(t, zs.view, S);
-   const VkRenderingInfo info = {
+   VkRenderingInfo info = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .renderArea = t->part ? (VkRect2D){{40, 24}, {SIZE / 2, SIZE / 2}}
                             : (VkRect2D){{0, 0}, {SIZE, SIZE}},
@@ -241,19 +270,8 @@ check_pass(VkCommandPool pool, const struct test *t,
       .pStencilAttachment = t->attached & S ? &s_att : NULL,
    };
 
-   const VkCommandBufferAllocateInfo alloc = {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-      .commandPool = pool,
-      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-      .commandBufferCount = 1,
-   };
-   VkCommandBuffer cb;
-   CHECK(PROC(AllocateCommandBuffers)(device, &alloc, &cb) == VK_SUCCESS);
-   const VkCommandBufferBeginInfo begin = {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-   };
-   CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   VkCommandBuffer cb = begin_command_buffer(pool), previous = VK_NULL_HANDLE;
+   struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
 
    struct hk_cs *before = NULL;
    if (t->follows) {
@@ -263,9 +281,24 @@ check_pass(VkCommandPool pool, const struct test *t,
       before = draw(cmd, t);
       PROC(CmdEndRendering)(cb);
    }
+   if (t->resumes) {
+      info.flags = VK_RENDERING_SUSPENDING_BIT;
+      PROC(CmdBeginRendering)(cb, &info);
+      before = draw(cmd, t);
+      PROC(CmdEndRendering)(cb);
+      info.flags = VK_RENDERING_RESUMING_BIT;
+   }
+   if (t->resumes == NEXT_BUFFER) {
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      previous = cb;
+      cb = begin_command_buffer(pool);
+      cmd = hk_cmd_buffer_from_handle(cb);
+   }
 
    PROC(CmdBeginRendering)(cb, &info);
-   struct hk_cs *first = cmd->current_cs.gfx, *last = first;
+   /* A resumed pass only opens a stream when it draws. */
+   CHECK(!cmd->current_cs.gfx == (t->resumes == NEXT_BUFFER));
+   struct hk_cs *first = hk_cmd_buffer_get_cs(cmd, false), *last = first;
    CHECK(first);
    /* If tiles without geometry can't load a wide color, it stays in memory. */
    if (t->wide && !(t->cleared & C) && samples > 1 &&
@@ -274,13 +307,19 @@ check_pass(VkCommandPool pool, const struct test *t,
       CHECK(agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer));
    const bool merged = first == before;
    CHECK(merged || !t->follows || samples > 1 || !agx_chip_agx3_path(chip));
+   CHECK(!t->resumes || merged == (t->resumes == SAME_BUFFER));
    const bool in_one_piece = first->cr.process_empty_tiles;
    if (t->marker) {
       PROC(CmdWriteBufferMarker2AMD)(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
                                      marker_buffer, 0, 1);
       CHECK(cmd->sync.in_pass_marker_cs && cmd->current_cs.gfx == first);
    }
-   if (!t->marker || streams == 1)
+   if (t->timestamp) {
+      PROC(CmdWriteTimestamp2)(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               query_pool, 0);
+      CHECK(first->timestamp.end.handle && cmd->current_cs.gfx == first);
+   }
+   if (!(t->marker || t->timestamp) || streams == 1)
       CHECK(draw(cmd, t) == first);
    bool dropped = false;
    for (unsigned i = 1; i < streams; ++i) {
@@ -310,14 +349,17 @@ check_pass(VkCommandPool pool, const struct test *t,
    }
 
    /* What the clear needs: a tile without geometry has to be written if the
-    * pass stores the attachment, or if a later stream loads it again. */
-   const VkImageAspectFlags cleared = t->part ? 0 : t->cleared;
+    * pass stores the attachment, or if a later stream loads it again. A
+    * suspended pass stores everything, and the one that resumes it only clears
+    * if it goes on in the same stream. */
+   const VkImageAspectFlags cleared =
+      t->part || (t->resumes && !merged) ? 0 : t->cleared;
+   const VkImageAspectFlags stored = t->resumes ? t->attached : t->stored;
    const bool drawn_clear = t->wide && (t->cleared & C) && samples > 1 &&
                             agx_chip_uncovered_tile_ms_defect(chip);
-   const bool stores_clear =
-      cleared & t->stored & ~(drawn_clear ? C : 0);
+   const bool stores_clear = cleared & stored & ~(drawn_clear ? C : 0);
    const bool keeps_clear =
-      streams > 1 && !drawn_clear && (cleared & ~t->stored & ~t->untouched);
+      streams > 1 && !drawn_clear && (cleared & ~stored & ~t->untouched);
    const bool empty = first->cr.process_empty_tiles;
    /* AGX2 also asks for them where a draw clears what the pass stores. */
    const bool ok =
@@ -326,7 +368,8 @@ check_pass(VkCommandPool pool, const struct test *t,
          (stores_clear || (t->part && (t->cleared & t->stored) &&
                            !agx_chip_agx3_path(chip))) &&
       empty == (in_one_piece || keeps_clear) &&
-      (last == first || !last->cr.process_empty_tiles);
+      (last == first || !last->cr.process_empty_tiles) &&
+      (!t->resumes || before->cr.process_empty_tiles);
    printf("%s %ux %-36s %u streams%s%s, first one: empty tiles %s%s\n",
           agx_chip_name(chip), samples, t->name, streams,
           closed ? ", closed" : "", merged ? ", merged" : "",
@@ -336,6 +379,8 @@ check_pass(VkCommandPool pool, const struct test *t,
 
    CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   if (previous)
+      PROC(FreeCommandBuffers)(device, pool, 1, &previous);
    destroy_target(&color);
    destroy_target(&zs);
 }
@@ -395,6 +440,13 @@ main(void)
          VK_SUCCESS);
 
    create_marker_buffer();
+   const VkQueryPoolCreateInfo query_info = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP,
+      .queryCount = 1,
+   };
+   CHECK(PROC(CreateQueryPool)(device, &query_info, NULL, &query_pool) ==
+         VK_SUCCESS);
 
    for (unsigned samples = 1; samples <= 4; samples *= 4) {
       for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
@@ -407,6 +459,7 @@ main(void)
    }
 
    context = "teardown";
+   PROC(DestroyQueryPool)(device, query_pool, NULL);
    PROC(DestroyBuffer)(device, marker_buffer, NULL);
    PROC(FreeMemory)(device, marker_memory, NULL);
    PROC(DestroyCommandPool)(device, pool, NULL);
