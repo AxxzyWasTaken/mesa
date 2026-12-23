@@ -11238,6 +11238,37 @@ hk_rast_prim(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* Tell hk_nir_passthrough_gs_conservative() how large half a pixel is. That
+ * depends on the viewport, which a stage before it that writes gl_ViewportIndex
+ * selects. `outputs` are those of that stage. Drawing to a viewport that is not
+ * set is undefined, so its size does not matter. */
+static bool
+hk_set_conservative_half_px(struct hk_cmd_buffer *cmd, uint64_t outputs,
+                            struct poly_geometry_params *params)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   float half[HK_MAX_VIEWPORTS][2] = {0};
+   for (unsigned i = 0; i < MIN2(dyn->vp.viewport_count, HK_MAX_VIEWPORTS);
+        ++i) {
+      const VkViewport *vp = &dyn->vp.viewports[i];
+      half[i][0] = hk_conservative_ndc_half_px(vp->width);
+      half[i][1] = hk_conservative_ndc_half_px(vp->height);
+   }
+
+   params->conservative_ndc_half_x = half[0][0];
+   params->conservative_ndc_half_y = half[0][1];
+   if (!(outputs & VARYING_BIT_VIEWPORT))
+      return true;
+
+   params->conservative_ndc_half = hk_pool_upload(cmd, half, sizeof(half), 8);
+   if (!params->conservative_ndc_half) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+   return true;
+}
+
 static uint64_t
 hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
@@ -11261,17 +11292,11 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    poly_geometry_params_init(&params, mode, wg_size);
 
    params.flat_outputs = fs->info.fs.interp.flat;
-   {
-      const struct vk_dynamic_graphics_state *dyn =
-         &cmd->vk.dynamic_graphics_state;
-      if (dyn->rs.conservative_mode ==
-             VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT &&
-          dyn->vp.viewport_count > 0) {
-         const VkViewport *vp = &dyn->vp.viewports[0];
-         params.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
-         params.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
-      }
-   }
+   if (cmd->vk.dynamic_graphics_state.rs.conservative_mode ==
+          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT &&
+       !hk_set_conservative_half_px(
+          cmd, hk_bound_sw_vs_before_gs(gfx)->b.info.outputs, &params))
+      return 0;
 
    if (gfx->xfb_enabled) {
       for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
@@ -12109,8 +12134,6 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_shader *cons_count = hk_count_gs_variant(cons_gs);
    struct poly_gs_info *cons_gsi = &cons_count->info.gs;
    struct hk_shader *fs = hk_bound_fs(cmd);
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
    const uint32_t wg_size[3] = {64, 1, 1};
    const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
 
@@ -12143,11 +12166,8 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct poly_geometry_params gp_cpu;
    poly_geometry_params_init(&gp_cpu, mode2, wg_size);
    gp_cpu.flat_outputs = fs->info.fs.interp.flat;
-   if (dyn->vp.viewport_count > 0) {
-      const VkViewport *vp = &dyn->vp.viewports[0];
-      gp_cpu.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
-      gp_cpu.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
-   }
+   if (!hk_set_conservative_half_px(cmd, vp_cpu.outputs, &gp_cpu))
+      return (struct agx_draw){0};
    for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
       gp_cpu.xfb_offs_ptrs[i] = AGX_ZERO_PAGE_ADDRESS;
       gp_cpu.xfb_base_original[i] = AGX_ZERO_PAGE_ADDRESS;
@@ -25000,12 +25020,30 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    }
 
    nir_def *gp = nir_load_geometry_param_buffer_poly(b);
-   nir_def *half_px = nir_load_global(
-      b, 2, 32,
-      nir_iadd_imm(b, gp,
-                   offsetof(struct poly_geometry_params,
-                            conservative_ndc_half_x)),
-      .align_mul = 4);
+   nir_def *half_px_addr = nir_iadd_imm(
+      b, gp, offsetof(struct poly_geometry_params, conservative_ndc_half_x));
+   if (inputs & VARYING_BIT_VIEWPORT) {
+      /* The triangle goes to the viewport of its provoking vertex, as
+       * hk_conservative_emit_vertex() writes it. Its pixels are not those of
+       * the first viewport. */
+      nir_def *vertex =
+         nir_bcsel(b, nir_i2b(b, nir_load_provoking_last(b)),
+                   nir_imm_int(b, 2 * step), nir_imm_int(b, 0));
+      nir_def *viewport = nir_umin_imm(
+         b,
+         hk_conservative_load_input(b, key, VARYING_SLOT_VIEWPORT, vertex),
+         HK_MAX_VIEWPORTS - 1);
+      nir_def *table = nir_load_global(
+         b, 1, 64,
+         nir_iadd_imm(
+            b, gp,
+            offsetof(struct poly_geometry_params, conservative_ndc_half)),
+         .align_mul = 8);
+      half_px_addr = nir_iadd(
+         b, table,
+         nir_u2u64(b, nir_imul_imm(b, viewport, 2 * sizeof(float))));
+   }
+   nir_def *half_px = nir_load_global(b, 2, 32, half_px_addr, .align_mul = 4);
    nir_def *hx = nir_channel(b, half_px, 0);
    nir_def *hy = nir_channel(b, half_px, 1);
    nir_def *flat_outputs = nir_load_global(
@@ -25633,6 +25671,63 @@ hk_added_gs_words(const struct poly_passthrough_gs_key *key, uint64_t outputs,
    return words;
 }
 
+/* The words that the hardware vertex program of an added geometry shader has
+ * beside its outputs. Line stipple has a vec2 of its own
+ * (AGX_LINE_STIPPLE_SLOT), and the fragment shader tests one word for each cull
+ * distance (agx_nir_lower_cull_distance_vs()). Dilation leaves no lines and
+ * does the test itself. */
+static unsigned
+hk_added_gs_driver_words(const struct poly_passthrough_gs_key *key,
+                         bool conservative, bool line_stipple)
+{
+   if (conservative)
+      return 0;
+   return key->cull_distance_array_size + (line_stipple ? 2 : 0);
+}
+
+/* Set the size of each output that a geometry shader added by the driver passes
+ * on from `last`, the software variant of the stage before it.
+ *
+ * A user output counts as a vec4 whatever its size, so that most draws share a
+ * few shaders. But 32 vec3 would take 128 words then, more than the hardware
+ * interpolates, instead of 96. If those of the last added shader do not fit,
+ * pass on only the components that are written (issue #3770). `outputs` and
+ * `per_vertex` are as for hk_added_gs_words(), and `extra` the words that the
+ * shader needs beside them. */
+static void
+hk_added_gs_set_components(struct poly_passthrough_gs_key *key,
+                           const struct hk_shader *last, uint64_t outputs,
+                           uint64_t per_vertex, unsigned extra)
+{
+   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; ++i) {
+      unsigned num_comps = 0;
+      switch (i) {
+      case VARYING_SLOT_TESS_LEVEL_OUTER:
+      case VARYING_SLOT_TESS_LEVEL_INNER:
+      case VARYING_SLOT_BOUNDING_BOX1:
+         num_comps = 4;
+         break;
+      default:
+         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
+         break;
+      }
+      key->output_components[i] = num_comps ?: 4;
+
+      /* We don't care about VS varying types in AGX, just set everything to
+       * uint32 to improve cache hits. */
+      key->output_types[i] = nir_type_uint32;
+   }
+
+   if (hk_added_gs_words(key, outputs, per_vertex) + extra <=
+       HK_MAX_INTERPOLATED_WORDS)
+      return;
+
+   /* An output without a store left is undefined, but can still be read. */
+   const uint8_t *written = last->info.output_components;
+   u_foreach_bit64(slot, key->outputs & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32))
+      key->output_components[slot] = MAX2(written[slot], 1);
+}
+
 /* Let the first geometry shader that the driver adds pass gl_PrimitiveID on if
  * the fragment shader reads it: the index of the patch, which the last stage
  * writes after tessellation (poly_nir_write_tes_patch_id()), or that of the
@@ -25677,21 +25772,8 @@ hk_conservative_gs_after(struct hk_cmd_buffer *cmd, struct hk_api_shader *gs,
              ? 2
              : 0),
    };
-   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-      unsigned num_comps = 0;
-      switch (i) {
-      case VARYING_SLOT_TESS_LEVEL_OUTER:
-      case VARYING_SLOT_TESS_LEVEL_INNER:
-      case VARYING_SLOT_BOUNDING_BOX1:
-         num_comps = 4;
-         break;
-      default:
-         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-         break;
-      }
-      key->output_components[i] = num_comps ?: 4;
-      key->output_types[i] = nir_type_uint32;
-   }
+   hk_added_gs_set_components(key, rast_sw, key->outputs, per_vertex,
+                              !!(key->outputs & VARYING_BIT_PRIMITIVE_ID));
 
    VkResult result;
    struct hk_api_shader *cons = hk_meta_shader(
@@ -25825,32 +25907,16 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    if (!xfb_outputs)
       key->outputs &= ~per_vertex_only;
 
-   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-      unsigned num_comps = 0;
-      switch (i) {
-         case VARYING_SLOT_TESS_LEVEL_OUTER:
-         case VARYING_SLOT_TESS_LEVEL_INNER:
-         case VARYING_SLOT_BOUNDING_BOX1:
-            num_comps = 4;
-            break;
-         default:
-            num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-            break;
-      }
-      key->output_components[i] = num_comps ?: 4;
-
-      /* We don't care about VS varying types in AGX, just set everything to
-       * uint32 to improve cache hits. */
-      key->output_types[i] = nir_type_uint32;
-   }
-
-   /* The chained stage does not pass on what is read per vertex only. Line
-    * stipple has a vec2 of its own (AGX_LINE_STIPPLE_SLOT). */
-   const uint64_t chained_outputs = key->outputs & ~per_vertex_only;
-   const unsigned words = hk_added_gs_words(
-      key, capture_first ? chained_outputs : key->outputs, per_vertex);
+   /* The chained stage does not pass on what is read per vertex only. */
+   const uint64_t passed_outputs =
+      capture_first ? key->outputs & ~per_vertex_only : key->outputs;
+   const unsigned driver_words =
+      hk_added_gs_driver_words(key, conservative, line_stipple);
+   hk_added_gs_set_components(key, last_sw, passed_outputs, per_vertex,
+                              driver_words + hk_fs_reads_primitive_id(gfx));
    hk_added_gs_set_primitive_id(
-      gfx, key, words + (line_stipple && !conservative ? 2 : 0));
+      gfx, key,
+      hk_added_gs_words(key, passed_outputs, per_vertex) + driver_words);
 
    if (xfb_outputs) {
       typed_memcpy(key->xfb_stride, last_sw->info.xfb_stride,
@@ -25944,28 +26010,18 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
              ? 2
              : 0),
    };
-   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-      unsigned num_comps = 0;
-      switch (i) {
-      case VARYING_SLOT_TESS_LEVEL_OUTER:
-      case VARYING_SLOT_TESS_LEVEL_INNER:
-      case VARYING_SLOT_BOUNDING_BOX1:
-         num_comps = 4;
-         break;
-      default:
-         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-         break;
-      }
-      key->output_components[i] = num_comps ?: 4;
-      key->output_types[i] = nir_type_uint32;
-   }
+   const bool line_stipple = !conservative && hk_line_stipple_active(cmd);
+   hk_added_gs_set_components(
+      key, mesh_sw, key->outputs, per_vertex,
+      hk_added_gs_driver_words(key, conservative, line_stipple) +
+         !!(key->outputs & VARYING_BIT_PRIMITIVE_ID));
 
    VkResult result;
    struct hk_api_shader *cons_gs =
       hk_meta_shader(dev,
-                     conservative                  ? HK_META_GS_CONSERVATIVE
-                     : hk_line_stipple_active(cmd) ? HK_META_GS_LINE_STIPPLE
-                                                   : HK_META_GS_NATIVE,
+                     conservative   ? HK_META_GS_CONSERVATIVE
+                     : line_stipple ? HK_META_GS_LINE_STIPPLE
+                                    : HK_META_GS_NATIVE,
                      key, &result);
    if (!cons_gs) {
       vk_command_buffer_set_error(&cmd->vk, result);
@@ -30720,16 +30776,11 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    memcpy(vp2.cpu, &vp_cpu, sizeof(vp_cpu));
 
    struct hk_shader *fs = hk_bound_fs(cmd);
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
    struct poly_geometry_params gp_cpu;
    poly_geometry_params_init(&gp_cpu, sw_prim, wg_size);
    gp_cpu.flat_outputs = fs->info.fs.interp.flat;
-   if (dyn->vp.viewport_count > 0) {
-      const VkViewport *vp = &dyn->vp.viewports[0];
-      gp_cpu.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
-      gp_cpu.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
-   }
+   if (!hk_set_conservative_half_px(cmd, vp_cpu.outputs, &gp_cpu))
+      return;
    for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
       gp_cpu.xfb_offs_ptrs[i] = AGX_ZERO_PAGE_ADDRESS;
       gp_cpu.xfb_base_original[i] = AGX_ZERO_PAGE_ADDRESS;

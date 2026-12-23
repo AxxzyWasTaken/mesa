@@ -291,6 +291,12 @@ struct hk_shader_info {
    struct hk_mesh_info mesh;
    struct agx_unlinked_uvs_layout uvs;
 
+   /* The components that a software vertex stage writes of each output slot,
+    * up to the last one, or 0. Such a stage is the compute variant of a vertex,
+    * evaluation, geometry or mesh shader, whose outputs a geometry shader that
+    * the driver adds passes on (hk_added_gs_set_components()). */
+   uint8_t output_components[VARYING_SLOT_MAX];
+
    /* Transform feedback buffer strides */
    uint8_t xfb_stride[MAX_XFB_BUFFERS];
 

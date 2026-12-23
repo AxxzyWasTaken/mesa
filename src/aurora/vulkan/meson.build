@@ -3936,10 +3936,11 @@ if with_tests
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap'])
   foreach chip : ['g13g', 'g16g', 'g17p', 'full_g15g', 'full_g16g',
-                  'full_g17p', 'full_g17g', 'full_g18g',
+                  'full_g17p', 'full_g17g', 'full_g18g', 'narrow_g15g',
+                  'narrow_g16g', 'narrow_g17p', 'narrow_g17g', 'narrow_g18g',
                   'shared_g13g', 'shared_g17p', 'shared_g17g']
     test('hk_conservative_xfb_' + chip, hk_conservative_xfb_test,
-      args : [chip], timeout : 120, suite : ['asahi'])
+      args : [chip], timeout : 240, suite : ['asahi'])
   endforeach
   hk_tess_primitive_id_test = executable('hk_tess_primitive_id_test',
     files('tests/test-hk-tess-primitive-id.c'),

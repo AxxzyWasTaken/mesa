@@ -800,9 +800,10 @@ capture_meta_shader(struct hk_device *dev, const struct hk_internal_key *input,
    return *out ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
-/* A mesh shader's triangles go through the same geometry shader. */
-static struct clip_shaders
-mesh_shaders(unsigned clips)
+/* Select the geometry shader that dilates the triangles of a mesh shader with
+ * these outputs, of which user output i has comps[i] components. */
+static void
+select_mesh_gs(uint64_t outputs, unsigned clips, const uint8_t comps[32])
 {
    static struct hk_physical_device pdev;
    static struct hk_device dev;
@@ -829,22 +830,76 @@ mesh_shaders(unsigned clips)
    mesh_sw->compiled = true;
    mesh_sw->info.mesh.prim = MESA_PRIM_TRIANGLES;
    mesh_sw->info.clip_distance_array_size = clips;
-   mesh_sw->b.info.outputs =
-      VARYING_BIT_POS | clip_slots(clips) | VARYING_BIT_VAR(0);
+   mesh_sw->b.info.outputs = outputs;
+   memcpy(&mesh_sw->info.output_components[VARYING_SLOT_VAR0], comps, 32);
    fs->vk.stage = MESA_SHADER_FRAGMENT;
    cmd.state.gfx.shaders[MESA_SHADER_MESH] = mesh;
    cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs;
 
    hk_handle_conservative_mesh_gs(&cmd);
    CHECK(cmd.state.gfx.conservative_gs);
+   free(fs);
+   free(mesh);
+}
+
+/* A mesh shader's triangles go through the same geometry shader. */
+static struct clip_shaders
+mesh_shaders(unsigned clips)
+{
+   static const uint8_t comps[32] = {4};
+   select_mesh_gs(VARYING_BIT_POS | clip_slots(clips) | VARYING_BIT_VAR(0),
+                  clips, comps);
    CHECK(captured_key.clip_distance_array_size == clips);
 
    struct clip_shaders s = {0};
    s.gs[clips] = conservative_gs(&captured_key);
    s.fs[clips] = clip_distance_fs(clips);
-   free(fs);
-   free(mesh);
    return s;
+}
+
+/* The outputs of a mesh shader are passed on as vec4 too, unless that takes
+ * more words than the hardware interpolates (issue #3770). */
+static void
+test_mesh_output_sizes(void)
+{
+   static const struct {
+      unsigned vec3s, vec4s, clips;
+      uint64_t others;
+      bool padded;
+   } cases[] = {
+      {2, 0, .padded = true},
+      {30, 1, .padded = true},
+      {30, 1, .others = VARYING_BIT_PRIMITIVE_ID},
+      {30, 1, .others = VARYING_BIT_VIEWPORT},
+      {30, 1, .clips = 1},
+      {29, 1, .clips = 4, .padded = true},
+      {29, 1, .clips = 5},
+      {31, 1},
+      {1, 30, .others = VARYING_BIT_VIEWPORT},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const unsigned vars = cases[i].vec3s + cases[i].vec4s;
+      uint8_t comps[32] = {0};
+      memset(comps, 3, cases[i].vec3s);
+      memset(comps + cases[i].vec3s, 4, cases[i].vec4s);
+      /* One that has no store left. */
+      if (i == ARRAY_SIZE(cases) - 1)
+         comps[0] = 0;
+
+      memset(&captured_key, 0, sizeof(captured_key));
+      select_mesh_gs(VARYING_BIT_POS | clip_slots(cases[i].clips) |
+                        BITFIELD64_RANGE(VARYING_SLOT_VAR0, vars) |
+                        cases[i].others,
+                     cases[i].clips, comps);
+      CHECK(captured_key.outputs & VARYING_BIT_VAR(vars - 1));
+      CHECK(captured_key.output_components[VARYING_SLOT_POS] == 4);
+      CHECK(captured_key.output_components[VARYING_SLOT_VIEWPORT] == 1);
+      for (unsigned var = 0; var < vars; ++var) {
+         CHECK(captured_key.output_components[VARYING_SLOT_VAR0 + var] ==
+               (cases[i].padded ? 4 : MAX2(comps[var], 1)));
+      }
+   }
 }
 
 int
@@ -860,6 +915,7 @@ main(void)
       mesh.gs[clips] = one.gs[clips];
       mesh.fs[clips] = one.fs[clips];
    }
+   test_mesh_output_sizes();
    test_cases(&s);
    test_cases(&mesh);
    test_special(&s);

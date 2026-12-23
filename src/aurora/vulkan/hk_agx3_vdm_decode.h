@@ -73,9 +73,10 @@ extern "C" {
  * sampler min/max emulation. 79 / 65 / 60 store what Tier 1 compiles from with
  * a Tier 0 shader. 80 / 66 / 61 say whether an M5 object program replays a task
  * kernel (hk_mesh_info::m5_task_replay). 81 / 67 / 62 add
- * fs.per_vertex_shared. 82 / 68 / 63 add fs.reads_primitive_id. */
-#define HK_AGX3_SHADER_BINARY_VERSION 82u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 68u
+ * fs.per_vertex_shared. 82 / 68 / 63 add fs.reads_primitive_id. 83 / 69 / 64
+ * store the components that a software vertex stage writes of each output. */
+#define HK_AGX3_SHADER_BINARY_VERSION 83u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 69u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
@@ -84,8 +85,9 @@ extern "C" {
  * fs.per_vertex_inputs, Gen4 lazy LOD-bias twin state, variant_flags5
  * lazy sampler minmax state and minmax_set_mask, the first-provoking-fan
  * record, what Tier 1 compiles from, m5_task_replay,
- * fs.per_vertex_shared, and fs.reads_primitive_id. */
-#define HK_AGX2_SHADER_BINARY_VERSION 63u
+ * fs.per_vertex_shared, fs.reads_primitive_id, and the components of each
+ * output of a software vertex stage. */
+#define HK_AGX2_SHADER_BINARY_VERSION 64u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)
