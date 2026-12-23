@@ -2801,7 +2801,7 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
 
       const unsigned range_count = d->uniform_range_count;
       const bool tcache_wanted =
-         !d->cprog_inputs && !d->preshader &&
+         !d->cprog_inputs &&
          d->constant_program.code_size == 0 &&
          range_count >= 1 && range_count <= 2 &&
          (uint32_t)d->uniform_ranges[0].address > 0xffffu &&
