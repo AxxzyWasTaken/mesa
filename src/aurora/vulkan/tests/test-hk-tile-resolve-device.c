@@ -652,9 +652,6 @@ main(void)
    for (unsigned samples = 2; samples <= 4; samples *= 2) {
       for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
          context = tests[i].name;
-         /* HAL300 refuses these passes. */
-         if (tests[i].keep_last && agx_chip_hal300_path(dev->dev.chip))
-            continue;
          const bool in_tile = check_pass(pool, &tests[i], samples);
          narrow += in_tile && tests[i].format == NARROW;
       }
