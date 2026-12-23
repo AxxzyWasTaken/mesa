@@ -43,11 +43,21 @@
    }
 #define OPAQUE .rt[0].colormask = PIPE_MASK_RGBA
 
+enum shader {
+   ONE_COLOR,
+   /* Leaves out every other sample */
+   DISCARD_SAMPLES,
+   /* Reads each sample of the target, as advanced blending does */
+   READ_TARGET,
+   NUM_SHADERS,
+};
+
 static const struct {
    const char *name;
    enum pipe_format color, depth;
    unsigned sample_mask;
    struct pipe_blend_state blend;
+   enum shader shader;
 } states[] = {
    {"plain", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_NONE, ~0, {OPAQUE}},
    {"depth", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_Z32_FLOAT, ~0, {OPAQUE}},
@@ -60,6 +70,10 @@ static const struct {
    {"sample mask", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_NONE, 1, {OPAQUE}},
    {"alpha to coverage", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_NONE, ~0,
     {.alpha_to_coverage = true, OPAQUE}},
+   {"discard per sample", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_NONE, ~0,
+    {OPAQUE}, DISCARD_SAMPLES},
+   {"advanced blend", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_NONE, ~0,
+    {OPAQUE}, READ_TARGET},
 };
 
 static const struct {
@@ -89,18 +103,35 @@ build_vs(void)
 }
 
 static nir_shader *
-build_fs(void)
+build_fs(enum shader shader)
 {
+   static const char *names[] = {"one-color", "discard-samples", "read-target"};
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "one-color");
-   nir_store_output(&b, nir_imm_vec4(&b, 0.25, 0.5, 0.75, 0.5),
-                    nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", names[shader]);
+   nir_def *color = nir_imm_vec4(&b, 0.25, 0.5, 0.75, 0.5);
+   if (shader == DISCARD_SAMPLES) {
+      nir_def *x = nir_f2i32(&b, nir_channel(&b, nir_load_frag_coord(&b), 0));
+      nir_def *sum = nir_iadd(&b, x, nir_load_sample_id(&b));
+      nir_demote_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, sum, 1), 0));
+   } else if (shader == READ_TARGET) {
+      nir_def *target =
+         nir_load_output(&b, 4, 32, nir_imm_int(&b, 0), .base = 0,
+                         .dest_type = nir_type_float32,
+                         .io_semantics = {
+                            .location = FRAG_RESULT_DATA0,
+                            .num_slots = 1,
+                            .fb_fetch_output = true,
+                         });
+      color = nir_fmul(&b, color, target);
+   }
+   nir_store_output(&b, color, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
                     .src_type = nir_type_float32,
                     .io_semantics = {
                        .location = FRAG_RESULT_DATA0,
                        .num_slots = 1,
                     });
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   b.shader->info.fs.uses_sample_shading |= shader != ONE_COLOR;
    return b.shader;
 }
 
@@ -132,8 +163,8 @@ create_target(struct pipe_screen *screen, enum pipe_format format,
 
 /* Whether the draw is in the batch, which is not yet submitted */
 static bool
-draw(struct pipe_context *pctx, unsigned state, enum mesa_prim mode,
-     unsigned samples)
+draw(struct pipe_context *pctx, void *const *fs, unsigned state,
+     enum mesa_prim mode, unsigned samples)
 {
    struct pipe_framebuffer_state fb = {
       .width = SIZE,
@@ -152,6 +183,7 @@ draw(struct pipe_context *pctx, unsigned state, enum mesa_prim mode,
             });
    CHECK(blend && zsa);
    pctx->set_framebuffer_state(pctx, &fb);
+   pctx->bind_fs_state(pctx, fs[states[state].shader]);
    pctx->bind_blend_state(pctx, blend);
    pctx->bind_depth_stencil_alpha_state(pctx, zsa);
    pctx->set_sample_mask(pctx, states[state].sample_mask);
@@ -199,9 +231,13 @@ main(void)
    void *vs = pctx->create_vs_state(
       pctx, &(struct pipe_shader_state){.type = PIPE_SHADER_IR_NIR,
                                         .ir.nir = build_vs()});
-   void *fs = pctx->create_fs_state(
-      pctx, &(struct pipe_shader_state){.type = PIPE_SHADER_IR_NIR,
-                                        .ir.nir = build_fs()});
+   void *fs[NUM_SHADERS];
+   for (unsigned i = 0; i < NUM_SHADERS; ++i) {
+      fs[i] = pctx->create_fs_state(
+         pctx, &(struct pipe_shader_state){.type = PIPE_SHADER_IR_NIR,
+                                           .ir.nir = build_fs(i)});
+      CHECK(fs[i]);
+   }
    void *ve = pctx->create_vertex_elements_state(pctx, 0, NULL);
    void *rs = pctx->create_rasterizer_state(
       pctx, &(struct pipe_rasterizer_state){
@@ -215,9 +251,8 @@ main(void)
                .point_size = 4,
                .line_width = 1,
             });
-   CHECK(vs && fs && ve && rs);
+   CHECK(vs && ve && rs);
    pctx->bind_vs_state(pctx, vs);
-   pctx->bind_fs_state(pctx, fs);
    pctx->bind_vertex_elements_state(pctx, ve);
    pctx->bind_rasterizer_state(pctx, rs);
    pctx->set_viewport_states(pctx, 0, 1,
@@ -230,7 +265,7 @@ main(void)
    for (unsigned samples = 1; samples <= 4; samples *= 2) {
       for (unsigned s = 0; s < ARRAY_SIZE(states); ++s) {
          for (unsigned p = 0; p < ARRAY_SIZE(primitives); ++p) {
-            if (draw(pctx, s, primitives[p].mode, samples))
+            if (draw(pctx, fs, s, primitives[p].mode, samples))
                continue;
             printf("lost: %ux, %s, %s\n", samples, primitives[p].name,
                    states[s].name);
@@ -245,7 +280,8 @@ main(void)
    pctx->bind_vertex_elements_state(pctx, NULL);
    pctx->bind_rasterizer_state(pctx, NULL);
    pctx->delete_vs_state(pctx, vs);
-   pctx->delete_fs_state(pctx, fs);
+   for (unsigned i = 0; i < NUM_SHADERS; ++i)
+      pctx->delete_fs_state(pctx, fs[i]);
    pctx->delete_vertex_elements_state(pctx, ve);
    pctx->delete_rasterizer_state(pctx, rs);
    pctx->destroy(pctx);
