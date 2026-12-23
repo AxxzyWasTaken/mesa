@@ -145,6 +145,24 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Without soft faults, a zero guard page follows the memory of a sparse buffer.
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-sparse-guard',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_sparse_guard_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_MESA_DEBUG=nosoft',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Buffer copies, fills and updates run beside the launch before them unless a
   # barrier or the bytes they share order the two.
   foreach chip : ['g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']

@@ -486,7 +486,10 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       const uint32_t alignment = hk_get_buffer_va_alignment(
          hk_device_physical(dev), buffer->vk.usage, buffer->vk.create_flags);
       assert(alignment >= 16384);
-      uint64_t vma_size_B = align64(buffer->vk.size, alignment);
+
+      /* Only the address has the larger alignment. The zero guard page follows
+       * the range, so it has to end where the memory does. */
+      const uint64_t vma_size_B = align64(buffer->vk.size, AIL_PAGESIZE);
 
       /* A buffer with its own VA replays it for descriptor buffers too. */
       const bool desc_capture_replay =
