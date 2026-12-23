@@ -4463,6 +4463,16 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       perf_debug(cmd, "Dropped loads of covered attachments 0x%x", covered);
       return;
    }
+   /* This pass resolves after it. Without the dropped colours the tile might be
+    * able to resolve the others, but the stream was not set up for that: it
+    * doesn't process empty tiles. Only store the samples. */
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      if (atts[i].resolveMode != VK_RESOLVE_MODE_NONE) {
+         atts[i].resolveMode = VK_RESOLVE_MODE_NONE;
+         atts[i].resolveImageView = VK_NULL_HANDLE;
+         atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      }
+   }
    const struct hk_bg_eot eot_main =
       hk_build_bg_eot(cmd, &info, true, false, incomplete_render_area, NULL);
    const struct hk_bg_eot eot_partial =
