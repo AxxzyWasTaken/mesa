@@ -2413,7 +2413,7 @@ test_g17p_packed_bg_clear_and_reload(void)
    }
 
    /* 6. NEGATIVE TESTS on AGX3B: U8NORM / S8NORM / SRGBA8 reloads MUST stay
-    * on W32 (fltnorm has no f16 source operand on AGX3B), and MSAA reloads
+    * on W32 (their W16 form is only qualified on M5), and MSAA reloads
     * MUST stay W32 / typed. */
    const enum pipe_format norm8_fmts[] = {
       PIPE_FORMAT_R8G8B8A8_UNORM,

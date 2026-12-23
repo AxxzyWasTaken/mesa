@@ -53,7 +53,9 @@ append_src(enum agx_isa_encoding enc, struct agx3_field_kv *ov, unsigned *n,
       break;
    case AGX3_FLTNORM_SRC_REGISTER:
       if (s->is_f16) {
-         if (enc != AGX_ISA_ENCODING_AGX3C || s->value >= 256)
+         /* The AGX3B operand map bounds the register itself (halves 0..191).
+          * G18G (agx3d) has no half-source specimen. */
+         if (enc == AGX_ISA_ENCODING_AGX3D || s->value >= 256)
             return false;
          width = 1; /* 16-bit */
       } else if ((s->value & 1) || s->value >= 256) {

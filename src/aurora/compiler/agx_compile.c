@@ -1076,11 +1076,10 @@ agx_pack_normalized_agx3(agx_builder *b, const agx_index *channels,
    if (nr_channels < 1 || nr_channels > 4)
       return 0;
 
-   /* On AGX3c (excluding G18G's agx3d transcoder), fltnorm natively consumes
-    * 16-bit half-float register sources for 8-bit normalized targets, avoiding
-    * explicit f16->f32 widening before packing. */
+   /* fltnorm natively consumes 16-bit half-float register sources for 8-bit
+    * normalized targets (excluding G18G's agx3d transcoder), avoiding explicit
+    * f16->f32 widening before packing. */
    const bool native_f16_norm8 =
-      b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !agx_is_g18g(&b->shader->key->dev) && norm8;
 
    agx_index pack_sources[4];

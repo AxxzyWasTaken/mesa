@@ -5951,6 +5951,13 @@ agx_ra(agx_context *ctx)
           I->op == AGX_OPCODE_LOG2 && I->src[0].type == AGX_INDEX_NORMAL)
          BITSET_SET(log2_gpr, I->src[0].value);
 
+      /* AGX3B fltnorm names its register sources in halves 0..191 too. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_FLTNORM_AGX3) {
+         agx_foreach_ssa_src(I, s)
+            BITSET_SET(log2_gpr, I->src[s].value);
+      }
+
       /* AGX3B uniform-source unary float ops (agx3b_alu_unary_uniform) encode
        * their destination in halves 0..191; bound dest[0] in RA so shaders with
        * >192 live halves cannot assign dest >= 192 and refuse at pack time. */

@@ -6209,9 +6209,10 @@ agx3_norm_srgb_mode(const agx_instr *I, bool two_lanes, uint8_t *srgb)
 }
 
 /*
- * `fltnorm`: pack two 32-bit floats, clamped and scaled, into the two halves
- * of one 16-bit register, one per channel pair before an 8-bit normalized
- * tile store (agx_pack_normalized_agx3()). A null second source selects the
+ * `fltnorm`: pack two floats, clamped and scaled, into the two halves of one
+ * 16-bit register, one per channel pair before an 8-bit normalized tile store
+ * (agx_pack_normalized_agx3()). Each register lane is a word, or, where
+ * allow_f16 is set, a half for an 8-bit target. A null second source selects the
  * single-lane form for an odd trailing channel. Both sources are marked
  * still live: RA drops kill/discard, so last use is unknown here, and "live"
  * is the conservative hint.
@@ -19648,9 +19649,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                ctx->agx3_colour_link.opaque_pack ?
                   &ctx->agx3_colour_link.packs[g17p_link_packs_seen++] : NULL;
             if (!agx3_emit_fltnorm(emission, enc, I, wait, first,
-                                   enc == AGX_ISA_ENCODING_AGX3C &&
-                                      !ctx->key->dev.emit_agx3d,
-                                   link_desc))
+                                   !ctx->key->dev.emit_agx3d, link_desc))
                AGX3_REFUSE(I);
             ctx->agx3_fltnorm_start |= first;
             continue;

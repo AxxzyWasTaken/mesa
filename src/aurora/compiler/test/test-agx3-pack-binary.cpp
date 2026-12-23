@@ -13141,6 +13141,44 @@ TEST_F(AGX3PackBinary, G17PColourPackingKeepsNativeUniformSources)
       AGX_OPCODE_IADD, 0, 16, AGX_SIZE_32));
 }
 
+/* A half register packs into an 8-bit lane directly, chosen per lane: a half
+ * colour beside a word alpha is one instruction. */
+TEST_F(AGX3PackBinary, G17PColourPackingReadsHalfRegisters)
+{
+   for (unsigned halves = 1; halves < 4; ++halves) {
+      SCOPED_TRACE(halves);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      const auto size = [&](unsigned s) {
+         return halves & (1u << s) ? AGX_SIZE_16 : AGX_SIZE_32;
+      };
+      agx_fltnorm_agx3_to(b, agx_register(0, AGX_SIZE_16),
+         agx_register(halves & 1 ? 5 : 4, size(0)),
+         agx_register(halves & 2 ? 7 : 6, size(1)), AGX_FORMAT_U8NORM);
+      agx_stop(b);
+      struct agx3_fltnorm_desc d = {};
+      d.two_lanes = true;
+      for (unsigned s = 0; s < 2; ++s) {
+         d.src[s].kind = AGX3_FLTNORM_SRC_REGISTER;
+         d.src[s].is_f16 = halves & (1u << s);
+         d.src[s].value = 4 + 2 * s + d.src[s].is_f16;
+      }
+      uint8_t encoded[AGX3_FLTNORM_MAX_LENGTH], len = 0;
+      ASSERT_TRUE(agx3_fltnorm_encode(AGX_ISA_ENCODING_AGX3B, &d, encoded, &len));
+      std::vector<uint8_t> expected(encoded, encoded + len);
+      const uint8_t stop[] = {14, 0, 0, 0};
+      append(expected, stop, sizeof(stop));
+      EXPECT_EQ(pack(b), expected);
+   }
+
+   /* 16-bit targets keep word sources. */
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   agx_fltnorm_agx3_to(b, agx_register(0, AGX_SIZE_16),
+                       agx_register(4, AGX_SIZE_16), agx_null(),
+                       AGX_FORMAT_U16NORM);
+   agx_stop(b);
+   pack(b, false);
+}
+
 /* An 8-bit sRGB attachment is U8NORM storage whose colour lanes the pack and
  * unpack convert: agx_compile.c marks the encoded lanes in the instruction's
  * mask, and the packer selects Apple's modes from it (s_rgba / s_r8 /
@@ -13671,7 +13709,7 @@ TEST_F(AGX3PackBinary, G17PColourFusionUsesCompilerProvenanceAndNativeUniforms)
       }
       EXPECT_EQ(main_bin.size(),4*copies); /* cached inputs remain immutable */
       EXPECT_EQ(epi_bin.size(),54u);
-      for (unsigned mode = 0; mode < 8; ++mode) {
+      for (unsigned mode = 0; mode < 9; ++mode) {
          auto bad_main = main_info;
          auto bad_epi = epi_info;
          switch (mode) {
@@ -13685,6 +13723,7 @@ TEST_F(AGX3PackBinary, G17PColourFusionUsesCompilerProvenanceAndNativeUniforms)
                  bad_epi.packs[0].dest = bad_epi.store_reg;
                  bad_epi.packs[1].dest = bad_epi.store_reg+1; break;
          case 7: bad_main.copy_count = 0; break;
+         case 8: bad_epi.packs[0].src[0].is_f16 = true; break;
          }
          memset(fused,0xa5,sizeof(fused));
          EXPECT_FALSE(agx3_fuse_colour_parts(&bad_main,&bad_epi,fused)) << mode;

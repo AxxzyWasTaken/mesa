@@ -349,33 +349,64 @@ TEST_F(Optimizer, AGX3PreservesImmediateValueOperandsBeforeExtract)
    }
 }
 
-TEST_F(Optimizer, G17PPreservesHalfWidenBeforeFltnorm)
+TEST_F(Optimizer, AGX3FoldsHalfWidenIntoNormalizedPack)
 {
-   agx_builder *actual = agx_test_builder(mem_ctx);
-   agx_builder *expected = agx_test_builder(mem_ctx);
-   struct agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-   actual->shader->key = &key;
-   expected->shader->key = &key;
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
 
-   agx_index lo = agx_temp(actual->shader, AGX_SIZE_32);
-   agx_index hi = agx_temp(actual->shader, AGX_SIZE_32);
-   agx_fmov_to(actual, lo, hx);
-   agx_fmov_to(actual, hi, hy);
-   agx_index packed = agx_temp(actual->shader, AGX_SIZE_16);
-   agx_fltnorm_agx3_to(actual, packed, lo, hi, AGX_FORMAT_U8NORM);
-   agx_unit_test(actual, packed);
+      /* An 8-bit pack reads each half directly, modifiers included, and a
+       * word lane beside it stays a word. A 16-bit pack keeps the widening. */
+      for (enum agx_format format : {AGX_FORMAT_U8NORM, AGX_FORMAT_S8NORM,
+                                     AGX_FORMAT_U16NORM, AGX_FORMAT_S16NORM}) {
+         SCOPED_TRACE(format);
+         const bool folds =
+            format == AGX_FORMAT_U8NORM || format == AGX_FORMAT_S8NORM;
+         agx_builder *actual = agx_test_builder(mem_ctx);
+         agx_builder *expected = agx_test_builder(mem_ctx);
+         for (agx_builder *b : {actual, expected}) {
+            b->shader->key = &key;
+            const auto channel = [&](agx_index half) {
+               /* Allocated on both sides so later values number the same. */
+               agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
+               if (b == expected && folds)
+                  return half;
+               agx_fmov_to(b, wide, half);
+               return wide;
+            };
+            agx_index red = channel(hx);
+            agx_index green = channel(agx_neg(hy));
+            agx_index blue = channel(agx_abs(hz));
+            agx_index rg = agx_temp(b->shader, AGX_SIZE_16);
+            agx_index ba = agx_temp(b->shader, AGX_SIZE_16);
+            rg.channels_m1 = ba.channels_m1 = folds ? 0 : 1;
+            agx_fltnorm_agx3_to(b, rg, red, green, format);
+            agx_fltnorm_agx3_to(b, ba, blue, wz, format);
+            agx_unit_test(b, rg);
+            agx_unit_test(b, ba);
+         }
+         agx_optimize_and_dce(actual->shader);
+         ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      }
 
-   lo = agx_temp(expected->shader, AGX_SIZE_32);
-   hi = agx_temp(expected->shader, AGX_SIZE_32);
-   agx_fmov_to(expected, lo, hx);
-   agx_fmov_to(expected, hi, hy);
-   packed = agx_temp(expected->shader, AGX_SIZE_16);
-   agx_fltnorm_agx3_to(expected, packed, lo, hi, AGX_FORMAT_U8NORM);
-   agx_unit_test(expected, packed);
-
-   agx_optimize_and_dce(actual->shader);
-   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      /* Neither a half uniform nor RGB10A2 has a half form. */
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      for (agx_builder *b : {actual, expected}) {
+         b->shader->key = &key;
+         agx_index uniform = agx_temp(b->shader, AGX_SIZE_32);
+         agx_fmov_to(b, uniform, agx_uniform(8, AGX_SIZE_16));
+         agx_index packed = agx_temp(b->shader, AGX_SIZE_16);
+         agx_fltnorm_agx3_to(b, packed, uniform, wx, AGX_FORMAT_U8NORM);
+         agx_unit_test(b, packed);
+         agx_index half = agx_temp(b->shader, AGX_SIZE_32);
+         agx_fmov_to(b, half, hx);
+         agx_unit_test(b, agx_pack_rgb10a2_agx3(b, half, wx, wy, wz));
+      }
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
 }
 
 TEST_F(Optimizer, G18GPreservesEpilogConversions)
