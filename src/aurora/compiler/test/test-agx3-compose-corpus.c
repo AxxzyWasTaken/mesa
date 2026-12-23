@@ -443,6 +443,22 @@ test_hardening(void)
    return fail;
 }
 
+/* Compare the indexed search with the ordered scan, including aliases
+ * where several forms can encode the same instruction. */
+static bool
+same_decode(const agx3_table *t, const uint8_t *data, unsigned size,
+            enum agx3_mnemonic mnemonic)
+{
+   agx3_table scan = *t;
+   scan.mnemonic_forms = NULL;
+   uint64_t a[AGX3_MAX_FIELDS], b[AGX3_MAX_FIELDS];
+   memset(a, 0xa5, sizeof(a));
+   memset(b, 0xa5, sizeof(b));
+   int32_t ref = agx3_decode(&scan, data, size, mnemonic, a);
+   int32_t got = agx3_decode(t, data, size, mnemonic, b);
+   return got == ref && memcmp(a, b, sizeof(a)) == 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -455,6 +471,14 @@ main(int argc, char **argv)
    for (unsigned table = 0; table < 3; ++table) {
       const agx3_table *t = tables[table];
       const char letter = "bcd"[table];
+
+      const uint8_t bytes[2] = {0};
+      for (unsigned m = 1; m < AGX3_MN_COUNT; ++m) {
+         if (!t->mnemonic_forms[m] && !same_decode(t, bytes, sizeof(bytes), m)) {
+            fprintf(stderr, "FAIL absent mnemonic %u (agx3%c)\n", m, letter);
+            fail++;
+         }
+      }
 
       for (uint32_t i = 0; i < t->num_forms; ++i) {
          const agx3_form *f = &t->forms[i];
@@ -518,9 +542,15 @@ main(int argc, char **argv)
       for (uint16_t k = 0; k < c->nfields; ++k)
          fields[c->field_ids[k]] = c->field_vals[k];
 
-      int32_t form =
-         agx3_form_index(t, agx3_mnemonic_from_name(c->mnemonic), c->ep);
+      const enum agx3_mnemonic mn = agx3_mnemonic_from_name(c->mnemonic);
+      int32_t form = agx3_form_index(t, mn, c->ep);
       uint8_t out[AGX3_MAX_WORDS * 2];
+
+      if (!same_decode(t, c->bytes, c->nbytes, mn) ||
+          !same_decode(t, c->bytes, c->nbytes, AGX3_MN_NONE)) {
+         fprintf(stderr, "FAIL decoder lookup %s case %zu\n", c->mnemonic, i);
+         fail++;
+      }
 
       if (form < 0 || !agx3_compose(t, (uint32_t)form, fields, out) ||
           memcmp(out, c->bytes, c->nbytes) != 0) {
@@ -548,9 +578,15 @@ main(int argc, char **argv)
       for (uint8_t k = 0; k < c->nfields; ++k)
          fields[c->field_ids[k]] = c->field_vals[k];
 
-      int32_t form =
-         agx3_form_index(t, agx3_mnemonic_from_name(c->mnemonic), c->ep);
+      const enum agx3_mnemonic mn = agx3_mnemonic_from_name(c->mnemonic);
+      int32_t form = agx3_form_index(t, mn, c->ep);
       uint8_t out[AGX3_MAX_WORDS * 2];
+
+      if (!same_decode(t, c->bytes, c->nbytes, mn) ||
+          !same_decode(t, c->bytes, c->nbytes, AGX3_MN_NONE)) {
+         fprintf(stderr, "FAIL decoder lookup %s case %zu\n", c->mnemonic, i);
+         fail++;
+      }
 
       if (form < 0 || t->forms[form].size != c->nbytes ||
           !agx3_compose(t, (uint32_t)form, fields, out) ||

@@ -353,21 +353,12 @@ enum agx3_mnemonic agx3_mnemonic_from_name(const char *name)
    return AGX3_MN_NONE;
 }
 
-/* The first form of mnemonic in t, t->num_forms if it has none. */
-static uint32_t first_form(const agx3_table *t, enum agx3_mnemonic mnemonic)
-{
-   if (!t || !t->mnemonic_forms || (unsigned)mnemonic >= AGX3_MN_COUNT ||
-       !t->mnemonic_forms[mnemonic])
-      return t ? t->num_forms : 0;
-   return t->mnemonic_forms[mnemonic] - 1u;
-}
-
 int32_t agx3_form_index(const agx3_table *t, enum agx3_mnemonic mnemonic,
                         uint8_t ep)
 {
    if (!t || !t->forms || !t->mnemonic_forms)
       return -1;
-   for (uint32_t f = first_form(t, mnemonic);
+   for (uint32_t f = agx3_first_form(t, mnemonic);
         f < t->num_forms && t->forms[f].mnemonic == mnemonic; f++)
       if (t->forms[f].ep == ep) return (int32_t)f;
    return -1;
@@ -388,7 +379,7 @@ agx3_compose_apple_order_known(const agx3_table *t,
    if (!t || !fields || !nonzero || !out || !t->forms || !t->mnemonic_forms ||
        !t->apple_order)
       return -1;
-   for (uint32_t i = first_form(t, mnemonic);
+   for (uint32_t i = agx3_first_form(t, mnemonic);
         i < t->num_forms && t->forms[i].mnemonic == mnemonic; i++) {
       const uint32_t form = t->apple_order[i];
       if (agx3_compose_known(t, form, fields, nonzero, out))

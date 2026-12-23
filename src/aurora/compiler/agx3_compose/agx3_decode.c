@@ -328,6 +328,19 @@ agx3_decode(const agx3_table *t, const uint8_t *data, unsigned size,
        (unsigned)mnemonic >= AGX3_MN_COUNT)
       return -1;
 
+   /* Restrict a named lookup to the table's contiguous run. Without
+    * an index, the normal scan below still filters by mnemonic.
+    */
+   uint32_t first = 0, end = t->num_forms;
+   if (mnemonic && t->mnemonic_forms) {
+      first = agx3_first_form(t, mnemonic);
+      if (first >= end)
+         return -1;
+      end = first;
+      while (end < t->num_forms && t->forms[end].mnemonic == mnemonic)
+         end++;
+   }
+
    struct dec *d = new_dec();
    if (!d)
       return -1;
@@ -336,7 +349,7 @@ agx3_decode(const agx3_table *t, const uint8_t *data, unsigned size,
    d->size = size;
 
    int32_t result = -1;
-   for (uint32_t form = 0; form < t->num_forms && !d->aborted; ++form) {
+   for (uint32_t form = first; form < end && !d->aborted; ++form) {
       const agx3_form *fm = &t->forms[form];
       if (fm->size != size || (mnemonic && fm->mnemonic != mnemonic))
          continue;
