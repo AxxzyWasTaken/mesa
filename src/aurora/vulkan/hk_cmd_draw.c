@@ -13356,6 +13356,30 @@ hk_fs_reads_zs_attachment(const struct hk_cmd_buffer *cmd,
                                             stencil_ia_mask, read_mask);
 }
 
+/* Whether the subpass has an image only as an input attachment. The runtime
+ * doesn't name it in vkCmdBeginRendering(), so it isn't among the attachments
+ * that the render is known to use. */
+static bool
+hk_subpass_has_input_only(const struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->vk.render_pass)
+      return false;
+
+   const struct vk_subpass *subpass =
+      &cmd->vk.render_pass->subpasses[cmd->vk.subpass_idx];
+   for (uint32_t i = 0; i < subpass->input_count; ++i) {
+      const uint32_t att = subpass->input_attachments[i].attachment;
+      bool found = att == VK_ATTACHMENT_UNUSED ||
+                   (subpass->depth_stencil_attachment &&
+                    subpass->depth_stencil_attachment->attachment == att);
+      for (uint32_t c = 0; c < subpass->color_count && !found; ++c)
+         found = subpass->color_attachments[c].attachment == att;
+      if (!found)
+         return true;
+   }
+   return false;
+}
+
 /* Whether a draw may read, as an input attachment, what the pass cleared at its
  * start, or what an earlier pass in the same stream cleared or drew. Load
  * operations come before every access of the pass, so the application needs no
@@ -27261,6 +27285,20 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       }
 
       hk_ensure_cs_has_space(cmd, cs, HK_GFX_DRAW_RESERVATION);
+   }
+
+   /* Load operations come before every read of the pass. So the application may
+    * order the reads with a barrier between attachment accesses. The wait of such
+    * a barrier is left to renders whose attachments overlap, and the clear of a
+    * pass without draws to a later pass that loads the image. An image that this
+    * render only reads isn't among its attachments: do both now. */
+   if (unlikely(input_fs &&
+                input_fs->variants[0].info.fs.has_input_attachments) &&
+       !cmd->in_meta &&
+       (cs->sync.att_barrier_fallback || cmd->state.deferred_clear_count) &&
+       hk_subpass_has_input_only(cmd)) {
+      hk_flush_deferred_clears(cmd);
+      hk_sync_note_input_only_read(cmd, cs);
    }
 
    /* Reject heap allocation failure after any render-pass split above (which

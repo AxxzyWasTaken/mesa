@@ -2563,6 +2563,22 @@ hk_sync_note_pass_query(struct hk_cmd_buffer *cmd)
    cmd->sync.epoch++;
 }
 
+/* A draw reads an image that earlier renders may have had as an attachment, and
+ * that isn't an attachment of this one: take the wait that was deferred to
+ * renders whose attachments overlap. */
+void
+hk_sync_note_input_only_read(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!cs->sync.att_barrier_fallback)
+      return;
+   /* The read goes through the texture cache, as in hk_sync_frag_images(). */
+   hk_sync_restore_usc_inval(cmd, cs);
+   att_barrier_stream_wait(cmd, cs, cs->sync.att_barrier_fallback);
+   cs->sync.att_barrier_fallback = NULL;
+   usc_inval_update_coverage(cs);
+   cmd->sync.epoch++;
+}
+
 void
 hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {

@@ -1908,6 +1908,7 @@ void hk_sync_fold_cdm_ro_img_barriers(struct hk_cmd_buffer *cmd);
 void hk_sync_frag_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                          uint64_t read_bloom);
 void hk_sync_note_pass_query(struct hk_cmd_buffer *cmd);
+void hk_sync_note_input_only_read(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd);
 
 /* The pass instance being begun changes the layout of an attachment with no
