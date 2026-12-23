@@ -39,7 +39,8 @@
  *
  * Usage: hk-vulkan-geometry-ray-query [--shim] [--arrays]
  * Prints the name of the GPU, a line for each case, then "pass" or "FAIL".
- * Exit status 0 = pass, 1 = fail, 77 = no Apple GPU, or not supported on it.
+ * Exit status 0 = pass, 1 = fail, 77 = no Apple GPU, or not supported on it (1
+ * with --shim).
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -857,11 +858,11 @@ main(int argc, char **argv)
    pdev = find_apple_gpu(instance);
    if (!pdev) {
       printf("no Apple GPU\n");
-      return 77;
+      return shim ? 1 : 77;
    }
    if (!supported()) {
       printf("not supported\n");
-      return 77;
+      return shim ? 1 : 77;
    }
 
    VkPhysicalDeviceRayQueryFeaturesKHR ray_query = {

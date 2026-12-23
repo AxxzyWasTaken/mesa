@@ -731,6 +731,29 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A pipeline statistics query around tessellated draws: direct, indexed,
+  # indirect, with a count buffer and in a secondary command buffer. All must
+  # record on each generation. What the query counts shows only on a GPU.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-patch-statistics',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_patch_statistics,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Pipelines whose shaders clamp an absolute value to [0, 1].
   foreach chip : ['g16g', 'g17s', 'g18g']
     test(
