@@ -11,6 +11,9 @@
 #include "hk_physical_device.h"
 #include "hk_private.h"
 #include "hk_shader.h"
+#include "aurora/compiler/agx3_rt_gen1_runtime_tables.h"
+#include "aurora/lib/agx_device_aurora.h"
+#include "aurora/lib/agx_scs_layout.h"
 
 /* The driver headers see the same NDEBUG as the linked driver. */
 #undef NDEBUG
@@ -24,10 +27,14 @@
 #define RQ_CODE_ALIAS_VA UINT64_C(0x10010000000)
 #define RQ_CODE_BYTES    11108352u
 #define RQ_CODE_MAPS     630u
+#define RQ_CODE_LABEL    "Gen1 ray query programs"
 
 static unsigned failures;
 static unsigned va_allocs, va_live, bo_creates, bo_live, binds, unbinds;
 static unsigned code_bos, alias_attempts;
+/* GPU-cached mappings, made at BO creation and by binds. */
+static unsigned cached_code_bos, cached_code_binds;
+static unsigned cached_other_bos, cached_other_binds;
 static bool fail_code_alias;
 static uint64_t next_va = UINT64_C(0x2000000000);
 
@@ -85,8 +92,12 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
                      enum agx_bo_flags flags, const char *label)
 {
    __atomic_fetch_add(&bo_creates, 1, __ATOMIC_RELAXED);
-   if (label && !strcmp(label, "Gen1 ray query programs"))
+   const bool code = label && !strcmp(label, RQ_CODE_LABEL);
+   if (code)
       __atomic_fetch_add(&code_bos, 1, __ATOMIC_RELAXED);
+   if (dev->aurora_v2 && agx_aurora_cache_mapping(flags))
+      __atomic_fetch_add(code ? &cached_code_bos : &cached_other_bos, 1,
+                         __ATOMIC_RELAXED);
    struct agx_bo *bo = calloc(1, sizeof(*bo));
    assert(bo);
    bo->size = size;
@@ -96,6 +107,9 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
    bo->label = label;
    bo->_map = calloc(1, size);
    assert(bo->_map);
+   /* Initialization has to write all of a user image, zeros included. */
+   if (label && strstr(label, "ray query user image"))
+      memset(bo->_map, 0xa5, size);
    bo->va = calloc(1, sizeof(*bo->va));
    assert(bo->va);
    const uint64_t aligned = ALIGN_POT((uint64_t)size, UINT64_C(0x4000));
@@ -125,6 +139,11 @@ __wrap_agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t address,
       __atomic_fetch_add(&unbinds, 1, __ATOMIC_RELAXED);
    else
       __atomic_fetch_add(&binds, 1, __ATOMIC_RELAXED);
+   if (flags & AGX_BIND_CACHED) {
+      const bool code = bo && bo->label && !strcmp(bo->label, RQ_CODE_LABEL);
+      __atomic_fetch_add(code ? &cached_code_binds : &cached_other_binds, 1,
+                         __ATOMIC_RELAXED);
+   }
    return 0;
 }
 
@@ -139,6 +158,8 @@ static void
 reset_counts(void)
 {
    va_allocs = bo_creates = binds = unbinds = code_bos = alias_attempts = 0;
+   cached_code_bos = cached_code_binds = 0;
+   cached_other_bos = cached_other_binds = 0;
 }
 
 static struct hk_device *
@@ -158,23 +179,20 @@ static bool
 rt_state_absent(const struct hk_device *dev)
 {
    return !dev->g17p_native_as && !dev->gen1_native_rq &&
-          !dev->gen1_rq_instances && !dev->gen1_rq_candidates &&
-          !dev->gen1_native_fragment_rq && !dev->gen1_native_graphics_rq &&
           !dev->gen1_rq_code && !dev->gen1_rq_ift && !dev->gen1_rq_state &&
           !dev->gen1_rq_compact_state &&
           !dev->gen1_vertex_directory &&
           !dev->gen1_as_lock_ready;
 }
 
-/* What hk_gen1_rq_finish() releases; the profile flags stay as they were. */
+/* What hk_gen1_rq_finish() releases. */
 static bool
 rt_resources_released(const struct hk_device *dev)
 {
    return !dev->gen1_native_rq && !dev->gen1_rq_code && !dev->gen1_rq_ift &&
           !dev->gen1_rq_state && !dev->gen1_rq_compact_state &&
           !dev->gen1_rq_code_alias &&
-          !dev->gen1_rq_maps && !dev->gen1_rq_user_image &&
-          !dev->gen1_rq_bound_maps &&
+          !dev->gen1_rq_maps && !dev->gen1_rq_bound_maps &&
           !dev->gen1_vertex_directory && !dev->gen1_as_metadata &&
           !dev->gen1_as_addresses && !dev->gen1_as_lock_ready &&
           !dev->gen1_as_ids &&
@@ -273,7 +291,7 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
    snprintf(what, sizeof(what), "%s: no VA, BO or bind", name);
    T(what, va_allocs == 0 && bo_creates == 0 && binds == 0);
    snprintf(what, sizeof(what), "%s: queue reserves no render SCS", name);
-   T(what, !dev->gen1_native_graphics_rq && !dev->gen1_native_fragment_rq);
+   T(what, !dev->gen1_native_rq);
    /* The software layout, with the Morton sort one dispatch per pass as on
     * every device (hk_acceleration_structure.c). */
    snprintf(what, sizeof(what), "%s: software AS layout", name);
@@ -282,7 +300,7 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
               dev->accel_struct_args.morton_phase_dispatch &&
               dev->accel_struct_args.morton_sort_kvs_per_thread == 2 &&
               !dev->accel_struct_args.hploc_short_search_tlas);
-   hk_gen1_rq_finish(dev);
+   hk_device_finish_accel_struct_state(dev);
    snprintf(what, sizeof(what), "%s: finish touches nothing", name);
    T(what, unbinds == 0 && rt_resources_released(dev) &&
               rt_state_absent(dev));
@@ -314,8 +332,33 @@ test_each_feature_requests_native_state(void)
    fail_code_alias = false;
 }
 
+/* A user image holds the generated tables, the parameters of its own SCS
+ * layout at 0x4000, and zeros up to the end of the BO. */
+static bool
+user_image_complete(const struct agx_bo *bo, uint64_t packed)
+{
+   const size_t table_bytes = AGX3_RT_GEN1_RUNTIME_USER_IMAGE_BYTES;
+   struct agx_scs_layout_gen2 scs;
+   uint8_t parameters[48];
+   uint8_t *want = malloc(table_bytes);
+   assert(want);
+   assert(agx_scs_layout_gen1_init(packed, &scs));
+   assert(agx3_rt_gen1_runtime_user_image(packed, want, table_bytes));
+   agx_scs_layout_gen1_parameters(&scs, parameters);
+
+   const uint8_t *image = bo->_map;
+   bool ok = bo->size >= table_bytes && bo->size >= scs.end[12] &&
+             !memcmp(image, want, table_bytes) &&
+             !memcmp(image + 0x4000, parameters, sizeof(parameters));
+   for (size_t i = table_bytes; ok && i < bo->size; ++i)
+      ok = image[i] == 0;
+   free(want);
+   return ok;
+}
+
 /* With ray tracing enabled, initialization creates the full native state,
- * exactly as every G17P device with a capable kernel used to. */
+ * exactly as every G17P device with a capable kernel used to. The call that
+ * device creation and destruction undo it with releases all of it. */
 static void
 test_device_with_rt(const char *name, const struct vk_features *features)
 {
@@ -326,9 +369,7 @@ test_device_with_rt(const char *name, const struct vk_features *features)
    snprintf(what, sizeof(what), "%s: init succeeds", name);
    T(what, result == VK_SUCCESS);
    snprintf(what, sizeof(what), "%s: native profile selected", name);
-   T(what, dev->g17p_native_as && dev->gen1_native_rq &&
-              dev->gen1_rq_instances && dev->gen1_rq_candidates &&
-              dev->gen1_native_fragment_rq && dev->gen1_native_graphics_rq);
+   T(what, dev->g17p_native_as && dev->gen1_native_rq);
    snprintf(what, sizeof(what), "%s: native AS build arguments", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset == 0x50 &&
               dev->accel_struct_args.hploc_shuffle_max_leaves == 4096 &&
@@ -339,12 +380,18 @@ test_device_with_rt(const char *name, const struct vk_features *features)
                     dev->accel_struct_args.morton_sort_kvs_per_thread *
                     sizeof(struct key64_id_pair) <= HK_MAX_SHARED_SIZE);
    snprintf(what, sizeof(what), "%s: candidate and compact SCS layouts", name);
-   T(what, hk_gen1_ray_query_scs_layout(dev) ==
+   T(what, hk_gen1_ray_query_scs_layout() ==
               UINT64_C(0x0130000060010070) &&
-           hk_gen1_ray_query_scs_layout_for(dev, true) ==
+           hk_gen1_ray_query_scs_layout_for(true) ==
               UINT64_C(0x0130000060010070) &&
-           hk_gen1_ray_query_scs_layout_for(dev, false) ==
+           hk_gen1_ray_query_scs_layout_for(false) ==
               UINT64_C(0x0058000060010070));
+   snprintf(what, sizeof(what), "%s: user image contents", name);
+   T(what, dev->gen1_rq_state && dev->gen1_rq_compact_state &&
+              user_image_complete(dev->gen1_rq_state,
+                                  UINT64_C(0x0130000060010070)) &&
+              user_image_complete(dev->gen1_rq_compact_state,
+                                  UINT64_C(0x0058000060010070)));
    snprintf(what, sizeof(what), "%s: ray query image and code binds", name);
    T(what, code_bos == 1 && dev->gen1_rq_code &&
               dev->gen1_rq_code->size == RQ_CODE_BYTES &&
@@ -360,11 +407,52 @@ test_device_with_rt(const char *name, const struct vk_features *features)
               dev->accel_struct_args.has_update &&
               dev->accel_struct_args.morton_phase_dispatch);
    const unsigned bound = binds;
-   hk_gen1_rq_finish(dev);
+   hk_device_finish_accel_struct_state(dev);
    snprintf(what, sizeof(what), "%s: finish releases everything", name);
    T(what, rt_resources_released(dev) && unbinds >= RQ_CODE_MAPS &&
               unbinds <= bound);
    free(dev);
+}
+
+/* The intersector programs are GPU-cached through both of their mappings, the
+ * one GEM_CREATE makes and the fixed binds, or through neither. The CPU edits
+ * the acceleration-structure tables while the GPU may read them, so those and
+ * everything else initialization maps stay uncached. */
+static void
+test_code_is_gpu_cached(const struct vk_features *features)
+{
+   static const struct {
+      const char *name;
+      bool aurora;
+   } cases[] = {
+      {"drm/aurora", true},
+      {"drm/asahi", false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      reset_counts();
+      const bool cached = cases[i].aurora;
+      struct agx_aurora_v2_state v2 = {0};
+      struct hk_device *dev = new_device(AGX_CHIP_G17P, rt_kernel, features);
+      dev->dev.aurora_v2 = cases[i].aurora ? &v2 : NULL;
+      const VkResult result = hk_device_init_accel_struct_state(dev);
+      char what[160];
+      snprintf(what, sizeof(what), "%s: init succeeds", cases[i].name);
+      T(what, result == VK_SUCCESS && code_bos == 1 &&
+                 dev->gen1_rq_bound_maps == RQ_CODE_MAPS);
+      snprintf(what, sizeof(what), "%s: code BO mapping", cases[i].name);
+      T(what, cached_code_bos == (cached ? 1 : 0));
+      snprintf(what, sizeof(what), "%s: fixed code binds", cases[i].name);
+      T(what, cached_code_binds == (cached ? RQ_CODE_MAPS : 0));
+      snprintf(what, sizeof(what), "%s: tables and images uncached",
+               cases[i].name);
+      T(what, bo_creates > 1 && binds > RQ_CODE_MAPS &&
+                 cached_other_bos == 0 && cached_other_binds == 0);
+      hk_gen1_rq_finish(dev);
+      snprintf(what, sizeof(what), "%s: finish releases everything",
+               cases[i].name);
+      T(what, rt_resources_released(dev));
+      free(dev);
+   }
 }
 
 static void
@@ -542,6 +630,8 @@ main(void)
    setenv("ASAHI_G17P_RT_DISABLE", "1", 1);
    test_device_with_rt("ray query ignores the retired environment opt-out", &rq);
    unsetenv("ASAHI_G17P_RT_DISABLE");
+
+   test_code_is_gpu_cached(&rq);
 
    test_concurrent_device_init(&rq);
 

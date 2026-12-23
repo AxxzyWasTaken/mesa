@@ -228,6 +228,10 @@ struct hk_queue {
        * carrier whenever the other subqueue still has incomplete work. */
       uint64_t last_sq_point[HK_SYNC_NUM_SQ];
 
+      /* The point that completes the renders ahead of the latest same-queue
+       * semaphore wait that became a prior floor (hk_gpu_waits.h). */
+      uint64_t wait_floor_render_point;
+
       /* Latest timeline point of a submission carrying a GPU query reset
        * (vkCmdResetQueryPool), cleared to 0 once observed complete. A submit
        * that ends with compute after a reset clears the queue tail, yet its

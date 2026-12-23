@@ -1309,12 +1309,15 @@ TEST(PressureCSE, BoundedCapPreservesKillBitsWhenUnchanged)
 
 TEST(PressureSchedule, ProjectiveExportTie)
 {
-   for (bool agx3c : {false, true}) {
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       struct agx_shader_key key = {};
       key.dev.encoding =
-         agx3c ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+         mode ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      key.dev.emit_agx3d = mode == 2;
+      const bool compact = !key.dev.emit_agx3d;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_FRAGMENT;
 
@@ -1346,19 +1349,22 @@ TEST(PressureSchedule, ProjectiveExportTie)
          }
       }
       EXPECT_EQ(exports, 24u);
-      EXPECT_EQ(first, agx3c ? 1u : 24u);
+      EXPECT_EQ(first, compact ? 1u : 24u);
       ralloc_free(mem);
    }
 }
 
 TEST(PressureSchedule, CompactExportTie)
 {
-   for (bool agx3c : {false, true}) {
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       struct agx_shader_key key = {};
       key.dev.encoding =
-         agx3c ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+         mode ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      key.dev.emit_agx3d = mode == 2;
+      const bool compact = !key.dev.emit_agx3d;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_FRAGMENT;
 
@@ -1390,7 +1396,7 @@ TEST(PressureSchedule, CompactExportTie)
          }
       }
       EXPECT_EQ(exports, 12u);
-      EXPECT_EQ(first, agx3c ? 1u : 12u);
+      EXPECT_EQ(first, compact ? 1u : 12u);
       ralloc_free(mem);
    }
 }

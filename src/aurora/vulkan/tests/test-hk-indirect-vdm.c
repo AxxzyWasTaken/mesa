@@ -52,6 +52,54 @@ test_ldimm_encoding(void)
    }
 }
 
+/* The statistics of a multi-draw that is counted in parts. */
+static void
+test_ia_counts(void)
+{
+   CHECK(libagx_indirect_draws_left(0, 0, 8) == 0);
+   CHECK(libagx_indirect_draws_left(7, 0, 8) == 7);
+   CHECK(libagx_indirect_draws_left(9, 0, 8) == 8);
+   CHECK(libagx_indirect_draws_left(131072, 131072, 68928) == 0);
+   CHECK(libagx_indirect_draws_left(131073, 131072, 68928) == 1);
+   CHECK(libagx_indirect_draws_left(UINT32_MAX, 131072, 68928) == 68928);
+
+   enum { RECORDS = 1000, PART = 256 };
+   static uint32_t records[RECORDS][2];
+   const enum mesa_prim prims[] = {MESA_PRIM_POINTS, MESA_PRIM_LINES,
+                                   MESA_PRIM_TRIANGLES,
+                                   MESA_PRIM_TRIANGLE_STRIP};
+   const uint32_t counts[] = {0, 1, 255, 256, 257, 999, 1000, 5000};
+   for (uint32_t d = 0; d < RECORDS; ++d) {
+      records[d][0] = (d * 2654435761u) >> (1 + d % 31);
+      records[d][1] = d % 7;
+   }
+
+   for (unsigned p = 0; p < ARRAY_SIZE(prims); ++p) {
+      for (unsigned c = 0; c < ARRAY_SIZE(counts); ++c) {
+         uint64_t exp_vertices = 0, exp_prims = 0;
+         for (uint32_t d = 0; d < MIN2(counts[c], RECORDS); ++d) {
+            exp_vertices += (uint64_t)records[d][0] * records[d][1];
+            exp_prims += (uint64_t)u_decomposed_prims_for_vertices(
+                            prims[p], records[d][0]) * records[d][1];
+         }
+
+         uint64_t vertices = 0, primitives = 0;
+         for (uint32_t first = 0; first < RECORDS; first += PART) {
+            const uint32_t active = libagx_indirect_draws_left(
+               counts[c], first, MIN2(RECORDS - first, PART));
+            for (uint32_t d = 0; d < active; ++d) {
+               const struct libagx_ia_count count = libagx_draw_ia_count(
+                  records[first + d][0], records[first + d][1], prims[p]);
+               vertices += count.vertices;
+               primitives += count.primitives;
+            }
+         }
+         CHECK(vertices == exp_vertices);
+         CHECK(primitives == exp_prims);
+      }
+   }
+}
+
 static void
 test_gpu_vdm_builder(enum agx_chip chip, bool indexed, bool republishes,
                      bool uses_draw_id, bool with_count, uint32_t max_draws,
@@ -1023,6 +1071,17 @@ main(void)
                            slice_counts[k], 55040u);
    }
    test_gpu_vdm_builder(AGX_CHIP_G17P, true, true, true, false, 8u, 0u, 55040u);
+
+   test_ia_counts();
+
+   /* Second part of a draw whose maxDrawCount is above what one build takes. */
+   const uint32_t part_counts[] = {65535u, 131072u, 131075u, 200000u};
+   for (unsigned k = 0; k < ARRAY_SIZE(part_counts); ++k) {
+      test_gpu_vdm_builder(AGX_CHIP_G16G, true, true, true, true, 8u,
+                           part_counts[k], 131072u);
+      test_gpu_vdm_builder(AGX_CHIP_G16G, false, true, true, true, 8u,
+                           part_counts[k], 131072u);
+   }
 
    printf("indirect VDM builder: %u checks passed\n", checks);
    return 0;

@@ -207,17 +207,20 @@ effective_stencil(const struct hk_cs *cs)
 }
 
 /* Whether the background object's depth and stencil (the attachments' clear
- * values) never reach `cs`'s tiles: every depth or stencil buffer it has is
- * loaded instead. vkd3d-proton passes a clear value with every attachment,
- * loaded or not, so two command buffers continuing one pass may carry
- * different ones. */
+ * values) never reach `cs`'s tiles when it continues an earlier member: every
+ * depth or stencil buffer it has is loaded instead, or its load was dropped
+ * (render_pack_zls_elided_load), and the tiles hold what that member left.
+ * vkd3d-proton passes a clear value with every attachment, loaded or not, so
+ * two command buffers continuing one pass may carry different ones. */
 static bool
 background_object_unused(const struct hk_cs *cs)
 {
    const struct agx_zls_control_packed zls_packed = effective_zls_control(cs);
    agx_unpack(NULL, &zls_packed, ZLS_CONTROL, zls);
-   return (!effective_depth(cs)->buffer || zls.z_load) &&
-          (!effective_stencil(cs)->buffer || zls.s_load);
+   return (!effective_depth(cs)->buffer || zls.z_load ||
+           (cs->render_pack_zls_elided_load & VK_IMAGE_ASPECT_DEPTH_BIT)) &&
+          (!effective_stencil(cs)->buffer || zls.s_load ||
+           (cs->render_pack_zls_elided_load & VK_IMAGE_ASPECT_STENCIL_BIT));
 }
 
 /* Whether `b`'s ZLS control is compatible with continuing `a`'s: `a` may clear
@@ -244,8 +247,13 @@ zls_control_compatible(const struct hk_cs *a, const struct hk_cs *b)
       zb.z_load_tiling = za.z_load_tiling;
       zb.z_load_compress = za.z_load_compress;
    }
-   if (za.s_load && !zb.s_load)
-      return false;
+   if (za.s_load && !zb.s_load) {
+      if (!(b->render_pack_zls_elided_load & VK_IMAGE_ASPECT_STENCIL_BIT))
+         return false;
+      zb.s_load = true;
+      zb.s_load_tiling = za.s_load_tiling;
+      zb.s_load_compress = za.s_load_compress;
+   }
 
    if (!za.z_load && zb.z_load) {
       /* An aspect elided by hk_g17p_zls_elide() with z_load == 0 may come from
@@ -465,6 +473,16 @@ pushes_attachment(const struct hk_cmd_buffer *cmd,
    return false;
 }
 
+/* The barriers `o` follow the work of the run. */
+static void
+run_apply_order(struct hk_render_pack_run_state *st,
+                const struct hk_render_pack_order *o)
+{
+   st->ordered |= (st->after & o->ordered) != 0;
+   st->non_local_src |= (st->after & o->non_local_src) != 0;
+   st->after = hk_render_pack_order_after(o, st->after);
+}
+
 void
 hk_render_pack_run_start(struct hk_render_pack_run_state *run,
                          const struct hk_cmd_buffer *cmd,
@@ -487,6 +505,7 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
       .pushed_attachment =
          pushes_attachment(cmd, &cmd->render_pack.tail_pass),
       .has_g17p_storage_dirty = cmd->render_pack.tail_has_g17p_storage_dirty,
+      .after = HK_SYNC_GFX,
    };
 }
 
@@ -536,6 +555,7 @@ run_apply_tail(struct hk_render_pack_run_state *st,
       if (!ea->tail_att_not_visible)
          st->att_visible = true;
    }
+   run_apply_order(st, &ea->tail_order);
    if (st->ordered && st->att_available)
       st->att_visible = true;
    st->tail_applied = true;
@@ -574,6 +594,8 @@ run_eval_next(const struct hk_render_pack_run_state *run,
                next.att_local_avail_stages)
          next.att_available = true;
    }
+
+   run_apply_order(&next, &eb->head_order);
 
    next.non_local_src |= bs->m5_non_local_src;
    hk_pass_merge_chain_replay(&bs->m5_chain, &next.att_available,
@@ -960,13 +982,14 @@ hk_render_pack_aux_cdm_refusal(const struct hk_cs *cs, bool is_post,
       if (!is_first && cs->render_pack_compute_internal)
          return "api compute internal";
       const uint16_t allowed =
-         HK_SYNC_COMPUTE | HK_SYNC_GFX | HK_SYNC_GFX_MEM |
-         (is_first ? HK_SYNC_XFER : 0);
+         HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT | HK_SYNC_GFX |
+         HK_SYNC_GFX_MEM | (is_first ? HK_SYNC_XFER : 0);
       if (!cs->sync.kind || (cs->sync.kind & ~allowed))
          return "aux sync kind";
    } else if (is_first && cs->stats.cmds) {
       const uint16_t allowed =
-         HK_SYNC_XFER | HK_SYNC_COMPUTE | HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+         HK_SYNC_XFER | HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT | HK_SYNC_GFX |
+         HK_SYNC_GFX_MEM;
       if (!cs->sync.kind || (cs->sync.kind & ~allowed))
          return "aux sync kind";
    } else if (cs->sync.kind != (HK_SYNC_GFX | HK_SYNC_GFX_MEM)) {
@@ -1656,9 +1679,47 @@ hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
                state->att_local_avail_stages)
          state->att_available = true;
    }
+   run_apply_order(state, &et->head_order);
    if (state->ordered && state->att_available)
       state->att_visible = true;
    return true;
+}
+
+/* A member's requirement with what it chains to: as the resolver does between
+ * separate command buffers (hk_sync_chain_kinds(), chain_writers()), it takes
+ * over what the members before it, in `left`, made its first scope wait for.
+ * The cut is that of the chain alone. */
+static struct hk_sync_dep
+render_pack_chain(
+   const struct hk_sync_dep left[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ],
+   const struct hk_sync_dep *req, unsigned sq)
+{
+   struct hk_sync_dep chain = *req;
+   chain.cut = NULL;
+   u_foreach_bit(k, hk_sync_chain_kinds(req->prior)) {
+      hk_sync_dep_merge_prior(&chain, left[k][sq].prior,
+                              left[k][sq].rpack_vdm_img_bloom);
+      if (left[k][sq].cut)
+         chain.cut = left[k][sq].cut;
+   }
+   if (req->prior & HK_SYNC_XFER_MEM) {
+      const struct hk_sync_dep *copies = &left[util_logbase2(HK_SYNC_XFER)][sq];
+      if (copies->prior & (HK_SYNC_GFX | HK_SYNC_COMPUTE))
+         chain.prior |= HK_SYNC_GFX_MEM;
+      if (copies->cut && (copies->cut->sync.kind & HK_SYNC_GFX_MEM))
+         chain.cut = copies->cut;
+   }
+   return chain;
+}
+
+/* The images whose compute writes a member's requirement `req` orders before
+ * vertex work. Those at the start of a chain are not known. */
+static uint64_t
+render_pack_cdm_img_bloom(const struct hk_cmd_buffer *source,
+                          const struct hk_sync_dep *req,
+                          const struct hk_sync_dep *chain)
+{
+   return chain->prior & ~req->prior ? UINT64_MAX : source->sync.cdm_img_bloom;
 }
 
 static void
@@ -1670,33 +1731,42 @@ render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    const bool exact_bloom = cs->sync.vtx_images && !cs->sync.vtx_img_unsafe;
    const uint16_t ta_carry =
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+      (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
       hk_sync_stream_vtx_gates(&cs->sync);
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
       hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
+   struct hk_sync_dep left[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   memcpy(left, packet->sync.req, sizeof(left));
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
-         hk_sync_dep_merge_prior(&packet->sync.req[k][sq], req->prior,
-                                 req->rpack_vdm_img_bloom);
-         if (req->cut || (sq == HK_SYNC_VDM && (req->prior & *preceding_kinds)))
+         const struct hk_sync_dep chain = render_pack_chain(left, req, sq);
+         const uint64_t cdm_img_bloom =
+            render_pack_cdm_img_bloom(source, req, &chain);
+         if (sq == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG)
+            packet->sync.cdm_img_bloom |= cdm_img_bloom;
+         hk_sync_dep_merge_prior(&packet->sync.req[k][sq], chain.prior,
+                                 chain.rpack_vdm_img_bloom);
+         if (req->cut || (sq == HK_SYNC_VDM &&
+                          (chain.cut || (req->prior & *preceding_kinds))))
             packet->sync.req[k][HK_SYNC_VDM].cut = cs;
          if (carry & BITFIELD_BIT(k))
-            hk_sync_dep_merge_prior(&cs->sync.dep[sq], req->prior,
-                                    req->rpack_vdm_img_bloom);
+            hk_sync_dep_merge_prior(&cs->sync.dep[sq], chain.prior,
+                                    chain.rpack_vdm_img_bloom);
          if (ta_carry & BITFIELD_BIT(k)) {
             if (exact_bloom && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) {
                if (sq == HK_SYNC_VDM)
-                  cs->sync.dep_ta_img_prior |= req->prior;
-               else if (source->sync.cdm_img_bloom == UINT64_MAX ||
-                        (source->sync.cdm_img_bloom & cs->sync.vtx_img_bloom))
-                  hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
-                                          req->rpack_vdm_img_bloom);
+                  cs->sync.dep_ta_img_prior |= chain.prior;
+               else if (cdm_img_bloom == UINT64_MAX ||
+                        (cdm_img_bloom & cs->sync.vtx_img_bloom))
+                  hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], chain.prior,
+                                          chain.rpack_vdm_img_bloom);
                else
-                  cs->sync.dep_ta_cdm_img_prior |= req->prior;
+                  cs->sync.dep_ta_cdm_img_prior |= chain.prior;
             } else {
-               hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
-                                       req->rpack_vdm_img_bloom);
+               hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], chain.prior,
+                                       chain.rpack_vdm_img_bloom);
             }
          }
       }
@@ -1727,7 +1797,16 @@ hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 
    /* Preserve every prior subqueue dependency the absorbed timestamp carriers
     * waited on so the merged render's fragment completion latches no earlier
-    * than any absorbed timestamp's first synchronization scope. */
+    * than any absorbed timestamp's first synchronization scope. A timestamp
+    * stream is in every destination class (hk_sync_full_kinds()), so it also
+    * waits for what the members before it made any class wait for. */
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      u_foreach_bit(k, hk_sync_full_kinds(HK_SYNC_STAMP)) {
+         const struct hk_sync_dep *left = &packet->sync.req[k][sq];
+         hk_sync_dep_merge_prior(&cs->sync.dep[sq], left->prior,
+                                 left->rpack_vdm_img_bloom);
+      }
+   }
    list_for_each_entry(const struct hk_cs, tcs, &source->control_streams, node) {
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
          hk_sync_dep_merge_prior(&cs->sync.dep[sq], tcs->sync.dep[sq].prior,
@@ -2192,7 +2271,8 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * kinds and, if any member draws with image-reading pre-rasterization
     * shaders, the image class: hk_render_pack_init()). A tail that names a
     * member makes later command buffers wait for the packet; so does a
-    * prior-only render tail of a kind an earlier member already ran. */
+    * prior-only render tail of a kind an earlier member already ran, or one
+    * that chains to the tail of an earlier member that does. */
    const bool single_vdm_cb =
       hk_render_pack_find_vdm(source, NULL, NULL) == item;
    const bool has_prefix =
@@ -2205,7 +2285,6 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
       (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
       hk_sync_stream_vtx_gates(&cs->sync);
-   cs->sync.dep_ta_img_prior |= item->sync.dep_ta_img_prior;
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
@@ -2220,16 +2299,37 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             prefix_last_kind[hk_sync_sq(it)] = it->sync.kind;
       }
    }
+   struct hk_sync_dep left[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   memcpy(left, packet->sync.req, sizeof(left));
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-      hk_sync_dep_merge_prior(&cs->sync.dep[sq], item->sync.dep[sq].prior,
-                              item->sync.dep[sq].rpack_vdm_img_bloom);
-      const uint16_t ta_prior =
-         strip_lead_ts ? item->sync.lead_ts_saved_dep_ta_prior[sq]
-                       : item->sync.dep_ta[sq].prior;
-      const uint64_t ta_bloom =
-         strip_lead_ts ? item->sync.lead_ts_saved_dep_ta_bloom[sq]
-                       : item->sync.dep_ta[sq].rpack_vdm_img_bloom;
-      hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], ta_prior, ta_bloom);
+      /* What the member itself waits for chains to the tails of the members
+       * before it, like its own tail below. Of what that names, the packet
+       * waits for the work before it. hk_render_pack_boundary() has ordered
+       * the members. */
+      const struct hk_sync_dep whole =
+         render_pack_chain(left, &item->sync.dep[sq], sq);
+      hk_sync_dep_merge_prior(&cs->sync.dep[sq], whole.prior,
+                              whole.rpack_vdm_img_bloom);
+      const struct hk_sync_dep ta = {
+         .prior = strip_lead_ts ? item->sync.lead_ts_saved_dep_ta_prior[sq]
+                                : item->sync.dep_ta[sq].prior,
+         .rpack_vdm_img_bloom = strip_lead_ts
+                                   ? item->sync.lead_ts_saved_dep_ta_bloom[sq]
+                                   : item->sync.dep_ta[sq].rpack_vdm_img_bloom,
+      };
+      const struct hk_sync_dep vertex = render_pack_chain(left, &ta, sq);
+      hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], vertex.prior,
+                              vertex.rpack_vdm_img_bloom);
+      if (sq == HK_SYNC_VDM) {
+         /* Not for dep_ta_cdm_img_prior: the barriers behind it name images
+          * that the vertex shaders do not read, whatever they chain to. */
+         const struct hk_sync_dep images = {
+            .prior = item->sync.dep_ta_img_prior,
+            .rpack_vdm_img_bloom = UINT64_MAX,
+         };
+         cs->sync.dep_ta_img_prior |=
+            render_pack_chain(left, &images, sq).prior;
+      }
       /* For a multi-stream tail edge (first member with prefix streams emitted
        * before this packet), in-buffer cuts into the prefix become prior waits
        * against the prefix slice. */
@@ -2247,15 +2347,20 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          continue;
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
-         hk_sync_dep_merge_prior(&packet->sync.req[k][sq], req->prior,
-                                 req->rpack_vdm_img_bloom);
+         const struct hk_sync_dep chain = render_pack_chain(left, req, sq);
+         const uint64_t cdm_img_bloom =
+            render_pack_cdm_img_bloom(source, req, &chain);
+         if (sq == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG)
+            packet->sync.cdm_img_bloom |= cdm_img_bloom;
+         hk_sync_dep_merge_prior(&packet->sync.req[k][sq], chain.prior,
+                                 chain.rpack_vdm_img_bloom);
          if (sq == HK_SYNC_VDM &&
-             (req->cut == item || (req->prior & *preceding_kinds)))
+             (req->cut == item || chain.cut || (req->prior & *preceding_kinds)))
             packet->sync.req[k][sq].cut = cs;
          if (last)
             continue;
-         uint16_t req_prior = req->prior;
-         uint64_t req_bloom = req->rpack_vdm_img_bloom;
+         uint16_t req_prior = chain.prior;
+         uint64_t req_bloom = chain.rpack_vdm_img_bloom;
          if (first && has_prefix && req->cut) {
             /* A trailing barrier on a multi-stream tail edge (for example an
              * unrelated VkImageMemoryBarrier2 targeting a prefix pass's
@@ -2281,8 +2386,8 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             if (exact_bloom && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) {
                if (sq == HK_SYNC_VDM)
                   cs->sync.dep_ta_img_prior |= req_prior;
-               else if (source->sync.cdm_img_bloom == UINT64_MAX ||
-                        (source->sync.cdm_img_bloom & cs->sync.vtx_img_bloom))
+               else if (cdm_img_bloom == UINT64_MAX ||
+                        (cdm_img_bloom & cs->sync.vtx_img_bloom))
                   hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req_prior,
                                           req_bloom);
                else
@@ -2365,9 +2470,13 @@ hk_render_pack_add_cdm_tail(struct hk_cmd_buffer *packet,
       return;
 
    /* Like the submit resolver, resolve prior kinds against earlier members
-    * only. The explicit cut can name this member's pre or post stream.
-    * Choose the latest required stream in packed order, where all pre
-    * streams precede the render and all post streams follow it. */
+    * only, and chain to what those left. The explicit cut can name this
+    * member's pre or post stream. Choose the latest required stream in packed
+    * order, where all pre streams precede the render and all post streams
+    * follow it. */
+   struct hk_cs *left[HK_SYNC_NUM_KINDS];
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
+      left[k] = packet->sync.req[k][HK_SYNC_CDM].cut;
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
       const struct hk_sync_dep *src = &source->sync.req[k][HK_SYNC_CDM];
       struct hk_cs **cut = &packet->sync.req[k][HK_SYNC_CDM].cut;
@@ -2382,6 +2491,8 @@ hk_render_pack_add_cdm_tail(struct hk_cmd_buffer *packet,
       }
       u_foreach_bit(kind, src->prior)
          *cut = later_cdm_cut(*cut, last[kind]);
+      u_foreach_bit(kind, hk_sync_chain_kinds(src->prior))
+         *cut = later_cdm_cut(*cut, left[kind]);
    }
 
    if (packed_pre) {
@@ -3240,6 +3351,7 @@ hk_render_pack_pre_cs_coalesce(
 
             merged.stats.cmds += s->stats.cmds;
             merged.stats.flushes += s->stats.flushes;
+            merged.anatomy_strong_tails += s->anatomy_strong_tails;
             merged.scratch.cs.main |= s->scratch.cs.main;
             merged.scratch.cs.preamble |= s->scratch.cs.preamble;
             merged.uses_sampler_heap |= s->uses_sampler_heap;

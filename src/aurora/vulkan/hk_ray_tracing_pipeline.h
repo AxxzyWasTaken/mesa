@@ -40,6 +40,8 @@ struct hk_rt_stage_nir {
    uint32_t bcsel_exp;
    uint32_t used_hit_fields;
    bool used_hit_fields_valid;
+   /* Running the shader has no effect: a group may as well not name it. */
+   bool noop;
 };
 
 struct hk_ray_tracing_pipeline {
@@ -110,8 +112,7 @@ enum hk_rt_rq_profile {
 };
 
 enum hk_rt_rq_profile
-hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
-                                bool gen1_rq_instances);
+hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline);
 
 void hk_rt_device_finish(struct hk_device *dev);
 

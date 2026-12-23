@@ -17,6 +17,8 @@
  *      unaligned VB transition) and atomic rollback on main-uploader exhaustion.
  *   7. vkCmdDrawMulti[Indexed]EXT emits the stream of one vkCmdDraw[Indexed]
  *      per element.
+ *   8. Cached draws count in the stream's primitive bound until it is above
+ *      HK_G17P_NO_OVERFLOW_PRIMITIVES.
  */
 
 #undef NDEBUG
@@ -807,6 +809,65 @@ test_multi_draw(enum agx_chip chip, bool indexed, bool shared_offset,
    fixture_fini(&f[1]);
 }
 
+/* A pass that starts with few primitives is not a small one when a cached draw
+ * adds many. */
+static void
+test_primitive_bound(enum agx_chip chip, bool indexed)
+{
+   const uint32_t limit = HK_G17P_NO_OVERFLOW_PRIMITIVES;
+   const struct {
+      uint32_t before, count;
+      bool small;
+   } cases[] = {
+      {0, 3, true},
+      {4, 3000000, false},
+      {10, 3000000, false},
+      {10, limit - 10, true},
+      {10, limit - 9, false},
+      {limit, 1, false},
+      {limit, 3000000, false},
+   };
+   const struct hk_addr_range ib = {.addr = UINT64_C(0x5110000000),
+                                    .range = 16 * 1024 * 1024};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.pdev.dev.chip = chip;
+      f.dev.dev.chip = chip;
+      /* One primitive per vertex. */
+      f.cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+         VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+      /* An empty stream could defer the draw to FS2CS. */
+      f.cs.stats.cmds = 1;
+      f.cs.g17p_primitive_bound = cases[i].before;
+      arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, ib, agx_chip_native_agx3(chip));
+
+      struct hk_agx3_direct_draw_fast *fast =
+         &f.cmd.state.gfx.direct_draw_fast;
+      fast->indexed = indexed;
+      if (!indexed)
+         fast->draw_header_word = (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
+                                  (AGX_PRIMITIVE_TRIANGLES << 8);
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      if (indexed)
+         hk_CmdDrawIndexed(cb, cases[i].count, 1, 0, 0, 0);
+      else
+         hk_CmdDraw(cb, cases[i].count, 1, 0, 0);
+
+      /* The cached path recorded it. */
+      CHECK(fast->valid && fast->arm_state == HK_AGX3_ARM_USED);
+      CHECK(f.cs.stats.calls == 1);
+      CHECK(f.cs.g17p_primitive_bound ==
+            (uint64_t)cases[i].before + cases[i].count);
+      CHECK((f.cs.g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES) ==
+            cases[i].small);
+
+      fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -821,6 +882,8 @@ main(void)
       test_multi_draw(chips[c], true, true, false);
       if (agx_chip_native_agx3(chips[c]))
          test_multi_draw(chips[c], true, false, true);
+      test_primitive_bound(chips[c], false);
+      test_primitive_bound(chips[c], true);
    }
    return 0;
 }

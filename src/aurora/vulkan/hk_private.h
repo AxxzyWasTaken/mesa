@@ -134,16 +134,6 @@ hk_chip_clears_spilled_attachments_by_draw(enum agx_chip chip)
    return agx_chip_agx3_path(chip);
 }
 
-/* A wait polls the event word on the GPU, so a later host vkSetEvent is
- * honoured. A poll whose set never comes hangs the queue, which only G17P
- * recovers from; elsewhere the wait is a plain barrier and sparse bind submits
- * can wait for prior GPU work to complete before updating host mappings. */
-static inline bool
-hk_chip_event_wait_polls(enum agx_chip chip)
-{
-   return agx_chip_event_wait_polls(chip);
-}
-
 /* Whether the device exposes VK_EXT_mesh_shader on the GEN1 native mesh path
  * (native mesh, software task). On G15/G16G this requires the kernel to
  * advertise DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT so tiler-heap and cross-client

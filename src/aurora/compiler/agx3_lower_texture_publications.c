@@ -1332,11 +1332,25 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
    return progress;
 }
 
+/* Whether the sampler-private allocation below depends on I. */
+static bool
+uses_texture_staging(const agx_instr *I)
+{
+   return I->agx3_tex_coord_start || I->agx3_tex_coord_stage ||
+          I->agx3_tex_coords_staged || agx_is_texture_publication(I) ||
+          agx_texture_resource(I);
+}
+
 static bool
 texture_publications_fit(agx_context *ctx)
 {
+   /* This stream carries no register dependencies or drains, so the allocator
+    * only compares the order of the instructions that produce or consume a
+    * resource. Leave the others out. */
    unsigned count = 0, capacity = 0, use_capacity = 0, max_id = 0;
    agx_foreach_instr_global(ctx, I) {
+      if (!uses_texture_staging(I))
+         continue;
       count++;
       capacity += I->agx3_tex_coord_start || agx_is_texture_publication(I);
       use_capacity += I->agx3_tex_coords_staged || agx_texture_resource(I);
@@ -1357,6 +1371,8 @@ texture_publications_fit(agx_context *ctx)
    unsigned value_count = 0, use_count = 0, k = 0, active = UINT32_MAX;
    unsigned active_halves = 4;
    agx_foreach_instr_global(ctx, I) {
+      if (!uses_texture_staging(I))
+         continue;
       base[k].is_async = I->agx3_tex_coord_start ||
          (agx_is_texture_publication(I) && !I->agx3_tex_coords_staged) ||
          I->op == AGX_OPCODE_TEXTURE_SAMPLE;
@@ -1569,6 +1585,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
    bool measured = false;
    bool progress = false;
    unsigned demand = 0;
+   struct agx_demand_info demand_info;
    agx_foreach_block(ctx, pub_block) {
       agx_foreach_instr_in_block_safe(pub_block, publication) {
       if (publication->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
@@ -1656,7 +1673,11 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
 
       if (!measured) {
          agx_compute_liveness(ctx);
-         demand = agx_calc_register_demand(ctx, false);
+         agx_demand_info_init(&demand_info, ctx, false);
+         agx_foreach_block(ctx, block) {
+            demand = MAX2(demand, agx_calc_block_register_demand(ctx, block,
+                                                                 &demand_info));
+         }
          measured = true;
       }
 
@@ -1680,7 +1701,12 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
       /* Hoisting the publication to its producers is only valid when all
        * components are fused (no unfused register defined in between) and no
        * unstaged texture/image op intervenes. Otherwise sink fused producers
-       * directly before publication. */
+       * directly before publication.
+       *
+       * Either way the block still reads the same values from outside, and the
+       * fused results had no other use, so its live-in and live-out sets stay
+       * put. Only this block's kill flags and demand can change, and every
+       * other block already fits in the original demand. */
       for (unsigned late = can_hoist ? 0 : 1; late < 2; ++late) {
          struct list_head *anchor = late ? publication_next : hoist_anchor;
          list_del(&publication->link);
@@ -1702,8 +1728,9 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          }
          list_addtail(&publication->link, anchor);
          publication->agx3_tex_coords_staged = true;
-         agx_compute_liveness(ctx);
-         if (agx_calc_register_demand(ctx, false) <= demand &&
+         agx_update_block_kills(ctx, pub_block);
+         if (agx_calc_block_register_demand(ctx, pub_block, &demand_info) <=
+                demand &&
              texture_publications_fit(ctx)) {
             progress = true;
             break;
@@ -1724,10 +1751,12 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          for (unsigned i = 0; i < nfused; ++i)
             list_add(&orig_order[i]->link, orig_prev[i]);
          list_add(&publication->link, publication_prev);
-         agx_compute_liveness(ctx);
+         agx_update_block_kills(ctx, pub_block);
       }
       }
    }
+   if (measured)
+      agx_demand_info_fini(&demand_info);
    if (uses != stack_uses)
       free(uses);
    if (def_block != stack_def_block)

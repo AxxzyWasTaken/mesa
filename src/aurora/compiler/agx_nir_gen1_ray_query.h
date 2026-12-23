@@ -5,8 +5,7 @@ struct agx_gen1_ray_query_layout {
    uint32_t launch_header;
    unsigned context_uniform, as_table_uniform;
    unsigned dispatch_group_count_offset;
-   unsigned as_table_first;
-   bool instance_traversal, candidates;
+   bool candidates;
    bool fragment_shader;
    bool graphics_stage;
    bool compute_kernel;
@@ -16,6 +15,10 @@ struct agx_gen1_ray_query_layout {
 #define AGX_GEN1_VERTEX_DIRECTORY_BYTES 0x8000u
 nir_def *agx_nir_gen1_vertex_position_address(struct nir_builder *b, nir_def *instance,
                                               nir_def *geometry, nir_def *primitive);
+/* Fold the type of candidates that the ray flags leave only one type for. Run
+ * it before choosing a layout with agx3b_nir_ray_query_can_use_compact_scs().
+ * It can remove the last ray query of a shader. */
+bool agx_nir_opt_gen1_candidate_type(nir_shader *shader);
 bool agx3b_nir_ray_query_can_use_compact_scs(const nir_shader *shader,
                                              bool position_fetch);
 bool agx_nir_lower_gen1_ray_query(nir_shader *shader,

@@ -77,8 +77,6 @@ fixture_init(struct fixture *f)
    f->dev.vk.alloc = *vk_default_allocator();
    vk_object_base_init(&f->dev.vk, &f->dev.vk.base, VK_OBJECT_TYPE_DEVICE);
    f->dev.gen1_native_rq = true;
-   f->dev.gen1_rq_instances = true;
-   f->dev.gen1_rq_candidates = true;
    f->dev.gen1_rq_state = &f->state_bo;
    f->dev.gen1_rq_compact_state = &f->compact_bo;
    u_rwlock_init(&f->dev.host_alias.patch_lock);
@@ -314,7 +312,7 @@ test_agx3b_rq_indirect_contract(void)
 
    struct hk_gen1_rt_indirect_contract compact = {0};
    const uint64_t compact_layout =
-      hk_gen1_ray_query_scs_layout_for(&f->dev, false);
+      hk_gen1_ray_query_scs_layout_for(false);
    assert(compact_layout == HK_GEN1_RT_COMPACT_LAYOUT);
    assert(hk_gen1_rt_indirect_contract_init(compact_layout, &compact));
    assert(compact.cliques == 96);
@@ -325,7 +323,7 @@ test_agx3b_rq_indirect_contract(void)
 
    struct hk_gen1_rt_indirect_contract candidate = {0};
    const uint64_t candidate_layout =
-      hk_gen1_ray_query_scs_layout_for(&f->dev, true);
+      hk_gen1_ray_query_scs_layout_for(true);
    assert(candidate_layout == HK_GEN1_RT_CANDIDATE_LAYOUT);
    assert(hk_gen1_rt_indirect_contract_init(candidate_layout, &candidate));
    assert(candidate.cliques == 96);
@@ -336,7 +334,7 @@ test_agx3b_rq_indirect_contract(void)
 
    /* Every native AGX3B libagx table must satisfy the indirect trace-rays
     * setup metadata contract (including when rodata folds away and push_count
-    * equals AGX_ABI_AGX3_PRECOMP_ARG_HALFS + sizeof(args) / 2 == 24). */
+    * equals AGX_ABI_AGX3_PRECOMP_ARG_HALFS + sizeof(args) / 2 == 28). */
    const uint32_t *const *agx3b_tables[] = {
       libagx_g15g,
       libagx_g15s,
@@ -486,7 +484,6 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
 
       const struct agx_gen1_ray_query_layout cs_layout =
          hk_gen1_ray_query_layout(&f->dev, cs, 0);
-      assert(cs_layout.instance_traversal);
       assert(!cs_layout.candidates);
       assert(cs_layout.launch_header == 0x110000);
       assert(cs_layout.payload_uniform == 124);
@@ -522,15 +519,13 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
       assert(cs_layout.launch_header == 0x210000);
    }
 
-   /* Without instance traversal enabled, compact SCS is not selected. */
+   /* Without native ray queries, compact SCS is not selected. */
    f->dev.dev.chip = AGX_CHIP_G15G;
-   f->dev.gen1_rq_instances = false;
-   f->dev.gen1_rq_candidates = false;
-   const struct agx_gen1_ray_query_layout no_inst =
+   f->dev.gen1_native_rq = false;
+   const struct agx_gen1_ray_query_layout no_native =
       hk_gen1_ray_query_layout(&f->dev, cs, 0);
-   assert(!no_inst.instance_traversal);
-   assert(!no_inst.candidates);
-   assert(no_inst.status_uniform == 128);
+   assert(no_native.candidates);
+   assert(no_native.launch_header == 0x210000);
 
    ralloc_free(vs);
    ralloc_free(fs);
@@ -577,44 +572,37 @@ test_agx3b_rt_pipeline_rq_profile(void)
    /* 1. No traversal across kernels. */
    kernels[0].shader = no_rq;
    kernels[1].shader = no_rq;
-   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline) ==
           HK_RT_RQ_PROFILE_NONE);
 
    /* 2. Uniform compact (including when one kernel doesn't traverse). */
    kernels[0].shader = no_rq;
    kernels[1].shader = compact;
-   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline) ==
           HK_RT_RQ_PROFILE_COMPACT);
 
-   /* 3. gen1_rq_instances == false collapses compact to candidate. */
-   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, false) ==
-          HK_RT_RQ_PROFILE_CANDIDATE);
-
-   /* 4. Uniform candidate (including with non-traversing kernel). */
+   /* 3. Uniform candidate (including with non-traversing kernel). */
    kernels[0].shader = candidate;
    kernels[1].shader = no_rq;
-   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline) ==
           HK_RT_RQ_PROFILE_CANDIDATE);
 
-   /* 5. Mixed compact + candidate across kernels rejects to multi-dispatch. */
+   /* 4. Mixed compact + candidate across kernels rejects to multi-dispatch. */
    kernels[0].shader = compact;
    kernels[1].shader = candidate;
-   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline) ==
           HK_RT_RQ_PROFILE_MIXED);
-   /* With gen1_rq_instances == false both collapse to candidate. */
-   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, false) ==
-          HK_RT_RQ_PROFILE_CANDIDATE);
 
-   /* 6. Mixed variants within one kernel also reject to multi-dispatch. */
+   /* 5. Mixed variants within one kernel also reject to multi-dispatch. */
    kernels[0].shader = mixed_var;
    kernels[1].shader = no_rq;
-   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline) ==
           HK_RT_RQ_PROFILE_MIXED);
 
-   /* 7. NULL kernel entry is ignored safely. */
+   /* 6. NULL kernel entry is ignored safely. */
    kernels[0].shader = NULL;
    kernels[1].shader = compact;
-   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline) ==
           HK_RT_RQ_PROFILE_COMPACT);
 
    free(mixed_var);

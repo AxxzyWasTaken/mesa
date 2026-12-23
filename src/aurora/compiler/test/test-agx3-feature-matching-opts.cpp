@@ -2745,9 +2745,7 @@ TEST(FeatureMatchingOpts, UniformDmaBufferRequiresBufferDescriptorAccess)
 TEST(FeatureMatchingOpts, ForwardMergeAndGuardSelectedLoadsG18GCompile)
 {
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_preamble = true;
 
    /* 1. Forward store->load merge on G18G: non-coherent store->load shrinks
@@ -2863,9 +2861,7 @@ TEST(FeatureMatchingOpts, GuardSelectedLoadsG18GFragmentAndVertex)
       }
 
       struct agx_shader_key key = {};
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.no_preamble = true;
       key.reserved_preamble = 16;
 
@@ -3012,9 +3008,7 @@ TEST(FeatureMatchingOpts, ForwardMergeLoadsAgx2Fragment)
 TEST(AGX3FeatureMatchingOpts, G18gComputeUniformDmaLowersRootLoads)
 {
    struct agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_preamble = true;
    key.g17p_uniform_dma = true;
    key.g17p_dma_root = 0;
@@ -3053,9 +3047,7 @@ TEST(AGX3FeatureMatchingOpts, G18gGraphicsUniformDmaLowersRootAndStaticUboLoads)
    /* 1. Hardware vertex shader reading push constant + static set 0 UBO. */
    {
       struct agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.no_preamble = true;
       key.g17p_uniform_dma = true;
       key.g17p_dma_root = 0;
@@ -3107,9 +3099,7 @@ TEST(AGX3FeatureMatchingOpts, G18gGraphicsUniformDmaLowersRootAndStaticUboLoads)
    /* 2. Fragment shader reading push constant + static set 0 UBO. */
    {
       struct agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.no_preamble = true;
       key.no_stop = true;
       key.g17p_uniform_dma = true;
@@ -3600,9 +3590,7 @@ TEST(FeatureMatchingOpts, NestedHoistAccumulatorPressureBounds)
       for (const auto &t : targets) {
          nir_shader *s = make_nested_acc_shader(c.n_acc, c.with_tex);
          struct agx_shader_key key = {};
-         key.dev.encoding = t.enc;
-         key.dev.chip = t.chip;
-         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_device_key_set_target(&key.dev, t.chip);
          key.dev.soft_fault = (t.enc != AGX_ISA_ENCODING_AGX2);
          key.no_preamble = (t.enc != AGX_ISA_ENCODING_AGX2);
          struct agx_shader_part part = {};

@@ -121,12 +121,19 @@ pred_holds(const struct dec *d, const agx3_pred *p, uint64_t v)
    }
 }
 
+struct touched_fields {
+   bool seen[AGX3_MAX_FIELDS];
+   uint8_t ids[AGX3_MAX_FIELDS];
+   unsigned count;
+};
+
 static struct dec_field *
-touch(struct dec *d, uint8_t *touched, unsigned field)
+touch(struct dec *d, struct touched_fields *touched, unsigned field)
 {
    struct dec_field *f = &d->f[field];
-   if (!touched[field]) {
-      touched[field] = 1;
+   if (!touched->seen[field]) {
+      touched->seen[field] = true;
+      touched->ids[touched->count++] = field;
       f->known_mask = f->known_value = 0;
       f->nluts = f->npreds = 0;
    }
@@ -135,12 +142,14 @@ touch(struct dec *d, uint8_t *touched, unsigned field)
 
 /* Field values that satisfy the deposits and predicates of d->nodes. */
 static bool
-solve(struct dec *d)
+solve(struct dec *d, uint64_t nonzero[3])
 {
    const agx3_table *t = d->t;
-   /* d->f[i] holds what this path says of field i once touched[i] is set:
-    * clearing only those keeps a path's cost to the fields it names. */
-   uint8_t touched[AGX3_MAX_FIELDS] = {0};
+   /* Predicates constrain one field at a time. Solve each field once,
+    * in first-use order, without revisiting untouched entries.
+    */
+   _Static_assert(AGX3_MAX_FIELDS <= UINT8_MAX + 1, "field ids fit in a byte");
+   struct touched_fields touched = {0};
 
    for (unsigned i = 0; i < d->nnodes; ++i) {
       const agx3_node *n = &t->nodes[d->nodes[i]];
@@ -149,7 +158,7 @@ solve(struct dec *d)
          if (!dec_pred_at(t, n->pred_off + k, &p) ||
              p.field >= AGX3_MAX_FIELDS)
             return false;
-         struct dec_field *f = touch(d, touched, p.field);
+         struct dec_field *f = touch(d, &touched, p.field);
          if (f->npreds == DEC_MAX_PREDS)
             return false;
          f->preds[f->npreds++] = n->pred_off + k;
@@ -163,7 +172,7 @@ solve(struct dec *d)
              c->dst_shift >= 16 || c->width > 16u - c->dst_shift ||
              c->src_shift >= 64 || !word_at(d, c->word, &w))
             return false;
-         struct dec_field *f = touch(d, touched, c->field);
+         struct dec_field *f = touch(d, &touched, c->field);
          const uint64_t bits = ((uint64_t)w >> c->dst_shift) & wmask(c->width);
          if (c->lut_n) {
             if (!t->lutpool || f->nluts == DEC_MAX_LUTS)
@@ -183,9 +192,8 @@ solve(struct dec *d)
    }
 
    memset(d->fields, 0, sizeof(d->fields));
-   for (unsigned fi = 0; fi < AGX3_MAX_FIELDS; ++fi) {
-      if (!touched[fi])
-         continue;
+   for (unsigned i = 0; i < touched.count; ++i) {
+      unsigned fi = touched.ids[i];
       struct dec_field *f = &d->f[fi];
       uint64_t km = f->known_mask, kv = f->known_value;
 
@@ -244,6 +252,8 @@ solve(struct dec *d)
          }
          if (good) {
             d->fields[fi] = v;
+            if (v)
+               nonzero[fi / 64] |= UINT64_C(1) << (fi % 64);
             found = true;
          }
       }
@@ -267,7 +277,9 @@ expand(struct dec *d)
          return true;
       }
       uint8_t out[2 * AGX3_MAX_WORDS];
-      return solve(d) && agx3_compose(d->t, d->form, d->fields, out) &&
+      uint64_t nonzero[3] = {0};
+      return solve(d, nonzero) &&
+             agx3_compose_known(d->t, d->form, d->fields, nonzero, out) &&
              !memcmp(out, d->data, d->size);
    }
 
@@ -316,6 +328,19 @@ agx3_decode(const agx3_table *t, const uint8_t *data, unsigned size,
        (unsigned)mnemonic >= AGX3_MN_COUNT)
       return -1;
 
+   /* Restrict a named lookup to the table's contiguous run. Without
+    * an index, the normal scan below still filters by mnemonic.
+    */
+   uint32_t first = 0, end = t->num_forms;
+   if (mnemonic && t->mnemonic_forms) {
+      first = agx3_first_form(t, mnemonic);
+      if (first >= end)
+         return -1;
+      end = first;
+      while (end < t->num_forms && t->forms[end].mnemonic == mnemonic)
+         end++;
+   }
+
    struct dec *d = new_dec();
    if (!d)
       return -1;
@@ -324,7 +349,7 @@ agx3_decode(const agx3_table *t, const uint8_t *data, unsigned size,
    d->size = size;
 
    int32_t result = -1;
-   for (uint32_t form = 0; form < t->num_forms && !d->aborted; ++form) {
+   for (uint32_t form = first; form < end && !d->aborted; ++form) {
       const agx3_form *fm = &t->forms[form];
       if (fm->size != size || (mnemonic && fm->mnemonic != mnemonic))
          continue;

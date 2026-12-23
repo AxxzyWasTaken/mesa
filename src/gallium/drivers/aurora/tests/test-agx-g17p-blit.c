@@ -30,6 +30,7 @@
  * control and the G17P case.
  */
 
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -42,6 +43,7 @@
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "renderonly/renderonly.h"
 #include "util/driconf.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
@@ -65,6 +67,10 @@
 #include "agx_public.h"
 #include "agx_state.h"
 #include "libagx_shaders.h"
+
+/* Keep this test's assert()s in NDEBUG builds. */
+#undef NDEBUG
+#include <assert.h>
 
 static bool
 check_g17p_sampler_bias_record(void)
@@ -659,6 +665,211 @@ has_rejected_active_batch(struct agx_context *ctx)
          return true;
    }
    return false;
+}
+
+/* The no-op shim does not implement PRIME_FD_TO_HANDLE. */
+static int test_prime_fd = -1;
+static uint32_t test_prime_handle;
+
+int
+drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
+{
+   (void)fd;
+   if (prime_fd < 0 || prime_fd != test_prime_fd) {
+      errno = ENOENT;
+      return -1;
+   }
+
+   *handle = test_prime_handle;
+   return 0;
+}
+
+#define TEST_KMS_HANDLE 0x5ca0u
+static struct renderonly_scanout test_scanout;
+static bool test_scanout_fails;
+
+/* Like renderonly_create_gpu_import_for_resource(): planes that share a dma-buf
+ * share one scanout, which keeps the stride of the plane that came first. */
+static struct renderonly_scanout *
+test_import_scanout(struct pipe_resource *rsc, struct renderonly *ro,
+                    struct winsys_handle *out_handle)
+{
+   struct pipe_screen *screen = rsc->screen;
+   struct winsys_handle handle = {.type = WINSYS_HANDLE_TYPE_FD};
+
+   if (test_scanout_fails ||
+       !screen->resource_get_handle(screen, NULL, rsc, &handle,
+                                    PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE))
+      return NULL;
+   close(handle.handle);
+
+   if (p_atomic_inc_return(&test_scanout.refcnt) == 1) {
+      test_scanout.handle = TEST_KMS_HANDLE;
+      test_scanout.stride = handle.stride;
+   }
+   return &test_scanout;
+}
+
+/* An imported Interchange video frame is sampled through a private linear copy.
+ * Exporting it must describe the imported buffer, not that copy, and a KMS
+ * handle must be valid on the display device. Compositors pass what GBM reports
+ * straight to drmModeAddFB2WithModifiers(). */
+static bool
+check_video_interchange_export(struct pipe_screen *screen)
+{
+   static const struct {
+      enum pipe_format format;
+      unsigned width, height, stride, offset;
+   } planes[] = {
+      {PIPE_FORMAT_R8_UNORM, 256, 64, 320, 0x4000},
+      {PIPE_FORMAT_R8G8_UNORM, 128, 32, 448, 0x10000},
+   };
+   struct agx_device *dev = agx_device(screen);
+   struct renderonly *saved_ro = dev->ro;
+   struct renderonly ro = {
+      .create_for_resource = test_import_scanout,
+      .kms_fd = -1,
+      .gpu_fd = -1,
+   };
+   simple_mtx_init(&ro.bo_map_lock, mtx_plain);
+   bool ok = true;
+
+   FILE *tmp = tmpfile();
+   if (!tmp || ftruncate(fileno(tmp), 0x20000)) {
+      fprintf(stderr, "failed to create the test dma-buf\n");
+      return false;
+   }
+
+   /* Only chips with the decode programs import compressed video. The test
+    * names the ones that must, so that losing the programs is not a pass. */
+   const bool want_import = getenv("AGX_TEST_VIDEO_INTERCHANGE_IMPORTS");
+   for (unsigned p = 0; p < ARRAY_SIZE(planes); ++p) {
+      const bool offered = screen->is_dmabuf_modifier_supported(
+         screen, DRM_FORMAT_MOD_APPLE_INTERCHANGE, planes[p].format, NULL);
+      if (offered != want_import) {
+         fprintf(stderr, "Interchange video plane %u offered=%d on %s (want %d)\n",
+                 p, offered, agx_chip_name(dev->chip), want_import);
+         ok = false;
+      }
+   }
+
+   enum { NO_RO, RO, RO_IMPORT_FAILS, NUM_CASES };
+   unsigned exports = 0;
+   for (unsigned c = 0; c < NUM_CASES; ++c) {
+      struct drm_asahi_gem_create gem = {.size = 0x20000};
+      if (drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GEM_CREATE, &gem)) {
+         fprintf(stderr, "failed to create the test BO\n");
+         ok = false;
+         break;
+      }
+      test_prime_fd = fileno(tmp);
+      test_prime_handle = gem.handle;
+      test_scanout_fails = c == RO_IMPORT_FAILS;
+      dev->ro = c == NO_RO ? NULL : &ro;
+
+      struct pipe_resource *frame[ARRAY_SIZE(planes)] = {NULL};
+      for (unsigned p = 0; p < ARRAY_SIZE(planes); ++p) {
+         const struct pipe_resource templ = {
+            .target = PIPE_TEXTURE_2D,
+            .format = planes[p].format,
+            .width0 = planes[p].width,
+            .height0 = planes[p].height,
+            .depth0 = 1,
+            .array_size = 1,
+            .bind = PIPE_BIND_SAMPLER_VIEW,
+         };
+         struct winsys_handle wh = {
+            .type = WINSYS_HANDLE_TYPE_FD,
+            .handle = test_prime_fd,
+            .stride = planes[p].stride,
+            .offset = planes[p].offset,
+            .modifier = DRM_FORMAT_MOD_APPLE_INTERCHANGE,
+         };
+         frame[p] = screen->resource_from_handle(
+            screen, &templ, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+      }
+
+      if (!frame[0] || !frame[1]) {
+         if (want_import || frame[0] || frame[1]) {
+            fprintf(stderr, "Interchange video import on %s: y=%d uv=%d (want %d)\n",
+                    agx_chip_name(dev->chip), frame[0] != NULL,
+                    frame[1] != NULL, want_import);
+            ok = false;
+         }
+         pipe_resource_reference(&frame[0], NULL);
+         pipe_resource_reference(&frame[1], NULL);
+         struct drm_gem_close close_gem = {.handle = gem.handle};
+         drmIoctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &close_gem);
+         break;
+      }
+
+      /* Chain the planes as the DRI frontend does. frame[0] owns frame[1]. */
+      frame[0]->next = frame[1];
+      const uint32_t want_handle =
+         c == NO_RO ? agx_resource(frame[0])->interchange.src_bo->handle
+                    : TEST_KMS_HANDLE;
+
+      for (unsigned p = 0; p < ARRAY_SIZE(planes); ++p) {
+         struct winsys_handle wh = {
+            .type = WINSYS_HANDLE_TYPE_KMS,
+            .plane = p,
+         };
+         const bool got = screen->resource_get_handle(
+            screen, NULL, frame[0], &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+         if (got != (c != RO_IMPORT_FAILS) ||
+             (got && (wh.handle != want_handle ||
+                      wh.stride != planes[p].stride ||
+                      wh.offset != planes[p].offset ||
+                      wh.modifier != DRM_FORMAT_MOD_APPLE_INTERCHANGE))) {
+            fprintf(stderr,
+                    "Interchange video KMS export on %s: case=%u plane=%u "
+                    "got=%d handle=%#x (want %#x) stride=%u (want %u) "
+                    "offset=%#x (want %#x)\n",
+                    agx_chip_name(dev->chip), c, p, got, (unsigned)wh.handle,
+                    want_handle, (unsigned)wh.stride, planes[p].stride,
+                    (unsigned)wh.offset, planes[p].offset);
+            ok = false;
+         }
+
+         uint64_t stride = 0, offset = 0, modifier = 0;
+         if (!screen->resource_get_param(screen, NULL, frame[0], p, 0, 0,
+                                         PIPE_RESOURCE_PARAM_STRIDE, 0,
+                                         &stride) ||
+             !screen->resource_get_param(screen, NULL, frame[0], p, 0, 0,
+                                         PIPE_RESOURCE_PARAM_OFFSET, 0,
+                                         &offset) ||
+             !screen->resource_get_param(screen, NULL, frame[0], p, 0, 0,
+                                         PIPE_RESOURCE_PARAM_MODIFIER, 0,
+                                         &modifier) ||
+             stride != planes[p].stride || offset != planes[p].offset ||
+             modifier != DRM_FORMAT_MOD_APPLE_INTERCHANGE) {
+            fprintf(stderr,
+                    "Interchange video params on %s: case=%u plane=%u "
+                    "stride=%u (want %u) offset=%#x (want %#x)\n",
+                    agx_chip_name(dev->chip), c, p, (unsigned)stride,
+                    planes[p].stride, (unsigned)offset, planes[p].offset);
+            ok = false;
+         }
+         exports++;
+      }
+
+      pipe_resource_reference(&frame[0], NULL);
+      if (test_scanout.refcnt != 0) {
+         fprintf(stderr, "Interchange video leaked %d scanout references\n",
+                 test_scanout.refcnt);
+         test_scanout.refcnt = 0;
+         ok = false;
+      }
+   }
+
+   dev->ro = saved_ro;
+   test_prime_fd = -1;
+   test_scanout_fails = false;
+   simple_mtx_destroy(&ro.bo_map_lock);
+   fclose(tmp);
+   printf("Interchange video export on %s: %u planes checked\n",
+          agx_chip_name(dev->chip), exports);
+   return ok && exports == (want_import ? NUM_CASES * ARRAY_SIZE(planes) : 0);
 }
 
 static bool
@@ -3830,12 +4041,7 @@ check_compressed_mip_chain(struct pipe_screen *screen,
       .last_level = 11,
       .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
    };
-   const bool chain_compresses =
-      agx_g17p_compressed_mip_chain_allowed(mdev, &big_tmpl);
-   if (chain_compresses != agx_chip_gen9_color_compression(mdev->chip)) {
-      fprintf(stderr, "compressed mip chain policy mismatch\n");
-      return false;
-   }
+   const bool chain_compresses = agx_chip_gen9_color_compression(mdev->chip);
 
    struct pipe_resource *big_tex = screen->resource_create(screen, &big_tmpl);
    if (!big_tex) {
@@ -3940,17 +4146,6 @@ check_compressed_mip_chain(struct pipe_screen *screen,
    }
    pctx->flush(pctx, NULL, 0);
    pipe_resource_reference(&big_tex, NULL);
-
-   struct pipe_resource srgb_tmpl = big_tmpl;
-   srgb_tmpl.format = PIPE_FORMAT_R8G8B8A8_SRGB;
-   struct pipe_resource array_tmpl = big_tmpl;
-   array_tmpl.target = PIPE_TEXTURE_2D_ARRAY;
-   array_tmpl.array_size = 2;
-   if (agx_g17p_compressed_mip_chain_allowed(mdev, &srgb_tmpl) ||
-       agx_g17p_compressed_mip_chain_allowed(mdev, &array_tmpl)) {
-      fprintf(stderr, "sRGB or layered mip chain admitted\n");
-      return false;
-   }
    return true;
 }
 
@@ -5025,6 +5220,14 @@ main(void)
 
    if (getenv("AGX_TEST_INTERCHANGE_SHARED_BO")) {
       const bool ok = check_interchange_and_shared_bo(pctx);
+      pctx->destroy(pctx);
+      screen->destroy(screen);
+      close(fd);
+      return ok ? 0 : 1;
+   }
+
+   if (getenv("AGX_TEST_VIDEO_INTERCHANGE_EXPORT")) {
+      const bool ok = check_video_interchange_export(screen);
       pctx->destroy(pctx);
       screen->destroy(screen);
       close(fd);

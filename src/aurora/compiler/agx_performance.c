@@ -68,8 +68,6 @@ agx_register_file_halves(const struct agx_device_key *dev)
    case AGX_ISA_ENCODING_AGX3C:
       /* G18G compiles as AGX3C with emit_agx3d; both files end at r125. */
       return dev->emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS;
-   case AGX_ISA_ENCODING_AGX3D:
-      return AGX3D_NUM_REGS;
    default:
       return 0;
    }
@@ -88,8 +86,7 @@ static bool
 agx_isa_has_static_tps(enum agx_isa_encoding encoding)
 {
    return encoding == AGX_ISA_ENCODING_AGX3B ||
-          encoding == AGX_ISA_ENCODING_AGX3C ||
-          encoding == AGX_ISA_ENCODING_AGX3D;
+          encoding == AGX_ISA_ENCODING_AGX3C;
 }
 
 /*

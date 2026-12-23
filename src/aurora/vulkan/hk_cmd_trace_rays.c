@@ -33,6 +33,7 @@
 #include "aurora/lib/agx_bo.h"
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/lib/agx3_compute_program_core.h"
+#include "aurora/lib/agx3b_grid_helper_core.h"
 #include "util/u_debug.h"
 #include <inttypes.h>
 #include <stdio.h>
@@ -161,8 +162,7 @@ hk_rt_single_kernel(const struct hk_ray_tracing_pipeline *pipeline)
 }
 
 enum hk_rt_rq_profile
-hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
-                                bool gen1_rq_instances)
+hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline)
 {
    bool saw_compact = false;
    bool saw_candidate = false;
@@ -175,7 +175,7 @@ hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
          const struct hk_shader *s = &api->variants[v];
          if (!s->b.info.uses_ray_traversal)
             continue;
-         if (s->info.agx3b_gen1_rq_compact && gen1_rq_instances)
+         if (s->info.agx3b_gen1_rq_compact)
             saw_compact = true;
          else
             saw_candidate = true;
@@ -245,8 +245,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
 
    enum hk_rt_rq_profile rq_profile = HK_RT_RQ_PROFILE_NONE;
    if (dev->gen1_native_rq) {
-      rq_profile =
-         hk_rt_pipeline_agx3b_rq_profile(pipeline, dev->gen1_rq_instances);
+      rq_profile = hk_rt_pipeline_agx3b_rq_profile(pipeline);
       if (rq_profile == HK_RT_RQ_PROFILE_MIXED)
          return false;
    }
@@ -321,6 +320,13 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
     * cs->strong_flush_end == cs->current); avoid emitting two strong barriers
     * back to back before the Stream Link. */
    const bool need_barrier = m5 || cs->strong_flush_end != cs->current;
+   /* The strong barrier that will precede the link: the one written below,
+    * or the tail of the select launch (M5's link barrier is not a flush). */
+   uint32_t *link_tail =
+      need_barrier && !m5 ? cs->current
+      : cs->strong_flush_end == cs->current
+         ? (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE)
+         : NULL;
    uint8_t *out = (uint8_t *)cs->current;
    size_t written = 0;
    if (need_barrier) {
@@ -342,6 +348,13 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    written += AGX3_CDM_STREAM_LINK_SIZE;
    cs->current = (uint32_t *)(out + written);
    cs->strong_flush_end = NULL;
+   /* The launch in the slot ends in its template's weak tail, so a buffer-only
+    * barrier needs no more than it does after an ordinary launch. */
+   cs->link_weak_end = link_tail ? cs->current : NULL;
+   cs->link_tail = link_tail;
+   cs->link_template_tails =
+      (uint32_t *)((uint8_t *)templates.cpu + T - AGX3_CDM_BARRIER_SIZE);
+   cs->link_template_count = count;
    /* The select launch's strong tail cleared cdm_stream_has_images before the
     * returning Stream Link executes the raygen kernel; restore it when any
     * kernel variant can write images so a later SSBO-only barrier still flushes
@@ -501,13 +514,54 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
       return;
    }
 
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const uint64_t group_count_addr =
       hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8).gpu;
    if (!group_count_addr)
       return;
 
+   /* A native AGX3 launch takes its grid in threads, so an indirect dispatch
+    * needs a helper launch to multiply the group counts. The setup kernel has
+    * them at hand and writes that block itself. */
+   if (agx_chip_native_agx3(dev->dev.chip) && !pipeline->global_stack_stride) {
+      const struct agx_ptr geometry =
+         hk_pool_alloc(cmd, AGX3_G17P_INDIRECT_GEOMETRY_SIZE,
+                       AGX3_G17P_INDIRECT_GEOMETRY_ALIGNMENT);
+      if (!geometry.cpu)
+         return;
+
+      static_assert(HK_RT_WORKGROUP_SIZE_X == 32 &&
+                       HK_RT_WORKGROUP_SIZE_Y == 1 &&
+                       HK_RT_WORKGROUP_SIZE_Z == 1,
+                    "libagx_trace_rays_indirect_setup() writes this size");
+
+      /* As in hk_g17p_prepare_indirect_helper(): never launchable unless the
+       * kernel ran. */
+      memset(geometry.cpu, 0, AGX3_G17P_INDIRECT_GEOMETRY_SIZE);
+
+      libagx_trace_rays_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_NONE,
+                                       record_dims_addr, group_count_addr,
+                                       geometry.gpu, dims_addr);
+
+      /* The CDM fetches the block itself, which on G15 needs the wide
+       * visibility flush (agx_chip_indirect_geometry_flush()). Make the tail
+       * of the setup launch the flush this chip has. */
+      struct hk_cs *cs = cmd->current_cs.cs;
+      if (!cs || vk_command_buffer_has_error(&cmd->vk))
+         return;
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      hk_cdm_cache_flush(dev, cs);
+
+      hk_cmd_dispatch_rays(cmd, hk_rt_single_kernel(pipeline), record_addr, 0,
+                           group_count_addr,
+                           agx_grid_indirect_local(geometry.gpu));
+      return;
+   }
+
    libagx_trace_rays_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                    record_dims_addr, group_count_addr,
+                                    record_dims_addr, group_count_addr, 0,
                                     dims_addr);
 
    if (pipeline->global_stack_stride) {
@@ -571,8 +625,10 @@ hk_CmdTraceRaysIndirectKHR(
    if (!record_addr)
       return;
 
+   cmd->sync.indirect = true;
    hk_trace_rays_indirect(cmd, pipeline, record_addr,
                           record_addr + HK_RT_CMD_WIDTH, indirectDeviceAddress);
+   cmd->sync.indirect = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -588,8 +644,10 @@ hk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
 
    /* The application supplied the whole record, so the kernels can read it
     * where it is; only the threadgroup counts still have to be derived. */
+   cmd->sync.indirect = true;
    hk_trace_rays_indirect(cmd, pipeline, indirectDeviceAddress, 0,
                           indirectDeviceAddress + HK_RT_CMD_WIDTH);
+   cmd->sync.indirect = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL

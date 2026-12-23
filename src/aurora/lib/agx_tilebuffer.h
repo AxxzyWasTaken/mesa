@@ -249,6 +249,11 @@ bool agx_nir_apply_api_mask_to_force_early(struct nir_shader *shader,
 
 bool agx_nir_lower_monolithic_msaa(struct nir_shader *shader,
                                    uint8_t nr_samples);
+/* For a fragment that needs its samples apart only to put a colour it does not
+ * write back in the tile: its coverage update and depth/stencil write stay at
+ * pixel rate, ahead of the sample loop. */
+bool agx_nir_lower_monolithic_msaa_preserve(struct nir_shader *shader,
+                                            uint8_t nr_samples);
 bool agx_nir_lower_monolithic_msaa_m5(struct nir_shader *shader,
                                       uint8_t nr_samples);
 bool agx_nir_lower_m5_zs_sample_loop(struct nir_shader *shader,
@@ -378,6 +383,7 @@ bool agx_nir_unroll_g17p_samples_groups(struct nir_shader *shader,
                                         enum agx_isa_encoding encoding);
 
 bool agx_nir_hoist_g17p_zs_writes(struct nir_shader *shader);
+bool agx_nir_hoist_m5_zs_writes(struct nir_shader *shader);
 
 bool agx_nir_lower_sample_intrinsics(struct nir_shader *shader,
                                      bool ignore_sample_mask_without_msaa);

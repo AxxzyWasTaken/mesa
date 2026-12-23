@@ -6,6 +6,7 @@
 #include "agx_test.h"
 extern "C" {
 #include "aurora/isa/disasm.h"
+#include "agx_debug.h"
 #include "agx_nir.h"
 }
 
@@ -275,19 +276,9 @@ TEST(BitfieldU2F, RangesStayInTheirImplementation)
  * nibbles, float((q >> 4 * i) & 15) - 8, compiles on each encoding. */
 TEST(BitfieldU2F, CompilesOnEachTarget)
 {
-   const struct {
-      agx_isa_encoding encoding;
-      agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false},
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16S, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-   };
-   for (const auto &t : targets) {
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G16S, AGX_CHIP_G17P,
+         AGX_CHIP_G17C, AGX_CHIP_G18G}) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      &agx_nir_options, "q4");
       nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
@@ -304,15 +295,13 @@ TEST(BitfieldU2F, CompilesOnEachTarget)
       b.shader->info.workgroup_size[1] = 1;
       b.shader->info.workgroup_size[2] = 1;
       agx_shader_key key = {};
-      key.dev.encoding = t.encoding;
-      key.dev.chip = t.chip;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, chip);
       key.no_preamble = true;
       key.reserved_preamble = 16;
       agx_preprocess_nir(b.shader);
       agx_shader_part part = {};
       EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-         << "chip " << t.chip;
+         << "chip " << chip;
       free(part.binary);
       ralloc_free(b.shader);
    }
@@ -411,18 +400,9 @@ TEST(BitfieldU2F, KeepU8BytesForNativeByteConvert)
    /* End-to-end compile of a packed Q8 4-byte unpack shader with a constant-add
     * consumer on every target. On AGX3C (G17C), bytes 0..3 stay out of the
     * mantissa-bias path and emit native normflt byte-pair conversions. */
-   const struct {
-      agx_isa_encoding encoding;
-      agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-   };
    unsigned g17c_instrs = 0, g17p_instrs = 0;
-   for (const auto &t : targets) {
+   for (enum agx_chip chip :
+        {AGX_CHIP_G14G, AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      &agx_nir_options, "q8");
       nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
@@ -439,18 +419,16 @@ TEST(BitfieldU2F, KeepU8BytesForNativeByteConvert)
       b.shader->info.workgroup_size[1] = 1;
       b.shader->info.workgroup_size[2] = 1;
       agx_shader_key key = {};
-      key.dev.encoding = t.encoding;
-      key.dev.chip = t.chip;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, chip);
       key.no_preamble = true;
       key.reserved_preamble = 16;
       agx_preprocess_nir(b.shader);
       agx_shader_part part = {};
       EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-         << "chip " << t.chip;
-      if (t.chip == AGX_CHIP_G17P)
+         << "chip " << chip;
+      if (chip == AGX_CHIP_G17P)
          g17p_instrs = part.info.stats.instrs;
-      if (t.chip == AGX_CHIP_G17C) {
+      if (chip == AGX_CHIP_G17C) {
          g17c_instrs = part.info.stats.instrs;
          EXPECT_EQ(part.info.stats.ic, 0u);
          const uint8_t *code = static_cast<const uint8_t *>(part.binary);
@@ -499,10 +477,102 @@ TEST(BitfieldU2F, BoundedUnsignedLayer)
                nir_validate_shader(b.shader, "bounded unsigned layer");
                nir_scalar out = nir_scalar_chase_movs(nir_get_scalar(keep, 0));
                EXPECT_EQ(out.def == x, bits == 16 && limit == 65535.0f);
+               if (bits == 32) {
+                  ASSERT_TRUE(nir_scalar_is_alu(out));
+                  nir_scalar wide = nir_scalar_chase_alu_src(out, 0);
+                  ASSERT_TRUE(nir_scalar_is_alu(wide));
+                  EXPECT_EQ(nir_scalar_alu_op(wide),
+                            limit == 65535.0f ? nir_op_umin : nir_op_f2u32);
+               }
                ralloc_free(b.shader);
             }
          }
       }
+   }
+}
+
+/* A face or layer selected among float constants is selected as an integer,
+ * unless a constant does not convert or something else reads the float.
+ */
+TEST(BitfieldU2F, SelectedLayer)
+{
+   for (float last : {0.0f, 5.0f, -1.0f, INFINITY, NAN}) {
+      for (bool shared : {false, true}) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "selected layer");
+         nir_def *x = agx_test_load_preamble(&b, 3, 32, 0);
+         nir_def *zero = nir_imm_float(&b, 0);
+         nir_def *inner =
+            nir_bcsel(&b, nir_flt(&b, nir_channel(&b, x, 0), zero),
+                      nir_imm_float(&b, 3), nir_imm_float(&b, last));
+         nir_def *face = nir_bcsel(&b, nir_flt(&b, nir_channel(&b, x, 1), zero),
+                                   nir_imm_float(&b, 1), inner);
+         nir_def *layer = nir_f2u32(&b, face);
+         nir_def *keep = nir_mov(&b, layer);
+         if (shared)
+            nir_mov(&b, nir_fadd(&b, inner, nir_channel(&b, x, 2)));
+
+         const bool folds = last >= 0 && last <= 5 && !shared;
+         EXPECT_EQ(agx_nir_fold_u16_layer(b.shader), folds);
+         while (agx_nir_fold_u16_layer(b.shader))
+            ;
+         nir_opt_constant_folding(b.shader);
+         nir_validate_shader(b.shader, "selected layer");
+
+         nir_scalar out = nir_scalar_chase_movs(nir_get_scalar(keep, 0));
+         ASSERT_TRUE(nir_scalar_is_alu(out));
+         if (folds) {
+            ASSERT_EQ(nir_scalar_alu_op(out), nir_op_bcsel);
+            EXPECT_EQ(nir_scalar_as_uint(nir_scalar_chase_alu_src(out, 1)), 1u);
+            out = nir_scalar_chase_alu_src(out, 2);
+            ASSERT_EQ(nir_scalar_alu_op(out), nir_op_bcsel);
+            EXPECT_EQ(nir_scalar_as_uint(nir_scalar_chase_alu_src(out, 1)), 3u);
+            EXPECT_EQ(nir_scalar_as_uint(nir_scalar_chase_alu_src(out, 2)),
+                      (unsigned)last);
+         } else {
+            EXPECT_EQ(nir_scalar_alu_op(out), nir_op_f2u32);
+         }
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/* Folding the converted constants must not leave a vector of constants, which
+ * the backend does not emit.
+ */
+TEST(BitfieldU2F, IntegerLayerBesideConstantVector)
+{
+   for (bool agx3c : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "integer layer");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *out = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *index = nir_load_local_invocation_index(&b);
+      nir_def *layer = nir_f2u32(
+         &b, nir_fmin_agx(&b, nir_u2f32(&b, index), nir_imm_float(&b, 65535)));
+      nir_store_global(&b, nir_imm_vec4(&b, 1, 2, 3, 4), out, .align_mul = 16);
+      nir_store_global(&b, layer, nir_iadd_imm(&b, out, 16), .align_mul = 16);
+
+      if (agx3c)
+         agx_preprocess_nir_m5(b.shader);
+      else
+         agx_preprocess_nir_g17p(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding =
+         agx3c ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = agx3c ? AGX_CHIP_G17S : AGX_CHIP_G17P;
+      key.no_preamble = true;
+      key.reserved_preamble = 8;
+
+      agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      free(part.binary);
+      ralloc_free(b.shader);
    }
 }
 

@@ -16,7 +16,7 @@
  *    pos = ortho ? row * z + (a + b) : (row + a + b) * z;
  *
  * Written as a select, both sides are computed for every position. Written as
- * a branch, every use splits the program into blocks, and M5 waits for the
+ * a branch, every use splits the program into blocks, and AGX3 waits for the
  * loads of a block before leaving it. When a mode is tested often enough,
  * test it once and keep a copy of the remaining code for each side. Only one
  * copy runs, and it keeps the expressions of the original shader, rounding

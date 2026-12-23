@@ -981,6 +981,13 @@ agx_robust_index_shadow_sizes(uint32_t count, enum agx_index_size index_size,
    return true;
 }
 
+/*
+ * One workgroup copies an index buffer, byte by byte. Limit what it may have to
+ * write, whatever size the geometry heap has grown to. The smallest heap slot of
+ * the driver holds a copy of this size.
+ */
+#define AGX_ROBUST_INDEX_MAX_COPY_B (128u << 20)
+
 /* Record-time upper bound on the zero-padded shadow index buffer required for
  * any indirect draw against a binding of range_B bytes. Only bounded for
  * non-point topologies where agx_robust_index_clamped_count() caps extension
@@ -1592,6 +1599,32 @@ libagx_build_indirect_vdm_sublane_slice(
    }
 }
 
+/* How many of `max` records, the first of them record `first` of a multi-draw,
+ * its draw count leaves. */
+static inline uint32_t
+libagx_indirect_draws_left(uint32_t draw_count, uint32_t first, uint32_t max)
+{
+   const uint32_t left = draw_count > first ? draw_count - first : 0u;
+   return left < max ? left : max;
+}
+
+/* What a draw without primitive restart, tessellation or geometry shader adds
+ * to the input assembly statistics. */
+struct libagx_ia_count {
+   uint64_t vertices;
+   uint64_t primitives;
+};
+
+static inline struct libagx_ia_count
+libagx_draw_ia_count(uint32_t vertices, uint32_t instances, enum mesa_prim prim)
+{
+   struct libagx_ia_count count;
+   count.vertices = (uint64_t)vertices * instances;
+   count.primitives =
+      (uint64_t)u_decomposed_prims_for_vertices(prim, vertices) * instances;
+   return count;
+}
+
 static inline void
 libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
                                   uint32_t tid)
@@ -1600,11 +1633,7 @@ libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
    if (desc->count_buffer) {
       uint32_t raw_count =
          *(const GLOBAL uint32_t *)(uintptr_t)desc->count_buffer;
-      uint32_t rem = raw_count > desc->draw_id_base
-                        ? raw_count - desc->draw_id_base
-                        : 0u;
-      if (rem < count)
-         count = rem;
+      count = libagx_indirect_draws_left(raw_count, desc->draw_id_base, count);
    }
 
    libagx_build_indirect_vdm_sublane_slice(
@@ -1720,11 +1749,8 @@ libagx_indirect_vdm_coalesce_count(
    if (desc->base.count_buffer) {
       uint32_t raw_count =
          *(const GLOBAL uint32_t *)(uintptr_t)desc->base.count_buffer;
-      uint32_t rem = raw_count > desc->base.draw_id_base
-                        ? raw_count - desc->base.draw_id_base
-                        : 0u;
-      if (rem < count)
-         count = rem;
+      count = libagx_indirect_draws_left(raw_count, desc->base.draw_id_base,
+                                         count);
    }
    return count;
 }

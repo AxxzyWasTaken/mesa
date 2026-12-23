@@ -16,7 +16,6 @@
 #include "agx_ioto_core.h"
 #include "agx_ioto_load_core.h"
 #include "agx_ioto_preshader_core.h"
-#include "agx_ioto_profile_core.h"
 #include "agx_ioto_program_core.h"
 #include "agx_ioto_state_core.h"
 #include "agx_ppp.h"
@@ -178,7 +177,6 @@ static unsigned checks;
    ROW(agx_chip_native_preamble(c), "0000 00000 0100 100000 0 0")               \
    ROW(agx_chip_query_ti_spill(c), "0000 00000 0100 100000 0 0")                \
    ROW(agx_chip_has_hardware_ray_tracing(c), "0000 01111 1111 111111 1 0")      \
-   ROW(agx_chip_has_agx3_ray_opcodes(c), "0000 01111 1111 111111 0 0")          \
    ROW(agx_chip_needs_scheduling_stalls(c), "0000 01000 0000 000000 0 0")       \
    ROW(agx_chip_cooperative_matrix_supported(c), "1111 01111 1111 111111 1 0")  \
    ROW(agx_chip_local_read_tilebuffer(c), "0000 01111 1111 111111 1 0")         \
@@ -266,8 +264,6 @@ static unsigned checks;
    ROW(agx_chip_ioto_generation(c), "0000 01111 0111 102222 0 0")               \
    ROW(agx_ioto_target_supported(c), "0000 01111 0111 101111 0 0")              \
    ROW(agx_ioto_load_target_encoding(c), "0000 01111 0111 102222 0 0")          \
-   ROW(agx_ioto_profile_control_supported(c), "0000 01111 0111 101111 0 0")     \
-   ROW(agx_ioto_profile_control_size(c), "0000 04444 0444 406666 0 0")          \
    ROW(ioto_preshader_generation(c), "0000 01111 0111 102222 0 0")              \
    ROW(ioto_state_generation(c), "0000 01111 0111 102222 0 0")                  \
    ROW(ioto_program_inline_lddev(c), "0000 01111 0111 100000 0 0")              \
@@ -774,7 +770,6 @@ main(void)
    for (unsigned i = 0; i < AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_EQ(agx_chip_needs_compute_kick(c), c == AGX_CHIP_G17C);
-      CHECK_EQ(agx_chip_event_wait_polls(c), c == AGX_CHIP_G17P);
       CHECK_EQ(agx_chip_gen1_implicit_rt_mesh(c), c == AGX_CHIP_G17P);
       CHECK_EQ(agx_chip_ra_prefer_high_bank(c),
                c == AGX_CHIP_G17P || agx_chip_g17_m5(c));

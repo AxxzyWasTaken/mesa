@@ -14,8 +14,8 @@
  *
  * ## fltnorm
  *
- * `fltnorm` takes two 32-bit floats and packs them, normalized, into the two
- * halves of one 16-bit register; `lstcol` then stores those 16-bit registers.
+ * `fltnorm` takes two floats and packs them, normalized, into the two bytes of
+ * one 16-bit register; `lstcol` then stores those 16-bit registers.
  * A four-component 8-bit target therefore costs exactly two `fltnorm`s, which
  * is what every witness shows.
  *
@@ -28,6 +28,8 @@
  *   f23 = source-0 class: 1 immediate (AGX minifloat in f15),
  *                         2 register (f16), 3 uniform (f17); f24 = 2, 32-bit
  *   f40 = source-1 class, same encoding, value in f32 / f33 / f34; f41 = 2
+ *                A register source may be a half float instead: f24 / f41 = 1,
+ *                chosen per lane, and f16 / f33 then name any half register.
  *   f25 / f27  = source-0 liveness pair, only for a register source:
  *                f27 = 1 last use, f25 = 1 still live
  *   f42 / f44  = the same pair for source 1
@@ -170,7 +172,7 @@ struct agx3_fltnorm_src {
    bool kill; /* register sources only: this is the last read */
    /* Register sources only: take |value| and/or negate it first. */
    bool abs, neg;
-   /* AGX3c register sources only: source is a 16-bit half-float register. */
+   /* Register sources only, not on AGX3d: a 16-bit half-float register. */
    bool is_f16;
 };
 

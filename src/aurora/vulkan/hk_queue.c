@@ -37,6 +37,7 @@
 #include "hk_drm_render_core.h"
 #include "hk_drm_prior_core.h"
 #include "hk_drm_own_wait.h"
+#include "hk_event.h"
 #include "hk_execution_allowance.h"
 #include "hk_pack.h"
 #include "hk_queue_flush.h"
@@ -799,7 +800,7 @@ hk_gen1_render_ray_query_stages(struct hk_device *dev, const struct hk_cs *cs,
       if (!(stage ? cs->gen1_native_fragment_rq : cs->gen1_native_vertex_rq))
          continue;
       struct drm_asahi_render_ray_query_stage *rt = &rq[stage];
-      rt->scs_layout = hk_gen1_ray_query_scs_layout(dev);
+      rt->scs_layout = hk_gen1_ray_query_scs_layout();
       rt->intersection_pool = dev->gen1_rq_ift->va->addr;
       rt->intersection_pool_bytes = 0x4000;
       rt->intersection_first = 1;
@@ -820,8 +821,7 @@ hk_queue_compute_resources(const struct hk_device *dev)
 static bool
 hk_queue_legacy_render_rq(const struct hk_device *dev)
 {
-   return (dev->gen1_native_graphics_rq || dev->gen1_native_fragment_rq) &&
-          !hk_gen1_rq_resources(&dev->dev);
+   return dev->gen1_native_rq && !hk_gen1_rq_resources(&dev->dev);
 }
 
 /* One scratch and intersection binding per active render stage. */
@@ -2398,16 +2398,13 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
 
    /* VM_BIND and residency metadata updates execute on the CPU. The common
     * queue runtime only waits for input fences to be submitted; passing those
-    * fences to a later GPU submit cannot order these host updates. On M5, G16G,
-    * G15S, and G15G, wait for completion before changing any mapping: no GPU work there
-    * waits on the host (event waits don't poll, see hk_event_wait_polls), so
-    * inputs that are already submitted complete without host action. Where the
-    * GPU polls for a host vkSetEvent (G17P), this wait could block the thread
-    * that would set it. Bound each wait so device loss can cancel it even
+    * fences to a later GPU submit cannot order these host updates. On AGX3
+    * path chips, wait for completion before changing any mapping: no GPU work
+    * waits on the host, so inputs that are already submitted complete without
+    * host action. Bound each wait so device loss can cancel it even
     * when a semaphore will never become signalled.
     */
-   while (agx_chip_agx3_path(device->dev.chip) &&
-          !hk_chip_event_wait_polls(device->dev.chip)) {
+   while (agx_chip_agx3_path(device->dev.chip)) {
       VkResult result = vk_device_check_status(&device->vk);
       if (result != VK_SUCCESS)
          return result;
@@ -2501,11 +2498,7 @@ static void hk_queue_restart_sync(struct hk_queue *queue);
 static unsigned
 hk_queue_supported_render_rq(const struct hk_device *dev, unsigned render_rq)
 {
-   if (!dev->gen1_native_graphics_rq)
-      render_rq &= ~HK_RENDER_RQ_VERTEX;
-   if (!dev->gen1_native_fragment_rq)
-      render_rq &= ~HK_RENDER_RQ_FRAGMENT;
-   return render_rq;
+   return dev->gen1_native_rq ? render_rq : 0;
 }
 
 static bool
@@ -2556,8 +2549,8 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
     * in the serialized driver callback. Host-only synchronization does not
     * need a kernel scheduling context. */
    const uint64_t layouts[2] = {
-      (render_rq & HK_RENDER_RQ_VERTEX) ? hk_gen1_ray_query_scs_layout(dev) : 0,
-      (render_rq & HK_RENDER_RQ_FRAGMENT) ? hk_gen1_ray_query_scs_layout(dev) : 0};
+      (render_rq & HK_RENDER_RQ_VERTEX) ? hk_gen1_ray_query_scs_layout() : 0,
+      (render_rq & HK_RENDER_RQ_FRAGMENT) ? hk_gen1_ray_query_scs_layout() : 0};
    bool async_submit = false;
    const uint32_t id = agx_create_async_command_queue_with_render_scs(
       &dev->dev, (enum drm_asahi_priority)(queue->drm.virt_ring_idx - 1),
@@ -7743,11 +7736,22 @@ check_ts_aliases:
       }
    }
 
+   /* All work from here on follows the renders behind a wait that became a
+    * floor. The floor itself is of this submission alone. */
+   if (wait_floor[HK_SYNC_VDM]) {
+      queue->drm.wait_floor_render_point =
+         queue->drm.last_sq_point[HK_SYNC_VDM];
+   }
+
    /* An in-flight vkCmdWaitEvents may synchronize with a host vkSetEvent after
     * host vkGetQueryPoolResults: block host timestamp-reset elision across
     * the device until this submission retires. */
-   if (unlikely(any_uses_events))
+   if (unlikely(any_uses_events)) {
       hk_query_stamps_note_untracked_access(dev, queue, queue->drm.timeline_value);
+      hk_event_note_submit(dev, queue, original->command_buffers,
+                           original->command_buffer_count,
+                           queue->drm.timeline_value);
+   }
 
    /* Opt-in frame anatomy profiler (HK_FRAME_ANATOMY): NULL unless enabled
     * and this submit is sampled, so the hooks below cost one NULL test. */
@@ -8341,7 +8345,7 @@ check_ts_aliases:
             if (cs->gen1_native_rq && dev->gen1_native_rq) {
                header.size=sizeof(cmd);
                cmd.scs_layout = hk_gen1_ray_query_scs_layout_for(
-                  dev, !cs->gen1_native_rq_compact);
+                  !cs->gen1_native_rq_compact);
                cmd.intersection_pool=dev->gen1_rq_ift->va->addr;
                cmd.intersection_pool_bytes=0x4000;
                cmd.intersection_first=1;cmd.intersection_count=112;
@@ -8595,9 +8599,22 @@ check_ts_aliases:
              * kicks already covers what it names. Otherwise, when the vertex
              * half still depends on an earlier render than the fragment half,
              * send the narrower tiling prefix via a staged render instead of
-             * stalling tiling on the whole prefix. A staged render never takes
-             * FRAGMENT_BARRIERS, and its tiling kick still waits on `vertex`,
-             * raising ta_cover through `vertex` for later tiling kicks. */
+             * stalling tiling on the whole prefix, where that lets tiling
+             * start earlier (hk_drm_g17p_stage_render_prefix()). A staged
+             * render never takes FRAGMENT_BARRIERS, and its tiling kick still
+             * waits on `vertex`, raising ta_cover through `vertex` for later
+             * tiling kicks. One that is staged for its compute prefix names no
+             * render for its tiling when that order covers `vertex`. */
+            /* A staged render drops a covered tiling render prefix only when
+             * it has a small known primitive bound and cannot overflow the
+             * tiler heap into a partial render whose fragment work could run
+             * before frag_prior. FRAGMENT_BARRIERS via ta_cover is for renders
+             * of any size. */
+            const bool g17p_no_overflow =
+               cs->g17p_pass_begins && cs->g17p_pass_ends &&
+               !cs->g17p_mesh_output &&
+               cs->g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES;
+            uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
             if (agx_chip_native_agx3(dev->dev.chip) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
@@ -8610,7 +8627,17 @@ check_ts_aliases:
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
                if (g17p_staged) {
-                  hk_drm_g17p_tiling_cover_staged(vertex, &queue->sync.ta_cover);
+                  if (g17p_no_overflow &&
+                      hk_drm_g17p_tiling_drop_covered(
+                         base, nr_vdm, whole, vertex, &ta_vdm_barrier,
+                         &ta_command_prior[HK_SYNC_VDM],
+                         &queue->sync.ta_cover)) {
+                     perf_debug_dev(&dev->dev,
+                                    "HAL200 staged render, tiling covered");
+                  } else if (!g17p_no_overflow) {
+                     hk_drm_g17p_tiling_cover_staged(vertex,
+                                                     &queue->sync.ta_cover);
+                  }
                } else {
                   uint64_t next_cover = queue->sync.ta_cover;
                   if (hk_drm_g17p_tiling_ordered(
@@ -8619,9 +8646,9 @@ check_ts_aliases:
                          &next_cover)) {
                      cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
                      queue->sync.ta_cover = next_cover;
-                  } else if ((dev->dev.params.features &
-                              DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-                             sync->ta_split && vertex < whole) {
+                  } else if (hk_drm_g17p_stage_render_prefix(
+                                dev->dev.params.features, sync->ta_split,
+                                whole, vertex)) {
                      g17p_staged = true;
                      hk_drm_g17p_tiling_cover_staged(vertex,
                                                      &queue->sync.ta_cover);
@@ -8723,7 +8750,7 @@ check_ts_aliases:
                   .stage_prefixes = {
                      .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
                      .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
-                     .ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM],
+                     .ta_vdm_barrier = ta_vdm_barrier,
                      .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
                   },
                };
@@ -8953,6 +8980,9 @@ check_ts_aliases:
                   (struct hk_cmd_buffer *)original->command_buffers[i], queue,
                   first_chunk_point + point_count - 1);
             }
+            hk_event_forget_submit(queue, original->command_buffers,
+                                   original->command_buffer_count,
+                                   first_chunk_point + point_count - 1);
             hk_cmd_pending_untried(pending);
             if (host_job)
                hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -9174,6 +9204,9 @@ check_ts_aliases:
                (struct hk_cmd_buffer *)original->command_buffers[i], queue,
                first_chunk_point + point_count - 1);
          }
+         hk_event_forget_submit(queue, original->command_buffers,
+                                original->command_buffer_count,
+                                first_chunk_point + point_count - 1);
          /* Timestamps noted for it stay pending (hk_query_stamps_note_cs()):
           * a stale entry only keeps later commands conservative about query
           * access until its point completes. */
@@ -14858,7 +14891,16 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       bool run_post_heap_only =
          !first_post || hk_render_pack_post_is_heap_reset(first_post);
       uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS] = {0};
+      /* The barriers of the run, which its next member may chain to, and the
+       * kinds of the streams in it (hk_sync_note_tails()). */
+      struct hk_sync_tails run_barriers = {0};
+      uint16_t run_kinds[HK_SYNC_NUM_SQ] = {
+         [HK_SYNC_VDM] = first ? first->sync.kind : 0,
+         [HK_SYNC_CDM] = (first_pre ? first_pre->sync.kind : 0) |
+                         (first_post ? first_post->sync.kind : 0),
+      };
       if (first) {
+         hk_sync_note_tails(&run_barriers, cmds[i]);
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
             if (cmds[i]->sync.req[k][HK_SYNC_VDM].cut == first)
                run_vdm_tail_req[k] |= first->sync.kind;
@@ -14973,6 +15015,35 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          memcpy(tmp_post_tail_req, run_post_tail_req,
                 sizeof(tmp_post_tail_req));
          const char *why = NULL;
+         struct hk_sync_tails tmp_barriers = run_barriers;
+         for (unsigned t = next; t < b; ++t)
+            hk_sync_note_tails(&tmp_barriers, cmds[t]);
+         /* The packed render takes over what a member's render chains to before
+          * the run (hk_render_pack_add_ex()), and hk_render_pack_boundary()
+          * orders the members. That leaves the streams in front of the first
+          * member in its own command buffer, which the packet does not know,
+          * and post-graphics work, which moves behind the packed render. A
+          * layout transition has chains of its own. The packed render waits for
+          * every hoisted compute stream, and so for all compute work before
+          * it. */
+         const unsigned all_sqs = BITFIELD_MASK(HK_SYNC_NUM_SQ);
+         unsigned render_sqs = 0;
+         if (run.first_multi || bs->sync.brl_transition)
+            render_sqs = all_sqs;
+         else if (run_post)
+            render_sqs = BITFIELD_BIT(HK_SYNC_CDM);
+         if (run_pre || bs_pre)
+            render_sqs &= ~BITFIELD_BIT(HK_SYNC_CDM);
+         if (hk_sync_stream_chains(&tmp_barriers, run_kinds, bs, render_sqs) ||
+             (bs_pre && hk_sync_stream_chains(&tmp_barriers, run_kinds, bs_pre,
+                                              all_sqs)) ||
+             (bs_post && hk_sync_stream_chains(&tmp_barriers, run_kinds,
+                                               bs_post, all_sqs)))
+            why = "barrier chain";
+         /* The barriers of a command buffer that goes on after its first
+          * render stay with the rest of it. */
+         if (!bs_multi)
+            hk_sync_note_tails(&tmp_barriers, cmds[b]);
          if (skipped_ts_cbs) {
             hk_render_pack_run_note_tail(&tmp_state, cmds[prev]);
             for (unsigned t = next; t < b && !why; ++t) {
@@ -15098,6 +15169,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          memcpy(run_vdm_tail_req, tmp_vdm_tail_req, sizeof(run_vdm_tail_req));
          memcpy(run_post_tail_req, tmp_post_tail_req,
                 sizeof(run_post_tail_req));
+         run_barriers = tmp_barriers;
+         run_kinds[HK_SYNC_VDM] |= bs->sync.kind;
+         run_kinds[HK_SYNC_CDM] |= (bs_pre ? bs_pre->sync.kind : 0) |
+                                   (bs_post ? bs_post->sync.kind : 0);
          targets[prev] = target;
          run.scissor = tmp_scissor;
          run.zbias = tmp_zbias;
@@ -15405,6 +15480,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       uint16_t preceding = 0;
       unsigned added = 0;
       struct hk_cs *last_cdm[HK_SYNC_NUM_KINDS] = {0};
+      /* What the members so far make each class of a hoisted compute stream
+       * wait for, with the chains between them (hk_render_pack_add_ex()). */
       uint16_t carried_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {0};
       unsigned n_pre = 0, n_post = 0, n_stamps = 0;
       struct agx_timestamp_req overflow_reqs[HK_RENDER_PACK_MAX_STAMPS];
@@ -15444,7 +15521,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-                  carried_req[k][sq] |= source->sync.req[k][sq].prior;
+                  carried_req[k][sq] |= p->cmd.sync.req[k][sq].prior;
             }
             continue;
          }
@@ -15479,7 +15556,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-                  carried_req[k][sq] |= source->sync.req[k][sq].prior;
+                  carried_req[k][sq] |= p->cmd.sync.req[k][sq].prior;
             }
             continue;
          }
@@ -15690,7 +15767,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                   const struct hk_sync_dep *req = &source->sync.req[k][sq];
-                  carried_req[k][sq] |= req->prior;
+                  carried_req[k][sq] |= p->cmd.sync.req[k][sq].prior;
                   if (m == 0 && run->first_after_head && req->cut) {
                      if (req->cut == shared_head_vdm ||
                          req->cut == shared_head_pre) {
@@ -17412,10 +17489,6 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       ((effective_submit_flags & HK_CMD_SUBMIT_FLAGS_VALID)
           ? ((effective_submit_flags & HK_CMD_SUBMIT_HAS_COMPUTE) != 0)
           : hk_submit_has_compute(effective_submit));
-   if (unlikely(effective_submit != submit ||
-                (effective_submit_flags & HK_CMD_SUBMIT_HAS_HEAP_LEASED)))
-      hk_submit_count_heap_slots(dev, effective_submit->command_buffers,
-                                 effective_submit->command_buffer_count);
 
    const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;

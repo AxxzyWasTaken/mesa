@@ -907,12 +907,6 @@ agx3c_float_uniforms_to_keep(const agx_context *ctx, const agx_instr *I,
 }
 
 bool
-agx3c_float_native_uniform(const agx_context *ctx, const agx_instr *I)
-{
-   return agx3c_native_float_uniform(ctx, I);
-}
-
-bool
 agx3c_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
                               unsigned s, unsigned uniform,
                               enum agx_size size)

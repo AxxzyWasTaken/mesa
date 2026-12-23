@@ -317,7 +317,7 @@ run_rq(bool rq_first)
    CHECK(vk_device_queue_list_init(&dev->vk) == VK_SUCCESS);
    dev->dev.chip = AGX_CHIP_G17P;
    dev->dev.ops.simple_ioctl = queue_ioctl;
-   dev->gen1_native_fragment_rq = true;
+   dev->gen1_native_rq = true;
 
    struct hk_queue queue = {0};
    VkDeviceQueueCreateInfo qi = {

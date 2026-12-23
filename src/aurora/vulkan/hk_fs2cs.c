@@ -706,10 +706,12 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       return false;
    }
 
+   /* Secondaries replay into the primary, so a draw from one is a draw like
+    * any other here. hk_CmdExecuteCommands() decides whether it may stay
+    * deferred after the replay. */
    const struct hk_rendering_state *render = &gfx->render;
-   if ((render->flags & (VK_RENDERING_SUSPENDING_BIT |
-                         VK_RENDERING_RESUMING_BIT |
-                         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
+   if ((render->flags &
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
        render->view_mask != 0 || render->layer_count != 1 ||
        render->no_attachments || render->tilebuffer.nr_samples != 1) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PASS_SHAPE);
@@ -900,14 +902,13 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       const int32_t sc_y1 =
          CLAMP((int64_t)sc.offset.y + sc.extent.height, sc_y0, (int64_t)ra_y1);
       const VkViewport vp = dyn->vp.viewports[0];
-      const int32_t vpx0 = (int32_t)floorf(MIN2(vp.x, vp.x + vp.width));
-      const int32_t vpy0 = (int32_t)floorf(MIN2(vp.y, vp.y + vp.height));
-      const int32_t vpx1 = (int32_t)ceilf(MAX2(vp.x, vp.x + vp.width));
-      const int32_t vpy1 = (int32_t)ceilf(MAX2(vp.y, vp.y + vp.height));
-      disp_x0 = CLAMP(vpx0, sc_x0, sc_x1);
-      disp_y0 = CLAMP(vpy0, sc_y0, sc_y1);
-      disp_x1 = CLAMP(vpx1, disp_x0, sc_x1);
-      disp_y1 = CLAMP(vpy1, disp_y0, sc_y1);
+      unsigned vpx0, vpy0, vpx1, vpy1;
+      hk_fs2cs_viewport_pixel_range(vp.x, vp.width, ra_x1, &vpx0, &vpx1);
+      hk_fs2cs_viewport_pixel_range(vp.y, vp.height, ra_y1, &vpy0, &vpy1);
+      disp_x0 = CLAMP((int32_t)vpx0, sc_x0, sc_x1);
+      disp_y0 = CLAMP((int32_t)vpy0, sc_y0, sc_y1);
+      disp_x1 = CLAMP((int32_t)vpx1, disp_x0, sc_x1);
+      disp_y1 = CLAMP((int32_t)vpy1, disp_y0, sc_y1);
    }
    const uint32_t disp_w = (uint32_t)MAX2(disp_x1 - disp_x0, 0);
    const uint32_t disp_h = (uint32_t)MAX2(disp_y1 - disp_y0, 0);
@@ -915,7 +916,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
       return false;
    }
-   if ((uint64_t)disp_w * (uint64_t)disp_h > HK_FS2CS_MAX_PIXELS) {
+   if ((uint64_t)disp_w * (uint64_t)disp_h > hk_fs2cs_max_pixels(dev->dev.chip)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
@@ -938,6 +939,19 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
 
    return true;
+}
+
+/* The deferred draw is recorded: do the invalidation that
+ * hk_CmdExecuteCommands() left for later. */
+static void
+fs2cs_release_secondary_state(struct hk_cmd_buffer *cmd)
+{
+   assert(!cmd->state.fs2cs.pending);
+   if (likely(!cmd->state.fs2cs.holds_secondary_state))
+      return;
+
+   cmd->state.fs2cs.holds_secondary_state = false;
+   hk_cmd_invalidate_graphics_state(cmd);
 }
 
 void
@@ -992,6 +1006,8 @@ hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
       vk_dynamic_graphics_state_dirty_all(dyn);
       dyn->generation++;
    }
+
+   fs2cs_release_secondary_state(cmd);
 }
 
 static bool
@@ -1416,10 +1432,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       CLAMP((int64_t)sc.offset.y + sc.extent.height, sc_y0, (int64_t)ra_y1);
 
    const VkViewport vp = dyn->vp.viewports[0];
-   const float vp_min_x = MIN2(vp.x, vp.x + vp.width);
-   const float vp_max_x = MAX2(vp.x, vp.x + vp.width);
-   const float vp_min_y = MIN2(vp.y, vp.y + vp.height);
-   const float vp_max_y = MAX2(vp.y, vp.y + vp.height);
+   unsigned vpx0, vpy0, vpx1, vpy1;
+   hk_fs2cs_viewport_pixel_range(vp.x, vp.width, ra_x1, &vpx0, &vpx1);
+   hk_fs2cs_viewport_pixel_range(vp.y, vp.height, ra_y1, &vpy0, &vpy1);
 
    const bool load_clear = load_clear_mask != 0;
    int32_t disp_x0, disp_y0, disp_x1, disp_y1;
@@ -1429,14 +1444,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       disp_x1 = ra_x1;
       disp_y1 = ra_y1;
    } else {
-      const int32_t vpx0 = (int32_t)floorf(vp_min_x);
-      const int32_t vpy0 = (int32_t)floorf(vp_min_y);
-      const int32_t vpx1 = (int32_t)ceilf(vp_max_x);
-      const int32_t vpy1 = (int32_t)ceilf(vp_max_y);
-      disp_x0 = CLAMP(vpx0, sc_x0, sc_x1);
-      disp_y0 = CLAMP(vpy0, sc_y0, sc_y1);
-      disp_x1 = CLAMP(vpx1, disp_x0, sc_x1);
-      disp_y1 = CLAMP(vpy1, disp_y0, sc_y1);
+      disp_x0 = CLAMP((int32_t)vpx0, sc_x0, sc_x1);
+      disp_y0 = CLAMP((int32_t)vpy0, sc_y0, sc_y1);
+      disp_x1 = CLAMP((int32_t)vpx1, disp_x0, sc_x1);
+      disp_y1 = CLAMP((int32_t)vpy1, disp_y0, sc_y1);
    }
 
    const uint32_t disp_w = (uint32_t)MAX2(disp_x1 - disp_x0, 0);
@@ -1447,7 +1458,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       return false;
    }
    const uint64_t disp_px = (uint64_t)disp_w * (uint64_t)disp_h;
-   if (disp_px > HK_FS2CS_MAX_PIXELS) {
+   if (disp_px > hk_fs2cs_max_pixels(dev->dev.chip)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
@@ -1611,10 +1622,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       .vp_z_bias = vp_z_bias,
       .vp_min_z = vp_min_z,
       .vp_max_z = vp_max_z,
-      .vp_min_x = vp_min_x,
-      .vp_max_x = vp_max_x,
-      .vp_min_y = vp_min_y,
-      .vp_max_y = vp_max_y,
+      .vp_min_x = vpx0,
+      .vp_max_x = vpx1,
+      .vp_min_y = vpy0,
+      .vp_max_y = vpy1,
       .origin_x = orig_x,
       .origin_y = orig_y,
       .disp_x0 = disp_x0,
@@ -1904,6 +1915,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    hk_cs_recycle_for_cmd(cmd, vdm_cs);
    cmd->current_cs.gfx = NULL;
    cmd->state.fs2cs.pending = false;
+   fs2cs_release_secondary_state(cmd);
 
    if (unlikely(hk_fs2cs_stats_enabled())) {
       p_atomic_inc(&dev->fs2cs.stats.hits);

@@ -23,6 +23,7 @@
 #include "agx_linker.h"
 #include "agx_nir.h"
 #include "agx_nir_lower_vbo.h"
+#include "agx_viewport.h"
 #include "hk_native_descriptor_pack.h"
 #include "nir.h"
 #include "util/hash_table.h"
@@ -45,7 +46,20 @@ enum hk_fs2cs_topology {
 };
 
 #define HK_FS2CS_MAX_COALESCED_BATCH 512u
-#define HK_FS2CS_MAX_PIXELS 600000u
+#define HK_FS2CS_MAX_PIXELS_HAL300 600000u
+/* Classic and HAL200 command streams (AGX2, G15, HAL200) benefit from folding
+ * a 1024x640 top bloom level into the same compute stream. HAL300 typed kicks
+ * have lower per-kick overhead and cross the tile-vs-compute store breakeven
+ * earlier, so keep the tighter 600k cap there. */
+#define HK_FS2CS_MAX_PIXELS (1024u * 640u)
+
+static inline uint64_t
+hk_fs2cs_max_pixels(enum agx_chip chip)
+{
+   if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL300)
+      return HK_FS2CS_MAX_PIXELS_HAL300;
+   return HK_FS2CS_MAX_PIXELS;
+}
 
 #define HK_FS2CS_MAX_RTS 4
 
@@ -82,6 +96,7 @@ struct hk_fs2cs_params {
    float vp_scale_x, vp_scale_y, vp_trans_x, vp_trans_y;
    float vp_z_scale, vp_z_bias;
    float vp_min_z, vp_max_z;
+   /* In whole pixels: hk_fs2cs_viewport_pixel_range(). */
    float vp_min_x, vp_max_x;
    float vp_min_y, vp_max_y;
 
@@ -105,6 +120,21 @@ struct hk_fs2cs_params {
    uint32_t index_size_B;
    int32_t mip_w, mip_h;
 };
+
+/* The rows or columns that a viewport shows, from *min to *max - 1. These draws
+ * are filled triangles with one sample per pixel, in its center, so this is the
+ * scissor that the same draw gets in a render (hk_viewport_pixel_inset()). The
+ * shader compares pixel centers with it, which are never on an edge.
+ */
+static inline void
+hk_fs2cs_viewport_pixel_range(float start, float size, unsigned limit,
+                              unsigned *min, unsigned *max)
+{
+   const struct agx_pixel_inset center = agx_pixel_inset_samples(0x88, 1);
+
+   agx_viewport_pixel_range(start, start + size, center.left, center.right,
+                            limit, min, max);
+}
 
 /* AGX3B compressed 32x32 compute imageblock + block-store (IMGWBLK) mode.
  * HK_FS2CS_BLOCK_NONE uses scalar bindless_image_store (M5 Gen10 compressed
@@ -207,9 +237,13 @@ struct hk_fs2cs_cache {
    struct hk_fs2cs_stats stats;
 };
 
-/* Deferred 1st draw state embedded in struct hk_graphics_state. */
+/* Deferred 1st draw state embedded in struct hk_cmd_buffer. */
 struct hk_fs2cs_pending {
    bool pending;
+   /* The draw came from a secondary command buffer and outlived its
+    * vkCmdExecuteCommands(). The graphics state is what the secondary left
+    * bound, and is invalidated as soon as the draw is recorded. */
+   bool holds_secondary_state;
    bool indexed;
    uint32_t count;
    uint32_t first;

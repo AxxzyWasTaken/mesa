@@ -10,12 +10,11 @@ extern "C" {
 namespace {
 
 static struct agx_shader_key
-agx3c_key(bool emit_agx3d = false)
+agx3c_key(void)
 {
    struct agx_shader_key key = {};
    key.dev.chip = AGX_CHIP_G17S;
    key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = emit_agx3d;
    key.reserved_preamble = 16;
    return key;
 }

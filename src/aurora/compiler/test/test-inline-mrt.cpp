@@ -8,6 +8,8 @@ extern "C" {
 #include "agx3_pixel_core.h"
 #include "agx3_staging.h"
 #include "agx_nir.h"
+#include "agx3_compose/agx3_decode.h"
+#include "aurora/isa/disasm.h"
 }
 #include <vector>
 #include <algorithm>
@@ -103,6 +105,94 @@ TEST(InlineMRT, DiscardsBeforeColourTail)
    agx_shader_part part = {};
    EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
    free(part.binary);
+}
+
+/* A combined program that keeps or blends one colour and writes the same value
+ * of another to every sample of a pixel. A tile store that releases its payload
+ * leaves zero in the register, so only the last store of the value may release
+ * it: an earlier release makes the later samples black. The depth that each
+ * sample writes between the tile accesses keeps the program out of the
+ * multi-target protocol, which has its own rule for the release. */
+TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
+{
+   for (unsigned samples : {2u, 4u}) {
+      for (bool blended : {false, true}) {
+         SCOPED_TRACE(::testing::Message() << samples << " samples, "
+                                          << (blended ? "blended" : "kept"));
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "kept and shared colour");
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = AGX_CHIP_G17S;
+         key.no_preamble = true;
+         key.reserved_preamble = 16;
+         key.fs.nr_samples = samples;
+         const unsigned kept_B = 0, shared_B = 4;
+         BITSET_SET(key.g17p_tile_partitions, kept_B);
+         BITSET_SET(key.g17p_tile_partitions, shared_B);
+
+         nir_def *cov = nir_u2u16(&b, nir_load_sample_mask(&b));
+         nir_def *shared =
+            nir_fadd_imm(&b, nir_load_preamble(&b, 4, 32, .base = 4), 1.0);
+         nir_def *depth =
+            nir_fadd_imm(&b, nir_load_preamble(&b, 1, 32, .base = 12), 1.0);
+         for (unsigned s = 0; s < samples; ++s) {
+            nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16),
+                             depth, nir_undef(&b, 1, 16), .base = 1);
+            nir_def *sample = nir_iand_imm(&b, cov, BITFIELD_BIT(s));
+            nir_def *kept = nir_load_local_pixel_agx(
+               &b, 4, 32, sample, .base = int(kept_B),
+               .format = PIPE_FORMAT_R8_UNORM, .target = 0);
+            if (blended)
+               kept = nir_fadd(&b, kept, shared);
+            nir_store_local_pixel_agx(&b, kept, sample, nir_undef(&b, 2, 16),
+                                      .base = int(kept_B), .write_mask = 0xf,
+                                      .format = PIPE_FORMAT_R8_UNORM,
+                                      .target = 0);
+            nir_store_local_pixel_agx(&b, shared, sample, nir_undef(&b, 2, 16),
+                                      .base = int(shared_B), .write_mask = 0xf,
+                                      .format = PIPE_FORMAT_R8_UNORM,
+                                      .target = 1);
+         }
+         b.shader->info.outputs_read = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+         b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0) |
+                                          BITFIELD64_BIT(FRAG_RESULT_DATA1);
+         b.shader->info.fs.uses_fbfetch_output = true;
+
+         agx_preprocess_nir(b.shader);
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx3_last_pack_refusal();
+
+         /* Fields of a tile store: 2 is the payload register, 13 releases it,
+          * 57 is the offset in the tile. */
+         const uint8_t *code = (uint8_t *)part.binary + part.info.main_offset;
+         std::vector<uint64_t> payload, release;
+         for (unsigned off = 0; off < part.info.main_size;) {
+            const char *name = nullptr;
+            const int len =
+               agx3c_instr_length(code + off, part.info.main_size - off, &name);
+            ASSERT_GT(len, 0) << "offset " << off;
+            uint64_t fields[AGX3_MAX_FIELDS] = {};
+            if (name && !strncmp(name, "lstcol", 6) &&
+                agx3_decode(&agx3c_table, code + off, len, AGX3_MN_lstcol,
+                            fields) >= 0 &&
+                fields[57] == shared_B) {
+               payload.push_back(fields[2]);
+               release.push_back(fields[13]);
+            }
+            off += len;
+         }
+
+         std::vector<uint64_t> once(samples, 0);
+         once.back() = 1;
+         ASSERT_EQ(payload.size(), samples);
+         EXPECT_EQ(payload, std::vector<uint64_t>(samples, payload[0]));
+         EXPECT_EQ(release, once);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
 }
 
 TEST(Background, M5MultisampleTileTransaction)
@@ -524,23 +614,21 @@ TEST(LocalRead, CapabilityPredicateAndChipGating)
    EXPECT_FALSE(agx_chip_local_read_tilebuffer(AGX_CHIP_G14G));
 
    struct chip_gate_case {
-      enum agx_isa_encoding enc;
       enum agx_chip chip;
-      bool emit_agx3d;
       unsigned nr_samples;
       bool expected_ok;
       const char *name;
    };
    const chip_gate_case cases[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G, false, 1, true, "G15G"},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, false, 1, true, "G15S"},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, 1, true, "G16G"},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16S, false, 1, true, "G16S"},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16C, false, 1, true, "G16C"},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, 1, true, "G17P"},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, 1, true, "G17S"},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, 1, true, "G18G-1x"},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, 4, false, "G18G-4x"},
+      {AGX_CHIP_G15G, 1, true, "G15G"},
+      {AGX_CHIP_G15S, 1, true, "G15S"},
+      {AGX_CHIP_G16G, 1, true, "G16G"},
+      {AGX_CHIP_G16S, 1, true, "G16S"},
+      {AGX_CHIP_G16C, 1, true, "G16C"},
+      {AGX_CHIP_G17P, 1, true, "G17P"},
+      {AGX_CHIP_G17S, 1, true, "G17S"},
+      {AGX_CHIP_G18G, 1, true, "G18G-1x"},
+      {AGX_CHIP_G18G, 4, false, "G18G-4x"},
    };
 
    /* Load-only tilebuffer read (no ST_TILE) is admitted solely by the on-chip
@@ -550,9 +638,7 @@ TEST(LocalRead, CapabilityPredicateAndChipGating)
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "local_read gated chip");
       agx_shader_key key = {};
-      key.dev.encoding = c.enc;
-      key.dev.chip = c.chip;
-      key.dev.emit_agx3d = c.emit_agx3d;
+      agx_device_key_set_target(&key.dev, c.chip);
       key.no_preamble = true;
       key.reserved_preamble = 8;
       key.agx3_local_read = true;

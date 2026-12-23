@@ -54,13 +54,18 @@ extern "C" {
  * budgets, in order: 144 halves (704 threads), 128 halves (832 threads),
  * 112 halves (896 threads), and 104 halves (1024 threads).
  * It keeps each step that adds threads within the same allocator-only spill
- * bound, and stops at the first step that does not.
+ * bound, and stops at the first step that does not. The step from 144 to
+ * MISS_BUDGET passes over the 768 threads of MID_BUDGET, so a kernel that
+ * cannot hold the former tries the latter before it stops.
  */
 #define AGX_M5_RT_STEP_UP_BUDGETS {144u, 128u, 112u, 104u}
+#define AGX_M5_RT_STEP_UP_MISS_BUDGET 128u
+#define AGX_M5_RT_STEP_UP_MID_BUDGET  136u
 
-/* An M5 RT kernel that cannot hold the 640-thread tier within that bound may
- * still run at 832 threads if fewer than LOOP_OPS of its allocator spills are
- * in loops. Straight-line spills run at most once per thread, while the extra
+/* An RT kernel that ends at 640 threads or fewer, because every tighter budget
+ * spills more than that bound, may still run at 832 threads if fewer than
+ * LOOP_OPS of its allocator spills are in loops.
+ * Straight-line spills run at most once per thread, while the extra
  * threads hide traversal and texture latency for the whole program. On M5 Max a
  * reflection kernel ran 15 % faster this way than at 576 threads with almost no
  * spills. Such kernels still have 8 or 9 spill ops in a traversal loop at this
@@ -88,12 +93,11 @@ bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
                                      const struct agx_shader_info *trial);
 bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
+unsigned agx_m5_rt_next_step_up_budget(unsigned budget, bool kept);
 bool agx_rt_budget_hopeless(const struct agx_shader_info *info);
+bool agx_rt_straight_spill_needed(const struct agx_shader_info *current);
 bool agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
-                                      const struct agx_shader_info *trial,
-                                      unsigned default_budget);
-bool agx_m5_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
-                                         const struct agx_shader_info *trial);
+                                      const struct agx_shader_info *trial);
 bool agx_m5_sample_batch_worthwhile(const struct agx_shader_info *current,
                                     const struct agx_shader_info *trial);
 bool agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
@@ -957,7 +961,6 @@ typedef struct {
     * backstop for memory values that other paths create; when set, register
     * allocation finishes with real spilling under the full budget. */
    bool remat_fallback_spilled;
-   unsigned spill_pcopy_base;
 
    /* Stats for shader-db */
    unsigned loop_count;
@@ -1111,19 +1114,6 @@ static inline agx_index
 agx_src_index(nir_src *src)
 {
    return agx_def_index(src->ssa);
-}
-
-static inline agx_index
-agx_vec_for_def(agx_context *ctx, nir_def *def)
-{
-   return agx_vec_temp(ctx, agx_size_for_bits(def->bit_size),
-                       def->num_components);
-}
-
-static inline agx_index
-agx_vec_for_intr(agx_context *ctx, nir_intrinsic_instr *instr)
-{
-   return agx_vec_for_def(ctx, &instr->def);
 }
 
 static inline unsigned
@@ -1575,9 +1565,10 @@ agx3_tex_zero_layer(const agx_instr *I)
 bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
-/* Whether an M5 main-program FADD/FMUL/FFMA is a native uniform-operand form
- * (agx3_uniform_float_encode). */
-bool agx3c_float_native_uniform(const agx_context *ctx, const agx_instr *I);
+/* Whether a main-program float add, multiply or FMA is a native
+ * uniform-operand form: at 32 bits on AGX3B and AGX3C
+ * (agx3_uniform_float_encode), at 16 bits on AGX3B only
+ * (agx3_uniform_half_encode). */
 bool agx3_float_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
@@ -1829,8 +1820,7 @@ agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
    return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
            (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
             ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
-            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d &&
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) ||
+            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
           agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_SPLIT && I->src[0].kill;
@@ -1879,6 +1869,22 @@ bool agx_ra_find_regs_simple(const BITSET_WORD *used, unsigned count,
                              unsigned align, unsigned minimum, unsigned limit,
                              unsigned *out);
 bool agx3_is_async(const agx_instr *I);
+
+/* What register demand needs to know about each SSA value. Moving or removing
+ * instructions keeps it valid; adding or resizing a definition does not. */
+struct agx_demand_info {
+   bool remat;
+   uint8_t *widths, *classes;
+   uint8_t stack_widths[1024], stack_classes[1024];
+   /* Values with a reader, gathered once an instruction asks. */
+   BITSET_WORD *read;
+};
+
+void agx_demand_info_init(struct agx_demand_info *info, agx_context *ctx,
+                          bool remat);
+void agx_demand_info_fini(struct agx_demand_info *info);
+unsigned agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
+                                        struct agx_demand_info *info);
 unsigned agx_calc_register_demand(agx_context *ctx, bool remat);
 unsigned agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
                                             unsigned *block_demand,
@@ -2140,8 +2146,8 @@ void agx_emit_parallel_copies_temps(agx_builder *b, struct agx_copy *copies,
                                     const struct agx_pcopy_temps *temps);
 
 void agx_compute_liveness(agx_context *ctx);
+void agx_update_block_kills(agx_context *ctx, agx_block *block);
 size_t agx_liveness_tls_slab_bytes(void);
-void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
 
 bool agx_nir_opt_preamble(nir_shader *s, unsigned *sizes, bool g17p,
                           bool agx3c,

@@ -457,6 +457,35 @@ TEST(FmWave2ConstLoopUnroll, RefusalsAndEscapingAccumulator)
       ralloc_free(s);
    }
 
+   /* So is one that starts or resumes an AGX3B ray traversal, which acts for
+    * the whole SIMD-group. */
+   for (bool resume : {false, true}) {
+      SCOPED_TRACE(resume);
+      nir_shader *s = build_const_bitpack_loop(32, false, true, false);
+      nir_block *body = NULL;
+      nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_global)
+               body = block;
+         }
+      }
+      ASSERT_NE(body, nullptr);
+      nir_builder b = nir_builder_at(nir_before_block_after_phis(body));
+      nir_def *id = nir_load_local_invocation_index(&b);
+      if (resume) {
+         nir_continue_ray_gen1_agx(&b, id);
+      } else {
+         nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 0x100),
+                                    nir_imm_int64(&b, 0x200), id,
+                                    nir_imm_int(&b, 0));
+      }
+      nir_validate_shader(s, "const-loop traversal");
+      EXPECT_FALSE(agx_nir_opt_const_loop_unroll(s, 8, NULL));
+      ralloc_free(s);
+   }
+
    /* When `d` is read inside the loop outside the bit-pack chain, unrolling
     * still succeeds, but bit-pack funnel-shift strength reduction is skipped
     * so intermediate values of `d` stay exact. */

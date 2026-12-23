@@ -17,6 +17,15 @@ layout(local_size_x_id = MORTON_SORT_WORKGROUP_SIZE_ID, local_size_y = 1, local_
 
 #define KEYVALS_PER_WG (MORTON_SORT_WORKGROUP_SIZE * MORTON_SORT_KVS_PER_THREAD)
 
+/* The number of the last Morton cell on an axis. */
+#if defined(MORTON_SORT_PACKED64)
+#define LAST_CELL (VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 ? 131071.0 : 65535.0)
+#elif defined(MORTON_SORT_KEY64)
+#define LAST_CELL 2097151.0
+#else
+#define LAST_CELL 255.0
+#endif
+
 uint32_t
 morton_component(uint32_t x)
 {
@@ -155,10 +164,9 @@ get_key_packed64(VOID_REF bvh, uint32_t id, uint32_t leaf_index, vec3 bvh_min, v
    vec3 normalized_center = calculate_normalized_center(bvh, id, bvh_min, bvh_inv_extent);
    normalized_center = mix(clamp(normalized_center, vec3(0.0), vec3(1.0)),
                            vec3(0.0), isnan(normalized_center));
-   float scale = VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 ? 131071.0 : 65535.0;
-   uint32_t qx = uint32_t(normalized_center.x * scale);
-   uint32_t qy = uint32_t(normalized_center.y * scale);
-   uint32_t qz = uint32_t(normalized_center.z * scale);
+   uint32_t qx = uint32_t(normalized_center.x * LAST_CELL);
+   uint32_t qy = uint32_t(normalized_center.y * LAST_CELL);
+   uint32_t qz = uint32_t(normalized_center.z * LAST_CELL);
    uint32_t extra = 0;
    if (VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17) {
       /* A 13-bit index leaves one more bit per Morton axis. */
@@ -627,7 +635,7 @@ main()
       vec3 bvh_max = vec3(from_emulated_float(DEREF(args.header).max_bounds[0]),
                           from_emulated_float(DEREF(args.header).max_bounds[1]),
                           from_emulated_float(DEREF(args.header).max_bounds[2]));
-      vec3 bvh_inv_extent = vec3(1.0) / morton_extent(bvh_max - bvh_min);
+      vec3 bvh_inv_extent = vec3(1.0) / morton_extent(bvh_max - bvh_min, LAST_CELL);
 
       KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD];
       uint32_t wg_base = cur_wg_id * KEYVALS_PER_WG;

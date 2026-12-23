@@ -4,8 +4,7 @@
  */
 
 /*
- * AGX3 (AGX3B/AGX3C) intra-subgroup shared-memory tree reduction lowering and
- * single-lane guarded select sinking.
+ * Shared-memory reduction lowering and single-lane guarded select sinking.
  *
  * 1. agx_nir_opt_shared_tree_reduce():
  *    Recognizes provably intra-subgroup (stride S = 2^k <= 16, halving down to
@@ -18,7 +17,13 @@
  *    masks S, S/2, ..., 1) preserving the exact pairwise evaluation order,
  *    operand order, and float-math controls of the original tree bit-for-bit.
  *
- * 2. agx_nir_opt_sink_single_lane_select():
+ * 2. agx_nir_opt_shared_flat_reduce():
+ *    Recognizes a workgroup where every lane stores one 32-bit value to its own
+ *    slot and a single lane then combines all the slots with an integer
+ *    operation. Reduces within each subgroup first, so shared memory carries
+ *    one value per subgroup, or nothing when one subgroup is the workgroup.
+ *
+ * 3. agx_nir_opt_sink_single_lane_select():
  *    In multi-subgroup compute shaders (workgroup invocations > 32), when a
  *    large pure ALU dependency cone feeds only bcsel(tid == c, val, fallback)
  *    instructions (typically produced by peephole-select flattening an
@@ -36,6 +41,8 @@
 
 struct tid_info {
    bool one_d;
+   /* Parse addresses in the subgroup ID instead of the local index. */
+   bool subgroup_id;
    unsigned invocations;
 };
 
@@ -52,6 +59,8 @@ is_tid_scalar(const struct tid_info *t, nir_scalar s)
       return false;
 
    nir_intrinsic_op op = nir_scalar_intrinsic_op(s);
+   if (t->subgroup_id)
+      return op == nir_intrinsic_load_subgroup_id;
    if (op == nir_intrinsic_load_local_invocation_index)
       return true;
    return op == nir_intrinsic_load_local_invocation_id && t->one_d && s.comp == 0;
@@ -189,6 +198,19 @@ parse_tid_linear(const struct tid_info *t, nir_scalar s, unsigned depth,
    }
 }
 
+/* Shared addresses are 16 bits wide, but parse_tid_linear() does not wrap: it
+ * reads tid + 0xfff0, which addresses tid - 16, as a displacement far past the
+ * allocation. Up to 64 KiB nothing can have wrapped. Past that, the range says
+ * nothing about the bytes accessed. */
+static bool
+shared_range_is_exact(const struct tid_info *t, uint64_t base, uint64_t stride,
+                      uint64_t access_bytes)
+{
+   return base <= UINT16_MAX && stride <= UINT16_MAX &&
+          base + (uint64_t)(t->invocations - 1) * stride + access_bytes <=
+             UINT16_MAX + 1;
+}
+
 struct shared_addr {
    uint32_t base_bytes;
    uint32_t tid_stride_bytes;
@@ -230,8 +252,7 @@ parse_shared_access(const nir_shader *shader, const struct tid_info *t,
    uint64_t stride_bytes = scale * unit_bytes;
    uint64_t access_bytes = (uint64_t)comps * (bit_size / 8);
 
-   if (byte_off > UINT32_MAX || stride_bytes > UINT32_MAX ||
-       byte_off + access_bytes > UINT32_MAX)
+   if (!shared_range_is_exact(t, byte_off, stride_bytes, access_bytes))
       return false;
 
    *out = (struct shared_addr){
@@ -448,7 +469,7 @@ parse_shared_atomic_range(const struct tid_info *t,
    uint64_t stride_bytes = scale * unit_bytes;
    uint64_t access_bytes = bit_size / 8;
    uint64_t span = (uint64_t)(t->invocations - 1) * stride_bytes + access_bytes;
-   if (byte_off > UINT32_MAX || byte_off + span > UINT32_MAX)
+   if (!shared_range_is_exact(t, byte_off, stride_bytes, access_bytes))
       return false;
 
    *lo_out = (uint32_t)byte_off;
@@ -1813,6 +1834,445 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
    return false;
 }
 
+/*
+ * Flat reductions: every lane stores one value to its own slot, and after a
+ * barrier a single lane combines all of the slots.
+ *
+ *    shared[tid] = val;
+ *    barrier();
+ *    if (tid == lane)
+ *       total = shared[0] op shared[1] op ... op shared[N - 1];
+ *
+ * An associative and commutative op can combine the values of a subgroup before
+ * they reach shared memory:
+ *
+ *    partial = reduce(op, val);
+ *    if (subgroup_invocation == 0)
+ *       shared[subgroup_id] = partial;
+ *    barrier();
+ *    if (tid == lane)
+ *       total = shared[0] op ... op shared[N / 32 - 1];
+ *
+ * With a single subgroup, partial is the total. Only wrapping 32-bit integer
+ * operations qualify: reordering a float reduction changes its rounding, and
+ * for minimum and maximum which zero or NaN it returns.
+ */
+#define FLAT_MIN_INVOCATIONS 4
+
+enum flat_node_kind {
+   FLAT_NONE = 0,
+   FLAT_LOAD, /* loads one or more slots */
+   FLAT_MOV,  /* copies one channel of another node */
+   FLAT_OP,   /* combines other nodes, or a node and the lane's own value */
+};
+
+/* An instruction of the block that combines the slots. */
+struct flat_node {
+   nir_instr *instr;
+   uint16_t slot; /* FLAT_LOAD: slot of the first channel */
+   uint8_t kind;
+   uint8_t weight; /* times the total includes this node; 2 means several */
+};
+
+struct flat_reduce {
+   nir_intrinsic_instr *store;
+   nir_intrinsic_instr *barrier;
+   nir_block *block; /* combines the slots; only `lane` runs it */
+   uint32_t lane;
+   uint32_t lo, hi; /* the slots, in bytes */
+   nir_op op;
+   unsigned num_nodes;
+   struct flat_node *nodes;
+   nir_def *total;
+};
+
+/* Number the instructions of a block from zero, to index arrays by them. */
+static unsigned
+index_block_instrs(nir_block *block)
+{
+   unsigned count = 0;
+   nir_foreach_instr(instr, block)
+      instr->index = count++;
+
+   block->impl->valid_metadata &= ~nir_metadata_instr_index;
+   return count;
+}
+
+/* The bytes any lane may access: all of them for an unknown address. */
+static void
+shared_access_range(const nir_shader *shader, const struct tid_info *t,
+                    const nir_intrinsic_instr *intr, uint32_t *lo, uint32_t *hi)
+{
+   *lo = 0;
+   *hi = UINT32_MAX;
+   if (parse_shared_atomic_range(t, intr, lo, hi))
+      return;
+
+   /* An earlier flat reduction indexes its partial results by subgroup. */
+   const struct tid_info by_subgroup = {
+      .subgroup_id = true,
+      .invocations = DIV_ROUND_UP(t->invocations, 32),
+   };
+   struct shared_addr addr;
+   const struct tid_info *used = t;
+   if (!parse_shared_access(shader, t, intr, &addr)) {
+      used = &by_subgroup;
+      if (!parse_shared_access(shader, used, intr, &addr))
+         return;
+   }
+   *lo = addr.base_bytes;
+   *hi = addr.base_bytes + (used->invocations - 1) * addr.tid_stride_bytes +
+         addr.access_bytes;
+}
+
+static struct flat_node *
+flat_src_node(const struct flat_reduce *r, nir_scalar src)
+{
+   nir_instr *instr = nir_def_instr(src.def);
+   if (instr->block != r->block || r->nodes[instr->index].kind == FLAT_NONE)
+      return NULL;
+   return &r->nodes[instr->index];
+}
+
+/* The lane that combines the slots may use the value it stored directly. */
+static bool
+flat_src_is_own_value(const struct flat_reduce *r, nir_scalar src)
+{
+   return nir_scalar_equal(nir_scalar_chase_movs(src),
+                           nir_scalar_resolved(r->store->src[0].ssa, 0));
+}
+
+/* False if the load reads the slots in a way the reduction cannot replace. */
+static bool
+classify_flat_load(const nir_shader *shader, const struct tid_info *t,
+                   const struct flat_reduce *r, struct flat_node *node)
+{
+   nir_intrinsic_instr *load = nir_instr_as_intrinsic(node->instr);
+   uint32_t lo, hi;
+   shared_access_range(shader, t, load, &lo, &hi);
+   if (!ranges_overlap(lo, hi, r->lo, r->hi))
+      return true;
+
+   struct shared_addr addr;
+   if (!parse_shared_access(shader, t, load, &addr) || addr.tid_stride_bytes ||
+       lo < r->lo || hi > r->hi || (lo - r->lo) % 4)
+      return false;
+
+   node->kind = FLAT_LOAD;
+   node->slot = (lo - r->lo) / 4;
+   return true;
+}
+
+static void
+classify_flat_alu(struct flat_reduce *r, struct flat_node *node)
+{
+   nir_alu_instr *alu = nir_instr_as_alu(node->instr);
+   if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+      return;
+
+   const nir_scalar def = nir_get_scalar(&alu->def, 0);
+   if (alu->op == nir_op_mov) {
+      if (flat_src_node(r, nir_scalar_chase_alu_src(def, 0)))
+         node->kind = FLAT_MOV;
+      return;
+   }
+
+   bool is_int_assoc = false;
+   if (!is_supported_reduce_op(alu->op, &is_int_assoc) || !is_int_assoc ||
+       (r->op != nir_num_opcodes && r->op != alu->op))
+      return;
+
+   bool uses_node = false;
+   for (unsigned s = 0; s < 2; s++) {
+      const nir_scalar src = nir_scalar_chase_alu_src(def, s);
+      if (flat_src_node(r, src))
+         uses_node = true;
+      else if (!flat_src_is_own_value(r, src))
+         return;
+   }
+   if (uses_node) {
+      r->op = alu->op;
+      node->kind = FLAT_OP;
+   }
+}
+
+/* Find the only node with a use outside the reduction. It must not be a load:
+ * a slot read for anything else has to stay. */
+static struct flat_node *
+find_flat_total(const struct flat_reduce *r)
+{
+   struct flat_node *total = NULL;
+   for (unsigned i = 0; i < r->num_nodes; i++) {
+      struct flat_node *node = &r->nodes[i];
+      if (node->kind == FLAT_NONE)
+         continue;
+
+      bool escapes = false;
+      nir_foreach_use_including_if(use, nir_instr_def(node->instr)) {
+         if (nir_src_is_if(use)) {
+            escapes = true;
+            break;
+         }
+         const nir_instr *user = nir_src_use_instr(use);
+         if (user->block != r->block || r->nodes[user->index].kind < FLAT_MOV) {
+            escapes = true;
+            break;
+         }
+      }
+      if (!escapes)
+         continue;
+      if (total || node->kind == FLAT_LOAD)
+         return NULL;
+      total = node;
+   }
+   return total;
+}
+
+static bool
+is_idempotent_reduce_op(nir_op op)
+{
+   return op != nir_op_iadd && op != nir_op_ixor;
+}
+
+/* Whether the total combines every slot: exactly once, unless repeating a value
+ * leaves the result unchanged. */
+static bool
+flat_total_covers_slots(const struct tid_info *t, const struct flat_reduce *r,
+                        struct flat_node *total, uint8_t *slots)
+{
+   /* Sources come before their uses, so walking backwards reaches each node
+    * with its final weight. */
+   total->weight = 1;
+   for (unsigned i = total - r->nodes + 1; i-- > 0;) {
+      const struct flat_node *node = &r->nodes[i];
+      if (!node->weight || node->kind == FLAT_LOAD)
+         continue;
+
+      nir_alu_instr *alu = nir_instr_as_alu(node->instr);
+      const nir_scalar def = nir_get_scalar(&alu->def, 0);
+      for (unsigned s = 0; s < (node->kind == FLAT_MOV ? 1 : 2); s++) {
+         const nir_scalar src = nir_scalar_chase_alu_src(def, s);
+         struct flat_node *from = flat_src_node(r, src);
+         uint8_t *weight;
+         if (!from)
+            weight = &slots[r->lane];
+         else if (from->kind == FLAT_LOAD)
+            weight = &slots[from->slot + src.comp];
+         else
+            weight = &from->weight;
+         *weight = MIN2(*weight + node->weight, 2);
+      }
+   }
+
+   for (unsigned i = 0; i < t->invocations; i++) {
+      if (!slots[i] || (slots[i] > 1 && !is_idempotent_reduce_op(r->op)))
+         return false;
+   }
+   return true;
+}
+
+static bool
+match_flat_reduce(const nir_shader *shader, const struct tid_info *t,
+                  struct flat_reduce *r, void *mem_ctx)
+{
+   r->op = nir_num_opcodes;
+   r->num_nodes = index_block_instrs(r->block);
+   r->nodes = rzalloc_array(mem_ctx, struct flat_node, r->num_nodes);
+
+   nir_foreach_instr(instr, r->block) {
+      struct flat_node *node = &r->nodes[instr->index];
+      node->instr = instr;
+      if (instr->type == nir_instr_type_alu)
+         classify_flat_alu(r, node);
+      else if (instr->type == nir_instr_type_intrinsic &&
+               nir_instr_as_intrinsic(instr)->intrinsic ==
+                  nir_intrinsic_load_shared &&
+               !classify_flat_load(shader, t, r, node))
+         return false;
+   }
+
+   struct flat_node *total = find_flat_total(r);
+   if (!total)
+      return false;
+
+   r->total = nir_instr_def(total->instr);
+   uint8_t *slots = rzalloc_array(mem_ctx, uint8_t, t->invocations);
+   return flat_total_covers_slots(t, r, total, slots);
+}
+
+/* Whether anything besides the reduction may access its slots. Sets
+ * other_traffic if the barrier has any other shared access to order. */
+static bool
+flat_slots_are_shared(const nir_shader *shader, nir_function_impl *impl,
+                      const struct tid_info *t, const struct flat_reduce *r,
+                      bool *other_traffic)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call ||
+             instr->type == nir_instr_type_cmat_call)
+            return true;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (is_tile_or_unknown_shared(intr))
+            return true;
+         if (!nir_is_shared_access(intr) || intr == r->store ||
+             (block == r->block && r->nodes[instr->index].kind == FLAT_LOAD))
+            continue;
+
+         uint32_t lo, hi;
+         shared_access_range(shader, t, intr, &lo, &hi);
+         if (ranges_overlap(lo, hi, r->lo, r->hi))
+            return true;
+         *other_traffic = true;
+      }
+   }
+   return false;
+}
+
+static void
+lower_flat_reduce(const nir_shader *shader, const struct tid_info *t,
+                  const struct flat_reduce *r, bool other_traffic)
+{
+   const bool single_subgroup = t->invocations <= 32;
+
+   nir_builder b = nir_builder_at(nir_before_instr(&r->store->instr));
+   nir_def *total = nir_reduce(&b, r->store->src[0].ssa, .reduction_op = r->op,
+                               .cluster_size = 0);
+
+   if (!single_subgroup) {
+      /* Both forms of address are 16 bits wide by now. */
+      const bool elements = shader->info.shared_element_index_agx;
+      const unsigned unit = elements ? 4 : 1;
+
+      nir_push_if(&b, nir_ieq_imm(&b, nir_load_subgroup_invocation(&b), 0));
+      nir_def *index =
+         nir_ishl_imm(&b, nir_load_subgroup_id(&b), elements ? 0 : 2);
+      index = nir_u2u16(&b, nir_iadd_imm(&b, index, r->lo / unit));
+      nir_store_shared(&b, total, index, .base = 0,
+                       .access = nir_intrinsic_access(r->store),
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      b.cursor = nir_before_instr(nir_def_instr(r->total));
+      total = NULL;
+      const unsigned subgroups = t->invocations / 32;
+      for (unsigned first = 0; first < subgroups; first += 4) {
+         const unsigned comps = MIN2(subgroups - first, 4);
+         nir_def *partials = nir_load_shared(
+            &b, comps, 32, nir_imm_intN_t(&b, (r->lo + first * 4) / unit, 16),
+            .base = 0, .access = ACCESS_CAN_SPECULATE, .align_mul = 4);
+         for (unsigned c = 0; c < comps; c++) {
+            nir_def *partial = nir_channel(&b, partials, c);
+            total = total ? nir_build_alu2(&b, r->op, total, partial) : partial;
+         }
+      }
+   }
+
+   nir_def_rewrite_uses(r->total, total);
+
+   /* Everything that used a node is a later node, already removed. */
+   for (unsigned i = r->num_nodes; i-- > 0;) {
+      if (r->nodes[i].kind == FLAT_NONE)
+         continue;
+      assert(nir_def_is_unused(nir_instr_def(r->nodes[i].instr)));
+      nir_instr_remove(r->nodes[i].instr);
+   }
+
+   /* One subgroup runs in lockstep, so its barrier ordered nothing else. */
+   nir_instr_remove(&r->store->instr);
+   if (single_subgroup && !other_traffic)
+      nir_instr_remove(&r->barrier->instr);
+}
+
+/* Find the barrier that makes the values stored by the workgroup visible. */
+static nir_intrinsic_instr *
+find_flat_barrier(const struct tid_info *t, nir_instr *store)
+{
+   for (nir_instr *instr = nir_instr_next(store); instr;
+        instr = nir_instr_next(instr)) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (is_plain_shared_barrier(intr) &&
+          (t->invocations <= 32 ||
+           (nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP &&
+            nir_intrinsic_memory_scope(intr) >= SCOPE_WORKGROUP)))
+         return intr;
+   }
+   return NULL;
+}
+
+static bool
+try_flat_reduce_in_cf_list(nir_shader *shader, nir_function_impl *impl,
+                           const struct tid_info *t, struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         /* Every lane has to store its value, so only enter convergent ifs. */
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (!nir_src_is_divergent(&nif->condition) &&
+             (try_flat_reduce_in_cf_list(shader, impl, t, &nif->then_list) ||
+              try_flat_reduce_in_cf_list(shader, impl, t, &nif->else_list)))
+            return true;
+         continue;
+      }
+
+      nir_cf_node *next = nir_cf_node_next(node);
+      if (node->type != nir_cf_node_block || !next ||
+          next->type != nir_cf_node_if)
+         continue;
+      nir_block *stores = nir_cf_node_as_block(node);
+      if (stores->divergent || nir_block_ends_in_jump(stores))
+         continue;
+
+      struct flat_reduce r = {0};
+      nir_if *nif = nir_cf_node_as_if(next);
+      const nir_scalar cond = nir_get_scalar(nif->condition.ssa, 0);
+      if (cond_exact_tid_eq(t, cond, true, 6, &r.lane))
+         r.block = nir_if_first_then_block(nif);
+      else if (cond_exact_tid_eq(t, cond, false, 6, &r.lane))
+         r.block = nir_if_first_else_block(nif);
+      else
+         continue;
+
+      nir_foreach_instr(instr, stores) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic !=
+                nir_intrinsic_store_shared)
+            continue;
+
+         struct shared_addr addr;
+         r.store = nir_instr_as_intrinsic(instr);
+         if (!parse_shared_access(shader, t, r.store, &addr) ||
+             addr.access_bytes != 4 || addr.tid_stride_bytes != 4 ||
+             addr.base_bytes % 4)
+            continue;
+
+         r.lo = addr.base_bytes;
+         r.hi = r.lo + 4 * t->invocations;
+         r.barrier = find_flat_barrier(t, instr);
+         if (!r.barrier || r.hi > shader->info.shared_size)
+            continue;
+
+         void *mem_ctx = ralloc_context(NULL);
+         bool other_traffic = false;
+         const bool lower =
+            match_flat_reduce(shader, t, &r, mem_ctx) &&
+            !flat_slots_are_shared(shader, impl, t, &r, &other_traffic);
+         if (lower)
+            lower_flat_reduce(shader, t, &r, other_traffic);
+         ralloc_free(mem_ctx);
+         if (lower)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 /* Remove a leading plain shared-memory barrier that has zero shared-memory
  * accesses before it (from entrypoint) and no non-shared memory write-read /
  * write-write / read-write ordering conflict across it. */
@@ -1942,48 +2402,47 @@ scan_cf_list_for_shared_reduce(struct exec_list *cf_list,
    return s->has_if && s->has_barrier && s->has_store && s->has_load;
 }
 
-bool
-agx_nir_opt_shared_tree_reduce(nir_shader *shader)
+/* Return the entrypoint, with its divergence analyzed, if it may contain a
+ * shared-memory reduction. */
+static nir_function_impl *
+begin_shared_reduce(nir_shader *shader, struct tid_info *t)
 {
    if (shader->info.stage != MESA_SHADER_COMPUTE ||
        shader->info.workgroup_size_variable ||
        !shader->info.shared_size)
-      return false;
+      return NULL;
 
-   const unsigned invocations = shader->info.workgroup_size[0] *
-                                shader->info.workgroup_size[1] *
-                                shader->info.workgroup_size[2];
-   if (invocations < 2)
-      return false;
+   *t = (struct tid_info){
+      .one_d = shader->info.workgroup_size[1] == 1 &&
+               shader->info.workgroup_size[2] == 1,
+      .invocations = shader->info.workgroup_size[0] *
+                     shader->info.workgroup_size[1] *
+                     shader->info.workgroup_size[2],
+   };
+   if (t->invocations < 2)
+      return NULL;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    if (!impl)
-      return false;
+      return NULL;
 
    struct shared_reduce_scan scan = {0};
    if (!scan_cf_list_for_shared_reduce(&impl->body, &scan)) {
       nir_foreach_function_impl(other, shader)
          nir_no_progress(other);
-      return false;
+      return NULL;
    }
 
    nir_divergence_analysis(shader);
+   return impl;
+}
 
-   const struct tid_info t = {
-      .one_d = shader->info.workgroup_size[1] == 1 &&
-               shader->info.workgroup_size[2] == 1,
-      .invocations = invocations,
-   };
-
-   bool progress = false;
-   while (try_match_in_cf_list(shader, impl, &t, &impl->body)) {
-      progress = true;
-      nir_progress(true, impl, nir_metadata_none);
-      nir_divergence_analysis(shader);
-   }
-
+static bool
+finish_shared_reduce(nir_shader *shader, nir_function_impl *impl,
+                     const struct tid_info *t, bool progress)
+{
    if (progress) {
-      if (remove_dead_leading_shared_barrier(impl, invocations))
+      if (remove_dead_leading_shared_barrier(impl, t->invocations))
          nir_progress(true, impl, nir_metadata_none);
       if (!shader_has_any_shared_access(impl))
          shader->info.shared_size = 0;
@@ -1994,6 +2453,45 @@ agx_nir_opt_shared_tree_reduce(nir_shader *shader)
          nir_no_progress(other);
    }
    return nir_progress(progress, impl, nir_metadata_none);
+}
+
+bool
+agx_nir_opt_shared_tree_reduce(nir_shader *shader)
+{
+   struct tid_info t;
+   nir_function_impl *impl = begin_shared_reduce(shader, &t);
+   if (!impl)
+      return false;
+
+   bool progress = false;
+   while (try_match_in_cf_list(shader, impl, &t, &impl->body)) {
+      progress = true;
+      nir_progress(true, impl, nir_metadata_none);
+      nir_divergence_analysis(shader);
+   }
+   return finish_shared_reduce(shader, impl, &t, progress);
+}
+
+bool
+agx_nir_opt_shared_flat_reduce(nir_shader *shader)
+{
+   struct tid_info t;
+   nir_function_impl *impl = begin_shared_reduce(shader, &t);
+   if (!impl)
+      return false;
+
+   /* The partial results need one full subgroup per 32 invocations. */
+   if (t.invocations < FLAT_MIN_INVOCATIONS ||
+       (t.invocations > 32 && t.invocations % 32))
+      return finish_shared_reduce(shader, impl, &t, false);
+
+   bool progress = false;
+   while (try_flat_reduce_in_cf_list(shader, impl, &t, &impl->body)) {
+      progress = true;
+      nir_progress(true, impl, nir_metadata_none);
+      nir_divergence_analysis(shader);
+   }
+   return finish_shared_reduce(shader, impl, &t, progress);
 }
 
 /*
@@ -2086,10 +2584,7 @@ try_sink_selects_in_block(nir_block *block, const struct tid_info *t)
    if (!block_has_single_lane_select_candidate(block, t))
       return false;
 
-   /* Index instructions inside this block (0..N-1). */
-   unsigned count = 0;
-   nir_foreach_instr(instr, block)
-      instr->index = count++;
+   const unsigned count = index_block_instrs(block);
    if (count < SINGLE_LANE_SINK_MIN_ALU + 2)
       return false;
 

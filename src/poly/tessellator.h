@@ -109,8 +109,9 @@ struct poly_tess_params {
 
    /* Non-zero when the caller handles geometry heap exhaustion through a
     * post-graphics heap status check (e.g. Borealis growing geometry heap
-    * slots), so overflowing point reservations drop the draw without raising
-    * a GPU printf abort. Zero preserves abort() for callers without one.
+    * slots), so a draw whose outputs, indices or points do not fit is dropped
+    * without raising a GPU printf abort. Zero preserves abort() for callers
+    * without one.
     */
    uint32_t no_abort_on_overflow;
 } PACKED;

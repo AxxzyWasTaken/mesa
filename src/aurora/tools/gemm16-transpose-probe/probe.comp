@@ -5,7 +5,7 @@
  * the storage buffer (B_SHARED 0) or from shared memory it is first copied
  * to (B_SHARED 1). With AB_SHARED both go through shared memory with a row
  * stride of SHARED_STRIDE elements, as a padded tile does. D is stored
- * row-major.
+ * row-major. With STORE_A the shader also stores A the way it loaded it.
  */
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -25,6 +25,13 @@ layout(set = 0, binding = 2) writeonly buffer BufD { float d[]; };
 #endif
 #ifndef SHARED_STRIDE
 #define SHARED_STRIDE 16
+#endif
+#ifndef STORE_A
+#define STORE_A 0
+#endif
+
+#if STORE_A
+layout(set = 0, binding = 3) writeonly buffer BufStoredA { float16_t stored_a[]; };
 #endif
 
 #if B_SHARED
@@ -75,4 +82,7 @@ void main()
 #endif
    mc = coopMatMulAdd(ma, mb, mc);
    coopMatStore(mc, d, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+#if STORE_A
+   coopMatStore(ma, stored_a, 0, 16, A_LAYOUT);
+#endif
 }

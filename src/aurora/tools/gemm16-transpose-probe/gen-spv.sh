@@ -11,33 +11,35 @@ out=probe_spv.h
    echo "#include <stdint.h>"
 } > $out
 names=""
-# variant name, A column-major, B column-major, compiler defines
+# variant name, A column-major, B column-major, A stored, compiler defines
 variant() {
-   name=$1 acol=$2 bcol=$3
-   shift 3
-   glslangValidator -s --target-env vulkan1.3 -DA_COL_MAJOR=$acol -DB_COL_MAJOR=$bcol "$@" \
+   name=$1 acol=$2 bcol=$3 astored=$4
+   shift 4
+   glslangValidator -s --target-env vulkan1.3 -DA_COL_MAJOR=$acol -DB_COL_MAJOR=$bcol -DSTORE_A=$astored "$@" \
       -S comp probe.comp -o "$tmp/$name.spv"
    echo "static const uint32_t spv_$name[] = {" >> $out
    od -An -v -tx4 "$tmp/$name.spv" | awk '{for (i = 1; i <= NF; ++i) printf "0x%s,", $i; print ""}' >> $out
    echo "};" >> $out
-   names="$names $name:$acol:$bcol"
+   names="$names $name:$acol:$bcol:$astored"
 }
 for shared in 0 1; do
    for col in 0 1; do
       variant b_$( [ $col = 1 ] && echo col || echo row )_$( [ $shared = 1 ] && echo shared || echo global ) \
-         0 $col -DB_SHARED=$shared
+         0 $col 0 -DB_SHARED=$shared
    done
 done
 # A row-major and B column-major in padded shared tiles, as llama.cpp's
-# matrix multiplication keeps them; and a column-major A.
-variant ab_shared_padded 0 1 -DB_SHARED=0 -DAB_SHARED=1 -DSHARED_STRIDE=24
-variant a_col_global 1 0 -DB_SHARED=0
+# matrix multiplication keeps them; a column-major A; and an A that is stored
+# too, for which the compiler keeps the usual layouts.
+variant ab_shared_padded 0 1 0 -DB_SHARED=0 -DAB_SHARED=1 -DSHARED_STRIDE=24
+variant a_col_global 1 0 0 -DB_SHARED=0
+variant a_stored_global 0 0 1 -DB_SHARED=0
 {
-   echo "struct probe_variant { const char *name; const uint32_t *code; size_t size; int a_col_major; int b_col_major; };"
+   echo "struct probe_variant { const char *name; const uint32_t *code; size_t size; int a_col_major; int b_col_major; int a_stored; };"
    echo "static const struct probe_variant probe_variants[] = {"
    for nc in $names; do
-      n=${nc%%:*}; c=${nc#*:}; a=${c%:*}; c=${c#*:}
-      echo "   {\"$n\", spv_$n, sizeof(spv_$n), $a, $c},"
+      n=${nc%%:*}; flags=$(echo "${nc#*:}" | sed 's/:/, /g')
+      echo "   {\"$n\", spv_$n, sizeof(spv_$n), $flags},"
    done
    echo "};"
    echo "#define PROBE_VARIANT_COUNT (sizeof(probe_variants) / sizeof(probe_variants[0]))"

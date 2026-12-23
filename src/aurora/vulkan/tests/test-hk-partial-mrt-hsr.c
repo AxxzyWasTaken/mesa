@@ -365,7 +365,7 @@ static void
 test_mrt_cutout_pass_type(void)
 {
    for (unsigned rts = 1; rts <= 8; ++rts) {
-      const uint8_t all = BITFIELD_MASK(rts);
+      const unsigned all = BITFIELD_MASK(rts);
 
       /* A cutout that writes every attachment keeps hidden-surface removal
        * over the opaque draws and the background behind it. */
@@ -381,7 +381,7 @@ test_mrt_cutout_pass_type(void)
       /* The opaque colour behind the cutout is still pending, so a later draw
        * that leaves one of those attachments untouched stays ordered. */
       if (rts > 1) {
-         const uint8_t some = BITFIELD_MASK(rts - 1);
+         const unsigned some = BITFIELD_MASK(rts - 1);
          CHECK(hk_partial_mrt_hsr_select_pass_type(
                   AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH, true, false, false,
                   false, false, some, 0,
@@ -619,7 +619,7 @@ test_cutout_tests_after_kills(void)
        * ordered by their epilog alone. */
       const uint8_t expected = early ? AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH
                                      : AGX_PASS_TYPE_PUNCH_THROUGH;
-      const uint8_t all = BITFIELD_MASK(rts);
+      const unsigned all = BITFIELD_MASK(rts);
       uint8_t opq = all;
       CHECK(linked == expected);
       CHECK(res.color_rts_written == all);
@@ -712,7 +712,7 @@ test_cutout_tests_after_kills(void)
          MESA_SHADER_FRAGMENT, &agx_nir_options, "forced_early_a2c_epilog");
       agx_nir_fs_epilog_ex(&e, &key, &res);
       const uint8_t linked = cutout_link_pass_type(e.shader);
-      const uint8_t all = BITFIELD_MASK(rts);
+      const unsigned all = BITFIELD_MASK(rts);
       uint8_t opq = all;
       CHECK(linked == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
       CHECK(!res.translucent_only_for_unwritten_rts);

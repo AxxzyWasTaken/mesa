@@ -68,6 +68,10 @@ static struct {
    bool software;
    /* Deep pipelines run as continuations. */
    unsigned depth;
+   /* Which stages the two groups for boxes have in common. */
+   unsigned sharing;
+   /* The hit groups come from a pipeline library. */
+   bool library;
 } test;
 
 struct payload {
@@ -76,7 +80,27 @@ struct payload {
 };
 
 /* Records of the hit shader binding table. */
-enum { TRIANGLES, NO_ANY_HIT, BOXES, BOXES_NO_ANY_HIT };
+enum { TRIANGLES, NO_ANY_HIT, BOXES, MORE_BOXES };
+
+/* The two groups for boxes.  The intersection shaders are alike, and so are the
+ * first and the third any-hit shader. */
+static const struct {
+   const char *name;
+   uint8_t box[2];
+   int8_t any_hit[2]; /* or -1 */
+   /* How many functions the intersection shaders need.  One is enough if its
+    * reports call the same any-hit shader for both groups. */
+   unsigned functions;
+} sharings[] = {
+   {"nothing", {0, 1}, {0, -1}, 2},
+   {"box, only the first has an any-hit shader", {0, 0}, {0, -1}, 2},
+   {"box, only the second has an any-hit shader", {0, 0}, {-1, 0}, 2},
+   {"box, two any-hit shaders", {0, 0}, {0, 1}, 2},
+   {"box, two any-hit shaders in reverse", {0, 0}, {1, 0}, 2},
+   {"box and any-hit shader", {0, 0}, {0, 0}, 1},
+   {"box, two any-hit shaders that are alike", {0, 0}, {0, 2}, 1},
+   {"box, no any-hit shader", {0, 0}, {-1, -1}, 1},
+};
 
 static uint32_t result;
 
@@ -162,10 +186,12 @@ sum_attributes(const uint32_t *attributes)
 }
 
 static bool
-any_hit(struct payload *p, uint32_t prim, const uint32_t *attributes,
+any_hit(struct payload *p, int which, uint32_t prim, const uint32_t *attributes,
         bool *terminate)
 {
-   if (test.locals) {
+   if (which == 1) {
+      prim = prim * 5 + 3;
+   } else if (test.locals) {
       uint32_t array[LOCALS];
       fill_locals(array, ANY_HIT_SEED, prim);
       if (attributes)
@@ -181,7 +207,7 @@ any_hit(struct payload *p, uint32_t prim, const uint32_t *attributes,
 
 /* The intersection shader.  Leaves the attributes of the hit it settles on. */
 static bool
-box(struct payload *p, uint32_t prim, bool any, uint32_t *attributes,
+box(struct payload *p, uint32_t prim, int any, uint32_t *attributes,
     bool *terminate)
 {
    if (!(prim & 8))
@@ -194,7 +220,7 @@ box(struct payload *p, uint32_t prim, bool any, uint32_t *attributes,
       uint32_t now[ATTRIBUTES];
       for (unsigned i = 0; i < ATTRIBUTES; ++i)
          now[i] = (prim * 3 + sum) ^ i << 8 * r;
-      if (!any || any_hit(p, prim, now, terminate)) {
+      if (any < 0 || any_hit(p, any, prim, now, terminate)) {
          hit = true;
          memcpy(attributes, now, sizeof(now));
       }
@@ -241,7 +267,10 @@ trace(struct payload *p, uint32_t flags, uint32_t sbt, uint32_t miss,
    const uint32_t h = scene(origin);
    const bool opaque = flags & SpvRayFlagsOpaqueKHRMask;
    const bool boxes = sbt >= BOXES;
-   const bool any = (sbt == TRIANGLES || sbt == BOXES) && !opaque;
+   const int any = opaque             ? -1
+                   : boxes            ? sharings[test.sharing].any_hit[sbt - BOXES]
+                   : sbt == TRIANGLES ? 0
+                                      : -1;
    bool hit = false, terminate = false;
    uint32_t prim = 0, attributes[ATTRIBUTES];
 
@@ -250,7 +279,7 @@ trace(struct payload *p, uint32_t flags, uint32_t sbt, uint32_t miss,
       for (unsigned i = 0; i < count && !terminate; ++i) {
          const uint32_t candidate = primitive(h, i);
          if (boxes ? box(p, candidate, any, attributes, &terminate)
-                   : !any || any_hit(p, candidate, NULL, &terminate)) {
+                   : any < 0 || any_hit(p, any, candidate, NULL, &terminate)) {
             hit = true;
             prim = candidate;
          }
@@ -525,7 +554,7 @@ emit_callee(nir_builder *b, mesa_shader_stage stage, unsigned which)
    nir_variable *attribute = NULL;
    if (stage == MESA_SHADER_INTERSECTION ||
        (stage == MESA_SHADER_CLOSEST_HIT && which == BOXES) ||
-       (stage == MESA_SHADER_ANY_HIT && test.locals)) {
+       (stage == MESA_SHADER_ANY_HIT && which == 0 && test.locals)) {
       attribute = nir_variable_create(
          b->shader, nir_var_ray_hit_attrib,
          test.locals ? glsl_array_type(glsl_uint_type(), ATTRIBUTES, 0)
@@ -550,7 +579,9 @@ emit_callee(nir_builder *b, mesa_shader_stage stage, unsigned which)
    nir_def *x = p.x, *y = p.y, *extra = p.extra;
 
    if (stage == MESA_SHADER_ANY_HIT) {
-      if (test.locals) {
+      if (which == 1) {
+         prim = nir_iadd_imm(b, nir_imul_imm(b, prim, 5), 3);
+      } else if (test.locals) {
          /* Triangles share this shader and have fewer attributes. */
          nir_variable *array = emit_fill_locals(b, ANY_HIT_SEED, prim);
          nir_push_if(b, nir_ieq_imm(b, nir_load_ray_hit_kind(b), 3));
@@ -890,6 +921,22 @@ __wrap_hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *shader,
    free(container_of(shader, struct hk_api_shader, vk));
 }
 
+/* The functions of intersection shaders in the last kernel. */
+static unsigned box_functions;
+
+bool __real_nir_inline_functions(nir_shader *nir);
+bool __wrap_nir_inline_functions(nir_shader *nir);
+bool
+__wrap_nir_inline_functions(nir_shader *nir)
+{
+   box_functions = 0;
+   nir_foreach_function(function, nir) {
+      box_functions += function->name &&
+                       !strncmp(function->name, "intersection.", 13);
+   }
+   return __real_nir_inline_functions(nir);
+}
+
 static unsigned
 count_intrinsics(nir_shader *nir, nir_intrinsic_op op)
 {
@@ -943,32 +990,78 @@ check_pipeline(unsigned launches, unsigned expected_sites)
       .generalShader = general, .closestHitShader = chit, .anyHitShader = ahit, \
       .intersectionShader = isec}
    const uint32_t none = VK_SHADER_UNUSED_KHR;
-   /* The last three stages and the last two groups are for boxes. The groups
-    * have intersection stages that are alike but different any-hit shaders. */
+   /* The last five stages and the last two groups are for boxes. */
    const VkPipelineShaderStageCreateInfo stages[] = {
       STAGE(RAYGEN, "0"), STAGE(MISS, "0"), STAGE(MISS, "1"),
       STAGE(CLOSEST_HIT, "0"), STAGE(CLOSEST_HIT, "1"), STAGE(ANY_HIT, "0"),
       STAGE(CLOSEST_HIT, "2"), STAGE(INTERSECTION, "0"), STAGE(INTERSECTION, "0"),
+      STAGE(ANY_HIT, "1"), STAGE(ANY_HIT, "0"),
    };
-   const VkRayTracingShaderGroupCreateInfoKHR groups[] = {
+   const uint32_t box_stages[] = {7, 8}, any_hit_stages[] = {5, 9, 10};
+   VkRayTracingShaderGroupCreateInfoKHR groups[] = {
       GROUP(GENERAL, 0, none, none, none), GROUP(GENERAL, 1, none, none, none),
       GROUP(GENERAL, 2, none, none, none),
       GROUP(TRIANGLES_HIT_GROUP, none, 3, 5, none),
       GROUP(TRIANGLES_HIT_GROUP, none, 4, none, none),
-      GROUP(PROCEDURAL_HIT_GROUP, none, 6, 5, 7),
-      GROUP(PROCEDURAL_HIT_GROUP, none, 6, none, 8),
+      GROUP(PROCEDURAL_HIT_GROUP, none, 6, none, none),
+      GROUP(PROCEDURAL_HIT_GROUP, none, 6, none, none),
    };
-   const unsigned stage_count = ARRAY_SIZE(stages) - (test.boxes ? 0 : 3);
+   const unsigned stage_count = ARRAY_SIZE(stages) - (test.boxes ? 0 : 5);
    const unsigned group_count = ARRAY_SIZE(groups) - (test.boxes ? 0 : 2);
-   const VkRayTracingPipelineCreateInfoKHR info = {
+   for (unsigned i = 0; i < 2; ++i) {
+      VkRayTracingShaderGroupCreateInfoKHR *group = &groups[5 + i];
+      const int any = sharings[test.sharing].any_hit[i];
+      group->intersectionShader = box_stages[sharings[test.sharing].box[i]];
+      group->anyHitShader = any < 0 ? none : any_hit_stages[any];
+   }
+   VkRayTracingPipelineCreateInfoKHR info = {
       .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
       .stageCount = stage_count, .pStages = stages,
       .groupCount = group_count, .pGroups = groups,
       .maxPipelineRayRecursionDepth = MAX2(test.depth, 1),
       .layout = vk_pipeline_layout_to_handle(layout),
    };
+
+   /* The stages and groups of a library go after those of the pipeline that
+    * links it.  Raygen and the miss shaders stay there, so that both have the
+    * same order as without a library. */
+   VkPipeline library = VK_NULL_HANDLE;
+   const VkPipelineLibraryCreateInfoKHR libraries = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+      .libraryCount = 1, .pLibraries = &library,
+   };
+   const VkRayTracingPipelineInterfaceCreateInfoKHR interface = {
+      .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_INTERFACE_CREATE_INFO_KHR,
+      .maxPipelineRayPayloadSize = sizeof(struct payload),
+      .maxPipelineRayHitAttributeSize = HK_RAY_HIT_ATTRIBS_SIZE,
+   };
+   if (test.library) {
+      const unsigned own = 3;
+      for (unsigned i = own; i < group_count; ++i) {
+         groups[i].closestHitShader -= own;
+         if (groups[i].anyHitShader != none)
+            groups[i].anyHitShader -= own;
+         if (groups[i].intersectionShader != none)
+            groups[i].intersectionShader -= own;
+      }
+      info.pLibraryInterface = &interface;
+      VkRayTracingPipelineCreateInfoKHR library_info = info;
+      library_info.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+      library_info.stageCount -= own;
+      library_info.pStages += own;
+      library_info.groupCount -= own;
+      library_info.pGroups += own;
+      CHECK(hk_CreateRayTracingPipelinesKHR(hk_device_to_handle(&dev),
+                                            VK_NULL_HANDLE, VK_NULL_HANDLE, 1,
+                                            &library_info, NULL,
+                                            &library) == VK_SUCCESS);
+      info.stageCount = info.groupCount = own;
+      info.pLibraryInfo = &libraries;
+   }
+
    VkPipeline handle;
    kernel = NULL;
+   box_functions = 0;
    CHECK(hk_CreateRayTracingPipelinesKHR(hk_device_to_handle(&dev), VK_NULL_HANDLE,
                                          VK_NULL_HANDLE, 1, &info, NULL,
                                          &handle) == VK_SUCCESS);
@@ -976,10 +1069,24 @@ check_pipeline(unsigned launches, unsigned expected_sites)
    nir_validate_shader(kernel, "ray tracing kernel");
    CHECK(count_intrinsics(kernel, nir_intrinsic_rq_initialize) == expected_sites);
 
-   /* Two of these are in the intersection shaders.  The others are in the
-    * any-hit shader, which may be gone if nothing can call it. */
+   if (library) {
+      struct hk_ray_tracing_pipeline *p = hk_ray_tracing_pipeline_from_handle(library);
+      p->base.ops->destroy(&dev.vk, &p->base, NULL);
+   }
+
+   bool failed = false;
+   const unsigned expected_functions =
+      test.boxes ? sharings[test.sharing].functions : 0;
+   if (box_functions != expected_functions) {
+      fprintf(stderr, "%u functions for intersection shaders, expected %u\n",
+              box_functions, expected_functions);
+      failed = true;
+   }
+
+   /* One of these is in each function of an intersection shader.  The others
+    * are in the any-hit shader, which may be gone if nothing can call it. */
    if (test.locals)
-      CHECK(count_indexed_stores(kernel) >= (test.opaque_boxes ? 2 : 3));
+      CHECK(count_indexed_stores(kernel) >= box_functions + !test.opaque_boxes);
 
    if (test.software) {
       /* The kernel's own variables, like the stack of the BVH walk, go above
@@ -1036,9 +1143,14 @@ check_pipeline(unsigned launches, unsigned expected_sites)
                             "%08x %08x in its array, expected %08x %08x\n",
                     found[0], found[1], expected_found[0], expected_found[1]);
          }
-         ++failures;
+         failed = true;
          break;
       }
+   }
+   if (failed) {
+      fprintf(stderr, "  chip %u, locals %u, library %u, groups for boxes share: %s\n",
+              dev.dev.chip, test.locals, test.library, sharings[test.sharing].name);
+      ++failures;
    }
    free(s->vals);
    free(s);
@@ -1091,6 +1203,37 @@ check_software_locals(void)
    }
 }
 
+/* Each group for boxes gets its own any-hit shader, or none, from an
+ * intersection shader that both of them use. */
+static void
+check_shared_boxes(void)
+{
+   const bool software = dev.dev.chip == AGX_CHIP_G13G;
+   for (unsigned sharing = 1; sharing < ARRAY_SIZE(sharings); ++sharing) {
+      for (unsigned variant = 0; variant < 4; ++variant) {
+         memset(&test, 0, sizeof(test));
+         test.sharing = sharing;
+         test.boxes = true;
+         test.locals = variant & 1;
+         test.library = variant & 2;
+         test.one_ray = test.software = software;
+         test.reports = 1;
+
+         test.callee_length = 4;
+         check_pipeline(256, software ? 0 : 5);
+         if (software)
+            continue;
+
+         test.depth = 4;
+         check_pipeline(256, 1);
+         test.depth = 0;
+
+         test.callee_length = 4000;
+         check_pipeline(64, 1);
+      }
+   }
+}
+
 static void VKAPI_CALL
 get_properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *props)
 {
@@ -1136,7 +1279,7 @@ main(void)
    for (unsigned gen1 = 0; gen1 < 2; ++gen1) {
       dev.dev.chip = gen1 ? AGX_CHIP_G17P : AGX_CHIP_G17C;
       dev.m5_native_as = !gen1;
-      dev.gen1_native_rq = dev.gen1_rq_instances = gen1;
+      dev.gen1_native_rq = gen1;
 
       /* The older format only differs in how rays are cast. */
       for (unsigned variant = 0; variant < 8; variant += gen1 ? 7 : 1) {
@@ -1156,6 +1299,7 @@ main(void)
       }
 
       check_locals();
+      check_shared_boxes();
 
       if (gen1)
          continue;
@@ -1170,8 +1314,9 @@ main(void)
    }
 
    dev.dev.chip = AGX_CHIP_G13G;
-   dev.m5_native_as = dev.gen1_native_rq = dev.gen1_rq_instances = false;
+   dev.m5_native_as = dev.gen1_native_rq = false;
    check_software_locals();
+   check_shared_boxes();
 
    hk_rt_device_finish(&dev);
    vk_pipeline_layout_unref(&dev.vk, layout);

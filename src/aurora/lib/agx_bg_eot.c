@@ -530,7 +530,7 @@ agx_compile_background_shader(const struct agx_device *dev,
 
       if (agx_chip_agx3_path(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
           (key->raw32_load_mask & BITFIELD_BIT(rt)) && !msaa &&
-          !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
+          !key->tib.spilled[rt] &&
           (agx_tilebuffer_offset_B(&key->tib, rt) & 3) == 0) {
          nir_def *raw = build_background_op(
             &b, AGX_BG_LOAD, rt, 1, false, layered, true, clear_base,
@@ -553,18 +553,17 @@ agx_compile_background_shader(const struct agx_device *dev,
          key->op[rt] == AGX_BG_LOAD &&
          (key->raw16_load_mask & BITFIELD_BIT(rt)) &&
          (!agx_chip_g17_m5(dev->chip) || !msaa) &&
-         !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
+         !key->tib.spilled[rt] &&
          phys == PIPE_FORMAT_R16_FLOAT &&
          agx_raw_f16_uint_format(key->tib.logical_format[rt]) != PIPE_FORMAT_NONE;
       /* Keep multisample reloads on W32: W16 on 8x MSAA MRT reloads can
        * overflow the AGX3c tile-store payload bank. On native AGX3 (AGX3b),
-       * fltnorm has no f16 register source operand, so restrict W16 reloads to
-       * F16 tile formats (which store directly without fltnorm) and keep 8-bit
-       * normalized W16 reloads M5 (AGX3c)-only. */
+       * restrict W16 reloads to F16 tile formats (which store directly without
+       * fltnorm): 8-bit normalized W16 reloads are only qualified on M5. */
       const bool load_f16 =
          !raw16_load && agx_chip_agx3bc_path(dev->chip) &&
          key->op[rt] == AGX_BG_LOAD &&
-         !msaa && !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
+         !msaa && !key->tib.spilled[rt] &&
          (phys == PIPE_FORMAT_R16_FLOAT ||
           (agx_chip_g17_m5(dev->chip) &&
            (phys == (enum pipe_format)AIL_ISA_FORMAT_U8NORM ||
@@ -576,17 +575,6 @@ agx_compile_background_shader(const struct agx_device *dev,
       nir_def *color = build_background_op(
          &b, key->op[rt], rt, nr, source_msaa, layered,
          agx_chip_agx3_path(dev->chip), clear_base, op_type);
-      if (key->preserve_resolve_outside) {
-         assert(rt == 0 && key->op[rt] == AGX_BG_LOAD);
-         nir_def *xy = nir_u2u32(&b, nir_load_pixel_coord(&b));
-         nir_def *rect = nir_load_preamble(&b, 4, 32, 8);
-         nir_def *inside = nir_iand(&b,
-            nir_ball(&b, nir_uge(&b, xy, nir_channels(&b, rect, 0x3))),
-            nir_ball(&b, nir_ult(&b, xy, nir_channels(&b, rect, 0xc))));
-         nir_def *saved = build_background_op(
-            &b, AGX_BG_LOAD, 1, nr, false, layered, true, clear_base, op_type);
-         color = nir_bcsel(&b, inside, color, saved);
-      }
 
       nir_alu_type store_type = op_type;
       if (raw16_load) {

@@ -1853,6 +1853,8 @@ check_cs_coalesceable_guards(void)
    CHECK(hk_fs2cs_cs_coalesceable(&cs));
    cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
    CHECK(hk_fs2cs_cs_coalesceable(&cs));
+   cs.sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT | HK_SYNC_GFX_MEM;
+   CHECK(hk_fs2cs_cs_coalesceable(&cs));
 
    /* Non-CDM or non-GFX/COMPUTE kinds must not coalesce. */
    CHECK(!hk_fs2cs_cs_coalesceable(NULL));
@@ -3919,6 +3921,78 @@ check_agx3b_block_store_rmw_draw_shape(void)
    cmd->state.fs2cs.pending = false;
    CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
    CHECK(cmd->state.fs2cs.pending);
+
+   /* A draw covers the pixels that have their center in the viewport, from the
+    * lower edge to before the upper edge. */
+   static const struct {
+      float start, size;
+      bool draws;
+   } edges[] = {
+      {10.4f, 0.2f, true},   {10.6f, 0.8f, false},   {11.4f, -0.8f, false},
+      {10.5f, 0.25f, true},  {10.25f, 0.25f, false}, {10.5f, -0.25f, false},
+      {59.6f, 10.0f, false}, {59.4f, 10.0f, true},
+   };
+   for (unsigned i = 0; i < 2 * ARRAY_SIZE(edges); ++i) {
+      const float start = edges[i / 2].start, size = edges[i / 2].size;
+      dyn->vp.viewports[0] =
+         i & 1 ? (VkViewport){0.0f, start, 60.0f, size, 0.0f, 1.0f}
+               : (VkViewport){start, 0.0f, size, 60.0f, 0.0f, 1.0f};
+      cmd->state.fs2cs.pending = false;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0) ==
+            edges[i / 2].draws);
+      CHECK(cmd->state.fs2cs.pending == edges[i / 2].draws);
+   }
+
+   /* Classic and HAL200 command streams admit 1024x640 and reject 1024x641;
+    * HAL300 command streams keep the tighter 600k pixel cap. */
+   const enum agx_chip wide_cap_chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+   };
+   const enum agx_chip hal300_cap_chips[] = {
+      AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
+   };
+   imgs[0]->planes[0].layout.compressed = false;
+   iviews[0]->vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   render->color_att_count = 1;
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   for (unsigned c = 0; c < ARRAY_SIZE(wide_cap_chips); ++c) {
+      dev->dev.chip = wide_cap_chips[c];
+      for (uint32_t h = 640; h <= 641; ++h) {
+         imgs[0]->vk.extent = (VkExtent3D){1024, h, 1};
+         render->area = (VkRect2D){{0, 0}, {1024, h}};
+         dyn->vp.scissors[0] = render->area;
+         dyn->vp.viewports[0] =
+            (VkViewport){0.0f, 0.0f, 1024.0f, (float)h, 0.0f, 1.0f};
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+               (h == 640));
+         CHECK(cmd->state.fs2cs.pending == (h == 640));
+      }
+   }
+   for (unsigned c = 0; c < ARRAY_SIZE(hal300_cap_chips); ++c) {
+      dev->dev.chip = hal300_cap_chips[c];
+      const struct {
+         uint32_t w, h;
+         bool expect;
+      } cases[] = {
+         {1000, 600, true},
+         {1024, 640, false},
+      };
+      for (unsigned k = 0; k < ARRAY_SIZE(cases); ++k) {
+         imgs[0]->vk.extent = (VkExtent3D){cases[k].w, cases[k].h, 1};
+         render->area = (VkRect2D){{0, 0}, {cases[k].w, cases[k].h}};
+         dyn->vp.scissors[0] = render->area;
+         dyn->vp.viewports[0] = (VkViewport){
+            0.0f, 0.0f, (float)cases[k].w, (float)cases[k].h, 0.0f, 1.0f};
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+               cases[k].expect);
+         CHECK(cmd->state.fs2cs.pending == cases[k].expect);
+      }
+   }
 
    for (unsigned i = 0; i < 3; ++i) {
       free(iviews[i]);

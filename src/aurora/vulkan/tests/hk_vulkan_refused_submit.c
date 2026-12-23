@@ -15,7 +15,6 @@
  * fills 3 and signals 3. Needs the GPU; run as
  * hk-vulkan-refused-submit enomem|enospc|published|eio|multi|temporary.
  */
-#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdarg.h>

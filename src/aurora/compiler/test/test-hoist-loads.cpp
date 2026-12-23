@@ -754,9 +754,7 @@ TEST_F(HoistLoads, Agx3TextureOpsDoNotCrossThreadgroupBarrierOrAutoLod)
 
 static agx_shader_key g18g_key = [] {
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    return key;
 }();
 
@@ -918,9 +916,8 @@ TEST_F(HoistLoads, ReturnsMovedStatus)
 }
 
 static void
-compile_agx3_chained_loads(enum agx_chip chip, bool emit_agx3d,
-                           mesa_shader_stage stage, unsigned num_loads,
-                           agx_shader_info *info_out)
+compile_agx3_chained_loads(enum agx_chip chip, mesa_shader_stage stage,
+                           unsigned num_loads, agx_shader_info *info_out)
 {
    nir_builder b = nir_builder_init_simple_shader(
       stage, &agx_nir_options, "AGX3 hoist occupancy/spill guard test");
@@ -958,9 +955,7 @@ compile_agx3_chained_loads(enum agx_chip chip, bool emit_agx3d,
    agx_preprocess_nir_m5(b.shader);
 
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = chip;
-   key.dev.emit_agx3d = emit_agx3d;
+   agx_device_key_set_target(&key.dev, chip);
    key.no_preamble = true;
    key.reserved_preamble = 8;
    key.has_scratch = true;
@@ -979,7 +974,7 @@ static void
 compile_m5_chained_loads(mesa_shader_stage stage, unsigned num_loads,
                          agx_shader_info *info_out)
 {
-   compile_agx3_chained_loads(AGX_CHIP_G17S, false, stage, num_loads, info_out);
+   compile_agx3_chained_loads(AGX_CHIP_G17S, stage, num_loads, info_out);
 }
 
 TEST_F(HoistLoads, M5FragmentHoistGuardPreservesOccupancy)
@@ -1013,8 +1008,7 @@ TEST_F(HoistLoads, G18GFragmentHoistGuardPreservesOccupancy)
 {
    /* G18G (AGX3D) shares the fragment unhoist guard below 832 threads. */
    agx_shader_info info = {};
-   compile_agx3_chained_loads(AGX_CHIP_G18G, true, MESA_SHADER_FRAGMENT, 20,
-                              &info);
+   compile_agx3_chained_loads(AGX_CHIP_G18G, MESA_SHADER_FRAGMENT, 20, &info);
    EXPECT_EQ(info.stats.spills, 0u);
    EXPECT_EQ(info.stats.fills, 0u);
    EXPECT_EQ(info.stats.scratch, 0u);
@@ -1025,8 +1019,7 @@ TEST_F(HoistLoads, G18GFragmentHoistGuardPreservesOccupancy)
 TEST_F(HoistLoads, G18GFragmentHoistKeepsHighOccupancyShader)
 {
    agx_shader_info info = {};
-   compile_agx3_chained_loads(AGX_CHIP_G18G, true, MESA_SHADER_FRAGMENT, 4,
-                              &info);
+   compile_agx3_chained_loads(AGX_CHIP_G18G, MESA_SHADER_FRAGMENT, 4, &info);
    EXPECT_EQ(info.stats.spills, 0u);
    EXPECT_EQ(info.stats.fills, 0u);
    EXPECT_EQ(info.stats.scratch, 0u);
@@ -1038,8 +1031,7 @@ TEST_F(HoistLoads, G18GVertexHoistLadderImprovesOccupancy)
    /* Stepping down the VS hoist window ladder avoids the full-window occupancy
     * cliff on G18G (AGX3D) vertex shaders with chained device loads. */
    agx_shader_info info = {};
-   compile_agx3_chained_loads(AGX_CHIP_G18G, true, MESA_SHADER_VERTEX, 14,
-                              &info);
+   compile_agx3_chained_loads(AGX_CHIP_G18G, MESA_SHADER_VERTEX, 14, &info);
    EXPECT_EQ(info.stats.spills, 0u);
    EXPECT_EQ(info.stats.fills, 0u);
    EXPECT_EQ(info.stats.scratch, 0u);
@@ -1317,7 +1309,7 @@ TEST_F(HoistLoads, Agx3BLoopingFragmentCliffRescueAndNoRegression)
    EXPECT_TRUE(saw_max_occupancy);
 }
 
-TEST_F(HoistLoads, Agx3cVertexTrialReusesKilledSplitOnly)
+TEST_F(HoistLoads, Agx3VertexTrialReusesKilledSplitOnly)
 {
    agx_builder *b = agx_test_builder(mem_ctx);
    agx_shader_key key = {};
@@ -1354,10 +1346,16 @@ TEST_F(HoistLoads, Agx3cVertexTrialReusesKilledSplitOnly)
    key.is_helper = true;
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
    key.is_helper = false;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
-   key.dev.emit_agx3d = false;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G13G);
+   EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
+
+   /* AGX3B queues the same vertex split trial, so it needs the same credit. */
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+   EXPECT_TRUE(agx_trial_coalesces_split(ctx, split));
+   EXPECT_EQ(agx_calc_register_demand(ctx, false) + 4, normal);
+   ctx->compute_split_remat = false;
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
 }
 
@@ -3518,9 +3516,7 @@ TEST_F(HoistLoads, G18gComputePerBlockRaCapHoistPreservesNonPeakHoisting)
    /* Unit check of agx_hoist_loads() with m5_hoist_ra_cap on G18G compute. */
    {
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.has_scratch = true;
       key.optional_spills = true;
 
@@ -3628,9 +3624,7 @@ TEST_F(HoistLoads, G18gComputePerBlockRaCapHoistPreservesNonPeakHoisting)
    agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
 
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_preamble = true;
    key.reserved_preamble = 8;
    key.has_scratch = true;

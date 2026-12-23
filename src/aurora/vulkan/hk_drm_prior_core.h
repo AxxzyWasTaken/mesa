@@ -197,14 +197,23 @@ hk_drm_render_prefix(uint64_t base, uint16_t barrier, uint64_t prior)
  * cover -- the largest whole prefix of an earlier render submitted without
  * the flag -- has finished before its tiling starts, and a vertex half that
  * needs no later render may leave the whole prefix to the fragment half.
- * Returns whether the render takes the flag (flagged: it already does); a
- * render without it raises *cover to its whole prefix. */
+ * hk_drm_g17p_tiling_covered() is that condition. */
+static inline bool
+hk_drm_g17p_tiling_covered(uint64_t base, uint32_t vdm_before, uint64_t whole,
+                           uint64_t vertex, uint64_t cover)
+{
+   return whole != 0 && whole == base + vdm_before && vertex <= cover;
+}
+
+/* Returns whether the render takes DRM_ASAHI_RENDER_FRAGMENT_BARRIERS
+ * (flagged: it already does); a render without it raises *cover to its whole
+ * prefix. */
 static inline bool
 hk_drm_g17p_tiling_ordered(uint64_t base, uint32_t vdm_before, uint64_t whole,
                            uint64_t vertex, bool flagged, uint64_t *cover)
 {
    if (flagged ||
-       (whole != 0 && whole == base + vdm_before && vertex <= *cover))
+       hk_drm_g17p_tiling_covered(base, vdm_before, whole, vertex, *cover))
       return true;
    *cover = MAX2(*cover, whole);
    return false;
@@ -219,6 +228,51 @@ static inline void
 hk_drm_g17p_tiling_cover_staged(uint64_t vertex, uint64_t *cover)
 {
    *cover = MAX2(*cover, vertex);
+}
+
+/* A render that is staged for its narrower tiling compute prefix cannot take
+ * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS, but its tiling half may name no render
+ * under the same condition: the kernel keeps the order of tiling kicks over
+ * the whole prefix of a staged render too, whatever its tiling prefix names.
+ * Naming a covered render is not free. A kernel that cannot hold a partial
+ * render's fragment work back on its own makes tiling that names any render
+ * wait for the later of the two halves' renders, which is the whole prefix.
+ *
+ * Drops a covered tiling render prefix (*barrier and *prior, in the terms of
+ * struct drm_asahi_render_stage_prefixes) and returns whether it did; one that
+ * stays raises *cover. */
+static inline bool
+hk_drm_g17p_tiling_drop_covered(uint64_t base, uint32_t vdm_before,
+                                uint64_t whole, uint64_t vertex,
+                                uint16_t *barrier, uint64_t *prior,
+                                uint64_t *cover)
+{
+   if (vertex != 0 &&
+       hk_drm_g17p_tiling_covered(base, vdm_before, whole, vertex, *cover)) {
+      *barrier = DRM_ASAHI_BARRIER_NONE;
+      *prior = 0;
+      return true;
+   }
+
+   hk_drm_g17p_tiling_cover_staged(vertex, cover);
+   return false;
+}
+
+/* Whether a render goes as a staged render for its tiling render prefix alone
+ * (vertex, narrower than whole), with the compute prefix the same for both
+ * halves. DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS says that only the vertex
+ * stage of a render under DRM_ASAHI_RENDER_FRAGMENT_BARRIERS may overlap an
+ * earlier render. There a staged render that names any render tiles no earlier
+ * than one that names its whole prefix, but raises the cover through vertex
+ * only. Sent with its whole prefix, it raises the cover through that, and a
+ * following render that needs no later one can take the flag. */
+static inline bool
+hk_drm_g17p_stage_render_prefix(uint64_t features, bool ta_split,
+                                uint64_t whole, uint64_t vertex)
+{
+   return (features & DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
+          !(features & DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS) && ta_split &&
+          vertex < whole;
 }
 
 /* A stream's prior in the ordinals of the kernel queue it is sent to: a

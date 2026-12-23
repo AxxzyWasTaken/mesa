@@ -24,35 +24,26 @@ each. This change does not coalesce separate API calls across barriers.
 
 ## Shadow allocation failure
 
-A partial index-buffer overread needs a shadow allocation. If its size cannot
-be represented or the bounded CAS reservation cannot fit, the repair kernel
-sets the device-owned printf/abort buffer's sticky abort word. Both single and
-batch entrypoints receive this address at dispatch time. No device address is
-embedded in cached machine code. Empty-instance draws require no shadow.
+A partial index-buffer overread needs a shadow allocation from the geometry
+heap. Points need every zero index in it. Without room for that, they get at most
+32 zeros, like the other topologies: all of them draw vertex 0, so for plain
+opaque points this does not show. If that does not fit either, the repair kernel
+cuts the draw to the indices that the buffer holds and reads them from the buffer
+itself. The device is not lost. Empty-instance draws require no shadow.
 
-The kernel initializes a safe empty VDM continuation so execution can finish
-without an invalid index-buffer access. This continuation represents an
-execution failure: the existing `vk_check_printf_status()` contract reports
-`VK_ERROR_DEVICE_LOST` through host completion waits and status polls, including
-already-available query results. Later heap reclamation and successful draws
-do not clear the failure. Initial asynchronous submission success is not a
-successful execution result. No deliberate GPU fault or new kernel ABI is used.
+A single workgroup writes the shadow, so it is never larger than
+`AGX_ROBUST_INDEX_MAX_COPY_B`, however large the heap has grown. The smallest
+slot holds a shadow of that size.
 
-The CPU regression executes the extracted production repair body, single and
-batch wrappers, and the actual abort/status consumers. It covers all index
-widths, legacy/native selectors, points and line/triangle topologies, size and
-reservation boundaries, no-allocation cases, and competing workgroups. It
-retains the exact prior silent-empty failure and failure-publication, point-count
-and query-status negative controls:
+Each failed allocation sets a bit in `poly_heap::refused`, which the heap reset at
+the end of the pass reports. If a larger heap may help, the driver uses larger
+slots for command buffers recorded from then on. For a shadow over the limit it
+only logs a message (`hk_device_grow_geometry_heap()`).
 
-```
-python3 src/aurora/vulkan/tests/robust-index-exhaustion.py --output /path/to/evidence
-```
-
-This requires Clang with address/undefined sanitizers and pthreads. Its emitter
-and transport are shims and its subgroup lanes run serially. It does not prove
-GPU execution, completion ordering, or visibility of the abort word on hardware.
-Pressure and successful-rendering qualification remain required on each target.
+`tests/test-hk-heap-overflow-draws.c` runs the kernel's NIR on the CPU for all
+index widths, with and without room and with another draw that takes its memory at
+the same time. It runs the code that the single, batch and jobs entrypoints
+share, not the entrypoints themselves, and does not prove GPU execution.
 
 ## Host checks
 
@@ -100,10 +91,9 @@ particular verify short unaligned shadows, uint32 zero padding beyond byte 32,
 empty-record state/link handling, and distinct jobs that allocate shadows at
 the same time. Monitor GPU faults and allocation failures. Exercise heap
 exhaustion separately: it must not wrap the allocator or overlap successful
-reservations, and completed host waits/polls must report `VK_ERROR_DEVICE_LOST`
-instead of successful empty output. Check the abort word's GPU-to-host visibility
-and persistence across later successful draws and heap reclamation. Also qualify
-the single-draw fallback on M1/M2; host chip selectors do not prove its execution.
+reservations, the indices that the buffer holds must still be drawn, and later
+draws must render. Also qualify the single-draw fallback on M1/M2; host chip
+selectors do not prove its execution.
 Zero-count and zero-instance controls must remain successful without allocating.
 
 ## Counters and performance A/B/C (pending)

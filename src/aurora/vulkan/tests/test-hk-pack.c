@@ -1253,6 +1253,17 @@ test_chains(void)
    T("a chain through a barrier-only member keeps the wait for the packet",
      packet->sync.req[gfx][HK_SYNC_CDM].cut == cs);
 
+   /* On AGX3 the vertex half of later graphics follows only the renders of a
+    * chain that wrote memory. */
+   struct hk_cmd_buffer *narrowed[2] = {plain(1), plain(1)};
+   hk_sync_barrier(narrowed[0], HK_SYNC_GFX, HK_SYNC_XFER);
+   hk_cmd_buffer_device(narrowed[1])->dev.chip = AGX_CHIP_G17C;
+   hk_sync_barrier(narrowed[1], HK_SYNC_XFER, HK_SYNC_GFX);
+   packet = pack_planned("members with a narrowed chain form one packet",
+                         narrowed, 2, &cs);
+   T("a packet keeps the chain of the vertex half to the memory writers",
+     packet->sync.req[gfx][HK_SYNC_VDM].prior & HK_SYNC_GFX_MEM);
+
    /* A chain inside the run that leads to a render the first member already
     * waits for adds nothing; one to a render it does not wait for does. */
    for (unsigned waits = 0; waits < 2; ++waits) {

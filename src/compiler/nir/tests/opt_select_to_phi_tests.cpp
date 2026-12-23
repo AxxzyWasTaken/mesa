@@ -19,9 +19,14 @@ protected:
     * Returns w's select after nir_lower_vars_to_ssa and copy propagation. */
    nir_alu_instr *build(nir_def *r1);
 
+   /* if (in == 1) { c = in2 == 3; if (!t) { v = h + 1; } r = c; }
+    * else { r = true; }
+    * w = bcsel(r, h, v), with t = c, or another condition if !tested. */
+   void build_skip_flag(bool tested);
+
    unsigned count(nir_op op);
 
-   nir_def *in, *x;
+   nir_def *in, *x, *h;
 };
 
 nir_alu_instr *
@@ -139,6 +144,81 @@ TEST_F(nir_opt_select_to_phi_test, select_after_if_is_kept)
    nir_store_global(b, w, nir_imm_int64(b, 0));
    NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);
    nir_validate_shader(b->shader, NULL);
+
+   bool progress = false;
+   NIR_PASS(progress, b->shader, nir_opt_select_to_phi);
+   EXPECT_FALSE(progress);
+   EXPECT_EQ(count(nir_op_bcsel), 1);
+}
+
+void
+nir_opt_select_to_phi_test::build_skip_flag(bool tested)
+{
+   nir_variable *r = nir_local_variable_create(b->impl, glsl_bool_type(), "r");
+   nir_variable *v = nir_local_variable_create(b->impl, glsl_int_type(), "v");
+   nir_def *in2 = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 4));
+   h = nir_iadd_imm(b, in2, 7);
+
+   nir_push_if(b, nir_ieq_imm(b, in, 1));
+   {
+      nir_def *c = nir_ieq_imm(b, in2, 3);
+      nir_def *t = tested ? c : nir_ieq_imm(b, in2, 5);
+      nir_push_if(b, nir_inot(b, t));
+      {
+         x = nir_iadd_imm(b, h, 1);
+         nir_store_var(b, v, x, 1);
+      }
+      nir_pop_if(b, NULL);
+      nir_store_var(b, r, c, 1);
+   }
+   nir_push_else(b, NULL);
+   nir_store_var(b, r, nir_imm_true(b), 1);
+   nir_pop_if(b, NULL);
+
+   nir_def *w = nir_bcsel(b, nir_load_var(b, r), h, nir_load_var(b, v));
+   nir_store_global(b, w, nir_imm_int64(b, 0));
+
+   NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b->shader, nir_opt_copy_prop);
+   NIR_PASS(_, b->shader, nir_opt_dce);
+   nir_validate_shader(b->shader, NULL);
+}
+
+TEST_F(nir_opt_select_to_phi_test, skip_flag_select_follows_nested_ifs)
+{
+   build_skip_flag(true);
+   ASSERT_EQ(count(nir_op_bcsel), 1);
+
+   bool progress = false;
+   NIR_PASS(progress, b->shader, nir_opt_select_to_phi);
+   ASSERT_TRUE(progress);
+   NIR_PASS(_, b->shader, nir_opt_dce);
+   nir_validate_shader(b->shader, NULL);
+   EXPECT_EQ(count(nir_op_bcsel), 0);
+
+   /* Two phis are left: h or x where the inner if ends, and that or h where
+    * the outer one does. Nothing merges an undefined value anymore. */
+   unsigned phis = 0, h_edges = 0, x_edges = 0, phi_edges = 0;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_phi(phi, block) {
+         phis++;
+         nir_foreach_phi_src(src, phi) {
+            h_edges += src->src.ssa == h;
+            x_edges += src->src.ssa == x;
+            phi_edges +=
+               nir_def_instr(src->src.ssa)->type == nir_instr_type_phi;
+         }
+      }
+   }
+   EXPECT_EQ(phis, 2);
+   EXPECT_EQ(h_edges, 2);
+   EXPECT_EQ(x_edges, 1);
+   EXPECT_EQ(phi_edges, 1);
+}
+
+TEST_F(nir_opt_select_to_phi_test, skip_flag_of_another_condition_is_kept)
+{
+   build_skip_flag(false);
 
    bool progress = false;
    NIR_PASS(progress, b->shader, nir_opt_select_to_phi);

@@ -16,9 +16,10 @@
  *    its own program so the other phases keep 1024 threads/core without
  *    spills.
  *  - HK_M5_PLAN_FUSED: single-workgroup binary-collapse planner for small
- *    updatable and fast-build bottom-level builds.
+ *    fast-build structures.
  *  - HK_M5_PLAN_FUSED + HK_M5_PLAN_FUSED_AREA: single-workgroup surface-area
- *    planner for small static BLASes and non-updatable TLASes.
+ *    planner for all other small builds. With HK_AGX3_PLAN_PAIRS as well, for
+ *    those that pair triangles.
  */
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -55,7 +56,8 @@ layout(push_constant) uniform CONSTS
  *   s_leaf_count: written in phase 0 & 1 (by owner id), read in phase 2 & 3;
  *                 collapse() flags arrivals and solved nodes in between.
  *   s_job:        bits 0..15 hold job id written in phase 2 by owner id
- *                 (0xffffu = none) and read in phase 3 & finish_fused().
+ *                 (0xffffu = none) and read in phase 3 & finish_fused(); the
+ *                 pair flags above them are written in phase 0.
  */
 shared uint s_parent[HK_AGX3_PLAN_FUSED_MAX_NODES];
 shared uint s_leaf_count[HK_AGX3_PLAN_FUSED_MAX_NODES];
@@ -70,8 +72,10 @@ shared uint s_depth;
  * phase's result as soon as they cross its completion barrier. */
 shared uint s_error[5];
 uint error_phase;
-#define HK_M5_FUSED_NO_JOB   0xffffu
-#define HK_M5_FUSED_NO_CHILD uint16_t(0xffffu)
+#define HK_M5_FUSED_NO_JOB      0xffffu
+#define HK_M5_FUSED_PAIR        0x10000u
+#define HK_M5_FUSED_PAIR_OPAQUE 0x20000u
+#define HK_M5_FUSED_NO_CHILD    uint16_t(0xffffu)
 #endif
 
 /* The common builder's internal node count, final before planning starts:
@@ -240,7 +244,7 @@ plan_by_area()
 #if defined(HK_M5_PLAN_FUSED) && !defined(HK_M5_PLAN_FUSED_AREA)
    return false;
 #else
-   return HK_AGX3_PLAN_BY_AREA(args.build_flags, args.geometry_type);
+   return HK_AGX3_PLAN_BY_AREA(args.build_flags);
 #endif
 }
 
@@ -249,6 +253,24 @@ split_clusters()
 {
    return args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
 }
+
+#ifdef HK_M5_PLAN_FUSED
+uint
+fused_job(uint index)
+{
+   return s_job[index] & HK_M5_FUSED_NO_JOB;
+}
+
+bool
+fused_pair(uint index)
+{
+#ifdef HK_AGX3_PLAN_PAIRS
+   return (s_job[index] & HK_M5_FUSED_PAIR) != 0u;
+#else
+   return false;
+#endif
+}
+#endif
 
 struct collapse_node {
    uint parent;
@@ -272,7 +294,7 @@ load_collapse_node(uint index)
    n.leaf_count = s_leaf_count[index];
    n.child = uvec2(s_child0[index], s_child1[index]);
    bool both = max(n.child.x, n.child.y) != uint(HK_M5_FUSED_NO_CHILD);
-   bool pair = false;
+   bool pair = fused_pair(index);
 #else
    hk_agx3_plan_node node = DEREF(INDEX(hk_agx3_plan_node, args.nodes, index));
    n.parent = node.parent;
@@ -331,41 +353,66 @@ load_forest(uint index, bool solved)
    return f;
 }
 
+/* A budget split over the two children of a node. */
+struct budget_split {
+   float cost;
+   uint16_t share; /* of child a */
+   uint16_t height;
+};
+
+/* The cheapest split of budget `n`: the most even one, unless another costs
+ * less. An undefined cost compares false, which leaves an even split.
+ *
+ * `n` must be a constant at every call. NIR never unrolls a loop with this many
+ * budgets around another loop, and the loop below only once its bound is known.
+ * A loop over the budgets would thus stay a loop nest at run time, where every
+ * read of a forest is a select over its eight entries. */
+budget_split
+best_split(uint n, forest a, forest b)
+{
+   uint even = n >> 1;
+   budget_split best;
+   best.cost = a.cost[even - 1u] + b.cost[n - even - 1u];
+   best.share = uint16_t(even);
+   best.height = max(a.height[even - 1u], b.height[n - even - 1u]);
+   [[unroll]]
+   for (uint j = 1u; j < n; ++j) {
+      if (j != even) {
+         float c = a.cost[j - 1u] + b.cost[n - j - 1u];
+         bool better = c < best.cost;
+         best.cost = better ? c : best.cost;
+         best.share = better ? uint16_t(j) : best.share;
+         best.height = better ? max(a.height[j - 1u], b.height[n - j - 1u])
+                              : best.height;
+      }
+   }
+   return best;
+}
+
 /* Solve node `id` from the forests of its children, a that of the child with
  * the greater index, so that the plan does not depend on their arrival. */
 forest
 solve(uint id, collapse_node node, forest a, forest b)
 {
-   /* The best split of every budget. An undefined cost compares false, which
-    * leaves an even split. */
-   float cost[9];
-   uint16_t share[9], height[9];
-   [[unroll]]
-   for (uint n = 2u; n <= 8u; ++n) {
-      uint k = n >> 1;
-      cost[n] = a.cost[k - 1u] + b.cost[n - k - 1u];
-      share[n] = uint16_t(k);
-      height[n] = max(a.height[k - 1u], b.height[n - k - 1u]);
-      [[unroll]]
-      for (uint j = 1u; j < n; ++j) {
-         float c = a.cost[j - 1u] + b.cost[n - j - 1u];
-         bool better = c < cost[n];
-         cost[n] = better ? c : cost[n];
-         share[n] = better ? uint16_t(j) : share[n];
-         height[n] = better ? max(a.height[j - 1u], b.height[n - j - 1u])
-                            : height[n];
-      }
-   }
+   budget_split split[9];
+   split[2] = best_split(2u, a, b);
+   split[3] = best_split(3u, a, b);
+   split[4] = best_split(4u, a, b);
+   split[5] = best_split(5u, a, b);
+   split[6] = best_split(6u, a, b);
+   split[7] = best_split(7u, a, b);
+   split[8] = best_split(8u, a, b);
 
    /* One native node, or a split where the budget pays for one. Equal costs
     * keep a cluster whole, but go for a wider node above the clusters, which
     * keeps a tree of empty boxes shallow. */
    bool cluster = (node.leaf_count & HK_AGX3_LEAF_COUNT) <= 8u;
-   float best = half_area(id) + (cluster ? 0.0 : cost[8]);
-   uint first = cluster ? 0u : uint(share[8]);
+   float best = half_area(id) + (cluster ? 0.0 : split[8].cost);
+   uint first = cluster ? 0u : uint(split[8].share);
    uint second = cluster ? 0u : 8u - first;
    uint16_t levels =
-      cluster ? uint16_t(1u) : uint16_t(min(uint(height[8]) + 1u, 0xffffu));
+      cluster ? uint16_t(1u)
+              : uint16_t(min(uint(split[8].height) + 1u, 0xffffu));
    bool native = true;
    forest f;
    f.cost[0] = best;
@@ -375,11 +422,11 @@ solve(uint id, collapse_node node, forest a, forest b)
    record.second_budgets = second;
    [[unroll]]
    for (uint n = 2u; n <= 8u; ++n) {
-      bool better = cluster ? cost[n] < best : cost[n] <= best;
-      best = better ? cost[n] : best;
-      first = better ? uint(share[n]) : first;
-      second = better ? n - uint(share[n]) : second;
-      levels = better ? height[n] : levels;
+      bool better = cluster ? split[n].cost < best : split[n].cost <= best;
+      best = better ? split[n].cost : best;
+      first = better ? uint(split[n].share) : first;
+      second = better ? n - uint(split[n].share) : second;
+      levels = better ? split[n].height : levels;
       native = native && !better;
       f.cost[n - 1u] = best;
       f.height[n - 1u] = levels;
@@ -534,7 +581,8 @@ source_index(uint ir_id)
 }
 
 /* Every non-empty pending subtree contributes at least one leaf. Stop at
- * nine before pushing past this bounded stack, even for a skewed tree. */
+ * nine before pushing past this bounded stack, even for a skewed tree. A
+ * triangle pair counts as one leaf. */
 uint
 count_leaves(uint start)
 {
@@ -548,13 +596,20 @@ count_leaves(uint start)
          return 0u;
       }
       uint index = stack[--sp];
-      if (index < args.leaf_bound) {
+      bool pair = fused_pair(index);
+      if (index < args.leaf_bound || pair) {
          if (args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
              args.homogeneous_opacity == 0u) {
-            REF(vk_ir_triangle_node) triangle = REF(vk_ir_triangle_node)(
-               OFFSET(args.intermediate_bvh, source_offset(index)));
-            uint current_opacity = DEREF(triangle).geometry_id_and_flags &
-                                   VK_GEOMETRY_OPAQUE;
+            uint current_opacity;
+            if (pair) {
+               current_opacity = (s_job[index] & HK_M5_FUSED_PAIR_OPAQUE) != 0u
+                                    ? VK_GEOMETRY_OPAQUE : 0u;
+            } else {
+               REF(vk_ir_triangle_node) triangle = REF(vk_ir_triangle_node)(
+                  OFFSET(args.intermediate_bvh, source_offset(index)));
+               current_opacity = DEREF(triangle).geometry_id_and_flags &
+                                 VK_GEOMETRY_OPAQUE;
+            }
             /* One native leaf cluster shares its child triangle type.
              * A mixed-opacity subtree must remain an inner node; retain
              * normal spatial collapse for every homogeneous subtree. */
@@ -589,9 +644,23 @@ initialize_fused(uint tid)
 {
    uint bound = min(args.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES);
    for (uint id = tid; id < bound; id += HK_AGX3_PLAN_FUSED_GROUP_SIZE) {
+      uint leaf_count = id < args.leaf_bound ? 1u : 0u;
+      uint job = HK_M5_FUSED_NO_JOB;
+#ifdef HK_AGX3_PLAN_PAIRS
+      if (is_internal(id)) {
+         uvec2 child = children(id);
+         uint flags = pair_flags(link_index(child[0]), link_index(child[1]));
+         if (flags != 0u) {
+            leaf_count = 1u;
+            job |= HK_M5_FUSED_PAIR;
+            if ((flags & HK_AGX3_PLAN_PAIR_OPAQUE) != 0u)
+               job |= HK_M5_FUSED_PAIR_OPAQUE;
+         }
+      }
+#endif
       s_parent[id] = 0xffffffffu;
-      s_leaf_count[id] = id < args.leaf_bound ? 1u : 0u;
-      s_job[id] = HK_M5_FUSED_NO_JOB;
+      s_leaf_count[id] = leaf_count;
+      s_job[id] = job;
    }
    if (tid == 0u) {
       s_job_count = 0u;
@@ -650,7 +719,8 @@ link_fused(uint id)
 void
 count_fused(uint id)
 {
-   s_leaf_count[id] = count_leaves(id);
+   if (!fused_pair(id))
+      s_leaf_count[id] = count_leaves(id);
 }
 
 /* Whether a node gets a job in a plan by area. The depth of the tree is that
@@ -737,7 +807,7 @@ classify_fused(uint id)
       fail(HK_AGX3_PLAN_ALLOCATION);
       return;
    }
-   s_job[id] = job;
+   s_job[id] = (s_job[id] & ~HK_M5_FUSED_NO_JOB) | job;
    s_root_slot[job] = id == root ? 0u : 0xffffffffu;
 }
 
@@ -751,7 +821,7 @@ emit_fused(uint id)
    uint count = 0u;
    uint slots = 0u;
    if (id < args.node_bound) {
-      my_job = s_job[id];
+      my_job = fused_job(id);
       if (my_job != HK_M5_FUSED_NO_JOB) {
          uint leaf_count = s_leaf_count[id] & HK_AGX3_LEAF_COUNT;
          leaf = leaf_count <= 8u;
@@ -765,9 +835,12 @@ emit_fused(uint id)
                break;
             }
             uint current = stack[--sp];
-            /* An inner node's children are the next nodes down with a job. */
+            /* A cluster's records are triangles and pairs, an inner node's
+             * children the next nodes down with a job. */
             bool end = current < args.leaf_bound ||
-                       (!leaf && current != id && s_job[current] != HK_M5_FUSED_NO_JOB);
+                       (leaf ? fused_pair(current)
+                             : current != id &&
+                                  fused_job(current) != HK_M5_FUSED_NO_JOB);
             if (end) {
                if (count == 8u) {
                   fail(HK_AGX3_PLAN_SHAPE);
@@ -834,9 +907,14 @@ emit_fused(uint id)
                   ? HK_AGX3_NODE_AABBS : HK_AGX3_NODE_LEAF)
          : HK_AGX3_NODE_INNER;
    for (uint c = 0u; c < count; c++) {
-      DEREF(job).triangle_offsets[c] = source_offset(selected[c]);
+      uint offset = source_offset(selected[c]);
+#ifdef HK_AGX3_PLAN_PAIRS
+      if (leaf && selected[c] >= args.leaf_bound)
+         offset |= HK_AGX3_LEAF_PAIR_OFFSET;
+#endif
+      DEREF(job).triangle_offsets[c] = offset;
       if (!leaf) {
-         uint child_job = s_job[selected[c]];
+         uint child_job = fused_job(selected[c]);
          if (child_job >= s_job_count) {
             fail(HK_AGX3_PLAN_SHAPE);
             return;
@@ -862,7 +940,7 @@ finish_fused(uint tid, uint err)
    if ((args.build_flags & HK_AGX3_PLAN_BUILD_ALLOW_UPDATE) != 0u) {
       uint bound = min(args.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES);
       for (uint id = tid; id < bound; id += HK_AGX3_PLAN_FUSED_GROUP_SIZE) {
-         uint j = s_job[id];
+         uint j = fused_job(id);
          hk_agx3_plan_node node;
          node.parent = s_parent[id];
          node.leaf_count = s_leaf_count[id] & HK_AGX3_LEAF_COUNT;
@@ -1167,7 +1245,6 @@ void
 classify(uint id)
 {
    uint root = root_index();
-   bool allow_update = (args.build_flags & HK_AGX3_PLAN_BUILD_ALLOW_UPDATE) != 0u;
    bool valid = is_internal(id);
    bool selected = false, leaf0 = false, leaf1 = false;
    uint depth = 0u, levels = 0u;
@@ -1196,9 +1273,9 @@ classify(uint id)
       if (active_node && id != root && !inner &&
           DEREF(INDEX(hk_agx3_plan_node, args.nodes, node.parent)).leaf_count <= 8u)
          active_node = false;
-      /* The depth selects inner nodes. That of the others is only kept for an
-       * update; below, their parent counts them into the tree's depth. */
-      if (active_node && (inner || allow_update)) {
+      /* The depth selects inner nodes. Below, the parent of any other node
+       * counts it into the tree's depth. */
+      if (active_node && inner) {
          uint cursor = id;
          while (cursor != root) {
             if (depth++ >= args.node_bound) {
@@ -1246,7 +1323,7 @@ classify(uint id)
    }
    /* The links end here: leave the node's own depth and job. */
    DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth =
-      (allow_update ? depth : 0u) | (links.x & HK_AGX3_LINK_PAIR_FLAGS);
+      links.x & HK_AGX3_LINK_PAIR_FLAGS;
    DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job =
       selected ? job : 0xffffffffu;
    if (selected) {
@@ -1259,8 +1336,6 @@ classify(uint id)
       if (!(c == 0u ? leaf0 : leaf1))
          continue;
       uint leaf = links[c] & HK_AGX3_LINK_INDEX;
-      if (allow_update)
-         DEREF(INDEX(hk_agx3_plan_node, args.nodes, leaf)).depth = depth + 1u;
       DEREF(INDEX(hk_agx3_plan_node, args.nodes, leaf)).job = job;
       assign_job(job, leaf, 1u);
       ++job;

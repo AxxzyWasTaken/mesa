@@ -511,8 +511,7 @@ hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
 }
 
 enum hk_meta_object_key_type {
-   HK_META_OBJECT_KEY_EVENT_WAIT = VK_META_OBJECT_KEY_DRIVER_OFFSET,
-   HK_META_OBJECT_KEY_SPARSE_BUFFER_COPY,
+   HK_META_OBJECT_KEY_SPARSE_BUFFER_COPY = VK_META_OBJECT_KEY_DRIVER_OFFSET,
    HK_META_OBJECT_KEY_BLOCK_COPY,
    HK_META_OBJECT_KEY_G17P_MIP,
    HK_META_OBJECT_KEY_G17P_BLOCK_MIP,
@@ -526,12 +525,6 @@ enum hk_meta_object_key_type {
    HK_META_OBJECT_KEY_BUFFER_COPY_BATCH,
    HK_META_OBJECT_KEY_M5_R11_COPY,
    HK_META_OBJECT_KEY_G17P_COMP_SRC_COPY,
-};
-
-struct hk_meta_event_wait_info {
-   uint64_t address;
-   uint32_t value;
-   uint32_t pad;
 };
 
 struct hk_meta_sparse_buffer_copy_key {
@@ -747,135 +740,6 @@ hk_g17p_sparse_buffer_copy(struct hk_cmd_buffer *cmd,
       dst_addr += args.size;
       size -= args.size;
    }
-}
-
-static nir_shader *
-build_event_wait_shader(void)
-{
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, NULL, "hk-meta-event-wait");
-
-   b.shader->info.workgroup_size[0] = 1;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
-
-   nir_def *address = nir_load_push_constant(
-      &b, 1, 64, nir_imm_int(&b, offsetof(struct hk_meta_event_wait_info,
-                                          address)));
-   nir_def *value = nir_load_push_constant(
-      &b, 1, 32, nir_imm_int(&b, offsetof(struct hk_meta_event_wait_info,
-                                          value)));
-   nir_def *zero = nir_load_push_constant(
-      &b, 1, 32,
-      nir_imm_int(&b, offsetof(struct hk_meta_event_wait_info, pad)));
-
-   /* Every recovered AGX3 loop is nested beneath an ordinary conditional:
-    * cndst(push=1), then the loop's unconditional cndst(push=2), cndlt,
-    * backward branch and paired cndend pops.  A bare top-level loop has no
-    * native control-flow witness.  The caller supplies a positive SET value
-    * and the zero pad, making this guard true while retaining the exact
-    * recovered nesting protocol.
-    */
-   nir_if *valid = nir_push_if(&b, nir_ult(&b, zero, value));
-   nir_loop *loop = nir_push_loop(&b);
-   nir_def *status = nir_load_global(
-      &b, 2, 32, address, .align_mul = sizeof(uint64_t),
-      .access = ACCESS_COHERENT | ACCESS_VOLATILE);
-   nir_def *nonzero =
-      nir_ior(&b, nir_channel(&b, status, 0), nir_channel(&b, status, 1));
-   nir_break_if(&b, nir_ine_imm(&b, nonzero, 0));
-   nir_pop_loop(&b, loop);
-   nir_pop_if(&b, valid);
-
-   return b.shader;
-}
-
-static VkResult
-get_native_meta_pipeline(struct hk_device *dev,
-                         enum hk_meta_object_key_type key, unsigned push_size,
-                         nir_shader *(*build_shader)(void),
-                         VkPipelineLayout *layout_out,
-                         VkPipeline *pipeline_out)
-{
-   const VkPushConstantRange push_range = {
-      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .offset = 0,
-      .size = push_size,
-   };
-
-   VkResult result = vk_meta_get_pipeline_layout(
-      &dev->vk, &dev->meta, NULL, push_size ? &push_range : NULL,
-      &key, sizeof(key), layout_out);
-   if (unlikely(result != VK_SUCCESS))
-      return result;
-
-   VkPipeline cached =
-      vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
-   if (cached != VK_NULL_HANDLE) {
-      *pipeline_out = cached;
-      return VK_SUCCESS;
-   }
-
-   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
-      .nir = build_shader(),
-   };
-   const VkComputePipelineCreateInfo info = {
-      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .stage = {
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .pNext = &nir_info,
-         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-         .pName = "main",
-      },
-      .layout = *layout_out,
-   };
-
-   result = vk_meta_create_compute_pipeline(
-      &dev->vk, &dev->meta, &info, &key, sizeof(key), pipeline_out);
-   ralloc_free(nir_info.nir);
-   return result;
-}
-
-void
-hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
-                       uint32_t value)
-{
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_agx3(dev->dev.chip) || !address || (address & 3)) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return;
-   }
-
-   struct hk_meta_save save;
-   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-
-   VkPipelineLayout layout;
-   VkPipeline pipeline;
-   VkResult result = get_native_meta_pipeline(
-      dev, HK_META_OBJECT_KEY_EVENT_WAIT,
-      sizeof(struct hk_meta_event_wait_info), build_event_wait_shader,
-      &layout, &pipeline);
-   if (unlikely(result != VK_SUCCESS)) {
-      vk_command_buffer_set_error(&cmd->vk, result);
-      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-      return;
-   }
-
-   const struct hk_meta_event_wait_info args = {
-      .address = address,
-      .value = value,
-   };
-   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
-   VkCommandBuffer command_buffer = vk_command_buffer_to_handle(&cmd->vk);
-
-   disp->CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                         pipeline);
-   disp->CmdPushConstants(command_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                          0, sizeof(args), &args);
-   disp->CmdDispatch(command_buffer, 1, 1, 1);
-
-   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 }
 
 #define BINDING_OUTPUT 0
@@ -5161,25 +5025,106 @@ get_copy_batch_pipeline(struct hk_device *dev,
    return result;
 }
 
+static inline bool
+hk_xfer_ranges_meet(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi)
+{
+   return MAX2(a_lo, b_lo) < MIN2(a_hi, b_hi);
+}
+
+/* Starts a buffer copy, fill or update the application recorded. Vulkan orders
+ * it after earlier commands only through a dependency, and every dependency
+ * keeps or strengthens the ordering record of the last launch. With none in
+ * between, the launch drops that record, as an application dispatch does
+ * (agx_chip_elide_app_dispatch_barrier()), and runs beside the ones before it.
+ *
+ * Copies, fills and updates of which one writes bytes the other reads or writes
+ * still run in the order they were recorded, with or without a dependency: the
+ * later one keeps the record. As for hk_copy_batch_conflicts(), a second address
+ * of the same memory does not count; only a dependency orders those.
+ *
+ * Returns the value for hk_xfer_overlap_end(). */
+static bool
+hk_xfer_overlap_begin(struct hk_cmd_buffer *cmd,
+                      const struct hk_xfer_range *range)
+{
+   struct hk_xfer_overlap *o = &cmd->xfer_overlap;
+   struct hk_cs *cs = cmd->current_cs.cs;
+   bool open = cs && cs == o->cs &&
+               (cs->current == cs->app_dispatch_end ||
+                cs->current == cs->overlap_precomp_end);
+
+   if (open) {
+      bool wait = o->count == HK_XFER_OVERLAP_MAX;
+      for (uint32_t i = 0; i < o->count && !wait; ++i) {
+         const struct hk_xfer_range *r = &o->ranges[i];
+         wait = hk_xfer_ranges_meet(range->dst_lo, range->dst_hi, r->dst_lo,
+                                    r->dst_hi) ||
+                hk_xfer_ranges_meet(range->src_lo, range->src_hi, r->dst_lo,
+                                    r->dst_hi) ||
+                hk_xfer_ranges_meet(range->dst_lo, range->dst_hi, r->src_lo,
+                                    r->src_hi);
+      }
+      if (wait) {
+         cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
+         open = false;
+      }
+   }
+   if (!open)
+      o->count = 0;
+   o->ranges[o->count++] = *range;
+
+   const bool was_meta_overlap = cmd->state.meta_overlap;
+   cmd->state.meta_overlap = true;
+   return was_meta_overlap;
+}
+
+static void
+hk_xfer_overlap_end(struct hk_cmd_buffer *cmd, bool was_meta_overlap)
+{
+   cmd->state.meta_overlap = was_meta_overlap;
+   /* The launch may have started another stream. */
+   cmd->xfer_overlap.cs = cmd->current_cs.cs;
+}
+
+/* Copies one range. overlap is as in struct hk_copy_batch. */
+static void
+hk_xfer_copy_addresses(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
+                       uint64_t size, bool overlap)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   bool was_overlap = false;
+
+   if (overlap) {
+      was_overlap = hk_xfer_overlap_begin(
+         cmd, &(struct hk_xfer_range){src, src + size, dst, dst + size});
+   }
+   cmd->state.xfer_global_store_recording = true;
+   vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, src, dst, size);
+   cmd->state.xfer_global_store_recording = was_global_store;
+   if (overlap)
+      hk_xfer_overlap_end(cmd, was_overlap);
+}
+
 static void
 hk_copy_batch_flush(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const uint32_t count = batch->count, groups = batch->groups;
+   const bool overlap = batch->overlap;
+   const struct hk_xfer_range range = {
+      batch->src_lo, batch->src_hi, batch->dst_lo, batch->dst_hi,
+   };
 
-   *batch = (struct hk_copy_batch){0};
+   *batch = (struct hk_copy_batch){.overlap = overlap};
    if (!count)
       return;
-
-   const bool was_global_store = cmd->state.xfer_global_store_recording;
-   cmd->state.xfer_global_store_recording = true;
 
    /* A lone region needs no table. */
    if (count == 1) {
       const struct hk_copy_region *r = &cmd->copy_regions[0];
-      vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, r->src, r->dst,
-                                    r->size);
-      cmd->state.xfer_global_store_recording = was_global_store;
+      hk_xfer_copy_addresses(cmd, r->src, r->dst, r->size, overlap);
       return;
    }
 
@@ -5192,7 +5137,6 @@ hk_copy_batch_flush(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch)
       .count = count,
    };
    if (unlikely(!push.regions)) {
-      cmd->state.xfer_global_store_recording = was_global_store;
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
    }
@@ -5201,7 +5145,6 @@ hk_copy_batch_flush(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch)
    VkPipeline pipeline;
    VkResult result = get_copy_batch_pipeline(dev, &key, &layout, &pipeline);
    if (unlikely(result != VK_SUCCESS)) {
-      cmd->state.xfer_global_store_recording = was_global_store;
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
@@ -5212,8 +5155,13 @@ hk_copy_batch_flush(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch)
                          pipeline);
    disp->CmdPushConstants(command_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
                           0, sizeof(push), &push);
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   const bool was_overlap = overlap && hk_xfer_overlap_begin(cmd, &range);
+   cmd->state.xfer_global_store_recording = true;
    disp->CmdDispatch(command_buffer, groups, 1, 1);
    cmd->state.xfer_global_store_recording = was_global_store;
+   if (overlap)
+      hk_xfer_overlap_end(cmd, was_overlap);
 }
 
 static inline bool
@@ -5301,8 +5249,6 @@ static void
 hk_copy_batch_add(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch,
                   uint64_t src, uint64_t dst, uint64_t size)
 {
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-
    if (!size)
       return;
 
@@ -5311,7 +5257,7 @@ hk_copy_batch_add(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch,
    assert(batch == &cmd->copy_pending.batch || !cmd->copy_pending.batch.count);
    if (size > HK_COPY_BATCH_MAX_SIZE || !hk_copy_regions_alloc(cmd)) {
       hk_copy_batch_flush(cmd, batch);
-      vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, src, dst, size);
+      hk_xfer_copy_addresses(cmd, src, dst, size, batch->overlap);
       return;
    }
 
@@ -5617,7 +5563,7 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
          cmd->state.xfer_upload_recording = true;
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-      struct hk_copy_batch batch = {0};
+      struct hk_copy_batch batch = {.overlap = true};
       /* Coalesce consecutive contiguous regions before bulk/tail splitting,
        * PBE admission, or batching, and retain the aligned 16-byte bulk path
        * even when the merged region has a scalar tail. */
@@ -11261,9 +11207,12 @@ hk_xfer_fill_buffer_global(struct hk_cmd_buffer *cmd, uint64_t address,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool was_global_store = cmd->state.xfer_global_store_recording;
+   const bool was_overlap = hk_xfer_overlap_begin(
+      cmd, &(struct hk_xfer_range){0, 0, address, address + size});
    cmd->state.xfer_global_store_recording = true;
    vk_meta_fill_buffer_addr(&cmd->vk, &dev->meta, address, size, data);
    cmd->state.xfer_global_store_recording = was_global_store;
+   hk_xfer_overlap_end(cmd, was_overlap);
 }
 
 static void
@@ -11448,18 +11397,17 @@ hk_xfer_updatebuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       return;
    }
 
-   if (agx_chip_native_agx3(dev->dev.chip)) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       uint64_t bulk_size = 0, tail_size = 0;
       if (hk_update_buffer_split_bulk_tail(src, dst, range, &bulk_size,
                                            &tail_size)) {
-         vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, src, dst,
-                                       bulk_size);
-         vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, src + bulk_size,
-                                       dst + bulk_size, tail_size);
+         hk_xfer_copy_addresses(cmd, src, dst, bulk_size, true);
+         hk_xfer_copy_addresses(cmd, src + bulk_size, dst + bulk_size,
+                                tail_size, true);
       } else {
-         vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, src, dst, range);
+         hk_xfer_copy_addresses(cmd, src, dst, range, true);
       }
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       return;
@@ -11545,9 +11493,10 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
 
    /* Unlike transfer/meta operations, CmdClearAttachments is explicitly a
-    * rendering command and remains inside an active conditional scope. */
+    * rendering command and remains inside an active conditional scope. The
+    * clears that begin a pass are load operations, which no condition skips. */
    assert(!cmd->conditional_meta);
-   cmd->conditional_meta = true;
+   cmd->conditional_meta = !cmd->in_begin_rendering_clear;
    cmd->in_clear_attachments = true;
    vk_meta_clear_attachments(&cmd->vk, &dev->meta, &render_info,
                              filtered_count, filtered, rectCount, pRects);
@@ -11635,6 +11584,7 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
       hk_cmd_note_alias_fd_image(cmd, src);
       hk_cmd_note_alias_fd_image(cmd, dst);
       hk_zclear_write_image(cmd, dst);
+      hk_undef_contents_note_write(cmd, dst);
    }
 
    if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo))
@@ -11771,6 +11721,7 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
    /* hk_copy_buffer_queue() takes only buffers with one address. */
    const bool was_one_address = cmd->state.xfer_one_address_recording;
    cmd->state.xfer_one_address_recording = true;
+   pending.batch.overlap = true;
    hk_copy_batch_flush(cmd, &pending.batch);
    cmd->state.xfer_one_address_recording = was_one_address;
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
