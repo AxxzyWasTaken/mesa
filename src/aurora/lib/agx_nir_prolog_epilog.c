@@ -967,6 +967,32 @@ convert_scaled_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static bool
+hoist_ssa_src_cb(nir_src *src, void *state)
+{
+   nir_instr *target = state;
+   nir_instr *instr = nir_def_instr(src->ssa);
+   if (instr->block != target->block || instr->pass_flags)
+      return true;
+
+   instr->pass_flags = 1;
+   nir_foreach_src(instr, hoist_ssa_src_cb, target);
+   nir_instr_move(nir_before_instr(target), instr);
+   return true;
+}
+
+static void
+hoist_ssa_before(nir_def *def, nir_instr *target)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->block != target->block || instr->pass_flags)
+      return;
+
+   instr->pass_flags = 1;
+   nir_foreach_src(instr, hoist_ssa_src_cb, target);
+   nir_instr_move(nir_before_instr(target), instr);
+}
+
 static void
 agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                          struct agx_fs_epilog_result *res)
@@ -1264,6 +1290,61 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       (key->link.write_z || key->link.write_s) && key->nr_samples > 1 &&
       !key->defer_monolithic_msaa;
 
+   /* When the main shader or prolog already ran depth/stencil tests, a
+    * multisampled epilog must not emit a hardware sample_mask kill: on AGX3B,
+    * any partial-kill MOVMSK re-runs the depth/stencil tests on every surviving
+    * sample against the already-written depth/stencil buffer, rejecting
+    * surviving samples under strict compares (e.g. LESS) and double-stepping
+    * stencil ops. Fold alpha-to-coverage into write_samples and mask colour
+    * stores directly (intersected with live SR39 coverage in tile/spill
+    * lowering). Single-sample epilogs keep the kill because 1x LSTCOL has no
+    * register sample mask operand and 1x has no partial-survival case. */
+   const bool manual_msaa_mask =
+      key->link.already_ran_zs && key->nr_samples > 1 &&
+      !(key->link.write_z || key->link.write_s);
+
+   if (manual_msaa_mask && key->blend.alpha_to_coverage && !key->a2c_in_main) {
+      nir_block *start = nir_start_block(b->impl);
+      nir_instr *first_store = NULL;
+      nir_foreach_instr(instr, start) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_store_output) {
+            first_store = instr;
+            break;
+         }
+      }
+      bool before_first = true;
+      nir_foreach_instr(instr, start) {
+         if (instr == first_store)
+            before_first = false;
+         instr->pass_flags = before_first ? 1 : 0;
+      }
+
+      nir_foreach_block(block, b->impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_demote_samples)
+               continue;
+            nir_instr *anchor =
+               (first_store && block == start && !instr->pass_flags)
+                  ? first_store
+                  : instr;
+            if (anchor == first_store)
+               hoist_ssa_before(intr->src[0].ssa, first_store);
+            nir_builder mask_b = nir_builder_at(nir_before_instr(anchor));
+            nir_def *covered =
+               nir_u2u16(&mask_b, nir_inot(&mask_b, intr->src[0].ssa));
+            write_samples = write_samples
+               ? nir_iand(&mask_b, write_samples, covered) : covered;
+            nir_instr_remove(instr);
+         }
+      }
+      b->shader->info.fs.uses_discard = discards_before_a2c;
+   }
+
    /* M5 carries alpha coverage the same way. Native G17G multisample
     * fragments that write depth (native G17G compiler zs_depth_4x_a2c,
     * zs_cdepth_4x_a2c and zs_depth_2x_a2c) evaluate it into each sample's
@@ -1293,24 +1374,21 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
    }
 
    /* already_ran_zs says the main shader has already triggered the
-    * depth/stencil tests, so the epilog must not trigger them again.  It does
-    * not say the main shader's coverage has been applied: a forced-early
-    * shader runs the tests at its start with only the API mask
-    * (hk_g17p_apply_api_mask_to_force_early) and exports the coverage its
-    * discards and SampleMask writes produced in FOUT_WRITE_SAMPLES for us.
-    * Gating this block on the flag dropped that mask on the floor and stored
-    * colour for killed samples -- query_pool.discard.early.*.{discard,
-    * sample_mask} saw white where the discard should have left the target
-    * untouched.
-    *
-    * Applying it here does not re-run the tests: lower_tests_zs() below
-    * substitutes 0 for load_shader_part_tests_zs_agx when already_ran_zs, and
-    * run_tests_after_last_discard() then builds `sample_mask killed, ~killed`,
-    * which kills without testing.  So keep the two decisions separate --
-    * always honour the exported coverage, and let the flag govern only
-    * whether the kill also triggers the tests. */
+    * depth/stencil tests, so the epilog must not trigger them again.  At one
+    * sample, a forced-early shader runs the tests at its start with only the
+    * API mask (hk_g17p_apply_api_mask_to_force_early) and exports the coverage
+    * its discards and SampleMask writes produced in FOUT_WRITE_SAMPLES for us;
+    * 1x LSTCOL carries no sample mask operand, so single-sample epilogs still
+    * kill via demote_samples (lowered to kill-only sample_mask_agx below).
+    * Multisampled already_ran_zs epilogs skip the kill above (manual_msaa_mask)
+    * and apply write_samples directly to their colour stores instead. */
    bool single_sample_coverage_applied = false;
-   if (write_samples) {
+   if (write_samples && manual_msaa_mask) {
+      /* Even with zero colour targets or colour write disabled, keep the draw
+       * ordered so HSR cannot drop pixels behind killed samples. */
+      force_translucent = true;
+      non_unwritten_translucent = true;
+   } else if (write_samples) {
       bool kills = false;
       nir_foreach_block(block, b->impl) {
          nir_foreach_instr_safe(instr, block) {
@@ -2274,7 +2352,8 @@ agx_nir_fs_epilog_g17p_ex(nir_builder *b, const struct agx_fs_epilog_key *key,
        * address each sample by its ID, which only the sample loop provides. */
       struct agx_fs_epilog_key pixel = *key;
       pixel.defer_monolithic_msaa = key->blend.alpha_to_coverage &&
-                                    key->nr_samples > 1 && !key->native_spills;
+                                    key->nr_samples > 1 && !key->native_spills &&
+                                    !key->link.already_ran_zs;
       agx_nir_fs_epilog_native(b, &pixel, res);
    }
 
