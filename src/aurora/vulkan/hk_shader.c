@@ -1782,9 +1782,11 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
    }
 
    /* Every AGX3-path chip removes user varyings and omits the default layer
-    * from fragmentless pipelines, so the same pre-rasterization shader
-    * compiles differently for a library. */
-   if (agx_chip_agx3_path(((struct hk_physical_device *)device)->dev.chip) &&
+    * from fragmentless pipelines, and all chips omit the patch index that an
+    * evaluation shader writes for gl_PrimitiveID, so the same
+    * pre-rasterization shader compiles differently for a library. */
+   if ((agx_chip_agx3_path(((struct hk_physical_device *)device)->dev.chip) ||
+        (stages & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) &&
        !(stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
       const bool no_fragment_shader = hk_pipeline_has_no_fragment_shader(state);
       _mesa_blake3_update(&blake3_ctx, &no_fragment_shader,
@@ -15835,6 +15837,18 @@ hk_lower_hw_vs(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader,
     * (lower_default_input_fs()). With multiview, Layer is the view, and Vulkan
     * does not let a fragment shader read it. */
    const bool writes_layer = nir->info.outputs_written & VARYING_BIT_LAYER;
+
+   /* They can also leave none for the patch index (hk_compile_shaders()). The
+    * fragment shader then gets the number of the hardware, as with a geometry
+    * shader that the driver adds (hk_added_gs_set_primitive_id()). */
+   if (nir->info.stage == MESA_SHADER_VERTEX && nir->info.vs.tes_poly &&
+       (nir->info.outputs_written & VARYING_BIT_PRIMITIVE_ID) &&
+       agx_nir_user_words(nir) > HK_MAX_INTERPOLATED_WORDS) {
+      NIR_PASS(_, nir, nir_remove_outputs, MESA_SHADER_FRAGMENT,
+               VARYING_BIT_PRIMITIVE_ID, 0);
+      nir->info.outputs_written &= ~VARYING_BIT_PRIMITIVE_ID;
+   }
+
    if (agx_nir_user_words(nir) + !writes_layer > HK_MAX_INTERPOLATED_WORDS)
       layer_as_varying = false;
    if (layer_as_varying && default_layer)
@@ -28903,6 +28917,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
     * zero, leaving the packed layer/viewport and clip offsets consistent. */
    const bool independent_layer = agx_chip_agx3_path(dev->dev.chip);
    bool fs_reads_layer = !hk_pipeline_has_no_fragment_shader(state);
+   bool fs_reads_primitive_id = fs_reads_layer;
    bool has_fragment = false;
    for (uint32_t i = 0; i < shader_count; i++) {
       if (shaders[i]->info.stage == MESA_SHADER_FRAGMENT) {
@@ -28913,7 +28928,24 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
             (shaders[i]->info.inputs_read & VARYING_BIT_LAYER) ||
             BITSET_TEST(shaders[i]->info.system_values_read,
                         SYSTEM_VALUE_LAYER_ID);
+         fs_reads_primitive_id =
+            shaders[i]->info.inputs_read & VARYING_BIT_PRIMITIVE_ID;
       }
+   }
+
+   /* gl_PrimitiveID is the index of the patch after tessellation, but the
+    * hardware numbers the primitives that the patches are split into, across all
+    * instances. Let the evaluation shader pass the index on if the fragment
+    * shader reads it, or is not known yet. The compute variant that a geometry
+    * shader reads always does so (poly_nir_lower_tes()).
+    *
+    * Do this once linking has settled what the fragment shader reads, and before
+    * any twin saves the NIR. */
+   for (uint32_t i = 0; i < shader_count; i++) {
+      if (shaders[i]->info.stage == MESA_SHADER_TESS_EVAL &&
+          (next_stage_masks[i] & VK_SHADER_STAGE_FRAGMENT_BIT) &&
+          fs_reads_primitive_id)
+         NIR_PASS(_, shaders[i], poly_nir_write_tes_patch_id);
    }
 
    /* An M5 mesh shader compiled without a fragment shader, alone or with

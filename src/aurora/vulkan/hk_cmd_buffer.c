@@ -5631,9 +5631,10 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
           * output.
           *
           * One that it writes is a flat user word and links like any other
-          * below. Mesh shaders write one, and so do geometry shaders: the
-          * application's, and those that the driver adds, which pass on the
-          * patch index from the evaluation shader (poly_nir_lower_tes()). */
+          * below. Mesh shaders write one, and so do evaluation shaders, the
+          * patch index (poly_nir_write_tes_patch_id()), and geometry shaders:
+          * the application's, and those that the driver adds, which pass on
+          * that index. */
          const bool primitive_id = b->slot == VARYING_SLOT_PRIMITIVE_ID;
          if (primitive_id &&
              (b->count != 1 || b->offset != 0 || b->smooth || b->perspective))
