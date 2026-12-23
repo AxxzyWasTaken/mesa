@@ -347,7 +347,8 @@ TEST_F(M5DepthExport, AlphaToCoverageFoldsIntoSampleWords)
 /* A sample that the depth words leave out stays alive, so every colour store
  * has to leave it out too: also the store of a blended target and the one that
  * writes a target's own value back. Two targets: one is blended, switched off
- * or masked, and the other one gets a plain or a blended colour. */
+ * or masked, and the other one gets a plain or a blended colour. Beside a plain
+ * colour, a target that is switched off or masked has no store at all. */
 TEST_F(M5DepthExport, AlphaToCoverageMasksTheColourStores)
 {
    enum { MIXED, OFF, MASKED, SHAPES };
@@ -400,8 +401,8 @@ TEST_F(M5DepthExport, AlphaToCoverageMasksTheColourStores)
          }
       }
       EXPECT_EQ(depth, 1u);
-      EXPECT_EQ(stores[0], 1u);
-      EXPECT_EQ(stores[1], 1u);
+      EXPECT_EQ(stores[special], how == MIXED || blend ? 1u : 0u);
+      EXPECT_EQ(stores[!special], 1u);
       /* What is behind the samples left out has to be drawn. */
       EXPECT_TRUE(!a2c || s->info.fs.uses_fbfetch_output);
 

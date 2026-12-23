@@ -28,6 +28,8 @@ struct ctx {
    uint8_t outputs_written;
    nir_def *write_samples;
    bool preserve_zero_mask;
+   /* Targets that the shader keeps are left alone (keeps_without_access()). */
+   bool keep_without_access;
    bool lower_srgb;
    bool lower_r11g11b10;
    bool ms_whole_sample;
@@ -368,6 +370,68 @@ agx_nir_rebind_spilled_rts(nir_shader *shader)
    return progress;
 }
 
+/* The channels that a shader's store writes: masked by the blend state, and
+ * by the store's own mask where the tile can leave channels out. That mask is
+ * only an optimization hint, so the others are free to ignore it. */
+static unsigned
+stored_channels(const struct ctx *ctx, nir_intrinsic_instr *store, unsigned rt)
+{
+   unsigned mask = BITFIELD_MASK(
+      util_format_get_nr_components(ctx->tib->logical_format[rt]));
+   if (ctx->colormasks)
+      mask &= ctx->colormasks[rt];
+   if (agx_tilebuffer_supports_mask(ctx->tib, rt))
+      mask &= nir_intrinsic_write_mask(store);
+   return mask;
+}
+
+/* Whether a multisampled shader can keep a target by not touching it at all.
+ *
+ * Loading and storing the same sample puts back what was there, so it changes
+ * no value. It is needed for two other reasons. A covered fragment that stores
+ * nothing to the tile loses the tile's clear or load, but here another target
+ * is stored in every covered pixel. And a layout with targets in memory has to
+ * store every target in the tile. Without either, the shader takes the form
+ * that it has without an output for the kept target: it waits for the pixel
+ * classes of the stored targets only, and stores each once for all samples
+ * instead of once for each.
+ *
+ * Not with a target that is read. Its samples need the loop anyway. */
+static bool
+keeps_without_access(nir_shader *shader, const struct ctx *ctx)
+{
+   if (!ctx->preserve_zero_mask || ctx->tib->nr_samples < 2 ||
+       agx_tilebuffer_spills(ctx->tib))
+      return false;
+
+   bool stores = false;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const bool store = intr->intrinsic == nir_intrinsic_store_output;
+            if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx)
+               return false;
+            if (!store && intr->intrinsic != nir_intrinsic_load_output)
+               continue;
+            const unsigned location = nir_intrinsic_io_semantics(intr).location;
+            if (location < FRAG_RESULT_DATA0)
+               continue;
+            const unsigned rt = location - FRAG_RESULT_DATA0;
+            if (ctx->tib->logical_format[rt] == PIPE_FORMAT_NONE)
+               continue;
+            if (!store)
+               return false;
+            stores |= block->cf_node.parent == &impl->cf_node &&
+                      stored_channels(ctx, intr, rt);
+         }
+      }
+   }
+   return stores;
+}
+
 static bool
 pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -463,7 +527,8 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
        * and loses the background clear at EOT. Preserve the destination with
        * a real load/store pair so fragment and query side effects still run. */
       if (!write_mask) {
-         if (ctx->preserve_zero_mask && !tib->spilled[rt]) {
+         if (ctx->preserve_zero_mask && !tib->spilled[rt] &&
+             !ctx->keep_without_access) {
             /* Keep pure half-float tile preservation at 16-bit so the roundtrip
              * stays a raw W16 load/store without F16->F32->F16 NaN
              * canonicalization. Do not inherit intr->src[0]'s bit size here:
@@ -629,6 +694,8 @@ agx_nir_lower_tilebuffer_with_conversions_info(
       ctx.bindless_base = *bindless_base;
       *bindless_base += (AGX_MAX_RENDER_TARGETS * 2);
    }
+
+   ctx.keep_without_access = keeps_without_access(shader, &ctx);
 
    bool progress =
       nir_shader_intrinsics_pass(shader, pass, nir_metadata_none, &ctx);

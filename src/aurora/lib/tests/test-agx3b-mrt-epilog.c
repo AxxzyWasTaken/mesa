@@ -1826,6 +1826,8 @@ struct kept_epilog {
    struct agx_fs_epilog_result result;
    struct blob nir;
    struct agx_shader_part part;
+   /* The draw may not hide what is behind it. */
+   bool translucent;
 };
 
 static void
@@ -1875,6 +1877,7 @@ check_kept_draw(const struct kept_draw *d, const struct kept_epilog *other,
    nir_shader *s = build_kept_epilog(d, &key, &epilog->result);
    blob_init(&epilog->nir);
    nir_serialize(&epilog->nir, s, true);
+   epilog->translucent = s->info.fs.uses_fbfetch_output;
    if (!count_intrinsics(s, nir_intrinsic_store_local_pixel_agx))
       tile_stores = 0;
    const char *fault = NULL;
@@ -1918,7 +1921,48 @@ check_kept_draw(const struct kept_draw *d, const struct kept_epilog *other,
 
 struct kept_count {
    unsigned wrong, total;
+   /* Draws that leave their kept targets alone. */
+   unsigned bare;
 };
+
+/* Whether the draw stores a target in the tile, reads none, and has none in
+ * memory. It then leaves the targets that it keeps alone. */
+static bool
+draw_only_stores(const struct kept_draw *d)
+{
+   const struct agx_fs_epilog_key key = kept_draw_key(d);
+   bool stores = false;
+   /* Lowering a logic op reads the targets. */
+   if (d->no_op)
+      return false;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(d->formats); ++rt) {
+      if (d->formats[rt] == PIPE_FORMAT_NONE)
+         continue;
+      if (d->use[rt] == BLENDED)
+         return false;
+      stores |= d->use[rt] == STORED;
+   }
+   return stores && !key.native_spills;
+}
+
+/* What is wrong with an epilog that should be the same as "bare", that of the
+ * shader without outputs for the kept targets, if anything. That one has no
+ * instruction for them. */
+static const char *
+bare_fault(const struct kept_draw *d, const struct kept_epilog *epilog,
+           const struct kept_epilog *bare)
+{
+   if (!epilog->translucent ||
+       epilog->result.translucent_only_for_unwritten_rts)
+      return "it may hide the colours behind it";
+   /* Alpha to coverage needs the shader's first colour. */
+   if (d->a2c && draw_keeps(d, 0))
+      return NULL;
+   const struct agx_shader_info *a = &epilog->part.info, *b = &bare->part.info;
+   return a->binary_size == b->binary_size && a->main_size == b->main_size &&
+                !memcmp(epilog->part.binary, bare->part.binary, a->binary_size)
+             ? NULL : "it does more than without the kept outputs";
+}
 
 /* Checks a draw with each way to keep the colours that it marks MASK_NONE. A
  * colour with its write off has to give the very same epilog as one with a
@@ -1931,8 +1975,9 @@ check_kept_draws(struct kept_draw d, struct kept_count *count)
       kept |= d.use[rt] == MASK_NONE && d.formats[rt] != PIPE_FORMAT_NONE
                  ? BITFIELD_BIT(rt) : 0;
 
+   struct kept_epilog ways[2][2];
    for (unsigned output = 0; output < (kept ? 2 : 1); ++output) {
-      struct kept_epilog epilogs[2];
+      struct kept_epilog *epilogs = ways[output];
       d.no_output = output ? 0 : kept;
       for (unsigned off = 0; off < (kept ? 2 : 1); ++off) {
          u_foreach_bit(rt, kept)
@@ -1946,8 +1991,21 @@ check_kept_draws(struct kept_draw d, struct kept_count *count)
          fprintf(stderr, ": another epilog than with a write mask of 0\n");
          count->wrong++;
       }
+   }
+
+   if (kept && draw_only_stores(&d)) {
+      const char *fault = bare_fault(&d, &ways[1][0], &ways[0][0]);
+      if (fault) {
+         print_kept_draw(&d);
+         fprintf(stderr, ": %s\n", fault);
+         count->wrong++;
+      }
+      count->bare++;
+   }
+
+   for (unsigned output = 0; output < (kept ? 2 : 1); ++output) {
       for (unsigned off = 0; off < (kept ? 2 : 1); ++off)
-         free_kept_epilog(&epilogs[off]);
+         free_kept_epilog(&ways[output][off]);
    }
 }
 
@@ -2219,9 +2277,10 @@ test_kept_samples(void)
               agx_chip_name(fault_counts[i].chip), fault_counts[i].samples,
               fault_counts[i].count, fault_counts[i].fault);
    printf("kept samples: %u epilogs of one or two targets (%u wrong), %u of "
-          "three to eight (%u wrong), %u with targets in memory (%u wrong)\n",
+          "three to eight (%u wrong), %u with targets in memory (%u wrong); "
+          "%u draws leave their kept targets alone\n",
           few.total, few.wrong, many.total, many.wrong, spilled.total,
-          spilled.wrong);
+          spilled.wrong, few.bare + many.bare + spilled.bare);
    return !few.wrong && !many.wrong && !spilled.wrong;
 }
 
