@@ -78,6 +78,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_sink_loop_sample_uses.c',
   'agx_nir_opt_pair_cond_tex.c',
   'agx_nir_opt_batch_raymarch_tex.c',
+  'agx_nir_opt_16bit_tex.c',
   'agx_nir_opt_sink_conditional_loads.c',
   'agx_nir_opt_uniform_stride_chains.c',
   'agx_nir_lower_clip_m1_1.c',
@@ -1573,6 +1574,21 @@ if with_tests
     executable(
       'agx3b_fadd_half_zero_test',
       files('test/test-agx3b-fadd-half-zero.cpp', '../lib/agx_chip.c'),
+      cpp_args : agx_test_cpp_args,
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+
+  test(
+    'agx3_16bit_tex',
+    executable(
+      'agx3_16bit_tex_test',
+      files('test/test-agx3-16bit-tex.cpp', '../lib/agx_chip.c'),
       cpp_args : agx_test_cpp_args,
       gnu_symbol_visibility : 'hidden',
       include_directories : [inc_include, inc_src],
