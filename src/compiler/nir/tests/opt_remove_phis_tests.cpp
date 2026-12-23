@@ -207,6 +207,7 @@ TEST_F(nir_opt_remove_phis_test, skip_direct_cycle)
 {
    /* phi_d directly references phi_u on backedge: must not merge phi_u into
     * phi_d. */
+   nir_def *zero = nir_imm_int(b, 0);
    nir_def *undef = nir_undef(b, 1, 32);
    nir_def *addr = nir_undef(b, 1, 64);
 
@@ -220,7 +221,7 @@ TEST_F(nir_opt_remove_phis_test, skip_direct_cycle)
 
    nir_phi_instr *phi_d = nir_phi_instr_create(b->shader);
    nir_def_init(&phi_d->instr, &phi_d->def, 1, 32);
-   nir_phi_instr_add_src(phi_d, preheader, nir_imm_int(b, 0));
+   nir_phi_instr_add_src(phi_d, preheader, zero);
 
    nir_def *x = nir_load_global(b, 1, 32, addr);
    nir_store_global(b, nir_iadd(b, &phi_u->def, &phi_d->def), addr);
