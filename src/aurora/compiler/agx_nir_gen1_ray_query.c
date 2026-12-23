@@ -2537,6 +2537,36 @@ gen1_rq_emit_warp_init(nir_builder *b,
    nir_pop_if(b, NULL);
 }
 
+/* gen1_rq_emit_warp_init() copies the query context to the SCS. That of a
+ * render ends in four dwords there, that of a compute kernel in two. */
+static bool
+gen1_rq_trim_context(nir_builder *b, nir_intrinsic_instr *intr,
+                     UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_scs_agx ||
+       nir_intrinsic_base(intr) != 0x6068 || intr->num_components <= 2)
+      return false;
+
+   /* Do not load the other two either. */
+   nir_def *context = intr->src[0].ssa;
+   nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(context);
+   if (load && load->intrinsic == nir_intrinsic_load_global &&
+       list_is_singular(&context->uses))
+      load->num_components = context->num_components = 2;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[0], nir_trim_vector(b, context, 2));
+   intr->num_components = 2;
+   return true;
+}
+
+bool
+agx_nir_gen1_ray_query_for_kernel(nir_shader *shader)
+{
+   return nir_shader_intrinsics_pass(shader, gen1_rq_trim_context,
+                                     nir_metadata_control_flow, NULL);
+}
+
 struct gen1_rq_hoisted_as {
    bool valid;
    nir_def *selector;

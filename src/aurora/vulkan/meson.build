@@ -1750,6 +1750,17 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args]), suite : ['asahi'])
+  test('hk_vertex_query_variants', executable('hk_vertex_query_variants_test',
+    files('tests/test-hk-vertex-query-variants.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap',
+      '-Wl,--wrap=agx_compile_shader_nir',
+      '-Wl,--wrap=agx_compile_shader_nir_capture_ex']),
+    timeout : 120, suite : ['asahi'])
   test('hk_gen1_mesh_query', executable('hk_gen1_mesh_query_test',
     files('tests/test-hk-gen1-mesh-query.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

@@ -5018,8 +5018,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * launch, and SCS slots are addressed by resident warp/lane,
           * independent of the grid.
           *
-          * A vertex shader ahead of them stays refused below: its queries can
-          * be lowered for the context of a render. */
+          * A vertex shader ahead of them stays refused below: no draw has
+          * been checked with its kernel on such a grid yet. */
          const unsigned threads = s->info.stage == MESA_SHADER_TESS_CTRL
                                      ? s->info.tess.tcs_output_patch_size
                                      : 64;

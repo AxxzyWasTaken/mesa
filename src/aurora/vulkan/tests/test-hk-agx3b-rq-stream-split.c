@@ -483,7 +483,7 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
       f->pdev.dev.chip = agx3b_chips[i];
 
       const struct agx_gen1_ray_query_layout cs_layout =
-         hk_gen1_ray_query_layout(&f->dev, cs, 0);
+         hk_gen1_ray_query_layout(&f->dev, cs);
       assert(!cs_layout.candidates);
       assert(cs_layout.launch_header == 0x110000);
       assert(cs_layout.payload_uniform == 124);
@@ -491,12 +491,12 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
 
       /* Graphics stages stay on the 304 B/thread candidate layout. */
       const struct agx_gen1_ray_query_layout fs_layout =
-         hk_gen1_ray_query_layout(&f->dev, fs, 0);
+         hk_gen1_ray_query_layout(&f->dev, fs);
       assert(fs_layout.candidates);
       assert(fs_layout.launch_header == 0x210000);
 
       const struct agx_gen1_ray_query_layout vs_layout =
-         hk_gen1_ray_query_layout(&f->dev, vs, VK_SHADER_STAGE_FRAGMENT_BIT);
+         hk_gen1_ray_query_layout(&f->dev, vs);
       assert(vs_layout.candidates);
       assert(vs_layout.launch_header == 0x210000);
    }
@@ -514,7 +514,7 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
       f->pdev.dev.chip = non_agx3b_chips[i];
 
       const struct agx_gen1_ray_query_layout cs_layout =
-         hk_gen1_ray_query_layout(&f->dev, cs, 0);
+         hk_gen1_ray_query_layout(&f->dev, cs);
       assert(cs_layout.candidates);
       assert(cs_layout.launch_header == 0x210000);
    }
@@ -523,7 +523,7 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
    f->dev.dev.chip = AGX_CHIP_G15G;
    f->dev.gen1_native_rq = false;
    const struct agx_gen1_ray_query_layout no_native =
-      hk_gen1_ray_query_layout(&f->dev, cs, 0);
+      hk_gen1_ray_query_layout(&f->dev, cs);
    assert(no_native.candidates);
    assert(no_native.launch_header == 0x210000);
 
