@@ -771,6 +771,59 @@ main(void)
       }
    }
 
+   /* HAL300 point-sprite origin: AGX_PPP_HAL300_POINTS selects UV=01
+    * (object type 4, upper-left) and AGX_PPP_HAL300_POINTS_LOWER_LEFT selects
+    * UV=10 (object type 2, lower-left) in record 5 words 2..3, leaving every
+    * other byte of the graphics core identical on both M5 (G17G) and M6 (G18G).
+    */
+   {
+      const enum agx_chip chips[] = {AGX_CHIP_G17G, AGX_CHIP_G18G};
+      for (unsigned ci = 0; ci < sizeof(chips) / sizeof(chips[0]); ++ci) {
+         struct agx_ppp_hal300_graphics_fields upper = {
+            .fragment_program = UINT64_C(0x10000170700),
+            .varying_table = UINT64_C(0x10000000480),
+            .cf_binding_count = 1,
+            .cf_register_count = 4,
+            .vertex_varying_components = 4,
+            .fragment_varying_components = 4,
+            .point_size_output = true,
+            .object_type = AGX_PPP_HAL300_POINTS,
+         };
+         struct agx_ppp_hal300_graphics_fields lower = upper;
+         lower.object_type = AGX_PPP_HAL300_POINTS_LOWER_LEFT;
+
+         struct agx_ppp_hal300_graphics_core u_out, l_out;
+         CHECK(agx_ppp_hal300_graphics_core_pack(chips[ci], &upper, &u_out));
+         CHECK(agx_ppp_hal300_graphics_core_pack(chips[ci], &lower, &l_out));
+
+         const unsigned r5_off = u_out.offsets[5];
+         CHECK(r5_off == l_out.offsets[5] && u_out.lengths[5] == 20 &&
+               l_out.lengths[5] == 20);
+         uint32_t u_w2, u_w3, l_w2, l_w3;
+         memcpy(&u_w2, u_out.bytes + r5_off + 8, 4);
+         memcpy(&u_w3, u_out.bytes + r5_off + 12, 4);
+         memcpy(&l_w2, l_out.bytes + r5_off + 8, 4);
+         memcpy(&l_w3, l_out.bytes + r5_off + 12, 4);
+         CHECK((u_w2 >> 28) == 4 && (u_w3 >> 28) == 4);
+         CHECK((l_w2 >> 28) == 2 && (l_w3 >> 28) == 2);
+         CHECK((u_w2 & 0x0fffffffu) == (l_w2 & 0x0fffffffu));
+         CHECK((u_w3 & 0x0fffffffu) == (l_w3 & 0x0fffffffu));
+
+         /* Every other byte outside record 5 words 2..3 must match. */
+         struct agx_ppp_hal300_graphics_core patched = l_out;
+         memcpy(patched.bytes + r5_off + 8, &u_w2, 4);
+         memcpy(patched.bytes + r5_off + 12, &u_w3, 4);
+         CHECK(core_equal(&u_out, &patched));
+
+         /* Lower-left points still require point_size_output without discard. */
+         lower.point_size_output = false;
+         CHECK(!agx_ppp_hal300_graphics_core_pack(chips[ci], &lower, &l_out));
+         lower.point_size_output = true;
+         lower.object_type = AGX_PPP_HAL300_POINTS_LOWER_LEFT + 1;
+         CHECK(!agx_ppp_hal300_graphics_core_pack(chips[ci], &lower, &l_out));
+      }
+   }
+
    puts("M5 native PPP graphics records: PASS");
    return 0;
 }

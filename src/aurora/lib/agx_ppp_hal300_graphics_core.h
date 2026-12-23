@@ -70,6 +70,9 @@ struct agx_ppp_hal300_graphics_fields {
       AGX_PPP_HAL300_TRIANGLES = 0,
       AGX_PPP_HAL300_POINTS = 1,
       AGX_PPP_HAL300_LINES = 2,
+      /* Point sprite with UV=10 (lower-left origin, object type 2): OpenGL
+       * offscreen FBOs and GL_POINT_SPRITE_COORD_ORIGIN == GL_LOWER_LEFT. */
+      AGX_PPP_HAL300_POINTS_LOWER_LEFT = 3,
    } object_type;
 
    /* G18G's J873 "lines" render (sessions 20260925-a/b) against its colour

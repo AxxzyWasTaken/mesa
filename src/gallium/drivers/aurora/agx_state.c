@@ -15650,6 +15650,14 @@ agx_point_object_type(struct agx_rasterizer *rast)
              : AGX_OBJECT_TYPE_POINT_SPRITE_UV10;
 }
 
+static enum agx_ppp_hal300_object_type
+agx_hal300_point_object_type(const struct agx_rasterizer *rast)
+{
+   return (rast->base.sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT)
+             ? AGX_PPP_HAL300_POINTS
+             : AGX_PPP_HAL300_POINTS_LOWER_LEFT;
+}
+
 #define MAX_PPP_UPDATES 2
 #define IS_DIRTY(ST)    !!(ctx->dirty & AGX_DIRTY_##ST)
 
@@ -16226,7 +16234,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .flat_shading_vertex = rast->base.flatshade_first ? 0 : 2,
       .clip_distance_words = clip_dist_words,
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
-                        ? AGX_PPP_HAL300_POINTS
+                        ? agx_hal300_point_object_type(rast)
                      : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,
@@ -17471,7 +17479,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
                           batch->reduced_prim == MESA_PRIM_LINES,
       .line_width = rast->line_width,
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
-                        ? AGX_PPP_HAL300_POINTS
+                        ? agx_hal300_point_object_type(rast)
                         : batch->reduced_prim == MESA_PRIM_LINES
                         ? AGX_PPP_HAL300_LINES
                         : AGX_PPP_HAL300_TRIANGLES,

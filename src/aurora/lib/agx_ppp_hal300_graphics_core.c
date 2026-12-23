@@ -142,10 +142,15 @@ agx_ppp_hal300_graphics_core_pack_g18g(
    /* Points require a point-size output unless rasterizer discard is active.
     * Lines may still carry a point-size UVS word (for example, tessellation
     * evaluation shaders lowered with a default point size for isolines). */
-   if (fields->object_type > AGX_PPP_HAL300_LINES ||
-       (fields->object_type == AGX_PPP_HAL300_POINTS && !psiz &&
-        !fields->rasterizer_discard) ||
-       (fields->object_type == AGX_PPP_HAL300_LINES && !agx_chip_is_agx3d(chip)))
+   const bool points_upper = fields->object_type == AGX_PPP_HAL300_POINTS;
+   const bool points_lower =
+      fields->object_type == AGX_PPP_HAL300_POINTS_LOWER_LEFT;
+   const bool points = points_upper || points_lower;
+   const bool lines = fields->object_type == AGX_PPP_HAL300_LINES;
+
+   if (fields->object_type > AGX_PPP_HAL300_POINTS_LOWER_LEFT ||
+       (points && !psiz && !fields->rasterizer_discard) ||
+       (lines && !agx_chip_is_agx3d(chip)))
       return false;
 
    if (fields->line_width_valid &&
@@ -188,8 +193,6 @@ agx_ppp_hal300_graphics_core_pack_g18g(
    const uint8_t compare = fields->depth_active ? fields->depth_compare : 7;
    const bool write = fields->depth_active && fields->depth_write;
    const bool depth_inactive = !fields->depth_active;
-   const bool points = fields->object_type == AGX_PPP_HAL300_POINTS;
-   const bool lines = fields->object_type == AGX_PPP_HAL300_LINES;
    const uint32_t control = 0x00000200 | (points || lines ? 0x04000000 : 0) |
                             (fields->occlusion_query_mode << 14) |
                             (fields->scissor_enable ? 0x00010000 : 0) |
@@ -209,7 +212,8 @@ agx_ppp_hal300_graphics_core_pack_g18g(
     * these bits. See fragment_writes_depth in the header. */
    const uint32_t early_test =
       (fields->fragment_writes_depth ? 0x07200000 : 0x07e00000) |
-      (points ? 0x40000000 : 0) | (lines ? 0x10000000 : 0);
+      (points_upper ? 0x40000000 : 0) | (points_lower ? 0x20000000 : 0) |
+      (lines ? 0x10000000 : 0);
 
    struct agx_vdm_state_vertex_pipeline_pair program;
    if (!agx_vdm_state_vertex_pipeline_pair_pack(
@@ -396,9 +400,14 @@ agx_ppp_hal300_graphics_core_pack(
                         ? (fields->output_select & 0x40000) != 0
                         : fields->point_size_output;
 
-   if (fields->object_type > AGX_PPP_HAL300_LINES ||
-       (fields->object_type == AGX_PPP_HAL300_POINTS && !psiz &&
-        !fields->rasterizer_discard))
+   const bool points_upper = fields->object_type == AGX_PPP_HAL300_POINTS;
+   const bool points_lower =
+      fields->object_type == AGX_PPP_HAL300_POINTS_LOWER_LEFT;
+   const bool points = points_upper || points_lower;
+   const bool lines = fields->object_type == AGX_PPP_HAL300_LINES;
+
+   if (fields->object_type > AGX_PPP_HAL300_POINTS_LOWER_LEFT ||
+       (points && !psiz && !fields->rasterizer_discard))
       return false;
 
    if ((fields->visibility_mode != 0 && fields->visibility_mode != 2 &&
@@ -414,8 +423,6 @@ agx_ppp_hal300_graphics_core_pack(
    const uint8_t compare = fields->depth_active ? fields->depth_compare : 7;
    const bool write = fields->depth_active && fields->depth_write;
    const bool depth_inactive = !fields->depth_active;
-   const bool points = fields->object_type == AGX_PPP_HAL300_POINTS;
-   const bool lines = fields->object_type == AGX_PPP_HAL300_LINES;
    const uint32_t control = 0x00000200 | (points || lines ? 0x04000000 : 0) |
                             (fields->scissor_enable ? 0x00010000 : 0) |
                             (fields->depth_bias_enable ? 0x00020000 : 0) |
@@ -438,7 +445,8 @@ agx_ppp_hal300_graphics_core_pack(
    const uint32_t early_test =
       0x07200000 |
       ((fields->rasterizer_discard ? 3 : fields->fragment_depth_mode) << 22) |
-      (points ? 0x40000000 : 0) | (lines ? 0x10000000 : 0);
+      (points_upper ? 0x40000000 : 0) | (points_lower ? 0x20000000 : 0) |
+      (lines ? 0x10000000 : 0);
 
    struct agx_vdm_state_vertex_pipeline_pair program;
 
