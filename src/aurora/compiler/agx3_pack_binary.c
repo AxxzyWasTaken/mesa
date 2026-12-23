@@ -2118,7 +2118,7 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
    /* G18G stages an array fetch's layer: SMP's direct f31/f37 = 3 layer
     * names a uniform half, and
     * for a per-lane layer Apple's G18G compiler stages it with PACK_SMPIR in
-    * every read and sample (agx3_tex_stage_array_layer_g18g), a shape the
+    * every read and sample (agx3_tex_stage_array_layer_g18g_at), a shape the
     * G18G transcoder carries while it refuses the direct f77 = 1 form. So a
     * G18G array fetch takes G18G's staged block: X at 4, Y at 0, the layer
     * at 2 -- the layer word two halves above Y, as in every G18G witness,
@@ -2204,7 +2204,7 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
     * halves above SMP's Y (m6-fetch-array-two). A runtime level shares that
     * word with the layer in the integer PACK_SMPIR form (native541). */
    /* A per-lane level shares the array block's layer word, packed with the
-    * layer in one PACK_SMPIR (agx3_tex_stage_array_typed_lod_g18g, the
+    * layer in one PACK_SMPIR (agx3_tex_stage_array_typed_lod_g18g_at, the
     * integer form Apple's G18G read(coord, layer, lod) emits). */
    /* Native541 retains the Y/layer record at halves0/2 for array reads in
     * read/write programs, including indexed images. G18 writes and vertex
@@ -2515,7 +2515,6 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
       .coord_kill = stage_coordinates || I->src[0].kill,
       .final = final,
       .array = I->dim == AGX_DIM_2D_ARRAY || ms_array,
-      .staged_array = g18g_array,
       .multisample = ms_2d || ms_array,
       .staged_sample = (ms_2d || ms_array) && stage_coordinates,
       .g18g_ms = g18g_ms,
@@ -4270,7 +4269,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       enc == AGX_ISA_ENCODING_AGX3C && agx3_g17g_staged_block(I, g18g);
    const uint16_t base = g17g_block ? 8u * (stage_slot - 1) : 0;
    /* G18G stages an array sample in its own block layout: X at 4, Y at 0
-    * (SMP f56 = 0) and the layer word at 2 (agx3_tex_stage_array_layer_g18g).
+    * (SMP f56 = 0) and the layer word at 2
+    * (agx3_tex_stage_array_layer_g18g_at).
     * The G18G transcoder moves SMP's f19 to 4 but no staging write, so the
     * G17G layout (X 0, Y 2, layer 6) would sample the wrong halves. Apple's
     * G18G witnesses cover the implicit, per-lane level and per-lane bias

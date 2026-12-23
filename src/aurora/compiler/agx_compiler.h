@@ -961,7 +961,6 @@ typedef struct {
     * backstop for memory values that other paths create; when set, register
     * allocation finishes with real spilling under the full budget. */
    bool remat_fallback_spilled;
-   unsigned spill_pcopy_base;
 
    /* Stats for shader-db */
    unsigned loop_count;
@@ -1115,19 +1114,6 @@ static inline agx_index
 agx_src_index(nir_src *src)
 {
    return agx_def_index(src->ssa);
-}
-
-static inline agx_index
-agx_vec_for_def(agx_context *ctx, nir_def *def)
-{
-   return agx_vec_temp(ctx, agx_size_for_bits(def->bit_size),
-                       def->num_components);
-}
-
-static inline agx_index
-agx_vec_for_intr(agx_context *ctx, nir_intrinsic_instr *instr)
-{
-   return agx_vec_for_def(ctx, &instr->def);
 }
 
 static inline unsigned
@@ -1579,9 +1565,10 @@ agx3_tex_zero_layer(const agx_instr *I)
 bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
-/* Whether an M5 main-program FADD/FMUL/FFMA is a native uniform-operand form
- * (agx3_uniform_float_encode). */
-bool agx3c_float_native_uniform(const agx_context *ctx, const agx_instr *I);
+/* Whether a main-program float add, multiply or FMA is a native
+ * uniform-operand form: at 32 bits on AGX3B and AGX3C
+ * (agx3_uniform_float_encode), at 16 bits on AGX3B only
+ * (agx3_uniform_half_encode). */
 bool agx3_float_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
@@ -2162,7 +2149,6 @@ void agx_emit_parallel_copies_temps(agx_builder *b, struct agx_copy *copies,
 void agx_compute_liveness(agx_context *ctx);
 void agx_update_block_kills(agx_context *ctx, agx_block *block);
 size_t agx_liveness_tls_slab_bytes(void);
-void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
 
 bool agx_nir_opt_preamble(nir_shader *s, unsigned *sizes, bool g17p,
                           bool agx3c,

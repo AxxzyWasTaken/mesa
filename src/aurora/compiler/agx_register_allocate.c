@@ -711,29 +711,9 @@ ssa_bank_range(const struct ra_ctx *rctx, unsigned ssa, unsigned *floor,
       *limit = MIN2(*limit, 192);
 }
 
-/* Whether a value's bank limit narrows the current register file, mirroring
- * dest_limit(): the low-bank, tex_low128, and log2 bounds are AGX3B encodings,
- * and the texture/COPY bound means nothing when the register file fits inside it. */
-static bool
-ssa_has_binding_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
-{
-   const bool agx3b =
-      rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-   const unsigned bound = rctx->bound[RA_GPR];
-
-   return (agx3b && BITSET_TEST(rctx->low_gpr, ssa) &&
-           bound > rctx->tile_gpr_limit) ||
-          (BITSET_TEST(rctx->texture_gpr, ssa) && bound > 128) ||
-          (agx3b && rctx->tex_low128 && BITSET_TEST(rctx->tex_low128, ssa) &&
-           bound > 128) ||
-          (BITSET_TEST(rctx->g18g_sample_coord_gpr, ssa) && bound > 64) ||
-          (agx3b && BITSET_TEST(rctx->log2_gpr, ssa) && bound > 192) ||
-          BITSET_TEST(rctx->high_gpr, ssa);
-}
-
 static bool
 region_has_bank_constrained_value(const struct ra_ctx *rctx, unsigned base,
-                                  unsigned size, bool binding_only)
+                                  unsigned size)
 {
    if (!rctx->any_bank_constrained)
       return false;
@@ -748,9 +728,7 @@ region_has_bank_constrained_value(const struct ra_ctx *rctx, unsigned base,
       unsigned ssa = rctx->reg_to_ssa[reg];
       unsigned width = rctx->ncomps[ssa];
       assert(width && rctx->ssa_to_reg[ssa] == reg);
-      if (reg + width > base &&
-          (binding_only ? ssa_has_binding_bank_constraint(rctx, ssa)
-                        : ssa_has_bank_constraint(rctx, ssa)))
+      if (reg + width > base && ssa_has_bank_constraint(rctx, ssa))
          return true;
 
       reg += width;
@@ -822,7 +800,7 @@ find_best_region_to_evict_impl(struct ra_ctx *rctx, unsigned size,
           * splitting. Otherwise a later destination can relocate a valid TEX
           * coordinate above the seven-bit COPY source range. */
          if (honor_banks &&
-             region_has_bank_constrained_value(rctx, base, size, false))
+             region_has_bank_constrained_value(rctx, base, size))
             continue;
 
          const BITSET_WORD occ =
@@ -844,7 +822,7 @@ find_best_region_to_evict_impl(struct ra_ctx *rctx, unsigned size,
       /* Keep constrained values in their assigned bank across live-range
        * splitting. Otherwise a later destination can relocate a valid TEX
        * coordinate above the seven-bit COPY source range. */
-      if (honor_banks && region_has_bank_constrained_value(rctx, base, size, false))
+      if (honor_banks && region_has_bank_constrained_value(rctx, base, size))
          continue;
 
       /* Estimate the number of moves required if we pick this region */
@@ -1267,15 +1245,6 @@ unconstrained:
    }
 
    return rctx->ssa_to_reg[dest.value];
-}
-
-static int
-sort_by_size(const void *a_, const void *b_, void *sizes_)
-{
-   const enum agx_size *sizes = sizes_;
-   const unsigned *a = a_, *b = b_;
-
-   return sizes[*b] - sizes[*a];
 }
 
 /*

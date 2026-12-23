@@ -444,10 +444,6 @@ bool agx_nir_lower_g17p_combined_sampler(
    struct nir_shader *s, struct agx_g17p_combined_sampler_binding *binding,
    bool g17p);
 
-/* Gen10 shares the 32-byte texture/eight-byte sampler descriptor layout.
- * Initially admit only a single 2D float sample at explicit level zero. */
-bool agx_nir_lower_g17g_combined_sampler(
-   struct nir_shader *s, struct agx_g17p_combined_sampler_binding *binding);
 bool agx_nir_lower_g17g_indexed_reads(struct nir_shader *s);
 
 /* Turn the one statically indexed set-0 Gen9 texture used by the initial
@@ -567,7 +563,6 @@ bool agx_nir_lower_integer_division(struct nir_shader *nir,
 bool agx_nir_has_loop(const struct nir_shader *nir);
 bool agx_nir_limit_heavy_branch_unroll(struct nir_shader *nir);
 bool agx_nir_opt_u8x4_hsum(struct nir_shader *shader);
-bool agx_nir_uniform_unit_global_id(struct nir_shader *nir);
 bool agx_nir_opt_uniform_stride_chains(struct nir_shader *shader,
                                        bool no_textures);
 bool agx_nir_opt_unswitch_affine_bounds(struct nir_shader *shader);

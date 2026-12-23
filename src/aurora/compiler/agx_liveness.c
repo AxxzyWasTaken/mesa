@@ -15,21 +15,6 @@
 
 /* live_in[s] = GEN[s] + (live_out[s] - KILL[s]) */
 
-void
-agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I)
-{
-   agx_foreach_ssa_dest(I, d)
-      u_sparse_bitset_clear(live, I->dest[d].value);
-
-   agx_foreach_ssa_src(I, s) {
-      /* If the source is not live after this instruction, but becomes live
-       * at this instruction, this is the use that kills the source
-       */
-      I->src[s].kill = !u_sparse_bitset_test(live, I->src[s].value);
-      u_sparse_bitset_set(live, I->src[s].value);
-   }
-}
-
 static inline void
 liveness_ins_update_dense(BITSET_WORD *live, agx_instr *I)
 {
