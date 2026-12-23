@@ -61,15 +61,16 @@ hk_barrier_classify(const VkDependencyInfo *info,
 /* Whether the physical render pass must be split before a draw whose fragment
  * shader reads input attachments via the DRAM texture path rather than on-chip
  * tile memory: if a kept local-read barrier made a draw's writes visible to it,
- * or if it reads what the pass cleared at its start. */
+ * or if it reads what is older in memory than what the pass loads
+ * (hk_cs::stale_atts). */
 static inline bool
 hk_barrier_local_read_draw_needs_split(bool kept_local_read_barrier,
-                                       bool reads_tile_clear,
+                                       bool reads_stale_atts,
                                        bool in_meta,
                                        bool fs_has_input_attachments,
                                        bool uses_local_read_tile)
 {
-   return (kept_local_read_barrier || reads_tile_clear) && !in_meta &&
+   return (kept_local_read_barrier || reads_stale_atts) && !in_meta &&
           fs_has_input_attachments && !uses_local_read_tile;
 }
 

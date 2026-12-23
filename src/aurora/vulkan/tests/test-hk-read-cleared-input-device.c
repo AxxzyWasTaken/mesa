@@ -15,9 +15,10 @@
  * because a shader could have read the attachment from the tile.
  *
  * Record such passes through the API, with direct, indirect and indirect count
- * draws. Check that the commands record without an error, that the pass is split
- * exactly if it has to be, and only once, and that the first stream then stores
- * the clear, also in tiles without geometry. Nothing is submitted.
+ * draws. Check that the commands record without an error, that the pass is
+ * split exactly if it has to be, and only once, and that the first stream then
+ * stores the clear, also in tiles without geometry, or that the driver fills
+ * every cleared image instead. Nothing is submitted.
  */
 #include "agx_tilebuffer.h"
 #include "hk_cmd_buffer.h"
@@ -84,6 +85,8 @@ static const struct test {
    bool input_only;
    /* The first color isn't listed as an input attachment. */
    bool first_unlisted;
+   /* The depth is in an image that also has a stencil. */
+   bool with_stencil;
    /* Whether the shader reads something that the pass cleared. */
    bool reads_clear;
 } tests[] = {
@@ -114,6 +117,15 @@ static const struct test {
    {"cleared depth, not stored", 1, 0, .cleared_depth = true,
     .reads_depth = true, .unstored = true, .reads_clear = true},
    {"loaded depth", 1, 0, .reads_depth = true},
+   {"cleared depth of both, not stored", 1, 0, .cleared_depth = true,
+    .reads_depth = true, .unstored = true, .with_stencil = true,
+    .reads_clear = true},
+   {"cleared depth of both, not stored, drawn before", 1, 0,
+    .cleared_depth = true, .reads_depth = true, .unstored = true,
+    .drawn_before = true, .with_stencil = true, .reads_clear = true},
+   {"cleared depth and stencil, not stored", 1, 0, .cleared_depth = true,
+    .cleared_stencil = true, .reads_depth = true, .unstored = true,
+    .with_stencil = true, .reads_clear = true},
    /* No draw tests or writes what the shader reads. */
    {"cleared depth, not stored, drawn before", 1, 0, .cleared_depth = true,
     .reads_depth = true, .unstored = true, .drawn_before = true,
@@ -193,8 +205,8 @@ static VkDescriptorSet set;
 static VkFormat
 depth_format(const struct test *t)
 {
-   return t->reads_stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT
-                           : VK_FORMAT_D32_SFLOAT;
+   return t->reads_stencil || t->with_stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT
+                                              : VK_FORMAT_D32_SFLOAT;
 }
 
 static unsigned
@@ -331,15 +343,18 @@ create_render_pass(const struct test *t, VkSampleCountFlagBits samples)
    return pass;
 }
 
+/* reads: the pipeline that reads the input attachment, or one that only writes
+ * colors. */
 static VkPipeline
-create_pipeline(const struct test *t, VkSampleCountFlagBits samples,
+create_pipeline(const struct test *t, bool reads, VkSampleCountFlagBits samples,
                 VkRenderPass pass)
 {
 #define CODE(name) {sizeof(name), name}
-   static const struct {
+   static const struct code {
       size_t size;
       const uint32_t *words;
    } vertex = CODE(hk_read_cleared_input_vert),
+     draw = CODE(hk_read_cleared_input_draw),
      fragment[2][3] = {
         {CODE(hk_read_cleared_input_frag), CODE(hk_read_cleared_input_frag_depth),
          CODE(hk_read_cleared_input_frag_stencil)},
@@ -348,12 +363,14 @@ create_pipeline(const struct test *t, VkSampleCountFlagBits samples,
          CODE(hk_read_cleared_input_frag_ms_stencil)},
      };
    const unsigned kind = t->reads_stencil ? 2 : t->writes_depth;
+   const struct code *const code[] = {
+      &vertex, reads ? &fragment[samples > 1][kind] : &draw};
    VkPipelineShaderStageCreateInfo stages[2];
    for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
       const VkShaderModuleCreateInfo module = {
          .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-         .codeSize = i ? fragment[samples > 1][kind].size : vertex.size,
-         .pCode = i ? fragment[samples > 1][kind].words : vertex.words,
+         .codeSize = code[i]->size,
+         .pCode = code[i]->words,
       };
       stages[i] = (VkPipelineShaderStageCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -371,7 +388,8 @@ create_pipeline(const struct test *t, VkSampleCountFlagBits samples,
       .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
    };
    const VkViewport viewport = {.width = SIZE, .height = SIZE, .maxDepth = 1};
-   const VkRect2D scissor = {.extent = {SIZE, SIZE}};
+   /* The earlier draw doesn't cover the pass, or it could run as a dispatch. */
+   const VkRect2D scissor = {.extent = {SIZE, reads ? SIZE : SIZE / 2}};
    const VkPipelineViewportStateCreateInfo vp = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
       .viewportCount = 1,
@@ -392,8 +410,8 @@ create_pipeline(const struct test *t, VkSampleCountFlagBits samples,
    /* What is read isn't written: that would need a barrier. */
    const VkPipelineDepthStencilStateCreateInfo ds = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-      .depthTestEnable = !t->reads_depth,
-      .depthWriteEnable = !t->reads_depth,
+      .depthTestEnable = reads && !t->reads_depth,
+      .depthWriteEnable = reads && !t->reads_depth,
       .depthCompareOp = VK_COMPARE_OP_ALWAYS,
    };
    const VkPipelineColorBlendAttachmentState blend[MAX_COLORS] = {
@@ -451,6 +469,18 @@ recorded(struct hk_cmd_buffer *cmd, const struct hk_cs *stream)
          return true;
    }
    return false;
+}
+
+/* The number of dispatches in the command buffer. */
+static unsigned
+count_dispatches(struct hk_cmd_buffer *cmd)
+{
+   unsigned count = 0;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_CDM)
+         count += cs->stats.cmds;
+   }
+   return count;
 }
 
 /* Whether the first stream of a split pass stores what the shader reads, and
@@ -539,7 +569,7 @@ record_draw(VkCommandBuffer cb, unsigned kind)
 }
 
 /* The same pass in a command buffer once for every kind of draw. Only the first
- * one binds something. */
+ * one binds something, unless each has a draw before the one that reads. */
 static void
 check_passes(const struct test *t, VkSampleCountFlagBits samples)
 {
@@ -547,19 +577,22 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
    for (unsigned i = 0; i < MAX_COLORS; ++i)
       colors[i] = create_target(COLOR_FORMAT, samples);
    depth = create_target(depth_format(t), samples);
-   VkImageView stencil = VK_NULL_HANDLE;
-   if (t->reads_stencil) {
+   /* A view for a shader has only one of the aspects. */
+   VkImageView aspect = VK_NULL_HANDLE;
+   if (t->reads_stencil || t->with_stencil) {
       const VkImageViewCreateInfo info = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
          .image = depth.image,
          .viewType = VK_IMAGE_VIEW_TYPE_2D,
          .format = depth_format(t),
-         .subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1},
+         .subresourceRange = {t->reads_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                               : VK_IMAGE_ASPECT_DEPTH_BIT,
+                              0, 1, 0, 1},
       };
-      CHECK(PROC(CreateImageView)(device, &info, NULL, &stencil) == VK_SUCCESS);
+      CHECK(PROC(CreateImageView)(device, &info, NULL, &aspect) == VK_SUCCESS);
    }
    const VkDescriptorImageInfo input = {
-      .imageView = t->reads_stencil ? stencil
+      .imageView = aspect           ? aspect
                    : t->reads_depth ? depth.view
                                     : colors[1].view,
       .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -590,7 +623,8 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
    VkFramebuffer framebuffer;
    CHECK(PROC(CreateFramebuffer)(device, &framebuffer_info, NULL,
                                  &framebuffer) == VK_SUCCESS);
-   const VkPipeline pipeline = create_pipeline(t, samples, pass);
+   const VkPipeline pipeline = create_pipeline(t, true, samples, pass);
+   const VkPipeline plain = create_pipeline(t, false, samples, pass);
 
    const VkCommandBufferAllocateInfo alloc = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -607,6 +641,7 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
    struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
 
    for (unsigned kind = 0; kind < ARRAY_SIZE(draw_names); ++kind) {
+      const unsigned dispatches = count_dispatches(cmd);
       begin(cb, t, pass, framebuffer);
       CHECK(cmd->current_cs.gfx && cmd->current_cs.gfx->g17p_pass_begins);
       struct hk_cs *const first = cmd->current_cs.gfx;
@@ -617,11 +652,15 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
           agx_chip_uncovered_tile_ms_reload_defect(
              chip, dev->dev.params.chip_id, samples))
          CHECK(spills);
-      /* Pretend that there was a draw. */
-      if (t->drawn_before)
-         cmd->current_cs.gfx->stats.cmds++;
+      PROC(CmdSetLineStippleEnableEXT)(cb, false);
+      if (t->drawn_before) {
+         const unsigned draws = first->stats.cmds;
+         PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, plain);
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         CHECK(cmd->current_cs.gfx == first && first->stats.cmds > draws);
+      }
       record_barriers(cb, t);
-      if (kind == 0) {
+      if (kind == 0 || t->drawn_before) {
          PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
          PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                      layout, 0, 1, &set, 0, NULL);
@@ -657,9 +696,15 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
       /* A first stream without draws can become a fill of the images. The next
        * one can then use the same memory. */
       const bool filled = split && (cs[0] == first || !recorded(cmd, first));
+      /* The fill of an image is one dispatch. An indirect draw can need others.
+       */
+      const unsigned fills = count_dispatches(cmd) - dispatches;
+      const unsigned clears = util_bitcount(t->cleared_colors) +
+                              t->cleared_depth + t->cleared_stencil;
       const bool stored =
          !split || !t->reads_clear ||
-         (filled ? !t->drawn_before && !drawn_clears
+         (filled ? !t->drawn_before && !drawn_clears &&
+                      (kind == 0 ? fills == clears : fills >= clears)
                  : stores_clear(t, first, drawn_clears));
       const bool ok = split == ((t->reads_clear || t->barriers) && !tile) &&
                       stored && cs[1] == cs[0];
@@ -678,11 +723,12 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
 out:
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
    PROC(DestroyPipeline)(device, pipeline, NULL);
+   PROC(DestroyPipeline)(device, plain, NULL);
    PROC(DestroyFramebuffer)(device, framebuffer, NULL);
    PROC(DestroyRenderPass)(device, pass, NULL);
    for (unsigned i = 0; i < MAX_COLORS; ++i)
       destroy_target(&colors[i]);
-   PROC(DestroyImageView)(device, stencil, NULL);
+   PROC(DestroyImageView)(device, aspect, NULL);
    destroy_target(&depth);
 }
 

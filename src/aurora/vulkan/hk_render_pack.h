@@ -221,6 +221,9 @@ struct hk_render_pack_edges {
    bool tail_att_available;
    bool tail_att_not_visible;
    uint8_t tail_dep;
+   /* The attachments that the passes in tail_stream cleared or drew, a mask of
+    * HK_RENDER_PACK_SLOTS. */
+   uint16_t tail_written_atts;
    uint32_t tail_epoch, tail_next_seq, tail_seq;
    VkPipelineStageFlags2 tail_att_local_avail_stages;
    const struct hk_cs *tail_stream;
@@ -467,6 +470,9 @@ struct hk_render_pack_run_state {
    /* An earlier member stored a compressed g17p_storage_decomp colour
     * attachment (forbids packing with a later storage shader or pre_gfx). */
    bool has_g17p_storage_dirty;
+   /* The attachments that the members cleared or drew, a mask of
+    * HK_RENDER_PACK_SLOTS. The packed render stores them at its end. */
+   uint16_t written_atts;
 };
 
 /* The run of one member, `cmd` (stream `cs`). */

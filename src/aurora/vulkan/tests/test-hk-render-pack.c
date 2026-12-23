@@ -802,6 +802,34 @@ test_boundary(void)
    T("three-member chain: B->C packs once layout_proof holds",
      !hk_render_pack_boundary(&chain, m1, m2, first_cs(m2), first_cs(m0)));
 
+   /* A draw that reads an attachment from memory as an input attachment. */
+   struct hk_cmd_buffer *w0 = split(1), *w1 = split(2), *w2 = split(3);
+   const uint16_t color = BITFIELD_BIT(1);
+   const uint16_t other = BITFIELD_BIT(HK_RENDER_PACK_DEPTH);
+   w0->render_pack.tail_written_atts = color;
+   T("what A wrote packs if B doesn't read it from memory", !boundary(w0, w1));
+   first_cs(w1)->memory_input_atts = other;
+   T("what A didn't write packs if B reads it from memory", !boundary(w0, w1));
+   first_cs(w1)->memory_input_atts = color | other;
+   T("what A wrote doesn't pack if B reads it from memory",
+     !strcmp(boundary(w0, w1) ?: "", "input attachment read from memory"));
+   first_cs(w1)->memory_input_atts = 0;
+   w1->render_pack.tail_written_atts = other;
+   first_cs(w2)->memory_input_atts = color;
+   T("what only A wrote packs B and C", !boundary(w1, w2));
+   hk_render_pack_run_start(&chain, w0, first_cs(w0));
+   T("a run remembers what its members wrote: A and B pack",
+     !hk_render_pack_boundary(&chain, w0, w1, first_cs(w1), first_cs(w0)));
+   hk_render_pack_run_join(&chain, w0, w1, first_cs(w1));
+   T("a run remembers what its members wrote: C stays apart",
+     !strcmp(hk_render_pack_boundary(&chain, w1, w2, first_cs(w2),
+                                     first_cs(w0)) ?: "",
+             "input attachment read from memory"));
+   w1->render_pack.tail_written_atts = color;
+   first_cs(w1)->memory_input_atts = color;
+   w0->render_pack.tail_written_atts = 0;
+   T("B's own writes don't keep it away from A", !boundary(w0, w1));
+
    b->render_pack.head_pass.layout_proof = true;
    b->render_pack.head_att_not_visible = false;
    b->m5_pushed_images = NULL;

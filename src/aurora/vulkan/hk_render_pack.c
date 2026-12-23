@@ -113,7 +113,8 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
          return "layout";
       /* Nothing in B may read the attachment's memory, which A's store would
        * have written and the merged pass writes only at its end. Feedback
-       * loops and aliases are the ways it could without a descriptor. An
+       * loops and aliases are the ways it could without a descriptor, but for
+       * input attachments (hk_render_pack_boundary()). An
        * alias needs a dependency that makes A's attachment writes visible to
        * B's shaders, which only an ordered one does: after a
        * framebuffer-local one, a read through an alias races with A's
@@ -505,6 +506,7 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
       .pushed_attachment =
          pushes_attachment(cmd, &cmd->render_pack.tail_pass),
       .has_g17p_storage_dirty = cmd->render_pack.tail_has_g17p_storage_dirty,
+      .written_atts = cmd->render_pack.tail_written_atts,
       .after = HK_SYNC_GFX,
    };
 }
@@ -618,6 +620,7 @@ run_eval_next(const struct hk_render_pack_run_state *run,
    next.unsafe |= bs->render_pack_unsafe;
    next.pushed_attachment |= pushes_attachment(b, &eb->head_pass);
    next.has_g17p_storage_dirty |= eb->tail_has_g17p_storage_dirty;
+   next.written_atts |= eb->tail_written_atts;
    next.tail_applied = false;
    return next;
 }
@@ -664,6 +667,13 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
                                               att_visible);
    if (why)
       return why;
+
+   /* Load operations come before every access of a pass, so without any barrier
+    * for it B's draws may read as input attachments what A left. The packed
+    * render has that only in its tiles. In one command buffer, such a draw
+    * splits the pass (hk_cs::stale_atts). */
+   if (run->written_atts & bs->memory_input_atts)
+      return "input attachment read from memory";
 
    /* hk_m5_ordered_refusal() and hk_m5_ordered_draw_hazard(), over every
     * member's whole stream: none writes memory but its attachments, none of
