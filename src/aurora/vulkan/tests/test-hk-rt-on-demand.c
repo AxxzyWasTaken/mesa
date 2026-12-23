@@ -500,7 +500,16 @@ test_cache_key(void)
          blake3_hash other;
          f = only(rt_features[i].offset);
          hash(pdev, &f, stages[s], other);
-         if (memcmp(rq, other, sizeof(rq))) {
+         if (rt_features[i].offset ==
+             offsetof(struct vk_features, rayTracingPositionFetch)) {
+            if (!memcmp(plain, other, sizeof(plain)) ||
+                !memcmp(rq, other, sizeof(rq))) {
+               fprintf(stderr,
+                       "FAIL: %s must key differently from plain and rayQuery\n",
+                       rt_features[i].name);
+               ++failures;
+            }
+         } else if (memcmp(rq, other, sizeof(rq))) {
             fprintf(stderr, "FAIL: %s keys differently from rayQuery\n",
                     rt_features[i].name);
             ++failures;

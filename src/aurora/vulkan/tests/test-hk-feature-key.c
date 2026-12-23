@@ -135,6 +135,34 @@ check_stages(void)
       CHECK(!hk_make_feature_key(chip, &app, &state, stage, 0));
       BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE);
    }
+
+   /* legacyVertexAttributes separates vertex shaders only. */
+   const struct vk_features legacy_va = {.legacyVertexAttributes = true};
+   CHECK(hk_make_feature_key(chip, &legacy_va, NULL, vs, plain) ==
+         HK_FEAT_LEGACY_VERTEX_ATTRIBUTES);
+   CHECK(hk_make_feature_key(chip, &legacy_va, &state, vs, plain) ==
+         (hk_make_feature_key(chip, &app, &state, vs, plain) |
+          HK_FEAT_LEGACY_VERTEX_ATTRIBUTES));
+   CHECK(hk_make_feature_key(chip, &legacy_va, &state, vs | fs, plain) ==
+         (hk_make_feature_key(chip, &app, &state, vs | fs, plain) |
+          HK_FEAT_LEGACY_VERTEX_ATTRIBUTES));
+   CHECK(hk_make_feature_key(chip, &legacy_va, NULL, fs, plain) == 0);
+   CHECK(hk_make_feature_key(chip, &legacy_va, NULL, cs, plain) == 0);
+
+   /* rayTracingPositionFetch separates ray-query / GS / TES shaders only. */
+   const struct vk_features pos_fetch = {
+      .rayQuery = true,
+      .rayTracingPositionFetch = true,
+   };
+   const struct vk_features rq_only = {.rayQuery = true};
+   CHECK(hk_make_feature_key(chip, &pos_fetch, NULL, cs, no_image) ==
+         (HK_FEAT_RAY_TRACING | HK_FEAT_RAY_TRACING_POSITION_FETCH));
+   CHECK(hk_make_feature_key(chip, &pos_fetch, NULL, cs, no_image) !=
+         hk_make_feature_key(chip, &rq_only, NULL, cs, no_image));
+   CHECK(hk_make_feature_key(chip, &pos_fetch, NULL, cs, plain) == 0);
+   CHECK(hk_make_feature_key(chip, &pos_fetch, NULL, fs, plain) == 0);
+   CHECK(hk_make_feature_key(chip, &pos_fetch, NULL, gs, plain) ==
+         (HK_FEAT_RAY_TRACING | HK_FEAT_RAY_TRACING_POSITION_FETCH));
 }
 
 static void
@@ -204,6 +232,69 @@ main(void)
       a->m5_rt.enabled = chips[i] == AGX_CHIP_G17S;
       check_cache(pdev, a, b, MESA_SHADER_FRAGMENT);
       check_cache(pdev, a, b, MESA_SHADER_COMPUTE);
+
+      /* Graphics state hash and emulation twin cache key both separate
+       * legacyVertexAttributes (VS) and rayTracingPositionFetch. */
+      struct vk_features base_f = {0}, lva_f = {.legacyVertexAttributes = true};
+      struct vk_features rq_f = {.rayQuery = true};
+      struct vk_features pf_f = {.rayQuery = true,
+                                 .rayTracingPositionFetch = true};
+      blake3_hash h0, h1, h2, h3;
+      hk_hash_graphics_state_with_hints(&pdev->vk, NULL, &base_f,
+                                        VK_SHADER_STAGE_VERTEX_BIT,
+                                        no_query | no_image, h0);
+      hk_hash_graphics_state_with_hints(&pdev->vk, NULL, &lva_f,
+                                        VK_SHADER_STAGE_VERTEX_BIT,
+                                        no_query | no_image, h1);
+      CHECK(memcmp(h0, h1, sizeof(h0)));
+      hk_hash_graphics_state_with_hints(&pdev->vk, NULL, &rq_f,
+                                        VK_SHADER_STAGE_COMPUTE_BIT,
+                                        no_image, h2);
+      hk_hash_graphics_state_with_hints(&pdev->vk, NULL, &pf_f,
+                                        VK_SHADER_STAGE_COMPUTE_BIT,
+                                        no_image, h3);
+      CHECK(memcmp(h2, h3, sizeof(h2)));
+
+      struct {
+         struct hk_api_shader s;
+         struct hk_shader v[4];
+      } fake_vs_buf = {0}, fake_fs_buf = {0};
+      fake_vs_buf.s.vk.stage = MESA_SHADER_VERTEX;
+      fake_fs_buf.s.vk.stage = MESA_SHADER_FRAGMENT;
+      struct hk_api_shader *fake_vs = &fake_vs_buf.s;
+      struct hk_api_shader *fake_fs = &fake_fs_buf.s;
+      struct hk_border_source fake_src = {0};
+      cache_key tk0, tk1, tk2, tk3;
+      b->vk.enabled_features = base_f;
+      CHECK(hk_emulation_twin_cache_key(b, fake_vs, &fake_src,
+                                        HK_TWIN_BORDER, true, false, 0, false,
+                                        false, tk0));
+      b->vk.enabled_features = lva_f;
+      CHECK(hk_emulation_twin_cache_key(b, fake_vs, &fake_src,
+                                        HK_TWIN_BORDER, true, false, 0, false,
+                                        false, tk1));
+      CHECK(memcmp(tk0, tk1, sizeof(tk0)));
+      /* FS twin key is unaffected by legacyVertexAttributes. */
+      b->vk.enabled_features = base_f;
+      CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
+                                        HK_TWIN_BORDER, true, false, 0, false,
+                                        false, tk2));
+      b->vk.enabled_features = lva_f;
+      CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
+                                        HK_TWIN_BORDER, true, false, 0, false,
+                                        false, tk3));
+      CHECK(!memcmp(tk2, tk3, sizeof(tk2)));
+      /* rayTracingPositionFetch separates twin keys. */
+      b->vk.enabled_features = rq_f;
+      CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
+                                        HK_TWIN_BORDER, true, false, 0, false,
+                                        false, tk2));
+      b->vk.enabled_features = pf_f;
+      CHECK(hk_emulation_twin_cache_key(b, fake_fs, &fake_src,
+                                        HK_TWIN_BORDER, true, false, 0, false,
+                                        false, tk3));
+      CHECK(memcmp(tk2, tk3, sizeof(tk2)));
+      b->vk.enabled_features = base_f;
    }
    disk_cache_destroy(pdev->vk.disk_cache);
    free(b);

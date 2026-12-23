@@ -21,9 +21,12 @@
  *     is the same with and without sparseResidencyBuffer.
  */
 
+#define _XOPEN_SOURCE 700
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx_device.h"
@@ -40,6 +43,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/blob.h"
+#include "util/disk_cache.h"
 #include "vk_pipeline.h"
 
 #define CHECK(x)                                                               \
@@ -2453,6 +2457,237 @@ check_g17p_residency(void)
    check_g17p_lazy_sparse(false);
 }
 
+static int
+remove_cache_entry(const char *path, const struct stat *sb, int typeflag,
+                   struct FTW *ftwbuf)
+{
+   (void)sb;
+   (void)typeflag;
+   (void)ftwbuf;
+   return remove(path);
+}
+
+/* Verify that loading any of the four emulation twins (min_lod, minmax,
+ * lod_bias, long_texel) from the disk cache preserves its
+ * sparse_bda_deferred_* flag so a later upgrade to a sparse-BDA twin keeps
+ * that emulation instead of silently dropping it. */
+static void
+check_cached_twin_sparse_bda_deferred(void)
+{
+   char dir[] = "/tmp/hk-cached-twin-deferred-XXXXXX";
+   CHECK(mkdtemp(dir));
+   unsetenv("MESA_SHADER_CACHE_DISABLE");
+   setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+
+   const enum agx_chip chip = AGX_CHIP_G16G;
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+
+   instance->vk.base.type = VK_OBJECT_TYPE_INSTANCE;
+   instance->vk.base.client_visible = true;
+   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   list_inithead(&instance->vk.debug_report.callbacks);
+   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev->vk.instance = &instance->vk;
+   pdev->vk.disk_cache = disk_cache_create("hk-cached-twin-deferred", "test", 0);
+   CHECK(pdev->vk.disk_cache);
+   pdev->dev.chip = chip;
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   pdev->dev.params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->vk.properties.subgroupSize = 32;
+   pdev->vk.properties.minSubgroupSize = 32;
+   pdev->vk.properties.maxSubgroupSize = 32;
+   pdev->vk.properties.subgroupSupportedOperations = 0x1ff;
+   pdev->vk.properties.subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat16 = true;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat32 = true;
+   memset(&pdev->vk.supported_features, 1, sizeof(pdev->vk.supported_features));
+   memset(&pdev->vk.supported_extensions, 1,
+          sizeof(pdev->vk.supported_extensions));
+
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.shader_ops = &hk_device_shader_ops;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.robustness_state = vk_robustness_disabled;
+   dev->vk.enabled_features.sparseResidencyBuffer = true;
+   dev->vk.enabled_features.bufferDeviceAddress = true;
+   dev->vk.enabled_features.minLod = true;
+   dev->vk.enabled_features.samplerFilterMinmax = true;
+   dev->vk.enabled_features.customBorderColors = true;
+   dev->dev = pdev->dev;
+
+   struct hk_descriptor_set_layout *cs_layout = create_single_binding_layout(
+      pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+   struct hk_descriptor_set_layout *tb_layout = create_single_binding_layout(
+      pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+   struct vk_descriptor_set_layout *layouts[2] = {&cs_layout->vk,
+                                                  &tb_layout->vk};
+   const uint32_t min_lod_2d =
+      HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT);
+
+   /* 1. min_lod twin loaded from disk cache keeps sparse_bda_deferred_min_lod. */
+   {
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      p_atomic_set(&pdev->long_texel_buffer, 0);
+
+      struct hk_api_shader *p1 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      struct hk_api_shader *p2 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      CHECK(p1->min_lod_source && p1->sparse_bda_source);
+      CHECK(p2->min_lod_source && p2->sparse_bda_source);
+
+      p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d);
+      struct hk_api_shader *cold = hk_min_lod_twin(dev, p1);
+      CHECK(cold && cold->min_lod_emulating && cold->sparse_bda_source &&
+            cold->sparse_bda_deferred_min_lod);
+      disk_cache_wait_for_idle(pdev->vk.disk_cache);
+
+      struct hk_api_shader *warm = hk_min_lod_twin(dev, p2);
+      CHECK(warm && warm->min_lod_emulating && warm->sparse_bda_source &&
+            warm->sparse_bda_deferred_min_lod);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *cold_sp = hk_sparse_bda_twin(dev, cold);
+      struct hk_api_shader *warm_sp = hk_sparse_bda_twin(dev, warm);
+      CHECK(cold_sp && warm_sp && cold_sp->sparse_bda_guarded &&
+            warm_sp->sparse_bda_guarded && warm_sp->min_lod_emulating &&
+            instrs(warm_sp) == instrs(cold_sp));
+
+      hk_api_shader_destroy(&dev->vk, &p2->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &p1->vk, &dev->vk.alloc);
+   }
+
+   /* 2. minmax twin loaded from disk cache keeps sparse_bda_deferred_minmax. */
+   {
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      p_atomic_set(&pdev->long_texel_buffer, 0);
+
+      struct hk_api_shader *p1 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      struct hk_api_shader *p2 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      CHECK(p1->minmax_source && p1->sparse_bda_source);
+      CHECK(p2->minmax_source && p2->sparse_bda_source);
+
+      p_atomic_set(&pdev->minmax_emulation, 1);
+      struct hk_api_shader *cold = hk_minmax_twin(dev, p1);
+      CHECK(cold && cold->minmax_emulating && cold->sparse_bda_source &&
+            cold->sparse_bda_deferred_minmax);
+      disk_cache_wait_for_idle(pdev->vk.disk_cache);
+
+      struct hk_api_shader *warm = hk_minmax_twin(dev, p2);
+      CHECK(warm && warm->minmax_emulating && warm->sparse_bda_source &&
+            warm->sparse_bda_deferred_minmax);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *cold_sp = hk_sparse_bda_twin(dev, cold);
+      struct hk_api_shader *warm_sp = hk_sparse_bda_twin(dev, warm);
+      CHECK(cold_sp && warm_sp && cold_sp->sparse_bda_guarded &&
+            warm_sp->sparse_bda_guarded && warm_sp->minmax_emulating &&
+            instrs(warm_sp) == instrs(cold_sp));
+
+      hk_api_shader_destroy(&dev->vk, &p2->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &p1->vk, &dev->vk.alloc);
+   }
+
+   /* 3. lod_bias twin loaded from disk cache keeps sparse_bda_deferred_lod_bias. */
+   {
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      p_atomic_set(&pdev->long_texel_buffer, 0);
+
+      struct hk_api_shader *p1 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      struct hk_api_shader *p2 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      CHECK(p1->lod_bias_source && p1->sparse_bda_source);
+      CHECK(p2->lod_bias_source && p2->sparse_bda_source);
+
+      p_atomic_set(&pdev->lod_bias_emulation, 1);
+      struct hk_api_shader *cold = hk_lod_bias_twin(dev, p1);
+      CHECK(cold && cold->lod_bias_emulating && cold->sparse_bda_source &&
+            cold->sparse_bda_deferred_lod_bias);
+      disk_cache_wait_for_idle(pdev->vk.disk_cache);
+
+      struct hk_api_shader *warm = hk_lod_bias_twin(dev, p2);
+      CHECK(warm && warm->lod_bias_emulating && warm->sparse_bda_source &&
+            warm->sparse_bda_deferred_lod_bias);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *cold_sp = hk_sparse_bda_twin(dev, cold);
+      struct hk_api_shader *warm_sp = hk_sparse_bda_twin(dev, warm);
+      CHECK(cold_sp && warm_sp && cold_sp->sparse_bda_guarded &&
+            warm_sp->sparse_bda_guarded && warm_sp->lod_bias_emulating &&
+            instrs(warm_sp) == instrs(cold_sp));
+
+      hk_api_shader_destroy(&dev->vk, &p2->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &p1->vk, &dev->vk.alloc);
+   }
+
+   /* 4. long_texel twin loaded from disk cache keeps sparse_bda_deferred_long_texel. */
+   {
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      p_atomic_set(&pdev->long_texel_buffer, 0);
+
+      struct hk_api_shader *p1 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      struct hk_api_shader *p2 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      CHECK(p1->long_texel_source && p1->sparse_bda_source);
+      CHECK(p2->long_texel_source && p2->sparse_bda_source);
+
+      p_atomic_set(&pdev->long_texel_buffer, 1);
+      struct hk_api_shader *cold = hk_long_texel_twin(dev, p1);
+      CHECK(cold && cold->long_texel_lowered && cold->sparse_bda_source &&
+            cold->sparse_bda_deferred_long_texel);
+      disk_cache_wait_for_idle(pdev->vk.disk_cache);
+
+      struct hk_api_shader *warm = hk_long_texel_twin(dev, p2);
+      CHECK(warm && warm->long_texel_lowered && warm->sparse_bda_source &&
+            warm->sparse_bda_deferred_long_texel);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *cold_sp = hk_sparse_bda_twin(dev, cold);
+      struct hk_api_shader *warm_sp = hk_sparse_bda_twin(dev, warm);
+      CHECK(cold_sp && warm_sp && cold_sp->sparse_bda_guarded &&
+            warm_sp->sparse_bda_guarded && warm_sp->long_texel_lowered &&
+            instrs(warm_sp) == instrs(cold_sp));
+
+      hk_api_shader_destroy(&dev->vk, &p2->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &p1->vk, &dev->vk.alloc);
+   }
+
+   disk_cache_destroy(pdev->vk.disk_cache);
+   pdev->vk.disk_cache = NULL;
+   free(tb_layout);
+   free(cs_layout);
+   free_fake_bos();
+   free(dev);
+   free(pdev);
+   free(instance);
+   nftw(dir, remove_cache_entry, 8, FTW_DEPTH | FTW_PHYS);
+}
+
 static void
 check_classic_sparse_residency(void)
 {
@@ -2465,6 +2700,7 @@ check_classic_sparse_residency(void)
    check_classic_lazy_sparse(AGX_CHIP_G16G, true);
    check_classic_lazy_sparse(AGX_CHIP_G16G, false);
    check_classic_lazy_sparse(AGX_CHIP_G18G, false);
+   check_cached_twin_sparse_bda_deferred();
 }
 
 static void
