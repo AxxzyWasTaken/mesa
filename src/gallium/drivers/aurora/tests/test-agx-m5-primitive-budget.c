@@ -1,0 +1,385 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+/* A render on M5 may hold a limited number of primitives (agx_draw_vbo()).
+ * Under the no-op DRM shim, count the primitives of each render. The limit has
+ * to hold if the framebuffer changes between the draws, too: the application
+ * binds it again, or the driver does because it draws one attachment or one
+ * layer at a time.
+ */
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "compiler/glsl_types.h"
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+#include "pipe/p_context.h"
+#include "pipe/p_screen.h"
+#include "pipe/p_state.h"
+#include "util/driconf.h"
+#include "util/u_inlines.h"
+#include "util/u_prim.h"
+#include "util/xmlconfig.h"
+#include "agx_public.h"
+#include "agx_state.h"
+
+#define CHECK(expr)                                                            \
+   do {                                                                        \
+      if (!(expr)) {                                                           \
+         fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr);            \
+         exit(1);                                                              \
+      }                                                                        \
+   } while (0)
+
+/*
+ * Shaders
+ */
+static const struct pipe_shader_state *
+finish(nir_builder *b, struct pipe_shader_state *state)
+{
+   nir_shader_gather_info(b->shader, b->impl);
+   nir_validate_shader(b->shader, "test shader");
+   *state = (struct pipe_shader_state){
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b->shader,
+   };
+   return state;
+}
+
+static nir_variable *
+output(nir_builder *b, unsigned slot)
+{
+   return nir_create_variable_with_location(b->shader, nir_var_shader_out, slot,
+                                            glsl_vec4_type());
+}
+
+static void *
+create_vs(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "vs");
+   nir_def *x = nir_fmul_imm(&b, nir_u2f32(&b, nir_load_vertex_id(&b)), 0.01);
+   nir_store_var(&b, output(&b, VARYING_SLOT_POS),
+                 nir_vec4(&b, x, x, nir_imm_float(&b, 0), nir_imm_float(&b, 1)),
+                 0xf);
+   struct pipe_shader_state state;
+   return pctx->create_vs_state(pctx, finish(&b, &state));
+}
+
+static void *
+create_tes(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TESS_EVAL,
+                                                  &agx_nir_options, "tes");
+   b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+   b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+   nir_def *coord = nir_load_tess_coord(&b);
+   nir_store_var(
+      &b, output(&b, VARYING_SLOT_POS),
+      nir_vec4(&b, nir_channel(&b, coord, 0), nir_channel(&b, coord, 1),
+               nir_imm_float(&b, 0), nir_imm_float(&b, 1)),
+      0xf);
+   struct pipe_shader_state state;
+   return pctx->create_tes_state(pctx, finish(&b, &state));
+}
+
+/* Two triangles for each triangle */
+static void *
+create_gs(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY,
+                                                  &agx_nir_options, "gs");
+   b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+   b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+   b.shader->info.gs.vertices_in = 3;
+   b.shader->info.gs.vertices_out = 4;
+   b.shader->info.gs.invocations = 1;
+   b.shader->info.gs.active_stream_mask = 1;
+   nir_variable *pos = output(&b, VARYING_SLOT_POS);
+   for (unsigned v = 0; v < 4; ++v) {
+      nir_store_var(&b, pos, nir_imm_vec4(&b, v & 1, v >> 1, 0, 1), 0xf);
+      nir_emit_vertex(&b, .stream_id = 0);
+   }
+   nir_end_primitive(&b, .stream_id = 0);
+   struct pipe_shader_state state;
+   return pctx->create_gs_state(pctx, finish(&b, &state));
+}
+
+static void *
+create_fs(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "fs");
+   for (unsigned i = 0; i < 2; ++i)
+      nir_store_var(&b, output(&b, FRAG_RESULT_DATA0 + i),
+                    nir_imm_vec4(&b, 0, 1, 0, 1), 0xf);
+   struct pipe_shader_state state;
+   return pctx->create_fs_state(pctx, finish(&b, &state));
+}
+
+/*
+ * Watch the draws that reach the hardware, which are the innermost ones: the
+ * driver calls draw_vbo again for each part of a draw that it takes apart.
+ */
+static void (*real_draw_vbo)(struct pipe_context *,
+                             const struct pipe_draw_info *, unsigned,
+                             const struct pipe_draw_indirect_info *,
+                             const struct pipe_draw_start_count_bias *,
+                             unsigned);
+static bool nested;
+
+static struct {
+   uint64_t seq, prims;
+} renders[32];
+static unsigned num_renders;
+
+static void
+hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+              unsigned drawid_offset,
+              const struct pipe_draw_indirect_info *indirect,
+              const struct pipe_draw_start_count_bias *draws,
+              unsigned num_draws)
+{
+   nested = false;
+   real_draw_vbo(pctx, info, drawid_offset, indirect, draws, num_draws);
+
+   if (!nested) {
+      const struct agx_batch *batch = agx_context(pctx)->batch;
+      CHECK(batch && batch->draws && !batch->draws_refused &&
+            !batch->native_rejected);
+
+      unsigned r = 0;
+      while (r < num_renders && renders[r].seq != batch->seq)
+         r++;
+      if (r == num_renders) {
+         CHECK(num_renders < ARRAY_SIZE(renders));
+         renders[num_renders++].seq = batch->seq;
+      }
+
+      /* The GPU writes the size of a tessellated draw. The driver takes it for
+       * as large as a render may be. */
+      renders[r].prims +=
+         indirect ? AGX_G17G_RENDER_PRIMS
+                  : (uint64_t)u_decomposed_prims_for_vertices(info->mode,
+                                                              draws->count) *
+                       info->instance_count;
+   }
+   nested = true;
+}
+
+/* A number of equal draws, and how many renders they need */
+struct draws {
+   struct pipe_draw_info info;
+   unsigned count, num, renders;
+   uint64_t limit;
+};
+
+/* 100,000 triangles each */
+static const struct draws plain = {
+   .info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 4},
+   .count = 3 * 25000,
+   .num = 12,
+   .renders = 3,
+   .limit = AGX_G17G_RENDER_PRIMS_PLAIN,
+};
+
+/* 12,000 triangles each, from the geometry shader */
+static const struct draws geometry = {
+   .info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1},
+   .count = 3 * 6000,
+   .num = 4,
+   .renders = 2,
+   .limit = AGX_G17G_RENDER_PRIMS,
+};
+
+static const struct draws patches = {
+   .info = {.mode = MESA_PRIM_PATCHES, .instance_count = 1},
+   .count = 3,
+   .num = 3,
+   .renders = 3,
+   .limit = AGX_G17G_RENDER_PRIMS,
+};
+
+/* Draw to num_fbs framebuffers in turn. The driver takes a draw apart into
+ * passes, which go to different renders. */
+static bool
+test(struct pipe_context *pctx, const char *name, const struct draws *d,
+     const struct pipe_framebuffer_state *fbs, unsigned num_fbs, bool rebind,
+     unsigned passes)
+{
+   memset(renders, 0, sizeof(renders));
+   num_renders = 0;
+
+   for (unsigned i = 0; i < d->num * num_fbs; ++i) {
+      const struct pipe_draw_start_count_bias draw = {.count = d->count};
+      if (!i || rebind)
+         pctx->set_framebuffer_state(pctx, &fbs[i % num_fbs]);
+      pctx->draw_vbo(pctx, &d->info, 0, NULL, &draw, 1);
+   }
+   pctx->flush(pctx, NULL, 0);
+
+   uint64_t most = 0;
+   for (unsigned r = 0; r < num_renders; ++r)
+      most = MAX2(most, renders[r].prims);
+
+   const unsigned expected = d->renders * num_fbs * passes;
+   const bool ok = num_renders == expected && most <= d->limit;
+   printf("%s: %s: %u renders of %u, at most %llu primitives of %llu\n",
+          ok ? "ok" : "FAIL", name, num_renders, expected,
+          (unsigned long long)most, (unsigned long long)d->limit);
+   return ok;
+}
+
+static struct pipe_resource *
+create_target(struct pipe_screen *screen, unsigned samples, unsigned layers)
+{
+   const struct pipe_resource templ = {
+      .target = layers > 1 ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = layers,
+      .nr_samples = samples,
+      .nr_storage_samples = samples,
+      .bind = PIPE_BIND_RENDER_TARGET,
+   };
+   struct pipe_resource *rt = screen->resource_create(screen, &templ);
+   CHECK(rt);
+   return rt;
+}
+
+static struct pipe_framebuffer_state
+framebuffer(struct pipe_resource **rt, unsigned count)
+{
+   struct pipe_framebuffer_state fb = {
+      .width = 64,
+      .height = 64,
+      .layers = rt[0]->array_size,
+      .nr_cbufs = count,
+   };
+   for (unsigned i = 0; i < count; ++i) {
+      fb.cbufs[i] = (struct pipe_surface){
+         .texture = rt[i],
+         .format = rt[i]->format,
+         .last_layer = rt[i]->array_size - 1,
+      };
+   }
+   return fb;
+}
+
+int
+main(void)
+{
+   setvbuf(stdout, NULL, _IOLBF, 0);
+   glsl_type_singleton_init_or_ref();
+
+   int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+   CHECK(fd >= 0);
+   static const driOptionDescription descriptions[] = {
+#include "driinfo_asahi.h"
+   };
+   driOptionCache info, options;
+   driParseOptionInfo(&info, descriptions, ARRAY_SIZE(descriptions));
+   struct pipe_screen_config config = {
+      .options = &options,
+      .options_info = &info,
+   };
+   struct pipe_screen *screen = agx_screen_create(fd, NULL, &config);
+   CHECK(screen && agx_chip_g17_m5(agx_device(screen)->chip));
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   real_draw_vbo = pctx->draw_vbo;
+   pctx->draw_vbo = hook_draw_vbo;
+
+   const struct pipe_rasterizer_state rast = {
+      .depth_clip_near = true,
+      .depth_clip_far = true,
+      .multisample = true,
+      .point_size = 1,
+      .line_width = 1,
+   };
+   const struct pipe_blend_state blend = {
+      .independent_blend_enable = true,
+      .max_rt = 1,
+      .rt[0].colormask = 0xf,
+      .rt[1].colormask = 0xf,
+   };
+   const struct pipe_depth_stencil_alpha_state depth = {0};
+   void *cso_rast = pctx->create_rasterizer_state(pctx, &rast);
+   void *cso_blend = pctx->create_blend_state(pctx, &blend);
+   void *cso_depth = pctx->create_depth_stencil_alpha_state(pctx, &depth);
+   void *cso_ve = pctx->create_vertex_elements_state(pctx, 0, NULL);
+   CHECK(cso_rast && cso_blend && cso_depth && cso_ve);
+   pctx->bind_rasterizer_state(pctx, cso_rast);
+   pctx->bind_blend_state(pctx, cso_blend);
+   pctx->bind_depth_stencil_alpha_state(pctx, cso_depth);
+   pctx->bind_vertex_elements_state(pctx, cso_ve);
+   const struct pipe_viewport_state vp = {
+      .scale = {32, 32, 0.5},
+      .translate = {32, 32, 0.5},
+   };
+   pctx->set_viewport_states(pctx, 0, 1, &vp);
+   pctx->set_sample_mask(pctx, ~0u);
+   pctx->set_patch_vertices(pctx, 3);
+   pctx->set_tess_state(pctx, (float[]){1, 1, 1, 1}, (float[]){1, 1});
+
+   void *vs = create_vs(pctx), *tes = create_tes(pctx);
+   void *gs = create_gs(pctx), *fs = create_fs(pctx);
+   CHECK(vs && tes && gs && fs);
+   pctx->bind_vs_state(pctx, vs);
+   pctx->bind_fs_state(pctx, fs);
+
+   struct pipe_resource *rt[] = {
+      create_target(screen, 0, 1), create_target(screen, 0, 1),
+      create_target(screen, 4, 1), create_target(screen, 4, 1),
+      create_target(screen, 0, 2),
+   };
+   const struct pipe_framebuffer_state single[] = {
+      framebuffer(&rt[0], 1),
+      framebuffer(&rt[1], 1),
+   };
+   const struct pipe_framebuffer_state multisample = framebuffer(&rt[2], 2);
+   const struct pipe_framebuffer_state layered = framebuffer(&rt[4], 1);
+
+   bool ok = test(pctx, "one framebuffer", &plain, single, 1, false, 1);
+   ok &= test(pctx, "bound again", &plain, single, 1, true, 1);
+   ok &= test(pctx, "two framebuffers in turn", &plain, single, 2, true, 1);
+   ok &= test(pctx, "one attachment at a time", &plain, &multisample, 1, false,
+              2);
+   ok &= test(pctx, "one layer at a time", &plain, &layered, 1, false, 1);
+
+   pctx->bind_gs_state(pctx, gs);
+   ok &= test(pctx, "geometry shader", &geometry, single, 1, true, 1);
+   pctx->bind_gs_state(pctx, NULL);
+
+   if (agx_m5_gpu_tess(agx_context(pctx))) {
+      /* The driver adds the control shader. */
+      pctx->bind_tes_state(pctx, tes);
+      ok &= test(pctx, "tessellation on the GPU", &patches, single, 1, true, 1);
+      pctx->bind_tes_state(pctx, NULL);
+   }
+
+   pctx->bind_vs_state(pctx, NULL);
+   pctx->bind_fs_state(pctx, NULL);
+   pctx->delete_vs_state(pctx, vs);
+   pctx->delete_tes_state(pctx, tes);
+   pctx->delete_gs_state(pctx, gs);
+   pctx->delete_fs_state(pctx, fs);
+   pctx->delete_rasterizer_state(pctx, cso_rast);
+   pctx->delete_blend_state(pctx, cso_blend);
+   pctx->delete_depth_stencil_alpha_state(pctx, cso_depth);
+   pctx->delete_vertex_elements_state(pctx, cso_ve);
+   pctx->destroy(pctx);
+   for (unsigned i = 0; i < ARRAY_SIZE(rt); ++i)
+      pipe_resource_reference(&rt[i], NULL);
+   screen->destroy(screen);
+   driDestroyOptionInfo(&info);
+   close(fd);
+   glsl_type_singleton_decref();
+   return ok ? 0 : 1;
+}

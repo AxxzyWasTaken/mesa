@@ -586,6 +586,38 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  asahi_m5_primitive_budget_test = executable(
+    'asahi-m5-primitive-budget',
+    files('tests/test-agx-m5-primitive-budget.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  # M5 tessellates in the draw module if that has LLVM, otherwise on the GPU.
+  foreach llvm : ['true', 'false']
+    test(
+      'asahi-g17s-kernel-m5-primitive-budget' + (llvm == 'true' ? '' : '-no-llvm'),
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_m5_primitive_budget_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=g17s-kernel', 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true', 'DRAW_USE_LLVM=' + llvm],
+      suite : ['asahi'],
+    )
+  endforeach
+
   test(
     'asahi-g17p-texture-crawl',
     executable(
