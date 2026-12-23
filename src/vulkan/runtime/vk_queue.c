@@ -588,6 +588,35 @@ vk_queue_submit_add_image_bind(
    submit->image_binds[submit->image_bind_count++] = info_tmp;
 }
 
+/* Whether the submit waits for a timeline value whose signal is not pending
+ * yet, so that it may still need the host or a later submission.
+ *
+ * Binary waits do not count: their signal, and every signal it depends on,
+ * must already be submitted (VUID-vkQueueSubmit-pWaitSemaphores-03238).
+ */
+static bool
+vk_queue_submit_has_unresolved_wait(struct vk_queue *queue,
+                                    const struct vk_queue_submit *submit)
+{
+   for (uint32_t i = 0; i < submit->wait_count; i++) {
+      const struct vk_sync_wait *wait = &submit->waits[i];
+
+      if (!(vk_sync_get_flags(wait->sync) & VK_SYNC_IS_TIMELINE) ||
+          vk_sync_wait_is_known_pending(wait->sync, wait->wait_value))
+         continue;
+
+      /* Native timelines may not know about pending signals. */
+      const enum vk_sync_wait_flags flags =
+         (wait->sync->type->features & VK_SYNC_FEATURE_WAIT_PENDING) ?
+         VK_SYNC_WAIT_PENDING : VK_SYNC_WAIT_COMPLETE;
+      if (vk_sync_wait(queue->base.device, wait->sync, wait->wait_value,
+                       flags, 0) != VK_SUCCESS)
+         return true;
+   }
+
+   return false;
+}
+
 /* Attempts to merge two submits into one.  If the merge succeeds, the merged
  * submit is return and the two submits passed in are destroyed.
  */
@@ -632,6 +661,16 @@ vk_queue_submits_merge(struct vk_queue *queue,
    }
 
    if (first->is_protected != second->is_protected)
+      return NULL;
+
+   /* A semaphore wait covers its own batch and later ones, but in a merged
+    * submit it also holds the first batch.  Don't merge if that could block
+    * forever: the host may only signal the value once it has seen the first
+    * batch run, for example through an event or a query.  Without command
+    * buffers the first batch has nothing for the host to see.
+    */
+   if (first->command_buffer_count > 0 &&
+       vk_queue_submit_has_unresolved_wait(queue, second))
       return NULL;
 
    struct vk_queue_submit *merged = vk_queue_submit_alloc(queue,
