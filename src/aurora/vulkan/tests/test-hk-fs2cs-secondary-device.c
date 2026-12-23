@@ -89,7 +89,7 @@ static VkPipeline pipelines[NUM_PIPELINES];
 static VkRenderPass render_passes[2];
 static VkFramebuffer framebuffers[2];
 static VkCommandPool pool;
-static VkQueryPool occlusion_pool, timestamp_pool;
+static VkQueryPool occlusion_pool, timestamp_pool, primitives_pool;
 static VkBuffer buffer;
 static VkDeviceMemory buffer_memory;
 /* The vertices and indices of DYNAMIC_INPUTS in the buffer. */
@@ -900,6 +900,19 @@ occlusion_query(VkCommandBuffer cb)
    PROC(CmdEndQuery)(cb, occlusion_pool, 0);
 }
 
+/* A dispatch would add nothing to the query. The pass is inline because no
+ * secondary may run while a query of this type is active. */
+static void
+primitives_query(VkCommandBuffer cb)
+{
+   PROC(CmdResetQueryPool)(cb, primitives_pool, 0, 1);
+   PROC(CmdBeginQuery)(cb, primitives_pool, 0, 0);
+   begin_pass(cb, X, 0);
+   bind_and_draw(cb, DYNAMIC);
+   end_pass(cb);
+   PROC(CmdEndQuery)(cb, primitives_pool, 0);
+}
+
 static void
 predicate(VkCommandBuffer cb)
 {
@@ -992,6 +1005,7 @@ static const struct test tests[] = {
    {"clear after the draw", clear_after_draw, 0, 1, .more_draws = true},
    {"timestamp after the draw", timestamp_after_draw, 0, 1},
    {"occlusion query", occlusion_query, 0, 1},
+   {"primitives generated query, inline pass", primitives_query, 0, 1},
    {"conditional rendering", predicate, 0, 1, .needs = &conditional_rendering},
    {"load of a compressed target", load_compressed, ANY, 1,
     .agx2_differs = true, .agx2_dispatches = 0, .loads = true},
@@ -1404,8 +1418,11 @@ run(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkPhysicalDevice pdev,
       .queueCount = 1,
       .pQueuePriorities = &priority,
    };
-   const char *extensions[4] = {VK_KHR_MAINTENANCE_7_EXTENSION_NAME};
-   unsigned extension_count = 1;
+   const char *extensions[5] = {
+      VK_KHR_MAINTENANCE_7_EXTENSION_NAME,
+      VK_EXT_PRIMITIVES_GENERATED_QUERY_EXTENSION_NAME,
+   };
+   unsigned extension_count = 2;
    VkPhysicalDeviceVulkan12Features f12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .bufferDeviceAddress = VK_TRUE,
@@ -1416,9 +1433,15 @@ run(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkPhysicalDevice pdev,
       .synchronization2 = VK_TRUE,
       .dynamicRendering = VK_TRUE,
    };
+   VkPhysicalDevicePrimitivesGeneratedQueryFeaturesEXT generated = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVES_GENERATED_QUERY_FEATURES_EXT,
+      .pNext = &f13,
+      .primitivesGeneratedQuery = VK_TRUE,
+   };
    VkPhysicalDeviceMaintenance7FeaturesKHR maintenance7 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR,
-      .pNext = &f13,
+      .pNext = &generated,
       .maintenance7 = VK_TRUE,
    };
    void *features = &maintenance7;
@@ -1493,6 +1516,7 @@ run(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkPhysicalDevice pdev,
    }
    occlusion_pool = create_query_pool(VK_QUERY_TYPE_OCCLUSION);
    timestamp_pool = create_query_pool(VK_QUERY_TYPE_TIMESTAMP);
+   primitives_pool = create_query_pool(VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT);
    const VkCommandPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
    };
@@ -1506,6 +1530,7 @@ run(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkPhysicalDevice pdev,
    PROC(DestroyCommandPool)(device, pool, NULL);
    PROC(DestroyQueryPool)(device, occlusion_pool, NULL);
    PROC(DestroyQueryPool)(device, timestamp_pool, NULL);
+   PROC(DestroyQueryPool)(device, primitives_pool, NULL);
    for (enum pipeline i = 0; i < NUM_PIPELINES; ++i)
       PROC(DestroyPipeline)(device, pipelines[i], NULL);
    PROC(DestroyShaderModule)(device, vs, NULL);

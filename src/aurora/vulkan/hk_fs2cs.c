@@ -697,6 +697,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
        gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE ||
        gfx->occlusion.active_count != 0 ||
        gfx->descriptors.root.draw.pipeline_stats_flags != 0 ||
+       gfx->prims_generated_query[0] != 0 ||
        cmd->state.conditional.active ||
        cmd->sync.in_pass_marker_cs ||
        cmd->sync.pending_start_ts.handle ||
