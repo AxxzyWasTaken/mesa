@@ -29726,7 +29726,9 @@ hk_draw_mesh_sw_task(struct hk_cmd_buffer *cmd, uint64_t grid,
    const uint64_t tasks = cpu_grid
       ? (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] : 0;
    const bool pool_entries =
-      cpu_grid && tasks * rec.stride_B <= HK_TASK_POOL_ENTRIES_B;
+      cpu_grid &&
+      !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+      tasks * rec.stride_B <= HK_TASK_POOL_ENTRIES_B;
    const bool gpu_setup = !pool_entries || count_address || conditional;
    if (pool_entries) {
       struct agx_ptr entries = hk_pool_alloc(cmd, tasks * rec.stride_B, 16);

@@ -78,6 +78,8 @@ static VkPhysicalDeviceMemoryProperties mem_props;
 
 /* The kernels a draw launches. */
 static unsigned stipple_setups;
+static unsigned task_setups;
+static bool task_setup_used_heap;
 static enum libagx_program last_program;
 
 void __real_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
@@ -97,6 +99,10 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (idx == LIBAGX_LINE_STIPPLE_SETUP) {
       CHECK(last_program == LIBAGX_MESH_CONSERVATIVE_FINISH);
       stipple_setups++;
+   }
+   if (idx == LIBAGX_TASK_SETUP) {
+      task_setups++;
+      task_setup_used_heap |= cmd->uses_heap;
    }
    last_program = idx;
    __real_hk_dispatch_precomp(cmd, grid, barrier, idx, data, data_size);
@@ -701,6 +707,45 @@ main(int argc, char **argv)
       vk.FreeCommandBuffers(dev, cpool, 1, &cmd);
       vk.DestroyPipeline(dev, pipeline, NULL);
    }
+   /* Simultaneous-use direct software-task draws must allocate task entries
+    * from the geometry heap so overlapping submissions are ordered and cannot
+    * overwrite each other's payloads, while one-time direct recordings stay
+    * on pool entries without the heap. */
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const struct test_case *t = &cases[i];
+      if (!t->task || t->conservative || t->stipple)
+         continue;
+      VkPipeline pipeline = create_pipeline(t, layout, false);
+      for (unsigned sim = 0; sim < 2; ++sim) {
+         const VkCommandBufferAllocateInfo cbai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = cpool,
+            .commandBufferCount = 1,
+         };
+         VkCommandBuffer cmd;
+         VK(vk.AllocateCommandBuffers(dev, &cbai, &cmd));
+         const VkCommandBufferBeginInfo begin = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = sim ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
+                         : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+         };
+         VK(vk.BeginCommandBuffer(cmd, &begin));
+         task_setups = 0;
+         task_setup_used_heap = false;
+         record(cmd, t, pipeline, layout, set, buffer, false);
+         const VkResult end = vk.EndCommandBuffer(cmd);
+         const bool ok = end == VK_SUCCESS && task_setups == sim &&
+                         task_setup_used_heap == (bool)sim;
+         printf("%s %s, direct %s (task_setups=%u used_heap=%u)\n",
+                ok ? "ok  " : "FAIL", t->name,
+                sim ? "SIMULTANEOUS_USE" : "ONE_TIME_SUBMIT",
+                task_setups, task_setup_used_heap);
+         failed += !ok;
+         vk.FreeCommandBuffers(dev, cpool, 1, &cmd);
+      }
+      vk.DestroyPipeline(dev, pipeline, NULL);
+   }
+
    free(want);
 
    vk.DestroyCommandPool(dev, cpool, NULL);
