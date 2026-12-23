@@ -89,6 +89,7 @@ struct hk_vertex_table_args {
    uint64_t leaves, table;
    uint32_t leaf_count, geometry_count, vertices_offset, leaf_stride;
    uint64_t header;
+   uint32_t dense, pad;
 };
 static_assert(offsetof(struct vk_ir_header, active_leaf_count) == 24,
               "vertex_table.comp reads the active leaf count");
@@ -2301,9 +2302,9 @@ hk_vertex_tables_build(VkCommandBuffer commandBuffer,
          .geometry_count = table.geometry_count,
          .vertices_offset = table.vertices_offset,
          .leaf_stride = sizeof(struct vk_ir_triangle_node),
-         .header = vk_dense_indirect_leaf_count(state)
-                      ? state->build_info->scratchData.deviceAddress +
-                           state->scratch.header_offset : 0,
+         .header = state->build_info->scratchData.deviceAddress +
+                   state->scratch.header_offset,
+         .dense = vk_dense_indirect_leaf_count(state) != 0,
       };
       /* Publishes in between are write dispatches with their own pipeline. */
       vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
