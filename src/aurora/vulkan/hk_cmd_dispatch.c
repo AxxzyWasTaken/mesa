@@ -5003,15 +5003,25 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const uint64_t scs_layout =
          hk_gen1_ray_query_scs_layout_for(!rq_compact);
       struct hk_gen1_rt_indirect_contract contract;
-      if (agx_is_indirect(grid) && internal_graphics &&
-          s->info.stage == MESA_SHADER_TESS_EVAL) {
-         /* Poly's TES-before-GS kernel (hk_launch_gs_prerast()) always has
-          * a driver-written indirect grid, since the tessellator decides its
-          * size. It is an ordinary 64x1x1 graphics kernel: its query context
-          * is the direct one and SCS slots are addressed by resident
-          * warp/lane, independent of the grid. */
+      if (agx_is_indirect(grid) &&
+          (s->info.stage == MESA_SHADER_TESS_CTRL ||
+           s->info.stage == MESA_SHADER_TESS_EVAL ||
+           s->info.stage == MESA_SHADER_GEOMETRY)) {
+         /* Poly's kernels for these stages have a grid that the driver wrote
+          * on the GPU if the draw is indirect (hk_launch_tess(),
+          * hk_launch_gs_prerast()). With primitive restart, and behind the
+          * tessellator, every draw is. They are ordinary graphics kernels: the
+          * query context is the direct one, sized from the workgroup of the
+          * launch, and SCS slots are addressed by resident warp/lane,
+          * independent of the grid.
+          *
+          * A vertex shader ahead of them stays refused below: its queries can
+          * be lowered for the context of a render. */
+         const unsigned threads = s->info.stage == MESA_SHADER_TESS_CTRL
+                                     ? s->info.tess.tcs_output_patch_size
+                                     : 64;
          valid = grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
-            local_size.x == 64 && local_size.y == 1 && local_size.z == 1 &&
+            local_size.x == threads && local_size.y == 1 && local_size.z == 1 &&
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid) &&
                  (s->info.stage == MESA_SHADER_TASK ||

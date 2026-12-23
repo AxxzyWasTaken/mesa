@@ -2938,17 +2938,6 @@ struct hk_cover_draw {
    struct hk_bg_eot bg;
 };
 
-/* How far a dependency chain has got: groups of pipeline stages, the graphics
- * ones in the order they run. Compute and transfer have the values that
- * hk_sync_kinds_src() and hk_sync_kinds_dst() give them. */
-enum hk_chain_stages {
-   HK_CHAIN_INPUT = 1 << 0, /* draw indirect; index and vertex input */
-   HK_CHAIN_COMPUTE = HK_SYNC_COMPUTE,
-   HK_CHAIN_XFER = HK_SYNC_XFER,
-   HK_CHAIN_GEOM = 1 << 3, /* shaders before the fragment shader */
-   HK_CHAIN_FRAG = 1 << 4, /* fragment shader, tests, attachments */
-};
-
 /* The images that the full-screen passes run as dispatches of a compute stream
  * (hk_fs2cs.c) may read in their shaders. Only images that can be an attachment
  * count: nothing else is compared with this. */
@@ -3101,7 +3090,7 @@ struct hk_cs {
     * compute dispatch may skip the flush, whatever
     * pending_xfer_requires_global_store allows. */
    bool pending_xfer_chain;
-   /* AGX3 CDM: the stages those chains have reached (enum hk_chain_stages).
+   /* AGX3 CDM: the stages those chains have reached (hk_sync_chain_dst()).
     * Only a barrier that starts from one of them continues a chain
     * (hk_dependency_chain_links()). */
    uint16_t pending_xfer_reaches;

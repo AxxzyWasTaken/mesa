@@ -172,22 +172,65 @@ enum hk_sync_kind {
     *
     * As a destination scope: that work without the other dispatches. A
     * destination that names compute work as well has HK_SYNC_COMPUTE instead of
-    * this class. DRAW_INDIRECT is the first stage of every dispatch and ray
-    * trace, so COPY -> ALL_GRAPHICS then COMPUTE_SHADER -> COPY orders the two
-    * copies: the second barrier takes this class's requirement over
-    * (indirect_chain()).
+    * this class. What later barriers chain with is HK_SYNC_CHAIN_COMPUTE.
     *
-    * Not covered:
-    *  - Direct dispatches and traces right after a barrier to ALL_GRAPHICS. A
-    *    second scope includes the logically later stages, so Vulkan orders
-    *    them too. Not waiting is a deliberate, pre-existing gap: it avoids
-    *    extra waits of compute work for renders at every such barrier.
-    *  - Chains across command buffers: hk_sync_chain_kinds() does not take
-    *    the class over. */
+    * Direct dispatches and traces right after a barrier to ALL_GRAPHICS do not
+    * wait for it. A second scope includes the logically later stages, so Vulkan
+    * orders them too. Not waiting is a deliberate, pre-existing gap: it avoids
+    * extra waits of compute work for renders at every such barrier. */
    HK_SYNC_GFX_INDIRECT = 1 << 12,
+
+   /* How far a dependency chain has got, for the stages that the classes above
+    * do not tell apart. Never a stream's kind, and no stream waits for a
+    * requirement on one: only a later dependency that starts there takes it
+    * over (hk_sync_chain_kinds()). In a requirement's first scope they say
+    * where in the pipeline its graphics stages end, next to HK_SYNC_GFX
+    * (hk_sync_first_scope()). */
+
+   /* Draw indirect, index and vertex input. */
+   HK_SYNC_CHAIN_INPUT = 1 << 13,
+   /* The shaders before the fragment shader. */
+   HK_SYNC_CHAIN_GEOM = 1 << 14,
+   /* The compute shader. ALL_GRAPHICS as a second scope reaches it through its
+    * DRAW_INDIRECT stage, which is the first one of every dispatch and ray
+    * trace: COPY -> ALL_GRAPHICS then COMPUTE_SHADER -> COPY orders the two
+    * copies. A second scope that names compute work as well has
+    * HK_SYNC_COMPUTE instead of this class. */
+   HK_SYNC_CHAIN_COMPUTE = 1 << 15,
+
+   /* These two are in first scopes only, and share their bits with classes that
+    * are never in one. No stream is of those kinds either, so in a first scope
+    * the bits name no work to wait for. */
+
+   /* On the render subqueue: HK_SYNC_CHAIN_COMPUTE for the vertex half of a
+    * render, which takes the chain only as far as the latest render that wrote
+    * memory (HK_SYNC_GFX_MEM). The others wrote attachments alone, and a vertex
+    * shader that reads those as images waits through HK_SYNC_GFX_IMG. */
+   HK_SYNC_CHAIN_COMPUTE_MEM = HK_SYNC_GFX_VTX_VB,
+
+   /* Compute work without the compute shader, which is builds and copies of
+    * acceleration structures and builds of micromaps. Each is a pipeline of
+    * one stage with nothing before it, so it continues what HK_SYNC_COMPUTE
+    * waits for and not HK_SYNC_CHAIN_COMPUTE (hk_sync_src_after_indirect()). */
+   HK_SYNC_CHAIN_BUILD = HK_SYNC_GFX_VTX_UBO,
 };
 
-#define HK_SYNC_NUM_KINDS 13
+#define HK_SYNC_NUM_KINDS 16
+
+/* The destination classes that only chains read. */
+#define HK_SYNC_CHAIN_CLASSES                                                  \
+   (HK_SYNC_CHAIN_INPUT | HK_SYNC_CHAIN_GEOM | HK_SYNC_CHAIN_COMPUTE)
+
+/* The graphics stages a first scope ends with. It takes in the ones before
+ * them, so it has their bits too. */
+#define HK_SYNC_CHAIN_GFX                                                      \
+   (HK_SYNC_CHAIN_INPUT | HK_SYNC_CHAIN_GEOM | HK_SYNC_GFX_FRAG)
+
+/* Everything in a first scope that only says what it chains with. The other
+ * bits are the kinds of work it waits for. */
+#define HK_SYNC_CHAIN_STAGES                                                   \
+   (HK_SYNC_CHAIN_GFX | HK_SYNC_CHAIN_COMPUTE | HK_SYNC_CHAIN_COMPUTE_MEM |    \
+    HK_SYNC_CHAIN_BUILD)
 
 /* The graphics stages in the order of the pipeline, as coarse as a dependency
  * chain through them is tracked (hk_cs::pending_gfx_chain). A second scope
@@ -251,18 +294,122 @@ hk_sync_full_kinds(uint16_t kinds)
              : kinds;
 }
 
+/* A first scope with the stages its chains continue from. Scopes that come from
+ * Vulkan stages name them (hk_sync_chain_src()); one that has only kinds may
+ * hold any stage of its work. Requirements are merged by OR, so every scope
+ * that names graphics or compute work has to say this. */
+static inline uint16_t
+hk_sync_first_scope(uint16_t src_kinds)
+{
+   if (src_kinds & HK_SYNC_CHAIN_STAGES)
+      return src_kinds;
+   return src_kinds | (src_kinds & HK_SYNC_GFX ? HK_SYNC_CHAIN_GFX : 0) |
+          (src_kinds & HK_SYNC_COMPUTE ? HK_SYNC_CHAIN_COMPUTE : 0);
+}
+
+/* A second scope with the classes that carry its chains, in the same way: from
+ * hk_sync_chain_dst(), or everything its kinds may stand for. */
+static inline uint16_t
+hk_sync_second_scope(uint16_t dst_kinds)
+{
+   const uint16_t pre_raster = HK_SYNC_GFX | HK_SYNC_GFX_IMG |
+                               HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_VB |
+                               HK_SYNC_GFX_VTX_UBO;
+   if (dst_kinds & HK_SYNC_CHAIN_CLASSES)
+      return dst_kinds;
+   if (dst_kinds & pre_raster)
+      dst_kinds |= HK_SYNC_CHAIN_INPUT | HK_SYNC_CHAIN_GEOM;
+   if (dst_kinds & HK_SYNC_GFX_INDIRECT)
+      dst_kinds |= HK_SYNC_CHAIN_COMPUTE;
+   return dst_kinds;
+}
+
+/* A first scope whose compute work is not the compute shader
+ * (HK_SYNC_CHAIN_BUILD). */
+static inline uint16_t
+hk_sync_build_scope(uint16_t scope)
+{
+   return scope & HK_SYNC_CHAIN_COMPUTE
+             ? (scope & ~HK_SYNC_CHAIN_COMPUTE) | HK_SYNC_CHAIN_BUILD
+             : scope;
+}
+
 /* The classes whose carried requirements a dependency on the kinds in prior
  * takes over. What earlier command buffers made work of those kinds wait for
  * comes before this dependency's first scope, so it comes before its second
  * scope too, whether or not such work was recorded in between: COPY ->
  * FRAGMENT at the end of one command buffer and FRAGMENT -> COPY at the start
  * of the next order the two copies. barrier_source_dependencies_from_req()
- * does the same within a command buffer. Timestamps and query resets are in
- * no pipeline barrier's scope and start no chain. */
+ * does the same within a command buffer.
+ *
+ * A graphics stage takes over only what it or an earlier stage waits for: COPY
+ * -> VERTEX_SHADER then INDEX_INPUT -> COPY form no chain. Every graphics
+ * dependency reaches the fragment stages, so a scope that holds them reads the
+ * classes of graphics work, which image barriers may have narrowed, and not
+ * the chain classes. Timestamps and query resets are in no pipeline barrier's
+ * scope and start no chain. HK_SYNC_CHAIN_COMPUTE_MEM takes over a part of the
+ * compute classes only, so it is not in the result
+ * (hk_sync_chain_kinds_any()). */
 static inline uint16_t
 hk_sync_chain_kinds(uint16_t prior)
 {
-   return hk_sync_full_kinds(prior & ~(HK_SYNC_STAMP | HK_SYNC_QRESET));
+   const uint16_t scope = hk_sync_first_scope(prior);
+   uint16_t kinds = scope & HK_SYNC_XFER;
+   if (scope & HK_SYNC_GFX_FRAG)
+      kinds |= hk_sync_full_kinds(HK_SYNC_GFX);
+   else if (scope & HK_SYNC_CHAIN_GEOM)
+      kinds |= HK_SYNC_CHAIN_GEOM;
+   else if (scope & HK_SYNC_CHAIN_INPUT)
+      kinds |= HK_SYNC_CHAIN_INPUT;
+   if (scope & (HK_SYNC_CHAIN_COMPUTE | HK_SYNC_CHAIN_BUILD))
+      kinds |= HK_SYNC_COMPUTE;
+   if (scope & HK_SYNC_CHAIN_COMPUTE)
+      kinds |= HK_SYNC_CHAIN_COMPUTE;
+   return kinds;
+}
+
+/* The same with the classes it takes over in part. */
+static inline uint16_t
+hk_sync_chain_kinds_any(uint16_t prior)
+{
+   return hk_sync_chain_kinds(prior) |
+          (prior & HK_SYNC_CHAIN_COMPUTE_MEM
+              ? HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE
+              : 0);
+}
+
+/* What the vertex half of a render takes of a dependency on the render
+ * subqueue: the renders that wrote memory. HK_SYNC_GFX_MEM is every one of
+ * them, transfer renders and the compute work of this subqueue included, so
+ * where it stands for HK_SYNC_GFX no chain can add another. Naming the compute
+ * work as well would chain to whole renders. */
+static inline uint16_t
+hk_sync_vertex_prior(uint16_t prior)
+{
+   if (prior & HK_SYNC_GFX) {
+      prior = (prior & ~(HK_SYNC_GFX | HK_SYNC_COMPUTE | HK_SYNC_CHAIN_GFX)) |
+              HK_SYNC_GFX_MEM;
+      if (prior & HK_SYNC_XFER)
+         prior = (prior & ~HK_SYNC_XFER) | HK_SYNC_XFER_MEM;
+   }
+   const uint16_t compute = HK_SYNC_CHAIN_COMPUTE | HK_SYNC_CHAIN_BUILD;
+   if (prior & compute)
+      prior = (prior & ~compute) | HK_SYNC_CHAIN_COMPUTE_MEM;
+   return prior;
+}
+
+/* A dependency's first scope with what else a wait for it covers: every
+ * HK_SYNC_XFER_MEM render also carries HK_SYNC_GFX_MEM,
+ * HK_SYNC_CHAIN_COMPUTE_MEM is at most either of the two that imply it, and
+ * HK_SYNC_CHAIN_BUILD is a part of HK_SYNC_CHAIN_COMPUTE. */
+static inline uint16_t
+hk_sync_prior_cover(uint16_t prior)
+{
+   if (prior & HK_SYNC_GFX_MEM)
+      prior |= HK_SYNC_XFER_MEM | HK_SYNC_CHAIN_COMPUTE_MEM;
+   if (prior & HK_SYNC_CHAIN_COMPUTE)
+      prior |= HK_SYNC_CHAIN_COMPUTE_MEM | HK_SYNC_CHAIN_BUILD;
+   return prior;
 }
 
 /* Subqueue index: 0 render (VDM), 1 compute (CDM). */
@@ -1377,8 +1524,8 @@ uint16_t hk_sync_kinds_dst(VkPipelineStageFlags2 stages);
 
 /* Whether a first scope with these stages includes DRAW_INDIRECT as the stage
  * that dispatches and ray tracing start with, and so continues a chain through
- * HK_SYNC_GFX_INDIRECT. Graphics stages do not count: a first scope that names
- * them takes over what graphics work waits for (hk_sync_full_kinds()). */
+ * HK_SYNC_CHAIN_COMPUTE. Graphics stages do not count: a first scope that names
+ * them takes over what graphics work waits for (hk_sync_chain_kinds()). */
 bool hk_sync_src_after_indirect(VkPipelineStageFlags2 stages);
 
 /* Adds the scopes of one image barrier to src and dst, as
@@ -1420,9 +1567,14 @@ void brl_sync_image_barrier_kinds(const VkImageMemoryBarrier2 *barrier,
  * transition of a render pass (render_pass: the common runtime's
  * runtime_rp_barrier) is ordered by the subpass dependencies, which arrive as
  * the dependency's memory barriers while the image barrier names no source
- * stage; their scopes are added too. Returns whether the first scope added
- * continues a chain through HK_SYNC_GFX_INDIRECT
- * (hk_sync_src_after_indirect()). */
+ * stage; their scopes are added too.
+ *
+ * dst also gets the chain classes (hk_sync_chain_classes()). It may be the
+ * union of several barriers, and hk_sync_second_scope() only completes a scope
+ * that names none of them.
+ *
+ * Returns whether the first scope added continues a chain through
+ * HK_SYNC_CHAIN_COMPUTE (hk_sync_src_after_indirect()). */
 bool brl_sync_transition_kinds(const VkDependencyInfo *info,
                                const VkImageMemoryBarrier2 *barrier,
                                bool image_class, bool acquire, bool render_pass,
@@ -1438,6 +1590,26 @@ void brl_sync_transition_end(struct hk_cmd_buffer *cmd, uint16_t dst_kinds);
  * HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG instead of HK_SYNC_GFX. */
 void hk_sync_dependency_kinds(const VkDependencyInfo *info, bool image_class,
                               uint16_t *src, uint16_t *dst);
+
+/* The stages a dependency chain can continue from in a first scope, and those
+ * it reaches in a second one: HK_SYNC_CHAIN_INPUT, HK_SYNC_CHAIN_GEOM and
+ * HK_SYNC_GFX_FRAG for the graphics stages in the order they run,
+ * HK_SYNC_CHAIN_COMPUTE and HK_SYNC_XFER. A first scope takes in the stages
+ * before the ones it names and a second scope the stages after them. Two
+ * barriers form a chain if hk_sync_chain_dst() of the first and
+ * hk_sync_chain_src() of the second have a stage in common. Builds of
+ * acceleration structures count as the compute shader here. */
+uint16_t hk_sync_chain_src(VkPipelineStageFlags2 stages);
+uint16_t hk_sync_chain_dst(VkPipelineStageFlags2 stages);
+
+/* The chain classes a second scope raises besides its kinds
+ * (hk_sync_kinds_dst()). HK_SYNC_COMPUTE stands for HK_SYNC_CHAIN_COMPUTE. */
+uint16_t hk_sync_chain_classes(VkPipelineStageFlags2 stages);
+
+/* Add the chains of all barriers of a dependency to the scopes that
+ * hk_sync_dependency_kinds() returned, for hk_sync_barrier(). */
+void hk_sync_dependency_chains(const VkDependencyInfo *info, uint16_t *src,
+                               uint16_t *dst);
 
 /* Whether a dependency performs a device-to-host memory domain operation: a
  * barrier names a host access, or MEMORY_READ or MEMORY_WRITE with the host
@@ -1479,14 +1651,17 @@ struct hk_cs *hk_sync_host_flush(struct hk_cmd_buffer *cmd,
 uint16_t hk_sync_take_host_flush(struct hk_cmd_buffer *cmd);
 
 /* Record an execution dependency: all earlier streams of the source kinds
- * complete before any later stream of the destination kinds starts. */
+ * complete before any later stream of the destination kinds starts. Kinds
+ * without the stages of hk_sync_chain_src() and hk_sync_chain_dst() chain as
+ * any stage of that work. */
 void hk_sync_barrier(struct hk_cmd_buffer *cmd, uint16_t src_kinds,
                      uint16_t dst_kinds);
 
 /* The same for the union of an application dependency's scopes
- * (hk_sync_dependency_kinds()), with the chains through HK_SYNC_GFX_INDIRECT
- * that its barriers continue. hk_sync_pipeline_barrier_info() records each
- * barrier's scopes instead of their union. */
+ * (hk_sync_dependency_kinds(), hk_sync_dependency_chains()). Only the second
+ * scopes of barriers that continue a chain through HK_SYNC_CHAIN_COMPUTE take
+ * it over. hk_sync_pipeline_barrier_info() records each barrier's scopes
+ * instead of their union. */
 void hk_sync_dependency_barrier(struct hk_cmd_buffer *cmd,
                                 const VkDependencyInfo *info, bool image_class);
 void hk_sync_note_buffer_bind(struct hk_device *dev,
@@ -1878,7 +2053,8 @@ uint16_t hk_sync_queue_carried(const struct hk_sync_queue *q, unsigned sq);
 /* What the barriers of command buffers merged into one command make each
  * destination class wait for on each subqueue. */
 struct hk_sync_tails {
-   /* The kinds the barriers name, and those they chain to. */
+   /* The kinds the barriers name, and those they chain to, with the stages that
+    * chains to work before the run continue from (HK_SYNC_CHAIN_STAGES). */
    uint16_t kinds[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    /* Those that a barrier only chains to, in an earlier member. */
    uint16_t chained[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];

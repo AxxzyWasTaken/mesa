@@ -1307,6 +1307,12 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_dispatch_precomp', '-Wl,--wrap=hk_g17p_meta_fill_addr',
       '-Wl,--wrap=hk_pool_upload'])
+  hk_sparse_guard_device_test = executable('hk_sparse_guard_device_test',
+    files('tests/test-hk-sparse-guard-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args])
   hk_upload_chain_device_test = executable('hk_upload_chain_device_test',
     files('tests/test-hk-upload-chain-device.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2906,6 +2912,36 @@ if with_tests
   hk_vulkan_dead_ray_query = executable(
     'hk-vulkan-dead-ray-query',
     files('tests/hk_vulkan_dead_ray_query.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_geometry_ray_query_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tesc_query' : ['-S', 'tesc', '-DTESC=1', '-DQUERY=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
+    'tese_query' : ['-S', 'tese', '-DTESE=1', '-DQUERY=1'],
+    'geom_query' : ['-S', 'geom', '-DGEOM=1', '-DQUERY=1'],
+    'geom_tess_query' : ['-S', 'geom', '-DGEOM=1', '-DQUERY=1',
+                         '-DTESSELLATED=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_geometry_ray_query_spv += custom_target(
+      'hk_vulkan_geometry_ray_query_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_geometry_ray_query.glsl',
+      output : 'hk_vulkan_geometry_ray_query_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_geometry_ray_query = executable(
+    'hk-vulkan-geometry-ray-query',
+    files('tests/hk_vulkan_geometry_ray_query.c'),
+    hk_vulkan_geometry_ray_query_spv,
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],

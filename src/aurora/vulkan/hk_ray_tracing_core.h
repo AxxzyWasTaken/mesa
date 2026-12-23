@@ -146,6 +146,26 @@ void hk_rt_write_group_handle(void *dst,
                               struct hk_ray_tracing_group_handle handle);
 
 /*
+ * Consecutive group handles that select the same shader.  A device numbers the
+ * groups of a pipeline in order, so the hit groups that share a shader are
+ * often one range, and a dispatch need not compare each of their handles.
+ */
+struct hk_rt_handle_range {
+   uint32_t first, last;
+   /* What the handles select. The caller defines the meaning. */
+   uint32_t target;
+};
+
+/*
+ * Turn `count` entries of one handle each (`first` and `target` are set) into
+ * sorted, disjoint ranges that select the same target for the same handle, and
+ * return how many there are.  Handles between two ranges select nothing.  Of
+ * entries with the same handle, the first one counts.
+ */
+uint32_t hk_rt_merge_handle_ranges(struct hk_rt_handle_range *ranges,
+                                   uint32_t count);
+
+/*
  * Per-stage scratch requirements of a compiled pipeline, in bytes.  Each is the
  * maximum over every stage of that kind that the megakernel inlined.
  */
@@ -184,11 +204,10 @@ uint32_t hk_rt_pipeline_stack_size(const struct hk_rt_stack_sizes *sizes,
                                    bool callables_nest);
 
 /*
- * A continuation call record: resume pc, caller stack pointer, caller payload
- * offset, padding, caller shader record pointer, caller vertex position
- * address. It sits between the caller's frame and the callee's.
+ * A continuation call record: resume pc, caller stack pointer, caller vertex
+ * position address. It sits between the caller's frame and the callee's.
  */
-#define HK_RT_RETURN_RECORD_SIZE 32
+#define HK_RT_RETURN_RECORD_SIZE 16
 
 /*
  * Scratch a continuation-mode pipeline reserves above its own frame, for

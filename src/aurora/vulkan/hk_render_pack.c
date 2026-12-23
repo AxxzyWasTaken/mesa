@@ -1709,6 +1709,14 @@ render_pack_chain(
       if (copies->cut && (copies->cut->sync.kind & HK_SYNC_GFX_MEM))
          chain.cut = copies->cut;
    }
+   if (req->prior & HK_SYNC_CHAIN_COMPUTE_MEM) {
+      u_foreach_bit(k, HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE) {
+         const struct hk_sync_dep *compute = &left[k][sq];
+         chain.prior |= hk_sync_vertex_prior(compute->prior);
+         if (compute->cut && (compute->cut->sync.kind & HK_SYNC_GFX_MEM))
+            chain.cut = compute->cut;
+      }
+   }
    return chain;
 }
 

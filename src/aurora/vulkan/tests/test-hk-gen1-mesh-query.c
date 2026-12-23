@@ -7,7 +7,9 @@
  * queries draws through its compute variant. Checks the query lowering, what
  * the driver compiles, and the launch of a mesh kernel whose grid the GPU
  * wrote, also when the shader stores to an image or reads a task payload.
- * test-hk-gen1-mesh-query-draw.c records whole draws.
+ * test-hk-gen1-mesh-query-draw.c records whole draws. Tessellation and geometry
+ * kernels get such a grid from an indirect draw; their launch is checked here
+ * too.
  */
 
 #include "hk_cmd_buffer.h"
@@ -461,12 +463,11 @@ check_compile(void)
    }
 }
 
-/* A mesh kernel always launches over the grid libagx_mesh_conservative_prep
- * wrote, with the workgroup of the API shader. */
+/* A launch over a grid that the driver wrote on the GPU. */
 static void
-record_launch(struct fake_device *f, struct hk_shader *s)
+record_launch(struct fake_device *f, struct hk_shader *s,
+              struct agx_workgroup local)
 {
-   const uint16_t *local = s->b.info.workgroup_size;
    struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
    uint8_t *cs_buf = calloc(1, 0x4000);
    uint8_t *ioto_buf = calloc(1, 0x2000);
@@ -490,18 +491,53 @@ record_launch(struct fake_device *f, struct hk_shader *s)
    query_uploads = 0;
    hk_dispatch_g17p_native(cmd, &cs, s,
                            agx_grid_indirect_local(UINT64_C(0x5a90000000)),
-                           agx_workgroup(local[0], local[1], local[2]));
+                           local);
    CHECK(cmd->vk.record_result == VK_SUCCESS);
    CHECK((uint8_t *)cs.current > cs_buf);
    CHECK(query_uploads == 1 && cs.gen1_native_rq);
    CHECK(!cs.gen1_native_rq_compact);
-   for (unsigned i = 0; i < 3; ++i)
-      CHECK(query_local[i] == local[i]);
+   CHECK(query_local[0] == local.x && query_local[1] == local.y &&
+         query_local[2] == local.z);
 
    util_dynarray_fini(&cmd->large_bos);
    free(ioto_buf);
    free(cs_buf);
    free(cmd);
+}
+
+/* A mesh kernel always launches over the grid libagx_mesh_conservative_prep
+ * wrote, with the workgroup of the API shader. */
+static void
+record_mesh_launch(struct fake_device *f, struct hk_shader *s)
+{
+   const uint16_t *local = s->b.info.workgroup_size;
+   record_launch(f, s, agx_workgroup(local[0], local[1], local[2]));
+}
+
+/* In an indirect draw the grid of Poly's kernels comes from
+ * libagx_tess_setup_indirect or libagx_gs_setup_indirect, and behind the
+ * tessellator it always does. These shaders declare no workgroup: the query
+ * context gets that of the launch. */
+static void
+record_poly_launches(struct fake_device *f, struct hk_shader *s)
+{
+   static const struct {
+      mesa_shader_stage stage, binary;
+      unsigned threads;
+   } kernels[] = {
+      {MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_CTRL, 3},
+      {MESA_SHADER_TESS_EVAL, MESA_SHADER_COMPUTE, 64},
+      {MESA_SHADER_GEOMETRY, MESA_SHADER_GEOMETRY, 64},
+   };
+
+   memset(s->b.info.workgroup_size, 0, sizeof(s->b.info.workgroup_size));
+   for (unsigned i = 0; i < ARRAY_SIZE(kernels); ++i) {
+      s->info.stage = kernels[i].stage;
+      s->b.info.stage = kernels[i].binary;
+      s->info.tess.tcs_output_patch_size =
+         kernels[i].stage == MESA_SHADER_TESS_CTRL ? kernels[i].threads : 0;
+      record_launch(f, s, agx_workgroup(kernels[i].threads, 1, 1));
+   }
 }
 
 static void
@@ -536,7 +572,8 @@ check_launch(void)
       s->b.info.agx3_staging_known = true;
       s->b.info.agx3_staging_halfs = 12;
       s->b.info.uses_ray_traversal = true;
-      record_launch(f, s);
+      record_mesh_launch(f, s);
+      record_poly_launches(f, s);
 
       hk_g17p_linked_compute_cache_finish(&linked);
       free(s);
@@ -565,7 +602,7 @@ check_storage_image(void)
          struct hk_shader *sw = hk_sw_mesh_variant(api);
          CHECK(sw->compiled && sw->info.writes_images);
          CHECK(sw->b.info.uses_ray_traversal);
-         record_launch(f, sw);
+         record_mesh_launch(f, sw);
          hk_api_shader_destroy(&f->dev.vk, &api->vk, &f->dev.vk.alloc);
       }
 
@@ -596,7 +633,7 @@ check_payload(void)
          sw[i] = hk_sw_mesh_variant(api[i]);
          CHECK(sw[i]->compiled && sw[i]->b.info.uses_ray_traversal);
          CHECK(sw[i]->code_ptr && sw[i]->code_size);
-         record_launch(f, sw[i]);
+         record_mesh_launch(f, sw[i]);
       }
       CHECK(sw[0]->code_size == sw[1]->code_size &&
             !memcmp(sw[0]->code_ptr, sw[1]->code_ptr, sw[0]->code_size));

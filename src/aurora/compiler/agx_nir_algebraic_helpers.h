@@ -269,3 +269,15 @@ agx_iadd_disjoint_masks_nested(const nir_alu_instr *instr)
    }
    return false;
 }
+
+/* The constant source fits in 16 bits, zero-extended. */
+static inline bool
+agx_is_u16(UNUSED const nir_search_state *state, const nir_alu_instr *instr,
+           unsigned src, unsigned num_components, const uint8_t *swizzle)
+{
+   for (unsigned i = 0; i < num_components; ++i) {
+      if (nir_src_comp_as_uint(instr->src[src].src, swizzle[i]) > UINT16_MAX)
+         return false;
+   }
+   return true;
+}

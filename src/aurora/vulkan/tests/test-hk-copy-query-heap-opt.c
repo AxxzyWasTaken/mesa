@@ -24,6 +24,11 @@
 static void
 test_copy_update_opt(void)
 {
+   /* A compressed image is worth a tile pass from 4 MiB of backing store. */
+   assert(!hk_tile_copy_worth_pass(0));
+   assert(!hk_tile_copy_worth_pass(HK_TILE_COPY_MIN_BYTES - 1));
+   assert(hk_tile_copy_worth_pass(HK_TILE_COPY_MIN_BYTES));
+
    /* Small update coalescing window: 4..64 B, 4-byte aligned. */
    assert(!hk_update_buffer_use_imm_writes(0, 0));
    assert(hk_update_buffer_use_imm_writes(0, 4));

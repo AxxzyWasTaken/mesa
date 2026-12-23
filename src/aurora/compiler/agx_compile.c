@@ -8732,6 +8732,32 @@ agx_agx3_bitop_immediate_ok(const agx_context *ctx, const agx_instr *I)
           !reg.neg && agx_channels(reg) == 1 && reg.size == I->dest[0].size;
 }
 
+/* The long AGX3B FCMPSEL endpoint has an absolute bit on each f32 register
+ * comparand, for every ordered relation (agx3_alu_fcmp_select()). The other
+ * comparand may be a register, a uniform or a minifloat. */
+static bool
+agx3b_fcmpsel_encodes_abs(const struct agx_device_key *dev, const agx_instr *I)
+{
+   if (dev->encoding != AGX_ISA_ENCODING_AGX3B)
+      return false;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      const agx_index src = I->src[s];
+      const bool reg = src.type == AGX_INDEX_NORMAL;
+
+      if (src.neg || src.memory || (src.abs && !reg))
+         return false;
+      if (src.type == AGX_INDEX_IMMEDIATE ? src.value > UINT8_MAX
+                                          : src.size != AGX_SIZE_32 ||
+                                               agx_channels(src) != 1)
+         return false;
+      if (!reg && I->src[1 - s].type != AGX_INDEX_NORMAL)
+         return false;
+   }
+
+   return true;
+}
+
 /* Whether AGX3C's native 16-bit float select (agx3_alu_fcmp_select16_gpu1)
  * encodes this 16-bit FCMPSEL directly with its 8-bit integer select
  * immediate(s) intact, avoiding mov_imm materialization.
@@ -10185,7 +10211,8 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * constants and compares highp values against abs(highp), selecting two
        * independent highp registers. Normalize those comparator-only shapes
        * to the general four-register f32 select. This avoids extending a
-       * modifier or mixed-width field beyond the endpoints witnessed for it. */
+       * modifier or mixed-width field beyond the endpoints witnessed for it.
+       * AGX3B compares absolute f32 values in place. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
           I->dest[0].size == AGX_SIZE_32 && !I->saturate &&
@@ -10204,7 +10231,8 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
            (I->src[3].size == AGX_SIZE_32 && !I->src[3].abs &&
             !I->src[3].neg)) &&
           (I->src[2].type != AGX_INDEX_IMMEDIATE ||
-           I->src[3].type != AGX_INDEX_IMMEDIATE)) {
+           I->src[3].type != AGX_INDEX_IMMEDIATE) &&
+          !agx3b_fcmpsel_encodes_abs(&ctx->key->dev, I)) {
          for (unsigned s = 0; s < 2; ++s) {
             if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
                float value = agx_minifloat_decode(I->src[s].value);
@@ -15656,6 +15684,11 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
     * into u2u32(unpack_32_2x16_split_y) (the pass also matches that form). */
    NIR_PASS(late_progress, nir, agx_nir_fold_extract16_bfe);
    NIR_PASS(late_progress, nir, agx_nir_lower_algebraic_late);
+   /* Fragment shaders rarely pack more than their pixel coordinates. That saves
+    * one instruction, but moves the registers of everything after it, and some
+    * large shaders then need more of them. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      NIR_PASS(late_progress, nir, agx_nir_cleanup_pack);
    /* AGX3B and AGX3C other than G18G narrow f32 to f16 toward zero in one
     * instruction (agx_device_key_native_f2f16_rtz()). Everything else steps
     * back from the round-to-nearest-even result. */
@@ -17041,6 +17074,16 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     */
    NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
 
+   /* Before reassociation splits the trees of conditions. */
+   bool finite_checks = false;
+   NIR_PASS(finite_checks, nir, agx_nir_opt_finite_checks);
+   if (finite_checks) {
+      pre_fuse_dirty = true;
+      NIR_PASS(_, nir, nir_opt_algebraic);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    /* Reassociate before forming preambles because it makes preambles more
     * effective. Clean up after. On AGX3, also order the loop-invariant terms of
     * a chain in a loop first, so accumulations of per-iteration constants
@@ -17055,6 +17098,22 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
           nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic |
                   (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
+
+   /* Reassociation has shared the products that several sums use. Not for
+    * positions, which must not differ between the shaders that compute them. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE && !graphics_kernel) {
+      bool factored_sums = false;
+      NIR_PASS(factored_sums, nir, agx_nir_opt_factor_sums);
+      NIR_PASS(factored_sums, nir, agx_nir_opt_conditional_sums);
+      if (factored_sums) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
 
    /* The scale has collected its constant factors now. */
    if (agx3_compute_math) {
@@ -25370,6 +25429,29 @@ agx3_nir_lower_scratch_words(nir_shader *nir)
    return progress;
 }
 
+bool
+agx_nir_lower_indexed_temps(nir_shader *nir, bool scratch_words)
+{
+   bool progress = false;
+
+   /* Lower large arrays to scratch and small arrays to csel */
+   NIR_PASS(progress, nir, nir_lower_vars_to_scratch,
+            AGX_SCRATCH_ARRAY_THRESHOLD_B, glsl_get_natural_size_align_bytes,
+            glsl_get_word_size_align_bytes);
+
+   /* The native stack protocol is grounded for 32-bit words and single
+    * static halves only. Access scratch in whole words on AGX3: loads
+    * over-read within the private frame and narrow stores become the
+    * pass's read-modify-write of the containing word
+    * (subgroups.ballot_broadcast.*.subgroupbroadcast_{f,i,u}16vec*,
+    * {i,u}8vec*). */
+   if (scratch_words)
+      progress |= agx3_nir_lower_scratch_words(nir);
+   NIR_PASS(progress, nir, nir_lower_indirect_derefs_to_if_else_trees,
+            nir_var_function_temp, ~0);
+   return progress;
+}
+
 static void
 agx_preserve_quad_control(nir_shader *nir)
 {
@@ -25516,21 +25598,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, agx_nir_opt_popcount_idiom);
 
-      /* Lower large arrays to scratch and small arrays to csel */
-      NIR_PASS(_, nir, nir_lower_vars_to_scratch, AGX_SCRATCH_ARRAY_THRESHOLD_B,
-               glsl_get_natural_size_align_bytes,
-               glsl_get_word_size_align_bytes);
-
-      /* The native stack protocol is grounded for 32-bit words and single
-       * static halves only. Access scratch in whole words on AGX3: loads
-       * over-read within the private frame and narrow stores become the
-       * pass's read-modify-write of the containing word
-       * (subgroups.ballot_broadcast.*.subgroupbroadcast_{f,i,u}16vec*,
-       * {i,u}8vec*). */
-      if (g17p)
-         agx3_nir_lower_scratch_words(nir);
-      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
-               nir_var_function_temp, ~0);
+      agx_nir_lower_indexed_temps(nir, g17p);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_lower_var_copies);
    }
@@ -30605,6 +30673,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const unsigned max_threads = agx_occupancy_for_register_count(0).max_threads;
 
    /* Gated NIR pressure-reduction trials on AGX3B:
+    * 0) agx_nir_opt_phi_loads: loads of a structure that a branch chooses,
+    *    sunk below the merge that would keep every field in registers.
     * 1) agx_nir_opt_sink_to_lca: zero-extra-instruction pure-ALU, uniform
     *    constant-load, and side-effect-safe explicit-LOD txf/txl sinking to
     *    the dominance LCA of uses (same or enclosing loop for ALU/constants;
@@ -30620,13 +30690,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * regressing occupancy or scoreboard bounds. When non-spilling, accept
     * only when occupancy strictly lifts (or when nr_gprs strictly drops at
     * <= instrs/native/loads/carriers/cf_drains) with zero spills/scratch. */
+   nir_shader *phi_loads_nir = NULL;
    nir_shader *lca_nir = NULL;
    nir_shader *hoist_nir = NULL;
    nir_shader *sink_loop_nir = NULL;
    if (agx3_main && impl->function->is_entrypoint) {
-      nir_shader **owned[3] = {&lca_nir, &hoist_nir, &sink_loop_nir};
+      nir_shader **owned[4] = {&phi_loads_nir, &lca_nir, &hoist_nir,
+                               &sink_loop_nir};
 
-      for (unsigned pi = 0; pi < 3; ++pi) {
+      for (unsigned pi = 0; pi < 4; ++pi) {
          const bool is_spilling =
             agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0;
          const unsigned cur_threads =
@@ -30658,11 +30730,14 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             continue;
 
          if (pi == 0) {
+            if (impl->num_blocks < 5 || !agx_nir_has_phi_load_candidate(nir))
+               continue;
+         } else if (pi == 1) {
             if (impl->num_blocks < 3 ||
                 (is_spilling && m5_fragment && !agx3b_main &&
                  agx_nir_has_loop(nir)))
                continue;
-         } else if (pi == 1) {
+         } else if (pi == 2) {
             if (!is_spilling && out->nr_gprs < 152)
                continue;
          } else {
@@ -30680,9 +30755,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
          bool changed = false;
          if (pi == 0) {
+            changed = agx_nir_opt_phi_loads(cand_nir);
+            if (changed)
+               nir_opt_dce(cand_nir);
+         } else if (pi == 1) {
             changed =
                agx_nir_opt_sink_to_lca_for_encoding(cand_nir, key->dev.encoding);
-         } else if (pi == 1) {
+         } else if (pi == 2) {
             changed = agx_nir_opt_hoist_fanin_alu(cand_nir);
          } else {
             changed = agx_nir_opt_sink_past_loops_ex(
@@ -30784,6 +30863,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                    info.shared_loads <= out->shared_loads);
                const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
                const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+               /* Waits count as native instructions. A program that is shorter
+                * even with them may add one per four instructions it saves. */
+               if (pi == 0 && agx3b_main && info.stats.native < out->stats.native) {
+                  carrier_slack =
+                     MAX2(carrier_slack,
+                          (out->stats.native - info.stats.native) / 4u);
+               }
                if (cand_clean && loads_ok &&
                    info.stats.cf_drains <= out->stats.cf_drains &&
                    info.stats.loop_cf_drains <= out->stats.loop_cf_drains) {
@@ -30792,7 +30878,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                       info.stats.native <= out->stats.native + native_slack &&
                       info.stats.carriers <= out->stats.carriers + carrier_slack) {
                      take = true;
-                  } else if (pi != 1 && info.nr_gprs < out->nr_gprs &&
+                  } else if (pi != 2 && info.nr_gprs < out->nr_gprs &&
                              info.stats.instrs <= out->stats.instrs &&
                              info.stats.native <= out->stats.native &&
                              info.stats.carriers <= out->stats.carriers) {
@@ -31979,6 +32065,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    ralloc_free(sink_loop_nir);
    ralloc_free(hoist_nir);
    ralloc_free(lca_nir);
+   ralloc_free(phi_loads_nir);
    out->fs_spill_ra_hoist_rescued = fs_spill_ra_hoist_rescued;
    return true;
 }

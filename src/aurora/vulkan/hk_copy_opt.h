@@ -39,6 +39,20 @@ hk_update_buffer_split_bulk_tail(uint64_t src, uint64_t dst, uint64_t size,
    return true;
 }
 
+/* Smallest losslessly compressed colour image (in bytes of backing store,
+ * metadata included) that vkCmdCopyImage copies with a tile pass rather than
+ * by moving the backing store. A raw copy costs memory bandwidth for every
+ * byte of the uncompressed size, twice. A tile pass only moves the compressed
+ * size, but costs a render of its own and ends the open compute stream, which
+ * a small image does not win back. */
+#define HK_TILE_COPY_MIN_BYTES (4ull << 20)
+
+static inline bool
+hk_tile_copy_worth_pass(uint64_t backing_size_B)
+{
+   return backing_size_B >= HK_TILE_COPY_MIN_BYTES;
+}
+
 /* Whether two consecutive VkBufferCopy2 regions are strictly contiguous in
  * both source and destination and can be merged into one wider copy without
  * overflowing 32-bit copy-kernel byte counts or 64-bit offsets. */
