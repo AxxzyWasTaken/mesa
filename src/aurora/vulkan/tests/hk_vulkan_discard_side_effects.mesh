@@ -14,6 +14,10 @@ layout(buffer_reference, std430) writeonly buffer Values {
    uint values[];
 };
 
+#ifdef PRIMITIVE_OUTPUT
+layout(location = 0) perprimitiveEXT out float shade[];
+#endif
+
 layout(push_constant) uniform Push {
    Values vertices, fragments;
 };
@@ -28,4 +32,7 @@ main()
          vec4(vec2(i & 1, i >> 1) * 4 - 1, 0.25, 1);
    }
    gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+#ifdef PRIMITIVE_OUTPUT
+   shade[0] = 0.2;
+#endif
 }

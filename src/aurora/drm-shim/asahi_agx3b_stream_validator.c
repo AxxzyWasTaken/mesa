@@ -1094,6 +1094,8 @@ validate_bind_tail(const struct asahi_g17p_stream_memory *memory,
    uint8_t primary_record[AGX_PPP_HAL200_PRIMARY_FACE_LENGTH];
    uint8_t secondary_record[AGX_PPP_HAL200_SECONDARY_FACE_LENGTH];
    uint8_t cull_record[AGX_PPP_HAL200_CULL_LENGTH];
+   uint8_t cull2_record[AGX_PPP_W_CLAMP_CULL2_CORE_LENGTH];
+   struct agx_ppp_w_clamp_cull2_fields cull2;
    if (!read_owned(memory, compact_address(decoded[2].context_offset),
                    output_record, sizeof(output_record)) ||
        !read_owned(memory, compact_address(decoded[3].context_offset),
@@ -1112,14 +1114,24 @@ validate_bind_tail(const struct asahi_g17p_stream_memory *memory,
    /* SECONDARY bit 21 is tag-write-disable. Rasterizer discard also sets it,
     * but a depth/stencil-only fragment pass legitimately disables colour tag
     * writes without discarding rasterization. CULL bit 17 says that the draw
-    * is discarded (what drops it is AGX_PPP_CULL2_RASTERIZER_DISCARD); when it
-    * is set the companion tag-write bit is required. */
+    * is discarded; when it is set the companion tag-write bit is required.
+    * Neither drops the draw, AGX_PPP_CULL2_RASTERIZER_DISCARD does. Without it
+    * a discarded draw still writes depth, and a draw that is not discarded
+    * vanishes with it. */
    const bool tag_write_disable =
       (load_le32(secondary_record + 4) & (UINT32_C(1) << 21)) != 0;
    const bool rasterizer_discard =
       (load_le32(cull_record + 4) & (UINT32_C(1) << 17)) != 0;
    if (rasterizer_discard && !tag_write_disable)
       return fail_at(address, "rasterizer discard leaves tag writes enabled");
+   if (!read_owned(memory, compact_address(decoded[6].context_offset),
+                   cull2_record, sizeof(cull2_record)) ||
+       !agx_ppp_w_clamp_cull2_core_unpack(AGX_CHIP_G17P, cull2_record,
+                                          sizeof(cull2_record), &cull2))
+      return fail_at(address, "invalid Cull 2 slot");
+   if (rasterizer_discard !=
+       !!(cull2.cull2_raw & AGX_PPP_CULL2_RASTERIZER_DISCARD))
+      return fail_at(address, "CULL and Cull 2 disagree on rasterizer discard");
 
    /* OUTPUT bits 19 and 20 are the paired viewport/layer UVS selector.  A
     * multiview stream is not complete merely because it exposes two image

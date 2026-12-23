@@ -1725,6 +1725,37 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # The same with the stream check, for A18 Pro and M4 Max. It refuses a draw
+  # whose Cull and Cull 2 words disagree on whether it is discarded, but cannot
+  # tell which draws should be. Left out:
+  # - mesh shaders, whose commands it does not know
+  # - draws with an indirect count, whose commands come from the GPU and stay
+  #   zero under drm-shim
+  # - the base M4 (g16g): the check reads its compute commands as those of an
+  #   A18 Pro and stops, most likely at a barrier that an A18 Pro does not have
+  foreach chip : ['g17p', 't6041']
+    test(
+      'hk-' + chip + '-discard-side-effects-stream',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_discard_side_effects,
+        '--shim',
+        '--stream',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+        'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Indexed vec4 UBO element-bounds lowering: compile and submit across
   # null, non-64-byte-aligned, nonzero-offset and 64 KiB UBO bindings.
   foreach chip : ['g14g', 'g17s']

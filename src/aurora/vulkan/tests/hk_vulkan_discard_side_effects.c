@@ -11,16 +11,26 @@
  * writes nothing, stores to a buffer or captures transform feedback, or a mesh
  * shader takes its place and stores to a buffer. The fragment shader is
  * absent, writes a colour, or also counts its invocations in a buffer, the
- * last one with and without blending. The draws either have one half of the
+ * last one with and without blending, and with a colour from the primitive's ID
+ * or from an output that the mesh shader writes for the primitive. The driver
+ * has to enable both next to the discard. The draws either have one half of the
  * target and one query each, or share the whole target and one query, so that
  * nothing but the discard changes between them. Without a mesh shader, each
  * pass also runs with the queries for pipeline statistics, generated
  * primitives and transform feedback.
  *
- * The no-op DRM shim draws nothing. With --shim the test only records and
- * submits the passes.
+ * Two more kinds of pass record the draws in another way. In one, each draw is
+ * recorded three times, first with nothing changed in between and then with
+ * the other front face, which the driver can answer with less than the whole
+ * state. In the other, each draw comes from vkCmdDrawIndirectCount with two
+ * records, of which the first is empty.
  *
- * Usage: hk-vulkan-discard-side-effects [--shim]
+ * The no-op DRM shim draws nothing. With --shim the test only records and
+ * submits the passes. Its stream check cannot read two kinds of draw: it does
+ * not know the commands of mesh shaders, and the GPU writes the commands of
+ * counted draws. --stream leaves both out.
+ *
+ * Usage: hk-vulkan-discard-side-effects [--shim [--stream]]
  * Exit status 0 = pass, 1 = fail, 77 = not supported on this device.
  */
 #include <stdbool.h>
@@ -50,10 +60,22 @@ enum vertex_writes { PLAIN, STORE, CAPTURE, MESH, NUM_VERTEX_WRITES };
 static const char *const vertex_name[] = {
    "nothing", "a buffer", "transform feedback", "a buffer in a mesh shader"};
 
-enum fragment { NONE, COLOR, COUNT, COUNT_AND_BLEND, NUM_FRAGMENT };
+enum fragment {
+   NONE,
+   COLOR,
+   COUNT,
+   COUNT_AND_BLEND,
+   COUNT_AND_PRIMITIVE,
+   NUM_FRAGMENT
+};
 static const char *const fragment_name[] = {
    "none", "writes a colour", "writes a colour and a buffer",
-   "blends a colour and writes a buffer"};
+   "blends a colour and writes a buffer",
+   "writes the primitive's colour and a buffer"};
+
+enum recorded { ONCE, REPEATED, COUNTED, NUM_RECORDED };
+static const char *const recorded_name[] = {"once", "three times",
+                                            "with an indirect count"};
 
 static const char *const discarded_name[] = {"", "draw 0", "draw 1",
                                              "both draws"};
@@ -82,6 +104,9 @@ struct result {
    uint8_t stencil[SIZE][SIZE];
    uint32_t values[2][3];
    uint32_t fragments[2];
+   /* Read by the GPU: the records and the count of a counted draw. */
+   uint32_t records[2][4];
+   uint32_t count;
 };
 
 struct push {
@@ -313,6 +338,7 @@ int
 main(int argc, char **argv)
 {
    const bool shim = argc > 1 && !strcmp(argv[1], "--shim");
+   const bool stream = argc > 2 && !strcmp(argv[2], "--stream");
    VkInstance instance;
    CHECK(vkCreateInstance(
       &(VkInstanceCreateInfo){
@@ -343,9 +369,13 @@ main(int argc, char **argv)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
       .pNext = &mesh,
    };
+   VkPhysicalDeviceVulkan12Features features12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = &xfb,
+   };
    VkPhysicalDeviceFeatures2 features = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-      .pNext = &xfb,
+      .pNext = &features12,
    };
    vkGetPhysicalDeviceFeatures2(pdev, &features);
    VkFormatProperties format;
@@ -354,10 +384,16 @@ main(int argc, char **argv)
    const bool generates = generated.primitivesGeneratedQuery &&
                           generated.primitivesGeneratedQueryWithRasterizerDiscard;
    const bool counts = features.features.pipelineStatisticsQuery;
+   /* A fragment shader can read the primitive's ID only with this feature. */
+   const bool primitive_id = features.features.geometryShader;
+   if (stream)
+      mesh.meshShader = false;
+   const bool counted = !stream && features12.drawIndirectCount &&
+                        features.features.multiDrawIndirect;
    printf("%s: transform feedback %u, mesh shader %u, pipeline statistics %u, "
-          "generated primitives %u\n",
+          "generated primitives %u, primitive ID %u, counted draws %u\n",
           props.deviceName, xfb.transformFeedback, mesh.meshShader, counts,
-          generates);
+          generates, primitive_id, counted);
    if (!features.features.vertexPipelineStoresAndAtomics ||
        !features.features.fragmentStoresAndAtomics ||
        !features.features.occlusionQueryPrecise ||
@@ -393,6 +429,7 @@ main(int argc, char **argv)
    const VkPhysicalDeviceVulkan12Features v12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = chain,
+      .drawIndirectCount = counted,
       .bufferDeviceAddress = true,
    };
    const VkPhysicalDeviceVulkan13Features v13 = {
@@ -418,6 +455,8 @@ main(int argc, char **argv)
          .ppEnabledExtensionNames = extensions,
          .pEnabledFeatures =
             &(VkPhysicalDeviceFeatures){
+               .geometryShader = primitive_id,
+               .multiDrawIndirect = counted,
                .occlusionQueryPrecise = true,
                .pipelineStatisticsQuery = counts,
                .vertexPipelineStoresAndAtomics = true,
@@ -432,6 +471,7 @@ main(int argc, char **argv)
    PROC(vkCmdBeginTransformFeedbackEXT);
    PROC(vkCmdEndTransformFeedbackEXT);
    PROC(vkCmdDrawMeshTasksEXT);
+   PROC(vkCmdDrawMeshTasksIndirectCountEXT);
 
    VkImageView color_view, zs_view;
    const VkImageAspectFlags zs_aspects =
@@ -449,13 +489,13 @@ main(int argc, char **argv)
       &(VkBufferCreateInfo){
          .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
          .size = sizeof(struct result),
-         .usage =
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-            (xfb.transformFeedback
-                ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT
-                : 0),
+         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                  VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                  (xfb.transformFeedback
+                      ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT
+                      : 0),
       },
       NULL, &buffer));
    VkMemoryRequirements req;
@@ -527,39 +567,61 @@ main(int argc, char **argv)
                                    mesh.meshShader ? MODULE(discard_mesh)
                                                    : VK_NULL_HANDLE};
    const VkShaderModule count = MODULE(discard_frag_store);
-   const VkShaderModule frags[] = {VK_NULL_HANDLE, MODULE(discard_frag), count,
-                                   count};
+   const VkShaderModule frags[] = {
+      VK_NULL_HANDLE, MODULE(discard_frag), count, count,
+      primitive_id ? MODULE(discard_frag_primitive_id) : VK_NULL_HANDLE};
+   const VkShaderModule mesh_primitive =
+      mesh.meshShader ? MODULE(discard_mesh_primitive) : VK_NULL_HANDLE;
+   const VkShaderModule frag_primitive =
+      mesh.meshShader ? MODULE(discard_frag_primitive_output) : VK_NULL_HANDLE;
    unsigned passes = 0, failures = 0;
 
    for (unsigned v = 0; v < NUM_VERTEX_WRITES * NUM_FRAGMENT; ++v) {
       const enum vertex_writes writes = v / NUM_FRAGMENT;
       const enum fragment fragment = v % NUM_FRAGMENT;
       if ((writes == CAPTURE && !xfb.transformFeedback) ||
-          (writes == MESH && !mesh.meshShader))
+          (writes == MESH && !mesh.meshShader) ||
+          (fragment == COUNT_AND_PRIMITIVE && writes != MESH && !primitive_id))
          continue;
 
-      const VkPipeline pipe = pipeline(layout, verts[writes], frags[fragment],
-                                       fragment == COUNT_AND_BLEND,
-                                       writes == MESH);
+      const bool output = fragment == COUNT_AND_PRIMITIVE && writes == MESH;
+      const VkPipeline pipe =
+         pipeline(layout, output ? mesh_primitive : verts[writes],
+                  output ? frag_primitive : frags[fragment],
+                  fragment == COUNT_AND_BLEND, writes == MESH);
 
-      for (unsigned variant = 0; variant < (writes == MESH ? 24 : 48);
-           ++variant) {
+      /* 24 passes for each way to record the draws, then 24 with the queries
+       * for statistics. */
+      for (unsigned variant = 0; variant < 24 * (NUM_RECORDED + 1); ++variant) {
+         const bool with_statistics = variant >= 24 * NUM_RECORDED;
+         const enum recorded recorded = with_statistics ? ONCE : variant / 24;
          const bool depth = variant & 1, stencil = variant & 2;
          /* The draws differ in nothing but the discard. */
          const bool shared = variant & 4;
          /* A bit for each draw. */
          const unsigned discarded = 1 + (variant >> 3) % 3;
-         const VkQueryPool counters[] = {
-            queries,
-            variant >= 24 ? statistics_queries : VK_NULL_HANDLE,
-            variant >= 24 ? generated_queries : VK_NULL_HANDLE,
-            variant >= 24 && writes == CAPTURE ? capture_queries
-                                               : VK_NULL_HANDLE,
-         };
-         if (variant >= 24 && !counts && !generates)
+         /* What is captured is as large as one draw. */
+         if ((with_statistics && (writes == MESH || (!counts && !generates))) ||
+             (recorded == REPEATED && writes == CAPTURE) ||
+             (recorded == COUNTED && !counted))
             continue;
 
+         const VkQueryPool counters[] = {
+            queries,
+            with_statistics ? statistics_queries : VK_NULL_HANDLE,
+            with_statistics ? generated_queries : VK_NULL_HANDLE,
+            with_statistics && writes == CAPTURE ? capture_queries
+                                                 : VK_NULL_HANDLE,
+         };
+
          memset(result, 0, sizeof(*result));
+         /* The first record draws nothing: no vertices, no mesh workgroups. */
+         const uint32_t record[] = {writes == MESH ? 1 : 3, 1, writes == MESH,
+                                    0};
+         memcpy(result->records[1], record, sizeof(record));
+         result->records[0][1] = 1;
+         result->records[0][2] = writes == MESH;
+         result->count = 2;
          CHECK(vkResetCommandBuffer(cmd, 0));
          CHECK(vkBeginCommandBuffer(
             cmd, &(VkCommandBufferBeginInfo){
@@ -618,9 +680,10 @@ main(int argc, char **argv)
          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
          vkCmdSetDepthTestEnable(cmd, depth);
          vkCmdSetStencilTestEnable(cmd, stencil);
-         vkCmdSetFrontFace(cmd, discarded == 2
-                                   ? VK_FRONT_FACE_CLOCKWISE
-                                   : VK_FRONT_FACE_COUNTER_CLOCKWISE);
+         const VkFrontFace faces[] = {VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                                      VK_FRONT_FACE_CLOCKWISE};
+         bool clockwise = discarded == 2;
+         vkCmdSetFrontFace(cmd, faces[clockwise]);
          for (unsigned draw = 0; draw < 2; ++draw) {
             const bool first = !shared || draw == 0;
             const bool last = !shared || draw == 1;
@@ -650,10 +713,25 @@ main(int argc, char **argv)
                }
             }
             vkCmdSetRasterizerDiscardEnable(cmd, (discarded >> draw) & 1);
-            if (writes == MESH)
-               vkCmdDrawMeshTasksEXT(cmd, 1, 1, 1);
-            else
-               vkCmdDraw(cmd, 3, 1, 0, 0);
+            const VkDeviceSize records = offsetof(struct result, records);
+            const VkDeviceSize count_offset = offsetof(struct result, count);
+            const uint32_t stride = sizeof(result->records[0]);
+            for (unsigned i = 0; i < (recorded == REPEATED ? 3 : 1); ++i) {
+               if (i == 2) {
+                  clockwise = !clockwise;
+                  vkCmdSetFrontFace(cmd, faces[clockwise]);
+               }
+               if (recorded == COUNTED && writes == MESH)
+                  vkCmdDrawMeshTasksIndirectCountEXT(
+                     cmd, buffer, records, buffer, count_offset, 2, stride);
+               else if (recorded == COUNTED)
+                  vkCmdDrawIndirectCount(cmd, buffer, records, buffer,
+                                         count_offset, 2, stride);
+               else if (writes == MESH)
+                  vkCmdDrawMeshTasksEXT(cmd, 1, 1, 1);
+               else
+                  vkCmdDraw(cmd, 3, 1, 0, 0);
+            }
             if (last) {
                if (writes == CAPTURE)
                   vkCmdEndTransformFeedbackEXT(cmd, 0, 0, NULL, NULL);
@@ -727,17 +805,23 @@ main(int argc, char **argv)
          for (unsigned half = 0; half < 2; ++half) {
             const bool drawn =
                shared ? discarded != 3 : !((discarded >> half) & 1);
-            /* 0.2 in each channel, once. */
+            /* The fragment shader runs for each time the draw is recorded. The
+             * depth test lets only the first one through. */
+            const unsigned times = recorded == REPEATED ? 3 : 1;
+            const unsigned passing = depth ? 1 : times;
+            /* 0.2 in each channel, which blending adds up. */
             const uint32_t want_color =
-               drawn && fragment != NONE ? 0x33333333 : 0;
+               drawn && fragment != NONE
+                  ? 0x33333333 * (fragment == COUNT_AND_BLEND ? passing : 1)
+                  : 0;
             const float want_depth = drawn && depth ? 0.25f : 1.0f;
             const uint8_t want_stencil = drawn && stencil;
             /* Both draws count in the first entry if they share it. */
-            const uint32_t want_samples =
-               shared ? (half ? 0 : drawn * SIZE * SIZE)
-                      : drawn * SIZE * SIZE / 2;
+            const uint32_t want_area = shared ? (half ? 0 : drawn * SIZE * SIZE)
+                                              : drawn * SIZE * SIZE / 2;
+            const uint32_t want_samples = want_area * passing;
             const uint32_t want_fragments =
-               fragment >= COUNT ? want_samples : 0;
+               fragment >= COUNT ? want_area * times : 0;
             const bool wrote =
                writes == CAPTURE || (writes != PLAIN && !(shared && half));
             /* The draws that this entry of the queries counts. */
@@ -746,7 +830,7 @@ main(int argc, char **argv)
                [VERTICES] = 3 * draws,
                [PRIMITIVES] = draws,
                [VERTEX_SHADERS] = 3 * draws,
-               [FRAGMENT_SHADERS] = fragment != NONE ? want_samples : 0,
+               [FRAGMENT_SHADERS] = fragment != NONE ? want_area : 0,
                [GENERATED] = draws,
                [CAPTURED] = draws,
                [CAPTURE_NEEDED] = draws,
@@ -789,11 +873,12 @@ main(int argc, char **argv)
          if (failed) {
             ++failures;
             printf("FAIL vertex shader writes %s, fragment shader: %s, depth "
-                   "test %u, stencil test %u, %s, statistics %u, %s "
-                   "discarded\n%s",
+                   "test %u, stencil test %u, %s, recorded %s, statistics %u, "
+                   "%s discarded\n%s",
                    vertex_name[writes], fragment_name[fragment], depth, stencil,
                    shared ? "same area and query" : "half the target each",
-                   variant >= 24, discarded_name[discarded], what);
+                   recorded_name[recorded], with_statistics,
+                   discarded_name[discarded], what);
          }
       }
       vkDestroyPipeline(dev, pipe, NULL);
