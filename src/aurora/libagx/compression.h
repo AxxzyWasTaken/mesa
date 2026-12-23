@@ -10,7 +10,8 @@ struct libagx_decompress_images {
    struct agx_texture_packed compressed;
    struct agx_pbe_packed uncompressed;
 };
-static_assert(sizeof(struct libagx_decompress_images) == 48);
+static_assert(sizeof(struct libagx_decompress_images) == 48,
+              "two 24-byte descriptors");
 
 enum libagx_agx3_decompress_pack {
    LIBAGX_AGX3_DECOMPRESS_R8 = 0,
