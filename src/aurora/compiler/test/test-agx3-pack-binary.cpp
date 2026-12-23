@@ -20389,7 +20389,7 @@ TEST_F(AGX3PackBinary, WritesWaitForAllInFlightImageLoads)
          for (unsigned i = 0; i < n; ++i)
             compute_image_load(b, 48 + 2 * i, 4 * i);
 
-         const uint16_t wait = BITFIELD_MASK(n);
+         const uint16_t wait = (uint16_t)BITFIELD_MASK(n);
          const agx_index data = agx_register(80, AGX_SIZE_32);
          uint8_t want[AGX3_MEM_MAX_LENGTH > AGX3_ATOMIC_MAX_LENGTH
                          ? AGX3_MEM_MAX_LENGTH
