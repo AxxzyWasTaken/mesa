@@ -5001,7 +5001,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const bool rq_compact =
          !internal_graphics && s->info.agx3b_gen1_rq_compact;
       const uint64_t scs_layout =
-         hk_gen1_ray_query_scs_layout_for(dev, !rq_compact);
+         hk_gen1_ray_query_scs_layout_for(!rq_compact);
       struct hk_gen1_rt_indirect_contract contract;
       if (agx_is_indirect(grid) && internal_graphics &&
           s->info.stage == MESA_SHADER_TESS_EVAL) {
@@ -5033,8 +5033,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * workgroup, and address SCS slots by resident warp/lane: nothing
           * depends on the grid. The shared indirect grid helper launches
           * them, including its variant for sparse argument buffers. */
-         valid = (!rq_compact || dev->gen1_rq_compact_state != NULL) &&
-            grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
+         valid = grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid)) {
          struct agx_precompiled_shader *setup = NULL;
@@ -5044,9 +5043,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * GPU selected (INDIRECT_GLOBAL, hk_trace_rays_select_and_dispatch()).
           * Admit only RT's 32x1x1 profile and the validated Gen1 resident
           * window under an explicit diagnostic. */
-         valid = (!rq_compact || dev->gen1_rq_compact_state != NULL) &&
-            (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL ||
-             grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL) &&
+         valid = (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL ||
+                  grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL) &&
             local_size.x == 32 && local_size.y == 1 && local_size.z == 1 &&
             cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0 &&
             cmd->state.cs.descriptors.root.cs.grid_helper_sparse_map_addr == 0 &&

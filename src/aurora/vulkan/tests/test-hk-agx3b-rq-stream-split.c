@@ -312,7 +312,7 @@ test_agx3b_rq_indirect_contract(void)
 
    struct hk_gen1_rt_indirect_contract compact = {0};
    const uint64_t compact_layout =
-      hk_gen1_ray_query_scs_layout_for(&f->dev, false);
+      hk_gen1_ray_query_scs_layout_for(false);
    assert(compact_layout == HK_GEN1_RT_COMPACT_LAYOUT);
    assert(hk_gen1_rt_indirect_contract_init(compact_layout, &compact));
    assert(compact.cliques == 96);
@@ -323,7 +323,7 @@ test_agx3b_rq_indirect_contract(void)
 
    struct hk_gen1_rt_indirect_contract candidate = {0};
    const uint64_t candidate_layout =
-      hk_gen1_ray_query_scs_layout_for(&f->dev, true);
+      hk_gen1_ray_query_scs_layout_for(true);
    assert(candidate_layout == HK_GEN1_RT_CANDIDATE_LAYOUT);
    assert(hk_gen1_rt_indirect_contract_init(candidate_layout, &candidate));
    assert(candidate.cliques == 96);
@@ -525,9 +525,8 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
    f->dev.gen1_native_rq = false;
    const struct agx_gen1_ray_query_layout no_native =
       hk_gen1_ray_query_layout(&f->dev, cs, 0);
-   assert(!no_native.instance_traversal);
-   assert(!no_native.candidates);
-   assert(no_native.status_uniform == 128);
+   assert(no_native.candidates);
+   assert(no_native.launch_header == 0x210000);
 
    ralloc_free(vs);
    ralloc_free(fs);

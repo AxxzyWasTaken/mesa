@@ -800,7 +800,7 @@ hk_gen1_render_ray_query_stages(struct hk_device *dev, const struct hk_cs *cs,
       if (!(stage ? cs->gen1_native_fragment_rq : cs->gen1_native_vertex_rq))
          continue;
       struct drm_asahi_render_ray_query_stage *rt = &rq[stage];
-      rt->scs_layout = hk_gen1_ray_query_scs_layout(dev);
+      rt->scs_layout = hk_gen1_ray_query_scs_layout();
       rt->intersection_pool = dev->gen1_rq_ift->va->addr;
       rt->intersection_pool_bytes = 0x4000;
       rt->intersection_first = 1;
@@ -2552,8 +2552,8 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
     * in the serialized driver callback. Host-only synchronization does not
     * need a kernel scheduling context. */
    const uint64_t layouts[2] = {
-      (render_rq & HK_RENDER_RQ_VERTEX) ? hk_gen1_ray_query_scs_layout(dev) : 0,
-      (render_rq & HK_RENDER_RQ_FRAGMENT) ? hk_gen1_ray_query_scs_layout(dev) : 0};
+      (render_rq & HK_RENDER_RQ_VERTEX) ? hk_gen1_ray_query_scs_layout() : 0,
+      (render_rq & HK_RENDER_RQ_FRAGMENT) ? hk_gen1_ray_query_scs_layout() : 0};
    bool async_submit = false;
    const uint32_t id = agx_create_async_command_queue_with_render_scs(
       &dev->dev, (enum drm_asahi_priority)(queue->drm.virt_ring_idx - 1),
@@ -8349,7 +8349,7 @@ check_ts_aliases:
             if (cs->gen1_native_rq && dev->gen1_native_rq) {
                header.size=sizeof(cmd);
                cmd.scs_layout = hk_gen1_ray_query_scs_layout_for(
-                  dev, !cs->gen1_native_rq_compact);
+                  !cs->gen1_native_rq_compact);
                cmd.intersection_pool=dev->gen1_rq_ift->va->addr;
                cmd.intersection_pool_bytes=0x4000;
                cmd.intersection_first=1;cmd.intersection_count=112;

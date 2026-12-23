@@ -4232,7 +4232,7 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    uint64_t (*rows)[3] = (uint64_t (*)[3])dev->gen1_rq_maps;
    if (!body || !dev->gen1_rq_maps || !dev->gen1_rq_user_image ||
        !agx3_rt_gen1_runtime_code_map(rows) ||
-       !agx3_rt_gen1_runtime_user_image(hk_gen1_ray_query_scs_layout(dev),
+       !agx3_rt_gen1_runtime_user_image(hk_gen1_ray_query_scs_layout(),
                                         dev->gen1_rq_user_image, 0x60000))
       goto fail;
    agx3_rt_gen1_runtime_uniforms(dev->gen1_rq_uniforms);
@@ -4446,7 +4446,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       for (unsigned p = 0; p < 2; ++p) {
          struct agx_scs_layout_gen2 scs;
          ASSERTED bool valid = agx_scs_layout_gen1_init(
-            hk_gen1_ray_query_scs_layout_for(dev, want_candidates[p]), &scs);
+            hk_gen1_ray_query_scs_layout_for(want_candidates[p]), &scs);
          assert(valid);
          const uint64_t size = MAX2(UINT64_C(0x60000),
                                    ALIGN_POT((uint64_t)scs.end[12], 0x4000));
@@ -5601,16 +5601,14 @@ hk_WriteAccelerationStructuresPropertiesKHR(
 }
 
 uint64_t
-hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates)
+hk_gen1_ray_query_scs_layout_for(bool candidates)
 {
-   if (candidates && dev->gen1_native_rq)
-      return UINT64_C(0x0130000060010070);
-   return dev->gen1_native_rq ? UINT64_C(0x0058000060010070) :
-                                UINT64_C(0x0028000060000070);
+   return candidates ? UINT64_C(0x0130000060010070) :
+                       UINT64_C(0x0058000060010070);
 }
 
 uint64_t
-hk_gen1_ray_query_scs_layout(const struct hk_device *dev)
+hk_gen1_ray_query_scs_layout(void)
 {
-   return hk_gen1_ray_query_scs_layout_for(dev, dev->gen1_native_rq);
+   return hk_gen1_ray_query_scs_layout_for(true);
 }

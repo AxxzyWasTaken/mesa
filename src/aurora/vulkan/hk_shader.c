@@ -12766,15 +12766,14 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
       agx_chip_gen1_rt(dev->dev.chip) &&
       nir->info.stage == MESA_SHADER_COMPUTE &&
       agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
-   const bool candidates = dev->gen1_native_rq && !compact;
+   const bool candidates = !compact;
    return (struct agx_gen1_ray_query_layout){
       .payload_uniform = candidates ? 118 : 124,
       .bvh_uniform = 96,
-      .status_uniform = candidates ? 128 :
-                        dev->gen1_native_rq ? 130 : 128,
-      .instance_traversal = dev->gen1_native_rq,
+      .status_uniform = candidates ? 128 : 130,
+      .instance_traversal = true,
       .candidates = candidates,
-      .as_table_first = dev->gen1_native_rq ? HK_GEN1_AS_TABLE_AS_SLOTS : 1,
+      .as_table_first = HK_GEN1_AS_TABLE_AS_SLOTS,
       .launch_header = candidates ? 0x210000 : 0x110000,
       .context_uniform = 160,
       .as_table_uniform = 164,

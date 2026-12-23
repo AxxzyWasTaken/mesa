@@ -22,7 +22,6 @@ static uint32_t allocation_sizes[16];
 static unsigned allocation_count, retained_count;
 static uint32_t last_size, last_alignment;
 static bool fail_alloc;
-static bool fail_first_alloc_only;
 static uint64_t override_alloc_gpu;
 
 #define CANARY_BYTES 64u
@@ -38,15 +37,11 @@ hk_pool_alloc_from_slow(struct hk_cmd_buffer *cmd, struct hk_uploader *uploader,
    last_alignment = alignment;
    if (fail_alloc)
       return (struct agx_ptr){0};
-   if (fail_first_alloc_only) {
-      fail_first_alloc_only = false;
-      return (struct agx_ptr){0};
-   }
 
    assert(allocation_count < ARRAY_SIZE(allocations));
    void *map = malloc((size_t)size + CANARY_BYTES);
    assert(map);
-   /* Uninitialized pool memory must never leak into the legacy image/tail. */
+   /* Uninitialized pool memory must never leak into the uniform block. */
    memset(map, 0xa5, size);
    memset((uint8_t *)map + size, CANARY_BYTE, CANARY_BYTES);
    allocations[allocation_count] = map;
@@ -73,18 +68,9 @@ hk_cmd_buffer_retain_bo(struct hk_cmd_buffer *cmd, struct agx_bo *bo)
 }
 
 uint64_t
-hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates)
+hk_gen1_ray_query_scs_layout_for(bool candidates)
 {
-   if (!candidates && packed == UINT64_C(0x0130000060010070) &&
-       dev->gen1_native_rq)
-      return UINT64_C(0x0058000060010070);
-   return packed;
-}
-
-uint64_t
-hk_gen1_ray_query_scs_layout(const struct hk_device *dev)
-{
-   return hk_gen1_ray_query_scs_layout_for(dev, dev->gen1_native_rq);
+   return candidates ? packed : UINT64_C(0x0058000060010070);
 }
 
 uint64_t
@@ -157,7 +143,7 @@ check_null_guards(void)
       return 1;
    }
    if (hk_gen1_query_state(cmd, &scs) != 0) {
-      fprintf(stderr, "FAIL: hk_gen1_query_state accepted NULL user_image\n");
+      fprintf(stderr, "FAIL: hk_gen1_query_state accepted missing state BO\n");
       return 1;
    }
 
@@ -200,35 +186,6 @@ check_null_guards(void)
    free(cs);
    free(cmd);
    free(dev);
-   return 0;
-}
-
-static int
-check_size_truncation(void)
-{
-   struct hk_device *dev = calloc(1, sizeof(*dev));
-   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
-   assert(dev && cmd);
-   cmd->vk.base.device = &dev->vk;
-   dev->gen1_rq_user_image = calloc(1, 0x60000);
-   assert(dev->gen1_rq_user_image);
-
-   struct agx_scs_layout_gen2 scs = {0};
-   /* Aligning 0xffffc001u to 0x4000 produces 0x100000000ULL, which truncates
-    * to uint32_t 0 when passed into hk_pool_alloc(). */
-   scs.end[12] = 0xffffc001u;
-
-   reset_allocations();
-   const uint64_t gpu = hk_gen1_query_state(cmd, &scs);
-   const bool ok = (gpu == 0 && allocation_count == 0);
-   reset_allocations();
-   free(dev->gen1_rq_user_image);
-   free(cmd);
-   free(dev);
-   if (!ok) {
-      fprintf(stderr, "FAIL: overflowing SCS end[12] was not rejected\n");
-      return 1;
-   }
    return 0;
 }
 
@@ -295,37 +252,21 @@ check_context_underflow(void)
       .start_halfs = 1, .size_halfs = 2, .address = UINT64_C(0xabcd),
    };
 
-   /* Case 1: base path writes context[12..13], needs >= 14 words. */
+   /* Case 1: every upload writes context[20], needs >= 21 words. */
    uint32_t buf[32];
    for (unsigned i = 0; i < ARRAY_SIZE(buf); ++i)
       buf[i] = guard;
-   dev->gen1_native_rq = false;
    reset_allocations();
-   if (hk_gen1_upload_rq_uniforms(cmd, buf, 10, false, &range) ||
-       buf[12] != guard || buf[13] != guard || allocation_count != 0 ||
-       retained_count != 0) {
-      fprintf(stderr, "FAIL: short context (10 words) wrote OOB into context[12..13]\n");
-      reset_allocations();
-      free(cmd);
-      free(dev);
-      return 1;
-   }
-
-   /* Case 2: instances path writes context[20], needs >= 21 words. */
-   for (unsigned i = 0; i < ARRAY_SIZE(buf); ++i)
-      buf[i] = guard;
-   dev->gen1_native_rq = true;
-   reset_allocations();
-   if (hk_gen1_upload_rq_uniforms(cmd, buf, 16, false, &range) ||
+   if (hk_gen1_upload_rq_uniforms(cmd, buf, 20, false, &range) ||
        buf[20] != guard || allocation_count != 0 || retained_count != 0) {
-      fprintf(stderr, "FAIL: short context (16 words, instances) wrote OOB into context[20]\n");
+      fprintf(stderr, "FAIL: short context (20 words) wrote OOB into context[20]\n");
       reset_allocations();
       free(cmd);
       free(dev);
       return 1;
    }
 
-   /* Case 3: profile path writes context[26..27], needs >= 28 words. */
+   /* Case 2: profile path writes context[26..27], needs >= 28 words. */
    for (unsigned i = 0; i < ARRAY_SIZE(buf); ++i)
       buf[i] = guard;
    reset_allocations();
@@ -384,28 +325,22 @@ check_late_gfx_and_state_fail(void)
    /* Failed hk_gen1_query_state() must not still allocate the 512-byte uniform
     * block. */
    dev->gen1_rq_state = NULL;
-   dev->gen1_rq_user_image = calloc(1, 0x60000);
-   assert(dev->gen1_rq_user_image);
    uint32_t context[30] = {0};
    reset_allocations();
-   fail_first_alloc_only = true;
    const bool ok_u =
       hk_gen1_upload_rq_uniforms(cmd, context, ARRAY_SIZE(context), false, &range);
-   fail_first_alloc_only = false;
    if (ok_u || allocation_count != 0 || retained_count != 0 ||
        range.address != UINT64_C(0x9999)) {
       fprintf(stderr,
               "FAIL: failed query_state still allocated uniforms (allocs=%u)\n",
               allocation_count);
       reset_allocations();
-      free(dev->gen1_rq_user_image);
       free(cmd);
       free(dev);
       return 1;
    }
 
    reset_allocations();
-   free(dev->gen1_rq_user_image);
    free(cmd);
    free(dev);
    return 0;
@@ -419,7 +354,7 @@ check_va_wraparound(void)
    assert(dev && cmd);
    cmd->vk.base.device = &dev->vk;
 
-   struct agx_va va = {.addr = UINT64_MAX - UINT64_C(0x40000)};
+   struct agx_va va = {.addr = UINT64_MAX - UINT64_C(0x1000)};
    struct agx_bo bo = {.va = &va}, code = {0}, ift = {0};
    dev->gen1_rq_state = &bo;
    dev->gen1_rq_code = &code;
@@ -430,21 +365,7 @@ check_va_wraparound(void)
       .start_halfs = 1, .size_halfs = 2, .address = UINT64_C(0x7777),
    };
 
-   /* Case 1: state + 0x50000 wraps when !gen1_native_rq. */
-   dev->gen1_native_rq = false;
-   reset_allocations();
-   if (hk_gen1_upload_rq_uniforms(cmd, context, ARRAY_SIZE(context), false, &range) ||
-       range.address != UINT64_C(0x7777)) {
-      fprintf(stderr, "FAIL: state + 0x50000 VA wraparound was accepted\n");
-      reset_allocations();
-      free(cmd);
-      free(dev);
-      return 1;
-   }
-
-   /* Case 2: rebased uniform pointer state + (old - 0x20d0000000) wraps. */
-   dev->gen1_native_rq = true;
-   va.addr = UINT64_MAX - UINT64_C(0x1000);
+   /* Case 1: rebased uniform pointer state + (old - 0x20d0000000) wraps. */
    const uint64_t old = UINT64_C(0x20d0004000);
    memcpy(dev->gen1_rq_uniforms + 144, &old, sizeof(old));
    reset_allocations();
@@ -457,7 +378,7 @@ check_va_wraparound(void)
       return 1;
    }
 
-   /* Case 3: u.gpu + 352 wraps. */
+   /* Case 2: u.gpu + 352 wraps. */
    va.addr = UINT64_C(0x4567000000);
    override_alloc_gpu = UINT64_MAX - UINT64_C(200);
    reset_allocations();
@@ -484,8 +405,6 @@ main(int argc, char **argv)
    if (argc > 1) {
       if (!strcmp(argv[1], "--check-null-guards"))
          return check_null_guards();
-      if (!strcmp(argv[1], "--check-size-truncation"))
-         return check_size_truncation();
       if (!strcmp(argv[1], "--check-context-overflow"))
          return check_context_overflow();
       if (!strcmp(argv[1], "--check-context-underflow"))
@@ -504,37 +423,9 @@ main(int argc, char **argv)
    cmd->vk.base.device = &dev->vk;
    cmd->current_cs.gfx = cs;
    dev->gen1_native_rq = true;
-   dev->gen1_rq_user_image = malloc(0x60000);
-   assert(dev->gen1_rq_user_image);
-   for (unsigned i = 0; i < 0x60000; ++i)
-      dev->gen1_rq_user_image[i] = i * 7 + 3;
 
    struct agx_scs_layout_gen2 scs;
    assert(agx_scs_layout_gen1_init(packed, &scs));
-   const uint32_t size = ALIGN_POT(scs.end[12], 0x4000);
-   assert(size > 0x60000);
-
-   /* Diagnostics keep independent full images, with current parameters and
-    * zeroed padding even when the pool recycles dirty memory. */
-   const uint64_t first = hk_gen1_query_state(cmd, &scs);
-   assert(first && allocation_count == 1);
-   assert(last_size == size && last_alignment == 0x4000);
-   uint8_t parameters[48];
-   agx_scs_layout_gen1_parameters(&scs, parameters);
-   const uint8_t *image = allocations[0];
-   assert(!memcmp(image, dev->gen1_rq_user_image, 0x4000));
-   assert(!memcmp(image + 0x4000, parameters, sizeof(parameters)));
-   assert(!memcmp(image + 0x4030, dev->gen1_rq_user_image + 0x4030,
-                  0x60000 - 0x4030));
-   for (unsigned i = 0x60000; i < size; ++i)
-      assert(image[i] == 0);
-   assert(hk_gen1_query_state(cmd, &scs) != first);
-   assert(allocation_count == 2 && retained_count == 0);
-   reset_allocations();
-
-   fail_alloc = true;
-   assert(hk_gen1_query_state(cmd, &scs) == 0);
-   fail_alloc = false;
 
    /* Shared storage is addressed without allocating or mapping it. A second
     * command buffer sees the same immutable template. */
@@ -622,17 +513,13 @@ main(int argc, char **argv)
    assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
    assert(allocation_count == 0);
 
-   printf("legacy state bytes per upload: %u (393216 copied, %u zeroed)\n",
-          size, size - 0x60000);
    puts("shared fragment/vertex upload: 512 uniform bytes + 8 profile bytes");
    free(other);
-   free(dev->gen1_rq_user_image);
    free(cs);
    free(cmd);
    free(dev);
 
    assert(check_null_guards() == 0);
-   assert(check_size_truncation() == 0);
    assert(check_context_overflow() == 0);
    assert(check_context_underflow() == 0);
    assert(check_late_gfx_and_state_fail() == 0);
