@@ -2253,11 +2253,12 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
       return;
    }
 
-   struct agx_batch *batch = agx_get_batch(ctx);
-   if (unlikely(!batch))
+   /* Before getting the batch: waiting for the query can submit it. */
+   if (unlikely(!agx_render_condition_check(ctx)))
       return;
 
-   if (unlikely(!agx_render_condition_check(ctx)))
+   struct agx_batch *batch = agx_get_batch(ctx);
+   if (unlikely(!batch))
       return;
 
    unsigned fastclear = buffers & ~(batch->draw | batch->load);
@@ -2321,7 +2322,24 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    if (fastclear & PIPE_CLEAR_STENCIL)
       batch->clear_stencil = stencil;
 
-   /* Slow clears draw a fullscreen rectangle */
+   if (fastclear) {
+      if (ctx->time_elapsed)
+         agx_batch_add_timestamp_query(batch, ctx->time_elapsed);
+
+      agx_batch_record_barriers(batch);
+      if (batch->elided_load_mask) {
+         /* A clear in the same batch can enable PROCESS_EMPTY_TILES; restore
+          * any sub-rect elided colour reload before updating batch->clear so
+          * tiles outside elided_tile_box still reload prior contents. */
+         batch->load |= batch->elided_load_mask;
+         batch->elided_load_mask = 0;
+      }
+      batch->clear |= fastclear;
+      batch->resolve |= fastclear;
+   }
+
+   /* Slow clears draw a fullscreen rectangle. The draw can submit the batch, so
+    * the fast clears have to be complete, and batch can't be used after it. */
    if (slowclear) {
       agx_blitter_save(ctx, ctx->blitter, ASAHI_CLEAR);
       util_blitter_clear(
@@ -2330,24 +2348,6 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
          depth, stencil,
          util_framebuffer_get_num_samples(&ctx->framebuffer) > 1);
    }
-
-   if (fastclear) {
-      agx_batch_init_state(batch);
-      if (ctx->time_elapsed)
-         agx_batch_add_timestamp_query(batch, ctx->time_elapsed);
-   }
-
-   agx_batch_record_barriers(batch);
-   if (fastclear && batch->elided_load_mask) {
-      /* A clear in the same batch can enable PROCESS_EMPTY_TILES; restore any
-       * sub-rect elided colour reload before updating batch->clear so tiles
-       * outside elided_tile_box still reload prior contents. */
-      batch->load |= batch->elided_load_mask;
-      batch->elided_load_mask = 0;
-   }
-   batch->clear |= fastclear;
-   batch->resolve |= buffers;
-   assert((batch->draw & slowclear) == slowclear);
 }
 
 /* False without memory for the new layout: rsrc keeps its old one, the same
