@@ -4,11 +4,12 @@
  *
  * Host unit tests for hk_ray_tracing_core launch group decomposition and the
  * 2D 8x4 / 1D 32x1 invocation-id mapping shared with hk_ray_tracing_pipeline.c
- * and libagx/draws.cl across direct and indirect dispatch paths.
+ * and libagx/trace_rays.h across direct and indirect dispatch paths.
  */
 
 #undef NDEBUG
 #include "hk_ray_tracing_core.h"
+#include "aurora/libagx/trace_rays.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -19,43 +20,28 @@
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #endif
 
-/* Exact mirror of libagx_trace_rays_group_count() in src/aurora/libagx/draws.cl
- * used by libagx_trace_rays_indirect_setup, libagx_trace_rays_select_setup,
- * and libagx_trace_rays_select_launch. */
+/* The block must be the one that the grid helper of an indirect dispatch
+ * publishes for the same group counts (hk_build_g17p_grid_helper()): each
+ * count times the workgroup size, in 32 bits, and the size. A trace that is
+ * empty on an axis has no threads on it either way. */
 static void
-indirect_group_count(uint32_t width, uint32_t height, uint32_t depth,
-                     VkDispatchIndirectCommand *out)
+check_geometry(uint32_t w, uint32_t h, uint32_t d)
 {
-   if (height > 1u) {
-      out->x = (width >> 3u) + ((width & 7u) ? 1u : 0u);
-      out->y = (height >> 2u) + ((height & 3u) ? 1u : 0u);
-      out->z = depth;
-      return;
+   const uint32_t local[3] = {
+      HK_RT_WORKGROUP_SIZE_X,
+      HK_RT_WORKGROUP_SIZE_Y,
+      HK_RT_WORKGROUP_SIZE_Z,
+   };
+   uint32_t groups[3], geometry[6];
+   hk_rt_launch_group_count(w, h, d, groups);
+   libagx_trace_rays_write_geometry(geometry,
+                                    libagx_trace_rays_group_count(w, h), d);
+   for (unsigned i = 0; i < 3; ++i) {
+      assert(geometry[i] == groups[i] * local[i]);
+      assert(geometry[3 + i] == local[i]);
    }
-   out->x = (width >> 5u) + ((width & 31u) ? 1u : 0u);
-   out->y = height;
-   out->z = depth;
-}
-
-/* Host model of libagx_trace_rays_select_setup() for multi-kernel indirect
- * dispatch: only the kernel matching `selected_handle` receives the tiled
- * group count; every other kernel receives (0, 0, 0). */
-static void
-indirect_select_setup(uint32_t width, uint32_t height, uint32_t depth,
-                      const uint32_t *handles, uint32_t kernel_count,
-                      uint32_t selected_handle,
-                      VkDispatchIndirectCommand *out_groups)
-{
-   VkDispatchIndirectCommand groups;
-   indirect_group_count(width, height, depth, &groups);
-   for (uint32_t k = 0; k < kernel_count; ++k) {
-      const bool run = handles[k] == selected_handle;
-      out_groups[k] = (VkDispatchIndirectCommand){
-         .x = run ? groups.x : 0u,
-         .y = run ? groups.y : 0u,
-         .z = run ? groups.z : 0u,
-      };
-   }
+   if (!w || !h || !d)
+      assert(!geometry[0] || !geometry[1] || !geometry[2]);
 }
 
 static void
@@ -68,21 +54,21 @@ check_groups(uint32_t w, uint32_t h, uint32_t d,
    assert(out[1] == exp_y);
    assert(out[2] == exp_z);
 
-   /* Indirect single-kernel setup must produce the identical grid. */
-   VkDispatchIndirectCommand ind = {0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu};
-   indirect_group_count(w, h, d, &ind);
+   /* The indirect kernels must produce the identical grid. */
+   const uint2 ind = libagx_trace_rays_group_count(w, h);
    assert(ind.x == exp_x);
    assert(ind.y == exp_y);
-   assert(ind.z == exp_z);
 
    /* Multi-kernel indirect select setup must route the exact grid only to the
     * selected raygen kernel. */
    const uint32_t handles[3] = {11u, 22u, 33u};
    VkDispatchIndirectCommand sel[3];
-   indirect_select_setup(w, h, d, handles, 3, handles[1], sel);
+   libagx_trace_rays_write_groups(sel, handles, 3, handles[1], ind, d);
    assert(sel[0].x == 0 && sel[0].y == 0 && sel[0].z == 0);
    assert(sel[1].x == exp_x && sel[1].y == exp_y && sel[1].z == exp_z);
    assert(sel[2].x == 0 && sel[2].y == 0 && sel[2].z == 0);
+
+   check_geometry(w, h, d);
 }
 
 /* Verify that every (x, y, z) in [0, w) x [0, h) x [0, d) is visited exactly
@@ -95,9 +81,8 @@ check_bijection(uint32_t w, uint32_t h, uint32_t d)
    uint32_t groups[3];
    hk_rt_launch_group_count(w, h, d, groups);
 
-   VkDispatchIndirectCommand ind;
-   indirect_group_count(w, h, d, &ind);
-   assert(ind.x == groups[0] && ind.y == groups[1] && ind.z == groups[2]);
+   const uint2 ind = libagx_trace_rays_group_count(w, h);
+   assert(ind.x == groups[0] && ind.y == groups[1] && d == groups[2]);
 
    const size_t total = (size_t)w * (size_t)h * (size_t)d;
    const size_t launched = (size_t)groups[0] * (size_t)groups[1] *

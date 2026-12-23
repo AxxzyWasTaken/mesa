@@ -1314,9 +1314,7 @@ TEST(GemmMatch, G18GLowersAndTranscodesToAgx3dMatmad)
    agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
 
    struct agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 8;
    key.no_preamble = true;
    struct agx_shader_part out = {};
@@ -2914,9 +2912,7 @@ TEST(SharedByteOffsets, SinkEpilogueGatedToAgx3b)
    nir_shader *s_g18_cs = build_shader();
    agx_preprocess_nir_m5_chip(s_g18_cs, AGX_CHIP_G18G);
    struct agx_shader_key k_g18_cs = {};
-   k_g18_cs.dev.chip = AGX_CHIP_G18G;
-   k_g18_cs.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   k_g18_cs.dev.emit_agx3d = true;
+   agx_device_key_set_target(&k_g18_cs.dev, AGX_CHIP_G18G);
    k_g18_cs.reserved_preamble = 16;
    k_g18_cs.no_preamble = true;
    struct agx_shader_part out_g18_cs = {};
@@ -2987,9 +2983,7 @@ TEST(SharedByteOffsets, SinkEpilogueEnabledOnG18GFragment)
 
    agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
    struct agx_shader_key k = {};
-   k.dev.chip = AGX_CHIP_G18G;
-   k.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   k.dev.emit_agx3d = true;
+   agx_device_key_set_target(&k.dev, AGX_CHIP_G18G);
    k.reserved_preamble = 16;
    k.no_preamble = true;
    struct agx_shader_part out = {};

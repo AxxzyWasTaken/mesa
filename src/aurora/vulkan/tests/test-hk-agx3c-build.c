@@ -47,6 +47,9 @@ static const uint32_t plan_fused_spv[] = {
 static const uint32_t plan_fused_area_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_fused_area.spv.h"
 };
+static const uint32_t plan_fused_pairs_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_fused_pairs.spv.h"
+};
 static const uint32_t node_spv[] = {
 #include "bvh/hk_agx3c_legacy_leaf.spv.h"
 };
@@ -100,8 +103,9 @@ enum planner {
    PLAN,
    PLAN_PAIRS,
    PLAN_COLLAPSE,
-   PLAN_FUSED,
+   PLAN_FUSED, /* binary collapse, whatever the build's flags */
    PLAN_FUSED_AREA,
+   PLAN_FUSED_PAIRS,
    PLAN_COUNT,
 };
 
@@ -427,6 +431,8 @@ init(struct context *ctx)
       make_pipeline(ctx, plan_fused_spv, sizeof(plan_fused_spv));
    ctx->plan[PLAN_FUSED_AREA] =
       make_pipeline(ctx, plan_fused_area_spv, sizeof(plan_fused_area_spv));
+   ctx->plan[PLAN_FUSED_PAIRS] =
+      make_pipeline(ctx, plan_fused_pairs_spv, sizeof(plan_fused_pairs_spv));
    ctx->envelope = make_pipeline(ctx, envelope_spv, sizeof(envelope_spv));
    /* As hk_build_leaves_batched() specializes it, with groups of LEAF_GROUP. */
    const uint32_t values[] = {LEAF_GROUP, 0x50, 0, 0};
@@ -873,10 +879,22 @@ struct plan {
 };
 
 static bool
-plan_by_area(VkGeometryTypeKHR type, uint32_t flags)
+plan_by_area(enum planner planner, uint32_t flags)
 {
-   (void)type;
-   return HK_AGX3_PLAN_BY_AREA(flags, type);
+   return planner != PLAN_FUSED && HK_AGX3_PLAN_BY_AREA(flags);
+}
+
+static bool
+has_pairs(enum planner planner)
+{
+   return planner == PLAN_PAIRS || planner == PLAN_FUSED_PAIRS;
+}
+
+/* The planner of a small build without pairs. */
+static enum planner
+fused_planner(uint32_t flags)
+{
+   return plan_by_area(PLAN_FUSED_AREA, flags) ? PLAN_FUSED_AREA : PLAN_FUSED;
 }
 
 static void
@@ -907,14 +925,10 @@ submit(struct context *ctx)
 static void
 run(struct context *ctx, struct plan *p)
 {
-   const bool by_area = plan_by_area(p->args.geometry_type, p->flags);
-   const bool fused =
-      p->planner == PLAN_FUSED || p->planner == PLAN_FUSED_AREA;
+   const bool by_area = plan_by_area(p->planner, p->flags);
 
-   if (fused) {
-      VkPipeline pipe = by_area ? ctx->plan[PLAN_FUSED_AREA]
-                                : ctx->plan[PLAN_FUSED];
-      begin(ctx, pipe);
+   if (p->planner >= PLAN_FUSED) {
+      begin(ctx, ctx->plan[p->planner]);
       struct hk_agx3_plan_args push = p->args;
       push.phase = 0;
       vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -1021,7 +1035,7 @@ check_job(const struct tree *t, struct plan *p, uint32_t id, uint32_t j)
    const struct hk_agx3_leaf_job *job = &p->jobs[j];
    assert(job->child_count >= 1 && job->child_count <= 8);
    const bool leaf = is_cluster(t, id);
-   const bool by_area = plan_by_area(t->type, p->flags);
+   const bool by_area = plan_by_area(p->planner, p->flags);
    uint32_t child[8], count = 0;
    if (leaf) {
       count = model_records(t, id, child, 0);
@@ -1108,7 +1122,7 @@ check_plan(struct context *ctx, const struct tree *t, enum planner planner,
    assert(e->resource_id == 7 && e->geometry_type == t->type);
    assert(e->leaf_bound == t->leaves);
 
-   if (plan_by_area(t->type, flags) && t->bounds != BOUNDS_UNDEFINED) {
+   if (plan_by_area(planner, flags) && t->bounds != BOUNDS_UNDEFINED) {
       const double best = reference_cost(t);
       assert(fabs(p.cost - best) <= best * 1e-5 + 1e-6);
       if (t->bounds == BOUNDS_POINT) {
@@ -1145,16 +1159,19 @@ check_tree_ex(struct context *ctx, VkGeometryTypeKHR type, enum shape shape,
 {
    struct tree t;
    make_tree_ex(ctx, &t, type, shape, bounds, opacity, leaves, active);
+   const bool small = t.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
    const uint32_t flags[] = {0, UPDATE, FAST_BUILD, UPDATE | FAST_BUILD};
    for (unsigned f = 0; f < 4; ++f) {
       check_plan(ctx, &t, PLAN, flags[f]);
-      if (t.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES)
-         check_plan(ctx, &t, PLAN_FUSED, flags[f]);
+      if (small)
+         check_plan(ctx, &t, fused_planner(flags[f]), flags[f]);
    }
    /* Pairs compare the triangles' own flags. */
    if (type == TRIANGLES && opacity != HINT_WINS) {
       pair_records(&t, root_id(&t));
       check_plan(ctx, &t, PLAN_PAIRS, 0);
+      if (small)
+         check_plan(ctx, &t, PLAN_FUSED_PAIRS, 0);
    }
    free_tree(&t);
 }
@@ -2084,7 +2101,7 @@ encode_native_image(struct context *ctx, const struct tree *t,
       .counts = p.args.state,
       .leaf_bound = t->leaves,
    };
-   begin(ctx, planner == PLAN_PAIRS ? ctx->node_pairs : ctx->node);
+   begin(ctx, has_pairs(planner) ? ctx->node_pairs : ctx->node);
    vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                       sizeof(leaf_push), &leaf_push);
    vkCmdDispatch(ctx->cmd,
@@ -2120,22 +2137,24 @@ encode_native_image(struct context *ctx, const struct tree *t,
    return img;
 }
 
+/* Compare the image of a build, planned by area, with that of a plan which rays
+ * must take more nodes to traverse. */
 static void
 check_end_to_end_native(struct context *ctx, const char *label,
                         VkGeometryTypeKHR type, enum planner planner,
-                        uint32_t sah_flags, uint32_t count)
+                        uint32_t flags, enum planner base_planner,
+                        uint32_t base_flags, uint32_t count)
 {
    struct tree t;
    make_spatial_tree(ctx, &t, type, count);
-   if (planner == PLAN_PAIRS)
-      pair_records(&t, root_id(&t));
+   assert(plan_by_area(planner, flags));
 
    const size_t mark = ctx->used;
    uint32_t sah_jobs = 0, sah_end = 0, bin_jobs = 0, bin_end = 0;
    uint8_t *sah_img =
-      encode_native_image(ctx, &t, planner, sah_flags, &sah_jobs, &sah_end);
-   uint8_t *bin_img =
-      encode_native_image(ctx, &t, PLAN, UPDATE, &bin_jobs, &bin_end);
+      encode_native_image(ctx, &t, planner, flags, &sah_jobs, &sah_end);
+   uint8_t *bin_img = encode_native_image(ctx, &t, base_planner, base_flags,
+                                          &bin_jobs, &bin_end);
 
    /* Decode both native GPU BVH8 images, verify 7-bit quantized child bounds
     * tightly enclose every leaf and every primitive is reached exactly once. */
@@ -2159,12 +2178,23 @@ check_end_to_end_native(struct context *ctx, const char *label,
    for (uint32_t r = 0; r < RAYS; ++r) {
       float o[3], dst[3], d[3];
       const uint32_t target = hash(r * 17 + 3) % t.active;
+      const struct vk_ir_triangle_node *triangle =
+         (const struct vk_ir_triangle_node *)(t.ir_map + node_offset(&t, target));
+      float u1[3];
+      for (unsigned a = 0; a < 3; ++a)
+         u1[a] = (float)(hash(r * 11 + 3 + a) & 0xffffu) / 65535.0f;
       for (unsigned a = 0; a < 3; ++a) {
          const float u0 = (float)(hash(r * 11 + a) & 0xffffu) / 65535.0f;
-         const float u1 = (float)(hash(r * 11 + 3 + a) & 0xffffu) / 65535.0f;
          o[a] = rlo[a] + (rhi[a] - rlo[a]) * (u0 * 1.4f - 0.2f);
-         dst[a] = t.nodes[target].lo[a] +
-                  (t.nodes[target].hi[a] - t.nodes[target].lo[a]) * u1;
+         if (type == TRIANGLES) {
+            /* A point between a corner and one of the opposite edge. */
+            const float (*v)[3] = triangle->coords;
+            const float edge = v[1][a] + (v[2][a] - v[1][a]) * u1[0];
+            dst[a] = v[0][a] + (edge - v[0][a]) * u1[1];
+         } else {
+            dst[a] = t.nodes[target].lo[a] +
+                     (t.nodes[target].hi[a] - t.nodes[target].lo[a]) * u1[a];
+         }
          d[a] = dst[a] - o[a];
          if (fabsf(d[a]) < 1e-4f)
             d[a] = d[a] < 0.0f ? -1e-4f : 1e-4f;
@@ -2188,8 +2218,8 @@ check_end_to_end_native(struct context *ctx, const char *label,
    assert(hits > RAYS / 2);
    const double pct = 100.0 * ((double)sah_visits - (double)bin_visits) /
                       (double)bin_visits;
-   printf("  native GPU BVH8 %-20s: bin_jobs=%4u sah_jobs=%4u "
-          "bin_visits=%.2f sah_visits=%.2f (%+.2f%%) hits=%lu/%u\n",
+   printf("  native GPU BVH8 %-24s: base_jobs=%4u jobs=%4u "
+          "base_visits=%.2f visits=%.2f (%+.2f%%) hits=%lu/%u\n",
           label, bin_jobs, sah_jobs, (double)bin_visits / RAYS,
           (double)sah_visits / RAYS, pct, (unsigned long)hits, RAYS);
    assert(sah_visits < bin_visits);
@@ -3296,13 +3326,13 @@ main(void)
 
    /* Malformed tree rejection across all planner variants and both BLAS & TLAS. */
    check_failures(&ctx, TRIANGLES, PLAN_PAIRS, 0);
+   check_failures(&ctx, TRIANGLES, PLAN_FUSED_PAIRS, 0);
+   const uint32_t fail_flags[] = {0, UPDATE, FAST_BUILD, UPDATE | FAST_BUILD};
    for (unsigned g = 0; g < 2; ++g) {
       const VkGeometryTypeKHR type = g ? INSTANCES : TRIANGLES;
-      for (unsigned f = 0; f < 2; ++f) {
-         const enum planner planner = f ? PLAN_FUSED : PLAN;
-         check_failures(&ctx, type, planner, 0);
-         check_failures(&ctx, type, planner, UPDATE);
-         check_failures(&ctx, type, planner, FAST_BUILD);
+      for (unsigned f = 0; f < ARRAY_SIZE(fail_flags); ++f) {
+         check_failures(&ctx, type, PLAN, fail_flags[f]);
+         check_failures(&ctx, type, fused_planner(fail_flags[f]), fail_flags[f]);
       }
    }
 
@@ -3315,11 +3345,31 @@ main(void)
    check_envelope_range(&ctx, INSTANCES);
    if (ctx.can_encode) {
       check_root_bounds(&ctx);
-      check_end_to_end_native(&ctx, "TLAS 2k", INSTANCES, PLAN, 0, 2000);
-      check_end_to_end_native(&ctx, "BLAS 1k tris", TRIANGLES, PLAN, 0, 1024);
-      check_end_to_end_native(&ctx, "BLAS 1k pairs", TRIANGLES, PLAN_PAIRS,
-                              0, 1024);
-      check_end_to_end_native(&ctx, "BLAS 512 AABBs", AABBS, PLAN, 0, 512);
+      /* Plans by area against binary collapse. */
+      check_end_to_end_native(&ctx, "TLAS 2k", INSTANCES, PLAN, 0,
+                              PLAN, FAST_BUILD, 2000);
+      check_end_to_end_native(&ctx, "TLAS 2k, updates", INSTANCES, PLAN,
+                              UPDATE, PLAN, UPDATE | FAST_BUILD, 2000);
+      check_end_to_end_native(&ctx, "TLAS 384", INSTANCES, PLAN_FUSED_AREA, 0,
+                              PLAN_FUSED, FAST_BUILD, 384);
+      check_end_to_end_native(&ctx, "TLAS 384, updates", INSTANCES,
+                              PLAN_FUSED_AREA, UPDATE, PLAN_FUSED,
+                              UPDATE | FAST_BUILD, 384);
+      check_end_to_end_native(&ctx, "BLAS 1k tris", TRIANGLES, PLAN, 0,
+                              PLAN, FAST_BUILD, 1024);
+      check_end_to_end_native(&ctx, "BLAS 1k tris, updates", TRIANGLES, PLAN,
+                              UPDATE, PLAN, UPDATE | FAST_BUILD, 1024);
+      check_end_to_end_native(&ctx, "BLAS 384 tris, updates", TRIANGLES,
+                              PLAN_FUSED_AREA, UPDATE, PLAN_FUSED, UPDATE, 384);
+      check_end_to_end_native(&ctx, "BLAS 1k pairs", TRIANGLES, PLAN_PAIRS, 0,
+                              PLAN, FAST_BUILD, 1024);
+      check_end_to_end_native(&ctx, "BLAS 512 AABBs", AABBS, PLAN, 0,
+                              PLAN, FAST_BUILD, 512);
+      check_end_to_end_native(&ctx, "BLAS 512 AABBs, updates", AABBS, PLAN,
+                              UPDATE, PLAN, UPDATE | FAST_BUILD, 512);
+      /* Pairs against single triangles, both by area. */
+      check_end_to_end_native(&ctx, "BLAS 384 pairs", TRIANGLES,
+                              PLAN_FUSED_PAIRS, 0, PLAN_FUSED_AREA, 0, 384);
       for (enum leaf_pass pass = 0; pass < LEAF_PASS_COUNT; ++pass)
          check_instance_bounds(&ctx, pass);
       check_fused_morton(&ctx, leaf_morton_spv, sizeof(leaf_morton_spv));

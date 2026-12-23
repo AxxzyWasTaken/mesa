@@ -596,7 +596,7 @@ vk_rasterization_state_init(struct vk_rasterization_state *rs,
       .rasterization_order_amd = VK_RASTERIZATION_ORDER_STRICT_AMD,
       .provoking_vertex = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
       .line.mode = VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR,
-      .depth_clip_enable = IS_DYNAMIC(RS_DEPTH_CLAMP_ENABLE) ? VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP : VK_MESA_DEPTH_CLIP_ENABLE_FALSE,
+      .depth_clip_enable = VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP,
       .depth_bias.representation = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT,
       .depth_bias.exact = false,
    };
@@ -615,13 +615,13 @@ vk_rasterization_state_init(struct vk_rasterization_state *rs,
     *    VkPipelineRasterizationDepthClipStateCreateInfoEXT is not present,
     *    depth clipping is disabled when
     *    VkPipelineRasterizationStateCreateInfo::depthClampEnable is VK_TRUE.
+    *
+    * Do not resolve NOT_CLAMP here, even if depthClampEnable is static. Shader
+    * objects bound after this pipeline inherit its state, and without
+    * VK_EXT_depth_clip_enable the app can then only set depthClampEnable.
     */
-   if (!IS_DYNAMIC(RS_DEPTH_CLAMP_ENABLE)) {
+   if (!IS_DYNAMIC(RS_DEPTH_CLAMP_ENABLE))
       rs->depth_clamp_enable = rs_info->depthClampEnable;
-      rs->depth_clip_enable = rs_info->depthClampEnable ?
-                              VK_MESA_DEPTH_CLIP_ENABLE_FALSE :
-                              VK_MESA_DEPTH_CLIP_ENABLE_TRUE;
-   }
 
    rs->polygon_mode = rs_info->polygonMode;
 
@@ -2068,6 +2068,10 @@ vk_graphics_pipeline_state_copy(const struct vk_device *device,
 
 static const struct vk_dynamic_graphics_state vk_default_dynamic_graphics_state = {
    .rs = {
+      /* With shader objects, only VK_EXT_depth_clip_enable lets the app set
+       * this. Without it, depth is clipped unless it is clamped.
+       */
+      .depth_clip_enable = VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP,
       .line = {
          .width = 1.0f,
       },

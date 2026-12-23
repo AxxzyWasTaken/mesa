@@ -4,7 +4,6 @@
  * Copyright 2022-2023 Collabora Ltd. and Red Hat Inc.
  * SPDX-License-Identifier: MIT
  */
-#include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_buffer_view.h"
 #include "hk_frame_anatomy.h"
@@ -719,27 +718,19 @@ hk_finish_vm_status_mirror(struct hk_device *dev)
    dev->vm_status_mirror.word = NULL;
 }
 
-static VkResult
+VkResult
 hk_check_status(struct vk_device *device)
 {
    struct hk_device *dev = container_of(device, struct hk_device, vk);
    /* A geometry, tessellation or index pass needed more of the geometry heap
-    * than its slot holds (LIBAGX_IMM_WRITE_HEAP_RESET; the slot's word holds
-    * its size in MiB): the pass dropped draws or ran on unwritten parameters.
-    * The allocator's own message, if it printed one, comes first. Grow the
-    * slots so later recordings fit; if that cannot help, the device is lost
-    * (hk_device_grow_geometry_heap() says why on stderr: vk_device_set_lost()
-    * logs only to debug messengers in release builds). Checked first: running
-    * on unwritten parameters may also have failed the VM, but this is the
-    * cause; a VM that did fail is still reported below. */
+    * than its slot holds (LIBAGX_IMM_WRITE_HEAP_RESET), and left out or cut
+    * the draws without memory. Grow the slots so later recordings fit. This
+    * alone does not lose the device. */
    bool heap_overflow = false;
    for (unsigned s = 0; dev->rodata.heap_overflow && s < HK_HEAP_SLOTS; ++s)
       heap_overflow |= p_atomic_read(&dev->rodata.heap_overflow[s]) != 0;
-   if (heap_overflow) {
-      u_printf_with_ctx(dev->vk.debug_output, &dev->dev.printf);
-      if (!hk_device_grow_geometry_heap(dev))
-         return vk_device_set_lost(&dev->vk, "geometry heap overflow");
-   }
+   if (heap_overflow)
+      hk_device_grow_geometry_heap(dev);
    if (dev->vm_status_mirror.word) {
       /* Acquire: the kernel stored the error before signalling the fence
        * this thread has already observed through its syncobj wait. */
@@ -1499,6 +1490,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    /* XXX: error handling, and should this even go on the device? */
    agx_bg_eot_init(&dev->bg_eot, &dev->dev);
    if (!dev->bg_eot.ht) {
+      /* Its pool may already have a buffer. */
+      agx_bg_eot_cleanup(&dev->bg_eot);
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_rodata;
    }
@@ -1692,8 +1685,6 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 fail_null_fs:
    hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);
 fail_meta:
-   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
-      hk_gen1_rq_finish(dev);
    hk_device_finish_meta(dev);
 fail_accel_struct:
    hk_device_finish_accel_struct_state(dev);
@@ -1830,8 +1821,6 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    util_dynarray_fini(&dev->external_bos.list);
    u_rwlock_destroy(&dev->external_bos.lock);
 
-   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
-      hk_gen1_rq_finish(dev);
    hk_device_finish_meta(dev);
    hk_shader_binary_cache_finish(dev);
    hk_g17p_compute_program_cache_finish(dev);

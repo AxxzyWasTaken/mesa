@@ -59,7 +59,9 @@ static const char *const mode_names[] = {
 struct draw {
    enum mode mode;
 
-   /* In the pipeline. Ignored for a setting that is also set below. */
+   /* In the pipeline. A setting that is also set below is dynamic there, except
+    * for a static clamp in a pipeline before shader objects.
+    */
    enum setting static_clamp, static_clip;
 
    /* With vkCmdSetDepthClampEnableEXT() and vkCmdSetDepthClipEnableEXT(). */
@@ -260,7 +262,7 @@ create_pipeline(struct test *t, const struct draw *d)
 {
    VkDynamicState dynamic_states[2];
    uint32_t dynamic_count = 0;
-   if (d->clamp != UNSET)
+   if (d->clamp != UNSET && (d->mode == PIPELINE || d->static_clamp == UNSET))
       dynamic_states[dynamic_count++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
    if (d->clip != UNSET && d->mode == PIPELINE)
       dynamic_states[dynamic_count++] = VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT;
@@ -506,31 +508,47 @@ check(struct test *t, struct draw d)
 }
 
 static void
+check_shader_objects_with_clamp(struct test *t, enum mode mode,
+                                enum setting static_clamp, enum setting clamp)
+{
+   if (!t->has_clip) {
+      check(t, (struct draw) {
+         .mode = mode, .static_clamp = static_clamp, .clamp = clamp,
+      });
+      return;
+   }
+
+   /* The clip setting wins, whichever comes last. */
+   for (enum setting clip = OFF; clip <= ON; clip++) {
+      for (unsigned clamp_first = 0; clamp_first < 2; clamp_first++) {
+         check(t, (struct draw) {
+            .mode = mode, .static_clamp = static_clamp,
+            .clamp = clamp, .clip = clip, .clamp_first = clamp_first,
+         });
+      }
+   }
+}
+
+static void
 check_shader_objects(struct test *t)
 {
-   for (enum mode mode = SHADER_OBJECTS;
-        mode <= SHADER_OBJECTS_AFTER_PIPELINE; mode++) {
-      /* The app only sets what its features let it set. */
-      if (!t->has_clamp) {
-         check(t, (struct draw) { .mode = mode });
-         continue;
-      }
+   /* The app only sets what its features let it set. */
+   if (!t->has_clamp) {
+      check(t, (struct draw) { .mode = SHADER_OBJECTS });
+      check(t, (struct draw) { .mode = SHADER_OBJECTS_AFTER_PIPELINE });
+      return;
+   }
 
-      for (enum setting clamp = OFF; clamp <= ON; clamp++) {
-         if (!t->has_clip) {
-            check(t, (struct draw) { .mode = mode, .clamp = clamp });
-            continue;
-         }
+   for (enum setting clamp = OFF; clamp <= ON; clamp++) {
+      check_shader_objects_with_clamp(t, SHADER_OBJECTS, UNSET, clamp);
 
-         /* The clip setting wins, whichever comes last. */
-         for (enum setting clip = OFF; clip <= ON; clip++) {
-            for (unsigned clamp_first = 0; clamp_first < 2; clamp_first++) {
-               check(t, (struct draw) {
-                  .mode = mode, .clamp = clamp, .clip = clip,
-                  .clamp_first = clamp_first,
-               });
-            }
-         }
+      /* The clamp of the pipeline is dynamic, off or on. None of them may
+       * leave a clip setting behind.
+       */
+      for (enum setting static_clamp = UNSET; static_clamp <= ON;
+           static_clamp++) {
+         check_shader_objects_with_clamp(t, SHADER_OBJECTS_AFTER_PIPELINE,
+                                         static_clamp, clamp);
       }
    }
 }

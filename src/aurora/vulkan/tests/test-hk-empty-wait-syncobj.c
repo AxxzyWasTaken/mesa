@@ -599,7 +599,7 @@ test_pending_empty_wait_and_coexistence_with_own_wait(void)
    fixture_init(&f, AGX_CHIP_G17P,
                 DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                    DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
-   f.dev.gen1_native_fragment_rq = true;
+   f.dev.gen1_native_rq = true;
 
    struct vk_drm_syncobj ext;
    init_timeline_sync(&ext, 200);

@@ -24,7 +24,6 @@ protected:
       layout.payload_uniform = 118;
       layout.bvh_uniform = 96;
       layout.status_uniform = 128;
-      layout.instance_traversal = true;
       layout.candidates = true;
       layout.launch_header = 0x210000;
       return layout;

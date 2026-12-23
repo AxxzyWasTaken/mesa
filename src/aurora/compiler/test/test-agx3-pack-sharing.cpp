@@ -167,7 +167,8 @@ class program {
    {
       mem_ctx = ralloc_context(NULL);
       key.dev.encoding = target.encoding;
-      key.dev.emit_agx3d = target.emit_agx3d;
+      if (target.emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       out.uses_ray_traversal = target.ray_traversal;
 
       agx_builder *start = agx_test_builder(mem_ctx);

@@ -58,44 +58,6 @@ extern "C" {
 #define AGX_IOTO_G17P_EOT_RESOURCE_SPEC            UINT64_C(0)
 #define AGX_IOTO_G17P_BG_RESOURCE_SPEC             UINT64_C(0x0007800000000040)
 
-/*
- * Compose the bounded direct-profile no-PIXREL program form recovered from
- * Apple's AGX3 state-load encoder:
- *
- *    validated scheduled body
- *    SETPROFILECTL
- *    LoadShader state tail (SPECLM is omitted for tail type 1)
- *    exactly one terminal preshader suffix
- *
- * The body may contain only non-control records whose target-specific byte
- * boundaries can be decoded exactly; ambiguous encodings are rejected.
- * State-tail, profile, branch/call/return and pixel-protocol records are
- * rejected.  Program-kind and PIXREL modes are intentionally not exposed by
- * this bounded API.
- *
- * program_va is the address consumed separately by the AGX3 CDM/VDM pipeline
- * pointer and must therefore be a 48-bit, 64-byte-aligned GPU virtual address.
- * It is validation metadata and is not embedded in the program bytes.
- *
- * The operation is transactional: output and *written are unchanged on every
- * failure.  body may be NULL only when body_size is zero and may overlap
- * output on success.  preshader code may also overlap output.
- */
-
-bool agx_ioto_program_compose_no_pixrel(
-   enum agx_chip chip, uint64_t program_va, const void *body, size_t body_size,
-   const struct agx_ioto_state_tail *tail,
-   const struct agx_ioto_profile_control *profile,
-   const struct agx_ioto_preshader_desc *preshader, void *output,
-   size_t capacity, size_t *written);
-
-/* Convenience form whose sole terminal suffix is little-endian 0x0000000e. */
-bool agx_ioto_straight_line_program_compose(
-   enum agx_chip chip, uint64_t program_va, const void *body, size_t body_size,
-   const struct agx_ioto_state_tail *tail,
-   const struct agx_ioto_profile_control *profile, void *output,
-   size_t capacity, size_t *written);
-
 bool agx_ioto_g17p_no_resource_program_compose_trusted(
    uint64_t program_va, const struct agx_ioto_state_tail_output *packed_tail,
    void *output, size_t capacity, size_t *written);
@@ -148,31 +110,14 @@ bool agx_ioto_g17g_resource_program_compose_classes(
 /* Compose a G17P resource program around a body emitted by the HAL200 ESL
  * scheduler. Resource loads and their drain padding precede the packed shader
  * state. The default profile loader then copies those results into CProg and
- * terminates. pre_copy_body and copies are validated as separate record spans;
- * the latter may contain COPY records only. */
-enum agx_ioto_g17p_program_stage {
-   AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE,
-   AGX_IOTO_G17P_PROGRAM_FRAGMENT,
-   AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT,
-};
-
-/* Compose the native loader, including its terminal constant program. Empty
- * resource spans are valid. A NULL preshader emits the ordinary absent form.
- * Preshader bytes are staged before output is written, so they may alias it. */
-bool agx_ioto_g17p_program_compose_with_preshader(
-   uint64_t program_va, const void *pre_copy_body, size_t pre_copy_body_size,
-   const void *copies, size_t copies_size,
-   const struct agx_ioto_state_tail_output *packed_tail,
-   enum agx_ioto_g17p_program_stage stage, unsigned colour_classes,
-   const struct agx_ioto_preshader_desc *preshader, void *output,
-   size_t capacity, size_t *written);
-
-/* Fast forms for state tails and bodies produced transactionally by the
+ * terminates. copies may contain COPY records only. Empty spans are valid.
+ *
+ * These are for state tails and bodies produced transactionally by the
  * in-tree HAL200 scheduler/packers. They preserve destination, capacity,
  * exact-length, and nonzero-shader checks but skip decoding those
  * just-produced records a second time. Never use these on serialized,
- * application-controlled, or otherwise untrusted bytes; those go through
- * agx_ioto_g17p_program_compose_with_preshader, which validates them. */
+ * application-controlled, or otherwise untrusted bytes: nothing here
+ * validates them. */
 bool agx_ioto_g17p_resource_program_compose_trusted(
    uint64_t program_va, const void *pre_copy_body, size_t pre_copy_body_size,
    const void *copies, size_t copies_size,

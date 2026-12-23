@@ -295,9 +295,7 @@ check_lowering(void)
       .status_uniform = 128,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .as_table_first = 1,
       .launch_header = 0x210000,
-      .instance_traversal = true,
       .candidates = true,
       .compute_kernel = true,
    };
@@ -364,10 +362,6 @@ fake_device_create(enum agx_chip chip)
    f->dev.vk.enabled_features.accelerationStructure = true;
    f->dev.dev = f->pdev.dev;
    f->dev.gen1_native_rq = true;
-   f->dev.gen1_rq_instances = true;
-   f->dev.gen1_rq_candidates = true;
-   f->dev.gen1_native_fragment_rq = true;
-   f->dev.gen1_native_graphics_rq = true;
 
    uint32_t stride = 0, alignment = 0;
    hk_descriptor_stride_align_for_type(&f->pdev, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,

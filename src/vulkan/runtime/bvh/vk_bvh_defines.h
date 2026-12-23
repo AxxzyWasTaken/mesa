@@ -468,12 +468,16 @@ TYPE(vk_prefix_scan_partition, 4);
 #define VK_BUILD_FLAG_UNIFORM_MORTON (1 << 7)
 /* H-PLOC credits a merge with part of the surface area of the two clusters. */
 #define VK_BUILD_FLAG_HPLOC_MERGE_CREDIT (1 << 8)
-#define VK_BUILD_FLAG_COUNT 9
+/* The encoder refuses a structure whose bounds are not finite, so leave out the
+ * instances that would make them so. */
+#define VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS (1 << 9)
+#define VK_BUILD_FLAG_COUNT 10
 
 #define VK_PACKED_64BIT_BUILD_FLAGS (VK_BUILD_FLAG_PACKED_64BIT_KEYS | VK_BUILD_FLAG_PACKED_64BIT_MORTON17)
 
 #define VK_LEAF_BUILD_FLAGS (VK_BUILD_FLAG_ALWAYS_ACTIVE | VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | \
-                             VK_BUILD_FLAG_HAS_QUADS | VK_BUILD_FLAG_NO_HEADER_BOUNDS)
+                             VK_BUILD_FLAG_HAS_QUADS | VK_BUILD_FLAG_NO_HEADER_BOUNDS | \
+                             VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS)
 
 struct leaf_args {
    VOID_REF bvh;

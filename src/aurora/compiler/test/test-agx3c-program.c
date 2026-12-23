@@ -13,6 +13,7 @@
 #include "aurora/lib/agx3_code_container_core.h"
 #include "aurora/lib/agx_bytes.h"
 #include "aurora/lib/agx_ioto_load_core.h"
+#include "aurora/libagx/trace_rays.h"
 #include "util/macros.h"
 
 #include <stdio.h>
@@ -402,31 +403,10 @@ test_m5_dispatch(enum agx_chip chip)
    return 0;
 }
 
-/* Host model of libagx_trace_rays_select_launch (libagx/draws.cl): the words
- * it writes into the single-kick slot from a kernel's template. */
-static void
-select_launch_model(const uint32_t tmpl[11], bool run, uint32_t groups_x,
-                    uint32_t groups_y, uint32_t depth, unsigned log2,
-                    uint32_t out[11])
-{
-   uint32_t word0 = tmpl[0];
-   if (!run || (groups_y < 2 && depth < 2))
-      word0 &= 0xfff1ffffu;
-   out[0] = word0;
-   out[1] = tmpl[1];
-   out[2] = tmpl[2];
-   out[3] = tmpl[3];
-   out[4] = run ? groups_x << log2 : 0;
-   out[5] = run ? groups_y : 0;
-   out[6] = run ? depth : 0;
-   out[7] = run ? tmpl[7] : 0;
-   out[8] = run ? tmpl[8] : 0;
-   out[9] = run ? tmpl[9] : 0;
-   out[10] = tmpl[10];
-}
-
 /* The GPU-written single-kick launch must be byte-identical to the record the
- * host encodes for the same kernel and grid (hk_dispatch_m5_native). */
+ * host encodes for the same kernel and grid (hk_dispatch_m5_native).
+ * libagx_trace_rays_select_launch writes it for every launch that is not
+ * empty. */
 static int
 test_m5_single_kick_launch(enum agx_chip chip)
 {
@@ -465,39 +445,33 @@ test_m5_single_kick_launch(enum agx_chip chip)
       };
       for (unsigned i = 0; i < ARRAY_SIZE(dims); ++i) {
          const uint32_t w = dims[i][0], h = dims[i][1], d = dims[i][2];
-         const uint32_t groups_x = h > 1 ? ((w >> 3) + ((w & 7) ? 1 : 0))
-                                         : ((w >> 5) + ((w & 31) ? 1 : 0));
-         const uint32_t groups_y = h > 1 ? ((h >> 2) + ((h & 3) ? 1 : 0)) : h;
-         uint32_t model[11];
-         select_launch_model(tmpl, true, groups_x, groups_y, d, 5, model);
-         if (groups_y == 1 && d == 1)
-            CHECK((model[0] & 0x000e0000u) == 0);
+         const uint2 groups = libagx_trace_rays_group_count(w, h);
+         uint32_t slot[13];
+         memset(slot, 0xa5, sizeof(slot));
+         libagx_trace_rays_write_launch(slot, tmpl, groups.x, groups.y, d);
+         CHECK(slot[0] == 0xa5a5a5a5u && slot[12] == 0xa5a5a5a5u);
+         const uint32_t *launch = &slot[1];
+         if (groups.y == 1 && d == 1)
+            CHECK((launch[0] & 0x000e0000u) == 0);
          else
-            CHECK((model[0] & 0x000e0000u) != 0);
-         CHECK(model[4] == (groups_x << 5));
-         CHECK(model[5] == groups_y);
-         CHECK(model[6] == d);
+            CHECK((launch[0] & 0x000e0000u) != 0);
+         CHECK(launch[4] == (groups.x << 5));
+         CHECK(launch[5] == groups.y);
+         CHECK(launch[6] == d);
 
          /* hk_dispatch_m5_native's direct record for the same launch. */
          const struct agx3_compute_direct_grid grid = {
             .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
-            .size = {groups_x * 32, groups_y, d}, .local_size = {32, 1, 1},
-            .dimensions = d != 1 ? 3 : groups_y != 1 ? 2 : 1,
+            .size = {groups.x * 32, groups.y, d}, .local_size = {32, 1, 1},
+            .dimensions = d != 1 ? 3 : groups.y != 1 ? 2 : 1,
          };
          uint32_t host[11];
          sink = (struct agx3_compute_dispatch_sink){
             .data = (uint8_t *)host, .capacity = sizeof(host)};
          CHECK(agx3_m5_native_compute_dispatch_append(&program, &grid, 0,
                                                        &sink));
-         CHECK(!memcmp(model, host, sizeof(host)));
+         CHECK(!memcmp(launch, host, sizeof(host)));
       }
-
-      /* No matching kernel: kernel 0's header, all six sizes zero, 1D bits. */
-      uint32_t empty[11];
-      select_launch_model(tmpl, false, 3, 4, 5, 5, empty);
-      CHECK(empty[4] == 0 && empty[5] == 0 && empty[6] == 0 &&
-            empty[7] == 0 && empty[8] == 0 && empty[9] == 0);
-      CHECK(empty[10] == tmpl[10] && (empty[0] & 0x000e0000u) == 0);
    }
    return 0;
 }
@@ -628,7 +602,7 @@ test_multiround_uniforms(enum agx_chip chip)
    struct agx_ioto_inflight_load sort[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    struct agx_ioto_load_cache_entry cache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    const struct agx3_ioto_uniform_program_desc load_desc = {
-      .program_va = desc.program_va, .ranges = ranges,
+      .ranges = ranges,
       .range_count = ARRAY_SIZE(ranges), .patchable = true,
    };
    const struct agx3_ioto_uniform_program_workspace workspace = {
@@ -717,7 +691,7 @@ test_cprog_input_bound(enum agx_chip chip)
       struct agx3_cprog_inputs inputs;
       CHECK(agx3_cprog_inputs_init(halves, &inputs));
       const struct agx3_ioto_uniform_program_desc load_desc = {
-         .program_va = 0x10000100000, .ranges = ranges,
+         .ranges = ranges,
          .range_count = ARRAY_SIZE(ranges), .patchable = true,
          .cprog_inputs = &inputs,
       };
@@ -763,8 +737,12 @@ test_load_completion_wait(enum agx_chip chip)
       };
       struct agx_ioto_load_allocation allocation;
       struct agx_ioto_load_workspace workspace = {sorted, ARRAY_SIZE(sorted)};
-      CHECK(agx3_ioto_load_absolute_native(&core, &load, workspace, &allocation));
-      CHECK(agx3_ioto_load_finish_round_native(&core, true, workspace));
+      struct agx3_ioto_load_packer packer;
+      struct agx_ioto_load_emit_ops ops;
+      CHECK(agx3_ioto_load_packer_init(&packer, chip));
+      agx3_ioto_load_packer_ops(&packer, &ops);
+      CHECK(agx_ioto_load_absolute(&core, &load, &ops, workspace, &allocation));
+      CHECK(agx_ioto_load_finish_round(&core, true, &ops, workspace));
       /* Physical load slot 1 is wait bit zero, independently of length. */
       const struct agx3_field_kv fields[] = {
          {9, 3}, {10, 2}, {23, 2}, {24, 2}, {27, 1}, {28, 1}, {29, 35},

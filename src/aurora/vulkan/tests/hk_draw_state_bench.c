@@ -22,7 +22,9 @@
  *   restart-enable   primitive restart enable: dynamic state the bind tail
  *                    does not read
  *   blend-constants  the blend constants, which live in the root
- *   push-constants   a push constant
+ *   push-constants   a push constant that the vertex shader reads
+ *   push-fragment    a push constant that both shaders read, as the root
+ *                    constants of a D3D12 title are
  *   stencil-ref      the stencil reference, which the bind tail holds
  *   viewport         the viewport
  *   indexed          nothing, vkCmdDrawIndexed
@@ -54,6 +56,7 @@
    } while (0)
 
 #define SIZE 256
+#define PUSH_STAGES (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
 
 /* What DXVK submits at most with one multi-draw. */
 #define MULTI_DRAWS 256
@@ -67,6 +70,7 @@ enum scenario {
    RESTART_ENABLE,
    BLEND_CONSTANTS,
    PUSH_CONSTANTS,
+   PUSH_FRAGMENT,
    STENCIL_REF,
    VIEWPORT,
    INDEXED,
@@ -78,8 +82,8 @@ enum scenario {
 static const char *names[SCENARIOS] = {
    "plain",          "multi",          "multi-indexed",  "multi-push",
    "base-instance",  "restart-enable", "blend-constants",
-   "push-constants", "stencil-ref",    "viewport",       "indexed",
-   "count",          "count-base",
+   "push-constants", "push-fragment",  "stencil-ref",    "viewport",
+   "indexed",        "count",          "count-base",
 };
 
 static VkDevice dev;
@@ -386,7 +390,7 @@ main(int argc, char **argv)
    CHECK(vkBindBufferMemory(dev, indirect_buffer, indirect_memory, 0));
 
    const VkPushConstantRange push_range = {
-      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+      .stageFlags = PUSH_STAGES,
       .size = 16,
    };
    const VkPipelineLayoutCreateInfo layout_info = {
@@ -401,6 +405,9 @@ main(int argc, char **argv)
       layout, module(bench_vert, sizeof(bench_vert)), fs);
    const VkPipeline base_instance = pipeline(
       layout, module(bench_base_vert, sizeof(bench_base_vert)), fs);
+   const VkPipeline push_fragment = pipeline(
+      layout, module(bench_vert, sizeof(bench_vert)),
+      module(bench_push_frag, sizeof(bench_push_frag)));
 
    const VkCommandPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -463,7 +470,8 @@ main(int argc, char **argv)
          vkCmdBeginRendering(cmd, &rendering);
          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                            s == BASE_INSTANCE || s == COUNT_BASE ? base_instance
-                                                                : plain);
+                           : s == PUSH_FRAGMENT ? push_fragment
+                                                : plain);
          const VkViewport viewport = {0, 0, SIZE - 1, SIZE, 0.0f, 1.0f};
          const float constants[4] = {0.5f, 0.5f, 0.5f, 0.5f};
          const float offset[4] = {0};
@@ -472,8 +480,7 @@ main(int argc, char **argv)
          vkCmdSetBlendConstants(cmd, constants);
          vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
          vkCmdSetPrimitiveRestartEnable(cmd, VK_FALSE);
-         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16,
-                            offset);
+         vkCmdPushConstants(cmd, layout, PUSH_STAGES, 0, 16, offset);
          vkCmdBindIndexBuffer(cmd, index_buffer, 0, VK_INDEX_TYPE_UINT16);
          /* The first draw of a recording pays for all of its state. */
          vkCmdDraw(cmd, 4, 1, 0, 0);
@@ -495,8 +502,7 @@ main(int argc, char **argv)
                const unsigned n = draws - d < batch ? draws - d : batch;
                if (s == MULTI_PUSH) {
                   const float o[4] = {(d & 63) / 256.0f, (d >> 6) / 256.0f};
-                  vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT,
-                                     0, 16, o);
+                  vkCmdPushConstants(cmd, layout, PUSH_STAGES, 0, 16, o);
                }
                if (s == MULTI)
                   draw_multi(cmd, n, multi_info, 1, 0, sizeof(*multi_info));
@@ -516,10 +522,10 @@ main(int argc, char **argv)
                vkCmdSetBlendConstants(cmd, c);
                break;
             }
-            case PUSH_CONSTANTS: {
+            case PUSH_CONSTANTS:
+            case PUSH_FRAGMENT: {
                const float o[4] = {(d & 63) / 256.0f, (d >> 6) / 256.0f, 0, 0};
-               vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
-                                  16, o);
+               vkCmdPushConstants(cmd, layout, PUSH_STAGES, 0, 16, o);
                break;
             }
             case STENCIL_REF:

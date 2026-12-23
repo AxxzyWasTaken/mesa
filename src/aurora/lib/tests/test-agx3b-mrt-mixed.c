@@ -2413,8 +2413,8 @@ test_g17p_packed_bg_clear_and_reload(void)
    }
 
    /* 6. NEGATIVE TESTS on AGX3B: U8NORM / S8NORM / SRGBA8 reloads MUST stay
-    * on W32 (fltnorm has no f16 source operand on AGX3B), and MSAA /
-    * preserve_resolve_outside reloads MUST stay W32 / typed. */
+    * on W32 (their W16 form is only qualified on M5), and MSAA reloads
+    * MUST stay W32 / typed. */
    const enum pipe_format norm8_fmts[] = {
       PIPE_FORMAT_R8G8B8A8_UNORM,
       PIPE_FORMAT_B8G8R8A8_UNORM,
@@ -2451,24 +2451,6 @@ test_g17p_packed_bg_clear_and_reload(void)
       struct agx3b_bg_stats st;
       CHECK(inspect_agx3b_bg(&part, &st));
       CHECK(st.smp_w16 == 0 && st.smp_w32 == 4);
-      free(part.binary);
-   }
-   {
-      /* 4x MSAA preserve_resolve_outside R11G11B10F ignores raw32_load_mask. */
-      const enum pipe_format fmts[1] = {PIPE_FORMAT_R11G11B10_FLOAT};
-      struct agx_tilebuffer_layout tib =
-         agx_build_tilebuffer_layout(fmts, 1, 4, false);
-      struct agx_bg_eot_key bg = {
-         .tib = tib,
-         .op = {AGX_BG_LOAD},
-         .preserve_resolve_outside = true,
-         .raw32_load_mask = 1u,
-      };
-      struct agx_shader_part part = {0};
-      CHECK(agx_compile_background_shader(&dev, &bg, &part));
-      struct agx3b_bg_stats st;
-      CHECK(inspect_agx3b_bg(&part, &st));
-      CHECK(st.smp_w16 == 0 && st.pack > 0);
       free(part.binary);
    }
 

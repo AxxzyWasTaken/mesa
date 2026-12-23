@@ -87,9 +87,7 @@ compile(enum agx_chip chip, enum agx_isa_encoding encoding, bool emit_agx3d,
    else
       agx_preprocess_nir_native(b.shader, chip);
    agx_shader_key key = {};
-   key.dev.chip = chip;
-   key.dev.encoding = encoding;
-   key.dev.emit_agx3d = emit_agx3d;
+   agx_device_key_set_target(&key.dev, chip);
    key.reserved_preamble = 8;
    key.no_preamble = true;
    agx_shader_part part = {};
@@ -295,9 +293,7 @@ TEST(AGX3SharedFence, FenceMemToTexIsNoRendezvous)
       else
          agx_preprocess_nir_native(b.shader, t.chip);
       agx_shader_key key = {};
-      key.dev.chip = t.chip;
-      key.dev.encoding = t.encoding;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, t.chip);
       key.reserved_preamble = 8;
       key.no_preamble = true;
       agx_shader_part part = {};

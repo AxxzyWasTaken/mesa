@@ -511,6 +511,9 @@ check_m5_updateable_hploc_config(void)
       assert(m5_build_config_probe.updateable == cases[i].expect_updateable);
       assert(((m5_build_config_probe.build_flags &
                VK_BUILD_FLAG_ALWAYS_ACTIVE) != 0) == cases[i].expect_updateable);
+      /* The envelope refuses infinite bounds in builds and in updates. */
+      assert(m5_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
+             VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
       /* Top-level builds use packed 64-bit Morton keys up to
        * VK_PACKED64_MAX_LEAVES (65534) and fall back to 12-byte u64 keys
        * above that; updates and bottom-level builds keep 32-bit keys. */
@@ -774,6 +777,9 @@ check_agx3b_updateable_hploc_config(void)
                             &dev.accel_struct_args);
       assert(agx3b_build_config_probe.internal_type == cases[i].expect_type);
       assert(agx3b_build_config_probe.updateable == cases[i].expect_updateable);
+      /* The envelope refuses infinite bounds in builds and in updates. */
+      assert(agx3b_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
+             VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
       /* Top-level builds too large for the fused leaf and Morton pass sort by
        * 64-bit keys, with one Morton cell size for all axes. */
       const bool sorts_tlas =
@@ -1005,177 +1011,63 @@ check_m5_plan_schedule(void)
           m_area.phase[4] == HK_M5_PLAN_EMIT &&
           m_area.phase[5] == HK_M5_PLAN_FINISH);
 
-   /* Small static BLASes (1..384 leaves, node_bound <= 768) keep pairs = false,
-    * use bottom-up SAH collapse, and stay on the 1-dispatch fused planner. */
-   const uint32_t small_leaves[] = {1, 16, 64, 256, 384};
-   const VkBuildAccelerationStructureFlagsKHR static_flags[] = {0, fast_trace, compact};
-   for (unsigned f = 0; f < ARRAY_SIZE(static_flags); f++) {
-      assert(hk_m5_plan_by_area(VK_GEOMETRY_TYPE_TRIANGLES_KHR, static_flags[f]));
-      assert(!hk_m5_plan_use_binary_collapse(VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                                             static_flags[f]));
-      assert(hk_m5_plan_by_area(VK_GEOMETRY_TYPE_AABBS_KHR, static_flags[f]));
-      assert(!hk_m5_plan_use_binary_collapse(VK_GEOMETRY_TYPE_AABBS_KHR,
-                                             static_flags[f]));
-      for (unsigned i = 0; i < ARRAY_SIZE(small_leaves); i++) {
-         struct hk_agx3_as_layout layout;
-         assert(hk_agx3_as_layout_init(small_leaves[i], &layout));
-         assert(layout.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES);
-         const bool pairs = hk_m5_plan_use_pairs(
-            VK_GEOMETRY_TYPE_TRIANGLES_KHR, layout.node_bound,
-            HK_AGX3_PLAN_FUSED_MAX_NODES, static_flags[f]);
-         const bool fused = hk_m5_plan_is_fused(
-            layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, pairs);
-         assert(!pairs && fused);
-         const struct hk_m5_plan_schedule s = hk_m5_schedule_plan(
-            fused, hk_m5_plan_by_area(VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                                      static_flags[f]));
-         assert(s.count == 1 && s.phase[0] == HK_M5_PLAN_INIT);
-      }
+   /* Every build of up to 384 leaves is planned in one dispatch, every other one
+    * in fixed phases. */
+   const uint32_t leaves[] = {
+      1, 16, 64, 256, 384, 385, 2000, 4096, 4097, 10000, 36000, 65536, 1048576
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(leaves); ++i) {
+      struct hk_agx3_as_layout layout;
+      assert(hk_agx3_as_layout_init(leaves[i], &layout));
+      assert(hk_m5_plan_is_fused(layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES) ==
+             (leaves[i] <= 384));
    }
 
-   /* Large PREFER_FAST_BUILD BLASes (triangles & AABBs) stay on fixed 3-level
-    * binary collapse (5 direct phases, no pairs, no COLLAPSE). */
-   const uint32_t blas_types[] = {
-      VK_GEOMETRY_TYPE_TRIANGLES_KHR, VK_GEOMETRY_TYPE_AABBS_KHR
-   };
-   const uint32_t fast_build_large[] = {385, 65536, 1048576};
-   for (unsigned t = 0; t < ARRAY_SIZE(blas_types); t++) {
-      assert(!hk_m5_plan_by_area(blas_types[t], fast_build));
-      assert(hk_m5_plan_use_binary_collapse(blas_types[t], fast_build));
-      for (unsigned i = 0; i < ARRAY_SIZE(fast_build_large); i++) {
-         struct hk_agx3_as_layout layout;
-         assert(hk_agx3_as_layout_init(fast_build_large[i], &layout));
-         assert(layout.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
-         const bool pairs = hk_m5_plan_use_pairs(
-            blas_types[t], layout.node_bound,
-            HK_AGX3_PLAN_FUSED_MAX_NODES, fast_build);
-         const bool fused = hk_m5_plan_is_fused(
-            layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, pairs);
-         assert(!pairs && !fused);
-         const struct hk_m5_plan_schedule s = hk_m5_schedule_plan(
-            fused, hk_m5_plan_by_area(blas_types[t], fast_build));
-         assert(s.count == 5 && s.phase[2] == HK_M5_PLAN_CLASSIFY);
-      }
-      /* Small PREFER_FAST_BUILD BLASes also stay fused without pairs. */
-      for (unsigned i = 0; i < ARRAY_SIZE(small_leaves); i++) {
-         struct hk_agx3_as_layout layout;
-         assert(hk_agx3_as_layout_init(small_leaves[i], &layout));
-         const bool pairs = hk_m5_plan_use_pairs(
-            blas_types[t], layout.node_bound,
-            HK_AGX3_PLAN_FUSED_MAX_NODES, fast_build);
-         const bool fused = hk_m5_plan_is_fused(
-            layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, pairs);
-         assert(!pairs && fused);
-         const struct hk_m5_plan_schedule s = hk_m5_schedule_plan(
-            fused, hk_m5_plan_by_area(blas_types[t], fast_build));
-         assert(s.count == 1 && s.phase[0] == HK_M5_PLAN_INIT);
-      }
-   }
-
-   /* ALLOW_UPDATE structures (BLAS and TLAS, with or without FAST_TRACE or
-    * FAST_BUILD) stay on fixed 3-level binary collapse without pairs so
-    * refit can retain the topology. */
-   const VkBuildAccelerationStructureFlagsKHR upd_flags[] = {
-      upd, upd | fast_trace, upd | fast_build, upd | compact
-   };
+   /* Plans are by area unless PREFER_FAST_BUILD is set, at both levels:
+    * updatable structures without PREFER_FAST_BUILD still benefit from area
+    * planning, while fast builds collapse whole binary levels so per-frame
+    * rebuilds do not pay the extra planner cost.
+    *
+    * Static bottom levels pair triangles. A fast build does not spend the time
+    * on it, and with updates two triangles need not keep a common edge. */
    const uint32_t all_types[] = {
       VK_GEOMETRY_TYPE_TRIANGLES_KHR,
       VK_GEOMETRY_TYPE_AABBS_KHR,
       VK_GEOMETRY_TYPE_INSTANCES_KHR,
    };
-   for (unsigned t = 0; t < ARRAY_SIZE(all_types); t++) {
-      for (unsigned f = 0; f < ARRAY_SIZE(upd_flags); f++) {
-         assert(!hk_m5_plan_by_area(all_types[t], upd_flags[f]));
-         assert(hk_m5_plan_use_binary_collapse(all_types[t], upd_flags[f]));
-         struct hk_agx3_as_layout small_layout, large_layout;
-         assert(hk_agx3_as_layout_init(384, &small_layout));
-         assert(hk_agx3_as_layout_init(65536, &large_layout));
-         assert(!hk_m5_plan_use_pairs(all_types[t], small_layout.node_bound,
-                                      HK_AGX3_PLAN_FUSED_MAX_NODES, upd_flags[f]));
-         assert(!hk_m5_plan_use_pairs(all_types[t], large_layout.node_bound,
-                                      HK_AGX3_PLAN_FUSED_MAX_NODES, upd_flags[f]));
-         const struct hk_m5_plan_schedule s_large =
-            hk_m5_schedule_plan(false, hk_m5_plan_by_area(all_types[t], upd_flags[f]));
-         assert(s_large.count == 5 && s_large.phase[2] == HK_M5_PLAN_CLASSIFY &&
-                s_large.phase[3] == HK_M5_PLAN_EMIT &&
-                s_large.phase[4] == HK_M5_PLAN_FINISH);
-      }
-   }
-
-   /* Large static BLASes (node_bound > 768) keep pairs = true for triangles
-    * (false for AABBs/instances) and use 6-phase bottom-up SAH collapse. */
-   {
-      struct hk_agx3_as_layout layout;
-      assert(hk_agx3_as_layout_init(385, &layout));
-      assert(layout.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
-      assert(hk_m5_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                                  layout.node_bound,
-                                  HK_AGX3_PLAN_FUSED_MAX_NODES, fast_trace));
-      assert(!hk_m5_plan_use_pairs(VK_GEOMETRY_TYPE_AABBS_KHR,
-                                   layout.node_bound,
-                                   HK_AGX3_PLAN_FUSED_MAX_NODES, fast_trace));
-      assert(!hk_m5_plan_use_pairs(VK_GEOMETRY_TYPE_INSTANCES_KHR,
-                                   layout.node_bound,
-                                   HK_AGX3_PLAN_FUSED_MAX_NODES, fast_trace));
-      assert(!hk_m5_plan_is_fused(layout.node_bound,
-                                  HK_AGX3_PLAN_FUSED_MAX_NODES, true));
-      const struct hk_m5_plan_schedule s_blas = hk_m5_schedule_plan(
-         false, hk_m5_plan_by_area(VK_GEOMETRY_TYPE_TRIANGLES_KHR, fast_trace));
-      assert(s_blas.count == 6 && s_blas.phase[2] == HK_M5_PLAN_COLLAPSE);
-   }
-
-   /* Non-updatable TLAS builds of any size use bottom-up SAH collapse unless
-    * PREFER_FAST_BUILD is set: fused (1 phase) for <= 384 instances and 6 fixed
-    * direct phases for >= 385 instances. PREFER_FAST_BUILD TLASes stay on the
-    * fast binary-collapse planner (5 phases multi-phase, 1 phase fused). */
-   const uint32_t tlas_leaves[] = {
-      1, 64, 384, 385, 2000, 4096, 4097, 10000, 20000, 36000, 65536, 1048576
+   const struct {
+      VkBuildAccelerationStructureFlagsKHR flags;
+      bool by_area, pairs;
+   } policies[] = {
+      {0, true, true},
+      {fast_trace, true, true},
+      {compact, true, true},
+      {fast_trace | compact, true, true},
+      {upd, true, false},
+      {upd | fast_trace, true, false},
+      {upd | compact, true, false},
+      {fast_build, false, false},
+      {fast_build | compact, false, false},
+      {upd | fast_build, false, false},
    };
-   const VkBuildAccelerationStructureFlagsKHR tlas_flags[] = {
-      0, fast_trace, compact, fast_trace | compact
-   };
-   assert(!hk_m5_plan_by_area(VK_GEOMETRY_TYPE_INSTANCES_KHR, fast_build));
-   assert(hk_m5_plan_use_binary_collapse(VK_GEOMETRY_TYPE_INSTANCES_KHR, fast_build));
-   assert(!hk_m5_plan_by_area(VK_GEOMETRY_TYPE_INSTANCES_KHR, fast_build | compact));
-   for (unsigned f = 0; f < ARRAY_SIZE(tlas_flags); ++f) {
-      assert(hk_m5_plan_by_area(VK_GEOMETRY_TYPE_INSTANCES_KHR, tlas_flags[f]));
-      assert(!hk_m5_plan_use_binary_collapse(VK_GEOMETRY_TYPE_INSTANCES_KHR,
-                                             tlas_flags[f]));
-      for (unsigned i = 0; i < ARRAY_SIZE(tlas_leaves); ++i) {
-         const uint32_t n = tlas_leaves[i];
-         struct hk_agx3_as_layout layout;
-         assert(hk_agx3_as_layout_init(n, &layout));
-         const bool pairs = hk_m5_plan_use_pairs(
-            VK_GEOMETRY_TYPE_INSTANCES_KHR, layout.node_bound,
-            HK_AGX3_PLAN_FUSED_MAX_NODES, tlas_flags[f]);
-         const bool fused = hk_m5_plan_is_fused(
-            layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, pairs);
-         assert(!pairs && fused == (n <= 384));
-         const struct hk_m5_plan_schedule s = hk_m5_schedule_plan(
-            fused, hk_m5_plan_by_area(VK_GEOMETRY_TYPE_INSTANCES_KHR,
-                                      tlas_flags[f]));
-         if (fused) {
-            assert(s.count == 1 && s.phase[0] == HK_M5_PLAN_INIT);
-         } else {
-            assert(s.count == 6 &&
-                   s.phase[0] == HK_M5_PLAN_INIT &&
-                   s.phase[1] == HK_M5_PLAN_LINK &&
-                   s.phase[2] == HK_M5_PLAN_COLLAPSE &&
-                   s.phase[3] == HK_M5_PLAN_CLASSIFY &&
-                   s.phase[4] == HK_M5_PLAN_EMIT &&
-                   s.phase[5] == HK_M5_PLAN_FINISH);
-         }
-      }
-   }
-
-   /* Verify the shared GLSL/C macro matches hk_m5_plan_by_area(). */
    for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
+      const bool triangles = all_types[t] == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+      for (unsigned f = 0; f < ARRAY_SIZE(policies); ++f) {
+         assert(HK_AGX3_PLAN_BY_AREA(policies[f].flags) == policies[f].by_area);
+         assert(hk_m5_plan_use_pairs(all_types[t], policies[f].flags) ==
+                (triangles && policies[f].pairs));
+      }
+   }
+
+   /* AGX3B keeps its separate TLAS area-plan policy. */
+   for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
+      const bool tlas = all_types[t] == VK_GEOMETRY_TYPE_INSTANCES_KHR;
       const VkBuildAccelerationStructureFlagsKHR all_flags[] = {
          0, fast_trace, fast_build, compact, upd, upd | fast_build, upd | fast_trace
       };
       for (unsigned f = 0; f < ARRAY_SIZE(all_flags); ++f) {
-         assert(HK_AGX3_PLAN_BY_AREA(all_flags[f], all_types[t]) ==
-                hk_m5_plan_by_area(all_types[t], all_flags[f]));
+         assert(HK_AGX3B_PLAN_BY_AREA(all_flags[f], all_types[t]) ==
+                (tlas || !(all_flags[f] & fast_build)));
       }
    }
 }
@@ -1338,11 +1230,12 @@ check_m5_plan_spirv_and_compile(void)
       unsigned expected_local_x;
       unsigned min_threads;
    } variants[] = {
-      {"plan",            false, false, false, 64u,                         1024u},
-      {"plan_pairs",      false, true,  false, 64u,                         1024u},
-      {"plan_collapse",   false, false, true,  64u,                          512u},
-      {"plan_fused",      true,  false, false, HK_AGX3_PLAN_FUSED_GROUP_SIZE, 1024u},
-      {"plan_fused_area", true,  false, true,  HK_AGX3_PLAN_FUSED_GROUP_SIZE,  512u},
+      {"plan",             false, false, false, 64u,                         1024u},
+      {"plan_pairs",       false, true,  false, 64u,                         1024u},
+      {"plan_collapse",    false, false, true,  64u,                          512u},
+      {"plan_fused",       true,  false, false, HK_AGX3_PLAN_FUSED_GROUP_SIZE, 1024u},
+      {"plan_fused_area",  true,  false, true,  HK_AGX3_PLAN_FUSED_GROUP_SIZE,  512u},
+      {"plan_fused_pairs", true,  true,  true,  HK_AGX3_PLAN_FUSED_GROUP_SIZE,  512u},
    };
 
    const uint32_t *codes[ARRAY_SIZE(variants)];

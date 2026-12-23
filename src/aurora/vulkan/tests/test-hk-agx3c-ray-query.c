@@ -474,11 +474,9 @@ check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
    agx_preprocess_nir(nir);
 
    struct agx_shader_key key = {
-      .dev = {.chip = chip,
-              .encoding = AGX_ISA_ENCODING_AGX3C,
-              .emit_agx3d = agx_chip_is_agx3d(chip)},
       .no_preamble = true,
    };
+   agx_device_key_set_target(&key.dev, chip);
    struct agx_shader_part part = {0};
    if (!agx_compile_shader_nir(nir, &key, &part)) {
       const char *why = agx_last_compile_refusal();

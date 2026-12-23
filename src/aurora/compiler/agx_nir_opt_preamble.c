@@ -310,7 +310,12 @@ instr_cost(nir_instr *instr, const void *data)
  * nir_opt_peephole_select turns into selects runs for every invocation that
  * reaches it, so it does not count. Loops multiply the weight by 8 per level
  * (capped at 64) so uniform loads executed or used inside loops outbid
- * top-level single-use loads when the uniform file fills up. */
+ * top-level single-use loads when the uniform file fills up.
+ *
+ * Ray tracing kernels inline their hit shaders many ifs deep and repeat one
+ * descriptor table load at dozens of sites. Depth says little about how often
+ * those run, so never discount below the weight of two ifs there: what the
+ * sites save together can then win a uniform. */
 struct preamble_weight_ctx {
    const struct set *branches;
    const nir_cf_node *top_level_guard;
@@ -423,7 +428,8 @@ execution_weight(nir_block *block, const void *data)
          weight /= (in_loop && !past_loop) ? 2.0f : 8.0f;
       }
    }
-   return MIN2(weight, 64.0f);
+   weight = MIN2(weight, 64.0f);
+   return wctx->traces_rays ? MAX2(weight, 1.0f / 64.0f) : weight;
 }
 
 static void
@@ -866,28 +872,17 @@ agx3c_fneg_all_uses_fold_uniform(const nir_def *def)
    return any;
 }
 
-/* Ray tracing pipelines inline their hit shaders many ifs deep and repeat one
- * descriptor table load at dozens of sites. Depth says little about how often
- * those run, so never discount below the weight of two ifs: what the sites save
- * together can then win a uniform.
- */
-static float
-agx3c_execution_weight(nir_block *block, const void *data)
-{
-   const struct preamble_weight_ctx *wctx = data;
-   float weight = execution_weight(block, data);
-   return wctx && wctx->traces_rays ? MAX2(weight, 1.0f / 64.0f) : weight;
-}
-
 static bool
 traces_rays(nir_shader *nir)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic ==
-                   nir_intrinsic_intersect_ray_agx)
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_intersect_ray_agx ||
+                op == nir_intrinsic_intersect_ray_gen1_agx)
                return true;
          }
       }
@@ -898,7 +893,7 @@ traces_rays(nir_shader *nir)
 static float
 instr_cost_agx3c(nir_instr *instr, const void *data)
 {
-   float weight = agx3c_execution_weight(instr->block, data);
+   float weight = execution_weight(instr->block, data);
    if (instr->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       if (alu->def.bit_size <= 32) {
@@ -920,7 +915,7 @@ fog_uniform_cost(nir_instr *instr, const void *data)
       if (intr->def.num_components == 1 &&
           (intr->intrinsic == nir_intrinsic_load_constant_agx ||
            intr->intrinsic == nir_intrinsic_load_ubo))
-         return 50.0f * agx3c_execution_weight(instr->block, data);
+         return 50.0f * execution_weight(instr->block, data);
    }
    return instr_cost_agx3c(instr, data);
 }
@@ -1038,7 +1033,7 @@ rewrite_cost_agx3c(nir_def *def, const void *data)
       return 1e30f;
    const struct preamble_weight_ctx *wctx = data;
    nir_block *block = nir_def_block(def);
-   float weight = agx3c_execution_weight(block, data);
+   float weight = execution_weight(block, data);
    if (wctx && nir_def_instr(def)->type == nir_instr_type_phi &&
        is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)) &&
        nir_cf_node_prev(&block->cf_node) != wctx->top_level_guard)
@@ -2241,6 +2236,7 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       branches = surviving_branches(nir, &options, sizes, flatten);
       weight_ctx.branches = branches;
       weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
+      weight_ctx.traces_rays = traces_rays(nir);
       options.cb_data = &weight_ctx;
    } else if (agx3c) {
       /* Match AGX3B compute/vertex general uniform capacity (504 halves) while

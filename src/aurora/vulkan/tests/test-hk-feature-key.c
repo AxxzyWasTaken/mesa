@@ -200,7 +200,7 @@ main(void)
    const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G};
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       a->dev.chip = b->dev.chip = pdev->dev.chip = chips[i];
-      a->gen1_native_rq = a->gen1_native_fragment_rq = chips[i] == AGX_CHIP_G17P;
+      a->gen1_native_rq = chips[i] == AGX_CHIP_G17P;
       a->m5_rt.enabled = chips[i] == AGX_CHIP_G17S;
       check_cache(pdev, a, b, MESA_SHADER_FRAGMENT);
       check_cache(pdev, a, b, MESA_SHADER_COMPUTE);

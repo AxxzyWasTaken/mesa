@@ -29,14 +29,8 @@ struct agx3_ioto_uniform_range {
 };
 
 struct agx3_ioto_uniform_program_desc {
-   uint64_t program_va;
    const struct agx3_ioto_uniform_range *ranges;
    size_t range_count;
-   /* Optional known preamble inputs. G17P default allocator only; every
-    * selected half must be uploaded exactly once by ranges. Ordinary uniform
-    * uploads remain complete. This does not enable preamble execution. */
-   const struct agx_ioto_cprog_inputs *preshader_inputs;
-
    uint8_t initial_gpr_dwords;
    bool fast_path_enabled;
    const struct agx3_cprog_inputs *cprog_inputs;
@@ -52,16 +46,10 @@ struct agx3_ioto_uniform_program_desc {
    bool preloaded_base_valid;
    uint16_t preloaded_base_half;
    uint64_t preloaded_base_address;
-
-   struct agx_ioto_state_tail tail;
-   uint16_t profile_payload0;
-   uint16_t profile_payload1;
-   struct agx_ioto_preshader_desc preshader;
 };
 
-/* All storage is caller owned.  The workspace spans must be mutually disjoint
- * and must not overlap output. They are scratch and may be changed on failure.
- * Output and *written are transactional. */
+/* All storage is caller owned.  The workspace spans must be mutually disjoint.
+ * They are scratch and may be changed on failure. */
 struct agx3_ioto_uniform_program_workspace {
    uint8_t *body;
    size_t body_capacity;
@@ -93,13 +81,6 @@ bool agx3_ioto_uniform_program_desc_body_bound(
    enum agx_chip chip, const struct agx3_ioto_uniform_program_desc *desc,
    size_t *bytes, size_t *chunks);
 
-/* Also bounds the selected packed TPS input copies and validates their
- * coverage. NULL inputs preserves the ordinary body bound. */
-bool agx3_ioto_uniform_program_body_bound_with_inputs(
-   enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
-   size_t range_count, const struct agx_ioto_cprog_inputs *inputs,
-   size_t *bytes, size_t *chunks);
-
 /* Build only the scheduled resource-load body. copy_offset marks the first
  * trailing COPY record emitted by finishRound(), so a target-specific program
  * container can place its shader state and profile-loader prefix before those
@@ -108,11 +89,6 @@ bool agx3_ioto_uniform_program_body_generate(
    enum agx_chip chip, const struct agx3_ioto_uniform_program_desc *desc,
    struct agx3_ioto_uniform_program_workspace workspace, size_t *written,
    size_t *copy_offset);
-
-bool agx3_ioto_uniform_program_generate(
-   enum agx_chip chip, const struct agx3_ioto_uniform_program_desc *desc,
-   struct agx3_ioto_uniform_program_workspace workspace, void *output,
-   size_t capacity, size_t *written);
 
 #ifdef __cplusplus
 }

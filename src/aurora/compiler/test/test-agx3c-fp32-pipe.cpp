@@ -5,6 +5,7 @@
 #include <vector>
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
+#include "util/half_float.h"
 #include "util/u_debug.h"
 extern "C" {
 #include "agx_compile.h"
@@ -12,6 +13,18 @@ extern "C" {
 }
 
 namespace {
+
+static bool
+fuse_sum_addend_m5(nir_shader *s)
+{
+   return agx_nir_fuse_sum_addend(s, false);
+}
+
+static bool
+fuse_sum_addend_agx3b(nir_shader *s)
+{
+   return agx_nir_fuse_sum_addend(s, true);
+}
 
 class Fp32Pipe : public testing::Test {
  protected:
@@ -28,6 +41,13 @@ class Fp32Pipe : public testing::Test {
    {
       return nir_load_shared(&b, 1, 32, id, .base = (int)(4 * nr_inputs++),
                              .align_mul = 4);
+   }
+
+   nir_def *half_input()
+   {
+      return nir_f2f32(&b, nir_load_shared(&b, 1, 16, id,
+                                           .base = (int)(4 * nr_inputs++),
+                                           .align_mul = 4));
    }
 
    nir_def *mode()
@@ -72,7 +92,8 @@ class Fp32Pipe : public testing::Test {
             nir_builder c = nir_builder_at(nir_before_instr(instr));
             if (intr->intrinsic == nir_intrinsic_load_shared) {
                float x = sinf(seed + 1.7f * nir_intrinsic_base(intr));
-               nir_def_rewrite_uses(&intr->def, nir_imm_float(&c, x));
+               nir_def_rewrite_uses(
+                  &intr->def, nir_imm_floatN_t(&c, x, intr->def.bit_size));
             } else if (intr->intrinsic == nir_intrinsic_load_preamble) {
                nir_def_rewrite_uses(&intr->def, nir_imm_int(&c, mode));
             } else if (intr->intrinsic ==
@@ -129,6 +150,18 @@ class Fp32Pipe : public testing::Test {
       ralloc_free(before);
    }
 
+   /* AGX3B and M5 fuse sums of 32-bit products alike. */
+   void check_fuse(bool expected, float tolerance)
+   {
+      nir_shader *agx3b = nir_shader_clone(NULL, b.shader);
+      EXPECT_EQ(fuse_sum_addend_agx3b(agx3b), expected);
+      nir_validate_shader(agx3b, "AGX3B");
+      nir_opt_dce(agx3b);
+      check(fuse_sum_addend_m5, expected, tolerance);
+      EXPECT_EQ(fp32(agx3b), fp32(b.shader));
+      ralloc_free(agx3b);
+   }
+
    nir_def *dot3(nir_def **x, nir_def **y)
    {
       return nir_ffma(&b, x[0], y[0],
@@ -146,10 +179,11 @@ TEST_F(Fp32Pipe, OneMinusDot)
    for (auto &x : v)
       x = input();
    output(nir_fsat(&b, nir_fadd_imm(&b, nir_fneg(&b, dot3(v, v + 3)), 1.0)));
-   check(agx_nir_fuse_sum_addend, true, 1e-6);
+   check_fuse(true, 1e-6);
    EXPECT_EQ(count(b.shader, nir_op_ffma), 3u);
    EXPECT_EQ(fp32(b.shader), 3u);
-   EXPECT_FALSE(agx_nir_fuse_sum_addend(b.shader));
+   EXPECT_FALSE(fuse_sum_addend_m5(b.shader));
+   EXPECT_FALSE(fuse_sum_addend_agx3b(b.shader));
 }
 
 TEST_F(Fp32Pipe, SumOfDots)
@@ -158,7 +192,7 @@ TEST_F(Fp32Pipe, SumOfDots)
    for (auto &x : v)
       x = input();
    output(nir_fadd(&b, dot3(v, v + 3), nir_fneg(&b, dot3(v + 6, v + 9))));
-   check(agx_nir_fuse_sum_addend, true, 1e-6);
+   check_fuse(true, 1e-6);
    EXPECT_EQ(fp32(b.shader), 6u);
 }
 
@@ -169,7 +203,7 @@ TEST_F(Fp32Pipe, LateAddend)
       x = input();
    nir_def *dot = dot3(v, v + 3);
    output(nir_fadd(&b, dot, nir_fsqrt(&b, nir_fabs(&b, input()))));
-   check(agx_nir_fuse_sum_addend, true, 1e-6);
+   check_fuse(true, 1e-6);
    EXPECT_EQ(fp32(b.shader), 3u);
 }
 
@@ -189,7 +223,48 @@ TEST_F(Fp32Pipe, KeepSharedAndPreciseDots)
       if (trial == 0)
          output(dot);
    }
-   check(agx_nir_fuse_sum_addend, false, 0);
+   check_fuse(false, 0);
+}
+
+/* AGX3B multiplies by a 16-bit register only if it is not negated and no
+ * constant is added. The conversion would cost what the sum saves.
+ */
+TEST_F(Fp32Pipe, HalfProduct)
+{
+   nir_def *v[6];
+   for (auto &x : v)
+      x = input();
+   v[1] = half_input();
+   output(nir_fadd_imm(&b, nir_fneg(&b, dot3(v, v + 3)), 1.0));
+   check(fuse_sum_addend_agx3b, false, 0);
+   check(fuse_sum_addend_m5, true, 1e-6);
+   EXPECT_EQ(fp32(b.shader), 3u);
+}
+
+TEST_F(Fp32Pipe, HalfProductBesideFullProduct)
+{
+   nir_def *v[12];
+   for (auto &x : v)
+      x = input();
+   v[2] = half_input();
+   nir_def *half = dot3(v, v + 3);
+   output(nir_fadd(&b, half, dot3(v + 6, v + 9)));
+   check(fuse_sum_addend_agx3b, true, 1e-6);
+   EXPECT_EQ(fp32(b.shader), 6u);
+
+   /* The sum with the 16-bit factor became the addend of the other one. */
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu ||
+             nir_instr_as_alu(instr)->op != nir_op_fmul)
+            continue;
+         nir_alu_instr *factor =
+            nir_src_as_alu(nir_instr_as_alu(instr)->src[0].src);
+         ASSERT_NE(factor, nullptr);
+         EXPECT_EQ(factor->op, nir_op_f2f32);
+      }
+   }
+   EXPECT_EQ(count(b.shader, nir_op_fmul), 1u);
 }
 
 /* rgb += w * c; lum += w * dot(c, k) */
@@ -351,6 +426,61 @@ TEST_F(UniformMode, InsideLoop)
    }
 }
 
+/* Both copies trace the rays of the original shader once and in order. All
+ * invocations take the same side, so the SIMD-group still traces together.
+ */
+TEST_F(UniformMode, RayTraversal)
+{
+   nir_def *cond = mode();
+   nir_def *sum = position(cond);
+   for (unsigned i = 0; i < 7; ++i)
+      sum = nir_fmax(&b, sum, position(cond));
+   output(sum);
+   nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 0x100),
+                              nir_imm_int64(&b, 0x200), id, nir_imm_int(&b, 0),
+                              .base = 4);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_continue_ray_gen1_agx(&b, id, .base = 1);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+   for (unsigned i = 0; i < 8; ++i)
+      sum = nir_fmax(&b, sum, position(cond));
+   output(sum);
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+
+   auto effects = [](struct exec_list *list) {
+      std::vector<nir_intrinsic_op> ops;
+      foreach_list_typed(nir_cf_node, node, node, list) {
+         nir_foreach_block_in_cf_node(block, node) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+               if (!nir_intrinsic_infos[op].has_dest)
+                  ops.push_back(op);
+            }
+         }
+      }
+      return ops;
+   };
+   const std::vector<nir_intrinsic_op> expected = {
+      nir_intrinsic_store_shared,
+      nir_intrinsic_intersect_ray_gen1_agx,
+      nir_intrinsic_continue_ray_gen1_agx,
+      nir_intrinsic_store_shared,
+   };
+   ASSERT_EQ(arms(), 1u);
+   EXPECT_EQ(effects(&b.impl->body).size(), 2 * expected.size());
+   nir_foreach_block(block, b.impl) {
+      nir_if *nif = nir_block_get_following_if(block);
+      if (nif) {
+         EXPECT_EQ(effects(&nif->then_list), expected);
+         EXPECT_EQ(effects(&nif->else_list), expected);
+      }
+   }
+}
+
 /* Straight-line and structured programs from a fixed sequence of numbers */
 class RandomPrograms : public Fp32Pipe {
  protected:
@@ -391,6 +521,8 @@ class RandomPrograms : public Fp32Pipe {
       h *= 2654435761u;
       h ^= h >> 13;
       float x = 0.25f + (h & 0xffff) / 65536.0f * 1.5f;
+      if (intr->def.bit_size == 16)
+         x = _mesa_half_to_float(_mesa_float_to_half(x));
       return (h & 0x10000) ? -x : x;
    }
 
@@ -407,7 +539,8 @@ class RandomPrograms : public Fp32Pipe {
             if (intr->intrinsic == nir_intrinsic_load_shared ||
                 intr->intrinsic == nir_intrinsic_load_preamble)
                nir_def_rewrite_uses(&intr->def,
-                                    nir_imm_float(&c, value(intr, set)));
+                                    nir_imm_floatN_t(&c, value(intr, set),
+                                                     intr->def.bit_size));
          }
       }
       bool progress;
@@ -475,6 +608,7 @@ class RandomPrograms : public Fp32Pipe {
                };
                switch (alu->op) {
                case nir_op_mov:
+               case nir_op_f2f32:
                   r = s[0];
                   break;
                case nir_op_fneg:
@@ -530,13 +664,40 @@ class RandomPrograms : public Fp32Pipe {
       return true;
    }
 
-   /* Dot products, filters, smoothsteps and the like, mixed at random */
-   void arithmetic()
+   /* 16-bit factors that an AGX3B multiplication cannot read directly */
+   static unsigned converted_factors(nir_shader *shader)
+   {
+      unsigned n = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_fmul && alu->op != nir_op_ffma)
+               continue;
+            for (unsigned i = 0; i < 2; ++i) {
+               nir_alu_instr *src = nir_src_as_alu(alu->src[i].src);
+               bool neg = false;
+               for (; src && src->op == nir_op_fneg; neg = !neg)
+                  src = nir_src_as_alu(src->src[0].src);
+               n += src && src->op == nir_op_f2f32 &&
+                    (neg || (alu->op == nir_op_ffma &&
+                             nir_src_is_const(alu->src[2].src)));
+            }
+         }
+      }
+      return n;
+   }
+
+   /* Dot products, filters, smoothsteps and the like, mixed at random. Every
+    * other input is a 16-bit value if `halves`.
+    */
+   void arithmetic(bool halves)
    {
       const float constants[] = {3.0f, -2.0f, 0.5f, 1.0f, 0.077f, 0.7152f};
       std::vector<nir_def *> v;
       for (unsigned i = 0; i < 5; ++i)
-         v.push_back(input());
+         v.push_back(halves && i % 2 ? half_input() : input());
       for (unsigned i = 0; i < 3; ++i)
          v.push_back(uniform(i));
 
@@ -649,45 +810,56 @@ class RandomPrograms : public Fp32Pipe {
 /* The passes in the order of the compiler, each alone and all together */
 TEST_F(RandomPrograms, Arithmetic)
 {
-   const struct {
-      const char *name;
-      bool (*run)(nir_shader *);
-   } passes[] = {
-      {"fuse_sum_addend", agx_nir_fuse_sum_addend},
-      {"share_linear_sums", agx_nir_share_linear_sums},
-   };
-   const unsigned all = ARRAY_SIZE(passes);
-   unsigned hits[ARRAY_SIZE(passes) + 1] = {};
+   for (bool agx3b : {false, true}) {
+      SCOPED_TRACE(agx3b ? "AGX3B" : "M5");
+      const struct {
+         const char *name;
+         bool (*run)(nir_shader *);
+      } passes[] = {
+         {"fuse_sum_addend",
+          agx3b ? fuse_sum_addend_agx3b : fuse_sum_addend_m5},
+         {"share_linear_sums", agx_nir_share_linear_sums},
+      };
+      const unsigned all = ARRAY_SIZE(passes);
+      unsigned hits[ARRAY_SIZE(passes) + 1] = {}, half_hits = 0;
 
-   for (unsigned t = 0; t < nr_programs(2000); ++t) {
-      start(t);
-      arithmetic();
-      for (bool late : {false, true}) {
-         nir_shader *before = nir_shader_clone(NULL, b.shader);
-         nir_opt_cse(before);
-         if (late)
-            nir_opt_algebraic_late(before);
-         nir_opt_dce(before);
+      for (unsigned t = 0; t < nr_programs(2000); ++t) {
+         const bool halves = agx3b && t % 2;
+         start(t);
+         arithmetic(halves);
+         for (bool late : {false, true}) {
+            nir_shader *before = nir_shader_clone(NULL, b.shader);
+            nir_opt_cse(before);
+            if (late)
+               nir_opt_algebraic_late(before);
+            nir_opt_dce(before);
 
-         for (unsigned p = 0; p <= all; ++p) {
-            nir_shader *after = nir_shader_clone(NULL, before);
-            bool progress = false;
-            for (unsigned i = 0; i < all; ++i) {
-               if (p == all || p == i)
-                  progress |= passes[i].run(after);
+            for (unsigned p = 0; p <= all; ++p) {
+               nir_shader *after = nir_shader_clone(NULL, before);
+               bool progress = false;
+               for (unsigned i = 0; i < all; ++i) {
+                  if (p == all || p == i)
+                     progress |= passes[i].run(after);
+               }
+               nir_validate_shader(after, "after");
+               hits[p] += progress;
+               EXPECT_TRUE(!progress || same_reals(before, after))
+                  << (p == all ? "all" : passes[p].name) << ", program " << t
+                  << (late ? ", late" : "");
+               if (halves && p == 0) {
+                  half_hits += progress;
+                  EXPECT_LE(converted_factors(after), converted_factors(before))
+                     << "program " << t << (late ? ", late" : "");
+               }
+               ralloc_free(after);
             }
-            nir_validate_shader(after, "after");
-            hits[p] += progress;
-            EXPECT_TRUE(!progress || same_reals(before, after))
-               << (p == all ? "all" : passes[p].name) << ", program " << t
-               << (late ? ", late" : "");
-            ralloc_free(after);
+            ralloc_free(before);
          }
-         ralloc_free(before);
       }
+      for (unsigned p = 0; p < all; ++p)
+         EXPECT_GT(hits[p], 0u) << passes[p].name;
+      EXPECT_EQ(half_hits > 0, agx3b);
    }
-   for (unsigned p = 0; p < all; ++p)
-      EXPECT_GT(hits[p], 0u) << passes[p].name;
 }
 
 /* Nested branches around two modes, with stores. Not a bit may change. */
@@ -770,37 +942,44 @@ TEST_F(RandomPrograms, UniformMode)
  */
 TEST_F(Fp32Pipe, GraphicsKernel)
 {
-   for (bool graphics_kernel : {false, true}) {
-      nir_builder c = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "graphics-kernel");
-      c.shader->info.internal = false;
-      c.shader->info.workgroup_size[0] = 32;
-      nir_def *address = nir_iadd(
-         &c, nir_load_preamble(&c, 1, 64, .base = 0),
-         nir_u2u64(&c, nir_imul_imm(&c, nir_load_local_invocation_index(&c),
-                                    32)));
-      nir_def *x = nir_load_global(&c, 3, 32, address, .align_mul = 16);
-      nir_def *y = nir_load_global(&c, 3, 32, nir_iadd_imm(&c, address, 16),
-                                   .align_mul = 16);
-      nir_store_global(&c, nir_fsub_imm(&c, 1.0, nir_fdot(&c, x, y)), address,
-                       .align_mul = 16);
-      agx_preprocess_nir_m5_defer_idiv_chip(c.shader, AGX_CHIP_G17C);
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17C}) {
+      for (bool graphics_kernel : {false, true}) {
+         SCOPED_TRACE(chip);
+         SCOPED_TRACE(graphics_kernel);
+         nir_builder c = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "graphics-kernel");
+         c.shader->info.internal = false;
+         c.shader->info.workgroup_size[0] = 32;
+         nir_def *address = nir_iadd(
+            &c, nir_load_preamble(&c, 1, 64, .base = 0),
+            nir_u2u64(&c, nir_imul_imm(
+                             &c, nir_load_local_invocation_index(&c), 32)));
+         nir_def *x = nir_load_global(&c, 3, 32, address, .align_mul = 16);
+         nir_def *y = nir_load_global(&c, 3, 32, nir_iadd_imm(&c, address, 16),
+                                      .align_mul = 16);
+         nir_store_global(&c, nir_fsub_imm(&c, 1.0, nir_fdot(&c, x, y)),
+                          address, .align_mul = 16);
+         if (chip == AGX_CHIP_G17C)
+            agx_preprocess_nir_m5_defer_idiv_chip(c.shader, chip);
+         else
+            agx_preprocess_nir_native_defer_idiv(c.shader, chip);
 
-      struct agx_shader_key key = {};
-      agx_device_key_set_target(&key.dev, AGX_CHIP_G17C);
-      key.no_preamble = true;
-      key.reserved_preamble = 4;
-      key.graphics_kernel = graphics_kernel;
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.reserved_preamble = 4;
+         key.graphics_kernel = graphics_kernel;
 
-      struct agx_shader_part part = {};
-      nir_shader *optimized = NULL;
-      ASSERT_TRUE(agx_compile_shader_nir_capture_ex(c.shader, &key, &part, NULL,
-                                                    &optimized));
-      ASSERT_NE(optimized, nullptr);
-      EXPECT_EQ(fp32(optimized), graphics_kernel ? 4u : 3u);
-      free(part.binary);
-      ralloc_free(optimized);
-      ralloc_free(c.shader);
+         struct agx_shader_part part = {};
+         nir_shader *optimized = NULL;
+         ASSERT_TRUE(agx_compile_shader_nir_capture_ex(c.shader, &key, &part,
+                                                       NULL, &optimized));
+         ASSERT_NE(optimized, nullptr);
+         EXPECT_EQ(fp32(optimized), graphics_kernel ? 4u : 3u);
+         free(part.binary);
+         ralloc_free(optimized);
+         ralloc_free(c.shader);
+      }
    }
 }
 

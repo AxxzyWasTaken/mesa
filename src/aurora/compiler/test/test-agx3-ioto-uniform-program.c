@@ -65,35 +65,16 @@ workspace(struct fixture *f)
 }
 
 static struct agx3_ioto_uniform_program_desc
-program_desc(enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
-             size_t range_count)
+program_desc(const struct agx3_ioto_uniform_range *ranges, size_t range_count)
 {
-   struct agx3_ioto_uniform_program_desc desc = {
-      .program_va = UINT64_C(0x123456789a80),
+   return (struct agx3_ioto_uniform_program_desc){
       .ranges = ranges,
       .range_count = range_count,
-      .profile_payload0 = is_gpu1(chip) ? UINT16_C(0x8098) : UINT16_C(0x0555),
-      .profile_payload1 = is_gpu1(chip) ? UINT16_C(0xa400) : 0,
-      .preshader.external_va = AGX_IOTO_PRESHADER_NO_VA,
-      .tail.type = AGX_IOTO_STATE_TAIL_TYPE0,
    };
-
-   desc.tail.ldshdr.f[0] = UINT64_C(0x123456789ac0);
-   if (is_gpu1(chip)) {
-      desc.tail.speclm.f[0] = 3;
-      desc.tail.speclm.f[1] = 165;
-      desc.tail.ldshdr.f[5] = 3;
-      desc.tail.ldshdr.f[6] = 107;
-      desc.tail.spectpr.f[0] = 3;
-      desc.tail.spectpr.f[1] = 166;
-   } else {
-      desc.tail.ldshdr.f[23] = 1;
-   }
-   return desc;
 }
 
 static bool
-test_exact_uniform_program(void)
+test_exact_uniform_body(void)
 {
    static const struct agx3_ioto_uniform_range range = {
       .start_halfs = 20,
@@ -118,41 +99,19 @@ test_exact_uniform_program(void)
    for (size_t i = 0; i < ARRAY_SIZE(targets); ++i) {
       const enum agx_chip chip = targets[i];
       struct agx3_ioto_uniform_program_desc desc =
-         program_desc(chip, &range, 1);
+         program_desc(&range, 1);
       struct fixture f;
       memset(&f, 0xa5, sizeof(f));
-      size_t written = SIZE_MAX;
-      CHECK(agx3_ioto_uniform_program_generate(
-         chip, &desc, workspace(&f), f.output, sizeof(f.output), &written));
+      size_t written = SIZE_MAX, copy_offset = SIZE_MAX;
+      CHECK(agx3_ioto_uniform_program_body_generate(
+         chip, &desc, workspace(&f), &written, &copy_offset));
 
       const uint8_t *expected_body = is_gpu1(chip) ? gpu1_body : gpu0_body;
       const size_t expected_body_size =
          is_gpu1(chip) ? sizeof(gpu1_body) : sizeof(gpu0_body);
-      const size_t body_size = expected_body_size + (is_gpu1(chip) ? 8 : 0);
+      CHECK(written == expected_body_size + (is_gpu1(chip) ? 8 : 0));
       CHECK(memcmp(f.body, expected_body, expected_body_size) == 0);
-      CHECK(memcmp(f.output, expected_body, expected_body_size) == 0);
-
-      const struct agx_ioto_profile_control profile = {
-         .chip = chip,
-         .payload0 = desc.profile_payload0,
-         .payload1 = desc.profile_payload1,
-      };
-      uint8_t packed_profile[AGX_IOTO_PROFILE_CONTROL_MAX_SIZE];
-      struct agx_ioto_state_tail_output packed_tail;
-      struct agx_ioto_preshader_output suffix;
-      CHECK(agx_ioto_profile_control_pack(&profile, packed_profile));
-      CHECK(agx_ioto_state_tail_pack(chip, &desc.tail, &packed_tail));
-      CHECK(agx_ioto_preshader_emit(chip, &desc.preshader, &suffix));
-      const size_t profile_size = agx_ioto_profile_control_size(chip);
-      const size_t expected_size =
-         body_size + profile_size + packed_tail.length + suffix.length;
-      CHECK(written == expected_size);
-      CHECK(memcmp(f.output + body_size, packed_profile, profile_size) == 0);
-      CHECK(memcmp(f.output + body_size + profile_size, packed_tail.bytes,
-                   packed_tail.length) == 0);
-      CHECK(memcmp(f.output + written - suffix.length, suffix.bytes,
-                   suffix.length) == 0);
-      CHECK(f.output[written] == 0xa5);
+      CHECK(f.body[written] == 0xa5);
    }
    return true;
 }
@@ -173,7 +132,7 @@ test_g17p_background_clear_body(void)
       0x09, 0x04, 0x4b, 0x08, 0x09, 0x04, 0x5b, 0x0a, 0x09, 0x04,
    };
    struct agx3_ioto_uniform_program_desc desc =
-      program_desc(AGX_CHIP_G17P, &range, 1);
+      program_desc(&range, 1);
    struct fixture f;
    memset(&f, 0xa5, sizeof(f));
    size_t written = SIZE_MAX, copy_offset = SIZE_MAX;
@@ -258,7 +217,7 @@ test_preloaded_base_survives_rollover(void)
       .relocation_capacity = ARRAY_SIZE(f.relocations),
    };
    struct agx3_ioto_uniform_program_desc desc =
-      program_desc(AGX_CHIP_G17P, &range, 1);
+      program_desc(&range, 1);
    size_t written = SIZE_MAX, copy_offset = SIZE_MAX;
    size_t relocations = SIZE_MAX;
    ws.relocation_count = &relocations;
@@ -285,17 +244,12 @@ test_preloaded_base_survives_rollover(void)
 static bool
 generate_fails_unchanged(enum agx_chip chip,
                          struct agx3_ioto_uniform_program_desc *desc,
-                         struct agx3_ioto_uniform_program_workspace ws,
-                         size_t capacity)
+                         struct agx3_ioto_uniform_program_workspace ws)
 {
-   uint8_t output[256], before[sizeof(output)];
-   memset(output, 0x5a, sizeof(output));
-   memcpy(before, output, sizeof(output));
-   size_t written = 47;
-   CHECK(!agx3_ioto_uniform_program_generate(chip, desc, ws, output, capacity,
-                                             &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0);
-   CHECK(written == 47);
+   size_t written = 47, copy_offset = 53;
+   CHECK(!agx3_ioto_uniform_program_body_generate(chip, desc, ws, &written,
+                                                  &copy_offset));
+   CHECK(written == 47 && copy_offset == 53);
    return true;
 }
 
@@ -310,58 +264,61 @@ test_fail_closed(void)
       .address = 0x20,
    };
    struct agx3_ioto_uniform_program_desc desc =
-      program_desc(AGX_CHIP_G15G, &range, 1);
+      program_desc(&range, 1);
    struct agx3_ioto_uniform_program_workspace ws = workspace(&f);
 
    range.start_halfs = 21;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws, 256));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws));
    range.start_halfs = 20;
    range.size_halfs = 3;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws, 256));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws));
    range.size_halfs = 4;
    range.address = 0x22;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws, 256));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws));
    range.address = 0x20;
    range.start_halfs = 510;
    range.size_halfs = 4;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws, 256));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws));
 
    range.start_halfs = 20;
    ws.body_capacity = 33;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws, 256));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws));
    ws = workspace(&f);
    ws.load_capacity = 0;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws, 256));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws));
    ws = workspace(&f);
-   CHECK(generate_fails_unchanged(AGX_CHIP_G14G, &desc, ws, 256));
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws, 1));
-
-   size_t written = 29;
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G15G, &desc, workspace(&f), f.body, sizeof(f.body), &written));
-   CHECK(written == 29);
-   written = 31;
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G15G, &desc, workspace(&f), f.loads, sizeof(f.loads), &written));
-   CHECK(written == 31);
-   written = 33;
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G15G, &desc, workspace(&f), f.sort, sizeof(f.sort), &written));
-   CHECK(written == 33);
-   written = 35;
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G15G, &desc, workspace(&f), f.cache, sizeof(f.cache), &written));
-   CHECK(written == 35);
+   CHECK(generate_fails_unchanged(AGX_CHIP_G14G, &desc, ws));
 
    ws = workspace(&f);
    ws.loads = (struct agx_ioto_inflight_load *)f.body;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws, 256));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws));
    ws = workspace(&f);
    ws.sort = ws.loads;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws, 256));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws));
    ws = workspace(&f);
    ws.cache = (struct agx_ioto_load_cache_entry *)ws.sort;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws, 256));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G15G, &desc, ws));
+
+   /* Neither result may point into an array of the workspace. */
+   ws = workspace(&f);
+   size_t *const inside[] = {
+      (size_t *)f.body,
+      (size_t *)f.loads,
+      (size_t *)f.sort,
+      (size_t *)f.cache,
+   };
+   size_t written = 47, copy_offset = 53;
+   for (size_t i = 0; i < ARRAY_SIZE(inside); ++i) {
+      CHECK(!agx3_ioto_uniform_program_body_generate(
+         AGX_CHIP_G15G, &desc, ws, inside[i], &copy_offset));
+      CHECK(!agx3_ioto_uniform_program_body_generate(
+         AGX_CHIP_G15G, &desc, ws, &written, inside[i]));
+      CHECK(written == 47 && copy_offset == 53);
+   }
+
+   /* The same call with both outside is fine. */
+   CHECK(agx3_ioto_uniform_program_body_generate(AGX_CHIP_G15G, &desc, ws,
+                                                 &written, &copy_offset));
    return true;
 }
 
@@ -378,7 +335,7 @@ test_cprog_publication(void)
       struct agx3_cprog_inputs inputs;
       CHECK(agx3_cprog_inputs_init(halves, &inputs));
       struct agx3_ioto_uniform_program_desc desc =
-         program_desc(AGX_CHIP_G17P, &range, 1);
+         program_desc(&range, 1);
       desc.cprog_inputs = &inputs;
       size_t written, copies;
       if (mode == 0) {
@@ -441,33 +398,38 @@ test_cprog_publication_refusals(void)
    struct agx3_cprog_inputs inputs;
    CHECK(agx3_cprog_inputs_init(halves, &inputs));
    struct agx3_ioto_uniform_program_desc desc =
-      program_desc(AGX_CHIP_G17P, ranges, 2);
+      program_desc(ranges, 2);
    desc.cprog_inputs = &inputs;
    size_t size, chunks;
    CHECK(agx3_ioto_uniform_program_desc_body_bound(
       AGX_CHIP_G17P, &desc, &size, &chunks));
    CHECK(chunks == 2);
    desc.range_count = 1;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 1200));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f)));
+   size = 31;
+   chunks = 37;
+   CHECK(!agx3_ioto_uniform_program_desc_body_bound(
+      AGX_CHIP_G17P, &desc, &size, &chunks));
+   CHECK(size == 31 && chunks == 37);
    desc.range_count = 2;
    ranges[1].start_halfs = 0;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 1200));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f)));
    ranges[1].start_halfs = 4;
    desc.fast_path_enabled = true;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 1200));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f)));
    desc.fast_path_enabled = false;
    /* No CProg on AGX2. G15 carries one (agx_chip_supports_cprog()); whether
     * it forms one is the device's firmware decision. */
-   CHECK(generate_fails_unchanged(AGX_CHIP_G14G, &desc, workspace(&f), 1200));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G14G, &desc, workspace(&f)));
    CHECK(agx3_ioto_uniform_program_desc_body_bound(
       AGX_CHIP_G15G, &desc, &size, &chunks));
    CHECK(agx3_ioto_uniform_program_desc_body_bound(
       AGX_CHIP_G16G, &desc, &size, &chunks));
    struct agx3_ioto_uniform_program_workspace small = workspace(&f);
    small.body_capacity = 1;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, small, 1200));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, small));
    inputs.storage_bytes += 16;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 1200));
+   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f)));
    return true;
 }
 
@@ -480,16 +442,17 @@ test_cprog_program_body(void)
       {.start_halfs = 20, .size_halfs = 4, .address = 0x20},
       {.start_halfs = 0, .size_halfs = 4, .address = 0x1000},
    };
-   const struct agx_ioto_cprog_inputs inputs = {
-      .known = true,
-      .uniform_halfs = {(UINT64_C(1) << 1) | (UINT64_C(1) << 3) |
-                        (UINT64_C(1) << 20) | (UINT64_C(3) << 22)},
-   };
+   const uint64_t no_halves[8] = {0};
+   const uint64_t halves[8] = {(UINT64_C(1) << 1) | (UINT64_C(1) << 3) |
+                               (UINT64_C(1) << 20) | (UINT64_C(3) << 22)};
+   struct agx3_cprog_inputs empty, inputs;
+   CHECK(agx3_cprog_inputs_init(no_halves, &empty));
+   CHECK(agx3_cprog_inputs_init(halves, &inputs));
    const uint16_t expected_tps[] = {10, 11, 12, 8, 9};
    for (unsigned rollover = 0; rollover < 2; ++rollover) {
       struct fixture baseline, f;
       struct agx3_ioto_uniform_program_desc desc =
-         program_desc(AGX_CHIP_G17P, ranges, ARRAY_SIZE(ranges));
+         program_desc(ranges, ARRAY_SIZE(ranges));
       /* Leave room for one four-dword allocation before the native
        * allocator limit. Workspace capacity alone never triggers rollover. */
       desc.initial_gpr_dwords = rollover ? 92 : 0;
@@ -498,8 +461,7 @@ test_cprog_program_body(void)
       CHECK(agx3_ioto_uniform_program_body_generate(
          AGX_CHIP_G17P, &desc, ws, &base_length, &base_copy_offset));
 
-      const struct agx_ioto_cprog_inputs empty = {.known = true};
-      desc.preshader_inputs = &empty;
+      desc.cprog_inputs = &empty;
       ws = workspace(&f);
       size_t length, copy_offset;
       CHECK(agx3_ioto_uniform_program_body_generate(
@@ -507,16 +469,15 @@ test_cprog_program_body(void)
       CHECK(length == base_length && copy_offset == base_copy_offset);
       CHECK(memcmp(f.body, baseline.body, length) == 0);
 
-      size_t g15_bytes, g15_chunks, g17_bytes, g17_chunks;
-      CHECK(agx3_ioto_uniform_program_body_bound_with_inputs(
-         AGX_CHIP_G15S, ranges, ARRAY_SIZE(ranges), &inputs, &g15_bytes,
-         &g15_chunks));
-      CHECK(agx3_ioto_uniform_program_body_bound_with_inputs(
-         AGX_CHIP_G17P, ranges, ARRAY_SIZE(ranges), &inputs, &g17_bytes,
-         &g17_chunks));
-      CHECK(g15_bytes == g17_bytes && g15_chunks == g17_chunks);
+      desc.cprog_inputs = &inputs;
+      size_t g15_bytes, g15_chunks, bound, chunks;
+      CHECK(agx3_ioto_uniform_program_desc_body_bound(
+         AGX_CHIP_G15S, &desc, &g15_bytes, &g15_chunks));
+      CHECK(agx3_ioto_uniform_program_desc_body_bound(
+         AGX_CHIP_G17P, &desc, &bound, &chunks));
+      CHECK(g15_bytes == bound && g15_chunks == chunks);
+      CHECK(chunks == 2 && bound == 2 * 78 + 5 * 10);
 
-      desc.preshader_inputs = &inputs;
       struct fixture fg15;
       size_t g15_len, g15_copy_off;
       CHECK(agx3_ioto_uniform_program_body_generate(
@@ -526,19 +487,6 @@ test_cprog_program_body(void)
          AGX_CHIP_G17P, &desc, ws, &length, &copy_offset));
       CHECK(g15_len == length && g15_copy_off == copy_offset);
       CHECK(memcmp(fg15.body, f.body, length) == 0);
-      size_t bound, chunks;
-      CHECK(agx3_ioto_uniform_program_body_bound_with_inputs(
-         AGX_CHIP_G17P, ranges, ARRAY_SIZE(ranges), &inputs, &bound, &chunks));
-      CHECK(chunks == 2 && bound == 2 * 78 + 5 * 10);
-      ws.body_capacity = bound - 1;
-      length = 19;
-      copy_offset = 23;
-      CHECK(!agx3_ioto_uniform_program_body_generate(
-         AGX_CHIP_G17P, &desc, ws, &length, &copy_offset));
-      CHECK(length == 19 && copy_offset == 23);
-      ws.body_capacity++;
-      CHECK(agx3_ioto_uniform_program_body_generate(
-         AGX_CHIP_G17P, &desc, ws, &length, &copy_offset));
       CHECK(length == base_length + 50 && length <= bound);
       CHECK(copy_offset == base_copy_offset + (rollover ? 30 : 0));
 
@@ -583,8 +531,6 @@ test_cprog_program_body(void)
          AGX_CHIP_G17P, f.body + copy_offset, length - copy_offset,
          &suffix_offset));
       CHECK(suffix_offset == 0);
-      CHECK(agx3_ioto_uniform_program_generate(
-         AGX_CHIP_G17P, &desc, ws, f.output, sizeof(f.output), &length));
    }
    return true;
 }
@@ -604,7 +550,7 @@ test_cprog_rollover(void)
    CHECK(agx3_cprog_inputs_init(halves, &inputs));
    const struct agx3_ioto_uniform_range range = {0, 512, 0x12340000};
    struct agx3_ioto_uniform_program_desc desc =
-      program_desc(AGX_CHIP_G17P, &range, 1);
+      program_desc(&range, 1);
    desc.cprog_inputs = &inputs;
    size_t written, copies;
    CHECK(agx3_ioto_uniform_program_body_generate(
@@ -641,49 +587,6 @@ test_cprog_rollover(void)
 }
 
 static bool
-test_cprog_program_failures(void)
-{
-   struct fixture f;
-   const struct agx3_ioto_uniform_range ranges[] = {
-      {.start_halfs = 20, .size_halfs = 4, .address = 0x20},
-      {.start_halfs = 20, .size_halfs = 4, .address = 0x1000},
-   };
-   struct agx3_ioto_uniform_program_desc desc =
-      program_desc(AGX_CHIP_G17P, ranges, 1);
-   struct agx_ioto_cprog_inputs inputs = {
-      .known = true, .uniform_halfs = {UINT64_C(1) << 20},
-   };
-   desc.preshader_inputs = &inputs;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G14G, &desc, workspace(&f), 256));
-   inputs.known = false;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 256));
-   inputs.known = true;
-   desc.fast_path_enabled = true;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 256));
-   desc.fast_path_enabled = false;
-   desc.range_count = 2;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 256));
-   desc.range_count = 1;
-   inputs.uniform_halfs[7] = UINT64_C(1) << 63;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f), 256));
-
-   size_t bound = 31, chunks = 37;
-   CHECK(!agx3_ioto_uniform_program_body_bound_with_inputs(
-      AGX_CHIP_G17P, ranges, 1, &inputs, &bound, &chunks));
-   CHECK(bound == 31 && chunks == 37);
-   inputs.uniform_halfs[0] = 0;
-   const struct agx3_ioto_uniform_range last = {510, 2, 0x1000};
-   desc.ranges = &last;
-   CHECK(agx3_ioto_uniform_program_body_bound_with_inputs(
-      AGX_CHIP_G17P, &last, 1, &inputs, &bound, &chunks));
-   CHECK(bound == 78 + 10 && chunks == 1);
-   size_t length, offset;
-   CHECK(agx3_ioto_uniform_program_body_generate(
-      AGX_CHIP_G17P, &desc, workspace(&f), &length, &offset));
-   return true;
-}
-
-static bool
 test_relocation_aliasing_and_overflow(void)
 {
    struct fixture f;
@@ -694,7 +597,7 @@ test_relocation_aliasing_and_overflow(void)
       .address = 0x1000,
    };
    struct agx3_ioto_uniform_program_desc desc =
-      program_desc(AGX_CHIP_G17P, &range, 1);
+      program_desc(&range, 1);
 
    struct agx_ioto_load_relocation relocs[8];
    size_t reloc_count = 41, written = 29, copy_offset = 31;
@@ -740,37 +643,19 @@ test_relocation_aliasing_and_overflow(void)
       AGX_CHIP_G17P, &desc, bad, &written, &copy_offset));
    CHECK(written == 29 && copy_offset == 31 && reloc_count == 41);
 
-   /* Negative control: workspace.relocations overlapping output in generate(). */
-   uint8_t shared_out[256], saved_out[256];
-   memset(shared_out, 0x5a, sizeof(shared_out));
-   memcpy(saved_out, shared_out, sizeof(shared_out));
+   /* Negative controls: relocations without a count, and aliased output scalar
+    * pointers and relocation_count. */
    bad = ws;
-   bad.relocations = (struct agx_ioto_load_relocation *)shared_out;
-   bad.relocation_capacity = 2;
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G17P, &desc, bad, shared_out, sizeof(shared_out), &written));
-   CHECK(memcmp(shared_out, saved_out, sizeof(shared_out)) == 0);
-   CHECK(written == 29 && reloc_count == 41);
-
-   /* Negative controls: aliased output scalar pointers and relocation_count. */
-   bad = ws;
-   bad.relocation_count = (size_t *)shared_out;
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G17P, &desc, bad, shared_out, sizeof(shared_out), &written));
-   CHECK(memcmp(shared_out, saved_out, sizeof(shared_out)) == 0);
-   CHECK(written == 29);
+   bad.relocation_count = NULL;
+   CHECK(!agx3_ioto_uniform_program_body_generate(
+      AGX_CHIP_G17P, &desc, bad, &written, &copy_offset));
+   CHECK(written == 29 && copy_offset == 31);
 
    bad = ws;
    bad.relocation_count = &written;
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G17P, &desc, bad, shared_out, sizeof(shared_out), &written));
-   CHECK(memcmp(shared_out, saved_out, sizeof(shared_out)) == 0);
-   CHECK(written == 29);
-
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G17P, &desc, ws, shared_out, sizeof(shared_out),
-      (size_t *)shared_out));
-   CHECK(memcmp(shared_out, saved_out, sizeof(shared_out)) == 0);
+   CHECK(!agx3_ioto_uniform_program_body_generate(
+      AGX_CHIP_G17P, &desc, bad, &written, &copy_offset));
+   CHECK(written == 29 && copy_offset == 31);
 
    CHECK(!agx3_ioto_uniform_program_body_generate(
       AGX_CHIP_G17P, &desc, ws, &written, &written));
@@ -788,6 +673,11 @@ test_relocation_aliasing_and_overflow(void)
       AGX_CHIP_G17P, &desc, bad, &written, &copy_offset));
    CHECK(written == 29 && copy_offset == 31);
 
+   /* Negative control: written points into the relocations. */
+   CHECK(!agx3_ioto_uniform_program_body_generate(
+      AGX_CHIP_G17P, &desc, ws, (size_t *)relocs, &copy_offset));
+   CHECK(copy_offset == 31 && reloc_count == 41);
+
    size_t aliased_bound = 17;
    CHECK(!agx3_ioto_uniform_program_body_bound(
       AGX_CHIP_G17P, &range, 1, &aliased_bound, &aliased_bound));
@@ -796,112 +686,35 @@ test_relocation_aliasing_and_overflow(void)
       AGX_CHIP_G17P, &desc, &aliased_bound, &aliased_bound));
    CHECK(aliased_bound == 17);
 
-   /* Positive controls: disjoint buffers, adjacent (touching) relocations +
-    * output, and NULL relocations with non-NULL relocation_count all succeed. */
-   struct {
-      struct agx_ioto_load_relocation relocs[2];
-      uint8_t output[256];
-   } adjacent;
-   memset(&adjacent, 0xa5, sizeof(adjacent));
-   ws.relocations = adjacent.relocs;
-   ws.relocation_capacity = ARRAY_SIZE(adjacent.relocs);
-   ws.relocation_count = &reloc_count;
+   /* Positive controls: disjoint buffers, and NULL relocations with non-NULL
+    * relocation_count, both succeed with the same body. */
    reloc_count = 0;
-   written = 0;
-   CHECK(agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G17P, &desc, ws, adjacent.output, sizeof(adjacent.output),
-      &written));
+   CHECK(agx3_ioto_uniform_program_body_generate(
+      AGX_CHIP_G17P, &desc, ws, &written, &copy_offset));
    CHECK(written > 0 && reloc_count == 1);
-   CHECK(adjacent.relocs[0].address == range.address);
-   CHECK(adjacent.output[written] == 0xa5);
+   CHECK(relocs[0].address == range.address);
 
-   struct agx3_ioto_uniform_program_workspace no_reloc_ws = workspace(&f);
-   size_t unused_count = 77;
+   struct fixture no_reloc;
+   struct agx3_ioto_uniform_program_workspace no_reloc_ws =
+      workspace(&no_reloc);
+   size_t unused_count = 77, ref_written = 0;
    no_reloc_ws.relocation_count = &unused_count;
-   size_t ref_written = 0;
-   uint8_t ref_output[256];
-   CHECK(agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G17P, &desc, no_reloc_ws, ref_output, sizeof(ref_output),
-      &ref_written));
+   CHECK(agx3_ioto_uniform_program_body_generate(
+      AGX_CHIP_G17P, &desc, no_reloc_ws, &ref_written, &copy_offset));
    CHECK(ref_written == written && unused_count == 77);
-   CHECK(memcmp(adjacent.output, ref_output, written) == 0);
-   return true;
-}
-
-static bool
-test_generate_transactional_relocation_count(void)
-{
-   struct fixture f;
-   memset(&f, 0, sizeof(f));
-   const struct agx3_ioto_uniform_range range = {
-      .start_halfs = 20,
-      .size_halfs = 4,
-      .address = 0x1000,
-   };
-   struct agx3_ioto_uniform_program_desc desc =
-      program_desc(AGX_CHIP_G17P, &range, 1);
-
-   struct agx_ioto_load_relocation relocs[8];
-   size_t reloc_count = 47;
-   struct agx3_ioto_uniform_program_workspace ws = workspace(&f);
-   ws.relocations = relocs;
-   ws.relocation_capacity = ARRAY_SIZE(relocs);
-   ws.relocation_count = &reloc_count;
-
-   uint8_t output[256], before[sizeof(output)];
-   memset(output, 0x5a, sizeof(output));
-   memcpy(before, output, sizeof(output));
-   size_t written = 61;
-
-   /* Negative control 1: body_generate succeeds, compose fails on short cap. */
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G17P, &desc, ws, output, 4, &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0);
-   CHECK(written == 61 && reloc_count == 47);
-
-   /* Negative control 2: body_generate succeeds, compose fails on program_va. */
-   struct agx3_ioto_uniform_program_desc bad_va = desc;
-   bad_va.program_va |= 1;
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G17P, &bad_va, ws, output, sizeof(output), &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0);
-   CHECK(written == 61 && reloc_count == 47);
-
-   /* Negative control 3: body_generate succeeds, compose fails on bad tail. */
-   struct agx3_ioto_uniform_program_desc bad_tail = desc;
-   bad_tail.tail.ldshdr.f[23] = 0;
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G17P, &bad_tail, ws, output, sizeof(output), &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0);
-   CHECK(written == 61 && reloc_count == 47);
-
-   /* Negative control 4: relocations non-NULL with NULL relocation_count. */
-   struct agx3_ioto_uniform_program_workspace missing_count = ws;
-   missing_count.relocation_count = NULL;
-   CHECK(!agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G17P, &desc, missing_count, output, sizeof(output), &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0);
-   CHECK(written == 61);
-
-   /* Positive control: valid call succeeds and commits both written and count. */
-   CHECK(agx3_ioto_uniform_program_generate(
-      AGX_CHIP_G17P, &desc, ws, output, sizeof(output), &written));
-   CHECK(written > 0 && written <= sizeof(output));
-   CHECK(reloc_count == 1 && relocs[0].address == range.address);
+   CHECK(memcmp(f.body, no_reloc.body, written) == 0);
    return true;
 }
 
 int
 main(void)
 {
-   if (!test_exact_uniform_program() || !test_g17p_background_clear_body() ||
+   if (!test_exact_uniform_body() || !test_g17p_background_clear_body() ||
        !test_bounds_and_cohorts() ||
        !test_preloaded_base_survives_rollover() || !test_fail_closed() ||
        !test_cprog_publication() || !test_cprog_publication_refusals() ||
        !test_cprog_rollover() || !test_cprog_program_body() ||
-       !test_cprog_program_failures() ||
-       !test_relocation_aliasing_and_overflow() ||
-       !test_generate_transactional_relocation_count())
+       !test_relocation_aliasing_and_overflow())
       return 1;
 
    printf("agx3_ioto_uniform_program: %u checks passed\n", checks);

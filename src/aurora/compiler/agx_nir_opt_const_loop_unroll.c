@@ -112,6 +112,8 @@ lane_dependent_intr(const nir_intrinsic_instr *intr)
    case nir_intrinsic_demote_samples:
    case nir_intrinsic_intersect_ray_agx:
    case nir_intrinsic_continue_ray_agx:
+   case nir_intrinsic_intersect_ray_gen1_agx:
+   case nir_intrinsic_continue_ray_gen1_agx:
    case nir_intrinsic_load_scs_uniform_agx:
    case nir_intrinsic_store_scs_uniform_agx:
    case nir_intrinsic_mesh_payload_entry_barrier_agx:

@@ -1235,6 +1235,34 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       }
    }
 
+   /* After a single-kick trace the ordering record is in the launch slot,
+    * which the GPU fills from one of the templates, or leaves without a launch
+    * if the trace is empty. Then the strong barrier before the link is the
+    * last record. Patch it and the templates. */
+   if (cs->current == cs->link_weak_end) {
+      if (cs->current == cs->alias_pin)
+         return;
+
+      const uint32_t count = cs->link_template_count + 1;
+      struct hk_alias_site *site =
+         util_dynarray_grow(&cmd->alias_sites, struct hk_alias_site, count);
+      if (site) {
+         for (uint32_t i = 0; i < count; ++i) {
+            site[i] = (struct hk_alias_site){
+               .word = i == 0 ? cs->link_tail
+                              : cs->link_template_tails +
+                                   (i - 1) *
+                                      (AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE /
+                                       sizeof(uint32_t)),
+               .value = dev->host_alias.flush_word,
+            };
+         }
+         cs->alias_sites += count;
+         cs->alias_pin = cs->current;
+         return;
+      }
+   }
+
    /* No record to write later: give the dependency memory scope now. */
    hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
    hk_cdm_visibility_flush(dev, cs, true);
@@ -1701,14 +1729,12 @@ hk_g17p_compute_shader_supported(const struct agx_device *adev,
            ((s->info.agx3_txf_texture_valid ||
              s->info.agx3_storage_image_valid ||
              s->info.agx3_sampled_storage_valid ||
-             s->info.agx3_indexed_storage_valid ||
              s->info.agx3_indexed_sampler_valid) &&
             s->b.info.sampler_state_count == 1)) &&
           !s->b.info.uses_sampler_heap &&
           (!linked->b.uses_txf || s->info.agx3_txf_texture_valid ||
            s->info.agx3_storage_image_valid ||
            s->info.agx3_sampled_storage_valid ||
-           s->info.agx3_indexed_storage_valid ||
            s->info.agx3_indexed_sampler_valid) &&
           s->info.set_count <= HK_AGX3_G17P_MAX_ROOT_SETS;
 }
@@ -1853,7 +1879,6 @@ hk_g17p_compute_uniform_ranges_ex(
        (!!texture_pointers != (s->info.agx3_txf_texture_valid ||
                                s->info.agx3_storage_image_valid ||
                                s->info.agx3_sampled_storage_valid ||
-                               s->info.agx3_indexed_storage_valid ||
                                s->info.agx3_indexed_sampler_valid)))
       return false;
 
@@ -1885,8 +1910,8 @@ hk_g17p_compute_uniform_ranges_ex(
 
    const unsigned root_uniform = s->info.agx3_root_uniform ? s->info.agx3_root_uniform :
       !agx_chip_g17_m5(chip) ? 0 :
-      (s->info.agx3_storage_image_valid || s->info.agx3_sampled_storage_valid ||
-       s->info.agx3_indexed_storage_valid) ? AGX_G17P_STORAGE_ROOT_HALFS :
+      (s->info.agx3_storage_image_valid || s->info.agx3_sampled_storage_valid)
+         ? AGX_G17P_STORAGE_ROOT_HALFS :
       texture_pointers ? AGX_G17P_TXF_ROOT_HALFS : 0;
    if (!hk_agx3_g17p_root_range(root_uniform, s->info.set_count, root_ptr,
                                 hk_shader_root_size(s), &ranges[0]))
@@ -2259,15 +2284,13 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    if(s->b.info.uses_ray_traversal && hk_cmd_buffer_device(cmd)->gen1_native_rq) {
-      struct hk_device *dev=hk_cmd_buffer_device(cmd);
-      if((internal_graphics && !dev->gen1_native_graphics_rq) ||
-         range_count>=HK_G17P_COMPUTE_MAX_RANGES) {
+      if(range_count>=HK_G17P_COMPUTE_MAX_RANGES) {
          vk_command_buffer_set_error(&cmd->vk,VK_ERROR_FEATURE_NOT_PRESENT);return false;
       }
       uint32_t context[28]={0,0,0x60000070,0x280000,0,0,0,0,0,64,1,1,
                              0,0,1,1,0,0x6f,0,0,0x2f8000,0,0,0,0,0,
                              0x00400040,0x7fff0005};
-      const bool launch_shape = dev->gen1_native_graphics_rq &&
+      const bool launch_shape =
          s->b.info.workgroup_size[0] == 0 && s->b.info.workgroup_size[1] == 0 &&
          s->b.info.workgroup_size[2] == 0;
       if (!agx_rt_compute_gen1_context_local(context,
@@ -2277,8 +2300,7 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
-      const bool rq_compact =
-         s->info.agx3b_gen1_rq_compact && dev->gen1_rq_instances;
+      const bool rq_compact = s->info.agx3b_gen1_rq_compact;
       if (!cs || (cs->gen1_native_rq && cs->gen1_native_rq_compact != rq_compact)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
@@ -2374,7 +2396,6 @@ hk_g17p_prewarm_linked_compute_program_kind(
       s->info.agx3_txf_texture_valid ||
       s->info.agx3_storage_image_valid ||
       s->info.agx3_sampled_storage_valid ||
-      s->info.agx3_indexed_storage_valid ||
       s->info.agx3_indexed_sampler_valid;
    const uint64_t dummy_texture_pointers =
       uses_texture_pointers ? dummy_root + 0x2000 : 0;
@@ -3708,7 +3729,6 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (s->b.info.uses_ray_traversal && !dev->m5_rt.enabled) ||
        s->info.agx3_txf_texture_valid ||
        s->info.agx3_storage_image_valid || s->info.agx3_sampled_storage_valid ||
-       s->info.agx3_indexed_storage_valid ||
        !local_size.x || !local_size.y || !local_size.z ||
        (uint64_t)local_size.x * local_size.y * local_size.z >
           dev->vk.physical->properties.maxComputeWorkGroupInvocations)
@@ -4050,6 +4070,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &cmd->state.cs.descriptors,
                                         api->minmax_set_mask);
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+   } else if (internal) {
+      hk_cmd_note_mesh_kernel_lazy_twin_site(cmd, cs, s, sink.data, grid,
+                                             local_size, texture_pointers,
+                                             NULL);
    }
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    cs->weak_barrier_end = cs->current;
@@ -4194,7 +4218,7 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
         !hk_compute_launch_takes_scratch(&dev->dev)) ||
        s->b.info.uses_ray_traversal || s->b.info.uses_matrix16 ||
        s->info.agx3_txf_texture_valid || s->info.agx3_storage_image_valid ||
-       s->info.agx3_sampled_storage_valid || s->info.agx3_indexed_storage_valid)
+       s->info.agx3_sampled_storage_valid)
       return false;
 
    const uint64_t texture_pointers =
@@ -4652,7 +4676,6 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        s->b.info.uses_ray_traversal || s->b.info.uses_matrix16 ||
        s->info.agx3_txf_texture_valid || s->info.agx3_storage_image_valid ||
        s->info.agx3_sampled_storage_valid ||
-       s->info.agx3_indexed_storage_valid ||
        s->info.agx3_combined_sampler_valid)
       return false;
 
@@ -4974,12 +4997,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool internal_graphics = s->info.stage != MESA_SHADER_COMPUTE;
    const bool one_address = !internal_graphics && hk_cmd_xfer_one_address(cmd);
    if (s->b.info.uses_ray_traversal && dev->gen1_native_rq) {
-      bool valid = !internal_graphics || dev->gen1_native_graphics_rq;
+      bool valid;
       const bool rq_compact =
-         !internal_graphics && s->info.agx3b_gen1_rq_compact &&
-         dev->gen1_rq_instances;
+         !internal_graphics && s->info.agx3b_gen1_rq_compact;
       const uint64_t scs_layout =
-         hk_gen1_ray_query_scs_layout_for(dev, !rq_compact);
+         hk_gen1_ray_query_scs_layout_for(!rq_compact);
       struct hk_gen1_rt_indirect_contract contract;
       if (agx_is_indirect(grid) && internal_graphics &&
           s->info.stage == MESA_SHADER_TESS_EVAL) {
@@ -4988,8 +5010,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * size. It is an ordinary 64x1x1 graphics kernel: its query context
           * is the direct one and SCS slots are addressed by resident
           * warp/lane, independent of the grid. */
-         valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
-            grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
+         valid = grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
             local_size.x == 64 && local_size.y == 1 && local_size.z == 1 &&
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid) &&
@@ -5000,10 +5021,9 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * always is (hk_draw_mesh_conservative()). As above, nothing in the
           * query context depends on the grid; it is sized from the API
           * workgroup, as for an application's indirect dispatch. */
-         valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
-            grid.mode == (s->info.stage == MESA_SHADER_TASK
-                             ? AGX_CDM_MODE_INDIRECT_GLOBAL
-                             : AGX_CDM_MODE_INDIRECT_LOCAL) &&
+         valid = grid.mode == (s->info.stage == MESA_SHADER_TASK
+                                  ? AGX_CDM_MODE_INDIRECT_GLOBAL
+                                  : AGX_CDM_MODE_INDIRECT_LOCAL) &&
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid) && !internal_graphics &&
                  cmd->state.cs.descriptors.root.cs.trace_rays_addr == 0) {
@@ -5013,21 +5033,18 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * workgroup, and address SCS slots by resident warp/lane: nothing
           * depends on the grid. The shared indirect grid helper launches
           * them, including its variant for sparse argument buffers. */
-         valid = valid && dev->gen1_rq_instances &&
-            (rq_compact ? dev->gen1_rq_compact_state != NULL
-                        : dev->gen1_rq_candidates) &&
-            grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
+         valid = grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid)) {
          struct agx_precompiled_shader *setup = NULL;
-         /* The shared native indirect helper already publishes a private
-          * six-u32 geometry block. Admit only RT's 32x1x1 profile and the
-          * validated Gen1 resident window under an explicit diagnostic. */
-         valid = valid &&
-            dev->gen1_rq_instances &&
-            (rq_compact ? dev->gen1_rq_compact_state != NULL
-                        : dev->gen1_rq_candidates) &&
-            grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
+         /* The six-u32 geometry block is private to this launch: the trace's
+          * own setup kernel publishes it (INDIRECT_LOCAL), or the shared
+          * native indirect helper does from the group counts of a kernel the
+          * GPU selected (INDIRECT_GLOBAL, hk_trace_rays_select_and_dispatch()).
+          * Admit only RT's 32x1x1 profile and the validated Gen1 resident
+          * window. */
+         valid = (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL ||
+                  grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL) &&
             local_size.x == 32 && local_size.y == 1 && local_size.z == 1 &&
             cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0 &&
             cmd->state.cs.descriptors.root.cs.grid_helper_sparse_map_addr == 0 &&
@@ -5037,7 +5054,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          valid = valid && setup &&
             hk_gen1_trace_rays_indirect_setup_info_valid(&setup->info);
       } else {
-         valid = valid && grid.count[0] && grid.count[1] && grid.count[2];
+         valid = grid.count[0] && grid.count[1] && grid.count[2];
       }
       if (!valid) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -5092,14 +5109,12 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * still need their own root contracts. */
    if (internal_graphics &&
        (s->info.agx3_txf_texture_valid || s->info.agx3_storage_image_valid ||
-        s->info.agx3_sampled_storage_valid ||
-        s->info.agx3_indexed_storage_valid)) {
+        s->info.agx3_sampled_storage_valid)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
    if (s->info.agx3_txf_texture_valid || s->info.agx3_storage_image_valid ||
        s->info.agx3_sampled_storage_valid ||
-       s->info.agx3_indexed_storage_valid ||
        s->info.agx3_indexed_sampler_valid) {
       const struct hk_descriptor_state *descriptors = internal_graphics
          ? &cmd->state.gfx.descriptors
@@ -5112,56 +5127,16 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                         VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
-         if (!s->info.agx3_indexed_storage_valid &&
-             dev->rodata.indexed_heap_pointers) {
+         if (dev->rodata.indexed_heap_pointers) {
             texture_pointers = dev->rodata.indexed_heap_pointers;
          } else {
-            uint64_t pointers[4] = {
+            uint64_t pointers[2] = {
                dev->sampled_images.base_va,
                dev->samplers.table.bo->va->addr,
             };
-            unsigned pointer_count = 2;
-            if (s->info.agx3_indexed_storage_valid) {
-               const struct agx_g17p_indexed_storage_binding *binding =
-                  &s->info.agx3_indexed_storage;
-               if (binding->pbe_set >= HK_MAX_SETS) {
-                  vk_command_buffer_set_error(&cmd->vk,
-                                              VK_ERROR_FEATURE_NOT_PRESENT);
-                  return;
-               }
-               const uint64_t set_address =
-                  descriptors->root.sets[binding->pbe_set];
-               const uint32_t set_size =
-                  descriptors->set_sizes[binding->pbe_set];
-               if (!set_address || binding->pbe_offset_B > set_size ||
-                   set_size - binding->pbe_offset_B < 32) {
-                  vk_command_buffer_set_error(&cmd->vk,
-                                              VK_ERROR_FEATURE_NOT_PRESENT);
-                  return;
-               }
-               const uint64_t write_control =
-                  hk_g17p_cs_upload_write_control(cmd, true);
-               if (!write_control) {
-                  vk_command_buffer_set_error(&cmd->vk,
-                                              VK_ERROR_OUT_OF_DEVICE_MEMORY);
-                  return;
-               }
-               const struct hk_agx3_g17p_indexed_storage_heap heap = {
-                  .texture_heap_va = pointers[0],
-                  .sampler_heap_va = pointers[1],
-                  .pbe_descriptor_set_va = set_address,
-                  .write_control_va = write_control,
-                  .pbe_offset_B = binding->pbe_offset_B,
-               };
-               if (!hk_agx3_g17p_indexed_storage_pointers(&heap, pointers)) {
-                  vk_command_buffer_set_error(&cmd->vk,
-                                              VK_ERROR_FEATURE_NOT_PRESENT);
-                  return;
-               }
-               pointer_count = 4;
-            }
             texture_pointers =
-               hk_g17p_cs_upload_tex_pointers(cmd, pointers, pointer_count);
+               hk_g17p_cs_upload_tex_pointers(cmd, pointers,
+                                              ARRAY_SIZE(pointers));
             if (!texture_pointers) {
                vk_command_buffer_set_error(&cmd->vk,
                                            VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -5470,9 +5445,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             return;
       }
 
+      const bool trace_ok =
+         !cmd->state.cs.descriptors.root.cs.trace_rays_addr ||
+         !cs->rt_global_stack_bo;
       const bool can_overlap =
-         s && s->info.stage == MESA_SHADER_COMPUTE && linked &&
-         !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+         s && s->info.stage == MESA_SHADER_COMPUTE && linked && trace_ok &&
          MAX3(s->b.info.scratch_size, linked->b.scratch_size,
               linked->b.agx3_spectpr_scratch_size) <=
             HK_M5_OVERLAP_MAX_SCRATCH_B &&
@@ -5515,6 +5492,12 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             sink.data + sink.length - AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE,
             root_ptr, texture_pointers, local_size, rq_range);
          hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+      } else if (internal_graphics) {
+         assert(sink.length >= AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
+         hk_cmd_note_mesh_kernel_lazy_twin_site(
+            cmd, cs, s,
+            sink.data + sink.length - AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE,
+            grid, local_size, texture_pointers, &rq_range);
       }
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       /* The indirect pair ends in the deferred launch's own weak ordering
@@ -5628,8 +5611,14 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * strengthened, and let this launch's own tail end the stream instead.
     * Indirect launches (which use a separate grid-helper launch on G17P,
     * unlike M5's single-record hardware indirect launch in
-    * hk_dispatch_m5_native()), ray-tracing pipeline launches, and kernels
-    * with a large per-thread scratch frame keep their barrier.
+    * hk_dispatch_m5_native()), and kernels with a large per-thread scratch
+    * frame keep their barrier.
+    *
+    * Ray-tracing pipeline launches (trace_rays_addr) overlap too, as in
+    * hk_dispatch_m5_native(): each has a record and a root of its own, and
+    * the scratch limit above holds for it. Only the global stack of a stream
+    * (rt_global_stack_bo) is shared between its launches, so a trace in a
+    * stream that has one keeps its barrier.
     *
     * Ray-query kernels overlap like any other: nothing a Gen1 native query
     * writes is shared between launches. Its traversal state goes to the SCS
@@ -5644,10 +5633,13 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            linked->b.agx3_spectpr_scratch_size) <=
          HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   const bool trace_ok =
+      !cmd->state.cs.descriptors.root.cs.trace_rays_addr ||
+      !cs->rt_global_stack_bo;
    const bool app_dispatch =
       s && s->info.stage == MESA_SHADER_COMPUTE &&
       (overlap_meta ||
-       (!cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+       (trace_ok &&
         ((!cmd->in_meta && linked &&
           MAX3(s->b.info.scratch_size, linked->b.scratch_size,
                linked->b.agx3_spectpr_scratch_size) <=
@@ -5716,6 +5708,10 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &cmd->state.cs.descriptors,
                                         api->minmax_set_mask);
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+   } else if (internal_graphics) {
+      hk_cmd_note_mesh_kernel_lazy_twin_site(cmd, cs, s, sink.data, grid,
+                                             local_size, texture_pointers,
+                                             &rq_range);
    }
 
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
@@ -5812,7 +5808,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (g18 && s->info.g18_unlowered_image) ||
        s->info.agx3_txf_texture_valid ||
        (s->info.agx3_storage_image_valid && !g18) ||
-       s->info.agx3_sampled_storage_valid || s->info.agx3_indexed_storage_valid ||
+       s->info.agx3_sampled_storage_valid ||
        (grid.mode != AGX_CDM_MODE_INDIRECT_LOCAL &&
         (!local_size.x || !local_size.y || !local_size.z ||
          (uint64_t)local_size.x * local_size.y * local_size.z > 1024))) {
@@ -7072,7 +7068,7 @@ hk_fused_compute_uniform_ranges(
        s->b.info.uses_ray_traversal || s->b.info.uses_global_atomics ||
        s->info.stage != MESA_SHADER_COMPUTE ||
        s->info.agx3_txf_texture_valid || s->info.agx3_storage_image_valid ||
-       s->info.agx3_sampled_storage_valid || s->info.agx3_indexed_storage_valid ||
+       s->info.agx3_sampled_storage_valid ||
        s->info.agx3_indexed_sampler_valid)
       return false;
 
@@ -7968,8 +7964,7 @@ hk_compute_alt_supported(const struct hk_device *dev, struct hk_shader *s)
              s->b.info.local_size <= 32768u &&
              !s->info.g18_unlowered_image &&
              !s->info.agx3_txf_texture_valid &&
-             !s->info.agx3_sampled_storage_valid &&
-             !s->info.agx3_indexed_storage_valid;
+             !s->info.agx3_sampled_storage_valid;
    }
    return agx_chip_agx3bc_path(dev->dev.chip) &&
           hk_g17p_compute_shader_supported(&dev->dev, s, s->only_linked,
@@ -9694,8 +9689,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             !s->info.agx3_combined_sampler_valid &&
             !s->info.agx3_txf_texture_valid &&
             !s->info.agx3_storage_image_valid &&
-            !s->info.agx3_sampled_storage_valid &&
-            !s->info.agx3_indexed_storage_valid;
+            !s->info.agx3_sampled_storage_valid;
          const uint32_t set_mask =
             non_push_desc_safe ? cache->set_range_mask : 0;
          const uint32_t push_mask = cache->push_range_mask;
@@ -10511,7 +10505,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    if (unlikely(!fast->valid || (baseGroupX | baseGroupY | baseGroupZ) != 0 ||
                 cmd->in_meta || cmd->copy_pending.batch.count ||
                 (fast->uses_storage_images &&
-                 (cmd->g17p_storage.dirty.size != 0 ||
+                 (hk_g17p_storage_cmd_needs_flush(&cmd->g17p_storage) ||
                   cmd->g17p_storage.dormant_untracked ||
                   (cmd->g17p_storage.dormant_dirty.size != 0 &&
                    __atomic_load_n(&hk_cmd_buffer_device(cmd)
@@ -10523,6 +10517,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                 cmd->state.conditional.active ||
                 cmd->state.deferred_clear_count != 0 ||
                 cmd->state.pending_z_store.cs != NULL ||
+                cmd->undef_contents.count != 0 ||
                 cmd->state.pending_msaa_resolve.cs != NULL ||
                 cmd->state.oq_pending_render != NULL ||
                 cmd->sync.cs_check_pending != 0 ||
@@ -11234,8 +11229,7 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
          ? s->info.agx3_root_uniform
          : !m5 ? 0
                : (s->info.agx3_storage_image_valid ||
-                  s->info.agx3_sampled_storage_valid ||
-                  s->info.agx3_indexed_storage_valid)
+                  s->info.agx3_sampled_storage_valid)
                     ? AGX_G17P_STORAGE_ROOT_HALFS
                     : texture_pointers ? AGX_G17P_TXF_ROOT_HALFS : 0;
    const struct agx_rodata *rodata = &s->b.info.rodata;
@@ -11464,7 +11458,7 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
           * cmd->pool must not be touched at submit time. */
          if (!site->rq_range.size_halfs || count >= ARRAY_SIZE(ranges))
             return false;
-         assert((s->info.agx3b_gen1_rq_compact && dev->gen1_rq_instances) ==
+         assert(s->info.agx3b_gen1_rq_compact ==
                 site->cs->gen1_native_rq_compact);
          ranges[count++] = site->rq_range;
       }
@@ -11584,14 +11578,14 @@ hk_patch_compute_lazy_twin_site(struct hk_device *dev,
                                 struct hk_api_shader *twin,
                                 struct hk_lazy_twin_staged_patch *out)
 {
-   struct hk_shader *s = hk_only_variant(twin);
-   struct hk_linked_shader *linked = s ? s->only_linked : NULL;
-   if (!s || !linked || !linked->b.bo || !linked->b.bo->va)
+   struct hk_shader *s = &twin->variants[site->comp.variant];
+   struct hk_linked_shader *linked = s->only_linked;
+   if (!linked || !linked->b.bo || !linked->b.bo->va)
       return false;
 
    const struct hk_root_descriptor_table *root_cpu = NULL;
    const uint64_t root_ptr = hk_lazy_twin_patch_build_root(
-      alloc, site, s, MESA_SHADER_COMPUTE, &root_cpu);
+      alloc, site, s, twin->vk.stage, &root_cpu);
    if (!root_ptr)
       return false;
 

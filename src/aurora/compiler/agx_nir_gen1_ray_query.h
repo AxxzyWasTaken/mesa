@@ -5,8 +5,7 @@ struct agx_gen1_ray_query_layout {
    uint32_t launch_header;
    unsigned context_uniform, as_table_uniform;
    unsigned dispatch_group_count_offset;
-   unsigned as_table_first;
-   bool instance_traversal, candidates;
+   bool candidates;
    bool fragment_shader;
    bool graphics_stage;
    bool compute_kernel;

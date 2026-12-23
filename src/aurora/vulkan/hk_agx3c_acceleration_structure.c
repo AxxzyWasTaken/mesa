@@ -91,6 +91,10 @@ static const uint32_t agx3_plan_fused_area_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_fused_area.spv.h"
 };
 
+static const uint32_t agx3_plan_fused_pairs_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_fused_pairs.spv.h"
+};
+
 static const uint32_t agx3_refit_spv[] = {
 #include "bvh/hk_agx3c_legacy_refit.spv.h"
 };
@@ -137,6 +141,10 @@ const uint32_t *
 hk_m5_agx3_plan_spirv(bool fused, bool pairs, bool area_or_collapse,
                       size_t *size_B)
 {
+   if (fused && pairs) {
+      *size_B = sizeof(agx3_plan_fused_pairs_spv);
+      return agx3_plan_fused_pairs_spv;
+   }
    if (fused) {
       *size_B = area_or_collapse ? sizeof(agx3_plan_fused_area_spv)
                                  : sizeof(agx3_plan_fused_spv);
@@ -726,7 +734,7 @@ static_assert(HK_M5_PLAN_COLLAPSE == HK_AGX3_PLAN_COLLAPSE,
               "HK_M5_PLAN_COLLAPSE must match HK_AGX3_PLAN_COLLAPSE");
 
 /* Plans and encodes a batch of non-update M5 structures phase by phase so
- * independent builds share each CDM barrier. Small unpaired builds
+ * independent builds share each CDM barrier. Small builds
  * (node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES) finish in one group during
  * phase 0. Because instance encoding derives table offsets from the plan state
  * and leaf_bound, node encoding, envelopes, and retained plan saves write
@@ -747,6 +755,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       STAGE_PLAN_COLLAPSE,
       STAGE_PLAN_FUSED,
       STAGE_PLAN_FUSED_AREA,
+      STAGE_PLAN_FUSED_PAIRS,
       STAGE_PLAN_PAIRS,
       STAGE_NODE,
       STAGE_NODE_PAIRS,
@@ -772,6 +781,10 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                                  agx3_plan_fused_area_spv,
                                  sizeof(agx3_plan_fused_area_spv),
                                  sizeof(struct hk_agx3_plan_args)},
+      [STAGE_PLAN_FUSED_PAIRS] = {"hk-agx3-plan-fused-pairs",
+                                  agx3_plan_fused_pairs_spv,
+                                  sizeof(agx3_plan_fused_pairs_spv),
+                                  sizeof(struct hk_agx3_plan_args)},
       [STAGE_PLAN_PAIRS] = {"hk-agx3-plan-pairs", agx3_plan_pairs_spv,
                             sizeof(agx3_plan_pairs_spv),
                             sizeof(struct hk_agx3_plan_args)},
@@ -804,20 +817,20 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    for (uint32_t i = 0; i < count; ++i) {
       assert(!static_batch || (!items[i].save && !items[i].retained_offset &&
                                !items[i].retained_bytes));
-      const bool fused = hk_m5_plan_is_fused(
-         items[i].plan.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, items[i].pairs);
-      const bool by_area = hk_m5_plan_by_area(
-         items[i].plan.geometry_type, items[i].plan.build_flags);
+      const bool fused = hk_m5_plan_is_fused(items[i].plan.node_bound,
+                                             HK_AGX3_PLAN_FUSED_MAX_NODES);
+      const bool by_area = HK_AGX3_PLAN_BY_AREA(items[i].plan.build_flags);
       const unsigned node_stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
       assert(!items[i].save ||
              (items[i].plan.build_flags &
               VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR));
-      assert(!items[i].save || !by_area);
-      assert(!items[i].pairs || (!fused && !items[i].save && by_area));
+      assert(!items[i].pairs || (!items[i].save && by_area));
       items[i].schedule = hk_m5_schedule_plan(fused, by_area);
       rounds = MAX2(rounds, items[i].schedule.count);
       if (fused) {
-         needed_mask |= 1u << (by_area ? STAGE_PLAN_FUSED_AREA : STAGE_PLAN_FUSED);
+         needed_mask |= 1u << (items[i].pairs ? STAGE_PLAN_FUSED_PAIRS
+                               : by_area      ? STAGE_PLAN_FUSED_AREA
+                                              : STAGE_PLAN_FUSED);
       } else {
          needed_mask |= 1u << (items[i].pairs ? STAGE_PLAN_PAIRS : STAGE_PLAN);
          if (by_area)
@@ -857,10 +870,11 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          const unsigned phase = schedule->phase[p];
          const struct hk_agx3_plan_args *args = &items[i].plan;
          const bool fused = schedule->count == 1;
-         const bool by_area = hk_m5_plan_by_area(args->geometry_type,
-                                                 args->build_flags);
+         const bool by_area = HK_AGX3_PLAN_BY_AREA(args->build_flags);
          const unsigned stage =
-            fused ? (by_area ? STAGE_PLAN_FUSED_AREA : STAGE_PLAN_FUSED)
+            fused ? (items[i].pairs ? STAGE_PLAN_FUSED_PAIRS
+                     : by_area      ? STAGE_PLAN_FUSED_AREA
+                                    : STAGE_PLAN_FUSED)
             : phase == HK_M5_PLAN_COLLAPSE ? STAGE_PLAN_COLLAPSE
             : items[i].pairs ? STAGE_PLAN_PAIRS : STAGE_PLAN;
          if (bound_stage != stage) {
@@ -1419,6 +1433,8 @@ hk_m5_native_build_config(VkDevice device,
       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+   /* agx3c_legacy_envelope.comp refuses infinite bounds. */
+   state->config.finite_instance_bounds = true;
    /* The upstream runtime always builds the internal topology; the former
     * single-leaf shortcut needed a runtime hook this base does not have. */
 }
@@ -2146,13 +2162,7 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
          const VkGeometryTypeKHR geometry_type =
             vk_get_as_geometry_type(state->build_info);
          const bool updatable = flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-         /* Small static builds stay on the single-workgroup fused planner;
-          * fast builds and updatable structures use binary collapse without
-          * pairing. Refit must keep one record per triangle because shared
-          * coordinates at build time can diverge on update. */
-         const bool pairs = hk_m5_plan_use_pairs(
-            geometry_type, layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES,
-            flags);
+         const bool pairs = hk_m5_plan_use_pairs(geometry_type, flags);
          const uint64_t scratch = state->build_info->scratchData.deviceAddress;
          const uint64_t encode = scratch + state->scratch.header_offset +
                                  sizeof(struct vk_ir_header);
@@ -2481,8 +2491,10 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
 void
 hk_device_finish_accel_struct_state(struct hk_device *dev)
 {
-   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5) {
+      hk_gen1_rq_finish(dev);
       return;
+   }
    hk_host_as_device_finish(dev);
    hk_m5_rt_finish(dev);
    bool table_unmapped = true;

@@ -45,7 +45,6 @@ check(bool fragment, bool null)
       .status_uniform = 128,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .instance_traversal = true,
       .candidates = true,
       .fragment_shader = fragment,
       .launch_header = 0x210000,
@@ -117,11 +116,12 @@ count_launches(nir_function_impl *impl)
    return launches;
 }
 
-/* An empty structure has NaN root bounds, and a launch must skip it. Optimize
- * the lowered query first, then make root bound `nan` (0 to 5, or none for 6)
- * NaN: the check has to be there still for the launch to go away. */
+/* An empty structure has NaN root bounds, and one without a native slot has 0
+ * for its slot. A launch must skip both. Optimize the lowered query first, then
+ * make root bound `nan` (0 to 5, or none for 6) NaN and set the slot: the checks
+ * have to be there still for the launch to go away. */
 static void
-check_nan_bounds(unsigned nan)
+check_as_header(unsigned nan, unsigned slot)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "empty AS bounds");
@@ -145,7 +145,6 @@ check_nan_bounds(unsigned nan)
       .status_uniform = 128,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .instance_traversal = true,
       .candidates = true,
       .launch_header = 0x210000,
    };
@@ -153,29 +152,33 @@ check_nan_bounds(unsigned nan)
    optimize(b.shader);
    CHECK(count_launches(b.impl) == 1);
 
-   /* The bounds are the only vector constant loads: lower.xyz, upper.x in the
-    * first and upper.yz in the second. */
-   unsigned bound = 0;
+   /* The slot is the only scalar constant load. The bounds are the only vector
+    * ones: lower.xyz, upper.x in the first and upper.yz in the second. */
+   unsigned bound = 0, slots = 0;
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr_safe(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-         if (load->intrinsic != nir_intrinsic_load_global_constant ||
-             load->def.num_components == 1)
+         if (load->intrinsic != nir_intrinsic_load_global_constant)
             continue;
+         nir_builder at = nir_builder_at(nir_before_instr(instr));
+         if (load->def.num_components == 1) {
+            nir_def_replace(&load->def, nir_imm_int(&at, slot));
+            ++slots;
+            continue;
+         }
          CHECK(load->def.num_components == (bound ? 2 : 4));
          nir_const_value v[4];
          for (unsigned c = 0; c < load->def.num_components; ++c, ++bound)
             v[c] = nir_const_value_for_float(bound == nan ? NAN : bound, 32);
-         nir_builder at = nir_builder_at(nir_before_instr(instr));
          nir_def_replace(&load->def,
                          nir_build_imm(&at, load->def.num_components, 32, v));
       }
    }
-   CHECK(bound == 6);
+   CHECK(bound == 6 && slots == 1);
    optimize(b.shader);
-   CHECK(count_launches(b.impl) == (nan == 6 ? 1 : 0));
+   CHECK(count_launches(b.impl) == (nan == 6 && slot ? 1 : 0));
    nir_validate_shader(b.shader, "NaN bounds");
    ralloc_free(b.shader);
 }
@@ -189,9 +192,10 @@ main(void)
    check(true, false);
    check(true, true);
    for (unsigned nan = 0; nan <= 6; ++nan)
-      check_nan_bounds(nan);
+      check_as_header(nan, 1);
+   check_as_header(6, 0);
    glsl_type_singleton_decref();
-   puts("PASS: a NaN root bound skips the launch after optimization (7 controls)");
+   puts("PASS: a NaN root bound or slot 0 skips the launch after optimization (8 controls)");
    puts(
       "PASS: null descriptors skip native context and traversal; application store remains 1 (4 controls)");
 }

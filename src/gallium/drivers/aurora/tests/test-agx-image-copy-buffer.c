@@ -1242,15 +1242,8 @@ check_blit_plan_aliasing_and_resolve_bounds(void)
    wrap_info.dst.box.width = 64;
    CHECK(agx_g17p_direct_resolve_blit_shape(&wrap_info, true));
 
-   /* 3. NULL guards on agx_g17p_compressed_mip_chain_allowed(), agx_blit(),
-    * agx_blit_render(), and agx_generate_mipmap(). */
-   struct agx_device *fake_dev = calloc(1, sizeof(*fake_dev));
-   CHECK(fake_dev != NULL);
-   fake_dev->chip = AGX_CHIP_G17P;
-   CHECK(!agx_g17p_compressed_mip_chain_allowed(NULL, &single));
-   CHECK(!agx_g17p_compressed_mip_chain_allowed(fake_dev, NULL));
-   free(fake_dev);
-
+   /* 3. NULL guards on agx_blit(), agx_blit_render(), and
+    * agx_generate_mipmap(). */
    agx_blit(NULL, NULL);
    agx_blit_render(NULL, NULL);
    CHECK(!agx_generate_mipmap(NULL, NULL, PIPE_FORMAT_R8G8B8A8_UNORM, 0, 1, 0, 0));

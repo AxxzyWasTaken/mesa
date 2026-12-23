@@ -13,6 +13,30 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Known bytes of incStk with allocation index 4. compile() below looks for the
+ * instruction with the encoder that wrote it, so check that encoder here. */
+static void
+check_query_entry_bytes(void)
+{
+   static const struct {
+      uint16_t dest;
+      uint8_t bytes[8];
+   } known[] = {
+      {46, {0x7f, 0x04, 0x40}},
+      {6, {0x3f, 0x04}},
+      {18, {0x9f, 0x04}},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(known); ++i) {
+      uint8_t entry[16], entry_len = 0;
+      assert(agx3_rt_m5_encode_enter_query(AGX_ISA_ENCODING_AGX3C,
+                                           known[i].dest, 4, entry,
+                                           &entry_len));
+      assert(entry_len == 8);
+      assert(!memcmp(entry, known[i].bytes, 8));
+   }
+}
+
 static bool compile(unsigned mode, unsigned variant, unsigned width,
                     int offset, enum agx_isa_encoding encoding,
                     const char *out)
@@ -73,9 +97,9 @@ static bool compile(unsigned mode, unsigned variant, unsigned width,
       assert(!part.info.ray_traversal_depth_nonzero);
       unsigned loads=0,stores=0,entries=0;
       /* The query entry (incStk, allocation index 4) writes its query pointer
-       * to a register-allocated f2 destination, as native does (witnesses
-       * 7f04400000000000 = f2 46, 3f04000000000000 = f2 6); it no longer
-       * writes a fixed r0 (0f04000000000000). Accept any allocated half. */
+       * to a register-allocated f2 destination, as native does
+       * (check_query_entry_bytes()); it no longer writes a fixed r0
+       * (0f04000000000000). Accept any allocated half. */
       for(size_t i=part.info.main_offset;i<part.info.main_offset+part.info.main_size;i++) {
          for(unsigned dest=0;dest<=252 && i+8<=part.info.main_offset+part.info.main_size;dest+=2) {
             uint8_t entry[16],entry_len=0;
@@ -130,6 +154,7 @@ static bool compile(unsigned mode, unsigned variant, unsigned width,
 int main(int argc,char **argv) {
    setbuf(stdout,NULL);
    glsl_type_singleton_init_or_ref();
+   check_query_entry_bytes();
    for(unsigned m=0;m<4;m++)for(unsigned n=1;n<=4;n*=2) {
       if(m==2)continue;
       if(!m&&n!=1)continue;

@@ -329,10 +329,7 @@ check_agx2_compute_shared_vectorized(void)
 static bool
 check_agx3_generic_preprocess_shared_byte_offsets(enum agx_chip chip)
 {
-   /* G18G compiles as G17G and re-encodes as agx3d (agx_gather_device_key) */
    const bool g18g = chip == AGX_CHIP_G18G;
-   const enum agx_isa_encoding encoding =
-      agx_chip_isa_encoding(g18g ? AGX_CHIP_G17G : chip);
 
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
@@ -372,12 +369,10 @@ check_agx3_generic_preprocess_shared_byte_offsets(enum agx_chip chip)
       agx_preprocess_nir(b.shader);
 
    struct agx_shader_key key = {
-      .dev.chip = chip,
-      .dev.encoding = encoding,
-      .dev.emit_agx3d = g18g,
       .reserved_preamble = 8,
       .no_preamble = true,
    };
+   agx_device_key_set_target(&key.dev, chip);
    struct agx_shader_part part = {0};
    const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
 

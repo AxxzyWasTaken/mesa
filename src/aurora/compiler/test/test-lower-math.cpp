@@ -3,7 +3,12 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <array>
+#include <cmath>
+#include <vector>
+
 #include "nir_builder.h"
+#include "nir_constant_expressions.h"
 
 extern "C" {
 #include "agx_compile.h"
@@ -459,4 +464,212 @@ TEST(LowerMath, FirstQuadrantFallback)
    check_first_quadrant(-2, 1.4f, false);
    check_first_quadrant(2, 1.4f, false, false, false);
    check_first_quadrant(2, 1.4f, false, false, true, true);
+}
+
+/* Sine and cosine of an angle whose range the shader establishes. */
+enum turns_kind {
+   TURNS_RAW,
+   TURNS_NEAREST,
+   TURNS_TRUNC_NEAREST,
+   TURNS_EXACT_TRUNC_NEAREST,
+   TURNS_FMA_TRUNC_NEAREST,
+   TURNS_SAT,
+};
+
+static nir_builder
+build_turns(nir_op op, enum turns_kind kind, void (*preprocess)(nir_shader *))
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "bounded turns");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *addr = nir_u2u64(&b, nir_imul_imm(&b, lane, 4));
+   nir_def *z = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_def *t = z;
+
+   if (kind == TURNS_TRUNC_NEAREST) {
+      t = nir_fsub(&b, z, nir_ftrunc(&b, z));
+   } else if (kind == TURNS_EXACT_TRUNC_NEAREST) {
+      const unsigned saved = b.fp_math_ctrl;
+      b.fp_math_ctrl = nir_fp_no_fast_math;
+      t = nir_fsub(&b, z, nir_ftrunc(&b, z));
+      b.fp_math_ctrl = saved;
+   } else if (kind == TURNS_FMA_TRUNC_NEAREST) {
+      nir_def *k = nir_imm_float(&b, 0.75f);
+      nir_def *whole = nir_ftrunc(&b, nir_fmul(&b, z, k));
+      t = nir_ffma(&b, k, z, nir_fneg(&b, whole));
+   } else if (kind == TURNS_SAT) {
+      t = nir_fsat(&b, z);
+   }
+
+   if (kind != TURNS_RAW && kind != TURNS_SAT)
+      t = nir_fsub(&b, t, nir_fround_even(&b, t));
+
+   nir_def *x = nir_fmul(&b, t, nir_imm_float(&b, 0x1.921fb6p+2f));
+   nir_def *res = op == nir_op_fsin ? nir_fsin(&b, x) : nir_fcos(&b, x);
+   nir_store_global(&b, res, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+   preprocess(b.shader);
+   nir_opt_dce(b.shader);
+   return b;
+}
+
+static unsigned
+count_op(nir_shader *s, nir_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            n += instr->type == nir_instr_type_alu &&
+                 nir_instr_as_alu(instr)->op == op;
+         }
+      }
+   }
+   return n;
+}
+
+/* Run the straight-line shader on one loaded word. Every sinc must see a
+ * quadrant in the range the hardware takes.
+ */
+static float
+run_turns(nir_shader *s, float input)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   std::vector<std::array<nir_const_value, NIR_MAX_VEC_COMPONENTS>> values(
+      impl->ssa_alloc);
+   float result = NAN;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_load_const) {
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            for (unsigned c = 0; c < lc->def.num_components; ++c)
+               values[lc->def.index][c] = lc->value[c];
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!nir_intrinsic_infos[intr->intrinsic].has_dest)
+               result = values[intr->src[0].ssa->index][0].f32;
+            else if (intr->intrinsic !=
+                     nir_intrinsic_load_local_invocation_index)
+               values[intr->def.index][0].f32 = input;
+         } else if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            const nir_op_info *info = &nir_op_infos[alu->op];
+            nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
+            nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
+            unsigned bit_size = nir_alu_type_get_type_size(info->output_type)
+                                   ? 0
+                                   : alu->def.bit_size;
+            for (unsigned i = 0; i < info->num_inputs; ++i) {
+               nir_def *def = alu->src[i].src.ssa;
+               for (unsigned c = 0;
+                    c < nir_ssa_alu_instr_src_components(alu, i); ++c)
+                  src[i][c] = values[def->index][alu->src[i].swizzle[c]];
+               srcs[i] = src[i];
+               if (!bit_size &&
+                   !nir_alu_type_get_type_size(info->input_types[i]))
+                  bit_size = def->bit_size;
+            }
+            if (alu->op == nir_op_fsinc_agx3 && !std::isnan(src[0][0].f32))
+               EXPECT_LE(fabsf(src[0][0].f32), 1.0f) << "input " << input;
+            uint16_t poison = 0;
+            nir_eval_const_opcode(alu->op, values[alu->def.index].data(),
+                                  &poison, alu->def.num_components,
+                                  bit_size ? bit_size : 32, srcs, 0);
+         }
+      }
+   }
+
+   return result;
+}
+
+static void (*const native_trig_preprocess[])(nir_shader *) = {
+   agx_preprocess_nir_g17p,
+   agx_preprocess_nir_m5,
+   agx_preprocess_nir_g18g,
+};
+
+TEST(LowerMath, NearestTurnTrigDropsQuarterReduction)
+{
+   for (auto preprocess : native_trig_preprocess) {
+      nir_builder s = build_turns(nir_op_fsin, TURNS_NEAREST, preprocess);
+      EXPECT_EQ(count_op(s.shader, nir_op_ffma), 3u);
+      EXPECT_EQ(count_op(s.shader, nir_op_bcsel), 1u);
+      EXPECT_EQ(count_op(s.shader, nir_op_feq), 0u);
+      EXPECT_EQ(count_op(s.shader, nir_op_bittest_select_agx3), 0u);
+      ralloc_free(s.shader);
+
+      nir_builder c = build_turns(nir_op_fcos, TURNS_NEAREST, preprocess);
+      EXPECT_EQ(count_op(c.shader, nir_op_ffma), 2u);
+      EXPECT_EQ(count_op(c.shader, nir_op_bcsel), 1u);
+      EXPECT_EQ(count_op(c.shader, nir_op_feq), 0u);
+      EXPECT_EQ(count_op(c.shader, nir_op_bittest_select_agx3), 0u);
+      ralloc_free(c.shader);
+   }
+}
+
+TEST(LowerMath, UnboundedTrigKeepsRangeChecks)
+{
+   for (nir_op op : {nir_op_fsin, nir_op_fcos}) {
+      /* An unknown argument can be large or infinite. */
+      nir_builder raw = build_turns(op, TURNS_RAW, agx_preprocess_nir_m5);
+      EXPECT_EQ(count_op(raw.shader, nir_op_ffma), 4u);
+      EXPECT_EQ(count_op(raw.shader, nir_op_feq), 1u);
+      ralloc_free(raw.shader);
+
+      /* A whole turn needs the quarter reduction, but no range check. */
+      nir_builder sat = build_turns(op, TURNS_SAT, agx_preprocess_nir_m5);
+      EXPECT_EQ(count_op(sat.shader, nir_op_ffma), 4u);
+      EXPECT_EQ(count_op(sat.shader, nir_op_feq), 0u);
+      ralloc_free(sat.shader);
+   }
+}
+
+TEST(LowerMath, NearestTurnTrigSkipsRedundantFraction)
+{
+   for (nir_op op : {nir_op_fsin, nir_op_fcos}) {
+      for (auto kind : {TURNS_TRUNC_NEAREST, TURNS_FMA_TRUNC_NEAREST}) {
+         nir_builder b = build_turns(op, kind, agx_preprocess_nir_m5);
+         EXPECT_EQ(count_op(b.shader, nir_op_ftrunc), 0u);
+         EXPECT_EQ(count_op(b.shader, nir_op_fround_even), 1u);
+         ralloc_free(b.shader);
+      }
+
+      nir_builder b =
+         build_turns(op, TURNS_EXACT_TRUNC_NEAREST, agx_preprocess_nir_m5);
+      EXPECT_EQ(count_op(b.shader, nir_op_ftrunc), 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(LowerMath, NearestTurnTrigValues)
+{
+   for (nir_op op : {nir_op_fsin, nir_op_fcos}) {
+      nir_builder b =
+         build_turns(op, TURNS_TRUNC_NEAREST, agx_preprocess_nir_m5);
+      auto check = [&](float z) {
+         const double turns = (double)z - nearbyint((double)z);
+         const double angle = turns * 6.283185307179586;
+         const double want = op == nir_op_fsin ? sin(angle) : cos(angle);
+         EXPECT_NEAR(run_turns(b.shader, z), want, 4e-7) << "turns " << z;
+      };
+
+      /* Every eighth of a turn and its neighbours, over several turns. */
+      for (int i = -40; i <= 40; ++i) {
+         float lo = i / 8.0f, hi = lo;
+         check(lo);
+         for (unsigned n = 0; n < 40; ++n) {
+            check(lo = nextafterf(lo, -INFINITY));
+            check(hi = nextafterf(hi, INFINITY));
+         }
+      }
+      for (unsigned i = 0; i < 20000; ++i)
+         check((i * 0.61803398875f) / 5000.0f - 1.2f);
+
+      EXPECT_EQ(run_turns(b.shader, 0.0f), op == nir_op_fsin ? 0.0f : 1.0f);
+      EXPECT_TRUE(std::isnan(run_turns(b.shader, INFINITY)));
+      EXPECT_TRUE(std::isnan(run_turns(b.shader, NAN)));
+      ralloc_free(b.shader);
+   }
 }

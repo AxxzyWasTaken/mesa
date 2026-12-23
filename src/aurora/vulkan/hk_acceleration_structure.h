@@ -125,8 +125,8 @@ const uint32_t *hk_m5_agx3_refit_spirv(size_t *size_B);
 
 void hk_agx3b_native_build_config(VkDevice device,
                                   struct vk_acceleration_structure_build_state *state);
-uint64_t hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates);
-uint64_t hk_gen1_ray_query_scs_layout(const struct hk_device *dev);
+uint64_t hk_gen1_ray_query_scs_layout_for(bool candidates);
+uint64_t hk_gen1_ray_query_scs_layout(void);
 uint64_t hk_gen1_query_state(struct hk_cmd_buffer *cmd,
                             const struct agx_scs_layout_gen2 *scs);
 

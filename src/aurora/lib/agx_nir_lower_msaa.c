@@ -368,6 +368,27 @@ agx_nir_lower_sample_exports_to_end(nir_shader *shader)
    nir_lower_vars_to_ssa(shader);
 }
 
+struct hoist_force_early_state {
+   nir_cursor cursor;
+   struct set *moved;
+};
+
+static bool
+move_force_early_source(nir_src *src, void *data)
+{
+   struct hoist_force_early_state *state = data;
+   nir_instr *instr = nir_def_instr(src->ssa);
+   assert(instr->block == nir_cursor_current_block(state->cursor));
+   if (_mesa_set_search(state->moved, instr))
+      return true;
+
+   nir_foreach_src(instr, move_force_early_source, state);
+   nir_instr_move(state->cursor, instr);
+   state->cursor = nir_after_instr(instr);
+   _mesa_set_add(state->moved, instr);
+   return true;
+}
+
 /*
  * G17P has no external sample loop around linked fragment parts. Apple's
  * applegpu_g17p fragments that read [[sample_id]] instead repeat the shader
@@ -389,40 +410,69 @@ agx_nir_unroll_g17p_samples_layout(nir_shader *shader, unsigned nr_samples,
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
    assert(nr_samples == 2 || nr_samples == 4 || nr_samples == 8);
 
+   agx_nir_lower_sample_exports_to_end(shader);
+
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
 
    /* The forced early Z/S update belongs before the complete unrolled sample
     * body.  Cloning it once per sample runs the same tests repeatedly, which
-    * violates the sample-mask contract and kills the later invocations. */
-   bool force_early = false;
+    * violates the sample-mask contract and kills the later invocations.
+    * Hoist the existing sample_mask_agx and its pixel-rate sources ahead of
+    * the extracted body so any folded API sample mask (raw sysval or lowered
+    * root-table load) is preserved. */
+   nir_intrinsic_instr *force_early_instr = NULL;
    if (shader->info.fs.early_fragment_tests) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
+      nir_block *start = nir_start_block(impl);
+      nir_foreach_instr(instr, start) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
 
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
-               nir_instr_remove(instr);
-               force_early = true;
-               break;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+            force_early_instr = intr;
+            break;
+         }
+      }
+#ifndef NDEBUG
+      if (!force_early_instr) {
+         nir_foreach_block(block, impl) {
+            if (block == start)
+               continue;
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               /* A whole-pixel testing sample_mask_agx in an early-tests shader
+                * must stay in the entry block so it is hoisted once per pixel
+                * rather than cloned per sample. */
+               assert(intr->intrinsic != nir_intrinsic_sample_mask_agx ||
+                      !nir_src_is_const(intr->src[0]) ||
+                      nir_src_as_uint(intr->src[0]) != 0xffu ||
+                      (nir_src_is_const(intr->src[1]) &&
+                       nir_src_as_uint(intr->src[1]) == 0u));
             }
          }
-         if (force_early)
-            break;
       }
+#endif
    }
 
-   agx_nir_lower_sample_exports_to_end(shader);
+   nir_cursor body_start = nir_before_impl(impl);
+   if (force_early_instr) {
+      struct hoist_force_early_state state = {
+         .cursor = nir_before_impl(impl),
+         .moved = _mesa_pointer_set_create(NULL),
+      };
+      nir_foreach_src(&force_early_instr->instr, move_force_early_source,
+                      &state);
+      nir_instr_move(state.cursor, &force_early_instr->instr);
+      _mesa_set_destroy(state.moved, NULL);
+      body_start = nir_after_instr(&force_early_instr->instr);
+   }
 
    nir_cf_list body;
-   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+   nir_cf_extract(&body, body_start, nir_after_impl(impl));
 
-   nir_builder b = nir_builder_at(nir_before_impl(impl));
-   if (force_early)
-      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
-                          nir_imm_intN_t(&b, 0xff, 16));
-
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
    nir_def *samples_log2 =
       nir_imm_intN_t(&b, util_logbase2(nr_samples), 16);
 
@@ -2070,7 +2120,8 @@ m5_pixel_rate_prefix(nir_shader *shader, nir_cursor *end)
  * epilogs must be used, which have separate lowerings.
  */
 static bool
-lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples, bool m5)
+lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples, bool m5,
+                      bool pixel_rate_prefix)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
    assert(nr_samples == 1 || nr_samples == 2 || nr_samples == 4 || nr_samples == 8);
@@ -2089,12 +2140,14 @@ lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples, bool m5)
       };
       nir_lower_single_sampled(shader, &lss_opts);
    } else if (shader->info.fs.uses_sample_shading) {
-      /* M5 keeps a pixel-rate coverage update and depth/stencil write ahead
-       * of the sample loop: set them aside while the rest becomes
-       * per-sample, then put them back in front of the loop. */
+      /* With pixel_rate_prefix, a pixel-rate coverage update and
+       * depth/stencil write stay ahead of the sample loop: set them aside
+       * while the rest becomes per-sample, then put them back in front of the
+       * loop. */
       nir_function_impl *impl = nir_shader_get_entrypoint(shader);
       nir_cursor prefix_end;
-      const bool split = m5 && m5_pixel_rate_prefix(shader, &prefix_end);
+      const bool split =
+         pixel_rate_prefix && m5_pixel_rate_prefix(shader, &prefix_end);
       nir_cf_list prefix;
       if (split)
          nir_cf_extract(&prefix, nir_before_impl(impl), prefix_end);
@@ -2143,11 +2196,17 @@ agx_nir_lower_monolithic_msaa_agx2(nir_shader *shader, uint8_t nr_samples)
 bool
 agx_nir_lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples)
 {
-   return lower_monolithic_msaa(shader, nr_samples, false);
+   return lower_monolithic_msaa(shader, nr_samples, false, false);
+}
+
+bool
+agx_nir_lower_monolithic_msaa_preserve(nir_shader *shader, uint8_t nr_samples)
+{
+   return lower_monolithic_msaa(shader, nr_samples, false, true);
 }
 
 bool
 agx_nir_lower_monolithic_msaa_m5(nir_shader *shader, uint8_t nr_samples)
 {
-   return lower_monolithic_msaa(shader, nr_samples, true);
+   return lower_monolithic_msaa(shader, nr_samples, true, true);
 }

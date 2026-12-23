@@ -18,7 +18,10 @@
  *      slice with automatic independent bypass-loader promotion.
  *   4. Simultaneous VB + IB + descriptor-set + push-constant rebind in one
  *      fast draw (uploading gfx->root once and clearing HK_DIRTY_VB).
- *   5. Guardrails and declines: local_read_nir, combined samplers, VS image
+ *   5. Fragment push constants: a copy of just the bytes that the shader
+ *      reads, used again while they stay the same, and the stream state taken
+ *      back when the vertex half of the draw runs out of upload space.
+ *   6. Guardrails and declines: local_read_nir, combined samplers, VS image
  *      reads, gen1_fragment_rq, hoisted preamble, patch_draw_params +
  *      desc_rebind, invalid draw_params host copy, pending push descriptors,
  *      insufficient CS space, and bypass uploader-exhaustion non-fallback.
@@ -754,6 +757,325 @@ test_preamble_vs_descbuf_and_full_obj_rebind(void)
    printf("PASS test_preamble_vs_descbuf_and_full_obj_rebind\n");
 }
 
+static const uint8_t *
+decode_ppp_record(const struct test_fixture *f, const uint8_t *vdm_rec,
+                  size_t *len_out)
+{
+   uint64_t ptr = 0;
+   uint32_t words = 0;
+   CHECK(agx_vdm_ppp_state_core_unpack(AGX_CHIP_G17P, vdm_rec,
+                                       AGX_VDM_PPP_STATE_CORE_LENGTH, &ptr,
+                                       &words));
+   uint32_t base = (uint32_t)f->vdm_up_va.addr;
+   if (hk_g17p_vdm_low_window_enabled(&f->dev.dev)) {
+      uint32_t alias_base = 0;
+      if (agx_g17p_vdm_alias_compact_inline(f->cmd.uploader.vdm.vdm_alias,
+                                            &alias_base))
+         base = alias_base;
+   }
+   CHECK(ptr >= base);
+   const uint32_t off = (uint32_t)(ptr - base);
+   const size_t len = (size_t)words * 4u;
+   CHECK(off + len <= f->cmd.uploader.vdm.capacity);
+   *len_out = len;
+   return f->vdm_up_map + off;
+}
+
+static const uint32_t *
+uploaded(const struct test_fixture *f, uint64_t va)
+{
+   if (va >= f->main_va.addr && va < f->main_va.addr + f->main_va.size_B)
+      return (const uint32_t *)(f->main_map + (va - f->main_va.addr));
+   CHECK(va >= f->root_va.addr && va < f->root_va.addr + f->root_va.size_B);
+   return (const uint32_t *)(f->root_map + (va - f->root_va.addr));
+}
+
+/* What a stage's current program loads at uniform dest. */
+static const uint32_t *
+loaded(const struct test_fixture *f, unsigned stage, unsigned dest)
+{
+   const struct hk_g17p_graphics_ioto_cache_entry *c =
+      &f->cmd.state.gfx.g17p_ioto[stage];
+   for (unsigned i = 0; i < c->loader_range_count; ++i) {
+      if (c->loader_ranges[i].start_halfs == dest)
+         return uploaded(f, c->loader_ranges[i].address);
+   }
+   CHECK(!"uniform not loaded");
+   return NULL;
+}
+
+/* Push constant 4 where the fragment program reads it, and the root bytes
+ * below the push constants that it reads too. */
+static const uint32_t *
+fs_push_4(const struct test_fixture *f, bool by_address)
+{
+   if (!by_address)
+      return loaded(f, 1, 40);
+
+   const struct hk_root_descriptor_table *want =
+      &f->cmd.state.gfx.descriptors.root;
+   uint64_t header[3];
+   memcpy(header, loaded(f, 1, AGX_ABI_FUNI_ROOT), sizeof(header));
+   CHECK(header[1] == want->sets[0] && header[2] == want->sets[1]);
+   const unsigned discard_B = hk_root_descriptor_offset(draw.no_epilog_discard);
+   CHECK((header[0] & 7) == 0);
+   CHECK((uint16_t)*uploaded(f, header[0] + discard_B) ==
+         want->draw.no_epilog_discard);
+   return uploaded(f, header[0] + hk_root_descriptor_offset(push) + 16);
+}
+
+static void
+push_dwords(struct test_fixture *f, unsigned first, unsigned count,
+            const uint32_t *values)
+{
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(&f->cmd),
+                       vk_pipeline_layout_to_handle(&f->pl),
+                       VK_SHADER_STAGE_ALL_GRAPHICS, 4 * first, 4 * count,
+                       values);
+}
+
+/* by_address: the fragment shader reads the root through its address, as one
+ * with a constant program does, instead of through uniform ranges. */
+static void
+test_fs_root_slice(bool by_address)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+
+   /* The vertex shader reads push dwords 0 to 4, the fragment shader 4 to 6
+    * and set 1. */
+   struct hk_shader *fs = &f.fs_api->variants[0];
+   const unsigned fs_push_B = hk_root_descriptor_offset(push) + 16;
+   const unsigned discard_B = hk_root_descriptor_offset(draw.no_epilog_discard);
+   fs->info.agx3_root_reads = HK_ROOT_READS_PUSH;
+   fs->info.agx3_push_read_dwords = BITFIELD64_RANGE(4, 3);
+   fs->root_descriptor_size =
+      hk_root_descriptor_offset(push) + HK_MAX_PUSH_SIZE;
+   if (by_address) {
+      fs->info.agx3_uses_root = true;
+      fs->info.agx3_root_spans = (struct hk_root_spans){
+         .start_B = {discard_B, fs_push_B},
+         .end_B = {discard_B + 2, fs_push_B + 12},
+      };
+   } else {
+      fs->b.info.agx3_root_uniform_usage_valid = true;
+      fs->b.info.agx3_uniform_dma_count = 1;
+      fs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+         .source = AGX3_UNIFORM_DMA_POINTER,
+         .pointer = fs->info.agx3_root_uniform,
+         .offset_B = fs_push_B,
+         .dest = 40,
+         .halfs = 6,
+      };
+   }
+   struct hk_shader *vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+   vs->info.agx3_root_reads = HK_ROOT_READS_PUSH;
+   vs->info.agx3_push_read_dwords = BITFIELD64_RANGE(0, 5);
+
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   desc->root.draw.no_epilog_discard = 0xabcd;
+   const uint32_t initial[7] = {10, 11, 12, 13, 14, 15, 16};
+   push_dwords(&f, 0, 7, initial);
+   bind_initial_and_arm(&f, false);
+   CHECK(fast->valid && fast->desc_rebind_ready && fast->push_bypass_ready);
+   CHECK(fs_push_4(&f, by_address)[1] == 15);
+
+   const uint64_t root0 = gfx->root;
+   const uint64_t root_uploads0 = cmd->state.upload_stats.root_uploads;
+   const uint64_t fs0 = f.cs.g17p_bind_tail.fs_program;
+
+   /* Only the vertex shader reads dword 0. */
+   push_dwords(&f, 0, 1, (const uint32_t[]){20});
+   uint8_t *before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK((uint8_t *)f.cs.current - before == AGX_VDM_STATE_UPDATE_LENGTH + 28);
+   CHECK(f.cs.g17p_bind_tail.fs_program == fs0);
+   CHECK(gfx->g17p_bind_tail.valid);
+   CHECK(!gfx->fs_root_slice.launched);
+
+   /* Without room for them the draw is declined, for the slow path to make
+    * some: a descriptor rebind would leave the next draws without as well. */
+   push_dwords(&f, 0, 1, (const uint32_t[]){21});
+   uint32_t main_before = cmd->uploader.main.offset;
+   cmd->uploader.main.offset = cmd->uploader.main.capacity;
+   before = f.cs.current;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.current == before && gfx->root == root0);
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads0);
+   cmd->uploader.main.offset = main_before;
+   push_dwords(&f, 0, 1, (const uint32_t[]){20});
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+
+   /* Only the fragment shader reads dword 5. It gets a copy of the bytes it
+    * reads; the root is not uploaded. */
+   push_dwords(&f, 5, 1, (const uint32_t[]){25});
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   const uint64_t fs1 = f.cs.g17p_bind_tail.fs_program;
+   CHECK(fs1 != fs0 && fs1 == gfx->g17p_ioto[1].loader_program);
+   size_t record_B;
+   const uint8_t *record = decode_ppp_record(&f, before, &record_B);
+   const uint32_t fs1_word = (uint32_t)(fs1 >> 6);
+   CHECK(memmem(record, record_B, &fs1_word, sizeof(fs1_word)));
+   const uint32_t *fs_push = fs_push_4(&f, by_address);
+   CHECK(fs_push[0] == 14 && fs_push[1] == 25 && fs_push[2] == 16);
+   CHECK((const uint8_t *)fs_push >= f.main_map &&
+         (const uint8_t *)fs_push < f.main_map + f.main_va.size_B);
+   CHECK(loaded(&f, 0, 40)[0] == 20);
+   CHECK(gfx->root == root0 && hk_root_dirty(desc));
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads0);
+   CHECK(gfx->fs_root_slice.launched);
+   const struct hk_root_spans *spans = &gfx->fs_root_slice.spans;
+   unsigned fs_copy_B;
+   if (by_address) {
+      CHECK(gfx->fs_root_slice.header_B == 24);
+      CHECK(spans->start_B[0] <= discard_B && spans->end_B[0] >= discard_B + 2);
+      CHECK(spans->end_B[0] - spans->start_B[0] <= 16);
+      CHECK(spans->start_B[1] <= fs_push_B &&
+            spans->end_B[1] >= fs_push_B + 12);
+      CHECK(spans->end_B[1] - spans->start_B[1] <= 32);
+      fs_copy_B = 32 + spans->end_B[1] - spans->start_B[0];
+   } else {
+      CHECK(gfx->fs_root_slice.header_B == 0 && spans->end_B[0] == 0);
+      CHECK(spans->start_B[1] == fs_push_B &&
+            spans->end_B[1] == fs_push_B + 12);
+      fs_copy_B = 12;
+   }
+   /* The next slow-path draw must not count on the record it prepared. */
+   CHECK(!gfx->g17p_bind_tail.valid);
+   CHECK(!gfx->g17p_bind_tail.fs_record_in_tail_valid);
+
+   /* An unchanged draw is just the draw. */
+   before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK((uint8_t *)f.cs.current - before == 28);
+
+   /* Dword 5 is still not in the root, so the fragment shader still needs the
+    * copy when dword 0 changes, and the copy is still good. */
+   push_dwords(&f, 0, 1, (const uint32_t[]){30});
+   before = f.cs.current;
+   main_before = align(cmd->uploader.main.offset, 4);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK((uint8_t *)f.cs.current - before == AGX_VDM_STATE_UPDATE_LENGTH + 28);
+   CHECK(cmd->uploader.main.offset - main_before == 20);
+   CHECK(f.cs.g17p_bind_tail.fs_program == fs1);
+   CHECK(fs_push_4(&f, by_address) == fs_push && fs_push[1] == 25);
+   CHECK(loaded(&f, 0, 40)[0] == 30);
+
+   /* Back to what the root holds. */
+   push_dwords(&f, 0, 7, initial);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(!memcmp(fs_push_4(&f, by_address), &initial[4], 12));
+   CHECK(!memcmp(loaded(&f, 0, 40), initial, 20));
+   CHECK(fs_push[1] == 25);
+
+   /* Room for the fragment copy but not for the vertex one: the draw is
+    * declined, and nothing it wrote counts. */
+   const uint64_t fs2 = f.cs.g17p_bind_tail.fs_program;
+   push_dwords(&f, 4, 2, (const uint32_t[]){44, 45});
+   main_before = cmd->uploader.main.offset;
+   cmd->uploader.main.offset =
+      cmd->uploader.main.capacity - align(fs_copy_B, 16);
+   before = f.cs.current;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.current == before);
+   CHECK(f.cs.g17p_bind_tail.fs_program == fs2);
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads0);
+   cmd->uploader.main.offset = main_before;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.g17p_bind_tail.fs_program != fs2);
+   CHECK(fs_push_4(&f, by_address)[0] == 44);
+   CHECK(fs_push_4(&f, by_address)[1] == 45);
+   CHECK(loaded(&f, 0, 40)[4] == 44);
+
+   /* A set change with the push constants still ahead of the root uploads the
+    * root, and both programs read that one. */
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
+                            NULL);
+   push_dwords(&f, 4, 1, (const uint32_t[]){50});
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads0 + 1);
+   CHECK(!gfx->fs_root_slice.launched && !hk_root_dirty(desc));
+   fs_push = fs_push_4(&f, by_address);
+   CHECK((const uint8_t *)fs_push >= f.root_map &&
+         (const uint8_t *)fs_push < f.root_map + f.root_va.size_B);
+   CHECK(fs_push[0] == 50 && fs_push[1] == 45);
+
+   /* The bytes of the last copy again, but not its sets (fs_push_4()). */
+   push_dwords(&f, 4, 1, (const uint32_t[]){44});
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads0 + 1);
+   CHECK(gfx->fs_root_slice.launched);
+   CHECK(fs_push_4(&f, by_address)[0] == 44);
+   CHECK(fs_push_4(&f, by_address)[1] == 45);
+
+   /* A launch that cannot use a copy uploads the root. */
+   gfx->g17p_launch[1][hk_g17p_launch_slot_index(&f.linked_fs, vs)]
+      .root_bypass_ok = false;
+   push_dwords(&f, 5, 1, (const uint32_t[]){55});
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads0 + 2);
+   CHECK(!gfx->fs_root_slice.launched);
+   CHECK(fs_push_4(&f, by_address)[1] == 55);
+
+   fixture_fini(&f);
+   printf("PASS test_fs_root_slice(%d)\n", by_address);
+}
+
+/* Which fragment launches may read the root from a copy. */
+static void
+test_fs_root_slice_eligibility(void)
+{
+   const unsigned push_B = hk_root_descriptor_offset(push);
+   static const struct {
+      const char *name;
+      bool ok, prolog, unknown;
+      unsigned end_B;
+   } cases[] = {
+      {"known", true, .end_B = 64},
+      {"most", true, .end_B = HK_FS_ROOT_COPY_MAX_B - 16},
+      {"too much", false, .end_B = HK_FS_ROOT_COPY_MAX_B + 16},
+      {"unknown", false, .unknown = true},
+      {"prolog", false, .prolog = true, .end_B = 64},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct test_fixture f;
+      fixture_init(&f, false);
+      struct hk_shader *fs = &f.fs_api->variants[0];
+      fs->info.agx3_uses_root = true;
+      fs->info.agx3_root_reads = HK_ROOT_READS_PUSH;
+      fs->info.agx3_push_read_dwords = UINT64_MAX;
+      fs->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
+      if (!cases[i].unknown) {
+         fs->info.agx3_root_spans.start_B[1] = push_B;
+         fs->info.agx3_root_spans.end_B[1] = push_B + cases[i].end_B;
+      }
+      f.linked_fs.g17p_prolog_uses_root = cases[i].prolog;
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      bind_initial_and_arm(&f, false);
+      const uint64_t root_uploads0 = cmd->state.upload_stats.root_uploads;
+      push_dwords(&f, 8, 1, (const uint32_t[]){77});
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      uint64_t root;
+      memcpy(&root, loaded(&f, 1, AGX_ABI_FUNI_ROOT), sizeof(root));
+      CHECK(*uploaded(&f, root + push_B + 32) == 77);
+      const bool copied = cmd->state.upload_stats.root_uploads == root_uploads0;
+      if (copied != cases[i].ok || gfx->fs_root_slice.launched != copied) {
+         fprintf(stderr, "%s: copied %d\n", cases[i].name, copied);
+         CHECK(!"eligibility");
+      }
+      fixture_fini(&f);
+   }
+   printf("PASS test_fs_root_slice_eligibility\n");
+}
+
 static void
 test_declines_and_guardrails(void)
 {
@@ -874,8 +1196,9 @@ test_declines_and_guardrails(void)
    CHECK(f.cs.current == vdm_before);
    f.cs.end = saved_end;
 
-   /* Clean up the set rebind, then verify bypass uploader.main exhaustion
-    * declines instead of falling through into desc_rebind. */
+   /* The vertex launch recorded with draw parameters has another loader than
+    * the armed template, so the bypass cannot take push constants: a
+    * descriptor rebind does, and does not need room in uploader.main. */
    CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
    const uint32_t pc[5] = {1, 2, 3, 4, 5};
    hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd),
@@ -892,11 +1215,11 @@ test_declines_and_guardrails(void)
    const uint64_t root_uploads_before = cmd->state.upload_stats.root_uploads;
    vdm_before = f.cs.current;
    cmd->uploader.main.offset = cmd->uploader.main.capacity;
-   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
-   CHECK(f.cs.current == vdm_before);
-   CHECK(cmd->state.upload_stats.root_uploads == root_uploads_before);
-   cmd->uploader.main.offset = saved_main_off;
    CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.current != vdm_before);
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads_before + 1);
+   CHECK(!memcmp(loaded(&f, 0, 40), pc2, sizeof(pc2)));
+   cmd->uploader.main.offset = saved_main_off;
 
    /* Allocated push descriptor flushes inline on fast draw without marking
     * other_non_sets_dirty, keeping desc_rebind active (including VS
@@ -962,30 +1285,6 @@ test_declines_and_guardrails(void)
 
 /* Decode a standalone 8-byte VDM PPP_STATE_UPDATE record into its compact
  * GPU pointer and payload byte length, then locate its bytes in vdm_up_map. */
-static const uint8_t *
-decode_ppp_record(const struct test_fixture *f, const uint8_t *vdm_rec,
-                  size_t *len_out)
-{
-   uint64_t ptr = 0;
-   uint32_t words = 0;
-   CHECK(agx_vdm_ppp_state_core_unpack(AGX_CHIP_G17P, vdm_rec,
-                                       AGX_VDM_PPP_STATE_CORE_LENGTH, &ptr,
-                                       &words));
-   uint32_t base = (uint32_t)f->vdm_up_va.addr;
-   if (hk_g17p_vdm_low_window_enabled(&f->dev.dev)) {
-      uint32_t alias_base = 0;
-      if (agx_g17p_vdm_alias_compact_inline(f->cmd.uploader.vdm.vdm_alias,
-                                            &alias_base))
-         base = alias_base;
-   }
-   CHECK(ptr >= base);
-   const uint32_t off = (uint32_t)(ptr - base);
-   const size_t len = (size_t)words * 4u;
-   CHECK(off + len <= f->cmd.uploader.vdm.capacity);
-   *len_out = len;
-   return f->vdm_up_map + off;
-}
-
 static void
 test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
 {
@@ -1169,9 +1468,9 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
    VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
    hk_agx3_direct_draw_fast_drop(gfx);
 
-   /* 0. Fractional viewport update (> 0.5 in X, < 0.5 in Y with clamped
-    *    negative start): must round upper scissor edges up via
-    *    hk_g17p_draw_state_viewports() -> hk_compute_vp_scissor_rects(). */
+   /* 0. Fractional viewport update with a clamped negative start, for filled
+    *    triangles: the scissor ends after the last pixel with its center in the
+    *    viewport, which is 50 in X (50.5 < 50.7) and 39 in Y (40.5 > 40.2). */
    {
       dyn->vp.viewports[0] = (VkViewport){0.0f, -23.8f, 50.7f, 64.0f, 0.0f, 1.0f};
       BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
@@ -1185,7 +1484,7 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       ds_frac.viewports[0].min_x = 0;
       ds_frac.viewports[0].max_x = 51;
       ds_frac.viewports[0].min_y = 0;
-      ds_frac.viewports[0].max_y = 41;
+      ds_frac.viewports[0].max_y = 40;
       ds_frac.viewports[0].transform.translate_x = fui(0.0f + 0.5f * 50.7f);
       ds_frac.viewports[0].transform.scale_x = fui(50.7f * 0.5f);
       ds_frac.viewports[0].transform.translate_y = fui(-23.8f + 0.5f * 64.0f);
@@ -1456,9 +1755,10 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       dyn->generation++;
 
       /* By then the PPP updates have also appended a scissor and a depth-bias
-       * record and selected them. */
+       * record, selected them and noted where they are selected. */
       const size_t saved_scissor = f.cs.scissor.size;
       const size_t saved_dbias = f.cs.depth_bias.size;
+      const size_t saved_dbs_sites = f.cs.dbias_scissor_sites.size;
       const uint32_t saved_bt_scissor = f.cs.g17p_bind_tail.scissor_size;
       const uint32_t saved_bt_dbias = f.cs.g17p_bind_tail.depth_bias_size;
       const uint32_t saved_ds_offset = f.cs.g17p_draw_state.offset;
@@ -1470,6 +1770,7 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       CHECK(f.cs.current == vdm_rb);
       CHECK(f.cs.scissor.size == saved_scissor);
       CHECK(f.cs.depth_bias.size == saved_dbias);
+      CHECK(f.cs.dbias_scissor_sites.size == saved_dbs_sites);
       CHECK(f.cs.g17p_bind_tail.scissor_size == saved_bt_scissor);
       CHECK(f.cs.g17p_bind_tail.depth_bias_size == saved_bt_dbias);
       CHECK(f.cs.g17p_draw_state.offset == saved_ds_offset);
@@ -1906,6 +2207,9 @@ main(void)
    test_vertex_uniform_prefixes();
    test_fs_only_sets_rebind_and_zero_root_upload();
    test_preamble_vs_descbuf_and_full_obj_rebind();
+   test_fs_root_slice(false);
+   test_fs_root_slice(true);
+   test_fs_root_slice_eligibility();
    test_declines_and_guardrails();
    test_fast_ppp_word_parity_and_dyn_desc_rebind();
    test_descbuf_noop_does_not_split_m5_pass_merge();

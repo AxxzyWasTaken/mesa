@@ -54,7 +54,7 @@ gather_loads(nir_shader *nir, struct preamble_loads *loads)
 /* An API vertex shader with one native ray query, lowered for the graphics
  * stage as hk_lower_nir() does, plus one vertex-ABI preamble load. */
 static nir_shader *
-build_query_vs(bool instances)
+build_query_vs(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &agx_nir_options, "VS native query");
@@ -88,15 +88,13 @@ build_query_vs(bool instances)
 
    /* hk_gen1_ray_query_layout() for an API vertex shader on G17P. */
    const struct agx_gen1_ray_query_layout layout = {
-      .payload_uniform = instances ? 118 : 124,
+      .payload_uniform = 118,
       .bvh_uniform = 96,
       .status_uniform = 128,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .as_table_first = 1,
-      .launch_header = instances ? 0x210000 : 0x110000,
-      .instance_traversal = instances,
-      .candidates = instances,
+      .launch_header = 0x210000,
+      .candidates = true,
       .fragment_shader = true,
       .graphics_stage = true,
       .compute_kernel = true,
@@ -120,9 +118,9 @@ build_query_vs(bool instances)
 }
 
 static bool
-check_shift(bool instances)
+check_shift(void)
 {
-   nir_shader *nir = build_query_vs(instances);
+   nir_shader *nir = build_query_vs();
    CHECK(nir);
 
    struct preamble_loads before, after;
@@ -165,8 +163,7 @@ check_shift(bool instances)
    }
 
    ralloc_free(nir);
-   printf("VS query preamble shift: instances=%u query_loads=%u PASS\n",
-          instances, query_loads);
+   printf("VS query preamble shift: query_loads=%u PASS\n", query_loads);
    return true;
 }
 
@@ -198,8 +195,7 @@ main(void)
 {
    glsl_type_singleton_init_or_ref();
    bool valid = check_query_free();
-   valid &= check_shift(false);
-   valid &= check_shift(true);
+   valid &= check_shift();
    glsl_type_singleton_decref();
    return valid ? 0 : 1;
 }

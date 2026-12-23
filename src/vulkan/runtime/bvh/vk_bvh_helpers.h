@@ -548,6 +548,12 @@ vk_prefix_scan(uvec4 ballot, REF(vk_prefix_scan_partition) partitions, uint32_t 
 #define VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 false
 #endif
 
+#if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS) != 0)
+#define VK_TEST_BUILD_FLAG_FINITE_INSTANCE_BOUNDS ((BUILD_FLAGS & VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS) != 0)
+#else
+#define VK_TEST_BUILD_FLAG_FINITE_INSTANCE_BOUNDS false
+#endif
+
 #if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_UNIFORM_MORTON) != 0)
 /* The box a Morton code's cells divide, given the size of the scene box and the
  * number of the last cell on an axis. With one cell size for every axis, a flat

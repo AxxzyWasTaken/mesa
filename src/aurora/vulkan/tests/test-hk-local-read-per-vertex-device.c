@@ -63,8 +63,9 @@ proc(const char *name)
 }
 #define PROC(name) ((PFN_vk##name)proc("vk" #name))
 
-#define SIZE   64
-#define FORMAT VK_FORMAT_R32G32B32A32_SFLOAT
+#define SIZE    64
+#define FORMAT  VK_FORMAT_R32G32B32A32_SFLOAT
+#define SAMPLES VK_SAMPLE_COUNT_4_BIT
 
 /* How the shaders are created, and so which code makes the tile-memory
  * program: for a pipeline, for a subpass that reads its own attachment, for a
@@ -89,27 +90,76 @@ static const char *const geometry_names[] = {"plain", "transform feedback",
                                              "conservative transform feedback"};
 
 /* DISCARDS is compiled once for each sample count on the chips with AGX3
- * shaders, from a copy of the tile-memory program that its shader keeps. */
-enum fragment { TEXTURELESS, ONE_VERTEX, WEIGHTS, DISCARDS, NUM_FRAGMENTS };
-static const char *const fragment_names[] = {"no attachment read", "one vertex",
-                                             "barycentric weights", "discard"};
+ * shaders, from a copy of the tile-memory program that its shader keeps.
+ * The FLAT ones declare the input Flat as well, which must not matter. A
+ * pipeline links its shaders only if none reads an attachment, so there is one
+ * of each.
+ * In the SHARED ones, the other half of the location is an input that is not
+ * PerVertexKHR, which the draw still has to write. Only `other` is Flat in the
+ * MIXED one. The SAMPLED ones are drawn with SAMPLES samples. Chips with AGX3
+ * shaders compile them once for each sample count if they do not know the count,
+ * and the program for one sample does not read `other` or gl_PrimitiveID. */
+enum fragment {
+   TEXTURELESS,
+   FLAT_TEXTURELESS,
+   ONE_VERTEX,
+   FLAT_ONE_VERTEX,
+   WEIGHTS,
+   DISCARDS,
+   SAMPLED_PRIMITIVE_ID,
+   FLAT_SHARED_TEXTURELESS,
+   FLAT_SHARED,
+   MIXED_SHARED,
+   SMOOTH_SHARED,
+   SAMPLED_SHARED,
+   NUM_FRAGMENTS
+};
+static const char *const fragment_names[] = {
+   "no attachment read",
+   "flat, no attachment read",
+   "one vertex",
+   "flat, one vertex",
+   "barycentric weights",
+   "discard",
+   "primitive ID, four samples",
+   "flat, shared location, no attachment read",
+   "flat, shared location",
+   "one flat, shared location",
+   "shared location",
+   "flat, shared location, four samples",
+};
 
 struct code {
    const uint32_t *words;
    size_t size;
 };
 #define CODE(name) {name, sizeof(name)}
-static const struct code vertex_code[] = {CODE(hk_local_read_per_vertex_vert),
-                                          CODE(hk_local_read_per_vertex_xfb)};
-static const struct code geometry_code = CODE(hk_local_read_per_vertex_geom);
+/* The second of each writes both inputs of a shared location. */
+static const struct code vertex_code[][2] = {
+   {CODE(hk_local_read_per_vertex_vert), CODE(hk_local_read_per_vertex_xfb)},
+   {CODE(hk_local_read_per_vertex_vert_shared),
+    CODE(hk_local_read_per_vertex_xfb_shared)},
+};
+static const struct code geometry_code[] = {
+   CODE(hk_local_read_per_vertex_geom),
+   CODE(hk_local_read_per_vertex_geom_shared),
+};
 static const struct code fragment_code[NUM_FRAGMENTS] = {
    CODE(hk_local_read_per_vertex_frag),
+   CODE(hk_local_read_per_vertex_frag_flat),
    CODE(hk_local_read_per_vertex_frag_read),
+   CODE(hk_local_read_per_vertex_frag_flat_read),
    CODE(hk_local_read_per_vertex_frag_weights),
    CODE(hk_local_read_per_vertex_frag_discard),
+   CODE(hk_local_read_per_vertex_frag_sampled),
+   CODE(hk_local_read_per_vertex_frag_flat_shared),
+   CODE(hk_local_read_per_vertex_frag_flat_shared_read),
+   CODE(hk_local_read_per_vertex_frag_mixed_shared_read),
+   CODE(hk_local_read_per_vertex_frag_shared_read),
+   CODE(hk_local_read_per_vertex_frag_flat_shared_sampled),
 };
 
-static VkImageView target_view;
+static VkImageView target_view, sampled_view;
 static VkBuffer capture_buffer;
 static VkCommandPool pool;
 static VkDescriptorSetLayout set_layout;
@@ -128,6 +178,28 @@ static bool
 dilates(enum geometry g)
 {
    return g == DILATE || g == CAPTURE_DILATE;
+}
+
+static bool
+reads_attachment(enum fragment f)
+{
+   return f != TEXTURELESS && f != FLAT_TEXTURELESS &&
+          f != FLAT_SHARED_TEXTURELESS && f != SAMPLED_PRIMITIVE_ID &&
+          f != SAMPLED_SHARED;
+}
+
+static bool
+shares_location(enum fragment f)
+{
+   return f >= FLAT_SHARED_TEXTURELESS;
+}
+
+static VkSampleCountFlagBits
+sample_count(enum fragment f)
+{
+   return f == SAMPLED_PRIMITIVE_ID || f == SAMPLED_SHARED
+             ? SAMPLES
+             : VK_SAMPLE_COUNT_1_BIT;
 }
 
 static void
@@ -159,13 +231,14 @@ static VkPipeline
 create_pipeline(enum route route, enum geometry geometry,
                 enum fragment fragment)
 {
+   const bool shared = shares_location(fragment);
    VkPipelineShaderStageCreateInfo stages[3];
    unsigned count = 0;
    stages[count++] = pipeline_stage(VK_SHADER_STAGE_VERTEX_BIT,
-                                    vertex_code[captures(geometry)]);
+                                    vertex_code[shared][captures(geometry)]);
    if (geometry == APPLICATION)
       stages[count++] =
-         pipeline_stage(VK_SHADER_STAGE_GEOMETRY_BIT, geometry_code);
+         pipeline_stage(VK_SHADER_STAGE_GEOMETRY_BIT, geometry_code[shared]);
    stages[count++] =
       pipeline_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fragment_code[fragment]);
 
@@ -200,7 +273,7 @@ create_pipeline(enum route route, enum geometry geometry,
    };
    const VkPipelineMultisampleStateCreateInfo ms = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      .rasterizationSamples = sample_count(fragment),
    };
    const VkPipelineColorBlendAttachmentState blend = {.colorWriteMask = 0xf};
    const VkPipelineColorBlendStateCreateInfo cb = {
@@ -280,6 +353,7 @@ static void
 create_objects(enum geometry geometry, enum fragment fragment,
                VkShaderEXT objects[3])
 {
+   const bool shared = shares_location(fragment);
    const struct {
       VkShaderStageFlagBits stage, next;
       struct code code;
@@ -287,9 +361,9 @@ create_objects(enum geometry geometry, enum fragment fragment,
       {VK_SHADER_STAGE_VERTEX_BIT,
        geometry == APPLICATION ? VK_SHADER_STAGE_GEOMETRY_BIT
                                : VK_SHADER_STAGE_FRAGMENT_BIT,
-       vertex_code[captures(geometry)]},
+       vertex_code[shared][captures(geometry)]},
       {VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
-       geometry_code},
+       geometry_code[shared]},
       {VK_SHADER_STAGE_FRAGMENT_BIT, 0, fragment_code[fragment]},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
@@ -314,7 +388,7 @@ create_objects(enum geometry geometry, enum fragment fragment,
 }
 
 static void
-bind_objects(VkCommandBuffer cb, enum geometry geometry,
+bind_objects(VkCommandBuffer cb, enum geometry geometry, enum fragment fragment,
              const VkShaderEXT objects[3])
 {
    const VkShaderStageFlagBits stages[] = {VK_SHADER_STAGE_VERTEX_BIT,
@@ -324,7 +398,8 @@ bind_objects(VkCommandBuffer cb, enum geometry geometry,
 
    const VkViewport viewport = {.width = SIZE, .height = SIZE, .maxDepth = 1};
    const VkRect2D scissor = {.extent = {SIZE, SIZE}};
-   const VkSampleMask samples = 1;
+   const VkSampleCountFlagBits samples = sample_count(fragment);
+   const VkSampleMask sample_mask = BITFIELD_MASK(samples);
    const VkBool32 blend = VK_FALSE;
    const VkColorComponentFlags mask = 0xf;
    PROC(CmdSetViewportWithCount)(cb, 1, &viewport);
@@ -337,8 +412,8 @@ bind_objects(VkCommandBuffer cb, enum geometry geometry,
    PROC(CmdSetCullMode)(cb, VK_CULL_MODE_NONE);
    PROC(CmdSetFrontFace)(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
    PROC(CmdSetDepthBiasEnable)(cb, VK_FALSE);
-   PROC(CmdSetRasterizationSamplesEXT)(cb, VK_SAMPLE_COUNT_1_BIT);
-   PROC(CmdSetSampleMaskEXT)(cb, VK_SAMPLE_COUNT_1_BIT, &samples);
+   PROC(CmdSetRasterizationSamplesEXT)(cb, samples);
+   PROC(CmdSetSampleMaskEXT)(cb, samples, &sample_mask);
    PROC(CmdSetAlphaToCoverageEnableEXT)(cb, VK_FALSE);
    PROC(CmdSetDepthTestEnable)(cb, VK_FALSE);
    PROC(CmdSetDepthWriteEnable)(cb, VK_FALSE);
@@ -369,7 +444,7 @@ reads_binding(const struct agx_varyings_fs *cf, const struct agx_cf_binding *b)
 
 /* The NIR that a draw compiles the tile-memory program from. */
 static void
-check_nir(const struct hk_shader *fs)
+check_nir(const struct hk_shader *fs, bool shared)
 {
    nir_shader *nir = hk_deserialize_nested_nir(
       NULL, fs->local_read_nir, fs->local_read_nir_size, MESA_SHADER_FRAGMENT);
@@ -394,7 +469,9 @@ check_nir(const struct hk_shader *fs)
       }
    }
    ralloc_free(nir);
-   report(!per_vertex && !values, "its NIR reads no per-vertex varying");
+   /* The other input of a shared location is a varying. */
+   report(!per_vertex && (shared || !values),
+          "its NIR reads no per-vertex varying");
    report(indices && memory, "its NIR reads the vertex output buffer");
 }
 
@@ -407,12 +484,14 @@ check_draw(VkCommandBuffer cb, enum fragment fragment)
    const struct hk_linked_shader *linked = gfx->linked[MESA_SHADER_FRAGMENT];
    CHECK(fs && linked);
 
-   /* The draw goes by these to prepare the per-vertex values. */
-   report(fs->info.fs.per_vertex_inputs & VARYING_BIT_VAR(0),
-          "the shader has a per-vertex input");
-   report(linked->uses_local_read_tile == (fragment != TEXTURELESS),
-          fragment == TEXTURELESS ? "the draw uses the normal program"
-                                  : "the draw uses the tile-memory program");
+   /* The draw goes by these to prepare the per-vertex values. Linking can move
+    * an input that shared its location. */
+   report(
+      fs->info.fs.per_vertex_inputs & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32),
+      "the shader has a per-vertex input");
+   report(linked->uses_local_read_tile == reads_attachment(fragment),
+          reads_attachment(fragment) ? "the draw uses the tile-memory program"
+                                     : "the draw uses the normal program");
 
    bool written = true, indexed = false, same = true;
    const struct agx_varyings_fs *cf = &linked->b.cf;
@@ -435,21 +514,34 @@ check_draw(VkCommandBuffer cb, enum fragment fragment)
    }
    report(written, "every varying it reads is written");
    report(indexed, "it reads the vertex indices");
+   const struct hk_api_shader *api = gfx->shaders[MESA_SHADER_FRAGMENT];
+   if (sample_count(fragment) > 1 && api->g17p_sample_variants) {
+      /* Else this case shows nothing that the others do not. */
+      const unsigned slot = fragment == SAMPLED_SHARED
+                               ? VARYING_SLOT_VAR0
+                               : VARYING_SLOT_PRIMITIVE_ID;
+      const struct agx_varyings_fs *one = &api->variants[0].b.info.varyings.fs;
+      bool read = false;
+      for (unsigned i = 0; i < one->nr_bindings; ++i)
+         read |= one->bindings[i].slot == slot;
+      report(fs != &api->variants[0] && !read,
+             "the program for one sample reads less");
+   }
    report(same, "it reads the varyings of the normal program");
 
-   if (fragment != TEXTURELESS) {
+   if (reads_attachment(fragment)) {
       const struct hk_shader *program = linked->g17p_layout;
       CHECK(program && fs->local_read_nir);
       /* The addresses of the buffer come from the root. Only the chips with
        * AGX3 shaders look at this. */
       if (agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip))
          report(program->info.agx3_uses_root, "it gets the draw's root");
-      check_nir(fs);
+      check_nir(fs, shares_location(fragment));
    }
 }
 
 static void
-begin_render(VkCommandBuffer cb, enum route route)
+begin_render(VkCommandBuffer cb, enum route route, enum fragment fragment)
 {
    if (route == SUBPASS) {
       const VkRenderPassBeginInfo info = {
@@ -463,7 +555,7 @@ begin_render(VkCommandBuffer cb, enum route route)
    }
    const VkRenderingAttachmentInfo att = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = target_view,
+      .imageView = sample_count(fragment) > 1 ? sampled_view : target_view,
       .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
       .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
       .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -503,9 +595,9 @@ check_case(enum route route, enum geometry geometry, enum fragment fragment)
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
    };
    CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
-   begin_render(cb, route);
+   begin_render(cb, route, fragment);
    if (route == OBJECTS)
-      bind_objects(cb, geometry, objects);
+      bind_objects(cb, geometry, fragment, objects);
    else
       PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
    PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
@@ -543,6 +635,37 @@ allocate(const VkMemoryRequirements *req)
    VkDeviceMemory memory;
    CHECK(PROC(AllocateMemory)(device, &info, NULL, &memory) == VK_SUCCESS);
    return memory;
+}
+
+static void
+create_target(VkSampleCountFlagBits samples, VkImage *image,
+              VkDeviceMemory *memory, VkImageView *view)
+{
+   const VkImageCreateInfo image_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = FORMAT,
+      .extent = {SIZE, SIZE, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = samples,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+   };
+   VkMemoryRequirements req;
+   CHECK(PROC(CreateImage)(device, &image_info, NULL, image) == VK_SUCCESS);
+   PROC(GetImageMemoryRequirements)(device, *image, &req);
+   *memory = allocate(&req);
+   CHECK(PROC(BindImageMemory)(device, *image, *memory, 0) == VK_SUCCESS);
+   const VkImageViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = *image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = FORMAT,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+   };
+   CHECK(PROC(CreateImageView)(device, &view_info, NULL, view) == VK_SUCCESS);
 }
 
 int
@@ -628,7 +751,8 @@ main(void)
       .enabledExtensionCount = ARRAY_SIZE(extensions),
       .ppEnabledExtensionNames = extensions,
       .pEnabledFeatures =
-         &(VkPhysicalDeviceFeatures){.geometryShader = VK_TRUE},
+         &(VkPhysicalDeviceFeatures){.geometryShader = VK_TRUE,
+                                     .sampleRateShading = VK_TRUE},
    };
    CHECK(IPROC(CreateDevice)(pdev, &device_info, NULL, &device) == VK_SUCCESS);
    gdpa = IPROC(GetDeviceProcAddr);
@@ -639,39 +763,17 @@ main(void)
    CHECK(PROC(CreateCommandPool)(device, &pool_info, NULL, &pool) ==
          VK_SUCCESS);
 
-   const VkImageCreateInfo image_info = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-      .imageType = VK_IMAGE_TYPE_2D,
-      .format = FORMAT,
-      .extent = {SIZE, SIZE, 1},
-      .mipLevels = 1,
-      .arrayLayers = 1,
-      .samples = VK_SAMPLE_COUNT_1_BIT,
-      .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-               VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
-   };
-   VkImage image;
-   VkMemoryRequirements req;
-   CHECK(PROC(CreateImage)(device, &image_info, NULL, &image) == VK_SUCCESS);
-   PROC(GetImageMemoryRequirements)(device, image, &req);
-   const VkDeviceMemory image_memory = allocate(&req);
-   CHECK(PROC(BindImageMemory)(device, image, image_memory, 0) == VK_SUCCESS);
-   const VkImageViewCreateInfo view_info = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .image = image,
-      .viewType = VK_IMAGE_VIEW_TYPE_2D,
-      .format = FORMAT,
-      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-   };
-   CHECK(PROC(CreateImageView)(device, &view_info, NULL, &target_view) ==
-         VK_SUCCESS);
+   VkImage image, sampled_image;
+   VkDeviceMemory image_memory, sampled_memory;
+   create_target(VK_SAMPLE_COUNT_1_BIT, &image, &image_memory, &target_view);
+   create_target(SAMPLES, &sampled_image, &sampled_memory, &sampled_view);
 
    const VkBufferCreateInfo buffer_info = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = 65536,
       .usage = VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT,
    };
+   VkMemoryRequirements req;
    CHECK(PROC(CreateBuffer)(device, &buffer_info, NULL, &capture_buffer) ==
          VK_SUCCESS);
    PROC(GetBufferMemoryRequirements)(device, capture_buffer, &req);
@@ -780,10 +882,16 @@ main(void)
 
    printf("%s\n", agx_chip_name(hk_device_from_handle(device)->dev.chip));
    for (unsigned route = 0; route < NUM_ROUTES; ++route) {
-      for (unsigned fragment = 0; fragment < NUM_FRAGMENTS; ++fragment)
-         check_case(route, PLAIN, fragment);
-      for (unsigned geometry = PLAIN + 1; geometry < NUM_GEOMETRIES; ++geometry)
+      for (unsigned fragment = 0; fragment < NUM_FRAGMENTS; ++fragment) {
+         /* The render pass has one sample. */
+         if (route != SUBPASS || sample_count(fragment) == 1)
+            check_case(route, PLAIN, fragment);
+      }
+      for (unsigned geometry = PLAIN + 1; geometry < NUM_GEOMETRIES;
+           ++geometry) {
          check_case(route, geometry, ONE_VERTEX);
+         check_case(route, geometry, FLAT_SHARED);
+      }
    }
 
    PROC(DestroyFramebuffer)(device, framebuffer, NULL);
@@ -796,6 +904,9 @@ main(void)
    PROC(DestroyImageView)(device, target_view, NULL);
    PROC(DestroyImage)(device, image, NULL);
    PROC(FreeMemory)(device, image_memory, NULL);
+   PROC(DestroyImageView)(device, sampled_view, NULL);
+   PROC(DestroyImage)(device, sampled_image, NULL);
+   PROC(FreeMemory)(device, sampled_memory, NULL);
    PROC(DestroyCommandPool)(device, pool, NULL);
    IPROC(DestroyDevice)(device, NULL);
    IPROC(DestroyInstance)(instance, NULL);

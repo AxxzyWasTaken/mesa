@@ -255,6 +255,9 @@ hk_cmd_write_as_properties_batch(
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
       hk_cdm_cache_flush(dev, cs);
 
+      /* Each launch only reads its structure and writes one report, and no
+       * report is written twice without a reset in between: let them overlap.
+       */
       for (uint32_t i = 0; i < count; ++i) {
          const struct hk_as_pending_prop_write *w = &writes[i];
          VK_FROM_HANDLE(vk_acceleration_structure, as, w->as);
@@ -264,7 +267,7 @@ hk_cmd_write_as_properties_batch(
             if (!metadata || !hk_vertex_table_entry(cmd, as, &entry))
                return;
             libagx_gen1_as_property(
-               cmd, agx_1d(1), AGX_BARRIER_NONE,
+               cmd, agx_1d(1), AGX_BARRIER_OVERLAP,
                vk_acceleration_structure_get_va(as), metadata,
                hk_query_report_addr(dev, w->pool, w->query),
                w->query_type ==
@@ -282,7 +285,7 @@ hk_cmd_write_as_properties_batch(
             uint32_t kind = 0;
             hk_as_property_kind(w->query_type, &kind);
             libagx_agx3_as_property(
-               cmd, agx_1d(1), AGX_BARRIER_NONE,
+               cmd, agx_1d(1), AGX_BARRIER_OVERLAP,
                ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
                hk_query_report_addr(dev, w->pool, w->query), kind);
          }

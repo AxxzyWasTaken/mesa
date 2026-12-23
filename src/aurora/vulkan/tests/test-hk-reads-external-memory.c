@@ -153,7 +153,6 @@ fixture_init(struct fixture *f, enum agx_chip chip)
    dev->vk.robustness_state = vk_robustness_disabled;
    dev->dev = pdev->dev;
    dev->gen1_native_rq = agx_chip_native_agx3(chip);
-   dev->gen1_native_graphics_rq = agx_chip_native_agx3(chip);
    dev->m5_native_as = agx_chip_g17_m5(chip);
    CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
 }

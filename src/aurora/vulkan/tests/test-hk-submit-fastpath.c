@@ -79,12 +79,6 @@ test_submit_flags(void)
           (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_SPARSE_SITES));
 
    init_cmd(&feat_cb, &dev);
-   feat_cb.heap_leased = 1;
-   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
-   assert(feat_cb.submit_flags ==
-          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_HEAP_LEASED));
-
-   init_cmd(&feat_cb, &dev);
    feat_cb.zclear.has_passes = true;
    hk_cmd_buffer_finalize_submit_flags(&feat_cb);
    assert(feat_cb.submit_flags ==

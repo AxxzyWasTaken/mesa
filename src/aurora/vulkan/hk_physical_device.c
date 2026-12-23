@@ -125,7 +125,7 @@ hk_cache_identity(const uint8_t compiler_id[32], const struct agx_device *dev,
    blake3_hasher blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);
 
-   static_assert(BLAKE3_KEY_LEN == 32);
+   STATIC_ASSERT(BLAKE3_KEY_LEN == 32);
    _mesa_blake3_update(&blake3_ctx, compiler_id, BLAKE3_KEY_LEN);
    hk_hash_device_generation_contract(&blake3_ctx, dev);
    _mesa_blake3_update(&blake3_ctx, &compiler_flags, sizeof(compiler_flags));
@@ -161,7 +161,7 @@ hk_cache_identity(const uint8_t compiler_id[32], const struct agx_device *dev,
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
-   static_assert(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
+   STATIC_ASSERT(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
    memcpy(uuid, blake3, VK_UUID_SIZE);
 
    /* The disk cache follows the same identity as pipelineCacheUUID: the
@@ -624,11 +624,10 @@ hk_get_device_features(
       .bufferDeviceAddressCaptureReplay = true,
 
       /* VK_KHR_acceleration_structure / VK_KHR_ray_query, gated with the
-       * extensions above.  Host-side builds stay off: they are unimplemented
-       * and a conformant application therefore never reaches them. */
+       * extensions above. */
       .accelerationStructure = supported_extensions->KHR_acceleration_structure,
-      /* Capture/replay exists for native GEN1 and M5 structures; host builds
-       * remain GEN1-only, and the software format (M1-M4) has neither. */
+      /* Capture/replay and host commands exist for native GEN1 and M5
+       * structures. The software format has neither. */
       .accelerationStructureCaptureReplay =
          (hk_gen1_as_enabled(dev) ||
           hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) &&
@@ -1342,10 +1341,8 @@ hk_get_device_properties(const struct agx_device *dev,
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);
 
-   const struct agx_device_key compiler_key = {
-      .chip = dev->chip,
-      .encoding = agx_chip_isa_encoding(dev->chip),
-   };
+   struct agx_device_key compiler_key = {0};
+   agx_device_key_set_target(&compiler_key, dev->chip);
 
    /* The hardware limit is 128. However, we need to set a lower limit to
     * account for duplicated system values: clip/cull and viewport targets.
@@ -2046,7 +2043,7 @@ hk_get_device_properties(const struct agx_device *dev,
             instance->drirc.debug.force_vk_devicename : dev->name);
 
    /* VK_EXT_shader_module_identifier */
-   static_assert(sizeof(vk_shaderModuleIdentifierAlgorithmUUID) ==
+   STATIC_ASSERT(sizeof(vk_shaderModuleIdentifierAlgorithmUUID) ==
                  sizeof(properties->shaderModuleIdentifierAlgorithmUUID));
    memcpy(properties->shaderModuleIdentifierAlgorithmUUID,
           vk_shaderModuleIdentifierAlgorithmUUID,
@@ -2054,9 +2051,9 @@ hk_get_device_properties(const struct agx_device *dev,
 
    uint8_t dev_uuid[VK_UUID_SIZE];
    agx_get_device_uuid(dev, &dev_uuid);
-   static_assert(sizeof(dev_uuid) == VK_UUID_SIZE);
+   STATIC_ASSERT(sizeof(dev_uuid) == VK_UUID_SIZE);
    memcpy(properties->deviceUUID, &dev_uuid, VK_UUID_SIZE);
-   static_assert(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
+   STATIC_ASSERT(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
    memcpy(properties->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
 
    strncpy(properties->driverName, HK_DRIVER_NAME, VK_MAX_DRIVER_NAME_SIZE);

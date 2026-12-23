@@ -11,7 +11,7 @@
  *  - blended alpha-to-coverage without a depth write: one MOVMSK per pixel,
  *    ahead of the per-sample blend;
  *  - blended with a depth write: all of the depth words above, ahead of the
- *    per-sample blend.
+ *    per-sample blend, with a late sample mask too.
  */
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -43,6 +43,9 @@ struct epilog_shape {
    bool blend = false, sample_shading = false;
    enum pipe_format format = PIPE_FORMAT_R8G8B8A8_UNORM;
    unsigned colormask = 0xf;
+   /* Late sample masks: the API's if not 0, and one that the shader exports. */
+   uint8_t api_mask = 0;
+   bool shader_mask = false;
 };
 
 static nir_shader *
@@ -59,6 +62,9 @@ build_epilog(const epilog_shape &shape)
    fs.link.write_z = shape.z;
    fs.link.write_s = shape.s;
    fs.link.sample_shading = shape.sample_shading;
+   fs.link.sample_mask_after_force_early = shape.shader_mask;
+   fs.defer_api_sample_mask = shape.api_mask != 0;
+   fs.api_sample_mask = shape.api_mask;
    fs.blend.alpha_to_coverage = shape.a2c;
    agx_fs_epilog_apply_device_policy(shape.chip, &fs);
    fs.rt_formats[0] = shape.format;
@@ -368,6 +374,49 @@ TEST_F(M5DepthExport, BlendedAlphaCoverageTestsOncePerPixel)
          EXPECT_LT(index_of(m, "movmsk"), index_of(m, "lldcol"));
          free(part.binary);
          ralloc_free(s);
+      }
+   }
+}
+
+/* A sample mask that reaches the epilog late, from the API or from the shader,
+ * limits the samples that the depth words name. They still come ahead of the
+ * blend. */
+TEST_F(M5DepthExport, LateSampleMaskDepthWritesPrecedeTheBlend)
+{
+   for (bool shader_mask : {false, true}) {
+      for (unsigned samples : {2u, 4u, 8u}) {
+         for (unsigned zs : {1u, 2u, 3u}) {
+            SCOPED_TRACE(::testing::Message()
+                         << samples << " samples, zs=" << zs
+                         << (shader_mask ? ", mask from the shader"
+                                         : ", API mask 0x5"));
+            epilog_shape shape = {AGX_CHIP_G17S, samples, !!(zs & 1),
+                                  !!(zs & 2), false};
+            shape.blend = true;
+            shape.api_mask = shader_mask ? 0 : 0x5;
+            shape.shader_mask = shader_mask;
+            nir_shader *s = build_epilog(shape);
+            agx_preprocess_nir(s);
+            counts c = count_nir(s);
+            EXPECT_EQ(c.store_zs, 1u);
+            EXPECT_EQ(c.coverage_updates, 0u);
+
+            agx_shader_part part = {};
+            ASSERT_TRUE(compile_m5(s, samples, &part, true))
+               << agx_last_compile_refusal();
+            std::vector<std::string> m = mnemonics(part);
+            EXPECT_EQ(count_of(m, "depthf"),
+                      shader_mask ? samples : (samples == 2 ? 1u : 2u));
+            EXPECT_EQ(count_of(m, "movmsk"), 0u);
+            int last_depthf = -1;
+            for (unsigned i = 0; i < m.size(); ++i) {
+               if (m[i] == "depthf")
+                  last_depthf = i;
+            }
+            EXPECT_LT(last_depthf, index_of(m, "lldcol"));
+            free(part.binary);
+            ralloc_free(s);
+         }
       }
    }
 }
@@ -701,9 +750,7 @@ TEST_F(M5DepthExport, G18GMultisampleStencilAndDepthStencilExport)
       agx_preprocess_nir(s);
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.secondary = true;
       key.no_preamble = true;
       key.fs.nr_samples = c.samples;
@@ -777,9 +824,7 @@ TEST_F(M5DepthExport, G18GSingleSampleWriteSamplesAndDepth)
          EXPECT_EQ(tile_stores, 1u);
 
          agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = AGX_CHIP_G18G;
-         key.dev.emit_agx3d = true;
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
          key.secondary = true;
          key.no_preamble = true;
          key.fs.nr_samples = 1;

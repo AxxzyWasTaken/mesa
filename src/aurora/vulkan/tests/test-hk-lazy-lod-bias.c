@@ -17,13 +17,17 @@
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
+#include "aurora/compiler/agx_nir_texture.h"
 #include "aurora/lib/agx_device.h"
 #include "aurora/vulkan/hk_agx3_vdm_decode.h"
+#include "aurora/vulkan/hk_descriptor_set.h"
 #include "aurora/vulkan/hk_descriptor_set_layout.h"
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_entrypoints.h"
 #include "aurora/vulkan/hk_image_view.h"
 #include "aurora/vulkan/hk_instance.h"
+#include "aurora/vulkan/hk_native_descriptor.h"
+#include "aurora/vulkan/hk_nir_border_index.h"
 #include "aurora/vulkan/hk_nir_lower_image_view_min_lod.h"
 #include "aurora/vulkan/hk_nir_sampler_bias.h"
 #include "aurora/vulkan/hk_physical_device.h"
@@ -43,6 +47,8 @@
          abort();                                                              \
       }                                                                        \
    } while (0)
+
+#define TXL_ARRAY_SIZE 4
 
 struct fake_code_bo {
    struct agx_bo bo;
@@ -766,7 +772,7 @@ test_gen4_chip(enum agx_chip chip, const char *name)
 }
 
 static nir_shader *
-build_2d_txl_fs(bool const_zero_lod)
+build_2d_txl_fs(bool const_zero_lod, bool dynamic_index)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   &agx_nir_options,
@@ -776,6 +782,8 @@ build_2d_txl_fs(bool const_zero_lod)
 
    const struct glsl_type *sampler_type =
       glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
+   if (dynamic_index)
+      sampler_type = glsl_array_type(sampler_type, TXL_ARRAY_SIZE, 0);
    nir_variable *var =
       nir_variable_create(b.shader, nir_var_uniform, sampler_type, "tex");
    var->data.descriptor_set = 0;
@@ -787,6 +795,9 @@ build_2d_txl_fs(bool const_zero_lod)
    nir_def *uv3 = nir_load_var(&b, in_uv);
 
    nir_deref_instr *deref = nir_build_deref_var(&b, var);
+   if (dynamic_index)
+      deref = nir_build_deref_array(&b, deref,
+                                    nir_f2u32(&b, nir_channel(&b, uv3, 2)));
    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
    tex->op = nir_texop_txl;
@@ -843,12 +854,12 @@ test_agx3_hw_bias_chip(enum agx_chip chip)
    /* Explicit txl(0.0) only needs promotion for HK_LOD_BIAS_EMU_ALL; dynamic
     * txl needs promotion for both ALL and NONZERO_ONLY (d3d_nearest_mip). */
    struct hk_api_shader *txl0 =
-      compile_fragment(dev, build_2d_txl_fs(true), layouts, 1);
+      compile_fragment(dev, build_2d_txl_fs(true, false), layouts, 1);
    CHECK(txl0->lod_bias_source != NULL && !txl0->lod_bias_emulating);
    CHECK(txl0->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
 
    struct hk_api_shader *txl_dyn =
-      compile_fragment(dev, build_2d_txl_fs(false), layouts, 1);
+      compile_fragment(dev, build_2d_txl_fs(false, false), layouts, 1);
    CHECK(txl_dyn->lod_bias_source != NULL && !txl_dyn->lod_bias_emulating);
    CHECK(txl_dyn->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_MASK);
 
@@ -955,6 +966,47 @@ test_agx3_hw_bias_chip(enum agx_chip chip)
    hk_DestroySampler(hk_device_to_handle(dev), bias_sampler, NULL);
    destroy_shader(dev, txl_dyn);
    destroy_shader(dev, txl0);
+   glsl_type_singleton_decref();
+   free(layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
+/* The twin for LOD biases leaves out custom border colours for as long as no
+ * sampler has one. That takes hk_find_border_emulation() to know the branches
+ * around their probes, which use the unbiased clamp-to-0 sampler there. */
+static void
+test_agx3_bias_without_border(enum agx_chip chip, bool dynamic_index)
+{
+   struct hk_instance *instance = NULL;
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = NULL;
+   init_fake_device(chip, &instance, &pdev, &dev);
+   glsl_type_singleton_init_or_ref();
+
+   struct hk_descriptor_set_layout *layout = create_sampled_layout(pdev);
+   if (dynamic_index)
+      layout->binding[0].array_size = TXL_ARRAY_SIZE;
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   p_atomic_set(&pdev->border_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+   p_atomic_set(&pdev->lod_bias_emulation, 0);
+   struct hk_api_shader *lazy = compile_fragment(
+      dev, build_2d_txl_fs(false, dynamic_index), layouts, 1);
+   CHECK(lazy->border_source && !lazy->border_emulating);
+   CHECK(lazy->lod_bias_source && !lazy->lod_bias_emulating);
+
+   p_atomic_set(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_MASK);
+   struct hk_api_shader *bias = hk_resolve_emulation_twin(dev, lazy, false);
+   CHECK(bias && bias->lod_bias_emulating && !bias->lod_bias_source);
+   CHECK(bias->border_source && !bias->border_emulating);
+
+   p_atomic_set(&pdev->border_emulation, 1);
+   struct hk_api_shader *both = hk_resolve_emulation_twin(dev, lazy, false);
+   CHECK(both && both->lod_bias_emulating && !both->lod_bias_source);
+   CHECK(both->border_emulating && !both->border_source);
+
+   destroy_shader(dev, lazy);
    glsl_type_singleton_decref();
    free(layout);
    destroy_fake_device(instance, pdev, dev);
@@ -1733,6 +1785,134 @@ test_post_desc_lod_bias_bcsel_and_g15_lod(void)
    }
 }
 
+/* A custom-border probe takes its sampler from the clamp-to-0 index, which is
+ * loaded together with the sampler index before it. The probe needs the bias of
+ * the same descriptor, and the unbiased clamp-to-0 sampler. */
+static void
+check_unbiased_clamp0(nir_tex_instr *tex, nir_scalar clamp_0)
+{
+   const struct hk_sampled_image_descriptor_layout native =
+      hk_sampled_image_descriptor_layout(9);
+   const int64_t delta =
+      native.clamp_0_sampler_index - native.sampler -
+      offsetof(struct hk_sampled_image_descriptor_sw,
+               g17p.unbiased_clamp_0_sampler_index);
+   const int src = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   CHECK(src >= 0);
+   nir_scalar handle =
+      nir_scalar_chase_movs(nir_get_scalar(tex->src[src].src.ssa, 0));
+
+   /* What hk_is_border_emulation_if() looks for. */
+   CHECK(nir_scalar_is_alu(handle) &&
+         nir_scalar_alu_op(handle) == nir_op_iand);
+   nir_scalar mask = nir_scalar_chase_alu_src(handle, 1);
+   CHECK(nir_scalar_is_const(mask) &&
+         nir_scalar_as_uint(mask) == HK_BORDER_INDEX_MASK);
+   nir_scalar index = nir_scalar_chase_alu_src(handle, 0);
+   CHECK(!nir_scalar_equal(nir_scalar_chase_movs(index), clamp_0));
+   CHECK(hk_nir_border_indices_same_descriptor(clamp_0, index, delta));
+
+   /* The index before it, and one in the next descriptor. */
+   CHECK(!hk_nir_border_indices_same_descriptor(
+      nir_get_scalar(clamp_0.def, 0), index, delta));
+   CHECK(!hk_nir_border_indices_same_descriptor(clamp_0, index,
+                                                delta + native.stride));
+}
+
+enum clamp0_address {
+   CLAMP0_CONSTANT,
+   CLAMP0_CONSTANT_OFFSET,
+   CLAMP0_IN_SET,
+   CLAMP0_IN_ARRAY,
+};
+
+static void
+test_post_desc_vectorized_clamp0(enum clamp0_address address)
+{
+   static const nir_shader_compiler_options opts = {0};
+   const struct hk_sampled_image_descriptor_layout native =
+      hk_sampled_image_descriptor_layout(9);
+   const uint64_t desc = 0x10000, sw = desc + native.sampler;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &opts, "g17p_lod_bias_vectorized_clamp0");
+   nir_def *indices;
+   if (address == CLAMP0_CONSTANT_OFFSET) {
+      indices = nir_load_global_constant_offset(
+         &b, 2, 16, nir_imm_int64(&b, desc),
+         nir_imm_int(&b, native.sampler_index), .align_mul = 4);
+   } else {
+      nir_def *at = nir_imm_int64(&b, desc + native.sampler_index);
+      if (address == CLAMP0_IN_SET) {
+         at = nir_iadd_imm(&b, nir_load_descriptor_set_agx(&b, 0),
+                           native.sampler_index);
+      } else if (address == CLAMP0_IN_ARRAY) {
+         nir_def *element = nir_imul_imm(
+            &b, nir_load_subgroup_invocation(&b), native.stride);
+         at = nir_iadd(
+            &b, nir_load_descriptor_set_agx(&b, 0),
+            nir_u2u64(&b, nir_iadd_imm(&b, element, native.sampler_index)));
+      }
+      indices = nir_load_global_constant(&b, 2, 16, at, .align_mul = 4);
+   }
+   nir_def *handle =
+      nir_iand_imm(&b, nir_channel(&b, indices, 1), HK_BORDER_INDEX_MASK);
+
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->backend_flags = AGX_TEXTURE_FLAG_CLAMP_TO_0;
+   tex->src[0] =
+      nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f, 0.5f));
+   tex->src[1] = nir_tex_src_for_ssa(
+      nir_tex_src_texture_handle,
+      nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0));
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, handle);
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 1.0f));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x20000),
+                    .align_mul = 16);
+
+   CHECK(hk_nir_lower_g17p_sampler_bias_post_desc(b.shader, 9, false));
+   nir_validate_shader(b.shader, "after vectorized clamp-to-0");
+   CHECK(tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS);
+   if (address == CLAMP0_IN_SET || address == CLAMP0_IN_ARRAY) {
+      check_unbiased_clamp0(tex, nir_get_scalar(indices, 1));
+      ralloc_free(b.shader);
+      return;
+   }
+   nir_opt_constant_folding(b.shader);
+
+   unsigned biases = 0, samplers = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+            if (load->intrinsic != nir_intrinsic_load_global_constant ||
+                load->def.num_components != 1)
+               continue;
+            CHECK(nir_src_is_const(load->src[0]));
+            const uint64_t at = nir_src_as_uint(load->src[0]) - sw;
+            if (load->def.bit_size == 32) {
+               CHECK(at == offsetof(struct hk_sampled_image_descriptor_sw,
+                                    g17p.lod_bias));
+               biases++;
+            } else {
+               CHECK(at == offsetof(struct hk_sampled_image_descriptor_sw,
+                                    g17p.unbiased_clamp_0_sampler_index));
+               samplers++;
+            }
+         }
+      }
+   }
+   CHECK(biases == 1 && samplers == 1);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -1741,6 +1921,10 @@ main(void)
    cnd_init(&gate.cond);
 
    test_post_desc_lod_bias_bcsel_and_g15_lod();
+   test_post_desc_vectorized_clamp0(CLAMP0_CONSTANT);
+   test_post_desc_vectorized_clamp0(CLAMP0_CONSTANT_OFFSET);
+   test_post_desc_vectorized_clamp0(CLAMP0_IN_SET);
+   test_post_desc_vectorized_clamp0(CLAMP0_IN_ARRAY);
 
    /* Verify post-desc AGX3 hw-bias bcsel emits exactly 2 global loads (bias +
     * unbiased sampler index) without speculative untaken-arm loads and clears
@@ -1796,6 +1980,12 @@ main(void)
    test_agx3_hw_bias_chip(AGX_CHIP_G17P);
    test_agx3_hw_bias_chip(AGX_CHIP_G17S);
    test_agx3_hw_bias_chip(AGX_CHIP_G18G);
+   static const enum agx_chip agx3_chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17P,
+                                              AGX_CHIP_G17S, AGX_CHIP_G18G};
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3_chips); ++i) {
+      test_agx3_bias_without_border(agx3_chips[i], false);
+      test_agx3_bias_without_border(agx3_chips[i], true);
+   }
    test_twin_prebuild(AGX_CHIP_G17P);
    test_twin_prebuild(AGX_CHIP_G17S);
 

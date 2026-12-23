@@ -124,8 +124,6 @@ static void
 check_fresh_shapes(struct pipe_screen *screen, const struct agx_device *dev,
                    bool is_gen9)
 {
-   const bool extended = agx_chip_gen9_extended_compression(dev->chip);
-
    /* Hold all test resources live until the end of this check: drm-shim
     * allocates backing storage from a shared mem_fd VMA heap without
     * re-zeroing freed ranges, so keeping each BO live ensures every shape
@@ -149,7 +147,7 @@ check_fresh_shapes(struct pipe_screen *screen, const struct agx_device *dev,
          screen, PIPE_TEXTURE_2D, color_fmts[i], 64, 64, 1, 1, 0, 1,
          PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
       CHECK(res != NULL);
-      if (is_gen9 && (color_fmts[i] != PIPE_FORMAT_R32G32B32A32_FLOAT || extended))
+      if (is_gen9)
          CHECK(agx_resource(res)->layout.compressed);
       check_fresh_metadata(screen, dev, res, is_gen9);
       CHECK(nr_live < ARRAY_SIZE(live));
@@ -178,7 +176,7 @@ check_fresh_shapes(struct pipe_screen *screen, const struct agx_device *dev,
       screen, PIPE_TEXTURE_2D, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, 6, 1,
       PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
    CHECK(mip != NULL);
-   if (is_gen9 && extended)
+   if (is_gen9)
       CHECK(agx_resource(mip)->layout.compressed);
    check_fresh_metadata(screen, dev, mip, is_gen9);
    CHECK(nr_live < ARRAY_SIZE(live));
@@ -189,7 +187,7 @@ check_fresh_shapes(struct pipe_screen *screen, const struct agx_device *dev,
       screen, PIPE_TEXTURE_2D_ARRAY, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 4,
       0, 1, PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
    CHECK(arr != NULL);
-   if (is_gen9 && extended)
+   if (is_gen9)
       CHECK(agx_resource(arr)->layout.compressed);
    check_fresh_metadata(screen, dev, arr, is_gen9);
    CHECK(nr_live < ARRAY_SIZE(live));
@@ -200,7 +198,7 @@ check_fresh_shapes(struct pipe_screen *screen, const struct agx_device *dev,
       screen, PIPE_TEXTURE_3D, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, 4, 1, 0, 1,
       PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
    CHECK(vol != NULL);
-   if (is_gen9 && extended)
+   if (is_gen9)
       CHECK(agx_resource(vol)->layout.compressed);
    check_fresh_metadata(screen, dev, vol, is_gen9);
    CHECK(nr_live < ARRAY_SIZE(live));
@@ -211,7 +209,7 @@ check_fresh_shapes(struct pipe_screen *screen, const struct agx_device *dev,
       screen, PIPE_TEXTURE_2D, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, 0, 4,
       PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
    CHECK(msaa != NULL);
-   if (is_gen9 && extended)
+   if (is_gen9)
       CHECK(agx_resource(msaa)->layout.compressed);
    check_fresh_metadata(screen, dev, msaa, is_gen9);
    CHECK(nr_live < ARRAY_SIZE(live));

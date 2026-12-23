@@ -418,16 +418,23 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
           def->src[0].size == AGX_SIZE_16)
          continue;
 
-      /* FLTNORM and RGB10A2 packing have only captured f32 sources. Keep
-       * the explicit widening used by linked half-width fragment outputs
-       * before normalized packing. */
+      /* FLTNORM reads a half register for an 8-bit target. Keep the explicit
+       * widening of a half in front of every other normalized pack: 16-bit
+       * FLTNORM and RGB10A2 have only captured f32 sources, as has all of
+       * G18G, and only a register has a half form. */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           (ins->op == AGX_OPCODE_FLTNORM_AGX3 ||
            ins->op == AGX_OPCODE_PACK_RGB10A2_AGX3) &&
           src.size == AGX_SIZE_32 &&
-          def->src[0].size == AGX_SIZE_16)
+          def->src[0].size == AGX_SIZE_16 &&
+          (ins->op != AGX_OPCODE_FLTNORM_AGX3 ||
+           agx_is_g18g(&ctx->key->dev) ||
+           (ins->format != AGX_FORMAT_U8NORM &&
+            ins->format != AGX_FORMAT_S8NORM) ||
+           (def->src[0].type != AGX_INDEX_NORMAL &&
+            def->src[0].type != AGX_INDEX_REGISTER)))
          continue;
 
       /* G17P's grounded f32 multiply into a half destination takes plain

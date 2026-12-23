@@ -252,8 +252,9 @@ agx_nir_lower_poly_stipple(nir_shader *s)
 
 /*
  * Insert code into a fragment shader prolog to lower Vulkan stippled Bresenham
- * lines. The pre-fragment stage supplies {start_coord, (s0 << 1) | is_y_major}
- * as a 2-component flat varying in AGX_LINE_STIPPLE_SLOT.
+ * lines. The pre-fragment stage supplies {(start_coord << 1) | is_backward,
+ * (s0 << 1) | is_y_major} as a 2-component flat varying in
+ * AGX_LINE_STIPPLE_SLOT.
  */
 static bool
 agx_nir_lower_line_stipple(nir_shader *s)
@@ -275,7 +276,9 @@ agx_nir_lower_line_stipple(nir_shader *s)
       .io_semantics.num_slots = 1,
       .interp_mode = INTERP_MODE_FLAT);
 
-   nir_def *start_coord = nir_channel(b, cf0, 2);
+   nir_def *start = nir_channel(b, cf0, 2);
+   nir_def *start_coord = nir_ishr_imm(b, start, 1);
+   nir_def *is_backward = nir_ine_imm(b, nir_iand_imm(b, start, 1), 0);
    nir_def *packed = nir_channel(b, cf1, 2);
    nir_def *is_y_major = nir_ine_imm(b, nir_iand_imm(b, packed, 1), 0);
    nir_def *s0 = nir_ushr_imm(b, packed, 1);
@@ -287,7 +290,10 @@ agx_nir_lower_line_stipple(nir_shader *s)
    nir_def *coord = nir_bcsel(b, is_y_major, nir_channel(b, px, 1),
                               nir_channel(b, px, 0));
 
-   nir_def *delta = nir_iabs(b, nir_isub(b, coord, start_coord));
+   /* Negative before the first pixel of the line. The hardware can draw such a
+    * pixel if the line enters the viewport at an edge between two pixels. */
+   nir_def *delta = nir_bcsel(b, is_backward, nir_isub(b, start_coord, coord),
+                              nir_isub(b, coord, start_coord));
    nir_def *counter = nir_iadd(b, s0, delta);
 
    /* Exact unsigned division by lineStippleFactor in [1, 256]:
@@ -298,7 +304,8 @@ agx_nir_lower_line_stipple(nir_shader *s)
    nir_def *bit_idx = nir_iand_imm(b, q, 15);
    nir_def *bit = nir_iand_imm(b, nir_ushr(b, params, bit_idx), 1);
 
-   nir_demote_if(b, nir_ieq_imm(b, bit, 0));
+   nir_demote_if(b,
+                 nir_ior(b, nir_ilt_imm(b, delta, 0), nir_ieq_imm(b, bit, 0)));
    s->info.fs.uses_discard = true;
 
    return nir_progress(true, b->impl, nir_metadata_control_flow);
@@ -1005,6 +1012,17 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
 
    struct agx_tilebuffer_layout tib = agx_fs_epilog_tilebuffer_layout(key);
 
+   /* Native1130 (run 1139): Apple's fragments for a G18 mixed-format tile
+    * neither load nor store a target whose write mask selects none of its
+    * channels -- 39 such targets in 16 of the 39 workloads; the fragment of
+    * the one whose four targets are all masked is the 512 entry and its final
+    * release alone, which is what an empty epilog emits. The tile keeps the
+    * background's value. (A packed R11G11B10F target with an alpha-only mask
+    * still reaches lower_tilebuffer with a nonzero mask and keeps its
+    * read-modify-write, as Apple's does.) */
+   const bool preserve_zero_mask =
+      key->preserve_zero_mask && !key->g18_native_mixed;
+
    unsigned rt_order[AGX_MAX_RENDER_TARGETS];
    for (unsigned rt = 0; rt < ARRAY_SIZE(rt_order); ++rt)
       rt_order[rt] = rt;
@@ -1060,12 +1078,31 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       unsigned rt = rt_order[i];
       int location = key->remap[rt];
 
+      const bool written =
+         location >= 0 && (key->link.loc_written & BITFIELD_BIT(location));
+
       /* A write-disabled attachment stores its own tile value back; blending
        * cannot express this for pure-integer formats (nir_lower_blend skips
        * them: dynamic_rendering.*.local_read.interaction_with_color_write_
-       * enable on r32_uint). */
+       * enable on r32_uint).
+       *
+       * With preserve_zero_mask it goes the way of an empty write mask below:
+       * the tile is read right before that store, behind the coverage updates
+       * and the depth/stencil write, and alpha-to-coverage still sees the
+       * shader's alpha. A colour that the shader does not write is undefined;
+       * take an opaque one. */
       if ((key->preserve_rt & BITFIELD_BIT(rt)) &&
           key->rt_formats[rt] != PIPE_FORMAT_NONE) {
+         if (preserve_zero_mask && written) {
+            copy_colour(b, key, rt, location, false);
+            continue;
+         } else if (preserve_zero_mask) {
+            nir_store_output(b, nir_imm_vec4(b, 0, 0, 0, 1), nir_imm_int(b, 0),
+                             .io_semantics.location = FRAG_RESULT_DATA0 + rt,
+                             .src_type = nir_type_float32);
+            continue;
+         }
+
          nir_io_semantics sem = {
             .location = FRAG_RESULT_DATA0 + rt,
             .num_slots = 1,
@@ -1111,7 +1148,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       }
 
       /* Negative remaps indicate the attachment isn't written. */
-      if (location >= 0 && key->link.loc_written & BITFIELD_BIT(location)) {
+      if (written) {
          copy_colour(b, key, rt, location, false);
 
          /* If this render target uses dual source blending, also copy the dual
@@ -1224,7 +1261,8 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
           AGX_EPILOG_CLEAR_FILL_NONE) {
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
-      } else if (key->blend.rt[i].colormask == 0) {
+      } else if (key->blend.rt[i].colormask == 0 ||
+                 (preserve_zero_mask && (key->preserve_rt & BITFIELD_BIT(i)))) {
          /* Writing nothing needs no masked store, so this costs nothing even
           * where the tilebuffer cannot mask -- and it must go this way. Left
           * to nir_lower_blend, a mask of zero deletes the store outright, and
@@ -1439,10 +1477,15 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     * particularly alpha-to-coverage.
     */
    if (key->link.write_z || key->link.write_s) {
-      nir_def *zs_samples =
-         write_samples && !single_sample_coverage_applied
-            ? nir_iand(b, write_samples, nir_load_active_samples_agx(b))
-            : nir_imm_intN_t(b, 0xFF, 16);
+      nir_def *zs_samples = nir_imm_intN_t(b, 0xFF, 16);
+      if (write_samples && !single_sample_coverage_applied) {
+         /* M5's depth words read the live coverage themselves. Reading it here
+          * as well would tie the write to the sample loop, and split it. */
+         zs_samples = key->m5_coverage
+                         ? write_samples
+                         : nir_iand(b, write_samples,
+                                    nir_load_active_samples_agx(b));
+      }
       if (zs_alpha_coverage)
          zs_samples = nir_iand(b, zs_samples, zs_alpha_coverage);
       nir_def *depth =
@@ -1479,16 +1522,6 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       NIR_PASS(_, b->shader, agx_nir_clamp_d3d_float_rt_outputs, key, &tib,
                true);
 
-   /* Native1130 (run 1139): Apple's fragments for a G18 mixed-format tile
-    * neither load nor store a target whose write mask selects none of its
-    * channels -- 39 such targets in 16 of the 39 workloads; the fragment of
-    * the one whose four targets are all masked is the 512 entry and its final
-    * release alone, which is what an empty epilog emits. The tile keeps the
-    * background's value. (A packed R11G11B10F target with an alpha-only mask
-    * still reaches lower_tilebuffer with a nonzero mask and keeps its
-    * read-modify-write, as Apple's does.) */
-   const bool preserve_zero_mask =
-      key->preserve_zero_mask && !key->g18_native_mixed;
    /* A single-sample tile store already observes the kill above. Passing
     * the same dynamic mask to the store would require a per-sample MRT
     * transaction. Image spills still need their explicit predicate.
@@ -1571,6 +1604,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
        * Those loads must retain each sample's previous value. Pure stores can
        * broadcast the pixel-shaded colour to the live coverage mask without a
        * sample loop. Preserve any sample-shading request already set above. */
+      bool preserve_only = false;
       if (key->sample_loop_mrt) {
          bool reads_tile = false;
          nir_foreach_block(block, b->impl) {
@@ -1584,10 +1618,20 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          /* A single unwritten attachment also needs its own previous value
           * at every sample. Broadcasting one loaded value would overwrite
           * the other samples even though the API shader writes no colour. */
+         preserve_only = reads_tile &&
+                         !b->shader->info.fs.uses_sample_shading &&
+                         !key->native_epilog;
+         /* Alpha-to-coverage updates the coverage once for the pixel, ahead
+          * of the samples: not every caller joins an update for each. */
+         preserve_only |= key->blend.alpha_to_coverage && !key->native_spills &&
+                          !key->native_epilog;
          b->shader->info.fs.uses_sample_shading |= reads_tile;
       }
       if (key->m5_coverage)
          NIR_PASS(_, b->shader, agx_nir_lower_monolithic_msaa_m5, key->nr_samples);
+      else if (preserve_only)
+         NIR_PASS(_, b->shader, agx_nir_lower_monolithic_msaa_preserve,
+                  key->nr_samples);
       else
          NIR_PASS(_, b->shader, agx_nir_lower_monolithic_msaa, key->nr_samples);
    } else if (b->shader->info.fs.uses_discard) {
@@ -2347,17 +2391,11 @@ agx_nir_fs_epilog_g17p_ex(nir_builder *b, const struct agx_fs_epilog_key *key,
       else
          NIR_PASS(_, b->shader, agx_nir_hoist_g17p_zs_writes);
    } else {
-      /* G17P's tile operations carry the live coverage register. With
-       * alpha-to-coverage, Apple's 2x/4x blended fragments therefore issue
-       * one masked tile load/store pair rather than cloning the blend once
-       * per sample. Keep the ordinary per-sample lowering for every other
-       * pixel-shaded epilog, and for spilled targets: their memory stores
-       * address each sample by its ID, which only the sample loop provides. */
-      struct agx_fs_epilog_key pixel = *key;
-      pixel.defer_monolithic_msaa = key->blend.alpha_to_coverage &&
-                                    key->nr_samples > 1 && !key->native_spills &&
-                                    !key->link.already_ran_zs;
-      agx_nir_fs_epilog_native(b, &pixel, res);
+      /* A tile load returns one value however many samples its mask names, so
+       * an epilog that reads the tile, to blend or to put a colour back, goes
+       * sample by sample, with alpha-to-coverage too. One that only stores
+       * stays one masked store for the pixel. */
+      agx_nir_fs_epilog_native(b, key, res);
    }
 
    NIR_PASS(_, b->shader, agx_nir_lower_g17p_tile_samples, key->nr_samples);

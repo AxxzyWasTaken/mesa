@@ -144,6 +144,15 @@ if with_tests
       c_args : [c_msvc_compat_args],
       gnu_symbol_visibility : 'hidden',
     )
+    # Hardware test, run by hand: needs the GPU.
+    executable(
+      'aurora-gl-viewport-edge',
+      files('tests/aurora_gl_viewport_edge.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_aurora_egl, dep_aurora_gles, dep_m],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    )
   endif
 endif
 
@@ -953,6 +962,24 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  # Only the M5 build of libagx has the AX12 and AX03 decode programs.
+  foreach chip : ['g13g', 'g17p', 'g17s']
+    test(
+      'asahi-' + chip + '-gallium-video-interchange-export',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        asahi_g17p_blit_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'AGX_TEST_VIDEO_INTERCHANGE_EXPORT=1',
+      ] + (chip == 'g17s' ? ['AGX_TEST_VIDEO_INTERCHANGE_IMPORTS=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
   foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g18g']
     test(
       'asahi-' + chip + '-gallium-filtered-mipmap',
@@ -1105,6 +1132,34 @@ if with_tests and with_tools.contains('drm-shim')
         'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
         'MESA_SHADER_CACHE_DISABLE=true',
       ] + (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
+  asahi_viewport_edge_test = executable(
+    'asahi-viewport-edge',
+    files('tests/test-agx-viewport-edge.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'asahi-' + chip + '-viewport-edge',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_viewport_edge_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1'] : []),
       suite : ['asahi'],
     )
   endforeach
@@ -1283,6 +1338,40 @@ if with_tests and with_tools.contains('drm-shim')
       prog_python,
       args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_shade_model_uvs_test],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  asahi_tess_primitive_id_test = executable(
+    'asahi-tess-primitive-id',
+    files('tests/test-agx-tess-primitive-id.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  # M5 tessellates in the draw module if that has LLVM, otherwise on the GPU.
+  foreach config : [
+    ['g13g', []], ['g14g', []], ['g15s', []], ['g16g', []], ['g17p', []],
+    ['g18g', []], ['g17s-kernel', []],
+    ['g17s-kernel', ['DRAW_USE_LLVM=false']],
+  ]
+    test(
+      'asahi-' + config[0] + (config[1].length() > 0 ? '-gpu' : '') + '-tess-primitive-id',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_tess_primitive_id_test],
+      env : ['ASAHI_SHIM_CHIP=' + config[0], 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'] + config[1],
+      timeout : 120,
       suite : ['asahi'],
     )
   endforeach

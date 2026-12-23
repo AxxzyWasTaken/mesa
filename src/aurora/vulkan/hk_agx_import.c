@@ -73,6 +73,7 @@ apply_fragment_link(struct hk_shader *s, const struct hk_agx_import_link *l)
          b.smooth = true;
       } else if (code == HK_AGX_IMPORT_LINK_PRIMITIVE) {
          b.slot = VARYING_SLOT_PRIMITIVE_ID; /* flat, from the rasterizer */
+         s->info.fs.reads_primitive_id = true;
       } else {
          b.slot = VARYING_SLOT_VAR0 + code - HK_AGX_IMPORT_LINK_USER;
          b.smooth = mode != 1;

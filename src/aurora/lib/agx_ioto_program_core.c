@@ -135,37 +135,6 @@ g17p_type0_tail_shape_valid(
 }
 
 static bool
-g17p_type0_tail_valid(const struct agx_ioto_state_tail_output *packed_tail)
-{
-   if (!g17p_type0_tail_shape_valid(packed_tail))
-      return false;
-
-   static const enum agx_ioto_kind kinds[] = {
-      AGX_IOTO_KIND_SPECLM_EP0,
-      AGX_IOTO_KIND_LDSHDR_EP0,
-      AGX_IOTO_KIND_SPECTPR_EP0,
-   };
-   static const size_t sizes[] = {
-      AGX_IOTO_SPECLM_SIZE,
-      AGX_IOTO_LDSHDR_SIZE,
-      AGX_IOTO_SPECTPR_SIZE,
-   };
-   size_t offset = 0;
-   for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
-      struct agx_ioto_record record;
-      size_t consumed = 0;
-      if (!agx_ioto_validate_kind(
-             AGX_CHIP_G17P, kinds[i], packed_tail->bytes + offset,
-             packed_tail->length - offset, &record, &consumed) ||
-          consumed != sizes[i])
-         return false;
-      offset += consumed;
-   }
-
-   return offset == packed_tail->length;
-}
-
-static bool
 agx_ioto_program_target_gpu0(enum agx_chip chip)
 {
    return agx_chip_ioto_generation(chip) == AGX_IOTO_GENERATION_GPU0;
@@ -211,138 +180,6 @@ agx_ioto_straight_line_body_kind(enum agx_ioto_kind kind)
    default:
       return false;
    }
-}
-
-static bool
-agx_ioto_straight_line_body_validate(enum agx_chip chip, const void *body,
-                                     size_t body_size)
-{
-   if (body_size == 0)
-      return true;
-   if (!body)
-      return false;
-
-   const uint8_t *bytes = body;
-   size_t offset = 0;
-   while (offset < body_size) {
-      if (agx_ioto_program_gpu0_inline_lddev(chip, bytes + offset,
-                                             body_size - offset)) {
-         offset += AGX_IOTO_GPU0_INLINE_LDDEV_SIZE;
-         continue;
-      }
-
-      struct agx_ioto_record record;
-      size_t consumed;
-      if (!agx_ioto_decode_one(chip, bytes + offset, body_size - offset,
-                               &record, &consumed) ||
-          consumed == 0 || !agx_ioto_straight_line_body_kind(record.kind))
-         return false;
-
-      offset += consumed;
-   }
-
-   return offset == body_size;
-}
-
-static bool
-agx_ioto_g17p_copy_body_validate(const void *body, size_t body_size)
-{
-   if (body_size == 0)
-      return true;
-   if (!body)
-      return false;
-
-   const uint8_t *bytes = body;
-   size_t offset = 0;
-   while (offset < body_size) {
-      struct agx_ioto_record record;
-      size_t consumed = 0;
-      if (!agx_ioto_decode_one(AGX_CHIP_G17P, bytes + offset,
-                               body_size - offset, &record, &consumed) ||
-          consumed == 0 || (record.kind != AGX_IOTO_KIND_COPY_EP0 &&
-                            record.kind != AGX_IOTO_KIND_COPY_EP1))
-         return false;
-      offset += consumed;
-   }
-
-   return offset == body_size;
-}
-
-static bool
-agx_ioto_g17p_pre_copy_body_validate(const void *body, size_t body_size)
-{
-   /* The straight-line validator already checks every record and the exact
-    * end boundary. A second decoder traversal adds no further constraints. */
-   return agx_ioto_straight_line_body_validate(AGX_CHIP_G17P, body, body_size);
-}
-
-bool
-agx_ioto_program_compose_no_pixrel(
-   enum agx_chip chip, uint64_t program_va, const void *body, size_t body_size,
-   const struct agx_ioto_state_tail *tail,
-   const struct agx_ioto_profile_control *profile,
-   const struct agx_ioto_preshader_desc *preshader, void *output,
-   size_t capacity, size_t *written)
-{
-   if (!output || !written || !tail || !profile || !preshader ||
-       !agx_ioto_target_supported(chip) || profile->chip != chip ||
-       program_va > UINT64_C(0xffffffffffff) ||
-       (program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       body_size > capacity ||
-       !agx_ioto_straight_line_body_validate(chip, body, body_size))
-      return false;
-
-   struct agx_ioto_state_tail_output packed_tail;
-   if (!agx_ioto_state_tail_pack(chip, tail, &packed_tail))
-      return false;
-
-   uint8_t packed_profile[AGX_IOTO_PROFILE_CONTROL_MAX_SIZE];
-   if (!agx_ioto_profile_control_pack(profile, packed_profile))
-      return false;
-
-   struct agx_ioto_preshader_output packed_preshader;
-   if (!agx_ioto_preshader_emit(chip, preshader, &packed_preshader))
-      return false;
-
-   const size_t profile_size = agx_ioto_profile_control_size(chip);
-   if (profile_size == 0 || body_size > SIZE_MAX - packed_tail.length ||
-       body_size + packed_tail.length > SIZE_MAX - profile_size ||
-       body_size + packed_tail.length + profile_size >
-          SIZE_MAX - packed_preshader.length)
-      return false;
-
-   const size_t total =
-      body_size + packed_tail.length + profile_size + packed_preshader.length;
-   if (capacity < total || total > UINT64_C(0x1000000000000) ||
-       program_va > UINT64_C(0x1000000000000) - total)
-      return false;
-
-   uint8_t *dst = output;
-   if (body_size)
-      memmove(dst, body, body_size);
-   memcpy(dst + body_size, packed_profile, profile_size);
-   memcpy(dst + body_size + profile_size, packed_tail.bytes,
-          packed_tail.length);
-   memcpy(dst + body_size + profile_size + packed_tail.length,
-          packed_preshader.bytes, packed_preshader.length);
-   *written = total;
-   return true;
-}
-
-bool
-agx_ioto_straight_line_program_compose(
-   enum agx_chip chip, uint64_t program_va, const void *body, size_t body_size,
-   const struct agx_ioto_state_tail *tail,
-   const struct agx_ioto_profile_control *profile, void *output,
-   size_t capacity, size_t *written)
-{
-   const struct agx_ioto_preshader_desc absent = {
-      .external_va = AGX_IOTO_PRESHADER_NO_VA,
-   };
-
-   return agx_ioto_program_compose_no_pixrel(chip, program_va, body, body_size,
-                                             tail, profile, &absent, output,
-                                             capacity, written);
 }
 
 bool
@@ -587,27 +424,18 @@ g17p_resource_program_compose(
    const void *copies, size_t copies_size,
    const struct agx_ioto_state_tail_output *packed_tail, void *output,
    size_t capacity, size_t *written, const uint8_t *terminal_protocol,
-   size_t terminal_protocol_size, bool validate_body,
-   const struct agx_ioto_preshader_desc *preshader)
+   size_t terminal_protocol_size)
 {
    const struct agx_ioto_preshader_desc absent = {
       .external_va = AGX_IOTO_PRESHADER_NO_VA,
    };
    struct agx_ioto_preshader_output suffix;
-   if (!agx_ioto_preshader_emit(AGX_CHIP_G17P,
-                               preshader ? preshader : &absent, &suffix))
+   if (!agx_ioto_preshader_emit(AGX_CHIP_G17P, &absent, &suffix))
       return false;
 
-   const bool tail_valid = validate_body
-                              ? g17p_type0_tail_valid(packed_tail)
-                              : g17p_type0_tail_shape_valid(packed_tail);
-   if (!output || !written || !tail_valid ||
+   if (!output || !written || !g17p_type0_tail_shape_valid(packed_tail) ||
        program_va == 0 || program_va > UINT64_C(0xffffffffffff) ||
        (program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       (validate_body &&
-        (!agx_ioto_g17p_pre_copy_body_validate(pre_copy_body,
-                                               pre_copy_body_size) ||
-         !agx_ioto_g17p_copy_body_validate(copies, copies_size))) ||
        (pre_copy_body_size && !pre_copy_body) ||
        (copies_size && !copies) ||
        pre_copy_body_size > SIZE_MAX - packed_tail->length ||
@@ -663,42 +491,6 @@ g17p_resource_program_compose(
 }
 
 bool
-agx_ioto_g17p_program_compose_with_preshader(
-   uint64_t program_va, const void *pre_copy_body, size_t pre_copy_body_size,
-   const void *copies, size_t copies_size,
-   const struct agx_ioto_state_tail_output *packed_tail,
-   enum agx_ioto_g17p_program_stage stage, unsigned colour_classes,
-   const struct agx_ioto_preshader_desc *preshader, void *output,
-   size_t capacity, size_t *written)
-{
-   uint8_t pixrel[G17P_FRAGMENT_PIXREL_SIZE];
-   const uint8_t *protocol = g17p_default_profile_suffix;
-   size_t protocol_size = sizeof(g17p_default_profile_suffix);
-   switch (stage) {
-   case AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE:
-      if (colour_classes)
-         return false;
-      break;
-   case AGX_IOTO_G17P_PROGRAM_FRAGMENT:
-   case AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT:
-      if (!g17p_fragment_pixrel_compose(
-             colour_classes,
-             stage == AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT, pixrel))
-         return false;
-      protocol = pixrel;
-      protocol_size = sizeof(pixrel);
-      break;
-   default:
-      return false;
-   }
-
-   return g17p_resource_program_compose(
-      program_va, pre_copy_body, pre_copy_body_size, copies, copies_size,
-      packed_tail, output, capacity, written, protocol, protocol_size, true,
-      preshader);
-}
-
-bool
 agx_ioto_g17p_resource_program_compose_trusted(
    uint64_t program_va, const void *pre_copy_body, size_t pre_copy_body_size,
    const void *copies, size_t copies_size,
@@ -708,7 +500,7 @@ agx_ioto_g17p_resource_program_compose_trusted(
    return g17p_resource_program_compose(
       program_va, pre_copy_body, pre_copy_body_size, copies, copies_size,
       packed_tail, output, capacity, written, g17p_default_profile_suffix,
-      sizeof(g17p_default_profile_suffix), false, NULL);
+      sizeof(g17p_default_profile_suffix));
 }
 
 bool
@@ -724,7 +516,7 @@ agx_ioto_g17p_fragment_resource_program_compose_trusted(
 
    return g17p_resource_program_compose(
       program_va, pre_copy_body, pre_copy_body_size, copies, copies_size,
-      packed_tail, output, capacity, written, pixrel, sizeof(pixrel), false, NULL);
+      packed_tail, output, capacity, written, pixrel, sizeof(pixrel));
 }
 
 bool
@@ -740,7 +532,7 @@ agx_ioto_g17p_coverage_fragment_program_compose_trusted(
 
    return g17p_resource_program_compose(
       program_va, pre_copy_body, pre_copy_body_size, copies, copies_size,
-      packed_tail, output, capacity, written, pixrel, sizeof(pixrel), false, NULL);
+      packed_tail, output, capacity, written, pixrel, sizeof(pixrel));
 }
 
 bool
@@ -753,7 +545,7 @@ agx_ioto_g17p_background_resource_program_compose_trusted(
    return g17p_resource_program_compose(
       program_va, pre_copy_body, pre_copy_body_size, copies, copies_size,
       packed_tail, output, capacity, written, g17p_background_pixrel,
-      sizeof(g17p_background_pixrel), false, NULL);
+      sizeof(g17p_background_pixrel));
 }
 
 bool

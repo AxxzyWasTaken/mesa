@@ -48,6 +48,19 @@ root_overflows(float lo, float hi)
    return isinf(extent);
 }
 
+/* Gives a flat axis of an envelope some thickness: above the plane, or below a
+ * plane so close to FLT_MAX that the upper bound would be infinite. */
+void
+pad_flat_axis(inout float lo, inout float hi)
+{
+   float pad = max(abs(lo), 1.0) * 1.52587890625e-05;
+   precise float above = lo + pad;
+   if (isinf(above))
+      lo -= pad;
+   else
+      hi = above;
+}
+
 float
 step(uint exponent)
 {

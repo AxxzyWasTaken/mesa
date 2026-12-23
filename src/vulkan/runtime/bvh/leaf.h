@@ -216,7 +216,13 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
       bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(blas, mat3x4(transform));
 #endif
 
-   if (any(isnan(bounds.min)) || any(isnan(bounds.max))) {
+   /* Infinite bounds are not empty: rays can hit an instance that reaches from
+    * -inf to inf. Only leave it out where it would cost the whole structure.
+    */
+   bool out_of_range = VK_TEST_BUILD_FLAG_FINITE_INSTANCE_BOUNDS &&
+                       (any(isinf(bounds.min)) || any(isinf(bounds.max)));
+
+   if (out_of_range || any(isnan(bounds.min)) || any(isnan(bounds.max))) {
       if (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE)
          return false;
 
@@ -224,6 +230,17 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
        * its origin so an update can replace it with a non-empty BLAS.
        */
       bounds.min = vec4(0.0, 0.0, 0.0, 1.0) * mat3x4(transform);
+
+      /* The origin of an instance that is out of range can be far enough out to
+       * make the scene too wide, and that of an invalid transform may not be
+       * finite. Keep the leaf at zero, and rays out of it with an empty mask,
+       * until an update brings the instance back.
+       */
+      if (VK_TEST_BUILD_FLAG_FINITE_INSTANCE_BOUNDS &&
+          (out_of_range || any(isnan(bounds.min)) || any(isinf(bounds.min)))) {
+         bounds.min = vec3(0.0);
+         instance.custom_instance_and_mask &= 0xffffffu;
+      }
       bounds.max = bounds.min;
    }
 

@@ -174,9 +174,10 @@ struct hk_image {
    /* Atomic 0/1: set on compressed write or dormant UNDEFINED transition;
     * paired via SEQ_CST Dekker store-load with g17p_storage_view_created. */
    uint32_t g17p_storage_ever_compressed;
-   /* Atomic count of real decompresses on this image; once >= threshold,
-    * g17p_storage_demoted latches to 1 so future writes use uncompressed EOT /
-    * fills and leave tile_uncompressed metadata intact. */
+   /* Atomic, recent tile load/store sweeps of render passes and decompresses,
+    * including those that writing uncompressed avoided. While there are few
+    * sweeps for each decompress g17p_storage_demoted is 1, and writes use
+    * uncompressed EOT / fills and leave tile_uncompressed metadata intact. */
    uint64_t g17p_storage_render_sweeps;
    uint32_t g17p_storage_decompress_count;
    uint32_t g17p_storage_demoted;
