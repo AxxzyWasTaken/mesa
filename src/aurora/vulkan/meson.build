@@ -3151,7 +3151,8 @@ if with_tests
     dependencies : [hk_deps, dep_thread], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
-      '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=os_time_get_nano']),
+      '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=__vk_log_impl',
+      '-Wl,--wrap=_vk_device_set_lost', '-Wl,--wrap=os_time_get_nano']),
     timeout : 30, suite : ['asahi'])
   test('hk_code_heap', executable('hk_code_heap_test',
     files('tests/test-hk-code-heap.c'),

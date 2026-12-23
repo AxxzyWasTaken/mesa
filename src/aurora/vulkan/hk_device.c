@@ -719,14 +719,14 @@ hk_finish_vm_status_mirror(struct hk_device *dev)
    dev->vm_status_mirror.word = NULL;
 }
 
-static VkResult
+VkResult
 hk_check_status(struct vk_device *device)
 {
    struct hk_device *dev = container_of(device, struct hk_device, vk);
    /* A geometry, tessellation or index pass needed more of the geometry heap
-    * than its slot holds (LIBAGX_IMM_WRITE_HEAP_RESET; the slot's word holds
-    * its size in MiB), and left out the draws without memory. Grow the slots so
-    * later recordings fit. This alone does not lose the device. */
+    * than its slot holds (LIBAGX_IMM_WRITE_HEAP_RESET), and left out or cut
+    * the draws without memory. Grow the slots so later recordings fit. This
+    * alone does not lose the device. */
    bool heap_overflow = false;
    for (unsigned s = 0; dev->rodata.heap_overflow && s < HK_HEAP_SLOTS; ++s)
       heap_overflow |= p_atomic_read(&dev->rodata.heap_overflow[s]) != 0;
