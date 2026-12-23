@@ -668,15 +668,14 @@ agx_nir_lower_tilebuffer_with_conversions_info(
        * grounded combined-acquire form holds every stored partition's classes
        * across the whole unrolled sample loop, and it fails closed on a
        * multisample eMRT epilog that leaves a partition unstored
-       * (agx3_pack_binary.c). An attachment the fragment shader never writes
-       * has no store intrinsic for the zero-write-mask path above to rewrite,
-       * so preserve it here and keep the shape on the grounded path.
+       * (agx3_pack_binary.c). agx_nir_fs_epilog_native() gives every attachment
+       * a store in its turn, also one that the fragment shader never writes.
+       * One without a store is preserved here, behind the others.
        *
-       * Scoped to spilling multisample on purpose. The same unwritten
-       * attachment occurs without spilling -- a five-attachment pass writing
-       * four of them -- and passes on hardware today through the native
-       * partial-MRT subset protocol, which acquires only the classes it
-       * writes. Widening this unconditionally would perturb that. */
+       * Scoped to spilling multisample on purpose. Without spilling, an
+       * unwritten attachment beside a written one is left alone: the native
+       * partial-MRT subset protocol acquires only the classes of the
+       * attachments that the epilog accesses. */
       const bool emrt_multisample =
          tib->nr_samples > 1 && agx_tilebuffer_spills(tib);
 

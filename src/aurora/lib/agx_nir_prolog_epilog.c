@@ -1001,6 +1001,17 @@ hoist_ssa_before(nir_def *def, nir_instr *target)
 }
 
 static void
+disable_blend(nir_lower_blend_rt *rt)
+{
+   rt->advanced_blend = false;
+   rt->rgb = rt->alpha = (nir_lower_blend_channel){
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_ZERO,
+   };
+}
+
+static void
 agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                          struct agx_fs_epilog_result *res)
 {
@@ -1071,6 +1082,29 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                                     : api_mask;
    }
 
+   /* With targets in memory, a multisampled epilog loads and stores every
+    * target in the tile (agx_nir_lower_tilebuffer()). One that the shader does
+    * not write takes its turn in rt_order, as with its write off. Behind the
+    * others its loads break the order that the compiler needs in each sample.
+    */
+   uint8_t unwritten_rt = 0;
+   const bool stores_every_target =
+      preserve_zero_mask && key->native_spills && key->nr_samples > 1 &&
+      agx_tilebuffer_spills(&tib);
+   if (stores_every_target) {
+      for (unsigned rt = 0; rt < ARRAY_SIZE(key->remap); ++rt) {
+         const int location = key->remap[rt];
+         if (key->rt_formats[rt] != PIPE_FORMAT_NONE && !tib.spilled[rt] &&
+             (location < 0 ||
+              !(key->link.loc_written & BITFIELD_BIT(location))) &&
+             agx_fs_epilog_clear_fill_for_rt(key, rt) ==
+                AGX_EPILOG_CLEAR_FILL_NONE)
+            unwritten_rt |= BITFIELD_BIT(rt);
+      }
+      unwritten_rt &= ~key->preserve_rt;
+   }
+   const uint8_t preserve_rt = key->preserve_rt | unwritten_rt;
+
    /* First, construct a passthrough shader reading each colour and outputting
     * the value.
     */
@@ -1090,14 +1124,18 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
        * the tile is read right before that store, behind the coverage updates
        * and the depth/stencil write, and alpha-to-coverage still sees the
        * shader's alpha. A colour that the shader does not write is undefined;
-       * take an opaque one. */
-      if ((key->preserve_rt & BITFIELD_BIT(rt)) &&
+       * take an opaque one, or for an unwritten_rt one without an alpha, which
+       * alpha-to-coverage leaves out as it does without an output. */
+      if ((preserve_rt & BITFIELD_BIT(rt)) &&
           key->rt_formats[rt] != PIPE_FORMAT_NONE) {
          if (preserve_zero_mask && written) {
             copy_colour(b, key, rt, location, false);
             continue;
          } else if (preserve_zero_mask) {
-            nir_store_output(b, nir_imm_vec4(b, 0, 0, 0, 1), nir_imm_int(b, 0),
+            nir_def *colour = unwritten_rt & BITFIELD_BIT(rt)
+                                 ? nir_imm_zero(b, 3, 32)
+                                 : nir_imm_vec4(b, 0, 0, 0, 1);
+            nir_store_output(b, colour, nir_imm_int(b, 0),
                              .io_semantics.location = FRAG_RESULT_DATA0 + rt,
                              .src_type = nir_type_float32);
             continue;
@@ -1179,6 +1217,16 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       .logicop_func = key->blend.logicop_func,
    };
 
+   /* The logic op NO_OP leaves a target alone, unless its format is float or
+    * sRGB, to which logic ops do not apply. nir_lower_blend deletes the store
+    * for it. Where every target has to be stored in its turn, take NO_OP as an
+    * empty write mask instead, and no blending.
+    */
+   const bool no_op_as_mask = stores_every_target && opts.logicop_enable &&
+                              opts.logicop_func == PIPE_LOGICOP_NOOP;
+   if (no_op_as_mask)
+      opts.logicop_enable = false;
+
    static_assert(ARRAY_SIZE(opts.rt) == 8, "max RTs out of sync");
 
    for (unsigned i = 0; i < 8; ++i) {
@@ -1231,6 +1279,11 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
             .colormask = key->blend.rt[i].colormask,
          };
       }
+
+      /* Blending would only read an unwritten target once more, and split the
+       * depth/stencil write into one for each sample. */
+      if (no_op_as_mask || (unwritten_rt & BITFIELD_BIT(i)))
+         disable_blend(&opts.rt[i]);
    }
 
    /* It's more efficient to use masked stores (with
@@ -1262,7 +1315,9 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
       } else if (key->blend.rt[i].colormask == 0 ||
-                 (preserve_zero_mask && (key->preserve_rt & BITFIELD_BIT(i)))) {
+                 (preserve_zero_mask && (preserve_rt & BITFIELD_BIT(i))) ||
+                 (no_op_as_mask && !util_format_is_float(opts.rt[i].format) &&
+                  !util_format_is_srgb(opts.rt[i].format))) {
          /* Writing nothing needs no masked store, so this costs nothing even
           * where the tilebuffer cannot mask -- and it must go this way. Left
           * to nir_lower_blend, a mask of zero deletes the store outright, and
