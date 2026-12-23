@@ -3976,7 +3976,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * (G18G, where every native launch already ends in a flags=5 strong
        * flush and batches up to HK_G18_BATCH_LAUNCHES). Sealed streams,
        * fullcdmbarrier, host-access barriers, and open graphics batches still
-       * end the compute stream. */
+       * end the compute stream.
+       *
+       * On G18G a host-access barrier does no more than that. The flush of a
+       * dispatch or copy has no memory scope, unless hk_cmd_alias_scope() or,
+       * at the end of an unsealed stream, hk_cdm_visible_completion() asks for
+       * it. A render gets no flush for the host. Whether G18G needs more than
+       * this has not been measured (mesa#3860). */
       uint16_t src_kinds, dst_kinds;
       hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
                                &src_kinds, &dst_kinds);
@@ -3992,8 +3998,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       /* On serialized AGX2 queues, the submit wire header preserves full
        * prefix ordering on both engines; record the barrier's exact stage
        * classes so queue->sync.stage_overlap can keep fragment-only
-       * dependencies out of the tiling prefix. Other non-native chips keep
-       * the conservative HK_SYNC_ALL barrier. */
+       * dependencies out of the tiling prefix. G18G records the dependency
+       * like the native chips below. Any other chip here keeps the
+       * conservative HK_SYNC_ALL barrier. */
       uint16_t init_dst;
       hk_g17p_storage_cmd_note_barrier(cmd, pDependencyInfo);
       const bool init =
