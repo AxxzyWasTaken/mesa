@@ -2570,6 +2570,37 @@ agx_apply_zls_depth_only(const struct agx_device *dev,
    }
 }
 
+/* If the hardware splits a render and the first part processes the tiles
+ * without geometry too, that part stores every attachment in each of them.
+ * Whether the render still has everything after that.
+ *
+ * Depth and stencil have to be loaded or cleared. The planes that the batch
+ * doesn't use are left out before this (agx_batch_used_zs()), but a blit over
+ * all of depth drops its load too (agx_blit_elide_reload()). No tile is without
+ * geometry then, so a clear of stencil in the same batch needs no flag.
+ *
+ * A color that is neither had undefined contents before the render, or the
+ * first draw covers all of it. */
+static bool
+agx_empty_tiles_keep_attachments(const struct agx_device *dev,
+                                 const struct agx_batch *batch,
+                                 const struct agx_tilebuffer_layout *tib,
+                                 const struct drm_asahi_cmd_render *c)
+{
+   const unsigned defined = batch->load | batch->clear;
+   if ((c->depth.base && !(defined & PIPE_CLEAR_DEPTH)) ||
+       (c->stencil.base && !(defined & PIPE_CLEAR_STENCIL)))
+      return false;
+
+   /* On some chips a tile without geometry can't load a wide multisample color
+    * completely, and such a color stays in the tile here. */
+   const bool loads_color = batch->load & ~batch->clear & PIPE_CLEAR_COLOR;
+   return !loads_color || tib->nr_samples == 1 ||
+          tib->sample_size_B <= AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE ||
+          !agx_chip_uncovered_tile_ms_reload_defect(
+             dev->chip, dev->params.chip_id, tib->nr_samples);
+}
+
 static void
 agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
            struct agx_pool *pool, struct agx_batch *batch,
@@ -2815,6 +2846,26 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
        (agx_chip_native_agx3(dev->chip) && batch->key.resolve &&
         ((batch->load | batch->clear) & PIPE_CLEAR_COLOR0)))
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
+
+   /* If the tiler heap runs out, the hardware renders in parts. All but the
+    * last one store every attachment, and all but the first one load them. The
+    * first part can skip tiles without geometry, whatever is set above. Then a
+    * clear isn't in memory, and the next part finds older contents there:
+    * depth, for example, that hides what it draws. This also goes for a clear
+    * that the batch doesn't store. glInvalidateFramebuffer() and a buffer swap
+    * drop the store of depth.
+    *
+    * With this flag the first part processes these tiles, but only if the
+    * hardware does split the render. It doesn't reach a layer that is still
+    * completely empty then, so a render with layers asks for both. */
+   if (batch->clear &&
+       (dev->params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES) &&
+       agx_empty_tiles_keep_attachments(dev, batch, tib, c)) {
+      assert(!batch->elided_load_mask && "restored by the clear");
+      c->flags |= DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
+      if (c->layers > 1)
+         c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
+   }
 
    if (batch->vs_scratch) {
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
