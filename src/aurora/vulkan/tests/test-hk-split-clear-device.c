@@ -209,10 +209,11 @@ draw(struct hk_cmd_buffer *cmd, const struct test *t)
    return cs;
 }
 
-/* A pass in the given number of streams. */
+/* A pass in the given number of streams. If it is closed, the last of them ends
+ * before the pass does, as with a barrier after the last draw. */
 static void
 check_pass(VkCommandPool pool, const struct test *t,
-           VkSampleCountFlagBits samples, unsigned streams)
+           VkSampleCountFlagBits samples, unsigned streams, bool closed)
 {
    const enum agx_chip chip = dev->dev.chip;
    struct target color =
@@ -279,6 +280,10 @@ check_pass(VkCommandPool pool, const struct test *t,
       last = draw(cmd, t);
       CHECK(last != first);
    }
+   if (closed) {
+      hk_cmd_buffer_end_graphics(cmd);
+      CHECK(!cmd->current_cs.gfx);
+   }
    PROC(CmdEndRendering)(cb);
    CHECK(!vk_command_buffer_has_error(&cmd->vk));
 
@@ -310,9 +315,9 @@ check_pass(VkCommandPool pool, const struct test *t,
                            !agx_chip_agx3_path(chip))) &&
       empty == (in_one_piece || keeps_clear) &&
       (last == first || !last->cr.process_empty_tiles);
-   printf("%s %ux %-36s %u streams%s, first one: empty tiles %s%s\n",
+   printf("%s %ux %-36s %u streams%s%s, first one: empty tiles %s%s\n",
           agx_chip_name(chip), samples, t->name, streams,
-          merged ? ", merged" : "",
+          closed ? ", closed" : "", merged ? ", merged" : "",
           dropped ? "lost" : empty ? "processed" : "skipped",
           ok ? "" : "   WRONG");
    failures += !ok;
@@ -382,8 +387,10 @@ main(void)
    for (unsigned samples = 1; samples <= 4; samples *= 4) {
       for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
          context = tests[i].name;
-         for (unsigned streams = 1; streams <= 3; ++streams)
-            check_pass(pool, &tests[i], samples, streams);
+         for (unsigned streams = 1; streams <= 3; ++streams) {
+            check_pass(pool, &tests[i], samples, streams, false);
+            check_pass(pool, &tests[i], samples, streams, true);
+         }
       }
    }
 

@@ -9984,7 +9984,9 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    hk_g17p_zls_elide(cmd, zls_elided);
    hk_g17p_zls_elide_store(cmd, zls_elided_store);
 
-   if (cs && cs != render->zls_first_cs &&
+   /* The last stream may have ended already, with no draw after it. */
+   const struct hk_cs *last = cs ? cs : cmd->sync.pass_tile_last;
+   if (last && last != render->zls_first_cs &&
        (render->unstored_clears & ~zls_elided))
       hk_split_pass_keeps_clears(cmd);
 
