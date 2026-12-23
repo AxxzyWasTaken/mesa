@@ -5186,9 +5186,9 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
        * uses 48-byte samples in a 96 KiB tile at 32x32 2x / 32x16 4x, and
        * layered 2x/4x MSAA shares the same 8/16/48-byte envelope when
        * DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B is advertised). Pad
-       * intermediate 24-, 32- and 40-byte resident layouts up to 48 bytes. */
-      if (!agx_tilebuffer_spills(&tib) && tib.sample_size_B > 16 &&
-          tib.sample_size_B < 48) {
+       * intermediate 24-, 32- and 40-byte layouts up to 48 bytes, including
+       * spilled layouts whose resident subset falls in that range. */
+      if (tib.sample_size_B > 16 && tib.sample_size_B < 48) {
          tib.sample_size_B = 48;
          agx_tilebuffer_pack_usc(&tib);
       }
