@@ -24,6 +24,7 @@
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "vk_format.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -58,7 +59,10 @@ static PFN_vkGetDeviceProcAddr gdpa;
 #define NARROW VK_FORMAT_R8G8B8A8_UNORM
 #define WIDE   VK_FORMAT_R16G16B16A16_SFLOAT
 #define UINT   VK_FORMAT_R8G8B8A8_UINT
-#define DEPTH  VK_FORMAT_D32_SFLOAT
+
+#define Z  VK_IMAGE_ASPECT_DEPTH_BIT
+#define S  VK_IMAGE_ASPECT_STENCIL_BIT
+#define ZS (Z | S)
 
 struct target {
    VkImage image;
@@ -71,7 +75,7 @@ create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned size,
               unsigned layers)
 {
    struct target t;
-   const bool depth = format == DEPTH;
+   const VkImageAspectFlags aspects = vk_format_aspects(format);
    const VkImageCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
@@ -81,8 +85,8 @@ create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned size,
       .arrayLayers = layers,
       .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                     : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .usage = aspects & ZS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                            : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
    };
    CHECK(PROC(CreateImage)(device, &info, NULL, &t.image) == VK_SUCCESS);
    VkMemoryRequirements req;
@@ -100,9 +104,7 @@ create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned size,
       .viewType =
          layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
       .format = format,
-      .subresourceRange = {depth ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                 : VK_IMAGE_ASPECT_COLOR_BIT,
-                           0, 1, 0, layers},
+      .subresourceRange = {aspects, 0, 1, 0, layers},
    };
    CHECK(PROC(CreateImageView)(device, &view, NULL, &t.view) == VK_SUCCESS);
    return t;
@@ -129,6 +131,9 @@ enum how { PLAIN, CLOSED, RESUMED, RESUMED_IN_NEXT };
 #define ANY    VK_ATTACHMENT_LOAD_OP_DONT_CARE
 #define STORE  VK_ATTACHMENT_STORE_OP_STORE
 #define DROP   VK_ATTACHMENT_STORE_OP_DONT_CARE
+#define ZERO   VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+#define LEAST  VK_RESOLVE_MODE_MIN_BIT
+#define MOST   VK_RESOLVE_MODE_MAX_BIT
 
 static const struct test {
    const char *name;
@@ -141,7 +146,8 @@ static const struct test {
    enum how how;
    unsigned layers; /* 0 for one */
    uint32_t view_mask;
-   bool depth_resolve;
+   VkImageAspectFlags zs; /* resolved as well */
+   VkResolveModeFlagBits zs_mode;
 } tests[] = {
    {"narrow, any, resolve", NARROW, 1, ANY, DROP, true, WHOLE},
    {"narrow, any, store and resolve", NARROW, 1, ANY, STORE, true, WHOLE},
@@ -175,8 +181,19 @@ static const struct test {
    {"second view only", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 2, 2},
    {"integer", UINT, 1, ANY, DROP, true, WHOLE},
    {"integer, part", UINT, 1, ANY, DROP, true, PART},
-   {"depth too", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 1, 0, true},
-   {"depth too, part", NARROW, 1, ANY, DROP, true, PART, PLAIN, 1, 0, true},
+   {"depth", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 1, 0, Z, ZERO},
+   {"depth, part", NARROW, 1, ANY, DROP, true, PART, PLAIN, 1, 0, Z, ZERO},
+   {"depth max", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 1, 0, Z, MOST},
+   {"depth max, part", NARROW, 1, ANY, DROP, true, PART, PLAIN, 1, 0, Z, MOST},
+   {"stencil", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 1, 0, S, ZERO},
+   {"stencil, part", NARROW, 1, ANY, DROP, true, PART, PLAIN, 1, 0, S, ZERO},
+   {"stencil min", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 1, 0, S, LEAST},
+   {"stencil min, part", NARROW, 1, ANY, DROP, true, PART, PLAIN, 1, 0, S,
+    LEAST},
+   {"both", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 1, 0, ZS, LEAST},
+   {"both, part", NARROW, 1, ANY, DROP, true, PART, PLAIN, 1, 0, ZS, LEAST},
+   {"both, resumed in next", NARROW, 1, ANY, DROP, true, WHOLE, RESUMED_IN_NEXT,
+    1, 0, ZS, LEAST},
 };
 
 /* End the pass and return how many streams that adds. A pass without draws may
@@ -218,8 +235,8 @@ check_pass(VkCommandPool pool, const struct test *t,
 {
    const enum agx_chip chip = dev->dev.chip;
    const unsigned layers = MAX2(t->layers, 1);
-   struct target ms[2], one[2], depth[2];
-   VkRenderingAttachmentInfo att[2], depth_att;
+   struct target ms[2], one[2], zs[2];
+   VkRenderingAttachmentInfo att[2], zs_att;
    for (unsigned i = 0; i < t->colors; ++i) {
       ms[i] = create_target(t->format, samples, SIZE, layers);
       one[i] = create_target(t->format, VK_SAMPLE_COUNT_1_BIT,
@@ -240,15 +257,18 @@ check_pass(VkCommandPool pool, const struct test *t,
       };
    }
 
-   if (t->depth_resolve) {
-      depth[0] = create_target(DEPTH, samples, SIZE, layers);
-      depth[1] = create_target(DEPTH, VK_SAMPLE_COUNT_1_BIT, SIZE, layers);
-      depth_att = (VkRenderingAttachmentInfo){
+   if (t->zs) {
+      const VkFormat format = t->zs == Z   ? VK_FORMAT_D32_SFLOAT
+                              : t->zs == S ? VK_FORMAT_S8_UINT
+                                           : VK_FORMAT_D32_SFLOAT_S8_UINT;
+      zs[0] = create_target(format, samples, SIZE, layers);
+      zs[1] = create_target(format, VK_SAMPLE_COUNT_1_BIT, SIZE, layers);
+      zs_att = (VkRenderingAttachmentInfo){
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-         .imageView = depth[0].view,
+         .imageView = zs[0].view,
          .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-         .resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-         .resolveImageView = depth[1].view,
+         .resolveMode = t->zs_mode,
+         .resolveImageView = zs[1].view,
          .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
          .loadOp = ANY,
          .storeOp = DROP,
@@ -265,7 +285,8 @@ check_pass(VkCommandPool pool, const struct test *t,
       .viewMask = t->view_mask,
       .colorAttachmentCount = t->colors,
       .pColorAttachments = att,
-      .pDepthAttachment = t->depth_resolve ? &depth_att : NULL,
+      .pDepthAttachment = t->zs & Z ? &zs_att : NULL,
+      .pStencilAttachment = t->zs & S ? &zs_att : NULL,
    };
    bool once = true;
    if (t->how == RESUMED || t->how == RESUMED_IN_NEXT) {
@@ -302,13 +323,16 @@ check_pass(VkCommandPool pool, const struct test *t,
    const bool may = t->resolve && t->area == WHOLE && t->format != UINT &&
                     (!t->view_mask || t->view_mask == BITFIELD_MASK(layers)) &&
                     !info.flags;
-   /* One render for each image and view. AGX2 also replaces a pass that only
-    * clears with an image clear. */
+   /* One render for each image and view. AGX2 resolves depth and stencil of
+    * one image separately, and it replaces a pass that only clears with an
+    * image clear. */
    const unsigned views = t->view_mask ? util_bitcount(t->view_mask) : 1;
    const bool image_clear = t->load == CLEAR && t->area == WHOLE && !in_tile &&
                             !agx_chip_agx3_path(chip);
+   const unsigned zs_later =
+      t->zs == ZS && agx_chip_is_agx2(chip) ? 2 : t->zs != 0;
    const unsigned later = (t->resolve && !in_tile ? t->colors * views : 0) +
-                          t->depth_resolve + image_clear;
+                          zs_later + image_clear;
    const bool ok = (may || !in_tile) && once && resolves == later &&
                    (empty == want || info.flags);
    printf("%s %ux %-32s resolves %s, %u streams after it, empty tiles %s%s\n",
@@ -321,9 +345,9 @@ check_pass(VkCommandPool pool, const struct test *t,
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
    if (first)
       PROC(FreeCommandBuffers)(device, pool, 1, &first);
-   if (t->depth_resolve) {
-      destroy_target(&depth[0]);
-      destroy_target(&depth[1]);
+   if (t->zs) {
+      destroy_target(&zs[0]);
+      destroy_target(&zs[1]);
    }
    for (unsigned i = 0; i < t->colors; ++i) {
       destroy_target(&ms[i]);
