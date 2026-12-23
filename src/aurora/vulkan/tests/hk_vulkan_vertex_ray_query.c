@@ -3,17 +3,22 @@
  *
  * Ray queries in vertex shaders, in two of the ways in which M3, M4 and A18 Pro
  * run them: in the vertex program of a render, and in a compute kernel ahead of
- * a geometry shader. The driver adds a geometry shader of its own for transform
- * feedback, and folds one that only copies its triangle into the vertex shader.
- * A pass on another Apple GPU says nothing about these three.
+ * a tessellation or geometry shader. The driver adds a geometry shader of its
+ * own for transform feedback and for conservative rasterization, and folds one
+ * that only copies its triangle into the vertex shader. A pass on another Apple
+ * GPU says nothing about these three.
+ *
+ * An indirect draw gives the kernel its size from a buffer. The cases with a
+ * kernel run with several of them: "enum draw".
  *
  * One case has a ray query in the geometry shader. It draws two vertices, which
  * make no triangle, and then three.
  *
- * Every case draws eight columns over the whole target. The one triangle of the
- * scene is above the left four. Each vertex traces a ray. In the second round
- * it also samples a texture that has another number for each column. The result
- * is that number, or 1 without a texture, multiplied by 1/16 for a miss:
+ * The target has sixteen columns, and most draws cover all of it. The one
+ * triangle of the scene is above the left eight. Each vertex traces a ray. In
+ * the second round it also samples a texture that has another number for each
+ * column. The result is that number, or 1 without a texture, multiplied by 1/32
+ * for a miss. Instance N is in row N and adds 32 * N:
  * - The first vertex of each triangle gives the pixels their value.
  * - Another vertex with a wrong result makes its triangle disappear.
  * - Transform feedback captures the results of all vertices.
@@ -32,7 +37,7 @@
  * Prints the GPU and the driver build, what the driver supports, a line for
  * each case, then "pass" or "FAIL".
  * Exit status 0 = pass, 1 = fail, wrong arguments or no Vulkan driver at all,
- * 77 = no Apple GPU, or not supported on it.
+ * 77 = no Apple GPU, or not supported on it (1 with --shim).
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -47,6 +52,8 @@
 #include "hk_vulkan_vertex_ray_query_vert_texture.spv.h"
 #include "hk_vulkan_vertex_ray_query_vert_capture.spv.h"
 #include "hk_vulkan_vertex_ray_query_vert_texture_capture.spv.h"
+#include "hk_vulkan_vertex_ray_query_tesc.spv.h"
+#include "hk_vulkan_vertex_ray_query_tese.spv.h"
 #include "hk_vulkan_vertex_ray_query_geom_folded.spv.h"
 #include "hk_vulkan_vertex_ray_query_geom_kept.spv.h"
 #include "hk_vulkan_vertex_ray_query_geom_query.spv.h"
@@ -63,9 +70,11 @@
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define SIZE          64u
-#define COLUMNS       8u
+#define COLUMNS       16u
 #define VERTICES      (COLUMNS * 6u)
-#define MISS          0.0625f /* As in the shader. */
+#define CAPTURED      (4u * VERTICES) /* More than any draw has. */
+#define INDICES       128u
+#define MISS          0.03125f /* As in the shader. */
 #define CLEAR         -1.0f
 #define STALE         -2.0f /* What the target holds before a draw. */
 #define TIMEOUT_NS    UINT64_C(20000000000)
@@ -76,11 +85,60 @@ struct shader {
 };
 #define SHADER(name) {name, sizeof(name)}
 
+/* All but the first are indirect. */
+enum draw {
+   DRAW_DIRECT,
+   DRAW_INDIRECT,
+   DRAW_INSTANCES, /* A first vertex and a first instance above 0. */
+   DRAW_INDEXED,   /* A first index and a vertex offset above 0. */
+   DRAW_RESTART,   /* The same, and each triangle is a strip of its own. */
+   DRAW_COUNT,     /* Three records, but the buffer says 2. */
+   DRAW_EMPTY,     /* No vertices. */
+   DRAW_KINDS,
+};
+#define BIT(draw)    (1u << (draw))
+#define ALL_INDIRECT (BIT(DRAW_KINDS) - 1 - BIT(DRAW_DIRECT))
+
+/* The columns and the rows that a draw covers. The rest stays clear. */
+static const struct {
+   const char *name; /* Behind the name of the case. */
+   uint32_t first_column, columns, first_row, rows;
+} draws[DRAW_KINDS] = {
+   [DRAW_DIRECT] = {"", 0, COLUMNS, 0, 1},
+   [DRAW_INDIRECT] = {", indirect", 0, COLUMNS, 0, 1},
+   [DRAW_INSTANCES] = {", indirect with instances", 1, 15, 1, 3},
+   [DRAW_INDEXED] = {", indirect with indices", 5, 11, 0, 1},
+   [DRAW_RESTART] = {", indirect with primitive restart", 5, 11, 0, 1},
+   [DRAW_COUNT] = {", indirect with a count buffer", 0, 14, 0, 1},
+   [DRAW_EMPTY] = {", indirect without vertices", 0, 0, 0, 1},
+};
+
+/* The buffer for the indirect draws. The kernels have workgroups of 64
+ * vertices. Each draw needs more than one and does not fill the last, except
+ * for the short records of the count buffer. */
+static const struct args {
+   VkDrawIndirectCommand all, instances, count[3], empty;
+   VkDrawIndexedIndirectCommand indexed, restart;
+   uint32_t draw_count;
+} args = {
+   .all = {VERTICES, 1, 0, 0},
+   .instances = {15 * 6, 3, 6, 1},
+   .count = {{11 * 6, 1, 0, 0}, {3 * 6, 1, 11 * 6, 0}, {2 * 6, 1, 14 * 6, 0}},
+   .empty = {0, 1, 0, 0},
+   /* 18 and 12 make the first vertex of column 5. With restart each triangle
+    * has four indices, so that the first of index 18 is at 24. */
+   .indexed = {11 * 6, 1, 18, 12, 0},
+   .restart = {11 * 8, 1, 24, 12, 0},
+   .draw_count = 2,
+};
+
 /* The cases after which a faulty driver may lose the device come last. */
 static const struct {
    const char *name;
-   struct shader vert, vert_texture, geom;
+   struct shader vert, vert_texture, tesc, tese, geom;
    VkShaderStageFlags next; /* The next stages that the vertex shader names. */
+   uint32_t indirect[2];    /* Draws, without and with a texture. */
+   bool conservative;       /* Overestimate the triangles. */
    bool capture;            /* Draw with transform feedback. */
    bool empty;              /* Two vertices, then three: one triangle. */
 } cases[] = {
@@ -110,19 +168,39 @@ static const struct {
       .next = VK_SHADER_STAGE_GEOMETRY_BIT,
       .empty = true,
    },
+   /* hk-vulkan-geometry-ray-query has indirect draws of the cases from here on
+    * without a texture, except for transform feedback. */
    {
       .name = "geometry shader",
       .vert = SHADER(vert_query_spv),
       .vert_texture = SHADER(vert_texture_spv),
       .geom = SHADER(geom_kept_spv),
       .next = VK_SHADER_STAGE_GEOMETRY_BIT,
+      .indirect = {0, ALL_INDIRECT},
    },
    {
       .name = "transform feedback",
       .vert = SHADER(vert_capture_spv),
       .vert_texture = SHADER(vert_texture_capture_spv),
       .next = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .indirect = {BIT(DRAW_INDIRECT), ALL_INDIRECT},
       .capture = true,
+   },
+   {
+      /* Restart with patches would need a feature of its own. */
+      .name = "tessellation",
+      .vert_texture = SHADER(vert_texture_spv),
+      .tesc = SHADER(tesc_spv),
+      .tese = SHADER(tese_spv),
+      .next = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+      .indirect = {0, ALL_INDIRECT & ~BIT(DRAW_RESTART)},
+   },
+   {
+      .name = "conservative rasterization",
+      .vert_texture = SHADER(vert_texture_spv),
+      .next = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .indirect = {0, ALL_INDIRECT},
+      .conservative = true,
    },
 };
 
@@ -364,6 +442,8 @@ build_scene(VkQueue queue, VkCommandBuffer cmd)
 
 static const VkShaderStageFlagBits stages[] = {
    VK_SHADER_STAGE_VERTEX_BIT,
+   VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+   VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
    VK_SHADER_STAGE_GEOMETRY_BIT,
    VK_SHADER_STAGE_FRAGMENT_BIT,
 };
@@ -376,11 +456,15 @@ create_shaders(unsigned c, bool texture, VkDescriptorSetLayout set_layout,
    GET(vkCreateShadersEXT);
    const struct shader code[ARRAY_SIZE(stages)] = {
       texture ? cases[c].vert_texture : cases[c].vert,
+      cases[c].tesc,
+      cases[c].tese,
       cases[c].geom,
       SHADER(frag_spv),
    };
    const VkShaderStageFlags next[ARRAY_SIZE(stages)] = {
       cases[c].next,
+      VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+      VK_SHADER_STAGE_FRAGMENT_BIT,
       VK_SHADER_STAGE_FRAGMENT_BIT,
       0,
    };
@@ -414,7 +498,7 @@ create_shaders(unsigned c, bool texture, VkDescriptorSetLayout set_layout,
 
 /* All state that a draw with shader objects needs. */
 static void
-set_state(VkCommandBuffer cmd)
+set_state(VkCommandBuffer cmd, unsigned c, enum draw draw)
 {
    GET(vkCmdSetVertexInputEXT);
    GET(vkCmdSetPolygonModeEXT);
@@ -423,16 +507,31 @@ set_state(VkCommandBuffer cmd)
    GET(vkCmdSetAlphaToCoverageEnableEXT);
    GET(vkCmdSetColorBlendEnableEXT);
    GET(vkCmdSetColorWriteMaskEXT);
+   GET(vkCmdSetPatchControlPointsEXT);
+   GET(vkCmdSetTessellationDomainOriginEXT);
+   GET(vkCmdSetConservativeRasterizationModeEXT);
+   GET(vkCmdSetExtraPrimitiveOverestimationSizeEXT);
 
    vkCmdSetViewportWithCount(cmd, 1, &(VkViewport){0, 0, SIZE, SIZE, 0, 1});
    vkCmdSetScissorWithCount(cmd, 1, &(VkRect2D){{0, 0}, {SIZE, SIZE}});
    vkCmdSetVertexInputEXT_(cmd, 0, NULL, 0, NULL);
-   vkCmdSetPrimitiveTopology(cmd, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-   vkCmdSetPrimitiveRestartEnable(cmd, VK_FALSE);
+   vkCmdSetPrimitiveTopology(
+      cmd, cases[c].tesc.code     ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST
+           : draw == DRAW_RESTART ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+                                  : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   vkCmdSetPrimitiveRestartEnable(cmd, draw == DRAW_RESTART);
+   vkCmdSetPatchControlPointsEXT_(cmd, 3);
+   vkCmdSetTessellationDomainOriginEXT_(
+      cmd, VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT);
    vkCmdSetRasterizerDiscardEnable(cmd, VK_FALSE);
    vkCmdSetPolygonModeEXT_(cmd, VK_POLYGON_MODE_FILL);
    vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
    vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+   vkCmdSetConservativeRasterizationModeEXT_(
+      cmd, cases[c].conservative
+              ? VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT
+              : VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT);
+   vkCmdSetExtraPrimitiveOverestimationSizeEXT_(cmd, 0);
    vkCmdSetRasterizationSamplesEXT_(cmd, VK_SAMPLE_COUNT_1_BIT);
    vkCmdSetSampleMaskEXT_(cmd, VK_SAMPLE_COUNT_1_BIT, &(VkSampleMask){~0u});
    vkCmdSetAlphaToCoverageEnableEXT_(cmd, VK_FALSE);
@@ -445,8 +544,61 @@ set_state(VkCommandBuffer cmd)
       cmd, 0, 1, &(VkColorComponentFlags){VK_COLOR_COMPONENT_R_BIT});
 }
 
+/* A list, then the same triangles as strips with a restart after each. */
+static struct buffer
+create_indices(void)
+{
+   const struct buffer b = create_buffer(2 * INDICES * sizeof(uint32_t),
+                                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+   uint32_t *indices = b.map;
+   for (uint32_t i = 0; i < INDICES; ++i) {
+      indices[i] = i;
+      indices[INDICES + i] = i % 4 == 3 ? UINT32_MAX : i / 4 * 3 + i % 4;
+   }
+   return b;
+}
+
 static void
-draw(VkCommandBuffer cmd, unsigned c, VkBuffer captured)
+record_draw(VkCommandBuffer cmd, enum draw draw, VkBuffer buffer,
+            VkBuffer indices)
+{
+   switch (draw) {
+   case DRAW_DIRECT:
+      vkCmdDraw(cmd, VERTICES, 1, 0, 0);
+      break;
+   case DRAW_INDIRECT:
+      vkCmdDrawIndirect(cmd, buffer, offsetof(struct args, all), 1, 0);
+      break;
+   case DRAW_INSTANCES:
+      vkCmdDrawIndirect(cmd, buffer, offsetof(struct args, instances), 1, 0);
+      break;
+   case DRAW_INDEXED:
+      vkCmdBindIndexBuffer(cmd, indices, 0, VK_INDEX_TYPE_UINT32);
+      vkCmdDrawIndexedIndirect(cmd, buffer, offsetof(struct args, indexed), 1,
+                               0);
+      break;
+   case DRAW_RESTART:
+      vkCmdBindIndexBuffer(cmd, indices, INDICES * sizeof(uint32_t),
+                           VK_INDEX_TYPE_UINT32);
+      vkCmdDrawIndexedIndirect(cmd, buffer, offsetof(struct args, restart), 1,
+                               0);
+      break;
+   case DRAW_COUNT:
+      vkCmdDrawIndirectCount(cmd, buffer, offsetof(struct args, count), buffer,
+                             offsetof(struct args, draw_count),
+                             ARRAY_SIZE(args.count), sizeof(args.count[0]));
+      break;
+   case DRAW_EMPTY:
+      vkCmdDrawIndirect(cmd, buffer, offsetof(struct args, empty), 1, 0);
+      break;
+   case DRAW_KINDS:
+      break;
+   }
+}
+
+static void
+record_case(VkCommandBuffer cmd, unsigned c, enum draw draw, VkBuffer buffer,
+            VkBuffer indices, VkBuffer captured)
 {
    if (cases[c].empty) {
       /* If the first draw drew anything, it would be in the second column. */
@@ -455,7 +607,7 @@ draw(VkCommandBuffer cmd, unsigned c, VkBuffer captured)
       return;
    }
    if (!cases[c].capture) {
-      vkCmdDraw(cmd, VERTICES, 1, 0, 0);
+      record_draw(cmd, draw, buffer, indices);
       return;
    }
    GET(vkCmdBindTransformFeedbackBuffersEXT);
@@ -465,7 +617,7 @@ draw(VkCommandBuffer cmd, unsigned c, VkBuffer captured)
                                          &(VkDeviceSize){0},
                                          &(VkDeviceSize){VK_WHOLE_SIZE});
    vkCmdBeginTransformFeedbackEXT_(cmd, 0, 0, NULL, NULL);
-   vkCmdDraw(cmd, VERTICES, 1, 0, 0);
+   record_draw(cmd, draw, buffer, indices);
    vkCmdEndTransformFeedbackEXT_(cmd, 0, 0, NULL, NULL);
 }
 
@@ -623,33 +775,86 @@ make_stale(VkQueue queue, VkCommandBuffer cmd, VkImage image)
    submit(queue, cmd);
 }
 
-/* The result of every vertex in a column: wanted in the shader. */
-static float
-column_value(bool texture, uint32_t column)
+static uint32_t
+row_count(enum draw draw)
 {
-   return (column < COLUMNS / 2 ? 1.0f : MISS) * (texture ? column + 1 : 1);
+   return draws[draw].first_row + draws[draw].rows;
+}
+
+/* The number of the column, plus COLUMNS for each row above. */
+static uint32_t
+cell(enum draw draw, uint32_t x, uint32_t y)
+{
+   return y * row_count(draw) / SIZE * COLUMNS + x * COLUMNS / SIZE;
+}
+
+/* The result of every vertex in a cell: value in the shader. */
+static float
+cell_value(bool texture, uint32_t at)
+{
+   const uint32_t column = at % COLUMNS;
+   return (column < COLUMNS / 2 ? 1.0f : MISS) * (texture ? column + 1 : 1) +
+          at / COLUMNS * 32;
 }
 
 static float
-expected(unsigned c, bool texture, uint32_t pixel)
+expected(unsigned c, bool texture, enum draw draw, uint32_t x, uint32_t y)
 {
-   const uint32_t x = pixel % SIZE, y = pixel / SIZE;
    /* The first triangle of the first column is its upper left half. No pixel
     * has its middle on the diagonal. */
    if (cases[c].empty)
       return COLUMNS * (2 * x + 1) + 2 * y + 1 < 2 * SIZE ? 1.0f : CLEAR;
-   return column_value(texture, x * COLUMNS / SIZE);
+   const uint32_t at = cell(draw, x, y);
+   const uint32_t column = at % COLUMNS;
+   if (at / COLUMNS < draws[draw].first_row ||
+       column < draws[draw].first_column ||
+       column >= draws[draw].first_column + draws[draw].columns)
+      return CLEAR;
+   return cell_value(texture, at);
+}
+
+/* An overestimated cell may cover the pixels around it. That shows where
+ * nothing else is, or where the cell comes after the one it covers. */
+static bool
+ambiguous(unsigned c, bool texture, enum draw draw, uint32_t x, uint32_t y)
+{
+   if (!cases[c].conservative)
+      return false;
+   const bool clear = expected(c, texture, draw, x, y) == CLEAR;
+   for (unsigned i = 0; i < 4; ++i) {
+      const uint32_t near_x = i & 1 ? x + 1 : x - 1;
+      const uint32_t near_y = i & 2 ? y + 1 : y - 1;
+      if (near_x < SIZE && near_y < SIZE &&
+          expected(c, texture, draw, near_x, near_y) != CLEAR &&
+          (clear || cell(draw, near_x, near_y) > cell(draw, x, y)))
+         return true;
+   }
+   return false;
+}
+
+/* The instances are captured one after the other. Behind the last vertex the
+ * buffer keeps its zeros. */
+static float
+expected_vertex(bool texture, enum draw draw, uint32_t vertex)
+{
+   const uint32_t row_size = draws[draw].columns * 6;
+   if (vertex >= draws[draw].rows * row_size)
+      return 0;
+   const uint32_t row = draws[draw].first_row + vertex / row_size;
+   const uint32_t column = draws[draw].first_column + vertex % row_size / 6;
+   return cell_value(texture, row * COLUMNS + column);
 }
 
 /* Print the result of a case. */
 static bool
 check_results(const float *pixels, const float *captured, unsigned c,
-              bool texture)
+              bool texture, enum draw draw)
 {
    uint32_t stale = 0, coverage = 0, value = 0, first = 0;
    for (uint32_t i = 0; i < SIZE * SIZE; ++i) {
-      const float want = expected(c, texture, i);
-      if (pixels[i] == want)
+      const uint32_t x = i % SIZE, y = i / SIZE;
+      const float want = expected(c, texture, draw, x, y);
+      if (pixels[i] == want || ambiguous(c, texture, draw, x, y))
          continue;
       if (!stale && !coverage && !value)
          first = i;
@@ -661,8 +866,8 @@ check_results(const float *pixels, const float *captured, unsigned c,
          ++value;
    }
    uint32_t vertices = 0, first_vertex = 0;
-   for (uint32_t i = 0; cases[c].capture && i < VERTICES; ++i) {
-      if (captured[i] == column_value(texture, i / 6))
+   for (uint32_t i = 0; cases[c].capture && i < CAPTURED; ++i) {
+      if (captured[i] == expected_vertex(texture, draw, i))
          continue;
       if (!vertices)
          first_vertex = i;
@@ -681,11 +886,12 @@ check_results(const float *pixels, const float *captured, unsigned c,
       printf(", %u with a wrong value", value);
    if (stale || coverage || value)
       printf(", pixel %u,%u is %g and not %g", first % SIZE, first / SIZE,
-             pixels[first], expected(c, texture, first));
+             pixels[first],
+             expected(c, texture, draw, first % SIZE, first / SIZE));
    if (vertices)
       printf(", %u wrong vertices captured, vertex %u is %g and not %g",
              vertices, first_vertex, captured[first_vertex],
-             column_value(texture, first_vertex / 6));
+             expected_vertex(texture, draw, first_vertex));
    printf("\n");
    return false;
 }
@@ -736,12 +942,14 @@ supported(void)
    };
    vkGetPhysicalDeviceProperties2(pdev, &props);
    printf("%s, %s\n", props.properties.deviceName, driver.driverInfo);
-   printf("ray query %u, geometry %u, shader objects %u, "
+   printf("ray query %u, tessellation %u, geometry %u, shader objects %u, "
           "transform feedback %u\n",
-          ray_query.rayQuery, features.features.geometryShader,
-          objects.shaderObject, feedback.transformFeedback);
-   return ray_query.rayQuery && features.features.geometryShader &&
-          objects.shaderObject && feedback.transformFeedback;
+          ray_query.rayQuery, features.features.tessellationShader,
+          features.features.geometryShader, objects.shaderObject,
+          feedback.transformFeedback);
+   return ray_query.rayQuery && features.features.tessellationShader &&
+          features.features.geometryShader && objects.shaderObject &&
+          feedback.transformFeedback;
 }
 
 int
@@ -775,11 +983,11 @@ main(int argc, char **argv)
    pdev = find_apple_gpu(instance);
    if (!pdev) {
       printf("no Apple GPU\n");
-      return 77;
+      return shim ? 1 : 77;
    }
    if (!supported()) {
       printf("not supported\n");
-      return 77;
+      return shim ? 1 : 77;
    }
 
    VkPhysicalDeviceTransformFeedbackFeaturesEXT feedback = {
@@ -806,6 +1014,7 @@ main(int argc, char **argv)
    VkPhysicalDeviceVulkan12Features vk12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = &accel,
+      .drawIndirectCount = VK_TRUE,
       .bufferDeviceAddress = VK_TRUE,
    };
    const VkPhysicalDeviceVulkan13Features vk13 = {
@@ -820,6 +1029,7 @@ main(int argc, char **argv)
       VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
       VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
       VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
+      VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME,
    };
    CHECK(vkCreateDevice(
       pdev,
@@ -836,7 +1046,11 @@ main(int argc, char **argv)
          .enabledExtensionCount = ARRAY_SIZE(extensions),
          .ppEnabledExtensionNames = extensions,
          .pEnabledFeatures =
-            &(VkPhysicalDeviceFeatures){.geometryShader = VK_TRUE},
+            &(VkPhysicalDeviceFeatures){
+               .geometryShader = VK_TRUE,
+               .tessellationShader = VK_TRUE,
+               .drawIndirectFirstInstance = VK_TRUE,
+            },
       },
       NULL, &dev));
    GET(vkCmdBindShadersEXT);
@@ -874,8 +1088,12 @@ main(int argc, char **argv)
    const struct buffer pixels = create_buffer(
       SIZE * SIZE * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
    const struct buffer captured =
-      create_buffer(VERTICES * sizeof(float),
+      create_buffer(CAPTURED * sizeof(float),
                     VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT);
+   const struct buffer indirect =
+      create_buffer(sizeof(args), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+   memcpy(indirect.map, &args, sizeof(args));
+   const struct buffer indices = create_indices();
    if (!shim)
       fill_texture(queue, cmd, texture_image);
    const VkDeviceAddress scene =
@@ -897,7 +1115,7 @@ main(int argc, char **argv)
       NULL, &set_layout));
    const VkDescriptorSet set = create_descriptor_set(set_layout, texture_view);
    const VkPushConstantRange push = {VK_SHADER_STAGE_ALL_GRAPHICS, 0,
-                                     sizeof(scene)};
+                                     sizeof(scene) + sizeof(uint32_t)};
    VkPipelineLayout layout;
    CHECK(vkCreatePipelineLayout(
       dev,
@@ -911,14 +1129,16 @@ main(int argc, char **argv)
       NULL, &layout));
 
    unsigned run = 0, failed = 0;
-   for (unsigned n = 0; n < 2 * ARRAY_SIZE(cases); ++n) {
-      const unsigned c = n % ARRAY_SIZE(cases);
-      const bool texture = n >= ARRAY_SIZE(cases);
-      if (texture && !cases[c].vert_texture.code)
+   for (unsigned n = 0; n < 2 * ARRAY_SIZE(cases) * DRAW_KINDS; ++n) {
+      const enum draw draw = n % DRAW_KINDS;
+      const unsigned c = n / DRAW_KINDS % ARRAY_SIZE(cases);
+      const bool texture = n >= ARRAY_SIZE(cases) * DRAW_KINDS;
+      if (!(texture ? cases[c].vert_texture : cases[c].vert).code ||
+          (draw != DRAW_DIRECT && !(cases[c].indirect[texture] & BIT(draw))))
          continue;
-      char name[80];
-      snprintf(name, sizeof(name), "%s, %s texture", cases[c].name,
-               texture ? "with a" : "no");
+      char name[96];
+      snprintf(name, sizeof(name), "%s, %s texture%s", cases[c].name,
+               texture ? "with a" : "no", draws[draw].name);
       if (!strstr(name, only))
          continue;
       /* This may be the first to see a fault of the case before, so the name of
@@ -966,12 +1186,16 @@ main(int argc, char **argv)
                     },
               });
       vkCmdBindShadersEXT_(cmd, ARRAY_SIZE(stages), stages, shaders);
-      set_state(cmd);
+      set_state(cmd, c, draw);
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                               1, &set, 0, NULL);
       vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0,
                          sizeof(scene), &scene);
-      draw(cmd, c, captured.buffer);
+      vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL_GRAPHICS,
+                         sizeof(scene), sizeof(uint32_t),
+                         &(uint32_t){row_count(draw)});
+      record_case(cmd, c, draw, indirect.buffer, indices.buffer,
+                  captured.buffer);
       vkCmdEndRendering(cmd);
 
       barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -999,11 +1223,11 @@ main(int argc, char **argv)
       } else if (shim) {
          printf("recorded\n");
       } else {
-         /* No case expects a 0. */
+         /* No pixel and no vertex should be 0. */
          memset(pixels.map, 0, SIZE * SIZE * sizeof(float));
-         memset(captured.map, 0, VERTICES * sizeof(float));
+         memset(captured.map, 0, CAPTURED * sizeof(float));
          submit(queue, cmd);
-         ok = check_results(pixels.map, captured.map, c, texture);
+         ok = check_results(pixels.map, captured.map, c, texture, draw);
       }
       failed += !ok;
       for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i)
