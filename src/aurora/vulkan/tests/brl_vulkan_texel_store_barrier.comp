@@ -1,0 +1,78 @@
+#version 450
+/* Shaders of brl_vulkan_texel_store_barrier.c, one per define.
+ *
+ * WRITE_*: store value(i) in word i of the data buffer, through a storage texel
+ * buffer or (odd words of WRITE_MIXED) as an SSBO.
+ * READ_*:  compare every word with value(i) and count the wrong ones. The
+ * reversed order and pc.first make a thread read words another thread wrote.
+ */
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint words, seed, first; } pc;
+
+#if defined(WRITE_R8)
+layout(set = 0, binding = 0, r8ui) uniform writeonly uimageBuffer texels;
+#elif defined(WRITE_RGBA32)
+layout(set = 0, binding = 0, rgba32ui) uniform writeonly uimageBuffer texels;
+#elif defined(WRITE_R32) || defined(WRITE_MIXED) || defined(WRITE_ARGS)
+layout(set = 0, binding = 0, r32ui) uniform writeonly uimageBuffer texels;
+#endif
+layout(set = 0, binding = 1, std430) buffer Data { uint data[]; };
+layout(set = 0, binding = 2, std430) buffer Result { uint wrong, launches; };
+layout(set = 0, binding = 3, std140) uniform Ubo { uvec4 ubo[4096]; };
+
+uint value(uint i) { return (i * 2654435761u) ^ (pc.seed * 2246822519u); }
+
+void main()
+{
+   const uint t = gl_GlobalInvocationID.x;
+#if defined(WRITE_R32)
+   if (t < pc.words)
+      imageStore(texels, int(t), uvec4(value(t)));
+#elif defined(WRITE_R8)
+   if (t < pc.words * 4u)
+      imageStore(texels, int(t),
+                 uvec4((value(t >> 2) >> (8u * (t & 3u))) & 0xffu));
+#elif defined(WRITE_RGBA32)
+   if (t < pc.words / 4u)
+      imageStore(texels, int(t),
+                 uvec4(value(t * 4u), value(t * 4u + 1u), value(t * 4u + 2u),
+                       value(t * 4u + 3u)));
+#elif defined(WRITE_MIXED)
+   if (t < pc.words) {
+      if ((t & 1u) == 0u)
+         imageStore(texels, int(t), uvec4(value(t)));
+      else
+         data[t] = value(t);
+   }
+#elif defined(WRITE_ARGS)
+   if (t < 3u)
+      imageStore(texels, int(t), uvec4(t == 0u ? pc.seed % 7u + 1u : 1u));
+#elif defined(READ_ARGS)
+   /* gl_NumWorkGroups may be loaded separately from the arguments the launch
+    * itself used, so also check which groups run: none past the last expected
+    * one, and that one counts the launch. */
+   const uint groups = pc.seed % 7u + 1u;
+   if (gl_LocalInvocationID.x == 0u) {
+      if (gl_WorkGroupID.x >= groups ||
+          gl_NumWorkGroups != uvec3(groups, 1u, 1u))
+         atomicAdd(wrong, 1u);
+      if (gl_WorkGroupID.x == groups - 1u)
+         atomicAdd(launches, 1u);
+   }
+#else
+   if (t >= pc.words)
+      return;
+   const uint i = (pc.words - 1u - t + pc.first) % pc.words;
+#if defined(READ_SSBO)
+   const uint v = data[i];
+#elif defined(READ_ATOMIC)
+   const uint v = atomicOr(data[i], 0u);
+#elif defined(READ_UBO)
+   const uint v = ubo[i >> 2][i & 3u];
+#endif
+   if (v != value(i))
+      atomicAdd(wrong, 1u);
+   if (t == 0u)
+      atomicAdd(launches, 1u);
+#endif
+}
