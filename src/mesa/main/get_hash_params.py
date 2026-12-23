@@ -141,7 +141,7 @@ descriptor=[
 
 # GL_EXT_memory_object_win32
   [ "DEVICE_LUID_EXT", "LOC_CUSTOM, TYPE_INT_2, NO_OFFSET, NO_EXTRA" ],
-  [ "DEVICE_NODE_MASK_EXT", "LOC_CUSTOM, TYPE_INT_4, NO_OFFSET, NO_EXTRA" ],
+  [ "DEVICE_NODE_MASK_EXT", "LOC_CUSTOM, TYPE_INT, NO_OFFSET, extra_EXT_memory_object_win32_EXT_semaphore_win32" ],
 ]},
 
 # Enums in OpenGL and GLES1

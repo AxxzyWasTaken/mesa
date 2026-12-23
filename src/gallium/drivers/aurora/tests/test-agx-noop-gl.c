@@ -15,6 +15,7 @@
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#include <GLES3/gl31.h>
 
 #define CHECK(x)                                                               \
    do {                                                                        \
@@ -59,6 +60,7 @@ main(void)
    GL_FUNC(PFNGLGETSTRINGPROC, glGetString);
    GL_FUNC(PFNGLGETERRORPROC, glGetError);
    GL_FUNC(PFNGLGETINTEGERVPROC, glGetIntegerv);
+   GL_FUNC(PFNGLGETINTEGERI_VPROC, glGetIntegeri_v);
    GL_FUNC(PFNGLCREATESHADERPROC, glCreateShader);
    GL_FUNC(PFNGLSHADERSOURCEPROC, glShaderSource);
    GL_FUNC(PFNGLCOMPILESHADERPROC, glCompileShader);
@@ -129,6 +131,14 @@ main(void)
    glGetIntegerv(GL_DEVICE_LUID_EXT, luid);
    CHECK(glGetError() == GL_NO_ERROR);
    CHECK(luid[0] == 0 && luid[1] == 0);
+
+   /* The node mask needs one of the win32 extensions, which are not offered. */
+   GLint node_mask = -1;
+   glGetIntegerv(GL_DEVICE_NODE_MASK_EXT, &node_mask);
+   CHECK(glGetError() == GL_INVALID_ENUM);
+   glGetIntegeri_v(GL_DEVICE_NODE_MASK_EXT, 0, &node_mask);
+   CHECK(glGetError() == GL_INVALID_ENUM);
+   CHECK(node_mask == -1);
 
    CHECK(eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE,
                         EGL_NO_CONTEXT));
