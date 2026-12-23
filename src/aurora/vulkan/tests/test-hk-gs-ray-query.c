@@ -412,11 +412,47 @@ check_main_side_effects(bool emit_vertices, bool dynamic_emit)
    return true;
 }
 
-/* Borealis lowers push constants to root-relative constant loads. If one
- * controls emission, replay must still drop an independent subgroup append:
- * the raster vertex shader runs once for each of the three output vertices. */
+/* Whether a raster variant still runs the shader: one that loads the outputs of
+ * the main kernel has no control flow and reads nothing but constant data. */
 static bool
-check_gs_subgroup_append(void)
+replays_shader(nir_shader *rast)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(rast);
+   if (nir_start_block(impl) != nir_impl_last_block(impl))
+      return true;
+   nir_foreach_instr(instr, nir_start_block(impl)) {
+      if (instr->type == nir_instr_type_tex)
+         return true;
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_global ||
+          intr->intrinsic == nir_intrinsic_store_global ||
+          intr->intrinsic == nir_intrinsic_load_subgroup_invocation ||
+          intr->intrinsic == nir_intrinsic_load_root_agx)
+         return true;
+   }
+   return false;
+}
+
+/* What decides the triangles or the outputs of check_gs_subgroup_append() */
+enum append_input {
+   APPEND_ROOT,     /* cull: push constant, a root-relative constant load */
+   APPEND_UBO,      /* cull: uniform buffer whose address is in the root */
+   APPEND_SSBO,     /* cull: storage buffer */
+   APPEND_TEXTURE,  /* cull: texel fetch */
+   APPEND_SUBGROUP, /* output: subgroup invocation */
+   APPEND_ATOMIC,   /* output: result of the append's own atomic */
+   APPEND_INPUTS,
+};
+
+/* A geometry shader that culls triangles and appends the indices of the others
+ * to a list, one atomic per subgroup. The main kernel must do so whatever the
+ * outputs depend on: the raster vertex shader runs once for each of the three
+ * output vertices, so an append there adds every triangle three times.
+ * per_vertex needs the strips, which only replay has. */
+static bool
+check_gs_subgroup_append(enum append_input input, bool per_vertex)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_GEOMETRY, &agx_nir_options, "GS subgroup append");
@@ -427,13 +463,34 @@ check_gs_subgroup_append(void)
    b.shader->info.gs.vertices_out = 3;
    b.shader->info.gs.invocations = 1;
    b.shader->info.gs.active_stream_mask = 1;
-   b.shader->info.outputs_written = VARYING_BIT_POS;
+   b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_VAR(0);
 
    const uint64_t counter = 0x10009000000ull;
    const uint64_t indices = 0x1000a000000ull;
    nir_def *addr = nir_iadd_imm(&b, nir_load_root_agx(&b), 256);
-   nir_def *limit = nir_load_global_constant(&b, 1, 32, addr, .align_mul = 4,
-                                             .access = ACCESS_CAN_SPECULATE);
+   nir_def *limit;
+   if (input == APPEND_UBO) {
+      nir_def *ubo = nir_load_global_constant(&b, 1, 64, addr, .align_mul = 8,
+                                              .access = ACCESS_CAN_SPECULATE);
+      limit = nir_load_global_constant(&b, 1, 32, ubo, .align_mul = 4);
+   } else if (input == APPEND_SSBO) {
+      limit = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x1000e000000ull),
+                              .align_mul = 4);
+   } else if (input == APPEND_TEXTURE) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_uint32;
+      tex->coord_components = 2;
+      tex->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_ivec2(&b, 0, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      limit = nir_channel(&b, &tex->def, 0);
+   } else {
+      limit = nir_load_global_constant(&b, 1, 32, addr, .align_mul = 4,
+                                       .access = ACCESS_CAN_SPECULATE);
+   }
    nir_def *prim = nir_load_primitive_id(&b);
    nir_def *visible = nir_ult(&b, prim, limit);
    nir_def *mask = nir_ballot(&b, 1, 32, visible);
@@ -465,6 +522,13 @@ check_gs_subgroup_append(void)
          nir_store_output(&b, pos, nir_imm_int(&b, 0),
                           .write_mask = 15, .src_type = nir_type_float32,
                           .io_semantics.location = VARYING_SLOT_POS);
+         nir_def *flat = input == APPEND_SUBGROUP
+                            ? nir_load_subgroup_invocation(&b)
+                         : input == APPEND_ATOMIC ? base
+                                                  : idx;
+         nir_store_output(&b, flat, nir_imm_int(&b, 0), .write_mask = 1,
+                          .src_type = nir_type_uint32,
+                          .io_semantics.location = VARYING_SLOT_VAR0);
          nir_emit_vertex(&b, 0);
       }
    }
@@ -474,22 +538,39 @@ check_gs_subgroup_append(void)
    agx_preprocess_nir_g17p(b.shader);
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
-   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
-                         HK_GS_RAY_QUERY_NONE,
-                         hk_gs_side_effects_mode(AGX_CHIP_G17P), NULL, false));
+   CHECK(hk_nir_lower_gs(
+      b.shader, &count, &rast, &pre, &info, NULL, HK_GS_RAY_QUERY_NONE,
+      hk_gs_side_effects_mode(AGX_CHIP_G17P), NULL, per_vertex));
    CHECK(count && rast && pre);
    CHECK(info.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED);
    nir_validate_shader(b.shader, "GS subgroup append main");
    nir_validate_shader(rast, "GS subgroup append replay");
    nir_validate_shader(count, "GS subgroup append count");
-   CHECK(!count_global_ops_at(rast, nir_intrinsic_global_atomic, counter));
-   CHECK(!count_global_ops_at(rast, nir_intrinsic_store_global, indices));
-   CHECK(!count_global_ops_at(count, nir_intrinsic_global_atomic, counter));
-   CHECK(!count_global_ops_at(count, nir_intrinsic_store_global, indices));
-   CHECK(count_global_ops_at(b.shader, nir_intrinsic_global_atomic, counter) == 1);
-   CHECK(count_global_ops_at(b.shader, nir_intrinsic_store_global, indices) == 3);
 
-   printf("GS subgroup append with root-relative culling: PASS\n");
+   const bool replay = per_vertex && input != APPEND_ROOT;
+   CHECK(count_global_ops_at(b.shader, nir_intrinsic_global_atomic, counter) ==
+         !replay);
+   CHECK(count_global_ops_at(b.shader, nir_intrinsic_store_global, indices) ==
+         (replay ? 0 : 3));
+   CHECK(count_global_ops_at(rast, nir_intrinsic_global_atomic, counter) ==
+         replay);
+   CHECK(count_global_ops_at(rast, nir_intrinsic_store_global, indices) ==
+         (replay ? 3 : 0));
+   if (!replay) {
+      CHECK(!count_global_ops_at(count, nir_intrinsic_global_atomic, counter));
+      CHECK(!count_global_ops_at(count, nir_intrinsic_store_global, indices));
+   }
+
+   /* Only a shader whose outputs may differ in a replay stores them */
+   if (!per_vertex) {
+      const bool capture = input != APPEND_ROOT;
+      CHECK(info.per_vertex_outputs == 0);
+      CHECK(info.per_vertex_stride_B == (capture ? 3 * 16 * 2 : 0));
+      CHECK(!capture || !replays_shader(rast));
+   }
+
+   printf("GS subgroup append input=%u per_vertex=%u: PASS\n", input,
+          per_vertex);
    ralloc_free(b.shader);
    ralloc_free(count);
    ralloc_free(rast);
@@ -498,13 +579,13 @@ check_gs_subgroup_append(void)
 }
 
 /* Under MAIN_IF_INDEPENDENT, an output-feeding atomic followed by an unused
- * atomic must fall back to replay so neither atomic is duplicated or reordered
+ * atomic must both stay in main, so neither atomic is duplicated or reordered
  * between main and rast. */
 static bool
-check_independent_fallback_atomic_reorder(void)
+check_dependent_atomic_reorder(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS atomic reorder fallback");
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS atomic reorder");
    b.shader->info.io_lowered = true;
    b.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
    b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
@@ -536,14 +617,15 @@ check_independent_fallback_atomic_reorder(void)
                          HK_GS_RAY_QUERY_NONE,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(!count && rast);
-   nir_validate_shader(b.shader, "GS atomic reorder fallback main");
-   nir_validate_shader(rast, "GS atomic reorder fallback rast");
+   nir_validate_shader(b.shader, "GS atomic reorder main");
+   nir_validate_shader(rast, "GS atomic reorder rast");
 
-   /* Both atomics remain in rast in source order; main drops both. */
-   CHECK(count_intrinsics(b.shader, nir_intrinsic_global_atomic) == 0);
-   CHECK(count_global_ops_at(rast, nir_intrinsic_global_atomic, slot_addr) == 2);
+   CHECK(count_global_ops_at(b.shader, nir_intrinsic_global_atomic,
+                             slot_addr) == 2);
+   CHECK(count_intrinsics(rast, nir_intrinsic_global_atomic) == 0);
+   CHECK(!replays_shader(rast));
 
-   printf("GS independent fallback atomic reorder: PASS\n");
+   printf("GS dependent atomic reorder: PASS\n");
    ralloc_free(b.shader);
    ralloc_free(count);
    ralloc_free(rast);
@@ -551,15 +633,15 @@ check_independent_fallback_atomic_reorder(void)
    return true;
 }
 
-/* Under MAIN_IF_INDEPENDENT, any replay read of global, image, or texture
- * memory alongside an API write must fall back to replay so replay cannot
- * observe post-main writes (including lowered buffer-texel 2D fetches and
- * lowered image atomics). */
+/* Under MAIN_IF_INDEPENDENT, a shader that reads global, image, or texture
+ * memory for its outputs alongside an API write must not run again in rast,
+ * where it could observe post-main writes (including lowered buffer-texel 2D
+ * fetches and lowered image atomics). */
 static bool
-check_independent_fallback_mutable_read(unsigned kind)
+check_dependent_mutable_read(unsigned kind)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS mutable read fallback");
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS mutable read");
    b.shader->info.io_lowered = true;
    b.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
    b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
@@ -636,13 +718,14 @@ check_independent_fallback_mutable_read(unsigned kind)
                          HK_GS_RAY_QUERY_NONE,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(!count && rast);
-   nir_validate_shader(b.shader, "GS mutable read fallback main");
-   nir_validate_shader(rast, "GS mutable read fallback rast");
+   nir_validate_shader(b.shader, "GS mutable read main");
+   nir_validate_shader(rast, "GS mutable read rast");
 
-   CHECK(count_global_ops_at(b.shader, nir_intrinsic_store_global, write_addr) == 0);
-   CHECK(count_global_ops_at(rast, nir_intrinsic_store_global, write_addr) == 1);
+   CHECK(count_global_ops_at(b.shader, nir_intrinsic_store_global,
+                             write_addr) == 1);
+   CHECK(!replays_shader(rast));
 
-   printf("GS independent fallback mutable read kind=%u: PASS\n", kind);
+   printf("GS dependent mutable read kind=%u: PASS\n", kind);
    ralloc_free(b.shader);
    ralloc_free(count);
    ralloc_free(rast);
@@ -785,14 +868,14 @@ check_main_side_effects_fence_strip(void)
    return true;
 }
 
-/* Under MAIN_IF_INDEPENDENT, if replay retains a subgroup operation (e.g.
- * subgroupElect() feeding both a store and an output), fall back to replay so
- * both use the same subgroup execution. */
+/* Under MAIN_IF_INDEPENDENT, a subgroup operation that feeds both a store and
+ * an output (e.g. subgroupElect()) must run only in main so both use the same
+ * subgroup execution. */
 static bool
-check_independent_fallback_subgroup(void)
+check_dependent_subgroup(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS subgroup fallback");
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS dependent subgroup");
    b.shader->info.io_lowered = true;
    b.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
    b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
@@ -823,13 +906,14 @@ check_independent_fallback_subgroup(void)
                          HK_GS_RAY_QUERY_NONE,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(!count && rast);
-   nir_validate_shader(b.shader, "GS subgroup fallback main");
-   nir_validate_shader(rast, "GS subgroup fallback rast");
+   nir_validate_shader(b.shader, "GS dependent subgroup main");
+   nir_validate_shader(rast, "GS dependent subgroup rast");
 
-   CHECK(count_global_ops_at(b.shader, nir_intrinsic_store_global, write_addr) == 0);
-   CHECK(count_global_ops_at(rast, nir_intrinsic_store_global, write_addr) == 1);
+   CHECK(count_global_ops_at(b.shader, nir_intrinsic_store_global,
+                             write_addr) == 1);
+   CHECK(!replays_shader(rast));
 
-   printf("GS independent fallback subgroup: PASS\n");
+   printf("GS dependent subgroup: PASS\n");
    ralloc_free(b.shader);
    ralloc_free(count);
    ralloc_free(rast);
@@ -837,13 +921,13 @@ check_independent_fallback_subgroup(void)
    return true;
 }
 
-/* Under MAIN_IF_INDEPENDENT, a surviving memory barrier in replay (e.g.
- * memoryBarrierImage() in a store loop) triggers fallback. */
+/* Under MAIN_IF_INDEPENDENT, a memory barrier that a replay would keep (e.g.
+ * memoryBarrierImage() in a store loop) stays in main with the stores. */
 static bool
-check_independent_fallback_barrier(void)
+check_dependent_barrier(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS barrier fallback");
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS dependent barrier");
    b.shader->info.io_lowered = true;
    b.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
    b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
@@ -883,13 +967,14 @@ check_independent_fallback_barrier(void)
                          HK_GS_RAY_QUERY_NONE,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(rast);
-   nir_validate_shader(b.shader, "GS barrier fallback main");
-   nir_validate_shader(rast, "GS barrier fallback rast");
+   nir_validate_shader(b.shader, "GS dependent barrier main");
+   nir_validate_shader(rast, "GS dependent barrier rast");
 
-   CHECK(count_global_ops_at(b.shader, nir_intrinsic_store_global, write_addr) == 0);
-   CHECK(count_global_ops_at(rast, nir_intrinsic_store_global, write_addr) == 1);
+   CHECK(count_global_ops_at(b.shader, nir_intrinsic_store_global,
+                             write_addr) == 1);
+   CHECK(!replays_shader(rast));
 
-   printf("GS independent fallback barrier: PASS\n");
+   printf("GS dependent barrier: PASS\n");
    ralloc_free(b.shader);
    ralloc_free(count);
    ralloc_free(rast);
@@ -898,13 +983,13 @@ check_independent_fallback_barrier(void)
 }
 
 /* Under MAIN_IF_INDEPENDENT, a clustered boolean reduction lowered through the
- * G16G preprocessing path becomes quad_ballot_agx; if it survives in replay it
- * must also trigger fallback so main and rast cannot observe different quads. */
+ * G16G preprocessing path becomes quad_ballot_agx; it too
+ * must run only in main so main and rast cannot observe different quads. */
 static bool
-check_independent_fallback_quad_ballot(void)
+check_dependent_quad_ballot(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS quad_ballot_agx fallback");
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS dependent quad_ballot_agx");
    b.shader->info.io_lowered = true;
    b.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
    b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
@@ -938,13 +1023,14 @@ check_independent_fallback_quad_ballot(void)
                          HK_GS_RAY_QUERY_NONE,
                          POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(!count && rast);
-   nir_validate_shader(b.shader, "GS quad_ballot_agx fallback main");
-   nir_validate_shader(rast, "GS quad_ballot_agx fallback rast");
+   nir_validate_shader(b.shader, "GS dependent quad_ballot_agx main");
+   nir_validate_shader(rast, "GS dependent quad_ballot_agx rast");
 
-   CHECK(count_global_ops_at(b.shader, nir_intrinsic_store_global, write_addr) == 0);
-   CHECK(count_global_ops_at(rast, nir_intrinsic_store_global, write_addr) == 1);
+   CHECK(count_global_ops_at(b.shader, nir_intrinsic_store_global,
+                             write_addr) == 1);
+   CHECK(!replays_shader(rast));
 
-   printf("GS independent fallback quad_ballot_agx: PASS\n");
+   printf("GS dependent quad_ballot_agx: PASS\n");
    ralloc_free(b.shader);
    ralloc_free(count);
    ralloc_free(rast);
@@ -957,10 +1043,10 @@ check_independent_fallback_quad_ballot(void)
  * input lowering and keeps an atomic use in raster never retains the atomic in
  * both main and raster. */
 static bool
-check_independent_fallback_unroll_mismatch(void)
+check_dependent_unroll_mismatch(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS unroll mismatch fallback");
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS unroll mismatch");
    b.shader->info.io_lowered = true;
    b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
    b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
@@ -979,8 +1065,7 @@ check_independent_fallback_unroll_mismatch(void)
     * keeps it rolled, while poly_nir_lower_gs_with_options() folds
     * invocation_id to 0 before opt_lowered_gs(). After lower_gs_inputs()
     * expands the per-vertex load, the loop is too large to unroll, so the
-    * unreachable reference to the atomic result stays live in rast and must
-    * force fallback. */
+    * unreachable reference to the atomic result would stay live in rast. */
    nir_variable *iter = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
    nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
    nir_def *limit = nir_iadd_imm(&b, nir_load_invocation_id(&b), 32);
@@ -1027,10 +1112,10 @@ check_independent_fallback_unroll_mismatch(void)
       count_global_ops_at(b.shader, nir_intrinsic_global_atomic, atomic_addr);
    unsigned rast_atomics =
       count_global_ops_at(rast, nir_intrinsic_global_atomic, atomic_addr);
-   CHECK(has_loop(rast));
-   CHECK(main_atomics == 0 && rast_atomics == 1);
+   CHECK(!replays_shader(rast));
+   CHECK(main_atomics == 1 && rast_atomics == 0);
 
-   printf("GS independent fallback unroll mismatch: PASS\n");
+   printf("GS dependent unroll mismatch: PASS\n");
    ralloc_free(b.shader);
    ralloc_free(count);
    ralloc_free(rast);
@@ -1417,16 +1502,19 @@ main(void)
    valid &= check_main_side_effects(false, false);
    valid &= check_main_side_effects(true, false);
    valid &= check_main_side_effects(true, true);
-   valid &= check_gs_subgroup_append();
-   valid &= check_independent_fallback_atomic_reorder();
+   for (unsigned input = 0; input < APPEND_INPUTS; ++input) {
+      valid &= check_gs_subgroup_append(input, false);
+      valid &= check_gs_subgroup_append(input, true);
+   }
+   valid &= check_dependent_atomic_reorder();
    for (unsigned kind = 0; kind < 5; ++kind)
-      valid &= check_independent_fallback_mutable_read(kind);
+      valid &= check_dependent_mutable_read(kind);
    valid &= check_main_mode_unused_atomic_with_ssbo_read();
    valid &= check_main_side_effects_fence_strip();
-   valid &= check_independent_fallback_subgroup();
-   valid &= check_independent_fallback_barrier();
-   valid &= check_independent_fallback_quad_ballot();
-   valid &= check_independent_fallback_unroll_mismatch();
+   valid &= check_dependent_subgroup();
+   valid &= check_dependent_barrier();
+   valid &= check_dependent_quad_ballot();
+   valid &= check_dependent_unroll_mismatch();
    valid &= check_gen1_gs_rq_compile_g17p();
    valid &= check_gen1_gs_rq_array(3);
    valid &= check_gen1_gs_rq_array(17);

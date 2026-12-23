@@ -49,9 +49,11 @@ struct poly_gs_info {
    /* Static topology used if shape = POLY_GS_SHAPE_STATIC_INDEXED */
    uint8_t topology[64];
 
-   /* The outputs the rasterization variant stores for PerVertexKHR fragment
-    * inputs, and the bytes they take per input primitive
-    * (poly_geometry_params::per_vertex_stride_B). Zero unless requested. */
+   /* Bytes per input primitive of the outputs stored for each vertex
+    * (poly_geometry_params::per_vertex_stride_B), and the outputs that the
+    * rasterization variant stores for PerVertexKHR fragment inputs. The latter
+    * is zero if the main kernel stores them for the rasterization variant
+    * (POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT). */
    uint32_t per_vertex_stride_B;
    uint64_t per_vertex_outputs;
 };
@@ -74,8 +76,10 @@ enum poly_gs_side_effects {
    /* Use POLY_GS_SIDE_EFFECTS_MAIN only when the shader has no unlowered ray
     * queries, replay drops every API side effect, and replay retains no
     * application memory/UBO/image/texture loads, barriers, subgroup/quadgroup
-    * ops, or shader clocks; otherwise fall back to
-    * POLY_GS_SIDE_EFFECTS_REPLAY. */
+    * ops, or shader clocks. Otherwise the main kernel performs them too, and
+    * stores the outputs of each vertex for the raster variant to load. Shaders
+    * with ray queries, transform feedback, several streams or per_vertex fall
+    * back to POLY_GS_SIDE_EFFECTS_REPLAY. */
    POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT,
 };
 

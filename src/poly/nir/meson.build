@@ -43,6 +43,17 @@ if with_tests
     suite : 'poly',
   )
   test(
+    'poly-gs-capture',
+    executable(
+      'poly-gs-capture',
+      '../tests/poly_gs_capture_tests.c',
+      include_directories : [inc_poly],
+      link_with : [libpoly_nir],
+      dependencies : [idep_nir, idep_mesautil, idep_libpoly],
+    ),
+    suite : 'poly',
+  )
+  test(
     'poly-tcs-tess-levels',
     executable(
       'poly-tcs-tess-levels',

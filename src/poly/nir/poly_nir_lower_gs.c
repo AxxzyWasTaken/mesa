@@ -171,6 +171,13 @@ struct lower_gs_state {
     */
    int count_index[POLY_MAX_VERTEX_STREAMS];
 
+   /* The main kernel stores the outputs of each vertex in
+    * poly_geometry_params::per_vertex_buffer and the raster variant only loads
+    * them, instead of running the shader again. captured_outputs is the mask.
+    */
+   bool capture;
+   uint64_t captured_outputs;
+
    struct poly_gs_info *info;
 };
 
@@ -474,24 +481,29 @@ write_xfb_counts(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 static bool
-lower_gs_count_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+remove_gs_outputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    switch (intr->intrinsic) {
    case nir_intrinsic_store_output:
    case nir_intrinsic_select_vertex_poly:
    case nir_intrinsic_emit_primitive_poly:
-      /* These are for the main shader, just remove them */
       nir_instr_remove(&intr->instr);
-      return true;
-
-   case nir_intrinsic_set_vertex_and_primitive_count:
-      b->cursor = nir_instr_remove(&intr->instr);
-      write_xfb_counts(b, intr, data);
       return true;
 
    default:
       return false;
    }
+}
+
+static bool
+lower_gs_count_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_set_vertex_and_primitive_count)
+      return false;
+
+   b->cursor = nir_instr_remove(&intr->instr);
+   write_xfb_counts(b, intr, data);
+   return true;
 }
 
 static bool
@@ -534,6 +546,12 @@ create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state,
 {
    /* Don't muck up the original shader */
    nir_shader *shader = nir_shader_clone(NULL, gs);
+
+   /* The outputs are for the main shader. Remove them first, so that an atomic
+    * whose result only reaches an output is stripped too.
+    */
+   NIR_PASS(_, shader, nir_shader_intrinsics_pass, remove_gs_outputs,
+            nir_metadata_control_flow, NULL);
    if (main_side_effects)
       strip_api_side_effects(shader, remove_dead, eliminate_local_ray_queries);
 
@@ -770,6 +788,128 @@ stream_multiplier(const nir_shader *gs)
 }
 
 /*
+ * Address in poly_geometry_params::per_vertex_buffer of an output of a vertex,
+ * given as unrolled primitive * vertices_out + output vertex. Each component is
+ * one raw word, as in the vertex output buffer.
+ */
+static nir_def *
+per_vertex_output_address(nir_builder *b, uint64_t outputs, nir_def *vertex,
+                          unsigned slot)
+{
+   nir_def *el =
+      nir_iadd_imm(b, nir_imul_imm(b, vertex, util_bitcount64(outputs)),
+                   util_bitcount64(outputs & BITFIELD64_MASK(slot)));
+
+   return nir_iadd(b, load_geometry_param(b, per_vertex_buffer),
+                   nir_u2u64(b, nir_imul_imm(b, el, 16)));
+}
+
+static void
+create_output_vars(nir_shader *shader, uint64_t outputs,
+                   struct lower_output_to_var_slot *slots)
+{
+   u_foreach_bit64(slot, outputs) {
+      struct lower_output_to_var_slot *output = &slots[slot];
+      const char *slot_name =
+         gl_varying_slot_name_for_stage(slot, MESA_SHADER_GEOMETRY);
+
+      if (output->type == nir_type_invalid) {
+         output->type = nir_type_float32;
+         output->nr_components = 4;
+      }
+      enum glsl_base_type type =
+         nir_get_glsl_base_type_for_nir_type(output->type);
+
+      output->output_var =
+         nir_variable_create(shader, nir_var_shader_temp,
+                             glsl_vector_type(type, output->nr_components),
+                             ralloc_asprintf(shader, "%s-temp", slot_name));
+
+      output->selected_var =
+         nir_variable_create(shader, nir_var_shader_temp,
+                             glsl_vector_type(type, output->nr_components),
+                             ralloc_asprintf(shader, "%s-selected", slot_name));
+   }
+}
+
+struct capture_gs_state {
+   const struct lower_gs_state *gs;
+   struct lower_output_to_var_slot outputs[NUM_TOTAL_VARYING_SLOTS];
+};
+
+static bool
+capture_gs_outputs_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct capture_gs_state *state = data;
+
+   if (intr->intrinsic == nir_intrinsic_store_output) {
+      lower_store_to_var(b, intr, state->outputs);
+      return true;
+   } else if (intr->intrinsic != nir_intrinsic_select_vertex_poly) {
+      return false;
+   }
+
+   b->cursor = nir_instr_remove(&intr->instr);
+   const uint64_t outputs = state->gs->captured_outputs;
+   nir_def *first =
+      nir_imul_imm(b, calc_unrolled_id(b), b->shader->info.gs.vertices_out);
+   nir_def *vertex = nir_iadd(b, first, intr->src[0].ssa);
+
+   u_foreach_bit64(slot, outputs) {
+      nir_def *value = nir_load_var(b, state->outputs[slot].output_var);
+      nir_store_global(b, nir_u2u32(b, value),
+                       per_vertex_output_address(b, outputs, vertex, slot),
+                       .align_mul = 4);
+   }
+   return true;
+}
+
+/* In the main kernel, store the outputs of each vertex as it is emitted. */
+static bool
+capture_gs_outputs(nir_shader *gs, const struct lower_gs_state *gs_state)
+{
+   struct capture_gs_state state = {.gs = gs_state};
+   nir_shader_intrinsics_pass(gs, collect_output_types, nir_metadata_all,
+                              state.outputs);
+   create_output_vars(gs, gs_state->captured_outputs, state.outputs);
+   nir_shader_intrinsics_pass(gs, capture_gs_outputs_instr,
+                              nir_metadata_control_flow, &state);
+   nir_remove_dead_variables(gs, nir_var_shader_temp, NULL);
+   return true;
+}
+
+/* In the raster variant, replace the shader with loads of what the main kernel
+ * stored for the vertex. The cursor is behind the calculation of its IDs. */
+static void
+load_captured_outputs(nir_builder *b, const nir_shader *gs,
+                      const struct lower_gs_state *state,
+                      struct lower_gs_rast_state *rs)
+{
+   nir_cf_list body;
+   nir_cf_extract(&body, b->cursor, nir_after_impl(b->impl));
+   nir_cf_delete(&body);
+   b->cursor = nir_after_impl(b->impl);
+
+   nir_def *unrolled =
+      nir_iadd(b, nir_imul(b, rs->instance_id, load_geometry_param(b, grid[0])),
+               rs->primitive_id);
+   nir_def *vertex = nir_iadd(
+      b, nir_imul_imm(b, unrolled, gs->info.gs.vertices_out), rs->output_id);
+
+   u_foreach_bit64(slot, state->captured_outputs) {
+      nir_variable *var = rs->outputs[slot].selected_var;
+      nir_def *value = nir_load_global_constant(
+         b, glsl_get_vector_elements(var->type), 32,
+         per_vertex_output_address(b, state->captured_outputs, vertex, slot),
+         .align_mul = 4);
+      nir_store_var(b, var, nir_u2uN(b, value, glsl_get_bit_size(var->type)),
+                    nir_component_mask(value->num_components));
+   }
+
+   nir_progress(true, b->impl, nir_metadata_none);
+}
+
+/*
  * For PerVertexKHR fragment inputs, store the per-vertex outputs of the vertex
  * this invocation shades in poly_geometry_params::per_vertex_buffer, and give
  * it, in POLY_VERTEX_INDEX_SLOT, the indices there of the vertices of the
@@ -788,20 +928,16 @@ write_per_vertex_outputs(nir_builder *b, const nir_shader *gs,
       b, nir_imul(b, rs->instance_id, load_geometry_param(b, grid[0])),
       rs->primitive_id);
    nir_def *first = nir_imul_imm(b, unrolled, vertices_out);
-   nir_def *buffer = load_geometry_param(b, per_vertex_buffer);
 
-   /* One raw word per component, as in the vertex output buffer. Vertices
-    * of the other streams share the output IDs and are not rasterized. */
+   /* Vertices of the other streams share the output IDs and are not
+    * rasterized. */
    nir_def *vertex = nir_iadd(b, first, rs->output_id);
    if (state->info->multistream)
       nir_push_if(b, nir_ieq(b, rs->stream, nir_load_rasterization_stream(b)));
    u_foreach_bit64(slot, outputs) {
       nir_def *value = nir_load_var(b, rs->outputs[slot].selected_var);
-      nir_def *el = nir_imm_int(b, util_bitcount64(outputs &
-                                                   BITFIELD64_MASK(slot)));
-      el = nir_iadd(b, nir_imul_imm(b, vertex, util_bitcount64(outputs)), el);
       nir_store_global(b, nir_u2u32(b, value),
-                       nir_iadd(b, buffer, nir_u2u64(b, nir_imul_imm(b, el, 16))),
+                       per_vertex_output_address(b, outputs, vertex, slot),
                        .align_mul = 4);
    }
    if (state->info->multistream)
@@ -870,7 +1006,7 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state,
 {
    /* Don't muck up the original shader */
    nir_shader *shader = nir_shader_clone(NULL, gs);
-   if (main_side_effects)
+   if (main_side_effects && !state->capture)
       strip_api_side_effects(shader, remove_dead, eliminate_local_ray_queries);
 
    /* Turn into a vertex shader run only for rasterization. It also writes
@@ -956,29 +1092,15 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state,
    nir_shader_intrinsics_pass(shader, collect_output_types, nir_metadata_all,
                               rs.outputs);
 
-   u_foreach_bit64(slot, shader->info.outputs_written) {
-      struct lower_output_to_var_slot *output = &rs.outputs[slot];
-      const char *slot_name =
-         gl_varying_slot_name_for_stage(slot, MESA_SHADER_GEOMETRY);
+   create_output_vars(shader, shader->info.outputs_written, rs.outputs);
 
-      if (output->type == nir_type_invalid) {
-         output->type = nir_type_float32;
-         output->nr_components = 4;
-      }
-      enum glsl_base_type type =
-         nir_get_glsl_base_type_for_nir_type(output->type);
-
-      output->output_var = nir_variable_create(
-         shader, nir_var_shader_temp, glsl_vector_type(type, output->nr_components),
-         ralloc_asprintf(shader, "%s-temp", slot_name));
-
-      output->selected_var = nir_variable_create(
-         shader, nir_var_shader_temp, glsl_vector_type(type, output->nr_components),
-         ralloc_asprintf(shader, "%s-selected", slot_name));
+   if (state->capture) {
+      assert(shader->info.outputs_written == state->captured_outputs);
+      load_captured_outputs(b, gs, state, &rs);
+   } else {
+      NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_to_gs_rast,
+               nir_metadata_control_flow, &rs);
    }
-
-   NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_to_gs_rast,
-            nir_metadata_control_flow, &rs);
 
    b->cursor = nir_after_impl(b->impl);
    if (gs->xfb_info) {
@@ -1764,6 +1886,20 @@ can_use_main_side_effects(const nir_shader *gs,
    return safe;
 }
 
+/*
+ * Whether the raster variant can load the outputs the main kernel stored.
+ * Transform feedback and PerVertexKHR inputs also need the strips of the
+ * vertices, which are not stored, and streams share their output vertex IDs.
+ * Native ray queries stay on replay as in can_use_main_side_effects().
+ */
+static bool
+can_capture_outputs(const nir_shader *gs, bool per_vertex)
+{
+   return has_api_side_effect(gs) && !shader_has_ray_query(gs) &&
+          !gs->xfb_info && !per_vertex &&
+          !(gs->info.gs.active_stream_mask & ~1);
+}
+
 bool
 poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
                                nir_shader **gs_copy, nir_shader **pre_gs,
@@ -1813,7 +1949,7 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_inputs,
             nir_metadata_control_flow, NULL);
 
-   bool main_side_effects = false;
+   bool main_side_effects = false, capture = false;
    switch (side_effects) {
    case POLY_GS_SIDE_EFFECTS_REPLAY:
       main_side_effects = false;
@@ -1824,6 +1960,13 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
    case POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT:
       main_side_effects = can_use_main_side_effects(
          gs, remove_dead, eliminate_local_ray_queries);
+
+      /* If the outputs depend on what a replay might read differently, let the
+       * raster variant load them from the main kernel instead: replaying the
+       * side effects there would repeat them for every output vertex.
+       */
+      capture = !main_side_effects && can_capture_outputs(gs, per_vertex);
+      main_side_effects |= capture;
       break;
    default:
       UNREACHABLE("invalid side effects mode");
@@ -1841,7 +1984,7 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
    /* If we know counts at compile-time we can simplify, so try to figure out
     * the counts statically.
     */
-   struct lower_gs_state gs_state = {.info = info};
+   struct lower_gs_state gs_state = {.info = info, .capture = capture};
 
    *info = (struct poly_gs_info){
       .mode = gs->info.gs.output_primitive,
@@ -1890,6 +2033,16 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
                                   util_bitcount64(info->per_vertex_outputs);
    }
 
+   if (capture) {
+      /* As in the raster variant, which drops the point size of the others */
+      gs_state.captured_outputs = gs->info.outputs_written;
+      if (gs->info.gs.output_primitive != MESA_PRIM_POINTS)
+         gs_state.captured_outputs &= ~VARYING_BIT_PSIZ;
+
+      info->per_vertex_stride_B = gs->info.gs.vertices_out * 16 *
+                                  util_bitcount64(gs_state.captured_outputs);
+   }
+
    *gs_copy = create_gs_rast_shader(gs, &gs_state, main_side_effects,
                                     remove_dead, eliminate_local_ray_queries);
 
@@ -1925,6 +2078,9 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
                   eliminate_local_ray_queries);
       } while (progress);
    }
+
+   if (capture)
+      NIR_PASS(_, gs, capture_gs_outputs, &gs_state);
 
    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_instr,
             nir_metadata_none, &gs_state);

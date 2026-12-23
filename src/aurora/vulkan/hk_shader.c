@@ -26601,7 +26601,7 @@ hk_twin_per_vertex_slots(enum agx_chip chip, const struct hk_api_shader *obj,
                    obj->variants[HK_TASK_VARIANT_SW].compiled
                 ? UINT64_MAX : 0;
    if (obj->vk.stage == MESA_SHADER_GEOMETRY)
-      return obj->variants[HK_GS_VARIANT_RAST].info.gs.per_vertex_stride_B
+      return obj->variants[HK_GS_VARIANT_RAST].info.gs.per_vertex_outputs
                 ? UINT64_MAX : 0;
    if ((obj->vk.stage == MESA_SHADER_VERTEX ||
         obj->vk.stage == MESA_SHADER_TESS_EVAL) &&
