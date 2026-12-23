@@ -306,7 +306,7 @@ check_pass(VkCommandPool pool, const struct test *t,
    /* What the clear needs: a tile without geometry has to be written if the
     * pass stores the attachment, or if a later stream loads it again. */
    const VkImageAspectFlags cleared = t->part ? 0 : t->cleared;
-   const bool drawn_clear = t->wide && samples > 1 &&
+   const bool drawn_clear = t->wide && (t->cleared & C) && samples > 1 &&
                             agx_chip_uncovered_tile_ms_defect(chip);
    const bool stores_clear =
       cleared & t->stored & ~(drawn_clear ? C : 0);
