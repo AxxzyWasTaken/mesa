@@ -1419,6 +1419,8 @@ hk_m5_native_build_config(VkDevice device,
       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+   /* agx3c_legacy_envelope.comp refuses infinite bounds. */
+   state->config.finite_instance_bounds = true;
    /* The upstream runtime always builds the internal topology; the former
     * single-leaf shortcut needed a runtime hook this base does not have. */
 }

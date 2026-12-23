@@ -511,6 +511,9 @@ check_m5_updateable_hploc_config(void)
       assert(m5_build_config_probe.updateable == cases[i].expect_updateable);
       assert(((m5_build_config_probe.build_flags &
                VK_BUILD_FLAG_ALWAYS_ACTIVE) != 0) == cases[i].expect_updateable);
+      /* The envelope refuses infinite bounds in builds and in updates. */
+      assert(m5_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
+             VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
       /* Top-level builds use packed 64-bit Morton keys up to
        * VK_PACKED64_MAX_LEAVES (65534) and fall back to 12-byte u64 keys
        * above that; updates and bottom-level builds keep 32-bit keys. */
@@ -774,6 +777,9 @@ check_agx3b_updateable_hploc_config(void)
                             &dev.accel_struct_args);
       assert(agx3b_build_config_probe.internal_type == cases[i].expect_type);
       assert(agx3b_build_config_probe.updateable == cases[i].expect_updateable);
+      /* The envelope refuses infinite bounds in builds and in updates. */
+      assert(agx3b_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
+             VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
       /* Top-level builds too large for the fused leaf and Morton pass sort by
        * 64-bit keys, with one Morton cell size for all axes. */
       const bool sorts_tlas =
