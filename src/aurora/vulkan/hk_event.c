@@ -542,6 +542,17 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    for (uint32_t i = 0; i < eventCount; ++i)
       hk_render_stores_barrier(cmd, &pDependencyInfos[i]);
 
+   /* The set asks for the host flush of a dependency that the wait repeats
+    * (hk_CmdSetEvent2()). An asymmetric set carries only the source stages, so
+    * its wait asks. */
+   if (hk_cdm_host_flush_needed(dev)) {
+      for (uint32_t i = 0; i < eventCount; ++i) {
+         if (pDependencyInfos[i].dependencyFlags &
+             VK_DEPENDENCY_ASYMMETRIC_EVENT_BIT_KHR)
+            hk_sync_defer_host_flush(cmd, &pDependencyInfos[i]);
+      }
+   }
+
    for (uint32_t i = 0; i < eventCount; ++i) {
       VK_FROM_HANDLE(hk_event, event, pEvents[i]);
       assert(pDependencyInfos[i].sType == VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
@@ -646,6 +657,33 @@ hk_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
                  const VkImageMemoryBarrier *pImageMemoryBarriers)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   /* vkCmdSetEvent carries only the source stages, and in a render pass the
+    * pipeline barrier of the common code asks for no host flush
+    * (hk_CmdPipelineBarrier2()). All barriers share the stage masks, so one
+    * with every destination access stands for them. */
+   if (cmd->sync.in_pass &&
+       hk_cdm_host_flush_needed(hk_cmd_buffer_device(cmd))) {
+      VkMemoryBarrier2 barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = srcStageMask,
+         .dstStageMask = dstStageMask,
+      };
+      for (uint32_t i = 0; i < memoryBarrierCount; ++i)
+         barrier.dstAccessMask |= pMemoryBarriers[i].dstAccessMask;
+      for (uint32_t i = 0; i < bufferMemoryBarrierCount; ++i)
+         barrier.dstAccessMask |= pBufferMemoryBarriers[i].dstAccessMask;
+      for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i)
+         barrier.dstAccessMask |= pImageMemoryBarriers[i].dstAccessMask;
+
+      const VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &barrier,
+      };
+      hk_sync_defer_host_flush(cmd, &info);
+   }
+
    hk_copy_pending_drain(cmd);
 
    cmd->state.brl_legacy_event_wait = true;

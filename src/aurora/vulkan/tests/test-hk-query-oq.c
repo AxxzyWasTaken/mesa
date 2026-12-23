@@ -36,6 +36,7 @@ static struct {
    unsigned writes;
 } dispatched[MAX_DISPATCH];
 static unsigned ndispatched;
+static unsigned memory_flushes;
 static unsigned cs_allocs;
 static bool rotate_on_fill;
 static unsigned rotate_on_queue_write_call;
@@ -410,8 +411,9 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs, size_t space
 {
    (void)cmd;
    (void)cs;
-   (void)space;
-   abort();
+   /* Only for the flush of an event write. */
+   if (space != AGX3_CDM_BARRIER_SIZE)
+      abort();
 }
 
 bool
@@ -462,6 +464,7 @@ hk_cdm_visibility_flush(struct hk_device *dev, struct hk_cs *cs, bool memory)
    (void)cs;
    if (!memory)
       abort();
+   memory_flushes++;
 }
 
 void
@@ -488,6 +491,7 @@ new_cmd(void)
    list_inithead(&c->control_streams);
    util_dynarray_init(&c->sync_pass_records, NULL);
    ndispatched = 0;
+   memory_flushes = 0;
    cs_allocs = 0;
    rotate_on_fill = false;
    rotate_on_queue_write_call = 0;
@@ -2786,6 +2790,282 @@ test_undo_merge_rendering_restores_sync(void)
         cmd->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].cut == NULL);
 }
 
+/* A dispatch in the open compute stream. */
+static struct hk_cmd_buffer *
+new_dispatch_cmd(void)
+{
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *cs = add(cmd, true);
+   cs->stats.cmds = 1;
+   cmd->current_cs.cs = cs;
+   return cmd;
+}
+
+static void
+begin_pass(struct hk_cmd_buffer *cmd, bool in_pass)
+{
+   if (in_pass) {
+      hk_cmd_buffer_end_compute(cmd);
+      hk_sync_begin_rendering(cmd, false);
+   }
+}
+
+static void
+end_pass(struct hk_cmd_buffer *cmd, bool in_pass)
+{
+   if (in_pass) {
+      hk_cmd_buffer_end_graphics_ex(cmd, true);
+      hk_sync_end_rendering(cmd, false);
+   }
+}
+
+/* The host flushes asked for since new_cmd(): recorded before an event write,
+ * and the kinds left for the end of the submission. */
+static void
+check_host_flush(const struct hk_cmd_buffer *cmd, bool in_pass,
+                 const char *what, unsigned recorded, uint16_t deferred_kinds)
+{
+   char name[192];
+   snprintf(name, sizeof(name), "%s, %s a pass: %s",
+            agx_chip_info(test_chip)->name, in_pass ? "in" : "outside", what);
+   T(name, memory_flushes == recorded &&
+              cmd->sync.host_flush_kinds == deferred_kinds);
+}
+
+/* A wait with HOST in its second scope needs one host flush, on the chips that
+ * have one (hk_cdm_host_flush_needed()). The set asks for it if it has the
+ * same dependency, else the wait. */
+static void
+test_wait_events_host_flush(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      bool flush;
+   } chips[] = {
+      {AGX_CHIP_G13G, false}, {AGX_CHIP_G14G, false}, {AGX_CHIP_G15S, false},
+      {AGX_CHIP_G16G, false}, {AGX_CHIP_G17P, true},  {AGX_CHIP_G17G, true},
+      {AGX_CHIP_G17S, true},  {AGX_CHIP_G17C, true},  {AGX_CHIP_G17D, true},
+      {AGX_CHIP_G18G, true},
+   };
+   const VkMemoryBarrier2 compute_only = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+   };
+   const VkMemoryBarrier2 copy_only = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+   };
+   const VkMemoryBarrier2 compute_to_host = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkMemoryBarrier2 copy_to_host = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkMemoryBarrier2 compute_to_fragment = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkBufferMemoryBarrier2 buffer_to_host = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+      .size = VK_WHOLE_SIZE,
+   };
+   const VkMemoryRangeBarrierKHR range_to_host = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_RANGE_BARRIER_KHR,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkMemoryRangeBarriersInfoKHR ranges = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_RANGE_BARRIERS_INFO_KHR,
+      .memoryRangeBarrierCount = 1,
+      .pMemoryRangeBarriers = &range_to_host,
+   };
+
+#define MEM_DEP(barrier, flags)                                                \
+   {                                                                           \
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .dependencyFlags = (flags),  \
+      .memoryBarrierCount = 1, .pMemoryBarriers = &(barrier),                  \
+   }
+   const VkDependencyFlags asymmetric = VK_DEPENDENCY_ASYMMETRIC_EVENT_BIT_KHR;
+   const VkDependencyInfo set_compute = MEM_DEP(compute_only, asymmetric);
+   const VkDependencyInfo set_copy = MEM_DEP(copy_only, asymmetric);
+   const VkDependencyInfo wait_fragment =
+      MEM_DEP(compute_to_fragment, asymmetric);
+   const VkDependencyInfo wait_copy = MEM_DEP(copy_to_host, asymmetric);
+   const VkDependencyInfo both = MEM_DEP(compute_to_host, 0);
+#undef MEM_DEP
+   const struct {
+      const char *name;
+      VkDependencyInfo info;
+   } asymmetric_waits[] = {
+      {"asymmetric wait with a memory barrier asks for the flush",
+       {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .dependencyFlags = asymmetric,
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &compute_to_host}},
+      {"asymmetric wait with a buffer barrier asks for the flush",
+       {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .dependencyFlags = asymmetric,
+        .bufferMemoryBarrierCount = 1,
+        .pBufferMemoryBarriers = &buffer_to_host}},
+      {"asymmetric wait with a range barrier asks for the flush",
+       {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .pNext = &ranges,
+        .dependencyFlags = asymmetric}},
+   };
+
+   uint64_t status[2] = {0};
+   struct agx_va va = {.addr = 0xc8000};
+   struct agx_bo bo = {.va = &va};
+   struct hk_event e0 = test_event(&status[0], &bo, 0, 0);
+   struct hk_event e1 = test_event(&status[1], &bo, 0, sizeof(uint64_t));
+   const VkEvent events[2] = {hk_event_to_handle(&e0), hk_event_to_handle(&e1)};
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips) * 2; ++c) {
+      const bool in_pass = c & 1;
+      test_chip = chips[c / 2].chip;
+      const unsigned one = chips[c / 2].flush ? 1 : 0;
+      const uint16_t compute = one ? HK_SYNC_COMPUTE : 0;
+      const uint16_t copy = one ? HK_SYNC_XFER : 0;
+
+      /* vkCmdSetEvent2 and vkCmdWaitEvents2, asymmetric. */
+      for (unsigned i = 0; i < ARRAY_SIZE(asymmetric_waits); ++i) {
+         struct hk_cmd_buffer *cmd = new_dispatch_cmd();
+         VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+         hk_CmdSetEvent2(cb, events[0], &set_compute);
+         check_host_flush(cmd, in_pass, "asymmetric set asks for no flush", 0,
+                          0);
+         begin_pass(cmd, in_pass);
+         hk_CmdWaitEvents2(cb, 1, events, &asymmetric_waits[i].info);
+         end_pass(cmd, in_pass);
+         check_host_flush(cmd, in_pass, asymmetric_waits[i].name, 0, compute);
+
+         /* The host may see the next event before the submission ends. */
+         hk_CmdSetEvent2(cb, events[1], &set_compute);
+         check_host_flush(cmd, in_pass,
+                          "the next event write takes the flush of the wait",
+                          one, 0);
+      }
+
+      {
+         struct hk_cmd_buffer *cmd = new_dispatch_cmd();
+         VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+         hk_CmdSetEvent2(cb, events[0], &set_compute);
+         begin_pass(cmd, in_pass);
+         hk_CmdWaitEvents2(cb, 1, events, &wait_fragment);
+         end_pass(cmd, in_pass);
+         check_host_flush(cmd, in_pass,
+                          "asymmetric wait without HOST asks for no flush", 0,
+                          0);
+      }
+
+      /* The same dependency in both. */
+      {
+         struct hk_cmd_buffer *cmd = new_dispatch_cmd();
+         VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+         hk_CmdSetEvent2(cb, events[0], &both);
+         check_host_flush(cmd, in_pass, "symmetric set records the flush", one,
+                          0);
+         begin_pass(cmd, in_pass);
+         hk_CmdWaitEvents2(cb, 1, events, &both);
+         end_pass(cmd, in_pass);
+         check_host_flush(cmd, in_pass, "symmetric wait adds no second flush",
+                          one, 0);
+      }
+
+      /* One wait for a symmetric and an asymmetric event. */
+      {
+         struct hk_cmd_buffer *cmd = new_dispatch_cmd();
+         VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+         const VkDependencyInfo waits[2] = {both, wait_copy};
+         hk_CmdSetEvent2(cb, events[0], &both);
+         hk_CmdSetEvent2(cb, events[1], &set_copy);
+         begin_pass(cmd, in_pass);
+         hk_CmdWaitEvents2(cb, 2, events, waits);
+         end_pass(cmd, in_pass);
+         check_host_flush(cmd, in_pass,
+                          "a mixed wait asks only for the asymmetric event",
+                          one, copy);
+      }
+
+      /* vkCmdSetEvent and vkCmdWaitEvents. Outside a pass, the pipeline
+       * barrier of the common code asks for the flush, which
+       * vk_common_CmdWaitEvents() above leaves out. */
+      const VkMemoryBarrier mem_read = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+      };
+      const VkMemoryBarrier mem_host = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+      };
+      const VkBufferMemoryBarrier buf_host = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+         .size = VK_WHOLE_SIZE,
+      };
+      const VkImageMemoryBarrier img_host = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+      };
+      const VkPipelineStageFlags host = VK_PIPELINE_STAGE_HOST_BIT;
+      const VkPipelineStageFlags fragment =
+         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+      const struct {
+         const char *name;
+         VkPipelineStageFlags dst;
+         const VkMemoryBarrier *mem;
+         const VkBufferMemoryBarrier *buf;
+         const VkImageMemoryBarrier *img;
+         bool host_access;
+      } legacy[] = {
+         {"vkCmdWaitEvents, memory barrier", host, &mem_host, NULL, NULL, true},
+         {"vkCmdWaitEvents, buffer barrier", host, NULL, &buf_host, NULL, true},
+         {"vkCmdWaitEvents, image barrier", host, NULL, NULL, &img_host, true},
+         {"vkCmdWaitEvents, HOST in one of two barriers", host | fragment,
+          &mem_read, &buf_host, NULL, true},
+         {"vkCmdWaitEvents without HOST", fragment, &mem_read, NULL, NULL,
+          false},
+         {"vkCmdWaitEvents, HOST without an access", host, NULL, NULL, NULL,
+          false},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(legacy); ++i) {
+         struct hk_cmd_buffer *cmd = new_dispatch_cmd();
+         VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+         set_event(cmd, &e0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+         begin_pass(cmd, in_pass);
+         hk_CmdWaitEvents(cb, 1, events, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          legacy[i].dst, legacy[i].mem ? 1 : 0, legacy[i].mem,
+                          legacy[i].buf ? 1 : 0, legacy[i].buf,
+                          legacy[i].img ? 1 : 0, legacy[i].img);
+         end_pass(cmd, in_pass);
+         check_host_flush(cmd, in_pass, legacy[i].name, 0,
+                          in_pass && legacy[i].host_access ? compute : 0);
+      }
+   }
+   test_chip = AGX_CHIP_G17P;
+}
+
 int
 main(void)
 {
@@ -2821,6 +3101,7 @@ main(void)
    test_wait_events_in_renderpass();
    test_inline_kept_across_pass_merge_barrier();
    test_undo_merge_rendering_restores_sync();
+   test_wait_events_host_flush();
    ralloc_free(test_context);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
