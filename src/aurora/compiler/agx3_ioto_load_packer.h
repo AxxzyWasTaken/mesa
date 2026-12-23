@@ -60,10 +60,6 @@ bool agx3_ioto_pack_cprog_copy(
 bool agx3_ioto_load_packer_init(struct agx3_ioto_load_packer *packer,
                                 enum agx_chip chip);
 
-/* True only for the exact direct-load register subset implemented here.  This
- * is not the broad production-readiness gate for arbitrary resources. */
-bool agx3_ioto_load_absolute_packer_ready(enum agx_chip chip);
-
 void agx3_ioto_load_packer_ops(struct agx3_ioto_load_packer *packer,
                                struct agx_ioto_load_emit_ops *ops);
 

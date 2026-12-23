@@ -1253,15 +1253,6 @@ unconstrained:
    return rctx->ssa_to_reg[dest.value];
 }
 
-static int
-sort_by_size(const void *a_, const void *b_, void *sizes_)
-{
-   const enum agx_size *sizes = sizes_;
-   const unsigned *a = a_, *b = b_;
-
-   return sizes[*b] - sizes[*a];
-}
-
 /*
  * When shuffling registers to assign a phi destination, we can't simply insert
  * the required moves before the phi, since phis happen in parallel along the
