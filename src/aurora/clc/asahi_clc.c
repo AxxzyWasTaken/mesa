@@ -509,6 +509,8 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_setup_indirect_dispatch") ||
           !strcmp(func->name, "libagx_copy_timestamps") ||
           !strcmp(func->name, "libagx_increment_statistic") ||
+          /* One global atomic add, as libagx_write_u32s has a global maximum. */
+          !strcmp(func->name, "libagx_count_event_reset") ||
           /* One invocation of uniform loads, global loads and stores. */
           !strcmp(func->name, "libagx_merge_occlusion") ||
           /* Software tessellation */
