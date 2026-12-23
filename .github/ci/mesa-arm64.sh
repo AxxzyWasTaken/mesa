@@ -33,6 +33,16 @@ meson compile -C build
 # several of them time out together and pass on re-run, so give them 3x.
 meson test -C build --suite asahi --suite poly --suite gallivm --num-processes "$(nproc)" \
   --timeout-multiplier 3 --print-errorlogs
+
+# Test Lavapipe in a build of its own, as the runtime package is made from the
+# one above.
+meson setup build-lavapipe \
+  -Dgallium-drivers= -Dvulkan-drivers=swrast -Dplatforms= \
+  -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+  -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dbuild-tests=true
+meson test -C build-lavapipe --suite lavapipe \
+  --timeout-multiplier 3 --print-errorlogs
+
 ccache --show-stats
 # Hits refresh an object's timestamp, so this keeps what the current tree uses
 # and drops the rest. Otherwise the saved cache grows to its 5 GiB limit, and two
