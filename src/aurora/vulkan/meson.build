@@ -3162,6 +3162,33 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_leftover_vertices_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
+    'tese_capture' : ['-S', 'tese', '-DTESE=1', '-DCAPTURE=1'],
+    'geom' : ['-S', 'geom', '-DGEOM=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_leftover_vertices_spv += custom_target(
+      'hk_vulkan_leftover_vertices_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_leftover_vertices.glsl',
+      output : 'hk_vulkan_leftover_vertices_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_leftover_vertices = executable(
+    'hk-vulkan-leftover-vertices',
+    files('tests/hk_vulkan_leftover_vertices.c'),
+    hk_vulkan_leftover_vertices_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_m5_empty_eot_spv = []
   foreach name, args : {
     'vert_layer' : ['-S', 'vert', '-DVERT_LAYER=1'],
