@@ -821,7 +821,7 @@ test_multisample_exports(enum agx_chip chip, const char *chip_name)
                   const struct draw d = {
                      .name = name,
                      .samples = samples,
-                     .written = BITFIELD_MASK(count) & ~(kind == PARTIAL),
+                     .written = BITFIELD_MASK(count) & ~(kind == PARTIAL ? 1u : 0u),
                      .blend = kind == BLEND,
                      .write_z = zs & 1,
                      .write_s = zs & 2,
