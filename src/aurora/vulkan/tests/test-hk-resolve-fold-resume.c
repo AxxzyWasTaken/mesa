@@ -650,6 +650,7 @@ test_begin_rendering_footprints(void)
          formats, ARRAY_SIZE(formats), src.vk.samples, layers > 1,
          AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
       render->cr.layers = layers;
+      render->cr.whole_attachments = !info.viewMask;
       render->flags = info.flags;
       struct hk_g17p_bg_eot_cache_entry *cached =
          hk_g17p_bg_eot_cache_get(&f.cmd, &info, i != 0);
@@ -779,6 +780,7 @@ seed_empty_bg_eot_cache(struct test_fixture *f, const VkRenderingInfo *info)
    struct hk_rendering_state *render = &f->cmd.state.gfx.render;
    render->tilebuffer = empty_tilebuffer_for_chip(f->dev.dev.chip);
    render->cr.layers = 1;
+   render->cr.whole_attachments = true;
    render->flags = info->flags;
    struct hk_g17p_bg_eot_cache_entry *cached =
       hk_g17p_bg_eot_cache_get(&f->cmd, info, false);
