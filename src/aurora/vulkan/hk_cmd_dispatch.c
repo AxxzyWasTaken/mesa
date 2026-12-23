@@ -5042,7 +5042,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * native indirect helper does from the group counts of a kernel the
           * GPU selected (INDIRECT_GLOBAL, hk_trace_rays_select_and_dispatch()).
           * Admit only RT's 32x1x1 profile and the validated Gen1 resident
-          * window under an explicit diagnostic. */
+          * window. */
          valid = (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL ||
                   grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL) &&
             local_size.x == 32 && local_size.y == 1 && local_size.z == 1 &&

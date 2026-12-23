@@ -624,11 +624,10 @@ hk_get_device_features(
       .bufferDeviceAddressCaptureReplay = true,
 
       /* VK_KHR_acceleration_structure / VK_KHR_ray_query, gated with the
-       * extensions above.  Host-side builds stay off: they are unimplemented
-       * and a conformant application therefore never reaches them. */
+       * extensions above. */
       .accelerationStructure = supported_extensions->KHR_acceleration_structure,
-      /* Capture/replay exists for native GEN1 and M5 structures; host builds
-       * remain GEN1-only, and the software format (M1-M4) has neither. */
+      /* Capture/replay and host commands exist for native GEN1 and M5
+       * structures. The software format has neither. */
       .accelerationStructureCaptureReplay =
          (hk_gen1_as_enabled(dev) ||
           hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) &&
