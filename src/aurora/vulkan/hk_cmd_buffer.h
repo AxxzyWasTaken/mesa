@@ -2962,6 +2962,10 @@ struct hk_fs2cs_reads {
    uint8_t count;
 };
 
+/* A whole render pass with at most this many primitives (g17p_primitive_bound
+ * of its stream) is taken not to overflow the tiler heap. */
+#define HK_G17P_NO_OVERFLOW_PRIMITIVES 256
+
 struct hk_cs {
    struct list_head node;
 
@@ -3445,7 +3449,9 @@ struct hk_cs {
    /* An upper bound of the primitives every draw recorded into this G17P
     * render stream submits (hk_draw_primitive_bound()), saturating at
     * UINT64_MAX, which also stands for "not bounded when recorded". Secondary
-    * command buffers replay into the primary's stream and add to it there. */
+    * command buffers replay into the primary's stream and add to it there.
+    * Cached draws stop adding to it once it is above
+    * HK_G17P_NO_OVERFLOW_PRIMITIVES: compare it with no larger number. */
    uint64_t g17p_primitive_bound;
 
    /* This stream begins (vkCmdBeginRendering without RESUMING) and ends

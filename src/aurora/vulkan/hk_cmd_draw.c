@@ -29078,13 +29078,14 @@ fail_ppp_rollback:
 #define HK_AGX3_FAST_DRAW_INDEXED_MAX_B 48
 
 /* Shared by the single and the multi-draw emitters. Always inlined: a second
- * caller must not cost vkCmdDraw() a function call per draw. */
+ * caller must not cost vkCmdDraw() a function call per draw. Counts until the
+ * bound is above every number that it is compared with. */
 static ALWAYS_INLINE void
 hk_agx3_fast_direct_draw_note_primitives(struct hk_cmd_buffer *cmd,
                                          struct hk_cs *cs, uint32_t count0,
                                          uint32_t count1)
 {
-   if (unlikely(cs->g17p_primitive_bound <= 4)) {
+   if (unlikely(cs->g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES)) {
       struct agx_draw tmp = {.b = agx_3d(count0, count1, 1)};
       const uint64_t bound = hk_draw_primitive_bound(cmd, &tmp);
       cs->g17p_primitive_bound =
