@@ -2963,6 +2963,38 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_vertex_output16_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'vert_capture' : ['-S', 'vert', '-DVERT=1', '-DCAPTURE=1'],
+    'vert_integer' : ['-S', 'vert', '-DVERT=1', '-DINTEGER=1'],
+    'vert_integer_capture' : ['-S', 'vert', '-DVERT=1', '-DINTEGER=1',
+                              '-DCAPTURE=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
+    'geom' : ['-S', 'geom', '-DGEOM=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+    'frag_per_vertex' : ['-S', 'frag', '-DFRAG=1', '-DPER_VERTEX=1'],
+    'frag_integer' : ['-S', 'frag', '-DFRAG=1', '-DINTEGER=1'],
+  }
+    hk_vulkan_vertex_output16_spv += custom_target(
+      'hk_vulkan_vertex_output16_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_vertex_output16.glsl',
+      output : 'hk_vulkan_vertex_output16_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_vertex_output16 = executable(
+    'hk-vulkan-vertex-output16',
+    files('tests/hk_vulkan_vertex_output16.c'),
+    hk_vulkan_vertex_output16_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_ray_query_twins = executable(
     'hk-vulkan-ray-query-twins',
     files('tests/hk_vulkan_ray_query_twins.c'),
