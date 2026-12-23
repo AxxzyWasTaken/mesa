@@ -7609,14 +7609,16 @@ test_g17p_layered_eot_block_store(void)
       uint8_t words;
       bool i32;
       bool multisample;
+      uint32_t offset_B;
       uint8_t selector;
    } cases[] = {
-      {PIPE_FORMAT_R8_UNORM, 0, false, false, 0x75},
-      {PIPE_FORMAT_R8_UNORM, 0, false, true, 0x70},
-      {PIPE_FORMAT_R8_UINT, 1, false, false, 0x55},
-      {PIPE_FORMAT_R16_FLOAT, 2, false, false, 0x15},
-      {PIPE_FORMAT_R16_UNORM, 1, false, true, 0x90},
-      {PIPE_FORMAT_R32_UINT, 1, true, false, 0x35},
+      {PIPE_FORMAT_R8_UNORM, 0, false, false, 0, 0x75},
+      {PIPE_FORMAT_R8_UNORM, 0, false, false, 4, 0x75},
+      {PIPE_FORMAT_R8_UNORM, 0, false, true, 8, 0x70},
+      {PIPE_FORMAT_R8_UINT, 1, false, false, 16, 0x55},
+      {PIPE_FORMAT_R16_FLOAT, 2, false, false, 32, 0x15},
+      {PIPE_FORMAT_R16_UNORM, 1, false, true, 64, 0x90},
+      {PIPE_FORMAT_R32_UINT, 1, true, false, 112, 0x35},
    };
    static const uint8_t expected[] = {
       0x1c,0x9c,0x10,0x06,0x34,0xa8,0x10,0x06,
@@ -7640,7 +7642,7 @@ test_g17p_layered_eot_block_store(void)
          nir_vec3(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
                   nir_u2u32(&b, nir_load_layer_id(&b)));
       nir_image_store_block_agx(
-         &b, nir_imm_intN_t(&b, 0, 16), nir_imm_int(&b, 0), coords,
+         &b, nir_imm_intN_t(&b, 0, 16), nir_imm_int(&b, cases[i].offset_B), coords,
          .format = cases[i].physical, .image_dim = GLSL_SAMPLER_DIM_2D,
          .image_array = true, .explicit_coord = true);
       agx_preprocess_nir(b.shader);
@@ -7679,6 +7681,35 @@ test_g17p_layered_eot_block_store(void)
       }
       ok &= case_ok;
 
+      if (compiled)
+         free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative control: a tile offset at or beyond AGX_G17P_MAX_BYTES_PER_SAMPLE
+    * must be rejected rather than silently emitting the single-target builtin. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "G17P layered RT0 EOT OOB");
+      nir_def *xy =
+         nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2);
+      nir_def *coords =
+         nir_vec3(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
+                  nir_u2u32(&b, nir_load_layer_id(&b)));
+      nir_image_store_block_agx(
+         &b, nir_imm_intN_t(&b, 0, 16),
+         nir_imm_int(&b, AGX_G17P_MAX_BYTES_PER_SAMPLE), coords,
+         .format = PIPE_FORMAT_R8_UNORM, .image_dim = GLSL_SAMPLER_DIM_2D,
+         .image_array = true, .explicit_coord = true);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {
+         .dev.encoding = AGX_ISA_ENCODING_AGX3B,
+         .no_preamble = true,
+      };
+      struct agx_shader_part part = {0};
+      const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+      ok &= !compiled;
       if (compiled)
          free(part.binary);
       ralloc_free(b.shader);

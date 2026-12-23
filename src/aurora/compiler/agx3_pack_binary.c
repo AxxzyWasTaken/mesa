@@ -10700,8 +10700,10 @@ agx3_g17p_layered_eot_kind(const agx_context *ctx, enum agx_isa_encoding enc)
          break;
       }
       case 3:
+         /* The imageblock offset reaches the layered builtin through its
+          * offset uniform (U4), just like the 2D RT0 builtin. */
          if (I->op != AGX_OPCODE_MOV_IMM || I->nr_dests != 1 ||
-             I->nr_srcs != 0 || I->imm != 0 ||
+             I->nr_srcs != 0 || I->imm >= AGX_G17P_MAX_BYTES_PER_SAMPLE ||
              I->dest[0].type != AGX_INDEX_REGISTER ||
              I->dest[0].size != AGX_SIZE_32 || I->dest[0].memory ||
              agx_channels(I->dest[0]) != 1 || I->dest[0].value != 6)
