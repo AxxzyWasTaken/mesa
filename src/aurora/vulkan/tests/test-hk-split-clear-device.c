@@ -58,6 +58,9 @@ static const struct test {
    bool part;
    /* Depth and stencil that no draw tests or writes. */
    VkImageAspectFlags untouched;
+   /* Load and store operation NONE: no draw writes it, and what is in memory
+    * has to stay. */
+   VkImageAspectFlags kept;
    /* RGBA32F: at 4x some chips clear it with a draw if the pass stores it. */
    bool wide;
    /* Follows a pass that only has the depth image. From G15 on the driver
@@ -88,6 +91,7 @@ static const struct test {
    {"wide color stored, depth not", C | ZS, C | ZS, C, .wide = true},
    {"wide color stored, depth loaded", C | Z, C, C | Z, .wide = true},
    {"wide color loaded, nothing stored", C | Z, Z, 0, .wide = true},
+   {"wide color kept, nothing stored", C | Z, Z, 0, .wide = true, .kept = C},
    {"color not stored, second pass", C | Z, C, Z, .follows = true},
    {"color stored, second pass", C | Z, C, C | Z, .follows = true},
    {"depth not stored, marker", C | Z, Z, C, .marker = true},
@@ -190,8 +194,10 @@ attachment(const struct test *t, VkImageView view, VkImageAspectFlags aspect)
       .imageView = view,
       .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
       .loadOp = t->cleared & aspect ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                : t->kept & aspect  ? VK_ATTACHMENT_LOAD_OP_NONE
                                     : VK_ATTACHMENT_LOAD_OP_LOAD,
       .storeOp = t->stored & aspect ? VK_ATTACHMENT_STORE_OP_STORE
+                 : t->kept & aspect ? VK_ATTACHMENT_STORE_OP_NONE
                                     : VK_ATTACHMENT_STORE_OP_DONT_CARE,
    };
 }
@@ -206,7 +212,7 @@ draw(struct hk_cmd_buffer *cmd, const struct test *t)
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    render->g17p_zls_touched |= t->attached & ZS & ~t->untouched;
    render->g17p_zls_written |= t->attached & ZS & ~t->untouched;
-   render->color_written = !!(t->attached & C);
+   render->color_written = !!(t->attached & C & ~t->kept);
    return cs;
 }
 
