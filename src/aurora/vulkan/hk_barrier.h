@@ -106,13 +106,30 @@ hk_input_attachment_known_reads(uint8_t read_mask, uint8_t mapped)
  * rather than VK_EXT_attachment_feedback_loop_layout.
  *
  * active: the pass has this aspect and its layout lets draws write it (a
- * read-only aspect cannot be in the loop). The others are those of
- * hk_input_attachment_may_read(). */
+ * read-only aspect cannot be in the loop).
+ * mapped: whether the aspect is mapped as an input attachment at all (stays
+ * true if any mapped index is >= 8 or unindexed).
+ * zs_ia_mask: bit i set for every input-attachment index i < 8 that aliases
+ * this depth/stencil aspect.
+ * read_mask: as in hk_input_attachment_may_read() (0 when unknown). */
+static inline bool
+hk_local_read_zs_aspect_read_mask(bool active, bool mapped, uint8_t zs_ia_mask,
+                                  uint8_t read_mask)
+{
+   if (!active || !mapped)
+      return false;
+   if (!read_mask)
+      return true;
+   return (read_mask & zs_ia_mask) != 0;
+}
+
 static inline bool
 hk_local_read_zs_aspect_read(bool active, bool mapped, unsigned index,
                              uint8_t read_mask)
 {
-   return active && hk_input_attachment_may_read(mapped, index, read_mask);
+   const uint8_t zs_ia_mask = index < 8 * sizeof(read_mask) ? (1u << index) : 0;
+   return hk_local_read_zs_aspect_read_mask(active, mapped, zs_ia_mask,
+                                            read_mask);
 }
 
 

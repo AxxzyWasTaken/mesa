@@ -3204,6 +3204,30 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_gpl_dup_zs_input_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag_depth' : ['-S', 'frag', '-DFRAG_DEPTH=1'],
+    'frag_stencil' : ['-S', 'frag', '-DFRAG_STENCIL=1'],
+  }
+    hk_vulkan_gpl_dup_zs_input_spv += custom_target(
+      'hk_vulkan_gpl_dup_zs_input_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_gpl_dup_zs_input.glsl',
+      output : 'hk_vulkan_gpl_dup_zs_input_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_gpl_dup_zs_input = executable(
+    'hk-vulkan-gpl-dup-zs-input',
+    files('tests/hk_vulkan_gpl_dup_zs_input.c'),
+    hk_vulkan_gpl_dup_zs_input_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_ray_query_twins = executable(
     'hk-vulkan-ray-query-twins',
     files('tests/hk_vulkan_ray_query_twins.c'),

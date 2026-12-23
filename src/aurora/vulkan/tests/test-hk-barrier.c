@@ -740,6 +740,33 @@ test_local_read_zs_loop(void)
          hk_local_read_zs_aspect_read(true, false, 3, 0), 0);
    check("zs loop: aspect not in the pass",
          hk_local_read_zs_aspect_read(false, true, 3, 0xf), 0);
+
+   /* Duplicate subpass input attachments: depth/stencil listed at 0 and 1
+    * (mask 0x3) must still trigger when the shader reads index 0, while a
+    * shader reading only an unrelated earlier-subpass input (index 0 when
+    * depth is at 1 and 2, mask 0x6) keeps early depth/stencil. */
+   check("zs loop mask: duplicate indices 0 and 1, shader reads 0",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x3, 0x1), 1);
+   check("zs loop mask: duplicate indices 0 and 1, shader reads 1",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x3, 0x2), 1);
+   check("zs loop mask: depth at 1 and 2, shader reads unrelated input 0",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x6, 0x1), 0);
+   /* Depth listed at 0 and 8 (ial->depth_att == 8, mapped == true, mask 0x1):
+    * reading 0 or unknown reads must trigger; reading unrelated 2 must not. */
+   check("zs loop mask: duplicate at 0 and >=8, shader reads 0",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x1, 0x1), 1);
+   check("zs loop mask: duplicate at 0 and >=8, unknown reads",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x1, 0), 1);
+   check("zs loop mask: duplicate at 0 and >=8, shader reads unrelated 2",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x1, 0x4), 0);
+   /* Separate depth/stencil input aspects (e.g. input 0 depth-only, input 1
+    * stencil-only): writable stencil does not trigger on a depth-only read. */
+   check("zs loop mask: stencil at 1 only, shader reads depth-only input 0",
+         hk_local_read_zs_aspect_read_mask(true, true, 0x2, 0x1), 0);
+   check("zs loop mask: mapped false or inactive never triggers",
+         hk_local_read_zs_aspect_read_mask(true, false, 0x3, 0x1), 0);
+   check("zs loop mask: inactive aspect never triggers",
+         hk_local_read_zs_aspect_read_mask(false, true, 0x3, 0x1), 0);
 }
 
 

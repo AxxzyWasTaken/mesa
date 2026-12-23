@@ -13199,14 +13199,51 @@ hk_fs_reads_zs_attachment(const struct hk_cmd_buffer *cmd,
 
    const struct vk_input_attachment_location_state *ial =
       &cmd->vk.dynamic_graphics_state.ial;
-   return hk_local_read_zs_aspect_read(
-             depth_written,
-             ial->depth_att != MESA_VK_ATTACHMENT_UNUSED, ial->depth_att,
-             main->local_read.ia_mask) ||
-          hk_local_read_zs_aspect_read(
-             stencil_written,
-             ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED, ial->stencil_att,
-             main->local_read.ia_mask);
+   const bool depth_mapped = ial->depth_att != MESA_VK_ATTACHMENT_UNUSED;
+   const bool stencil_mapped = ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED;
+   if ((!depth_written || !depth_mapped) &&
+       (!stencil_written || !stencil_mapped))
+      return false;
+
+   /* A render pass subpass may list its depth/stencil attachment at multiple
+    * input attachment indices, whereas vk_render_pass records only the last
+    * index in ial->depth_att / ial->stencil_att. Collect every input index
+    * aliasing each aspect so a pipeline-library shader reading an earlier
+    * index still selects the late-Z/S feedback-loop twin without forcing late
+    * depth/stencil for shaders that only read unrelated input attachments. */
+   const uint8_t read_mask = main->local_read.ia_mask;
+   uint8_t depth_ia_mask =
+      ial->depth_att < 8 * sizeof(read_mask) ? BITFIELD_BIT(ial->depth_att) : 0;
+   uint8_t stencil_ia_mask =
+      ial->stencil_att < 8 * sizeof(read_mask) ? BITFIELD_BIT(ial->stencil_att)
+                                               : 0;
+   if (cmd->vk.render_pass && !cmd->in_meta && read_mask) {
+      const struct vk_subpass *subpass =
+         &cmd->vk.render_pass->subpasses[cmd->vk.subpass_idx];
+      if (subpass->depth_stencil_attachment &&
+          subpass->depth_stencil_attachment->attachment !=
+             VK_ATTACHMENT_UNUSED) {
+         const uint32_t ds_att = subpass->depth_stencil_attachment->attachment;
+         const uint32_t limit = MIN2(subpass->input_count, 8u);
+         depth_ia_mask = 0;
+         stencil_ia_mask = 0;
+         for (uint32_t j = 0; j < limit; ++j) {
+            if (subpass->input_attachments[j].attachment == ds_att) {
+               if (subpass->input_attachments[j].aspects &
+                   VK_IMAGE_ASPECT_DEPTH_BIT)
+                  depth_ia_mask |= BITFIELD_BIT(j);
+               if (subpass->input_attachments[j].aspects &
+                   VK_IMAGE_ASPECT_STENCIL_BIT)
+                  stencil_ia_mask |= BITFIELD_BIT(j);
+            }
+         }
+      }
+   }
+
+   return hk_local_read_zs_aspect_read_mask(depth_written, depth_mapped,
+                                            depth_ia_mask, read_mask) ||
+          hk_local_read_zs_aspect_read_mask(stencil_written, stencil_mapped,
+                                            stencil_ia_mask, read_mask);
 }
 
 /* Whether a draw may read, as an input attachment, what the pass cleared at its

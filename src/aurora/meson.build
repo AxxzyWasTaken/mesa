@@ -801,6 +801,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Pipeline-library fragment shader reading input attachment 0 when the
+  # subpass lists its depth/stencil attachment twice (0 & 1, or 0 & 8).
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-gpl-dup-zs-input',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_gpl_dup_zs_input,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # 16-bit outputs of vertex and evaluation shaders in the draws for which the
   # driver adds a geometry shader: all must record on each generation.
   foreach chip : ['g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
