@@ -1378,10 +1378,11 @@ static bool
 kept_draw_g17p_builder(const struct kept_draw *d,
                        const struct agx_fs_epilog_key *key)
 {
-   return !agx_chip_g17_m5(d->chip) || key->native_spills;
+   return !agx_chip_g17_m5(d->chip) || key->native_spills ||
+          key->link.sample_shading;
 }
 
-/* As hk_get_prolog_epilog_locked() builds the epilog of a pixel-shaded draw.
+/* As hk_get_prolog_epilog_locked() builds the epilog of a draw.
  * Only one of its builders joins several depth/stencil writes or coverage
  * updates. */
 static nir_shader *
@@ -1397,8 +1398,9 @@ build_kept_epilog(const struct kept_draw *d,
    else
       agx_nir_fs_epilog_ex(&b, key, result);
    agx_preprocess_nir(b.shader);
-   if (g17p && (count_intrinsics(b.shader, nir_intrinsic_store_zs_agx) > 1 ||
-                count_intrinsics(b.shader, nir_intrinsic_sample_mask_agx) > 1))
+   if (g17p && !key->link.sample_shading &&
+       (count_intrinsics(b.shader, nir_intrinsic_store_zs_agx) > 1 ||
+        count_intrinsics(b.shader, nir_intrinsic_sample_mask_agx) > 1))
       agx_nir_hoist_g17p_zs_writes(b.shader);
    agx_nir_lower_g17p_tile_samples(b.shader, d->samples);
    return b.shader;
@@ -1786,27 +1788,6 @@ count_fault(const char *fault, const struct kept_draw *d)
    return ++fault_counts[i].count;
 }
 
-/* A fault of the driver, in draws that blend one target and leave another alone
- * whose colour the shader does not write and whose write mask is 0, with all
- * targets in the tile. The pixel class of the blended one is released with the
- * first sample's store. Remove this together with the fault. */
-static bool
-known_fault(const struct kept_draw *d, const struct agx_tilebuffer_layout *tib,
-            const char *fault)
-{
-   bool blended = false, unwritten = false;
-   for (unsigned rt = 0; rt < ARRAY_SIZE(d->formats); ++rt) {
-      if (d->formats[rt] == PIPE_FORMAT_NONE || tib->spilled[rt])
-         continue;
-      blended |= d->use[rt] == BLENDED;
-      unwritten |= d->use[rt] == MASK_NONE && (d->no_output & BITFIELD_BIT(rt));
-   }
-   return blended && unwritten && !agx_tilebuffer_spills(tib) &&
-          !strcmp(fault, "a tile access behind the release of its pixel class");
-}
-
-static unsigned known_faults;
-
 /* An epilog, as built and as compiled. */
 struct kept_epilog {
    struct agx_fs_epilog_result result;
@@ -1879,10 +1860,6 @@ check_kept_draw(const struct kept_draw *d, const struct kept_epilog *other,
          fault = class_fault(d, partitions, part, ops, sizeof(ops));
    }
    ralloc_free(s);
-   if (fault && known_fault(d, &tib, fault)) {
-      known_faults++;
-      return true;
-   }
    if (!fault)
       return true;
 
@@ -2058,17 +2035,76 @@ test_kept_samples(void)
               agx_chip_name(fault_counts[i].chip), fault_counts[i].samples,
               fault_counts[i].count, fault_counts[i].fault);
    printf("kept samples: %u epilogs of one or two targets (%u wrong), %u of "
-          "three to eight (%u wrong), %u with targets in memory (%u wrong); "
-          "%u with a known fault\n",
+          "three to eight (%u wrong), %u with targets in memory (%u wrong)\n",
           few.total, few.wrong, many.total, many.wrong, spilled.total,
-          spilled.wrong, known_faults);
+          spilled.wrong);
    return !few.wrong && !many.wrong && !spilled.wrong;
+}
+
+/* A shader that runs for each sample exports the colours of all of them, and
+ * its epilog stores every target sample by sample, also one that it does not
+ * blend. The pixel classes of a draw that leaves targets alone follow the same
+ * rule there. */
+static bool
+test_sample_shaded_classes(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                         AGX_CHIP_G17P, AGX_CHIP_G17S};
+   unsigned total = 0, wrong = 0;
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const unsigned most = agx_chip_g17_m5(chips[c]) ? 8 : 4;
+      for (unsigned samples = 2; samples <= most; samples *= 2) {
+         /* Each target is stored, blended or left alone. */
+         for (unsigned mix = 1; mix < 3 * 3 * 3; ++mix) {
+            struct kept_draw d = {
+               .chip = chips[c],
+               .samples = samples,
+               .formats = {PIPE_FORMAT_R8G8B8A8_UNORM,
+                           PIPE_FORMAT_R16G16_FLOAT,
+                           PIPE_FORMAT_R11G11B10_FLOAT},
+            };
+            unsigned left = mix;
+            for (unsigned rt = 0; rt < 3; ++rt, left /= 3) {
+               d.use[rt] = left % 3 == 0   ? MASK_NONE
+                           : left % 3 == 1 ? STORED
+                                           : BLENDED;
+               d.no_output |= left % 3 ? 0 : BITFIELD_BIT(rt);
+            }
+
+            struct agx_fs_epilog_key key = kept_draw_key(&d);
+            key.link.sample_shading = true;
+            key.link.size_32 = 0;
+            const struct agx_tilebuffer_layout tib =
+               agx_fs_epilog_tilebuffer_layout(&key);
+            struct agx_fs_epilog_result result;
+            struct agx_shader_part part = {0};
+            BITSET_DECLARE(partitions, AGX_G17P_MAX_BYTES_PER_SAMPLE);
+            char ops[1024] = "";
+            nir_shader *s = build_kept_epilog(&d, &key, &result);
+            const char *fault =
+               compile_kept_epilog(&d, &key, &tib, s, partitions, &part)
+                  ? class_fault(&d, partitions, &part, ops, sizeof(ops))
+                  : agx_last_compile_refusal();
+            ralloc_free(s);
+            free(part.binary);
+            total++;
+            if (fault && wrong++ < 20) {
+               print_kept_draw(&d);
+               fprintf(stderr, ", sample shading: %s: %s\n", fault, ops);
+            }
+         }
+      }
+   }
+   printf("sample shading: %u epilogs of three targets (%u wrong)\n", total,
+          wrong);
+   return !wrong;
 }
 
 int
 main(void)
 {
-   if (!test_agx3_16bit_tilebuffer_lowering() || !test_kept_samples())
+   if (!test_agx3_16bit_tilebuffer_lowering() || !test_kept_samples() ||
+       !test_sample_shaded_classes())
       return 1;
 
    if (!test_r11g11b10_mrt_layout())
