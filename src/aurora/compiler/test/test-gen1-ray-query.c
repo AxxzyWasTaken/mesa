@@ -19,7 +19,7 @@
    } while (0)
 
 static void
-standard_ray_query(unsigned count, unsigned array, bool instances, bool candidates,
+standard_ray_query(unsigned count, unsigned array, bool candidates,
                    bool wrapper)
 {
    nir_builder b = nir_builder_init_simple_shader(
@@ -98,19 +98,17 @@ standard_ray_query(unsigned count, unsigned array, bool instances, bool candidat
    nir_store_global(&b, nir_vec2(&b, type, distance),
                      nir_imm_int64(&b, 0x10003010000ull),
                      .align_mul = 8, .write_mask = 3);
-   if (instances) {
-      nir_def *id=nir_rq_load(&b,1,32,rq,
-         .ray_query_value=nir_ray_query_value_intersection_instance_id,.committed=true);
-      nir_def *custom=nir_rq_load(&b,1,32,rq,
-         .ray_query_value=nir_ray_query_value_intersection_instance_custom_index,.committed=true);
-      nir_def *addr=nir_rq_load(&b,1,64,rq,
-         .ray_query_value=nir_ray_query_value_intersection_instance_address,.committed=true);
-      nir_def *sbt=nir_rq_load(&b,1,32,rq,
-         .ray_query_value=nir_ray_query_value_intersection_instance_sbt_index,.committed=true);
-      nir_store_global(&b,nir_vec2(&b,id,custom),nir_imm_int64(&b,0x10003010008ull),.align_mul=8,.write_mask=3);
-      nir_store_global(&b,addr,nir_imm_int64(&b,0x10003010010ull),.align_mul=8,.write_mask=1);
-      nir_store_global(&b,sbt,nir_imm_int64(&b,0x10003010018ull),.align_mul=4,.write_mask=1);
-   }
+   nir_def *id=nir_rq_load(&b,1,32,rq,
+      .ray_query_value=nir_ray_query_value_intersection_instance_id,.committed=true);
+   nir_def *custom=nir_rq_load(&b,1,32,rq,
+      .ray_query_value=nir_ray_query_value_intersection_instance_custom_index,.committed=true);
+   nir_def *addr=nir_rq_load(&b,1,64,rq,
+      .ray_query_value=nir_ray_query_value_intersection_instance_address,.committed=true);
+   nir_def *sbt=nir_rq_load(&b,1,32,rq,
+      .ray_query_value=nir_ray_query_value_intersection_instance_sbt_index,.committed=true);
+   nir_store_global(&b,nir_vec2(&b,id,custom),nir_imm_int64(&b,0x10003010008ull),.align_mul=8,.write_mask=3);
+   nir_store_global(&b,addr,nir_imm_int64(&b,0x10003010010ull),.align_mul=8,.write_mask=1);
+   nir_store_global(&b,sbt,nir_imm_int64(&b,0x10003010018ull),.align_mul=4,.write_mask=1);
    if(candidates) {
       nir_def *object_origin=nir_rq_load(&b,3,32,rq,
          .ray_query_value=nir_ray_query_value_intersection_object_ray_origin,.committed=true);
@@ -127,8 +125,8 @@ standard_ray_query(unsigned count, unsigned array, bool instances, bool candidat
    }
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = candidates ? 118 : 124, .bvh_uniform = 96,
-      .status_uniform = candidates ? 128 : instances ? 130 : 128,
-      .instance_traversal=instances,.candidates=candidates,
+      .status_uniform = candidates ? 128 : 130,
+      .candidates = candidates,
       .launch_header = candidates ? 0x210000 : 0x110000,
    };
    struct agx_gen1_ray_query_layout bad_layout = layout;
@@ -293,7 +291,7 @@ sequential_ray_query_liveness(void)
 
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .instance_traversal = true, .candidates = true,
+      .candidates = true,
       .launch_header = 0x210000,
    };
    bool lowered = agx_nir_lower_gen1_ray_query(b.shader, &layout);
@@ -405,8 +403,8 @@ opaque_fastpath_and_per_query_hw_fields(void)
 
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .instance_traversal = true, .candidates = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
       .launch_header = 0x210000,
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
@@ -504,8 +502,8 @@ single_step_proceed(uint32_t flags, bool expect_candidates, bool expect_box_t)
 
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .instance_traversal = true, .candidates = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
       .launch_header = 0x210000,
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
@@ -591,8 +589,8 @@ run_cand_prune_case(uint32_t flags, bool load_aabb_opaque, unsigned *node_scs_ou
 
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .instance_traversal = true, .candidates = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
       .launch_header = 0x210000,
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
@@ -702,8 +700,8 @@ hw_commit_merge_accepts_exact_tmax(void)
 
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .instance_traversal = true, .candidates = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
       .launch_header = 0x210000,
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
@@ -799,8 +797,8 @@ inline_sbt_and_triangles_only_cand_loop(void)
 
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .instance_traversal = true, .candidates = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
       .launch_header = 0x210000,
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
@@ -866,8 +864,8 @@ proceed_loop_guard_and_warp_init_hoist(void)
 {
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .instance_traversal = true, .candidates = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
       .launch_header = 0x210000,
    };
 
@@ -1054,7 +1052,6 @@ wave5a_distance_as_hoist_and_empty_loop(void)
       .context_uniform = 128,
       .as_table_uniform = 130,
       .launch_header = 0x3f810000,
-      .instance_traversal = true,
       .candidates = false,
    };
    struct agx_gen1_ray_query_layout cand_layout = compact_layout;
@@ -1210,7 +1207,6 @@ wave6e_deferred_cand_node_and_geo(void)
       .payload_uniform = 118,
       .bvh_uniform = 120,
       .status_uniform = 122,
-      .instance_traversal = true,
       .candidates = true,
    };
 
@@ -1461,8 +1457,8 @@ wave6f_initial_commit_defer_and_wto(void)
 
       const struct agx_gen1_ray_query_layout layout = {
          .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-         .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-         .instance_traversal = true, .candidates = true,
+         .context_uniform = 160, .as_table_uniform = 164,
+         .candidates = true,
          .launch_header = 0x210000,
       };
       CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
@@ -1564,8 +1560,8 @@ wave6f_initial_commit_defer_and_wto(void)
 
       const struct agx_gen1_ray_query_layout layout = {
          .payload_uniform = 124, .bvh_uniform = 96, .status_uniform = 128,
-         .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-         .instance_traversal = true, .candidates = false,
+         .context_uniform = 160, .as_table_uniform = 164,
+         .candidates = false,
          .launch_header = 0x200000,
       };
       CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
@@ -1649,8 +1645,8 @@ wave6f_initial_commit_defer_and_wto(void)
 
       const struct agx_gen1_ray_query_layout layout = {
          .payload_uniform = 124, .bvh_uniform = 96, .status_uniform = 128,
-         .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-         .instance_traversal = true, .candidates = false,
+         .context_uniform = 160, .as_table_uniform = 164,
+         .candidates = false,
          .launch_header = 0x200000,
       };
       CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
@@ -1802,8 +1798,8 @@ wave6h_candidate_loop_single_bottom_break(void)
 
       const struct agx_gen1_ray_query_layout layout = {
          .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-         .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-         .instance_traversal = true, .candidates = true,
+         .context_uniform = 160, .as_table_uniform = 164,
+         .candidates = true,
          .launch_header = 0x210000,
       };
       CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
@@ -1855,8 +1851,8 @@ wave6k_loop_fusion_and_guarded_as_hoist(void)
 {
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .instance_traversal = true, .candidates = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
       .launch_header = 0x210000,
    };
 
@@ -2332,8 +2328,8 @@ lower_and_count_candidate_loads(nir_builder *b)
 {
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .instance_traversal = true, .candidates = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
       .launch_header = 0x210000,
    };
    CHECK(agx_nir_lower_gen1_ray_query(b->shader, &layout));
@@ -2888,8 +2884,8 @@ refill_without_candidates(enum refill_shader shader, uint32_t flags,
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = compact ? 124 : 118, .bvh_uniform = 96,
       .status_uniform = compact ? 130 : 128, .context_uniform = 160,
-      .as_table_uniform = 164, .as_table_first = 1,
-      .instance_traversal = true, .candidates = !compact,
+      .as_table_uniform = 164,
+      .candidates = !compact,
       .launch_header = compact ? 0x110000 : 0x210000,
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
@@ -3062,16 +3058,14 @@ refills_without_candidates(void)
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
- standard_ray_query(1, 0, false, false, false);
- standard_ray_query(2, 0, false, false, false);
- standard_ray_query(8, 0, false, false, false);
- standard_ray_query(4, 1, false, false, false);
- standard_ray_query(8, 1, false, false, false);
- standard_ray_query(8, 2, false, false, false);
- standard_ray_query(1, 0, true, false, false);
- standard_ray_query(8, 2, true, false, false);
- standard_ray_query(1, 0, true, true, false);
- standard_ray_query(1, 0, true, true, true);
+ standard_ray_query(1, 0, false, false);
+ standard_ray_query(2, 0, false, false);
+ standard_ray_query(8, 0, false, false);
+ standard_ray_query(4, 1, false, false);
+ standard_ray_query(8, 1, false, false);
+ standard_ray_query(8, 2, false, false);
+ standard_ray_query(1, 0, true, false);
+ standard_ray_query(1, 0, true, true);
  sequential_ray_query_liveness();
  opaque_fastpath_and_per_query_hw_fields();
  single_step_proceed(SpvRayFlagsOpaqueKHRMask, true, true);

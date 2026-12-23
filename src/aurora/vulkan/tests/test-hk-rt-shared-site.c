@@ -1279,7 +1279,7 @@ main(void)
    for (unsigned gen1 = 0; gen1 < 2; ++gen1) {
       dev.dev.chip = gen1 ? AGX_CHIP_G17P : AGX_CHIP_G17C;
       dev.m5_native_as = !gen1;
-      dev.gen1_native_rq = dev.gen1_rq_instances = gen1;
+      dev.gen1_native_rq = gen1;
 
       /* The older format only differs in how rays are cast. */
       for (unsigned variant = 0; variant < 8; variant += gen1 ? 7 : 1) {
@@ -1314,7 +1314,7 @@ main(void)
    }
 
    dev.dev.chip = AGX_CHIP_G13G;
-   dev.m5_native_as = dev.gen1_native_rq = dev.gen1_rq_instances = false;
+   dev.m5_native_as = dev.gen1_native_rq = false;
    check_software_locals();
    check_shared_boxes();
 

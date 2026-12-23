@@ -551,8 +551,6 @@ test_indirect_trace(enum agx_chip chip, uint64_t features, bool native_rq)
    if (native_rq) {
       rq_state = __wrap_agx_bo_create(&f.dev.dev, 4096, 4096, 0, "RQ state");
       f.dev.gen1_native_rq = true;
-      f.dev.gen1_rq_instances = true;
-      f.dev.gen1_rq_candidates = true;
       f.dev.gen1_rq_state = rq_state;
       f.dev.gen1_as_table_pages.va = &as_table;
    }

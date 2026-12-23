@@ -69,8 +69,8 @@ check_descriptor(bool push, unsigned set, unsigned binding, bool hardware)
       false, false));
    const struct agx_gen1_ray_query_layout rq_layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .launch_header = 0x210000, .instance_traversal = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .launch_header = 0x210000,
       .candidates = true, .graphics_stage = hardware, .compute_kernel = true,
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &rq_layout));
@@ -161,8 +161,8 @@ check_variant_context(bool hardware, bool null_as)
 
    const struct agx_gen1_ray_query_layout rq_layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .launch_header = 0x210000, .instance_traversal = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .launch_header = 0x210000,
       .candidates = true, .graphics_stage = true, .compute_kernel = true,
    };
    agx_preprocess_nir_g17p(b.shader);

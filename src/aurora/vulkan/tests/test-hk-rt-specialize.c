@@ -1369,7 +1369,7 @@ main(void)
    for (unsigned gen1 = 0; gen1 < 2; ++gen1) {
       dev.dev.chip = gen1 ? AGX_CHIP_G17P : AGX_CHIP_G17C;
       dev.m5_native_as = !gen1;
-      dev.gen1_native_rq = dev.gen1_rq_instances = gen1;
+      dev.gen1_native_rq = gen1;
 
       /* Inlined, and with continuations. */
       check_counts(1);

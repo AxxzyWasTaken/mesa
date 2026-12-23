@@ -872,7 +872,6 @@ test_rt_pipeline_optimizations(void)
 
    const enum agx_chip saved_chip = dev.dev.chip;
    const bool saved_gen1 = dev.gen1_native_rq;
-   const bool saved_inst = dev.gen1_rq_instances;
    const bool saved_m5_as = dev.m5_native_as;
    const bool saved_pos_fetch = dev.vk.enabled_features.rayTracingPositionFetch;
 
@@ -890,7 +889,6 @@ test_rt_pipeline_optimizations(void)
    for (unsigned a = 0; a < ARRAY_SIZE(archs); ++a) {
       dev.dev.chip = archs[a].chip;
       dev.gen1_native_rq = archs[a].gen1;
-      dev.gen1_rq_instances = archs[a].gen1;
       dev.m5_native_as = archs[a].m5_as;
       dev.vk.enabled_features.rayTracingPositionFetch = true;
 
@@ -1074,7 +1072,6 @@ test_rt_pipeline_optimizations(void)
    for (unsigned ci_idx = 0; ci_idx < ARRAY_SIZE(gen1_chips); ++ci_idx) {
       dev.dev.chip = gen1_chips[ci_idx];
       dev.gen1_native_rq = true;
-      dev.gen1_rq_instances = true;
       dev.m5_native_as = false;
       dev.vk.enabled_features.rayTracingPositionFetch = false;
 
@@ -1106,9 +1103,7 @@ test_rt_pipeline_optimizations(void)
          .status_uniform = 128,
          .context_uniform = 160,
          .as_table_uniform = 164,
-         .as_table_first = 1,
          .launch_header = 0x210000,
-         .instance_traversal = true,
          .candidates = true,
       };
       CHECK(agx_nir_lower_gen1_ray_query(captured_nir, &gen1_layout));
@@ -1137,7 +1132,6 @@ test_rt_pipeline_optimizations(void)
    {
       dev.dev.chip = AGX_CHIP_G15S;
       dev.gen1_native_rq = true;
-      dev.gen1_rq_instances = true;
       dev.m5_native_as = false;
       dev.vk.enabled_features.rayTracingPositionFetch = false;
 
@@ -1207,9 +1201,7 @@ test_rt_pipeline_optimizations(void)
          .status_uniform = 128,
          .context_uniform = 160,
          .as_table_uniform = 164,
-         .as_table_first = 1,
          .launch_header = 0x210000,
-         .instance_traversal = true,
          .candidates = true,
       };
       CHECK(agx_nir_lower_gen1_ray_query(captured_nir, &gen1_layout));
@@ -1222,7 +1214,6 @@ test_rt_pipeline_optimizations(void)
 
    dev.dev.chip = saved_chip;
    dev.gen1_native_rq = saved_gen1;
-   dev.gen1_rq_instances = saved_inst;
    dev.m5_native_as = saved_m5_as;
    dev.vk.enabled_features.rayTracingPositionFetch = saved_pos_fetch;
 
@@ -1320,12 +1311,10 @@ test_shared_stage_call_sites(void)
    };
    const enum agx_chip saved_chip = dev.dev.chip;
    const bool saved_native = dev.gen1_native_rq;
-   const bool saved_instances = dev.gen1_rq_instances;
 
    for (unsigned c = 0; c < ARRAY_SIZE(configs); ++c) {
       dev.dev.chip = configs[c].chip;
       dev.gen1_native_rq = configs[c].native_rq;
-      dev.gen1_rq_instances = configs[c].native_rq;
 
       VkRayTracingPipelineCreateInfoKHR ci = info(0);
       ci.stageCount = 4;
@@ -1433,7 +1422,6 @@ test_shared_stage_call_sites(void)
 
    dev.dev.chip = saved_chip;
    dev.gen1_native_rq = saved_native;
-   dev.gen1_rq_instances = saved_instances;
    for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i)
       vk_common_DestroyShaderModule(device, mods[i], NULL);
    puts("PASS: shared hit groups merge stage call sites with distinct SBT "

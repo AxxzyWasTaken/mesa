@@ -334,11 +334,11 @@ agx_nir_gen1_vertex_position_address(nir_builder *b, nir_def *instance,
 }
 
 static bool
-gen1_rq_supported_load(const nir_intrinsic_instr *intr, bool instances, bool position_fetch)
+gen1_rq_supported_load(const nir_intrinsic_instr *intr, bool position_fetch)
 {
    switch (nir_intrinsic_ray_query_value(intr)) {
    case nir_ray_query_value_intersection_triangle_vertex_positions:
-      return position_fetch && instances && nir_intrinsic_committed(intr);
+      return position_fetch && nir_intrinsic_committed(intr);
    case nir_ray_query_value_flags:
    case nir_ray_query_value_tmin:
    case nir_ray_query_value_world_ray_origin:
@@ -350,10 +350,10 @@ gen1_rq_supported_load(const nir_intrinsic_instr *intr, bool instances, bool pos
    case nir_ray_query_value_intersection_instance_sbt_index:
    case nir_ray_query_value_intersection_object_ray_origin:
    case nir_ray_query_value_intersection_object_ray_direction:
-      return instances && nir_intrinsic_committed(intr);
+      return nir_intrinsic_committed(intr);
    case nir_ray_query_value_intersection_object_to_world:
    case nir_ray_query_value_intersection_world_to_object:
-      return instances && nir_intrinsic_committed(intr) &&
+      return nir_intrinsic_committed(intr) &&
              nir_intrinsic_column(intr) < 4;
    case nir_ray_query_value_intersection_type:
    case nir_ray_query_value_intersection_t:
@@ -518,7 +518,6 @@ gen1_candidate_packet(nir_builder *b, nir_def *query, nir_def *lane,
 #define GEN1_RQ_CONTROL_COMMIT_OPAQUE         0x0142u
 #define GEN1_RQ_CONTROL_COMMIT_ALL            0x4942u
 #define GEN1_RQ_COMPACT_CONTROL_COMMIT_OPAQUE 0x0122u
-#define GEN1_RQ_COMPACT_CONTROL_COMMIT_ALL    0x4922u
 #define GEN1_RQ_CONTROL_FORCE_OPAQUE          0x4800u
 #define GEN1_RQ_CONTROL_FORCE_NO_OPAQUE       0x9000u
 #define GEN1_RQ_CONTROL_CULL_OPAQUE           (1u << 17)
@@ -2303,7 +2302,7 @@ agx3b_nir_ray_query_can_use_compact_scs(const nir_shader *shader,
                break;
             case nir_intrinsic_rq_load:
                if (!nir_intrinsic_committed(intr) ||
-                   !gen1_rq_supported_load(intr, true, position_fetch))
+                   !gen1_rq_supported_load(intr, position_fetch))
                   return false;
                break;
             case nir_intrinsic_rq_terminate:
@@ -2557,24 +2556,9 @@ gen1_rq_load_as_header(nir_builder *b,
                        nir_def **out_valid_bounds)
 {
    nir_def *selector = nir_load_preamble(b, 1, 64, .base = layout->bvh_uniform);
-   const bool stable_as_selector = layout->instance_traversal &&
-      layout->as_table_uniform;
-   if (stable_as_selector) {
+   if (layout->as_table_uniform) {
       selector = nir_u2u64(b, nir_load_global_constant(b, 1, 32,
          nir_iadd_imm(b, address, 176), .align_mul = 4));
-   } else if (layout->as_table_uniform) {
-      nir_def *entry = nir_iadd_imm(b, nir_load_scs_thread_index_agx(b),
-         layout->as_table_first ? layout->as_table_first : 1);
-      nir_def *table = nir_load_preamble(b, 1, 64,
-                                          .base = layout->as_table_uniform);
-      nir_store_global(b, address, nir_iadd(b, table,
-         nir_u2u64(b, nir_ishl_imm(b, entry, 4))),
-         .align_mul = 16, .write_mask = 1);
-      nir_barrier(b, .execution_scope = SCOPE_INVOCATION,
-         .memory_scope = SCOPE_DEVICE,
-         .memory_semantics = NIR_MEMORY_RELEASE,
-         .memory_modes = nir_var_mem_global);
-      selector = nir_u2u64(b, entry);
    }
    nir_def *b0 = nir_load_global_constant(
       b, 4, 32, nir_iadd_imm(b, address, 0x50), .align_mul = 16);
@@ -2587,7 +2571,7 @@ gen1_rq_load_as_header(nir_builder *b,
     * nir_opt_algebraic folds a plain self-comparison to a constant. */
    nir_def *valid_bounds = nir_inot(b, nir_ior(b,
       nir_bany(b, nir_fisnan(b, lo)), nir_bany(b, nir_fisnan(b, hi))));
-   if (stable_as_selector)
+   if (layout->as_table_uniform)
       valid_bounds = nir_iand(b, valid_bounds,
                               nir_ine_imm(b, selector, 0));
    *out_selector = selector;
@@ -2652,7 +2636,7 @@ gen1_rq_emit_launch(nir_builder *b,
    nir_def *lane = nir_iand_imm(b, id, 31);
    nir_def *query = nir_iadd_imm(b,
       nir_imul_imm(b, nir_ushr_imm(b, id, 5),
-         layout->candidates ? 304 * 32 : layout->instance_traversal ? 0xb00 : 0x500),
+         layout->candidates ? 304 * 32 : 0xb00),
       0x2f8000);
    nir_def *savebase =
       nir_load_preamble(b, 1, 64, .base = layout->candidates ? 116 : 122);
@@ -2665,11 +2649,8 @@ gen1_rq_emit_launch(nir_builder *b,
    for (unsigned i = 0; i < 2; i++)
       nir_store_scs_uniform_agx(b, words[i], base, index,
          .base = 16 * i, .format = PIPE_FORMAT_R32_UINT, .component = 0);
-   nir_def *query_control = layout->candidates
-      ? gen1_rq_control(b, ray_flags, false)
-      : (layout->instance_traversal
-            ? gen1_rq_control(b, ray_flags, true)
-            : nir_imm_int(b, GEN1_RQ_COMPACT_CONTROL_COMMIT_ALL));
+   nir_def *query_control =
+      gen1_rq_control(b, ray_flags, !layout->candidates);
    if (layout->candidates && !state->needs_candidates) {
       /* Nobody looks at a candidate of this query. Unless the ray has an
        * opacity flag of its own, let hardware cull non-opaque triangles instead
@@ -2685,10 +2666,9 @@ gen1_rq_emit_launch(nir_builder *b,
       query, lane, .base = 0, .component = 3);
    nir_store_scs_indexed_agx(b, nir_imm_ivec2(b, 0, 0), query, lane,
       .base = 256, .component = 3);
-   if (layout->instance_traversal)
-      nir_store_scs_indexed_agx(b, nir_vec2(b,
-         nir_iand_imm(b, ray_mask, 255), nir_imm_int(b, 0)),
-         query, lane, .base = layout->candidates ? 8320 : 1792, .component = 3);
+   nir_store_scs_indexed_agx(b, nir_vec2(b,
+      nir_iand_imm(b, ray_mask, 255), nir_imm_int(b, 0)),
+      query, lane, .base = layout->candidates ? 8320 : 1792, .component = 3);
    /* Native Gen1 publishes {0,1} to the saved warp context before launch. */
    nir_push_if(b, gen1_rq_elect(b));
    nir_store_scs_uniform_agx(b, nir_imm_ivec2(b, 0, 1), savebase, saveindex,
@@ -2771,7 +2751,7 @@ gen1_rq_emit_launch(nir_builder *b,
          nir_pop_if(b, NULL);
          nir_store_deref(b, active, nir_imm_false(b), 1);
       }
-   } else if (layout->instance_traversal) {
+   } else {
       nir_push_if(b, completed);
       nir_def *hit_words = nir_load_scs_indexed_agx(b, 2, 32, query, lane,
          .base = 256, .component = 3);
@@ -2808,20 +2788,6 @@ gen1_rq_emit_launch(nir_builder *b,
       nir_store_deref(b, result[3], nir_vec4(b,
          nir_channel(b, uv, 0), nir_channel(b, uv, 1), zero, zero), 15);
       nir_pop_if(b, NULL);
-      nir_pop_if(b, NULL);
-      nir_store_deref(b, active, nir_imm_false(b), 1);
-   } else {
-      nir_push_if(b, completed);
-      for (unsigned i = 0; i < 2; i++)
-         nir_store_deref(b, result[i], nir_load_scs_uniform_agx(b, 4, 32,
-            base, index, .base = 16 * i, .format = PIPE_FORMAT_R32_UINT,
-            .component = 0), 15);
-      for (unsigned i = 2; i < 4; i++) {
-         nir_def *v = nir_load_scs_indexed_agx(b, 2, 32, query, lane,
-            .base = 256 * (i - 1), .component = 3);
-         nir_store_deref(b, result[i], nir_vec4(b, nir_channel(b, v, 0),
-            nir_channel(b, v, 1), nir_imm_int(b, 0), nir_imm_int(b, 0)), 15);
-      }
       nir_pop_if(b, NULL);
       nir_store_deref(b, active, nir_imm_false(b), 1);
    }
@@ -2888,21 +2854,12 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             unsigned query_idx =
                gen1_rq_find_or_add_query(&queries, &query_map, root->var);
             switch (intr->intrinsic) {
-            case nir_intrinsic_rq_initialize: {
-               const bool flags_ok = layout->candidates ||
-                  layout->instance_traversal ||
-                  (nir_src_is_const(intr->src[2]) &&
-                   nir_src_as_uint(intr->src[2]) == 1);
-               if (!flags_ok ||
-                   intr->src[1].ssa->bit_size != 64 ||
-                   (!layout->instance_traversal &&
-                    (!nir_src_is_const(intr->src[3]) ||
-                     nir_src_as_uint(intr->src[3]) != 255)))
+            case nir_intrinsic_rq_initialize:
+               if (intr->src[1].ssa->bit_size != 64)
                   GEN1_RQ_UNSUPPORTED();
                break;
-            }
             case nir_intrinsic_rq_load:
-               if (!gen1_rq_supported_load(intr, layout->instance_traversal, layout->position_fetch) &&
+               if (!gen1_rq_supported_load(intr, layout->position_fetch) &&
                    !(layout->candidates && gen1_candidate_supported_load(intr, layout->position_fetch)))
                   GEN1_RQ_UNSUPPORTED();
                break;
@@ -3018,111 +2975,109 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       state->exclusive_committed_scs = scalar;
    }
 
-   if (layout->instance_traversal) {
-      nir_metadata_require(impl, nir_metadata_block_index);
-      const unsigned num_blocks = impl->num_blocks;
-      int *in_owner = ralloc_array(NULL, int, num_blocks);
-      int *blk_start = ralloc_array(NULL, int, num_blocks);
-      int *blk_end = ralloc_array(NULL, int, num_blocks);
-      const int OWNER_UNDEF = -2;
-      const int OWNER_CLOBBERED = -1;
-      for (unsigned i = 0; i < num_blocks; ++i) {
-         in_owner[i] = OWNER_UNDEF;
-         blk_start[i] = -1;
-         blk_end[i] = -1;
-      }
-      unsigned op_count = util_dynarray_num_elements(&ops, struct gen1_rq_op);
-      struct gen1_rq_op *ops_data = ops.data;
-      for (unsigned oi = 0; oi < op_count; ++oi) {
-         unsigned bi = ops_data[oi].intr->instr.block->index;
-         if (blk_start[bi] < 0)
-            blk_start[bi] = (int)oi;
-         blk_end[bi] = (int)oi + 1;
-      }
-      in_owner[nir_start_block(impl)->index] = OWNER_CLOBBERED;
-      bool changed = true;
-      while (changed) {
-         changed = false;
-         nir_foreach_block(block, impl) {
-            unsigned bi = block->index;
-            int cur = in_owner[bi];
-            if (cur == OWNER_UNDEF)
-               continue;
-            if (blk_start[bi] >= 0) {
-               for (int oi = blk_start[bi]; oi < blk_end[bi]; ++oi) {
-                  nir_intrinsic_instr *intr = ops_data[oi].intr;
-                  if (intr->instr.block != block)
-                     continue;
-                  unsigned qi = ops_data[oi].query_idx;
-                  if (intr->intrinsic == nir_intrinsic_rq_initialize ||
-                      intr->intrinsic == nir_intrinsic_rq_proceed) {
-                     cur = glsl_type_is_array(queries_data[qi].query->type)
-                        ? OWNER_CLOBBERED : (int)qi;
-                  }
-               }
-            }
-            for (unsigned s = 0; s < 2; ++s) {
-               nir_block *succ = block->successors[s];
-               if (!succ || succ == impl->end_block)
-                  continue;
-               unsigned si = succ->index;
-               int next = in_owner[si];
-               int merged = (next == OWNER_UNDEF) ? cur
-                  : (next == cur) ? cur : OWNER_CLOBBERED;
-               if (merged != next) {
-                  in_owner[si] = merged;
-                  changed = true;
-               }
-            }
-         }
-      }
+   nir_metadata_require(impl, nir_metadata_block_index);
+   const unsigned num_blocks = impl->num_blocks;
+   int *in_owner = ralloc_array(NULL, int, num_blocks);
+   int *blk_start = ralloc_array(NULL, int, num_blocks);
+   int *blk_end = ralloc_array(NULL, int, num_blocks);
+   const int OWNER_UNDEF = -2;
+   const int OWNER_CLOBBERED = -1;
+   for (unsigned i = 0; i < num_blocks; ++i) {
+      in_owner[i] = OWNER_UNDEF;
+      blk_start[i] = -1;
+      blk_end[i] = -1;
+   }
+   unsigned op_count = util_dynarray_num_elements(&ops, struct gen1_rq_op);
+   struct gen1_rq_op *ops_data = ops.data;
+   for (unsigned oi = 0; oi < op_count; ++oi) {
+      unsigned bi = ops_data[oi].intr->instr.block->index;
+      if (blk_start[bi] < 0)
+         blk_start[bi] = (int)oi;
+      blk_end[bi] = (int)oi + 1;
+   }
+   in_owner[nir_start_block(impl)->index] = OWNER_CLOBBERED;
+   bool changed = true;
+   while (changed) {
+      changed = false;
       nir_foreach_block(block, impl) {
          unsigned bi = block->index;
          int cur = in_owner[bi];
-         if (blk_start[bi] < 0)
+         if (cur == OWNER_UNDEF)
             continue;
-         for (int oi = blk_start[bi]; oi < blk_end[bi]; ++oi) {
-            nir_intrinsic_instr *intr = ops_data[oi].intr;
-            if (intr->instr.block != block)
-               continue;
-            unsigned qi = ops_data[oi].query_idx;
-            if (intr->intrinsic == nir_intrinsic_rq_initialize ||
-                intr->intrinsic == nir_intrinsic_rq_proceed) {
-               cur = glsl_type_is_array(queries_data[qi].query->type)
-                  ? OWNER_CLOBBERED : (int)qi;
-            } else if (intr->intrinsic == nir_intrinsic_rq_confirm_intersection ||
-                       intr->intrinsic == nir_intrinsic_rq_generate_intersection ||
-                       (intr->intrinsic == nir_intrinsic_rq_load &&
-                        !nir_intrinsic_committed(intr))) {
-               if (cur != (int)qi)
-                  queries_data[qi].exclusive_scs = false;
-            } else if (intr->intrinsic == nir_intrinsic_rq_load &&
-                       nir_intrinsic_committed(intr) &&
-                       gen1_rq_hw_fields(intr)) {
-               /* Also avoid deferring into a loop that does not re-init qi. */
-               bool clobbered = (cur != (int)qi);
-               if (!clobbered) {
-                  for (nir_cf_node *n = intr->instr.block->cf_node.parent;
-                       n && n->type != nir_cf_node_function; n = n->parent) {
-                     if (n->type == nir_cf_node_loop) {
-                        nir_block *hdr = nir_loop_first_block(nir_cf_node_as_loop(n));
-                        if (in_owner[hdr->index] == (int)qi) {
-                           clobbered = true;
-                           break;
-                        }
-                     }
-                  }
+         if (blk_start[bi] >= 0) {
+            for (int oi = blk_start[bi]; oi < blk_end[bi]; ++oi) {
+               nir_intrinsic_instr *intr = ops_data[oi].intr;
+               if (intr->instr.block != block)
+                  continue;
+               unsigned qi = ops_data[oi].query_idx;
+               if (intr->intrinsic == nir_intrinsic_rq_initialize ||
+                   intr->intrinsic == nir_intrinsic_rq_proceed) {
+                  cur = glsl_type_is_array(queries_data[qi].query->type)
+                     ? OWNER_CLOBBERED : (int)qi;
                }
-               if (clobbered)
-                  queries_data[qi].exclusive_committed_scs = false;
+            }
+         }
+         for (unsigned s = 0; s < 2; ++s) {
+            nir_block *succ = block->successors[s];
+            if (!succ || succ == impl->end_block)
+               continue;
+            unsigned si = succ->index;
+            int next = in_owner[si];
+            int merged = (next == OWNER_UNDEF) ? cur
+               : (next == cur) ? cur : OWNER_CLOBBERED;
+            if (merged != next) {
+               in_owner[si] = merged;
+               changed = true;
             }
          }
       }
-      ralloc_free(in_owner);
-      ralloc_free(blk_start);
-      ralloc_free(blk_end);
-      (void)num_queries;
    }
+   nir_foreach_block(block, impl) {
+      unsigned bi = block->index;
+      int cur = in_owner[bi];
+      if (blk_start[bi] < 0)
+         continue;
+      for (int oi = blk_start[bi]; oi < blk_end[bi]; ++oi) {
+         nir_intrinsic_instr *intr = ops_data[oi].intr;
+         if (intr->instr.block != block)
+            continue;
+         unsigned qi = ops_data[oi].query_idx;
+         if (intr->intrinsic == nir_intrinsic_rq_initialize ||
+             intr->intrinsic == nir_intrinsic_rq_proceed) {
+            cur = glsl_type_is_array(queries_data[qi].query->type)
+               ? OWNER_CLOBBERED : (int)qi;
+         } else if (intr->intrinsic == nir_intrinsic_rq_confirm_intersection ||
+                    intr->intrinsic == nir_intrinsic_rq_generate_intersection ||
+                    (intr->intrinsic == nir_intrinsic_rq_load &&
+                     !nir_intrinsic_committed(intr))) {
+            if (cur != (int)qi)
+               queries_data[qi].exclusive_scs = false;
+         } else if (intr->intrinsic == nir_intrinsic_rq_load &&
+                    nir_intrinsic_committed(intr) &&
+                    gen1_rq_hw_fields(intr)) {
+            /* Also avoid deferring into a loop that does not re-init qi. */
+            bool clobbered = (cur != (int)qi);
+            if (!clobbered) {
+               for (nir_cf_node *n = intr->instr.block->cf_node.parent;
+                    n && n->type != nir_cf_node_function; n = n->parent) {
+                  if (n->type == nir_cf_node_loop) {
+                     nir_block *hdr = nir_loop_first_block(nir_cf_node_as_loop(n));
+                     if (in_owner[hdr->index] == (int)qi) {
+                        clobbered = true;
+                        break;
+                     }
+                  }
+               }
+            }
+            if (clobbered)
+               queries_data[qi].exclusive_committed_scs = false;
+         }
+      }
+   }
+   ralloc_free(in_owner);
+   ralloc_free(blk_start);
+   ralloc_free(blk_end);
+   (void)num_queries;
 
    util_dynarray_foreach(&queries, struct gen1_rq_state, state) {
       state->needs_candidates = layout->candidates &&
@@ -3142,7 +3097,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          !state->cand_geo_uncond;
       /* Without candidates only hardware commits hits, and SCS keeps the last
        * one across refills, unless another query overwrote SCS in between. */
-      const bool can_defer_committed = layout->instance_traversal &&
+      const bool can_defer_committed =
          state->exclusive_committed_scs && !state->overwritten &&
          (!layout->candidates || (!state->needs_candidates && state->no_candidates));
       state->defer_committed_uv = can_defer_committed &&
@@ -3310,43 +3265,39 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             }
 
             if (as_dominates) {
-               const bool can_hoist_as_loads =
-                  (layout->instance_traversal || !layout->as_table_uniform);
                bool launch_unconditional = false;
-               if (can_hoist_as_loads) {
-                  if (!outermost_loop) {
-                     if (first_launch_in_lca &&
-                         first_launch_in_lca->intrinsic ==
-                            nir_intrinsic_rq_initialize) {
+               if (!outermost_loop) {
+                  if (first_launch_in_lca &&
+                      first_launch_in_lca->intrinsic ==
+                         nir_intrinsic_rq_initialize) {
+                     launch_unconditional = true;
+                  } else if (!first_launch_in_lca && !common_as_is_const) {
+                     launch_unconditional = gen1_if_guards_nonzero_as_init(
+                        nir_cf_node_next(&lca->cf_node), common_as_def);
+                  }
+               } else {
+                  nir_block *hdr = nir_loop_first_block(outermost_loop);
+                  bool hdr_may_exit = nir_block_ends_in_jump(hdr);
+                  nir_foreach_instr(instr, hdr) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (intr->intrinsic == nir_intrinsic_terminate ||
+                         intr->intrinsic == nir_intrinsic_terminate_if ||
+                         intr->intrinsic == nir_intrinsic_demote ||
+                         intr->intrinsic == nir_intrinsic_demote_if) {
+                        hdr_may_exit = true;
+                        break;
+                     }
+                     if (intr->intrinsic == nir_intrinsic_rq_initialize) {
                         launch_unconditional = true;
-                     } else if (!first_launch_in_lca && !common_as_is_const) {
-                        launch_unconditional = gen1_if_guards_nonzero_as_init(
-                           nir_cf_node_next(&lca->cf_node), common_as_def);
+                        break;
                      }
-                  } else {
-                     nir_block *hdr = nir_loop_first_block(outermost_loop);
-                     bool hdr_may_exit = nir_block_ends_in_jump(hdr);
-                     nir_foreach_instr(instr, hdr) {
-                        if (instr->type != nir_instr_type_intrinsic)
-                           continue;
-                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-                        if (intr->intrinsic == nir_intrinsic_terminate ||
-                            intr->intrinsic == nir_intrinsic_terminate_if ||
-                            intr->intrinsic == nir_intrinsic_demote ||
-                            intr->intrinsic == nir_intrinsic_demote_if) {
-                           hdr_may_exit = true;
-                           break;
-                        }
-                        if (intr->intrinsic == nir_intrinsic_rq_initialize) {
-                           launch_unconditional = true;
-                           break;
-                        }
-                     }
-                     if (!launch_unconditional && !hdr_may_exit &&
-                         !common_as_is_const) {
-                        launch_unconditional = gen1_if_guards_nonzero_as_init(
-                           nir_cf_node_next(&hdr->cf_node), common_as_def);
-                     }
+                  }
+                  if (!launch_unconditional && !hdr_may_exit &&
+                      !common_as_is_const) {
+                     launch_unconditional = gen1_if_guards_nonzero_as_init(
+                        nir_cf_node_next(&hdr->cf_node), common_as_def);
                   }
                }
 
@@ -3405,8 +3356,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
     *
     * A thread that launched nothing ends without the sweep documented above
     * gen1_rq_scs_sweep(): it used none of the storage the sweep names. */
-   const bool compute_sweep = (layout->candidates || layout->instance_traversal) &&
-      shader->info.stage == MESA_SHADER_COMPUTE;
+   const bool compute_sweep = shader->info.stage == MESA_SHADER_COMPUTE;
    nir_variable *launched = NULL;
    if (compute_sweep) {
       launched = nir_local_variable_create(impl, glsl_bool_type(),

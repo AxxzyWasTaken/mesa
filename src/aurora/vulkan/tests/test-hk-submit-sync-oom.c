@@ -542,7 +542,7 @@ test_preflight_sync_oom_preserves_retryable_state(void)
    /* Enable render ray-query queue replacement so we prove the sync-array
     * allocation happens BEFORE hk_queue_ensure_drm_for_submit() can replace
     * the kernel queue or reset queue->sync ordering state. */
-   f.dev.gen1_native_fragment_rq = true;
+   f.dev.gen1_native_rq = true;
 
    struct vk_command_pool pool = {.queue_family_index = 0};
    struct hk_cmd_buffer cmd;

@@ -2316,10 +2316,6 @@ static void
 enable_gen1_ray_queries(struct patch_fixture *f)
 {
    f->dev.gen1_native_rq = true;
-   f->dev.gen1_rq_instances = true;
-   f->dev.gen1_rq_candidates = true;
-   f->dev.gen1_native_fragment_rq = true;
-   f->dev.gen1_native_graphics_rq = true;
    f->dev.gen1_rq_state = alloc_fake_bo(&f->dev.dev, 4096, 0);
    f->dev.gen1_rq_compact_state = alloc_fake_bo(&f->dev.dev, 4096, 0);
    f->dev.gen1_rq_code = alloc_fake_bo(&f->dev.dev, 4096, 0);

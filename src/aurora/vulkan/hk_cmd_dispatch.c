@@ -2284,15 +2284,13 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    if(s->b.info.uses_ray_traversal && hk_cmd_buffer_device(cmd)->gen1_native_rq) {
-      struct hk_device *dev=hk_cmd_buffer_device(cmd);
-      if((internal_graphics && !dev->gen1_native_graphics_rq) ||
-         range_count>=HK_G17P_COMPUTE_MAX_RANGES) {
+      if(range_count>=HK_G17P_COMPUTE_MAX_RANGES) {
          vk_command_buffer_set_error(&cmd->vk,VK_ERROR_FEATURE_NOT_PRESENT);return false;
       }
       uint32_t context[28]={0,0,0x60000070,0x280000,0,0,0,0,0,64,1,1,
                              0,0,1,1,0,0x6f,0,0,0x2f8000,0,0,0,0,0,
                              0x00400040,0x7fff0005};
-      const bool launch_shape = dev->gen1_native_graphics_rq &&
+      const bool launch_shape =
          s->b.info.workgroup_size[0] == 0 && s->b.info.workgroup_size[1] == 0 &&
          s->b.info.workgroup_size[2] == 0;
       if (!agx_rt_compute_gen1_context_local(context,
@@ -2302,8 +2300,7 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
-      const bool rq_compact =
-         s->info.agx3b_gen1_rq_compact && dev->gen1_rq_instances;
+      const bool rq_compact = s->info.agx3b_gen1_rq_compact;
       if (!cs || (cs->gen1_native_rq && cs->gen1_native_rq_compact != rq_compact)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
@@ -5000,12 +4997,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool internal_graphics = s->info.stage != MESA_SHADER_COMPUTE;
    const bool one_address = !internal_graphics && hk_cmd_xfer_one_address(cmd);
    if (s->b.info.uses_ray_traversal && dev->gen1_native_rq) {
-      bool valid = !internal_graphics || dev->gen1_native_graphics_rq;
+      bool valid;
       const bool rq_compact =
-         !internal_graphics && s->info.agx3b_gen1_rq_compact &&
-         dev->gen1_rq_instances;
+         !internal_graphics && s->info.agx3b_gen1_rq_compact;
       const uint64_t scs_layout =
-         hk_gen1_ray_query_scs_layout_for(dev, !rq_compact);
+         hk_gen1_ray_query_scs_layout_for(!rq_compact);
       struct hk_gen1_rt_indirect_contract contract;
       if (agx_is_indirect(grid) && internal_graphics &&
           s->info.stage == MESA_SHADER_TESS_EVAL) {
@@ -5014,8 +5010,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * size. It is an ordinary 64x1x1 graphics kernel: its query context
           * is the direct one and SCS slots are addressed by resident
           * warp/lane, independent of the grid. */
-         valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
-            grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
+         valid = grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
             local_size.x == 64 && local_size.y == 1 && local_size.z == 1 &&
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid) &&
@@ -5026,10 +5021,9 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * always is (hk_draw_mesh_conservative()). As above, nothing in the
           * query context depends on the grid; it is sized from the API
           * workgroup, as for an application's indirect dispatch. */
-         valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
-            grid.mode == (s->info.stage == MESA_SHADER_TASK
-                             ? AGX_CDM_MODE_INDIRECT_GLOBAL
-                             : AGX_CDM_MODE_INDIRECT_LOCAL) &&
+         valid = grid.mode == (s->info.stage == MESA_SHADER_TASK
+                                  ? AGX_CDM_MODE_INDIRECT_GLOBAL
+                                  : AGX_CDM_MODE_INDIRECT_LOCAL) &&
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid) && !internal_graphics &&
                  cmd->state.cs.descriptors.root.cs.trace_rays_addr == 0) {
@@ -5039,10 +5033,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * workgroup, and address SCS slots by resident warp/lane: nothing
           * depends on the grid. The shared indirect grid helper launches
           * them, including its variant for sparse argument buffers. */
-         valid = valid && dev->gen1_rq_instances &&
-            (rq_compact ? dev->gen1_rq_compact_state != NULL
-                        : dev->gen1_rq_candidates) &&
-            grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
+         valid = grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid)) {
          struct agx_precompiled_shader *setup = NULL;
@@ -5052,12 +5043,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * GPU selected (INDIRECT_GLOBAL, hk_trace_rays_select_and_dispatch()).
           * Admit only RT's 32x1x1 profile and the validated Gen1 resident
           * window. */
-         valid = valid &&
-            dev->gen1_rq_instances &&
-            (rq_compact ? dev->gen1_rq_compact_state != NULL
-                        : dev->gen1_rq_candidates) &&
-            (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL ||
-             grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL) &&
+         valid = (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL ||
+                  grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL) &&
             local_size.x == 32 && local_size.y == 1 && local_size.z == 1 &&
             cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0 &&
             cmd->state.cs.descriptors.root.cs.grid_helper_sparse_map_addr == 0 &&
@@ -5067,7 +5054,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          valid = valid && setup &&
             hk_gen1_trace_rays_indirect_setup_info_valid(&setup->info);
       } else {
-         valid = valid && grid.count[0] && grid.count[1] && grid.count[2];
+         valid = grid.count[0] && grid.count[1] && grid.count[2];
       }
       if (!valid) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -11471,7 +11458,7 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
           * cmd->pool must not be touched at submit time. */
          if (!site->rq_range.size_halfs || count >= ARRAY_SIZE(ranges))
             return false;
-         assert((s->info.agx3b_gen1_rq_compact && dev->gen1_rq_instances) ==
+         assert(s->info.agx3b_gen1_rq_compact ==
                 site->cs->gen1_native_rq_compact);
          ranges[count++] = site->rq_range;
       }

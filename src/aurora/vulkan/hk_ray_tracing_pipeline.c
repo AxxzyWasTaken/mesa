@@ -5810,8 +5810,7 @@ hk_compile_rt_kernel_as(
       .flags = vk_rt_pipeline_create_flags(create_info),
       .position_fetch = dev->vk.enabled_features.rayTracingPositionFetch,
       .invocation_reorder = dev->vk.enabled_features.rayTracingInvocationReorder,
-      .native_agx = dev->m5_native_as ||
-                    (dev->gen1_native_rq && dev->gen1_rq_instances),
+      .native_agx = dev->m5_native_as || dev->gen1_native_rq,
       .m5_rt = dev->m5_native_as,
       .callable_dispatch = hk_callable_dispatch_needed(pipeline),
       .has_chit = hk_rt_pipeline_runs(pipeline, HK_RT_GROUP_RECURSIVE,
@@ -6641,7 +6640,7 @@ hk_rt_pipeline_key(struct hk_device *dev,
       (dev->m5_native_as ? BITFIELD_BIT(0) : 0) |
       (dev->m5_rt.enabled ? BITFIELD_BIT(1) : 0) |
       (m5_hw_rq ? BITFIELD_BIT(2) : 0) |
-      ((dev->gen1_native_rq && dev->gen1_rq_instances) ? BITFIELD_BIT(3) : 0);
+      (dev->gen1_native_rq ? BITFIELD_BIT(3) : 0);
    _mesa_blake3_update(&hash, &rt_mode, sizeof(rt_mode));
    if (dev->m5_rt.enabled) {
       const uint64_t m5_layout[] = {
