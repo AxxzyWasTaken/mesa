@@ -3574,6 +3574,7 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
 
    const uint8_t *cached_ops = cmd->g17p_storage.barrier_ops.data;
    const size_t cached_op_count = cmd->g17p_storage.barrier_ops.size;
+   struct hk_storage_batch batch = {0};
    bool ax03_decoded = false;
 
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
@@ -3583,6 +3584,7 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
       /* An AX03 import's acquire decodes the frame into its shadow. */
       if (hk_ax03_barrier_acquires(cmd, bar)) {
          VK_FROM_HANDLE(hk_image, image, bar->image);
+         hk_g17p_storage_batch_end(cmd, &batch);
          hk_ax03_record_decode(cmd, image);
          ax03_decoded = true;
          continue;
@@ -3595,9 +3597,9 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
                ? (enum hk_g17p_storage_barrier_op)cached_ops[i]
                : HK_G17P_STORAGE_BAR_NONE;
          if (op != HK_G17P_STORAGE_BAR_NONE) {
-            hk_g17p_storage_emit_image_range(
-               cmd, image, &bar->subresourceRange,
-               op == HK_G17P_STORAGE_BAR_RESET, AGX_BARRIER_ALL);
+            hk_g17p_storage_emit_image_range(cmd, &batch, image,
+                                             &bar->subresourceRange,
+                                             op == HK_G17P_STORAGE_BAR_RESET);
          }
          continue;
       }
@@ -3605,6 +3607,7 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
       if (!brl_barrier_needs_metadata_init(cmd, bar, &acquire))
          continue;
 
+      hk_g17p_storage_batch_end(cmd, &batch);
       if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
          hk_init_zero_compressed_image(cmd, image, &bar->subresourceRange);
       } else {
@@ -3615,7 +3618,8 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    }
 
    if (cmd->g17p_storage.barrier_buf_alias_flush)
-      hk_g17p_storage_flush_buf_alias_dirty(cmd, info);
+      hk_g17p_storage_flush_buf_alias_dirty(cmd, &batch, info);
+   hk_g17p_storage_batch_end(cmd, &batch);
    util_dynarray_clear(&cmd->g17p_storage.barrier_ops);
    cmd->g17p_storage.barrier_buf_alias_flush = false;
 
@@ -3938,6 +3942,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cmd->anatomy_bar.buf += dep->bufferMemoryBarrierCount;
       cmd->anatomy_bar.img += dep->imageMemoryBarrierCount;
       cmd->anatomy_bar.count++;
+      if (cmd->current_cs.cs)
+         cmd->current_cs.cs->anatomy_bar_in++;
    }
 
    if (pDependencyInfo->memoryBarrierCount == 0 &&

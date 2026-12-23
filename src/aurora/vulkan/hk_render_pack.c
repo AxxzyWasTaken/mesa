@@ -3241,6 +3241,7 @@ hk_render_pack_pre_cs_coalesce(
 
             merged.stats.cmds += s->stats.cmds;
             merged.stats.flushes += s->stats.flushes;
+            merged.anatomy_strong_tails += s->anatomy_strong_tails;
             merged.scratch.cs.main |= s->scratch.cs.main;
             merged.scratch.cs.preamble |= s->scratch.cs.preamble;
             merged.uses_sampler_heap |= s->uses_sampler_heap;

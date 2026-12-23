@@ -61,6 +61,7 @@ hk_files = files(
   'hk_agx3b_meta_copy_core.c',
   'hk_agx3b_storage_decomp.c',
   'hk_agx3b_storage_decomp.h',
+  'hk_storage_batch.h',
   'hk_ioto_arena.c',
   'hk_ioto_arena_core.c',
   'hk_ioto_arena_core.h',
@@ -2043,6 +2044,14 @@ if with_tests and ld_args_gc_sections.length() > 0
       link_args : [hk_test_ld_args],
       gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
   test(
+    'hk_storage_batch', executable('hk_storage_batch_test',
+      files('tests/test-hk-storage-batch.c'),
+      include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+        inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+      dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
+      link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+        '-Wl,--wrap=hk_dispatch_precomp']), suite : ['asahi'])
+  test(
     'hk_agx3b_storage_rt_compress', executable('hk_agx3b_storage_rt_compress_test',
       files('tests/test-hk-agx3b-storage-rt-compress.c'),
       include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -2194,7 +2203,8 @@ if with_tests and ld_args_gc_sections.length() > 0
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args, '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_bo_bind', '-Wl,--wrap=_mesa_hash_table_insert',
-      '-Wl,--wrap=agx_va_alloc', '-Wl,--wrap=agx_va_free']),
+      '-Wl,--wrap=agx_va_alloc', '-Wl,--wrap=agx_va_free',
+      '-Wl,--wrap=hk_dispatch_precomp', '-Wl,--wrap=hk_g17p_meta_fill_addr']),
     timeout : 60, suite : ['asahi'])
   test('hk_host_as_lifetime', executable('hk_host_as_lifetime_test',
     files('tests/test-hk-host-as-lifetime.c'),

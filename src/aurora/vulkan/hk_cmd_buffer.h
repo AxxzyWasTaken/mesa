@@ -3518,6 +3518,11 @@ struct hk_cs {
     * in their own tail. stats.flushes does not count these. */
    uint32_t anatomy_m5_strong_tails;
 
+   /* Frame anatomy profiler only, native AGX3: likewise, and the API pipeline
+    * barriers recorded while this was the open compute stream. */
+   uint32_t anatomy_strong_tails;
+   uint32_t anatomy_bar_in;
+
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
     * kernel writes both from the firmware's native pass record.
@@ -4697,6 +4702,16 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_m5_as_build += b->anatomy_m5_as_build;
    a->anatomy_m5_as_update += b->anatomy_m5_as_update;
    a->anatomy_m5_strong_tails += b->anatomy_m5_strong_tails;
+   a->anatomy_strong_tails += b->anatomy_strong_tails;
+   a->anatomy_bar_in += b->anatomy_bar_in;
+   a->anatomy_api_barriers += b->anatomy_api_barriers;
+   a->anatomy_api_mem += b->anatomy_api_mem;
+   a->anatomy_api_buf += b->anatomy_api_buf;
+   a->anatomy_api_img += b->anatomy_api_img;
+   a->anatomy_api_src |= b->anatomy_api_src;
+   a->anatomy_api_dst |= b->anatomy_api_dst;
+   a->anatomy_api_src_access |= b->anatomy_api_src_access;
+   a->anatomy_api_dst_access |= b->anatomy_api_dst_access;
    a->pre_gfx_writes_preamble |= b->pre_gfx_writes_preamble;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
    return aliases_ok;
@@ -9642,6 +9657,7 @@ static inline void
 hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs)
 {
+   cs->anatomy_strong_tails++;
    cs->strong_flush_end = cs->current;
    cs->weak_barrier_end = NULL;
    if (cs == cmd->current_cs.cs) {
