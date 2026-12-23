@@ -933,6 +933,7 @@ if with_tests
       'agx_tests',
       files(
          'test/test-compact-constants.cpp',
+         'test/test-agx3-pair-mov-imm16.cpp',
          'test/test-agx3-pack-binary.cpp',
          'test/test-agx3-pack-sharing.cpp',
          'test/test-lower-math.cpp',

@@ -5290,6 +5290,23 @@ agx_ra(agx_context *ctx)
       }
    }
 
+   if (!budget_cut && !force_spilling &&
+       !(agx_compiler_debug & AGX_DBG_NOOPT)) {
+      const unsigned alignment = ra_file_alignment(ctx);
+      const unsigned pair_file = assignment_file(
+         ctx, effective_demand, alignment, max_possible_regs, force_spilling);
+      const unsigned pair_tier = post_spill_licm_demand(
+         ctx, effective_demand, max_possible_regs, pair_file);
+      const unsigned pair_cap = pair_tier > 4u ? pair_tier - 4u : 0u;
+      if (agx3_opt_pair_mov_imm16(ctx, pair_cap)) {
+         agx_validate(ctx, "agx3_opt_pair_mov_imm16");
+         agx_compute_liveness(ctx);
+         effective_demand = agx_calc_register_demand(ctx, false);
+         assert(effective_demand <= max_possible_regs &&
+                "mov_imm16 pairing demand invariant");
+      }
+   }
+
    /* The cut only lowers the spill target; assignment gets the whole file. */
    if (budget_cut)
       max_possible_regs = uncut_regs;
