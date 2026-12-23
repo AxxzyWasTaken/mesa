@@ -1345,8 +1345,10 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     * coverage into write_samples as well. Its depth words name the samples to
     * write, and need no separate kill: a MOVMSK ahead of them would be a second
     * coverage update. But a sample that they leave out stays alive. The colour
-    * stores need the same mask, or they write that sample too. Sample-rate
-    * epilogs keep the kill: they are lowered per sample below. */
+    * stores need the same mask, or they write that sample too: seen on an M5
+    * Pro, with colour stores left unmasked as the native G17G compiler has them
+    * in these fragments. Sample-rate epilogs keep the kill: they are lowered
+    * per sample below. */
    const bool m5_zs_mask = key->m5_coverage && zs_carries_write_samples &&
                            !key->link.sample_shading;
 
