@@ -602,6 +602,31 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     endforeach
   endforeach
 
+  # Ray queries in vertex shaders, in renders and in compute kernels, with and
+  # without a texture, and a draw without a whole triangle in front of a geometry
+  # shader with a query: all must record on the same chips.
+  foreach chip : ['g15s', 'g16g', 'g17p']
+    test(
+      'hk-' + chip + '-vertex-ray-query',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_vertex_ray_query,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G15_TI_SPILL_LAUNCH=1',
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Pipelines whose shaders clamp an absolute value to [0, 1].
   foreach chip : ['g16g', 'g17s', 'g18g']
     test(
