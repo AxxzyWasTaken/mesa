@@ -30686,6 +30686,12 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          cmd->gs_batch.recording = false;
          if (!ccs)
             return;
+
+         /* An earlier draw can have opened the stream without the waits that
+          * the kernels of this draw need. Add them before the kernels: these
+          * run even if the draw then has nothing to rasterize, and they can
+          * fill the stream and go on in a new one. */
+         hk_note_pre_raster_images_ex(cmd, cs, draw.indexed);
       }
 
       if (ia_stats) {
@@ -30902,7 +30908,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
 
       if (unlikely(hk_attachmentless_render(cs)))
          hk_note_attachmentless_draws(cmd, cs, 1);
-      hk_note_pre_raster_images_ex(cmd, cs, draw.indexed);
+      if (!geom && !tess)
+         hk_note_pre_raster_images_ex(cmd, cs, draw.indexed);
       hk_m5_note_render_resources(cmd, cs);
       if (unlikely(dev->frame_anatomy)) {
          hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
