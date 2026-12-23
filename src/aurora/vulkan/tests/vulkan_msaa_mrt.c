@@ -33,8 +33,23 @@
  * With rgba8, 4 samples and write=rounding, compare the hardware resolve and
  * the shader fallback to a CPU byte average (discard-mask 1 and 0).
  *
+ * Pass 2 stores and resolves every attachment. It only resolves the ones in
+ * `discard-mask` and only stores the ones in `store-mask`: in
+ * `rgba8,rgba16f 2 4 load draw 1 1 2` the first is resolved and the second is
+ * stored. The stored ones are resolved later, in a submission of their own, so
+ * that the driver can't make that part of the pass. That mix needs a bit in
+ * both masks: with `1 0 2` the first is stored as well. `1 0 3` stores both and
+ * resolves both later, so if that fails too, the mix isn't the cause.
+ *
+ * All samples of a pixel have the same colour (not with write=rounding), so the
+ * average shows a lost or wrong sample, but not samples that changed places.
+ * Some formats can't show that pass 2 was lost, because their channels are the
+ * same in both passes: one channel as attachment 0, 2, 3, 5 or 6, and two
+ * channels as attachment 0, 3 or 6.
+ *
  *   vulkan-msaa-mrt [formats=rgba8,r11g11b10f,none] [attachments=3] [samples=4]
  *                   [pass2=load|clear] [write=clear|layer0|draw|a2c|rounding|none] [layers=1] [discard-mask=0]
+ *                   [store-mask=0]
  *   formats: one name repeated `attachments` times, or a comma-separated list
  *   with one name per attachment ("none" = VK_NULL_HANDLE view):
  *   rgba16f rgba8 rg16f r32f rg32f rgba32f rgb10a2 bgr10a2 r11g11b10f r8 rg8
@@ -168,11 +183,29 @@ to_general(VkCommandBuffer cb, VkImage img)
    vkCmdPipelineBarrier2(cb, &di);
 }
 
+static bool
+submit(VkCommandBuffer cb, VkQueue queue)
+{
+   VkResult r = vkEndCommandBuffer(cb);
+   printf("vkEndCommandBuffer = %d%s\n", r,
+          r == VK_ERROR_FEATURE_NOT_PRESENT ? " (VK_ERROR_FEATURE_NOT_PRESENT)" : "");
+   if (r != VK_SUCCESS) {
+      printf("FAIL\n");
+      return false;
+   }
+
+   VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                      .commandBufferCount = 1, .pCommandBuffers = &cb};
+   CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+   CHECK(vkQueueWaitIdle(queue));
+   return true;
+}
+
 static VkClearColorValue
 colour(unsigned att, unsigned pass)
 {
-   /* Exactly representable in every listed format; distinct per attachment
-    * and per pass. */
+   /* Exactly representable in every listed format. With three channels or more
+    * distinct per pass, and among three attachments in a row. */
    VkClearColorValue c = {{0, 0, 0, 1}};
    c.float32[att % 3] = 1.0f;
    c.float32[(att + pass + 1) % 3] = pass ? 0.5f : 0.0f;
@@ -278,9 +311,10 @@ main(int argc, char **argv)
    const bool layer0 = !strcmp(write, "layer0");
    layers = argc > 6 ? atoi(argv[6]) : 1;
    unsigned discard_mask = argc > 7 ? strtoul(argv[7], NULL, 0) : 0;
+   unsigned store_mask = argc > 8 ? strtoul(argv[8], NULL, 0) : 0;
    /* The draw writes layer 0 only. */
    if ((!draw && !none && !layer0 && strcmp(write, "clear")) || !layers ||
-       (draw && layers > 1))
+       (draw && layers > 1) || (discard_mask & store_mask) || argc > 9)
       goto usage;
    VkFormat fmt[MAX_ATT];
    unsigned bpp[MAX_ATT];
@@ -302,7 +336,8 @@ main(int argc, char **argv)
        (rounding && (count != 1 || fmt[0] != VK_FORMAT_R8G8B8A8_UNORM || samples != 4))) {
    usage:
       fprintf(stderr, "usage: %s [format[,format...]] [attachments<=8] [samples] [load|clear] "
-                      "[clear|layer0|draw|a2c|rounding|none] [layers (not draw|a2c)] [discard-mask]\n",
+                      "[clear|layer0|draw|a2c|rounding|none] [layers (not draw|a2c)] [discard-mask] "
+                      "[store-mask (not 1x, no bit of discard-mask or of a missing attachment)]\n",
               argv[0]);
       return 2;
    }
@@ -310,10 +345,21 @@ main(int argc, char **argv)
       fmt[i] = fmt[0];
       bpp[i] = bpp[0];
    }
-   printf("%u attachments (%s), %ux, %u layers, pass 2 loadOp %s, %s\n", count, list,
+   /* Only a pass with several samples resolves, and only what is there. */
+   unsigned resolvable = 0;
+   for (unsigned i = 0; i < count; i++) {
+      if (fmt[i] && samples > 1)
+         resolvable |= 1u << i;
+   }
+   /* Don't pass without the store that was asked for. */
+   if (store_mask & ~resolvable)
+      goto usage;
+   discard_mask &= resolvable;
+   printf("%u attachments (%s), %ux, %u layers, pass 2 loadOp %s, %s, "
+          "resolved only 0x%x, stored only 0x%x\n", count, list,
           samples, layers, pass2_load ? "LOAD" : "CLEAR",
           draw ? (strcmp(write, "a2c") ? "draw" : "draw with alpha-to-coverage")
-          : none ? "no writes" : "vkCmdClearAttachments");
+          : none ? "no writes" : "vkCmdClearAttachments", discard_mask, store_mask);
 
    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                             .apiVersion = VK_API_VERSION_1_3};
@@ -374,7 +420,8 @@ main(int argc, char **argv)
                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
    CHECK(vkBindBufferMemory(dev, buf, bmem, 0));
 
-   VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+   VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                  .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
    VkCommandPool pool;
    CHECK(vkCreateCommandPool(dev, &pci, NULL, &pool));
    VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -425,6 +472,8 @@ main(int argc, char **argv)
          if (pass && fmt[i] && samples > 1) {
             if (discard_mask & (1u << i))
                att[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            if (store_mask & (1u << i))
+               continue;
             att[i].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
             att[i].resolveImageView = res_view[i];
             att[i].resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -451,6 +500,22 @@ main(int argc, char **argv)
       vkCmdEndRendering(cb);
    }
    barrier(cb);
+
+   if (store_mask) {
+      if (!submit(cb, queue))
+         return 1;
+      CHECK(vkBeginCommandBuffer(cb, &cbi));
+      for (unsigned i = 0; i < count; i++) {
+         if (!fmt[i] || !(store_mask & (1u << i)))
+            continue;
+         VkImageSubresourceLayers all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
+         VkImageResolve region = {.srcSubresource = all, .dstSubresource = all,
+                                  .extent = {W, H, 1}};
+         vkCmdResolveImage(cb, ms[i], VK_IMAGE_LAYOUT_GENERAL, res[i],
+                           VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+      }
+      barrier(cb);
+   }
 
    /* The band of the reference: render a single-sample pass with the same
     * vkCmdClearAttachments call, which takes no tilebuffer path under test. */
@@ -487,20 +552,18 @@ main(int argc, char **argv)
       copy.bufferOffset = img_size * (2 * i + 1);
       vkCmdCopyImageToBuffer(cb, ref[i], VK_IMAGE_LAYOUT_GENERAL, buf, 1, &copy);
    }
-   barrier(cb);
+   /* ALL_COMMANDS in barrier() doesn't include the host, which reads now. */
+   VkMemoryBarrier2 to_host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                               .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                               .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                               .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                               .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+   VkDependencyInfo host_di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                               .memoryBarrierCount = 1, .pMemoryBarriers = &to_host};
+   vkCmdPipelineBarrier2(cb, &host_di);
 
-   r = vkEndCommandBuffer(cb);
-   printf("vkEndCommandBuffer = %d%s\n", r,
-          r == VK_ERROR_FEATURE_NOT_PRESENT ? " (VK_ERROR_FEATURE_NOT_PRESENT)" : "");
-   if (r != VK_SUCCESS) {
-      printf("FAIL\n");
+   if (!submit(cb, queue))
       return 1;
-   }
-
-   VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                      .commandBufferCount = 1, .pCommandBuffers = &cb};
-   CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
-   CHECK(vkQueueWaitIdle(queue));
 
    uint8_t *map;
    CHECK(vkMapMemory(dev, bmem, 0, VK_WHOLE_SIZE, 0, (void **)&map));
