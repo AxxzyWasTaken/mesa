@@ -468,6 +468,16 @@ struct hk_rt_site_args {
  * built from continuations instead. */
 #define HK_RT_MAX_INLINED_INSTRS (1u << 20)
 
+/* What the function of a stage is built from.  An intersection shader's reports
+ * call the any-hit shader of its hit group, so each any-hit shader that it is
+ * paired with takes a function of its own.  `ahit` is NULL if the hit group has
+ * none, and for all other stages. */
+struct hk_rt_function_key {
+   const nir_shader *stage, *ahit;
+};
+
+DERIVE_HASH_TABLE(hk_rt_function_key);
+
 struct hk_rt_compiler {
    struct hk_ray_tracing_pipeline *pipeline;
    VkPipelineCreateFlags2KHR flags;
@@ -497,6 +507,7 @@ struct hk_rt_compiler {
    nir_variable *native_hit_kind;
    nir_variable *native_hit_attribs;
 
+   /* By trace depth, then hk_rt_function_key. */
    struct hash_table **functions;
    struct hash_table *function_depths;
    struct hash_table *callable_parts;
@@ -540,8 +551,8 @@ hk_rt_function_stack_size(struct hk_rt_compiler *compiler,
    for (unsigned depth = 0; depth <= compiler->max_depth; ++depth) {
       hash_table_foreach (compiler->functions[depth], entry) {
          if (entry->data == function) {
-            const nir_shader *shader = entry->key;
-            return shader->scratch_size;
+            const struct hk_rt_function_key *key = entry->key;
+            return key->stage->scratch_size;
          }
       }
    }
@@ -984,11 +995,14 @@ hk_rt_merge_stage_constants(nir_shader *megakernel,
    return offset;
 }
 
+/* Call a stage.  `ahit` is the other half of its hk_rt_function_key. */
 static void
-hk_call_ray_tracing_stage(nir_builder *b, struct hk_rt_compiler *compiler,
-                          nir_shader *stage, bool trace_call)
+hk_rt_call_function(nir_builder *b, struct hk_rt_compiler *compiler,
+                    nir_shader *stage, const nir_shader *ahit, bool trace_call)
 {
-   /* The backend has no recursive call instruction. Reuse each stage only
+   assert(!ahit || stage->info.stage == MESA_SHADER_INTERSECTION);
+
+   /* The backend has no recursive call instruction. Reuse each function only
     * within the same trace depth so the inliner sees an acyclic call graph.
     * Callable and any-hit calls stay at the invoking trace depth. Continuation
     * parts are leaves called once from the scheduler, so one copy serves
@@ -1003,8 +1017,9 @@ hk_call_ray_tracing_stage(nir_builder *b, struct hk_rt_compiler *compiler,
          return; /* Execution beyond the declared maximum depth is undefined. */
    }
    nir_function *function;
+   const struct hk_rt_function_key key = {.stage = stage, .ahit = ahit};
    struct hash_entry *entry =
-      _mesa_hash_table_search(compiler->functions[depth], stage);
+      _mesa_hash_table_search(compiler->functions[depth], &key);
    if (entry) {
       function = entry->data;
    } else {
@@ -1069,7 +1084,9 @@ hk_call_ray_tracing_stage(nir_builder *b, struct hk_rt_compiler *compiler,
 
       ralloc_free(var_remap);
 
-      _mesa_hash_table_insert(compiler->functions[depth], stage, function);
+      _mesa_hash_table_insert(compiler->functions[depth],
+                              ralloc_memdup(compiler->functions[depth], &key,
+                                            sizeof(key)), function);
       _mesa_hash_table_insert(compiler->function_depths, function,
                              (void *)(uintptr_t)depth);
       struct hash_entry *part =
@@ -1110,6 +1127,15 @@ hk_call_ray_tracing_stage(nir_builder *b, struct hk_rt_compiler *compiler,
    default:
       UNREACHABLE("Invalid ray tracing stage");
    }
+}
+
+/* Call any stage but an intersection shader (hk_rt_call_intersection). */
+static void
+hk_call_ray_tracing_stage(nir_builder *b, struct hk_rt_compiler *compiler,
+                          nir_shader *stage, bool trace_call)
+{
+   assert(stage->info.stage != MESA_SHADER_INTERSECTION);
+   hk_rt_call_function(b, compiler, stage, NULL, trace_call);
 }
 
 /*
@@ -1745,6 +1771,23 @@ hk_lower_isec_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *data)
    return true;
 }
 
+/* Call an intersection shader from traversal, with its reports bound to the
+ * any-hit shader of the hit groups that `call` stands for. */
+static void
+hk_rt_call_intersection(nir_builder *b, struct hk_rt_compiler *compiler,
+                        const struct hk_rt_stage_call *call)
+{
+   hk_rt_call_function(b, compiler, call->stage, call->ahit, true);
+
+   /* Only a function that this call created still has reports. */
+   struct hk_lower_isec_state isec_state = {
+      .compiler = compiler,
+      .ahit = call->ahit,
+   };
+   nir_shader_intrinsics_pass(b->shader, hk_lower_isec_intrinsic,
+                              nir_metadata_none, &isec_state);
+}
+
 static nir_def *
 hk_hit_sbt_index(nir_builder *b, struct hk_rt_shader_state *state,
                  nir_def *geometry_id_and_flags)
@@ -1808,13 +1851,7 @@ hk_handle_aabb_intersection(nir_builder *b,
             b, compiler, isec_entry.value, HK_RT_GROUP_ISEC, MESA_SHADER_NONE,
             &calls[i]);
          nir_push_if(b, cond);
-         hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
-         struct hk_lower_isec_state isec_state = {
-            .compiler = compiler,
-            .ahit = calls[i].ahit,
-         };
-         nir_shader_intrinsics_pass(b->shader, hk_lower_isec_intrinsic,
-                                    nir_metadata_none, &isec_state);
+         hk_rt_call_intersection(b, compiler, &calls[i]);
          if (i + 1 < end)
             nir_push_else(b, NULL);
       }
@@ -2292,13 +2329,7 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
                        HK_RT_HIT_FIELD_BARYCENTRICS);
                   hk_rt_native_load_hit_fields(b, compiler, q, false, false,
                                                isec_fields, sbt_geo);
-                  hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
-                  struct hk_lower_isec_state isec_state = {
-                     .compiler = compiler,
-                     .ahit = calls[i].ahit,
-                  };
-                  nir_shader_intrinsics_pass(b->shader, hk_lower_isec_intrinsic,
-                                             nir_metadata_none, &isec_state);
+                  hk_rt_call_intersection(b, compiler, &calls[i]);
                   if (i + 1 < end)
                      nir_push_else(b, NULL);
                }
@@ -5797,7 +5828,7 @@ hk_compile_rt_kernel_as(
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    for (unsigned depth = 0; depth <= compiler.max_depth; ++depth)
-      compiler.functions[depth] = _mesa_pointer_hash_table_create(b->shader);
+      compiler.functions[depth] = hk_rt_function_key_table_create(b->shader);
    compiler.function_depths = _mesa_pointer_hash_table_create(b->shader);
    compiler.callable_parts = _mesa_pointer_hash_table_create(b->shader);
    compiler.callable_functions = _mesa_pointer_hash_table_create(b->shader);

@@ -2236,7 +2236,9 @@ check_envelope(struct context *ctx, VkGeometryTypeKHR type, struct vk_aabb box,
    const uint32_t pointers = instances ? tail + LEAVES * 64 : tail;
    const uint32_t descriptor = instances ? pointers + LEAVES * 16 : tail;
    const uint32_t bytes = descriptor + 184 + 64;
-   const uint32_t want_status = inverse ? HK_AGX3_LEAF_SUCCESS : HK_AGX3_LEAF_RANGE;
+   const uint32_t want_status = inverse             ? HK_AGX3_LEAF_SUCCESS
+                                : isfinite(box.min.x) ? HK_AGX3_LEAF_RANGE
+                                                      : HK_AGX3_LEAF_NONFINITE;
 
    ctx->used = 0;
    uint64_t image_gpu, node_gpu, box_gpu, job_gpu, status_gpu, state_gpu, refit_gpu;
@@ -2325,9 +2327,15 @@ check_envelope(struct context *ctx, VkGeometryTypeKHR type, struct vk_aabb box,
       return;
    }
    /* The header is at byte 64, its bounds at byte 16 of it. */
-   assert(memcmp(&image[(64 + 16) / 4], &box.min, sizeof(box.min)) == 0);
-   if (box.min.x != box.max.x) /* a flat axis is padded */
-      assert(memcmp(&image[(64 + 28) / 4], &box.max, sizeof(box.max)) == 0);
+   struct vk_aabb bound;
+   memcpy(&bound, &image[(64 + 16) / 4], sizeof(bound));
+   if (box.min.x == box.max.x) { /* a flat axis is padded */
+      assert(isfinite(bound.min.x) && isfinite(bound.max.x));
+      assert(bound.min.x < bound.max.x);
+      assert(bound.min.x <= box.min.x && bound.max.x >= box.max.x);
+      bound.min.x = bound.max.x = box.min.x;
+   }
+   assert(memcmp(&bound, &box, sizeof(box)) == 0);
    if (image[descriptor / 4 + 27] != inverse)
       fprintf(stderr, "envelope of (%g ..)-(%g ..): inverse area %08x, not %08x\n",
               box.min.x, box.max.x, image[descriptor / 4 + 27], inverse);
@@ -2348,8 +2356,18 @@ test_envelope(struct context *ctx, VkGeometryTypeKHR type)
    const uint32_t largest = 0x00200000; /* 1 / FLT_MAX */
    const uint32_t smallest = 0x7e800000; /* 1 / FLT_MIN */
    const struct vk_aabb flat = {{0, -1e20f, -1e20f}, {0, 1e20f, 1e20f}};
-   /* Padding this plane to a box overflows. */
-   const struct vk_aabb far_plane = {{FLT_MAX, -1, -1}, {FLT_MAX, 1, 1}};
+   /* The last 256 floats up to FLT_MAX leave no room to pad a plane upwards. It
+    * is padded downwards instead, to the same thickness as the planes before it,
+    * 2^112. From -0x1.fe0002p127 down, no node origin is as low as the plane. */
+   static const struct {
+      float x;
+      uint32_t inverse;
+   } planes[] = {
+      {0x1.fffcp127f, 0x06800000}, {0x1.fffdfep127f, 0x06800000},
+      {0x1.fffep127f, 0x06800000}, {FLT_MAX, 0x06800000},
+      {-0x1.fep127f, 0x06808081}, {-0x1.fe0002p127f, 0}, {-0x1.fffep127f, 0},
+      {-FLT_MAX, 0}, {INFINITY, 0}, {-INFINITY, 0}, {NAN, 0},
+   };
 
    check_envelope(ctx, type, (struct vk_aabb){{-1, 2, 3}, {1, 4, 5}}, 0x3daaaaab);
    check_envelope(ctx, type, cube(1e18f), 0x01e2dadd);
@@ -2362,7 +2380,11 @@ test_envelope(struct context *ctx, VkGeometryTypeKHR type)
    check_envelope(ctx, type, cube(1e-30f), smallest);
    check_envelope(ctx, type, cube(FLT_MAX / 2), 0); /* from its rounded origin */
    check_envelope(ctx, type, cube(FLT_MAX), 0);
-   check_envelope(ctx, type, far_plane, 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(planes); ++i) {
+      const float x = planes[i].x;
+      check_envelope(ctx, type, (struct vk_aabb){{x, -1, -1}, {x, 1, 1}},
+                     planes[i].inverse);
+   }
 }
 
 int

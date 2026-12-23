@@ -1374,6 +1374,44 @@ check_cover_write_notes(void)
    simple_mtx_destroy(&mem.shader_reach.lock);
 }
 
+/* A pass loads one target, which a quad from a vertex buffer covers, and does
+ * not need the contents of a second one, which nothing draws. The store of the
+ * second could be dropped, but the submission must still be able to drop the
+ * load of the first. */
+static void
+check_undefined_store_beside_cover(struct hk_cmd_buffer *cmd,
+                                   struct agx_draw quad,
+                                   enum agx_bg_eot_op expected_bg)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const struct hk_rendering_state saved = *render;
+   const VkFormat formats[] = {VK_FORMAT_R8G8B8A8_UNORM,
+                               VK_FORMAT_R8G8B8A8_UNORM};
+   render->color_att_count = ARRAY_SIZE(formats);
+   render->color_att[1] = render->color_att[0];
+   render->color_att[1].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   render->tilebuffer =
+      hk_tilebuffer_layout(dev, formats, sizeof(formats[0]),
+                           ARRAY_SIZE(formats), 1, false, false,
+                           BITFIELD_MASK(ARRAY_SIZE(formats)));
+   CHECK(render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+   CHECK(render->color_att[1].store_op == VK_ATTACHMENT_STORE_OP_STORE);
+   CHECK(render->color_written == 1);
+
+   struct hk_cs covered = {.type = HK_CS_VDM};
+   render->zls_first_cs = &covered;
+   hk_g17p_note_first_draw(cmd, &covered, quad);
+   CHECK(!render->color_covered && covered.cover_draw.mask == 1);
+   hk_g17p_elide_untouched_color(cmd, &covered);
+   CHECK(covered.cover_draw.bg.usc && background_ops[0] == expected_bg);
+   CHECK(!covered.render_pack_elided);
+   const char *miss = NULL;
+   CHECK(hk_cover_background(&covered, true, &miss) == &covered.cover_draw.bg);
+
+   *render = saved;
+}
+
 static void
 check_buffered_draws(struct hk_cmd_buffer *cmd)
 {
@@ -1549,6 +1587,7 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    const enum agx_bg_eot_op expected_bg =
       agx_chip_hal300_path(dev->dev.chip) ? AGX_BG_CLEAR : AGX_BG_EOT_NONE;
    CHECK(cs.cover_draw.bg.usc && background_op == expected_bg);
+   check_undefined_store_beside_cover(cmd, strip, expected_bg);
    CHECK(hk_cover_background(&cs, false, &miss) == &cs.cr.bg.main);
    cs.m5_continued_pass = true;
    CHECK(hk_cover_background(&cs, true, &miss) == &cs.cr.bg.main);

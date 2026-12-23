@@ -5051,7 +5051,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * native indirect helper does from the group counts of a kernel the
           * GPU selected (INDIRECT_GLOBAL, hk_trace_rays_select_and_dispatch()).
           * Admit only RT's 32x1x1 profile and the validated Gen1 resident
-          * window under an explicit diagnostic. */
+          * window. */
          valid = valid &&
             dev->gen1_rq_instances &&
             (rq_compact ? dev->gen1_rq_compact_state != NULL
@@ -10530,6 +10530,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                 cmd->state.conditional.active ||
                 cmd->state.deferred_clear_count != 0 ||
                 cmd->state.pending_z_store.cs != NULL ||
+                cmd->undef_contents.count != 0 ||
                 cmd->state.pending_msaa_resolve.cs != NULL ||
                 cmd->state.oq_pending_render != NULL ||
                 cmd->sync.cs_check_pending != 0 ||

@@ -28,6 +28,7 @@
 #include "hk_device_memory.h"
 #include "hk_identity_copy4.h"
 #include "hk_meta_gs_cache.h"
+#include "hk_nir_root_size.h"
 #include "hk_nir_tensor_ops.h"
 #include "hk_pack_loop_bound.h"
 #include "hk_private.h"
@@ -367,6 +368,8 @@ struct hk_shader_info {
    /* Bitmask of 32-bit root.push[] dwords read by this shader (UINT64_MAX on
     * non-constant push indexing). Only meaningful when HK_ROOT_READS_PUSH is set. */
    uint64_t agx3_push_read_dwords;
+   /* Fragment shaders: hk_nir_root_spans(), split at root.push. */
+   struct hk_root_spans agx3_root_spans;
    /* Actual uniform address selected after stage and resource lowering. */
    unsigned agx3_root_uniform;
    bool agx3_txf_texture_valid;
@@ -404,9 +407,9 @@ struct hk_shader_info {
  */
 struct hk_fast_link_key_vs {
    /* For a relocatable UVS layout (agx_unlinked_uvs_layout::relocatable),
-    * the fragment shader's flat and linear inputs among the varyings the
-    * vertex shader writes, which place them. Otherwise zero. First, so the
-    * key gains no padding. */
+    * where the fragment shader's qualifiers place the varyings
+    * (agx_uvs_placement_masks()). Otherwise zero. First, so the key gains no
+    * padding. */
    uint64_t uvs_flat, uvs_linear;
 
    struct agx_vs_prolog_key prolog;

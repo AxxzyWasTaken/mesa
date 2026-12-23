@@ -413,7 +413,7 @@ struct hk_sync_footprint {
     * transition, so narrowed COLOR_ATTACHMENT_OUTPUT barriers must check
     * earlier renders' read_img_bloom for WAR ordering. Attachment-optimal
     * layouts (COLOR_ATTACHMENT_OPTIMAL, etc.) cannot legally be sampled
-    * without an explicit VkImageMemoryBarrier2 transition. */
+    * without a transition, which att_transition_bloom records. */
    bool shader_read_layout;
    /* Identity of the written image; compared, never dereferenced. */
    const void *image;
@@ -1120,7 +1120,8 @@ struct hk_sync_state {
     * srcStageMask = NONE or attachment-only paired with a color-attachment
     * memory barrier), so narrowed attachment barriers still check WAR
     * against read_img_bloom for those images even in attachment-optimal
-    * layouts. */
+    * layouts. Also of images a render pass transitions as it begins, with no
+    * image barrier (hk_sync_pass_transition()). */
    uint64_t att_transition_bloom;
    /* Latest VDM stream present when att_transition_bloom was last populated.
     * Layout transitions only order WAR against renders at or before this
@@ -1735,6 +1736,13 @@ void hk_sync_frag_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                          uint64_t read_bloom);
 void hk_sync_note_pass_query(struct hk_cmd_buffer *cmd);
 void hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd);
+
+/* The pass instance being begun changes the layout of an attachment with no
+ * image barrier (hk_attachment::initial_transition): record the transition as
+ * if one had, before hk_sync_pass_footprints_done(). */
+void hk_sync_pass_transition(struct hk_cmd_buffer *cmd,
+                             const struct vk_image *image);
+
 /* The open pass instance's clear of the layers [layer0, layer1) of this
  * attachment level is done as a compute fill, before
  * hk_sync_replace_render(). */

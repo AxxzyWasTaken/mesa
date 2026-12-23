@@ -790,6 +790,17 @@ if with_tests
   )
 
   test(
+    'asahi-viewport',
+    executable(
+      'asahi-viewport',
+      files('tests/test-viewport.c'),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [dep_m],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'asahi-pbe-agx3-core',
     executable(
       'asahi-pbe-agx3-core',

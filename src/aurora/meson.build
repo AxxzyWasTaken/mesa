@@ -180,6 +180,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # The scissor of a draw in a viewport with an edge between two pixels.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-viewport-edge',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_viewport_edge_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Full-screen passes recorded in a secondary command buffer, as DXVK does.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
                   'g18g']
@@ -196,6 +211,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         'HK_FS2CS_STATS=true',
         'MESA_SHADER_CACHE_DISABLE=true',
       ],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A render pass object that clears an attachment waits for an earlier render
+  # that samples it: the transition of the attachment comes without a barrier.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-render-pass-clear-order',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_render_pass_clear_order_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
     )
   endforeach
@@ -229,6 +260,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
+    )
+  endforeach
+
+  # Render passes do not load what a layout transition discarded, and wait for
+  # what they waited for before. The frame anatomy records what each tile
+  # program loads and stores.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-undef-load',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_undef_load_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'HK_FRAME_ANATOMY=/dev/null',
+        'HK_FRAME_ANATOMY_NOTES=0',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+      timeout : 120,
     )
   endforeach
 
@@ -683,6 +736,38 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
              ]),
       depends : [_dev_icd, libvulkan_aurora],
       suite : ['asahi'],
+    )
+  endforeach
+
+  # Consecutive draws that differ in push constants, dynamic offsets, sets and
+  # vertex buffers: what the programs in the stream load is what was last set,
+  # and draws that only change push constants stay on the cached path.
+  _hal200_stream_env = [
+    'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+    'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
+  ]
+  foreach chip, stream_env : {
+    'g15s' : ['ASAHI_SHIM_G15S_EXPECT_VALID=1'],
+    'g16g' : _hal200_stream_env,
+    'g17p' : _hal200_stream_env,
+    't6041' : _hal200_stream_env,
+    'g17s-kernel' : ['ASAHI_SHIM_M5_EXPECT_VALID=1'],
+  }
+    test(
+      'hk-' + chip + '-fast-draw-root',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_fast_draw_root,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ] + stream_env,
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+      timeout : 120,
     )
   endforeach
 

@@ -14,6 +14,25 @@ unsigned hk_nir_root_size(const nir_shader *nir, unsigned full_size);
 bool hk_nir_root_reads_range(const nir_shader *nir, uint64_t start_B,
                              uint64_t end_B, unsigned full_size);
 
+/* The bytes of the root table a shader reads through the table's address, in
+ * two spans [start_B, end_B), each empty when end_B is 0. */
+struct hk_root_spans {
+   uint16_t start_B[2];
+   uint16_t end_B[2];
+};
+
+static inline bool
+hk_root_spans_empty(const struct hk_root_spans *spans)
+{
+   return !spans->end_B[0] && !spans->end_B[1];
+}
+
+/* The spans of a shader, those of its reads below split_B first. Both are
+ * empty for a shader without such reads, and for one with a read that is
+ * unknown, dynamic or escaping, crosses split_B or loads the self pointer. */
+struct hk_root_spans hk_nir_root_spans(const nir_shader *nir, unsigned split_B,
+                                       unsigned full_size);
+
 /* True when a compute NIR shader with API workgroup size <= 1024 (multiple of
  * 32) observes only global invocation ID, base_group, API num_workgroups, and
  * API workgroup_size (no shared memory, barriers, local/workgroup/subgroup/

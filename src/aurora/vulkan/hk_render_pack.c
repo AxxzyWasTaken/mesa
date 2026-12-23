@@ -207,17 +207,20 @@ effective_stencil(const struct hk_cs *cs)
 }
 
 /* Whether the background object's depth and stencil (the attachments' clear
- * values) never reach `cs`'s tiles: every depth or stencil buffer it has is
- * loaded instead. vkd3d-proton passes a clear value with every attachment,
- * loaded or not, so two command buffers continuing one pass may carry
- * different ones. */
+ * values) never reach `cs`'s tiles when it continues an earlier member: every
+ * depth or stencil buffer it has is loaded instead, or its load was dropped
+ * (render_pack_zls_elided_load), and the tiles hold what that member left.
+ * vkd3d-proton passes a clear value with every attachment, loaded or not, so
+ * two command buffers continuing one pass may carry different ones. */
 static bool
 background_object_unused(const struct hk_cs *cs)
 {
    const struct agx_zls_control_packed zls_packed = effective_zls_control(cs);
    agx_unpack(NULL, &zls_packed, ZLS_CONTROL, zls);
-   return (!effective_depth(cs)->buffer || zls.z_load) &&
-          (!effective_stencil(cs)->buffer || zls.s_load);
+   return (!effective_depth(cs)->buffer || zls.z_load ||
+           (cs->render_pack_zls_elided_load & VK_IMAGE_ASPECT_DEPTH_BIT)) &&
+          (!effective_stencil(cs)->buffer || zls.s_load ||
+           (cs->render_pack_zls_elided_load & VK_IMAGE_ASPECT_STENCIL_BIT));
 }
 
 /* Whether `b`'s ZLS control is compatible with continuing `a`'s: `a` may clear
@@ -244,8 +247,13 @@ zls_control_compatible(const struct hk_cs *a, const struct hk_cs *b)
       zb.z_load_tiling = za.z_load_tiling;
       zb.z_load_compress = za.z_load_compress;
    }
-   if (za.s_load && !zb.s_load)
-      return false;
+   if (za.s_load && !zb.s_load) {
+      if (!(b->render_pack_zls_elided_load & VK_IMAGE_ASPECT_STENCIL_BIT))
+         return false;
+      zb.s_load = true;
+      zb.s_load_tiling = za.s_load_tiling;
+      zb.s_load_compress = za.s_load_compress;
+   }
 
    if (!za.z_load && zb.z_load) {
       /* An aspect elided by hk_g17p_zls_elide() with z_load == 0 may come from

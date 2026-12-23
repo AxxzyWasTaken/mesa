@@ -732,7 +732,7 @@ publish_refit_metadata(uint jobs, uint active_leaves, uvec2 image_bound,
  * helper (no buffer references) so glslang's precise propagation stays
  * local. */
 float
-envelope_half_area(vec3 lo, inout vec3 hi, inout uint status)
+envelope_half_area(inout vec3 lo, inout vec3 hi, inout uint status)
 {
    precise vec3 extent = hi - lo;
    for (uint a = 0u; a < 3u; ++a) {
@@ -741,7 +741,7 @@ envelope_half_area(vec3 lo, inout vec3 hi, inout uint status)
       if (lo[a] > hi[a])
          status |= HK_AGX3_LEAF_RANGE;
       if (extent[a] == 0.0) {
-         hi[a] = lo[a] + max(abs(lo[a]), 1.0) * 1.52587890625e-05;
+         pad_flat_axis(lo[a], hi[a]);
          extent[a] = hi[a] - lo[a];
       }
       if (root_overflows(lo[a], hi[a]))

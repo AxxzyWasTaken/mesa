@@ -18,6 +18,8 @@ hk_files = files(
   'hk_buffer_view.h',
   'hk_bvh.h',
   'hk_cmd_buffer.c',
+  'hk_undef_contents.c',
+  'hk_undef_contents.h',
   'hk_zclear.c',
   'hk_cmd_upload.c',
   'hk_cmd_buffer.h',
@@ -1330,8 +1332,33 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_viewport_edge_device_test = executable('hk_viewport_edge_device_test',
+    [files('tests/test-hk-viewport-edge-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack, dep_m],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_fs2cs_secondary_device_test = executable('hk_fs2cs_secondary_device_test',
     [files('tests/test-hk-fs2cs-secondary-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_render_pass_clear_order_device_test = executable(
+    'hk_render_pass_clear_order_device_test',
+    [files('tests/test-hk-render-pass-clear-order-device.c'), libagx[1],
       libagx_shaders[0]],
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
@@ -1357,6 +1384,17 @@ if with_tests
   hk_local_read_per_vertex_device_test = executable(
     'hk_local_read_per_vertex_device_test',
     [files('tests/test-hk-local-read-per-vertex-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
+  hk_undef_load_device_test = executable('hk_undef_load_device_test',
+    [files('tests/test-hk-undef-load-device.c'), libagx[1],
       libagx_shaders[0]],
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
@@ -1507,7 +1545,8 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=vk_pipeline_shader_stage_to_nir',
-      '-Wl,--wrap=hk_compile_shader', '-Wl,--wrap=hk_api_shader_destroy'],
+      '-Wl,--wrap=hk_compile_shader', '-Wl,--wrap=hk_api_shader_destroy',
+      '-Wl,--wrap=nir_inline_functions'],
     gnu_symbol_visibility : 'hidden'), suite : ['asahi'], timeout : 120)
   test('hk_rt_specialize', executable('hk_rt_specialize_test',
     files('tests/test-hk-rt-specialize.c'),
@@ -2377,6 +2416,21 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  # What the programs of consecutive draws load from the root, on the cached
+  # draw path and off it. Reads the driver's command buffer state.
+  hk_vulkan_fast_draw_root = executable(
+    'hk-vulkan-fast-draw-root',
+    files('tests/hk_vulkan_fast_draw_root.c'), hk_entrypoints[0],
+    include_directories : [
+      inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm, include_directories('.'),
+    ],
+    dependencies : [hk_deps, cc.find_library('vulkan')],
+    # hk_cmd_buffer.h uses GNU void-pointer arithmetic in inline helpers.
+    c_args : [c_msvc_compat_args, '-Wno-pointer-arith'],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_per_vertex_cache = executable(
     'hk-vulkan-per-vertex-cache',
     files('tests/hk_vulkan_per_vertex_cache.c'), hk_entrypoints[0],
@@ -2520,6 +2574,15 @@ if with_tests
     files('tests/aurora_tile_visit.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
+    'aurora-viewport-edge',
+    files('tests/aurora_viewport_edge.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
@@ -3011,6 +3074,15 @@ if with_tests
     files('tests/hk_vulkan_rt_binary_groups.c'),
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_mesautil, cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  # Hit groups that share an intersection shader but not the any-hit shader.
+  executable(
+    'hk-vulkan-rt-shared-intersection',
+    files('tests/hk_vulkan_rt_shared_intersection.c'),
+    dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )

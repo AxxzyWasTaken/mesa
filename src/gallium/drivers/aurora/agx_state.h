@@ -19,6 +19,7 @@
 #include "aurora/lib/agx_scratch.h"
 #include "aurora/lib/agx_tilebuffer.h"
 #include "aurora/lib/agx_uvs.h"
+#include "aurora/lib/agx_viewport.h"
 #include "aurora/lib/pool.h"
 #include "compiler/shader_enums.h"
 #include "gallium/auxiliary/util/u_blitter.h"
@@ -832,6 +833,11 @@ struct agx_batch {
    /* Whether we're drawing points, lines, or triangles */
    enum mesa_prim reduced_prim;
 
+   /* What the scissors in the stream were clipped to the viewports for. See
+    * agx_viewport_pixel_inset().
+    */
+   struct agx_pixel_inset viewport_inset;
+
    /* Whether the bound FS needs a primitive ID that is not supplied by the
     * bound hardware VS (software GS)
     */
@@ -1398,6 +1404,8 @@ struct agx_context {
    struct agx_blend *blend;
    struct pipe_blend_color blend_color;
    struct pipe_viewport_state viewport[AGX_MAX_VIEWPORTS];
+   /* Whether any viewport has an edge between two pixels */
+   bool viewport_fractional;
    struct pipe_scissor_state scissor[AGX_MAX_VIEWPORTS];
    struct pipe_stencil_ref stencil_ref;
    struct agx_streamout streamout;

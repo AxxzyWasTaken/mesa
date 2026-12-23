@@ -23,6 +23,7 @@
 #include "agx_linker.h"
 #include "agx_nir.h"
 #include "agx_nir_lower_vbo.h"
+#include "agx_viewport.h"
 #include "hk_native_descriptor_pack.h"
 #include "nir.h"
 #include "util/hash_table.h"
@@ -95,6 +96,7 @@ struct hk_fs2cs_params {
    float vp_scale_x, vp_scale_y, vp_trans_x, vp_trans_y;
    float vp_z_scale, vp_z_bias;
    float vp_min_z, vp_max_z;
+   /* In whole pixels: hk_fs2cs_viewport_pixel_range(). */
    float vp_min_x, vp_max_x;
    float vp_min_y, vp_max_y;
 
@@ -118,6 +120,21 @@ struct hk_fs2cs_params {
    uint32_t index_size_B;
    int32_t mip_w, mip_h;
 };
+
+/* The rows or columns that a viewport shows, from *min to *max - 1. These draws
+ * are filled triangles with one sample per pixel, in its center, so this is the
+ * scissor that the same draw gets in a render (hk_viewport_pixel_inset()). The
+ * shader compares pixel centers with it, which are never on an edge.
+ */
+static inline void
+hk_fs2cs_viewport_pixel_range(float start, float size, unsigned limit,
+                              unsigned *min, unsigned *max)
+{
+   const struct agx_pixel_inset center = agx_pixel_inset_samples(0x88, 1);
+
+   agx_viewport_pixel_range(start, start + size, center.left, center.right,
+                            limit, min, max);
+}
 
 /* AGX3B compressed 32x32 compute imageblock + block-store (IMGWBLK) mode.
  * HK_FS2CS_BLOCK_NONE uses scalar bindless_image_store (M5 Gen10 compressed

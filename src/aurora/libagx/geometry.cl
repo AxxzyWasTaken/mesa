@@ -443,9 +443,20 @@ libagx_line_stipple_visible_col(int col, float u0, float u1, bool y_major,
    return y_major && u0 < u1 && (float)(col + 1) <= top ? col + 1 : col;
 }
 
-/* Compute {start_coord, (step_count << 1) | is_y_major} for a single clip-space
- * line segment (p0 -> p1). Returns step_count == 0 when clipped or empty.
- * Not static, so that tests can evaluate it. */
+/* The first word of a record. The pattern starts at a column and goes on in the
+ * direction of the line. The hardware does not clip lines at the edges of the
+ * viewport, so it can draw the column before if the edge is between two pixels.
+ * The fragment shader needs the direction to hide it.
+ */
+static inline uint
+line_stipple_start(int col, int dir)
+{
+   return ((uint)col << 1) | (dir < 0 ? 1u : 0u);
+}
+
+/* Compute {(start_coord << 1) | is_backward, (step_count << 1) | is_y_major} for
+ * a single clip-space line segment (p0 -> p1). Returns step_count == 0 when
+ * clipped or empty. Not static, so that tests can evaluate it. */
 uint2
 libagx_line_stipple_segment_record(float4 p0, float4 p1,
                                    uint32_t depth_clip_flags, bool wide,
@@ -518,7 +529,7 @@ libagx_line_stipple_segment_record(float4 p0, float4 p1,
                                           is_y_major))
       start_c = i0 + dir;
    else
-      return (uint2)((uint)i0, is_y_major ? 1u : 0u);
+      return (uint2)(line_stipple_start(i0, dir), is_y_major ? 1u : 0u);
 
    start_c = libagx_line_stipple_visible_col(start_c, u0, u1, is_y_major,
                                              vp_scale_y, vp_trans_y);
@@ -530,7 +541,7 @@ libagx_line_stipple_segment_record(float4 p0, float4 p1,
                                           is_y_major))
       end_c = i1 - dir;
    else
-      return (uint2)((uint)start_c, is_y_major ? 1u : 0u);
+      return (uint2)(line_stipple_start(start_c, dir), is_y_major ? 1u : 0u);
 
    uint steps = 0u;
    if (dir > 0) {
@@ -541,7 +552,8 @@ libagx_line_stipple_segment_record(float4 p0, float4 p1,
          steps = (uint)(start_c - end_c + 1);
    }
 
-   return (uint2)((uint)start_c, (steps << 1) | (is_y_major ? 1u : 0u));
+   return (uint2)(line_stipple_start(start_c, dir),
+                  (steps << 1) | (is_y_major ? 1u : 0u));
 }
 
 static inline void

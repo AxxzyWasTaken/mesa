@@ -975,10 +975,12 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
 }
 
 /*
- * Single-kick variant of libagx_trace_rays_select_setup, used on M5. Instead of K indirect dispatches, the host
- * records one Stream Link with return into `slot`, and this invocation writes
- * the selected kernel's launch there, as Metal's indirect command buffers do
- * (a GPU-written 40-byte direct launch reached through a barrier and a link).
+ * Single-kick variant of libagx_trace_rays_select_setup, used where
+ * hk_trace_rays_single_kick_supported() allows it. Instead of K indirect
+ * dispatches, the host records one Stream Link with return into `slot`, and
+ * this invocation writes the selected kernel's launch there, as Metal's
+ * indirect command buffers do (a GPU-written 40-byte direct launch reached
+ * through a barrier and a link).
  *
  * `templates` holds, per kernel, the 11 words the host encoded for that
  * kernel: the 40-byte direct launch (sizes are overwritten here) and its
@@ -1086,10 +1088,8 @@ libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
     * Count is 2^30, so a conforming application cannot reach it -- but the
     * width comes out of a device buffer nothing validates, and a wrap here is
     * a whole trace that quietly does not happen.  The host side computes the
-    * same thing the same way (hk_rt_launch_group_count), and
-    * test-hk-ray-tracing-core pins the two together at the top of the range;
-    * the first version of this kernel used the wrapping form and that test is
-    * what caught it. */
+    * same thing the same way (hk_rt_launch_group_count).  The copy of this
+    * code in test-hk-ray-tracing-core has to change with it. */
    const uint2 groups_xy = libagx_trace_rays_group_count(width, height);
    *out_groups = (VkDispatchIndirectCommand){
       .x = groups_xy.x,

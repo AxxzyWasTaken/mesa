@@ -3096,6 +3096,24 @@ hk_image_att_bloom_cmd(struct hk_cmd_buffer *cmd, const struct vk_image *image)
    return hk_image_att_bloom_impl(cmd, image);
 }
 
+void
+hk_sync_pass_transition(struct hk_cmd_buffer *cmd, const struct vk_image *image)
+{
+   struct hk_sync_state *st = &cmd->sync;
+
+   /* The transition comes after the first scope of the dependencies before the
+    * pass. What of it is not deferred, every later render waits for. */
+   if (!st->att_barrier_vdm)
+      return;
+
+   /* This outlives the stream of the pass, which is dropped if the pass only
+    * clears and a later one takes over the clear: that one then has to wait
+    * for the earlier shader reads itself. */
+   st->att_transition_bloom |= hk_image_att_bloom_cmd(cmd, image);
+   st->att_transition_vdm =
+      hk_sync_later(st->att_transition_vdm, st->att_barrier_vdm);
+}
+
 
 /* Whether a global VkMemoryBarrier2 whose destination scope reaches
  * pre-rasterization stages (HK_SYNC_GFX) can synchronize an image write

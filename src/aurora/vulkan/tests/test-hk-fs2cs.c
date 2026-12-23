@@ -3922,6 +3922,27 @@ check_agx3b_block_store_rmw_draw_shape(void)
    CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
    CHECK(cmd->state.fs2cs.pending);
 
+   /* A draw covers the pixels that have their center in the viewport, from the
+    * lower edge to before the upper edge. */
+   static const struct {
+      float start, size;
+      bool draws;
+   } edges[] = {
+      {10.4f, 0.2f, true},   {10.6f, 0.8f, false},   {11.4f, -0.8f, false},
+      {10.5f, 0.25f, true},  {10.25f, 0.25f, false}, {10.5f, -0.25f, false},
+      {59.6f, 10.0f, false}, {59.4f, 10.0f, true},
+   };
+   for (unsigned i = 0; i < 2 * ARRAY_SIZE(edges); ++i) {
+      const float start = edges[i / 2].start, size = edges[i / 2].size;
+      dyn->vp.viewports[0] =
+         i & 1 ? (VkViewport){0.0f, start, 60.0f, size, 0.0f, 1.0f}
+               : (VkViewport){start, 0.0f, size, 60.0f, 0.0f, 1.0f};
+      cmd->state.fs2cs.pending = false;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0) ==
+            edges[i / 2].draws);
+      CHECK(cmd->state.fs2cs.pending == edges[i / 2].draws);
+   }
+
    /* Classic and HAL200 command streams admit 1024x640 and reject 1024x641;
     * HAL300 command streams keep the tighter 600k pixel cap. */
    const enum agx_chip wide_cap_chips[] = {
