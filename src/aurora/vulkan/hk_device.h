@@ -249,8 +249,9 @@ struct hk_device {
 
    /* Host-CPU async query copy controls and fast-path atomic counters.
     * host_qcopy_enabled is computed once at device creation from
-    * hk_queue_host_qcopy_supported() so non-AGX3-path chips pay zero
-    * tracking overhead. When host_qcopy_inflight == 0, submits and teardown
+    * hk_queue_host_qcopy_supported(): every admitted chip has it on, and only
+    * virtio devices and AURORA_MESA_DEBUG=sync go without the tracking.
+    * When host_qcopy_inflight == 0, submits and teardown
     * skip all host-qcopy worker locks. host_qcopy_signal_inflight counts only
     * jobs that own deferred user output signals (excluding pure ts_alias jobs
     * whose signals stayed on the kernel submit). */
