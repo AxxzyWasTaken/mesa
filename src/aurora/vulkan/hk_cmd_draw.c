@@ -26874,9 +26874,7 @@ hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
    hk_zclear_internal_begin(cmd);
    libagx_draw_robust_index_batch(cmd, agx_1d(32 * batch->count),
                                   AGX_BARRIER_ALL | AGX_PREGFX, batch->jobs.gpu,
-                                  hk_heap(cmd),
-                                  dev->dev.printf_buffer_address,
-                                  draw->index_buffer,
+                                  hk_heap(cmd), draw->index_buffer,
                                   draw->index_buffer_range_B, draw->restart,
                                   batch->restart_index,
                                   hk_libagx_record_chip(dev),
@@ -26941,8 +26939,8 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_zclear_internal_begin(cmd);
    libagx_draw_robust_index_jobs(
       cmd, agx_1d(32 * count), barrier, jobs,
-      cs->robust_index_pending.heap, dev->dev.printf_buffer_address,
-      cs->robust_index_pending.restart, cs->robust_index_pending.restart_index,
+      cs->robust_index_pending.heap, cs->robust_index_pending.restart,
+      cs->robust_index_pending.restart_index,
       hk_libagx_record_chip(dev), cs->robust_index_pending.topology,
       cs->robust_index_pending.index_size);
    hk_zclear_internal_end(cmd);
@@ -27230,8 +27228,8 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_zclear_internal_begin(cmd);
       libagx_draw_robust_index(
          cmd, agx_1d(32), AGX_BARRIER_ALL | AGX_PREGFX, target, hk_heap(cmd),
-         dev->dev.printf_buffer_address, draw.b.ptr, draw.index_buffer,
-         draw.index_buffer_range_B, draw.restart, restart_index,
+         draw.b.ptr, draw.index_buffer, draw.index_buffer_range_B, draw.restart,
+         restart_index,
          hk_libagx_record_chip(dev), topology, draw_state_offset,
          tail_emitted, empty_draw_jump, draw.index_size);
       hk_zclear_internal_end(cmd);

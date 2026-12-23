@@ -24,35 +24,21 @@ each. This change does not coalesce separate API calls across barriers.
 
 ## Shadow allocation failure
 
-A partial index-buffer overread needs a shadow allocation. If its size cannot
-be represented or the bounded CAS reservation cannot fit, the repair kernel
-sets the device-owned printf/abort buffer's sticky abort word. Both single and
-batch entrypoints receive this address at dispatch time. No device address is
-embedded in cached machine code. Empty-instance draws require no shadow.
+A partial index-buffer overread needs a shadow allocation from the geometry
+heap. If there is no room for it, the repair kernel cuts the draw to the indices
+that the buffer holds and reads them from the buffer itself. Only what the zero
+indices after them would draw from vertex 0 is missing. The device is not lost.
+Empty-instance draws require no shadow.
 
-The kernel initializes a safe empty VDM continuation so execution can finish
-without an invalid index-buffer access. This continuation represents an
-execution failure: the existing `vk_check_printf_status()` contract reports
-`VK_ERROR_DEVICE_LOST` through host completion waits and status polls, including
-already-available query results. Later heap reclamation and successful draws
-do not clear the failure. Initial asynchronous submission success is not a
-successful execution result. No deliberate GPU fault or new kernel ABI is used.
+If the shadow would fit an empty heap slot, the kernel also raises
+`poly_heap::refused`. The heap reset at the end of the pass then reports the
+slot, and the driver uses larger slots for command buffers recorded from then
+on (`hk_device_grow_geometry_heap()`). A shadow larger than a whole slot does
+not grow the slots: a single workgroup writes it, which may take too long.
 
-The CPU regression executes the extracted production repair body, single and
-batch wrappers, and the actual abort/status consumers. It covers all index
-widths, legacy/native selectors, points and line/triangle topologies, size and
-reservation boundaries, no-allocation cases, and competing workgroups. It
-retains the exact prior silent-empty failure and failure-publication, point-count
-and query-status negative controls:
-
-```
-python3 src/aurora/vulkan/tests/robust-index-exhaustion.py --output /path/to/evidence
-```
-
-This requires Clang with address/undefined sanitizers and pthreads. Its emitter
-and transport are shims and its subgroup lanes run serially. It does not prove
-GPU execution, completion ordering, or visibility of the abort word on hardware.
-Pressure and successful-rendering qualification remain required on each target.
+`tests/test-hk-heap-overflow-draws.c` runs the kernel's NIR on the CPU for all
+index widths, with and without room, and checks that the other draws of the pass
+keep their memory. It does not prove GPU execution.
 
 ## Host checks
 
@@ -100,10 +86,9 @@ particular verify short unaligned shadows, uint32 zero padding beyond byte 32,
 empty-record state/link handling, and distinct jobs that allocate shadows at
 the same time. Monitor GPU faults and allocation failures. Exercise heap
 exhaustion separately: it must not wrap the allocator or overlap successful
-reservations, and completed host waits/polls must report `VK_ERROR_DEVICE_LOST`
-instead of successful empty output. Check the abort word's GPU-to-host visibility
-and persistence across later successful draws and heap reclamation. Also qualify
-the single-draw fallback on M1/M2; host chip selectors do not prove its execution.
+reservations, the indices that the buffer holds must still be drawn, and later
+draws must render. Also qualify the single-draw fallback on M1/M2; host chip
+selectors do not prove its execution.
 Zero-count and zero-instance controls must remain successful without allocating.
 
 ## Counters and performance A/B/C (pending)

@@ -114,7 +114,8 @@ struct poly_heap {
    uint32_t bottom; /* in POLY_HEAP_UNIT_B units */
    uint32_t size;   /* in bytes */
    uint32_t large_demand;
-   uint32_t pad[3];
+   uint32_t refused; /* a request got nothing, but left bottom alone */
+   uint32_t pad[2];
 } PACKED;
 static_assert(sizeof(struct poly_heap) == 8 * 4,
               "struct poly_heap must be 8 words");
@@ -166,7 +167,9 @@ poly_heap_try_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
 
    uint units;
    if (!poly_heap_size_units(size_B, capacity, &units)) {
-      atomic_fetch_max(cursor, capacity + 1);
+      /* Larger than the whole heap. Leave the cursor alone, so that the other
+       * users of the heap still get their memory. */
+      atomic_store((volatile global atomic_uint *)&heap->refused, 1);
       return false;
    }
 

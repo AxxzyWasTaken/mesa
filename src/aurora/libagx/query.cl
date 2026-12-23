@@ -191,7 +191,7 @@ libagx_apply_imm_write(constant struct libagx_imm_write *entry)
    global uint32_t *address = entry->address;
    if (entry->kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
       global struct poly_heap *heap = (global struct poly_heap *)address;
-      if (heap->bottom > heap->size / POLY_HEAP_UNIT_B) {
+      if (heap->bottom > heap->size / POLY_HEAP_UNIT_B || heap->refused) {
          /* Report the size of the slot that overflowed, in MiB (at least 1),
           * so the driver can grow the slots past it
           * (hk_device_grow_geometry_heap()). */
@@ -201,6 +201,7 @@ libagx_apply_imm_write(constant struct libagx_imm_write *entry)
       }
       heap->bottom = 0;
       heap->large_demand = 0;
+      heap->refused = 0;
    } else {
       *address = entry->value;
    }

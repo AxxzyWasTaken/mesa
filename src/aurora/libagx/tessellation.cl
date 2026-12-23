@@ -113,6 +113,7 @@ libagx_tess_setup_indirect(
     * initializing the indirect records that follow this dispatch. */
    if (!allocated) {
       p->out_draws[0] = 0;
-      abort();
+      if (!p->no_abort_on_overflow)
+         abort();
    }
 }
