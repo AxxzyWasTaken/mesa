@@ -363,9 +363,6 @@ TEST_F(M5DepthExport, AlphaToCoverageMasksTheColourStores)
       const unsigned samples = 2u << pick(3), zs = 1 + pick(3);
       const bool blend = pick(2);
       const unsigned how = pick(SHAPES), special = pick(2);
-      /* Two such targets do not fit into the tile at 8x. */
-      if (half && samples == 8)
-         continue;
       SCOPED_TRACE(::testing::Message()
                    << samples << " samples, zs=" << zs << ", target " << special
                    << " " << names[how] << ", the other one "
