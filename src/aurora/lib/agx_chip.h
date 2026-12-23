@@ -1865,15 +1865,6 @@ agx_chip_image_load_misses_own_store(enum agx_chip chip)
    return agx_chip_info(chip)->quirks & AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE;
 }
 
-/* Whether native FP32 FFMA meets the exact rounding contract required by
- * VK_KHR_shader_fma. */
-static inline bool
-agx_chip_exact_fma32(enum agx_chip chip)
-{
-   (void)chip;
-   return true;
-}
-
 /* Whether agx_nir_lower_denorm_preserve() guarantees FP32 DenormPreserve
  * across every advertised shader stage and encoding: native AGX3 (AGX3B),
  * M5 (AGX3C), G13G (AGX2), and G18G (AGX3D), where agx_compile_shader_nir()
