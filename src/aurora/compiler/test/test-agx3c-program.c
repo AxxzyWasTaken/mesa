@@ -628,7 +628,7 @@ test_multiround_uniforms(enum agx_chip chip)
    struct agx_ioto_inflight_load sort[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    struct agx_ioto_load_cache_entry cache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    const struct agx3_ioto_uniform_program_desc load_desc = {
-      .program_va = desc.program_va, .ranges = ranges,
+      .ranges = ranges,
       .range_count = ARRAY_SIZE(ranges), .patchable = true,
    };
    const struct agx3_ioto_uniform_program_workspace workspace = {
@@ -717,7 +717,7 @@ test_cprog_input_bound(enum agx_chip chip)
       struct agx3_cprog_inputs inputs;
       CHECK(agx3_cprog_inputs_init(halves, &inputs));
       const struct agx3_ioto_uniform_program_desc load_desc = {
-         .program_va = 0x10000100000, .ranges = ranges,
+         .ranges = ranges,
          .range_count = ARRAY_SIZE(ranges), .patchable = true,
          .cprog_inputs = &inputs,
       };

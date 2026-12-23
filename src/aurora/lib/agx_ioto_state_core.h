@@ -23,7 +23,6 @@ extern "C" {
 #define AGX_IOTO_LDSHDR_SIZE 10u
 #define AGX_IOTO_SPECTPR_SIZE 10u
 #define AGX_IOTO_STATE_TAIL_TYPE0_SIZE 28u
-#define AGX_IOTO_STATE_TAIL_TYPE1_SIZE 20u
 #define AGX_IOTO_STATE_TAIL_MAX_SIZE AGX_IOTO_STATE_TAIL_TYPE0_SIZE
 
 /* Anonymous logical fields f0 through f26 from Apple's encoder graph. */
@@ -42,13 +41,7 @@ bool agx_ioto_state_pack_spectpr(enum agx_chip chip,
                                  const struct agx_ioto_state *state,
                                  void *output, size_t capacity);
 
-enum agx_ioto_state_tail_type {
-   AGX_IOTO_STATE_TAIL_TYPE0 = 0,
-   AGX_IOTO_STATE_TAIL_TYPE1 = 1,
-};
-
 struct agx_ioto_state_tail {
-   enum agx_ioto_state_tail_type type;
    struct agx_ioto_state speclm;
    struct agx_ioto_state ldshdr;
    struct agx_ioto_state spectpr;
@@ -78,9 +71,9 @@ bool agx_ioto_g17p_fragment_speclm_build(
    size_t capacity);
 
 /*
- * Type 0 packs SPECLM, LDSHDR, SPECTPR in that order.  Type 1 packs only
- * LDSHDR and SPECTPR and requires every SPECLM field to be zero.  Other type
- * values fail.  `output` is unchanged on every failure.
+ * Packs a type 0 tail: SPECLM, LDSHDR, SPECTPR in that order.  A type 1 tail,
+ * which nothing here writes, has only LDSHDR and SPECTPR and is 20 bytes long.
+ * `output` is unchanged on every failure.
  */
 bool agx_ioto_state_tail_pack(
    enum agx_chip chip, const struct agx_ioto_state_tail *tail,

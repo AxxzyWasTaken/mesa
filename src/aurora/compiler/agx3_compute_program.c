@@ -114,7 +114,6 @@ agx3_g17p_compute_program_generate(
          return false;
 
       const struct agx3_ioto_uniform_program_desc load_desc = {
-         .program_va = desc->program_va,
          .ranges = desc->uniform_ranges,
          .range_count = desc->uniform_range_count,
          .cprog_inputs = desc->cprog_inputs,

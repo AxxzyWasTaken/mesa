@@ -19,19 +19,6 @@
 extern "C" {
 #endif
 
-struct agx3_compute_program_desc {
-   enum agx_chip chip;
-   uint64_t program_va;
-
-   const void *body;
-   size_t body_size;
-   struct agx_ioto_state_tail tail;
-   struct agx_ioto_profile_control profile;
-   struct agx_ioto_preshader_desc preshader;
-
-   struct agx3_cdm_direct_template_sources launch_sources;
-};
-
 /* Runtime-built G17P Ioto program joined to the native A18 Pro CDM pointer
  * form.  The Ioto bytes remain frontend-owned; this object binds their exact
  * allocation to the launch metadata used below. */
@@ -128,17 +115,6 @@ struct agx3_g17p_native_indirect_dispatch {
    uint64_t geometry_va;
 };
 
-/*
- * Compose the Ioto program and prepare its native launch state as one
- * transaction.  output, *written and *program are unchanged on every
- * failure.  This does not infer either ShaderInfo value from legacy Mesa USC
- * counts, allocate GPU memory, submit work, or admit an AGX3 device.
- */
-bool agx3_compute_program_prepare(const struct agx3_compute_program_desc *desc,
-                                  void *output, size_t capacity,
-                                  size_t *written,
-                                  struct agx3_compute_program *program);
-
 /* The captured M5 direct CDM record uses the same native program-pointer
  * descriptor. Firmware must still deliver this stream through M5 SKSM. */
 bool agx3_g17g_native_compute_program_bind(
@@ -230,16 +206,6 @@ bool agx3_g17p_native_indirect_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_g17p_native_indirect_dispatch *dispatch,
    struct agx3_compute_dispatch_sink *sink);
-
-/*
- * Encode a canonical 40-byte direct launch whose 48-bit pipeline pointer and
- * template are taken exclusively from a prepared program.  packed is cleared
- * on every failure.
- */
-bool agx3_compute_program_pack_direct_launch(
-   const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
-   uint8_t packed[AGX3_CDM_DIRECT_LAUNCH_SIZE]);
 
 #ifdef __cplusplus
 }
