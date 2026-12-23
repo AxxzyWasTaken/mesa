@@ -11098,6 +11098,17 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    /* TODO: Optimize out? */
    params.xfb_any_overflow = AGX_SCRATCH_PAGE_ADDRESS;
 
+   /* The GPU writes the vertex outputs, counts and indices of a direct draw to
+    * memory allocated when the draw is recorded, and the render reads them: the
+    * rasterization variant runs the geometry shader again. If the command
+    * buffer may be pending twice at once, one submission must not write them
+    * while another still draws. Make the pass a user of the geometry heap, as
+    * the passes of indirect draws are: submissions that use the same heap slot
+    * wait for each other (hk_sync_heap_slot_used()).
+    */
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+      hk_heap(cmd);
+
    /* Calculate input primitive count for direct draws, and allocate the vertex
     * & count buffers. GPU calculates and allocates for indirect draws.
     */
