@@ -1571,6 +1571,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Passes with a discarded draw beside one that is not, whose vertex and
+  # fragment shaders store to buffers or capture transform feedback.
+  foreach chip : ['g15s', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-discard-side-effects',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_discard_side_effects,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Indexed vec4 UBO element-bounds lowering: compile and submit across
   # null, non-64-byte-aligned, nonzero-offset and 64 KiB UBO bindings.
   foreach chip : ['g14g', 'g17s']

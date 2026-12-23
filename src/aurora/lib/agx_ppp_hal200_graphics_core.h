@@ -172,7 +172,9 @@ agx_ppp_hal200_depth_clip_pack(enum agx_chip chip, bool depth_clip,
    return true;
 }
 
-/* Rasterizer discard is a dual-record contract on HAL200. */
+/* The part of rasterizer discard in the SECONDARY and CULL records. It only
+ * stops the colour of a fragment shader without side effects. What drops the
+ * draw is AGX_PPP_CULL2_RASTERIZER_DISCARD. */
 static inline bool
 agx_ppp_hal200_rasterizer_discard_pack(enum agx_chip chip, bool discard,
                                        uint32_t secondary_original,

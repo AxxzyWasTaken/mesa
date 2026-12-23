@@ -247,6 +247,8 @@ agx_hal200_draw_state_pack_bind_group(
       /* The generated primitive-ID coefficient needs its rasterizer input
        * enabled as well as the matching VDM producer and output slot. */
       .cull2_raw = UINT32_C(0x80) |
+                   (state->rasterizer_discard
+                       ? AGX_PPP_CULL2_RASTERIZER_DISCARD : 0) |
                    (state->generate_primitive_id ? UINT32_C(0x1000) : 0) |
                    (state->mesh_primitive_address ? UINT32_C(0x2000) : 0),
    };

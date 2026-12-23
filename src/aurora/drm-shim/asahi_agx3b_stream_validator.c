@@ -1111,8 +1111,9 @@ validate_bind_tail(const struct asahi_g17p_stream_memory *memory,
 
    /* SECONDARY bit 21 is tag-write-disable. Rasterizer discard also sets it,
     * but a depth/stencil-only fragment pass legitimately disables colour tag
-    * writes without discarding rasterization. CULL bit 17 is the definitive
-    * discard control; when it is set the companion tag-write bit is required. */
+    * writes without discarding rasterization. CULL bit 17 says that the draw
+    * is discarded (what drops it is AGX_PPP_CULL2_RASTERIZER_DISCARD); when it
+    * is set the companion tag-write bit is required. */
    const bool tag_write_disable =
       (load_le32(secondary_record + 4) & (UINT32_C(1) << 21)) != 0;
    const bool rasterizer_discard =

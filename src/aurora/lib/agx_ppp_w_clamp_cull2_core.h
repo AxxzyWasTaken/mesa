@@ -21,6 +21,13 @@ extern "C" {
 #define AGX_PPP_W_CLAMP_CULL2_GEN6_HEADER UINT32_C(0x00410000)
 #define AGX_PPP_W_CLAMP_CULL2_GEN7_HEADER UINT32_C(0x00840002)
 
+/* Drop the primitives of the draw: no depth or stencil test, no samples in an
+ * occlusion query, no fragment shader. The vertex shader still runs. Neither
+ * the field of the same name in Cull, nor the tag write disable, nor a vertex
+ * state without rasterization does that on M3 Pro (G15S) and A18 Pro (G17P),
+ * as hk-vulkan-discard-side-effects showed there. */
+#define AGX_PPP_CULL2_RASTERIZER_DISCARD UINT32_C(0x00020000)
+
 struct agx_ppp_w_clamp_cull2_fields {
    uint32_t w_clamp_raw;
    uint32_t cull2_raw;
