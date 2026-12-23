@@ -11611,6 +11611,47 @@ hk_line_stipple_setup_args(struct hk_cmd_buffer *cmd, uint64_t vertex_params,
    };
 }
 
+/* A geometry shader that the driver adds is not a stage of the pipeline. Its
+ * queries count the primitives it reads, not those it emits for them. `draw`
+ * and `prim` are its input. */
+static bool
+hk_count_passthrough_gs_input(struct hk_cmd_buffer *cmd, struct agx_draw draw,
+                              enum mesa_prim prim)
+{
+   uint64_t draw_ptr = draw.b.ptr;
+   if (!agx_is_indirect(draw.b)) {
+      const uint32_t desc[] = {draw.b.count[0], draw.b.count[1], 0};
+      draw_ptr = hk_pool_upload(cmd, desc, sizeof(desc), 4);
+      if (!draw_ptr)
+         return false;
+   }
+
+   libagx_increment_ia(
+      cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, AGX_SCRATCH_PAGE_ADDRESS,
+      hk_prims_generated_addr(cmd, 0) ?: AGX_SCRATCH_PAGE_ADDRESS,
+      AGX_SCRATCH_PAGE_ADDRESS,
+      hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT),
+      hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT),
+      draw_ptr, prim, 0);
+
+   /* The application's geometry shader was folded into the vertex shader and
+    * emitted each of these primitives. */
+   const uint64_t gs_prims = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT);
+   const uint64_t gs_invocations = hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT);
+   if (cmd->state.gfx.folded_gs &&
+       (hk_stat_enabled(gs_prims) || hk_stat_enabled(gs_invocations))) {
+      libagx_increment_ia(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                          AGX_SCRATCH_PAGE_ADDRESS, AGX_SCRATCH_PAGE_ADDRESS,
+                          AGX_SCRATCH_PAGE_ADDRESS, gs_prims, gs_invocations,
+                          draw_ptr, prim, 0);
+   }
+   return true;
+}
+
 static __attribute__((hot)) struct agx_draw
 hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      struct agx_draw draw, bool gs_batch)
@@ -11763,9 +11804,13 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * determine if we need that here.
        */
       struct hk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
-      bool xfb_or_queries = main->info.gs.xfb || hk_gs_queries_active(cmd);
+      const bool xfb = main->info.gs.xfb;
 
-      if (xfb_or_queries) {
+      if (gs->is_passthrough && !xfb) {
+         if (hk_gs_queries_active(cmd) &&
+             !hk_count_passthrough_gs_input(cmd, draw, mode))
+            return (struct agx_draw){0};
+      } else if (xfb || hk_gs_queries_active(cmd)) {
          /* If we need counts, launch the count shader and prefix sum the results. */
          if (count_words) {
             perf_debug(dev, "Geometry shader count");
@@ -23732,6 +23777,11 @@ hk_conservative_emit_vertex(nir_builder *b,
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *one = nir_imm_int(b, 1);
 
+   /* A flat output has the value of the provoking vertex of the input triangle
+    * at every vertex emitted for it. Input assembly puts that vertex first or
+    * last. */
+   nir_def *provoking_last = nir_i2b(b, nir_load_provoking_last(b));
+
    u_foreach_bit64(loc, outputs) {
       unsigned adjusted_loc = loc;
       nir_def *offset = zero;
@@ -23754,13 +23804,15 @@ hk_conservative_emit_vertex(nir_builder *b,
       nir_alu_type type =
          (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
 
+      nir_def *flat =
+         nir_bcsel(b, provoking_last, in_vals[loc][2], in_vals[loc][0]);
       nir_def *val;
       if (loc == VARYING_SLOT_POS) {
          val = pos_out;
       } else if (loc == VARYING_SLOT_LAYER || loc == VARYING_SLOT_VIEWPORT ||
                  loc == VARYING_SLOT_PRIMITIVE_ID ||
                  nir_alu_type_get_type_size(type) != 32) {
-         val = in_vals[loc][0];
+         val = flat;
       } else {
          nir_def *interp =
             nir_fadd(b,
@@ -23769,7 +23821,7 @@ hk_conservative_emit_vertex(nir_builder *b,
                      nir_fmul(b, in_vals[loc][2], k2));
          nir_def *is_flat = nir_ine_imm(
             b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
-         val = nir_bcsel(b, is_flat, in_vals[loc][0], interp);
+         val = nir_bcsel(b, is_flat, flat, interp);
       }
 
       for (unsigned c = 0; c < comps; ++c) {
