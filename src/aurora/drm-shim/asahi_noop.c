@@ -5,6 +5,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -1114,6 +1115,25 @@ remove_mappings(int fd, uint64_t address, uint64_t size)
    }
 }
 
+/* The kernel unmaps an object when its handle closes, and agx_bo_free() relies
+ * on that. A mapping left behind would hold the BO's memory until another BO is
+ * bound at its address through the same fd number, which may never happen. */
+static void
+asahi_bo_close(struct shim_bo *bo)
+{
+   simple_mtx_lock(&shim_mapping_lock);
+   for (size_t i = 0; i < shim_mappings.count;) {
+      if (shim_mappings.entries[i].bo != bo) {
+         ++i;
+         continue;
+      }
+
+      shim_mappings.entries[i] = shim_mappings.entries[--shim_mappings.count];
+      drm_shim_bo_put(bo);
+   }
+   simple_mtx_unlock(&shim_mapping_lock);
+}
+
 static bool
 add_mapping(int fd, const struct drm_asahi_gem_bind_op *op)
 {
@@ -1496,6 +1516,16 @@ asahi_ioctl_gem_create(int fd, unsigned long request, void *arg)
    if (ret) {
       free(bo);
       errno = -ret;
+      return -1;
+   }
+
+   /* The memory may have been another BO's. The kernel's is always zero. */
+   if (fallocate(shim_device.mem_fd,
+                 FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                 (off_t)bo->base.mem_addr, (off_t)create->size)) {
+      const int err = errno;
+      drm_shim_bo_put(&bo->base);
+      errno = err;
       return -1;
    }
 
@@ -2537,6 +2567,7 @@ drm_shim_driver_init(void)
    shim_device.driver_name = "asahi";
    shim_device.driver_ioctls = driver_ioctls;
    shim_device.driver_ioctl_count = ARRAY_SIZE(driver_ioctls);
+   shim_device.driver_bo_close = asahi_bo_close;
    aurora_shim_init();
 
    /* libdrm tells the bus from this link; without it drmGetDevices2() skips
