@@ -1701,6 +1701,20 @@ if with_tests
     test('hk_fs2cs_disk_cache', prog_python,
       args : [files('tests/test-hk-fs2cs-disk-cache.py'), fs2cs_disk_cache_test],
       suite : ['asahi'], timeout : 120)
+    # tests/hints-cache replaces the generated hk_compiler_id.h. -iquote comes
+    # before every -I.
+    hints_cache_test = executable('hk_hints_cache_test',
+      files('tests/test-hk-hints-cache.c'),
+      c_args : ['-iquote', meson.current_source_dir() / 'tests/hints-cache'],
+      include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+        inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+      dependencies : [hk_deps], link_with : [libhk],
+      link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+        '-Wl,--wrap=disk_cache_create_with_default_size',
+        '-Wl,--wrap=disk_cache_destroy', '-Wl,--wrap=util_get_process_name'])
+    test('hk_hints_cache', prog_python,
+      args : [files('tests/test-hk-hints-cache.py'), hints_cache_test],
+      suite : ['asahi'], timeout : 120)
   endif
   test('hk_agx3c_store_window', executable('hk_agx3c_store_window_test',
     files('tests/test-hk-agx3c-store-window.c'),
