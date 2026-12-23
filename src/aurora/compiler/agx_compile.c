@@ -30606,6 +30606,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const unsigned max_threads = agx_occupancy_for_register_count(0).max_threads;
 
    /* Gated NIR pressure-reduction trials on AGX3B:
+    * 0) agx_nir_opt_phi_loads: loads of a structure that a branch chooses,
+    *    sunk below the merge that would keep every field in registers.
     * 1) agx_nir_opt_sink_to_lca: zero-extra-instruction pure-ALU, uniform
     *    constant-load, and side-effect-safe explicit-LOD txf/txl sinking to
     *    the dominance LCA of uses (same or enclosing loop for ALU/constants;
@@ -30621,13 +30623,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * regressing occupancy or scoreboard bounds. When non-spilling, accept
     * only when occupancy strictly lifts (or when nr_gprs strictly drops at
     * <= instrs/native/loads/carriers/cf_drains) with zero spills/scratch. */
+   nir_shader *phi_loads_nir = NULL;
    nir_shader *lca_nir = NULL;
    nir_shader *hoist_nir = NULL;
    nir_shader *sink_loop_nir = NULL;
    if (agx3_main && impl->function->is_entrypoint) {
-      nir_shader **owned[3] = {&lca_nir, &hoist_nir, &sink_loop_nir};
+      nir_shader **owned[4] = {&phi_loads_nir, &lca_nir, &hoist_nir,
+                               &sink_loop_nir};
 
-      for (unsigned pi = 0; pi < 3; ++pi) {
+      for (unsigned pi = 0; pi < 4; ++pi) {
          const bool is_spilling =
             agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0;
          const unsigned cur_threads =
@@ -30659,11 +30663,14 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             continue;
 
          if (pi == 0) {
+            if (impl->num_blocks < 5 || !agx_nir_has_phi_load_candidate(nir))
+               continue;
+         } else if (pi == 1) {
             if (impl->num_blocks < 3 ||
                 (is_spilling && m5_fragment && !agx3b_main &&
                  agx_nir_has_loop(nir)))
                continue;
-         } else if (pi == 1) {
+         } else if (pi == 2) {
             if (!is_spilling && out->nr_gprs < 152)
                continue;
          } else {
@@ -30681,9 +30688,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
          bool changed = false;
          if (pi == 0) {
+            changed = agx_nir_opt_phi_loads(cand_nir);
+            if (changed)
+               nir_opt_dce(cand_nir);
+         } else if (pi == 1) {
             changed =
                agx_nir_opt_sink_to_lca_for_encoding(cand_nir, key->dev.encoding);
-         } else if (pi == 1) {
+         } else if (pi == 2) {
             changed = agx_nir_opt_hoist_fanin_alu(cand_nir);
          } else {
             changed = agx_nir_opt_sink_past_loops_ex(
@@ -30785,6 +30796,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                    info.shared_loads <= out->shared_loads);
                const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
                const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+               /* Waits count as native instructions. A program that is shorter
+                * even with them may add one per four instructions it saves. */
+               if (pi == 0 && agx3b_main && info.stats.native < out->stats.native) {
+                  carrier_slack =
+                     MAX2(carrier_slack,
+                          (out->stats.native - info.stats.native) / 4u);
+               }
                if (cand_clean && loads_ok &&
                    info.stats.cf_drains <= out->stats.cf_drains &&
                    info.stats.loop_cf_drains <= out->stats.loop_cf_drains) {
@@ -30793,7 +30811,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                       info.stats.native <= out->stats.native + native_slack &&
                       info.stats.carriers <= out->stats.carriers + carrier_slack) {
                      take = true;
-                  } else if (pi != 1 && info.nr_gprs < out->nr_gprs &&
+                  } else if (pi != 2 && info.nr_gprs < out->nr_gprs &&
                              info.stats.instrs <= out->stats.instrs &&
                              info.stats.native <= out->stats.native &&
                              info.stats.carriers <= out->stats.carriers) {
@@ -31980,6 +31998,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    ralloc_free(sink_loop_nir);
    ralloc_free(hoist_nir);
    ralloc_free(lca_nir);
+   ralloc_free(phi_loads_nir);
    out->fs_spill_ra_hoist_rescued = fs_spill_ra_hoist_rescued;
    return true;
 }
