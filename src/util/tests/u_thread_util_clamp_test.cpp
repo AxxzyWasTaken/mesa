@@ -55,8 +55,9 @@ constexpr uint64_t FLAG_KEEP_ALL = 0x18;
 constexpr uint64_t FLAG_UTIL_CLAMP_MIN = 0x20;
 constexpr uint64_t FLAG_UTIL_CLAMP_MAX = 0x40;
 
-/* The capacity the queue's threads ask for in these tests. */
-constexpr unsigned TARGET = 512;
+/* The capacities the queue's threads ask for in these tests. */
+constexpr unsigned TARGET = 384;
+constexpr unsigned HIGH_TARGET = 512;
 
 bool
 get_attr(sched_attr_v1 *attr)
@@ -117,7 +118,8 @@ void
 pretend_small_cpus(void)
 {
    const struct util_cpu_caps_t *caps = util_get_cpu_caps();
-   const_cast<struct util_cpu_caps_t *>(caps)->big_cpu_capacity = TARGET;
+   const_cast<struct util_cpu_caps_t *>(caps)->big_cpu_min_clamp = TARGET;
+   const_cast<struct util_cpu_caps_t *>(caps)->big_cpu_capacity = HIGH_TARGET;
 }
 
 struct worker_attr {
@@ -135,16 +137,15 @@ read_worker_attr(void *job, void *gdata, int thread_index)
    w->ok = get_attr(&w->attr) && errno == 0;
 }
 
-/* Create a PREFER_BIG_CPUS queue and read its thread's scheduler settings. */
+/* Create a queue with the given flags and read its thread's scheduler settings. */
 bool
-run_worker(worker_attr *w)
+run_worker(worker_attr *w, unsigned flags = UTIL_QUEUE_INIT_PREFER_BIG_CPUS)
 {
    struct util_queue queue;
    struct util_queue_fence fence;
 
    memset(w, 0, sizeof(*w));
-   if (!util_queue_init(&queue, "uclamp", 4, 1,
-                        UTIL_QUEUE_INIT_PREFER_BIG_CPUS, NULL))
+   if (!util_queue_init(&queue, "uclamp", 4, 1, flags, NULL))
       return false;
    util_queue_fence_init(&fence);
    util_queue_add_job(&queue, w, &fence, read_worker_attr, NULL, 0);
@@ -230,6 +231,16 @@ TEST(util_thread_util_clamp, seccomp_filter_is_not_tripped)
       util_queue_fence_wait(&fence);
       util_queue_fence_destroy(&fence);
       util_queue_destroy(&queue);
+
+      if (!util_queue_init(&queue, "seccomp_hi", 4, 1,
+                           UTIL_QUEUE_INIT_PREFER_BIG_CPUS_HIGH_FLOOR, NULL))
+         return 3;
+      util_queue_fence_init(&fence);
+      util_queue_add_job(&queue, &queue, &fence,
+                         [](void *, void *, int) {}, NULL, 0);
+      util_queue_fence_wait(&fence);
+      util_queue_fence_destroy(&fence);
+      util_queue_destroy(&queue);
       return 0;
    });
 
@@ -256,6 +267,11 @@ TEST(util_thread_util_clamp, queue_thread_gets_target)
          return 1;
       if (w.attr.sched_util_min != TARGET)
          return 2;
+
+      if (!run_worker(&w, UTIL_QUEUE_INIT_PREFER_BIG_CPUS_HIGH_FLOOR))
+         return 3;
+      if (w.attr.sched_util_min != HIGH_TARGET)
+         return 4;
       return 0;
    }));
 }

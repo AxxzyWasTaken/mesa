@@ -140,10 +140,27 @@ struct util_cpu_caps_t {
     * The capacity a CPU needs to count as "big" (half the capacity of the
     * largest CPU, as for nr_big_cpus), or zero when every CPU is big or the
     * capacities are unknown. A thread asking the scheduler for at least this
-    * much utilisation does not fit any of the other CPUs.
+    * much utilisation does not fit any of the other CPUs and also keeps a
+    * higher big-CPU frequency floor (used by latency-sensitive pipelines such
+    * as glthread).
     */
    uint16_t big_cpu_capacity;
+
+   /**
+    * Minimum utilisation clamp needed to make non-big CPUs a misfit for a
+    * thread (one above the highest capacity among CPUs with less than half the
+    * largest CPU's capacity, as for nr_big_cpus), or zero when every CPU is
+    * big or the capacities are unknown. Asking the scheduler for this minimum
+    * utilisation excludes non-big CPUs as a placement hint while keeping the
+    * frequency floor on big CPUs as low as possible.
+    */
+   uint16_t big_cpu_min_clamp;
 };
+
+void
+util_cpu_detect_big_cpus(const uint64_t *caps, unsigned num_cpus,
+                         int16_t *nr_big_cpus, uint16_t *big_cpu_capacity,
+                         uint16_t *big_cpu_min_clamp);
 
 struct _util_cpu_caps_state_t {
    once_flag once_flag;
