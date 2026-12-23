@@ -25783,6 +25783,46 @@ hk_conservative_gs_after(struct hk_cmd_buffer *cmd, struct hk_api_shader *gs,
    return cons;
 }
 
+/* Whether the next draw needs a geometry shader that the application did not
+ * bind: to emulate XFB, stippled Bresenham lines, conservative overestimate
+ * rasterization, for PerVertexKHR inputs, or to rasterize a TES whose native
+ * ray queries run in its compute variant (the queries and the application's
+ * stores then execute before rasterization, and the passthrough's raster
+ * program replays outputs only).
+ *
+ * hk_handle_passthrough_gs() binds it while the draw is recorded. Code that
+ * runs ahead of that has to ask here, gfx->shaders does not show it yet. */
+static bool
+hk_needs_passthrough_gs(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
+                                gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_shader *fs =
+      hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+   if (!last)
+      return false;
+
+   if (hk_line_stipple_active(cmd) || hk_conservative_rast_active(cmd) ||
+       (fs && fs->info.fs.per_vertex_inputs))
+      return true;
+
+   const struct hk_shader *last_sw = hk_bound_sw_vs_before_gs(gfx);
+   if (last_sw->info.xfb_info.output_count)
+      return true;
+
+   if (gfx->shaders[MESA_SHADER_TESS_EVAL] && last_sw->compiled &&
+       last_sw->info.agx3_gen1_fragment_rq &&
+       hk_tes_ray_queries_in_compute(dev))
+      return true;
+
+   /* A spilling VS/TES on a queue without vertex scratch runs once on the
+    * compute engine. The passthrough rasterizes its saved outputs. */
+   return hk_vertex_scratch_needs_compute(&dev->dev,
+                                          &last->variants[HK_VS_VARIANT_HW]);
+}
+
 static void
 hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
@@ -25816,11 +25856,6 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       return;
    }
 
-   /* Determine if we need a geometry shader to emulate XFB, stippled Bresenham
-    * lines, conservative overestimate rasterization, or to rasterize a TES
-    * whose native ray queries run in its compute variant (the queries and the
-    * application's stores then execute before rasterization, and the
-    * passthrough's raster program replays outputs only). */
    const bool line_stipple = hk_line_stipple_active(cmd);
    const bool conservative = hk_conservative_rast_active(cmd);
    /* A fragment shader reading PerVertexKHR inputs reads them from the
@@ -25853,20 +25888,9 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    }
    struct hk_shader *last_sw = hk_bound_sw_vs_before_gs(gfx);
    uint32_t xfb_outputs = last_sw->info.xfb_info.output_count;
-   const bool tes_rq = gfx->shaders[MESA_SHADER_TESS_EVAL] &&
-                       last_sw->compiled &&
-                       last_sw->info.agx3_gen1_fragment_rq &&
-                       hk_tes_ray_queries_in_compute(
-                          hk_cmd_buffer_device(cmd));
-   /* A spilling VS/TES on a queue without vertex scratch runs once on the
-    * compute engine. The passthrough rasterizes its saved outputs. */
-   bool needs_gs = xfb_outputs || tes_rq || line_stipple || conservative ||
-      hk_vertex_scratch_needs_compute(&hk_cmd_buffer_device(cmd)->dev,
-                                      &last->variants[HK_VS_VARIANT_HW]);
-   needs_gs |= per_vertex != 0;
 
    /* If we don't need a GS but we do have a passthrough, unbind it */
-   if (!needs_gs) {
+   if (!hk_needs_passthrough_gs(cmd)) {
       hk_set_conservative_gs(gfx, NULL);
       if (gs != NULL) {
          assert(gs->is_passthrough);
@@ -34018,11 +34042,17 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    if ((uint64_t)stride * (maxDrawCount - 1) + out_stride > in_size_B)
       return false;
 
+   /* The flush of draw 0 would swap these shaders after the checks below. */
+   if (hk_gfx_needs_late_emulation_upgrade(hk_device_physical(dev), gfx))
+      hk_flush_gfx_late_emulation_slow(cmd);
+
    /* Exclude draws that dispatch per-draw pre-graphics compute work, split the
-    * graphics control stream, use multiview, or emit transform feedback. */
+    * graphics control stream, use multiview, or emit transform feedback. The
+    * link skips only what is in the control stream: the compute work of the
+    * draws behind the count would still run. */
    if (gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+       gfx->shaders[MESA_SHADER_TESS_EVAL] || hk_needs_passthrough_gs(cmd) ||
        mesa_prim_has_adjacency(
           vk_topology_to_mesa(dyn->ia.primitive_topology)) ||
        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
