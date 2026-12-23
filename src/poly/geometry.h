@@ -813,8 +813,7 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
 
    if (p->per_vertex_stride_B) {
       uint64_t size_B = (uint64_t)p->input_primitives * p->per_vertex_stride_B;
-      allocated &= size_B <= UINT32_MAX &&
-                   poly_heap_try_alloc_offs(heap, size_B, &per_vertex_offs);
+      allocated &= poly_heap_try_alloc_offs(heap, size_B, &per_vertex_offs);
    }
 
    if (!allocated) {
