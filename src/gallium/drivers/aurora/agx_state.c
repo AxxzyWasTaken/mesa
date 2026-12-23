@@ -15796,18 +15796,6 @@ agx_g17g_viewport_scissor_records(struct agx_batch *batch,
                                  const struct agx_compiled_shader *vs,
                                  struct agx_vdm_ppp_state_core records[2]);
 
-/* An input that the rasterizer makes, not the vertex shader: gl_PointCoord, and
- * the texture coordinates that it replaces in point sprites. The linker,
- * agx_link_varyings_vs_fs(), has the same rule. */
-static bool
-agx_cf_is_point_coord(const struct agx_cf_binding *b,
-                      uint8_t sprite_coord_enable)
-{
-   return b->slot == VARYING_SLOT_PNTC ||
-          (b->slot >= VARYING_SLOT_TEX0 && b->slot <= VARYING_SLOT_TEX7 &&
-           (sprite_coord_enable & BITFIELD_BIT(b->slot - VARYING_SLOT_TEX0)));
-}
-
 static uint8_t *
 agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
 {
@@ -15834,7 +15822,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       for (unsigned i = 0; i < cf->nr_bindings; ++i) {
          if (cf->bindings[i].slot == VARYING_SLOT_POS)
             continue;
-         if (agx_cf_is_point_coord(&cf->bindings[i], sprite_coord_enable)) {
+         if (agx_slot_is_point_coord(cf->bindings[i].slot,
+                                     sprite_coord_enable)) {
             ++point_coords;
             continue;
          }
@@ -15853,7 +15842,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       if (!(cf_flat && cf_interp) && !(cf_persp && cf_linear)) {
          color = &cf->bindings[cf->nr_bindings - 1];
          while (color > cf->bindings &&
-                agx_cf_is_point_coord(color, sprite_coord_enable))
+                agx_slot_is_point_coord(color->slot, sprite_coord_enable))
             --color;
       }
    }
@@ -15891,7 +15880,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                              (b->offset == 2 || b->offset == 3) &&
                              b->count >= 1 && b->offset + b->count <= 4 &&
                              b->smooth && !b->perspective;
-         } else if (agx_cf_is_point_coord(b, sprite_coord_enable)) {
+         } else if (agx_slot_is_point_coord(b->slot, sprite_coord_enable)) {
             /* It reads no vertex export. Its binding carries its own mode. */
             color_varying &= b->offset == 0 && b->count > 0 && b->smooth &&
                              (!b->perspective ||
@@ -15943,7 +15932,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       /* gl_PointCoord is a coefficient the rasterizer generates (the
        * linker's point-coord source), so it reads no vertex export either.
        * It is undefined in other primitives, but they are still drawn. */
-      position_only &= agx_cf_is_point_coord(b, sprite_coord_enable)
+      position_only &= agx_slot_is_point_coord(b->slot, sprite_coord_enable)
          ? b->offset == 0 && b->count >= 1 && b->smooth
          : b->slot == VARYING_SLOT_POS &&
               (b->offset == 2 || b->offset == 3) && b->count >= 1 &&

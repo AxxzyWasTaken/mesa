@@ -159,6 +159,16 @@ void agx_uvs_relocation_map(const struct agx_unlinked_uvs_layout *layout,
 
 struct agx_varyings_fs;
 
+/* An input that the rasterizer makes, not the vertex shader: gl_PointCoord, and
+ * the texture coordinates that it replaces in point sprites. */
+static inline bool
+agx_slot_is_point_coord(gl_varying_slot slot, uint8_t sprite_coord_enable)
+{
+   return slot == VARYING_SLOT_PNTC ||
+          (slot >= VARYING_SLOT_TEX0 && slot <= VARYING_SLOT_TEX7 &&
+           (sprite_coord_enable & BITFIELD_BIT(slot - VARYING_SLOT_TEX0)));
+}
+
 void agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
                              unsigned nr_user_indices,
                              struct agx_varyings_fs *fs,
