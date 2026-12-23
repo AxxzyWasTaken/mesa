@@ -40,6 +40,8 @@ struct hk_rt_stage_nir {
    uint32_t bcsel_exp;
    uint32_t used_hit_fields;
    bool used_hit_fields_valid;
+   /* Running the shader has no effect: a group may as well not name it. */
+   bool noop;
 };
 
 struct hk_ray_tracing_pipeline {

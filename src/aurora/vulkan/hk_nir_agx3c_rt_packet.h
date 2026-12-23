@@ -81,6 +81,13 @@ nir_def *hk_m5_rt_trace_ray_query_flags(nir_builder *b, nir_def *flags,
                                         bool promote_opaque,
                                         bool *out_drain_only);
 
+/* The query flags of a TraceRay whose candidates run no shader.  If it runs no
+ * closest-hit shader either, because the flags say so or because there is none,
+ * nobody can tell the hits apart, and the query may stop at the first. */
+nir_def *hk_m5_rt_any_hit_query_flags(nir_builder *b, nir_def *flags,
+                                      nir_def *query_flags,
+                                      bool no_closest_hit);
+
 /* The ray maximum the intersector is given: a zero or positive subnormal
  * maximum admits no candidate on the hardware, so it becomes the smallest
  * normal binary32. Other values pass unchanged. */
