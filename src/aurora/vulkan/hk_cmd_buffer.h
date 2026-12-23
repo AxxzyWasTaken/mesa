@@ -1355,6 +1355,9 @@ struct hk_render_registers {
    /* The render area is every attachment's full extent: the tile stores
     * write no pixel outside it. */
    bool whole_attachments;
+   /* If the tiler heap runs out and the hardware splits the render, the first
+    * segment processes empty tiles: see hk_split_pass_keeps_clears(). */
+   bool split_empty_tiles;
    enum u_tristate dbias_is_int;
 
    struct hk_render_depth_state depth;
@@ -1486,9 +1489,10 @@ struct hk_rendering_state {
    bool color_tib_touched;
 
    /* Aspects of attachments that the background program or the depth hardware
-    * clears, but that the end of the pass doesn't store. Tiles without geometry
-    * miss that clear, which only matters if the pass is split: see
-    * hk_split_pass_keeps_clears(). */
+    * clears, and those of them that the end of the pass doesn't store. Tiles
+    * without geometry miss the clear of the latter, which only matters if the
+    * pass is split: see hk_split_pass_keeps_clears(). */
+   uint8_t tile_clears;
    uint8_t unstored_clears;
 
    /* G17P: the pass's first draw was seen, and the colour/depth attachments it

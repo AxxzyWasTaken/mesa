@@ -471,6 +471,10 @@ test_streams_match(void)
    T("load-then-clear empty-tiles mismatch refuses",
      hk_render_pack_streams_match(a, b));
    b->cr.process_empty_tiles = false;
+   b->cr.split_empty_tiles = true;
+   T("empty tiles only if the hardware splits the render don't refuse",
+     !hk_render_pack_streams_match(a, b));
+   b->cr.split_empty_tiles = false;
    agx_pack(&a->cr.zls_control, ZLS_CONTROL, cfg) {
       cfg.z_load = true;
       cfg.z_store = true;
@@ -1300,6 +1304,17 @@ test_fold(bool exact)
         cs->fragment_attachments.count == 2 &&
         cs->fragment_attachments.list[1].pointer == 0x20000 &&
         cs->fragment_attachments.complete);
+
+   /* A clear that a member doesn't store has to survive a hardware split of
+    * the packed render, whichever member it is. */
+   for (unsigned i = 0; i < 4; ++i) {
+      struct hk_cmd_buffer *members[] = {split(4), split(6)};
+      first_cs(members[0])->cr.split_empty_tiles = i & 1;
+      first_cs(members[1])->cr.split_empty_tiles = i & 2;
+      packet = pack(members, 2, &cs);
+      T(N("a member that needs empty tiles after a hardware split keeps them"),
+        cs->cr.split_empty_tiles == (i != 0) && !cs->cr.process_empty_tiles);
+   }
 
    /* A leading top-of-pipe stamp on the first member's vertex end and an
     * end stamp on the last member's fragment end ride on the packet. */

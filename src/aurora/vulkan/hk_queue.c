@@ -1226,7 +1226,16 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
 
    c->isp_oclqry_base = dev->occlusion_queries.bo->va->addr;
 
-   if (cs->cr.process_empty_tiles)
+   const bool split_empty_tiles =
+      cs->cr.split_empty_tiles &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+   if (split_empty_tiles)
+      c->flags |= DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES;
+
+   /* That flag alone doesn't reach a layer that is still completely empty at the
+    * split (measured on G17P and G17S), so a pass with layers asks for both. */
+   if (cs->cr.process_empty_tiles ||
+       (split_empty_tiles && cs->cr.layers > 1))
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
    /* Only a render that is its whole API pass with a complete, untruncated

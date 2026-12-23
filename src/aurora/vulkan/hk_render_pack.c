@@ -2223,6 +2223,7 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    if (cs->cr.dbias_is_int == U_TRISTATE_UNSET)
       cs->cr.dbias_is_int = item->cr.dbias_is_int;
    cs->cr.process_empty_tiles |= item->cr.process_empty_tiles;
+   cs->cr.split_empty_tiles |= item->cr.split_empty_tiles;
    cs->tile_resources.primary_bytes =
       MAX2(cs->tile_resources.primary_bytes, item->tile_resources.primary_bytes);
    cs->tile_resources.secondary_bytes =

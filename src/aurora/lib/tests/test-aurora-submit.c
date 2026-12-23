@@ -790,8 +790,8 @@ test_compute_resources_refusals(void)
    teardown_device_and_queue(&dev);
 }
 
-/* 7. DRM_ASAHI_FEATURE_COMPUTE_RESOURCES and DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM
- * follow the kernel's feat_compat bits. */
+/* 7. DRM_ASAHI_FEATURE_COMPUTE_RESOURCES, DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM and
+ * DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES follow the kernel's feat_compat bits. */
 static void
 test_compute_resources_feature(void)
 {
@@ -806,7 +806,8 @@ test_compute_resources_feature(void)
       m.info.gpu_variant = 'S';
       m.info.hal_generation = 300;
       m.info.feat_compat = with ? DRM_AURORA_FEAT_COMPUTE_RESOURCES |
-                                     DRM_AURORA_FEAT_IDLE_VM_RECLAIM
+                                     DRM_AURORA_FEAT_IDLE_VM_RECLAIM |
+                                     DRM_AURORA_FEAT_SPLIT_EMPTY_TILES
                                 : 0;
 
       struct drm_asahi_params_global params;
@@ -814,6 +815,7 @@ test_compute_resources_feature(void)
              sizeof(params));
       assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES) == with);
       assert(!!(params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM) == with);
+      assert(!!(params.features & DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES) == with);
       assert(!!(dev.aurora_v2->info.feat_compat &
                 DRM_AURORA_FEAT_COMPUTE_RESOURCES) == with);
       teardown_device_and_queue(&dev);
@@ -900,7 +902,8 @@ test_flags_and_features(void)
       .flags = DRM_ASAHI_RENDER_VERTEX_SCRATCH |
                DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING |
                DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS |
-               DRM_ASAHI_RENDER_MESH_OUTPUT,
+               DRM_ASAHI_RENDER_MESH_OUTPUT |
+               DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES,
       .width_px = 64,
       .height_px = 64,
    };
@@ -938,7 +941,8 @@ test_flags_and_features(void)
    assert(rp.render_flags ==
           (DRM_AURORA_RENDER_VERTEX_SCRATCH |
            DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING |
-           DRM_AURORA_RENDER_WHOLE_ATTACHMENTS | DRM_AURORA_RENDER_MESH_OUTPUT));
+           DRM_AURORA_RENDER_WHOLE_ATTACHMENTS | DRM_AURORA_RENDER_MESH_OUTPUT |
+           DRM_AURORA_RENDER_SPLIT_EMPTY_TILES));
    struct drm_aurora_pkt_hdr chdr;
    struct drm_aurora_pkt_compute cp;
    memcpy(&chdr, ring_buf + hdr.size_bytes, sizeof(chdr));

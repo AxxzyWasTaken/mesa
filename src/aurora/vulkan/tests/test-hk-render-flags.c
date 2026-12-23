@@ -7,6 +7,10 @@
  *   (not agx_chip_g17_m5) and covers both m5_shader_writes_memory and HK_SYNC_GFX_MEM.
  * - DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS requires a complete, untruncated
  *   fragment attachment set (fragment_attachments.complete && count <= max_attachments).
+ * - DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES requires
+ *   DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES. It doesn't depend on
+ *   DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES, but a render with layers that has the
+ *   first gets the second as well.
  */
 #undef NDEBUG
 #include <assert.h>
@@ -126,6 +130,22 @@ test_chip_flags(enum agx_chip chip)
    init_whole_render_cs(&cs, 1, true);
    assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
+
+   /* 4. Empty tiles in general and in the first segment of a render that the
+    *    hardware splits. A kernel without the feature would refuse the latter. */
+   for (unsigned i = 0; i < 16; ++i) {
+      const bool process = i & 2, layers = i & 8;
+      const bool feature = i & 1, split = feature && (i & 4);
+      init_dev(chip, feature ? DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES : 0, 16);
+      init_whole_render_cs(&cs, 1, true);
+      cs.cr.layers = layers ? 4 : 1;
+      cs.cr.process_empty_tiles = process;
+      cs.cr.split_empty_tiles = i & 4;
+      assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
+      assert(!!(cmd.flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES) == split);
+      assert(!!(cmd.flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES) ==
+             (process || (split && layers)));
+   }
 }
 
 int
