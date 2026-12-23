@@ -3830,12 +3830,7 @@ check_compressed_mip_chain(struct pipe_screen *screen,
       .last_level = 11,
       .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
    };
-   const bool chain_compresses =
-      agx_g17p_compressed_mip_chain_allowed(mdev, &big_tmpl);
-   if (chain_compresses != agx_chip_gen9_color_compression(mdev->chip)) {
-      fprintf(stderr, "compressed mip chain policy mismatch\n");
-      return false;
-   }
+   const bool chain_compresses = agx_chip_gen9_color_compression(mdev->chip);
 
    struct pipe_resource *big_tex = screen->resource_create(screen, &big_tmpl);
    if (!big_tex) {
@@ -3940,17 +3935,6 @@ check_compressed_mip_chain(struct pipe_screen *screen,
    }
    pctx->flush(pctx, NULL, 0);
    pipe_resource_reference(&big_tex, NULL);
-
-   struct pipe_resource srgb_tmpl = big_tmpl;
-   srgb_tmpl.format = PIPE_FORMAT_R8G8B8A8_SRGB;
-   struct pipe_resource array_tmpl = big_tmpl;
-   array_tmpl.target = PIPE_TEXTURE_2D_ARRAY;
-   array_tmpl.array_size = 2;
-   if (agx_g17p_compressed_mip_chain_allowed(mdev, &srgb_tmpl) ||
-       agx_g17p_compressed_mip_chain_allowed(mdev, &array_tmpl)) {
-      fprintf(stderr, "sRGB or layered mip chain admitted\n");
-      return false;
-   }
    return true;
 }
 

@@ -742,10 +742,7 @@ agx_g17p_private_compression_allowed(const struct agx_device *dev,
          return false;
 
       if (single_sample)
-         return templ->last_level == 0 ||
-                (templ->last_level < 16 &&
-                 (extended ||
-                  agx_g17p_compressed_mip_chain_allowed(dev, templ)));
+         return templ->last_level == 0 || (extended && templ->last_level < 16);
 
       return extended && color_le8b && templ->last_level == 0 &&
              (templ->nr_samples == 2 || templ->nr_samples == 4);

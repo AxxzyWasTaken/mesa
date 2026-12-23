@@ -118,14 +118,10 @@ interpolate_flat_explicit(nir_builder *b, nir_def *coefficients,
    }
 
    /* vertex == 1: hw vertex 2 (channel C) for first-provoking triangle fans,
-    * hw vertex 1 otherwise — channel A for points (where FLAT_VERTEX_1 places
-    * the point's sole vertex in A and zeroes B/C), channel B for lines and
-    * triangles.
+    * hw vertex 1 (channel B) otherwise.
     */
-   nir_def *non_fan = nir_bcsel(b, nir_load_is_point_agx(b),
-                                nir_channel(b, coefficients, 0),
-                                nir_channel(b, coefficients, 1));
-   return nir_bcsel(b, first_fan, nir_channel(b, coefficients, 2), non_fan);
+   return nir_bcsel(b, first_fan, nir_channel(b, coefficients, 2),
+                    nir_channel(b, coefficients, 1));
 }
 
 static bool
