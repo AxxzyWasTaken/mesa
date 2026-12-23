@@ -412,10 +412,12 @@ struct poly_geometry_params {
     */
    uint32_t input_topology;
 
-   /* For PerVertexKHR fragment inputs: bytes of per_vertex_buffer each input
-    * primitive takes (0: none), set by the CPU. The rasterization variant
-    * stores the per_vertex_outputs of each vertex it shades there, laid out
-    * as the vertex output buffer (poly_tcs_in_offs_el()) with output vertex
+   /* Bytes of per_vertex_buffer each input primitive takes (0: none), set by
+    * the CPU. For PerVertexKHR fragment inputs, the rasterization variant
+    * stores the per_vertex_outputs of each vertex it shades there. For a
+    * geometry shader whose side effects the outputs depend on, the main kernel
+    * stores all outputs there and the rasterization variant loads them. Laid
+    * out as the vertex output buffer (poly_tcs_in_offs_el()) with output vertex
     * (unrolled primitive * vertices_out + output vertex). Allocated by the
     * CPU for a direct draw, by the GS indirect setup kernel for an indirect
     * one. per_vertex_buffer and per_vertex_outputs follow each other as

@@ -15,10 +15,9 @@ struct poly_gs_info;
  * Generations whose pre-raster CDM path can launch a MESA_SHADER_GEOMETRY
  * main kernel (AGX2 via hk_dispatch_with_usc(), native AGX3 via
  * hk_dispatch_g17p_native(), and M5 via hk_dispatch_m5_native()) move side
- * effects to main whenever replay is independent of them, keeping
- * side-effect-only loops off the tiler while preserving replay when emitted
- * geometry depends on those side effects. G18G's hk_dispatch_g17g_native()
- * rejects non-compute stages and indirect grids, and
+ * effects to main, keeping side-effect-only loops off the tiler and running
+ * them once per primitive instead of once per output vertex. G18G's
+ * hk_dispatch_g17g_native() rejects non-compute stages and indirect grids, and
  * hk_dispatch_with_usc_launch() rejects non-AGX2 command-stream generations,
  * so those keep replay until they have a graphics-stage CDM launcher. */
 static inline enum poly_gs_side_effects

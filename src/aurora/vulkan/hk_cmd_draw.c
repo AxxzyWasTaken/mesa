@@ -11786,8 +11786,8 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       params.count_buffer = T.gpu;
    }
 
-   /* PerVertexKHR fragment inputs read what the rasterization variant stores
-    * (poly_geometry_params::per_vertex_buffer). */
+   /* poly_geometry_params::per_vertex_buffer: PerVertexKHR fragment inputs, or
+    * the outputs the main variant captured for the rasterization one. */
    params.per_vertex_stride_B = gsi->per_vertex_stride_B;
    params.per_vertex_outputs = gsi->per_vertex_outputs;
 

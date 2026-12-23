@@ -3430,6 +3430,30 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_gs_append_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'geom' : ['-S', 'geom', '-DGEOM=1'],
+    'frag' : ['-S', 'frag'],
+  }
+    hk_vulkan_gs_append_spv += custom_target(
+      'hk_vulkan_gs_append_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_gs_append.glsl',
+      output : 'hk_vulkan_gs_append_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_gs_append = executable(
+    'hk-vulkan-gs-append',
+    files('tests/hk_vulkan_gs_append.c'),
+    hk_vulkan_gs_append_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_ray_query_twins = executable(
     'hk-vulkan-ray-query-twins',
     files('tests/hk_vulkan_ray_query_twins.c'),
