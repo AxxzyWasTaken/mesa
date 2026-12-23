@@ -22,58 +22,6 @@ _Static_assert(AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE ==
 _Static_assert(AGX3_G17P_NATIVE_INDIRECT_COMPUTE_DISPATCH_SIZE == 72,
                "G17P indirect dispatch must cover the 44+28-byte pair");
 
-static bool
-spans_overlap(const void *a, size_t a_size, const void *b, size_t b_size)
-{
-   if (a_size == 0 || b_size == 0)
-      return false;
-
-   const uintptr_t a_start = (uintptr_t)a;
-   const uintptr_t b_start = (uintptr_t)b;
-   const uintptr_t a_end =
-      a_size > UINTPTR_MAX - a_start ? UINTPTR_MAX : a_start + a_size;
-   const uintptr_t b_end =
-      b_size > UINTPTR_MAX - b_start ? UINTPTR_MAX : b_start + b_size;
-   return a_start < b_end && b_start < a_end;
-}
-
-bool
-agx3_compute_program_prepare(const struct agx3_compute_program_desc *desc,
-                             void *output, size_t capacity, size_t *written,
-                             struct agx3_compute_program *program)
-{
-   if (!desc || !output || !written || !program ||
-       spans_overlap(output, capacity, desc, sizeof(*desc)) ||
-       (desc->body &&
-        spans_overlap(output, capacity, desc->body, desc->body_size)) ||
-       spans_overlap(output, capacity, program, sizeof(*program)) ||
-       spans_overlap(output, capacity, written, sizeof(*written)) ||
-       spans_overlap(program, sizeof(*program), written, sizeof(*written)) ||
-       desc->profile.chip != desc->chip ||
-       !agx3_cdm_direct_launch_target_grounded(desc->chip))
-      return false;
-
-   struct agx3_cdm_direct_template launch_template;
-   if (!agx3_cdm_direct_template_build_from_sources(&desc->launch_sources,
-                                                    &launch_template))
-      return false;
-
-   size_t staged_written = 0;
-   if (!agx_ioto_program_compose_no_pixrel(
-          desc->chip, desc->program_va, desc->body, desc->body_size,
-          &desc->tail, &desc->profile, &desc->preshader, output, capacity,
-          &staged_written))
-      return false;
-
-   *program = (struct agx3_compute_program){
-      .chip = desc->chip,
-      .program_va = desc->program_va,
-      .launch_template = launch_template,
-   };
-   *written = staged_written;
-   return true;
-}
-
 bool
 agx3_g17p_native_compute_program_bind(
    const struct agx3_g17p_native_compute_program_desc *desc,
@@ -632,39 +580,4 @@ agx3_g17p_native_indirect_compute_dispatch_append(
    memcpy(sink->data + sink->length, staged, helper_sink.length);
    sink->length += helper_sink.length;
    return true;
-}
-
-bool
-agx3_compute_program_pack_direct_launch(
-   const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
-   uint8_t packed[AGX3_CDM_DIRECT_LAUNCH_SIZE])
-{
-   if (!packed)
-      return false;
-
-   memset(packed, 0, AGX3_CDM_DIRECT_LAUNCH_SIZE);
-   if (!program || !grid ||
-       !agx3_cdm_direct_launch_target_grounded(program->chip) ||
-       program->program_va > UINT64_C(0xffffffffffff) ||
-       (program->program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0)
-      return false;
-
-   uint32_t global_size[3];
-   if (!agx3_cdm_direct_grid_resolve(grid->source, grid->size, grid->local_size,
-                                     global_size))
-      return false;
-
-   const struct agx3_cdm_direct_launch_info launch = {
-      .chip = program->chip,
-      .template_words = program->launch_template,
-      .pipeline = program->program_va,
-      .dimensions = grid->dimensions,
-      .g15x_has_multiple_agcs = grid->g15x_has_multiple_agcs,
-      .global_size = {global_size[0], global_size[1], global_size[2]},
-      .local_size = {grid->local_size[0], grid->local_size[1],
-                     grid->local_size[2]},
-   };
-
-   return agx3_cdm_direct_launch_pack(&launch, packed);
 }
