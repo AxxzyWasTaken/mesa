@@ -87,6 +87,7 @@ static const struct test {
    {"nothing stored, part", C | ZS, C | ZS, 0, .part = true},
    {"wide color stored, depth not", C | ZS, C | ZS, C, .wide = true},
    {"wide color stored, depth loaded", C | Z, C, C | Z, .wide = true},
+   {"wide color loaded, nothing stored", C | Z, Z, 0, .wide = true},
    {"color not stored, second pass", C | Z, C, Z, .follows = true},
    {"color stored, second pass", C | Z, C, C | Z, .follows = true},
    {"depth not stored, marker", C | Z, Z, C, .marker = true},
@@ -260,6 +261,11 @@ check_pass(VkCommandPool pool, const struct test *t,
    PROC(CmdBeginRendering)(cb, &info);
    struct hk_cs *first = cmd->current_cs.gfx, *last = first;
    CHECK(first);
+   /* If tiles without geometry can't load a wide color, it stays in memory. */
+   if (t->wide && !(t->cleared & C) && samples > 1 &&
+       agx_chip_uncovered_tile_ms_reload_defect(
+          chip, dev->dev.params.chip_id, samples))
+      CHECK(agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer));
    const bool merged = first == before;
    CHECK(merged || !t->follows || samples > 1 || !agx_chip_agx3_path(chip));
    const bool in_one_piece = first->cr.process_empty_tiles;

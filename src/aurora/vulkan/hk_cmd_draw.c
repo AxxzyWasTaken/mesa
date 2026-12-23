@@ -8768,7 +8768,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
     * blends the reloaded value back, does not help on M4 Pro: the tile it
     * reads is already truncated.) Multiview has a second, separate defect that
     * the clear draw does not cover either. Those two spill, except a reload
-    * where the defect does not reach it (M4 Pro at 2x). */
+    * where the defect does not reach it (M4 Pro at 2x). That includes a reload
+    * the pass doesn't store: if the pass is split, its first stream stores the
+    * attachment in every tile that it processes, and the next one loads it. */
    bool g17p_wide_ms_to_memory = false;
    if (agx_chip_uncovered_tile_ms_defect(dev->dev.chip) &&
        render->tilebuffer.nr_samples > 1) {
@@ -8782,8 +8784,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
          g17p_wide_ms_to_memory |= reload_spills &&
                                    att->imageView != VK_NULL_HANDLE &&
-                                   att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
-                                   is_attachment_stored(att);
+                                   att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
       }
    }
    render->tilebuffer = hk_tilebuffer_layout(
