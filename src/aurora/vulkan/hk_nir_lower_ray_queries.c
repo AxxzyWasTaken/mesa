@@ -219,9 +219,8 @@ lower_ray_query(nir_shader *shader, nir_variable *ray_query, struct hash_table *
 {
    struct ray_query_vars *vars = ralloc(ht, struct ray_query_vars);
 
-   unsigned array_length = 1;
-   if (glsl_type_is_array(ray_query->type))
-      array_length = glsl_get_length(ray_query->type);
+   unsigned array_length =
+      glsl_type_is_array(ray_query->type) ? glsl_get_aoa_size(ray_query->type) : 1;
 
    init_ray_query_vars(shader, array_length, vars, ray_query->name == NULL ? "" : ray_query->name);
 
@@ -567,6 +566,35 @@ lower_rq_terminate(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
 }
 
+static nir_variable *
+flatten_rq_deref(nir_builder *b, nir_deref_instr *deref, nir_def **out_index)
+{
+   nir_def *index = NULL;
+   unsigned stride = 1;
+
+   while (deref->deref_type == nir_deref_type_array) {
+      nir_deref_instr *parent = nir_deref_instr_parent(deref);
+      nir_def *arr_index = deref->arr.index.ssa;
+
+      if (!index) {
+         index = arr_index;
+      } else {
+         if (arr_index->bit_size != index->bit_size)
+            arr_index = nir_u2uN(b, arr_index, index->bit_size);
+         nir_def *scaled =
+            stride == 1 ? arr_index : nir_imul_imm(b, arr_index, stride);
+         index = nir_iadd(b, index, scaled);
+      }
+
+      stride *= glsl_get_length(parent->type);
+      deref = parent;
+   }
+
+   assert(deref->deref_type == nir_deref_type_var);
+   *out_index = index;
+   return deref->var;
+}
+
 bool
 hk_nir_lower_ray_queries(struct nir_shader *shader)
 {
@@ -607,22 +635,17 @@ hk_nir_lower_ray_queries(struct nir_shader *shader)
             if (!nir_intrinsic_is_ray_query(intrinsic->intrinsic))
                continue;
 
+            builder.cursor = nir_before_instr(instr);
+
             nir_deref_instr *ray_query_deref =
                nir_def_as_deref(intrinsic->src[0].ssa);
             nir_def *index = NULL;
-
-            if (ray_query_deref->deref_type == nir_deref_type_array) {
-               index = ray_query_deref->arr.index.ssa;
-               ray_query_deref = nir_def_as_deref(ray_query_deref->parent.ssa);
-            }
-
-            assert(ray_query_deref->deref_type == nir_deref_type_var);
+            nir_variable *ray_query_var =
+               flatten_rq_deref(&builder, ray_query_deref, &index);
 
             struct ray_query_vars *vars =
-               (struct ray_query_vars *)_mesa_hash_table_search(query_ht, ray_query_deref->var)
+               (struct ray_query_vars *)_mesa_hash_table_search(query_ht, ray_query_var)
                   ->data;
-
-            builder.cursor = nir_before_instr(instr);
 
             nir_def *new_dest = NULL;
 

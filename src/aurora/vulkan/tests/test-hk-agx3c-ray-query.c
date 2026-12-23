@@ -5164,6 +5164,150 @@ check_hw_guard_proceed_loop(const struct hk_m5_rt_hw_config *hw_g17,
    return true;
 }
 
+
+/* Array-of-arrays ray queries (e.g. rayQueryEXT q[2][2] and q[2][3]) must
+ * flatten multi-dimensional deref chains into 1D state arrays of total size
+ * glsl_get_aoa_size(type) without tripping the single-level deref assert, and
+ * must not force unrelated non-overlapping scalar queries off the HW path. */
+static bool
+check_aoa_ray_queries(const struct hk_m5_rt_hw_config *hw)
+{
+   /* Case 1: q[2][2] with constant indices + non-overlapping scalar s. */
+   for (int use_hw = 0; use_hw < 2; ++use_hw) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_aoa_const");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                             nir_imm_int64(&b, 0x100000000ull),
+                                             .align_mul = 8);
+      const struct glsl_type *inner = glsl_array_type(glsl_uint64_t_type(), 2, 0);
+      const struct glsl_type *outer = glsl_array_type(inner, 2, 0);
+      nir_variable *arr = nir_local_variable_create(b.impl, outer, "q2x2");
+      arr->data.ray_query = true;
+      b.shader->info.ray_queries++;
+
+      nir_deref_instr *d01 = nir_build_deref_array_imm(
+         &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, arr), 0), 1);
+      nir_deref_instr *d10 = nir_build_deref_array_imm(
+         &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, arr), 1), 0);
+
+      init(&b, &d01->def, as);
+      init(&b, &d10->def, as);
+      proceed_all(&b, &d01->def);
+      proceed_all(&b, &d10->def);
+      nir_def *t01 = nir_rq_load(&b, 1, 32, &d01->def, .committed = true,
+                                 .ray_query_value = nir_ray_query_value_intersection_t);
+      nir_def *t10 = nir_rq_load(&b, 1, 32, &d10->def, .committed = true,
+                                 .ray_query_value = nir_ray_query_value_intersection_t);
+
+      /* Disjoint scalar query: with hw != NULL, must keep HW intersector. */
+      nir_def *s = new_query(&b, "scalar_disjoint");
+      init(&b, s, as);
+      proceed_all(&b, s);
+      nir_def *ts = nir_rq_load(&b, 1, 32, s, .committed = true,
+                                .ray_query_value = nir_ray_query_value_intersection_t);
+
+      nir_store_global(&b, nir_fadd(&b, nir_fadd(&b, t01, t10), ts),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      nir_validate_shader(b.shader, "aoa const built");
+
+      CHECK(hk_nir_lower_m5_ray_queries(b.shader, use_hw ? hw : NULL));
+      nir_validate_shader(b.shader, "aoa const lowered");
+
+      unsigned hw_intersects = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            CHECK(!nir_intrinsic_is_ray_query(intr->intrinsic));
+            if (intr->intrinsic == nir_intrinsic_intersect_ray_agx)
+               hw_intersects++;
+         }
+      }
+      if (use_hw)
+         CHECK(hw_intersects > 0);
+      else
+         CHECK(hw_intersects == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: q[2][3] with dynamic loop indices. */
+   for (int use_hw = 0; use_hw < 2; ++use_hw) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_aoa_dyn");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                             nir_imm_int64(&b, 0x100000000ull),
+                                             .align_mul = 8);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      const struct glsl_type *inner = glsl_array_type(glsl_uint64_t_type(), 3, 0);
+      const struct glsl_type *outer = glsl_array_type(inner, 2, 0);
+      nir_variable *arr = nir_local_variable_create(b.impl, outer, "q2x3");
+      arr->data.ray_query = true;
+      b.shader->info.ray_queries++;
+
+      nir_variable *r_var = nir_local_variable_create(b.impl, glsl_uint_type(), "r");
+      nir_variable *c_var = nir_local_variable_create(b.impl, glsl_uint_type(), "c");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+      nir_store_var(&b, acc, nir_imm_float(&b, 0.0f), 0x1);
+      nir_store_var(&b, r_var, nir_imm_int(&b, 0), 0x1);
+      nir_loop *rloop = nir_push_loop(&b);
+      {
+         nir_def *r = nir_load_var(&b, r_var);
+         nir_break_if(&b, nir_uge_imm(&b, r, 2));
+         nir_def *ri = nir_umod_imm(&b, nir_iadd(&b, r, gid), 2);
+         nir_store_var(&b, c_var, nir_imm_int(&b, 0), 0x1);
+         nir_loop *cloop = nir_push_loop(&b);
+         {
+            nir_def *c = nir_load_var(&b, c_var);
+            nir_break_if(&b, nir_uge_imm(&b, c, 3));
+            nir_def *ci = nir_umod_imm(&b, nir_iadd(&b, c, gid), 3);
+            nir_deref_instr *d = nir_build_deref_array(
+               &b, nir_build_deref_array(&b, nir_build_deref_var(&b, arr), ri), ci);
+            init(&b, &d->def, as);
+            proceed_all(&b, &d->def);
+            nir_def *t = nir_rq_load(&b, 1, 32, &d->def, .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_t);
+            nir_store_var(&b, acc, nir_fadd(&b, nir_load_var(&b, acc), t), 0x1);
+            nir_store_var(&b, c_var, nir_iadd_imm(&b, c, 1), 0x1);
+         }
+         nir_pop_loop(&b, cloop);
+         nir_store_var(&b, r_var, nir_iadd_imm(&b, r, 1), 0x1);
+      }
+      nir_pop_loop(&b, rloop);
+
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      nir_validate_shader(b.shader, "aoa dyn built");
+
+      CHECK(hk_nir_lower_m5_ray_queries(b.shader, use_hw ? hw : NULL));
+      nir_validate_shader(b.shader, "aoa dyn lowered");
+
+      bool saw_len6 = false;
+      nir_foreach_function_temp_variable(v, b.impl) {
+         if (glsl_type_is_array(v->type) && glsl_get_length(v->type) == 6)
+            saw_len6 = true;
+      }
+      CHECK(saw_len6);
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            CHECK(!nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(instr)->intrinsic));
+         }
+      }
+      ralloc_free(b.shader);
+   }
+   return true;
+}
+
 int
 main(void)
 {
@@ -5272,6 +5416,7 @@ main(void)
              check_hw_single_proceed_array(&hw, false) &&
              check_hw_single_proceed_array(&hw, true) &&
              check_hw_per_query_overlap(&hw) &&
+             check_aoa_ray_queries(&hw) &&
              check_hw_drain_single_bottom_break(&hw) &&
              check_hw_guard_proceed_loop(&hw, &hw_g18) &&
              check_callback_chip("tri", AGX_CHIP_G17S, hk_m5_rt_build_tri_program(&rt)) &&

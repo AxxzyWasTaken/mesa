@@ -1286,6 +1286,110 @@ check_gen1_gs_rq_array(unsigned length)
    return true;
 }
 
+
+extern bool hk_nir_lower_ray_queries(struct nir_shader *shader);
+
+/* M1/M2 software ray-query lowering must flatten multi-dimensional ray-query
+ * arrays (e.g. q[2][2], q[2][3], q[2][2][2]) to 1D state arrays of size
+ * glsl_get_aoa_size(type) for both constant and dynamic indices. */
+static bool
+check_sw_aoa_ray_queries(void)
+{
+   /* Case 1: q[2][2] with constant indices */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sw_rq_aoa_const");
+      const struct glsl_type *t =
+         glsl_array_type(glsl_array_type(glsl_uint64_t_type(), 2, 0), 2, 0);
+      nir_variable *arr = nir_local_variable_create(b.impl, t, "q2x2");
+      arr->data.ray_query = true;
+      b.shader->info.ray_queries++;
+
+      nir_def *as = nir_imm_int64(&b, 0x100000000ull);
+      nir_deref_instr *d01 = nir_build_deref_array_imm(
+         &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, arr), 0), 1);
+      nir_deref_instr *d10 = nir_build_deref_array_imm(
+         &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, arr), 1), 0);
+
+      nir_rq_initialize(&b, &d01->def, as, nir_imm_int(&b, 1), nir_imm_int(&b, 0xff),
+                        nir_imm_vec3(&b, 0, 0, 0), nir_imm_float(&b, 0.001f),
+                        nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 100.0f));
+      nir_rq_initialize(&b, &d10->def, as, nir_imm_int(&b, 1), nir_imm_int(&b, 0xff),
+                        nir_imm_vec3(&b, 1, 0, 0), nir_imm_float(&b, 0.001f),
+                        nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 100.0f));
+      (void)nir_rq_proceed(&b, 1, &d01->def);
+      (void)nir_rq_proceed(&b, 1, &d10->def);
+      nir_def *r0 = nir_rq_load(&b, 1, 32, &d01->def, .committed = true,
+                                .ray_query_value = nir_ray_query_value_intersection_type);
+      nir_def *r1 = nir_rq_load(&b, 1, 32, &d10->def, .committed = true,
+                                .ray_query_value = nir_ray_query_value_intersection_type);
+      nir_store_global(&b, nir_iadd(&b, r0, r1),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      nir_validate_shader(b.shader, "sw aoa const built");
+      CHECK(hk_nir_lower_ray_queries(b.shader));
+      nir_validate_shader(b.shader, "sw aoa const lowered");
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic)
+               CHECK(!nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(instr)->intrinsic));
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: q[2][3] with dynamic loop indices & q[2][2][2] 3D array */
+   for (int dims = 2; dims <= 3; ++dims) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         dims == 2 ? "sw_rq_aoa_dyn_2d" : "sw_rq_aoa_dyn_3d");
+      const struct glsl_type *t = dims == 2
+         ? glsl_array_type(glsl_array_type(glsl_uint64_t_type(), 3, 0), 2, 0)
+         : glsl_array_type(glsl_array_type(glsl_array_type(glsl_uint64_t_type(), 2, 0), 2, 0), 2, 0);
+      const unsigned expect_len = dims == 2 ? 6u : 8u;
+      nir_variable *arr = nir_local_variable_create(b.impl, t, "q_aoa");
+      arr->data.ray_query = true;
+      b.shader->info.ray_queries++;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *i0 = nir_umod_imm(&b, gid, 2);
+      nir_def *i1 = nir_umod_imm(&b, nir_ushr_imm(&b, gid, 1), dims == 2 ? 3 : 2);
+      nir_deref_instr *d = nir_build_deref_array(
+         &b, nir_build_deref_array(&b, nir_build_deref_var(&b, arr), i0), i1);
+      if (dims == 3) {
+         nir_def *i2 = nir_umod_imm(&b, nir_ushr_imm(&b, gid, 2), 2);
+         d = nir_build_deref_array(&b, d, i2);
+      }
+      nir_rq_initialize(&b, &d->def, nir_imm_int64(&b, 0x100000000ull),
+                        nir_imm_int(&b, 1), nir_imm_int(&b, 0xff),
+                        nir_imm_vec3(&b, 0, 0, 0), nir_imm_float(&b, 0.001f),
+                        nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 100.0f));
+      (void)nir_rq_proceed(&b, 1, &d->def);
+      nir_def *r = nir_rq_load(&b, 1, 32, &d->def, .committed = true,
+                               .ray_query_value = nir_ray_query_value_intersection_type);
+      nir_store_global(&b, r, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      nir_validate_shader(b.shader, "sw aoa dyn built");
+      CHECK(hk_nir_lower_ray_queries(b.shader));
+      nir_validate_shader(b.shader, "sw aoa dyn lowered");
+      bool saw_len = false;
+      nir_foreach_function_temp_variable(v, b.impl) {
+         if (glsl_type_is_array(v->type) && glsl_get_length(v->type) == expect_len)
+            saw_len = true;
+      }
+      CHECK(saw_len);
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic)
+               CHECK(!nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(instr)->intrinsic));
+         }
+      }
+      ralloc_free(b.shader);
+   }
+   printf("SW AoA ray queries: PASS\n");
+   return true;
+}
+
 int
 main(void)
 {
@@ -1326,6 +1430,7 @@ main(void)
    valid &= check_gen1_gs_rq_compile_g17p();
    valid &= check_gen1_gs_rq_array(3);
    valid &= check_gen1_gs_rq_array(17);
+   valid &= check_sw_aoa_ray_queries();
    glsl_type_singleton_decref();
    return valid ? 0 : 1;
 }
