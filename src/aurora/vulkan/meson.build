@@ -1213,7 +1213,7 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=drmSyncobjCreate', '-Wl,--wrap=drmSyncobjTimelineWait',
       '-Wl,--wrap=drmSyncobjQuery', '-Wl,--wrap=hk_queue_write',
-      '-Wl,--wrap=hk_g17p_meta_fill_addr'])
+      '-Wl,--wrap=hk_g17p_meta_fill_addr', '-Wl,--wrap=hk_dispatch_precomp'])
   hk_query_publish_device_test = executable('hk_query_publish_device_test',
     files('tests/test-hk-query-publish-device.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

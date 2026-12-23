@@ -20,10 +20,15 @@
 #include "util/u_atomic.h"
 #include "vk_common_entrypoints.h"
 
+#include "libagx_shaders.h"
+
 #include <xf86drm.h>
 
+/* The status of an event, and the count of its resets. */
+#define HK_EVENT_STATUS_SIZE sizeof(uint64_t)
+#define HK_EVENT_SLOT_SIZE   (2 * HK_EVENT_STATUS_SIZE)
+
 #define HK_EVENT_SLAB_SIZE  (16u * 1024u)
-#define HK_EVENT_SLOT_SIZE  sizeof(uint64_t)
 #define HK_EVENT_SLAB_SLOTS (HK_EVENT_SLAB_SIZE / HK_EVENT_SLOT_SIZE)
 #define HK_EVENT_SLAB_WORDS (HK_EVENT_SLAB_SLOTS / 64u)
 
@@ -54,9 +59,17 @@ struct hk_event_op {
    struct hk_host_waits host_waits;
    uint32_t value;
    bool retired;
-   /* A reset may have come after the operation before this one ran, by
-    * vkResetEvent or by another queue. */
+   /* Another queue could wait for the host at the submission. So what is ahead
+    * of the operation there may run behind it. */
+   bool ahead;
+   /* vkResetEvent may have come after the operation before this one ran. */
    bool cut;
+   /* The submission had completed before the host last read the status. */
+   bool done;
+   /* A reset that has run, or a set that a later reset of the queue undid. */
+   bool over;
+   /* A reset of another queue has run, maybe behind the operation. */
+   bool raced;
 };
 
 struct hk_event_slab {
@@ -210,9 +223,10 @@ hk_CreateEvent(VkDevice device, const VkEventCreateInfo *pCreateInfo,
    event->ts_handle = event->slab->ts_handle;
    event->ts_offset_B = event->slot * HK_EVENT_SLOT_SIZE;
    event->addr = event->bo->va->addr + event->ts_offset_B;
-   event->status = &event->slab->map[event->slot];
+   event->status = &event->slab->map[event->ts_offset_B / sizeof(uint64_t)];
 
-   p_atomic_set(event->status, 0);
+   p_atomic_set(&event->status[0], 0);
+   p_atomic_set(&event->status[1], 0);
 
    event->last_value = HK_EVENT_SET;
    simple_mtx_init(&event->lock, mtx_plain);
@@ -256,6 +270,25 @@ hk_event_reached(const struct hk_queue *queue, uint64_t point)
    return point <= p_atomic_read(&queue->drm.signalled_value);
 }
 
+/* The status, and how many resets the GPU has run to get there. A reset counts
+ * itself after it cleared the status and before the queue sets the event again
+ * (hk_event_count_reset()). So with the same count before and after, a status
+ * that says the event is set is from after the last reset that counts, and from
+ * before the next one. If the status is clear, that one may have run, too. */
+static uint64_t
+hk_event_read(const struct hk_event *event, uint32_t *resets)
+{
+   const uint32_t *const count = (const uint32_t *)&event->status[1];
+   uint32_t after = p_atomic_read(count);
+   uint64_t word;
+   do {
+      *resets = after;
+      word = p_atomic_read(event->status);
+      after = p_atomic_read(count);
+   } while (after != *resets);
+   return word;
+}
+
 /*
  * Whether the host may take the event as set once `set` wrote the status.
  *
@@ -269,12 +302,12 @@ hk_event_reached(const struct hk_queue *queue, uint64_t point)
  * Waits on the GPU go by the status alone.
  *
  * A set of an event that is set has no effect. So of the sets back to the
- * latest reset the first counts, and the others say that it ran: a queue runs
- * them in order, a store after the timestamps of earlier renders
+ * latest reset that ran the first counts, and the others say that it ran: a
+ * queue runs them in order, a store after the timestamps of earlier renders
  * (hk_event_write()). A set of another queue can come earlier here and still
- * not have run. Where a reset may have come between two sets (cut), either can
- * be the one that counts. If none did, the event also stays set if it was
- * before all of them, or if one has completed.
+ * not have run. Where a reset may have come between two sets, by vkResetEvent
+ * (cut) or by another queue, either can be the one that counts. If none did,
+ * the event also stays set if one of them has completed.
  */
 static bool
 hk_event_set_is_final(const struct hk_event *event,
@@ -283,16 +316,21 @@ hk_event_set_is_final(const struct hk_event *event,
    const struct hk_event_op *first = event->ops.data;
    bool final = false, cut = false;
    for (const struct hk_event_op *op = set;; --op) {
-      if (!cut && hk_event_reached(op->queue, op->point))
-         return true;
-      if (op->queue == set->queue)
-         final = op->retired || hk_event_reached(op->queue, op->render);
-      if (op->cut && !final)
+      bool reset = op->cut || op->raced;
+      if (op->value && !op->over) {
+         if (!cut && hk_event_reached(op->queue, op->point))
+            return true;
+         if (op->queue == set->queue)
+            final = op->retired || hk_event_reached(op->queue, op->render);
+      } else if (!op->value) {
+         if (op->over || (event->unknown && op->queue == set->queue))
+            return final;
+         reset |= event->unknown;
+      }
+      if (reset && !final)
          return false;
-      cut |= op->cut;
+      cut |= reset;
       if (op == first)
-         return final || (!cut && event->set);
-      if (!op[-1].value)
          return final;
    }
 }
@@ -328,6 +366,19 @@ hk_event_query_queues(struct hk_device *dev, const struct hk_event *event)
    }
 }
 
+/* Ask again if a wait for the host may be over by now: once it is, the set
+ * behind it is not held back any more. */
+static void
+hk_event_query_host_waits(struct hk_device *dev, const struct hk_event *event)
+{
+   util_dynarray_foreach(&event->ops, const struct hk_event_op, op) {
+      if (!hk_event_reached(op->queue, op->host_waits.point)) {
+         hk_event_query_queues(dev, event);
+         return;
+      }
+   }
+}
+
 /* Whether the GPU may still wait for the host ahead of `op` once `set`, which
  * was submitted earlier, has run. What is ahead of both on a queue is over. */
 static bool
@@ -340,21 +391,34 @@ hk_event_may_wait_for_host(const struct hk_event_op *op,
 }
 
 /* The latest set to complete, NULL if there is none or if a reset may have come
- * after it. With one, the event is set, whichever queue wrote the status. */
+ * after it, also one of another queue (raced). With one, the event is set,
+ * whichever queue wrote the status. */
 static const struct hk_event_op *
 hk_event_find_completed_set(const struct hk_event *event)
 {
    const struct hk_event_op *set = NULL;
    util_dynarray_foreach(&event->ops, const struct hk_event_op, op) {
-      const bool completed = hk_event_reached(op->queue, op->point);
-      if (!op->value && !completed)
+      if (!op->value && !op->over && event->unknown)
          return NULL;
-      if (!op->value || op->cut)
+      if (op->cut || (!op->value && op->over))
          set = NULL;
-      else if (completed)
+      if (op->value && !op->over && !op->raced && op->done)
          set = op;
    }
    return event->cut ? NULL : set;
+}
+
+/* Whether the set can have run: not if it is behind a reset of its queue that
+ * has not. */
+static bool
+hk_event_can_have_run(const struct hk_event *event,
+                      const struct hk_event_op *set)
+{
+   const struct hk_event_op *const first = event->ops.data;
+   unsigned resets = 0;
+   for (const struct hk_event_op *op = set; op != first && !op->over; --op)
+      resets += op[-1].queue == set->queue && !op[-1].value && !op[-1].over;
+   return !set->over && resets <= event->unknown;
 }
 
 /*
@@ -363,25 +427,27 @@ hk_event_find_completed_set(const struct hk_event *event)
  * (found): then the one that did is over.
  *
  * Several can write it: a command buffer can be in flight more than once, and
- * timestamps do not tell their sets apart. On one queue the first has run, and
- * any of the others may have. So the event must be final after each of them,
- * and with a reset in flight between two, the host may read it as reset. One
- * that may still wait for the host does not count: the host may answer only
- * once it has seen the first (hk_event_note_submit()).
+ * timestamps do not tell their sets apart. The count of the resets leaves the
+ * sets up to the next reset. On one queue the first of them has run, and any of
+ * the others may have. So the event must be final after each of them. One that
+ * may still wait for the host does not count: the host may answer only once it
+ * has seen the first (hk_event_note_submit()).
  *
  * On several queues any of the sets can have run alone, so the first says
- * nothing about the others unless it completed. If all that hold the event
- * back may still wait for the host, the status alone has to do: the host may
- * answer only once it has seen the set that did run.
+ * nothing about the others unless it completed. The set that did run is even
+ * gone from the list if the host has seen it (same), and only then a reset of
+ * another queue counted itself. So if all that hold the event back may still
+ * wait for the host, the status alone has to do: the host may answer only once
+ * it has seen that set.
  */
 static bool
-hk_event_is_set_by(const struct hk_event *event, uint32_t value, bool *found,
-                   const struct hk_event_op **by)
+hk_event_is_set_by(const struct hk_event *event, uint32_t value, bool same,
+                   bool *found, const struct hk_event_op **by)
 {
    const struct hk_event_op *first = NULL;
-   bool final = true, waits = true, queues = false;
+   bool final = true, waits = true, queues = same;
    util_dynarray_foreach(&event->ops, const struct hk_event_op, op) {
-      if (op->value != value)
+      if (op->value != value || !hk_event_can_have_run(event, op))
          continue;
       if (!hk_event_set_is_final(event, op)) {
          final &= first && hk_event_may_wait_for_host(op, first);
@@ -397,95 +463,162 @@ hk_event_is_set_by(const struct hk_event *event, uint32_t value, bool *found,
       return true;
    if (final && (!queues || hk_event_reached(first->queue, first->point)))
       *by = first;
-   else
-      *by = hk_event_find_completed_set(event);
-   return *by || final || (queues && waits);
+   return final || (queues && waits);
 }
 
-/* The reset in flight that cleared an event which was set, NULL if there is
- * none or more than one queue can have run it. */
-static const struct hk_event_op *
-hk_event_find_reset(const struct hk_event *event)
+/* The reset has run, and so has all that its queue ran before. */
+static void
+hk_event_note_reset_ran(struct hk_event *event, struct hk_event_op *reset)
 {
-   const struct hk_event_op *first = NULL;
-   util_dynarray_foreach(&event->ops, const struct hk_event_op, op) {
-      if (op->value)
-         continue;
-      if (!first)
-         first = op;
-      else if (op->queue != first->queue)
-         return NULL;
+   util_dynarray_foreach(&event->ops, struct hk_event_op, op) {
+      if (op->queue != reset->queue)
+         op->raced |= op < reset || op->ahead;
+      else if (op <= reset)
+         op->over = true;
    }
-   return first;
+}
+
+/* Find the resets in flight that have run, of which the host knows the number:
+ * the first ones if a single queue has any, or all of them. */
+static void
+hk_event_find_resets(struct hk_event *event)
+{
+   const struct hk_queue *queue = NULL;
+   unsigned count = 0;
+   bool queues = false;
+   util_dynarray_foreach(&event->ops, const struct hk_event_op, op) {
+      if (op->value || op->over)
+         continue;
+      queues |= queue && op->queue != queue;
+      queue = op->queue;
+      count++;
+   }
+
+   event->unknown = MIN2(event->unknown, count);
+   if (queues && event->unknown < count)
+      return;
+   util_dynarray_foreach(&event->ops, struct hk_event_op, op) {
+      if (!event->unknown)
+         return;
+      if (!op->value && !op->over) {
+         hk_event_note_reset_ran(event, op);
+         event->unknown--;
+      }
+   }
 }
 
 /* Bring what the host knows of the event up to its status, with the lock held.
  * Returns whether the event is set for the host. */
 static bool
-hk_event_update(struct hk_event *event)
+hk_event_update(struct hk_device *dev, struct hk_event *event)
 {
    struct hk_event_op *ops = event->ops.data;
    const unsigned count =
       util_dynarray_num_elements(&event->ops, struct hk_event_op);
 
    /* What completed before the status is read shows in it. */
-   unsigned past = 0;
-   while (past < count && hk_event_reached(ops[past].queue, ops[past].point))
-      past++;
+   unsigned past = 0, completed_resets = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      ops[i].done = hk_event_reached(ops[i].queue, ops[i].point);
+      if (ops[i].done && past == i)
+         past++;
+      if (ops[i].done && !ops[i].value && !ops[i].over) {
+         hk_event_note_reset_ran(event, &ops[i]);
+         completed_resets++;
+      }
+   }
 
-   const uint64_t word = p_atomic_read(event->status);
+   uint32_t resets;
+   const uint64_t word = hk_event_read(event, &resets);
+   const uint32_t more = resets - event->resets;
+   const bool same = event->set && word == event->word;
+   if (more) {
+      /* If the host knew of the one reset, it may have set the event since. */
+      event->set &= event->cleared && more == 1;
+      event->cleared = false;
+      event->resets = resets;
+      event->unknown += more;
+   }
+   event->unknown -= MIN2(event->unknown, completed_resets);
+   hk_event_find_resets(event);
+
+   /* If the event was set since the last reset that counts, the next one has
+    * cleared it and is about to count itself. Only the count tells which one
+    * that is. */
+   if (!word)
+      event->cleared |= event->set || hk_event_find_completed_set(event);
+
    /* The latest operation known to have run. */
    const struct hk_event_op *by = NULL;
    bool set = word != 0;
 
-   if (!word && event->set) {
-      by = hk_event_find_reset(event);
-   } else if (word > HK_EVENT_SET) {
+   /* An event that was set stays set until the next reset. */
+   if (word > HK_EVENT_SET && !event->set)
+      by = hk_event_find_completed_set(event);
+   if (word > HK_EVENT_SET && !event->set && !by) {
+      hk_event_query_host_waits(dev, event);
+
       /* A store writes its value to the low half of the status, on G17P and M5
-       * to both (hk_event_write()). Anything else is a timestamp. */
+       * to both (hk_event_write()). Anything else is a timestamp, and no two of
+       * them are the same: if the host has seen the event set by this one, it
+       * still is, and the reset that counted itself since had cleared the event
+       * before. */
       const uint32_t lo = word, hi = word >> 32;
       uint32_t value = lo;
       bool found = false;
       if (!hi || hi == lo)
-         set = hk_event_is_set_by(event, value, &found, &by);
-      if (!found) {
+         set = hk_event_is_set_by(event, value, same, &found, &by);
+      if (!found && !same) {
          value = HK_EVENT_STAMP;
-         set = hk_event_is_set_by(event, value, &found, &by);
+         set = hk_event_is_set_by(event, value, same, &found, &by);
       }
-
-      /* The event stays set until a reset. Give it the status that says so,
-       * which what a later set writes stands out from. If the GPU was faster,
-       * the next call sees to what it wrote, knowing that the event was set. */
-      if (by)
-         (void)p_atomic_cmpxchg(event->status, word, (uint64_t)HK_EVENT_SET);
 
       /* If a set that is past may have written what a later one writes, too, it
        * stays: without it, the later one would be the first and count as run. */
-      if (!by && past && ops[past - 1].value == value)
+      if (!by && past && ops[past - 1].value == value && !ops[past - 1].over)
          past--;
    }
 
-   /* Keep what may still come: not what is past, and not what the queue ran up
-    * to the operation that was found. An event that is set was set after any
-    * reset that ran. */
+   /* Keep what may still come: not what is past, not what the queue ran up to
+    * the set that was found, and not what a reset undid. A reset that ran stays
+    * while it says something about the sets ahead of it. An event that is set
+    * was set after any reset that ran, and one that is reset was reset after
+    * the sets that completed. */
    const struct hk_queue *ran = by ? by->queue : NULL;
    const unsigned end = by ? by - ops + 1 : 0;
    unsigned kept = 0;
    bool cut = false;
    for (unsigned i = past; i < count; ++i) {
-      cut |= ops[i].cut;
-      if (i < end && ops[i].queue == ran) {
-         cut |= !ops[i].value;
+      const struct hk_event_op op = ops[i];
+      const bool has_run = i < end && op.queue == ran;
+      cut |= op.cut;
+      if (has_run && !op.value && !op.over && event->unknown)
+         event->unknown--;
+      if (has_run || (op.value ? op.over || (!word && op.done)
+                               : op.over && (set || !kept)))
          continue;
-      }
-      ops[kept] = ops[i];
-      ops[kept++].cut = cut && !set;
+      ops[kept] = op;
+      ops[kept].cut = cut && !set;
+      ops[kept++].raced = op.raced && !set;
       cut = false;
    }
    event->ops.size = kept * sizeof(*ops);
    event->set = set;
+   event->word = word;
    event->cut = (event->cut || cut) && !set;
    return set;
+}
+
+/* The same, asking the kernel how far the queues are if that can matter. */
+static bool
+hk_event_look(struct hk_device *dev, struct hk_event *event)
+{
+   if (hk_event_update(dev, event))
+      return true;
+   if (!p_atomic_read(event->status))
+      return false;
+   hk_event_query_queues(dev, event);
+   return hk_event_update(dev, event);
 }
 
 static bool
@@ -529,7 +662,9 @@ hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
    /* The waits for the host ahead of the command buffer, and the count after
     * the last. */
    struct hk_host_waits waits = queue->host_waits;
-   if (hk_event_wait_polls(dev) && hk_event_other_queue_waits(dev, queue))
+   const bool ahead =
+      hk_event_wait_polls(dev) && hk_event_other_queue_waits(dev, queue);
+   if (ahead)
       waits = (struct hk_host_waits){waits.count + 1, point};
    uint64_t last_wait = waits.count;
    for (unsigned i = 0; i < count; ++i)
@@ -546,6 +681,7 @@ hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
             .host_waits = waits,
             .value = ec->value,
             .retired = ec->retired,
+            .ahead = ahead,
          };
          if (ec->host_waits) {
             op.host_waits.count += ec->host_waits;
@@ -564,9 +700,7 @@ hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
          /* A set of this command buffer that completed writes what it is about
           * to write again: see to its status before that. */
          simple_mtx_lock(&event->lock);
-         if (p_atomic_read(event->status) > HK_EVENT_SET)
-            hk_event_query_queues(dev, event);
-         hk_event_update(event);
+         hk_event_look(dev, event);
          op.cut = event->cut;
          event->cut = false;
          util_dynarray_append(&event->ops, op);
@@ -621,15 +755,9 @@ hk_GetEventStatus(VkDevice device, VkEvent _event)
    VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_event, event, _event);
 
-   const uint64_t word = p_atomic_read(event->status);
-   bool set = word == HK_EVENT_SET;
-   if (!set) {
-      simple_mtx_lock(&event->lock);
-      if (word)
-         hk_event_query_queues(dev, event);
-      set = hk_event_update(event);
-      simple_mtx_unlock(&event->lock);
-   }
+   simple_mtx_lock(&event->lock);
+   const bool set = hk_event_look(dev, event);
+   simple_mtx_unlock(&event->lock);
 
    /* A submission failed by GPU recovery never writes the event; without
     * this, a host polling for VK_EVENT_SET spins forever. */
@@ -647,7 +775,7 @@ hk_event_host_write(struct hk_device *dev, struct hk_event *event, bool set)
 {
    simple_mtx_lock(&event->lock);
    hk_event_query_queues(dev, event);
-   hk_event_update(event);
+   hk_event_update(dev, event);
    p_atomic_set(event->status, set ? HK_EVENT_SET : 0);
    util_dynarray_foreach(&event->ops, struct hk_event_op, op)
       op->cut = !set;
@@ -702,7 +830,7 @@ hk_event_note_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    if (event->ts_handle) {
       hk_cmd_note_query_range(cmd, cs, event->ts_handle, event->ts_offset_B,
-                              HK_EVENT_SLOT_SIZE);
+                              HK_EVENT_STATUS_SIZE);
    }
 }
 
@@ -770,6 +898,59 @@ hk_event_note_reset(struct hk_cmd_buffer *cmd, struct hk_event *event)
    util_dynarray_append(&cmd->event_cmds, reset);
 }
 
+/*
+ * The general compute stream, for what has to run behind the last launch in
+ * `prev`. That launch may have sealed its stream (HK_G18_BATCH_LAUNCHES), and
+ * nothing orders the next one after it: that one waits on the sealed stream,
+ * as in hk_cmd_buffer_m5_window_cs().
+ */
+static struct hk_cs *
+hk_event_cs_behind(struct hk_cmd_buffer *cmd, struct hk_cs *prev)
+{
+   struct hk_cs *cs =
+      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.cs, true);
+   if (cs && cs != prev) {
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {0};
+      dep[hk_sync_sq(prev)].cut = prev;
+      hk_sync_apply_dep(cmd, cs, dep);
+   }
+   return cs;
+}
+
+static struct hk_cs *
+hk_event_flush_behind(struct hk_cmd_buffer *cmd, struct hk_cs *prev)
+{
+   struct hk_cs *cs = hk_event_cs_behind(cmd, prev);
+   if (cs) {
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_publish_flush(hk_cmd_buffer_device(cmd), cs);
+   }
+   return cs;
+}
+
+/*
+ * Count a reset for the host (hk_event_read()), behind the store in `cs` that
+ * clears the status. The first flush makes that visible first: the host never
+ * sees a reset counted and the status from before it. Counted ahead of the
+ * store, a status that says the event is set could be from either side of the
+ * reset. The add is atomic, as two queues can reset an event at the same time.
+ *
+ * The second flush makes the count visible before the kernel sets the event
+ * again or completes the submission. The host would take a count that it sees
+ * only later for that of the next reset, which may not have run yet.
+ */
+static void
+hk_event_count_reset(struct hk_cmd_buffer *cmd, const struct hk_event *event,
+                     struct hk_cs *cs)
+{
+   cs = hk_event_flush_behind(cmd, cs);
+   if (!cs)
+      return;
+   libagx_count_event_reset(cmd, agx_1d(1), AGX_BARRIER_ALL,
+                            event->addr + HK_EVENT_STATUS_SIZE);
+   hk_event_flush_behind(cmd, cs);
+}
+
 static void
 hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
                uint16_t src_kinds, bool set)
@@ -809,14 +990,15 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, true);
       }
+      struct hk_cs *dst;
       if (event->ts_handle) {
          if (agx_chip_native_agx3(dev->dev.chip)) {
             /* Clear/write all 64 bits in a single dispatch so a reset wipes any
              * upper bits left by an earlier 64-bit retirement timestamp. */
             hk_cdm_publish_flush(dev, cs);
             hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, event->addr,
-                                   HK_EVENT_SLOT_SIZE, value);
-            struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
+                                   HK_EVENT_STATUS_SIZE, value);
+            dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
             hk_event_note_stream(cmd, dst, src_kinds, event);
          } else {
             /* Write the upper 32-bit half first on reset so a host poll never
@@ -826,16 +1008,22 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
                hk_queue_write(cmd, event->addr + sizeof(uint32_t), 0, false);
                noted = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
                hk_event_note_stream(cmd, noted, src_kinds, event);
+               hk_event_cs_behind(cmd, noted);
             }
             hk_queue_write(cmd, event->addr, value, false);
-            struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
+            dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
             if (dst != noted)
                hk_event_note_stream(cmd, dst, src_kinds, event);
          }
       } else {
          hk_queue_write(cmd, event->addr, value, false);
-         struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
+         dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
          hk_event_note_stream(cmd, dst, src_kinds, event);
+      }
+      if (!set && hk_event_tracked(cmd)) {
+         hk_event_count_reset(cmd, event, dst);
+         if (cmd->current_cs.cs && cmd->current_cs.cs != dst)
+            hk_event_note_stream(cmd, cmd->current_cs.cs, src_kinds, event);
       }
    } else {
       cmd->sync.host_flush_kinds |= host_kinds;
@@ -1091,7 +1279,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
             cs->query_access = true;
             if (event->ts_handle) {
                hk_cmd_note_query_range(cmd, cs, event->ts_handle,
-                                       event->ts_offset_B, HK_EVENT_SLOT_SIZE);
+                                       event->ts_offset_B,
+                                       HK_EVENT_STATUS_SIZE);
             }
          }
          hk_sync_after_stream(cmd, cs, dst_kinds);

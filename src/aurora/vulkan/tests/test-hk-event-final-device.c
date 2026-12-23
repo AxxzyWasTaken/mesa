@@ -18,6 +18,10 @@
  *
  * Setting an event that is set has no effect: a later set neither hides the
  * render ahead of the first, nor makes the event look reset again.
+ *
+ * To reset the event, the GPU clears its status and then counts the reset in
+ * the word behind it. A reset that has yet to run changes nothing, whatever is
+ * in flight behind it.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -196,6 +200,32 @@ __wrap_hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
    __real_hk_g17p_meta_fill_addr(cmd, target, address, size, value);
 }
 
+/* The count of a reset, and how many stores to the status were ahead of it. */
+static unsigned counts, stores_ahead_of_count;
+
+void __real_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier,
+                                enum libagx_program idx, void *data,
+                                size_t data_size);
+void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier,
+                                enum libagx_program idx, void *data,
+                                size_t data_size);
+void
+__wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                           enum agx_barrier barrier, enum libagx_program idx,
+                           void *data, size_t data_size)
+{
+   uint64_t address = 0;
+   if (data_size == sizeof(address))
+      memcpy(&address, data, sizeof(address));
+   if (ev && address == ev->addr + sizeof(uint64_t)) {
+      counts++;
+      stores_ahead_of_count = stores;
+   }
+   __real_hk_dispatch_precomp(cmd, grid, barrier, idx, data, data_size);
+}
+
 /* What the GPU writes for the set just recorded. */
 struct gpu_set {
    __typeof__(how) how;
@@ -212,7 +242,7 @@ static void
 gpu_runs(struct gpu_set set)
 {
    static uint64_t clock = 123456789;
-   p_atomic_set(ev->status, set.how == STORE ? set.word : ++clock);
+   p_atomic_set(&ev->status[0], set.how == STORE ? set.word : ++clock);
 }
 
 /* The GPU sets the event. */
@@ -222,67 +252,93 @@ gpu_sets_event(void)
    gpu_runs(last_set());
 }
 
+/* The GPU resets the event (hk_event_count_reset()). */
+static void
+gpu_clears_event(void)
+{
+   p_atomic_set(&ev->status[0], 0);
+}
+
+static void
+gpu_counts_reset(void)
+{
+   p_atomic_inc((uint32_t *)&ev->status[1]);
+}
+
 static void
 gpu_resets_event(void)
 {
-   p_atomic_set(ev->status, 0);
+   gpu_clears_event();
+   gpu_counts_reset();
 }
 
-/* The status of the event, alone on a page. */
-static uint64_t *status_page;
+/* The status of the event ends one page, and the count of its resets starts
+ * the next one. */
+static char *pages;
 static size_t page_size;
 
-/* What the GPU does while the host reads the event: a set, or a reset if
- * NULL. */
-static const struct gpu_set *meanwhile;
+/* What the GPU does while the host reads the event. */
+static struct {
+   enum gpu_step { SETS, CLEARS, COUNTS, RESETS } step;
+   struct gpu_set set;
+} meanwhile;
 static volatile sig_atomic_t gpu_waits;
 
 static void
 gpu_goes_on(void)
 {
    gpu_waits = false;
-   if (mprotect(status_page, page_size, PROT_READ | PROT_WRITE))
+   if (mprotect(pages, 2 * page_size, PROT_READ | PROT_WRITE))
       abort();
-   if (meanwhile)
-      gpu_runs(*meanwhile);
-   else
-      gpu_resets_event();
+   if (meanwhile.step == SETS)
+      gpu_runs(meanwhile.set);
+   if (meanwhile.step == CLEARS || meanwhile.step == RESETS)
+      gpu_clears_event();
+   if (meanwhile.step == COUNTS || meanwhile.step == RESETS)
+      gpu_counts_reset();
 }
 
-/* The driver is about to replace the status it has read. */
+/* The driver is about to read the status: it gets the one from before the GPU
+ * goes on. Next it is about to look at the count again. */
 static void
-status_written(int sig, siginfo_t *info, void *context)
+status_read(int sig, siginfo_t *info, void *context)
 {
-   const uintptr_t offset =
-      (uintptr_t)info->si_addr - (uintptr_t)status_page;
-   if (gpu_waits && offset < page_size)
+   const uintptr_t offset = (uintptr_t)info->si_addr - (uintptr_t)pages;
+   if (gpu_waits && offset < page_size) {
+      if (mprotect(pages, page_size, PROT_READ | PROT_WRITE) ||
+          mprotect(pages + page_size, page_size, PROT_NONE))
+         abort();
+   } else if (gpu_waits && offset < 2 * page_size) {
       gpu_goes_on();
-   else
+   } else {
       signal(sig, SIG_DFL);
+   }
 }
 
 static void
-create_status_page(void)
+create_status_pages(void)
 {
    page_size = sysconf(_SC_PAGESIZE);
-   status_page = mmap(NULL, page_size, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-   CHECK(status_page != MAP_FAILED);
+   pages = mmap(NULL, 2 * page_size, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   CHECK(pages != MAP_FAILED);
    struct sigaction action = {
-      .sa_sigaction = status_written,
+      .sa_sigaction = status_read,
       .sa_flags = SA_SIGINFO,
    };
    sigemptyset(&action.sa_mask);
    CHECK(!sigaction(SIGSEGV, &action, NULL));
 }
 
-/* The host reads the event. The GPU writes the status right before the driver
- * does, or once the host is done if the driver does not. */
+/* The host reads the event. The GPU goes on right after the driver has read the
+ * status, or once the host is done if the driver does not look at the count
+ * after that. */
 static VkResult
-read_meanwhile(const struct gpu_set *set)
+read_meanwhile(enum gpu_step step, struct gpu_set set)
 {
-   meanwhile = set;
-   CHECK(!mprotect(status_page, page_size, PROT_READ));
+   meanwhile.step = step;
+   meanwhile.set = set;
+   CHECK(!mprotect(pages, page_size, PROT_NONE));
    gpu_waits = true;
    const VkResult status = PROC(GetEventStatus)(device, event);
    if (gpu_waits)
@@ -300,8 +356,8 @@ begin_case(const char *name)
    const VkEventCreateInfo info = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
    CHECK(PROC(CreateEvent)(device, &info, NULL, &event) == VK_SUCCESS);
    ev = hk_event_from_handle(event);
-   *status_page = 0;
-   ev->status = status_page;
+   ev->status = (uint64_t *)(pages + page_size) - 1;
+   ev->status[0] = ev->status[1] = 0;
 }
 
 static void
@@ -959,7 +1015,8 @@ host_answers_between(VkEvent answer)
          expect("while the first submission runs", final_after(set));
          completed = first;
       }
-      expect("while the GPU waits for the host", polls || final_after(set));
+      expect("while the GPU waits for the host",
+             apart || polls || final_after(set));
       gpu_resets_event();
       expect("after the reset", false);
       gpu_runs(set);
@@ -1007,8 +1064,8 @@ host_answers_between(VkEvent answer)
    expect("once all completed", true);
    end_case();
 
-   /* The host reads what the first set wrote until the second could have, too.
-    * That does not make the second one past. */
+   /* The host reads what the first set wrote. That does not make the second
+    * one, which writes the same, past. */
    begin_case("same buffer behind renders");
    twice = reset_and_set(false, &set);
    const uint64_t set_once = submit(1, &twice);
@@ -1023,11 +1080,11 @@ host_answers_between(VkEvent answer)
    last = submit(1, &twice);
    gpu_resets_and_sets(set);
    completed = set_once;
-   expect("while the render runs", final_after(set));
+   expect("while the render runs", true);
    completed = rendered;
-   expect("once the render completed", polls || final_after(set));
+   expect("once the render completed", true);
    gpu_resets_and_sets(set);
-   expect("while the GPU waits for the host", polls || final_after(set));
+   expect("while the GPU waits for the host", true);
    completed = last;
    expect("once all completed", true);
    end_case();
@@ -1059,7 +1116,6 @@ host_answers_second_queue(VkEvent answer)
    if (!second_queue)
       return;
 
-   const bool polls = hk_chip_event_wait_polls(dev->dev.chip);
    for (unsigned back = 0; back < 2; ++back) {
       begin_case(back ? "same buffer around a wait on queue 2"
                       : "same buffer behind a wait on queue 2");
@@ -1081,7 +1137,7 @@ host_answers_second_queue(VkEvent answer)
       gpu_resets_and_sets(set);
       expect("while its submission runs", final_after(set));
       completed = first;
-      expect("while queue 2 waits for the host", polls || final_after(set));
+      expect("while queue 2 waits for the host", true);
       end_case();
       PROC(DestroySemaphore)(device, semaphore, NULL);
       PROC(DestroySemaphore)(device, answered, NULL);
@@ -1227,11 +1283,8 @@ host_answers_first_queue(VkEvent answer)
       }
       gpu_resets_and_sets(sets[1]);
       second_completed = point;
-      /* A store of its own tells the set apart. */
-      const bool known =
-         polls || final_after(sets[1]) || (two_buffers && sets[1].how == STORE);
-      expect("while queue 1 waits for the host", known);
-      expect("read again", known);
+      expect("while queue 1 waits for the host", true);
+      expect("read again", true);
       if (apart)
          completed = answered;
       gpu_resets_event();
@@ -1245,7 +1298,10 @@ host_answers_first_queue(VkEvent answer)
    }
 
    /* The set of queue 1 writes what that of queue 2 wrote. Taking it for run
-    * then would leave nothing that says so once it has. */
+    * then would leave nothing that says so once it has. Only the wait orders
+    * the queues here, so the GPU has to poll. */
+   if (!polls)
+      return;
    begin_case("queue 2 between two waits of queue 1");
    struct gpu_set set;
    const VkCommandBuffer cb = reset_and_set(true, &set);
@@ -1655,6 +1711,149 @@ reset_between(void)
    end_case();
 }
 
+/* The GPU does to the event what the test plays: it counts a reset behind the
+ * last store that clears the status. Nothing asks for the count on AGX2. */
+static void
+reset_is_counted(void)
+{
+   begin_case("reset");
+   VkCommandBuffer cb = primary();
+   stores = counts = 0;
+   reset_event(cb);
+   const bool counted = counts == 1 && stores_ahead_of_count == stores;
+   const bool ok = stores && !store_value &&
+                   (agx_chip_agx3_path(dev->dev.chip) ? counted : !counts);
+   printf("%s %-40s %u stores, %u counts\n", ok ? "ok  " : "FAIL", case_name,
+          stores, counts);
+   failed |= !ok;
+   end_and_submit(cb);
+   end_case();
+}
+
+/* The event is set, and a submission behind the first resets it. Until the GPU
+ * gets there the event stays set, also with a later set in flight that writes
+ * the same: the same command buffer once more, or a timestamp. */
+static void
+set_around_reset(void)
+{
+   static const char *const names[2][2] = {
+      {"same buffer around a reset", "same buffer around, reset on queue 2"},
+      {"two buffers around a reset", "two buffers around, reset on queue 2"},
+   };
+   for (unsigned i = 0; i < 16; ++i) {
+      const bool two_buffers = i & 1, polled = i & 2, seen = i & 4;
+      const bool apart = i & 8;
+      if (apart && !second_queue)
+         break;
+
+      begin_case(names[two_buffers][apart]);
+      VkCommandBuffer cb[2];
+      struct gpu_set sets[2];
+      sets_for_two_queues(two_buffers, false, cb, sets);
+      VkCommandBuffer reset = primary();
+      fill(reset);
+      reset_event(reset);
+
+      const VkSemaphore semaphore = create_semaphore(false);
+      struct hk_queue *const later = apart ? second_queue : queue;
+      uint64_t *const later_reached = apart ? &second_completed : &completed;
+      const uint64_t first = submit_with(queue, cb[0], VK_NULL_HANDLE, 0,
+                                         apart ? semaphore : VK_NULL_HANDLE);
+      submit_with(later, reset, apart ? semaphore : VK_NULL_HANDLE,
+                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_NULL_HANDLE);
+      const uint64_t last =
+         submit_with(later, cb[1], VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+
+      expect("before the GPU sets it", false);
+      gpu_runs(sets[0]);
+      if (polled)
+         expect("while the first submission runs", final_after(sets[0]));
+      completed = first;
+      expect("the first completed, no reset yet", true);
+      expect("read again", true);
+      if (seen) {
+         gpu_clears_event();
+         expect("the reset has cleared it", false);
+         gpu_counts_reset();
+         expect("after the reset", false);
+      } else {
+         gpu_resets_event();
+      }
+      gpu_runs(sets[1]);
+      expect("after the second set", final_after(sets[1]));
+      *later_reached = last;
+      expect("once all completed", true);
+      end_case();
+      PROC(DestroySemaphore)(device, semaphore, NULL);
+   }
+}
+
+/* Another event tells the host that a reset has run. It may set the event then,
+ * which stays set whatever the GPU sets behind that. */
+static void
+set_by_host_behind_reset(void)
+{
+   const VkEventCreateInfo info = {.sType =
+                                      VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+   VkEvent other;
+   CHECK(PROC(CreateEvent)(device, &info, NULL, &other) == VK_SUCCESS);
+   for (unsigned i = 0; i < 4; ++i) {
+      const bool with_stamp = i & 1, was_set = i & 2;
+      begin_case(was_set ? "set, reset, another event, host, set"
+                         : "reset, another event, host, set");
+      VkCommandBuffer cb = primary();
+      if (was_set) {
+         set_event(cb, dependency(COMPUTE, HOST));
+         const struct gpu_set before = last_set();
+         end_and_submit(cb);
+         gpu_runs(before);
+         expect("after the first set", true);
+         cb = primary();
+      }
+      reset_event(cb);
+      const VkMemoryBarrier2 b = dependency(COMPUTE, HOST);
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &b,
+      };
+      PROC(CmdSetEvent2)(cb, other, &dep);
+      const struct gpu_set set =
+         with_stamp ? copy_and_set(cb) : render_and_set(cb);
+      const uint64_t point = end_and_submit(cb);
+      gpu_resets_event();
+      CHECK(PROC(SetEvent)(device, event) == VK_SUCCESS);
+      expect("after the host set it", true);
+      gpu_runs(set);
+      expect("after the GPU set it again", true);
+      completed = point;
+      expect("once it completed", true);
+      end_case();
+   }
+   PROC(DestroyEvent)(device, other, NULL);
+
+   /* The host reads the reset before the GPU has counted it. */
+   begin_case("set by the host ahead of the count");
+   VkCommandBuffer cb = primary();
+   set_event(cb, dependency(COMPUTE, HOST));
+   const struct gpu_set set = last_set();
+   end_and_submit(cb);
+   cb = primary();
+   reset_event(cb);
+   const struct gpu_set again = render_and_set(cb);
+   end_and_submit(cb);
+   gpu_runs(set);
+   expect("after the first set", true);
+   gpu_clears_event();
+   expect("the reset has cleared it", false);
+   CHECK(PROC(SetEvent)(device, event) == VK_SUCCESS);
+   gpu_counts_reset();
+   expect("after the host set it", true);
+   gpu_runs(again);
+   expect("after the GPU set it again", true);
+   end_case();
+}
+
 /* The reset of a submission the kernel refused never comes. */
 static void
 refused_reset(void)
@@ -1683,9 +1882,8 @@ refused_reset(void)
    end_case();
 }
 
-/* The GPU writes the status after the driver has read it and before it writes
- * it back. vkResetEvent came with both sets in flight, so only what the driver
- * notes says which of them counts. */
+/* The GPU goes on while the driver reads the event. vkResetEvent came with all
+ * of it in flight, so only what the driver notes says which set counts. */
 static void
 written_meanwhile(void)
 {
@@ -1699,30 +1897,38 @@ written_meanwhile(void)
    uint64_t point = end_and_submit(cb);
    CHECK(PROC(ResetEvent)(device, event) == VK_SUCCESS);
    gpu_runs(first);
-   check_status("after the first set", read_meanwhile(&second), true);
+   check_status("after the first set", read_meanwhile(SETS, second), true);
    expect("after the second set", true);
    completed = point;
    expect("once both completed", true);
    end_case();
 
-   begin_case("reset while the host reads it");
-   cb = primary();
-   set_event(cb, dependency(COMPUTE, HOST));
-   const struct gpu_set before = last_set();
-   end_and_submit(cb);
-   cb = primary();
-   reset_event(cb);
-   const struct gpu_set after = render_and_set(cb);
-   point = end_and_submit(cb);
-   CHECK(PROC(ResetEvent)(device, event) == VK_SUCCESS);
-   gpu_runs(before);
-   check_status("after the first set", read_meanwhile(NULL), true);
-   expect("after the reset", false);
-   gpu_runs(after);
-   expect("after the second set", final_after(after));
-   completed = point;
-   expect("once both completed", true);
-   end_case();
+   for (unsigned apart = 0; apart < 2; ++apart) {
+      begin_case(apart ? "cleared while the host reads it"
+                       : "reset while the host reads it");
+      cb = primary();
+      set_event(cb, dependency(COMPUTE, HOST));
+      const struct gpu_set before = last_set();
+      end_and_submit(cb);
+      cb = primary();
+      reset_event(cb);
+      const struct gpu_set after = render_and_set(cb);
+      point = end_and_submit(cb);
+      CHECK(PROC(ResetEvent)(device, event) == VK_SUCCESS);
+      gpu_runs(before);
+      /* The event may be read as set or as reset here. */
+      read_meanwhile(apart ? CLEARS : RESETS, before);
+      expect("after the reset", false);
+      if (apart) {
+         read_meanwhile(COUNTS, before);
+         expect("after the count", false);
+      }
+      gpu_runs(after);
+      expect("after the second set", final_after(after));
+      completed = point;
+      expect("once both completed", true);
+      end_case();
+   }
 }
 
 static uint32_t seed;
@@ -1739,13 +1945,14 @@ rnd(unsigned n)
  *
  * The GPU here runs one operation after the other in submission order. One
  * that follows an operation of the other queue comes after a semaphore, so
- * after that submission completed.
+ * after that submission completed. A command buffer can be submitted again
+ * while it is in flight.
  */
-static bool
-random_program(unsigned program)
-{
-   enum { MAX_STEPS = 48 };
-   struct {
+#define MAX_STEPS 48
+
+static struct {
+   /* The operations submitted so far, and how many of them have run. */
+   struct step {
       unsigned q;
       bool set;
       struct gpu_set by;
@@ -1753,156 +1960,265 @@ random_program(unsigned program)
       /* The point of the last render in the first scope of a set. */
       uint64_t render;
    } steps[MAX_STEPS];
-   struct hk_queue *const queues[] = {queue, second_queue};
-   uint64_t *const reached[] = {&completed, &second_completed};
-   const unsigned nr_queues = second_queue && program % 2 ? 2 : 1;
-   uint64_t last_render[2] = {0, 0};
-   unsigned nr = 0, ran = 0;
+   unsigned nr, ran;
+   /* The next one, a reset, has cleared the status but not counted itself. */
+   bool counting;
 
    /* The event: whether it is set, by which operation (-1 for the host), and
     * whether the host has seen that. */
-   bool set = false, seen = false;
-   int by = -1;
-   /* The operations that had run when the host saw it set, -1 if it did not,
-    * and those the host knows to have run because it saw a reset since. */
-   int ran_when_seen = -1;
-   unsigned known = 0;
+   bool set, seen;
+   int by;
    /* The host reset it with operations in flight: whether one of them came
     * before or after is open. */
-   bool raced = false;
+   bool raced;
+} prog;
+
+static bool
+step_reached(const struct step *step, uint64_t point)
+{
+   return point <= (step->q ? second_completed : completed);
+}
+
+static bool
+step_completed(unsigned s)
+{
+   return s < prog.ran && step_reached(&prog.steps[s], prog.steps[s].point);
+}
+
+/* Why the host must not read the event as set or as reset now. */
+static const char *
+wrong_to_read(bool set, bool in_flight)
+{
+   /* The host takes an event of AGX2 as it is. */
+   const bool as_is = !agx_chip_agx3_path(dev->dev.chip);
+   const struct step *by = prog.by < 0 ? NULL : &prog.steps[prog.by];
+   if (set) {
+      if (!prog.set)
+         return "set, but it is reset";
+      if (!as_is && by && !step_reached(by, by->render))
+         return "set while the render runs";
+   } else if (prog.set) {
+      if (as_is)
+         return "reset, but it is set";
+      if (prog.seen)
+         return "reset again without a reset";
+      if (!prog.raced && (!by || step_reached(by, by->point)))
+         return "reset once the submission completed";
+      if (!in_flight)
+         return "reset with nothing in flight";
+   }
+   return NULL;
+}
+
+/* The next thing the GPU does, and what that makes of the event. */
+static enum gpu_step
+next_gpu_step(void)
+{
+   const struct step *step = &prog.steps[prog.ran];
+   return prog.counting ? COUNTS : step->set ? SETS : CLEARS;
+}
+
+static void
+note_gpu_step(enum gpu_step step)
+{
+   if (step == CLEARS) {
+      prog.set = prog.seen = false;
+      prog.counting = true;
+      return;
+   }
+   if (step == SETS && !prog.set) {
+      prog.set = true;
+      prog.by = prog.ran;
+   }
+   prog.counting = false;
+   prog.ran++;
+}
+
+/* A command buffer with up to three operations. */
+struct random_buffer {
+   VkCommandBuffer cb;
+   bool rendered;
+   unsigned nr;
+   struct {
+      bool set;
+      struct gpu_set by;
+      /* What the first scope of a set holds: anything, a render of the command
+       * buffer itself. */
+      bool all, render;
+   } ops[3];
+};
+
+static struct random_buffer
+random_buffer(void)
+{
+   usage = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   struct random_buffer buffer = {.cb = primary(), .nr = 1 + rnd(3)};
+   usage = 0;
+   for (unsigned i = 0; i < buffer.nr; ++i) {
+      if (rnd(2)) {
+         render(buffer.cb);
+         barrier(buffer.cb, dependency(FRAGMENT, HOST));
+         buffer.rendered = true;
+      }
+      buffer.ops[i].set = rnd(3) != 0;
+      buffer.ops[i].all = rnd(3) != 0;
+      buffer.ops[i].render = buffer.rendered;
+      if (!buffer.ops[i].set) {
+         reset_event(buffer.cb);
+         continue;
+      }
+      if (!buffer.ops[i].all) {
+         set_event(buffer.cb, dependency(COMPUTE, HOST));
+      } else if (rnd(2)) {
+         set_event(buffer.cb, dependency(ALL, HOST));
+      } else {
+         /* The kernel can make this one, once a render or a copy retires. */
+         if (rnd(2)) {
+            barrier(buffer.cb, dependency(FRAGMENT, COPY));
+            fill(buffer.cb);
+            hk_cmd_buffer_end_compute(hk_cmd_buffer_from_handle(buffer.cb));
+         }
+         set_event(buffer.cb, dependency(ALL, ALL));
+      }
+      buffer.ops[i].by = last_set();
+   }
+   CHECK(PROC(EndCommandBuffer)(buffer.cb) == VK_SUCCESS);
+   return buffer;
+}
+
+static bool
+random_program(unsigned program)
+{
+   struct random_buffer buffers[MAX_STEPS];
+   unsigned nr_buffers = 0;
+   const unsigned nr_queues = second_queue && program % 2 ? 2 : 1;
+   uint64_t last_render[2] = {0, 0};
+
+   /* The operations that had run when the host saw the event set, -1 if it did
+    * not, and those the host knows to have run: it saw a reset since, or
+    * another event told it. */
+   int ran_when_seen = -1;
+   unsigned known = 0;
 
    bool ok = true;
    seed = program * 2654435761u + 11;
+   memset(&prog, 0, sizeof(prog));
+   prog.by = -1;
    begin_case("random program");
    for (unsigned i = 0; i < 40; ++i) {
-      bool in_flight = false, reset_in_flight = false, unsure = false;
-      for (unsigned s = 0; s < nr; ++s) {
-         const bool done = s < ran && steps[s].point <= *reached[steps[s].q];
-         in_flight |= !done;
-         reset_in_flight |= !done && !steps[s].set && s >= known;
-         /* Timestamps do not tell a set before it from one after it. */
-         unsure |= stamps && !done && !steps[s].set;
+      bool in_flight = false, reset_in_flight = false;
+      for (unsigned s = 0; s < prog.nr; ++s) {
+         in_flight |= !step_completed(s);
+         reset_in_flight |=
+            !step_completed(s) && !prog.steps[s].set && s >= known;
       }
-      raced &= in_flight;
+      prog.raced &= in_flight;
 
-      /* Whether the GPU can run the next operation, and whether it does. */
-      const bool can_run = ran < nr &&
-                           (!ran || steps[ran].q == steps[ran - 1].q ||
-                            *reached[steps[ran - 1].q] >= steps[ran - 1].point);
-      bool runs = false;
+      const struct step *next = &prog.steps[prog.ran];
+      const bool can_run =
+         prog.ran < prog.nr &&
+         (!prog.ran || next->q == next[-1].q || step_completed(prog.ran - 1));
 
-      const unsigned action = rnd(16);
-      if (action < 3 && nr + 3 <= MAX_STEPS) {
-         const unsigned q = rnd(nr_queues), first = nr;
-         VkCommandBuffer cb = primary();
-         bool rendered = false;
-         for (unsigned ops = 1 + rnd(3); ops; --ops) {
-            if (rnd(2)) {
-               render(cb);
-               barrier(cb, dependency(FRAGMENT, HOST));
-               rendered = true;
-            }
-            steps[nr].q = q;
-            steps[nr].set = rnd(3) != 0;
-            steps[nr].render = 0;
-            if (!steps[nr].set) {
-               reset_event(cb);
-            } else if (rnd(2)) {
-               set_event(cb, dependency(ALL, HOST));
-               steps[nr].render = rendered ? UINT64_MAX : last_render[q];
-            } else {
-               set_event(cb, dependency(COMPUTE, HOST));
-            }
-            steps[nr++].by = last_set();
-         }
+      const unsigned action = rnd(17);
+      if (action < 3 && prog.nr + 3 <= MAX_STEPS) {
+         const unsigned q = rnd(nr_queues);
+         const bool again = nr_buffers && rnd(2);
+         const unsigned b = again ? rnd(nr_buffers) : nr_buffers++;
+         if (!again)
+            buffers[b] = random_buffer();
+         const struct random_buffer *buffer = &buffers[b];
          const uint64_t point =
-            submit_with(queues[q], cb, VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
-         for (unsigned s = first; s < nr; ++s) {
-            steps[s].point = point;
-            if (steps[s].render == UINT64_MAX)
-               steps[s].render = point;
-            if (steps[s].by.how == RENDER_RETIRES)
-               steps[s].render = 0;
+            submit_with(q ? second_queue : queue, buffer->cb, VK_NULL_HANDLE, 0,
+                        VK_NULL_HANDLE);
+         for (unsigned o = 0; o < buffer->nr; ++o) {
+            struct step step = {
+               .q = q,
+               .set = buffer->ops[o].set,
+               .by = buffer->ops[o].by,
+               .point = point,
+            };
+            if (buffer->ops[o].all && step.by.how != RENDER_RETIRES)
+               step.render = buffer->ops[o].render ? point : last_render[q];
+            prog.steps[prog.nr++] = step;
          }
-         if (rendered)
+         if (buffer->rendered)
             last_render[q] = point;
-      } else if (action < 9 && ran < nr) {
-         runs = can_run;
-         if (runs && steps[ran].set)
-            gpu_runs(steps[ran].by);
-         else if (runs)
-            gpu_resets_event();
-      } else if (action < 11) {
+      } else if (action < 9 && can_run) {
+         const enum gpu_step step = next_gpu_step();
+         if (step == SETS)
+            gpu_runs(next->by);
+         else if (step == CLEARS)
+            gpu_clears_event();
+         else
+            gpu_counts_reset();
+         note_gpu_step(step);
+      } else if (action == 9 || action == 10) {
          /* The first submission still running that has nothing left to run. */
-         for (unsigned s = 0; s < ran; ++s) {
-            if (steps[s].point <= *reached[steps[s].q])
+         for (unsigned s = 0; s < prog.ran; ++s) {
+            const struct step *step = &prog.steps[s];
+            if (step_completed(s))
                continue;
-            if (ran == nr || steps[ran].point != steps[s].point ||
-                steps[ran].q != steps[s].q)
-               *reached[steps[s].q] = steps[s].point;
+            if (prog.ran == prog.nr || next->point != step->point ||
+                next->q != step->q)
+               *(step->q ? &second_completed : &completed) = step->point;
             break;
          }
       } else if (action == 11 && !reset_in_flight) {
          CHECK(PROC(SetEvent)(device, event) == VK_SUCCESS);
-         set = true;
-         by = -1;
+         prog.set = prog.seen = true;
+         prog.by = -1;
+         ran_when_seen = prog.ran + prog.counting;
       } else if (action == 12) {
          CHECK(PROC(ResetEvent)(device, event) == VK_SUCCESS);
-         set = seen = false;
+         prog.set = prog.seen = false;
+         prog.raced |= in_flight;
          ran_when_seen = -1;
-         raced |= in_flight;
-      } else if (action > 12) {
-         runs = can_run && rnd(2);
-         const VkResult status =
-            runs ? read_meanwhile(steps[ran].set ? &steps[ran].by : NULL)
-                 : PROC(GetEventStatus)(device, event);
-         const bool is_final =
-            by < 0 || steps[by].render <= *reached[steps[by].q];
-         const bool is_done =
-            by < 0 || steps[by].point <= *reached[steps[by].q];
-         /* The host takes an event of AGX2 as it is. */
-         const bool as_is = !agx_chip_agx3_path(dev->dev.chip);
-         const char *wrong = NULL;
-         if (status == VK_EVENT_SET) {
-            if (!set)
-               wrong = "set, but it is reset";
-            else if (!as_is && !is_final)
-               wrong = "set while the render runs";
-            seen = true;
-            ran_when_seen = ran;
-         } else if (!set) {
-            /* What else but the first reset since. With two queues, the driver
-             * does not know the order. */
-            if (ran_when_seen >= 0 && nr_queues == 1) {
-               known = ran_when_seen;
-               while (steps[known++].set)
-                  assert(known < ran);
+      } else if (action == 13) {
+         /* Another event that the GPU sets next. */
+         known = MAX2(known, prog.ran);
+      } else if (action > 13) {
+         /* The GPU can go on meanwhile: then either is right. */
+         const char *wrong[2];
+         for (unsigned set = 0; set < 2; ++set)
+            wrong[set] = wrong_to_read(set, in_flight);
+         const unsigned begun = prog.ran + prog.counting;
+         bool was_reset = !prog.set;
+         VkResult status;
+         if (can_run && rnd(2)) {
+            const enum gpu_step step = next_gpu_step();
+            status = read_meanwhile(step, next->by);
+            note_gpu_step(step);
+            was_reset |= !prog.set;
+            for (unsigned set = 0; set < 2; ++set) {
+               if (!wrong_to_read(set, in_flight))
+                  wrong[set] = NULL;
             }
-            ran_when_seen = -1;
          } else {
-            if (as_is)
-               wrong = "reset, but it is set";
-            else if (seen && !unsure)
-               wrong = "reset again without a reset";
-            else if (is_done && !raced && !unsure)
-               wrong = "reset once the submission completed";
-            else if (!in_flight)
-               wrong = "reset with nothing in flight";
+            status = PROC(GetEventStatus)(device, event);
          }
-         if (wrong) {
-            printf("FAIL random program %u, step %u: %s\n", program, i, wrong);
+         CHECK(status == VK_EVENT_SET || status == VK_EVENT_RESET);
+         const bool set = status == VK_EVENT_SET;
+         if (wrong[set]) {
+            printf("FAIL random program %u, step %u: %s\n", program, i,
+                   wrong[set]);
             ok = false;
             break;
          }
+         if (set) {
+            prog.seen = prog.set;
+            ran_when_seen = begun;
+         } else if (was_reset) {
+            /* What else but the first reset since. */
+            if (ran_when_seen >= 0) {
+               unsigned reset = ran_when_seen;
+               while (prog.steps[reset].set)
+                  reset++;
+               assert(reset < prog.ran + prog.counting);
+               known = MAX2(known, reset + 1);
+            }
+            ran_when_seen = -1;
+         }
       }
-
-      if (runs && !steps[ran].set) {
-         set = seen = false;
-      } else if (runs && !set) {
-         set = true;
-         by = ran;
-      }
-      ran += runs;
    }
    end_case();
    return ok;
@@ -2067,6 +2383,9 @@ run(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, bool with_stamps)
       wait_for_semaphore(i & 1, i & 2);
    stays_set();
    reset_between();
+   reset_is_counted();
+   set_around_reset();
+   set_by_host_behind_reset();
    refused_reset();
    written_meanwhile();
    random_programs();
@@ -2085,7 +2404,7 @@ run(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, bool with_stamps)
 int
 main(void)
 {
-   create_status_page();
+   create_status_pages();
    PFN_vkGetInstanceProcAddr gipa = vk_icdGetInstanceProcAddr;
    PFN_vkCreateInstance create_instance =
       (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");

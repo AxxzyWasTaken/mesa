@@ -37,6 +37,8 @@ struct hk_event {
    uint32_t ts_handle;
    uint32_t ts_offset_B;
 
+   /* The status, and in the word after it how many resets the GPU has run on
+    * AGX3 (hk_event_count_reset()). */
    uint64_t addr;
    uint64_t *status;
 
@@ -45,11 +47,22 @@ struct hk_event {
 
    /* What the host knows of the event on AGX3 (hk_event_update()), guarded by
     * lock: the sets and resets in flight, in submission order (struct
-    * hk_event_op), whether the event was set before the first of them, and
-    * whether vkResetEvent came after the last. */
+    * hk_event_op), whether the event was set when the host last looked, and
+    * whether vkResetEvent came after the last of them. */
    simple_mtx_t lock;
    struct util_dynarray ops;
    bool set, cut;
+
+   /* The status when the host last looked. */
+   uint64_t word;
+
+   /* The resets that had run by then, and how many of them are in flight
+    * without the host knowing which, as two queues have some. */
+   uint32_t resets, unknown;
+
+   /* The host has seen the event cleared by a reset that had yet to count
+    * itself. */
+   bool cleared;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_event, base, VkEvent, VK_OBJECT_TYPE_EVENT)
