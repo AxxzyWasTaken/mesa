@@ -19957,18 +19957,23 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
    }
 }
 
-/* The bound fragment shader's flat and linear inputs among the varyings of a
- * hardware vertex program with a relocatable UVS layout, which place them
- * (agx_uvs_relocation_map()). Zero for any other program. */
+/* The flat and linear masks to link a hardware vertex program with a
+ * relocatable UVS layout for a fragment shader (agx_uvs_relocation_map()).
+ * Fragment shaders that place the varyings alike get the same masks, as the
+ * linked program depends on nothing else of them. Zero for any other program
+ * or without a fragment shader. */
 static void
-hk_uvs_fs_masks(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
+hk_uvs_fs_masks(const struct hk_shader *vs, const struct hk_shader *fs,
                 uint64_t *flat, uint64_t *linear)
 {
-   const struct hk_shader *fs = hk_bound_fs(cmd);
-   const uint64_t written =
-      fs && vs->info.uvs.relocatable ? vs->info.uvs.written : 0;
-   *flat = written ? fs->info.fs.interp.flat & written : 0;
-   *linear = written ? fs->info.fs.interp.linear & written : 0;
+   *flat = 0;
+   *linear = 0;
+   if (!fs || !vs->info.uvs.relocatable)
+      return;
+
+   *flat = fs->info.fs.interp.flat;
+   *linear = fs->info.fs.interp.linear;
+   agx_uvs_placement_masks(&vs->info.uvs, flat, linear);
 }
 
 /* A relocatable vertex program is linked for the fragment layout, so a new
@@ -19981,7 +19986,7 @@ hk_fast_link_vs_uvs_stale(struct hk_cmd_buffer *cmd, struct hk_shader *sw_vs)
 
    const struct hk_fast_link_key_vs *key = &cmd->state.gfx.fast_link_vs.key;
    uint64_t flat, linear;
-   hk_uvs_fs_masks(cmd, sw_vs, &flat, &linear);
+   hk_uvs_fs_masks(sw_vs, hk_bound_fs(cmd), &flat, &linear);
    return key->uvs_flat != flat || key->uvs_linear != linear;
 }
 
@@ -19999,7 +20004,7 @@ hk_linked_hw_vs(struct hk_cmd_buffer *cmd, struct hk_shader *hw_vs,
       return hw_vs->only_linked;
 
    uint64_t flat, linear;
-   hk_uvs_fs_masks(cmd, hw_vs, &flat, &linear);
+   hk_uvs_fs_masks(hw_vs, hk_bound_fs(cmd), &flat, &linear);
    struct hk_linked_shader *linked =
       hk_only_linked_for_fs(hk_cmd_buffer_device(cmd), hw_vs, flat, linear);
    if (!linked) {
@@ -20028,7 +20033,7 @@ hk_fill_fast_link_key_vs(struct hk_cmd_buffer *cmd, struct hk_shader *sw_vs,
                         indexed, index_size, restart, dyn->vi,
                         dyn->vi_binding_strides, vb,
                         dyn->vertex_input_robustness, key);
-   hk_uvs_fs_masks(cmd, sw_vs, &key->uvs_flat, &key->uvs_linear);
+   hk_uvs_fs_masks(sw_vs, hk_bound_fs(cmd), &key->uvs_flat, &key->uvs_linear);
 }
 
 static bool
@@ -20754,10 +20759,7 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
          hk_vs_link_key_build(dev, hw, true, prim, flatshade_first, false,
                               AGX_INDEX_SIZE_U32, false, vi, vi_strides, NULL,
                               vi_robustness, &key);
-         if (fs && hw->info.uvs.relocatable && hw->info.uvs.written) {
-            key.uvs_flat = fs->info.fs.interp.flat & hw->info.uvs.written;
-            key.uvs_linear = fs->info.fs.interp.linear & hw->info.uvs.written;
-         }
+         hk_uvs_fs_masks(hw, fs, &key.uvs_flat, &key.uvs_linear);
          hk_prelink_fast_linked(dev, hw, &key);
       }
    }
@@ -20922,7 +20924,7 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool use_only_linked = hw_vs != sw_vs || !gfx->fast_link_vs.valid;
    uint64_t flat = 0, linear = 0;
    if (use_only_linked && hw_vs && hw_vs->info.uvs.relocatable)
-      hk_uvs_fs_masks(cmd, hw_vs, &flat, &linear);
+      hk_uvs_fs_masks(hw_vs, hk_bound_fs(cmd), &flat, &linear);
 
    struct hk_lazy_twin_site site = {
       .kind = kind,
@@ -21508,7 +21510,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       struct hk_linked_shader *mesh_linked = hw_vs->only_linked;
       if (!native_mesh && hw_vs->info.uvs.relocatable) {
          uint64_t flat, linear;
-         hk_uvs_fs_masks(cmd, hw_vs, &flat, &linear);
+         hk_uvs_fs_masks(hw_vs, fs, &flat, &linear);
          mesh_linked = hk_only_linked_for_fs(dev, hw_vs, flat, linear);
          if (!mesh_linked) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);

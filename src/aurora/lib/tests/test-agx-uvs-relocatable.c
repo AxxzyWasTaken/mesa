@@ -7,6 +7,7 @@
 #include "agx_uvs.h"
 #include "nir_builder.h"
 #include <stdio.h>
+#include <string.h>
 
 /* A vertex shader compiled without its fragment shader writes every varying
  * at a constant placeholder UVS index, including an array it indexes at run
@@ -673,6 +674,83 @@ check_primitive_id(void)
    return ok;
 }
 
+/* Two fragment shaders must get the same masks exactly if linking gives every
+ * varying the same index for both. Try each set of these slots with each
+ * qualifier of every slot. */
+static bool
+check_placement_masks(void)
+{
+   static const struct {
+      gl_varying_slot slot;
+      unsigned comps;
+   } slots[] = {
+      {VARYING_SLOT_CLIP_DIST0, 2},
+      {VARYING_SLOT_LAYER, 1},          /* always flat */
+      {VARYING_SLOT_CULL_PRIMITIVE, 1}, /* always linear */
+      {VARYING_SLOT_VIEW_INDEX, 1},     /* never flat */
+      {VARYING_SLOT_VAR0, 4},
+      {VARYING_SLOT_VAR1, 1},
+      {VARYING_SLOT_VAR2, 3},
+   };
+   static struct {
+      uint64_t flat, linear;
+      uint8_t map[AGX3_UVS_RELOC_MAP_SIZE];
+   } seen[3 * 3 * 3 * 3 * 3 * 3 * 3];
+   static_assert(ARRAY_SIZE(slots) == 7, "seen[] holds 3^7 entries");
+
+   bool ok = true;
+   for (unsigned set = 1; set < BITFIELD_BIT(ARRAY_SIZE(slots)); ++set) {
+      struct agx_unlinked_uvs_layout layout = {
+         .relocatable = true,
+         .group_offs[UVS_VARYINGS] = 4,
+      };
+      unsigned combinations = 1;
+      u_foreach_bit(i, set) {
+         layout.written |= BITFIELD64_BIT(slots[i].slot);
+         layout.components[slots[i].slot] = slots[i].comps;
+         combinations *= 3;
+      }
+
+      unsigned count = 0;
+      for (unsigned c = 0; c < combinations; ++c) {
+         uint64_t qualifier[3] = {0}; /* smooth, flat, linear */
+         unsigned digits = c;
+         u_foreach_bit(i, set) {
+            qualifier[digits % 3] |= BITFIELD64_BIT(slots[i].slot);
+            digits /= 3;
+         }
+         /* gl_Layer is an integer. */
+         if (qualifier[2] & VARYING_BIT_LAYER)
+            continue;
+
+         uint64_t flat = qualifier[1], linear = qualifier[2];
+         agx_uvs_placement_masks(&layout, &flat, &linear);
+
+         /* A program linked without a fragment shader has zero masks. */
+         if (c == 0)
+            ok &= !flat && !linear;
+
+         uint8_t map[AGX3_UVS_RELOC_MAP_SIZE];
+         agx_uvs_relocation_map(&layout, qualifier[1], qualifier[2], map);
+         for (unsigned i = 0; i < count; ++i) {
+            const bool same_masks =
+               seen[i].flat == flat && seen[i].linear == linear;
+            ok &= same_masks == !memcmp(seen[i].map, map, sizeof(map));
+         }
+
+         seen[count].flat = flat;
+         seen[count].linear = linear;
+         memcpy(seen[count].map, map, sizeof(map));
+         count++;
+
+         /* The new masks must link the same program as the old ones. */
+         agx_uvs_relocation_map(&layout, flat, linear, map);
+         ok &= !memcmp(seen[count - 1].map, map, sizeof(map));
+      }
+   }
+   return ok;
+}
+
 int
 main(void)
 {
@@ -688,6 +766,10 @@ main(void)
    }
    if (!check_linked()) {
       fprintf(stderr, "linked layout: FAIL\n");
+      ok = false;
+   }
+   if (!check_placement_masks()) {
+      fprintf(stderr, "one pair of masks per placement: FAIL\n");
       ok = false;
    }
    if (!check_full_interface(3, false) || !check_full_interface(3, true) ||

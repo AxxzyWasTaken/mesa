@@ -400,9 +400,9 @@ struct hk_shader_info {
  */
 struct hk_fast_link_key_vs {
    /* For a relocatable UVS layout (agx_unlinked_uvs_layout::relocatable),
-    * the fragment shader's flat and linear inputs among the varyings the
-    * vertex shader writes, which place them. Otherwise zero. First, so the
-    * key gains no padding. */
+    * where the fragment shader's qualifiers place the varyings
+    * (agx_uvs_placement_masks()). Otherwise zero. First, so the key gains no
+    * padding. */
    uint64_t uvs_flat, uvs_linear;
 
    struct agx_vs_prolog_key prolog;

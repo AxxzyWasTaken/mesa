@@ -11,6 +11,7 @@
  * 3. hk_vs_link_key_build() fused single-pass attribute key builder bit-for-bit
  *    equivalence across alignment, robustness, sparse masks, and legacy VB
  *    unaligned-slot cases.
+ * 4. hk_uvs_fs_masks() one link key per placement of the varyings.
  */
 
 /* Match the NIR library's build mode when including hk_cmd_draw.c.
@@ -558,11 +559,55 @@ test_vs_link_key_build_equivalence(void)
    printf("PASS test_vs_link_key_build_equivalence\n");
 }
 
+/* A vertex shader compiled alone also writes gl_Layer, which is always flat. */
+static void
+test_uvs_fs_masks(void)
+{
+   struct hk_shader vs, fs;
+   memset(&vs, 0, sizeof(vs));
+   memset(&fs, 0, sizeof(fs));
+   vs.info.stage = MESA_SHADER_VERTEX;
+   vs.info.uvs.written =
+      VARYING_BIT_LAYER | VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1);
+   vs.info.uvs.components[VARYING_SLOT_LAYER] = 1;
+   vs.info.uvs.components[VARYING_SLOT_VAR0] = 4;
+   vs.info.uvs.components[VARYING_SLOT_VAR1] = 4;
+   vs.info.uvs.relocatable = true;
+   fs.info.stage = MESA_SHADER_FRAGMENT;
+
+   /* Reads both smooth: the program linked without a fragment shader. */
+   uint64_t flat = 1, linear = 1;
+   hk_uvs_fs_masks(&vs, NULL, &flat, &linear);
+   CHECK(!flat && !linear);
+   fs.info.fs.interp.flat = ~(VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1));
+   hk_uvs_fs_masks(&vs, &fs, &flat, &linear);
+   CHECK(!flat && !linear);
+
+   /* VAR1 flat or not read: it moves behind gl_Layer, so another program. */
+   fs.info.fs.interp.flat = ~VARYING_BIT_VAR(0);
+   hk_uvs_fs_masks(&vs, &fs, &flat, &linear);
+   CHECK(flat || linear);
+
+   /* VAR1 noperspective: it is behind gl_Layer too, so the same program. */
+   uint64_t flat2 = 0, linear2 = 0;
+   fs.info.fs.interp.flat = ~(VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1));
+   fs.info.fs.interp.linear = VARYING_BIT_VAR(1);
+   hk_uvs_fs_masks(&vs, &fs, &flat2, &linear2);
+   CHECK(flat2 == flat && linear2 == linear);
+
+   vs.info.uvs.relocatable = false;
+   hk_uvs_fs_masks(&vs, &fs, &flat, &linear);
+   CHECK(!flat && !linear);
+
+   printf("PASS test_uvs_fs_masks\n");
+}
+
 int
 main(void)
 {
    test_vdm_lookup_caches();
    test_fast_link_mru();
    test_vs_link_key_build_equivalence();
+   test_uvs_fs_masks();
    return 0;
 }
