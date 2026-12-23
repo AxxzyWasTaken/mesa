@@ -698,6 +698,20 @@ if with_tests and with_tools.contains('drm-shim')
     endforeach
   endforeach
 
+  # The "query" mode runs this one on the older chips
+  test(
+    'asahi-g17s-gallium-query-paused-fs-invocations',
+    prog_python,
+    args : [
+      files('tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      asahi_vs_query_test,
+      'query-paused-fs-invocations',
+    ],
+    env : ['ASAHI_SHIM_CHIP=g17s'],
+    suite : ['asahi'],
+  )
+
   asahi_g17p_blit_test = executable(
     'asahi-g17p-blit',
     files('tests/test-agx-g17p-blit.c'),

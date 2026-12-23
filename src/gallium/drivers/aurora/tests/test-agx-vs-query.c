@@ -2317,6 +2317,45 @@ check_set_active_query_state_dirty(struct pipe_context *pctx)
    return true;
 }
 
+/* The driver pauses the queries around its own draws, for example a partial
+ * clear. Those draws must not get the fragment shader part that counts. */
+static bool
+check_query_paused_fs_invocations(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct draw_state s;
+   CHECK(setup_draw(pctx, &s));
+   draw(pctx);
+   CHECK(ctx->skipped_no_program == 0);
+   const struct agx_linked_shader *plain = ctx->linked.fs;
+   CHECK(plain);
+
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
+                         PIPE_STAT_QUERY_PS_INVOCATIONS);
+   CHECK(pq && pctx->begin_query(pctx, pq));
+   draw(pctx);
+   const struct agx_linked_shader *counting = ctx->linked.fs;
+   CHECK(counting && counting != plain);
+
+   pctx->set_active_query_state(pctx, false);
+   draw(pctx);
+   CHECK(ctx->linked.fs == plain);
+
+   /* The next draw of the application counts again. */
+   pctx->set_active_query_state(pctx, true);
+   draw(pctx);
+   CHECK(ctx->linked.fs == counting);
+
+   CHECK(pctx->end_query(pctx, pq));
+   draw(pctx);
+   CHECK(ctx->linked.fs == plain);
+   CHECK(ctx->skipped_no_program == 0);
+   pctx->destroy_query(pctx, pq);
+   finish_draw(pctx, &s);
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2360,7 +2399,8 @@ main(int argc, char **argv)
               check_query_free_oq_no_heap(pctx) &&
               check_query_timestamp_after_flush(pctx) &&
               check_query_flushed_pooled_batch_wait(pctx) &&
-              check_set_active_query_state_dirty(pctx);
+              check_set_active_query_state_dirty(pctx) &&
+              check_query_paused_fs_invocations(pctx);
       } else if (strcmp(argv[1], "query-qbo-clamp") == 0) {
          ok = check_query_qbo_clamp(pctx);
       } else if (strcmp(argv[1], "query-oob-index") == 0) {
@@ -2401,6 +2441,8 @@ main(int argc, char **argv)
          ok = check_query_flushed_pooled_batch_wait(pctx);
       } else if (strcmp(argv[1], "query-active-state-dirty") == 0) {
          ok = check_set_active_query_state_dirty(pctx);
+      } else if (strcmp(argv[1], "query-paused-fs-invocations") == 0) {
+         ok = check_query_paused_fs_invocations(pctx);
       }
    }
    busy = false;

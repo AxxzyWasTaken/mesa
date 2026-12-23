@@ -7674,7 +7674,10 @@ agx_update_fs(struct agx_batch *batch)
       sample_mask != BITFIELD_MASK(nr_samples) && !nontrivial_force_early;
 
    struct agx_fast_link_key link_key = {
+      /* Queries are paused around the driver's own draws, such as a partial
+       * clear. Those do not count. */
       .prolog.fs.statistics =
+         ctx->active_queries &&
          ctx->pipeline_statistics[PIPE_STAT_QUERY_PS_INVOCATIONS],
 
       .prolog.fs.cull_distance_size =
