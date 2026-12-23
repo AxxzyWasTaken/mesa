@@ -1278,7 +1278,7 @@ test_cull_distance(void)
          if (xfb == 2)
             check_capture(r, &draw, order, 1, 1);
          else if (xfb == 1)
-            CHECK(r->written == 0 && r->needed == 1);
+            CHECK(r->written == 0 && r->needed == 0 && r->generated == 1);
       }
    }
 }
@@ -1465,33 +1465,51 @@ test_statistics(void)
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
-      for (unsigned test = 0; test < 2 * 3; ++test) {
-         const bool folded = test % 2;
-         /* Without conservative rasterization, only the capture has a geometry
-          * stage. */
-         const bool xfb = test / 2 != 0, conservative = test / 2 != 2;
-         const unsigned prims = cases[i].prims;
-         struct sim_draw draw = {
-            .topology = cases[i].topology,
-            .verts = verts,
-            .count = cases[i].count,
-            .instances = cases[i].instances,
-            .vs = captured_stage,
-            .conservative = conservative,
-            .capture = xfb,
-            .flat = ~UINT64_C(0),
-            .folded_gs = folded,
-         };
-         draw.vs.xfb = xfb;
-         struct sim_result *r = &result[0];
-         sim_run_draw(&draw, r);
-         CHECK(conservative ? r->tris > prims : r->tris == prims);
-         CHECK(r->generated == prims);
-         CHECK(r->clip_invocations == prims && r->clip_primitives == prims);
-         CHECK(r->gs_invocations == (folded ? prims : 0));
-         CHECK(r->gs_primitives == (folded ? prims : 0));
-         CHECK(r->written == (xfb ? prims : 0));
-         CHECK(r->needed == (xfb ? prims : 0));
+      static const struct {
+         bool vs_xfb;
+         bool capture;
+         bool conservative;
+      } modes[] = {
+         /* Conservative rasterization without XFB outputs or active XFB. */
+         {false, false, true},
+         /* Both conservative rasterization and active XFB. */
+         {true, true, true},
+         /* Active XFB without conservative rasterization. */
+         {true, true, false},
+         /* Issue #4117: shader has XFB outputs, but transform feedback is not
+          * active; VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT must count 0
+          * for both primitives written and primitives needed while
+          * VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT still counts the draw. */
+         {true, false, false},
+         {true, false, true},
+      };
+      for (unsigned m = 0; m < ARRAY_SIZE(modes); ++m) {
+         for (unsigned folded = 0; folded < 2; ++folded) {
+            const bool capture = modes[m].capture;
+            const bool conservative = modes[m].conservative;
+            const unsigned prims = cases[i].prims;
+            struct sim_draw draw = {
+               .topology = cases[i].topology,
+               .verts = verts,
+               .count = cases[i].count,
+               .instances = cases[i].instances,
+               .vs = captured_stage,
+               .conservative = conservative,
+               .capture = capture,
+               .flat = ~UINT64_C(0),
+               .folded_gs = folded,
+            };
+            draw.vs.xfb = modes[m].vs_xfb;
+            struct sim_result *r = &result[0];
+            sim_run_draw(&draw, r);
+            CHECK(conservative ? r->tris > prims : r->tris == prims);
+            CHECK(r->generated == prims);
+            CHECK(r->clip_invocations == prims && r->clip_primitives == prims);
+            CHECK(r->gs_invocations == (folded ? prims : 0));
+            CHECK(r->gs_primitives == (folded ? prims : 0));
+            CHECK(r->written == (capture ? prims : 0));
+            CHECK(r->needed == (capture ? prims : 0));
+         }
       }
    }
 }

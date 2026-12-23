@@ -11726,7 +11726,9 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    }
 
    for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb_query); ++i) {
-      uint64_t q = gfx->xfb_query[i];
+      /* VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT only counts primitives
+       * while transform feedback is active. */
+      uint64_t q = gfx->xfb_enabled ? gfx->xfb_query[i] : 0;
 
       if (q) {
          params.xfb_prims_generated_counter[i] = q;
