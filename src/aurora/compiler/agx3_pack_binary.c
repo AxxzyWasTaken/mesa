@@ -9333,7 +9333,10 @@ agx3_wait_operand_index(const agx_instr *I, uint8_t code)
  * Search backward from each half of the operand to its latest physical-register
  * writer (the halves of a 32-bit operand may be written separately, as
  * constant-program input imports are); a synchronous overwrite terminates the
- * search for that half. Returns its agx3_wait_operand(), or 0. */
+ * search for that half. A writer in another arm of an if, or in a loop that has
+ * ended, did not run on every path here: the half can also wait for a slot from
+ * another arm, and an identity that does not name that one loses its result.
+ * Returns its agx3_wait_operand(), or 0. */
 static uint8_t
 agx3_find_wait_operand(const struct agx3_slot_instr *sl,
                        const struct agx3_slot_result *res, unsigned consumer,
@@ -9353,12 +9356,23 @@ agx3_find_wait_operand(const struct agx3_slot_instr *sl,
       int match_idx = -1;
       for (unsigned k = 0; k < halves; ++k) {
          const unsigned h = operand.value + k;
+
+         /* Exec levels around j that do not contain the consumer */
+         unsigned other_levels = 0;
          for (unsigned j = consumer; j-- > 0;) {
+            if (sl[j].cf_else && !other_levels)
+               other_levels = 1;
+            other_levels += sl[j].cf_pop;
+            other_levels -= MIN2(other_levels, sl[j].cf_push);
+
             bool writes = false;
             for (unsigned d = 0; d < sl[j].nr_dsts; ++d)
                writes |= sl[j].dst[d] == h;
             if (!writes)
                continue;
+
+            if (other_levels)
+               break;
 
             half_slot[k] = res[j].slot;
             if (res[j].slot == slot && match_idx < 0)
@@ -9518,6 +9532,11 @@ agx3_find_wait_operands(enum agx_isa_encoding enc,
  * A multi-slot ISEL wait was also unreliable on hardware. Retire every slot
  * but the highest through an identity on the exact operand that slot writes
  * or late-reads, leaving the instruction the single wait Apple's forms carry.
+ *
+ * Joined arms can leave one operand waiting for a slot from each, and multiple
+ * pending late readers can share the overwritten destination. No single-slot
+ * identity on an operand can retire one of those alone, so carry the whole wait
+ * on the destination, as a select does.
  */
 static bool
 agx3_retire_extra_waits(struct util_dynarray *emission,
@@ -9526,6 +9545,18 @@ agx3_retire_extra_waits(struct util_dynarray *emission,
                         const agx_instr *I, uint16_t *wait)
 {
    assert(agx3_waits_by_operand(enc, I));
+
+   if (util_bitcount(*wait) <= 1)
+      return true;
+
+   u_foreach_bit(s, *wait & ~(1u << (util_last_bit(*wait) - 1))) {
+      if (!wait_operand[s]) {
+         const uint16_t all = *wait;
+         *wait = 0;
+         return agx3_retire_result_wait(emission, enc, I, all);
+      }
+   }
+
    while (util_bitcount(*wait) > 1) {
       const uint16_t bit = *wait & (uint16_t)-(int16_t)*wait;
       const uint8_t operand = wait_operand[ffs(bit) - 1];

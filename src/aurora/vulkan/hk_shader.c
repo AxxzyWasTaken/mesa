@@ -13493,6 +13493,10 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
          /* Reads of one descriptor share its base and size only after CSE. */
          NIR_PASS(_, nir, nir_opt_cse);
       }
+      if (nir->info.stage == MESA_SHADER_COMPUTE &&
+          (merge_words || !soft_fault)) {
+         NIR_PASS(_, nir, agx_nir_opt_clamped_words);
+      }
       if (merge_words) {
          bool versioned = false;
          NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
