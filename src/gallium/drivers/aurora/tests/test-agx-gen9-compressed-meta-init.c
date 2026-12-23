@@ -216,7 +216,8 @@ check_fresh_shapes(struct pipe_screen *screen, const struct agx_device *dev,
    live[nr_live++] = msaa;
 
    /* Compressed Interchange (DRM_FORMAT_MOD_APPLE_INTERCHANGE). */
-   if (agx_chip_gen9_interchange(dev->chip)) {
+   if (agx_gallium_interchange_supported(dev->chip,
+                                         PIPE_FORMAT_B8G8R8A8_UNORM)) {
       const uint64_t ix_mod = DRM_FORMAT_MOD_APPLE_INTERCHANGE;
       struct pipe_resource *ix = create_tex(
          screen, PIPE_TEXTURE_2D, PIPE_FORMAT_B8G8R8A8_UNORM, 96, 48, 1, 1, 0,

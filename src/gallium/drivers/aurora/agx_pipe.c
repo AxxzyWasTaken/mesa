@@ -357,7 +357,7 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
    }
 
    if (rsc->modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE &&
-       (!agx_dmabuf_modifier_supported(
+       (!agx_gallium_dmabuf_modifier_supported(
            dev->chip, (dev->debug & AGX_DBG_NOCOMPRESS) != 0, rsc->modifier,
            templat->format) ||
         templat->target != PIPE_TEXTURE_2D || templat->last_level ||
@@ -1038,7 +1038,7 @@ agx_interchange_allowed(const struct agx_resource *pres)
 {
    struct agx_device *dev = agx_device(pres->base.b.screen);
 
-   if (!agx_interchange_modifier_supported(dev->chip, pres->base.b.format) ||
+   if (!agx_gallium_interchange_supported(dev->chip, pres->base.b.format) ||
        (dev->debug & AGX_DBG_NOCOMPRESS))
       return false;
    if (pres->base.b.target != PIPE_TEXTURE_2D || pres->base.b.last_level ||
@@ -4452,7 +4452,7 @@ agx_dmabuf_modifier_usable(struct pipe_screen *screen, uint64_t modifier,
        agx_video_interchange_format(format))
       return agx_video_interchange_supported(dev, format);
 
-   return agx_dmabuf_modifier_supported(
+   return agx_gallium_dmabuf_modifier_supported(
       dev->chip, (dev->debug & AGX_DBG_NOCOMPRESS) != 0, modifier, format);
 }
 

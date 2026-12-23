@@ -195,6 +195,36 @@ agx_gallium_pack_g17p_txf_sampler(enum agx_chip chip,
 
    return agx_pack_native_txf_sampler(chip, out);
 }
+/* Whether Gallium can render to a compressed 2D RGB Interchange image.
+ *
+ * Compositors render straight into an Interchange scanout buffer when the
+ * display and the driver both list the modifier, so every chip listed here
+ * needs a PBE for it. G18G's packer (agx_pack_g18_native_pbe()) has no
+ * single-sample compressed form yet and refuses it, which drops each frame.
+ * G18G therefore renders to LINEAR or GPU_TILED instead. Borealis packs its
+ * own descriptors and keeps the shared agx_interchange_modifier_supported()
+ * rule.
+ */
+static inline bool
+agx_gallium_interchange_supported(enum agx_chip chip, enum pipe_format format)
+{
+   return !agx_chip_is_agx3d(chip) &&
+          agx_interchange_modifier_supported(chip, format);
+}
+
+/* agx_dmabuf_modifier_supported(), limited to what Gallium can render to. */
+static inline bool
+agx_gallium_dmabuf_modifier_supported(enum agx_chip chip, bool nocompress,
+                                      uint64_t modifier,
+                                      enum pipe_format format)
+{
+   if (modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE &&
+       !agx_gallium_interchange_supported(chip, format))
+      return false;
+
+   return agx_dmabuf_modifier_supported(chip, nocompress, modifier, format);
+}
+
 /* Whether an imported dma-buf with `modifier` and `format` is restricted to
  * GL_TEXTURE_EXTERNAL_OES (sample-only) on this descriptor generation.
  *
