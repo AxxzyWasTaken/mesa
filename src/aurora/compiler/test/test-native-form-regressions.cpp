@@ -25,6 +25,7 @@ extern "C" {
 #include "agx_debug.h"
 #include "compiler/nir/nir_builder.h"
 #include "agx_nir_agx3c_mesh.h"
+#include "agx_nir_texture.h"
 #include "agx3_mesh_core.h"
 #include "agx_mesh_abi.h"
 #include <set>
@@ -13453,6 +13454,88 @@ TEST(NativeForms, G17P2DOperationsSampleLayerZeroOfAnArray)
    EXPECT_EQ(array->coord_components, 3u);
    EXPECT_FALSE(agx_nir_lower_g17p_2d_to_array(b.shader));
    ralloc_free(b.shader);
+}
+
+/* D3D12 compute passes read several textures at one coordinate with one explicit
+ * gradient (SampleGrad()). As operations on 2D arrays (above), they still stage
+ * X, Y, the layer and the gradients once for all of them. */
+TEST(NativeForms, SampleGradOfSeveral2DViewsStagesOperandsOnce)
+{
+   const struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+   } targets[] = {
+      {AGX_CHIP_G15G, AGX_ISA_ENCODING_AGX3B},
+      {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B},
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
+      {AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+      {AGX_CHIP_G17C, AGX_ISA_ENCODING_AGX3C},
+   };
+
+   for (const auto &t : targets) {
+      unsigned copies[2] = {}, native[2] = {};
+      for (unsigned several = 0; several < 2; ++several) {
+         SCOPED_TRACE(testing::Message() << "chip=" << t.chip
+                                         << " several=" << several);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "sample grad");
+         b.shader->info.workgroup_size[0] = 8;
+         b.shader->info.workgroup_size[1] = 8;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *x =
+            nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *in = nir_iadd(&b, nir_imm_int64(&b, 0x10000),
+                                nir_u2u64(&b, nir_ishl_imm(&b, x, 5)));
+         nir_def *uv_ddx = nir_load_global(&b, 4, 32, in, .align_mul = 16);
+         nir_def *ddy = nir_load_global(&b, 2, 32, nir_iadd_imm(&b, in, 16),
+                                        .align_mul = 16);
+         nir_def *sum = nir_imm_vec4(&b, 0, 0, 0, 0);
+         for (unsigned i = 0; i < (several ? 4 : 1); ++i) {
+            nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+            tex->op = nir_texop_txd;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->texture_index = i;
+            tex->backend_flags = AGX_TEXTURE_FLAG_NO_CLAMP;
+            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                              nir_channels(&b, uv_ddx, 0x3));
+            tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_ddx,
+                                              nir_channels(&b, uv_ddx, 0xc));
+            tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ddy, ddy);
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            sum = nir_fadd(&b, sum, &tex->def);
+         }
+         nir_store_global(&b, sum, nir_iadd_imm(&b, in, 0x100000),
+                          .align_mul = 16);
+
+         agx_nir_lower_texture_early(b.shader, false);
+         ASSERT_TRUE(agx_nir_lower_g17p_2d_to_array(b.shader));
+         agx_nir_lower_texture_for_generation(
+            b.shader, t.enc == AGX_ISA_ENCODING_AGX3B
+                         ? AGX_DESCRIPTOR_GENERATION_9
+                         : AGX_DESCRIPTOR_GENERATION_10);
+         agx_preprocess_nir(b.shader);
+         agx_shader_key key = {};
+         key.dev.encoding = t.enc;
+         key.dev.chip = t.chip;
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx3_last_pack_refusal();
+         copies[several] = part.info.stats.staging_copies;
+         native[several] = part.info.stats.native;
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+
+      printf("SampleGrad chip %u: 1 view %u copies %u instructions, "
+             "4 views %u copies %u instructions\n",
+             t.chip, copies[0], native[0], copies[1], native[1]);
+      EXPECT_GE(copies[0], 6u);
+      EXPECT_EQ(copies[1], copies[0]) << "chip " << t.chip;
+   }
 }
 
 /* Verify that AGX3B FCMPSEL/FCMP legalization is keyed on AGX_ISA_ENCODING_AGX3B

@@ -9534,15 +9534,17 @@ TEST_F(AGX3PackBinary, BindlessArrayReuseWaitsForDescriptorRegisters)
    }
 }
 
-TEST_F(AGX3PackBinary, M5ArrayGradReuseBoundaries)
+TEST_F(AGX3PackBinary, ArrayGradReuseBoundaries)
 {
-   enum variation { SAME, NEW_LAYER, WRITE_LAYER, WRITE_GRAD, LOAD_GRAD,
-                    RESULT_GRAD, OTHER_DIM, FENCE };
-   for (auto mode : {SAME, NEW_LAYER, WRITE_LAYER, WRITE_GRAD, LOAD_GRAD,
-                     RESULT_GRAD, OTHER_DIM, FENCE}) {
-      SCOPED_TRACE(mode);
-      key.dev.chip = AGX_CHIP_G17C;
-      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   enum variation { SAME, NEW_LAYER, NEW_GRAD, WRITE_LAYER, WRITE_GRAD,
+                    LOAD_GRAD, RESULT_GRAD, OTHER_DIM, FENCE };
+   for (unsigned i = 0; i < 2 * (FENCE + 1); ++i) {
+      const bool m5 = i & 1;
+      const auto mode = variation(i / 2);
+      const auto enc = m5 ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      SCOPED_TRACE(testing::Message() << "enc=" << enc << " mode=" << mode);
+      key.dev.chip = m5 ? AGX_CHIP_G17C : AGX_CHIP_G17P;
+      agx_builder *b = builder(enc);
       b->shader->stage = MESA_SHADER_COMPUTE;
       m5_array_grad(b, mode == RESULT_GRAD ? 22 : 32, 16, 16);
       if (mode == WRITE_GRAD || mode == WRITE_LAYER)
@@ -9563,7 +9565,7 @@ TEST_F(AGX3PackBinary, M5ArrayGradReuseBoundaries)
       I->mask = 15;
       I->agx3_split_coords = true;
       I->src[0] = agx_register(8, AGX_SIZE_32);
-      I->src[1] = agx_register(16, AGX_SIZE_32);
+      I->src[1] = agx_register(mode == NEW_GRAD ? 64 : 16, AGX_SIZE_32);
       I->src[1].channels_m1 = 3;
       I->src[2] = agx_immediate(0);
       I->src[3] = agx_uniform(20, AGX_SIZE_64);
@@ -9577,14 +9579,109 @@ TEST_F(AGX3PackBinary, M5ArrayGradReuseBoundaries)
 
       const auto code = pack(b);
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
-      const auto samples = decode_m5_samples(code.data(), code.size());
+      const auto samples =
+         decode_tex_ops(enc, code.data(), code.size(), true);
       ASSERT_EQ(samples.size(), 2u);
-      EXPECT_EQ(samples[0].kill, mode != SAME);
-      EXPECT_EQ(samples[1].kill, 1u);
+      /* AGX3C releases every bank at its last reader, AGX3B a shared one. */
+      EXPECT_EQ(samples[0].kill, m5 && mode != SAME);
+      EXPECT_EQ(samples[1].kill, m5 || mode == SAME);
+      EXPECT_EQ(samples[0].coord, 0u);
+      if (!m5 || mode == SAME) {
+         EXPECT_EQ(samples[1].coord, 0u);
+      }
       EXPECT_EQ(samples[1].wait == 0, mode == SAME);
       EXPECT_EQ(samples[1].layer_packs, mode != SAME && mode != OTHER_DIM);
       EXPECT_EQ(agx3_native_stats.staging_copies, mode == SAME ? 6u : 12u);
    }
+}
+
+/* AGX3B stages every gradient sample at bank 0, so a sample with new operands
+ * has to retire the readers of the previous ones first. Samples that share X,
+ * Y, the layer and all four gradients stage them once and run side by side. */
+TEST_F(AGX3PackBinary, Agx3bArrayGradSharesBankZero)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   for (auto chip : {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      for (auto stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
+         SCOPED_TRACE(testing::Message() << "chip=" << chip
+                                         << " stage=" << stage);
+         key.dev.chip = chip;
+         key.fs.ignore_tib_dependencies = true;
+         agx_builder *b = builder(enc);
+         b->shader->stage = stage;
+         for (unsigned i = 0; i < 5; ++i)
+            m5_array_grad(b, 48 + 8 * i, i < 3 ? 16 : 24, 16 + 4 * i);
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         const auto samples =
+            decode_tex_ops(enc, code.data(), code.size(), true);
+         ASSERT_EQ(samples.size(), 5u);
+         EXPECT_EQ(agx3_native_stats.staging_copies, 2u * 6);
+         EXPECT_EQ(b->shader->agx3_staging_halfs, 16u);
+         for (unsigned i = 0; i < samples.size(); ++i) {
+            SCOPED_TRACE(i);
+            const bool stages = i == 0 || i == 3;
+            EXPECT_EQ(samples[i].coord, 0u);
+            EXPECT_EQ(samples[i].lod_mode, 5u);
+            EXPECT_EQ(samples[i].layer_mode, 2u);
+            EXPECT_EQ(samples[i].layer_packs, unsigned(stages));
+            EXPECT_EQ(samples[i].texture, 16 + 4 * i);
+            EXPECT_EQ(samples[i].kill, i == 2 || i == 4);
+            EXPECT_EQ(samples[i].wait != 0, stages);
+         }
+
+         /* The first sample of the second pair waits for all three readers. */
+         const uint16_t readers = (1u << (samples[0].slot - 1)) |
+                                  (1u << (samples[1].slot - 1)) |
+                                  (1u << (samples[2].slot - 1));
+         uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
+         ASSERT_TRUE(
+            agx3_alu_band_identity_wait(enc, 48 + 8 * 3, readers, wait, &len));
+         ASSERT_LE(samples[2].end + len, code.size());
+         EXPECT_EQ(memcmp(code.data() + samples[2].end, wait, len), 0);
+      }
+   }
+}
+
+/* A sample between two readers of a kept bank 0 stages outside it, and new
+ * gradients wait for both readers but not for that sample. */
+TEST_F(AGX3PackBinary, Agx3bArrayGradBankOutlivesOtherReads)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   m5_array_grad(b, 48, 16, 16);
+   agx_device_load_to(b, agx_register(72, AGX_SIZE_32),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                      AGX_FORMAT_I32, 1, 0, false);
+   m5_xy_sample(b, 56, AGX_GATHER_NONE)->src[0].value = 32;
+   m5_array_grad(b, 64, 16, 20);
+   m5_array_grad(b, 80, 24, 24);
+   agx_stop(b);
+
+   const auto code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+   const auto samples = decode_tex_ops(enc, code.data(), code.size(), true);
+   ASSERT_EQ(samples.size(), 4u);
+   EXPECT_EQ(samples[0].coord, 0u);
+   EXPECT_EQ(samples[0].kill, 0u);
+   EXPECT_GE(samples[1].coord, 16u);
+   EXPECT_EQ(samples[2].coord, 0u);
+   EXPECT_EQ(samples[2].kill, 1u);
+   EXPECT_EQ(samples[2].wait, 0u);
+   EXPECT_EQ(samples[3].coord, 0u);
+   EXPECT_NE(samples[3].wait, 0u);
+   EXPECT_EQ(agx3_native_stats.staging_copies, 6u + 2 + 6);
+
+   const uint16_t readers =
+      (1u << (samples[0].slot - 1)) | (1u << (samples[2].slot - 1));
+   uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
+   ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 80, readers, wait, &len));
+   ASSERT_LE(samples[2].end + len, code.size());
+   EXPECT_EQ(memcmp(code.data() + samples[2].end, wait, len), 0);
 }
 
 TEST_F(AGX3PackBinary, M5GradSampleReusesXYAndGradWithBankLifetime)

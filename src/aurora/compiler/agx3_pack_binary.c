@@ -19179,16 +19179,19 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   bool next_reuse_grad = false;
                   const bool allow_interleaved =
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open;
+                  const bool array = I->dim == AGX_DIM_2D_ARRAY;
                   if (I->lod_mode == AGX_LOD_MODE_LOD_GRAD &&
                       (m5_banked_2d_grad ||
-                       (I->dim == AGX_DIM_2D && bank_base == 0)) &&
+                       ((I->dim == AGX_DIM_2D || array) && bank_base == 0)) &&
                       sample_span == 16) {
                      next_sample = agx3_m5_next_grad_sample(
                         block, I, allow_interleaved, &next_reuse_grad);
                      /* Keep a relocatable bank only for an exact match,
                       * including the array layer. Otherwise stage the new
-                      * gradients in a disjoint bank while this one is live. */
-                     if (m5_banked_2d_grad && !next_reuse_grad)
+                      * gradients in a disjoint bank while this one is live.
+                      * AGX3B gradients all stage at bank 0, but an array hit
+                      * reuses the full bank there too. */
+                     if ((m5_banked_2d_grad || array) && !next_reuse_grad)
                         next_sample = NULL;
                   } else if (relocatable_2d_array && relocatable_coordinates &&
                              (enc == AGX_ISA_ENCODING_AGX3B ||
