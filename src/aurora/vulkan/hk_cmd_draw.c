@@ -24347,12 +24347,16 @@ hk_conservative_is_clipping_input(unsigned loc)
           loc == VARYING_SLOT_CULL_DIST1;
 }
 
-/* Load one varying slot of an input vertex. */
+/* Load one varying slot of an input vertex. If the vertices carry no
+ * gl_PrimitiveID to copy, it is the index of the input triangle. */
 static nir_def *
 hk_conservative_load_input(nir_builder *b,
                            const struct poly_passthrough_gs_key *key,
                            unsigned loc, nir_def *vertex)
 {
+   if (loc == VARYING_SLOT_PRIMITIVE_ID && key->primitive_id)
+      return nir_load_primitive_id(b);
+
    unsigned adjusted_loc = loc;
    nir_def *offset = nir_imm_int(b, 0);
    unsigned num_slots = 1;
@@ -24494,10 +24498,14 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    assert(!key->xfb_info.output_count &&
           "transform feedback captures the triangle before it is dilated");
 
-   uint64_t outputs =
+   const uint64_t inputs =
       key->outputs & ~(VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1);
+   const uint64_t outputs =
+      inputs | (key->primitive_id ? VARYING_BIT_PRIMITIVE_ID : 0);
+   assert(!key->primitive_id || !(inputs & VARYING_BIT_PRIMITIVE_ID));
 
-   s->info.outputs_written = s->info.inputs_read = outputs;
+   s->info.inputs_read = inputs;
+   s->info.outputs_written = outputs;
    if (key->vertex_indices)
       s->info.outputs_written |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
    const unsigned weight_slots[2] = {POLY_BARYCENTRIC_SLOT,
@@ -25178,6 +25186,64 @@ hk_set_conservative_gs(struct hk_graphics_state *gfx,
    gfx->dirty |= HK_DIRTY_VARYINGS;
 }
 
+static bool
+hk_fs_reads_primitive_id(const struct hk_graphics_state *gfx)
+{
+   const struct agx_varyings_fs *fs =
+      &hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])->b.info.varyings.fs;
+   for (unsigned i = 0; i < fs->nr_bindings; ++i) {
+      if (fs->bindings[i].slot == VARYING_SLOT_PRIMITIVE_ID)
+         return true;
+   }
+   return false;
+}
+
+/* The words beside gl_PrimitiveID that the last geometry shader that the driver
+ * adds passes on to be interpolated: `outputs`, and what stands in for the
+ * per-vertex inputs. */
+static unsigned
+hk_added_gs_words(const struct poly_passthrough_gs_key *key, uint64_t outputs,
+                  uint64_t per_vertex)
+{
+   const uint64_t others =
+      VARYING_BIT_POS | VARYING_BIT_PSIZ | VARYING_BIT_PRIMITIVE_ID |
+      VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1;
+   const uint64_t distances = VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+                              VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1;
+   const uint64_t weights = BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) |
+                            BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT);
+
+   unsigned words = 0;
+   u_foreach_bit64(slot, outputs & ~(others | distances))
+      words += key->output_components[slot];
+   if (outputs & distances)
+      words += key->clip_distance_array_size + key->cull_distance_array_size;
+   if (per_vertex)
+      words += 3 + 2 * util_bitcount64(per_vertex & weights);
+   return words;
+}
+
+/* Let the first geometry shader that the driver adds pass gl_PrimitiveID on if
+ * the fragment shader reads it: the index of the patch, which the last stage
+ * writes after tessellation (poly_nir_lower_tes()), or that of the primitive.
+ * The hardware would number the primitives that are rasterized.
+ *
+ * 31 vec4 outputs leave no word for it. The fragment shader then does get the
+ * number of the hardware, as one more word would lose the device. `words` are
+ * those that the last added shader passes on without it. */
+static void
+hk_added_gs_set_primitive_id(const struct hk_graphics_state *gfx,
+                             struct poly_passthrough_gs_key *key,
+                             unsigned words)
+{
+   const bool pass =
+      hk_fs_reads_primitive_id(gfx) && words < HK_MAX_INTERPOLATED_WORDS;
+
+   key->primitive_id = pass && !(key->outputs & VARYING_BIT_PRIMITIVE_ID);
+   if (!pass)
+      key->outputs &= ~VARYING_BIT_PRIMITIVE_ID;
+}
+
 /* The conservative geometry shader to chain after `gs`. It reads the triangles
  * that the compute raster variant of `gs` writes. */
 static struct hk_api_shader *
@@ -25368,6 +25434,14 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
        * uint32 to improve cache hits. */
       key->output_types[i] = nir_type_uint32;
    }
+
+   /* The chained stage does not pass on what is read per vertex. Line stipple
+    * has a vec2 of its own (AGX_LINE_STIPPLE_SLOT). */
+   const uint64_t chained_outputs = key->outputs & ~per_vertex;
+   const unsigned words = hk_added_gs_words(
+      key, capture_first ? chained_outputs : key->outputs, per_vertex);
+   hk_added_gs_set_primitive_id(
+      gfx, key, words + (line_stipple && !conservative ? 2 : 0));
 
    if (xfb_outputs) {
       typed_memcpy(key->xfb_stride, last_sw->info.xfb_stride,

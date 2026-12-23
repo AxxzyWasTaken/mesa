@@ -5391,7 +5391,7 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
        ((!mesh || vs->info.stage!=MESA_SHADER_MESH) &&
         vs->agx3_vdm_state_update.source_layout !=
           AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT) ||
-       vs->info.uvs.user_size > HK_AGX3_G17P_MAX_USER_WORDS)
+       vs->info.uvs.user_size > HK_MAX_INTERPOLATED_WORDS)
       return false;
 
    unsigned next_cf = 0;
@@ -5509,17 +5509,16 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
             next_cf += b->count;
             continue;
          }
-         /* A full independent vertex interface omits the synthetic Layer.
-          * The linker leaves its scalar binding at slot zero (RHW), and the
-          * fragment shader selects zero using the absent Layer UVS index.
-          * Do not admit missing user varyings or a malformed Layer binding. */
+         /* A full vertex interface omits the synthetic Layer
+          * (hk_lower_hw_vs()). The linker leaves its scalar binding at slot
+          * zero (RHW), and the fragment shader selects zero using the absent
+          * Layer UVS index. Do not admit missing user varyings or a malformed
+          * Layer binding. */
          if (b->slot == VARYING_SLOT_LAYER && !mesh &&
-             vs->info.stage == MESA_SHADER_VERTEX &&
              vs->info.default_layer_zero &&
              !gfx->linked_varyings.slots[VARYING_SLOT_LAYER] &&
              !vs->info.uvs.components[VARYING_SLOT_LAYER] &&
-             vs->info.uvs.user_size + 4 ==
-                agx_chip_max_vgt_output_components(hk_cmd_buffer_device(cmd)->dev.chip) &&
+             vs->info.uvs.user_size == HK_MAX_INTERPOLATED_WORDS &&
              b->count == 1 && !b->offset && !b->smooth && !b->perspective) {
             ++user_bindings;
             ++next_cf;

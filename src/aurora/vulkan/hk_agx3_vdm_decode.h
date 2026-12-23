@@ -103,6 +103,12 @@ hk_shader_binary_version(enum agx_chip chip)
 #define HK_AGX3_G17P_MAX_USER_WORDS 125u
 #define HK_AGX3_G17P_MAX_COEFFICIENTS 127u
 
+/* The words of a vertex that the hardware interpolates, 31 vec4. M4 and M5 Pro
+ * lose the device with 125 (#1558, #3763). A vertex program can still write
+ * HK_AGX3_G17P_MAX_USER_WORDS if the fragment shader reads none of them.
+ */
+#define HK_MAX_INTERPOLATED_WORDS 124u
+
 bool hk_agx3_vdm_program_cache_serialize(
    struct blob *blob, const struct agx_vdm_state_update_program_info *info);
 

@@ -194,6 +194,12 @@ struct hk_fs_key {
     */
    bool output_interface_later : 1;
 
+   /** gl_Layer reads as zero if the vertex stage passes none on
+    * (lower_default_input_fs()). Only the twins this shader keeps the NIR for
+    * read it back.
+    */
+   bool default_layer : 1;
+
    /** Depth attachment format cannot represent -0.0 (non-float depth). */
    bool depth_no_signed_zero : 1;
 
@@ -15833,6 +15839,15 @@ hk_lower_hw_vs(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader,
    shader->info.default_layer_zero =
       !nir->info.layer_viewport_relative &&
       !(nir->info.outputs_written & VARYING_BIT_LAYER);
+
+   /* The outputs of the application can leave no word for Layer. The rasterizer
+    * does not need it, as it reads the layer from a word of its own. A fragment
+    * shader that reads gl_Layer takes zero for a default one that is missing
+    * (lower_default_input_fs()). With multiview, Layer is the view, and Vulkan
+    * does not let a fragment shader read it. */
+   const bool writes_layer = nir->info.outputs_written & VARYING_BIT_LAYER;
+   if (agx_nir_user_words(nir) + !writes_layer > HK_MAX_INTERPOLATED_WORDS)
+      layer_as_varying = false;
    if (layer_as_varying && default_layer)
       NIR_PASS(_, nir, agx_nir_lower_default_layer);
 
@@ -24120,6 +24135,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
     * gl_Layer when the vertex interface leaves no slot for it. Apply the UVS
     * fallback after capturing mesh_nir above: Gen1 mesh twins receive gl_Layer
     * per-primitive rather than through draw.uvs_index. */
+   if (twin_of && nir->info.stage == MESA_SHADER_FRAGMENT)
+      independent_layer_fs = twin_of->key.fs.default_layer;
    if (independent_layer_fs && !mesh_fs) {
       gl_varying_slot layer = VARYING_SLOT_LAYER;
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
@@ -24234,6 +24251,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       has_key = twin_of->has_key;
    } else if (info->stage == MESA_SHADER_FRAGMENT) {
       hk_populate_fs_key(&key_tmp.fs, state, dev->dev.chip);
+      key_tmp.fs.default_layer = independent_layer_fs;
       key_tmp.fs.dynamic_zs_self_dep =
          !key_tmp.fs.zs_self_dep &&
          hk_fs_zs_self_dep_dynamic(dev->vk.physical, state, vk_features);
@@ -24945,7 +24963,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       /* Nor may the layer word take the user words past what a draw links
        * (hk_g17p_smooth_varyings_supported_uncached()). */
       layout_ok &= !m5_without_layer ||
-         shader->info.uvs.user_size <= HK_AGX3_G17P_MAX_USER_WORDS;
+         shader->info.uvs.user_size <= HK_MAX_INTERPOLATED_WORDS;
       if (!layout_ok ||
           !(m5_mesh ? agx_nir_lower_m5_task_payload(nir,
                          hk_m5_task_payload_limit(dev->dev.params.features),
@@ -28879,9 +28897,11 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          const bool no_grid_record =
             m5_no_grid_record && (stage_info.stage == MESA_SHADER_TASK ||
                                   stage_info.stage == MESA_SHADER_MESH);
+         /* Linking replaces a gl_Layer that no stage writes with zero, but
+          * skips pipelines with local reads. */
          const bool independent_layer_fs =
-            independent_layer && shader_count == 1 && fs_reads_layer &&
-            stage_info.stage == MESA_SHADER_FRAGMENT;
+            independent_layer && (shader_count == 1 || any_lr) &&
+            fs_reads_layer && stage_info.stage == MESA_SHADER_FRAGMENT;
          /* Whether the stage is compiled without its partner, so keeps what
           * a PerVertexKHR draw may need later: a fragment shader the NIR of
           * its mesh twin, a mesh or geometry shader that of its per-vertex

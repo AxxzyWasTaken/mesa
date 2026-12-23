@@ -131,6 +131,11 @@ struct poly_passthrough_gs_key {
     * POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT (bit 1) */
    uint8_t barycentrics;
 
+   /* Also write gl_PrimitiveID, which the VS/TES does not: the index of the
+    * input primitive. For draws that rasterize several primitives for each of
+    * these, which the hardware would number instead. */
+   bool primitive_id;
+
    /* Transform feedback buffer strides */
    uint8_t xfb_stride[MAX_XFB_BUFFERS];
 

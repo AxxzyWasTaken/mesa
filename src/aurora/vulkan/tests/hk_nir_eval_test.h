@@ -325,6 +325,9 @@ hk_eval_alu(struct hk_eval_env *env, const nir_alu_instr *alu)
          case nir_op_i2i8:
             r = (uint8_t)s0;
             break;
+         case nir_op_extract_u16:
+            r = (uint16_t)(s0 >> (16 * s1));
+            break;
          case nir_op_fadd:
             r = hk_eval_f2u(hk_eval_u2f((uint32_t)s0) + hk_eval_u2f((uint32_t)s1));
             break;
