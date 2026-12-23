@@ -594,4 +594,14 @@ hk_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
                            dstStageMask, memoryBarrierCount, pMemoryBarriers,
                            bufferMemoryBarrierCount, pBufferMemoryBarriers,
                            imageMemoryBarrierCount, pImageMemoryBarriers);
+
+   /* The common code orders the destination stages with a pipeline barrier.
+    * In a render pass, that barrier covers only the work of the pass
+    * (hk_sync_pass_pipeline_barrier()), but events are set outside of render
+    * passes, so what this waits for comes before the pass. Order the stages
+    * without that limit as well. The wait has closed the open render stream,
+    * so later draws open one that follows this. */
+   if (cmd->sync.in_pass)
+      hk_sync_barrier(cmd, hk_sync_kinds_src(srcStageMask),
+                      hk_sync_kinds_dst(dstStageMask));
 }

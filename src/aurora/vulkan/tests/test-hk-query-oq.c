@@ -141,7 +141,8 @@ hk_pool_usc_upload(struct hk_cmd_buffer *cmd, const void *data, uint32_t size,
 /* Mirror src/vulkan/runtime/vk_synchronization.c:vk_common_CmdWaitEvents()
  * so legacy hk_CmdWaitEvents() can be unit-tested without linking
  * libvulkan_runtime: lower each event wait with src->src stages, then record
- * the follow-up src->dst stage barrier. */
+ * the follow-up src->dst stage barrier as hk_CmdPipelineBarrier2() does: in a
+ * render pass it covers only the work of the pass. */
 VKAPI_ATTR void VKAPI_CALL
 vk_common_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
                         const VkEvent *pEvents,
@@ -193,7 +194,10 @@ vk_common_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
       .memoryBarrierCount = 1,
       .pMemoryBarriers = &bar,
    };
-   hk_sync_pipeline_barrier_info(cmd, &bar_info, hk_sync_image_class(cmd));
+   if (cmd->sync.in_pass)
+      hk_sync_pass_pipeline_barrier(cmd, &bar_info, hk_sync_image_class(cmd));
+   else
+      hk_sync_pipeline_barrier_info(cmd, &bar_info, hk_sync_image_class(cmd));
 }
 
 void
@@ -2343,6 +2347,88 @@ test_inline_overflow_extra(void)
    util_dynarray_fini(&render->oq_pending_extra);
 }
 
+/* A draw that opens a render stream. */
+static struct hk_cs *
+draw_stream(struct hk_cmd_buffer *cmd)
+{
+   struct hk_cs *cs = calloc(1, sizeof(*cs));
+   if (!cs)
+      abort();
+   cs->type = HK_CS_VDM;
+   list_addtail(&cs->node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, cs, &cmd->current_cs.gfx, false);
+   cmd->current_cs.gfx = cs;
+   cs->stats.cmds = 1;
+   return cs;
+}
+
+/* Dispatch C1, vkCmdSetEvent(COMPUTE), draw V1, vkCmdWaitEvents(COMPUTE ->
+ * dst), draw V2. V2 must wait for C1, which comes before the render pass of
+ * the wait, and for earlier submissions, which may have set the event. As a
+ * control, the same with the wait between two render passes. */
+static void
+test_legacy_wait_events_after_dispatch(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G17P, AGX_CHIP_G17G};
+   for (unsigned i = 0; i < ARRAY_SIZE(chips) * 4; ++i) {
+      const bool in_pass = i & 1, vertex = i & 2;
+      test_chip = chips[i / 4];
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      cmd->current_cs.cs = c1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xc4000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 0, 0);
+      const VkEvent eh = hk_event_to_handle(&event);
+      set_event(cmd, &event, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *v1 = draw_stream(cmd);
+      T("a draw before the wait does not wait for the dispatch",
+        nstreams(cmd) == 2 && !v1->sync.dep[HK_SYNC_CDM].cut);
+      if (!in_pass) {
+         hk_cmd_buffer_end_graphics_ex(cmd, true);
+         hk_sync_end_rendering(cmd, false);
+      }
+
+      hk_CmdWaitEvents(hk_cmd_buffer_to_handle(cmd), 1, &eh,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       vertex ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
+                              : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                       0, NULL, 0, NULL, 0, NULL);
+      T("legacy hk_CmdWaitEvents() closes V1 and records no stream",
+        !cmd->current_cs.gfx && nstreams(cmd) == 2);
+
+      if (!in_pass)
+         hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *v2 = draw_stream(cmd);
+      const struct hk_sync_dep *cdm = &v2->sync.dep[HK_SYNC_CDM];
+      const struct hk_sync_dep *cdm_ta = &v2->sync.dep_ta[HK_SYNC_CDM];
+
+      T(in_pass ? "in-pass hk_CmdWaitEvents() orders V2 after the dispatch"
+                : "hk_CmdWaitEvents() orders V2 after the dispatch",
+        cdm->cut == c1 && (cdm->prior & HK_SYNC_COMPUTE));
+      T("the vertex half waits only if the destination is the vertex stage",
+        vertex ? cdm_ta->cut == c1 && (cdm_ta->prior & HK_SYNC_COMPUTE)
+               : !cdm_ta->cut && !cdm_ta->prior);
+      if (in_pass) {
+         T("both halves of V2 follow V1, whose attachments it continues",
+           v2->sync.dep[HK_SYNC_VDM].cut == v1 &&
+              v2->sync.dep_ta[HK_SYNC_VDM].cut == v1);
+      }
+
+      hk_cmd_buffer_end_graphics_ex(cmd, true);
+      hk_sync_end_rendering(cmd, false);
+   }
+   test_chip = AGX_CHIP_G17P;
+}
+
 /* Calling vkCmdWaitEvents2() inside an active render pass must close the open
  * VDM stream V1 before updating sync dependencies, so later draws open a
  * resumed VDM stream V2 ordered after the wait rather than recording into V1
@@ -2659,6 +2745,7 @@ main(void)
    test_event_stream_rotation_tracking();
    test_oq_query_range_and_event_guards();
    test_wait_events_in_renderpass();
+   test_legacy_wait_events_after_dispatch();
    test_inline_kept_across_pass_merge_barrier();
    test_undo_merge_rendering_restores_sync();
    ralloc_free(test_context);
