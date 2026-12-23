@@ -15,6 +15,10 @@
 #include "aurora/libagx/query.h"
 #include "vk_common_entrypoints.h"
 
+/* Keep this test's assert()s in NDEBUG builds. */
+#undef NDEBUG
+#include <assert.h>
+
 static unsigned tests, failures;
 static void *test_context;
 

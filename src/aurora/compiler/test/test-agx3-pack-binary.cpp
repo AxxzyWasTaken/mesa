@@ -21031,8 +21031,8 @@ TEST_F(AGX3PackBinary, IndexedGatherKeepsNativeHandles)
    }
 }
 
-/* SCRATCH: dump the G17G array-comparison streams for a witness diff. */
-TEST_F(AGX3PackBinary, G17GArrayShadowDump)
+/* These stages and LOD modes of a G17G 2D-array comparison must pack. */
+TEST_F(AGX3PackBinary, G17GArrayShadowForms)
 {
    struct row { const char *name; mesa_shader_stage stage; enum agx_lod_mode mode; bool reg_lod; };
    static const row rows[] = {
@@ -21043,6 +21043,7 @@ TEST_F(AGX3PackBinary, G17GArrayShadowDump)
       {"frag implicit", MESA_SHADER_FRAGMENT, AGX_LOD_MODE_AUTO_LOD, false},
    };
    for (const row &r : rows) {
+      SCOPED_TRACE(r.name);
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
       b->shader->stage = r.stage;
       key.no_stop = true;
@@ -21061,13 +21062,7 @@ TEST_F(AGX3PackBinary, G17GArrayShadowDump)
          /*shadow=*/true, false, AGX_GATHER_NONE, false);
       I->mask = 1;
       agx_stop(b);
-      struct util_dynarray bin;
-      util_dynarray_init(&bin, mem_ctx);
-      bool ok = agx3_pack_binary(b->shader, &bin);
-      printf("DUMP %-18s ok=%d halfs=%u :", r.name, ok, b->shader->agx3_staging_halfs);
-      const uint8_t *d = (const uint8_t *)bin.data;
-      for (unsigned i = 0; i < bin.size; ++i) printf("%02x", d[i]);
-      printf("\n");
+      EXPECT_FALSE(pack(b).empty());
    }
 }
 
