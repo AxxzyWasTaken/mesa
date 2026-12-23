@@ -3375,6 +3375,16 @@ if with_tests
       '-Wl,--wrap=__vk_errorf']),
     timeout : 30, suite : ['asahi'])
 
+  test('hk_pass_clear_conditional', executable('hk_pass_clear_conditional_test',
+    files('tests/test-hk-pass-clear-conditional.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=vk_meta_clear_attachments']),
+    timeout : 30, suite : ['asahi'])
+
   test('hk_resolve_fold_resume', executable('hk_resolve_fold_resume_test',
     files('tests/test-hk-resolve-fold-resume.c'),
     hk_entrypoints[0],
