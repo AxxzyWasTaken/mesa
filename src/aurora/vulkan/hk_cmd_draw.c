@@ -19940,7 +19940,8 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
               (gfx->dirty & HK_DIRTY_PROVOKING) || IS_SHADER_DIRTY(TESS_CTRL) ||
               IS_SHADER_DIRTY(TESS_EVAL) || IS_SHADER_DIRTY(GEOMETRY) ||
               IS_SHADER_DIRTY(MESH),
-      .cull_2 = varyings_dirty,
+      .cull_2 = varyings_dirty || IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) ||
+                IS_SHADER_DIRTY(GEOMETRY),
 
       .fragment_shader = fs_dirty || linked_fs_dirty || varyings_dirty ||
                          hk_root_dirty(&gfx->descriptors),
@@ -20106,6 +20107,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       agx_ppp_push(&ppp, CULL_2, cfg) {
          cfg.needs_primitive_id = gfx->generate_primitive_id;
          cfg.clamp_w = true;
+         cfg.rasterizer_discard = hk_rast_discard(cmd);
       }
    }
 

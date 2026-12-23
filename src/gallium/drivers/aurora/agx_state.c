@@ -17831,7 +17831,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       .varying_counts_32 = varyings_dirty,
       .varying_counts_16 = varyings_dirty,
       .cull = IS_DIRTY(RS),
-      .cull_2 = varyings_dirty,
+      .cull_2 = varyings_dirty || IS_DIRTY(RS),
       .fragment_shader =
          (IS_DIRTY(FS) || varyings_dirty || IS_DIRTY(SAMPLE_MASK)) &&
          !ctx->linked.fs->no_op,
@@ -17936,6 +17936,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       agx_ppp_push(&ppp, CULL_2, cfg) {
          cfg.needs_primitive_id = batch->generate_primitive_id;
          cfg.clamp_w = true;
+         cfg.rasterizer_discard = ctx->rast->base.rasterizer_discard;
       }
    }
 

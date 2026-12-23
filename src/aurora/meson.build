@@ -1886,6 +1886,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # AGX2 (M1, M2): verify Cull 2 sets rasterizer_discard and re-emits when
+  # dynamic rasterizerDiscardEnable toggles with unchanged varyings.
+  foreach chip : ['g13g', 'g14g']
+    test(
+      'hk-' + chip + '-discard-cull2',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_discard_cull2_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # The same with the stream check, for A18 Pro and M4 Max. It refuses a draw
   # whose Cull and Cull 2 words disagree on whether it is discarded, but cannot
   # tell which draws should be. Left out:

@@ -789,12 +789,11 @@
     <field name="Clamp W" size="1" start="5" type="bool"/>
     <field name="Draw clipped edges" size="1" start="9" type="bool"/>
     <field name="Needs Primitive ID" size="1" start="12" type="bool"/>
-    <!-- Measured on G15S and G17P with hk-vulkan-discard-side-effects: drops the
-         primitives behind the vertex shader, so no depth or stencil test, no
-         samples in an occlusion query and no fragment shader. The field of the
-         same name in Cull does not do that there, not even together with Tag
-         write disable. On G13 and G14 the driver leaves this field alone, and
-         nothing is measured. -->
+    <!-- Measured on G13G, G15S and G17P with hk-vulkan-discard-side-effects:
+         drops the primitives behind the vertex shader, so no depth or stencil
+         test, no samples in an occlusion query and no fragment shader. The
+         field of the same name in Cull does not do that there, not even
+         together with Tag write disable. -->
     <field name="Rasterizer discard" size="1" start="17" type="bool"/>
   </struct>
 
