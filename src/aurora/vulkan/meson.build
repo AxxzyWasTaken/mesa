@@ -3446,6 +3446,34 @@ if with_tests
 endif
 
 if with_tests
+  # The tessellator that libagx compiles into kernels, as NIR.
+  hk_test_tessellator_spv = custom_target(
+    input : 'tests/hk_test_tessellator.cl',
+    output : 'hk_test_tessellator.spv',
+    command : [
+      prog_mesa_clc, '-o', '@OUTPUT@', '--depfile', '@DEPFILE@', '@INPUT@', '--',
+      '-I' + join_paths(meson.project_source_root(), 'include'),
+      '-I' + join_paths(meson.project_source_root(), 'src/compiler/libcl'),
+      '-I' + join_paths(meson.project_source_root(), 'src'),
+      cl_args,
+      '-DNDEBUG',
+    ],
+    depfile : 'hk_test_tessellator.h.d',
+  )
+  hk_test_tessellator = custom_target(
+    input : hk_test_tessellator_spv,
+    output : ['hk_test_tessellator.cpp', 'hk_test_tessellator.h'],
+    command : [prog_vtn_bindgen2, '@INPUT@', '@OUTPUT0@', '@OUTPUT1@'],
+  )
+  test('hk_tess_winding', executable('hk_tess_winding_test',
+    files('tests/test-hk-tess-winding.c'), hk_test_tessellator,
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil, idep_libpoly, dep_m],
+    link_args : [hk_test_ld_args]),
+    timeout : 60, suite : ['asahi'])
+endif
+
+if with_tests
   test('hk_identity_copy4', executable('hk_identity_copy4_test',
     files('tests/test-hk-identity-copy4.c', 'hk_nir_copy_identity4.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
