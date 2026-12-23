@@ -527,6 +527,7 @@ if with_tests and with_tools.contains('drm-shim')
       env : ['ASAHI_SHIM_CHIP=g17s-kernel', 'ASAHI_SHIM_M5_EXPECT_VALID=1',
              'MESA_SHADER_CACHE_DISABLE=true', 'DRAW_USE_LLVM=' + llvm],
       suite : ['asahi'],
+      timeout : 120,
     )
   endforeach
 

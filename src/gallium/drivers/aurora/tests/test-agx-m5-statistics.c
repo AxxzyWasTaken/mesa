@@ -6,7 +6,8 @@
  *
  * With a geometry shader, and with tessellation if the draw module has LLVM,
  * the draw module runs these stages on the CPU. So the results are right under
- * the no-op DRM shim, too.
+ * the no-op DRM shim, too. For other draws a kernel counts on the GPU, which
+ * does not run here: check that it is launched, and that the draw stays.
  */
 #include <fcntl.h>
 #include <stdio.h>
@@ -193,9 +194,11 @@ create_fs(struct pipe_context *pctx)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   &agx_nir_options, "fs");
-   nir_variable *out = nir_create_variable_with_location(
-      b.shader, nir_var_shader_out, FRAG_RESULT_DATA0, glsl_vec4_type());
-   nir_store_var(&b, out, nir_imm_vec4(&b, 0, 1, 0, 1), 0xf);
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_variable *out = nir_create_variable_with_location(
+         b.shader, nir_var_shader_out, FRAG_RESULT_DATA0 + i, glsl_vec4_type());
+      nir_store_var(&b, out, nir_imm_vec4(&b, 0, 1, 0, 1), 0xf);
+   }
    struct pipe_shader_state state;
    return pctx->create_fs_state(pctx, finish(&b, &state));
 }
@@ -359,6 +362,100 @@ test_stream(struct pipe_context *pctx, struct pipe_screen *screen)
    pipe_resource_reference(&buf, NULL);
 }
 
+/*
+ * Draws whose vertex shader runs on the GPU
+ */
+static void
+test_gpu_stages(struct pipe_context *pctx, const char *name,
+                const struct pipe_draw_info *info, unsigned count,
+                unsigned passes)
+{
+   static const unsigned counters[] = {
+      PIPE_STAT_QUERY_IA_VERTICES,    PIPE_STAT_QUERY_IA_PRIMITIVES,
+      PIPE_STAT_QUERY_VS_INVOCATIONS, PIPE_STAT_QUERY_C_INVOCATIONS,
+      PIPE_STAT_QUERY_C_PRIMITIVES,
+   };
+   const bool tess = info->mode == MESA_PRIM_PATCHES;
+
+   /* The CPU counts the patches, so this shows the kernels that tessellate. */
+   query_draw(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
+              PIPE_STAT_QUERY_HS_INVOCATIONS, info, count);
+   const unsigned tess_kernels = kernels;
+   expect(name, "whether kernels tessellate", tess_kernels != 0, tess);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(counters); ++i) {
+      query_draw(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE, counters[i], info,
+                 count);
+      expect(name, "number of draws on the GPU", hw_draws, passes);
+      expect(name, "number of lost draws", lost_draws, 0);
+
+      /* One of the kernels that tessellate counts for the clipper. */
+      const bool clipper = counters[i] == PIPE_STAT_QUERY_C_INVOCATIONS ||
+                           counters[i] == PIPE_STAT_QUERY_C_PRIMITIVES;
+      expect(name, "number of kernels", kernels,
+             tess_kernels + !(tess && clipper));
+   }
+}
+
+/* One query for more draws than the compute stream of a batch has room for: it
+ * has 512 KiB, and a kernel takes 48 bytes of it. */
+static void
+test_many_draws(struct pipe_context *pctx, const char *name,
+                const struct pipe_draw_info *info, unsigned count,
+                unsigned passes)
+{
+   const unsigned num_draws = 12000;
+   const struct pipe_draw_start_count_bias draw = {.count = count};
+   struct pipe_query *query = pctx->create_query(
+      pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE, PIPE_STAT_QUERY_IA_VERTICES);
+   CHECK(query && pctx->begin_query(pctx, query));
+
+   hw_draws = lost_draws = 0;
+   for (unsigned i = 0; i < num_draws; ++i)
+      pctx->draw_vbo(pctx, info, 0, NULL, &draw, 1);
+   expect(name, "number of draws on the GPU", hw_draws, num_draws * passes);
+   expect(name, "number of lost draws", lost_draws, 0);
+
+   CHECK(pctx->end_query(pctx, query));
+   pctx->destroy_query(pctx, query);
+   pctx->flush(pctx, NULL, 0);
+}
+
+static struct pipe_resource *
+create_target(struct pipe_screen *screen, unsigned samples)
+{
+   const struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .nr_samples = samples,
+      .nr_storage_samples = samples,
+      .bind = PIPE_BIND_RENDER_TARGET,
+   };
+   struct pipe_resource *rt = screen->resource_create(screen, &templ);
+   CHECK(rt);
+   return rt;
+}
+
+static void
+bind_targets(struct pipe_context *pctx, struct pipe_resource **rt,
+             unsigned count)
+{
+   struct pipe_framebuffer_state fb = {
+      .width = 64,
+      .height = 64,
+      .layers = 1,
+      .nr_cbufs = count,
+   };
+   for (unsigned i = 0; i < count; ++i)
+      fb.cbufs[i] =
+         (struct pipe_surface){.texture = rt[i], .format = rt[i]->format};
+   pctx->set_framebuffer_state(pctx, &fb);
+}
+
 int
 main(void)
 {
@@ -393,7 +490,12 @@ main(void)
       .point_size = 1,
       .line_width = 1,
    };
-   const struct pipe_blend_state blend = {.rt[0].colormask = 0xf};
+   const struct pipe_blend_state blend = {
+      .independent_blend_enable = true,
+      .max_rt = 1,
+      .rt[0].colormask = 0xf,
+      .rt[1].colormask = 0xf,
+   };
    const struct pipe_depth_stencil_alpha_state depth = {0};
    void *cso_rast = pctx->create_rasterizer_state(pctx, &rast);
    void *cso_blend = pctx->create_blend_state(pctx, &blend);
@@ -405,32 +507,18 @@ main(void)
    pctx->bind_depth_stencil_alpha_state(pctx, cso_depth);
    pctx->bind_vertex_elements_state(pctx, cso_ve);
 
-   const struct pipe_resource templ = {
-      .target = PIPE_TEXTURE_2D,
-      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
-      .width0 = 64,
-      .height0 = 64,
-      .depth0 = 1,
-      .array_size = 1,
-      .bind = PIPE_BIND_RENDER_TARGET,
-   };
-   struct pipe_resource *rt = screen->resource_create(screen, &templ);
-   CHECK(rt);
-   const struct pipe_framebuffer_state fb = {
-      .width = 64,
-      .height = 64,
-      .layers = 1,
-      .nr_cbufs = 1,
-      .cbufs[0] = {.texture = rt, .format = rt->format},
-   };
+   struct pipe_resource *rt = create_target(screen, 0);
+   struct pipe_resource *ms[2] = {create_target(screen, 4),
+                                  create_target(screen, 4)};
    const struct pipe_viewport_state vp = {
       .scale = {32, 32, 0.5},
       .translate = {32, 32, 0.5},
    };
-   pctx->set_framebuffer_state(pctx, &fb);
+   bind_targets(pctx, &rt, 1);
    pctx->set_viewport_states(pctx, 0, 1, &vp);
    pctx->set_sample_mask(pctx, ~0u);
    pctx->set_patch_vertices(pctx, 3);
+   pctx->set_tess_state(pctx, (float[]){1, 1, 1, 1}, (float[]){1, 1});
 
    void *vs = create_vs(pctx), *fs = create_fs(pctx);
    void *tcs = create_tcs(pctx), *tes = create_tes(pctx);
@@ -439,12 +527,16 @@ main(void)
    pctx->bind_vs_state(pctx, vs);
    pctx->bind_fs_state(pctx, fs);
 
-   /* Two triangles that share an edge */
+   /* Two triangles that share an edge, and the same with a restart between */
    static const uint16_t indices[] = {0, 1, 2, 2, 1, 3};
+   static const uint16_t restart_indices[] = {0, 1, 2, 0xffff, 2, 1, 3};
    struct pipe_resource *ib = pipe_buffer_create_with_data(
       pctx, PIPE_BIND_INDEX_BUFFER, PIPE_USAGE_DEFAULT, sizeof(indices),
       indices);
-   CHECK(ib);
+   struct pipe_resource *restart_ib = pipe_buffer_create_with_data(
+      pctx, PIPE_BIND_INDEX_BUFFER, PIPE_USAGE_DEFAULT, sizeof(restart_indices),
+      restart_indices);
+   CHECK(ib && restart_ib);
 
    const struct pipe_draw_info triangles = {
       .mode = MESA_PRIM_TRIANGLES,
@@ -457,6 +549,37 @@ main(void)
       .index.resource = ib,
       .max_index = 3,
    };
+   const struct pipe_draw_info restart = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 2,
+      .index_size = 2,
+      .index.resource = restart_ib,
+      .max_index = 3,
+      .primitive_restart = true,
+      .restart_index = 0xffff,
+   };
+   const struct pipe_draw_info patches = {
+      .mode = MESA_PRIM_PATCHES,
+      .instance_count = 2,
+   };
+
+   test_gpu_stages(pctx, "vertex shader", &triangles, 6, 1);
+   test_gpu_stages(pctx, "vertex shader, indices", &indexed, 6, 1);
+   test_gpu_stages(pctx, "vertex shader, restart", &restart, 7, 1);
+   test_many_draws(pctx, "many draws", &triangles, 6, 1);
+
+   /* M5 draws this framebuffer an attachment at a time. */
+   bind_targets(pctx, ms, 2);
+   test_gpu_stages(pctx, "vertex shader, two attachments", &triangles, 6, 2);
+   test_many_draws(pctx, "many draws, two attachments", &triangles, 6, 2);
+   bind_targets(pctx, &rt, 1);
+
+   if (!cpu_tess) {
+      /* The driver adds the control shader. */
+      pctx->bind_tes_state(pctx, tes);
+      test_gpu_stages(pctx, "tessellation on the GPU", &patches, 8, 1);
+      pctx->bind_tes_state(pctx, NULL);
+   }
 
    uint64_t expected[] = {
       [PIPE_STAT_QUERY_IA_VERTICES] = 12,
@@ -496,10 +619,6 @@ main(void)
    if (cpu_tess) {
       /* Each instance has two patches, and two vertices are left over. One
        * triangle comes out of a patch. */
-      const struct pipe_draw_info patches = {
-         .mode = MESA_PRIM_PATCHES,
-         .instance_count = 2,
-      };
       const uint64_t expected_tess[ARRAY_SIZE(expected)] = {
          [PIPE_STAT_QUERY_IA_VERTICES] = NOT_CHECKED,
          [PIPE_STAT_QUERY_IA_PRIMITIVES] = 4,
@@ -529,8 +648,11 @@ main(void)
    pctx->delete_depth_stencil_alpha_state(pctx, cso_depth);
    pctx->delete_vertex_elements_state(pctx, cso_ve);
    pipe_resource_reference(&ib, NULL);
+   pipe_resource_reference(&restart_ib, NULL);
    pctx->destroy(pctx);
    pipe_resource_reference(&rt, NULL);
+   pipe_resource_reference(&ms[0], NULL);
+   pipe_resource_reference(&ms[1], NULL);
    screen->destroy(screen);
    glsl_type_singleton_decref();
 
