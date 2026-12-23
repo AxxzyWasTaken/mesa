@@ -69,3 +69,26 @@ libagx_trace_rays_write_geometry(GLOBAL uint32_t *out_geometry,
    out_geometry[4] = 1u;
    out_geometry[5] = 1u;
 }
+
+/* Write a kernel's 11-word launch template `t` with the sizes of this launch
+ * to words 1 to 11 of `slot`. Words 0 and 12 belong to the host. */
+static inline void
+libagx_trace_rays_write_launch(GLOBAL uint32_t *slot, CONST uint32_t *t,
+                               uint32_t groups_x, uint32_t groups_y,
+                               uint32_t depth)
+{
+   uint32_t word0 = t[0];
+   if (groups_y < 2u && depth < 2u)
+      word0 &= 0xfff1ffffu;
+   slot[1] = word0;
+   slot[2] = t[1];
+   slot[3] = t[2];
+   slot[4] = t[3];
+   slot[5] = groups_x << 5u;
+   slot[6] = groups_y;
+   slot[7] = depth;
+   slot[8] = t[7];
+   slot[9] = t[8];
+   slot[10] = t[9];
+   slot[11] = t[10];
+}

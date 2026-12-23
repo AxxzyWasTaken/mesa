@@ -1016,21 +1016,8 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
       return;
    }
 
-   constant uint32_t *t = templates + 11u * chosen;
-   uint32_t word0 = t[0];
-   if (groups_y < 2u && depth < 2u)
-      word0 &= 0xfff1ffffu;
-   slot[1] = word0;
-   slot[2] = t[1];
-   slot[3] = t[2];
-   slot[4] = t[3];
-   slot[5] = groups_x << 5u;
-   slot[6] = groups_y;
-   slot[7] = depth;
-   slot[8] = t[7];
-   slot[9] = t[8];
-   slot[10] = t[9];
-   slot[11] = t[10];
+   libagx_trace_rays_write_launch(slot, templates + 11u * chosen, groups_x,
+                                  groups_y, depth);
 }
 
 /* `out_geometry`, if not null, receives the same launch as the six words an
