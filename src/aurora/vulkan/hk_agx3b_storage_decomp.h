@@ -293,6 +293,12 @@ void hk_g17p_storage_cmd_evict_alias_va(struct hk_cmd_buffer *cmd,
                                         const struct hk_image *keep_image);
 void hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
                                       const VkDependencyInfo *info);
+void hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,
+                                                 struct hk_image *image,
+                                                 uint32_t base_mip,
+                                                 uint32_t base_layer,
+                                                 uint32_t layer_count,
+                                                 VkImageLayout new_layout);
 
 enum hk_g17p_storage_barrier_op hk_g17p_storage_classify_barrier(
    const struct hk_g17p_storage_cmd_state *st, const struct hk_image *image,

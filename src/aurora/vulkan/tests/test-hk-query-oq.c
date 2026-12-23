@@ -386,6 +386,22 @@ hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
    (void)info;
 }
 
+void
+hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,
+                                            struct hk_image *image,
+                                            uint32_t base_mip,
+                                            uint32_t base_layer,
+                                            uint32_t layer_count,
+                                            VkImageLayout new_layout)
+{
+   (void)cmd;
+   (void)image;
+   (void)base_mip;
+   (void)base_layer;
+   (void)layer_count;
+   (void)new_layout;
+}
+
 bool
 brl_discard_init_prepare(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
                          uint16_t ax03_src, uint16_t *dst_kinds)

@@ -3976,10 +3976,22 @@ hk_layout_allows_shader_read(VkImageLayout layout, VkImageAspectFlags aspects)
 /* An attachment whose layout the pass itself changes, with no image barrier. */
 static inline void
 hk_note_initial_transition(struct hk_cmd_buffer *cmd,
-                           const struct hk_attachment *att)
+                           const struct hk_attachment *att,
+                           uint32_t pass_layers)
 {
-   if (att->initial_transition && att->iview)
-      hk_sync_pass_transition(cmd, att->iview->vk.image);
+   if (!att->initial_transition || !att->iview)
+      return;
+
+   hk_sync_pass_transition(cmd, att->iview->vk.image);
+
+   if (att->iview->vk.image) {
+      struct hk_image *img =
+         container_of(att->iview->vk.image, struct hk_image, vk);
+      const uint32_t layers = MIN2(pass_layers, att->iview->vk.layer_count);
+      hk_g17p_storage_cmd_note_initial_transition(
+         cmd, img, att->iview->vk.base_mip_level,
+         att->iview->vk.base_array_layer, layers, att->layout);
+   }
 }
 
 static inline void
@@ -6906,6 +6918,15 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    render->active_depth = subset.active_depth;
    render->active_stencil = subset.active_stencil;
 
+   if (!color_added) {
+      u_foreach_bit(i, subset.active_color_mask)
+         render->color_att[i].layout = info->pColorAttachments[i].imageLayout;
+   }
+   if (subset.active_depth && info->pDepthAttachment)
+      render->depth_att.layout = info->pDepthAttachment->imageLayout;
+   if (subset.active_stencil && info->pStencilAttachment)
+      render->stencil_att.layout = info->pStencilAttachment->imageLayout;
+
    if (color_added) {
       render->color_att_count = info->colorAttachmentCount;
       render->g17p_direct_color_resolve = false;
@@ -7292,6 +7313,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
          hk_note_render_footprint(cmd, att->iview, VK_IMAGE_ASPECT_COLOR_BIT,
                                   att->layout, render->area,
                                   MAX2(pass_layers, 1), preserve_layers, false);
+         hk_note_initial_transition(cmd, att, pass_layers);
       }
    }
    if (render->g17p_direct_color_resolve) {
@@ -8715,9 +8737,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    if (depth->resolve_iview || stencil->resolve_iview)
       hk_sync_pass_footprint_inexact(cmd);
    for (unsigned i = 0; i < render->color_att_count; ++i)
-      hk_note_initial_transition(cmd, &render->color_att[i]);
-   hk_note_initial_transition(cmd, depth);
-   hk_note_initial_transition(cmd, stencil);
+      hk_note_initial_transition(cmd, &render->color_att[i], layer_count);
+   hk_note_initial_transition(cmd, depth, layer_count);
+   hk_note_initial_transition(cmd, stencil, layer_count);
    hk_sync_pass_footprints_done(cmd);
 
    /* Infer for attachmentless. samples is inferred at draw-time. */
