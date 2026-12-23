@@ -22,7 +22,8 @@
  * conjunction instead. A disjunction is the conjunction of the negated
  * conditions.
  *
- * This is exact. It does not rely on any float controls.
+ * This is exact. It does not rely on any float controls. A comparison that takes
+ * over a test for NaN gets the float controls of that test.
  */
 
 #define MAX_CONDITIONS 48
@@ -42,7 +43,7 @@ struct condition {
 
    enum condition_type type;
    nir_scalar x[2];
-   unsigned fp_math_ctrl;
+   nir_alu_instr *cmp;
 };
 
 struct conjunction {
@@ -87,7 +88,7 @@ classify(struct condition *c, nir_scalar s)
 
    c->x[0] = strip_sign(a);
    c->x[1] = strip_sign(b);
-   c->fp_math_ctrl = nir_def_as_alu(s.def)->fp_math_ctrl;
+   c->cmp = nir_def_as_alu(s.def);
 
    if (op == (c->neg ? nir_op_feq : nir_op_fneu)) {
       if (is_fabs(a) && is_positive_inf(b)) {
@@ -190,11 +191,16 @@ opt_conjunction(nir_builder *b, struct conjunction *conj)
          if (c->type == CONDITION_NOT_INF &&
              nir_scalar_equal(c->x[0], nan->x[0]))
             inf = c;
-         ordered |= j != i &&
-                    (c->type == CONDITION_ORDERED ||
-                     c->type == CONDITION_NOT_NAN) &&
-                    (nir_scalar_equal(c->x[0], nan->x[0]) ||
-                     nir_scalar_equal(c->x[1], nan->x[0]));
+         if (j != i &&
+             (c->type == CONDITION_ORDERED || c->type == CONDITION_NOT_NAN) &&
+             (nir_scalar_equal(c->x[0], nan->x[0]) ||
+              nir_scalar_equal(c->x[1], nan->x[0]))) {
+            /* This comparison is the test for NaN now. Without the flags,
+             * later passes may assume that there is none.
+             */
+            c->cmp->fp_math_ctrl |= nan->cmp->fp_math_ctrl;
+            ordered = true;
+         }
       }
 
       if (!ordered) {
@@ -202,12 +208,14 @@ opt_conjunction(nir_builder *b, struct conjunction *conj)
             continue;
 
          b->cursor = nir_before_instr(&inf->user->instr);
-         b->fp_math_ctrl = nan->fp_math_ctrl | inf->fp_math_ctrl |
+         b->fp_math_ctrl = nan->cmp->fp_math_ctrl | inf->cmp->fp_math_ctrl |
                            nir_fp_preserve_inf | nir_fp_preserve_nan;
          nir_def *x = nir_mov_scalar(b, inf->x[0]);
-         replace_condition(b, inf,
-                           nir_flt(b, nir_fabs(b, x),
-                                   nir_imm_floatN_t(b, INFINITY, x->bit_size)));
+         nir_def *finite =
+            nir_flt(b, nir_fabs(b, x),
+                    nir_imm_floatN_t(b, INFINITY, x->bit_size));
+         replace_condition(b, inf, finite);
+         inf->cmp = nir_def_as_alu(finite);
          inf->type = CONDITION_ORDERED;
          inf->x[1] = inf->x[0];
       }
