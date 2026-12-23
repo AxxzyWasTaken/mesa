@@ -9431,25 +9431,39 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       clear_count = color_clear_count;
       clear_draw_skips_zs = true;
    }
-   /* Resolves of loaded samples write the destination even without geometry. */
-   bool loaded_resolve = false;
-   if (render->g17p_direct_color_resolve) {
+   /* Only the pass's last end-of-tile program resolves in the tile. If the
+    * tiler heap runs out during the pass, the hardware stores the samples of
+    * everything drawn so far and goes on (a partial render). A tile without
+    * geometry after that is skipped, and its part of the resolve target is
+    * never written, unless the pass processes empty tiles. That can't be known
+    * here, so every pass that resolves in the tile asks for it. Loaded samples
+    * need it in any case: they are resolved even where nothing is drawn.
+    *
+    * With a smaller render area this also visits the tiles outside of it. The
+    * native AGX3 background program puts the resolve target's own pixels there
+    * (preserve_resolve_outside), so the target keeps them. A partial render
+    * stores them to the multisample image too, as it always did in tiles on
+    * the border of the area. HAL300 has no such program, so there only loaded
+    * samples still ask for it. */
+   bool tile_resolve =
+      render->agx2_resolve_mask ||
+      (render->g17p_direct_color_resolve &&
+       (!incomplete_render_area || agx_chip_native_agx3(dev->dev.chip)));
+   if (render->g17p_direct_color_resolve && !tile_resolve) {
       for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {
          const VkRenderingAttachmentInfo *att =
             &pRenderingInfo->pColorAttachments[i];
          if (att->imageView != VK_NULL_HANDLE &&
              att->resolveMode != VK_RESOLVE_MODE_NONE &&
              att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
-            loaded_resolve = true;
+            tile_resolve = true;
             break;
          }
       }
    }
-   u_foreach_bit(i, render->agx2_resolve_mask)
-      loaded_resolve |= render->color_att[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
    const bool process_empty_tiles =
-      resolved_clear || resolved_clear_z || resolved_clear_s || loaded_resolve;
-   render->empty_tiles_other = resolved_clear || loaded_resolve;
+      resolved_clear || resolved_clear_z || resolved_clear_s || tile_resolve;
+   render->empty_tiles_other = resolved_clear || tile_resolve;
    render->empty_tiles_z = resolved_clear_z;
    render->empty_tiles_s = resolved_clear_s;
    cs->cr.process_empty_tiles = process_empty_tiles;
@@ -9469,10 +9483,10 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        * unchanged (and an incomplete render area always loads). On M5 that
        * was a whole-framebuffer load/store round trip, ~50 us for a 1x
        * RGBA8 3024x1964 target, for a clear of a small HUD rectangle. Only
-       * a resolve of loaded samples (or Z/S clears left to ZLS when the clear
-       * draw is colour-only) still writes its destination from empty tiles. */
+       * a resolve in the tile (see above), or Z/S clears left to ZLS when the
+       * clear draw is colour-only, still write from empty tiles. */
       if (agx_chip_agx3_path(dev->dev.chip)) {
-         render->empty_tiles_other = loaded_resolve;
+         render->empty_tiles_other = tile_resolve;
          render->empty_tiles_z = clear_draw_skips_zs && resolved_clear_z;
          render->empty_tiles_s = clear_draw_skips_zs && resolved_clear_s;
          cs->cr.process_empty_tiles =
