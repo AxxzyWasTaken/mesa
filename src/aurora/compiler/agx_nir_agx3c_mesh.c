@@ -1529,6 +1529,18 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
       nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
                   .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
    }
+   if (varyings->viewport_remap_root_B) {
+      /* Last, as everything above reads or moves positions in the viewport of
+       * the application. */
+      const int lv = layout.viewport_plane >= 0
+         ? (int)(layout.position + layout.plane_stride * varyings->lv_first)
+         : -1;
+      agx_nir_remap_mesh_viewport(&b, varyings->viewport_remap_root_B, v,
+         layout.export_vertices,
+         layout.position +
+            layout.plane_stride * first_plane(varyings, VARYING_SLOT_POS),
+         layout.plane_stride, lv);
+   }
    nir_def *primitive_words=nir_udiv_imm(&b,
       nir_iadd_imm(&b,nir_imul_imm(&b,nir_u2u32(&b,p),prim_vertices(s)),3),4);
    for (unsigned word=0;word<DIV_ROUND_UP(prim_vertices(s)*s->info.mesh.max_primitives_out,4);word+=32) {

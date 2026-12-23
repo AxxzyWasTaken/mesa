@@ -1363,6 +1363,16 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
       nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
                   .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
    }
+   if (varyings->viewport_remap_root_B) {
+      /* Last, as everything above reads or moves positions in the viewport of
+       * the application. */
+      const int lv = varyings->primitive_comps[VARYING_SLOT_VIEWPORT]
+         ? (int)arena_offset(&layout, varyings->lv_first) : -1;
+      agx_nir_remap_mesh_viewport(&b, varyings->viewport_remap_root_B, v,
+         s->info.mesh.max_vertices_out,
+         arena_offset(&layout, first_plane(varyings, VARYING_SLOT_POS)),
+         layout.plane_stride, lv);
+   }
    if (cull || varyings->clip_m1_1 || line_bias || unweld || primitive_lv ||
        line_stipple || varyings->primitive_stride_B) {
       /* The export instructions read indices and vertex planes from

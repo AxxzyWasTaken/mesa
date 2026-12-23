@@ -2,9 +2,11 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * Which pixels a viewport shows. The hardware does not cut primitives at the
- * edges of the viewport, so the drivers clip the scissor to it. The scissor is
- * in whole pixels, but the edges of the viewport can be between two pixels.
+ * Which pixels a viewport shows, and which viewports the hardware can take.
+ *
+ * The hardware does not cut primitives at the edges of the viewport, so the
+ * drivers clip the scissor to it. The scissor is in whole pixels, but the edges
+ * of the viewport can be between two pixels.
  */
 
 #pragma once
@@ -115,6 +117,87 @@ agx_viewport_pixel_range(float a, float b, uint8_t inset_low,
    const float first = inset_low / 256.0f, last = (255 - inset_high) / 256.0f;
    *min = agx_clamp_viewport_coord(ceilf(MIN2(a, b) - last), limit);
    *max = agx_clamp_viewport_coord(ceilf(MAX2(a, b) - first), limit);
+}
+
+/* The hardware keeps window coordinates in a range that ends at
+ * AGX_MAX_WINDOW_COORD. It moves a corner that lies further out back to the
+ * end, which bends the edges that meet there, and drops the triangle if the
+ * corner is too far to the right of the range or below it.
+ *
+ * Before that it cuts primitives at a guard band around the viewport. That is
+ * between a sixth and a quarter of the viewport's size on each side, so this
+ * counts on a quarter. No corner gets out of the range if the guard band does
+ * not, and with a viewport inside of the largest framebuffer, 16384 pixels, it
+ * never does.
+ */
+#define AGX_MIN_WINDOW_COORD  (-4096.0f)
+#define AGX_MAX_WINDOW_COORD  20480.0f
+#define AGX_MAX_HW_VIEWPORT   16384.0f
+#define AGX_GUARD_BAND        1.5f /* in normalized device coordinates */
+
+/* One axis of a viewport, as the hardware gets it. If the guard band of the
+ * viewport would get out of the range of window coordinates, that is not the
+ * viewport of the application but the largest one that fits, and the last vertex
+ * stage has to make up for it:
+ *
+ *    position = position * pos_scale + w * pos_offset
+ *
+ * The clipping then happens at the guard band of the viewport that the hardware
+ * has, which contains every framebuffer.
+ */
+struct agx_viewport_axis {
+   float translate, scale;
+   float pos_scale, pos_offset;
+};
+
+static inline bool
+agx_viewport_axis_fits(float start, float size)
+{
+   const float scale = 0.5f * size, translate = start + scale;
+   const float reach = AGX_GUARD_BAND * fabsf(scale);
+
+   return translate - reach >= AGX_MIN_WINDOW_COORD &&
+          translate + reach <= AGX_MAX_WINDOW_COORD;
+}
+
+static inline struct agx_viewport_axis
+agx_viewport_axis_unchanged(float start, float size)
+{
+   const float scale = 0.5f * size;
+
+   return (struct agx_viewport_axis){start + scale, scale, 1.0f, 0.0f};
+}
+
+static inline struct agx_viewport_axis
+agx_viewport_axis(float start, float size)
+{
+   const float scale = 0.5f * size, translate = start + scale;
+
+   if (likely(agx_viewport_axis_fits(start, size)))
+      return agx_viewport_axis_unchanged(start, size);
+
+   const float center = 0.5f * AGX_MAX_HW_VIEWPORT;
+   return (struct agx_viewport_axis){
+      .translate = center,
+      .scale = center,
+      .pos_scale = scale / center,
+      .pos_offset = (translate - center) / center,
+   };
+}
+
+/* What the last vertex stage needs to know of a viewport, in the layout that
+ * agx_nir_lower_viewport_remap() reads. */
+struct agx_viewport_remap {
+   float scale[2], offset[2];
+};
+
+static inline struct agx_viewport_remap
+agx_viewport_remap(struct agx_viewport_axis x, struct agx_viewport_axis y)
+{
+   return (struct agx_viewport_remap){
+      .scale = {x.pos_scale, y.pos_scale},
+      .offset = {x.pos_offset, y.pos_offset},
+   };
 }
 
 #ifdef __cplusplus

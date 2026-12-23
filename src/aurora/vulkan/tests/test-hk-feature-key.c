@@ -136,10 +136,11 @@ check_stages(void)
       BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE);
    }
 
-   /* legacyVertexAttributes separates vertex shaders only. */
+   /* legacyVertexAttributes separates vertex shaders only. Without a state, the
+    * viewports are not known. */
    const struct vk_features legacy_va = {.legacyVertexAttributes = true};
    CHECK(hk_make_feature_key(chip, &legacy_va, NULL, vs, plain) ==
-         HK_FEAT_LEGACY_VERTEX_ATTRIBUTES);
+         (HK_FEAT_LEGACY_VERTEX_ATTRIBUTES | HK_FEAT_DYNAMIC_VIEWPORT));
    CHECK(hk_make_feature_key(chip, &legacy_va, &state, vs, plain) ==
          (hk_make_feature_key(chip, &app, &state, vs, plain) |
           HK_FEAT_LEGACY_VERTEX_ATTRIBUTES));
@@ -162,7 +163,8 @@ check_stages(void)
    CHECK(hk_make_feature_key(chip, &pos_fetch, NULL, cs, plain) == 0);
    CHECK(hk_make_feature_key(chip, &pos_fetch, NULL, fs, plain) == 0);
    CHECK(hk_make_feature_key(chip, &pos_fetch, NULL, gs, plain) ==
-         (HK_FEAT_RAY_TRACING | HK_FEAT_RAY_TRACING_POSITION_FETCH));
+         (HK_FEAT_RAY_TRACING | HK_FEAT_RAY_TRACING_POSITION_FETCH |
+          HK_FEAT_DYNAMIC_VIEWPORT));
 }
 
 static void

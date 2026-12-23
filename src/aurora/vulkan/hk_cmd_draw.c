@@ -16701,12 +16701,16 @@ hk_emit_hal300_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
              sizeof(region_clip));
 
       const VkViewport *vp = &viewports[i];
+      const struct agx_viewport_axis x =
+         hk_viewport_axis(cmd, vp->x, vp->width);
+      const struct agx_viewport_axis y =
+         hk_viewport_axis(cmd, vp->y, vp->height);
       viewport_fields.viewports[i] =
          (struct agx_ppp_viewport_transform_raw){
-            .translate_x = fui(vp->x + 0.5f * vp->width),
-            .scale_x = fui(vp->width * 0.5f),
-            .translate_y = fui(vp->y + 0.5f * vp->height),
-            .scale_y = fui(vp->height * 0.5f),
+            .translate_x = fui(x.translate),
+            .scale_x = fui(x.scale),
+            .translate_y = fui(y.translate),
+            .scale_y = fui(y.scale),
             .translate_z = fui(vp->minDepth),
             .scale_z = fui(vp->maxDepth - vp->minDepth),
          };
@@ -16862,6 +16866,41 @@ hk_update_viewport_inset(struct hk_cmd_buffer *cmd)
 
    cmd->state.gfx.viewport_inset = inset;
    return changed;
+}
+
+/* Tell the last vertex stage what the viewports in the stream, which are those
+ * of agx_viewport_axis(), leave to it. */
+static void
+hk_flush_viewport_remap(struct hk_cmd_buffer *cmd)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   uint64_t table = 0;
+
+   if (unlikely(gfx->viewport_remap)) {
+      struct agx_viewport_remap remap[HK_MAX_VIEWPORTS];
+
+      for (unsigned i = 0; i < ARRAY_SIZE(remap); ++i) {
+         const VkViewport vp = i < dyn->vp.viewport_count
+                                  ? dyn->vp.viewports[i] : (VkViewport){0};
+
+         remap[i] = agx_viewport_remap(agx_viewport_axis(vp.x, vp.width),
+                                       agx_viewport_axis(vp.y, vp.height));
+      }
+
+      table = hk_pool_upload(cmd, remap, sizeof(remap), 16);
+      if (!table) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+   }
+
+   if (desc->root.draw.viewport_remap != table) {
+      desc->root.draw.viewport_remap = table;
+      hk_root_mark_dirty(desc);
+   }
 }
 
 static void
@@ -17046,14 +17085,18 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    /* Upload viewports */
    for (unsigned i = 0; i < count; ++i) {
       const VkViewport *vp = &dyn->vp.viewports[i];
+      const struct agx_viewport_axis x =
+         hk_viewport_axis(cmd, vp->x, vp->width);
+      const struct agx_viewport_axis y =
+         hk_viewport_axis(cmd, vp->y, vp->height);
 
       agx_ppp_push(&ppp, VIEWPORT, cfg) {
-         cfg.translate_x = vp->x + 0.5f * vp->width;
-         cfg.translate_y = vp->y + 0.5f * vp->height;
+         cfg.translate_x = x.translate;
+         cfg.translate_y = y.translate;
          cfg.translate_z = vp->minDepth;
 
-         cfg.scale_x = vp->width * 0.5f;
-         cfg.scale_y = vp->height * 0.5f;
+         cfg.scale_x = x.scale;
+         cfg.scale_y = y.scale;
          cfg.scale_z = vp->maxDepth - vp->minDepth;
       }
    }
@@ -17464,6 +17507,16 @@ hk_g17p_bind_tail_dyn_matches_impl(
    return hk_g17p_bind_tail_dyn_matches_slow(dyn, snap, ignore_cull, false);
 }
 
+/* Whether this draw or the state it could keep has other viewports for the
+ * hardware than the application set. Then the same viewports do not mean the
+ * same state, and the root table can still name the table of an earlier draw. */
+static inline bool
+hk_g17p_viewport_remap_involved(const struct hk_graphics_state *gfx)
+{
+   return gfx->viewport_remap || gfx->g17p_bind_tail.viewport_remap ||
+          gfx->descriptors.root.draw.viewport_remap;
+}
+
 static bool
 hk_g17p_bind_tail_viewport_matches(
    struct hk_cmd_buffer *cmd,
@@ -17500,6 +17553,7 @@ hk_g17p_bind_tail_viewport_matches(
              (gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE) &&
           agx_pixel_inset_equal(prepared->viewport_inset,
                                 gfx->viewport_inset) &&
+          prepared->viewport_remap == gfx->viewport_remap &&
           (prepared->dynamic_generation == dyn->generation ||
            hk_g17p_bind_tail_viewport_dyn_matches(dyn,
                                                   &gfx->g17p_bind_tail_dyn));
@@ -17771,6 +17825,10 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
 
    for (unsigned i = 0; i < state->viewport_count; ++i) {
       const VkViewport *v = &dyn->vp.viewports[i];
+      const struct agx_viewport_axis x =
+         hk_viewport_axis(cmd, v->x, v->width);
+      const struct agx_viewport_axis y =
+         hk_viewport_axis(cmd, v->y, v->height);
 
       float min_z, max_z;
       hk_depth_clamp_bounds(dyn, v, &min_z, &max_z);
@@ -17782,10 +17840,10 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
          .min_z_raw = fui(min_z),
          .max_z_raw = fui(max_z),
          .transform = {
-            .translate_x = fui(v->x + 0.5f * v->width),
-            .scale_x = fui(v->width * 0.5f),
-            .translate_y = fui(v->y + 0.5f * v->height),
-            .scale_y = fui(v->height * 0.5f),
+            .translate_x = fui(x.translate),
+            .scale_x = fui(x.scale),
+            .translate_y = fui(y.translate),
+            .scale_y = fui(y.scale),
             .translate_z = fui(v->minDepth),
             .scale_z = fui(v->maxDepth - v->minDepth),
          },
@@ -18227,6 +18285,7 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    prepared->topology = gfx->topology;
    prepared->object_type = gfx->object_type;
    prepared->viewport_inset = gfx->viewport_inset;
+   prepared->viewport_remap = gfx->viewport_remap;
    prepared->provoking = gfx->provoking;
    prepared->occlusion_mode = gfx->occlusion.mode;
    prepared->viewport_count = viewport_count;
@@ -18312,6 +18371,7 @@ hk_g17p_bind_tail_state_matches_impl(
           prepared->object_type == gfx->object_type &&
           agx_pixel_inset_equal(prepared->viewport_inset,
                                 gfx->viewport_inset) &&
+          prepared->viewport_remap == gfx->viewport_remap &&
           prepared->provoking == gfx->provoking &&
           prepared->occlusion_mode == gfx->occlusion.mode &&
           prepared->viewport_count == MAX2(dyn->vp.viewport_count, 1) &&
@@ -18662,8 +18722,8 @@ static bool hk_g17p_draw_state_offset(struct hk_cmd_buffer *cmd,
  * depth-bias records moved) the 8-byte draw-state selector record, leaving the
  * rest of the latched bind tail untouched. Returns false without modifying
  * stream output or scissor / depth-bias arrays if any root-dependent input
- * (line_y_bias, fs_depth_clamp), non-depth-bias raster_control bit, viewport
- * count, or index limit changed. */
+ * (line_y_bias, fs_depth_clamp, viewport_remap), non-depth-bias raster_control
+ * bit, viewport count, or index limit changed. */
 static ATTRIBUTE_NOINLINE bool
 hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint8_t **out, bool check_vp_root,
@@ -18702,6 +18762,12 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       float clamp[2];
       hk_fs_depth_clamp_range(dyn, clamp);
       if (unlikely(memcmp(desc->root.fs_depth_clamp, clamp, sizeof(clamp)) != 0))
+         return false;
+      /* Leave it to hk_flush_viewport_twin() and hk_flush_viewport_remap() if
+       * the viewports do not fit. Likewise if the last ones did not: the root
+       * table can still name a table for them, and the twin is still bound. */
+      if (unlikely(desc->root.draw.viewport_remap || gfx->viewport_misfit ||
+                   !hk_viewports_fit(&dyn->vp)))
          return false;
    }
 
@@ -18858,6 +18924,7 @@ hk_g17p_commit_viewport_update(struct hk_cmd_buffer *cmd,
 
    gfx->g17p_bind_tail_memo.viewport_valid = false;
    prepared->viewport_inset = gfx->viewport_inset;
+   prepared->viewport_remap = gfx->viewport_remap;
    if (prepared->valid) {
       const unsigned scissor_bytes = vp_count * AGX_SCISSOR_LENGTH;
       const unsigned depth_bias_bytes = vp_count * AGX_DEPTH_BIAS_LENGTH;
@@ -22495,6 +22562,9 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
+   if (IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT))
+      hk_flush_viewport_remap(cmd);
+
    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
       const float clip_z_coeff =
          dyn->vp.depth_clip_negative_one_to_one ? 0.5f : 0.0f;
@@ -23430,7 +23500,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        prepared->render_view_mask != gfx->render.view_mask)
       return false;
 
-   if (unlikely(check_vp_rect) &&
+   if (unlikely(check_vp_rect) && !hk_g17p_viewport_remap_involved(gfx) &&
        hk_g17p_bind_tail_viewport_dyn_matches(dyn, &gfx->g17p_bind_tail_dyn)) {
       check_vp_rect = false;
       check_vp_root = false;
@@ -26741,6 +26811,58 @@ hk_flush_gfx_late_emulation_slow(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* Draw with a last vertex stage that can move its positions. False if there is
+ * none. */
+static ATTRIBUTE_NOINLINE bool
+hk_bind_viewport_twin(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_api_shader *last = gfx->conservative_gs
+                                   ?: gfx->shaders[MESA_SHADER_GEOMETRY]
+                                   ?: gfx->shaders[MESA_SHADER_MESH]
+                                   ?: gfx->shaders[MESA_SHADER_TESS_EVAL]
+                                   ?: gfx->shaders[MESA_SHADER_VERTEX];
+
+   if (!hk_can_remap_viewport(last))
+      return false;
+   if (!last->viewport_source)
+      return true;
+
+   struct hk_api_shader *twin =
+      hk_viewport_twin(hk_cmd_buffer_device(cmd), last);
+   if (!twin) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+
+   assert(twin->viewport_remap);
+   hk_cmd_bind_graphics_shader(cmd, last->vk.stage, twin);
+   return true;
+}
+
+/* Choose the viewports for the hardware, once the stages of the draw are known
+ * but before they are linked. A stage that cannot move its positions draws with
+ * those of the application. That is wrong only for corners that get out of the
+ * range of the hardware, while the others would be wrong for all. */
+static inline void
+hk_flush_viewport_twin(struct hk_cmd_buffer *cmd)
+{
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   if (IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT))
+      gfx->viewport_misfit = !hk_viewports_fit(&dyn->vp);
+
+   const bool remap =
+      unlikely(gfx->viewport_misfit) && hk_bind_viewport_twin(cmd);
+
+   /* The same viewports, but the hardware gets others. */
+   if (unlikely(gfx->viewport_remap != remap)) {
+      gfx->viewport_remap = remap;
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   }
+}
+
 /* Whether gfx->linked[MESA_SHADER_FRAGMENT] is already linked for the exact
  * current draw state, matching hk_flush_dynamic_state_slow(). When true and
  * uses_local_read_tile is set, a tile-reading draw neither splits the pass
@@ -27190,6 +27312,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          hk_handle_passthrough_gs(cmd, *draw);
       }
    }
+   hk_flush_viewport_twin(cmd);
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
 
@@ -29612,7 +29735,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          commit_dbias_is_int = true;
       }
 
-      if (unlikely(check_vp_rect) &&
+      if (unlikely(check_vp_rect) && !hk_g17p_viewport_remap_involved(gfx) &&
           hk_g17p_bind_tail_viewport_dyn_matches(dyn, &gfx->g17p_bind_tail_dyn)) {
          check_vp_rect = false;
          check_vp_root = false;
@@ -34767,6 +34890,8 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
        gfx->render.view_mask ||
        hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
+
+   hk_flush_viewport_twin(cmd);
 
    if (indexed) {
       struct hk_addr_range ib = gfx->index.buffer;

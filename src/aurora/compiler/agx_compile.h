@@ -947,6 +947,15 @@ uint64_t agx_nir_per_vertex_inputs(nir_shader *s);
 
 bool agx_nir_lower_clip_m1_1(struct nir_shader *s);
 bool agx_nir_clip_m1_1_complete(struct nir_shader *s);
+
+/* Move the positions of the last vertex stage to where the viewport that the
+ * hardware got puts them, if that is not the one of the application
+ * (agx_viewport_axis()). */
+bool agx_nir_lower_viewport_remap(struct nir_shader *s, unsigned root_B);
+void agx_nir_remap_mesh_viewport(struct nir_builder *b, unsigned root_B,
+                                 struct nir_def *count, unsigned max_vertices,
+                                 unsigned position_B, unsigned plane_stride_B,
+                                 int layer_viewport_B);
 bool agx_nir_lower_cull_distance_vs(struct nir_shader *s);
 
 /* Move the gl_CullDistance inputs of a fragment shader, or outputs of another
