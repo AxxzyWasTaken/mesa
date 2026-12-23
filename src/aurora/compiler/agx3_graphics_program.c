@@ -1191,10 +1191,6 @@ agx3_g17p_rt0_bg_program_generate(
    if (!program || !agx_chip_native_agx3(chip) || !desc)
       return false;
 
-   if (desc->resolve_bounds_va &&
-       (desc->op != AGX3_G17P_RT0_BG_RELOAD || (desc->resolve_bounds_va & 15)))
-      return false;
-
    struct agx3_ioto_uniform_range ranges[3];
    size_t range_count;
    switch (desc->op) {
@@ -1235,13 +1231,6 @@ agx3_g17p_rt0_bg_program_generate(
          .address = desc->sampler_pointer_va,
       };
       range_count = 2;
-      if (desc->resolve_bounds_va) {
-         ranges[2] = (struct agx3_ioto_uniform_range){
-            .start_halfs = 8, .size_halfs = 8,
-            .address = desc->resolve_bounds_va,
-         };
-         range_count = 3;
-      }
       break;
    case AGX3_G17P_RT0_BG_CLEAR_RELOAD:
       /* Texture and sampler pointers occupy halves 0..7 and each target's
