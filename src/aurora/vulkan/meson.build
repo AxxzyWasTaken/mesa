@@ -1235,6 +1235,25 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_dispatch_precomp', '-Wl,--wrap=hk_dispatch_m5_native'])
+  hk_late_desc_lazy_mesh_twins_test = executable(
+    'hk_late_desc_lazy_mesh_twins_test',
+    [files('tests/test-hk-late-desc-lazy-mesh-twins.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_dispatch_precomp',
+      '-Wl,--wrap=agx_compile_shader_nir',
+      '-Wl,--wrap=agx_compile_shader_nir_capture',
+      '-Wl,--wrap=agx_compile_shader_nir_capture_ex',
+      '-Wl,--wrap=agx3_g17g_mesh_program_upload',
+      '-Wl,--wrap=hk_agx3_g17p_graphics_program_template_generate',
+      '-Wl,--wrap=hk_nir_lower_g17p_sampler_bias_post_desc'])
   hk_pack_alias_device_test = executable('hk_pack_alias_device_test',
     [files('tests/test-hk-pack-alias-device.c'), libagx[1], libagx_shaders[0]],
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1246,6 +1265,15 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_pack_finish_sync'])
+  hk_event_final_device_test = executable('hk_event_final_device_test',
+    files('tests/test-hk-event-final-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=drmSyncobjCreate', '-Wl,--wrap=drmSyncobjTimelineWait',
+      '-Wl,--wrap=drmSyncobjQuery', '-Wl,--wrap=hk_queue_write',
+      '-Wl,--wrap=hk_g17p_meta_fill_addr', '-Wl,--wrap=hk_dispatch_precomp'])
   hk_query_publish_device_test = executable('hk_query_publish_device_test',
     files('tests/test-hk-query-publish-device.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1712,6 +1740,20 @@ if with_tests
         '-Wl,--wrap=disk_cache_put'])
     test('hk_fs2cs_disk_cache', prog_python,
       args : [files('tests/test-hk-fs2cs-disk-cache.py'), fs2cs_disk_cache_test],
+      suite : ['asahi'], timeout : 120)
+    # tests/hints-cache replaces the generated hk_compiler_id.h. -iquote comes
+    # before every -I.
+    hints_cache_test = executable('hk_hints_cache_test',
+      files('tests/test-hk-hints-cache.c'),
+      c_args : ['-iquote', meson.current_source_dir() / 'tests/hints-cache'],
+      include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+        inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+      dependencies : [hk_deps], link_with : [libhk],
+      link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+        '-Wl,--wrap=disk_cache_create_with_default_size',
+        '-Wl,--wrap=disk_cache_destroy', '-Wl,--wrap=util_get_process_name'])
+    test('hk_hints_cache', prog_python,
+      args : [files('tests/test-hk-hints-cache.py'), hints_cache_test],
       suite : ['asahi'], timeout : 120)
   endif
   test('hk_agx3c_store_window', executable('hk_agx3c_store_window_test',
@@ -3299,6 +3341,16 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args])
 
+  # Runs on a device under the no-op DRM shim (src/aurora/meson.build). As in
+  # hk_agx3c_rt_overlap, -u links the weak entry points for the traces.
+  hk_indirect_barrier_device_test = executable(
+    'hk_indirect_barrier_device_test',
+    files('tests/test-hk-indirect-barrier-device.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, '-Wl,-u,hk_CmdTraceRaysIndirectKHR'])
+
   test('hk_cdm_barrier_stream', executable('hk_cdm_barrier_stream_test',
     files('tests/test-hk-cdm-barrier-stream.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -3317,6 +3369,15 @@ if with_tests
       '-Wl,--wrap=__vk_errorf']),
     timeout : 30, suite : ['asahi'])
 
+  test('hk_indirect_ioto_block', executable('hk_indirect_ioto_block_test',
+    files('tests/test-hk-indirect-ioto-block.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=__vk_errorf']),
+    timeout : 30, suite : ['asahi'])
+
   test('hk_cs_pregfx_fuse', executable('hk_cs_pregfx_fuse_test',
     files('tests/test-hk-cs-pregfx-fuse.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -3326,6 +3387,16 @@ if with_tests
       '-Wl,--wrap=__vk_errorf']),
     timeout : 30, suite : ['asahi'])
 
+  test('hk_pass_clear_conditional', executable('hk_pass_clear_conditional_test',
+    files('tests/test-hk-pass-clear-conditional.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=vk_meta_clear_attachments']),
+    timeout : 30, suite : ['asahi'])
+
   test('hk_resolve_fold_resume', executable('hk_resolve_fold_resume_test',
     files('tests/test-hk-resolve-fold-resume.c'),
     hk_entrypoints[0],
@@ -3333,7 +3404,8 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
-      '-Wl,--wrap=hk_meta_resolve_rendering']),
+      '-Wl,--wrap=hk_meta_resolve_rendering',
+      '-Wl,--wrap=hk_cs_init_graphics']),
     timeout : 30, suite : ['asahi'])
   # Barriers between two render pass instances that may share a stream.
   test('hk_pass_merge_order', executable('hk_pass_merge_order_test',

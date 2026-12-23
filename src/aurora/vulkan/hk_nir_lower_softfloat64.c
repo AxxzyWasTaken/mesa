@@ -2568,6 +2568,100 @@ sm_outline_cf_list_recursive(nir_shader *nir, nir_function_impl *impl,
    return sm_outline_single_region(nir, impl, cf_list, is_subregion);
 }
 
+/* Component c of an output value, for a store behind the loop. Constants are
+ * built again there. nir_lower_io() splits a double only at the store: take it
+ * whole and split it behind the loop, or the loop holds both. */
+static nir_def *
+sm_rebuild_output(nir_builder *b, nir_def *value, unsigned c)
+{
+   nir_scalar s = nir_scalar_resolved(value, c);
+   if (nir_def_instr(s.def)->type == nir_instr_type_undef)
+      return nir_undef(b, 1, value->bit_size);
+   if (nir_scalar_is_const(s))
+      return nir_imm_intN_t(b, nir_scalar_as_uint(s), value->bit_size);
+   if (!nir_scalar_is_alu(s))
+      return nir_mov_scalar(b, s);
+
+   unsigned half;
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_unpack_64_2x32:
+      half = s.comp;
+      break;
+   case nir_op_unpack_64_2x32_split_x:
+      half = 0;
+      break;
+   case nir_op_unpack_64_2x32_split_y:
+      half = 1;
+      break;
+   default:
+      return nir_mov_scalar(b, s);
+   }
+   nir_def *whole = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 0));
+   return half ? nir_unpack_64_2x32_split_y(b, whole)
+               : nir_unpack_64_2x32_split_x(b, whole);
+}
+
+/* Main runs inside the state-machine loop, but a vertex program writes its
+ * outputs in one bundle at the end (agx3_g17p_vertex_output_count()). Move the
+ * output stores of a vertex or evaluation shader to the end of main and cut
+ * them off into tail. What they read of main is then exported from the loop
+ * like any other value of a subregion.
+ *
+ * nir_lower_io_vars_to_temporaries() left every store at the top level and at
+ * a constant offset, and returns are lowered. In any other shader the place of
+ * a store matters: then cut nothing. */
+static bool
+sm_cut_outputs(nir_function_impl *impl, nir_cf_list *tail)
+{
+   if (sm_cf_list_has_escaping_jump(&impl->body, false))
+      return false;
+
+   struct util_dynarray stores = UTIL_DYNARRAY_INIT;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_output)
+            continue;
+         if (block->cf_node.parent->type != nir_cf_node_function ||
+             !nir_src_is_const(store->src[1])) {
+            util_dynarray_fini(&stores);
+            return false;
+         }
+         util_dynarray_append(&stores, store);
+      }
+   }
+
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_instr *first = NULL;
+   util_dynarray_foreach(&stores, nir_intrinsic_instr *, it) {
+      nir_intrinsic_instr *store = *it;
+      nir_def *offset = nir_imm_int(&b, nir_src_as_uint(store->src[1]));
+      if (!first)
+         first = nir_def_instr(offset);
+
+      nir_def *value = store->src[0].ssa;
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < value->num_components; ++c) {
+         comps[c] = nir_intrinsic_write_mask(store) & BITFIELD_BIT(c)
+                       ? sm_rebuild_output(&b, value, c)
+                       : nir_undef(&b, 1, value->bit_size);
+      }
+      nir_src_rewrite(&store->src[0],
+                      nir_vec(&b, comps, value->num_components));
+      nir_src_rewrite(&store->src[1], offset);
+      nir_instr_move(b.cursor, &store->instr);
+      b.cursor = nir_after_instr(&store->instr);
+   }
+   util_dynarray_fini(&stores);
+   if (!first)
+      return false;
+
+   nir_cf_extract(tail, nir_before_instr(first), nir_after_impl(impl));
+   return true;
+}
+
 static bool
 hk_nir_outline_softfloat64(nir_shader *nir)
 {
@@ -2590,7 +2684,22 @@ hk_nir_outline_softfloat64(nir_shader *nir)
                nir_metadata_control_flow, NULL);
    }
 
-   return sm_outline_cf_list_recursive(nir, impl, &impl->body, false, true);
+   nir_cf_list tail;
+   const bool cut = (nir->info.stage == MESA_SHADER_VERTEX ||
+                     nir->info.stage == MESA_SHADER_TESS_EVAL) &&
+                    sm_cut_outputs(impl, &tail);
+
+   /* Without the tail, main is a subregion like any other. */
+   bool progress =
+      sm_outline_cf_list_recursive(nir, impl, &impl->body, cut, true);
+
+   if (cut) {
+      nir_cf_reinsert(&tail, nir_after_impl(impl));
+      /* The outliner numbered the values without those of the tail. */
+      nir_index_ssa_defs(impl);
+      progress = nir_progress(true, impl, nir_metadata_none);
+   }
+   return progress;
 }
 
 static bool

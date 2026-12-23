@@ -701,9 +701,7 @@ TEST_F(M5DepthExport, G18GMultisampleStencilAndDepthStencilExport)
       agx_preprocess_nir(s);
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.secondary = true;
       key.no_preamble = true;
       key.fs.nr_samples = c.samples;
@@ -777,9 +775,7 @@ TEST_F(M5DepthExport, G18GSingleSampleWriteSamplesAndDepth)
          EXPECT_EQ(tile_stores, 1u);
 
          agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = AGX_CHIP_G18G;
-         key.dev.emit_agx3d = true;
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
          key.secondary = true;
          key.no_preamble = true;
          key.fs.nr_samples = 1;

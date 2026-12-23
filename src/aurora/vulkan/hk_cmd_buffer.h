@@ -2977,6 +2977,10 @@ struct hk_cs {
     * indirect VDM build launch; materialized before any non-indirect-VDM
     * dispatch on pre_gfx or at stream close. */
    bool pending_indirect_vdm_flush;
+   /* Render stream: a draw runs programs from hk_cmd_buffer::state.
+    * indirect_ioto_block. Pre-graphics stream: it waits for the renders whose
+    * programs its builders overwrite there. */
+   bool uses_indirect_ioto_block;
    /* AGX3 CDM: set alongside pending_xfer_visibility_flush when a transfer
     * barrier carried TRANSFER/ALL_COMMANDS/MEMORY_RW accesses (keeping the
     * weak 0x60000160 ordering barrier without overlap). Only coherent
@@ -5506,9 +5510,24 @@ struct hk_cmd_buffer {
        * decompression so the earlier pass's compressed EOT completes first. */
       bool m5_g17p_storage_merged;
 
-      /* Cumulative GPU-built indirect Ioto bytes reserved in this recording,
-       * bounding LOW_VA pressure across repeated indirect-count commands. */
+      /* GPU-built indirect Ioto programs of this recording that have memory of
+       * their own. */
       size_t indirect_vdm_ioto_bytes;
+
+      /* Memory shared by the programs beyond those. The BO is in
+       * hk_cmd_buffer::large_bos. */
+      struct hk_ioto_block indirect_ioto_block;
+
+      /* Why the GPU did not build the last multi-draw it was asked to, and the
+       * multi-draws the CPU expanded; stride and reason are the largest's. */
+      const char *indirect_gpu_refusal;
+      struct {
+         uint64_t records;
+         uint32_t calls;
+         uint32_t max_records;
+         uint32_t stride;
+         const char *reason;
+      } indirect_cpu;
 
       /* Per recording; reported at submission so reused command buffers are
        * counted each time. Reasons overlap, total counts physical splits. */
@@ -5681,6 +5700,13 @@ struct hk_cmd_buffer {
    /* struct hk_oq_end for every query this command buffer ends whose pool
     * tracks submissions (hk_query_pool::oq_submit). */
    struct util_dynarray oq_ends;
+
+   /* struct hk_event_cmd for the events it sets and resets (hk_event.c). */
+   struct util_dynarray event_cmds;
+
+   /* How often the GPU waits in it for an event that the host may set after the
+    * submission. */
+   uint32_t host_waits;
 
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
     * spec-strict host-side elision when a submission holds only pure timestamp
@@ -6097,6 +6123,10 @@ enum hk_lazy_twin_site_kind {
    HK_LAZY_TWIN_SITE_FS2CS,
    HK_LAZY_TWIN_SITE_AGX3_VDM_VS,
    HK_LAZY_TWIN_SITE_AGX2_VDM_VS,
+   /* The mesh program and, on M5, the task (object) program of a native mesh
+    * state record. The two are patched apart. */
+   HK_LAZY_TWIN_SITE_AGX3_VDM_MESH,
+   HK_LAZY_TWIN_SITE_AGX3_VDM_TASK,
    HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
    HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
    HK_LAZY_TWIN_SITE_LEGACY_PPP_FS,
@@ -6151,12 +6181,16 @@ struct hk_lazy_twin_site {
          bool split_local;
          bool in_threads;
          bool g15_hal200_launch;
+         /* The variant launched: not 0 for some kernels of a mesh or task
+          * shader, which run ahead of the render with the graphics root. */
+         uint8_t variant;
       } comp;
       struct {
+         /* gfx->mesh.launch of the record. */
+         uint32_t launch;
+      } mesh;
+      struct {
          struct hk_fast_link_key_vs link_key;
-         bool use_only_linked;
-         uint32_t uvs_flat;
-         uint32_t uvs_linear;
          uint64_t draw_params;
          uint64_t draw_id_ptr;
          const void *vb_base_cpu;
@@ -6234,6 +6268,8 @@ struct hk_lazy_twin_staged_patch {
    bool m5_vertex_tps;
    uint32_t m5_render_primary_B;
    uint32_t m5_render_secondary_B;
+   bool has_m5_mesh_program;
+   struct drm_asahi_render_program_v2 m5_mesh_program;
    bool has_g18_compute_res;
    struct drm_asahi_g18_compute_resources g18_compute_res;
    bool has_g18_render_res;
@@ -6329,6 +6365,15 @@ void hk_m5_note_render_stage_resource(const struct hk_device *dev,
                                       struct hk_cs *cs, bool fragment,
                                       uint32_t primary_B,
                                       uint32_t secondary_B);
+void hk_m5_note_render_program(const struct hk_device *dev, struct hk_cs *cs,
+                               const struct drm_asahi_render_program_v2 *prog);
+void hk_cmd_note_mesh_lazy_twin_sites(struct hk_cmd_buffer *cmd,
+                                      struct hk_cs *cs, void *record,
+                                      bool task);
+void hk_cmd_note_mesh_kernel_lazy_twin_site(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, const struct hk_shader *s,
+   void *record, struct agx_grid grid, struct agx_workgroup local_size,
+   uint64_t texture_pointers, const struct agx3_ioto_uniform_range *rq_range);
 void hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                    enum hk_lazy_twin_site_kind kind,
                                    void *record,
@@ -6343,10 +6388,12 @@ uint32_t hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
                                      uint64_t buffer, uint32_t stride,
                                      uint32_t start, uint32_t draw_count,
                                      struct hk_robust_index_batch *batch);
-bool hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
-                               uint64_t count_addr, uint32_t max_draw_count,
-                               uint32_t stride, bool indexed,
-                               bool require_coalesce);
+/* Build an indirect multi-draw on the GPU. Returns how many of its first
+ * max_draw_count records are done: zero if the GPU cannot build this draw. */
+uint32_t hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
+                                   uint64_t count_addr, uint32_t max_draw_count,
+                                   uint32_t stride, bool indexed,
+                                   bool require_coalesce);
 size_t hk_agx2_vs_usc_max_size(const struct hk_shader *s);
 size_t hk_agx2_pack_vs_usc_into(uint8_t *dst, size_t dst_size,
                                 const struct hk_shader *s,
@@ -8505,7 +8552,7 @@ hk_fs2cs_cs_coalesceable(const struct hk_cs *cs)
       return false;
 
    const uint16_t allowed_kinds =
-      HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE;
+      HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT;
 
    return (cs->sync.kind & (HK_SYNC_GFX | HK_SYNC_COMPUTE)) &&
           !(cs->sync.kind & ~allowed_kinds) &&

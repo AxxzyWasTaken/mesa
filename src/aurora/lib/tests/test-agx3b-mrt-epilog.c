@@ -457,8 +457,6 @@ test_agx3_spilled_mrt_16bit_epilog(void)
    };
    static const struct {
       enum agx_chip chip;
-      enum agx_isa_encoding encoding;
-      bool emit_agx3d;
       bool native_spills;
       unsigned native_spill_generation;
       unsigned emrt_heap_base;
@@ -466,13 +464,13 @@ test_agx3_spilled_mrt_16bit_epilog(void)
    } configs[] = {
       /* Gen9 native_spills=true (pins the path whose widening was moved out
        * of lower_native_emrt_uniforms() into agx_nir_lower_texture). */
-      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false, true, 0, 8, "G17P-native"},
+      {AGX_CHIP_G17P, true, 0, 8, "G17P-native"},
       /* M5 Gallium one-pass MRT (rt0_resident=true, native_spills=false). */
-      {AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C, false, false, 0, 0, "G17G-rt0"},
-      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, false, false, 0, 0, "G17S-rt0"},
-      {AGX_CHIP_G17C, AGX_ISA_ENCODING_AGX3C, false, false, 0, 0, "G17C-rt0"},
+      {AGX_CHIP_G17G, false, 0, 0, "G17G-rt0"},
+      {AGX_CHIP_G17S, false, 0, 0, "G17S-rt0"},
+      {AGX_CHIP_G17C, false, 0, 0, "G17C-rt0"},
       /* G18G native_spills=true (Gen10 descriptors, AGX3D encoding). */
-      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true, true, 10, 0, "G18G-native"},
+      {AGX_CHIP_G18G, true, 10, 0, "G18G-native"},
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(configs); ++c) {
@@ -534,11 +532,9 @@ test_agx3_spilled_mrt_16bit_epilog(void)
 
          agx_preprocess_nir(b.shader);
          struct agx_shader_key backend = {
-            .dev.encoding = configs[c].encoding,
-            .dev.emit_agx3d = configs[c].emit_agx3d,
-            .dev.chip = configs[c].chip,
             .secondary = true,
          };
+         agx_device_key_set_target(&backend.dev, configs[c].chip);
          struct agx_shader_part part = {0};
          bool compiled =
             agx_compile_shader_nir(b.shader, &backend, &part) && part.binary;
@@ -736,12 +732,10 @@ test_g18g_rgb565_msaa_epilogs(void)
       agx_preprocess_nir(b.shader);
 
       struct agx_shader_key backend = {
-         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
-         .dev.emit_agx3d = true,
-         .dev.chip = AGX_CHIP_G18G,
          .secondary = true,
          .fs.nr_samples = cases[i].samples,
       };
+      agx_device_key_set_target(&backend.dev, AGX_CHIP_G18G);
       struct agx_shader_part part = {0};
       bool compiled =
          agx_compile_shader_nir(b.shader, &backend, &part) && part.binary;
@@ -997,12 +991,10 @@ test_g18g_msaa_native_spills(void)
       agx_preprocess_nir(b.shader);
 
       struct agx_shader_key backend = {
-         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
-         .dev.emit_agx3d = true,
-         .dev.chip = AGX_CHIP_G18G,
          .fs.nr_samples = samples,
          .secondary = true,
       };
+      agx_device_key_set_target(&backend.dev, AGX_CHIP_G18G);
       BITSET_SET(backend.g17p_tile_partitions, 0);
       BITSET_SET(backend.g17p_tile_partitions, 16);
       BITSET_SET(backend.g17p_tile_partitions, 32);

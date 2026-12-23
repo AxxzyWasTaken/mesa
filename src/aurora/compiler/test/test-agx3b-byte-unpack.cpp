@@ -33,22 +33,18 @@ enum use {
 };
 
 struct target {
-   agx_isa_encoding encoding;
    agx_chip chip;
-   bool emit_agx3d;
    const char *name;
 };
 
 static const target agx3b_targets[] = {
-   {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G, false, "G15G"},
-   {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, "G16G"},
-   {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, "G17P"},
+   {AGX_CHIP_G15G, "G15G"},
+   {AGX_CHIP_G16G, "G16G"},
+   {AGX_CHIP_G17P, "G17P"},
 };
 
-static const target agx3c = {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false,
-                             "G17C"};
-static const target g18 = {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true,
-                           "G18G"};
+static const target agx3c = {AGX_CHIP_G17C, "G17C"};
+static const target g18 = {AGX_CHIP_G18G, "G18G"};
 
 static void
 set_align(nir_intrinsic_instr *intr, unsigned align_mul)
@@ -119,9 +115,7 @@ compile_bytes(const target &t, enum mem mem, enum use use, unsigned nr,
    }
 
    agx_shader_key key = {};
-   key.dev.encoding = t.encoding;
-   key.dev.chip = t.chip;
-   key.dev.emit_agx3d = t.emit_agx3d;
+   agx_device_key_set_target(&key.dev, t.chip);
    key.no_preamble = true;
    key.reserved_preamble = 16;
    agx_preprocess_nir(b.shader);

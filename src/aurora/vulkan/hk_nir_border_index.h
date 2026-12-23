@@ -58,8 +58,12 @@ hk_nir_border_dyn_offset(nir_scalar value, bool require_const, nir_scalar *dyn,
    return true;
 }
 
+/* The ways to write the address that value was loaded from as a base, an
+ * optional dynamic offset and a constant. The constant wraps, as the address
+ * does: hk_nir_lower_g17p_sampler_bias_post_desc() goes back from the address of
+ * a later field. */
 static inline unsigned
-hk_nir_border_address(nir_scalar value, struct hk_nir_border_addr out[2])
+hk_nir_border_address(nir_scalar value, struct hk_nir_border_addr out[3])
 {
    value = nir_scalar_chase_movs(value);
    uint64_t comp_offset = 0;
@@ -94,30 +98,36 @@ hk_nir_border_address(nir_scalar value, struct hk_nir_border_addr out[2])
    comp_offset += (uint64_t)value.comp * (expected_bits / 8);
 
    nir_scalar addr = nir_scalar_chase_movs(nir_get_scalar(load->src[0].ssa, 0));
-   if (addr.def->bit_size != 64 || !nir_scalar_is_alu(addr) ||
-       nir_scalar_alu_op(addr) != nir_op_iadd)
+   if (addr.def->bit_size != 64)
       return 0;
-   for (unsigned i = 0; i < 2; ++i) {
-      nir_scalar constant = nir_scalar_chase_movs(nir_scalar_chase_alu_src(addr, i));
-      if (nir_scalar_is_const(constant)) {
-         uint64_t c = nir_scalar_as_uint(constant);
-         if (c > UINT64_MAX - comp_offset)
-            return 0;
-         out[0].offset = c + comp_offset;
-         out[0].base = nir_scalar_chase_movs(nir_scalar_chase_alu_src(addr, i ^ 1));
-         out[0].has_dyn = false;
-         return 1;
+   uint64_t offset = comp_offset;
+   bool sum;
+   while ((sum = nir_scalar_is_alu(addr) &&
+                 nir_scalar_alu_op(addr) == nir_op_iadd)) {
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(addr, 0));
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(addr, 1));
+      if (nir_scalar_is_const(b)) {
+         offset += nir_scalar_as_uint(b);
+         addr = a;
+      } else if (nir_scalar_is_const(a)) {
+         offset += nir_scalar_as_uint(a);
+         addr = b;
+      } else {
+         break;
       }
    }
+
    unsigned count = 0;
-   for (int pass = 0; pass < 2 && count == 0; ++pass) {
+   out[count++] = (struct hk_nir_border_addr){.base = addr, .offset = offset};
+   if (!sum)
+      return count;
+   for (int pass = 0; pass < 2 && count == 1; ++pass) {
       for (unsigned i = 0; i < 2; ++i) {
          nir_scalar term = nir_scalar_chase_alu_src(addr, i);
          uint64_t dyn_off = 0;
          if (hk_nir_border_dyn_offset(term, pass == 0, &out[count].dyn,
-                                      &dyn_off) &&
-             dyn_off <= UINT64_MAX - comp_offset) {
-            out[count].offset = dyn_off + comp_offset;
+                                      &dyn_off)) {
+            out[count].offset = dyn_off + offset;
             out[count].base =
                nir_scalar_chase_movs(nir_scalar_chase_alu_src(addr, i ^ 1));
             out[count].has_dyn = true;
@@ -132,7 +142,7 @@ static inline bool
 hk_nir_border_indices_same_descriptor(nir_scalar original, nir_scalar unbiased,
                                       uint64_t delta)
 {
-   struct hk_nir_border_addr orig[2], unb[2];
+   struct hk_nir_border_addr orig[3], unb[3];
    unsigned orig_n = hk_nir_border_address(original, orig);
    unsigned unb_n = hk_nir_border_address(unbiased, unb);
    for (unsigned i = 0; i < orig_n; ++i) {
@@ -140,7 +150,6 @@ hk_nir_border_indices_same_descriptor(nir_scalar original, nir_scalar unbiased,
          if (nir_scalar_equal(orig[i].base, unb[j].base) &&
              orig[i].has_dyn == unb[j].has_dyn &&
              (!orig[i].has_dyn || nir_scalar_equal(orig[i].dyn, unb[j].dyn)) &&
-             orig[i].offset >= unb[j].offset &&
              orig[i].offset - unb[j].offset == delta)
             return true;
       }

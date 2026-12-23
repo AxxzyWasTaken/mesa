@@ -2,10 +2,10 @@
  * Check of the 16x16 cooperative matrix operand layouts, and of the 16x16
  * GEMM's transpose_b register layout they rely on.
  *
- * Runs one 16x16x16 f16 cooperative matrix product (probe.comp) in six
+ * Runs one 16x16x16 f16 cooperative matrix product (probe.comp) in seven
  * shader variants (B row- or column-major, from the storage buffer or from
- * shared memory; A and B both from padded shared memory; A column-major) on
- * three inputs, and prints the result:
+ * shared memory; A and B both from padded shared memory; A column-major; A
+ * also stored) on three inputs, and prints the result:
  *
  *   ident_x_index  A = I, B[k][n] = 16 k + n: D is the B the GEMM used
  *   index_x_ident  A[m][k] = 16 m + k, B = I: D is the A the GEMM used
@@ -261,10 +261,10 @@ main(void)
    vkGetDeviceQueue(dev, 0, 0, &queue);
 
    struct buf ba = make_buf(N * N * 2), bb = make_buf(N * N * 2),
-              bd = make_buf(N * N * 4);
+              bd = make_buf(N * N * 4), bs = make_buf(N * N * 2);
 
-   VkDescriptorSetLayoutBinding bind[3];
-   for (int i = 0; i < 3; ++i)
+   VkDescriptorSetLayoutBinding bind[4];
+   for (int i = 0; i < 4; ++i)
       bind[i] = (VkDescriptorSetLayoutBinding){
          .binding = i,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -273,7 +273,7 @@ main(void)
       };
    VkDescriptorSetLayoutCreateInfo dslci = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .bindingCount = 3,
+      .bindingCount = 4,
       .pBindings = bind,
    };
    VkDescriptorSetLayout dsl;
@@ -285,7 +285,7 @@ main(void)
    };
    VkPipelineLayout pl;
    CHECK(vkCreatePipelineLayout(dev, &plci, NULL, &pl));
-   VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
+   VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
    VkDescriptorPoolCreateInfo dpci = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .maxSets = 1,
@@ -302,13 +302,14 @@ main(void)
    };
    VkDescriptorSet set;
    CHECK(vkAllocateDescriptorSets(dev, &dsai, &set));
-   VkDescriptorBufferInfo dbi[3] = {
+   VkDescriptorBufferInfo dbi[4] = {
       {ba.buffer, 0, VK_WHOLE_SIZE},
       {bb.buffer, 0, VK_WHOLE_SIZE},
       {bd.buffer, 0, VK_WHOLE_SIZE},
+      {bs.buffer, 0, VK_WHOLE_SIZE},
    };
-   VkWriteDescriptorSet w[3];
-   for (int i = 0; i < 3; ++i)
+   VkWriteDescriptorSet w[4];
+   for (int i = 0; i < 4; ++i)
       w[i] = (VkWriteDescriptorSet){
          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
          .dstSet = set,
@@ -317,7 +318,7 @@ main(void)
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
          .pBufferInfo = &dbi[i],
       };
-   vkUpdateDescriptorSets(dev, 3, w, 0, NULL);
+   vkUpdateDescriptorSets(dev, 4, w, 0, NULL);
 
    VkCommandPoolCreateInfo cpci = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -355,7 +356,7 @@ main(void)
       {"random", ra, rb},
    };
 
-   int failures = 0;
+   int failures = 0, stored_failures = 0;
    for (unsigned v = 0; v < PROBE_VARIANT_COUNT; ++v) {
       const struct probe_variant *pv = &probe_variants[v];
       VkShaderModuleCreateInfo smci = {
@@ -387,6 +388,7 @@ main(void)
             hb[i] = f32_to_f16(at(cases[c].b, pv->b_col_major, i / N, i % N));
          }
          memset(bd.map, 0xff, N * N * 4);
+         memset(bs.map, 0xff, N * N * 2);
 
          CHECK(vkResetCommandBuffer(cmd, 0));
          VkCommandBufferBeginInfo cbbi = {
@@ -440,12 +442,19 @@ main(void)
             printf("\nRESULT %s %s\n", tag, match);
             failures += strcmp(match, "A*B") != 0;
          }
+         if (pv->a_stored) {
+            /* Stored in the order it was loaded, so the bytes are the same */
+            const bool same = !memcmp(bs.map, ba.map, N * N * 2);
+            printf("RESULT %s stored-a %s\n", tag, same ? "same" : "different");
+            stored_failures += !same;
+         }
       }
       vkDestroyPipeline(dev, pipe, NULL);
       vkDestroyShaderModule(dev, sm, NULL);
    }
    printf("SUMMARY random cases not equal to A*B: %d of %u\n", failures,
           (unsigned)PROBE_VARIANT_COUNT);
+   printf("SUMMARY stored A not equal to the input: %d\n", stored_failures);
    vkDeviceWaitIdle(dev);
    return 0;
 }

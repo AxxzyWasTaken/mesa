@@ -4504,6 +4504,24 @@ hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx)
    hk_sync_stream_wait(pre_gfx, dep);
 }
 
+void
+hk_sync_pre_gfx_overwrites_programs(struct hk_cmd_buffer *cmd,
+                                    struct hk_cs *pre_gfx)
+{
+   /* No recorded requirement names these renders: the memory is the driver's.
+    * Waiting for the latest one covers those before it. */
+   const struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {
+      [HK_SYNC_VDM] = {.cut = latest_before(cmd, HK_SYNC_VDM, pre_gfx)},
+   };
+   hk_sync_stream_wait(pre_gfx, dep);
+
+   if (cmd->current_cs.gfx) {
+      hk_sync_restore_usc_inval(cmd, cmd->current_cs.gfx);
+      usc_inval_update_coverage(cmd->current_cs.gfx);
+   }
+   cmd->sync.usc_inval_vdm = NULL;
+}
+
 static void
 sync_vertex_gate(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint16_t mask,
                  bool *flag, uint32_t *epoch)
@@ -4638,7 +4656,8 @@ stream_kind(struct hk_cmd_buffer *cmd, struct hk_cs **slot, bool compute)
    if (!compute || slot == &cmd->current_cs.pre_gfx ||
        slot == &cmd->current_cs.post_gfx)
       return HK_SYNC_GFX;
-   return HK_SYNC_COMPUTE;
+   return cmd->sync.indirect ? HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT
+                             : HK_SYNC_COMPUTE;
 }
 
 static void
@@ -5492,7 +5511,8 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
 
    if (dev && hk_fs2cs_supported_chip(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX) &&
        (!(kinds & (HK_SYNC_GFX | HK_SYNC_COMPUTE)) ||
-        (kinds & ~(HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE)) ||
+        (kinds & ~(HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE |
+                   HK_SYNC_GFX_INDIRECT)) ||
         cmd->state.as_build_recording)) {
       hk_cmd_buffer_end_compute(cmd);
       return;

@@ -88,6 +88,33 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # An event a render precedes is set for the host once its data is in memory.
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17s-kernel']
+    test(
+      'hk-' + chip + '-event-final',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_event_final_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+  test(
+    'hk-g17p-queues-event-final',
+    prog_python,
+    args : [
+      files('../gallium/drivers/aurora/tests/run-shim.py'),
+      libasahi_noop_drm_shim, hk_event_final_device_test,
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g17p', 'ASAHI_SHIM_INDEPENDENT_QUEUES=1',
+      'MESA_SHADER_CACHE_DISABLE=true',
+    ],
+    suite : ['asahi'],
+  )
+
   # The flush before a query's availability and an event, which the host polls
   # while the submission runs, has memory scope where the chip has it.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
@@ -270,6 +297,25 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         libasahi_noop_drm_shim, hk_descriptor_chain_device_test,
       ],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A dependency on ALL_GRAPHICS orders indirect and predicated dispatches: they
+  # read their parameters in stages it includes. It orders no other dispatch.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d']
+    test(
+      'hk-' + chip + '-indirect-barrier',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_indirect_barrier_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
       suite : ['asahi'],
     )
   endforeach
@@ -519,6 +565,27 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Draws of task and mesh shaders with update-after-bind descriptors, one of
+  # which turns out to need an emulation once they are recorded.
+  foreach chip : ['g16g-mesh', 'g17p', 'g17s-task']
+    test(
+      'hk-' + chip + '-late-desc-lazy-mesh-twins',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_late_desc_lazy_mesh_twins_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+      timeout : 240,
+    )
+  endforeach
+
   # A Wayland surface is supported exactly when it has a format to list: the
   # compositor setups of KWin compositing in software, on the M3 Pro identity
   # where vkcube crashed on one.
@@ -722,6 +789,27 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       suite : ['asahi'],
     )
   endforeach
+
+  # Multi-draws with more records than the USC window has room for programs, as
+  # GravityMark records them: nothing may be left for the CPU to expand.
+  test(
+    'hk-g16g-indirect-many',
+    prog_python,
+    args : [
+      files('../gallium/drivers/aurora/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      g17p_vulkan_indirect_multi,
+      '--shim',
+      '--many',
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g16g-usc-inval',
+      'ASAHI_MESA_DEBUG=verify',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_aurora],
+    suite : ['asahi'],
+  )
 
   # Direct multi-draws write their Index Lists on the CPU, so the static stream
   # checks of HAL200 and M5 see every one of them.

@@ -1456,9 +1456,10 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       dyn->generation++;
 
       /* By then the PPP updates have also appended a scissor and a depth-bias
-       * record and selected them. */
+       * record, selected them and noted where they are selected. */
       const size_t saved_scissor = f.cs.scissor.size;
       const size_t saved_dbias = f.cs.depth_bias.size;
+      const size_t saved_dbs_sites = f.cs.dbias_scissor_sites.size;
       const uint32_t saved_bt_scissor = f.cs.g17p_bind_tail.scissor_size;
       const uint32_t saved_bt_dbias = f.cs.g17p_bind_tail.depth_bias_size;
       const uint32_t saved_ds_offset = f.cs.g17p_draw_state.offset;
@@ -1470,6 +1471,7 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       CHECK(f.cs.current == vdm_rb);
       CHECK(f.cs.scissor.size == saved_scissor);
       CHECK(f.cs.depth_bias.size == saved_dbias);
+      CHECK(f.cs.dbias_scissor_sites.size == saved_dbs_sites);
       CHECK(f.cs.g17p_bind_tail.scissor_size == saved_bt_scissor);
       CHECK(f.cs.g17p_bind_tail.depth_bias_size == saved_bt_dbias);
       CHECK(f.cs.g17p_draw_state.offset == saved_ds_offset);

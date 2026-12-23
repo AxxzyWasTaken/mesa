@@ -33402,6 +33402,9 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       bool reduced = false;
       if (agx3_compute_opt && nir->info.shared_size)
          NIR_PASS(reduced, nir, agx_nir_opt_shared_tree_reduce);
+      /* Emits integer subgroup reductions only, native to every ISA. */
+      if (nir->info.shared_size)
+         NIR_PASS(reduced, nir, agx_nir_opt_shared_flat_reduce);
       bool sunk = false;
       NIR_PASS(sunk, nir, agx_nir_opt_sink_single_lane_select);
       if (reduced || sunk) {

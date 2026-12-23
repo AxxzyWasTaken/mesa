@@ -451,6 +451,16 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
    return prsc;
 }
 
+/* rsrc->layout describes the private linear copy, not the imported buffer. */
+static uint32_t
+agx_video_interchange_stride_B(const struct agx_resource *rsrc)
+{
+   assert(rsrc->interchange.enabled);
+
+   return rsrc->interchange.pitch_B ? rsrc->interchange.pitch_B
+                                    : ail_get_linear_stride_B(&rsrc->layout, 0);
+}
+
 static bool
 agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
                         struct pipe_resource *pt, struct winsys_handle *handle,
@@ -477,7 +487,19 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
    if (rsrc->interchange.enabled) {
       struct agx_bo *src_bo = rsrc->interchange.src_bo;
 
-      if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
+      if (handle->type == WINSYS_HANDLE_TYPE_KMS && dev->ro) {
+         /* src_bo->handle is only valid on the render node. */
+         if (!rsrc->scanout) {
+            rsrc->scanout =
+               renderonly_scanout_for_resource(&rsrc->base.b, dev->ro, NULL);
+         }
+
+         /* The planes of a frame share one scanout, so its stride may be that
+          * of another plane. It is replaced below.
+          */
+         if (!renderonly_get_handle(rsrc->scanout, handle))
+            return false;
+      } else if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
          if (!agx_bo_make_shared(dev, src_bo))
             return false;
          handle->handle = src_bo->handle;
@@ -490,9 +512,7 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
          return false;
       }
 
-      handle->stride = rsrc->interchange.pitch_B
-                          ? rsrc->interchange.pitch_B
-                          : ail_get_linear_stride_B(&rsrc->layout, 0);
+      handle->stride = agx_video_interchange_stride_B(rsrc);
       handle->size =
          rsrc->interchange.data_size_B + rsrc->interchange.meta_size_B;
       handle->offset = rsrc->interchange.src_offset_B;
@@ -576,10 +596,13 @@ agx_resource_get_param(struct pipe_screen *pscreen, struct pipe_context *pctx,
 
    switch (param) {
    case PIPE_RESOURCE_PARAM_STRIDE:
-      *value = ail_get_wsi_stride_B(&rsrc->layout, level);
+      *value = rsrc->interchange.enabled
+                  ? agx_video_interchange_stride_B(rsrc)
+                  : ail_get_wsi_stride_B(&rsrc->layout, level);
       return true;
    case PIPE_RESOURCE_PARAM_OFFSET:
-      *value = rsrc->layout.level_offsets_B[level];
+      *value = rsrc->interchange.enabled ? rsrc->interchange.src_offset_B
+                                         : rsrc->layout.level_offsets_B[level];
       return true;
    case PIPE_RESOURCE_PARAM_MODIFIER:
       *value = rsrc->modifier;
@@ -742,10 +765,7 @@ agx_g17p_private_compression_allowed(const struct agx_device *dev,
          return false;
 
       if (single_sample)
-         return templ->last_level == 0 ||
-                (templ->last_level < 16 &&
-                 (extended ||
-                  agx_g17p_compressed_mip_chain_allowed(dev, templ)));
+         return templ->last_level == 0 || (extended && templ->last_level < 16);
 
       return extended && color_le8b && templ->last_level == 0 &&
              (templ->nr_samples == 2 || templ->nr_samples == 4);

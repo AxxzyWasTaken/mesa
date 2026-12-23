@@ -297,9 +297,7 @@ TEST(GlobalAtomic64, FragmentHelperGuardAndCompile)
       agx_nir_lower_sample_mask(b.shader);
 
       struct agx_shader_key key = {};
-      key.dev.chip = t.chip;
-      key.dev.encoding = t.encoding;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, t.chip);
       key.dev.needs_g13x_coherency = U_TRISTATE_NO;
       key.reserved_preamble = 16;
       key.no_preamble = true;
@@ -346,9 +344,7 @@ TEST(GlobalAtomic64, CompileToBinaryAcrossAllArchitectures)
                                     nir_metadata_control_flow, nullptr);
 
          struct agx_shader_key key = {};
-         key.dev.chip = t.chip;
-         key.dev.encoding = t.encoding;
-         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_device_key_set_target(&key.dev, t.chip);
          key.dev.needs_g13x_coherency = U_TRISTATE_NO;
          key.reserved_preamble = 16;
          key.no_preamble = true;
@@ -494,9 +490,7 @@ TEST(GlobalAtomic64, UnusedMinMaxEarlyOutAndCompile)
          agx_nir_lower_sample_mask(b.shader);
 
          struct agx_shader_key key = {};
-         key.dev.chip = t.chip;
-         key.dev.encoding = t.encoding;
-         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_device_key_set_target(&key.dev, t.chip);
          key.dev.needs_g13x_coherency = U_TRISTATE_NO;
          key.reserved_preamble = 16;
          key.no_preamble = true;
@@ -615,9 +609,7 @@ TEST(GlobalAtomic64, NativeAgx3MinMaxEndToEnd)
 
          preprocess_for_target(b.shader, t);
          struct agx_shader_key key = {};
-         key.dev.chip = t.chip;
-         key.dev.encoding = t.encoding;
-         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_device_key_set_target(&key.dev, t.chip);
          key.dev.needs_g13x_coherency = U_TRISTATE_NO;
          key.reserved_preamble = 16;
          key.no_preamble = true;
@@ -651,9 +643,7 @@ TEST(GlobalAtomic64, NativeAgx3MinMaxEndToEnd)
          agx_nir_lower_sample_mask(b.shader);
 
          struct agx_shader_key key = {};
-         key.dev.chip = t.chip;
-         key.dev.encoding = t.encoding;
-         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_device_key_set_target(&key.dev, t.chip);
          key.dev.needs_g13x_coherency = U_TRISTATE_NO;
          key.reserved_preamble = 16;
          key.no_preamble = true;

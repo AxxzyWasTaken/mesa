@@ -396,7 +396,6 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_active_subgroup_count_agx:
    case nir_intrinsic_load_depth_never_agx:
    case nir_intrinsic_load_is_first_fan_agx:
-   case nir_intrinsic_load_is_point_agx:
    case nir_intrinsic_load_root_agx:
    case nir_intrinsic_load_descriptor_set_agx:
    case nir_intrinsic_load_uvs_index_agx:

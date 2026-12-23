@@ -2338,9 +2338,7 @@ TEST(NativeForms, GetCoverage1xNotCSEAcrossSampleMask)
 {
    void *mem = ralloc_context(NULL);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.fs.nr_samples = 1;
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
@@ -5648,9 +5646,7 @@ TEST(NativeForms, G18GImageFenceWaitsWriteSlotInBarrier)
    for (enum agx3_barrier_scope scope : scopes) {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
@@ -8738,29 +8734,18 @@ TEST(NativeForms, M5OrSelectTracksVectorConversionComponent)
 
 TEST(NativeForms, AGX3HalfImmediateMultiplyReachesPacker)
 {
-   const struct {
-      enum agx_isa_encoding encoding;
-      enum agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-   };
-   for (const auto &target : targets) {
+   for (enum agx_chip chip :
+        {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+         AGX_CHIP_G18G}) {
       for (unsigned multiplier : {6u, 7u, 9u, 11u, 17u, 255u}) {
          for (bool constant_first : {false, true}) {
-            SCOPED_TRACE(target.chip);
+            SCOPED_TRACE(chip);
             SCOPED_TRACE(multiplier);
             SCOPED_TRACE(constant_first);
             void *mem = ralloc_context(NULL);
             agx_builder *b = agx_test_builder(mem);
             agx_shader_key key = {};
-            key.dev.encoding = target.encoding;
-            key.dev.chip = target.chip;
-            key.dev.emit_agx3d = target.emit_agx3d;
+            agx_device_key_set_target(&key.dev, chip);
             b->shader->key = &key;
             b->shader->stage = MESA_SHADER_COMPUTE;
             b->shader->max_reg = 15;
@@ -9624,7 +9609,8 @@ TEST(NativeForms, Agx3bFfmaKeepsUnmodifiedHalfGprNative)
       agx_builder *b = agx_test_builder(mem);
       struct agx_shader_key key = {};
       key.dev.encoding = c.enc;
-      key.dev.emit_agx3d = c.emit_agx3d;
+      if (c.emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
       b->shader->stage = c.stage;
 
@@ -10016,9 +10002,7 @@ TEST(NativeForms, Agx3bPreservesNativeI32ToF16AndMixedFadd)
     * 16-bit-int converts lowered. */
    struct ConvCase {
       const char *name;
-      enum agx_isa_encoding enc;
       enum agx_chip chip;
-      bool emit_agx3d;
       enum agx_convert mode;
       enum agx_size src_size;
       bool is_uniform;
@@ -10026,27 +10010,25 @@ TEST(NativeForms, Agx3bPreservesNativeI32ToF16AndMixedFadd)
       bool expect_native;
    };
    const ConvCase conv_cases[] = {
-      {"agx3b_u32_to_f16", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false,
-       AGX_CONVERT_U32_TO_F, AGX_SIZE_32, false, false, true},
-      {"agx3b_s32_to_f16", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false,
-       AGX_CONVERT_S32_TO_F, AGX_SIZE_32, false, false, true},
-      {"agx3c_u32_to_f16_lowers", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false,
-       AGX_CONVERT_U32_TO_F, AGX_SIZE_32, false, false, false},
-      {"agx3b_u32_neg_lowers", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P,
-       false, AGX_CONVERT_U32_TO_F, AGX_SIZE_32, false, true, false},
-      {"agx3b_u32_uniform_lowers", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false,
-       AGX_CONVERT_U32_TO_F, AGX_SIZE_32, true, false, false},
-      {"agx3b_u16_to_f16_lowers", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false,
-       AGX_CONVERT_U16_TO_F, AGX_SIZE_16, false, false, false},
+      {"agx3b_u32_to_f16", AGX_CHIP_G17P, AGX_CONVERT_U32_TO_F, AGX_SIZE_32,
+       false, false, true},
+      {"agx3b_s32_to_f16", AGX_CHIP_G17P, AGX_CONVERT_S32_TO_F, AGX_SIZE_32,
+       false, false, true},
+      {"agx3c_u32_to_f16_lowers", AGX_CHIP_G17G, AGX_CONVERT_U32_TO_F,
+       AGX_SIZE_32, false, false, false},
+      {"agx3b_u32_neg_lowers", AGX_CHIP_G17P, AGX_CONVERT_U32_TO_F, AGX_SIZE_32,
+       false, true, false},
+      {"agx3b_u32_uniform_lowers", AGX_CHIP_G17P, AGX_CONVERT_U32_TO_F,
+       AGX_SIZE_32, true, false, false},
+      {"agx3b_u16_to_f16_lowers", AGX_CHIP_G17P, AGX_CONVERT_U16_TO_F,
+       AGX_SIZE_16, false, false, false},
    };
 
    for (const ConvCase &c : conv_cases) {
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       struct agx_shader_key key = {};
-      key.dev.encoding = c.enc;
-      key.dev.chip = c.chip;
-      key.dev.emit_agx3d = c.emit_agx3d;
+      agx_device_key_set_target(&key.dev, c.chip);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
 
@@ -10070,39 +10052,27 @@ TEST(NativeForms, Agx3bPreservesNativeI32ToF16AndMixedFadd)
     * uniform operands. */
    struct FaddCase {
       const char *name;
-      enum agx_isa_encoding enc;
       enum agx_chip chip;
-      bool emit_agx3d;
       bool half_first;
       bool uniform_f32;
       bool expect_native;
    };
    const FaddCase fadd_cases[] = {
-      {"agx3b_f32_f16", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, false,
-       false, true},
-      {"agx3b_f16_f32", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true,
-       false, true},
-      {"agx3c_f32_f16", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false,
-       false, false, true},
-      {"agx3c_f16_f32", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false,
-       true, false, true},
-      {"agx3c_uniform_f32_widens", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false,
-       false, true, false},
-      {"g18g_f32_f16", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, false,
-       false, true},
-      {"g18g_uniform_f32_widens", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true,
-       false, true, false},
-      {"agx3b_uniform_f32_widens", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false,
-       false, true, false},
+      {"agx3b_f32_f16", AGX_CHIP_G17P, false, false, true},
+      {"agx3b_f16_f32", AGX_CHIP_G17P, true, false, true},
+      {"agx3c_f32_f16", AGX_CHIP_G17G, false, false, true},
+      {"agx3c_f16_f32", AGX_CHIP_G17G, true, false, true},
+      {"agx3c_uniform_f32_widens", AGX_CHIP_G17G, false, true, false},
+      {"g18g_f32_f16", AGX_CHIP_G18G, false, false, true},
+      {"g18g_uniform_f32_widens", AGX_CHIP_G18G, false, true, false},
+      {"agx3b_uniform_f32_widens", AGX_CHIP_G17P, false, true, false},
    };
 
    for (const FaddCase &c : fadd_cases) {
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       struct agx_shader_key key = {};
-      key.dev.encoding = c.enc;
-      key.dev.chip = c.chip;
-      key.dev.emit_agx3d = c.emit_agx3d;
+      agx_device_key_set_target(&key.dev, c.chip);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
 
@@ -10555,17 +10525,12 @@ TEST(NativeForms, Agx3MultisampleFetchOffsetCompiles)
 
 TEST(NativeForms, Agx3cSelectKeepsExplicitCompareModifiers)
 {
-   for (enum agx_isa_encoding encoding :
-        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C, AGX_ISA_ENCODING_AGX3D}) {
-      SCOPED_TRACE(encoding);
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.emit_agx3d = encoding == AGX_ISA_ENCODING_AGX3D;
-      key.dev.encoding = key.dev.emit_agx3d ? AGX_ISA_ENCODING_AGX3C : encoding;
-      key.dev.chip = encoding == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G17P :
-                     encoding == AGX_ISA_ENCODING_AGX3D ? AGX_CHIP_G18G :
-                                                         AGX_CHIP_G17S;
+      agx_device_key_set_target(&key.dev, chip);
       b->shader->key = &key;
 
       agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
@@ -10583,8 +10548,7 @@ TEST(NativeForms, Agx3cSelectKeepsExplicitCompareModifiers)
       agx_unit_test(b, cmp->dest[0]);
 
       agx_optimizer_forward(b->shader);
-      const bool skip_fold = encoding == AGX_ISA_ENCODING_AGX3C ||
-                             encoding == AGX_ISA_ENCODING_AGX3D;
+      const bool skip_fold = key.dev.encoding == AGX_ISA_ENCODING_AGX3C;
       EXPECT_EQ(sel->src[1].neg, !skip_fold);
       EXPECT_EQ(sel->src[1].value, skip_fold ? neg_y.value : y.value);
       EXPECT_EQ(cmp->src[1].abs, !skip_fold);
@@ -11182,9 +11146,8 @@ TEST(NativeForms, AGX3CCompilePlacesPreambleStoreBasesLow)
       agx_preprocess_nir_m5(b.shader);
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S;
-      key.dev.emit_agx3d = emit_agx3d;
+      agx_device_key_set_target(&key.dev,
+                                emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S);
       key.reserved_preamble = 8;
       agx_shader_part part = {};
       ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
@@ -11826,9 +11789,8 @@ TEST(NativeForms, M5SignMovesAreIntegerOperations)
          void *mem = ralloc_context(NULL);
          agx_builder *b = agx_test_builder(mem);
          agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = mode == AGX3D ? AGX_CHIP_G18G : AGX_CHIP_G17S;
-         key.dev.emit_agx3d = mode == AGX3D;
+         agx_device_key_set_target(
+            &key.dev, mode == AGX3D ? AGX_CHIP_G18G : AGX_CHIP_G17S);
          b->shader->key = &key;
          b->shader->stage =
             mode == GRAPHICS ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE;
@@ -11902,9 +11864,8 @@ TEST(NativeForms, AGX3CNegatedCompareMirroring)
                void *mem = ralloc_context(NULL);
                agx_builder *b = agx_test_builder(mem);
                agx_shader_key key = {};
-               key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-               key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C;
-               key.dev.emit_agx3d = emit_agx3d;
+               agx_device_key_set_target(
+                  &key.dev, emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C);
                b->shader->key = &key;
                b->shader->stage = MESA_SHADER_COMPUTE;
 
@@ -11941,9 +11902,8 @@ TEST(NativeForms, AGX3CNegatedCompareMirroring)
                   void *mem = ralloc_context(NULL);
                   agx_builder *b = agx_test_builder(mem);
                   agx_shader_key key = {};
-                  key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-                  key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C;
-                  key.dev.emit_agx3d = emit_agx3d;
+                  agx_device_key_set_target(
+                     &key.dev, emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C);
                   b->shader->key = &key;
                   b->shader->stage = MESA_SHADER_COMPUTE;
 
@@ -11980,9 +11940,8 @@ TEST(NativeForms, AGX3CNegatedCompareMirroring)
          void *mem = ralloc_context(NULL);
          agx_builder *b = agx_test_builder(mem);
          agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C;
-         key.dev.emit_agx3d = emit_agx3d;
+         agx_device_key_set_target(&key.dev,
+                                   emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C);
          b->shader->key = &key;
          b->shader->stage = MESA_SHADER_COMPUTE;
 
@@ -12362,9 +12321,8 @@ TEST(NativeForms, M5NarrowingF32ToF16AndImmediateFalu)
          agx_preprocess_nir_m5(b.shader);
 
          agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S;
-         key.dev.emit_agx3d = emit_agx3d;
+         agx_device_key_set_target(&key.dev,
+                                   emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S);
          key.reserved_preamble = 8;
          agx_shader_part part = {};
          ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
@@ -12514,9 +12472,8 @@ TEST(NativeForms, M5TwoImmFmaNativeSrcAbs)
          agx_preprocess_nir_m5(b.shader);
 
          agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S;
-         key.dev.emit_agx3d = emit_agx3d;
+         agx_device_key_set_target(&key.dev,
+                                   emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S);
          key.reserved_preamble = 8;
          agx_shader_part part = {};
          ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
@@ -12565,9 +12522,7 @@ TEST(AGX3NativeFormRegressions, Materialize16BitShiftImmediateSrc1)
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index count = agx_preload(b, agx_register(0, AGX_SIZE_16));
@@ -12647,9 +12602,7 @@ TEST(AGX3NativeFormRegressions, Materialize16BitShiftImmediateSrc1)
       agx_preprocess_nir_m5(b.shader);
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.reserved_preamble = 8;
       agx_shader_part part = {};
       ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
@@ -12673,9 +12626,7 @@ TEST(NativeForms, G18GSecondaryFragmentLayerIdUsesBackgroundSR)
       agx_preprocess_nir_m5(b.shader);
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.emit_agx3d = true;
-      key.dev.chip = AGX_CHIP_G18G;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.no_preamble = true;
       key.secondary = secondary;
       key.g17p_emrt = false;
@@ -12724,9 +12675,7 @@ TEST(NativeForms, G18GImmediateOffsetBfeilExtract)
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index v = agx_preload(b, agx_register(0, AGX_SIZE_32));
@@ -12762,9 +12711,7 @@ TEST(NativeForms, G18GImmediateOffsetBfeilExtract)
       agx_preprocess_nir_m5(b.shader);
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.reserved_preamble = 8;
       agx_shader_part part = {};
       ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
@@ -12826,9 +12773,7 @@ TEST(NativeForms, G18GMixedHalfFaluEncodesDirectHalfOperands)
       agx_preprocess_nir_m5(b.shader);
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.reserved_preamble = 8;
       agx_shader_part part = {};
       ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
@@ -12867,9 +12812,7 @@ TEST(NativeForms, G18GMinifloatSelectUsesFself32)
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index a = agx_preload(b, agx_register(0, AGX_SIZE_32));
@@ -12912,9 +12855,7 @@ TEST(NativeForms, G18GMinifloatSelectUsesFself32)
       agx_preprocess_nir_m5(b.shader);
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.reserved_preamble = 8;
       agx_shader_part part = {};
       ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));

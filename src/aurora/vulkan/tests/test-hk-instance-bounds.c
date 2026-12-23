@@ -4,7 +4,9 @@
  * Run every shader that turns the bounds of a bottom level into those of its
  * instances, and those that sort leaves by the centers of their bounds, on a
  * Vulkan CPU device. Finite bounds must survive wherever they are: neither the
- * sum of two of them nor their difference has to fit float32.
+ * sum of two of them nor their difference has to fit float32. An instance that
+ * does not fit stays with infinite bounds, unless the encoder cannot take those:
+ * then only that instance may be lost.
  *
  * Every row is checked before the test fails, so its output lists all of the
  * rows that a change breaks.
@@ -403,12 +405,14 @@ build_leaves(struct context *ctx, enum pipe pipe, uint32_t build_flags,
 #define MOVE(x)    {{1, 0, 0, x}, {0, 1, 0, 0}, {0, 0, 1, 0}}
 #define SCALE(s)   {{s, 0, 0, 0}, {0, s, 0, 0}, {0, 0, s, 0}}
 #define TURN(c, s) {{c, -(s), 0, 0}, {s, c, 0, 0}, {0, 0, 1, 0}}
+#define STRETCH(s, x) {{s, 0, 0, x}, {0, 1, 0, 0}, {0, 0, 1, 0}}
 
 static const struct row {
    const char *name;
    float lo[3], hi[3];
    VkTransformMatrixKHR transform;
-   bool unbounded; /* the bottom level has no finite bounds */
+   bool nan;      /* a bound of the instance is NaN */
+   bool infinite; /* a bound or the origin of the instance is not finite */
    bool null, masked;
 } rows[] = {
    {"ordinary box", {-1, 2, 3}, {1, 4, 5}, {IDENTITY}},
@@ -432,29 +436,54 @@ static const struct row {
    {"far, a quarter turn", {FAR, 0, 0}, {FAR_1, 1, 1}, {TURN(0, 1)}},
    {"smallest normal box", {TINY, TINY, TINY}, {3 * TINY, 3 * TINY, 3 * TINY}, {IDENTITY}},
    {"smallest normal point", {TINY, TINY, TINY}, {TINY, TINY, TINY}, {IDENTITY}},
-   {"empty bottom level", {NAN, NAN, NAN}, {NAN, NAN, NAN}, {MOVE(7)}, .unbounded = true},
-   {"infinite box", {FAR, 0, 0}, {INFINITY, 1, 1}, {MOVE(7)}, .unbounded = true},
+   {"empty bottom level", {NAN, NAN, NAN}, {NAN, NAN, NAN}, {MOVE(7)}, .nan = true},
+   {"infinite box", {FAR, 0, 0}, {INFINITY, 1, 1}, {MOVE(7)}, .nan = true, .infinite = true},
+   /* No ray reaches these, whose near face is out of range as well. */
+   {"scaled past FLT_MAX", {FAR / 2, 0, 0}, {0.75f * FAR, 1, 1}, {STRETCH(4, 3e38f)},
+    .infinite = true},
+   {"far, scaled past FLT_MAX", {FAR, 0, 0}, {FAR_1, 1, 1}, {STRETCH(2, 0)}, .infinite = true},
+   {"far, scaled past -FLT_MAX", {FAR, 0, 0}, {FAR_1, 1, 1}, {STRETCH(-2, -3e38f)},
+    .infinite = true},
+   {"infinitely far", {0, 0, 0}, {1, 1, 1}, {MOVE(INFINITY)}, .infinite = true},
+   /* Rays do hit these, wherever they start. */
+   {"scaled past both ends", {-FAR / 2, 0, 0}, {FAR / 2, 1, 1}, {STRETCH(8, 0)}, .infinite = true},
+   {"turned past both ends", {-3e38f, -3e38f, -3e38f}, {3e38f, 3e38f, 3e38f},
+    {TURN(0.70710678f, 0.70710678f)}, .infinite = true},
+   /* These transforms are invalid, but must not cost the other instances. */
+   {"infinitely large", {0, 0, 0}, {1, 1, 1}, {SCALE(INFINITY)}, .nan = true, .infinite = true},
+   {"nowhere", {0, 0, 0}, {1, 1, 1}, {MOVE(NAN)}, .nan = true, .infinite = true},
    {"masked far box", {FAR, 0, 0}, {FAR_1, 1, 1}, {IDENTITY}, .masked = true},
    {"null reference", {0, 0, 0}, {1, 1, 1}, {IDENTITY}, .null = true},
 };
 static_assert(ARRAY_SIZE(rows) <= LEAVES, "a leaf per row");
 
+/* What does not fit float32 is infinite. */
+static double
+to_float32_range(double x)
+{
+   return fabs(x) <= FLT_MAX ? x : copysign(INFINITY, x);
+}
+
 /* The bounds must hold the transformed box, and be as tight as rounding of the
- * center and the size allows. */
+ * center and the size allows. An instance that stays although it has no bounds is
+ * a point: at zero if it is out of range, and at its origin otherwise. */
 static void
-check_bounds(const char *shader, const struct row *row, const float got[6])
+check_bounds(const char *shader, const struct row *row, bool out_of_range, const float got[6])
 {
    for (unsigned a = 0; a < 3; ++a) {
       const float *m = row->transform.matrix[a];
-      double lo = m[3], hi = m[3];
-      for (unsigned k = 0; k < 3 && !row->unbounded; ++k) {
+      double lo = out_of_range ? 0 : m[3], hi = lo;
+      for (unsigned k = 0; k < 3 && !row->nan && !out_of_range; ++k) {
          const double p = (double)m[k] * row->lo[k], q = (double)m[k] * row->hi[k];
          lo += fmin(p, q);
          hi += fmax(p, q);
       }
-      const double error = 0x1p-23 * fmax(fabs(lo), fabs(hi));
-      const bool ok = isfinite(got[a]) && isfinite(got[a + 3]) && got[a] <= lo &&
-                      got[a + 3] >= hi && got[a] >= lo - error && got[a + 3] <= hi + error;
+      const double size = fmax(fabs(lo), fabs(hi)), error = isfinite(size) ? 0x1p-23 * size : 0;
+      lo = to_float32_range(lo);
+      hi = to_float32_range(hi);
+      /* None of these hold for NaN. */
+      const bool ok = got[a] <= lo && got[a + 3] >= hi && got[a] >= lo - error &&
+                      got[a + 3] <= hi + error;
       check(ok, "%s: %s: axis %u is %a..%a, not %a..%a", shader, row->name, a, got[a],
             got[a + 3], lo, hi);
       if (!ok)
@@ -463,11 +492,44 @@ check_bounds(const char *shader, const struct row *row, const float got[6])
 }
 
 static void
-test_instances(struct context *ctx, enum pipe pipe, bool always_active)
+init_scene_bounds(struct vk_ir_header *header)
 {
+   for (unsigned a = 0; a < 3; ++a) {
+      header->min_bounds[a] = INT32_MAX;
+      header->max_bounds[a] = INT32_MIN;
+   }
+}
+
+static void
+check_scene_bounds(const char *shader, const char *scene, const struct vk_ir_header *header,
+                   const float want[6])
+{
+   for (unsigned a = 0; a < 6; ++a) {
+      /* As from_emulated_float(). */
+      const int32_t emulated = a < 3 ? header->min_bounds[a] : header->max_bounds[a - 3];
+      const uint32_t bits = emulated < 0 ? 0x80000000u - (uint32_t)emulated : (uint32_t)emulated;
+      float got;
+      memcpy(&got, &bits, sizeof(got));
+      check(got == want[a], "%s: %s: the scene's %s bound on axis %u is %a, not %a", shader,
+            scene, a < 3 ? "lower" : "upper", a % 3, got, want[a]);
+   }
+}
+
+static void
+name_build(char *name, size_t size, enum pipe pipe, uint32_t build_flags)
+{
+   snprintf(name, size, "%s%s%s", shaders[pipe].name,
+            build_flags & VK_BUILD_FLAG_ALWAYS_ACTIVE ? ", updatable" : "",
+            build_flags & VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS ? ", finite" : "");
+}
+
+static void
+test_instances(struct context *ctx, enum pipe pipe, uint32_t build_flags)
+{
+   const bool always_active = build_flags & VK_BUILD_FLAG_ALWAYS_ACTIVE;
+   const bool finite = build_flags & VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS;
    char name[64];
-   snprintf(name, sizeof(name), "%s%s", shaders[pipe].name,
-            always_active ? ", updatable" : "");
+   name_build(name, sizeof(name), pipe, build_flags);
    ctx->used = 0;
    uint64_t blas_gpu, instances_gpu, ir_gpu, header_gpu, ids_gpu;
    uint8_t *blas = alloc_arena(ctx, LEAVES * BLAS_BYTES, BLAS_BYTES, &blas_gpu);
@@ -485,17 +547,13 @@ test_instances(struct context *ctx, enum pipe pipe, bool always_active)
          .accelerationStructureReference = rows[i].null ? 0 : blas_gpu + i * BLAS_BYTES,
       };
    }
-   for (uint32_t a = 0; a < 3; ++a) {
-      header->min_bounds[a] = INT32_MAX;
-      header->max_bounds[a] = INT32_MIN;
-   }
+   init_scene_bounds(header);
 
    const struct vk_bvh_geometry_data geom = {
       .data = instances_gpu, .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
       .stride = sizeof(*instances),
    };
-   build_leaves(ctx, pipe, always_active ? VK_BUILD_FLAG_ALWAYS_ACTIVE : 0, &geom, ir_gpu,
-                header_gpu, ids_gpu);
+   build_leaves(ctx, pipe, build_flags, &geom, ir_gpu, header_gpu, ids_gpu);
 
    bool found[LEAVES] = {false};
    for (uint32_t i = 0; i < LEAVES; ++i) {
@@ -508,18 +566,94 @@ test_instances(struct context *ctx, enum pipe pipe, bool always_active)
    }
 
    uint32_t active = 0;
+   float scene[6] = {INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
    for (uint32_t i = 0; i < LEAVES; ++i) {
       const struct row *row = i < ARRAY_SIZE(rows) ? &rows[i] : NULL;
-      const bool want =
-         row && !row->null && (always_active || !(row->unbounded || row->masked));
+      const bool out_of_range = row && finite && row->infinite;
+      const bool want = row && !row->null &&
+                        (always_active || !(row->nan || row->masked || out_of_range));
       active += want;
       check(found[i] == want, "%s: %s is %sactive", name, row ? row->name : "padding",
             want ? "not " : "");
-      if (found[i] && want)
-         check_bounds(name, row, (const float *)&ir[i].base.aabb);
+      if (!found[i] || !want)
+         continue;
+      /* A point at the origin of an invalid transform is not finite. */
+      const float *m = row->transform.matrix[0], *bounds = (const float *)&ir[i].base.aabb;
+      if (out_of_range || (isfinite(m[0]) && !isnan(m[3])))
+         check_bounds(name, row, out_of_range, bounds);
+      const uint32_t mask = ir[i].custom_instance_and_mask >> 24;
+      const uint32_t want_mask = out_of_range || row->masked ? 0 : 0xff;
+      check(mask == want_mask, "%s: %s has mask %#x, not %#x", name, row->name, mask, want_mask);
+      for (unsigned a = 0; a < 3; ++a) {
+         scene[a] = fminf(scene[a], bounds[a]);
+         scene[a + 3] = fmaxf(scene[a + 3], bounds[a + 3]);
+      }
    }
    check(header->active_leaf_count == active, "%s: %u leaves are active, not %u", name,
          header->active_leaf_count, active);
+   if (finite) {
+      for (unsigned a = 0; a < 6; ++a)
+         check(isfinite(scene[a]), "%s: the leaves reach to %a", name, scene[a]);
+      check_scene_bounds(name, "every row", header, scene);
+   }
+}
+
+/* An ordinary box beside one that is scaled past FLT_MAX. If the bounds have to
+ * be finite, a build that cannot be updated drops the scaled box, and only that.
+ * An update can move a box out of range, but must keep its leaf. */
+static void
+test_scaled_neighbor(struct context *ctx, enum pipe pipe, uint32_t build_flags,
+                     const char *scene, float lo, float hi, float scale)
+{
+   const bool updatable = build_flags & VK_BUILD_FLAG_ALWAYS_ACTIVE;
+   const bool finite = build_flags & VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS;
+   char name[64];
+   name_build(name, sizeof(name), pipe, build_flags);
+   ctx->used = 0;
+   uint64_t blas_gpu, instances_gpu;
+   uint8_t *blas = alloc_arena(ctx, 2 * BLAS_BYTES, BLAS_BYTES, &blas_gpu);
+   VkAccelerationStructureInstanceKHR *instances =
+      alloc_arena(ctx, LEAVES * sizeof(*instances), 16, &instances_gpu);
+   const float boxes[2][6] = {{0, 0, 0, 1, 1, 1}, {lo, 0, 0, hi, 1, 1}};
+   for (uint32_t i = 0; i < 2; ++i)
+      memcpy(blas + i * BLAS_BYTES + BLAS_BOUNDS, boxes[i], sizeof(boxes[i]));
+   const VkTransformMatrixKHR move = {MOVE(3)}, stretch = {STRETCH(scale, 0)};
+   const struct vk_bvh_geometry_data geom = {
+      .data = instances_gpu, .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+      .stride = sizeof(*instances),
+   };
+
+   /* Build an updatable structure of two ordinary boxes before the update. */
+   for (uint32_t pass = updatable ? 0 : 1; pass < 2; ++pass) {
+      const bool scaled = pass == 1;
+      instances[0] = (VkAccelerationStructureInstanceKHR){
+         .transform = move, .mask = 0xff, .accelerationStructureReference = blas_gpu,
+      };
+      instances[1] = instances[0];
+      if (scaled) {
+         instances[1].transform = stretch;
+         instances[1].accelerationStructureReference = blas_gpu + BLAS_BYTES;
+      }
+
+      uint64_t ir_gpu, header_gpu, ids_gpu;
+      alloc_arena(ctx, LEAVES * sizeof(struct vk_ir_instance_node), 8, &ir_gpu);
+      struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 8, &header_gpu);
+      alloc_arena(ctx, LEAVES * sizeof(struct key32_id_pair), 8, &ids_gpu);
+      init_scene_bounds(header);
+      build_leaves(ctx, pipe, build_flags, &geom, ir_gpu, header_gpu, ids_gpu);
+
+      const uint32_t active = scaled && finite && !updatable ? 1 : 2;
+      check(header->active_leaf_count == active, "%s: %s: %u leaves are active, not %u", name,
+            scene, header->active_leaf_count, active);
+      float want[6] = {3, 0, 0, 4, 1, 1};
+      if (scaled && !finite) {
+         want[0] = fminf(want[0], to_float32_range((double)lo * scale));
+         want[3] = fmaxf(want[3], to_float32_range((double)hi * scale));
+      } else if (scaled && updatable) {
+         want[0] = 0; /* where the leaf of the scaled box waits */
+      }
+      check_scene_bounds(name, scene, header, want);
+   }
 }
 
 /* The Gen1 and M5 leaves bound a turned instance by the children of the root
@@ -640,8 +774,19 @@ main(void)
          continue;
       }
       if (pipe < LEAF_PIPE_COUNT) {
-         test_instances(&ctx, pipe, false);
-         test_instances(&ctx, pipe, true);
+         static const uint32_t flags[] = {
+            0, VK_BUILD_FLAG_ALWAYS_ACTIVE, VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS,
+            VK_BUILD_FLAG_ALWAYS_ACTIVE | VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS,
+         };
+         for (unsigned f = 0; f < ARRAY_SIZE(flags); ++f) {
+            test_instances(&ctx, pipe, flags[f]);
+            test_scaled_neighbor(&ctx, pipe, flags[f], "beside a box scaled past FLT_MAX",
+                                 FAR / 2, 0.75f * FAR, 4);
+            test_scaled_neighbor(&ctx, pipe, flags[f], "beside a far box scaled past FLT_MAX",
+                                 FAR, FAR_1, 2);
+            test_scaled_neighbor(&ctx, pipe, flags[f], "beside a box scaled past both ends",
+                                 -FAR / 2, FAR / 2, 8);
+         }
       }
       if (pipe == GEN1_LEAF_MORTON || pipe == GEN1_LEAF || pipe == M5_LEAF)
          test_turned_children(&ctx, pipe);

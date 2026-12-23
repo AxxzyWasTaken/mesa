@@ -3855,6 +3855,8 @@ hk_agx3b_native_build_config(VkDevice device,
       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+   /* agx3_envelope.comp refuses infinite bounds. */
+   state->config.finite_instance_bounds = true;
 }
 
 static VkDeviceSize

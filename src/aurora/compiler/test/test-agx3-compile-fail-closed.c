@@ -1397,7 +1397,8 @@ check_preamble_entry_gpr(enum agx_isa_encoding encoding, bool g18g,
 
    struct agx_shader_key key = {0};
    key.dev.encoding = encoding;
-   key.dev.emit_agx3d = g18g;
+   if (g18g)
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 8;
    key.no_preamble = true; /* Preserve the explicit preamble without adding one. */
    key.has_scratch = true;
@@ -2418,8 +2419,7 @@ check_g18g_half_icmpsel_case(bool ge, unsigned arms)
    agx_preprocess_nir(b.shader);
 
    struct agx_shader_key key = {0};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    struct agx_shader_part part = {0};
 
    /* The retry note goes to stderr; capture it for this one compile. */
