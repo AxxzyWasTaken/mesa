@@ -4741,6 +4741,29 @@ hk_rt_optimize_nir(nir_shader *nir)
    } while (progress);
 }
 
+/*
+ * Remove code that a constant condition disables, often a specialization
+ * constant.  Calls in such code must not count: they would decide how the
+ * pipeline is compiled, and nir_lower_shader_calls() fails if it removes one
+ * of the calls that it has counted.
+ */
+static void
+hk_rt_remove_disabled_code(nir_shader *nir)
+{
+   bool progress;
+
+   do {
+      progress = false;
+
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_remove_phis);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+   } while (progress);
+}
+
 /* ------------------------------------------------------------------------ */
 /* Pipeline creation                                                         */
 /* ------------------------------------------------------------------------ */
@@ -5166,13 +5189,11 @@ hk_compile_ray_tracing_stages(
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-      NIR_PASS(_, nir, nir_opt_copy_prop);
-      NIR_PASS(_, nir, nir_opt_constant_folding);
-
-      /* Drop what specialization constants turn off.  A trace that is still
-       * there counts as one that runs, and nir_lower_shader_calls() must not
-       * lose one after it has counted them. */
-      NIR_PASS(_, nir, nir_opt_dead_cf);
+      /* Drop what specialization constants turn off, also through values
+       * derived from them.  A trace that is still there counts as one that
+       * runs, and nir_lower_shader_calls() must not lose one after it has
+       * counted them. */
+      hk_rt_remove_disabled_code(nir);
 
       /* nir_lower_vars_to_ssa promotes most locals to SSA but leaves their
        * declarations behind, and nir_lower_vars_to_explicit_types below
