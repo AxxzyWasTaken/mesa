@@ -1619,6 +1619,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       hk_as_build_pending_fini(&cmd->as_build_pending);
    }
    memset(&cmd->copy_pending, 0, sizeof(cmd->copy_pending));
+   memset(&cmd->xfer_overlap, 0, sizeof(cmd->xfer_overlap));
    memset(&cmd->tiled_upload_pending, 0, sizeof(cmd->tiled_upload_pending));
 
    cmd->uploader.main.current_bo = NULL;
@@ -4314,7 +4315,14 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * overlap_precomp_end intact so adjacent uploads overlap on AGX3 CDM.
        * Buffer-only coherent global-store transfer barriers fall through to
        * the global-store branch below so pure-SSBO compute consumers can stay
-       * deferred under weak 0x60000160 ordering (without overlap). */
+       * deferred under weak 0x60000160 ordering (without overlap). If an
+       * earlier dependency took that branch, such a consumer still skips the
+       * flush, and only the ordering record keeps it behind the buffer copies
+       * recorded since. */
+      if (cs->pending_xfer_requires_global_store) {
+         cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
+      }
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope))
          cs->pending_xfer_visibility_flush = true;
       else if (!alias_scope)

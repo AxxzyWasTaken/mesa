@@ -4918,12 +4918,32 @@ struct hk_copy_region {
 };
 
 /* The batch's regions and workgroups, and the bounds of the bytes they read
- * and write for the conflict check. */
+ * and write for the conflict check. overlap is set if the regions are those of
+ * buffer copies the application recorded (hk_xfer_overlap_begin()). */
 struct hk_copy_batch {
+   bool overlap;
    uint32_t count;
    uint32_t groups;
    uint64_t src_lo, src_hi;
    uint64_t dst_lo, dst_hi;
+};
+
+/* The bytes a buffer copy, fill or update reads and writes. A range whose ends
+ * are equal is empty. */
+struct hk_xfer_range {
+   uint64_t src_lo, src_hi;
+   uint64_t dst_lo, dst_hi;
+};
+
+/* The buffer copies, fills and updates of compute stream cs that may still run
+ * when its next launch starts (hk_xfer_overlap_begin()). The next one after
+ * HK_XFER_OVERLAP_MAX waits for them, which bounds the search for a conflict. */
+#define HK_XFER_OVERLAP_MAX 16u
+
+struct hk_xfer_overlap {
+   const struct hk_cs *cs;
+   uint32_t count;
+   struct hk_xfer_range ranges[HK_XFER_OVERLAP_MAX];
 };
 
 #define HK_COPY_PENDING_QCOPY_WRITES_MAX 16u
@@ -5416,8 +5436,9 @@ struct hk_cmd_buffer {
        * build/update recording (zero when HK_FRAME_ANATOMY is unset). */
       uint8_t anatomy_as_mode;
 
-      /* Scoped around independent transfer meta dispatches (e.g. tiled uploads)
-       * whose consecutive launches may overlap on AGX3 CDM. */
+      /* Scoped around independent transfer meta dispatches (tiled uploads,
+       * buffer copies, fills and updates) whose consecutive launches may
+       * overlap on AGX3 CDM. */
       bool meta_overlap;
 
       /* Scoped around pure Buffer->Image transfer uploads so consecutive
@@ -5727,6 +5748,7 @@ struct hk_cmd_buffer {
    struct hk_copy_pending copy_pending;
    /* HK_COPY_BATCH_REGIONS entries, allocated on the first batched copy. */
    struct hk_copy_region *copy_regions;
+   struct hk_xfer_overlap xfer_overlap;
 
    /* Tiled CopyBufferToImage regions queued across consecutive calls or
     * multi-region uploads (hk_cmd_meta.c). */
