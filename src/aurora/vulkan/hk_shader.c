@@ -15299,9 +15299,9 @@ hk_fs_folds_first_fan(const struct hk_device *dev, const union hk_key *key)
 }
 
 /* Lower load_is_first_fan_agx, which agx_nir_lower_interpolation() emits for
- * flat inputs, explicit-vertex inputs and barycentric coordinates: to false
- * when fold is set, otherwise to the draw-root selector (here on native AGX3,
- * in hk_lower_uvs_index() elsewhere). Returns whether it folded a select. */
+ * flat inputs and barycentric coordinates: to false when fold is set, otherwise
+ * to the draw-root selector (here on native AGX3, in hk_lower_uvs_index()
+ * elsewhere). Returns whether it folded a select. */
 static bool
 hk_fs_lower_first_fan(const struct hk_device *dev, nir_shader *nir, bool fold)
 {

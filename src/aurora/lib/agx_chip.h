@@ -2233,8 +2233,7 @@ agx_chip_zclear_depth_load(enum agx_chip chip)
 }
 
 /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
- * interpolation and explicit per-vertex flat bindings) is enabled across all
- * admitted AGX2 and AGX3 path chips. */
+ * interpolation) is enabled across all admitted AGX2 and AGX3 path chips. */
 static inline bool
 agx_chip_has_fragment_shader_barycentric(enum agx_chip chip)
 {

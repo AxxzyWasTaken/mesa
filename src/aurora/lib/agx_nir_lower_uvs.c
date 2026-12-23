@@ -567,20 +567,12 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
          if (b.smooth) {
             cfg.shade_model = b.perspective ? AGX_SHADE_MODEL_PERSPECTIVE
                                             : AGX_SHADE_MODEL_LINEAR;
-         } else if (b.explicit_vertex) {
-            assert(b.vertex <= 2);
-            /* Only first-provoking triangle fans (provoking == 1) rotate the
-             * Vulkan PerVertexKHR vertex order relative to hardware (0,1,2). */
-            unsigned hw_vertex =
-               provoking_vertex == 1 ? (b.vertex + 1) % 3 : b.vertex;
-            cfg.shade_model = translate_flat_shade_model(hw_vertex);
          } else {
             cfg.shade_model = translate_flat_shade_model(provoking_vertex);
          }
 
          if (b.barycentric) {
-            assert(b.offset == 0 && b.count == 2 && b.smooth &&
-                   !b.explicit_vertex);
+            assert(b.offset == 0 && b.count == 2 && b.smooth);
             /* The rasterizer adds b0 and b1 to each vertex when
              * OUTPUT_SELECT asks for them, and clipping interpolates them
              * like any varying. */

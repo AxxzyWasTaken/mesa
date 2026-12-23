@@ -10941,7 +10941,7 @@ test_g17p_barycentric_coords(void)
       bool match = rhw->slot == VARYING_SLOT_POS && rhw->offset == 3 &&
                    rhw->count == 1 && rhw->smooth && !rhw->perspective &&
                    bc_b->barycentric && bc_b->smooth && bc_b->perspective &&
-                   bc_b->offset == 0 && bc_b->count == 2 && !bc_b->explicit_vertex;
+                   bc_b->offset == 0 && bc_b->count == 2;
       free(part.binary);
       if (!match) {
          fprintf(stderr, "bary persp pixel binding mismatch\n");
@@ -11073,124 +11073,11 @@ test_g17p_barycentric_coords(void)
    return true;
 }
 
-/* PerVertexKHR inputs that reach the compiler read explicit-vertex flat
- * bindings. */
+/* Barycentric coords rotate for first-provoking triangle fans via
+ * load_is_first_fan_agx. */
 static bool
-test_explicit_vertex_inputs(void)
+test_barycentric_first_fan(void)
 {
-   /* 1. Constant vertex 1 via load_per_vertex_input: only vertex 1 bound */
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-per-vertex-const1");
-      nir_def *v = nir_load_per_vertex_input(
-         &b, 4, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      fs_store_colour(&b, v);
-      nir_shader *s = fs_finish(&b);
-
-      struct agx_shader_part part;
-      bool ok = compile_agx3b_fs_part(s, &part);
-      ralloc_free(s);
-      if (!ok || !part.info.binary_size ||
-          part.info.varyings.fs.nr_bindings != 1 ||
-          part.info.varyings.fs.nr_cf != 4) {
-         fprintf(stderr, "per-vertex const1 failed: ok=%d bindings=%u cf=%u\n",
-                 ok, part.info.varyings.fs.nr_bindings,
-                 part.info.varyings.fs.nr_cf);
-         free(part.binary);
-         return false;
-      }
-      const struct agx_cf_binding *cb = &part.info.varyings.fs.bindings[0];
-      bool match = cb->slot == VARYING_SLOT_VAR0 && cb->offset == 0 &&
-                   cb->count == 4 && !cb->smooth && !cb->perspective &&
-                   !cb->barycentric && cb->explicit_vertex && cb->vertex == 1;
-      free(part.binary);
-      if (!match) {
-         fprintf(stderr, "per-vertex const1 binding mismatch\n");
-         return false;
-      }
-   }
-
-   /* 2. Constant vertices 0 and 2 via load_input_vertex */
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-input-vertex-const02");
-      nir_def *v0 = nir_load_input_vertex(
-         &b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_def *v2 = nir_load_input_vertex(
-         &b, 4, 32, nir_imm_int(&b, 2), nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      fs_store_colour(&b, nir_fadd(&b, v0, v2));
-      nir_shader *s = fs_finish(&b);
-
-      struct agx_shader_part part;
-      bool ok = compile_agx3b_fs_part(s, &part);
-      ralloc_free(s);
-      if (!ok || !part.info.binary_size ||
-          part.info.varyings.fs.nr_bindings != 2 ||
-          part.info.varyings.fs.nr_cf != 8) {
-         fprintf(stderr, "input-vertex const02 failed: ok=%d bindings=%u cf=%u\n",
-                 ok, part.info.varyings.fs.nr_bindings,
-                 part.info.varyings.fs.nr_cf);
-         free(part.binary);
-         return false;
-      }
-      const struct agx_cf_binding *b0 = &part.info.varyings.fs.bindings[0];
-      const struct agx_cf_binding *b2 = &part.info.varyings.fs.bindings[1];
-      bool match = b0->slot == VARYING_SLOT_VAR0 && b0->explicit_vertex &&
-                   b0->vertex == 0 && !b0->smooth && b0->count == 4 &&
-                   b2->slot == VARYING_SLOT_VAR0 && b2->explicit_vertex &&
-                   b2->vertex == 2 && !b2->smooth && b2->count == 4;
-      free(part.binary);
-      if (!match) {
-         fprintf(stderr, "input-vertex const02 binding mismatch\n");
-         return false;
-      }
-   }
-
-   /* 3. Dynamic vertex index via load_per_vertex_input: all 3 vertices bound */
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-per-vertex-dynamic");
-      nir_def *idx = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
-      nir_def *v = nir_load_per_vertex_input(
-         &b, 4, 32, idx, nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      fs_store_colour(&b, v);
-      nir_shader *s = fs_finish(&b);
-
-      struct agx_shader_part part;
-      bool ok = compile_agx3b_fs_part(s, &part);
-      ralloc_free(s);
-      if (!ok || !part.info.binary_size ||
-          part.info.varyings.fs.nr_bindings != 3 ||
-          part.info.varyings.fs.nr_cf != 12) {
-         fprintf(stderr, "per-vertex dynamic failed: ok=%d bindings=%u cf=%u\n",
-                 ok, part.info.varyings.fs.nr_bindings,
-                 part.info.varyings.fs.nr_cf);
-         free(part.binary);
-         return false;
-      }
-      for (unsigned vtx = 0; vtx < 3; ++vtx) {
-         const struct agx_cf_binding *cb = &part.info.varyings.fs.bindings[vtx];
-         if (cb->slot != VARYING_SLOT_VAR0 || !cb->explicit_vertex ||
-             cb->vertex != vtx || cb->smooth || cb->perspective ||
-             cb->count != 4 || cb->cf_base != vtx * 4) {
-            fprintf(stderr, "per-vertex dynamic binding %u mismatch\n", vtx);
-            free(part.binary);
-            return false;
-         }
-      }
-      free(part.binary);
-   }
-
-   /* 4. Barycentric coords rotate for first-provoking triangle fans via
-    * load_is_first_fan_agx. */
    for (unsigned persp = 0; persp < 2; ++persp) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-bary-fan");
@@ -11214,45 +11101,6 @@ test_explicit_vertex_inputs(void)
       if (!saw_first_fan) {
          fprintf(stderr, "bary persp=%u missing load_is_first_fan_agx\n",
                  persp);
-         return false;
-      }
-   }
-
-   /* 5. Explicit-vertex PerVertexKHR lowering rotates vertices 0 and 1 on
-    * load_is_first_fan_agx and none on load_provoking_last. */
-   for (unsigned vtx = 0; vtx < 3; ++vtx) {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-explicit-vtx-sysvals");
-      nir_def *v = nir_load_per_vertex_input(
-         &b, 1, 32, nir_imm_int(&b, vtx), nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      fs_store_colour(&b, nir_pad_vec4(&b, v));
-      nir_shader *s = b.shader;
-      NIR_PASS(_, s, agx_nir_lower_interpolation, true);
-
-      bool saw_fan = false, saw_last = false;
-      nir_foreach_block(blk, nir_shader_get_entrypoint(s)) {
-         nir_foreach_instr(instr, blk) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
-            case nir_intrinsic_load_is_first_fan_agx:
-               saw_fan = true;
-               break;
-            case nir_intrinsic_load_provoking_last:
-               saw_last = true;
-               break;
-            default:
-               break;
-            }
-         }
-      }
-      ralloc_free(s);
-      const bool expect_fan = (vtx == 0 || vtx == 1);
-      if (saw_fan != expect_fan || saw_last) {
-         fprintf(stderr, "explicit vtx=%u sysvals mismatch: fan=%d last=%d\n",
-                 vtx, saw_fan, saw_last);
          return false;
       }
    }
@@ -12349,7 +12197,7 @@ main(int argc, char **argv)
    RUN(test_g17p_barycentric_coords);
    RUN(test_mixed_distance_bindings);
    RUN(test_per_vertex_inputs_slots);
-   RUN(test_explicit_vertex_inputs);
+   RUN(test_barycentric_first_fan);
    RUN(test_agx_16bit_tex_src_legalize);
 #undef RUN
 
