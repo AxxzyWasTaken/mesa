@@ -219,6 +219,14 @@ main(void)
          while (node_count > (range_is_root ? 1 : cluster_threshold)) {
             node_id = VK_BVH_INVALID_NODE;
             vk_aabb node_aabb = node_aabbs[gl_SubgroupInvocationID];
+            /* A candidate has the merged surface area in the high bits and the
+             * XOR of the two invocation indices in the low ones. Among equal
+             * areas, both ends of a pair therefore prefer each other alike:
+             * nodes with the same box all merge with their direct neighbour,
+             * 0 with 1, 2 with 3 and so on. If all of them preferred the same
+             * node, only one pair would merge per step, into a chain that is
+             * too deep for the stack of a traversal.
+             */
 #ifdef HPLOC_SHUFFLE_SEARCH
             /* The same candidates and minimum as the shared-atomic search
              * below: each invocation computes the merged surface area with
@@ -237,12 +245,12 @@ main(void)
                shared_bounds.max = max(other.max, node_aabb.max);
                uint32_t shared_sa = (floatBitsToUint(aabb_half_surface_area(shared_bounds)) << 1u) & (~(SUBGROUP_SIZE - 1));
                if (index >= 0)
-                  best_candidate = min(best_candidate, shared_sa | uint32_t(index));
+                  best_candidate = min(best_candidate, shared_sa | (gl_SubgroupInvocationID ^ uint32_t(index)));
                /* The invocation i to the right computed this pair's area. */
                uint32_t right = gl_SubgroupInvocationID + i;
                uint32_t right_sa = subgroupShuffleDown(shared_sa, i);
                if (right < node_count)
-                  best_candidate = min(best_candidate, right_sa | right);
+                  best_candidate = min(best_candidate, right_sa | (gl_SubgroupInvocationID ^ right));
             }
 #endif
             if (gl_SubgroupInvocationID < node_count) {
@@ -258,17 +266,15 @@ main(void)
 
                   uint32_t shared_sa = (floatBitsToUint(aabb_half_surface_area(shared_bounds)) << 1u) & (~(SUBGROUP_SIZE - 1));
                   if (index >= 0) {
-                     uint32_t candidate = shared_sa | index;
+                     uint32_t candidate = shared_sa | (gl_SubgroupInvocationID ^ uint32_t(index));
                      best_candidate = min(best_candidate, candidate);
-
-                     candidate = shared_sa | gl_SubgroupInvocationID;
                      atomicMin(candidate_infos[index], candidate);
                   }
                }
 
                best_candidate = min(best_candidate, candidate_infos[gl_SubgroupInvocationID]);
 #endif
-               uint32_t best_index = best_candidate & (SUBGROUP_SIZE - 1);
+               uint32_t best_index = gl_SubgroupInvocationID ^ (best_candidate & (SUBGROUP_SIZE - 1));
                uint32_t other_node_id = node_ids[best_index];
 
                vk_aabb shared_bounds;
@@ -276,8 +282,8 @@ main(void)
                shared_bounds.max = max(node_aabbs[best_index].max, node_aabb.max);
 
                /* There is always at least on pair of invocations that can be merged because there is a finite number of pairs and
-                * one of them therefore has a minimum surface area. If more than two nodes have the exact same surface area, the
-                * neighbor search prioritizes lower invocation indices.
+                * one of them therefore has a minimum surface area. If several pairs have the exact same surface area, the
+                * neighbor search prioritizes the lowest XOR of the invocation indices, which differs for each neighbor of a node.
                 */
                bool merge = best_index < SUBGROUP_SIZE && subgroupShuffle(best_index, best_index) == gl_SubgroupInvocationID;
 

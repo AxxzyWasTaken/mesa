@@ -2010,7 +2010,7 @@ if with_tests and ld_args_gc_sections.length() > 0
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
       suite : ['asahi'], timeout : 120)
     test('hk_soft_bvh', executable('hk_soft_bvh_test',
-      files('tests/test-hk-soft-bvh.c'), hk_bvh_spv,
+      files('tests/test-hk-soft-bvh.c'), hk_bvh_spv, vk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
       suite : ['asahi'], timeout : 120)

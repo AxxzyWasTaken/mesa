@@ -9,6 +9,9 @@
  * whatever a shader takes from the place of an inactive leaf shows: once with
  * a value that is wrong everywhere, once with zeros, which can pass for a leaf
  * and for the number of its parent.
+ *
+ * H-PLOC also builds trees over primitives that all have the same box. A ray
+ * must reach every one of them with the stack that the traversal has.
  */
 
 #undef NDEBUG
@@ -41,6 +44,15 @@ static const uint32_t refit_spv[] = {
 static const uint32_t copy_spv[] = {
 #include "bvh/hk_bvh_soft_copy.spv.h"
 };
+static const uint32_t hploc_spv[] = {
+#include "bvh/hploc_internal.spv.h"
+};
+static const uint32_t hploc_shuffle_spv[] = {
+#include "bvh/hploc_internal_shuffle.spv.h"
+};
+static const uint32_t hploc_short_spv[] = {
+#include "bvh/hploc_internal_short.spv.h"
+};
 
 enum {
    MAX_LEAVES = 200,
@@ -72,13 +84,16 @@ struct context {
    VkDeviceMemory memory;
    VkPipelineLayout layout;
    VkPipeline encode, refit, copy;
+   /* 0 if the device cannot run H-PLOC. */
+   uint32_t hploc_lanes;
    uint8_t *map;
    uint64_t address;
    uint8_t fill;
 };
 
 static VkPipeline
-make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
+make_special_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes,
+                      const VkSpecializationInfo *special)
 {
    const VkShaderModuleCreateInfo module_info = {
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -94,6 +109,7 @@ make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
          .stage = VK_SHADER_STAGE_COMPUTE_BIT,
          .module = module,
          .pName = "main",
+         .pSpecializationInfo = special,
       },
       .layout = ctx->layout,
    };
@@ -102,6 +118,12 @@ make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
                                   &pipeline));
    vkDestroyShaderModule(ctx->device, module, NULL);
    return pipeline;
+}
+
+static VkPipeline
+make_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes)
+{
+   return make_special_pipeline(ctx, spv, bytes, NULL);
 }
 
 static bool
@@ -120,16 +142,31 @@ select_device(struct context *ctx)
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
          .pNext = &f12,
       };
-      VkPhysicalDeviceProperties props;
-      vkGetPhysicalDeviceProperties(devices[i], &props);
-      if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU ||
-          props.apiVersion < VK_API_VERSION_1_2)
+      VkPhysicalDeviceSubgroupProperties subgroup = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+      };
+      VkPhysicalDeviceProperties2 props = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+         .pNext = &subgroup,
+      };
+      vkGetPhysicalDeviceProperties2(devices[i], &props);
+      if (props.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU ||
+          props.properties.apiVersion < VK_API_VERSION_1_2)
          continue;
       vkGetPhysicalDeviceFeatures2(devices[i], &features);
       if (!features.features.shaderInt16 || !features.features.shaderInt64 ||
           !f12.shaderInt8 || !f12.bufferDeviceAddress || !f12.scalarBlockLayout)
          continue;
-      printf("Executing the software BVH shaders on %s\n", props.deviceName);
+      printf("Executing the software BVH shaders on %s\n",
+             props.properties.deviceName);
+      const VkSubgroupFeatureFlags hploc =
+         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+         VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+         VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+      if (f12.vulkanMemoryModel && f12.vulkanMemoryModelDeviceScope &&
+          (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+          (subgroup.supportedOperations & hploc) == hploc)
+         ctx->hploc_lanes = subgroup.subgroupSize;
       ctx->physical = devices[i];
       return true;
    }
@@ -166,6 +203,8 @@ init(struct context *ctx)
       .shaderInt8 = VK_TRUE,
       .bufferDeviceAddress = VK_TRUE,
       .scalarBlockLayout = VK_TRUE,
+      .vulkanMemoryModel = ctx->hploc_lanes != 0,
+      .vulkanMemoryModelDeviceScope = ctx->hploc_lanes != 0,
    };
    const VkPhysicalDeviceFeatures features = {
       .shaderInt16 = VK_TRUE,
@@ -263,10 +302,9 @@ fini(struct context *ctx)
    vkDestroyInstance(ctx->instance, NULL);
 }
 
-/* All shaders here have workgroups of 64. */
 static void
-run(struct context *ctx, VkPipeline pipeline, const void *args, uint32_t bytes,
-    uint32_t invocations)
+run_groups(struct context *ctx, VkPipeline pipeline, const void *args,
+           uint32_t bytes, uint32_t groups)
 {
    assert(bytes <= PUSH_BYTES);
    const VkCommandBufferBeginInfo begin = {
@@ -276,7 +314,7 @@ run(struct context *ctx, VkPipeline pipeline, const void *args, uint32_t bytes,
    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
    vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                       bytes, args);
-   vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(invocations, 64), 1, 1);
+   vkCmdDispatch(ctx->cmd, groups, 1, 1);
    VK_OK(vkEndCommandBuffer(ctx->cmd));
    const VkSubmitInfo submit = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -285,6 +323,14 @@ run(struct context *ctx, VkPipeline pipeline, const void *args, uint32_t bytes,
    };
    VK_OK(vkQueueSubmit(ctx->queue, 1, &submit, VK_NULL_HANDLE));
    VK_OK(vkQueueWaitIdle(ctx->queue));
+}
+
+/* All shaders of the software format have workgroups of 64. */
+static void
+run(struct context *ctx, VkPipeline pipeline, const void *args, uint32_t bytes,
+    uint32_t invocations)
+{
+   run_groups(ctx, pipeline, args, bytes, DIV_ROUND_UP(invocations, 64));
 }
 
 struct build {
@@ -649,6 +695,140 @@ test_larger_update(struct context *ctx, VkGeometryTypeKHR type, uint32_t first,
    check_structure(ctx, &b, image, 0.25f, false);
 }
 
+/* Visits the structure at image like hk_build_ray_traversal() does for a ray
+ * that hits every box at the same distance: the first child next, the second
+ * one from the stack later, or never if the stack is full. Returns how many
+ * entries of the stack it used. */
+static uint32_t
+visit_all(const uint8_t *image, uint32_t leaves, bool *seen)
+{
+   const struct hk_bvh_header *header = (const void *)image;
+   uint32_t stack[HK_MAX_TLAS_DEPTH + HK_MAX_BLAS_DEPTH];
+   uint32_t used = 0, most = 0, reference = HK_BVH_ROOT_NODE;
+   while (true) {
+      const uint8_t *node = image + (reference & ~3u);
+      if ((reference & 3u) == hk_bvh_node_internal) {
+         assert(node + sizeof(struct hk_bvh_box_node) <=
+                image + header->leaf_nodes_offset);
+         const uint32_t *children = ((const struct hk_bvh_box_node *)node)->children;
+         assert(children[0] != HK_BVH_INVALID_NODE &&
+                children[1] != HK_BVH_INVALID_NODE);
+         if (used < ARRAY_SIZE(stack))
+            stack[used++] = children[1];
+         most = MAX2(most, used);
+         reference = children[0];
+         continue;
+      }
+      assert((reference & 3u) == hk_bvh_node_aabb);
+      const uint32_t i = ((const struct hk_bvh_aabb_node *)node)->primitive_id;
+      assert(i < leaves && !seen[i]);
+      seen[i] = true;
+      if (!used)
+         return most;
+      reference = stack[--used];
+   }
+}
+
+/* All primitives have the same box, so all merges cost the same. Each step has
+ * to merge as many pairs as it can. With one pair per step the tree is a chain
+ * instead, and with the 32 lanes of a GPU 150 primitives are already too many
+ * for the stack. The CPU has fewer lanes and shorter chains, so check for the
+ * depth of a balanced tree. */
+static void
+test_same_box(struct context *ctx, VkPipeline hploc, uint32_t leaves)
+{
+   const uint32_t internal = leaves - 1;
+   const uint32_t root_offset = leaves * sizeof(struct vk_ir_aabb_node);
+   const uint32_t size = sizeof(struct hk_bvh_header) +
+                         internal * sizeof(struct hk_bvh_box_node) +
+                         leaves * sizeof(struct hk_bvh_aabb_node);
+   assert(size <= IMAGE_BYTES);
+   assert(root_offset + internal * sizeof(struct vk_ir_box_node) <= IMAGE - IR);
+   assert(leaves * sizeof(struct key32_id_pair) <= COUNTERS - IDS);
+
+   memset(ctx->map, 0xcd, IMAGE + size);
+   struct vk_ir_aabb_node *ir = (void *)(ctx->map + IR);
+   struct key32_id_pair *ids = (void *)(ctx->map + IDS);
+   for (uint32_t i = 0; i < leaves; ++i) {
+      ir[i] = (struct vk_ir_aabb_node){
+         .base.aabb = leaf_box(0, 0.0f),
+         .primitive_id = i,
+      };
+      ids[i] = (struct key32_id_pair){
+         .id = (i * sizeof(*ir)) | vk_ir_node_aabb,
+      };
+   }
+   struct vk_ir_header *ir_header = (void *)(ctx->map + HEADER);
+   *ir_header = (struct vk_ir_header){.active_leaf_count = leaves};
+   memset(ctx->map + COUNTERS, 0xff, internal * sizeof(uint32_t));
+   const struct hploc_args build = {
+      .header = ctx->address + HEADER,
+      .bvh = ctx->address + IR,
+      .ids = ctx->address + IDS,
+      .ranges = ctx->address + COUNTERS,
+      .internal_node_base = root_offset,
+      .ir_leaf_stride = sizeof(*ir),
+      .ir_leaf_type = vk_ir_node_aabb,
+   };
+   run_groups(ctx, hploc, &build, sizeof(build),
+              DIV_ROUND_UP(leaves, ctx->hploc_lanes));
+   assert(ir_header->ir_internal_node_count == internal);
+
+   const struct hk_encode_args encode = {
+      .intermediate_bvh = ctx->address + IR,
+      .output_bvh = ctx->address + IMAGE,
+      .header = ctx->address + HEADER,
+      .root_offset = root_offset,
+      .internal_node_bound = internal,
+      .leaf_node_bound = leaves,
+      .geometry_type = VK_GEOMETRY_TYPE_AABBS_KHR,
+      .as_size = size,
+   };
+   run(ctx, ctx->encode, &encode, sizeof(encode), internal + leaves);
+
+   bool seen[MAX_LEAVES] = {0};
+   const uint32_t used = visit_all(ctx->map + IMAGE, leaves, seen);
+   for (uint32_t i = 0; i < leaves; ++i)
+      assert(seen[i]);
+   if (used > util_logbase2_ceil(leaves)) {
+      fprintf(stderr, "%u primitives with the same box take %u stack entries\n",
+              leaves, used);
+      abort();
+   }
+}
+
+static void
+test_same_boxes(struct context *ctx)
+{
+   static const struct {
+      const uint32_t *spv;
+      size_t bytes;
+   } searches[] = {
+      {hploc_spv, sizeof(hploc_spv)},
+      {hploc_shuffle_spv, sizeof(hploc_shuffle_spv)},
+      {hploc_short_spv, sizeof(hploc_short_spv)},
+   };
+   const VkSpecializationMapEntry entry = {
+      .constantID = SUBGROUP_SIZE_ID,
+      .size = sizeof(ctx->hploc_lanes),
+   };
+   const VkSpecializationInfo special = {
+      .mapEntryCount = 1,
+      .pMapEntries = &entry,
+      .dataSize = sizeof(ctx->hploc_lanes),
+      .pData = &ctx->hploc_lanes,
+   };
+   for (unsigned s = 0; s < ARRAY_SIZE(searches); ++s) {
+      VkPipeline hploc = make_special_pipeline(ctx, searches[s].spv,
+                                               searches[s].bytes, &special);
+      for (uint32_t leaves = 2; leaves <= MAX_LEAVES; ++leaves)
+         test_same_box(ctx, hploc, leaves);
+      vkDestroyPipeline(ctx->device, hploc, NULL);
+   }
+   printf("H-PLOC with %u lanes: balanced trees over equal boxes\n",
+          ctx->hploc_lanes);
+}
+
 int
 main(void)
 {
@@ -702,6 +882,10 @@ main(void)
       ++builds;
    }
    printf("hk_soft_bvh: %u builds right\n", builds);
+   if (ctx.hploc_lanes)
+      test_same_boxes(&ctx);
+   else
+      printf("Skipping H-PLOC: the device lacks subgroup operations\n");
    fini(&ctx);
    return 0;
 }
