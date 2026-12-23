@@ -5064,7 +5064,10 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          valid = valid && setup &&
             hk_gen1_trace_rays_indirect_setup_info_valid(&setup->info);
       } else {
-         valid = grid.count[0] && grid.count[1] && grid.count[2];
+         /* Legal draws can leave a geometry or tessellation control kernel
+          * nothing to run on, as two vertices of a triangle list do. That is
+          * no error: the check for an empty grid below returns. */
+         valid = true;
       }
       if (!valid) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
