@@ -155,7 +155,9 @@ void main()
 {
    const vec2 middle = (gl_in[0].gl_Position.xy + gl_in[1].gl_Position.xy +
                         gl_in[2].gl_Position.xy) / 3.0;
-   const float traced = probe(middle);
+   /* Not const. Without a query drawn would then be a specialization constant,
+    * and glslang before 16.7 writes invalid SPIR-V for one with this "||". */
+   float traced = probe(middle);
    const bool drawn = EMIT == EMIT_ALWAYS ||
                       (traced == wanted(middle)) == (EMIT == EMIT_ON_HIT);
    /* The same as each of the three, unless they differ. A plain copy of each
