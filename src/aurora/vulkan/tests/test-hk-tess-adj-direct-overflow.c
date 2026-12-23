@@ -4,7 +4,8 @@
  *
  * Regression tests for #2742 and #2743: direct tessellated draw patch-buffer
  * layout 32-bit overflow guards and direct adjacency draw remap-count /
- * index-buffer 32-bit overflow guards.
+ * index-buffer 32-bit overflow guards. And for #3741: the winding of a
+ * tessellated draw goes to the tessellator, not to the front face.
  */
 
 #include <stdbool.h>
@@ -288,6 +289,60 @@ test_upload_tess_params_overflow(void)
    }
 }
 
+/* The tessellator writes triangles with the winding that the evaluation shader
+ * and the domain origin ask for. The hardware and geometry stages read the same
+ * index buffer, so the front face is the application's in both cases. */
+static void
+test_tess_winding(void)
+{
+   static const struct {
+      enum tess_primitive_mode mode;
+      bool points, triangles;
+   } domains[] = {
+      {TESS_PRIMITIVE_TRIANGLES, false, true},
+      {TESS_PRIMITIVE_QUADS, false, true},
+      {TESS_PRIMITIVE_ISOLINES, false, false},
+      {TESS_PRIMITIVE_TRIANGLES, true, false},
+      {TESS_PRIMITIVE_QUADS, true, false},
+   };
+
+   for (unsigned d = 0; d < ARRAY_SIZE(domains); ++d) {
+      for (unsigned test = 0; test < 16; ++test) {
+         const bool ccw = test & 1, lower_left = test & 2;
+         const bool front_ccw = test & 4, geometry_stage = test & 8;
+
+         struct direct_overflow_fixture f;
+         fixture_init(&f, AGX_CHIP_G15G);
+         struct hk_shader *tcs = hk_only_variant(f.tcs);
+         tcs->info.tess.tcs_output_stride = 32;
+         tcs->info.tess.tcs_output_patch_size = 4;
+
+         struct hk_graphics_state *gfx = &f.cmd.state.gfx;
+         gfx->shaders[MESA_SHADER_GEOMETRY] = geometry_stage ? f.tcs : NULL;
+         gfx->tess.info = (struct hk_tess_info){
+            .mode = domains[d].mode,
+            .spacing = TESS_SPACING_EQUAL,
+            .points = domains[d].points,
+            .ccw = ccw,
+         };
+
+         struct vk_dynamic_graphics_state *dyn =
+            &f.cmd.vk.dynamic_graphics_state;
+         dyn->ts.domain_origin =
+            lower_left ? VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT
+                       : VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT;
+         dyn->rs.front_face = front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                                        : VK_FRONT_FACE_CLOCKWISE;
+
+         struct poly_tess_params out = {0};
+         hk_init_tess_params(&f.cmd, &out);
+         CHECK(out.ccw == (domains[d].triangles && ccw != lower_left));
+         CHECK(hk_front_face_ccw(&f.cmd) == front_ccw);
+         fixture_fini(&f);
+      }
+   }
+}
+
 static void
 test_direct_adj_remap_helper(void)
 {
@@ -477,6 +532,7 @@ main(void)
 {
    test_direct_tess_blob_layout_helper();
    test_upload_tess_params_overflow();
+   test_tess_winding();
    test_direct_adj_remap_helper();
    test_lower_direct_adj_draw_overflow();
    printf("PASS hk_tess_adj_direct_overflow\n");

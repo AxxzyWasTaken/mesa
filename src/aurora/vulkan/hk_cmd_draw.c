@@ -16421,19 +16421,14 @@ hk_g17p_bind_tail_state_matches_impl(
    const struct hk_g17p_prepared_bind_tail *prepared, bool ignore_cull);
 
 static inline bool
-hk_g17p_front_face_ccw(const struct hk_cmd_buffer *cmd)
+hk_front_face_ccw(const struct hk_cmd_buffer *cmd)
 {
-   const struct hk_graphics_state *gfx = &cmd->state.gfx;
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
-   bool front_face_ccw = dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
-   if (gfx->shaders[MESA_SHADER_TESS_CTRL] &&
-       !gfx->shaders[MESA_SHADER_GEOMETRY]) {
-      front_face_ccw ^= gfx->tess.info.ccw;
-      front_face_ccw ^= dyn->ts.domain_origin ==
-                        VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
-   }
-   return front_face_ccw;
+   /* The tessellator writes triangles with the winding of the evaluation shader
+    * and the domain origin (hk_init_tess_params()), so tessellation does not
+    * change the front face, with or without a geometry stage.
+    */
+   return cmd->vk.dynamic_graphics_state.rs.front_face ==
+          VK_FRONT_FACE_COUNTER_CLOCKWISE;
 }
 
 static void
@@ -16472,7 +16467,6 @@ hk_g17p_bind_tail_dyn_capture(const struct vk_dynamic_graphics_state *dyn,
    out->line_mode = dyn->rs.line.mode;
    out->line_stipple_enable = dyn->rs.line.stipple.enable;
    out->depth_compare_op = dyn->ds.depth.compare_op;
-   out->domain_origin = dyn->ts.domain_origin;
    out->rasterization_samples = dyn->ms.rasterization_samples;
    out->depth_clip_negative_one_to_one =
       dyn->vp.depth_clip_negative_one_to_one;
@@ -16636,7 +16630,6 @@ hk_g17p_bind_tail_dyn_matches_slow(
        snap->depth_bounds_test_active !=
           hk_depth_bounds_test_active(&dyn->ds) ||
        snap->stencil_test_enable != dyn->ds.stencil.test_enable ||
-       snap->domain_origin != dyn->ts.domain_origin ||
        snap->rasterization_samples != dyn->ms.rasterization_samples ||
        memcmp(&snap->stencil_front, &dyn->ds.stencil.front,
               stencil_cmp_len) != 0 ||
@@ -16883,10 +16876,7 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
    state->polygon_mode = dyn->rs.polygon_mode;
    state->object_type = gfx->object_type;
    state->cull_mode = dyn->rs.cull_mode;
-   /* Software tessellation emits its own winding; fold the domain's
-    * orientation into the front face as the common CULL packet does
-    * (shader_object.misc.state.*.vert_tess_frag.cull.*). */
-   state->front_face_ccw = hk_g17p_front_face_ccw(cmd);
+   state->front_face_ccw = hk_front_face_ccw(cmd);
    state->provoking = gfx->provoking;
    state->depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
    state->rasterizer_discard = hk_rast_discard(cmd);
@@ -17147,7 +17137,7 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       uint32_t memo_cull_word = gfx->g17p_bind_tail_memo.cull_word;
       if (!agx_ppp_hal200_cull_mode_pack(
-             dev->dev.chip, dyn->rs.cull_mode, hk_g17p_front_face_ccw(cmd),
+             dev->dev.chip, dyn->rs.cull_mode, hk_front_face_ccw(cmd),
              memo_cull_word, &memo_cull_word))
          return hk_g17p_bind_tail_refused(__LINE__);
 
@@ -18155,7 +18145,7 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             if (unlikely(cull_changed)) {
                if (!agx_ppp_hal200_cull_mode_pack(
                       hk_cmd_buffer_device(cmd)->dev.chip, dyn->rs.cull_mode,
-                      hk_g17p_front_face_ccw(cmd),
+                      hk_front_face_ccw(cmd),
                       gfx->g17p_bind_tail_memo.cull_word, &new_cull_word))
                   return hk_g17p_bind_tail_refused(__LINE__);
             }
@@ -18708,14 +18698,6 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          (dyn->rs.depth_bias.constant_factor != 0.0f ||
           dyn->rs.depth_bias.slope_factor != 0.0f);
       agx_unpack(NULL, &linked->b.fragment_control, FRAGMENT_CONTROL, fc);
-      bool front_face_ccw =
-         dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
-      if (gfx->shaders[MESA_SHADER_TESS_CTRL] &&
-          !gfx->shaders[MESA_SHADER_GEOMETRY]) {
-         front_face_ccw ^= gfx->tess.info.ccw;
-         front_face_ccw ^= dyn->ts.domain_origin ==
-                           VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
-      }
       uint32_t front_stencil_word, back_stencil_word;
       if (stencil_active) {
          struct vk_stencil_test_face_state fs_st = dyn->ds.stencil.front;
@@ -18760,7 +18742,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          fc.disable_tri_merging ||
          agx_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
                                     &linked->b, &fs->info.fs.epilog_key);
-      fields.front_face_ccw = front_face_ccw;
+      fields.front_face_ccw = hk_front_face_ccw(cmd);
       fields.point_size_output =
          (hw_vs->info.uvs.osel.opaque[0] & 0x40000) != 0;
       fields.layer_output =
@@ -19044,16 +19026,6 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      /* Software tessellation determines the generated triangle winding.
-       * Match the shared CULL path when the TES feeds rasterization directly. */
-      bool front_face_ccw =
-         dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
-      if (gfx->shaders[MESA_SHADER_TESS_CTRL] &&
-          !gfx->shaders[MESA_SHADER_GEOMETRY]) {
-         front_face_ccw ^= gfx->tess.info.ccw;
-         front_face_ccw ^= dyn->ts.domain_origin ==
-                           VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
-      }
       struct agx_ppp_hal300_graphics_fields fields;
       /* Zeroed padding lets m5_ppp_pack_memo compare it bytewise. */
       memset(&fields, 0, sizeof(fields));
@@ -19099,7 +19071,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       fields.line_width = agx_pack_line_width(dyn->rs.line.width);
       fields.rasterizer_discard = discard;
       fields.cull_mode = dyn->rs.cull_mode;
-      fields.front_face_ccw = front_face_ccw;
+      fields.front_face_ccw = hk_front_face_ccw(cmd);
       fields.point_size_output = psiz;
       fields.layer_output = layer_word;
       fields.clip_distance_words = clip_words;
@@ -19221,7 +19193,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
               IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
               (gfx->dirty & HK_DIRTY_PROVOKING) || IS_SHADER_DIRTY(TESS_CTRL) ||
               IS_SHADER_DIRTY(TESS_EVAL) || IS_SHADER_DIRTY(GEOMETRY) ||
-              IS_SHADER_DIRTY(MESH) || IS_DIRTY(TS_DOMAIN_ORIGIN),
+              IS_SHADER_DIRTY(MESH),
       .cull_2 = varyings_dirty,
 
       .fragment_shader = fs_dirty || linked_fs_dirty || varyings_dirty ||
@@ -19365,15 +19337,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       agx_ppp_push(&ppp, CULL, cfg) {
          cfg.cull_front = dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT;
          cfg.cull_back = dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT;
-         cfg.front_face_ccw = dyn->rs.front_face != VK_FRONT_FACE_CLOCKWISE;
-
-         if (gfx->shaders[MESA_SHADER_TESS_CTRL] &&
-             !gfx->shaders[MESA_SHADER_GEOMETRY]) {
-            cfg.front_face_ccw ^= gfx->tess.info.ccw;
-            cfg.front_face_ccw ^= dyn->ts.domain_origin ==
-                                  VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
-         }
-
+         cfg.front_face_ccw = hk_front_face_ccw(cmd);
          cfg.flat_shading_vertex = translate_ppp_vertex(gfx->provoking);
          cfg.rasterizer_discard = hk_rast_discard(cmd);
 
@@ -22529,7 +22493,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           gfx->g17p_bind_tail_dyn.front_face != dyn->rs.front_face ||
           !cull_matches_prepared) {
          if (!agx_ppp_hal200_cull_mode_pack(
-                dev->dev.chip, dyn->rs.cull_mode, hk_g17p_front_face_ccw(cmd),
+                dev->dev.chip, dyn->rs.cull_mode, hk_front_face_ccw(cmd),
                 gfx->g17p_bind_tail_memo.cull_word, &new_cull_word))
             return false;
          cull_changed = new_cull_word != cs->g17p_bind_tail.cull_word;
@@ -23017,8 +22981,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          if (unlikely(m5_any_dyn_dirty)) {
             m5_vp_scissors_dirty = IS_DIRTY(VP_SCISSORS);
             ppp_fields.cull_mode = dyn->rs.cull_mode;
-            ppp_fields.front_face_ccw =
-               dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            ppp_fields.front_face_ccw = hk_front_face_ccw(cmd);
             const bool stencil_active = hk_stencil_test_enabled(cmd);
             ppp_fields.front_stencil_reference =
                stencil_active ? (dyn->ds.stencil.front.reference & 0xffu) : 0;
@@ -28282,7 +28245,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                          gfx->g17p_bind_tail_memo.state_compact))
             return false;
          if (!agx_ppp_hal200_cull_mode_pack(
-                dev->dev.chip, dyn->rs.cull_mode, hk_g17p_front_face_ccw(cmd),
+                dev->dev.chip, dyn->rs.cull_mode, hk_front_face_ccw(cmd),
                 gfx->g17p_bind_tail_memo.cull_word, &new_cull_word))
             return false;
          cull_changed = new_cull_word != cs->g17p_bind_tail.cull_word;

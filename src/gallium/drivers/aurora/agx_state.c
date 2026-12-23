@@ -346,15 +346,6 @@ agx_set_shader_buffers(struct pipe_context *pctx, mesa_shader_stage shader,
    ctx->stage[shader].ssbo_writable_mask |= (writable_bitmask & count_mask) << start;
 }
 
-static bool
-agx_front_face_ccw(const struct agx_context *ctx)
-{
-   bool ccw = ctx->rast->base.front_ccw;
-   if (ctx->in_tess && !ctx->gs)
-      ccw ^= !ctx->stage[MESA_SHADER_TESS_EVAL].shader->tess.ccw;
-   return ccw;
-}
-
 static void
 agx_set_blend_color(struct pipe_context *pctx,
                     const struct pipe_blend_color *state)
@@ -16317,7 +16308,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          ((cf && cf->reads_z) ? 0x200000 : 0) |
          ((UINT32_C(1) << clip_dist_words) - 1),
       .cull_mode = rast->base.cull_face,
-      .front_face_ccw = agx_front_face_ccw(ctx), .point_size_output = psiz,
+      .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       /* The same provoking vertex as the VDM selector above. Honeykrisp
        * programs both on M5 (46478b5cfdc: with the PPP selector left at 0,
        * clipped last-vertex triangles took their flat inputs from vertex 0),
@@ -16516,7 +16507,7 @@ agx_g17p_draw_state(struct agx_batch *batch,
    state->line_width = rast->line_width;
    state->polygon_mode = rast->polygon_mode;
    state->cull_mode = rast->base.cull_face;
-   state->front_face_ccw = agx_front_face_ccw(ctx);
+   state->front_face_ccw = rast->base.front_ccw;
    state->provoking = rast->base.flatshade_first ? 0 : 2;
    state->depth_clip = rast->base.depth_clip_near;
    state->rasterizer_discard = rast->base.rasterizer_discard;
@@ -17555,7 +17546,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .cull_mode = rast->base.cull_face,
-      .front_face_ccw = agx_front_face_ccw(ctx), .point_size_output = psiz,
+      .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,
       .line_width_valid = agx_chip_is_agx3d(dev->chip) &&
                           batch->reduced_prim == MESA_PRIM_LINES,
@@ -17910,7 +17901,6 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       .output_select = varyings_dirty,
       .varying_counts_32 = varyings_dirty,
       .varying_counts_16 = varyings_dirty,
-      /* Also dirty with tess but agx_draw_patches dirties RS for that */
       .cull = IS_DIRTY(RS),
       .cull_2 = varyings_dirty,
       .fragment_shader =
@@ -18009,7 +17999,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
 
    if (dirty.cull) {
       agx_ppp_push_merged(&ppp, CULL, cfg, ctx->rast->cull) {
-         cfg.front_face_ccw = agx_front_face_ccw(ctx);
+         cfg.front_face_ccw = ctx->rast->base.front_ccw;
       }
    }
 
@@ -19361,7 +19351,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    libagx_tessellate(batch, tess_grid, AGX_BARRIER_ALL, mode,
                      POLY_TESS_MODE_WITH_COUNTS, state);
 
-   /* Face culling state needs to be specialized for tess */
+   /* The front face used to depend on tessellation. It no longer does, but it
+    * is not known whether other state still relies on this. */
    ctx->dirty |= AGX_DIRTY_RS;
 
    /* M5 skips a draw with rasterization discarded (agx_draw_vbo()): the
@@ -22488,7 +22479,7 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
 
    if (rs->cull_face != PIPE_FACE_NONE) {
       const bool flip_xy = (vp->scale[0] * vp->scale[1]) < 0.0f;
-      const bool front_ccw = agx_front_face_ccw(ctx);
+      const bool front_ccw = rs->front_ccw;
       for (unsigned bit = 0; bit < 2; ++bit) {
          if (!(winding_mask & BITFIELD_BIT(bit)))
             continue;

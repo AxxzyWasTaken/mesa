@@ -91,6 +91,9 @@ struct CHWTessellator {
    enum poly_tess_mode mode;
    uint index_bias;
 
+   // emit counter-clockwise triangles instead of clockwise ones
+   bool ccw;
+
    // array where we will store u/v's for the points we generate
    global struct poly_tess_point *Point;
 
@@ -329,7 +332,14 @@ DefineTriangle(private struct CHWTessellator *ctx, int index0, int index1,
    index1 = PatchIndexValue(ctx, index1);
    index2 = PatchIndexValue(ctx, index2);
 
-   vstore3(ctx->index_bias + (uint3)(index0, index1, index2), 0,
+   /* Callers pass the vertices clockwise. To reverse the winding, swap the last
+    * two and keep the first one. This is the only place that applies the
+    * winding, so the hardware and a geometry stage read the same triangles and
+    * agree on both the first and the last vertex.
+    */
+   uint3 indices = ctx->index_bias + (uint3)(index0, index1, index2);
+
+   vstore3(ctx->ccw ? indices.xzy : indices, 0,
            (global uint *)ctx->Index + indexStorageBaseOffset);
 }
 
@@ -852,6 +862,7 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
    struct CHWTessellator ctx = {
       .mode = mode,
       .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+      .ccw = p->ccw,
    };
 
    // Is the patch culled? NaN will pass.
@@ -1188,6 +1199,7 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
    struct CHWTessellator ctx = {
       .mode = mode,
       .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+      .ccw = p->ccw,
    };
 
    // Is the patch culled?
