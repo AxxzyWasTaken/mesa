@@ -368,9 +368,10 @@ TEST_F(Optimizer, AGX3FoldsHalfWidenIntoNormalizedPack)
          for (agx_builder *b : {actual, expected}) {
             b->shader->key = &key;
             const auto channel = [&](agx_index half) {
+               /* Allocated on both sides so later values number the same. */
+               agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
                if (b == expected && folds)
                   return half;
-               agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
                agx_fmov_to(b, wide, half);
                return wide;
             };
