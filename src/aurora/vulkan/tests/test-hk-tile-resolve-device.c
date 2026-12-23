@@ -127,6 +127,11 @@ enum area { WHOLE, PART, LARGER_RESOLVE };
  * does), one suspended and resumed in the same command buffer or in the next
  * one, there without a stream or with one that stays empty. */
 enum how { PLAIN, CLOSED, RESUMED, RESUMED_IN_NEXT, RESUMED_EMPTY };
+
+/* What the command buffer did with the same images before: nothing, or a pass
+ * with another part of them or all of them as its render area. */
+enum before { NOTHING, OTHER_PART, ALL };
+
 #define LOAD   VK_ATTACHMENT_LOAD_OP_LOAD
 #define CLEAR  VK_ATTACHMENT_LOAD_OP_CLEAR
 #define ANY    VK_ATTACHMENT_LOAD_OP_DONT_CARE
@@ -150,6 +155,8 @@ static const struct test {
    VkImageAspectFlags zs; /* resolved as well */
    VkResolveModeFlagBits zs_mode;
    bool keep_last; /* The last colour is loaded and stored, not resolved. */
+   bool drawn;     /* Pretend that a draw wrote the first colour. */
+   enum before before;
 } tests[] = {
    {"narrow, any, resolve", NARROW, 1, ANY, DROP, true, WHOLE},
    {"narrow, any, store and resolve", NARROW, 1, ANY, STORE, true, WHOLE},
@@ -198,11 +205,20 @@ static const struct test {
    {"both, part", NARROW, 1, ANY, DROP, true, PART, PLAIN, 1, 0, ZS, LEAST},
    {"both, resumed in next", NARROW, 1, ANY, DROP, true, WHOLE, RESUMED_IN_NEXT,
     1, 0, ZS, LEAST},
-   /* AGX3 can't resolve one colour in the tile and store another. Nothing is
-    * drawn, so the end of the pass drops the kept colour from its programs.
-    * That must not change who resolves the other one. */
+   /* AGX3 can't resolve one colour in the tile and store another. The other one
+    * is never written, so the end of the pass drops it from the programs. That
+    * must not change who resolves the first one. */
    {"narrow, one kept", NARROW, 2, ANY, DROP, true, WHOLE, .keep_last = true},
+   {"narrow, one kept, drawn", NARROW, 2, LOAD, DROP, true, WHOLE,
+    .keep_last = true, .drawn = true},
    {"wide, one kept", WIDE, 2, ANY, DROP, true, WHOLE, .keep_last = true},
+   /* Tile programs are cached for the command buffer. */
+   {"part after other part", NARROW, 1, ANY, DROP, true, PART,
+    .before = OTHER_PART},
+   {"part after all", NARROW, 1, ANY, DROP, true, PART, .before = ALL},
+   {"wide, part after other part", WIDE, 2, ANY, DROP, true, PART,
+    .before = OTHER_PART},
+   {"wide, part after all", WIDE, 2, ANY, DROP, true, PART, .before = ALL},
 };
 
 /* Whether both halves of a render wait for all graphics work of earlier command
@@ -239,6 +255,25 @@ end_rendering(VkCommandBuffer cb, unsigned *waiting)
    return added;
 }
 
+/* Whether a stream that was open before the pass ended processes empty tiles.
+ * The end of the pass may have dropped it. */
+static bool
+processes_empty_tiles(const struct hk_cmd_buffer *cmd, const struct hk_cs *open)
+{
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs == open)
+         return cs->cr.process_empty_tiles;
+   }
+   return false;
+}
+
+static bool
+resolves_in_tile(const struct hk_cmd_buffer *cmd)
+{
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   return render->g17p_direct_color_resolve || render->agx2_resolve_mask;
+}
+
 static VkCommandBuffer
 begin_commands(VkCommandPool pool)
 {
@@ -263,6 +298,7 @@ check_pass(VkCommandPool pool, const struct test *t,
 {
    const enum agx_chip chip = dev->dev.chip;
    const unsigned layers = MAX2(t->layers, 1);
+   const unsigned resolved = t->colors - t->keep_last;
    struct target ms[2], one[2], zs[2];
    VkRenderingAttachmentInfo att[2], zs_att;
    for (unsigned i = 0; i < t->colors; ++i) {
@@ -331,13 +367,20 @@ check_pass(VkCommandPool pool, const struct test *t,
       }
       info.flags = VK_RENDERING_RESUMING_BIT;
    }
-   PROC(CmdBeginRendering)(cb, &info);
-
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   if (t->before != NOTHING) {
+      VkRenderingInfo other = info;
+      other.renderArea = t->before == ALL
+                            ? (VkRect2D){{0, 0}, {SIZE, SIZE}}
+                            : (VkRect2D){{136, 120}, {SIZE / 4, SIZE / 4}};
+      PROC(CmdBeginRendering)(cb, &other);
+      const bool other_in_tile = resolves_in_tile(cmd);
+      once = end_rendering(cb, &waiting) == (other_in_tile ? 0 : resolved) &&
+             (t->before == ALL || !other_in_tile);
+   }
+   PROC(CmdBeginRendering)(cb, &info);
    CHECK(!vk_command_buffer_has_error(&cmd->vk));
-   const struct hk_rendering_state *render = &cmd->state.gfx.render;
-   const bool in_tile =
-      render->g17p_direct_color_resolve || render->agx2_resolve_mask;
+   const bool in_tile = resolves_in_tile(cmd);
    /* A resumed pass opens its stream with the first draw. */
    CHECK(cmd->current_cs.gfx || info.flags);
    const bool empty =
@@ -347,7 +390,13 @@ check_pass(VkCommandPool pool, const struct test *t,
       hk_cmd_buffer_end_graphics(cmd);
    else if (t->how == RESUMED_EMPTY)
       CHECK(hk_cmd_buffer_get_cs(cmd, false));
+   const struct hk_cs *open = cmd->current_cs.gfx;
+   if (t->drawn) {
+      cmd->current_cs.gfx->stats.cmds = 1;
+      cmd->state.gfx.render.color_written = 1;
+   }
    const unsigned resolves = end_rendering(cb, &waiting);
+   const bool empty_at_end = processes_empty_tiles(cmd, open);
 
    /* AGX2 asks for empty tiles in a pass that clears, also where a smaller
     * render area makes it clear with a draw. */
@@ -364,12 +413,12 @@ check_pass(VkCommandPool pool, const struct test *t,
                             !agx_chip_agx3_path(chip);
    const unsigned zs_later =
       t->zs == ZS && agx_chip_is_agx2(chip) ? 2 : t->zs != 0;
-   const unsigned resolved = t->colors - t->keep_last;
    const unsigned later = (t->resolve && !in_tile ? resolved * views : 0) +
                           zs_later + image_clear;
    const bool waits = !first || waiting == resolves;
    const bool ok = (may || !in_tile) && once && resolves == later && waits &&
-                   (empty == want || info.flags);
+                   (empty == want || info.flags) &&
+                   (empty_at_end || !in_tile);
    printf("%s %ux %-32s resolves %s, %u streams after it%s, empty tiles %s%s\n",
           agx_chip_name(chip), samples, t->name,
           in_tile ? "in the tile" : "not in the tile", resolves,
@@ -452,6 +501,9 @@ main(void)
    for (unsigned samples = 2; samples <= 4; samples *= 2) {
       for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
          context = tests[i].name;
+         /* HAL300 refuses these passes. */
+         if (tests[i].keep_last && agx_chip_hal300_path(dev->dev.chip))
+            continue;
          const bool in_tile = check_pass(pool, &tests[i], samples);
          narrow += in_tile && tests[i].format == NARROW;
       }
