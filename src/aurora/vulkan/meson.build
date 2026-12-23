@@ -2404,6 +2404,21 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  # What the programs of consecutive draws load from the root, on the cached
+  # draw path and off it. Reads the driver's command buffer state.
+  hk_vulkan_fast_draw_root = executable(
+    'hk-vulkan-fast-draw-root',
+    files('tests/hk_vulkan_fast_draw_root.c'), hk_entrypoints[0],
+    include_directories : [
+      inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm, include_directories('.'),
+    ],
+    dependencies : [hk_deps, cc.find_library('vulkan')],
+    # hk_cmd_buffer.h uses GNU void-pointer arithmetic in inline helpers.
+    c_args : [c_msvc_compat_args, '-Wno-pointer-arith'],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_per_vertex_cache = executable(
     'hk-vulkan-per-vertex-cache',
     files('tests/hk_vulkan_per_vertex_cache.c'), hk_entrypoints[0],

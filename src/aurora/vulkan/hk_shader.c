@@ -18883,6 +18883,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       if (sw_stage == MESA_SHADER_COMPUTE &&
           nir->info.stage == MESA_SHADER_COMPUTE && !cs_reads_group_count)
          shader->info.agx3_root_reads |= HK_ROOT_PROVEN_CS_NO_GROUP_COUNT;
+      if (sw_stage == MESA_SHADER_FRAGMENT &&
+          nir->info.stage == MESA_SHADER_FRAGMENT)
+         shader->info.agx3_root_spans =
+            hk_nir_root_spans(nir, hk_root_descriptor_offset(push),
+                              sizeof(struct hk_root_descriptor_table));
    }
    if (hk_chip_coalesces_workgroups(dev->dev.chip) &&
        sw_stage == MESA_SHADER_COMPUTE &&
@@ -19751,6 +19756,7 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.agx3_root_reads = meta->agx3_root_reads;
    s->info.agx3_dynbuf_reads = meta->agx3_dynbuf_reads;
    s->info.agx3_push_read_dwords = meta->agx3_push_read_dwords;
+   s->info.agx3_root_spans = (struct hk_root_spans){0};
    s->info.agx3_root_uniform = meta->agx3_root_uniform;
    s->info.agx3_gen1_fragment_rq = false;
    s->info.agx3b_gen1_rq_compact = false;
@@ -29416,7 +29422,8 @@ hk_pack_loop_bound_deserialize(struct blob_reader *blob,
  * for the shader's stage and layout: zero (not trimmed, so the whole table is
  * uploaded) or at most the whole table, in 16-byte steps, and holding the
  * stage's floor -- the set pointers the root uniform range loads -- and every
- * root-relative uniform DMA span the launch loads. */
+ * root-relative uniform DMA span the launch loads. The spans of root bytes a
+ * draw may copy for the shader must lie in the table as well. */
 static bool
 hk_deserialized_root_valid(const struct hk_shader_info *info,
                            const struct agx_shader_info *b_info,
@@ -29440,6 +29447,11 @@ hk_deserialized_root_valid(const struct hk_shader_info *info,
       if (span->source == AGX3_UNIFORM_DMA_POINTER &&
           span->pointer == info->agx3_root_uniform &&
           (uint64_t)span->offset_B + 2 * span->halfs > size)
+         return false;
+   }
+   const struct hk_root_spans *spans = &info->agx3_root_spans;
+   for (unsigned i = 0; i < ARRAY_SIZE(spans->end_B); ++i) {
+      if (spans->end_B[i] > full || spans->start_B[i] > spans->end_B[i])
          return false;
    }
    return true;

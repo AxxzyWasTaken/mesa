@@ -1696,6 +1696,10 @@ hk_g17p_launch_slot_index(const struct hk_linked_shader *linked,
    return (unsigned)(h >> 58) & (HK_G17P_LAUNCH_SLOTS - 1);
 }
 
+/* The most root bytes worth copying for a fragment shader; with more, a draw
+ * uploads the root. */
+#define HK_FS_ROOT_COPY_MAX_B 512
+
 struct hk_g17p_launch {
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
@@ -1715,7 +1719,8 @@ struct hk_g17p_launch {
    uint8_t flags;
    uint8_t count;
    /* Vertex launch eligible for root-upload bypass (push constants, dynamic
-    * buffer offsets, and/or VB attrib bases/clamps). */
+    * buffer offsets, and/or VB attrib bases/clamps), or fragment launch that
+    * can read those bytes of the root from a copy (fs_root_copy). */
    bool root_bypass_ok;
    /* True when the launch carries an opaque HK_G17P_RANGE_SOURCE_ROOT range
     * (gated by s->info.agx3_root_reads / agx3_dynbuf_reads on bypass). */
@@ -1741,6 +1746,12 @@ struct hk_g17p_launch {
    uint32_t root_src_mask;
    uint16_t push_min_B;
    uint16_t push_size_B;
+   /* What a bypassing fragment launch copies of the root: the bytes its shader
+    * reads through uniform ranges and through root_desc_addr. If it reads any
+    * through the latter, the range that loads the [root_desc_addr, sets[]]
+    * header, fs_root_header_B of it, loads one naming the copy. */
+   struct hk_root_spans fs_root_copy;
+   uint8_t fs_root_header_B;
    /* Immutable combined-sampler upload in offset[], keyed by set 0 and
     * the device sampler heap used to construct the pointer pair. */
    const struct hk_descriptor_set *sampler_set;
@@ -2393,7 +2404,8 @@ struct hk_graphics_state {
 
    /* Narrow root-bypass slices from the last hk_agx3_try_push_only_vs_program()
     * or hk_agx3_try_blend_const_only_fs_program() call, captured by late-desc
-    * lazy-twin patch sites so root bypass stays active on the fast path. */
+    * lazy-twin patch sites so root bypass stays active on the fast path (and
+    * fs_root_slice below). */
    struct {
       const void *vb_base_cpu;
       const void *vb_clamp_cpu;
@@ -2405,6 +2417,22 @@ struct hk_graphics_state {
       bool active;
    } lazy_vs_bypass;
    const void *lazy_fs_blend_cpu;
+
+   /* The last hk_agx3_try_root_bypass_fs_program() upload: spans of the root
+    * laid out as in a root at address root, whose first byte copied is at cpu,
+    * and the header at address header, if the launch has one. bytes is a host
+    * copy to compare with: root.sets[] of the header, then the spans.
+    * launched says the published fragment program reads them, not the ones in
+    * the uploaded root. */
+   struct {
+      const uint8_t *cpu;
+      uint64_t root;
+      uint64_t header;
+      struct hk_root_spans spans;
+      uint8_t header_B;
+      bool launched;
+      uint8_t bytes[HK_MAX_SETS * sizeof(uint64_t) + HK_FS_ROOT_COPY_MAX_B];
+   } fs_root_slice;
    uint64_t lazy_fs_root_gpu;
    const struct hk_root_descriptor_table *lazy_fs_root_cpu;
    uint32_t lazy_fs_root_size;
@@ -2469,6 +2497,20 @@ hk_g17p_launch_slot_valid(const struct hk_graphics_state *gfx, unsigned stage,
    static_assert(HK_G17P_LAUNCH_SLOTS <= 64,
                  "g17p_launch_valid_mask requires <= 64 slots");
    return (gfx->g17p_launch_valid_mask[stage] & BITFIELD64_BIT(slot)) != 0;
+}
+
+/* Whether the recorded launch of the linked fragment program can take a draw
+ * with bypassable root bytes dirty, if it still matches the draw
+ * (hk_agx3_try_root_bypass_fs_program()). */
+static inline bool
+hk_agx3_fs_root_bypass_ok(const struct hk_graphics_state *gfx,
+                          const struct hk_linked_shader *linked,
+                          const struct hk_shader *hw_vs)
+{
+   const unsigned slot = hk_g17p_launch_slot_index(linked, hw_vs);
+   return hk_g17p_launch_slot_valid(gfx, 1, slot) &&
+          gfx->g17p_launch[1][slot].linked == linked &&
+          gfx->g17p_launch[1][slot].root_bypass_ok;
 }
 
 static inline void
@@ -2611,6 +2653,14 @@ hk_gfx_note_lazy_fs_root(struct hk_graphics_state *gfx, bool used_fs_root)
       gfx->lazy_fs_root_cpu = gfx->root_cpu;
       gfx->lazy_fs_root_size = gfx->root_size;
    }
+}
+
+/* The fragment program about to be published reads the root as uploaded. */
+static inline void
+hk_gfx_reset_fs_slices(struct hk_graphics_state *gfx)
+{
+   gfx->lazy_fs_blend_cpu = NULL;
+   gfx->fs_root_slice.launched = false;
 }
 
 static inline void
@@ -6283,6 +6333,9 @@ struct hk_lazy_twin_site {
          struct agx_tilebuffer_layout tilebuffer;
          uint64_t spilled_rt_descs_gpu;
          const void *blend_cpu;
+         const void *push_cpu;
+         uint16_t push_min_B;
+         uint16_t push_size_B;
          struct agx_ppp_hal200_fragment_fields hal200_fields;
          /* The site drew the first-provoking-fan form (gfx->first_fan). */
          bool first_fan;
@@ -9524,6 +9577,10 @@ bool hk_agx2_build_vs_usc_template(struct hk_cmd_buffer *cmd,
 uint64_t hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd,
                                           struct hk_shader *s,
                                           struct hk_linked_shader *linked);
+uint64_t hk_agx3_try_root_bypass_fs_program(struct hk_cmd_buffer *cmd,
+                                            struct hk_shader *s,
+                                            struct hk_linked_shader *linked,
+                                            const struct hk_shader *hw_vs);
 uint64_t hk_agx3_try_blend_const_only_fs_program(
    struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_linked_shader *linked, const struct hk_shader *hw_vs);

@@ -211,6 +211,81 @@ hk_nir_root_reads_range(const nir_shader *nir, uint64_t start_B, uint64_t end_B,
 }
 
 static bool
+root_gather_spans(nir_def *def, uint64_t offset, unsigned split_B,
+                  unsigned full_size, unsigned depth,
+                  struct hk_root_spans *spans)
+{
+   if (depth > 8 || offset >= full_size)
+      return false;
+
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(use);
+         if (alu->op != nir_op_iadd || alu->def.bit_size != 64 ||
+             alu->def.num_components != 1)
+            return false;
+         const unsigned other_idx = alu->src[0].src.ssa == def ? 1 : 0;
+         uint64_t add;
+         if (!root_constant_offset(&alu->src[other_idx], &add) ||
+             add >= full_size ||
+             !root_gather_spans(&alu->def, offset + add, split_B, full_size,
+                                depth + 1, spans))
+            return false;
+      } else if (use->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(use);
+         if ((intr->intrinsic != nir_intrinsic_load_global_constant &&
+              intr->intrinsic != nir_intrinsic_load_global) ||
+             src != &intr->src[0])
+            return false;
+         /* Loading root_desc_addr (bytes 0..7) can reflect any root field. */
+         if (offset < sizeof(uint64_t))
+            return false;
+         const uint64_t end =
+            offset + DIV_ROUND_UP((uint64_t)intr->def.num_components *
+                                     intr->def.bit_size, 8);
+         if (end > full_size || (offset < split_B && end > split_B))
+            return false;
+         const unsigned i = offset >= split_B;
+         spans->start_B[i] =
+            spans->end_B[i] ? MIN2(spans->start_B[i], offset) : offset;
+         spans->end_B[i] = MAX2(spans->end_B[i], end);
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+struct hk_root_spans
+hk_nir_root_spans(const nir_shader *nir, unsigned split_B, unsigned full_size)
+{
+   const struct hk_root_spans none = {0};
+   if (!nir || full_size > UINT16_MAX)
+      return none;
+
+   struct hk_root_spans spans = none;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_call)
+               return none;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_root_agx &&
+                !root_gather_spans(&intr->def, 0, split_B, full_size, 0,
+                                   &spans))
+               return none;
+         }
+      }
+   }
+   return spans;
+}
+
+static bool
 hk_nir_intrinsic_refuses_wg_coalesce(const nir_intrinsic_instr *intr)
 {
    switch (intr->intrinsic) {
