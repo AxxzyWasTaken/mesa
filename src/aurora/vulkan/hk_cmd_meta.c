@@ -2709,6 +2709,24 @@ hk_nir_compact_bits_8(nir_builder *b, nir_def *v)
    return nir_iand_imm(b, nir_ior(b, v, nir_ushr_imm(b, v, 2)), 0x0f);
 }
 
+static nir_def *
+hk_nir_mip_unorm8_2x2(nir_builder *b, nir_def *const texels[4], unsigned c)
+{
+   nir_def *sum = nir_iadd(
+      b,
+      nir_iadd(b, nir_channel(b, texels[0], c),
+               nir_channel(b, texels[1], c)),
+      nir_iadd(b, nir_channel(b, texels[2], c),
+               nir_channel(b, texels[3], c)));
+   /* Bit-exact match for the general fixed4 ties-toward-128 rounding
+    * when all four weights are 16384 (sum in 0..1020):
+    *   sum <= 511 -> (sum + 2) >> 2 (0.5 ties round up toward 128)
+    *   sum >= 512 -> (sum + 1) >> 2 (0.5 ties round down toward 128) */
+   return nir_ushr_imm(
+      b, nir_isub(b, nir_iadd_imm(b, sum, 2), nir_ushr_imm(b, sum, 9)),
+      2);
+}
+
 /* One destination texel at (x, y), packed as four 8-bit channels (u32) or
  * four IEEE-754 binary16 channels (uvec2) when key->fp16 is set. */
 static nir_def *
@@ -2822,19 +2840,7 @@ hk_g17p_mip_texel(nir_builder *b, const struct hk_g17p_mip_key *key,
    for (unsigned c = 0; c < 4; ++c) {
       nir_def *out;
       if (key->exact_2x2) {
-         nir_def *sum = nir_iadd(
-            b,
-            nir_iadd(b, nir_channel(b, texels[0], c),
-                     nir_channel(b, texels[1], c)),
-            nir_iadd(b, nir_channel(b, texels[2], c),
-                     nir_channel(b, texels[3], c)));
-         /* Bit-exact match for the general fixed4 ties-toward-128 rounding
-          * when all four weights are 16384 (sum in 0..1020):
-          *   sum <= 511 -> (sum + 2) >> 2 (0.5 ties round up toward 128)
-          *   sum >= 512 -> (sum + 1) >> 2 (0.5 ties round down toward 128) */
-         out = nir_ushr_imm(
-            b, nir_isub(b, nir_iadd_imm(b, sum, 2), nir_ushr_imm(b, sum, 9)),
-            2);
+         out = hk_nir_mip_unorm8_2x2(b, texels, c);
       } else {
          nir_def *value = NULL;
          for (unsigned i = 0; i < 4; ++i) {
@@ -4052,7 +4058,7 @@ hk_compressed_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
 }
 
 /*
- * AGX3 Gen10 (M5) compute mipmap blit via compressed storage PBE.
+ * HAL300 Gen10 compute mipmap blit via compressed storage PBE.
  *
  * Gen10 storage PBE descriptors write compressed tiles and maintain
  * compression metadata directly from compute, so linear UNORM8 mipmap
@@ -4065,13 +4071,12 @@ hk_agx3_gen10_mip_blit_supported(const struct hk_device *dev,
                                  const struct hk_image *dst,
                                  const VkBlitImageInfo2 *info)
 {
-   if (!agx_isa_is_agx3(agx_chip_isa_encoding(dev->dev.chip)) ||
-       agx_chip_descriptor_generation(dev->dev.chip) !=
-          AGX_DESCRIPTOR_GENERATION_10 ||
+   /* Admission follows the descriptor and storage path. An ISA check
+    * for AGX3B/C misses AGX3D, which uses the same Gen10 PBE. */
+   if (!agx_chip_hal300_path(dev->dev.chip) ||
+       !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) ||
        info->regionCount == 0 ||
-       (dst->planes[0].layout.compressed &&
-        (!hk_chip_supports_compressed_storage_pbe(dev->dev.chip) ||
-         dst->vk.array_layers != 1)))
+       (dst->planes[0].layout.compressed && dst->vk.array_layers != 1))
       return false;
 
    for (uint32_t r = 0; r < info->regionCount; ++r) {
@@ -4097,9 +4102,15 @@ hk_agx3_gen10_mip_blit_supported(const struct hk_device *dev,
    return true;
 }
 
+#define HK_GEN10_MIP_WG_SIZE 16
+
 struct hk_agx3_gen10_mip_key {
    enum hk_meta_object_key_type key_type;
-   bool odd;
+   enum {
+      HK_GEN10_MIP_EVEN,
+      HK_GEN10_MIP_ODD,
+      HK_GEN10_MIP_FULL_2X2,
+   } mode;
 };
 
 struct hk_agx3_gen10_mip_push {
@@ -4123,7 +4134,8 @@ build_agx3_gen10_mip_shader(const struct hk_agx3_gen10_mip_key *key)
    nir_builder build = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, NULL, "hk-agx3-gen10-mip");
    nir_builder *b = &build;
-   const unsigned wg_dim = 16;
+   const unsigned wg_dim = HK_GEN10_MIP_WG_SIZE;
+   const bool full_2x2 = key->mode == HK_GEN10_MIP_FULL_2X2;
    b->shader->info.workgroup_size[0] = wg_dim;
    b->shader->info.workgroup_size[1] = wg_dim;
 
@@ -4152,13 +4164,18 @@ build_agx3_gen10_mip_shader(const struct hk_agx3_gen10_mip_key *key)
                          hk_nir_compact_bits_8(b, index));
    nir_def *y = nir_iadd(b, nir_imul_imm(b, nir_channel(b, wg, 1), wg_dim),
                          hk_nir_compact_bits_8(b, nir_ushr_imm(b, index, 1)));
-   nir_def *width = gen10_mip_push(b, width);
-   nir_def *height = gen10_mip_push(b, height);
-
-   nir_push_if(b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height)));
+   nir_def *width = full_2x2 ? NULL : gen10_mip_push(b, width);
+   if (!full_2x2) {
+      nir_def *height = gen10_mip_push(b, height);
+      nir_push_if(b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height)));
+   }
    {
       nir_def *x0, *y0, *wx, *wy;
-      if (key->odd) {
+      if (full_2x2) {
+         x0 = nir_ishl_imm(b, x, 1);
+         y0 = nir_ishl_imm(b, y, 1);
+         wx = wy = nir_imm_int(b, 128);
+      } else if (key->mode == HK_GEN10_MIP_ODD) {
          nir_def *axis = gen10_mip_push(b, axis);
          nir_def *x_entry = nir_load_global(
             b, 1, 32, nir_iadd(b, axis, nir_u2u64(b, nir_imul_imm(b, x, 4))),
@@ -4208,6 +4225,11 @@ build_agx3_gen10_mip_shader(const struct hk_agx3_gen10_mip_key *key)
 
       nir_def *chans[4];
       for (unsigned c = 0; c < 4; ++c) {
+         if (full_2x2) {
+            chans[c] = hk_nir_mip_unorm8_2x2(b, texels, c);
+            continue;
+         }
+
          nir_def *value = NULL;
          for (unsigned i = 0; i < 4; ++i) {
             nir_def *term =
@@ -4231,7 +4253,8 @@ build_agx3_gen10_mip_shader(const struct hk_agx3_gen10_mip_key *key)
          .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
          .format = PIPE_FORMAT_R8G8B8A8_UINT, .src_type = nir_type_uint32);
    }
-   nir_pop_if(b, NULL);
+   if (!full_2x2)
+      nir_pop_if(b, NULL);
 
    return b->shader;
 }
@@ -4320,9 +4343,16 @@ hk_agx3_gen10_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
       const bool odd = src_width == (uint64_t)width * 2 + 1 ||
                        src_height == (uint64_t)height * 2 + 1;
 
+      /* Every lane has four in-bounds taps of equal weight only for
+       * complete workgroups with both dimensions exactly halved.
+       */
+      const bool full_2x2 = src_width == 2 * width && src_height == 2 * height &&
+                            width % HK_GEN10_MIP_WG_SIZE == 0 &&
+                            height % HK_GEN10_MIP_WG_SIZE == 0;
       const struct hk_agx3_gen10_mip_key key = {
          .key_type = HK_META_OBJECT_KEY_AGX3_GEN10_MIP,
-         .odd = odd,
+         .mode = full_2x2 ? HK_GEN10_MIP_FULL_2X2
+                          : (odd ? HK_GEN10_MIP_ODD : HK_GEN10_MIP_EVEN),
       };
       VkPipelineLayout layout;
       VkPipeline pipeline;
@@ -4435,15 +4465,16 @@ hk_agx3_gen10_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
       disp->CmdBindPipeline(handle, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
       disp->CmdPushDescriptorSetKHR(handle, VK_PIPELINE_BIND_POINT_COMPUTE,
                                     layout, 0, ARRAY_SIZE(writes), writes);
-      disp->CmdPushConstants(handle, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                             sizeof(push), &push);
+      if (!full_2x2)
+         disp->CmdPushConstants(handle, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                sizeof(push), &push);
       hk_meta_reserve_compute_attachment_pair(cmd,
                                               hk_image_base_address(src, 0),
                                               src->planes[0].layout.size_B,
                                               hk_image_base_address(dst, 0),
                                               dst->planes[0].layout.size_B);
-      disp->CmdDispatch(handle, DIV_ROUND_UP(width, 16),
-                        DIV_ROUND_UP(height, 16), 1);
+      disp->CmdDispatch(handle, DIV_ROUND_UP(width, HK_GEN10_MIP_WG_SIZE),
+                        DIV_ROUND_UP(height, HK_GEN10_MIP_WG_SIZE), 1);
 
       if (cmd->current_cs.cs) {
          hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,

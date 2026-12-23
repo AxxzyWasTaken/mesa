@@ -2,7 +2,7 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * Host tests for the HAL200/AGX3B compute-transfer paths in hk_cmd_meta.c:
+ * Host tests for compute transfers in hk_cmd_meta.c:
  *  1. R16G16B16A16_SFLOAT compute mip blit (compressed & uncompressed,
  *     cubemap/2D-array multi-layer, odd/even/1x2 dims, Gen9 8-byte metadata
  *     tile marking with AIL_COMP_UNCOMPRESSED_8_16, PBE crossover, self-overlap
@@ -12,8 +12,9 @@
  *     ail_is_view_compatible() view checks, 1x1..odd/subrect/cubemap/2D-array/
  *     3D/format-reinterpretation copies, self/VA-overlap & chip/format
  *     rejection, hk_sync & compute attachment tracking).
+ *  3. Gen10 mip blit selection, fallback and attachment tracking.
  *
- * Every generated NIR compute shader variant is validated with
+ * Generated AGX3B NIR compute shader variants are validated with
  * nir_validate_shader() and compiled through the real AGX3B backend
  * (hk_compile_shader() on AGX_CHIP_G17P).
  */
@@ -617,8 +618,8 @@ make_image(struct hk_device *dev, VkImageType type, VkFormat format,
       .compressed = compressed,
       .renderable = compressed,
       .mipmapped_z = type == VK_IMAGE_TYPE_3D,
-      .policy = agx_chip_g17_m5(dev->dev.chip) ? AIL_LAYOUT_POLICY_M5
-                                               : AIL_LAYOUT_POLICY_LEGACY,
+      .policy = ail_layout_policy_for_descriptor_generation(
+         agx_chip_descriptor_generation(dev->dev.chip)),
    };
    ail_make_miptree(&img->planes[0].layout);
    return img;
@@ -1202,6 +1203,113 @@ test_comp_src_copy_g17p(void)
    finish_env(&env);
 }
 
+/* Exercise the real blit selector. The same descriptor path handles both
+ * directions of a mixed compressed/plain blit on Gen10.
+ */
+static void
+test_gen10_mip_blit(enum agx_chip chip, bool gen10)
+{
+   struct test_env env;
+   init_env(&env, chip);
+   reset_pipeline_cache();
+   compile_captured_shaders = false;
+
+   VkImageBlit2 region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .srcOffsets = {{0, 0, 0}, {64, 64, 1}},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .dstOffsets = {{0, 0, 0}, {32, 32, 1}},
+   };
+   static const struct {
+      bool src_compressed, dst_compressed;
+      unsigned dst_layers;
+      bool alias;
+   } cases[] = {
+      {false, false, 1, false},
+      {false, true,  1, false},
+      {true,  false, 1, false},
+      {true,  true,  1, false},
+      {false, true,  2, false},
+      {true,  true,  1, true},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      /* AGX2 has an independent compressed mip path. Check the plain
+       * fallback there without constraining that implementation.
+       */
+      if (!gen10 && (cases[i].src_compressed || cases[i].dst_compressed))
+         continue;
+
+      const uint64_t src_va = 0x700000000ull;
+      const uint64_t dst_va = cases[i].alias ? src_va : 0x800000000ull;
+      struct hk_image *src =
+         make_image(env.dev, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 64,
+                    64, 1, 1, 1, false, cases[i].src_compressed, src_va);
+      struct hk_image *dst =
+         make_image(env.dev, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 32,
+                    32, 1, 1, cases[i].dst_layers, false,
+                    cases[i].dst_compressed, dst_va);
+      const VkBlitImageInfo2 blit = {
+         .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+         .srcImage = hk_image_to_handle(src),
+         .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .dstImage = hk_image_to_handle(dst),
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 1,
+         .pRegions = &region,
+         .filter = VK_FILTER_LINEAR,
+      };
+
+      reset_cmd(&env);
+      reset_counters();
+      hk_CmdBlitImage2(hk_cmd_buffer_to_handle(env.cmd), &blit);
+      const bool compute =
+         gen10 && !cases[i].alias && cases[i].dst_layers == 1;
+      CHECK(env.cmd->vk.record_result == VK_SUCCESS);
+      CHECK(compute_dispatches == (unsigned)compute);
+      CHECK(vk_meta_blit_calls == (unsigned)!compute);
+      CHECK(env.cmd->sync.xfer_depth == 0);
+      if (compute) {
+         CHECK(last_dispatch_in_xfer && last_dispatch_in_meta);
+         CHECK(last_push_size == 0);
+         CHECK(attachment_set_contains(&env.cs.compute_attachments, src_va));
+         CHECK(attachment_set_contains(&env.cs.compute_attachments, dst_va));
+      }
+      /* Keep the same descriptors and cross the specialization boundary
+       * in each dimension. Only complete two-axis reductions omit the push.
+       */
+      if (compute && cases[i].src_compressed && cases[i].dst_compressed) {
+         static const struct {
+            VkOffset3D src, dst;
+            bool full_2x2;
+         } sizes[] = {
+            {{62, 64, 1}, {31, 32, 1}, false},
+            {{64, 62, 1}, {32, 31, 1}, false},
+            {{63, 64, 1}, {31, 32, 1}, false},
+            {{32, 64, 1}, {32, 32, 1}, false},
+            {{64, 32, 1}, {32, 32, 1}, false},
+            {{32, 32, 1}, {16, 16, 1}, true},
+         };
+         const VkImageBlit2 saved = region;
+         for (unsigned j = 0; j < ARRAY_SIZE(sizes); ++j) {
+            region.srcOffsets[1] = sizes[j].src;
+            region.dstOffsets[1] = sizes[j].dst;
+            reset_cmd(&env);
+            reset_counters();
+            hk_CmdBlitImage2(hk_cmd_buffer_to_handle(env.cmd), &blit);
+            CHECK(env.cmd->vk.record_result == VK_SUCCESS);
+            CHECK(compute_dispatches == 1 && vk_meta_blit_calls == 0);
+            CHECK((last_push_size == 0) == sizes[j].full_2x2);
+         }
+         region = saved;
+      }
+      destroy_image(dst);
+      destroy_image(src);
+   }
+   finish_env(&env);
+}
+
 static void
 test_non_native_agx3_chips_decline(enum agx_chip chip)
 {
@@ -1280,6 +1388,9 @@ main(void)
 {
    test_fp16_mip_blit_g17p();
    test_comp_src_copy_g17p();
+   test_gen10_mip_blit(AGX_CHIP_G14G, false);
+   test_gen10_mip_blit(AGX_CHIP_G17G, true);
+   test_gen10_mip_blit(AGX_CHIP_G18G, true);
    test_non_native_agx3_chips_decline(AGX_CHIP_G14G);
    test_non_native_agx3_chips_decline(AGX_CHIP_G17G);
 
