@@ -6076,8 +6076,9 @@ struct hk_lazy_twin_site {
       struct {
          struct hk_fast_link_key_vs link_key;
          bool use_only_linked;
-         uint32_t uvs_flat;
-         uint32_t uvs_linear;
+         /* Varying slots, as in hk_uvs_fs_masks(). */
+         uint64_t uvs_flat;
+         uint64_t uvs_linear;
          uint64_t draw_params;
          uint64_t draw_id_ptr;
          const void *vb_base_cpu;
