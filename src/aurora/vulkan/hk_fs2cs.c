@@ -26,6 +26,7 @@
 #include "hk_sync.h"
 #include "util/format/u_format.h"
 #include "util/os_misc.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 #include "vk_format.h"
 

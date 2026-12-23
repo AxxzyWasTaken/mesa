@@ -10,7 +10,6 @@
 #include <strings.h>
 
 #include "util/u_atomic.h"
-#include "util/u_debug.h"
 #include "util/u_queue.h"
 
 #include "aurora/compiler/agx_debug.h"
