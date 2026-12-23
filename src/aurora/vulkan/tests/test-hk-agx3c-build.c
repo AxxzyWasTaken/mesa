@@ -2572,60 +2572,99 @@ check_fused_morton(struct context *ctx, const uint32_t *spv, size_t spv_bytes)
    }
 }
 
+static const struct sort_format {
+   const char *name;
+   const uint32_t *spv;
+   size_t spv_bytes;
+   uint32_t flags, key_bytes, max_leaves;
+} formats[] = {
+   {"32-bit", morton_sort_32_spv, sizeof(morton_sort_32_spv), 0,
+    sizeof(struct key32_id_pair), UINT32_MAX},
+   {"64-bit", morton_sort_64_spv, sizeof(morton_sort_64_spv),
+    VK_BUILD_FLAG_64BIT_KEYS, sizeof(struct key64_id_pair), UINT32_MAX},
+   {"packed", morton_sort_packed64_spv, sizeof(morton_sort_packed64_spv),
+    VK_BUILD_FLAG_PACKED_64BIT_KEYS, sizeof(struct key_packed64_pair),
+    VK_PACKED64_MAX_LEAVES},
+   {"packed, 17 bits per axis", morton_sort_packed64_spv,
+    sizeof(morton_sort_packed64_spv), VK_PACKED_64BIT_BUILD_FLAGS,
+    sizeof(struct key_packed64_pair), VK_PACKED64_MORTON17_MAX_LEAVES},
+};
+
+enum { SORT_WORKGROUP = 512 };
+
+static VkPipeline
+make_sort_pipeline(struct context *ctx, const struct sort_format *format,
+                   uint32_t flags, uint32_t keys_per_thread)
+{
+   const uint32_t values[] = {
+      32, 0x50, format->flags | flags, 0, SORT_WORKGROUP, keys_per_thread, VK_TRUE,
+   };
+   VkSpecializationMapEntry entries[ARRAY_SIZE(values)];
+   for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
+      entries[i] = (VkSpecializationMapEntry){i, i * 4, 4};
+   static_assert(SUBGROUP_SIZE_ID == 0 && BVH_BOUNDS_OFFSET_ID == 1 &&
+                 BUILD_FLAGS_ID == 2 && ROOT_FLAGS_OFFSET_ID == 3 &&
+                 MORTON_SORT_WORKGROUP_SIZE_ID == 4 &&
+                 MORTON_SORT_KVS_PER_THREAD_ID == 5 &&
+                 MORTON_PHASE_DISPATCH_ID == 6, "constant IDs");
+   return make_special_pipeline(
+      ctx, format->spv, format->spv_bytes,
+      &(VkSpecializationInfo){ARRAY_SIZE(values), entries, sizeof(values), values});
+}
+
+/* Sort the IDs in the first buffer. Returns which buffer has the sorted keys. */
+static unsigned
+run_morton_sort(struct context *ctx, VkPipeline pipeline, uint32_t keys_per_thread,
+                uint64_t ir, uint64_t header, const uint64_t buffers[2], uint32_t count)
+{
+   /* As vk_acceleration_structure_build_state_init() counts them. */
+   const uint32_t groups = DIV_ROUND_UP(count, SORT_WORKGROUP * keys_per_thread);
+   const uint32_t passes = util_logbase2_ceil(groups) + 1;
+   begin(ctx, pipeline);
+   for (uint32_t pass = 0; pass < passes; ++pass) {
+      const struct morton_sort_args push = {
+         .bvh = ir, .header = header, .ids_even = buffers[0], .ids_odd = buffers[1],
+         .leaf_count = count, .pass = pass,
+      };
+      const VkMemoryBarrier barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+      };
+      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                         0, sizeof(push), &push);
+      vkCmdDispatch(ctx->cmd, groups, 1, 1);
+      vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                           1, &barrier, 0, NULL, 0, NULL);
+   }
+   submit(ctx);
+   return passes & 1;
+}
+
 /* The Morton sort of every key format, with two and with four keys per thread.
  * Both must sort the same keys, however many workgroups and passes that takes,
  * and leave unused leaves and nothing else at the end. */
 static void
 check_morton_sort(struct context *ctx)
 {
-   static const struct {
-      const char *name;
-      const uint32_t *spv;
-      size_t spv_bytes;
-      uint32_t flags, key_bytes, max_leaves;
-   } formats[] = {
-      {"32-bit", morton_sort_32_spv, sizeof(morton_sort_32_spv), 0,
-       sizeof(struct key32_id_pair), UINT32_MAX},
-      {"64-bit", morton_sort_64_spv, sizeof(morton_sort_64_spv),
-       VK_BUILD_FLAG_64BIT_KEYS, sizeof(struct key64_id_pair), UINT32_MAX},
-      {"packed", morton_sort_packed64_spv, sizeof(morton_sort_packed64_spv),
-       VK_BUILD_FLAG_PACKED_64BIT_KEYS, sizeof(struct key_packed64_pair),
-       VK_PACKED64_MAX_LEAVES},
-      {"packed, 17 bits per axis", morton_sort_packed64_spv,
-       sizeof(morton_sort_packed64_spv), VK_PACKED_64BIT_BUILD_FLAGS,
-       sizeof(struct key_packed64_pair), VK_PACKED64_MORTON17_MAX_LEAVES},
-   };
    /* Around the ends of a thread's, a subgroup's and a workgroup's keys, and
     * an odd and an even number of passes for each. */
    static const uint32_t sizes[] = {
       1, 3, 4, 5, 31, 33, 257, 1023, 1024, 1025, 2047, 2048, 2049, 4096, 4097,
       6001, 8192, 16385, VK_PACKED64_MAX_LEAVES, 70000,
    };
-   enum { WORKGROUP = 512, MAX = 70000 };
+   enum { MAX = 70000 };
    /* Threadgroup memory of an Apple GPU. */
-   static_assert(WORKGROUP * 4 * sizeof(struct key64_id_pair) <= 32 * 1024,
+   static_assert(SORT_WORKGROUP * 4 * sizeof(struct key64_id_pair) <= 32 * 1024,
                  "four of the largest keys per thread");
 
    for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
       const uint32_t key_words = formats[f].key_bytes / 4;
       VkPipeline pipelines[2];
-      for (unsigned p = 0; p < 2; ++p) {
-         const uint32_t values[] = {
-            32, 0x50, formats[f].flags | VK_BUILD_FLAG_UNIFORM_MORTON, 0,
-            WORKGROUP, p ? 4 : 2, VK_TRUE,
-         };
-         VkSpecializationMapEntry entries[ARRAY_SIZE(values)];
-         for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
-            entries[i] = (VkSpecializationMapEntry){i, i * 4, 4};
-         static_assert(SUBGROUP_SIZE_ID == 0 && BVH_BOUNDS_OFFSET_ID == 1 &&
-                       BUILD_FLAGS_ID == 2 && ROOT_FLAGS_OFFSET_ID == 3 &&
-                       MORTON_SORT_WORKGROUP_SIZE_ID == 4 &&
-                       MORTON_SORT_KVS_PER_THREAD_ID == 5 &&
-                       MORTON_PHASE_DISPATCH_ID == 6, "constant IDs");
-         pipelines[p] = make_special_pipeline(
-            ctx, formats[f].spv, formats[f].spv_bytes,
-            &(VkSpecializationInfo){ARRAY_SIZE(values), entries, sizeof(values), values});
-      }
+      for (unsigned p = 0; p < 2; ++p)
+         pipelines[p] = make_sort_pipeline(ctx, &formats[f],
+                                           VK_BUILD_FLAG_UNIFORM_MORTON, p ? 4 : 2);
 
       for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
          const uint32_t count = sizes[s];
@@ -2660,32 +2699,10 @@ check_morton_sort(struct context *ctx)
 
          const uint32_t *sorted[2];
          for (unsigned p = 0; p < 2; ++p) {
-            /* As vk_acceleration_structure_build_state_init() counts them. */
-            const uint32_t groups = DIV_ROUND_UP(count, WORKGROUP * (p ? 4 : 2));
-            const uint32_t passes = util_logbase2_ceil(groups) + 1;
             for (unsigned b = 0; b < 2; ++b)
                memset(buffers[p][b] + count * key_words, 0xab, 4 * key_words);
-            begin(ctx, pipelines[p]);
-            for (uint32_t pass = 0; pass < passes; ++pass) {
-               const struct morton_sort_args push = {
-                  .bvh = ir_gpu, .header = header_gpu,
-                  .ids_even = buffers_gpu[p][0], .ids_odd = buffers_gpu[p][1],
-                  .leaf_count = count, .pass = pass,
-               };
-               const VkMemoryBarrier barrier = {
-                  .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                  .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                  .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-               };
-               vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                                  0, sizeof(push), &push);
-               vkCmdDispatch(ctx->cmd, groups, 1, 1);
-               vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                                    1, &barrier, 0, NULL, 0, NULL);
-            }
-            submit(ctx);
-            sorted[p] = buffers[p][passes & 1];
+            sorted[p] = buffers[p][run_morton_sort(ctx, pipelines[p], p ? 4 : 2, ir_gpu,
+                                                   header_gpu, buffers_gpu[p], count)];
             for (unsigned b = 0; b < 2; ++b)
                for (uint32_t w = 0; w < key_words; ++w)
                   assert(buffers[p][b][count * key_words + w] == 0xabababab);
@@ -2728,6 +2745,185 @@ check_morton_sort(struct context *ctx)
          vkDestroyPipeline(ctx->device, pipelines[p], NULL);
       printf("Morton sort, %s keys: two and four keys per thread agree\n", formats[f].name);
    }
+}
+
+struct sorted_leaf {
+   uint64_t code; /* without the leaf index of a packed key */
+   struct vk_aabb box;
+   bool is_long;
+};
+
+/* Split a range of sorted leaves at the highest bit in which their codes differ,
+ * as every builder does, and add up the areas of the nodes below. Nodes that a
+ * long leaf stretches cost the same whatever the keys are: leave them out. */
+static struct sorted_leaf
+add_node_areas(const struct sorted_leaf *leaves, uint32_t first, uint32_t last,
+               double *area)
+{
+   if (first == last)
+      return leaves[first];
+   const uint64_t difference = leaves[first].code ^ leaves[last].code;
+   uint32_t split = first, end = last;
+   if (difference) {
+      const uint64_t bit = UINT64_C(1) << (util_last_bit64(difference) - 1);
+      while (split + 1 < end) {
+         const uint32_t middle = split + (end - split) / 2;
+         if (leaves[middle].code & bit)
+            end = middle;
+         else
+            split = middle;
+      }
+   } else {
+      const unsigned bit = util_last_bit(first ^ last) - 1;
+      split = (last >> bit << bit) - 1;
+   }
+   const struct sorted_leaf a = add_node_areas(leaves, first, split, area);
+   const struct sorted_leaf b = add_node_areas(leaves, split + 1, last, area);
+   const struct sorted_leaf node = {
+      .box = {
+         {MIN2(a.box.min.x, b.box.min.x), MIN2(a.box.min.y, b.box.min.y),
+          MIN2(a.box.min.z, b.box.min.z)},
+         {MAX2(a.box.max.x, b.box.max.x), MAX2(a.box.max.y, b.box.max.y),
+          MAX2(a.box.max.z, b.box.max.z)},
+      },
+      .is_long = a.is_long || b.is_long,
+   };
+   const double x = node.box.max.x - node.box.min.x;
+   const double y = node.box.max.y - node.box.min.y;
+   const double z = node.box.max.z - node.box.min.z;
+   if (!node.is_long)
+      *area += x * y + y * z + z * x;
+   return node;
+}
+
+/* Uniform Morton cells make better trees than squashed ones in a flat scene.
+ * They must not cost the other leaves their place in the order once a few are
+ * much longer than the rest of the scene. */
+static void
+check_long_leaves(struct context *ctx)
+{
+   static const struct {
+      const char *name;
+      float size[3];
+      float half[2][3]; /* half the size of up to two long leaves */
+      uint32_t min_cells;
+      double max_area; /* of the nodes, against squashed cells */
+   } scenes[] = {
+      {"cube", {1000, 1000, 1000}, {{0}}, 7900, 1.05},
+      {"cube, x 1e6", {1000, 1000, 1000}, {{1e6, 2, 2}}, 7900, 1.05},
+      {"cube, x 1e7", {1000, 1000, 1000}, {{1e7, 2, 2}}, 7000, 1.05},
+      {"cube, y 1e7", {1000, 1000, 1000}, {{2, 1e7, 2}}, 7000, 1.05},
+      {"cube, x 1e8", {1000, 1000, 1000}, {{1e8, 2, 2}}, 7000, 1.05},
+      {"cube, x and z 1e7", {1000, 1000, 1000}, {{1e7, 2, 1e7}}, 250, 1.05},
+      {"cube, x 1e7, y 1e5", {1000, 1000, 1000}, {{1e7, 2, 2}, {2, 1e5, 2}}, 250, 1.05},
+      {"field", {1000, 20, 1000}, {{0}}, 7900, 0.45},
+      {"field, x 1e5", {1000, 20, 1000}, {{1e5, 2, 2}}, 7900, 0.25},
+      {"field, x 1e6", {1000, 20, 1000}, {{1e6, 2, 2}}, 1000, 0.35},
+      {"field, z 1e6", {1000, 20, 1000}, {{2, 2, 1e6}}, 1000, 0.35},
+      {"field, x 1e7", {1000, 20, 1000}, {{1e7, 2, 2}}, 5000, 0.6},
+      {"field, y 1e7", {1000, 20, 1000}, {{2, 1e7, 2}}, 7000, 1.05},
+      {"field, x 1e8", {1000, 20, 1000}, {{1e8, 2, 2}}, 2000, 0.75},
+      {"field, x and z 1e6", {1000, 20, 1000}, {{1e6, 1, 1e6}}, 1000, 0.1},
+      {"street", {100000, 20, 20}, {{0}}, 7900, 0.25},
+      /* Axes without a size. */
+      {"plane", {1000, 0, 1000}, {{0}}, 7900, 1.05},
+      {"plane, x 1e7", {1000, 0, 1000}, {{1e7, 0, 2}}, 500, 1.05},
+      {"line", {0, 1000, 0}, {{0}}, 7000, 1.05},
+   };
+   enum { MAX = 20000 };
+   unsigned failures = 0;
+
+   for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+      /* No build gives 8 bits per axis one cell size. */
+      if (!formats[f].flags)
+         continue;
+      const uint32_t count = MIN2(formats[f].max_leaves, MAX);
+      const uint32_t key_words = formats[f].key_bytes / 4;
+      const bool packed = formats[f].flags & VK_BUILD_FLAG_PACKED_64BIT_KEYS;
+      const unsigned index_bits =
+         formats[f].flags & VK_BUILD_FLAG_PACKED_64BIT_MORTON17 ? 13 : 16;
+      VkPipeline pipelines[2];
+      for (unsigned uniform = 0; uniform < 2; ++uniform)
+         pipelines[uniform] = make_sort_pipeline(
+            ctx, &formats[f], uniform ? VK_BUILD_FLAG_UNIFORM_MORTON : 0, 4);
+      struct sorted_leaf *leaves = calloc(count, sizeof(*leaves));
+      assert(leaves);
+
+      for (unsigned s = 0; s < ARRAY_SIZE(scenes); ++s) {
+         uint64_t ir_gpu, header_gpu, buffers_gpu[2];
+         uint32_t *buffers[2];
+         ctx->used = 0;
+         struct vk_ir_aabb_node *ir = alloc_arena(ctx, count * sizeof(*ir), 64, &ir_gpu);
+         struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 64, &header_gpu);
+         for (unsigned b = 0; b < 2; ++b)
+            buffers[b] = alloc_arena(ctx, count * 4 * key_words, 64, &buffers_gpu[b]);
+         memset(header, 0, sizeof(*header));
+         float lo[3] = {INFINITY, INFINITY, INFINITY};
+         float hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+         const uint32_t long_count = !!scenes[s].half[0][0] + !!scenes[s].half[1][0];
+         for (uint32_t i = 0; i < count; ++i) {
+            float *box = (float *)&ir[i].base.aabb;
+            for (unsigned a = 0; a < 3; ++a) {
+               const float place = hash(i * 6 + a) * 0x1p-32f - 0.5f;
+               const float small =
+                  scenes[s].size[a] ? 0.5f + hash(i * 6 + 3 + a) * 0x1p-31f : 0;
+               const float half = i < long_count ? scenes[s].half[i][a] : small;
+               const float centre = i < long_count ? 0 : place * scenes[s].size[a];
+               box[a] = centre - half;
+               box[a + 3] = centre + half;
+               lo[a] = MIN2(lo[a], box[a]);
+               hi[a] = MAX2(hi[a], box[a + 3]);
+            }
+         }
+         for (unsigned a = 0; a < 3; ++a) {
+            /* As to_emulated_float() stores them. */
+            const int32_t min_bits = fui(lo[a]), max_bits = fui(hi[a]);
+            header->min_bounds[a] = min_bits < 0 ? -(min_bits & INT32_MAX) : min_bits;
+            header->max_bounds[a] = max_bits < 0 ? -(max_bits & INT32_MAX) : max_bits;
+         }
+
+         double area[2] = {0};
+         uint32_t cells = 0;
+         for (unsigned uniform = 0; uniform < 2; ++uniform) {
+            for (uint32_t i = 0; i < count; ++i)
+               buffers[0][i] = i * sizeof(*ir) | vk_ir_node_aabb;
+            const uint32_t *sorted = buffers[run_morton_sort(
+               ctx, pipelines[uniform], 4, ir_gpu, header_gpu, buffers_gpu, count)];
+            cells = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+               /* {low, high} or {id, low, high} */
+               const uint32_t *kv = sorted + i * key_words;
+               const uint64_t key = packed ? kv[0] | (uint64_t)kv[1] << 32
+                                           : kv[1] | (uint64_t)kv[2] << 32;
+               const uint32_t leaf = packed ? key & BITFIELD_MASK(index_bits)
+                                            : (kv[0] & ~3u) / sizeof(*ir);
+               assert(leaf < count);
+               leaves[i] = (struct sorted_leaf){
+                  .code = packed ? key >> index_bits : key,
+                  .box = ir[leaf].base.aabb,
+                  .is_long = leaf < long_count,
+               };
+               assert(!i || leaves[i].code >= leaves[i - 1].code);
+               cells += !i || leaves[i].code != leaves[i - 1].code;
+            }
+            add_node_areas(leaves, 0, count - 1, &area[uniform]);
+         }
+
+         const bool ok = cells >= scenes[s].min_cells &&
+                         area[1] <= scenes[s].max_area * area[0];
+         printf("long leaves, %s keys, %s: %u leaves in %u cells (at least %u), "
+                "%.2f times the area (at most %.2f)%s\n",
+                formats[f].name, scenes[s].name, count, cells, scenes[s].min_cells,
+                area[0] ? area[1] / area[0] : 1, scenes[s].max_area,
+                ok ? "" : ": FAILED");
+         failures += !ok;
+      }
+      free(leaves);
+      for (unsigned uniform = 0; uniform < 2; ++uniform)
+         vkDestroyPipeline(ctx->device, pipelines[uniform], NULL);
+   }
+   fflush(stdout);
+   assert(!failures);
 }
 
 int
@@ -2814,11 +3010,13 @@ main(void)
       printf("Skipping node encoding: no subgroup of eight lanes with "
              "clustered and shuffle operations\n");
    }
-   if (ctx.can_sort)
+   if (ctx.can_sort) {
       check_morton_sort(&ctx);
-   else
+      check_long_leaves(&ctx);
+   } else {
       printf("Skipping Morton sorting: no workgroups of 512 threads that "
              "alias 24 KiB of shared memory\n");
+   }
 
    printf("hk_agx3c_build: all plans and images match the model\n");
    fini(&ctx);

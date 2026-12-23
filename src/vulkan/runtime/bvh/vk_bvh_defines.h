@@ -463,7 +463,8 @@ TYPE(vk_prefix_scan_partition, 4);
 #define VK_BUILD_FLAG_PACKED_64BIT_KEYS (1 << 5)
 #define VK_BUILD_FLAG_PACKED_64BIT_MORTON17 (1 << 6)
 /* Quantize Morton codes against the longest side of the scene box on every
- * axis instead of each axis against its own side. */
+ * axis instead of each axis against its own side, as long as that leaves the
+ * shorter sides enough cells. See morton_extent(). */
 #define VK_BUILD_FLAG_UNIFORM_MORTON (1 << 7)
 #define VK_BUILD_FLAG_COUNT 8
 

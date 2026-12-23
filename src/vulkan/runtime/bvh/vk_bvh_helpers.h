@@ -549,17 +549,32 @@ vk_prefix_scan(uvec4 ballot, REF(vk_prefix_scan_partition) partitions, uint32_t 
 #endif
 
 #if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_UNIFORM_MORTON) != 0)
-/* The box a Morton code's cells divide, given the size of the scene box. With
- * one cell size per axis, a flat scene spends its first splits on the long
- * axes, as a surface area heuristic would, instead of slicing its short one.
- * An unbounded axis must not collapse the others to a single cell. */
+/* The box a Morton code's cells divide, given the size of the scene box and the
+ * number of the last cell on an axis. With one cell size for every axis, a flat
+ * scene spends its first splits on the long axes, as a surface area heuristic
+ * would, instead of slicing its short one.
+ *
+ * A single leaf can be so long that the rest of the scene would share a few of
+ * those cells. So the middle axis always spans at least 8 bits of cells and the
+ * shortest one at least 4: with as many as the middle one, a flat scene around
+ * a long leaf would be sliced after all. An unbounded axis has no cell size to
+ * share. */
 vec3
-morton_extent(vec3 extent)
+morton_extent(vec3 extent, float last_cell)
 {
    float longest = max(extent.x, max(extent.y, extent.z));
    if ((BUILD_FLAGS & VK_BUILD_FLAG_UNIFORM_MORTON) == 0 || isinf(longest) || isnan(longest))
       return extent;
-   return vec3(longest);
+
+   float shortest = min(extent.x, min(extent.y, extent.z));
+   float middle = max(min(extent.x, extent.y), min(max(extent.x, extent.y), extent.z));
+   /* A flat axis fits into one cell of any size but zero. */
+   float middle_extent = middle > 0.0 ? min(longest, middle * (last_cell / 255.0)) : longest;
+   float shortest_extent =
+      shortest > 0.0 ? min(middle_extent, shortest * (last_cell / 15.0)) : middle_extent;
+
+   return mix(mix(vec3(middle_extent), vec3(shortest_extent), equal(extent, vec3(shortest))),
+              vec3(longest), equal(extent, vec3(longest)));
 }
 #endif
 
