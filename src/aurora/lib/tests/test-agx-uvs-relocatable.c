@@ -287,6 +287,26 @@ build_distance_vs(void)
    return b.shader;
 }
 
+static nir_def *
+load_varying(nir_builder *b, enum distance_read mode, gl_varying_slot slot,
+             unsigned component, unsigned comps)
+{
+   const nir_io_semantics sem = {.location = slot, .num_slots = 1};
+   nir_def *zero = nir_imm_int(b, 0);
+   if (mode == DISTANCE_FLAT) {
+      return nir_load_input(b, comps, 32, zero, .component = component,
+                            .io_semantics = sem, .dest_type = nir_type_float32);
+   }
+
+   nir_def *bary = nir_load_barycentric_pixel(
+      b, 32,
+      .interp_mode = mode == DISTANCE_LINEAR ? INTERP_MODE_NOPERSPECTIVE
+                                             : INTERP_MODE_SMOOTH);
+   return nir_load_interpolated_input(
+      b, comps, 32, bary, zero, .component = component, .io_semantics = sem,
+      .dest_type = nir_type_float32);
+}
+
 static nir_shader *
 build_distance_fs(enum distance_read read)
 {
@@ -297,24 +317,11 @@ build_distance_fs(enum distance_read read)
       const enum distance_read mode = i == 0   ? DISTANCE_SMOOTH
                                       : i == 1 ? DISTANCE_FLAT
                                                : read;
-      const nir_io_semantics sem = {.location = distance_vars[i].slot,
-                                    .num_slots = 1};
-      const unsigned comps = distance_vars[i].comps;
-      nir_def *value;
-      if (mode == DISTANCE_UNREAD) {
+      if (mode == DISTANCE_UNREAD)
          continue;
-      } else if (mode == DISTANCE_FLAT) {
-         value = nir_load_input(&b, comps, 32, zero, .io_semantics = sem,
-                                .dest_type = nir_type_float32);
-      } else {
-         nir_def *bary = nir_load_barycentric_pixel(
-            &b, 32,
-            .interp_mode = mode == DISTANCE_LINEAR ? INTERP_MODE_NOPERSPECTIVE
-                                                   : INTERP_MODE_SMOOTH);
-         value = nir_load_interpolated_input(&b, comps, 32, bary, zero,
-                                             .io_semantics = sem,
-                                             .dest_type = nir_type_float32);
-      }
+
+      nir_def *value = load_varying(&b, mode, distance_vars[i].slot, 0,
+                                    distance_vars[i].comps);
       nir_store_output(
          &b, value, zero, .src_type = nir_type_float32,
          .io_semantics = {.location = FRAG_RESULT_DATA0 + i, .num_slots = 1});
@@ -486,6 +493,160 @@ check_distance_qualifiers(enum distance_read read, enum distance_link link)
                                AGX_SHADE_MODEL_FLAT_VERTEX_0);
       ok &= check_flat_binding(&linked, layout.user_size, smooth, num_flat, 2,
                                AGX_SHADE_MODEL_FLAT_VERTEX_2);
+   }
+
+   ralloc_free(vs);
+   ralloc_free(fs);
+   return ok;
+}
+
+/* The same with a number of clip and of cull distances, which share slots. The
+ * vertex shader copies attributes 2 and 3 to the words of the two slots, and
+ * the fragment shader word i to component i % 4 of colour 2 + i / 4. */
+static nir_shader *
+build_mixed_distance_vs(unsigned clips, unsigned culls)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "mixed dist vs");
+   const struct {
+      gl_varying_slot slot;
+      unsigned comps;
+   } vars[] = {
+      {VARYING_SLOT_VAR0, 2},
+      {VARYING_SLOT_VAR1, 1},
+      {VARYING_SLOT_CLIP_DIST0, MIN2(clips + culls, 4)},
+      {VARYING_SLOT_CLIP_DIST1, MAX2(clips + culls, 4) - 4},
+      {VARYING_SLOT_POS, 4},
+   };
+   nir_def *zero = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(vars); ++i) {
+      if (!vars[i].comps)
+         continue;
+      nir_def *value = nir_load_input(
+         &b, vars[i].comps, 32, zero, .base = i, .dest_type = nir_type_float32,
+         .io_semantics = {.location = VERT_ATTRIB_GENERIC0 + i,
+                          .num_slots = 1});
+      nir_store_output(
+         &b, value, zero, .src_type = nir_type_float32,
+         .io_semantics = {.location = vars[i].slot, .num_slots = 1});
+   }
+   b.shader->info.clip_distance_array_size = clips;
+   b.shader->info.cull_distance_array_size = culls;
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+/* An array that is not read is not declared either, so without clip distances
+ * the cull distances are packed at another place than in the vertex shader. */
+static nir_shader *
+build_mixed_distance_fs(unsigned clips, unsigned culls,
+                        enum distance_read clip_read,
+                        enum distance_read cull_read)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "mixed dist fs");
+   nir_def *colours[4] = {
+      load_varying(&b, DISTANCE_SMOOTH, VARYING_SLOT_VAR0, 0, 2),
+      load_varying(&b, DISTANCE_FLAT, VARYING_SLOT_VAR1, 0, 1),
+   };
+   const unsigned declared_clips = clip_read == DISTANCE_UNREAD ? 0 : clips;
+   nir_def *words[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(words); ++i) {
+      const bool clip = i < clips;
+      const enum distance_read mode = i >= clips + culls ? DISTANCE_UNREAD
+                                      : clip             ? clip_read
+                                                         : cull_read;
+      const unsigned word = clip ? i : i - clips + declared_clips;
+      words[i] = mode == DISTANCE_UNREAD
+                    ? nir_imm_float(&b, 0)
+                    : load_varying(&b, mode, VARYING_SLOT_CLIP_DIST0 + word / 4,
+                                   word % 4, 1);
+   }
+   colours[2] = nir_vec(&b, words, 4);
+   colours[3] = nir_vec(&b, words + 4, 4);
+   for (unsigned i = 0; i < ARRAY_SIZE(colours); ++i) {
+      nir_store_output(
+         &b, colours[i], nir_imm_int(&b, 0), .src_type = nir_type_float32,
+         .io_semantics = {.location = FRAG_RESULT_DATA0 + i, .num_slots = 1});
+   }
+   b.shader->info.clip_distance_array_size = declared_clips;
+   b.shader->info.cull_distance_array_size =
+      cull_read == DISTANCE_UNREAD ? 0 : culls;
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+/* gl_ClipDistance and gl_CullDistance can have different qualifiers, although
+ * they share slots (issue #3740). Each word must be among those that the
+ * clipper treats as its qualifier says, and be where the fragment shader finds
+ * it. The passes run in the order of the Vulkan driver. */
+static bool
+check_mixed_distances(unsigned clips, unsigned culls,
+                      enum distance_read clip_read,
+                      enum distance_read cull_read, enum distance_link link)
+{
+   nir_shader *vs = build_mixed_distance_vs(clips, culls);
+   nir_shader *fs = build_mixed_distance_fs(clips, culls, clip_read, cull_read);
+   if (link == LINK_PIPELINE) {
+      agx_nir_link_distance_inputs(fs, vs);
+      nir_shader *stages[] = {vs, fs};
+      nir_opt_varyings_bulk(stages, ARRAY_SIZE(stages), true, UINT32_MAX,
+                            UINT32_MAX, optimize_distance_shader, NULL, NULL);
+   }
+   agx_nir_separate_cull_distances(fs);
+   optimize_distance_shader(fs, NULL);
+   if (link == LINK_PIPELINE)
+      agx_nir_link_distances(vs, fs);
+
+   agx_nir_link_unread_distances(fs, fs->info.inputs_read);
+   const uint64_t linear = fs->info.linear_varyings;
+   const uint64_t flat = ~(linear | fs->info.perspective_varyings);
+
+   NIR_PASS(_, vs, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
+   NIR_PASS(_, vs, agx_nir_lower_cull_distance_vs);
+   NIR_PASS(_, vs, agx_nir_separate_cull_distances);
+   /* A second time does nothing */
+   bool ok = !agx_nir_separate_cull_distances(vs) &&
+             !agx_nir_separate_cull_distances(fs);
+
+   struct agx_unlinked_uvs_layout layout = {0};
+   agx_nir_lower_uvs(vs, &layout, false, link == LINK_SEPARATE, -1);
+   optimize_distance_shader(vs, NULL);
+
+   struct agx_varyings_vs linked;
+   uint8_t map[AGX3_UVS_RELOC_MAP_SIZE];
+   agx_assign_uvs(&linked, &layout, flat, linear);
+   agx_uvs_relocation_map(&layout, flat, linear, map);
+   agx_unpack(NULL, &linked.counts_32, VARYING_COUNTS, counts);
+
+   ok &= layout.relocatable == (link == LINK_SEPARATE);
+   ok &= layout.size - layout.group_offs[UVS_CLIP_DIST] == clips;
+   for (unsigned i = 0; i < clips + culls; ++i) {
+      const bool clip = i < clips;
+      const enum distance_read mode = clip ? clip_read : cull_read;
+
+      /* The clipper gets the clip distances, and no cull distance. */
+      ok &= stored_uvs_index(vs, &layout, 2 + i / 4, i % 4, true) ==
+            (clip ? (int)(layout.group_offs[UVS_CLIP_DIST] + i) : -1);
+      if (mode == DISTANCE_UNREAD)
+         continue;
+
+      const int index = stored_uvs_index(vs, &layout, 2 + i / 4, i % 4, false);
+      const unsigned expected = clip ? 4 * VARYING_SLOT_CLIP_DIST0 + i
+                                     : 4 * VARYING_SLOT_CULL_DIST0 + i - clips;
+      unsigned slot = 0, component = 0;
+      ok &= fragment_input(fs, 2 + i / 4, i % 4, &slot, &component);
+      ok &= 4 * slot + component == expected;
+      ok &= index >= 0 && map[index] == linked.slots[slot] + component;
+
+      /* After the position come the smooth, the flat and the linear words. */
+      const unsigned flat_base = 4 + counts.smooth;
+      const unsigned linear_base = flat_base + counts.flat;
+      const unsigned word = linked.slots[slot] + component;
+      ok &= mode == DISTANCE_SMOOTH ? word >= 4 && word < flat_base
+            : mode == DISTANCE_FLAT
+               ? word >= flat_base && word < linear_base
+               : word >= linear_base && word < linear_base + counts.linear;
    }
 
    ralloc_free(vs);
@@ -716,6 +877,26 @@ main(void)
       if (!check_distance_qualifiers(read, link)) {
          fprintf(stderr, "distance qualifiers, read %u, link %u: FAIL\n", read,
                  link);
+         ok = false;
+      }
+   }
+   static const uint8_t distance_sizes[][2] = {
+      {1, 1}, {3, 2}, {2, 3}, {1, 4}, {4, 1}, {5, 3}, {3, 5},
+   };
+   for (unsigned i = 0;
+        i < ARRAY_SIZE(distance_sizes) * DISTANCE_READS * DISTANCE_READS * 2;
+        ++i) {
+      const enum distance_link link = i % 2 ? LINK_SEPARATE : LINK_PIPELINE;
+      const unsigned clip_read = i / 2 % DISTANCE_READS;
+      const unsigned cull_read = i / 2 / DISTANCE_READS % DISTANCE_READS;
+      const uint8_t *size =
+         distance_sizes[i / 2 / DISTANCE_READS / DISTANCE_READS];
+      if (!check_mixed_distances(size[0], size[1], clip_read, cull_read,
+                                 link)) {
+         fprintf(stderr,
+                 "%u clip distances, read %u, and %u cull distances, read %u, "
+                 "link %u: FAIL\n",
+                 size[0], clip_read, size[1], cull_read, link);
          ok = false;
       }
    }

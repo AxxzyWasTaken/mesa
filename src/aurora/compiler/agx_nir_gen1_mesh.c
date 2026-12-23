@@ -338,7 +338,7 @@ lower(nir_builder *b,nir_intrinsic_instr *i,void *data)
 }
 
 #define USER_VARYINGS BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32)
-#define MESH_CLIP_SLOTS (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)
+#define MESH_DISTANCE_SLOTS BITFIELD64_RANGE(VARYING_SLOT_CLIP_DIST0, 4)
 #define PRIMITIVE_SLOTS (USER_VARYINGS | VARYING_BIT_PRIMITIVE_ID | \
                          VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)
 
@@ -418,8 +418,9 @@ agx_gen1_mesh_gather_varyings(const nir_shader *s,
             if (slot == VARYING_SLOT_PSIZ &&
                 s->info.mesh.primitive_type != MESA_PRIM_POINTS)
                continue;
-            if (slot >= 64 || !((USER_VARYINGS | VARYING_BIT_PSIZ | MESH_CLIP_SLOTS) &
-                                BITFIELD64_BIT(slot)))
+            if (slot >= 64 ||
+                !((USER_VARYINGS | VARYING_BIT_PSIZ | MESH_DISTANCE_SLOTS) &
+                  BITFIELD64_BIT(slot)))
                M5_REFUSE();
             const unsigned end = nir_intrinsic_component(i) +
                                  util_last_bit(nir_intrinsic_write_mask(i));
@@ -454,11 +455,13 @@ agx_gen1_mesh_gather_varyings(const nir_shader *s,
        AGX_G17P_MESH_STORAGE_MAX_B)
       M5_REFUSE();
 
-   /* Cull distances follow the clip distances in the CLIP_DIST slots. They
-    * are user words for the fragment shader; agx_nir_lower_gen1_mesh drops
-    * the primitives they cull. */
-   const bool clip_written = varyings->components[VARYING_SLOT_CLIP_DIST0] ||
-                             varyings->components[VARYING_SLOT_CLIP_DIST1];
+   /* Cull distances follow the clip distances in the CLIP_DIST slots, or are
+    * in the CULL_DIST slots (agx_nir_separate_cull_distances()). They are user
+    * words for the fragment shader; agx_nir_lower_gen1_mesh drops the
+    * primitives they cull. */
+   bool clip_written = false;
+   u_foreach_bit64(slot, MESH_DISTANCE_SLOTS)
+      clip_written |= varyings->components[slot] != 0;
    if (clip_written != (s->info.clip_distance_array_size +
                         s->info.cull_distance_array_size != 0))
       M5_REFUSE();
@@ -531,13 +534,13 @@ varyings_valid(const struct agx_m5_mesh_varyings *v)
       }
       user += v->clip_count;
    }
-   /* The CLIP_DIST slots are user words, in front of the clip group. */
+   /* The distance slots are user words, in front of the clip group. */
    for (unsigned slot = 0; slot < 64; ++slot) {
       if (!v->components[slot])
          continue;
       if (slot == VARYING_SLOT_PSIZ)
          continue;
-      if ((!((USER_VARYINGS | MESH_CLIP_SLOTS) & BITFIELD64_BIT(slot)) &&
+      if ((!((USER_VARYINGS | MESH_DISTANCE_SLOTS) & BITFIELD64_BIT(slot)) &&
            !(slot == AGX_MESH_PRIMITIVE_PAGE_SLOT && v->primitive_stride_B != 0 &&
              v->components[slot] == PAGE_CARRIER_WORDS) &&
            !(slot == AGX_LINE_STIPPLE_SLOT && v->line_stipple_root_B != 0 &&
@@ -681,7 +684,7 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
       (s->info.per_primitive_outputs & ~(VARYING_BIT_PRIMITIVE_INDICES | PRIMITIVE_SLOTS |
                                          VARYING_BIT_CULL_PRIMITIVE)) ||
       (s->info.outputs_written & ~s->info.per_primitive_outputs) &
-         ~(VARYING_BIT_POS|VARYING_BIT_PSIZ|MESH_CLIP_SLOTS|USER_VARYINGS|
+         ~(VARYING_BIT_POS|VARYING_BIT_PSIZ|MESH_DISTANCE_SLOTS|USER_VARYINGS|
            (varyings->vertex_layer ? VARYING_BIT_LAYER : 0)) ||
       !varyings_valid(varyings))
       M5_REFUSE();
@@ -1080,9 +1083,15 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
             ? nir_ine_imm(&b, nir_load_shared(&b, 1, 8,
                  nir_iadd_imm(&b, j, layout.cull), .align_mul = 1), 0)
             : nir_imm_false(&b);
-         for (unsigned d = clip_size; d < clip_size + cull_size; ++d) {
+         const bool separate = varyings->components[VARYING_SLOT_CULL_DIST0] ||
+                               varyings->components[VARYING_SLOT_CULL_DIST1];
+         for (unsigned i = 0; i < cull_size; ++i) {
+            const unsigned d = separate ? i : clip_size + i;
             const unsigned plane =
-               varyings->first[VARYING_SLOT_CLIP_DIST0 + d / 4] + d % 4;
+               varyings->first[(separate ? VARYING_SLOT_CULL_DIST0
+                                         : VARYING_SLOT_CLIP_DIST0) +
+                               d / 4] +
+               d % 4;
             nir_def *outside = nir_imm_true(&b);
             for (unsigned c = 0; c < corners; ++c) {
                nir_def *value = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b,
