@@ -672,7 +672,7 @@ test_agx2_ring_and_growth(void)
 
       /* Overflow on slot 0 grows slot size for subsequent leases on AGX2 too. */
       status[0] = 128;
-      CHECK(hk_device_grow_geometry_heap(&f.dev));
+      hk_device_grow_geometry_heap(&f.dev);
       CHECK(f.dev.heap_slot_size_B == 256 * (UINT64_C(1) << 20));
       CHECK(status[0] == 0);
 
@@ -736,20 +736,11 @@ test_multithreaded_stress(void)
 
 #define MIB (UINT64_C(1) << 20)
 
-static void
-submit_cmd(struct test_fixture *f, struct hk_cmd_buffer *cmd)
-{
-   struct vk_command_buffer *list[] = {&cmd->vk};
-   hk_submit_count_heap_slots(&f->dev, list, 1);
-}
-
 /* A pass overflows a slot (each slot reports into its own word): lease-mode
- * devices double the slot size (up to heap_slot_max_B) instead of losing the
- * device. Held slots keep their size; new and idle slots come back at the new
- * size. A held smaller slot may report again from submissions already made,
- * but one submitted again after reporting that overflows again loses the
- * device. At the cap, and on a round-robin ring, the device is lost as
- * before. */
+ * devices double the slot size (up to heap_slot_max_B). Held slots keep their
+ * size and may report again; new and idle slots come back at the new size. At
+ * the cap, and on a round-robin ring, the size stays, with one message. The
+ * device is not lost in any case. */
 static void
 test_overflow_grows_slots(void)
 {
@@ -769,16 +760,12 @@ test_overflow_grows_slots(void)
    cmd_init(&f, &d);
    CHECK(hk_cmd_ensure_geometry_heap(&a));
    CHECK(a.heap_slot == 0 && f.rodata_map[0].size == 128 * MIB);
-   /* Only resubmissions of a recording are counted. */
-   submit_cmd(&f, &a);
-   CHECK(f.dev.heap_slot_submits[0] == 0 && a.heap_submitted);
 
    /* A's 128 MiB slot overflowed: the slots grow. */
    status[0] = 128;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
+   hk_device_grow_geometry_heap(&f.dev);
    CHECK(f.dev.heap_slot_size_B == 256 * MIB);
    CHECK(status[0] == 0);
-   CHECK(f.dev.heap_slot_stale_submits[0] == 1);
 
    /* A still holds slot 0 at its old size; B gets a new 256 MiB slot. */
    CHECK(hk_cmd_ensure_geometry_heap(&b));
@@ -788,23 +775,16 @@ test_overflow_grows_slots(void)
    CHECK(f.dev.heap_slot_bytes[1] == 256 * MIB);
    CHECK(f.rodata_map[1].base == f.dev.heap_slots[1]->va->addr);
 
-   /* A pass of a submission already made reports slot 0 again: allowed. */
-   status[0] = 128;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
-   CHECK(status[0] == 0 && f.dev.heap_slot_size_B == 256 * MIB);
-
-   /* A is submitted again without re-recording and overflows again. */
-   submit_cmd(&f, &a);
-   CHECK(f.dev.heap_slot_submits[0] == 1);
-   status[0] = 128;
-   CHECK(!hk_device_grow_geometry_heap(&f.dev));
-   CHECK(status[0] == 128);
-   status[0] = 0;
+   /* A is submitted again and again without re-recording. */
+   for (unsigned i = 0; i < 3; ++i) {
+      status[0] = 128;
+      hk_device_grow_geometry_heap(&f.dev);
+      CHECK(status[0] == 0 && f.dev.heap_slot_size_B == 256 * MIB);
+   }
 
    /* Once A is reset, slot 0 is idle and is replaced when next leased. */
    const uint32_t unrefs = fake_bo_unref_calls;
    cmd_reset(&a);
-   CHECK(f.dev.heap_slot_stale_submits[0] == 0 && !a.heap_submitted);
    CHECK(hk_cmd_ensure_geometry_heap(&c));
    CHECK(c.heap_slot == 0);
    CHECK(f.rodata_map[0].size == 256 * MIB);
@@ -813,31 +793,28 @@ test_overflow_grows_slots(void)
    CHECK(f.rodata_map[0].base == f.dev.heap_slots[0]->va->addr);
    CHECK(fake_bo_unref_calls == unrefs + 1);
 
-   /* A late report about the replaced 128 MiB BO: cleared, and C's lease of
-    * the new slot is not charged with it. */
-   submit_cmd(&f, &c);
+   /* A late report about the replaced 128 MiB BO: cleared. */
    status[0] = 128;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
-   CHECK(status[0] == 0 && f.dev.heap_slot_stale_submits[0] == 0);
-   submit_cmd(&f, &c);
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(status[0] == 0 && f.dev.heap_slot_size_B == 256 * MIB);
 
-   /* Two slots of the current size report at once: one doubling, and both
-    * are then held smaller slots. */
+   /* Two slots of the current size report at once: one doubling. */
    status[0] = 256;
    status[1] = 256;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
+   hk_device_grow_geometry_heap(&f.dev);
    CHECK(f.dev.heap_slot_size_B == 512 * MIB);
    CHECK(status[0] == 0 && status[1] == 0);
-   CHECK(f.dev.heap_slot_stale_submits[0] != 0);
-   CHECK(f.dev.heap_slot_stale_submits[1] != 0);
+   CHECK(!f.dev.heap_drop_logged);
 
-   /* At the cap the overflow is fatal again. */
+   /* At the cap the draws are left out, and the device stays. */
    CHECK(hk_cmd_ensure_geometry_heap(&d));
    CHECK(d.heap_slot == 2 && f.dev.heap_slot_bytes[2] == 512 * MIB);
-   status[2] = 512;
-   CHECK(!hk_device_grow_geometry_heap(&f.dev));
-   CHECK(f.dev.heap_slot_size_B == 512 * MIB && status[2] == 512);
-   status[2] = 0;
+   for (unsigned i = 0; i < 3; ++i) {
+      status[2] = 512;
+      hk_device_grow_geometry_heap(&f.dev);
+      CHECK(f.dev.heap_slot_size_B == 512 * MIB && status[2] == 0);
+      CHECK(f.dev.heap_drop_logged);
+   }
 
    /* A replacement that cannot be allocated keeps the old slot. */
    cmd_reset(&b);
@@ -870,7 +847,7 @@ test_overflow_grows_slots(void)
    cmd_init(&f, &a);
    CHECK(hk_cmd_ensure_geometry_heap(&a));
    status[0] = 128;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
+   hk_device_grow_geometry_heap(&f.dev);
    CHECK(f.dev.heap_slot_size_B == 256 * MIB);
    cmd_reset(&a);
    CHECK(hk_cmd_ensure_geometry_heap(&a));
@@ -881,8 +858,7 @@ test_overflow_grows_slots(void)
    fixture_fini(&f);
 
    /* All slots held: a new recording shares a slot of the current size
-    * rather than one held since before the growth; fresh recordings sharing
-    * a slot are not counted as resubmissions. */
+    * rather than one held since before the growth. */
    fixture_init(&f, AGX_CHIP_G17P, true);
    f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    f.dev.heap_slot_max_B = 512 * MIB;
@@ -894,7 +870,7 @@ test_overflow_grows_slots(void)
       CHECK(held[i].heap_slot == i);
    }
    status[3] = 128;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
+   hk_device_grow_geometry_heap(&f.dev);
    CHECK(f.dev.heap_slot_size_B == 256 * MIB);
    cmd_reset(&held[5]);
    CHECK(hk_cmd_ensure_geometry_heap(&held[5]));
@@ -903,9 +879,7 @@ test_overflow_grows_slots(void)
       cmd_init(&f, &late[i]);
       CHECK(hk_cmd_ensure_geometry_heap(&late[i]));
       CHECK(late[i].heap_slot == 5);
-      submit_cmd(&f, &late[i]);
    }
-   CHECK(f.dev.heap_slot_submits[5] == 0);
    for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i)
       cmd_reset(&held[i]);
    cmd_reset(&late[0]);
@@ -913,19 +887,15 @@ test_overflow_grows_slots(void)
    check_no_leases(&f.dev);
    fixture_fini(&f);
 
-   /* Round-robin ring (several backing graphics queues): never grows, and
-    * submissions are not counted. */
+   /* Round-robin ring (several backing graphics queues): never grows. */
    fixture_init(&f, AGX_CHIP_G17P, false);
    f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    f.dev.heap_slot_max_B = 512 * MIB;
    f.dev.rodata.heap_overflow = status;
-   cmd_init(&f, &a);
-   a.heap_leased = 1;
-   submit_cmd(&f, &a);
-   CHECK(f.dev.heap_slot_submits[0] == 0);
    status[0] = 128;
-   CHECK(!hk_device_grow_geometry_heap(&f.dev));
-   CHECK(f.dev.heap_slot_size_B == HK_GEOMETRY_HEAP_SIZE_B && status[0] == 128);
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == HK_GEOMETRY_HEAP_SIZE_B && status[0] == 0);
+   CHECK(f.dev.heap_drop_logged);
    fixture_fini(&f);
 
    /* The cap scales with memory: 1/32, power of two, 128 MiB..2 GiB. */
@@ -972,7 +942,7 @@ test_heap_rodata_writeback(void)
       f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
       f.dev.heap_slot_max_B = 512 * MIB;
       f.dev.rodata.heap_overflow[0] = 128;
-      CHECK(hk_device_grow_geometry_heap(&f.dev));
+      hk_device_grow_geometry_heap(&f.dev);
       CHECK(f.dev.heap_slot_size_B == 256 * MIB);
       CHECK(f.dev.rodata.heap_overflow[0] == 0);
 

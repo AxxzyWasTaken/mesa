@@ -778,13 +778,9 @@ struct hk_device {
     * larger: the BO cache hands out up to twice the request). Under
     * heap_lock; stable while the slot is leased. */
    uint32_t heap_slot_bytes[HK_HEAP_SLOTS];
-   /* Submissions of command buffers that lease each slot (hk_queue_submit(),
-    * atomic). */
-   uint32_t heap_slot_submits[HK_HEAP_SLOTS];
-   /* For a leased slot smaller than heap_slot_size_B that reported an
-    * overflow: 1 + heap_slot_submits[] when it first did, else 0. Cleared
-    * when its last lease ends. Under heap_lock. */
-   uint32_t heap_slot_stale_submits[HK_HEAP_SLOTS];
+   /* Whether an overflow of a slot that cannot grow was logged. Under
+    * heap_lock. */
+   bool heap_drop_logged;
    simple_mtx_t heap_lock;
    struct hk_heap_slot_user heap_slot_users[HK_HEAP_SLOTS];
 
@@ -1097,10 +1093,7 @@ bool hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd);
  * is reset or freed, so no submission of it is pending. */
 void hk_cmd_release_heap_slots(struct hk_cmd_buffer *cmd);
 VkResult hk_upload_rodata(struct hk_device *dev);
-bool hk_device_grow_geometry_heap(struct hk_device *dev);
-void hk_submit_count_heap_slots(struct hk_device *dev,
-                                struct vk_command_buffer *const *cmds,
-                                uint32_t count);
+void hk_device_grow_geometry_heap(struct hk_device *dev);
 uint32_t hk_geometry_heap_max_size_B(uint64_t sysmem_B);
 
 VkResult hk_sampler_heap_add(struct hk_device *dev,
