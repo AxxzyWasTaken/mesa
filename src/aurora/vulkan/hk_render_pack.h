@@ -206,6 +206,9 @@ struct hk_render_pack_edges {
    bool head_ended;
    /* The head render pass has a pre-graphics or leading compute CDM stream. */
    bool head_has_pregfx;
+   /* The head render pass resumes a suspended one, and a barrier that ends a
+    * render came before its first draw (hk_split_pass_at_barrier()). */
+   bool head_split;
    const struct hk_cs *head_stream;
    uint32_t head_seq;
 
@@ -457,6 +460,9 @@ struct hk_render_pack_run_state {
    /* The work that comes after graphics work of the run (HK_SYNC_GFX,
     * HK_SYNC_COMPUTE, HK_SYNC_XFER; struct hk_render_pack_order). */
    uint8_t after;
+   /* A member resumed a suspended pass and had a barrier that ends a render
+    * before its first draw (hk_render_pack_edges::head_split). */
+   bool split;
    /* A member's shaders write memory other than its attachments. */
    bool writes_memory;
    /* A member draws with a stage that runs ahead of the tile pass

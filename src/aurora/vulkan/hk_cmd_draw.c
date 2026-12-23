@@ -8586,6 +8586,7 @@ hk_render_pack_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    e->head = dep != HK_M5_MERGE_DEP_END;
    e->head_stream = NULL;
    e->head_ended = false;
+   e->head_split = false;
    if (!e->head) {
       e->head_why = why;
       hk_frame_anatomy_note(dev, "pass-merge render pack: no head: %s", why);

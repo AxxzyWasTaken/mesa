@@ -844,6 +844,33 @@ test_boundary(void)
    as->m5_ordered = false;
    as->m5_shader_writes_memory = bs->m5_shader_writes_memory = false;
 
+   /* A barrier in a resumed pass, before its first draw. */
+   const char *const split_why = "barrier in a resumed pass, writes memory";
+   b->render_pack.head_split = true;
+   T("a barrier in B's resumed pass packs if no shader writes memory",
+     !boundary(a, b));
+   as->m5_shader_writes_memory = true;
+   T("not when A's shaders write memory before it",
+     !strcmp(boundary(a, b) ?: "", split_why));
+   as->m5_shader_writes_memory = false;
+   bs->m5_shader_writes_memory = true;
+   T("not when B's shaders write memory after it",
+     !strcmp(boundary(a, b) ?: "", split_why));
+   bs->m5_shader_writes_memory = false;
+   b->render_pack.head_split = false;
+
+   struct hk_cmd_buffer *s0 = split(1), *s1 = split(2), *s2 = split(3);
+   s1->render_pack.head_split = true;
+   first_cs(s2)->m5_shader_writes_memory = true;
+   hk_render_pack_run_start(&chain, s0, first_cs(s0));
+   T("a run remembers a barrier in a resumed pass: A and B pack",
+     !hk_render_pack_boundary(&chain, s0, s1, first_cs(s1), first_cs(s0)));
+   hk_render_pack_run_join(&chain, s0, s1, first_cs(s1));
+   T("a run remembers a barrier in a resumed pass: C, which writes, does not",
+     !strcmp(hk_render_pack_boundary(&chain, s1, s2, first_cs(s2),
+                                     first_cs(s0)) ?: "",
+             split_why));
+
    bs->render_pack_elided = 1;
    T("streams programming another tile pass refuse",
      boundary(a, b));

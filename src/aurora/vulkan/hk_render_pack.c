@@ -583,6 +583,7 @@ run_eval_next(const struct hk_render_pack_run_state *run,
 
    run_apply_tail(&next, a);
 
+   next.split |= eb->head_split;
    next.non_local_src |= eb->head_non_local_src;
    hk_render_pack_head_chain_replay(eb, &eb->head_pass, &next.att_available,
                                     &next.att_local_avail_stages);
@@ -674,6 +675,12 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
     * splits the pass (hk_cs::stale_atts). */
    if (run->written_atts & bs->memory_input_atts)
       return "input attachment read from memory";
+
+   /* A barrier inside a suspended and resumed pass orders its draws for memory
+    * that their shaders write. In one command buffer it ends the render
+    * (hk_split_pass_at_barrier()). */
+   if (next.split && next.writes_memory)
+      return "barrier in a resumed pass, writes memory";
 
    /* hk_m5_ordered_refusal() and hk_m5_ordered_draw_hazard(), over every
     * member's whole stream: none writes memory but its attachments, none of
