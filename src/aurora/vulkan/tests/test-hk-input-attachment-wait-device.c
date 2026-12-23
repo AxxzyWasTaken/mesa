@@ -28,6 +28,13 @@
  *
  * The driver may run a pass of one plain triangle as a dispatch. Record the
  * passes that write in both ways, and a first pass that only clears.
+ *
+ * With multiview, an attachment is cleared per view, at the first use of each
+ * view. So a subpass can have an attachment only as an input attachment and
+ * still be the first one that uses a view of it. The runtime records the clear
+ * of that view as a render of its own, right before the one of the subpass. The
+ * application can't order the two, because both belong to one subpass. Check
+ * that the stream that reads waits for that clear.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -123,8 +130,9 @@ static VkPipelineLayout layout;
 static VkDescriptorSet set;
 
 static struct target
-create_target(VkFormat format, VkImageAspectFlags aspect,
-              VkImageUsageFlags usage)
+create_target_views(VkFormat format, VkImageAspectFlags aspect,
+                    VkImageUsageFlags usage, unsigned layers,
+                    VkSampleCountFlagBits samples)
 {
    struct target t;
    const VkImageCreateInfo info = {
@@ -133,8 +141,8 @@ create_target(VkFormat format, VkImageAspectFlags aspect,
       .format = format,
       .extent = {SIZE, SIZE, 1},
       .mipLevels = 1,
-      .arrayLayers = 1,
-      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .arrayLayers = layers,
+      .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
       .usage = usage,
    };
@@ -151,12 +159,20 @@ create_target(VkFormat format, VkImageAspectFlags aspect,
    const VkImageViewCreateInfo view = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = t.image,
-      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .viewType =
+         layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
       .format = format,
-      .subresourceRange = {aspect, 0, 1, 0, 1},
+      .subresourceRange = {aspect, 0, 1, 0, layers},
    };
    CHECK(PROC(CreateImageView)(device, &view, NULL, &t.view) == VK_SUCCESS);
    return t;
+}
+
+static struct target
+create_target(VkFormat format, VkImageAspectFlags aspect,
+              VkImageUsageFlags usage)
+{
+   return create_target_views(format, aspect, usage, 1, VK_SAMPLE_COUNT_1_BIT);
 }
 
 static void
@@ -305,8 +321,9 @@ shader_module(const uint32_t *code, size_t size)
 
 /* Without a fragment shader if fs is VK_NULL_HANDLE. */
 static VkPipeline
-create_pipeline(VkRenderPass pass, VkShaderModule vs, VkShaderModule fs,
-                bool color, bool depth)
+create_subpass_pipeline(VkRenderPass pass, uint32_t subpass,
+                        VkSampleCountFlagBits samples, VkShaderModule vs,
+                        VkShaderModule fs, bool color, bool depth)
 {
    const VkPipelineShaderStageCreateInfo stages[] = {
       {
@@ -346,7 +363,7 @@ create_pipeline(VkRenderPass pass, VkShaderModule vs, VkShaderModule fs,
    };
    const VkPipelineMultisampleStateCreateInfo ms = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      .rasterizationSamples = samples,
    };
    const VkPipelineDepthStencilStateCreateInfo ds = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
@@ -375,11 +392,20 @@ create_pipeline(VkRenderPass pass, VkShaderModule vs, VkShaderModule fs,
       .pColorBlendState = &cb,
       .layout = layout,
       .renderPass = pass,
+      .subpass = subpass,
    };
    VkPipeline p;
    CHECK(PROC(CreateGraphicsPipelines)(device, VK_NULL_HANDLE, 1, &info, NULL,
                                        &p) == VK_SUCCESS);
    return p;
+}
+
+static VkPipeline
+create_pipeline(VkRenderPass pass, VkShaderModule vs, VkShaderModule fs,
+                bool color, bool depth)
+{
+   return create_subpass_pipeline(pass, 0, VK_SAMPLE_COUNT_1_BIT, vs, fs, color,
+                                  depth);
 }
 
 static void
@@ -609,6 +635,189 @@ check(enum aspect a, enum how how, enum to to, enum second second,
    destroy_target(&y);
 }
 
+/* How the second subpass of a multiview pass uses the image. */
+enum use { AS_INPUT, AS_ATTACHMENT, USES };
+static const char *const uses[USES] = {"input", "attachment"};
+
+/* The views of both subpasses. */
+static const struct {
+   uint32_t first, second;
+} view_masks[] = {{1, 2}, {1, 3}, {2, 1}, {2, 3}, {3, 2}, {3, 3}};
+
+/* Two subpasses: the first one clears the image and draws, the second one reads
+ * it as an input attachment or draws again. */
+static VkRenderPass
+create_multiview_pass(enum aspect a, enum use use, unsigned v,
+                      VkSampleCountFlagBits samples)
+{
+   VkAttachmentDescription atts[] = {attachment(VK_FORMAT_R8G8B8A8_UNORM),
+                                     attachment(aspects[a].format)};
+   atts[0].samples = atts[1].samples = samples;
+   atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   const VkAttachmentReference color = {0, VK_IMAGE_LAYOUT_GENERAL};
+   const VkAttachmentReference x = {1, VK_IMAGE_LAYOUT_GENERAL};
+   const VkAttachmentReference inputs[] = {
+      {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED},
+      x,
+   };
+   const VkSubpassDescription draws = {
+      .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+      .colorAttachmentCount = a == COLOR,
+      .pColorAttachments = a == COLOR ? &x : NULL,
+      .pDepthStencilAttachment = a == DEPTH ? &x : NULL,
+   };
+   const VkSubpassDescription subpasses[] = {
+      draws,
+      use == AS_ATTACHMENT
+         ? draws
+         : (VkSubpassDescription){
+              .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+              .inputAttachmentCount = ARRAY_SIZE(inputs),
+              .pInputAttachments = inputs,
+              .colorAttachmentCount = 1,
+              .pColorAttachments = &color,
+           },
+   };
+   /* All that the application can say: the second subpass waits for the first
+    * one. */
+   const VkSubpassDependency dep = {
+      .srcSubpass = 0,
+      .dstSubpass = 1,
+      .srcStageMask = aspects[a].write_stage,
+      .dstStageMask =
+         aspects[a].write_stage | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = aspects[a].write,
+      .dstAccessMask = aspects[a].load | aspects[a].write |
+                       VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+   };
+   const uint32_t masks[] = {view_masks[v].first, view_masks[v].second};
+   const VkRenderPassMultiviewCreateInfo multiview = {
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO,
+      .subpassCount = ARRAY_SIZE(masks),
+      .pViewMasks = masks,
+   };
+   const VkRenderPassCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .pNext = &multiview,
+      .attachmentCount = ARRAY_SIZE(atts),
+      .pAttachments = atts,
+      .subpassCount = ARRAY_SIZE(subpasses),
+      .pSubpasses = subpasses,
+      .dependencyCount = 1,
+      .pDependencies = &dep,
+   };
+   VkRenderPass pass;
+   CHECK(PROC(CreateRenderPass)(device, &info, NULL, &pass) == VK_SUCCESS);
+   return pass;
+}
+
+static void
+check_views(enum aspect a, enum use use, unsigned v,
+            VkSampleCountFlagBits samples)
+{
+   struct target x = create_target_views(
+      aspects[a].format, aspects[a].aspect,
+      aspects[a].usage | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, 2, samples);
+   struct target y =
+      create_target_views(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 2, samples);
+   const VkDescriptorImageInfo input = {
+      .imageView = x.view,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkWriteDescriptorSet write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = set,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+      .pImageInfo = &input,
+   };
+   PROC(UpdateDescriptorSets)(device, 1, &write, 0, NULL);
+
+   const VkRenderPass pass = create_multiview_pass(a, use, v, samples);
+   const VkImageView targets[] = {y.view, x.view};
+   const VkFramebuffer fb =
+      create_framebuffer(pass, targets, ARRAY_SIZE(targets));
+   const bool ms = samples != VK_SAMPLE_COUNT_1_BIT;
+   const VkShaderModule vs = MODULE(hk_read_cleared_input_vert);
+   const VkShaderModule write_fs = MODULE(hk_render_stores_frag);
+   const VkShaderModule read_fs =
+      a == COLOR ? (ms ? MODULE(hk_read_cleared_input_frag_ms_stencil)
+                       : MODULE(hk_read_cleared_input_frag_stencil))
+                 : (ms ? MODULE(hk_read_cleared_input_frag_ms)
+                       : MODULE(hk_read_cleared_input_frag));
+   const VkPipeline first = create_subpass_pipeline(
+      pass, 0, samples, vs, write_fs, a == COLOR, a == DEPTH);
+   const VkPipeline second =
+      use == AS_INPUT
+         ? create_subpass_pipeline(pass, 1, samples, vs, read_fs, true, false)
+         : create_subpass_pipeline(pass, 1, samples, vs, write_fs, a == COLOR,
+                                   a == DEPTH);
+
+   const VkCommandBufferAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer cb;
+   CHECK(PROC(AllocateCommandBuffers)(device, &alloc, &cb) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
+   begin_pass(cb, pass, fb);
+   draw(cb, first, RENDERS);
+   const struct hk_cs *drawn = last_stream(cmd, NULL);
+   CHECK(drawn && drawn->type == HK_CS_VDM);
+   const uint64_t drawn_seq = drawn->sync.seq;
+   PROC(CmdNextSubpass)(cb, VK_SUBPASS_CONTENTS_INLINE);
+   PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
+                               1, &set, 0, NULL);
+   draw(cb, second, RENDERS);
+   PROC(CmdEndRenderPass)(cb);
+   const struct hk_cs *user = last_stream(cmd, NULL);
+   CHECK(user && user->stats.cmds && user->sync.seq > drawn_seq);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+   /* The second subpass uses a view that the first one didn't. As an attachment
+    * the runtime clears it with the subpass's own render if all of its views
+    * are new. */
+   const bool more_views = view_masks[v].second & ~view_masks[v].first;
+   const bool all_new = !(view_masks[v].second & view_masks[v].first);
+   const bool expected = more_views && (use == AS_INPUT || !all_new);
+
+   unsigned clears = 0, wrong = 0;
+   const char *how = "";
+   list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->sync.seq <= drawn_seq || cs->sync.seq >= user->sync.seq)
+         continue;
+      clears++;
+      wrong += !waits(user->sync.dep, cs);
+      how = waiting(user, cs);
+   }
+   printf("%s multiview %s, %u sample%s, views %u then %u as %-10s: "
+          "%u clear stream%s between%s%s%s\n",
+          agx_chip_name(dev->dev.chip), aspects[a].name, samples,
+          ms ? "s" : " ", view_masks[v].first, view_masks[v].second, uses[use],
+          clears, clears == 1 ? "" : "s", clears ? ", waits: " : "", how,
+          wrong ? " WRONG" : "");
+   CHECK((clears > 0) == expected);
+   failures += wrong != 0;
+
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyPipeline)(device, first, NULL);
+   PROC(DestroyPipeline)(device, second, NULL);
+   PROC(DestroyShaderModule)(device, vs, NULL);
+   PROC(DestroyShaderModule)(device, write_fs, NULL);
+   PROC(DestroyShaderModule)(device, read_fs, NULL);
+   PROC(DestroyFramebuffer)(device, fb, NULL);
+   PROC(DestroyRenderPass)(device, pass, NULL);
+   destroy_target(&x);
+   destroy_target(&y);
+}
+
 int
 main(void)
 {
@@ -639,8 +848,17 @@ main(void)
       .queueCount = 1,
       .pQueuePriorities = &priority,
    };
+   const VkPhysicalDeviceMultiviewFeatures multiview = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+      .multiview = VK_TRUE,
+   };
+   const VkPhysicalDeviceFeatures features = {
+      .sampleRateShading = VK_TRUE,
+   };
    const VkDeviceCreateInfo device_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &multiview,
+      .pEnabledFeatures = &features,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue,
    };
@@ -703,6 +921,14 @@ main(void)
          for (unsigned second = 0; second < SECONDS; ++second)
             check(a, how, to, second, writer);
       }
+   }
+
+   context = "multiview";
+   for (unsigned i = 0; i < ASPECTS * 2 * USES; ++i) {
+      for (unsigned v = 0; v < ARRAY_SIZE(view_masks); ++v)
+         check_views(
+            i / (2 * USES), i % USES, v,
+            i / USES % 2 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT);
    }
 
    context = "teardown";
