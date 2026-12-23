@@ -1619,6 +1619,12 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
    ctx->dirty |= AGX_DIRTY_VIEWPORT;
 }
 
+static float
+agx_snap_viewport_coord(float v)
+{
+   return floorf(v * 256.0f + 0.5f) / 256.0f;
+}
+
 static unsigned
 agx_clamp_viewport_coord(float v, unsigned max_val)
 {
@@ -1638,16 +1644,21 @@ agx_get_scissor_extents(const struct pipe_viewport_state *vp,
    float trans_x = vp->translate[0], trans_y = vp->translate[1];
    float abs_scale_x = fabsf(vp->scale[0]), abs_scale_y = fabsf(vp->scale[1]);
 
-   /* Calculate the extent of the viewport. Note if a particular dimension of
-    * the viewport is an odd number of pixels, both the translate and the scale
-    * will have a fractional part of 0.5, so adding and subtracting them yields
-    * an integer. Therefore we don't need to round explicitly. Clamp in float
-    * before converting to unsigned so NaN, Inf, or out-of-range coordinates
-    * cannot trigger float-to-int UB. */
-   *minx = agx_clamp_viewport_coord(trans_x - abs_scale_x, fb->width);
-   *miny = agx_clamp_viewport_coord(trans_y - abs_scale_y, fb->height);
-   *maxx = agx_clamp_viewport_coord(trans_x + abs_scale_x, fb->width);
-   *maxy = agx_clamp_viewport_coord(trans_y + abs_scale_y, fb->height);
+   /* Calculate the pixel extent of the viewport, matching the hardware's 1/256
+    * subpixel rounding (halves up). Round the upper edge up so fractional
+    * viewports (e.g. glViewportIndexedf) do not clip off the last covered row
+    * or column (pixel centers when > 0.5, MSAA samples or 1x points/lines when
+    * > 0; like floor on the lower edge, oversized primitives can reach that
+    * boundary pixel). Clamp in float before converting to unsigned so NaN, Inf,
+    * or out-of-range coordinates cannot trigger float-to-int UB. */
+   *minx = agx_clamp_viewport_coord(
+      agx_snap_viewport_coord(trans_x - abs_scale_x), fb->width);
+   *miny = agx_clamp_viewport_coord(
+      agx_snap_viewport_coord(trans_y - abs_scale_y), fb->height);
+   *maxx = agx_clamp_viewport_coord(
+      ceilf(agx_snap_viewport_coord(trans_x + abs_scale_x)), fb->width);
+   *maxy = agx_clamp_viewport_coord(
+      ceilf(agx_snap_viewport_coord(trans_y + abs_scale_y)), fb->height);
 
    if (ss) {
       *maxx = MIN2(ss->maxx, *maxx);
