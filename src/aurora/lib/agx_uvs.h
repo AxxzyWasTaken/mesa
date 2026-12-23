@@ -100,6 +100,8 @@ void agx_nir_link_unread_distances(struct nir_shader *s,
 void agx_nir_link_distances(struct nir_shader *producer,
                             const struct nir_shader *fs);
 
+#define AGX_MAX_INTERPOLATED_WORDS 124u
+
 unsigned agx_nir_user_words(struct nir_shader *s);
 
 /* Supply the API's default Layer for drivers transporting it as a varying. */

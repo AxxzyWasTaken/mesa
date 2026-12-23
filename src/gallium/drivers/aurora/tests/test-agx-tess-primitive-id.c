@@ -226,7 +226,7 @@ struct leaf {
 
    /* The program ahead of the fragment shader */
    bool gs, drawn, writes_id, hw_id;
-   unsigned id_components, id_index, var_index[2];
+   unsigned id_components, id_index, var_index[2], user_words;
    uint32_t counts;
 };
 
@@ -329,6 +329,7 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          leaf->id_index = slots[VARYING_SLOT_PRIMITIVE_ID];
          leaf->var_index[0] = slots[VARYING_SLOT_VAR0];
          leaf->var_index[1] = slots[VARYING_SLOT_VAR1];
+         leaf->user_words = last->uvs.user_size;
          leaf->counts = batch->linked_varyings.counts_32.opaque[0];
       }
    }
@@ -548,6 +549,156 @@ test_app_gs(struct pipe_context *pctx, bool cpu, void *tes, void *gs, void **fs)
 /* An active primitives generated query adds a geometry shader to patch draws
  * and to indirect ones. The hardware counts what that one outputs, all
  * instances together. */
+
+static nir_shader *
+build_wide_tes(unsigned nr_vec4, unsigned tail_comps, unsigned clip_dists)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TESS_EVAL,
+                                                  &agx_nir_options, "wide-tes");
+   b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+   b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+   nir_def *coord = nir_load_tess_coord(&b);
+   nir_def *pos = nir_vec4(&b, nir_channel(&b, coord, 0),
+                           nir_channel(&b, coord, 1), nir_imm_float(&b, 0),
+                           nir_imm_float(&b, 1));
+   nir_variable *pvar = nir_create_variable_with_location(
+      b.shader, nir_var_shader_out, VARYING_SLOT_POS, glsl_vec4_type());
+   nir_store_var(&b, pvar, pos, 0xf);
+
+   for (unsigned i = 0; i < nr_vec4; ++i) {
+      nir_variable *v = nir_create_variable_with_location(
+         b.shader, nir_var_shader_out, VARYING_SLOT_VAR0 + i,
+         glsl_vec4_type());
+      nir_store_var(&b, v, nir_fadd_imm(&b, pos, (float)(i + 1)), 0xf);
+   }
+   if (tail_comps) {
+      nir_variable *v = nir_create_variable_with_location(
+         b.shader, nir_var_shader_out, VARYING_SLOT_VAR0 + nr_vec4,
+         glsl_vector_type(GLSL_TYPE_FLOAT, tail_comps));
+      nir_store_var(&b, v, nir_trim_vector(&b, pos, tail_comps),
+                    BITFIELD_MASK(tail_comps));
+   }
+   if (clip_dists) {
+      nir_variable *cd = nir_variable_create(
+         b.shader, nir_var_shader_out,
+         glsl_array_type(glsl_float_type(), clip_dists, 0), "clip_dist");
+      cd->data.location = VARYING_SLOT_CLIP_DIST0;
+      cd->data.compact = true;
+      b.shader->info.clip_distance_array_size = clip_dists;
+      for (unsigned i = 0; i < clip_dists; ++i) {
+         nir_store_array_var_imm(&b, cd, i, nir_imm_float(&b, 1.0f), 0x1);
+      }
+   }
+   return finish(&b);
+}
+
+static nir_shader *
+build_wide_fs(unsigned nr_vec4, unsigned tail_comps, unsigned clip_dists)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "wide-fs");
+   nir_variable *id = nir_create_variable_with_location(
+      b.shader, nir_var_shader_in, VARYING_SLOT_PRIMITIVE_ID, glsl_int_type());
+   id->data.interpolation = INTERP_MODE_FLAT;
+   nir_def *sum = nir_replicate(&b, nir_u2f32(&b, nir_load_var(&b, id)), 4);
+
+   for (unsigned i = 0; i < nr_vec4; ++i) {
+      nir_variable *v = nir_create_variable_with_location(
+         b.shader, nir_var_shader_in, VARYING_SLOT_VAR0 + i, glsl_vec4_type());
+      sum = nir_fadd(&b, sum, nir_load_var(&b, v));
+   }
+   if (tail_comps) {
+      nir_variable *v = nir_create_variable_with_location(
+         b.shader, nir_var_shader_in, VARYING_SLOT_VAR0 + nr_vec4,
+         glsl_vector_type(GLSL_TYPE_FLOAT, tail_comps));
+      nir_def *t = nir_load_var(&b, v);
+      sum = nir_fadd(&b, sum, nir_replicate(&b, nir_channel(&b, t, 0), 4));
+   }
+   if (clip_dists) {
+      nir_variable *cd = nir_variable_create(
+         b.shader, nir_var_shader_in,
+         glsl_array_type(glsl_float_type(), clip_dists, 0), "clip_dist");
+      cd->data.location = VARYING_SLOT_CLIP_DIST0;
+      cd->data.compact = true;
+      b.shader->info.clip_distance_array_size = clip_dists;
+      for (unsigned i = 0; i < clip_dists; ++i) {
+         sum = nir_fadd(&b, sum,
+                        nir_replicate(&b, nir_load_array_var_imm(&b, cd, i), 4));
+      }
+   }
+   nir_variable *out = nir_create_variable_with_location(
+      b.shader, nir_var_shader_out, FRAG_RESULT_DATA0, glsl_vec4_type());
+   nir_store_var(&b, out, sum, 0xf);
+   return finish(&b);
+}
+
+/* The hardware interpolates at most 124 user varying words. Adding
+ * gl_PrimitiveID for tessellation (either in the evaluation shader or in a
+ * driver-added passthrough geometry shader) must not push the UVS layout past
+ * 124 words (mesa#3953). */
+static void
+test_max_user_words(struct pipe_context *pctx, struct pipe_resource *args)
+{
+   static const struct {
+      const char *name;
+      unsigned nr_vec4, tail_comps, clip_dists;
+      bool expect_id;
+      unsigned expect_words;
+   } cases[] = {
+      {"30 vec4 (120 + ID = 121)", 30, 0, 0, true, 121},
+      {"30 vec4 + vec3 (123 + ID = 124)", 30, 3, 0, true, 124},
+      {"31 vec4 (124, drops ID)", 31, 0, 0, false, 124},
+      {"30 vec4 + 4 clip distances (124, drops ID)", 30, 0, 4, false, 124},
+   };
+   const struct draw d = {MESA_PRIM_PATCHES, 3, 1};
+   const struct fs_reads reads_id = {"ID", true, false};
+   struct pipe_query *query =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   CHECK(query);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct pipe_shader_state state = {.type = PIPE_SHADER_IR_NIR};
+      state.ir.nir = build_wide_tes(cases[i].nr_vec4, cases[i].tail_comps,
+                                    cases[i].clip_dists);
+      void *tes = pctx->create_tes_state(pctx, &state);
+      state.ir.nir = build_wide_fs(cases[i].nr_vec4, cases[i].tail_comps,
+                                   cases[i].clip_dists);
+      void *fs = pctx->create_fs_state(pctx, &state);
+      CHECK(tes && fs);
+      pctx->bind_tes_state(pctx, tes);
+
+      for (unsigned with_gs = 0; with_gs < 2; ++with_gs) {
+         if (with_gs)
+            CHECK(pctx->begin_query(pctx, query));
+         snprintf(label, sizeof(label), "max user words, %s, %s",
+                  with_gs ? "passthrough GS" : "direct TES", cases[i].name);
+         run_draw(pctx, args, &d, &reads_id, fs);
+         const bool g18_no_scratch =
+            agx_chip_is_agx3d(agx_device(pctx->screen)->chip) && with_gs &&
+            !(agx_device(pctx->screen)->params.features &
+              DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH);
+         for (unsigned l = 0; l < leaf_count; ++l) {
+            if (!g18_no_scratch)
+               EXPECT(leaves[l].drawn);
+            EXPECT(leaves[l].gs == (bool)with_gs);
+            EXPECT(leaves[l].user_words == cases[i].expect_words);
+            EXPECT(leaves[l].user_words <= AGX_MAX_INTERPOLATED_WORDS);
+            EXPECT(leaves[l].writes_id == cases[i].expect_id);
+            EXPECT(leaves[l].hw_id == !cases[i].expect_id);
+         }
+         pctx->flush(pctx, NULL, 0);
+         if (with_gs)
+            CHECK(pctx->end_query(pctx, query));
+      }
+
+      pctx->bind_tes_state(pctx, NULL);
+      pctx->bind_fs_state(pctx, NULL);
+      pctx->delete_tes_state(pctx, tes);
+      pctx->delete_fs_state(pctx, fs);
+   }
+   pctx->destroy_query(pctx, query);
+}
+
 static void
 test_added_gs(struct pipe_context *pctx, struct pipe_resource *args, void **tes,
               void **fs)
@@ -935,6 +1086,7 @@ main(void)
       bind_targets(pctx, &rt, 1);
    } else {
       test_added_gs(pctx, args, tes, fs);
+      test_max_user_words(pctx, args);
       test_plain(pctx, fs);
    }
    if (!gpu_tess)
