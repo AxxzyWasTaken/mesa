@@ -2217,7 +2217,8 @@ struct hk_graphics_state {
    /* Keep these guarded graphics caches contiguous (g17p_ioto through
     * g17p_spilled_rt_descs): hk_reset_cmd_buffer_quiesced() skips zeroing the
     * entire block and clears only the validity/identity tags of populated
-    * entries (vb_format_memo is a pure function of VkFormat and stays warm).
+    * entries (vb_format_memo and uvs_masks_memo depend only on what they are
+    * compared by and stay warm).
     *
     * Exact last VS/mesh, FS, and native mesh object loader identities. These
     * are recording-only selectors; the published programs and every referenced
@@ -2326,6 +2327,16 @@ struct hk_graphics_state {
       uint64_t pipeline_program;
       bool valid;
    } g17p_vdm_update_memo;
+
+   /* The last masks of agx_uvs_placement_masks() in
+    * hk_fast_link_vs_uvs_stale(), after everything they depend on. The check
+    * compares all of that and all zero is a right entry too, so no bind, meta
+    * operation or command buffer reset has to clear this. */
+   struct {
+      uint64_t written, fs_flat, fs_linear;
+      bool mesh_primitive_page;
+      uint64_t flat, linear;
+   } uvs_masks_memo;
 
    /* Last complete fast-link selection and 4-entry MRU for this command
     * buffer. The shader identity is part of the cache key: identical bytes

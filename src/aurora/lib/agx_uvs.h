@@ -129,7 +129,8 @@ void agx_assign_uvs(struct agx_varyings_vs *varyings,
  * shaders get the same masks exactly if all these indices are the same. The
  * new masks give the same indices as the old ones, and they are zero for the
  * placeholder indices of a relocatable layout. They do not give the same
- * VARYING COUNTS.
+ * VARYING COUNTS. Of the layout, this reads `written` and
+ * `mesh_primitive_page` only.
  */
 void agx_uvs_placement_masks(const struct agx_unlinked_uvs_layout *layout,
                              uint64_t *flat_mask, uint64_t *linear_mask);

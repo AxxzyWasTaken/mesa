@@ -303,8 +303,8 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
     * - gfx->descriptors (cleared via hk_descriptor_state_reset)
     * - the contiguous guarded graphics caches [g17p_ioto, g17p_spilled_rt_descs],
     *   preserving ONLY self-validating shader-keyed / pure memos
-    *   (g17p_launch[], g17p_ioto[].admit, vb_format_memo[]) while explicitly
-    *   clearing every draw/bind-dependent cache tag
+    *   (g17p_launch[], g17p_ioto[].admit, vb_format_memo[], uvs_masks_memo)
+    *   while explicitly clearing every draw/bind-dependent cache tag
     * - direct_draw_fast at the tail (cleared via its valid/unsupported tags).
     * Keep cmd->g17p_gfx_caches_used intact so command-buffer reset still clears
     * the surviving g17p_launch[] and g17p_ioto[].admit entries. */
@@ -19977,17 +19977,35 @@ hk_uvs_fs_masks(const struct hk_shader *vs, const struct hk_shader *fs,
 }
 
 /* A relocatable vertex program is linked for the fragment layout, so a new
- * fragment shader can need a new link even when nothing else changed. */
+ * fragment shader can need a new link even when nothing else changed. Most
+ * draws ask with the shaders of the one before, so work out the masks only
+ * when an input of them differs. Compare the inputs and not the shaders or
+ * their dirty bits: hk_bound_fs() also follows dynamic state. */
 static bool
 hk_fast_link_vs_uvs_stale(struct hk_cmd_buffer *cmd, struct hk_shader *sw_vs)
 {
-   if (!sw_vs->info.uvs.relocatable)
+   const struct agx_unlinked_uvs_layout *uvs = &sw_vs->info.uvs;
+   if (!uvs->relocatable)
       return false;
 
-   const struct hk_fast_link_key_vs *key = &cmd->state.gfx.fast_link_vs.key;
-   uint64_t flat, linear;
-   hk_uvs_fs_masks(sw_vs, hk_bound_fs(cmd), &flat, &linear);
-   return key->uvs_flat != flat || key->uvs_linear != linear;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   __typeof__(gfx->uvs_masks_memo) *memo = &gfx->uvs_masks_memo;
+   const struct hk_shader *fs = hk_bound_fs(cmd);
+   const uint64_t fs_flat = fs ? fs->info.fs.interp.flat : 0;
+   const uint64_t fs_linear = fs ? fs->info.fs.interp.linear : 0;
+
+   if (memo->written != uvs->written || memo->fs_flat != fs_flat ||
+       memo->fs_linear != fs_linear ||
+       memo->mesh_primitive_page != uvs->mesh_primitive_page) {
+      memo->written = uvs->written;
+      memo->fs_flat = fs_flat;
+      memo->fs_linear = fs_linear;
+      memo->mesh_primitive_page = uvs->mesh_primitive_page;
+      hk_uvs_fs_masks(sw_vs, fs, &memo->flat, &memo->linear);
+   }
+
+   const struct hk_fast_link_key_vs *key = &gfx->fast_link_vs.key;
+   return key->uvs_flat != memo->flat || key->uvs_linear != memo->linear;
 }
 
 /* The linked program of the hardware vertex stage: the fast-linked vertex

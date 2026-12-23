@@ -726,6 +726,14 @@ check_placement_masks(void)
          uint64_t flat = qualifier[1], linear = qualifier[2];
          agx_uvs_placement_masks(&layout, &flat, &linear);
 
+         /* A caller that remembers the masks compares no more than this. */
+         const struct agx_unlinked_uvs_layout bare = {
+            .written = layout.written,
+         };
+         uint64_t flat2 = qualifier[1], linear2 = qualifier[2];
+         agx_uvs_placement_masks(&bare, &flat2, &linear2);
+         ok &= flat2 == flat && linear2 == linear;
+
          /* A program linked without a fragment shader has zero masks. */
          if (c == 0)
             ok &= !flat && !linear;

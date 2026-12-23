@@ -11,7 +11,8 @@
  * 3. hk_vs_link_key_build() fused single-pass attribute key builder bit-for-bit
  *    equivalence across alignment, robustness, sparse masks, and legacy VB
  *    unaligned-slot cases.
- * 4. hk_uvs_fs_masks() one link key per placement of the varyings.
+ * 4. hk_uvs_fs_masks() one link key per placement of the varyings, and
+ *    hk_fast_link_vs_uvs_stale() never answering from outdated masks.
  */
 
 /* Match the NIR library's build mode when including hk_cmd_draw.c.
@@ -602,6 +603,99 @@ test_uvs_fs_masks(void)
    printf("PASS test_uvs_fs_masks\n");
 }
 
+/* Compare the check with masks worked out for the bound shaders right now. */
+static void
+check_uvs_stale(struct hk_cmd_buffer *cmd, struct hk_shader *vs)
+{
+   struct hk_fast_link_key_vs *key = &cmd->state.gfx.fast_link_vs.key;
+   uint64_t flat, linear;
+   hk_uvs_fs_masks(vs, hk_bound_fs(cmd), &flat, &linear);
+
+   key->uvs_flat = flat;
+   key->uvs_linear = linear;
+   CHECK(!hk_fast_link_vs_uvs_stale(cmd, vs));
+   key->uvs_flat = ~flat;
+   CHECK(hk_fast_link_vs_uvs_stale(cmd, vs));
+   key->uvs_flat = flat;
+   key->uvs_linear = ~linear;
+   CHECK(hk_fast_link_vs_uvs_stale(cmd, vs));
+   key->uvs_linear = linear;
+}
+
+/* The steps change the inputs of the masks and mark nothing dirty. For each
+ * input there is one that changes no other input, but changes the masks. */
+static void
+test_uvs_stale(void)
+{
+   struct submit_cpu_fixture f;
+   fixture_init(&f);
+   struct hk_graphics_state *gfx = &f.cmd.state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &f.cmd.vk.dynamic_graphics_state;
+
+   struct hk_shader vs;
+   memset(&vs, 0, sizeof(vs));
+   vs.info.stage = MESA_SHADER_VERTEX;
+   vs.info.uvs.relocatable = true;
+
+   /* Three forms of one fragment shader, picked by the sample count. */
+   struct hk_api_shader *fs =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 3));
+   CHECK(fs);
+   fs->vk.stage = MESA_SHADER_FRAGMENT;
+   fs->g17p_sample_variants = 3;
+   const uint64_t both = VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1);
+   fs->variants[0].info.fs.interp.flat = ~both;
+   fs->variants[1].info.fs.interp.flat = ~VARYING_BIT_VAR(1);
+   fs->variants[2].info.fs.interp.flat = ~both;
+   fs->variants[2].info.fs.interp.linear = VARYING_BIT_VAR(0);
+
+   /* New command buffer, no outputs and no fragment shader. */
+   check_uvs_stale(&f.cmd, &vs);
+
+   vs.info.uvs.written = VARYING_BIT_LAYER | both;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs;
+   static const VkSampleCountFlagBits order[] = {
+      VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_2_BIT, VK_SAMPLE_COUNT_1_BIT,
+      VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_2_BIT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(order); ++i) {
+      dyn->ms.rasterization_samples = order[i];
+      check_uvs_stale(&f.cmd, &vs);
+   }
+
+   /* No fragment shader, and back. */
+   gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+   check_uvs_stale(&f.cmd, &vs);
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs;
+   check_uvs_stale(&f.cmd, &vs);
+
+   /* Another vertex shader at the same address. */
+   vs.info.uvs.written = VARYING_BIT_VAR(0);
+   check_uvs_stale(&f.cmd, &vs);
+   vs.info.uvs.written |= BITFIELD64_BIT(AGX_MESH_PRIMITIVE_PAGE_SLOT);
+   check_uvs_stale(&f.cmd, &vs);
+   vs.info.uvs.mesh_primitive_page = true;
+   check_uvs_stale(&f.cmd, &vs);
+
+   /* One that is not relocatable is never stale and leaves nothing behind. */
+   vs.info.uvs.mesh_primitive_page = false;
+   vs.info.uvs.written = VARYING_BIT_LAYER | both;
+   vs.info.uvs.relocatable = false;
+   gfx->fast_link_vs.key.uvs_flat = UINT64_MAX;
+   CHECK(!hk_fast_link_vs_uvs_stale(&f.cmd, &vs));
+   vs.info.uvs.relocatable = true;
+   check_uvs_stale(&f.cmd, &vs);
+
+   /* With the same inputs, the masks are not worked out again. */
+   gfx->uvs_masks_memo.flat = ~gfx->uvs_masks_memo.flat;
+   CHECK(hk_fast_link_vs_uvs_stale(&f.cmd, &vs));
+   dyn->ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+   check_uvs_stale(&f.cmd, &vs);
+
+   free(fs);
+   printf("PASS test_uvs_stale\n");
+}
+
 int
 main(void)
 {
@@ -609,5 +703,6 @@ main(void)
    test_fast_link_mru();
    test_vs_link_key_build_equivalence();
    test_uvs_fs_masks();
+   test_uvs_stale();
    return 0;
 }
