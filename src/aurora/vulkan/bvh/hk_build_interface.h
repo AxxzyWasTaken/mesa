@@ -878,7 +878,7 @@ struct hk_agx3_plan_node {
  * has HK_AGX3B_PLAN_BY_AREA(). */
 #define HK_AGX3_PLAN_BUILD_ALLOW_UPDATE      1u
 #define HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD 8u
-#define HK_AGX3_PLAN_BY_AREA(build_flags, geometry_type)                        \
+#define HK_AGX3_PLAN_BY_AREA(build_flags)                                       \
    (((build_flags) & HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD) == 0u)
 
 /* On AGX3B, builds that allow updates plan by area as well: the level of a
