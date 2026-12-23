@@ -53,7 +53,7 @@ export MESA_SHADER_CACHE_DISABLE=true
 grep -E '^(RESULT|SUMMARY|FAIL)' probe.txt
 ```
 
-The probe prints, for six shader variants and three inputs, the 16x16 result
+The probe prints, for seven shader variants and three inputs, the 16x16 result
 and one `RESULT` line. The variants:
 
 - `b_row_global`, `b_col_global`, `b_row_shared`, `b_col_shared`: B row- or
@@ -61,10 +61,18 @@ and one `RESULT` line. The variants:
 - `ab_shared_padded`: A row-major and B column-major, both in shared memory
   with a row stride of 24 elements, as a padded matrix multiplication tile
   keeps them;
-- `a_col_global`: A column-major.
+- `a_col_global`: A column-major;
+- `a_stored_global`: A and B row-major from the storage buffer, and the shader
+  also stores A. A second `RESULT` line, marked `stored-a`, says whether the
+  stored A is the A that was loaded.
 
 With K relabelled, `b_row_*` and `a_col_global` take `layout_16_bk` for B,
-`b_col_*` and `ab_shared_padded` take `layout_16_btk` with `transpose_b`.
+`b_col_*` and `ab_shared_padded` take `layout_16_btk` with `transpose_b`. The
+store in `a_stored_global` rules the relabelling out, so only this variant
+loads A and B in their usual arrangement, as computed by `matrix_row()` and
+`matrix_col()`. Loads and stores do not take it from the tables `layout_16_a`
+and `layout_16`, which other operations use, so the probe does not catch a wrong
+entry there.
 
 The inputs:
 
@@ -79,13 +87,16 @@ The inputs:
 
 ## Reading the results
 
-The run must give `same` / `same` / `A*B` in all six variants.
+The run must give `same` / `same` / `A*B` in all seven variants, and `same` in
+every `stored-a` line.
 
 | result | meaning |
 | --- | --- |
 | `ident_x_index` not `same` (`index_x_ident` `same`) | B loaded to the wrong places: `layout_16_btk` or `layout_16_bk` disagrees with where the GEMM reads B |
 | `index_x_ident` not `same` (`ident_x_index` `same`) | A loaded to the wrong places: `layout_16_ak` |
 | both `other-permutation` with the same K mixed | A and B relabelled differently: the GEMM pairs the wrong K |
+| only `a_stored_global` wrong | the usual arrangement of A and B, as computed by `matrix_row()` and `matrix_col()` |
+| `stored-a` `different` | the store of A writes elements to other places than the load read them from |
 
 `AGX_MESA_DEBUG=shaders` shows the loads: `ab_shared_padded` has
 four `local_load ... xyzw` of 16-bit elements in all (two for A, two for B)
