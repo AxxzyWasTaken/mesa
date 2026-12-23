@@ -28294,6 +28294,10 @@ struct agx_split_sample_tests {
  * M5 keeps a whole-pixel update as one unconditional testing MOVMSK, as
  * native G17G does (agx_nir_lower_sample_mask_m5). An update naming only some
  * samples (one per sample in a sample-rate epilog) is still split.
+ *
+ * M6 selects between the testing and the killing word of a single update. The
+ * marks of agx_nir_mark_g18_sample_mask_tests() ask for that, so leave marked
+ * updates whole: there is no encoding for the unmarked testing arm.
  */
 static bool
 agx_nir_split_g17p_sample_tests(nir_builder *b, nir_intrinsic_instr *intr,
@@ -28301,7 +28305,9 @@ agx_nir_split_g17p_sample_tests(nir_builder *b, nir_intrinsic_instr *intr,
 {
    const struct agx_split_sample_tests *split = data;
    if (intr->intrinsic != nir_intrinsic_sample_mask_agx ||
-       nir_src_is_const(intr->src[1]))
+       nir_src_is_const(intr->src[1]) ||
+       (nir_intrinsic_flags(intr) & (AGX_SAMPLE_MASK_FULL_OR_KILL |
+                                     AGX_SAMPLE_MASK_SUBSET_FULL_OR_KILL)))
       return false;
 
    unsigned all = BITFIELD_MASK(split->samples);
