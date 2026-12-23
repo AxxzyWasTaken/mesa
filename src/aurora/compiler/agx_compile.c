@@ -8732,6 +8732,32 @@ agx_agx3_bitop_immediate_ok(const agx_context *ctx, const agx_instr *I)
           !reg.neg && agx_channels(reg) == 1 && reg.size == I->dest[0].size;
 }
 
+/* The long AGX3B FCMPSEL endpoint has an absolute bit on each f32 register
+ * comparand, for every ordered relation (agx3_alu_fcmp_select()). The other
+ * comparand may be a register, a uniform or a minifloat. */
+static bool
+agx3b_fcmpsel_encodes_abs(const struct agx_device_key *dev, const agx_instr *I)
+{
+   if (dev->encoding != AGX_ISA_ENCODING_AGX3B)
+      return false;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      const agx_index src = I->src[s];
+      const bool reg = src.type == AGX_INDEX_NORMAL;
+
+      if (src.neg || src.memory || (src.abs && !reg))
+         return false;
+      if (src.type == AGX_INDEX_IMMEDIATE ? src.value > UINT8_MAX
+                                          : src.size != AGX_SIZE_32 ||
+                                               agx_channels(src) != 1)
+         return false;
+      if (!reg && I->src[1 - s].type != AGX_INDEX_NORMAL)
+         return false;
+   }
+
+   return true;
+}
+
 /* Whether AGX3C's native 16-bit float select (agx3_alu_fcmp_select16_gpu1)
  * encodes this 16-bit FCMPSEL directly with its 8-bit integer select
  * immediate(s) intact, avoiding mov_imm materialization.
@@ -10185,7 +10211,8 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * constants and compares highp values against abs(highp), selecting two
        * independent highp registers. Normalize those comparator-only shapes
        * to the general four-register f32 select. This avoids extending a
-       * modifier or mixed-width field beyond the endpoints witnessed for it. */
+       * modifier or mixed-width field beyond the endpoints witnessed for it.
+       * AGX3B compares absolute f32 values in place. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
           I->dest[0].size == AGX_SIZE_32 && !I->saturate &&
@@ -10204,7 +10231,8 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
            (I->src[3].size == AGX_SIZE_32 && !I->src[3].abs &&
             !I->src[3].neg)) &&
           (I->src[2].type != AGX_INDEX_IMMEDIATE ||
-           I->src[3].type != AGX_INDEX_IMMEDIATE)) {
+           I->src[3].type != AGX_INDEX_IMMEDIATE) &&
+          !agx3b_fcmpsel_encodes_abs(&ctx->key->dev, I)) {
          for (unsigned s = 0; s < 2; ++s) {
             if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
                float value = agx_minifloat_decode(I->src[s].value);
