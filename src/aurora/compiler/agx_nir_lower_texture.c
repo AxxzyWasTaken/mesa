@@ -1004,6 +1004,9 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
          nir_pop_if(b, long_if);
          rgb32 = nir_if_phi(b, raw, rgb32);
       }
+   } else if (options && options->gen10) {
+      rgb32 = libagx_texture_load_rgb32_gen10(b, desc, view_coord,
+                                              nir_imm_bool(b, is_float));
    } else {
       rgb32 = libagx_texture_load_rgb32(b, desc, view_coord,
                                         nir_imm_bool(b, is_float));

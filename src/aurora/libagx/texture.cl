@@ -416,6 +416,18 @@ libagx_texture_is_rgb32(constant struct agx_texture_packed *ptr)
    return d.channels == AGX_CHANNELS_R32G32B32_EMULATED;
 }
 
+static uint4
+load_rgb32(uint64_t addr, bool is_float)
+{
+   /* vload3 reads exactly three words. Dereferencing a uint3 pointer may load
+    * four (an OpenCL uint3 occupies 16 bytes), which runs past the end of the
+    * buffer on its last element.
+    */
+   uint3 data = vload3(0, (constant uint *)addr);
+
+   return (uint4)(data, is_float ? as_uint(1.0f) : 1);
+}
+
 uint4
 libagx_texture_load_rgb32(constant struct agx_texture_packed *ptr, uint coord,
                           bool is_float)
@@ -427,15 +439,20 @@ libagx_texture_load_rgb32(constant struct agx_texture_packed *ptr, uint coord,
     * For emulated RGB32 descriptors, buffer_offset_sw stores the sub-16-byte
     * base-address tail in 4-byte components (0..3).
     */
-   uint64_t addr =
-      d.address + ((uint64_t)(coord * 3 + d.buffer_offset_sw)) * 4;
-   /* vload3 reads exactly three words. Dereferencing a uint3 pointer may load
-    * four (an OpenCL uint3 occupies 16 bytes), which runs past the end of the
-    * buffer on its last element.
-    */
-   uint3 data = vload3(0, (constant uint *)addr);
+   return load_rgb32(d.address + ((uint64_t)(coord * 3 + d.buffer_offset_sw)) * 4,
+                     is_float);
+}
 
-   return (uint4)(data, is_float ? as_uint(1.0f) : 1);
+/* The format is where libagx_texture_is_rgb32() looks for it, but the address
+ * starts two bits earlier. There is no offset: a view starts at 16 bytes.
+ */
+uint4
+libagx_texture_load_rgb32_gen10(constant struct agx_texture_gen10_packed *ptr,
+                                uint coord, bool is_float)
+{
+   agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
+
+   return load_rgb32(d.address + ((uint64_t)(coord * 3)) * 4, is_float);
 }
 
 uint
