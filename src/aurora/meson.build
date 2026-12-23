@@ -1917,6 +1917,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Multisample depth/stencil with loadOp=NONE, storeOp=NONE and a resolve mode
+  # must load its tile before storing so untouched memory contents survive.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-zls-none-resolve',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_zls_none_resolve_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # The same with the stream check, for A18 Pro and M4 Max. It refuses a draw
   # whose Cull and Cull 2 words disagree on whether it is discarded, but cannot
   # tell which draws should be. Left out:

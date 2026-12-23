@@ -4137,30 +4137,17 @@ hk_note_render_footprint(struct hk_cmd_buffer *cmd,
       va_exact ? meta_lo : 0, va_exact ? meta_hi : 0);
 }
 
-/* A NONE/NONE attachment that no draw touches must retain its memory
- * contents. In particular, a full-area pass must not run the forced ZLS
- * store with an uninitialized tile. Drop such an attachment after recording
- * the pass, including all of its split streams and firmware partial renders.
- * Secondary queues are replayed into the primary by hk_CmdExecuteCommands(),
- * so the same draw/clear tracking observes their depth/stencil use. */
-static bool
-hk_g17p_zls_attachment_none(const VkRenderingAttachmentInfo *att)
-{
-   return !att || !att->imageView ||
-          (att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE &&
-           att->storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
-           att->resolveMode == VK_RESOLVE_MODE_NONE);
-}
-
 /* Whether the tiles of a pass start with what is in memory. A NONE/NONE
- * attachment that draws test needs that too, although what they see in it is
- * undefined: if the tiler heap runs out, the hardware stores every plane that
- * isn't dropped, and memory has to keep its contents. */
+ * attachment needs that too, although what draws see in it is undefined:
+ * if a resolve mode is set (which forces a store so the resolve can read the
+ * samples) or if the tiler heap runs out (which stores every plane that isn't
+ * dropped), memory has to keep its contents. */
 static bool
 hk_zls_attachment_loads(const VkRenderingAttachmentInfo *att)
 {
    return att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
-          hk_g17p_zls_attachment_none(att);
+          (att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE &&
+           att->storeOp == VK_ATTACHMENT_STORE_OP_NONE);
 }
 
 static void
