@@ -166,7 +166,6 @@ enum agx_chip_record {
    AGX_RECORD_CDM_STREAM_LINK = 1 << 12,
    AGX_RECORD_CDM_LINK_PADDING = 1 << 13,
    AGX_RECORD_CDM_BARRIER = 1 << 14,
-   /* G16G has it too, unlike agx_chip_cdm_wide_visibility(). */
    AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY = 1 << 15,
    AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY = 1 << 16,
    AGX_RECORD_CDM_SUBSTREAM_BARRIER = 1 << 17,
@@ -273,11 +272,6 @@ enum agx_chip_quirk {
    /* Unlinked vertex shaders write varyings at constant indices relocated at
     * link time so concurrent contexts do not collide on runtime UVS loads. */
    AGX_QUIRK_RELOCATABLE_UVS = 1 << 17,
-   /* CDM cache VA-tagging behaviour is unverified; keep cache barriers
-    * conservative until measured. */
-   AGX_QUIRK_CDM_CACHES_PENDING = 1 << 18,
-   /* Kernel submit batching is disabled on this AGX2 part. */
-   AGX_QUIRK_NO_SUBMIT_BATCH = 1 << 19,
    /* Firmware requires periodic compute kicks to prevent starvation. */
    AGX_QUIRK_COMPUTE_KICK_PREEMPT = 1 << 20,
    /* Queue recovers from stalled event-wait polls. */
@@ -418,8 +412,8 @@ enum agx_chip_quirk {
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY |               \
         AGX_RECORD_CDM_BARRIER_ONLY_COMMAND,                                   \
      AGX_QUIRKS_G17P, __VA_ARGS__)                                             \
-   X(G17A, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, NONE, UNKNOWN, NONE, 0,        \
-     AGX_QUIRK_CDM_CACHES_PENDING, __VA_ARGS__)                                                              \
+   X(G17A, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, NONE, UNKNOWN, NONE, 0, 0,     \
+     __VA_ARGS__)                                                              \
    X(G17G, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
      AGX_RECORDS_M5 | AGX_RECORD_HAL300_NATIVE_CAPTURE,                        \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_PATHS, __VA_ARGS__)                          \
@@ -1107,35 +1101,6 @@ agx_chip_indirect_geometry_flush(enum agx_chip chip)
 }
 
 /*
- * Whether a CDM cache flush must use the wide-visibility barrier (0x600215fe
- * = 0x60000160 | flags=5 [0x1400] | AGX3_CDM_BARRIER_WIDE_VISIBILITY
- * [0x0002009e]) instead of the ordinary flags-5 word (0x60001560) that
- * suffices on HAL200 when no VA alias is live.
- *
- * Compared to the weak ordering record (0x60000160), 0x600215fe flushes the
- * texture/PBE/USC caches (flags=5), writes VA-tagged GPU caches back to memory
- * (bits 4:2 = 0x1c, needed for VA-aliased buffers/heaps and host visibility),
- * and sets G15's wide-visibility bits (17, 7, 1, needed for CDM front-end
- * indirect geometry fetch and cross-unit visibility).  Apple's G15 encoder
- * emits 0x600215fe as its single general-purpose in-stream barrier; the
- * kernel's end-of-command flush does not cover dependencies inside a stream.
- *
- * Whether every strong CDM barrier unconditionally forces the wide-visibility
- * encoding (0x600215fe) even for non-memory-scope barriers.
- *
- * Native G15 (M3 family) and HAL200 G16G (M4) both use the standard strong
- * flush (0x60001560) for non-alias barriers and reserve 0x600215fe for
- * memory-scoped/VA-alias flushes via agx_chip_cdm_memory_scope_wide_vis()
- * and G15 intra-stream indirect geometry flushes.
- */
-static inline bool
-agx_chip_cdm_wide_visibility(enum agx_chip chip)
-{
-   (void)chip;
-   return false;
-}
-
-/*
  * Whether the Gallium driver takes its M5 paths on this chip: draw admission,
  * native descriptors, the VDM/PPP streams and the M5 kernel contract. Both
  * drivers ask it for the G17G-form compute dispatch, and the Vulkan driver
@@ -1217,19 +1182,6 @@ agx_chip_agx3bc_path(enum agx_chip chip)
 {
    return agx_chip_agx3_path(chip) &&
           agx_isa_is_agx3(agx_chip_isa_encoding(chip));
-}
-
-/* Whether CDM cache VA-tagging behaviour is still unverified on this part. */
-static inline bool
-agx_chip_cdm_caches_pending(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_CDM_CACHES_PENDING;
-}
-
-static inline bool
-agx_chip_supports_submit_batching(enum agx_chip chip)
-{
-   return !(agx_chip_info(chip)->quirks & AGX_QUIRK_NO_SUBMIT_BATCH);
 }
 
 static inline bool
@@ -1331,8 +1283,24 @@ agx_chip_has_va_tagged_caches(enum agx_chip chip)
    return agx_chip_info(chip)->quirks & AGX_QUIRK_VA_TAGGED_CACHES;
 }
 
-/* Whether a native G15 or HAL200 chip implements memory-scoped CDM flushes
- * via the wide-visibility barrier record (0x600215fe). */
+/*
+ * Whether a native G15 or HAL200 chip implements memory-scoped CDM flushes
+ * via the wide-visibility barrier record: 0x600215fe = 0x60000160 | flags=5
+ * [0x1400] | AGX3_CDM_BARRIER_WIDE_VISIBILITY [0x0002009e].
+ *
+ * Compared to the weak ordering record (0x60000160), 0x600215fe flushes the
+ * texture/PBE/USC caches (flags=5), writes VA-tagged GPU caches back to memory
+ * (bits 4:2 = 0x1c, needed for VA-aliased buffers/heaps and host visibility),
+ * and sets G15's wide-visibility bits (17, 7, 1, needed for CDM front-end
+ * indirect geometry fetch and cross-unit visibility).  Apple's G15 encoder
+ * emits 0x600215fe as its single general-purpose in-stream barrier; the
+ * kernel's end-of-command flush does not cover dependencies inside a stream.
+ *
+ * Native G15 (M3 family) and HAL200 G16G (M4) both use the standard strong
+ * flush (0x60001560) for non-alias barriers and reserve 0x600215fe for
+ * memory-scoped/VA-alias flushes and G15 intra-stream indirect geometry
+ * flushes (agx_chip_indirect_geometry_flush()).
+ */
 static inline bool
 agx_chip_cdm_memory_scope_wide_vis(enum agx_chip chip)
 {
@@ -1897,15 +1865,6 @@ agx_chip_image_load_misses_own_store(enum agx_chip chip)
    return agx_chip_info(chip)->quirks & AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE;
 }
 
-/* Whether native FP32 FFMA meets the exact rounding contract required by
- * VK_KHR_shader_fma. */
-static inline bool
-agx_chip_exact_fma32(enum agx_chip chip)
-{
-   (void)chip;
-   return true;
-}
-
 /* Whether agx_nir_lower_denorm_preserve() guarantees FP32 DenormPreserve
  * across every advertised shader stage and encoding: native AGX3 (AGX3B),
  * M5 (AGX3C), G13G (AGX2), and G18G (AGX3D), where agx_compile_shader_nir()
@@ -2279,20 +2238,6 @@ static inline bool
 agx_chip_zclear_depth_load(enum agx_chip chip)
 {
    return agx_chip_agx3_path(chip);
-}
-
-/*
- * Whether OUTPUT_SELECT bit 22 makes the clipper interpolate the barycentric
- * words like a varying (measured on G17P, G15G, G17G, and G18G), and fragment
- * shaders read PerVertexKHR inputs from what the stage before stored. Enabled
- * across all chips (including M5 G17G/S/C/D, where mesh shaders with
- * PerVertexKHR inputs route through HK_MESH_VARIANT_SW + passthrough GS).
- */
-static inline bool
-agx_chip_clipped_barycentrics(enum agx_chip chip)
-{
-   (void)chip;
-   return true;
 }
 
 /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate

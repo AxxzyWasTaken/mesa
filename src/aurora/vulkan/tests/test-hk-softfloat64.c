@@ -1387,7 +1387,7 @@ test_outline_fragment_barycentric_handles(const nir_shader *lib,
       }
       CHECK(interp_ops == 4);
 
-      agx_nir_lower_interpolation(b.shader, false, t->enc != AGX_ISA_ENCODING_AGX2);
+      agx_nir_lower_interpolation(b.shader, false);
       nir_validate_shader(b.shader, "fp64_outline_barycentric_post_interp");
 
       struct agx_shader_key key = {0};

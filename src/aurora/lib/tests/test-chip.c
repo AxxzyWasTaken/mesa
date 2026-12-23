@@ -122,7 +122,6 @@ static unsigned checks;
    ROW(agx_chip_hal300_path(c), "0000 00000 0000 001111 1 0")                   \
    ROW(agx_chip_agx3_path(c), "0000 01110 0100 101111 1 0")                     \
    ROW(agx_chip_agx3bc_path(c), "0000 01110 0100 101111 0 0")                   \
-   ROW(agx_chip_cdm_caches_pending(c), "0000 00000 0000 010000 0 0")            \
    ROW(agx_chip_uses_attachment_hints(c), "0000 01110 0100 100000 1 0")         \
    ROW(agx_chip_uses_indexed_sampler_path(c), "0000 01110 0100 100000 1 0")     \
    ROW(agx_chip_direct_compute_uniform_dma(c), "0000 01110 0100 100000 1 0")    \
@@ -137,7 +136,6 @@ static unsigned checks;
    ROW(agx_chip_has_native_render_context(c), "0000 00000 0000 100000 0 0")     \
    ROW(agx_chip_native_indirect_compute(c), "0000 01110 0100 100000 0 0")       \
    ROW(agx_chip_indirect_geometry_flush(c), "0000 01110 0000 000000 0 0")       \
-   ROW(agx_chip_cdm_wide_visibility(c), "0000 00000 0000 000000 0 0")           \
    ROW(agx_chip_elide_app_dispatch_barrier(c), "0000 01110 0100 101111 1 0")    \
    ROW(agx_chip_usc_helper_table_slots(c, 0), "aaaa aaaaa aaaa 6aaaaa a a")     \
    ROW(agx_chip_usc_helper_table_slots(c, 6), "aaaa aaaaa aaaa 6aaaaa a a")     \
@@ -176,7 +174,6 @@ static unsigned checks;
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_tri_merge_across_side_effects(c), "0000 01110 0100 101111 1 0") \
    ROW(agx_chip_image_load_misses_own_store(c), "0000 00000 0000 100000 0 0")   \
-   ROW(agx_chip_exact_fma32(c), "1111 11111 1111 111111 1 1")                   \
    ROW(agx_chip_sampler_has_lod_bias(c), "0000 00000 1111 111111 1 0")          \
    ROW(agx_chip_native_preamble(c), "0000 00000 0100 100000 0 0")               \
    ROW(agx_chip_query_ti_spill(c), "0000 00000 0100 100000 0 0")                \
@@ -776,7 +773,6 @@ main(void)
 
    for (unsigned i = 0; i < AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
-      CHECK_EQ(agx_chip_supports_submit_batching(c), true);
       CHECK_EQ(agx_chip_needs_compute_kick(c), c == AGX_CHIP_G17C);
       CHECK_EQ(agx_chip_event_wait_polls(c), c == AGX_CHIP_G17P);
       CHECK_EQ(agx_chip_gen1_implicit_rt_mesh(c), c == AGX_CHIP_G17P);

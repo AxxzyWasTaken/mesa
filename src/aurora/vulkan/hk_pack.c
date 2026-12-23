@@ -31,18 +31,15 @@
  *   HK_PACK_MAX_STATIC_WORK, and at most one looping-shader stream per packet;
  *   see hk_pack.h) while hk_pack_attachment_limit() enforces the kernel's
  *   max_attachments UAPI limit whenever reported.
- * - G15 streams end with an ordering barrier or wide-visibility strong flush
- *   (agx_chip_cdm_wide_visibility()) and AGX3's 4-byte terminate; boundaries
- *   upgrade the trailing barrier in place, subject to the same planner work
- *   and max_attachments caps.
- * - G16, G17P (HAL200), and non-M5 HAL300 (G18G) streams pack where the
- *   caches are qualified (!hk_cdm_caches_pending()). On G17P, whose caches
- *   are tagged by virtual address, hk_pack_runs() passes hk_cdm_alias_scope(dev)
- *   to the boundary and tail flushes so aliased mappings get the memory-scoped
- *   form. G18G launches each end in an inline flags=5 strong flush and
- *   hk_pack_runs() caps runs at HK_G18_BATCH_LAUNCHES while combining
- *   g18_compute_resources. G17A, whose caches are still pending
- *   (hk_cdm_caches_pending()), keeps no boundary.
+ * - G15 streams end with an ordering barrier or a strong flush and AGX3's
+ *   4-byte terminate; boundaries upgrade the trailing barrier in place, subject
+ *   to the same planner work and max_attachments caps.
+ * - G16, G17P (HAL200), and non-M5 HAL300 (G18G) streams pack. On G17P, whose
+ *   caches are tagged by virtual address, hk_pack_runs() passes
+ *   hk_cdm_alias_scope(dev) to the boundary and tail flushes so aliased
+ *   mappings get the memory-scoped form. G18G launches each end in an inline
+ *   flags=5 strong flush and hk_pack_runs() caps runs at HK_G18_BATCH_LAUNCHES
+ *   while combining g18_compute_resources.
  */
 static size_t
 hk_pack_cdm_terminate_size(enum agx_chip chip)
@@ -113,11 +110,9 @@ hk_pack_boundary(const struct hk_device *dev)
    switch (agx_chip_command_stream_generation(chip)) {
    case AGX_CS_GENERATION_AGX2:
    case AGX_CS_GENERATION_G15:
-      return HK_PACK_BOUNDARY_STRONG_FLUSH;
    case AGX_CS_GENERATION_HAL200:
    case AGX_CS_GENERATION_HAL300:
-      return !hk_cdm_caches_pending(dev) ? HK_PACK_BOUNDARY_STRONG_FLUSH
-                                         : HK_PACK_BOUNDARY_NONE;
+      return HK_PACK_BOUNDARY_STRONG_FLUSH;
    default:
       return HK_PACK_BOUNDARY_NONE;
    }

@@ -1245,9 +1245,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       const struct agx3_cdm_barrier_info info = {
          .chip = pdev->dev.chip,
          .flags = 0x5,
-         .wide_visibility =
-            agx_chip_cdm_wide_visibility(pdev->dev.chip) ||
-            agx_chip_cdm_memory_scope_wide_vis(pdev->dev.chip),
+         .wide_visibility = agx_chip_cdm_memory_scope_wide_vis(pdev->dev.chip),
          .flush_memory = agx_chip_has_record(
             pdev->dev.chip, AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
       };

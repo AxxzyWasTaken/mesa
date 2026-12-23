@@ -178,7 +178,7 @@ test_opt_if_loop_peel_barycentric(bool at_offset)
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    CHECK(b.shader->info.perspective_varyings & VARYING_BIT_VAR(0));
 
-   agx_nir_lower_interpolation(b.shader, true, true);
+   agx_nir_lower_interpolation(b.shader, true);
    nir_validate_shader(b.shader, "after agx_nir_lower_interpolation");
    assert_all_interp_loads_have_direct_bary(b.shader, true);
    if (at_offset)
@@ -216,7 +216,7 @@ test_to_lcssa_barycentric(bool at_offset)
    nir_validate_shader(b.shader, "after lcssa");
 
    assert_all_interp_loads_have_direct_bary(b.shader, false);
-   agx_nir_lower_interpolation(b.shader, true, true);
+   agx_nir_lower_interpolation(b.shader, true);
    nir_validate_shader(b.shader, "after lcssa interp");
    assert_all_interp_loads_have_direct_bary(b.shader, true);
 
@@ -235,7 +235,7 @@ test_lower_interpolation_undef_barycentric(void)
                     .write_mask = 3, .io_semantics = out0_sem());
 
    nir_validate_shader(b.shader, "before undef interp");
-   CHECK(agx_nir_lower_interpolation(b.shader, true, true));
+   CHECK(agx_nir_lower_interpolation(b.shader, true));
    nir_validate_shader(b.shader, "after undef interp");
    CHECK(count_intrinsics(b.shader, nir_intrinsic_load_interpolated_input) == 0);
 
@@ -272,7 +272,7 @@ test_lower_interpolation_phi_same_barycentric(bool at_offset)
                     .write_mask = 1, .io_semantics = out0_sem());
 
    nir_validate_shader(b.shader, "before phi_same interp");
-   CHECK(agx_nir_lower_interpolation(b.shader, true, true));
+   CHECK(agx_nir_lower_interpolation(b.shader, true));
    nir_validate_shader(b.shader, "after phi_same interp");
    assert_all_interp_loads_have_direct_bary(b.shader, true);
    if (at_offset)
@@ -305,7 +305,7 @@ test_lower_interpolation_phi_mixed_barycentric(void)
                     .write_mask = 1, .io_semantics = out0_sem());
 
    nir_validate_shader(b.shader, "before phi_mixed interp");
-   CHECK(agx_nir_lower_interpolation(b.shader, true, true));
+   CHECK(agx_nir_lower_interpolation(b.shader, true));
    nir_validate_shader(b.shader, "after phi_mixed interp");
    assert_all_interp_loads_have_direct_bary(b.shader, true);
    CHECK(count_intrinsics(b.shader, nir_intrinsic_load_coefficients_agx) > 0);
@@ -332,7 +332,7 @@ test_lower_interpolation_bcsel_and_mov_barycentric(void)
                     .write_mask = 1, .io_semantics = out0_sem());
 
    nir_validate_shader(b.shader, "before bcsel interp");
-   CHECK(agx_nir_lower_interpolation(b.shader, true, true));
+   CHECK(agx_nir_lower_interpolation(b.shader, true));
    nir_validate_shader(b.shader, "after bcsel interp");
    assert_all_interp_loads_have_direct_bary(b.shader, true);
    CHECK(count_intrinsics(b.shader, nir_intrinsic_load_coefficients_agx) > 0);
@@ -365,7 +365,7 @@ test_lower_interpolation_scalarized_phi_vec2(void)
    nir_lower_all_phis_to_scalar(b.shader);
    nir_validate_shader(b.shader, "after lower_all_phis_to_scalar");
 
-   CHECK(agx_nir_lower_interpolation(b.shader, true, true));
+   CHECK(agx_nir_lower_interpolation(b.shader, true));
    nir_validate_shader(b.shader, "after scalarized vec2 interp");
    assert_all_interp_loads_have_direct_bary(b.shader, true);
 
@@ -414,7 +414,7 @@ test_opt_loop_peel_initial_break_barycentric(void)
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    CHECK(b.shader->info.perspective_varyings & VARYING_BIT_VAR(0));
 
-   agx_nir_lower_interpolation(b.shader, true, true);
+   agx_nir_lower_interpolation(b.shader, true);
    nir_validate_shader(b.shader, "after opt_loop interp");
    assert_all_interp_loads_have_direct_bary(b.shader, true);
 
@@ -447,7 +447,7 @@ test_lower_interpolation_phi_with_undef_edge(bool at_offset)
                     .write_mask = 1, .io_semantics = out0_sem());
 
    nir_validate_shader(b.shader, "before phi_undef interp");
-   CHECK(agx_nir_lower_interpolation(b.shader, true, true));
+   CHECK(agx_nir_lower_interpolation(b.shader, true));
    nir_validate_shader(b.shader, "after phi_undef interp");
    assert_all_interp_loads_have_direct_bary(b.shader, true);
    if (at_offset)
@@ -477,8 +477,7 @@ test_lower_interpolation_end_to_end_compile(enum agx_chip chip)
       .io_semantics = var0_sem());
    nir_export_agx(&b, v, .base = 0);
 
-   CHECK(agx_nir_lower_interpolation(b.shader, agx_chip_agx3_path(chip),
-                                     agx_chip_clipped_barycentrics(chip)));
+   CHECK(agx_nir_lower_interpolation(b.shader, agx_chip_agx3_path(chip)));
    nir_validate_shader(b.shader, "before agx_compile_shader_nir");
 
    struct agx_shader_key key = {
@@ -576,7 +575,7 @@ test_lower_interpolation_loop_same_block_def_after_load(void)
    nir_export_agx(&b, next_acc, .base = 0);
 
    nir_validate_shader(b.shader, "before loop_same_block_def_after_load");
-   CHECK(agx_nir_lower_interpolation(b.shader, true, true));
+   CHECK(agx_nir_lower_interpolation(b.shader, true));
    nir_validate_shader(b.shader, "after loop_same_block_def_after_load");
    CHECK(block_has_vec2_phi_with_src(header, off));
    assert_all_interp_loads_have_direct_bary(b.shader, true);
@@ -648,7 +647,7 @@ test_lower_interpolation_loop_carried_offset_in_body(void)
    nir_export_agx(&b, next_acc, .base = 0);
 
    nir_validate_shader(b.shader, "before loop_carried_offset_in_body");
-   CHECK(agx_nir_lower_interpolation(b.shader, true, true));
+   CHECK(agx_nir_lower_interpolation(b.shader, true));
    nir_validate_shader(b.shader, "after loop_carried_offset_in_body");
    assert_all_interp_loads_have_direct_bary(b.shader, true);
    CHECK(block_has_vec2_phi_with_src(header, off));
@@ -719,8 +718,7 @@ test_lower_interpolation_loop_cyclic_at_offset_phi(enum agx_chip chip)
    nir_export_agx(&b, next_acc, .base = 0);
 
    nir_validate_shader(b.shader, "before loop_cyclic_at_offset_phi");
-   CHECK(agx_nir_lower_interpolation(b.shader, agx_chip_agx3_path(chip),
-                                     agx_chip_clipped_barycentrics(chip)));
+   CHECK(agx_nir_lower_interpolation(b.shader, agx_chip_agx3_path(chip)));
    nir_validate_shader(b.shader, "after loop_cyclic_at_offset_phi");
    assert_all_interp_loads_have_direct_bary(b.shader, true);
    CHECK(count_intrinsics(b.shader, nir_intrinsic_load_coefficients_agx) > 0);

@@ -865,8 +865,7 @@ hk_cdm_alias_scope(const struct hk_device *dev)
 /* Whether the CDM strong flush has a memory-scoped form, which memory
  * reached through a second address needs (hk_cdm_alias_scope()). Keyed on
  * AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY (G17P and M5, 0x6000157c) and on G16G
- * the grounded AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY record (0x600215fe).
- * G17A's caches are not known (hk_cdm_caches_pending()). */
+ * the grounded AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY record (0x600215fe). */
 static inline bool
 hk_cdm_memory_scope_form(const struct hk_device *dev)
 {
@@ -937,16 +936,6 @@ hk_cdm_visible_completion(const struct hk_device *dev)
            agx_chip_is_agx3d(dev->dev.chip)) &&
           (dev->dev.params.features &
            DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
-}
-
-/* Whether it is still unknown if the GPU's caches are tagged by virtual
- * address, as on G16G, G17P and M5, so that a plain strong flush may not make
- * memory visible through a second address. G17A sits between those two and
- * its caches have not been checked: it is pending until they are. */
-static inline bool
-hk_cdm_caches_pending(const struct hk_device *dev)
-{
-   return agx_chip_cdm_caches_pending(dev->dev.chip);
 }
 
 /* Writes the patch sites of every executable command buffer that has

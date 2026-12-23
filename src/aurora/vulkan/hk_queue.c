@@ -1399,7 +1399,7 @@ static inline unsigned
 max_commands_per_submit(struct hk_device *dev)
 {
    unsigned limit = hk_drm_submit_command_limit(
-      agx_chip_supports_submit_batching(dev->dev.chip) && !HK_PERF(dev, NOBATCH),
+      !HK_PERF(dev, NOBATCH),
       dev->dev.params.max_commands_per_submission);
    return dev->submit_batch_size ? MIN2(limit, dev->submit_batch_size) : limit;
 }
@@ -9228,9 +9228,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
  *   through a second address needs (hk_cdm_alias_scope()); while such
  *   memory may exist, it keeps or gets the scope. The packet's end gets the
  *   whole flush, upgraded in place where the last member's lacked the scope.
- * - HAL200 streams whose caches are qualified (!hk_cdm_caches_pending(),
- *   G16 and G17P) end with their last launch's ordering barrier or a strong
- *   flush, and the end of the command publishes their writes. At a boundary
+ * - HAL200 streams (G16 and G17P) end with their last launch's ordering
+ *   barrier or a strong flush, and the end of the command publishes their
+ *   writes. At a boundary
  *   the record becomes the strong flush, adding memory scope on G17P while
  *   aliased mappings exist (hk_cdm_alias_scope()). The last member's tail
  *   stays as recorded unless alias scope became active after recording on a
