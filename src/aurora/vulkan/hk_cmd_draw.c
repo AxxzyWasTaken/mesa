@@ -9429,7 +9429,6 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       (clear_spills ||
        (agx_chip_uncovered_tile_ms_defect(dev->dev.chip) &&
         wide_ms_cleared_B > AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE));
-   bool clear_draw_skips_zs = false;
    if (clear_spills && !incomplete_render_area && !clear_wide_multisample) {
       unsigned selected = 0;
       for (unsigned i = 0; i < clear_count; ++i) {
@@ -9441,10 +9440,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    } else if (clear_wide_multisample && !incomplete_render_area &&
               clear_count > color_clear_count) {
       /* The uncovered-tile MSAA defect affects only colour tilebuffer bytes
-       * beyond byte 8; hardware ZLS clears depth/stencil on empty tiles
-       * without needing the clear draw to write Z/S. */
+       * beyond byte 8. Hardware ZLS clears and stores depth/stencil in every
+       * tile the clear draw touches, so the draw doesn't have to write them. */
       clear_count = color_clear_count;
-      clear_draw_skips_zs = true;
    }
    /* Only the pass's last end-of-tile program resolves in the tile. If the
     * tiler heap runs out during the pass, the hardware stores the samples of
@@ -9476,16 +9474,17 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        * nothing to clear: processing it only loads and stores it back
        * unchanged (and an incomplete render area always loads). On M5 that
        * was a whole-framebuffer load/store round trip, ~50 us for a 1x
-       * RGBA8 3024x1964 target, for a clear of a small HUD rectangle. Only
-       * a resolve in the tile (see above), or Z/S clears left to ZLS when the
-       * clear draw is colour-only, still write from empty tiles. */
+       * RGBA8 3024x1964 target, for a clear of a small HUD rectangle. That
+       * includes Z/S clears left to ZLS, also if the draw only writes colours.
+       * After a partial render it would even reload and store wide samples in
+       * tiles nothing covers any more, where they may lose their upper bytes.
+       * Only a resolve in the tile (see above) still writes from empty tiles.
+       */
       if (agx_chip_agx3_path(dev->dev.chip)) {
          render->empty_tiles_other = tile_resolve;
-         render->empty_tiles_z = clear_draw_skips_zs && resolved_clear_z;
-         render->empty_tiles_s = clear_draw_skips_zs && resolved_clear_s;
-         cs->cr.process_empty_tiles =
-            render->empty_tiles_other || render->empty_tiles_z ||
-            render->empty_tiles_s;
+         render->empty_tiles_z = false;
+         render->empty_tiles_s = false;
+         cs->cr.process_empty_tiles = tile_resolve;
       }
 
       cmd->in_begin_rendering_clear = true;

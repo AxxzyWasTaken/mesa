@@ -18,10 +18,13 @@
  * Begin passes through the API and look at their control stream. Where the
  * driver resolves in the tile it has to process empty tiles, whatever the load
  * op is and also where it clears with a draw. Other passes must still skip
- * them. What the tile doesn't resolve has to be resolved by streams that the
- * end of the pass adds, once, also if the pass was suspended or its stream is
- * closed already. If the pass began in an earlier command buffer, those streams
- * have to wait for it: nothing else does if nothing is drawn after it resumes.
+ * them, unless the background program or the depth hardware clears there. If
+ * the pass clears with a draw, that already covers every tile.
+ *
+ * What the tile doesn't resolve has to be resolved by streams that the end of
+ * the pass adds, once, also if the pass was suspended or its stream is closed
+ * already. If the pass began in an earlier command buffer, those streams have
+ * to wait for it: nothing else does if nothing is drawn after it resumes.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -152,8 +155,8 @@ static const struct test {
    enum how how;
    unsigned layers; /* 0 for one */
    uint32_t view_mask;
-   VkImageAspectFlags zs; /* resolved as well */
-   VkResolveModeFlagBits zs_mode;
+   VkImageAspectFlags zs;         /* resolved as well */
+   VkResolveModeFlagBits zs_mode; /* or, if none, cleared and stored */
    bool keep_last; /* The last colour is loaded and stored, not resolved. */
    bool drawn;     /* Pretend that a draw wrote the first colour. */
    enum before before;
@@ -177,6 +180,25 @@ static const struct test {
    {"narrow, any, store", NARROW, 1, ANY, STORE, false, WHOLE},
    {"narrow, load, store", NARROW, 1, LOAD, STORE, false, WHOLE},
    {"wide, any, store", WIDE, 2, ANY, STORE, false, WHOLE},
+   /* Neither do these, but they clear. Where a draw clears the colours, every
+    * tile has geometry, and the depth hardware clears there too. */
+   {"narrow, clear, store", NARROW, 1, CLEAR, STORE, false, WHOLE},
+   {"narrow, clear, store, part", NARROW, 1, CLEAR, STORE, false, PART},
+   {"wide, clear, store", WIDE, 2, CLEAR, STORE, false, WHOLE},
+   {"wide, clear, store, part", WIDE, 2, CLEAR, STORE, false, PART},
+   {"narrow and depth, clear", NARROW, 1, CLEAR, STORE, false, WHOLE, .zs = Z},
+   {"wide and depth, clear", WIDE, 2, CLEAR, STORE, false, WHOLE, .zs = Z},
+   {"wide and stencil, clear", WIDE, 2, CLEAR, STORE, false, WHOLE, .zs = S},
+   {"wide and both, clear", WIDE, 2, CLEAR, STORE, false, WHOLE, .zs = ZS},
+   {"wide and depth, clear, part", WIDE, 2, CLEAR, STORE, false, PART, .zs = Z},
+   {"wide, clear, resolve; depth, clear", WIDE, 2, CLEAR, DROP, true, WHOLE,
+    .zs = Z},
+   /* Only depth is cleared: nothing else covers the tiles. */
+   {"wide, any; depth, clear", WIDE, 2, ANY, STORE, false, WHOLE, .zs = Z},
+   {"wide, any; depth, clear, part", WIDE, 2, ANY, STORE, false, PART,
+    .zs = Z},
+   {"only depth, clear", NARROW, 0, ANY, DROP, false, WHOLE, .zs = Z},
+   {"only depth, clear, part", NARROW, 0, ANY, DROP, false, PART, .zs = Z},
    /* Who resolves, however the pass ends. */
    {"closed, part", NARROW, 1, ANY, DROP, true, PART, CLOSED},
    {"closed, wide, part", WIDE, 2, ANY, DROP, true, PART, CLOSED},
@@ -334,10 +356,11 @@ check_pass(VkCommandPool pool, const struct test *t,
          .imageView = zs[0].view,
          .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
          .resolveMode = t->zs_mode,
-         .resolveImageView = zs[1].view,
+         .resolveImageView = t->zs_mode ? zs[1].view : VK_NULL_HANDLE,
          .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
-         .loadOp = ANY,
-         .storeOp = DROP,
+         .loadOp = t->zs_mode ? ANY : CLEAR,
+         .storeOp = t->zs_mode ? DROP : STORE,
+         .clearValue.depthStencil = {0.5f, 7},
       };
    }
 
@@ -399,9 +422,14 @@ check_pass(VkCommandPool pool, const struct test *t,
    const bool empty_at_end = processes_empty_tiles(cmd, open);
 
    /* AGX2 asks for empty tiles in a pass that clears, also where a smaller
-    * render area makes it clear with a draw. */
-   const bool want = in_tile ||
-      (t->load == CLEAR && (t->area == WHOLE || !agx_chip_agx3_path(chip)));
+    * render area makes it clear with a draw. The others don't then, nor where
+    * they clear wide colours with one. */
+   const bool clears = t->load == CLEAR || (t->zs && !t->zs_mode);
+   const bool clear_draw =
+      t->area != WHOLE || (t->format == WIDE && t->load == CLEAR &&
+                           agx_chip_uncovered_tile_ms_defect(chip));
+   const bool want =
+      in_tile || (clears && (!clear_draw || !agx_chip_agx3_path(chip)));
    const bool may = t->resolve && t->area == WHOLE && t->format != UINT &&
                     (!t->view_mask || t->view_mask == BITFIELD_MASK(layers)) &&
                     !info.flags;
@@ -409,17 +437,18 @@ check_pass(VkCommandPool pool, const struct test *t,
     * one image separately, and it replaces a pass that only clears with an
     * image clear. */
    const unsigned views = t->view_mask ? util_bitcount(t->view_mask) : 1;
-   const bool image_clear = t->load == CLEAR && t->area == WHOLE && !in_tile &&
-                            !agx_chip_agx3_path(chip);
-   const unsigned zs_later =
-      t->zs == ZS && agx_chip_is_agx2(chip) ? 2 : t->zs != 0;
+   const bool image_clear =
+      clears && t->area == WHOLE && !in_tile && !agx_chip_agx3_path(chip);
+   const unsigned zs_later = !t->zs_mode                             ? 0
+                             : t->zs == ZS && agx_chip_is_agx2(chip) ? 2
+                                                                     : 1;
    const unsigned later = (t->resolve && !in_tile ? resolved * views : 0) +
                           zs_later + image_clear;
    const bool waits = !first || waiting == resolves;
    const bool ok = (may || !in_tile) && once && resolves == later && waits &&
                    (empty == want || info.flags) &&
                    (empty_at_end || !in_tile);
-   printf("%s %ux %-32s resolves %s, %u streams after it%s, empty tiles %s%s\n",
+   printf("%s %ux %-34s resolves %s, %u streams after it%s, empty tiles %s%s\n",
           agx_chip_name(chip), samples, t->name,
           in_tile ? "in the tile" : "not in the tile", resolves,
           waits ? "" : " that don't wait", empty ? "processed" : "skipped",
