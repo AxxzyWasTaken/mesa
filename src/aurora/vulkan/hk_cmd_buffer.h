@@ -1485,6 +1485,12 @@ struct hk_rendering_state {
    bool color_read;
    bool color_tib_touched;
 
+   /* Aspects of attachments that the background program or the depth hardware
+    * clears, but that the end of the pass doesn't store. Tiles without geometry
+    * miss that clear, which only matters if the pass is split: see
+    * hk_split_pass_keeps_clears(). */
+   uint8_t unstored_clears;
+
    /* G17P: the pass's first draw was seen, and the colour/depth attachments it
     * overwrote at every sample before anything could read them. See
     * hk_g17p_note_first_draw(). */

@@ -13526,8 +13526,11 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
     * it has clears or resolves to execute (process_empty_tiles); otherwise
     * remove the genuinely empty stream and transfer its incoming dependencies
     * onto post_gfx so we neither submit an empty VDM nor defer clears past
-    * post_gfx. */
+    * post_gfx. If the pass goes on in another stream, that one also loads the
+    * clears that the pass doesn't store. */
    if (cmd->sync.in_pass_marker_cs) {
+      if (!cs->g17p_pass_ends && render->unstored_clears)
+         cs->cr.process_empty_tiles = true;
       if (cs->cr.process_empty_tiles) {
          if (native_eot)
             hk_init_empty_vdm_render_state(cs);
