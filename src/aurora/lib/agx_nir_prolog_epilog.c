@@ -1439,10 +1439,15 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     * particularly alpha-to-coverage.
     */
    if (key->link.write_z || key->link.write_s) {
-      nir_def *zs_samples =
-         write_samples && !single_sample_coverage_applied
-            ? nir_iand(b, write_samples, nir_load_active_samples_agx(b))
-            : nir_imm_intN_t(b, 0xFF, 16);
+      nir_def *zs_samples = nir_imm_intN_t(b, 0xFF, 16);
+      if (write_samples && !single_sample_coverage_applied) {
+         /* M5's depth words read the live coverage themselves. Reading it here
+          * as well would tie the write to the sample loop, and split it. */
+         zs_samples = key->m5_coverage
+                         ? write_samples
+                         : nir_iand(b, write_samples,
+                                    nir_load_active_samples_agx(b));
+      }
       if (zs_alpha_coverage)
          zs_samples = nir_iand(b, zs_samples, zs_alpha_coverage);
       nir_def *depth =
