@@ -40,9 +40,12 @@ on:
 permissions:
   contents: read
 
+# Only a finished push to aurora-wip saves the compiler cache that every other run
+# starts from. Merges come faster than a build takes, so let a running one finish;
+# GitHub keeps only the newest push waiting behind it.
 concurrency:
-  group: asahi-${{ github.ref }}
-  cancel-in-progress: true
+  group: asahi-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   build-test:
@@ -183,3 +186,30 @@ jobs:
           name: asahi-meson-logs
           path: build/meson-logs/
           retention-days: 5
+
+  # A build restores the newest cache with its prefix, so the older ones are never
+  # used again. They fill the repository's 10 GB and push out caches that are.
+  # Keep two of each: a running job may still be downloading the previous one.
+  trim-cache:
+    needs: build-test
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # A leftover cache is no reason to fail a tested build.
+    continue-on-error: true
+    # This job can delete caches, so it runs no code from the repository.
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for prefix in ccache-mesa-fedora44-ARM64- ccache-overlay-fc44-ARM64- ccache-overlay-fc45-ARM64-; do
+            gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f key="$prefix" -f ref=refs/heads/aurora-wip \
+              -f sort=created_at -f direction=desc -f per_page=100 --jq '.actions_caches[2:][].id' |
+              while read -r id; do
+                # Another run may have deleted it already.
+                gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || echo "cache $id is gone"
+              done
+          done

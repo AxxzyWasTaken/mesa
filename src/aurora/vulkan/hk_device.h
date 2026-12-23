@@ -152,6 +152,18 @@ struct hk_compute_kick;
 /* Largest slot: poly_heap::size is a 32-bit byte count. */
 #define HK_GEOMETRY_HEAP_MAX_SIZE_B (2048ull * 1024 * 1024)
 
+/* The last submission that used a geometry heap slot, on a device where
+ * several backing queues can (hk_heap_slots_wait()). */
+struct hk_heap_slot_user {
+   simple_mtx_t lock;
+   /* NULL until the slot is first used. */
+   struct hk_queue *queue;
+   /* The submission's point on the queue's timeline. */
+   uint64_t point;
+   /* The point may wait for the host or for external work. */
+   bool external;
+};
+
 struct hk_device {
    struct vk_device vk;
    struct agx_device dev;
@@ -743,7 +755,8 @@ struct hk_device {
     * per-pass capacity is never reduced while distinct slots execute without
     * global serialization. On a single backing graphics queue, slots are
     * leased to command buffers and idle slots other than 0 can be trimmed.
-    * Multiple backing graphics queues retain the round-robin ring.
+    * Multiple backing graphics queues retain the round-robin ring, and
+    * heap_slot_users orders their submissions that share a slot.
     */
    bool heap_slot_reuse_enabled;
    /* Allocation, cursor updates, and lease bookkeeping use heap_lock. */
@@ -774,6 +787,7 @@ struct hk_device {
     * when its last lease ends. Under heap_lock. */
    uint32_t heap_slot_stale_submits[HK_HEAP_SLOTS];
    simple_mtx_t heap_lock;
+   struct hk_heap_slot_user heap_slot_users[HK_HEAP_SLOTS];
 
    struct {
       struct agx_scratch vs, fs, cs;
@@ -859,9 +873,12 @@ hk_va_tagged_caches(enum agx_chip chip)
  * active. G17P streams end without it: the end of a G17P command already
  * publishes its writes to every address.
  *
- * Not covered: graphics-only sources writing through a sparse image read via
- * a plain alias receive only the ordinary post-graphics strong flush
- * (untested).
+ * That covers what compute and transfer work wrote. What the shaders of a
+ * render stored gets a flush of its own (hk_flush_render_stores()) on chips
+ * where one reaches it (agx_chip_cdm_flush_reaches_render_stores()): not on
+ * G17P and M5. Not covered on any chip: stores of a render recorded before the
+ * second address existed, which leave no patch site, and a use through the
+ * other address within the same render pass instance.
  */
 static inline bool
 hk_cdm_alias_scope(const struct hk_device *dev)

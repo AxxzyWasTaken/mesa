@@ -704,7 +704,7 @@ static int noop_get_sparse_texture_virtual_page_size(struct pipe_screen *screen,
    struct noop_pipe_screen *noop_screen = (struct noop_pipe_screen*)screen;
    struct pipe_screen *oscreen = noop_screen->oscreen;
 
-   return oscreen->get_sparse_texture_virtual_page_size(screen, target, multi_sample,
+   return oscreen->get_sparse_texture_virtual_page_size(oscreen, target, multi_sample,
                                                         format, offset, size, x, y, z);
 }
 
@@ -779,6 +779,12 @@ struct pipe_screen *noop_screen_create(struct pipe_screen *oscreen)
    noop_screen->oscreen = oscreen;
    screen = &noop_screen->pscreen;
 
+   /* Callers check optional callbacks for NULL, so only wrap the ones that the
+    * driver implements.
+    */
+#define SCR_INIT(_member) \
+   screen->_member = oscreen->_member ? noop_##_member : NULL
+
    screen->destroy = noop_destroy_screen;
    screen->get_name = noop_get_name;
    screen->get_vendor = noop_get_vendor;
@@ -788,38 +794,37 @@ struct pipe_screen *noop_screen_create(struct pipe_screen *oscreen)
    screen->resource_create = noop_resource_create;
    screen->resource_from_handle = noop_resource_from_handle;
    screen->resource_get_handle = noop_resource_get_handle;
-   if (oscreen->resource_get_param)
-      screen->resource_get_param = noop_resource_get_param;
+   SCR_INIT(resource_get_param);
    screen->resource_destroy = noop_resource_destroy;
    screen->flush_frontbuffer = noop_flush_frontbuffer;
    screen->get_timestamp = noop_get_timestamp;
    screen->fence_reference = noop_fence_reference;
    screen->fence_finish = noop_fence_finish;
-   screen->query_memory_info = noop_query_memory_info;
-   screen->get_disk_shader_cache = noop_get_disk_shader_cache;
-   screen->finalize_nir = noop_finalize_nir;
+   SCR_INIT(query_memory_info);
+   SCR_INIT(get_disk_shader_cache);
+   SCR_INIT(finalize_nir);
    if (screen->create_fence_win32)
       screen->create_fence_win32 = noop_create_fence_win32;
    screen->check_resource_capability = noop_check_resource_capability;
    screen->set_max_shader_compiler_threads = noop_set_max_shader_compiler_threads;
    screen->is_parallel_shader_compilation_finished = noop_is_parallel_shader_compilation_finished;
-   screen->is_dmabuf_modifier_supported = noop_is_dmabuf_modifier_supported;
-   screen->get_dmabuf_modifier_planes = noop_get_dmabuf_modifier_planes;
-   screen->get_driver_uuid = noop_get_driver_uuid;
-   screen->get_device_uuid = noop_get_device_uuid;
-   screen->get_device_luid = noop_get_device_luid;
-   screen->get_device_node_mask = noop_get_device_node_mask;
-   screen->query_dmabuf_modifiers = noop_query_dmabuf_modifiers;
-   screen->resource_create_with_modifiers = noop_resource_create_with_modifiers;
+   SCR_INIT(is_dmabuf_modifier_supported);
+   SCR_INIT(get_dmabuf_modifier_planes);
+   SCR_INIT(get_driver_uuid);
+   SCR_INIT(get_device_uuid);
+   SCR_INIT(get_device_luid);
+   SCR_INIT(get_device_node_mask);
+   SCR_INIT(query_dmabuf_modifiers);
+   SCR_INIT(resource_create_with_modifiers);
    screen->create_vertex_state = noop_create_vertex_state;
    screen->vertex_state_destroy = noop_vertex_state_destroy;
-   if (oscreen->get_sparse_texture_virtual_page_size)
-      screen->get_sparse_texture_virtual_page_size = noop_get_sparse_texture_virtual_page_size;
+   SCR_INIT(get_sparse_texture_virtual_page_size);
    screen->query_compression_rates = noop_query_compression_rates;
    screen->query_compression_modifiers = noop_query_compression_modifiers;
    screen->get_driver_pipe_screen = noop_get_driver_pipe_screen;
-   if (oscreen->semaphore_create)
-      screen->semaphore_create = noop_semaphore_create;
+   SCR_INIT(semaphore_create);
+
+#undef SCR_INIT
 
    /* copy all caps */
    *(struct pipe_caps *)&screen->caps = oscreen->caps;

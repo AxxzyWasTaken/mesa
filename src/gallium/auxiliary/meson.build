@@ -525,14 +525,32 @@ if with_tests
   test('gallium-aux',
     executable(
       'gallium-aux',
-      'util/u_surface_test.cpp',
+      ['driver_noop/noop_screen_test.cpp', 'util/u_surface_test.cpp'],
       include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux],
       link_with: libgallium,
       dependencies : [idep_gtest, idep_mesautil],
     ),
-    suite: 'gallium',
+    suite: ['gallium'] + (with_gallium_aurora ? ['asahi'] : []),
     protocol : 'gtest',
   )
+
+  if draw_with_llvm and host_machine.system() != 'windows'
+    lp_bld_nir_soa_test = executable(
+      'lp_bld_nir_soa_test',
+      'gallivm/lp_bld_nir_soa_test.c',
+      include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux],
+      link_with : libgallium,
+      dependencies : [dep_llvm, idep_nir, idep_mesautil],
+    )
+    foreach width : ['128', '256', '512']
+      test(
+        'lp_bld_nir_soa_' + width,
+        lp_bld_nir_soa_test,
+        env : ['LP_NATIVE_VECTOR_WIDTH=' + width],
+        suite : 'gallivm',
+      )
+    endforeach
+  endif
 endif
 
 _libgalliumvl_stub = static_library(

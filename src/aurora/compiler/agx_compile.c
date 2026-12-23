@@ -23,6 +23,7 @@
 #include "util/half_float.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/mesa-blake3.h"
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "agx_builder.h"
@@ -217,6 +218,13 @@ bitset_for_interp(struct coefficient_info *info, enum glsl_interp_mode mode)
    /* clang-format on */
 }
 
+/* gl_ClipDistance and gl_CullDistance are arrays of scalars packed in slots. */
+static bool
+is_distance_slot(unsigned slot)
+{
+   return slot >= VARYING_SLOT_CLIP_DIST0 && slot <= VARYING_SLOT_CULL_DIST1;
+}
+
 static bool
 gather_cf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -275,9 +283,7 @@ gather_cf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       BITSET_SET_COUNT(set, start_comp, nr);
    } else {
       unsigned start_comp = (sem.location * 4) + nir_intrinsic_component(intr);
-      bool compact = sem.location == VARYING_SLOT_CLIP_DIST0 ||
-                     sem.location == VARYING_SLOT_CLIP_DIST1;
-      unsigned stride = compact ? 1 : 4;
+      unsigned stride = is_distance_slot(sem.location) ? 1 : 4;
 
       /* For now we have to assign CF for the whole vec4 to make indirect
        * indexiing work. This could be optimized later.
@@ -367,43 +373,57 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
        *    and interpolation qualification.
        *
        * SPIR-V should obey this as well although the spec text is muddier.
+       *
+       * The distances are no user varyings, and gl_ClipDistance and
+       * gl_CullDistance can share a slot with a qualifier each. A binding has
+       * one, so give each qualifier in the slot its own.
        */
-      assert((smooth + (flat || any_explicit) + noperspective) == 1 &&
+      assert(((smooth + (flat || any_explicit) + noperspective) == 1 ||
+              is_distance_slot(i)) &&
              "slots must have consistent interpolation");
 
-      if (!(smooth || flat || noperspective))
-         continue;
-
-      BITSET_WORD *set = smooth ? info.smooth
-                         : flat ? info.flat
-                                : info.noperspective;
-
-      /* Find the start offset */
-      unsigned offset = 0;
-      for (offset = 0; offset < 4 && !BITSET_TEST(set, (i * 4) + offset);
-           ++offset)
-         ;
-
-      /* Find the end offset. TODO: Do we ever need to split into two bindings
-       * to handle e.g. x_zw read masks?
-       */
-      unsigned count = 0;
-      for (unsigned c = offset; c < 4; ++c) {
-         if (BITSET_TEST(set, (i * 4) + c))
-            count = c - offset + 1;
-      }
-      assert(count >= 1 && (count + offset) <= 4);
-
-      var->bindings[var->nr_bindings++] = (struct agx_cf_binding){
-         .cf_base = var->nr_cf,
-         .slot = i,
-         .offset = offset,
-         .count = count,
-         .smooth = !flat,
-         .perspective = smooth,
+      const struct {
+         const BITSET_WORD *set;
+         bool used, smooth, perspective;
+      } modes[] = {
+         {info.smooth, smooth, true, true},
+         {info.flat, flat, false, false},
+         {info.noperspective, noperspective, true, false},
       };
 
-      var->nr_cf += count;
+      for (unsigned m = 0; m < ARRAY_SIZE(modes); ++m) {
+         if (!modes[m].used)
+            continue;
+
+         const BITSET_WORD *set = modes[m].set;
+
+         /* Find the start offset */
+         unsigned offset = 0;
+         for (offset = 0; offset < 4 && !BITSET_TEST(set, (i * 4) + offset);
+              ++offset)
+            ;
+
+         /* Find the end offset. TODO: Do we ever need to split into two
+          * bindings to handle e.g. x_zw read masks?
+          */
+         unsigned count = 0;
+         for (unsigned c = offset; c < 4; ++c) {
+            if (BITSET_TEST(set, (i * 4) + c))
+               count = c - offset + 1;
+         }
+         assert(count >= 1 && (count + offset) <= 4);
+
+         var->bindings[var->nr_bindings++] = (struct agx_cf_binding){
+            .cf_base = var->nr_cf,
+            .slot = i,
+            .offset = offset,
+            .count = count,
+            .smooth = modes[m].smooth,
+            .perspective = modes[m].perspective,
+         };
+
+         var->nr_cf += count;
+      }
    }
 
    for (unsigned v = 0; v < 3; ++v) {
@@ -442,8 +462,10 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
 
 static agx_index
 agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
-              bool explicit_vertex, unsigned vertex)
+              enum glsl_interp_mode mode, bool explicit_vertex, unsigned vertex)
 {
+   const bool smooth = mode != INTERP_MODE_FLAT;
+   const bool perspective = smooth && mode != INTERP_MODE_NOPERSPECTIVE;
    struct agx_varyings_fs *varyings = &ctx->out->varyings.fs;
 
    /* We already have an appropriate binding, find it */
@@ -451,8 +473,10 @@ agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
       if (varyings->bindings[b].slot == slot &&
           (bool)varyings->bindings[b].explicit_vertex == explicit_vertex &&
           (!explicit_vertex || varyings->bindings[b].vertex == vertex) &&
-          (slot != VARYING_SLOT_POS ||
-           offset == varyings->bindings[b].offset)) {
+          (slot == VARYING_SLOT_POS
+              ? offset == varyings->bindings[b].offset
+              : (varyings->bindings[b].smooth == smooth &&
+                 varyings->bindings[b].perspective == perspective))) {
 
          signed cf_offset = offset - varyings->bindings[b].offset;
          assert(cf_offset >= 0 && cf_offset < varyings->bindings[b].count);
@@ -467,7 +491,8 @@ agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
 static agx_index
 agx_get_cf(agx_context *ctx, gl_varying_slot slot, unsigned offset)
 {
-   return agx_get_cf_ex(ctx, slot, offset, false, 0);
+   assert(slot == VARYING_SLOT_POS && "the others depend on the qualifier");
+   return agx_get_cf_ex(ctx, slot, offset, INTERP_MODE_NOPERSPECTIVE, false, 0);
 }
 
 /* Builds a 64-bit hash table key for an index */
@@ -737,8 +762,7 @@ cf_for_intrinsic(agx_builder *b, nir_intrinsic_instr *intr)
 {
    /* Determine the base location, taking into account a constant offset */
    unsigned location = nir_intrinsic_io_semantics(intr).location;
-   bool compact = location == VARYING_SLOT_CLIP_DIST0 ||
-                  location == VARYING_SLOT_CLIP_DIST1;
+   bool compact = is_distance_slot(location);
 
    nir_src *offset = nir_get_io_offset_src(intr);
    if (nir_src_is_const(*offset)) {
@@ -760,8 +784,14 @@ cf_for_intrinsic(agx_builder *b, nir_intrinsic_instr *intr)
       }
    }
 
-   agx_index I = agx_get_cf_ex(b->shader, location, nir_intrinsic_component(intr),
-                               explicit_vertex, vertex);
+   nir_intrinsic_instr *bary =
+      intr->intrinsic == nir_intrinsic_load_interpolated_input
+         ? nir_src_as_intrinsic(intr->src[0])
+         : intr;
+
+   agx_index I =
+      agx_get_cf_ex(b->shader, location, nir_intrinsic_component(intr),
+                    nir_intrinsic_interp_mode(bary), explicit_vertex, vertex);
 
    /* If we have a non-constant offset, we add it to the CF. Offsets are in
     * vec4 slots (unless we're compact) but the CF is in components, so we need
@@ -10418,8 +10448,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * requires an addend. Keep a pure half multiply in the witnessed
        * register domain instead of passing an unencodable immediate to the
        * packer. The low-half product has the same modulo-2^16 value. */
-      if ((agx_isa_is_agx3(ctx->key->dev.encoding) ||
-           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3D) &&
+      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_IMAD && I->nr_dests == 1 && I->nr_srcs == 3 &&
           I->dest[0].size == AGX_SIZE_16 && I->shift == 0 && !I->saturate &&
           agx_channels(I->dest[0]) == 1 &&
@@ -20645,7 +20674,11 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
             depth_ops = 2;
             break;
          case AGX_OPCODE_SIGNAL_PIX:
-            if (depth_ops != 2 || I->writeout != 1)
+            /* A tail may open with the release of the covered-sample loop
+             * ahead of it (agx_reconverged_mrt_tail). */
+            if (I->writeout != 1 ||
+                !(depth_ops == 2 ||
+                  (tail && depth_ops == 0 && !colour_started)))
                return false;
             depth_ops = 3;
             break;
@@ -20691,6 +20724,11 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
             stores[store_count++] = I;
             break;
          case AGX_OPCODE_LD_TILE:
+            /* The loads move to the first wait below. One ahead of it reads
+             * under a class that the main part still holds, which a depth
+             * write of this part would then follow. */
+            if (!first_wait)
+               return false;
             if (load_count >= ARRAY_SIZE(loads) || I->nr_dests != 1 ||
                 I->nr_srcs != 2 || I->explicit_coords ||
                 !(multisample_stores
@@ -20766,17 +20804,17 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
     * Each class's read acquisition remains held through its final store.
     * Native596 R32Uint/RGBA8 witnesses also finish a leading class-1 depth
     * transaction before the first store-only colour transaction. The scan
-    * above requires its wait/export/signal to finish before colour starts.
-    * Keep depth plus framebuffer fetch separate: native loads can precede
-    * depth, which needs a different ordering proof. Sample masks and
-    * backgrounds likewise remain separate protocols. */
+    * above requires its wait/export/signal to finish before colour starts,
+    * so the loads of blended targets follow it as their stores do. It
+    * refuses a load ahead of depth, which native programs may have and which
+    * needs a different ordering proof. Sample masks and backgrounds likewise
+    * remain separate protocols. */
    /* Backgrounds use the separately validated transaction-free protocol;
     * this optional fragment ordering pass must not transform them. */
    if (g18 && ctx->key->fs.ignore_tib_dependencies)
       return false;
-   if (g18 && (!store_count || store_count > AGX_MAX_RTS ||
-                sample_masks || (depth_ops && load_count)))
-       AGX3_ORDER_REFUSE();
+   if (g18 && (!store_count || store_count > AGX_MAX_RTS || sample_masks))
+      AGX3_ORDER_REFUSE();
 
    /* Native raw32 BG clear/reload keeps ascending stores and has no
     * ordinary colour transactions, including two/three RGBA32 targets. Other
@@ -20800,9 +20838,6 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
       if (ctx->key->g17p_mrt_bg || store_count >= 4 || rgba32 || rgba8)
          return false;
    }
-
-   if (load_count && !first_wait)
-      return false;
 
    /* Constant sample masks can remove any subset of the unrolled samples.
     * Count the complete surviving target sets, not the framebuffer samples.
@@ -28797,17 +28832,53 @@ agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
               current->innermost_loop_ra_spill_ops);
 }
 
+/* The budget to try after `budget`, which the kernel kept or not, or 0 when the
+ * steps end. Start from the budget the kernel has, as kept. */
+unsigned
+agx_m5_rt_next_step_up_budget(unsigned budget, bool kept)
+{
+   static const unsigned step_up[] = AGX_M5_RT_STEP_UP_BUDGETS;
+
+   if (budget == AGX_M5_RT_STEP_UP_MID_BUDGET)
+      return 0;
+   if (!kept)
+      return budget == AGX_M5_RT_STEP_UP_MISS_BUDGET
+                ? AGX_M5_RT_STEP_UP_MID_BUDGET
+                : 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(step_up); ++i) {
+      if (step_up[i] < budget)
+         return step_up[i];
+   }
+
+   return 0;
+}
+
+/* Whether AGX_M5_RT_STRAIGHT_SPILL_BUDGET admits at least a quarter more
+ * threads than the kernel has now, enough to pay for spills outside loops. A
+ * kernel that spills in loops even now is unlikely to be accepted. */
+bool
+agx_rt_straight_spill_needed(const struct agx_shader_info *current)
+{
+   const unsigned gprs = agx_info_gprs(current);
+   if (!gprs || current->loop_ra_spill_ops >= AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS)
+      return false;
+
+   const unsigned threads = agx_occupancy_for_register_count(gprs).max_threads;
+   return agx_occupancy_for_register_count(AGX_M5_RT_STRAIGHT_SPILL_BUDGET)
+             .max_threads >= threads + threads / 4u;
+}
+
 bool
 agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
-                                 const struct agx_shader_info *trial,
-                                 unsigned default_budget)
+                                 const struct agx_shader_info *trial)
 {
    if (!current || !trial)
       return false;
 
    const unsigned current_gprs = agx_info_gprs(current);
    const unsigned trial_gprs = agx_info_gprs(trial);
-   if (current_gprs <= default_budget || !trial_gprs)
+   if (!trial_gprs || !agx_rt_straight_spill_needed(current))
       return false;
 
    return agx_occupancy_for_register_count(trial_gprs).max_threads >
@@ -28824,14 +28895,6 @@ agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
              current->device_loads + current->device_loads / 16u &&
           trial->stats.native <=
              current->stats.native + current->stats.native / 16u;
-}
-
-bool
-agx_m5_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
-                                    const struct agx_shader_info *trial)
-{
-   return agx_rt_straight_spill_worthwhile(current, trial,
-                                           AGX_M5_RT_DEFAULT_REGISTER_BUDGET);
 }
 
 bool
@@ -29750,13 +29813,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       rt_budget, &selected_budget, &winner, &snap);
    if (compiled && retry_rt_budgets &&
        selected_budget == rt_default_budget) {
-      static const unsigned step_up[] = AGX_M5_RT_STEP_UP_BUDGETS;
-      for (unsigned i = 0; i < ARRAY_SIZE(step_up); ++i) {
-         if (step_up[i] >= selected_budget)
-            continue;
+      bool kept = true;
+      for (unsigned step = agx_m5_rt_next_step_up_budget(selected_budget, true);
+           step != 0; step = agx_m5_rt_next_step_up_budget(step, kept)) {
          if (agx_occupancy_for_register_count(out->nr_gprs).max_threads >=
-             agx_occupancy_for_register_count(step_up[i]).max_threads) {
-            selected_budget = step_up[i];
+             agx_occupancy_for_register_count(step).max_threads) {
+            if (kept)
+               selected_budget = step;
             continue;
          }
          struct util_dynarray trial = {0};
@@ -29775,10 +29838,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned trial_hoist_dist = 0;
          bool ok = agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
-            AGX_SAMPLED_CAP_DENSE, step_up[i], opt_select_shifted_half,
+            AGX_SAMPLED_CAP_DENSE, step, opt_select_shifted_half,
             &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window,
             0, 0, 0, 0, &trial_hoist_dist, NULL, &snap, NULL);
-         if (ok && agx_m5_rt_step_up_worthwhile(out, &info)) {
+         kept = ok && agx_m5_rt_step_up_worthwhile(out, &info);
+         if (kept) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
@@ -29787,24 +29851,21 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
             hoist_max_dist = trial_hoist_dist;
-            selected_budget = step_up[i];
+            selected_budget = step;
          } else {
             util_dynarray_fini(&trial);
             char *buf = agx_refusal_buffer(false);
             if (buf)
                memcpy(buf, refusal, strlen(refusal) + 1);
-            break;
          }
       }
    }
 
-   /* A kernel that climbed past the default budget may still do better with far
-    * more threads if its allocator spills stay out of loops. One that spills in
-    * loops even now is unlikely to, so skip its trial. */
+   /* A kernel that climbed past the default budget, or that stayed there
+    * because the next step spilled too much, may still do better with far more
+    * threads if its allocator spills stay out of loops. */
    if (compiled && retry_rt_budgets && (m5_main || agx3b_main) &&
-       selected_budget > rt_default_budget &&
-       out->nr_gprs > rt_default_budget &&
-       out->loop_ra_spill_ops < AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS) {
+       agx_rt_straight_spill_needed(out)) {
       struct util_dynarray trial = {0};
       bool ok = true;
       if (prefix) {
@@ -29826,7 +29887,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          opt_select_shifted_half, &shifted, 0, false,
          AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
          &trial_hoist_dist, NULL, &snap, NULL);
-      if (ok && agx_rt_straight_spill_worthwhile(out, &info, rt_default_budget)) {
+      if (ok && agx_rt_straight_spill_worthwhile(out, &info)) {
          util_dynarray_fini(binary);
          *binary = trial;
          *key = trial_key;
@@ -32327,6 +32388,59 @@ agx_nir_has_bounds_agx(const nir_shader *nir)
    return false;
 }
 
+/* Hash everything agx_compile_backend() compiles from, so that a caller about
+ * to compile a variant of a shader can tell whether it would get the same
+ * program again. NIR serializes neither SSA numbers nor divergence, and passes
+ * in the backend can read both, so add them. The preamble cap is left out:
+ * nothing after agx_optimize_nir() reads it. Returns false if out of memory. */
+static bool
+agx_hash_backend_input(nir_shader *nir, const struct agx_shader_key *key,
+                       const struct agx_shader_info *info,
+                       bool post_opt_progress, blake3_hash hash)
+{
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, false);
+
+   nir_foreach_function_impl(impl, nir) {
+      blob_write_uint32(&blob, impl->ssa_alloc);
+
+      nir_foreach_block(block, impl) {
+         blob_write_uint8(&blob, block->divergent);
+
+         nir_cf_node *parent = block->cf_node.parent;
+         if (parent->type == nir_cf_node_loop) {
+            const nir_loop *loop = nir_cf_node_as_loop(parent);
+            blob_write_uint8(&blob, loop->divergent_continue);
+            blob_write_uint8(&blob, loop->divergent_break);
+         }
+
+         nir_foreach_instr(instr, block) {
+            const nir_def *def = nir_instr_def(instr);
+            if (def) {
+               blob_write_uint32(&blob, def->index);
+               blob_write_uint8(&blob, def->divergent);
+               blob_write_uint8(&blob, def->loop_invariant);
+            }
+         }
+      }
+   }
+
+   struct agx_shader_key uncapped = *key;
+   uncapped.max_preamble_uniforms = 0;
+   blob_write_bytes(&blob, &uncapped, sizeof(uncapped));
+   blob_write_bytes(&blob, info, sizeof(*info));
+   blob_write_uint8(&blob, post_opt_progress);
+
+   const bool ok = !blob.out_of_memory;
+   if (ok)
+      _mesa_blake3_compute(blob.data, blob.size, hash);
+   blob_finish(&blob);
+   return ok;
+}
+
+/* If known_input is set and the backend would be handed that same input again,
+ * set *same_input and return false without compiling. */
 static bool
 agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
                             struct agx_shader_part *out,
@@ -32343,7 +32457,8 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
                             bool *shifted_index_fired,
                             const struct agx_pre_unroll_state *pre_unroll,
                             bool *cprog_rejected,
-                            bool allow_coarse_ubo)
+                            bool allow_coarse_ubo,
+                            const uint8_t *known_input, bool *same_input)
 {
    const bool pre_unroll_ok = pre_unroll && pre_unroll->valid;
    if (cprog_rejected)
@@ -32552,13 +32667,28 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
 
    nir->options = original_options;
 
+   /* The comparison against the unsplit baseline compiles more than this input,
+    * so equal inputs say nothing about its result. */
+   const bool compare_coarse = pre_coarse_clone && coarse_main_instrs > 1024u;
+   blake3_hash input;
+   const bool have_input =
+      !compare_coarse && (known_input || pre_preamble_480_clone) &&
+      agx_hash_backend_input(nir, key, info, post_opt_progress, input);
+   if (have_input && known_input &&
+       !memcmp(input, known_input, sizeof(input))) {
+      *same_input = true;
+      ralloc_free(pre_preamble_480_clone);
+      ralloc_free(pre_coarse_clone);
+      return false;
+   }
+
    bool ok = agx_compile_backend(nir, key, out, post_opt_progress, uses_scs,
                                  opt_select_shifted_half, cprog_rejected);
 
    /* When coarse UBO bounds whole-body splitting fired on a large shader
     * (> 1024 instructions), verify it did not regress occupancy, scratch size,
     * or spill count against the unsplit baseline. */
-   if (pre_coarse_clone && coarse_main_instrs > 1024u) {
+   if (compare_coarse) {
       struct agx_shader_key base_key = saved_key;
       struct agx_shader_part base_out = {0};
       struct blob base_blob;
@@ -32575,7 +32705,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
          false, epilog_has_alu, preamble_newly_enabled, m5_unroll_factor,
          m5_unroll_widest ? &base_widest : NULL, opt_select_shifted_half,
          shifted_index, shifted_index_fired ? &base_shifted : NULL, pre_unroll,
-         cprog_rejected ? &base_cprog_rejected : NULL, false);
+         cprog_rejected ? &base_cprog_rejected : NULL, false, NULL, NULL);
 
       const bool coarse_cprog_bad =
          cprog_rejected && *cprog_rejected && !base_cprog_rejected;
@@ -32616,7 +32746,10 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
    /* When the expanded 504-half AGX3C general preamble budget still leaves a
     * spilling shader (above the 480-half threshold), compare against the
     * legacy 480-half cap and roll back if the wider budget added spills at
-    * unchanged occupancy or lost occupancy. */
+    * unchanged occupancy or lost occupancy. Promoted constants are part of
+    * push_count, so this also gets here with a preamble that never came near
+    * either cap. Both caps then lead to the same backend input, and the first
+    * program stands. */
    if (pre_preamble_480_clone && ok &&
        (!cprog_rejected || !*cprog_rejected) &&
        out->info.push_count > 448u &&
@@ -32631,6 +32764,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       unsigned base_widest = 0;
       bool base_shifted = false;
       bool base_cprog_rejected = false;
+      bool same_input = false;
 
       const bool base_ok = agx_compile_shader_nir_core(
          pre_preamble_480_clone, &base_key, &base_out,
@@ -32639,9 +32773,10 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
          false, epilog_has_alu, preamble_newly_enabled, m5_unroll_factor,
          m5_unroll_widest ? &base_widest : NULL, opt_select_shifted_half,
          shifted_index, shifted_index_fired ? &base_shifted : NULL, pre_unroll,
-         cprog_rejected ? &base_cprog_rejected : NULL, allow_coarse_ubo);
+         cprog_rejected ? &base_cprog_rejected : NULL, allow_coarse_ubo,
+         have_input ? input : NULL, &same_input);
 
-      if (base_ok && !base_cprog_rejected &&
+      if (!same_input && base_ok && !base_cprog_rejected &&
           agx_agx3c_preamble_480_should_rollback(&base_out.info, &out->info)) {
          free(out->binary);
          *out = base_out;
@@ -32697,7 +32832,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       pre_preamble_optimized, post_opt_skip, epilog_has_alu,
       preamble_newly_enabled, m5_unroll_factor, m5_unroll_widest,
       opt_select_shifted_half, shifted_index, shifted_index_fired, pre_unroll,
-      cprog_rejected, !key->fast_compile);
+      cprog_rejected, !key->fast_compile, NULL, NULL);
 }
 
 static bool
@@ -33267,6 +33402,9 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       bool reduced = false;
       if (agx3_compute_opt && nir->info.shared_size)
          NIR_PASS(reduced, nir, agx_nir_opt_shared_tree_reduce);
+      /* Emits integer subgroup reductions only, native to every ISA. */
+      if (nir->info.shared_size)
+         NIR_PASS(reduced, nir, agx_nir_opt_shared_flat_reduce);
       bool sunk = false;
       NIR_PASS(sunk, nir, agx_nir_opt_sink_single_lane_select);
       if (reduced || sunk) {

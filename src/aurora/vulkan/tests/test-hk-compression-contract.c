@@ -684,9 +684,6 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
                .dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY,
                .layout = AGX_LAYOUT_GPU,
                .channels = AGX_CHANNELS_R11G11B10,
-               .width = layout->width_px,
-               .height = layout->height_px,
-               .depth = 7,
                .address = base_addr + ail_get_layer_offset_B(layout, 5),
                .first_level = l,
                .last_level = l,
@@ -698,6 +695,9 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
                   5u * layout->compression_layer_stride_B,
                .page_aligned_layers = layout->page_aligned_layers,
             };
+            dcfg.width = layout->width_px;
+            dcfg.height = layout->height_px;
+            dcfg.depth = 7;
             hk_agx3_decompress_texture_format(10, AGX_CHANNELS_R11G11B10,
                                               &dcfg);
             assert(dcfg.type == AGX_TEXTURE_TYPE_FLOAT);
@@ -903,10 +903,6 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
          .swizzle_g = AGX_CHANNEL_G,
          .swizzle_b = AGX_CHANNEL_B,
          .swizzle_a = AGX_CHANNEL_A,
-         .width = 128,
-         .height = 128,
-         .layers = 6,
-         .levels = 6,
          .level = 1,
          .unk_mipmapped = true,
          .buffer = base_addr,
@@ -915,6 +911,10 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
          .extended = true,
          .acceleration_buffer = base_addr + 0x100000,
       };
+      pbe_3d_mip.width = 128;
+      pbe_3d_mip.height = 128;
+      pbe_3d_mip.layers = 6;
+      pbe_3d_mip.levels = 6;
       struct hk_native_pbe_descriptor packed = {0};
       assert(!hk_pack_native_pbe(10, &packed, &pbe_3d_mip));
    }
@@ -1003,10 +1003,6 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
             .swizzle_g = AGX_CHANNEL_G,
             .swizzle_b = AGX_CHANNEL_B,
             .swizzle_a = AGX_CHANNEL_A,
-            .width = layout->width_px,
-            .height = layout->height_px,
-            .layers = 6,
-            .levels = 1,
             .level = 0,
             .buffer = UINT64_C(0x4000100000),
             .page_aligned_layers = layout->page_aligned_layers,
@@ -1015,6 +1011,9 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
             .acceleration_buffer =
                UINT64_C(0x4000100000) + layout->metadata_offset_B,
          };
+         pbe.width = layout->width_px;
+         pbe.height = layout->height_px;
+         pbe.layers = 6;
          struct hk_native_pbe_descriptor packed = {0};
          assert(hk_pack_native_pbe(agx_chip_descriptor_generation(dev->dev.chip),
                                    &packed, &pbe));
@@ -1054,10 +1053,6 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
             .swizzle_g = AGX_CHANNEL_G,
             .swizzle_b = AGX_CHANNEL_B,
             .swizzle_a = AGX_CHANNEL_A,
-            .width = layout->width_px,
-            .height = layout->height_px,
-            .layers = 6,
-            .levels = 1,
             .level = 0,
             .buffer = UINT64_C(0x4000100000),
             .page_aligned_layers = layout->page_aligned_layers,
@@ -1066,6 +1061,9 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
             .acceleration_buffer =
                UINT64_C(0x4000100000) + layout->metadata_offset_B,
          };
+         pbe.width = layout->width_px;
+         pbe.height = layout->height_px;
+         pbe.layers = 6;
          struct hk_native_pbe_descriptor packed = {0};
          assert(hk_pack_native_pbe(agx_chip_descriptor_generation(dev->dev.chip),
                                    &packed, &pbe));

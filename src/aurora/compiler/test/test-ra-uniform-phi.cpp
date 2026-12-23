@@ -288,9 +288,7 @@ TEST(RAUniformPhi, G18GUniformPhiStaysLow)
       void *mem = ralloc_context(NULL);
       agx_shader_key key;
       agx_context *ctx = diamond(mem, &key, size, 60);
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
 
       agx_ra(ctx);
       ASSERT_FALSE(ctx->ra_failed);
@@ -534,9 +532,7 @@ TEST(RAUniformPhi, G18GImageLoadCoordsUse128HalfBank)
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_COMPUTE;
    b->shader->nir = rzalloc(mem, nir_shader);
@@ -587,9 +583,7 @@ TEST(RAUniformPhi, G18GTextureSampleCoordsStayBelow64)
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_COMPUTE;
    b->shader->nir = rzalloc(mem, nir_shader);

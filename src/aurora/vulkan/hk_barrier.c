@@ -871,3 +871,70 @@ hk_dependency_is_coherent_xfer_barrier(const VkDependencyInfo *dep)
 
    return has_xfer_src;
 }
+
+static bool
+makes_render_stores_available(VkPipelineStageFlags2 src,
+                              VkAccessFlags2 src_access)
+{
+   const VkPipelineStageFlags2 stages =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+      VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
+      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+   return (src & stages) &&
+          (src_access & (shader_writes | VK_ACCESS_2_MEMORY_WRITE_BIT));
+}
+
+static bool
+names_device_access(VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access)
+{
+   const VkPipelineStageFlags2 no_access =
+      VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+   const VkAccessFlags2 host =
+      VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+
+   return (dst & ~no_access) && (dst_access & ~host);
+}
+
+bool
+hk_dependency_exposes_render_stores(const VkDependencyInfo *dep,
+                                    uint8_t *stores)
+{
+   const bool before = *stores & HK_RENDER_STORES_AVAILABLE;
+   bool available = false, exposed = false;
+
+   if (!*stores)
+      return false;
+
+#define BARRIER(b, transition)                                                 \
+   do {                                                                        \
+      const bool here =                                                        \
+         makes_render_stores_available((b)->srcStageMask, (b)->srcAccessMask); \
+      available |= here;                                                       \
+      exposed |= (before || here) &&                                           \
+                 ((transition) ||                                              \
+                  names_device_access((b)->dstStageMask, (b)->dstAccessMask)); \
+   } while (0)
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i)
+      BARRIER(&dep->pMemoryBarriers[i], false);
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i)
+      BARRIER(&dep->pBufferMemoryBarriers[i], false);
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      BARRIER(b, b->oldLayout != b->newLayout);
+   }
+#undef BARRIER
+
+   if (available)
+      *stores |= HK_RENDER_STORES_AVAILABLE;
+   return exposed;
+}

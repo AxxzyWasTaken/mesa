@@ -149,7 +149,6 @@ TEST(PreambleModifiers, ReassociatesLoopInvariantEquality)
 
    nir_block *pre = nir_cursor_current_block(b.cursor);
    nir_loop *loop = nir_push_loop(&b);
-   nir_block *hdr = nir_loop_first_block(loop);
 
    nir_phi_instr *j_phi = nir_phi_instr_create(b.shader);
    nir_def_init(&j_phi->instr, &j_phi->def, 1, 32);

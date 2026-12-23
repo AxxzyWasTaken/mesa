@@ -284,14 +284,13 @@ TEST(QuadControl, CapabilityUnificationAcrossAGX3BAndAGX3C)
     * operands) must compile and pack on AGX3B, AGX3C (M5), and AGX3D (G18G). */
    const struct {
       enum agx_chip chip;
-      enum agx_isa_encoding enc;
       bool m5;
       bool g18g;
    } compile_targets[] = {
-      {AGX_CHIP_G15G, AGX_ISA_ENCODING_AGX3B, false, false},
-      {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, false, false},
-      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, true, false},
-      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, false, true},
+      {AGX_CHIP_G15G, false, false},
+      {AGX_CHIP_G16G, false, false},
+      {AGX_CHIP_G17S, true, false},
+      {AGX_CHIP_G18G, false, true},
    };
    for (const auto &t : compile_targets) {
       for (unsigned op = 0; op < 6; ++op) {
@@ -335,9 +334,7 @@ TEST(QuadControl, CapabilityUnificationAcrossAGX3BAndAGX3C)
             agx_preprocess_nir_native(b.shader, t.chip);
          nir_shader_gather_info(b.shader, b.impl);
          agx_shader_key key = {};
-         key.dev.chip = t.chip;
-         key.dev.encoding = t.enc;
-         key.dev.emit_agx3d = t.g18g;
+         agx_device_key_set_target(&key.dev, t.chip);
          key.dev.shader_quad_control = agx_chip_agx3_shader_quad_control(t.chip);
          key.no_preamble = true;
          key.reserved_preamble = 8;
@@ -452,9 +449,7 @@ TEST(QuadControl, DivergentQuadVotesPreserveHelperAndFullQuadInfo)
       EXPECT_EQ(ballots_in_if, 2u);
 
       agx_shader_key key = {};
-      key.dev.chip = t.chip;
-      key.dev.encoding = t.enc;
-      key.dev.emit_agx3d = t.g18g;
+      agx_device_key_set_target(&key.dev, t.chip);
       key.dev.shader_quad_control = agx_chip_agx3_shader_quad_control(t.chip);
       key.no_preamble = true;
       key.reserved_preamble = 8;

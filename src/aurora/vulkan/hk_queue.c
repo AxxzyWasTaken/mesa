@@ -37,6 +37,7 @@
 #include "hk_drm_render_core.h"
 #include "hk_drm_prior_core.h"
 #include "hk_drm_own_wait.h"
+#include "hk_event.h"
 #include "hk_execution_allowance.h"
 #include "hk_pack.h"
 #include "hk_queue_flush.h"
@@ -529,6 +530,28 @@ hk_submit_waits_host_or_gpu_internal(struct hk_device *dev,
          return false;
    }
    return true;
+}
+
+/* True iff the kernel already has a fence for this wait, signalled or not.
+ * The work behind the fence is then submitted, and nothing the host does from
+ * now on can hold it back, except vkSetEvent() (pending_host_wait_point). An
+ * error counts as no.
+ *
+ * DRM_IOCTL_SYNCOBJ_WAIT rejects WAIT_AVAILABLE, so binary syncobjs also use
+ * the timeline ioctl, at point 0: any fence they hold satisfies it. */
+static bool
+hk_wait_is_materialized(struct hk_device *dev, const struct vk_sync_wait *wait)
+{
+   struct vk_sync *sync = wait->sync;
+   if (!sync || !vk_sync_type_is_drm_syncobj(sync->type))
+      return false;
+
+   uint32_t handle = vk_sync_as_drm_syncobj(sync)->syncobj;
+   uint64_t point =
+      (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) ? wait->wait_value : 0;
+   return drmSyncobjTimelineWait(dev->dev.fd, &handle, &point, 1, 0,
+                                 DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                 NULL) == 0;
 }
 
 bool
@@ -3066,16 +3089,98 @@ hk_other_queue_in_flight(struct hk_device *dev, struct hk_queue *other)
    return done < submitted;
 }
 
+/* Wait for a point of another queue's timeline. The kernel refuses two points
+ * of one timeline in a submission, so a second wait raises the first. */
 static void
 hk_drm_insert_timeline_wait(struct drm_asahi_sync *syncs, unsigned *wait_count,
                             unsigned tail, uint32_t syncobj, uint64_t point)
 {
+   for (unsigned i = 0; i < *wait_count; ++i) {
+      if (syncs[i].sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ &&
+          syncs[i].handle == syncobj) {
+         syncs[i].timeline_value = MAX2(syncs[i].timeline_value, point);
+         return;
+      }
+   }
+
    memmove(&syncs[*wait_count + 1], &syncs[*wait_count], tail * sizeof(*syncs));
    syncs[(*wait_count)++] = (struct drm_asahi_sync){
       .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
       .handle = syncobj,
       .timeline_value = point,
    };
+}
+
+/* Geometry heap slots across queues.
+ *
+ * All queues share the slots, and a recording keeps the slots it was given.
+ * Two queues therefore use one slot when a simultaneous-use command buffer is
+ * pending on both, or when the ring hands a slot out again. hk_sync orders
+ * the uses of a slot within one queue. Between queues, a submission waits on
+ * the GPU for the last submission that used any of its slots, unless that
+ * one has completed.
+ *
+ * A submission holds the locks of its slots, taken in ascending order, from
+ * here until the kernel has it and it is recorded as their last user. So two
+ * threads cannot both miss each other's submission, and a recorded point is
+ * always one the kernel can wait for. Waits only name submissions the kernel
+ * already has, so they cannot form a cycle.
+ */
+static void
+hk_heap_slots_lock(struct hk_device *dev, uint8_t slots)
+{
+   u_foreach_bit(s, slots)
+      simple_mtx_lock(&dev->heap_slot_users[s].lock);
+}
+
+static void
+hk_heap_slots_unlock(struct hk_device *dev, uint8_t slots)
+{
+   u_foreach_bit(s, slots)
+      simple_mtx_unlock(&dev->heap_slot_users[s].lock);
+}
+
+/* Append the waits to syncs. Returns whether there are any, and sets
+ * *external if one of them may depend on the host or on external work. */
+static bool
+hk_heap_slots_wait(struct hk_device *dev, const struct hk_queue *queue,
+                   uint8_t slots, struct drm_asahi_sync *syncs,
+                   unsigned *wait_count, bool *external)
+{
+   bool waits = false;
+
+   u_foreach_bit(s, slots) {
+      struct hk_heap_slot_user *user = &dev->heap_slot_users[s];
+      simple_mtx_assert_locked(&user->lock);
+      if (!user->queue || user->queue == queue)
+         continue;
+
+      uint64_t done = 0;
+      if (hk_queue_query_progress(dev, user->queue, user->point, NULL,
+                                  &done) &&
+          done >= user->point)
+         continue;
+
+      hk_drm_insert_timeline_wait(syncs, wait_count, 0,
+                                  user->queue->drm.syncobj, user->point);
+      *external |= user->external;
+      waits = true;
+   }
+
+   return waits;
+}
+
+static void
+hk_heap_slots_set_user(struct hk_device *dev, struct hk_queue *queue,
+                       uint8_t slots, bool external)
+{
+   u_foreach_bit(s, slots) {
+      struct hk_heap_slot_user *user = &dev->heap_slot_users[s];
+      simple_mtx_assert_locked(&user->lock);
+      user->queue = queue;
+      user->point = queue->drm.timeline_value;
+      user->external = external;
+   }
 }
 
 static bool
@@ -6336,7 +6441,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                               const struct hk_submit_rt_stacks *rt_stacks,
                               struct hk_queue_done_cache *done_cache,
                               bool allow_gpu_waits, bool *untouched,
-                              bool *packed_atomic_retry)
+                              bool *packed_atomic_retry,
+                              uint8_t *heap_slots_locked)
 {
    struct hk_queue_done_cache local_cache = {0};
    if (!done_cache)
@@ -6388,6 +6494,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    bool need_vs_scratch = false;
    bool need_fs_scratch = false;
    bool need_cs_scratch = false;
+   uint8_t heap_slots = 0;
    size_t est_payload_bytes = 1024;
    const bool check_render_rq =
       hk_queue_legacy_render_rq(dev);
@@ -6410,6 +6517,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          recorded_sq_count[HK_SYNC_VDM] += s->sq_count[HK_SYNC_VDM];
          recorded_sq_count[HK_SYNC_CDM] += s->sq_count[HK_SYNC_CDM];
          est_payload_bytes += s->est_payload_bytes;
+         heap_slots |= s->heap_slots;
          if (unlikely(s->has_ts_alias))
             has_ts_alias_candidates = true;
          if (dev->host_qcopy_enabled && unlikely(s->has_host_qcopy))
@@ -6431,6 +6539,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       } else {
          list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
             recorded_sq_count[hk_sync_sq(cs)]++;
+            heap_slots |= hk_sync_heap_slots(&cs->sync);
             if (unlikely(hk_cs_end_alias_count(cs) > 0))
                has_ts_alias_candidates = true;
             if (unlikely(check_uts) && !uts_cs && cs->unordered_start_ts &&
@@ -6517,6 +6626,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       *untouched = !bound;
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
+   /* One backing queue runs all the heap's users: hk_sync orders them. */
+   if (dev->heap_slot_reuse_enabled)
+      heap_slots = 0;
 
    uint32_t sq_count[HK_SYNC_NUM_SQ] = {
       [HK_SYNC_VDM] = recorded_sq_count[HK_SYNC_VDM],
@@ -7356,7 +7468,8 @@ check_ts_aliases:
     * timeline wait, queue timeline signal, optional in-place pending
     * binary completion signal, and optional async-submit status binary
     * syncobj (single-ioctl and split-submission paths), plus up to one
-    * cross-queue packed-atomic timeline wait per other non-emulated queue.
+    * timeline wait per other non-emulated queue, which the geometry heap
+    * slots and packed atomics share (hk_drm_insert_timeline_wait()).
     * Use a stack buffer for the common <= 32-sync case to avoid VLA/alloca
     * overhead and stack risk, and allocate any heap fallback before queue
     * replacement or synchronization state changes so host OOM stays retryable. */
@@ -7454,6 +7567,7 @@ check_ts_aliases:
       (dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
    const uint64_t undo_timeline_value = queue->drm.timeline_value;
    const uint32_t undo_sib_next = queue->sib.next;
+   const struct hk_host_waits undo_host_waits = queue->host_waits;
 
    const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
       queue->sync.submitted[HK_SYNC_VDM], queue->sync.submitted[HK_SYNC_CDM],
@@ -7504,15 +7618,31 @@ check_ts_aliases:
       };
    }
 
+   /* Other queues' work in this submission's geometry heap slots. These are
+    * input syncs like the application's: they go in before the first command
+    * chains the others (chain_first) and before the vertex halves are
+    * ordered (wait_blocks_vtx). */
+   bool heap_slots_wait = false;
+   bool heap_slots_external = false;
+   if (unlikely(heap_slots)) {
+      hk_heap_slots_lock(dev, heap_slots);
+      *heap_slots_locked = heap_slots;
+      heap_slots_wait = hk_heap_slots_wait(dev, queue, heap_slots, syncs,
+                                           &wait_count, &heap_slots_external);
+   }
+
    /* Check whether all waits of this submission are host-signalled or pure
     * device-internal GPU waits BEFORE hk_gpu_waits_take() consumes binary
     * wait records. Skip the external-wait query when this submission carries
-    * no signals, since external_wait_in_flight only governs signal purity. */
+    * no signals and uses no heap slots, since external_wait_in_flight only
+    * governs the purity of what others wait for. */
    const bool external_wait_in_flight =
-      submit->signal_count > 0 && hk_queue_has_pending_external_wait(dev, queue);
+      (submit->signal_count > 0 || heap_slots) &&
+      hk_queue_has_pending_external_wait(dev, queue);
    const bool waits_gpu_internal =
-      hk_queue_waits_known_internal(queue, submit) ||
-      hk_submit_waits_host_or_gpu_internal(dev, submit);
+      !heap_slots_external &&
+      (hk_queue_waits_known_internal(queue, submit) ||
+       hk_submit_waits_host_or_gpu_internal(dev, submit));
    const bool pure_gpu_internal =
       !external_wait_in_flight && waits_gpu_internal && !any_uses_events && !bound;
 
@@ -7522,7 +7652,7 @@ check_ts_aliases:
     * changing external_wait_point or pure_gpu_internal semantics. */
    uint64_t ext_wait_new_point = 0;
    const bool ext_wait_tracked =
-      !waits_gpu_internal &&
+      !waits_gpu_internal && !heap_slots_external &&
       hk_queue_track_external_waits(dev, queue, submit, &ext_wait_new_point);
 
    bool wait_skip_stack[64];
@@ -7540,7 +7670,7 @@ check_ts_aliases:
                                                submit->wait_count, wait_skip);
    }
 
-   bool wait_blocks_vtx = own_wait >= 0;
+   bool wait_blocks_vtx = own_wait >= 0 || heap_slots_wait;
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       const VkPipelineStageFlags2 wait_stages = submit->waits[i].stage_mask;
       const bool stages_block_vtx =
@@ -7615,11 +7745,22 @@ check_ts_aliases:
       }
    }
 
+   /* All work from here on follows the renders behind a wait that became a
+    * floor. The floor itself is of this submission alone. */
+   if (wait_floor[HK_SYNC_VDM]) {
+      queue->drm.wait_floor_render_point =
+         queue->drm.last_sq_point[HK_SYNC_VDM];
+   }
+
    /* An in-flight vkCmdWaitEvents may synchronize with a host vkSetEvent after
     * host vkGetQueryPoolResults: block host timestamp-reset elision across
     * the device until this submission retires. */
-   if (unlikely(any_uses_events))
+   if (unlikely(any_uses_events)) {
       hk_query_stamps_note_untracked_access(dev, queue, queue->drm.timeline_value);
+      hk_event_note_submit(dev, queue, original->command_buffers,
+                           original->command_buffer_count,
+                           queue->drm.timeline_value);
+   }
 
    /* Opt-in frame anatomy profiler (HK_FRAME_ANATOMY): NULL unless enabled
     * and this submit is sampled, so the hooks below cost one NULL test. */
@@ -8820,11 +8961,15 @@ check_ts_aliases:
             hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
             queue->drm.timeline_value = undo_timeline_value;
             queue->sib.next = undo_sib_next;
+            hk_queue_set_host_waits(queue, undo_host_waits);
             for (unsigned i = 0; i < original->command_buffer_count; ++i) {
                hk_query_forget_submit(
                   (struct hk_cmd_buffer *)original->command_buffers[i], queue,
                   first_chunk_point + point_count - 1);
             }
+            hk_event_forget_submit(queue, original->command_buffers,
+                                   original->command_buffer_count,
+                                   first_chunk_point + point_count - 1);
             hk_cmd_pending_untried(pending);
             if (host_job)
                hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -9025,6 +9170,12 @@ check_ts_aliases:
       else
          u_rwlock_rdunlock(&dev->pack_atomics_lock);
    }
+   if (unlikely(heap_slots)) {
+      if (result == VK_SUCCESS)
+         hk_heap_slots_set_user(dev, queue, heap_slots, !pure_gpu_internal);
+      hk_heap_slots_unlock(dev, heap_slots);
+      *heap_slots_locked = 0;
+   }
    if (refused) {
       if (hk_queue_point_published(dev, queue, first_chunk_point)) {
          /* An older kernel fenced the outputs with its error. */
@@ -9035,11 +9186,15 @@ check_ts_aliases:
          hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
          queue->drm.timeline_value = undo_timeline_value;
          queue->sib.next = undo_sib_next;
+         hk_queue_set_host_waits(queue, undo_host_waits);
          for (unsigned i = 0; i < original->command_buffer_count; ++i) {
             hk_query_forget_submit(
                (struct hk_cmd_buffer *)original->command_buffers[i], queue,
                first_chunk_point + point_count - 1);
          }
+         hk_event_forget_submit(queue, original->command_buffers,
+                                original->command_buffer_count,
+                                first_chunk_point + point_count - 1);
          /* Timestamps noted for it stay pending (hk_query_stamps_note_cs()):
           * a stale entry only keeps later commands conservative about query
           * access until its point completes. */
@@ -9132,6 +9287,28 @@ check_ts_aliases:
    return result;
 }
 
+/* queue_submit_recordings_inner(), releasing the geometry heap slots it still
+ * holds when it returns before the kernel has the submission. */
+static VkResult
+queue_submit_recordings_heap(struct hk_device *dev, struct hk_queue *queue,
+                             struct vk_queue_submit *submit,
+                             const struct vk_queue_submit *original,
+                             struct agx_bo *const *extra_bos,
+                             unsigned extra_bo_count, bool has_packed_bos,
+                             const struct hk_submit_rt_stacks *rt_stacks,
+                             struct hk_queue_done_cache *done_cache,
+                             bool allow_gpu_waits, bool *untouched,
+                             bool *packed_atomic_retry)
+{
+   uint8_t heap_slots_locked = 0;
+   VkResult result = queue_submit_recordings_inner(
+      dev, queue, submit, original, extra_bos, extra_bo_count, has_packed_bos,
+      rt_stacks, done_cache, allow_gpu_waits, untouched, packed_atomic_retry,
+      &heap_slots_locked);
+   hk_heap_slots_unlock(dev, heap_slots_locked);
+   return result;
+}
+
 static VkResult
 queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                         struct vk_queue_submit *submit,
@@ -9157,7 +9334,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
 
    if (likely(!any_rt_replay)) {
-      return queue_submit_recordings_inner(
+      return queue_submit_recordings_heap(
          dev, queue, submit, original, extra_bos, extra_bo_count,
          extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched,
          packed_atomic_retry);
@@ -9171,7 +9348,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
 
    if (!rt_stacks.count) {
-      return queue_submit_recordings_inner(
+      return queue_submit_recordings_heap(
          dev, queue, submit, original, extra_bos, extra_bo_count,
          extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched,
          packed_atomic_retry);
@@ -9194,7 +9371,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       memcpy(merged, extra_bos, (size_t)extra_bo_count * sizeof(*merged));
    memcpy(merged + extra_bo_count, rt_stacks.bos, sizeof(rt_stacks.bos));
 
-   VkResult result = queue_submit_recordings_inner(
+   VkResult result = queue_submit_recordings_heap(
       dev, queue, submit, original, merged, merged_count, extra_bo_count != 0,
       &rt_stacks, done_cache, allow_gpu_waits, untouched, packed_atomic_retry);
    hk_submit_rt_stacks_fini(dev, &rt_stacks);
@@ -16918,16 +17095,36 @@ hk_single_queue_has_pending_host_wait(struct hk_device *dev,
       dev, queue, &queue->drm.pending_host_wait_point);
 }
 
-static bool
-hk_single_queue_has_pending_external_wait_atomic(struct hk_device *dev,
-                                                 struct hk_queue *queue)
+/* Mark a wait of the submission about to be made as pending, and return the
+ * point it replaces. This comes before the kernel can publish a fence of the
+ * submission: a submission on another queue may find that fence, take its own
+ * wait for materialized and look for this mark, all before queue_submit()
+ * returns here. No queue reaches point UINT64_MAX, so the mark stays until
+ * hk_queue_end_pending_wait(). */
+static uint64_t
+hk_queue_begin_pending_wait(uint64_t *point_field)
 {
-   if (hk_single_queue_timeline_point_pending(
-          dev, queue, &queue->drm.pending_external_wait_point))
+   return p_atomic_xchg(point_field, UINT64_MAX);
+}
+
+/* Replace the mark with the submission's point. If it took none (0), the
+ * replaced point comes back. */
+static void
+hk_queue_end_pending_wait(uint64_t *point_field, uint64_t prev, uint64_t point)
+{
+   p_atomic_set(point_field, MAX2(prev, point));
+}
+
+static bool
+hk_single_queue_wait_points_pending(struct hk_device *dev,
+                                    struct hk_queue *queue,
+                                    uint64_t *point_field,
+                                    uint64_t *empty_point_field)
+{
+   if (hk_single_queue_timeline_point_pending(dev, queue, point_field))
       return true;
 
-   const uint64_t ept =
-      p_atomic_read(&queue->drm.pending_empty_external_wait_point);
+   const uint64_t ept = p_atomic_read(empty_point_field);
    if (likely(!ept))
       return false;
    uint64_t done = 0;
@@ -16936,13 +17133,30 @@ hk_single_queue_has_pending_external_wait_atomic(struct hk_device *dev,
                        1) == 0 &&
        done >= ept) {
       uint64_t expected = ept;
-      if (__atomic_compare_exchange_n(
-             &queue->drm.pending_empty_external_wait_point, &expected, 0, false,
-             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      if (__atomic_compare_exchange_n(empty_point_field, &expected, 0, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
          return false;
       return expected != 0;
    }
    return true;
+}
+
+static bool
+hk_single_queue_has_pending_external_wait_atomic(struct hk_device *dev,
+                                                 struct hk_queue *queue)
+{
+   return hk_single_queue_wait_points_pending(
+      dev, queue, &queue->drm.pending_external_wait_point,
+      &queue->drm.pending_empty_external_wait_point);
+}
+
+static bool
+hk_single_queue_has_unsignalled_wait(struct hk_device *dev,
+                                     struct hk_queue *queue)
+{
+   return hk_single_queue_wait_points_pending(
+      dev, queue, &queue->drm.unsignalled_wait_point,
+      &queue->drm.unsignalled_empty_wait_point);
 }
 
 bool
@@ -16977,6 +17191,28 @@ hk_device_has_pending_external_wait(struct hk_device *dev,
    return false;
 }
 
+/* Whether a submission on any queue still has an unsignalled external wait,
+ * materialized or not. */
+static bool
+hk_device_has_unsignalled_wait(struct hk_device *dev, struct hk_queue *queue)
+{
+   if (hk_single_queue_has_unsignalled_wait(dev, queue))
+      return true;
+   if (dev->vk.queues.next) {
+      list_for_each_entry(struct vk_queue, vk_q, &dev->vk.queues, link) {
+         struct hk_queue *other = container_of(vk_q, struct hk_queue, vk);
+         if (other != queue && hk_single_queue_has_unsignalled_wait(dev, other))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Whether a wait is unsignalled and not proven to be for this device's own GPU
+ * work. The wait may be materialized: something else can still write memory
+ * before it signals, so host query resets, the purity of this submission's
+ * signals and draw-input proofs need this, not
+ * hk_submit_has_unmaterialized_wait(). */
 bool
 hk_submit_has_external_wait(struct hk_device *dev,
                             const struct vk_queue_submit *submit)
@@ -16985,13 +17221,34 @@ hk_submit_has_external_wait(struct hk_device *dev,
           !hk_submit_waits_host_or_gpu_internal(dev, submit);
 }
 
+/* Whether the signal of a wait may still be up to the host: the kernel has no
+ * fence for it. */
+static bool
+hk_submit_has_unmaterialized_wait(struct hk_device *dev,
+                                  const struct vk_queue_submit *submit)
+{
+   for (unsigned i = 0; i < submit->wait_count; ++i) {
+      if (!hk_wait_is_materialized(dev, &submit->waits[i]) &&
+          !hk_wait_host_or_gpu_internal(dev, &submit->waits[i]))
+         return true;
+   }
+   return false;
+}
+
+/* Whether the host may still create a custom-border sampler, a minLod > base
+ * image view or a long texel buffer view, and write its descriptor, before
+ * this submission executes. That takes a dependency on the host that is
+ * unresolved now: a VkEvent it has yet to set, or a semaphore whose signal is
+ * not submitted, here or in an earlier submission on any queue. A wait for
+ * work that is already submitted is no such dependency. */
 static bool
 hk_submit_forces_full_lazy_twins_flags(struct hk_device *dev,
                                        struct hk_queue *queue,
                                        const struct vk_queue_submit *submit,
                                        uint32_t submit_flags,
                                        bool *submit_has_host_wait_out,
-                                       bool *submit_has_external_wait_out)
+                                       bool *submit_has_external_wait_out,
+                                       bool *submit_has_unmaterialized_wait_out)
 {
    bool submit_has_host_wait = false;
    if (submit &&
@@ -17006,13 +17263,20 @@ hk_submit_forces_full_lazy_twins_flags(struct hk_device *dev,
          }
       }
    }
+   /* Probe the waits before reading the pending points below: a wait that is
+    * materialized by a submission with such a point then finds it. */
    const bool submit_has_external_wait =
       hk_submit_has_external_wait(dev, submit);
+   const bool submit_has_unmaterialized_wait =
+      submit_has_external_wait &&
+      hk_submit_has_unmaterialized_wait(dev, submit);
    if (submit_has_host_wait_out)
       *submit_has_host_wait_out = submit_has_host_wait;
    if (submit_has_external_wait_out)
       *submit_has_external_wait_out = submit_has_external_wait;
-   if (submit_has_host_wait || submit_has_external_wait)
+   if (submit_has_unmaterialized_wait_out)
+      *submit_has_unmaterialized_wait_out = submit_has_unmaterialized_wait;
+   if (submit_has_host_wait || submit_has_unmaterialized_wait)
       return true;
    if (queue && (hk_single_queue_has_pending_host_wait(dev, queue) ||
                  hk_single_queue_has_pending_external_wait_atomic(dev, queue)))
@@ -17037,7 +17301,7 @@ hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
 {
    return hk_submit_forces_full_lazy_twins_flags(
       dev, queue, submit, 0, submit_has_host_wait_out,
-      submit_has_external_wait_out);
+      submit_has_external_wait_out, NULL);
 }
 
 /* Single-pass entry scan over submit->command_buffers[]: detects any failed
@@ -17127,16 +17391,16 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * image view existed on a late-descriptor layout carry the fast twin at
     * their patch sites; switch those sites to the emulating twin before the
     * streams are packed or submitted. If this submit carries a host-set
-    * VkEvent wait or an unsignalled timeline/external wait, or an earlier
-    * host/external wait is still pending on any device queue, force full
-    * emulation so a sampler/view created before vkSetEvent() or
-    * vkSignalSemaphore() cannot execute against an unpatched CB queued behind
-    * it. */
+    * VkEvent wait or a wait whose signal is not submitted yet, or an earlier
+    * one is still pending on any device queue, force full emulation so a
+    * sampler/view created before vkSetEvent() or vkSignalSemaphore() cannot
+    * execute against an unpatched CB queued behind it. */
    bool submit_has_host_wait = false;
    bool submit_has_external_wait = false;
+   bool submit_has_unmaterialized_wait = false;
    const bool force_full_lazy_twins = hk_submit_forces_full_lazy_twins_flags(
       dev, queue, submit, submit_flags, &submit_has_host_wait,
-      &submit_has_external_wait);
+      &submit_has_external_wait, &submit_has_unmaterialized_wait);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||
@@ -17180,11 +17444,16 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       (effective_submit == submit) && !submit_has_external_wait;
    queue->waits_known_internal_waits = submit->waits;
    queue->waits_known_internal_wait_count = submit->wait_count;
-   /* The same host-event and semaphore checks that protect lazy twins
-    * exclude late host writes to draw inputs. Keep the original LOAD if
-    * this submission (including any segment) could wait for such a write.
+   /* The host-event and semaphore checks that protect lazy twins exclude late
+    * host writes to draw inputs. The proof also reads those inputs now, so
+    * unlike the twins it cannot run ahead of any external wait that has yet
+    * to signal, even a materialized one. Keep the original LOAD if this
+    * submission (including any segment) could wait for such a write.
     * Never patch the recording: simultaneous submissions share it. */
-   queue->cover_inputs_ready = !force_full_lazy_twins && effective_submit == submit;
+   queue->cover_inputs_ready = effective_submit == submit &&
+                               !force_full_lazy_twins &&
+                               !submit_has_external_wait &&
+                               !hk_device_has_unsignalled_wait(dev, queue);
    struct hk_cover_shadow *pending_copies = NULL;
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
@@ -17193,6 +17462,15 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    }
    queue->cover_submit = submit;
    queue->cover_pending = pending_copies;
+   uint64_t prev_host_wait = 0, prev_external_wait = 0;
+   if (unlikely(submit_has_host_wait)) {
+      prev_host_wait =
+         hk_queue_begin_pending_wait(&queue->drm.pending_host_wait_point);
+   }
+   if (unlikely(submit_has_unmaterialized_wait)) {
+      prev_external_wait =
+         hk_queue_begin_pending_wait(&queue->drm.pending_external_wait_point);
+   }
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
    queue->cover_pending = NULL;
@@ -17204,20 +17482,30 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->waits_known_internal_wait_count = 0;
    hk_g17p_storage_submit_retire(dev, queue, &storage_prep_ctx, result,
                                  queue->drm.timeline_value);
+   if (unlikely(submit_has_host_wait)) {
+      hk_queue_end_pending_wait(
+         &queue->drm.pending_host_wait_point, prev_host_wait,
+         result == VK_SUCCESS ? queue->drm.timeline_value : 0);
+   }
+   if (unlikely(submit_has_external_wait)) {
+      const uint64_t point =
+         result == VK_SUCCESS && queue->drm.timeline_value > prev_timeline
+            ? queue->drm.timeline_value : 0;
+      const uint64_t empty_point =
+         result == VK_SUCCESS ? queue->drm.empty_wait_external_point : 0;
+      hk_atomic_max_u64(&queue->drm.unsignalled_wait_point, point);
+      hk_atomic_max_u64(&queue->drm.unsignalled_empty_wait_point, empty_point);
+      if (submit_has_unmaterialized_wait) {
+         /* The mark goes last: its readers check the empty point after it. */
+         hk_atomic_max_u64(&queue->drm.pending_empty_external_wait_point,
+                           empty_point);
+         hk_queue_end_pending_wait(&queue->drm.pending_external_wait_point,
+                                   prev_external_wait, point);
+      }
+   }
    if (result != VK_SUCCESS && !untouched)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
    else if (result == VK_SUCCESS) {
-      if (unlikely(submit_has_host_wait && queue->drm.timeline_value > 0))
-         hk_atomic_max_u64(&queue->drm.pending_host_wait_point,
-                           queue->drm.timeline_value);
-      if (unlikely(submit_has_external_wait)) {
-         if (queue->drm.timeline_value > prev_timeline)
-            hk_atomic_max_u64(&queue->drm.pending_external_wait_point,
-                              queue->drm.timeline_value);
-         if (queue->drm.empty_wait_external_point > 0)
-            hk_atomic_max_u64(&queue->drm.pending_empty_external_wait_point,
-                              queue->drm.empty_wait_external_point);
-      }
       if (has_compute && queue->drm.timeline_value > prev_timeline)
          hk_compute_kick_note(dev, queue);
    }

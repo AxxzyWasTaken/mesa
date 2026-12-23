@@ -892,7 +892,8 @@ TEST_F(DemoteEarlyKill, SplitIfKeepsDescriptorHandles)
       nir_demote_if(&b, nir_flt_imm(&b, v, 0.5));
       v = nir_ddx(&b, sample(lighting(&b, v)));
       nir_pop_if(&b, nif);
-      agx_test_store_output(&b, nir_if_phi(&b, v, y), nir_imm_int(&b, 0),
+      nir_def *merged = nir_if_phi(&b, v, y);
+      agx_test_store_output(&b, merged, nir_imm_int(&b, 0),
                             nir_type_float32, FRAG_RESULT_DATA0);
 
       agx_nir_lower_discard_zs_emit(b.shader);

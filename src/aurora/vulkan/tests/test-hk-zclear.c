@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +14,10 @@
 #include "hk_device_memory.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+
+/* Every check in this test is an assert(); keep them in NDEBUG builds. */
+#undef NDEBUG
+#include <assert.h>
 
 struct test_fixture {
    struct hk_device dev;

@@ -375,6 +375,18 @@ if with_tests
     suite : ['vulkan'],
     timeout : 30,
   )
+  test(
+    'vk_graphics_state_depth_clip',
+    executable(
+      'vk_graphics_state_depth_clip_test',
+      'tests/vk_graphics_state_depth_clip_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_runtime_deps, idep_vulkan_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
+    ),
+    suite : ['vulkan', 'asahi'],
+    timeout : 10,
+  )
 endif
 
 if with_tests and dep_libdrm.found()

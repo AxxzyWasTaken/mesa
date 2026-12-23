@@ -891,11 +891,11 @@ pair_reads_range(nir_builder *b, struct hash_table **ranges,
                .access = nir_intrinsic_access(lo) & nir_intrinsic_access(hi));
             nir_def *lo_val =
                nr_lo == 1 ? nir_channel(b, merged, 0)
-                          : nir_channels(b, merged, BITFIELD_MASK(nr_lo));
+                          : nir_channels(b, merged, nir_component_mask(nr_lo));
             nir_def *hi_val =
                nr_hi == 1
                   ? nir_channel(b, merged, nr_lo)
-                  : nir_channels(b, merged, BITFIELD_MASK(nr_hi) << nr_lo);
+                  : nir_channels(b, merged, nir_component_mask(nr_hi) << nr_lo);
             nir_def_rewrite_uses(&lo->def, lo_val);
             nir_def_rewrite_uses(&hi->def, hi_val);
 

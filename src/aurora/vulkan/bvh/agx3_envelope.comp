@@ -115,7 +115,7 @@ publish_metadata(hk_agx3_envelope_job job, uint64_t image_bytes)
       /* The retained jobs (refit save, or an update's copy of them). */
       live.retained_offset = args.retained_offset;
       live.retained_bytes =
-         uint64_t(HK_AGX3_RETAINED_BYTES(job.node_count, job.leaf_bound));
+         uint64_t(HK_AGX3_RETAINED_BYTES(job.node_count, job.primitive_count));
    }
    live.storage_bytes = max(image_bytes, live.retained_offset + live.retained_bytes);
    live.build_flags = args.build_flags;

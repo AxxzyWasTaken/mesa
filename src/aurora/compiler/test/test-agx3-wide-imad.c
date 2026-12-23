@@ -852,12 +852,10 @@ test_wide_multiply_shaders(void)
     * 64x64->64 imul, byte/16-bit immediates, and widened 16-bit sources. */
    {
       struct agx_shader_key g18_key = {
-         .dev.chip = AGX_CHIP_G18G,
-         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
-         .dev.emit_agx3d = true,
          .reserved_preamble = 8,
          .no_preamble = true,
       };
+      agx_device_key_set_target(&g18_key.dev, AGX_CHIP_G18G);
 
       /* Signed and unsigned 32x32->64 multiplies by byte/16-bit immediates
        * must materialize the constant with matching sign extension and emit
@@ -952,12 +950,10 @@ test_wide_multiply_shaders(void)
       agx_preprocess_nir_g17p(b.shader);
 
       struct agx_shader_key key = {
-         .dev.chip = AGX_CHIP_G18G,
-         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
-         .dev.emit_agx3d = true,
          .reserved_preamble = 8,
          .no_preamble = true,
       };
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       struct agx_shader_part part;
       memset(&part, 0, sizeof(part));
       CHECK(agx_compile_shader_nir(b.shader, &key, &part));

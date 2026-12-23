@@ -1972,9 +1972,10 @@ test_submit_loss_releases_parked(struct vk_device *device, struct vk_queue *queu
    VkDevice handle = vk_device_to_handle(device);
    const VkFenceCreateInfo create = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
    VkFence fence, signal_fence;
-   require(vk_common_CreateFence(handle, &create, NULL, &fence) == VK_SUCCESS &&
-           vk_common_CreateFence(handle, &create, NULL, &signal_fence) == VK_SUCCESS,
-           "could not create fences");
+   require(vk_common_CreateFence(handle, &create, NULL, &fence) == VK_SUCCESS,
+           "could not create the wait fence");
+   require(vk_common_CreateFence(handle, &create, NULL, &signal_fence) == VK_SUCCESS,
+           "could not create the signal fence");
    struct vk_semaphore *block = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
 
    p_atomic_set(&observe_complete_wait, 1);

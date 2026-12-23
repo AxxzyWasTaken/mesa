@@ -34,8 +34,7 @@ static struct agx_shader_key
 g18g_key(void)
 {
    struct agx_shader_key key = agx3c_key();
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    return key;
 }
 

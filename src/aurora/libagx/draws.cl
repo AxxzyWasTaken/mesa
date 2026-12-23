@@ -212,6 +212,8 @@ libagx_draw_indirect_byte_count(global VkDrawIndirectCommand *out,
  * object workgroup; patch its object thread counts before the render runs and
  * publish whether the draw executes, which the task shader checks on entry
  * (a disabled draw keeps one workgroup, which launches no mesh children).
+ * Without a flag, the grid is that of a software task record, empty for a
+ * disabled draw, and the record itself says so (libagx_task_setup).
  */
 KERNEL(1)
 libagx_m5_task_dispatch(global uint32_t *record, global uint32_t *flag,
@@ -229,7 +231,70 @@ libagx_m5_task_dispatch(global uint32_t *record, global uint32_t *flag,
    record[0] = enabled ? grid[0] * local_x : local_x;
    record[1] = enabled ? grid[1] * local_y : local_y;
    record[2] = enabled ? grid[2] * local_z : local_z;
-   *flag = enabled ? 1 : 0;
+   if (flag)
+      *flag = enabled ? 1 : 0;
+}
+
+/* Add to a 64-bit report using native 32-bit atomics, including the carry. */
+static inline void
+libagx_add_statistic(global uint32_t *statistic, uint64_t value)
+{
+   uint32_t low = value;
+   uint32_t previous = atomic_add(statistic, low);
+   uint32_t high = (value >> 32) + (previous + low < previous);
+   if (high)
+      atomic_add(statistic + 1, high);
+}
+
+/* Sum over the subgroup, in its last lane only. Each part has room for the
+ * carries of all lanes. */
+static inline uint64_t
+libagx_last_lane_sum(uint64_t value)
+{
+   uint32_t lo = value & 0xffffff;
+   uint32_t mid = (value >> 24) & 0xffffff;
+   uint32_t hi = value >> 48;
+   lo += sub_group_scan_exclusive_add(lo);
+   mid += sub_group_scan_exclusive_add(mid);
+   hi += sub_group_scan_exclusive_add(hi);
+   return lo + ((uint64_t)mid << 24) + ((uint64_t)hi << 48);
+}
+
+/*
+ * libagx_increment_ia() for the records of a multi-draw from first_draw on,
+ * one per invocation. `draws` is the first of them; the optional draw_count is
+ * the whole multi-draw's. Disabled statistics are the scratch page.
+ */
+KERNEL(32)
+libagx_increment_ia_multi(global uint32_t *ia_vertices,
+                          global uint32_t *ia_primitives,
+                          global uint32_t *vs_invocations,
+                          global uint32_t *c_prims, global uint32_t *c_invs,
+                          constant uint32_t *draws,
+                          constant uint32_t *draw_count, uint32_t first_draw,
+                          uint32_t max_draws, uint32_t stride_el,
+                          enum mesa_prim prim)
+{
+   const uint32_t draw = cl_global_id.x;
+   uint32_t active = max_draws;
+   if (draw_count)
+      active = libagx_indirect_draws_left(*draw_count, first_draw, max_draws);
+
+   struct libagx_ia_count count = {0, 0};
+   if (draw < active) {
+      const uint2 record = vload2(0, draws + (uint64_t)draw * stride_el);
+      count = libagx_draw_ia_count(record.x, record.y, prim);
+   }
+
+   const uint64_t vertices = libagx_last_lane_sum(count.vertices);
+   const uint64_t primitives = libagx_last_lane_sum(count.primitives);
+   if (get_sub_group_local_id() == get_sub_group_size() - 1u && vertices) {
+      libagx_add_statistic(ia_vertices, vertices);
+      libagx_add_statistic(vs_invocations, vertices);
+      libagx_add_statistic(ia_primitives, primitives);
+      libagx_add_statistic(c_prims, primitives);
+      libagx_add_statistic(c_invs, primitives);
+   }
 }
 
 /* Account for one view's task dispatch. An indirect or conditional draw
@@ -243,15 +308,9 @@ libagx_m5_count_task_invocations(constant uint32_t *grid,
    if (execute && !*execute)
       return;
 
-   /* A single legal task draw can reach 2^32 invocations. Accumulate the
-    * 64-bit report using native 32-bit atomics, including the carry when
-    * earlier draws have already incremented the low word. */
-   uint64_t invocations = (uint64_t)local_size * grid[0] * grid[1] * grid[2];
-   uint32_t low = invocations;
-   uint32_t previous = atomic_add(statistic, low);
-   uint32_t high = (invocations >> 32) + (previous + low < previous);
-   if (high)
-      atomic_add(statistic + 1, high);
+   /* A single legal task draw can reach 2^32 invocations. */
+   libagx_add_statistic(statistic,
+                        (uint64_t)local_size * grid[0] * grid[1] * grid[2]);
 }
 
 /*

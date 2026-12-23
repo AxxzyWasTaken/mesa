@@ -131,13 +131,9 @@ main()
 
 /* The retained level table: counts, then fill cursors. */
 uint64_t
-level_table(uint64_t retained, uint jobs)
+level_table(uint64_t retained, uint jobs, uint leaves)
 {
-#ifdef HK_AGX3_REFIT_TOP
-   return retained + uint64_t(HK_AGX3_RETAINED_LEVELS(jobs, TOP_ARG(leaf_bound)));
-#else
-   return retained + uint64_t(HK_AGX3_RETAINED_LEVELS(jobs, args.leaf_bound));
-#endif
+   return retained + uint64_t(HK_AGX3_RETAINED_LEVELS(jobs, leaves));
 }
 
 #ifndef HK_AGX3_REFIT_TOP
@@ -174,6 +170,7 @@ save(uint id)
 {
    hk_agx3_plan_state plan = DEREF(REF(hk_agx3_plan_state)(args.plan_state));
    uint jobs = plan.job_count;
+   uint leaves = DEREF(args.header).active_leaf_count;
    REF(hk_agx3_retained_state) state = REF(hk_agx3_retained_state)(args.retained);
    uint64_t records = args.retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
    uint64_t offsets = records + uint64_t(jobs) * uint64_t(HK_AGX3_RETAINED_JOB_BYTES);
@@ -186,16 +183,16 @@ save(uint id)
       saved.end_slot = plan.next_slot;
       saved.depth = plan.depth;
       saved.deepest_level = 0;
-      saved.active_leaves = DEREF(args.header).active_leaf_count;
+      saved.active_leaves = leaves;
       saved.leaf_jobs = 0;
       saved.inner_jobs = 0;
       DEREF(state) = saved;
-      uint64_t table = level_table(args.retained, jobs);
+      uint64_t table = level_table(args.retained, jobs, leaves);
       for (uint i = 0; i < HK_AGX3_REFIT_LEVELS * 2u; ++i)
          DEREF(INDEX(uint32_t, table, i)) = 0u;
    }
-   if (id < args.leaf_bound)
-      DEREF(INDEX(uint32_t, args.retained + uint64_t(HK_AGX3_RETAINED_SLOTS(jobs, args.leaf_bound)),
+   if (id < leaves)
+      DEREF(INDEX(uint32_t, args.retained + uint64_t(HK_AGX3_RETAINED_SLOTS(jobs, leaves)),
                   id)) = ~0u;
    if (id >= jobs)
       return;
@@ -244,10 +241,11 @@ number(uint id)
       DEREF(state).root_job = retained;
    }
    if (job.node_kind == HK_AGX3_NODE_LEAF) {
-      uint64_t slots = args.retained + uint64_t(HK_AGX3_RETAINED_SLOTS(jobs, args.leaf_bound));
+      uint leaves = DEREF(state).active_leaves;
+      uint64_t slots = args.retained + uint64_t(HK_AGX3_RETAINED_SLOTS(jobs, leaves));
       for (uint c = 0; c < min(job.child_count, 8u); ++c) {
          uint leaf = job.triangle_offsets[c] / leaf_size();
-         if (leaf < args.leaf_bound)
+         if (leaf < leaves)
             DEREF(INDEX(uint32_t, slots, leaf)) = first + c;
       }
    }
@@ -283,7 +281,7 @@ count_levels(uint id)
    REF(hk_agx3_retained_state) state = REF(hk_agx3_retained_state)(args.retained);
    uint jobs = DEREF(state).job_count;
    uint64_t records = args.retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
-   uint64_t table = level_table(args.retained, jobs);
+   uint64_t table = level_table(args.retained, jobs, DEREF(state).active_leaves);
    uint deepest = 0;
    hk_agx3_leaf_job job;
    bool inner = false;
@@ -329,7 +327,8 @@ count_levels(uint id)
 void
 list_levels(uint id)
 {
-   uint jobs = DEREF(REF(hk_agx3_retained_state)(args.retained)).job_count;
+   REF(hk_agx3_retained_state) state = REF(hk_agx3_retained_state)(args.retained);
+   uint jobs = DEREF(state).job_count;
    if (id >= jobs)
       return;
    uint64_t records = args.retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
@@ -337,7 +336,7 @@ list_levels(uint id)
    uint level = kind_count >> 8;
    if (((kind_count >> 4) & 15u) != HK_AGX3_NODE_INNER || level >= HK_AGX3_REFIT_LEVELS)
       return;
-   uint64_t table = level_table(args.retained, jobs);
+   uint64_t table = level_table(args.retained, jobs, DEREF(state).active_leaves);
    uint index = level_start(table, level) +
       atomicAdd(DEREF(INDEX(uint32_t, table, HK_AGX3_REFIT_LEVELS + level)), 1u);
    uint64_t list = table + uint64_t(HK_AGX3_RETAINED_LEVEL_BYTES);
@@ -348,16 +347,21 @@ void
 prepare(uint id, uint stride)
 {
    uint64_t source = args.retained;
+   uint leaf_bound = args.leaf_bound;
    if (args.metadata != 0ul) {
       libagx_gen1_as_metadata live = DEREF(REF(libagx_gen1_as_metadata)(args.metadata));
       source = live.native_base + live.retained_offset;
+      /* What follows the nodes of a structure updated in place has the room
+       * its own bound gave it. */
+      if (args.copy == 0u)
+         leaf_bound = live.leaf_bound;
    }
    hk_agx3_retained_state saved = DEREF(REF(hk_agx3_retained_state)(source));
    uint jobs = saved.job_count;
    if (args.copy != 0u) {
       /* An update into another structure keeps it updatable: copy the state,
        * the records and every child offset the leaf jobs may use. */
-      uint words = HK_AGX3_RETAINED_BYTES(jobs, args.leaf_bound) / 4u;
+      uint words = HK_AGX3_RETAINED_BYTES(jobs, saved.active_leaves) / 4u;
       for (uint i = id; i < words; i += stride)
          DEREF(INDEX(uint32_t, args.retained, i)) = DEREF(INDEX(uint32_t, source, i));
    }
@@ -368,10 +372,10 @@ prepare(uint id, uint stride)
 
    bool instances = args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
    uint64_t transforms = uint64_t(saved.end_slot) * 64ul;
-   uint64_t pointers = transforms + 64ul * uint64_t(args.leaf_bound);
+   uint64_t pointers = transforms + 64ul * uint64_t(leaf_bound);
    /* Instance encoding fills the pointer of every active instance. */
    if (instances && jobs != 0u) {
-      for (uint i = id; i < args.leaf_bound; i += stride) {
+      for (uint i = id; i < leaf_bound; i += stride) {
          uint64_t entry = args.output_bvh + pointers + uint64_t(i) * 16ul;
          DEREF(REF(uint64_t)(entry)) = 0ul;
          DEREF(REF(uint64_t)(entry + 8ul)) = 0ul;
@@ -392,7 +396,7 @@ prepare(uint id, uint stride)
    refit.job_count = jobs;
    refit.retained = args.copy != 0u ? args.retained : source;
    refit.end_slot = saved.end_slot;
-   refit.padding = 0u;
+   refit.leaf_bound = leaf_bound;
    DEREF(REF(hk_agx3_refit_state)(args.refit)) = refit;
    /* The command processor fetches these as they are, so this one thread
     * writes them all, empty ones included: a small structure runs fewer
@@ -408,7 +412,7 @@ prepare(uint id, uint stride)
                  propagate, HK_AGX3_REFIT_GROUP_SIZE);
       /* Workgroups of HK_AGX3_REFIT_GROUP_SIZE / 8 jobs for each level the
        * update encodes by level. */
-      uint64_t table = level_table(source, jobs);
+      uint64_t table = level_table(source, jobs, saved.active_leaves);
       const uint per_group = HK_AGX3_REFIT_GROUP_SIZE / 8u;
       for (uint l = 0; l < HK_AGX3_REFIT_LEVELS; ++l) {
          uint count = l < args.level ? min(DEREF(INDEX(uint32_t, table, l)), jobs) : 0u;
@@ -433,7 +437,7 @@ prepare(uint id, uint stride)
       job.opaque_build_word = empty ? HK_AGX3_PLAN_EMPTY : 0u;
       job.resource_id = args.resource_id;
       job.geometry_type = args.geometry_type;
-      job.leaf_bound = args.leaf_bound;
+      job.leaf_bound = leaf_bound;
       DEREF(REF(hk_agx3_envelope_job)(args.envelope)) = job;
    }
 }
@@ -512,7 +516,8 @@ inner(uint id)
    uint slot = id / 8u, lane = id % 8u;
    hk_agx3_refit_state refit = DEREF(REF(hk_agx3_refit_state)(args.refit));
    uint64_t records = refit.retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
-   uint64_t table = level_table(refit.retained, refit.job_count);
+   uint64_t table = level_table(refit.retained, refit.job_count,
+      DEREF(REF(hk_agx3_retained_state)(refit.retained)).active_leaves);
    bool live = slot < min(DEREF(INDEX(uint32_t, table, args.level)), refit.job_count);
    uint index = 0, count = 0;
    hk_agx3_retained_job job;
@@ -675,15 +680,28 @@ reciprocal_rte(float value)
              : (uint(result_exponent) << 23) | (quotient & 0x7fffffu);
 }
 
+/* The leaf and node bounds of the image: an update in place leaves the
+ * instance tail and everything behind the image where the bounds of the
+ * structure put them. */
+uvec2
+image_bounds()
+{
+   uint64_t metadata = TOP_ARG(metadata);
+   if (metadata == 0ul || (TOP_ARG(flags) & HK_AGX3_REFIT_TOP_KEEP_RETAINED) == 0u)
+      return uvec2(TOP_ARG(leaf_bound), TOP_ARG(node_bound));
+   libagx_gen1_as_metadata live = DEREF(REF(libagx_gen1_as_metadata)(metadata));
+   return uvec2(live.leaf_bound, live.node_bound);
+}
+
 void
-publish_refit_metadata(uint jobs, uint64_t image_bytes, uint64_t output_bvh)
+publish_refit_metadata(uint jobs, uint active_leaves, uvec2 image_bound,
+                       uint64_t image_bytes, uint64_t output_bvh)
 {
    uint64_t metadata = TOP_ARG(metadata);
    if (metadata == 0ul)
       return;
    uint flags = TOP_ARG(flags);
    uint build_flags = TOP_ARG(build_flags);
-   uint leaf_bound = TOP_ARG(leaf_bound);
    libagx_gen1_as_metadata live;
    live.native_base = output_bvh;
    live.image_bytes = image_bytes;
@@ -697,12 +715,12 @@ publish_refit_metadata(uint jobs, uint64_t image_bytes, uint64_t output_bvh)
    } else if ((build_flags & 1u) != 0u) { /* Vulkan ALLOW_UPDATE */
       live.retained_offset = TOP_ARG(retained_offset);
       live.retained_bytes =
-         uint64_t(HK_AGX3_RETAINED_BYTES(jobs, leaf_bound));
+         uint64_t(HK_AGX3_RETAINED_BYTES(jobs, active_leaves));
    }
    live.storage_bytes = max(image_bytes, live.retained_offset + live.retained_bytes);
    live.build_flags = build_flags;
-   live.leaf_bound = leaf_bound;
-   live.node_bound = TOP_ARG(node_bound);
+   live.leaf_bound = image_bound.x;
+   live.node_bound = image_bound.y;
    live.geometry_type = TOP_ARG(geometry_type);
    live.resource_id = TOP_ARG(resource_id);
    live.version = LIBAGX_GEN1_AS_METADATA_VERSION;
@@ -754,6 +772,7 @@ finish_refit_envelope(uint64_t retained, uint jobs, uint64_t bounds,
                            : DEREF(TOP_ARG(header)).active_leaf_count;
    uint resource_id = TOP_ARG(resource_id);
    REF(uint32_t) envelope_status = TOP_ARG(envelope_status);
+   uvec2 image_bound = image_bounds();
    bool empty = jobs == 0u || active_leaves == 0u;
    if (empty) {
       if (output_bvh == 0ul || (output_bvh & 63ul) != 0ul ||
@@ -766,14 +785,14 @@ finish_refit_envelope(uint64_t retained, uint jobs, uint64_t bounds,
                  i >= 20u && i < 26u ? 0x7fc00000u : 0u);
       store_word64(output_bvh + 144ul, output_bvh);
       store32(output_bvh + 176ul, resource_id != 0u ? resource_id : 1u);
-      publish_refit_metadata(jobs, 192ul, output_bvh);
+      publish_refit_metadata(jobs, saved.active_leaves, image_bound, 192ul, output_bvh);
       DEREF(envelope_status) = HK_AGX3_LEAF_SUCCESS;
       return;
    }
 
    uint64_t tail = uint64_t(saved.end_slot) * 64ul;
    bool instances = TOP_ARG(geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR;
-   uint leaf_bound = TOP_ARG(leaf_bound);
+   uint leaf_bound = image_bound.x;
    uint64_t transform_offset = tail;
    uint64_t pointer_offset = tail + 64ul * uint64_t(leaf_bound);
    uint64_t descriptor_offset = instances
@@ -801,7 +820,7 @@ finish_refit_envelope(uint64_t retained, uint jobs, uint64_t bounds,
          gen1_write_header(output_bvh, false, instances, 2u, size, lo, hi,
                            transform_offset, descriptor_offset, pointers,
                            resource_id, opaque_build_word);
-         publish_refit_metadata(jobs, size, output_bvh);
+         publish_refit_metadata(jobs, saved.active_leaves, image_bound, size, output_bvh);
       }
       return;
    }
@@ -838,7 +857,7 @@ finish_refit_envelope(uint64_t retained, uint jobs, uint64_t bounds,
    store32(d + 176ul, 0u);
    store32(d + 180ul, 0u);
 
-   publish_refit_metadata(jobs, size, output_bvh);
+   publish_refit_metadata(jobs, saved.active_leaves, image_bound, size, output_bvh);
    DEREF(envelope_status) = HK_AGX3_LEAF_SUCCESS;
 }
 
@@ -940,6 +959,7 @@ main()
    uint deepest_level = 0u;
    uint leaf_jobs = 0u;
    uint inner_jobs = 0u;
+   uint active_leaves = 0u;
    uint64_t refit_ptr = TOP_ARG(refit);
    if (refit_ptr != 0ul) {
       retained = DEREF(RO_REF(hk_agx3_refit_state)(refit_ptr)).retained;
@@ -958,11 +978,12 @@ main()
       deepest_level = saved.deepest_level;
       leaf_jobs = saved.leaf_jobs;
       inner_jobs = saved.inner_jobs;
+      active_leaves = saved.active_leaves;
    }
 
    if (jobs != 0u && top_levels != 0u) {
       if (gl_SubgroupID == 0u) {
-         uint64_t table = level_table(retained, jobs);
+         uint64_t table = level_table(retained, jobs, active_leaves);
          uint c = tid < HK_AGX3_REFIT_LEVELS
                      ? min(DEREF(RO_INDEX(uint32_t, table, tid)), jobs)
                      : 0u;
@@ -986,7 +1007,8 @@ main()
 
       uint64_t records = retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
       REF(uint32_t) status_buf = TOP_ARG(status);
-      uint64_t list = level_table(retained, jobs) + uint64_t(HK_AGX3_RETAINED_LEVEL_BYTES);
+      uint64_t list = level_table(retained, jobs, active_leaves) +
+                      uint64_t(HK_AGX3_RETAINED_LEVEL_BYTES);
       uint start_level = min(deepest_level, top_levels - 1u);
       for (int lvl = int(start_level); lvl >= 0; --lvl) {
          uint level_count = s_level_count[lvl];

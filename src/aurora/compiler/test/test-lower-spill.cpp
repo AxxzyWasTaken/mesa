@@ -625,9 +625,7 @@ TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.has_scratch = true;
       key.max_scratch_B = 4088u;
       struct agx_shader_info out = {};
@@ -1441,22 +1439,12 @@ TEST_F(LowerSpill, Agx3cScheduleStaticFillsComputeFragmentVertexAndM5Hazards)
     * on AGX3C (M5) and AGX3D (G18G) for CS/FS/VS, packs cleanly, and strictly
     * refuses to cross M5 SCS, M5 RT, tex-coord-stage, and overlapping cube
     * transient-scratch hazards. */
-   const struct {
-      enum agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_CHIP_G17S, false},
-      {AGX_CHIP_G18G, true},
-   };
-
-   for (const auto &target : targets) {
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       for (mesa_shader_stage stage :
            {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
          void *lmem = ralloc_context(NULL);
          agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = target.chip;
-         key.dev.emit_agx3d = target.emit_agx3d;
+         agx_device_key_set_target(&key.dev, chip);
          key.has_scratch = true;
 
          agx_builder *b = agx_test_builder(lmem);

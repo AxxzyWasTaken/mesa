@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: MIT */
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +10,10 @@
 #include "agx_nir.h"
 #include "agx_tilebuffer.h"
 #include "nir_builder.h"
+
+/* Every check in this test is an assert(); keep them in NDEBUG builds. */
+#undef NDEBUG
+#include <assert.h>
 
 static void
 dump(const char *name, enum pipe_format format,

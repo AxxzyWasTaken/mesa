@@ -9,6 +9,9 @@ extern "C" {
 #endif
 
 #define AGX_VDM_MESH_STATE_LENGTH    56u
+/* Byte offsets of the program pairs in the state record. */
+#define AGX_VDM_MESH_STATE_OBJECT_PAIR_OFFSET 20u
+#define AGX_VDM_MESH_STATE_MESH_PAIR_OFFSET   28u
 #define AGX_VDM_MESH_DISPATCH_LENGTH 28u
 #define AGX_VDM_MESH_STATE_HEADER    UINT32_C(0x40000d2c)
 #define AGX_VDM_MESH_DISPATCH_BASE   UINT32_C(0x70000000)

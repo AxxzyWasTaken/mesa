@@ -8,15 +8,9 @@
  * AGX2 and AGX3D (agx_has_static_register_split()). The spiller itself takes
  * any encoding, so the tests also keep the AGX3 keys they were written with.
  */
-struct remat_key {
-   enum agx_isa_encoding encoding;
-   enum agx_chip chip;
-   bool emit_agx3d;
-};
-
-static const remat_key remat_keys[] = {
-   {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false},
-   {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+static const enum agx_chip remat_chips[] = {
+   AGX_CHIP_G14G,
+   AGX_CHIP_G18G,
 };
 
 /* The remat-only pass is an occupancy optimization of a program that already
@@ -27,16 +21,14 @@ static const remat_key remat_keys[] = {
  * fragment preambles recompile without rematerialization.
  */
 static void
-remat_only_keeps_phi_webs_in_registers(const remat_key &k)
+remat_only_keeps_phi_webs_in_registers(enum agx_chip chip)
 {
    for (unsigned mode = 0; mode < 4; ++mode) {
       SCOPED_TRACE(mode);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = k.encoding;
-      key.dev.chip = k.chip;
-      key.dev.emit_agx3d = k.emit_agx3d;
+      agx_device_key_set_target(&key.dev, chip);
       key.has_scratch = true;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
@@ -92,11 +84,10 @@ remat_only_keeps_phi_webs_in_registers(const remat_key &k)
 
 TEST(SpillFallback, RematOnlyKeepsPhiWebsInRegisters)
 {
-   remat_only_keeps_phi_webs_in_registers(
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false});
-   for (const remat_key &k : remat_keys) {
-      SCOPED_TRACE(k.chip);
-      remat_only_keeps_phi_webs_in_registers(k);
+   remat_only_keeps_phi_webs_in_registers(AGX_CHIP_G17P);
+   for (enum agx_chip chip : remat_chips) {
+      SCOPED_TRACE(chip);
+      remat_only_keeps_phi_webs_in_registers(chip);
    }
 }
 
@@ -106,14 +97,12 @@ TEST(SpillFallback, RematOnlyKeepsPhiWebsInRegisters)
  * exceed the budget. Nothing goes to scratch.
  */
 static void
-remat_only_rematerializes_constants_without_scratch(const remat_key &k)
+remat_only_rematerializes_constants_without_scratch(enum agx_chip chip)
 {
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
    agx_shader_key key = {};
-   key.dev.encoding = k.encoding;
-   key.dev.chip = k.chip;
-   key.dev.emit_agx3d = k.emit_agx3d;
+   agx_device_key_set_target(&key.dev, chip);
    key.has_scratch = true;
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_FRAGMENT;
@@ -161,11 +150,10 @@ remat_only_rematerializes_constants_without_scratch(const remat_key &k)
 
 TEST(SpillFallback, RematOnlyRematerializesConstantsWithoutScratch)
 {
-   remat_only_rematerializes_constants_without_scratch(
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false});
-   for (const remat_key &k : remat_keys) {
-      SCOPED_TRACE(k.chip);
-      remat_only_rematerializes_constants_without_scratch(k);
+   remat_only_rematerializes_constants_without_scratch(AGX_CHIP_G17G);
+   for (enum agx_chip chip : remat_chips) {
+      SCOPED_TRACE(chip);
+      remat_only_rematerializes_constants_without_scratch(chip);
    }
 }
 

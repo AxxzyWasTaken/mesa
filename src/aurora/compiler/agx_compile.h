@@ -953,6 +953,23 @@ uint64_t agx_nir_per_vertex_inputs(nir_shader *s);
 bool agx_nir_lower_clip_m1_1(struct nir_shader *s);
 bool agx_nir_clip_m1_1_complete(struct nir_shader *s);
 bool agx_nir_lower_cull_distance_vs(struct nir_shader *s);
+
+/* Move the gl_CullDistance inputs of a fragment shader, or outputs of another
+ * stage, from behind gl_ClipDistance in the CLIP_DIST slots to the CULL_DIST
+ * slots, so that each array can have its own interpolation qualifier. Both
+ * sides of the interface have to do it, after agx_nir_lower_cull_distance_vs()
+ * and nir_opt_varyings(). PerVertexKHR inputs, which are read as the stage
+ * before stored them, stay.
+ */
+bool agx_nir_separate_cull_distances(struct nir_shader *s);
+
+/* Pack the distances that a fragment shader reads as the stage before it does.
+ * It can declare fewer clip distances than that stage writes, or none, and then
+ * its cull distances are packed at another place.
+ */
+bool agx_nir_link_distance_inputs(struct nir_shader *fs,
+                                  const struct nir_shader *producer);
+
 bool agx_nir_lower_cull_distance_fs(struct nir_shader *s,
                                     unsigned nr_distances);
 bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,

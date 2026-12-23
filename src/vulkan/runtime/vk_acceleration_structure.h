@@ -106,8 +106,15 @@ struct vk_build_config {
    bool updateable;
    bool u64_keys;
    bool packed_u64_keys;
-   /* Give Morton codes the same cell size on every axis. */
+   /* Give Morton codes the same cell size on every axis, within the limits of
+    * morton_extent(). */
    bool uniform_morton;
+   /* H-PLOC credits a merge with part of the surface area of the two clusters,
+    * for trees of less surface area. */
+   bool hploc_merge_credit;
+   /* Leave out instances whose bounds are infinite. For encoders that refuse a
+    * structure with such bounds; others can keep and hit them. */
+   bool finite_instance_bounds;
    bool late_pair_compression;
    uint32_t build_flags;
 };
@@ -211,6 +218,12 @@ struct vk_acceleration_structure_build_ops {
                             struct vk_acceleration_structure_build_state *states,
                             uint32_t build_count, uint32_t build_flags);
    bool allow_fused_leaf_morton;
+   /* Number the leaves of updateable indirect builds, and of their updates, by
+    * the real primitive counts instead of the largest possible ones. Only the
+    * real counts of an update have to match those of the build, so a driver
+    * that finds a primitive by its leaf place in an update needs this.
+    */
+   bool dense_indirect_leaves;
 
    const uint32_t *leaf_spirv_override;
    size_t leaf_spirv_override_size;
@@ -310,6 +323,20 @@ void vk_accel_struct_cmd_begin_debug_marker(VkCommandBuffer commandBuffer,
 
 void vk_accel_struct_cmd_end_debug_marker(VkCommandBuffer commandBuffer,
                                           struct vk_acceleration_structure_build_marker *marker);
+
+/* leaf_args::leaf_count of a driver that sets dense_indirect_leaves. */
+static inline uint32_t
+vk_dense_indirect_leaf_count(const struct vk_acceleration_structure_build_state *state)
+{
+   if (!state->indirect_addr ||
+       !(state->config.build_flags & VK_BUILD_FLAG_ALWAYS_ACTIVE))
+      return 0;
+
+   uint32_t leaf_count = 0;
+   for (uint32_t i = 0; i < state->build_info->geometryCount; i++)
+      leaf_count += state->build_range_infos[i].primitiveCount;
+   return leaf_count;
+}
 
 static inline uint32_t
 vk_ir_node_size(VkGeometryTypeKHR geometry_type, uint32_t build_flags)

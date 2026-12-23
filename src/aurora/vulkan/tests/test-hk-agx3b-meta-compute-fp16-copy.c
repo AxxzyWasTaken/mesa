@@ -68,7 +68,7 @@ struct mip_push_mirror {
    uint32_t metadata_major_is_x;
    uint32_t uncompressed_mode;
 };
-static_assert(sizeof(struct mip_push_mirror) == 64);
+static_assert(sizeof(struct mip_push_mirror) == 64, "no padding");
 
 struct comp_src_push_mirror {
    uint64_t dst_addr;
@@ -86,7 +86,7 @@ struct comp_src_push_mirror {
    uint32_t slice_count;
    uint32_t pad;
 };
-static_assert(sizeof(struct comp_src_push_mirror) == 64);
+static_assert(sizeof(struct comp_src_push_mirror) == 64, "no padding");
 
 /* Fake BO storage for real AGX3B shader compilation via hk_compile_shader(). */
 struct fake_code_bo {

@@ -145,6 +145,24 @@ bool hk_dependency_is_deferrable_xfer_visibility(const VkDependencyInfo *dep);
  * non-global-store consumer or stream close. */
 bool hk_dependency_is_coherent_xfer_barrier(const VkDependencyInfo *dep);
 
+/* What a command buffer knows of the stores its renders' shaders made since
+ * the last flush that reached them (hk_cmd_buffer::state.render_stores). */
+enum hk_render_stores {
+   /* There are some. */
+   HK_RENDER_STORES_PENDING = 1u << 0,
+   /* A dependency made them available: its first scope holds the writes of a
+    * graphics shader stage. */
+   HK_RENDER_STORES_AVAILABLE = 1u << 1,
+};
+
+/* Record a dependency after such stores. True if later GPU work may now use
+ * their memory: this dependency, or an earlier one, made the stores available,
+ * and this one names a device access or performs a layout transition after
+ * them. An aliasing barrier may name no access at all and leave that to the
+ * next barrier. Barriers of one dependency do not chain with each other. */
+bool hk_dependency_exposes_render_stores(const VkDependencyInfo *dep,
+                                         uint8_t *stores);
+
 const char *hk_barrier_split_reason_name(enum hk_barrier_split_reason reason);
 
 bool hk_barrier_image_may_alias(VkImageCreateFlags2KHR flags,

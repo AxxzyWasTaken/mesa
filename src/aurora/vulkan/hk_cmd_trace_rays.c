@@ -571,8 +571,10 @@ hk_CmdTraceRaysIndirectKHR(
    if (!record_addr)
       return;
 
+   cmd->sync.indirect = true;
    hk_trace_rays_indirect(cmd, pipeline, record_addr,
                           record_addr + HK_RT_CMD_WIDTH, indirectDeviceAddress);
+   cmd->sync.indirect = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -588,8 +590,10 @@ hk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
 
    /* The application supplied the whole record, so the kernels can read it
     * where it is; only the threadgroup counts still have to be derived. */
+   cmd->sync.indirect = true;
    hk_trace_rays_indirect(cmd, pipeline, indirectDeviceAddress, 0,
                           indirectDeviceAddress + HK_RT_CMD_WIDTH);
+   cmd->sync.indirect = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -346,15 +346,6 @@ agx_set_shader_buffers(struct pipe_context *pctx, mesa_shader_stage shader,
    ctx->stage[shader].ssbo_writable_mask |= (writable_bitmask & count_mask) << start;
 }
 
-static bool
-agx_front_face_ccw(const struct agx_context *ctx)
-{
-   bool ccw = ctx->rast->base.front_ccw;
-   if (ctx->in_tess && !ctx->gs)
-      ccw ^= !ctx->stage[MESA_SHADER_TESS_EVAL].shader->tess.ccw;
-   return ccw;
-}
-
 static void
 agx_set_blend_color(struct pipe_context *pctx,
                     const struct pipe_blend_color *state)
@@ -1619,6 +1610,12 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
    ctx->dirty |= AGX_DIRTY_VIEWPORT;
 }
 
+static float
+agx_snap_viewport_coord(float v)
+{
+   return floorf(v * 256.0f + 0.5f) / 256.0f;
+}
+
 static unsigned
 agx_clamp_viewport_coord(float v, unsigned max_val)
 {
@@ -1638,16 +1635,21 @@ agx_get_scissor_extents(const struct pipe_viewport_state *vp,
    float trans_x = vp->translate[0], trans_y = vp->translate[1];
    float abs_scale_x = fabsf(vp->scale[0]), abs_scale_y = fabsf(vp->scale[1]);
 
-   /* Calculate the extent of the viewport. Note if a particular dimension of
-    * the viewport is an odd number of pixels, both the translate and the scale
-    * will have a fractional part of 0.5, so adding and subtracting them yields
-    * an integer. Therefore we don't need to round explicitly. Clamp in float
-    * before converting to unsigned so NaN, Inf, or out-of-range coordinates
-    * cannot trigger float-to-int UB. */
-   *minx = agx_clamp_viewport_coord(trans_x - abs_scale_x, fb->width);
-   *miny = agx_clamp_viewport_coord(trans_y - abs_scale_y, fb->height);
-   *maxx = agx_clamp_viewport_coord(trans_x + abs_scale_x, fb->width);
-   *maxy = agx_clamp_viewport_coord(trans_y + abs_scale_y, fb->height);
+   /* Calculate the pixel extent of the viewport, matching the hardware's 1/256
+    * subpixel rounding (halves up). Round the upper edge up so fractional
+    * viewports (e.g. glViewportIndexedf) do not clip off the last covered row
+    * or column (pixel centers when > 0.5, MSAA samples or 1x points/lines when
+    * > 0; like floor on the lower edge, oversized primitives can reach that
+    * boundary pixel). Clamp in float before converting to unsigned so NaN, Inf,
+    * or out-of-range coordinates cannot trigger float-to-int UB. */
+   *minx = agx_clamp_viewport_coord(
+      agx_snap_viewport_coord(trans_x - abs_scale_x), fb->width);
+   *miny = agx_clamp_viewport_coord(
+      agx_snap_viewport_coord(trans_y - abs_scale_y), fb->height);
+   *maxx = agx_clamp_viewport_coord(
+      ceilf(agx_snap_viewport_coord(trans_x + abs_scale_x)), fb->width);
+   *maxy = agx_clamp_viewport_coord(
+      ceilf(agx_snap_viewport_coord(trans_y + abs_scale_y)), fb->height);
 
    if (ss) {
       *maxx = MIN2(ss->maxx, *maxx);
@@ -16306,7 +16308,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          ((cf && cf->reads_z) ? 0x200000 : 0) |
          ((UINT32_C(1) << clip_dist_words) - 1),
       .cull_mode = rast->base.cull_face,
-      .front_face_ccw = agx_front_face_ccw(ctx), .point_size_output = psiz,
+      .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       /* The same provoking vertex as the VDM selector above. Honeykrisp
        * programs both on M5 (46478b5cfdc: with the PPP selector left at 0,
        * clipped last-vertex triangles took their flat inputs from vertex 0),
@@ -16505,7 +16507,7 @@ agx_g17p_draw_state(struct agx_batch *batch,
    state->line_width = rast->line_width;
    state->polygon_mode = rast->polygon_mode;
    state->cull_mode = rast->base.cull_face;
-   state->front_face_ccw = agx_front_face_ccw(ctx);
+   state->front_face_ccw = rast->base.front_ccw;
    state->provoking = rast->base.flatshade_first ? 0 : 2;
    state->depth_clip = rast->base.depth_clip_near;
    state->rasterizer_discard = rast->base.rasterizer_discard;
@@ -17544,7 +17546,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .cull_mode = rast->base.cull_face,
-      .front_face_ccw = agx_front_face_ccw(ctx), .point_size_output = psiz,
+      .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,
       .line_width_valid = agx_chip_is_agx3d(dev->chip) &&
                           batch->reduced_prim == MESA_PRIM_LINES,
@@ -17899,7 +17901,6 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       .output_select = varyings_dirty,
       .varying_counts_32 = varyings_dirty,
       .varying_counts_16 = varyings_dirty,
-      /* Also dirty with tess but agx_draw_patches dirties RS for that */
       .cull = IS_DIRTY(RS),
       .cull_2 = varyings_dirty,
       .fragment_shader =
@@ -17998,7 +17999,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
 
    if (dirty.cull) {
       agx_ppp_push_merged(&ppp, CULL, cfg, ctx->rast->cull) {
-         cfg.front_face_ccw = agx_front_face_ccw(ctx);
+         cfg.front_face_ccw = ctx->rast->base.front_ccw;
       }
    }
 
@@ -19350,7 +19351,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    libagx_tessellate(batch, tess_grid, AGX_BARRIER_ALL, mode,
                      POLY_TESS_MODE_WITH_COUNTS, state);
 
-   /* Face culling state needs to be specialized for tess */
+   /* The front face used to depend on tessellation. It no longer does, but it
+    * is not known whether other state still relies on this. */
    ctx->dirty |= AGX_DIRTY_RS;
 
    /* M5 skips a draw with rasterization discarded (agx_draw_vbo()): the
@@ -22477,7 +22479,7 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
 
    if (rs->cull_face != PIPE_FACE_NONE) {
       const bool flip_xy = (vp->scale[0] * vp->scale[1]) < 0.0f;
-      const bool front_ccw = agx_front_face_ccw(ctx);
+      const bool front_ccw = rs->front_ccw;
       for (unsigned bit = 0; bit < 2; ++bit) {
          if (!(winding_mask & BITFIELD_BIT(bit)))
             continue;
@@ -24381,9 +24383,6 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
          .layout = AGX_LAYOUT_GPU,
          .channels = channels,
          .address = base + ail_get_layer_offset_B(layout, layer),
-         .width = layout->width_px,
-         .height = layout->height_px,
-         .depth = layered ? layer_count : 1,
          .first_level = level,
          .last_level = level,
          .unk_mipmapped = layout->levels > 1,
@@ -24394,6 +24393,9 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
             ((uint64_t)layer * layout->compression_layer_stride_B),
          .page_aligned_layers = layout->page_aligned_layers,
       };
+      cfg.width = layout->width_px;
+      cfg.height = layout->height_px;
+      cfg.depth = layered ? layer_count : 1;
       agx_g17p_decompress_texture_format(channels, &cfg);
       if (msaa)
          cfg.samples = agx_translate_sample_count(layout->sample_count_sa);

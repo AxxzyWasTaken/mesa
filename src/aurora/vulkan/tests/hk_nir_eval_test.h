@@ -24,6 +24,7 @@
 
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_constant_expressions.h"
 
 struct hk_eval_ssbo {
    unsigned set;
@@ -123,6 +124,36 @@ hk_eval_type_stride(const struct glsl_type *type)
       return glsl_get_components(elem) * (glsl_get_bit_size(elem) / 8);
    }
    return glsl_get_components(type) * (glsl_get_bit_size(type) / 8);
+}
+
+/* Any op, as the constant folder evaluates it. */
+static inline void
+hk_eval_alu_const(const struct hk_eval_env *env, const nir_alu_instr *alu,
+                  uint64_t res[4])
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
+   nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
+   nir_const_value dest[NIR_MAX_VEC_COMPONENTS] = {0};
+   /* The size of the unsized operands. */
+   unsigned bit_size = nir_alu_type_get_type_size(info->output_type)
+                          ? 0 : alu->def.bit_size;
+
+   HK_EVAL_CHECK(alu->def.num_components <= 4);
+   for (unsigned i = 0; i < info->num_inputs; ++i) {
+      const unsigned src_bit_size = nir_src_bit_size(alu->src[i].src);
+      if (!bit_size && !nir_alu_type_get_type_size(info->input_types[i]))
+         bit_size = src_bit_size;
+      for (unsigned c = 0; c < nir_ssa_alu_instr_src_components(alu, i); ++c) {
+         src[i][c] = nir_const_value_for_raw_uint(
+            hk_eval_alu_src(env, &alu->src[i], c), src_bit_size);
+      }
+      srcs[i] = src[i];
+   }
+   nir_eval_const_opcode(alu->op, dest, NULL, alu->def.num_components,
+                         bit_size ? bit_size : 32, srcs, 0);
+   for (unsigned c = 0; c < alu->def.num_components; ++c)
+      res[c] = nir_const_value_as_uint(dest[c], alu->def.bit_size);
 }
 
 static inline void
@@ -405,9 +436,9 @@ hk_eval_alu(struct hk_eval_env *env, const nir_alu_instr *alu)
             r = (uint32_t)(s0 >> 32);
             break;
          default:
-            fprintf(stderr, "hk_nir_eval_test: unsupported alu op %s\n",
-                    nir_op_infos[alu->op].name);
-            HK_EVAL_CHECK(!"unsupported alu op");
+            hk_eval_alu_const(env, alu, res);
+            r = res[c];
+            break;
          }
          res[c] = r;
       }
@@ -1000,6 +1031,8 @@ hk_wg_step_thread(struct hk_wg_thread *thr, uint8_t *shared_mem,
       }
       case nir_instr_type_intrinsic: {
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (env->intrinsic && env->intrinsic(env, intr))
+            break;
          switch (intr->intrinsic) {
          case nir_intrinsic_load_global_invocation_id:
             for (unsigned c = 0; c < 3; ++c)

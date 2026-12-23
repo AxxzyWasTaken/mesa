@@ -17,6 +17,7 @@
 #include "aurora/lib/agx_device.h"
 #include "aurora/lib/agx_nir_lower_vbo.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
+#include "util/bitscan.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
 #include "util/mesa-blake3.h"
@@ -175,13 +176,6 @@ hk_get_device_extensions(const struct agx_device *dev,
                          const struct hk_instance *instance,
                          struct vk_device_extension_table *ext)
 {
-   /* Keep the upstream AGX2 extension profile until the newly added common
-    * implementations have been qualified there. Every chip on the native
-    * graphics path (G15, G16G, G17P) and M5 takes the extended profile.
-    */
-   const bool native_agx3 =
-      agx_chip_native_agx3(dev->chip) || agx_chip_g17_m5(dev->chip);
-
    /*
     * VK_KHR_ray_query and everything it depends on, through the software
     * traversal (hk_nir_lower_ray_queries.c) and the software BVH builder
@@ -1348,10 +1342,8 @@ hk_get_device_properties(const struct agx_device *dev,
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);
 
-   const struct agx_device_key compiler_key = {
-      .chip = dev->chip,
-      .encoding = agx_chip_isa_encoding(dev->chip),
-   };
+   struct agx_device_key compiler_key = {0};
+   agx_device_key_set_target(&compiler_key, dev->chip);
 
    /* The hardware limit is 128. However, we need to set a lower limit to
     * account for duplicated system values: clip/cull and viewport targets.
@@ -2175,293 +2167,165 @@ hk_codegen_env_hash(void)
    return h;
 }
 
-/* Whether a program's shaders emulate custom border colours is decided at
- * the first sampler that needs it (hk_sampler.c), which lands at a different
- * point among the shaders compiled on worker threads each time the program
- * runs. Shaders compiled before it leave the emulation out and need an
- * emulating twin, built on the draw that binds them, and the shader cache key
- * carries the setting, so a run that met the sampler at another point missed
- * the cache. Remember in the disk cache that this program needed it, so its
- * next run emulates from the start. The emulation is a branch on the bound
- * sampler, correct with or without a custom border. */
-static bool
-hk_border_emulation_key(struct hk_physical_device *pdev, cache_key key)
-{
+/* Shaders leave some emulation out until the program creates an object that
+ * needs it: a custom border colour, a view with a minLod, a sparse buffer, a
+ * LOD bias, a texel buffer past 2^28 elements. Programs often do that after
+ * compiling pipelines, at another point among their worker threads each time
+ * they run. Shaders compiled before it need an emulating twin, built on the
+ * draw that binds them, and the shader cache key carries the setting, so a run
+ * that met the object at another point missed the cache. Remember that this
+ * program needed it, so that its next run emulates from the start. The
+ * emulation is correct without such an object, so a stale hint only costs
+ * speed.
+ *
+ * A hint describes the program, not the compiler. It is kept in
+ * hints_disk_cache, which outlives driver updates, under the program's name.
+ */
 #ifdef ENABLE_SHADER_CACHE
-   if (!pdev->vk.disk_cache)
-      return false;
-   /* v3: hints recorded before A4R4G4B4/A4B4G4R4 views stopped enabling RGBA4
-    * (and with it all border) emulation.
-    * Existing Gen10 hints recorded under v3 include ordinary opaque-black
-    * samplers before deferred RGBA4 border selection was enabled. */
-   static const char tag[] = "hk border emulation v3";
-   static const char gen10_tag[] = "hk border emulation gen10 deferred v1";
+static bool
+hk_hint_key(struct hk_physical_device *pdev, const char *hint, uint32_t bit,
+            cache_key key)
+{
+   /* Programs without a name would share their hints. They keep none. */
    const char *process = util_get_process_name();
+   if (!pdev->hints_disk_cache || !process || !process[0])
+      return false;
+
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
-   if (agx_chip_gen10_deferred_border_sampler(pdev->dev.chip))
-      _mesa_blake3_update(&ctx, gen10_tag, sizeof(gen10_tag));
-   else
-      _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   if (process)
-      _mesa_blake3_update(&ctx, process, strlen(process));
+   _mesa_blake3_update(&ctx, hint, strlen(hint) + 1);
+   _mesa_blake3_update(&ctx, &bit, sizeof(bit));
+   _mesa_blake3_update(&ctx, process, strlen(process));
    _mesa_blake3_final(&ctx, hash);
-   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
+   disk_cache_compute_key(pdev->hints_disk_cache, hash, sizeof(hash), key);
    return true;
-#else
-   return false;
+}
+#endif
+
+/* Return the bits of mask that earlier runs of this program remembered. */
+static uint32_t
+hk_hint_recall(struct hk_physical_device *pdev, const char *hint, uint32_t mask)
+{
+   uint32_t seen = 0;
+#ifdef ENABLE_SHADER_CACHE
+   u_foreach_bit(bit, mask) {
+      cache_key key;
+      if (!hk_hint_key(pdev, hint, bit, key))
+         break;
+      void *entry = disk_cache_get(pdev->hints_disk_cache, key, NULL);
+      if (entry)
+         seen |= BITFIELD_BIT(bit);
+      free(entry);
+   }
+#endif
+   return seen;
+}
+
+/* The disk cache never replaces an entry, so a stored mask could not gain bits
+ * later. Store an entry for each bit instead. */
+static void
+hk_hint_remember(struct hk_physical_device *pdev, const char *hint,
+                 uint32_t mask)
+{
+#ifdef ENABLE_SHADER_CACHE
+   static const uint8_t seen = 1;
+   u_foreach_bit(bit, mask) {
+      cache_key key;
+      if (!hk_hint_key(pdev, hint, bit, key))
+         break;
+      disk_cache_put(pdev->hints_disk_cache, key, &seen, sizeof(seen), NULL);
+   }
 #endif
 }
+
+/* Entries stay valid across driver builds. Rename a hint when the bits of its
+ * mask change meaning or when it used to be recorded too eagerly. */
+static const char hk_border_hint[] = "border";
+static const char hk_min_lod_hint[] = "min_lod";
+static const char hk_sparse_bda_hint[] = "sparse_bda";
+static const char hk_lod_bias_hint[] = "lod_bias";
+static const char hk_long_texel_hint[] = "long_texel";
 
 void
 hk_border_emulation_recall(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_border_emulation_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen)
+   if (hk_hint_recall(pdev, hk_border_hint, 1))
       p_atomic_set(&pdev->border_emulation, 1);
-   free(seen);
-#endif
 }
 
 void
 hk_border_emulation_remember(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   static const uint8_t seen = 1;
-   cache_key key;
-   if (hk_border_emulation_key(pdev, key))
-      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
-#endif
-}
-
-static bool
-hk_min_lod_emulation_key(struct hk_physical_device *pdev, cache_key key)
-{
-#ifdef ENABLE_SHADER_CACHE
-   if (!pdev->vk.disk_cache)
-      return false;
-   static const char tag[] = "hk min_lod emulation v2";
-   const char *process = util_get_process_name();
-   struct mesa_blake3 ctx;
-   blake3_hash hash;
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   if (process)
-      _mesa_blake3_update(&ctx, process, strlen(process));
-   _mesa_blake3_final(&ctx, hash);
-   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
-   return true;
-#else
-   return false;
-#endif
+   hk_hint_remember(pdev, hk_border_hint, 1);
 }
 
 void
 hk_min_lod_emulation_recall(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_min_lod_emulation_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen && size == sizeof(uint32_t)) {
-      uint32_t mask = 0;
-      memcpy(&mask, seen, sizeof(mask));
-      mask &= HK_MIN_LOD_ALL_MASK;
-      if (mask)
-         __atomic_fetch_or(&pdev->min_lod_emulation_mask, mask,
-                           __ATOMIC_RELEASE);
-   }
-   free(seen);
-#endif
+   const uint32_t mask =
+      hk_hint_recall(pdev, hk_min_lod_hint, HK_MIN_LOD_ALL_MASK);
+   if (mask)
+      __atomic_fetch_or(&pdev->min_lod_emulation_mask, mask, __ATOMIC_RELEASE);
 }
 
 void
 hk_min_lod_emulation_remember(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   if (hk_min_lod_emulation_key(pdev, key)) {
-      const uint32_t mask =
-         hk_physical_device_min_lod_mask(pdev) & HK_MIN_LOD_ALL_MASK;
-      if (mask)
-         disk_cache_put(pdev->vk.disk_cache, key, &mask, sizeof(mask), NULL);
-   }
-#endif
-}
-
-/* Like the border emulation above: a program that creates its first
- * sparse-residency buffer after compiling pipelines needs guarded twins and
- * misses the cache next run unless the guards start on. */
-static bool
-hk_sparse_bda_residency_key(struct hk_physical_device *pdev, cache_key key)
-{
-#ifdef ENABLE_SHADER_CACHE
-   if (!pdev->vk.disk_cache)
-      return false;
-   static const char tag[] = "hk sparse bda residency";
-   const char *process = util_get_process_name();
-   struct mesa_blake3 ctx;
-   blake3_hash hash;
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   if (process)
-      _mesa_blake3_update(&ctx, process, strlen(process));
-   _mesa_blake3_final(&ctx, hash);
-   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
-   return true;
-#else
-   return false;
-#endif
+   hk_hint_remember(pdev, hk_min_lod_hint,
+                    hk_physical_device_min_lod_mask(pdev) & HK_MIN_LOD_ALL_MASK);
 }
 
 void
 hk_sparse_bda_residency_recall(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_sparse_bda_residency_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen)
+   if (hk_hint_recall(pdev, hk_sparse_bda_hint, 1))
       p_atomic_set(&pdev->sparse_bda_residency, 1);
-   free(seen);
-#endif
 }
 
 void
 hk_sparse_bda_residency_remember(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   static const uint8_t seen = 1;
-   cache_key key;
-   if (hk_sparse_bda_residency_key(pdev, key))
-      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
-#endif
-}
-
-/* Like border emulation above: a Gen4-sampler program that creates its first
- * non-zero mipLodBias sampler after compiling pipelines switches to biased
- * twins and recalls the flag on the next run so pipelines compile biased
- * immediately. */
-static bool
-hk_lod_bias_emulation_key(struct hk_physical_device *pdev, cache_key key)
-{
-#ifdef ENABLE_SHADER_CACHE
-   if (!pdev->vk.disk_cache)
-      return false;
-   static const char tag[] = "hk lod bias emulation";
-   struct mesa_blake3 ctx;
-   blake3_hash hash;
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   _mesa_blake3_final(&ctx, hash);
-   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
-   return true;
-#else
-   return false;
-#endif
+   hk_hint_remember(pdev, hk_sparse_bda_hint, 1);
 }
 
 void
 hk_lod_bias_emulation_recall(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_lod_bias_emulation_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen) {
-      uint32_t mask =
-         size >= sizeof(uint8_t) ? (*(const uint8_t *)seen & HK_LOD_BIAS_EMU_MASK)
-                                 : HK_LOD_BIAS_EMU_ALL;
-      if (!mask)
-         mask = HK_LOD_BIAS_EMU_ALL;
+   const uint32_t mask =
+      hk_hint_recall(pdev, hk_lod_bias_hint, HK_LOD_BIAS_EMU_MASK);
+   if (mask)
       __atomic_fetch_or(&pdev->lod_bias_emulation, mask, __ATOMIC_RELEASE);
-   }
-   free(seen);
-#endif
 }
 
 void
 hk_lod_bias_emulation_remember(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   const uint8_t seen =
-      (uint8_t)(p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_MASK);
-   if (!seen)
-      return;
-   cache_key key;
-   if (hk_lod_bias_emulation_key(pdev, key))
-      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
-#endif
-}
-
-/* Like border emulation above: an AGX3 program that creates its first texel
- * buffer view past 2^28 elements after compiling pipelines switches to
- * long-texel twins and recalls the flag on the next run so pipelines compile
- * with long-texel support immediately. */
-static bool
-hk_long_texel_buffer_key(struct hk_physical_device *pdev, cache_key key)
-{
-#ifdef ENABLE_SHADER_CACHE
-   if (!pdev->vk.disk_cache)
-      return false;
-   static const char tag[] = "hk long texel buffer";
-   struct mesa_blake3 ctx;
-   blake3_hash hash;
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   _mesa_blake3_final(&ctx, hash);
-   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
-   return true;
-#else
-   return false;
-#endif
+   hk_hint_remember(pdev, hk_lod_bias_hint,
+                    p_atomic_read(&pdev->lod_bias_emulation) &
+                       HK_LOD_BIAS_EMU_MASK);
 }
 
 void
 hk_long_texel_buffer_recall(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_long_texel_buffer_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen)
+   if (hk_hint_recall(pdev, hk_long_texel_hint, 1))
       p_atomic_set(&pdev->long_texel_buffer, 1);
-   free(seen);
-#endif
 }
 
 void
 hk_long_texel_buffer_remember(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   static const uint8_t seen = 1;
-   cache_key key;
-   if (hk_long_texel_buffer_key(pdev, key))
-      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
-#endif
+   hk_hint_remember(pdev, hk_long_texel_hint, 1);
 }
 
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
    uint64_t disk_cache_id;
+   const uint64_t env_hash = hk_codegen_env_hash();
    hk_cache_identity(hk_compiler_id, &pdev->dev,
-                     hk_physical_device_compiler_flags(pdev),
-                     hk_codegen_env_hash(),
+                     hk_physical_device_compiler_flags(pdev), env_hash,
                      pdev->vk.properties.pipelineCacheUUID, &disk_cache_id);
    memcpy(pdev->vk.properties.shaderBinaryUUID,
           pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
@@ -2488,19 +2352,28 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    char driver_id[2 * 20 + 1];
    mesa_bytes_to_hex(driver_id, hk_compiler_id, 20);
    /* A single game's compiled variants can exceed the 1 GiB default. */
+   const uint64_t max_size = UINT64_C(4) << 30;
    pdev->vk.disk_cache = disk_cache_create_with_default_size(
-      renderer, driver_id, disk_cache_id, UINT64_C(4) << 30);
+      renderer, driver_id, disk_cache_id, max_size);
    if (pdev->vk.disk_cache != NULL) {
-      hk_border_emulation_recall(pdev);
-      hk_min_lod_emulation_recall(pdev);
-      hk_sparse_bda_residency_recall(pdev);
-      hk_lod_bias_emulation_recall(pdev);
-      hk_long_texel_buffer_recall(pdev);
       pdev->vk.properties.pipelineBinaryInternalCache = true;
       pdev->vk.properties.pipelineBinaryInternalCacheControl = true;
       pdev->vk.properties.pipelineBinaryPrefersInternalCache = true;
       pdev->vk.properties.pipelineBinaryPrecompiledInternalCache = true;
    }
+
+   /* Nothing here may depend on the driver build, or an update would drop the
+    * hints. The environment can turn emulation off (BRL_PERFTEST=noborder), so
+    * it separates hints as it separates shaders. Both caches can share a
+    * directory and its size counter: with a smaller limit, storing a hint would
+    * evict shaders. */
+   pdev->hints_disk_cache = disk_cache_create_with_default_size(
+      renderer, "hk-hints-v1", env_hash, max_size);
+   hk_border_emulation_recall(pdev);
+   hk_min_lod_emulation_recall(pdev);
+   hk_sparse_bda_residency_recall(pdev);
+   hk_lod_bias_emulation_recall(pdev);
+   hk_long_texel_buffer_recall(pdev);
 #endif
 }
 
@@ -2512,8 +2385,13 @@ hk_physical_device_free_disk_cache(struct hk_physical_device *pdev)
       disk_cache_destroy(pdev->vk.disk_cache);
       pdev->vk.disk_cache = NULL;
    }
+   if (pdev->hints_disk_cache) {
+      disk_cache_destroy(pdev->hints_disk_cache);
+      pdev->hints_disk_cache = NULL;
+   }
 #else
    assert(pdev->vk.disk_cache == NULL);
+   assert(pdev->hints_disk_cache == NULL);
 #endif
 }
 

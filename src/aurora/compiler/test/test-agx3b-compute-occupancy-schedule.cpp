@@ -2478,7 +2478,7 @@ TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopUsesWideFlatWindowWithinStepCa
       agx_shader_key key;
       agx_builder *b =
          make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, wg_x);
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       agx_context *ctx = b->shader;
       agx_block *body = build_device_load_loop(b, held_f32, num_loads);
 
@@ -2528,7 +2528,7 @@ TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopWideWindowRespectsModeledRaTie
    agx_shader_key key;
    agx_builder *b =
       make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    agx_context *ctx = b->shader;
    agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
    agx_block *body = agx_test_block(ctx);
@@ -2629,7 +2629,7 @@ TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopWideWindowRespectsModeledRaTie
    agx_shader_key high_key;
    agx_builder *hb =
       make_compute_shader(&high_key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
-   high_key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&high_key.dev, AGX_CHIP_G18G);
    agx_context *hctx = hb->shader;
    agx_block *hbody = build_device_load_loop(hb, 88, 8);
    agx_validate(hctx, "before g18g 208-tier load loop");

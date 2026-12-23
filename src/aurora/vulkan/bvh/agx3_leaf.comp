@@ -687,7 +687,7 @@ main()
       uint64_t transforms = uint64_t(refit.end_slot) * 64ul;
       encode_instance(REF(vk_ir_instance_node)(child_ir), output_bvh,
                       child_slot, lane, transforms,
-                      transforms + 64ul * uint64_t(args.leaf_bound));
+                      transforms + 64ul * uint64_t(refit.leaf_bound));
 #elif !defined(HK_AGX3_REFIT)
    } else if (mine && instances) {
       uint64_t transforms, pointers;
