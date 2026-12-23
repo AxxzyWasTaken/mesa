@@ -395,6 +395,63 @@ TEST_F(Agx3PairMovImm16, ContrastingControlA_PreservesOccupancyCliff)
 }
 
 /*
+ * Pairs at the exact limit. With 96 halves live and a demand in the 104-half
+ * tier, pair_cap is 100. What counts is the demand before the first mov_imm,
+ * without what the instruction ahead of it read last, and the demand with the
+ * results of each instruction between the two live.
+ */
+TEST_F(Agx3PairMovImm16, ExactLimit)
+{
+   for (bool peak_between : {false, true}) {
+      SCOPED_TRACE(peak_between ? "peak between" : "peak ahead");
+      agx_shader_key key;
+      agx_builder *b = make_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P);
+      agx_context *ctx = b->shader;
+
+      std::vector<agx_index> live(94u);
+      for (unsigned i = 0; i < live.size(); ++i)
+         live[i] = agx_preload(b, agx_register(i, AGX_SIZE_16));
+      agx_index v32 = agx_preload(b, agx_register(94u, AGX_SIZE_32));
+
+      if (peak_between) {
+         /* 100 halves with the result of the fadd, and the pair needs one
+          * more there: too many. */
+         agx_index w0 = agx_mov_imm(b, 16, 0x2565u);
+         agx_index a = agx_hadd(b, live[0], live[1]);
+         agx_index t = agx_fadd(b, v32, v32);
+         agx_index w1 = agx_mov_imm(b, 16, 0xad9fu);
+         agx_unit_test(b, t);
+         agx_unit_test(b, a);
+         agx_unit_test(b, agx_hmul(b, w0, live[0]));
+         agx_unit_test(b, agx_hmul(b, w1, live[1]));
+      } else {
+         /* The result of the fadd is free again at the first mov_imm. That
+          * leaves 96 halves, and the pair needs four more: just enough. */
+         agx_unit_test(b, agx_fadd(b, v32, v32));
+         agx_index w0 = agx_mov_imm(b, 16, 0x2565u);
+         agx_unit_test(b, agx_hmul(b, w0, live[0]));
+         agx_index w1 = agx_mov_imm(b, 16, 0xad9fu);
+         agx_unit_test(b, agx_hmul(b, w1, live[1]));
+      }
+
+      for (unsigned i = 0; i < live.size(); ++i)
+         agx_unit_test(b, live[i]);
+      agx_unit_test(b, v32);
+      agx_stop(b);
+
+      agx_ra(ctx);
+      ASSERT_FALSE(ctx->ra_failed);
+      EXPECT_EQ(ctx->scratch_size_B, 0u);
+      EXPECT_LE(ctx->max_reg + 1u, 104u);
+
+      unsigned c16 = 0, c32 = 0;
+      count_mov_imms(ctx, &c16, &c32);
+      EXPECT_EQ(c16, peak_between ? 2u : 0u);
+      EXPECT_EQ(c32, peak_between ? 0u : 1u);
+   }
+}
+
+/*
  * Contrasting control A2: distant 16-bit mov_imm instructions (> 12 real
  * instructions apart) and barrier-separated 16-bit mov_imm instructions must
  * not be paired across long live ranges or barriers.

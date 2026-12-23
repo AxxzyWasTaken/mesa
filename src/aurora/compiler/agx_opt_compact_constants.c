@@ -300,11 +300,9 @@ agx3_opt_pair_mov_imm16(agx_context *ctx, unsigned demand_cap)
 
    const unsigned split_extra =
       agx_trial_coalesces_killed_split(ctx) ? 2u : 4u;
-   const unsigned reserved = agx_reserved_registers(ctx);
 
    agx_instr **instr_arr = NULL;
-   unsigned *demand_before = NULL;
-   unsigned *demand_after = NULL;
+   struct agx_instr_demand *demand = NULL;
    unsigned *real_pos = NULL;
    uint8_t *flags = NULL;
    unsigned arr_cap = 0;
@@ -332,32 +330,23 @@ agx3_opt_pair_mov_imm16(agx_context *ctx, unsigned demand_cap)
 
       if (n > arr_cap) {
          free(instr_arr);
-         free(demand_before);
-         free(demand_after);
+         free(demand);
          free(real_pos);
          free(flags);
          instr_arr = malloc(n * sizeof(*instr_arr));
-         demand_before = malloc(n * sizeof(*demand_before));
-         demand_after = malloc(n * sizeof(*demand_after));
+         demand = malloc(n * sizeof(*demand));
          real_pos = malloc(n * sizeof(*real_pos));
          flags = malloc(n * sizeof(*flags));
-         if (!instr_arr || !demand_before || !demand_after || !real_pos ||
-             !flags) {
+         if (!instr_arr || !demand || !real_pos || !flags) {
             arr_cap = 0;
             break;
          }
          arr_cap = n;
       }
 
-      /* Compute exact per-instruction register demand matching
-       * agx_calc_block_register_demand(). */
-      unsigned demand = reserved;
-      U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
-         if (i < orig_alloc && dinfo.classes[i] == RA_GPR)
-            demand += dinfo.widths[i];
-      }
+      dinfo.instrs = demand;
+      agx_calc_block_register_demand(ctx, block, &dinfo);
 
-      unsigned late_kill_count = 0;
       unsigned pos = 0;
       unsigned idx = 0;
       agx_foreach_instr_in_block(block, I) {
@@ -377,66 +366,13 @@ agx3_opt_pair_mov_imm16(agx_context *ctx, unsigned demand_cap)
              I->op != AGX_OPCODE_COLLECT)
             pos++;
          real_pos[idx] = pos;
-
-         if (I->op == AGX_OPCODE_PHI) {
-            demand_before[idx] = demand;
-            demand_after[idx] = demand;
-            idx++;
-            continue;
-         }
-
-         demand -= late_kill_count;
-         late_kill_count = 0;
-         demand_before[idx] = demand;
-
-         const bool split = agx_trial_coalesces_split(ctx, I);
-         agx_foreach_src(I, s) {
-            if (!I->src[s].kill)
-               continue;
-            assert(I->src[s].type == AGX_INDEX_NORMAL);
-            if (ra_class_for_index(I->src[s]) != RA_GPR)
-               continue;
-
-            bool skip = false;
-            for (unsigned backwards = 0; backwards < s; ++backwards) {
-               if (agx_is_equiv(I->src[backwards], I->src[s])) {
-                  skip = true;
-                  break;
-               }
-            }
-
-            if (!skip) {
-               const unsigned w = dinfo.widths[I->src[s].value];
-               if (split)
-                  demand -= w;
-               else
-                  late_kill_count += w;
-            }
-         }
-
-         agx_foreach_ssa_dest(I, d) {
-            if (ra_class_for_index(I->dest[d]) != RA_GPR)
-               continue;
-
-            const unsigned v = I->dest[d].value;
-            const unsigned real_width = dinfo.widths[v];
-            const unsigned pot_width = util_next_power_of_two(real_width);
-            demand += pot_width;
-            late_kill_count += (pot_width - real_width);
-
-            if (I->op == AGX_OPCODE_ENTER_QUERY_M5 && v < orig_alloc &&
-                !BITSET_TEST(has_use, v))
-               late_kill_count += real_width;
-         }
-
-         demand_after[idx] = demand;
          idx++;
       }
 
       /* Greedily pair disjoint nearby 16-bit mov_imm instructions whose
        * post-pairing peak demand stays within demand_cap. Because accepted
        * pairs are disjoint and leave demand unchanged after idx1, the
-       * precomputed demand arrays remain exact for every subsequent pair. */
+       * precomputed demand remains exact for every subsequent pair. */
       int pending = -1;
       for (unsigned i = 0; i < n; ++i) {
          if (flags[i] & PAIR_FLAG_BARRIER) {
@@ -447,7 +383,7 @@ agx3_opt_pair_mov_imm16(agx_context *ctx, unsigned demand_cap)
             continue;
 
          if (pending < 0) {
-            if (demand_before[i] + split_extra <= demand_cap)
+            if (demand[i].before + split_extra <= demand_cap)
                pending = (int)i;
             continue;
          }
@@ -456,11 +392,11 @@ agx3_opt_pair_mov_imm16(agx_context *ctx, unsigned demand_cap)
          const unsigned idx1 = i;
          bool can_pair =
             (real_pos[idx1] - real_pos[idx0] <= AGX3_PAIR_MOV_IMM16_MAX_DIST) &&
-            (demand_before[idx0] + split_extra <= demand_cap);
+            (demand[idx0].before + split_extra <= demand_cap);
 
          if (can_pair) {
             for (unsigned k = idx0 + 1; k < idx1; ++k) {
-               if (demand_after[k] + 1u > demand_cap) {
+               if (demand[k].after + 1u > demand_cap) {
                   can_pair = false;
                   break;
                }
@@ -486,15 +422,14 @@ agx3_opt_pair_mov_imm16(agx_context *ctx, unsigned demand_cap)
             pending = -1;
             progress = true;
          } else {
-            pending = (demand_before[i] + split_extra <= demand_cap) ? (int)i
-                                                                     : -1;
+            pending =
+               (demand[i].before + split_extra <= demand_cap) ? (int)i : -1;
          }
       }
    }
 
    free(instr_arr);
-   free(demand_before);
-   free(demand_after);
+   free(demand);
    free(real_pos);
    free(flags);
    agx_demand_info_fini(&dinfo);
