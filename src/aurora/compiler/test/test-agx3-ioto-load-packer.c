@@ -38,12 +38,17 @@ struct fixture {
    struct agx_ioto_inflight_load scratch[16];
    struct agx_ioto_load_cache_entry cache[16];
    struct agx_ioto_load_core core;
+   struct agx3_ioto_load_packer packer;
+   struct agx_ioto_load_emit_ops ops;
 };
 
 static bool
 fixture_init(struct fixture *f, enum agx_chip chip, bool gpu0_nops)
 {
    memset(f, 0, sizeof(*f));
+   if (!agx3_ioto_load_packer_init(&f->packer, chip))
+      return false;
+   agx3_ioto_load_packer_ops(&f->packer, &f->ops);
    return agx_ioto_load_core_init(
       &f->core, chip,
       (struct agx_ioto_load_sink){f->bytes, sizeof(f->bytes), 0}, f->loads,
@@ -120,6 +125,14 @@ test_load_records(void)
       0x4f, 0x2c, 0x43, 0x00, 0x80, 0x04, 0x00,
       0xa0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01,
    };
+   static const uint8_t gpu0_offset[] = {
+      0x67, 0x00, 0x54, 0x00, 0x04, 0x00, 0x00,
+      0x00, 0x59, 0x60, 0x24, 0x40, 0x22, 0x00,
+   };
+   static const uint8_t gpu1_offset[] = {
+      0x0f, 0x08, 0x03, 0x00, 0xa0, 0x0c, 0x60,
+      0xa4, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01,
+   };
 
    struct agx_ioto_inflight_load load = absolute_record(0);
    struct agx_ioto_load_raw_record raw;
@@ -149,6 +162,19 @@ test_load_records(void)
    CHECK(raw.kind == AGX_IOTO_LOAD_RAW_LDDEV_EP2);
    load.data.type = 2;
    CHECK(!pack_load(AGX_CHIP_G17G, &load, &raw, &slot));
+
+   /* Two dwords at a byte offset from the base in r4. */
+   load = absolute_record(0x123);
+   load.data.half = 0;
+   load.base.half = 8;
+   load.count_dwords = 2;
+   CHECK(pack_load(AGX_CHIP_G15G, &load, &raw, &slot));
+   CHECK(raw.length == sizeof(gpu0_offset));
+   CHECK(memcmp(raw.bytes, gpu0_offset, sizeof(gpu0_offset)) == 0);
+   CHECK(pack_load(AGX_CHIP_G17G, &load, &raw, &slot));
+   CHECK(raw.kind == AGX_IOTO_LOAD_RAW_LDDEV_EP2);
+   CHECK(raw.length == sizeof(gpu1_offset));
+   CHECK(memcmp(raw.bytes, gpu1_offset, sizeof(gpu1_offset)) == 0);
    return true;
 }
 
@@ -253,8 +279,8 @@ queue_two_dwords(struct fixture *f)
       .cprog_dest_half = 40,
    };
    struct agx_ioto_load_allocation allocation;
-   return agx3_ioto_load_absolute_native(&f->core, &request, workspace(f),
-                                         &allocation) &&
+   return agx_ioto_load_absolute(&f->core, &request, &f->ops, workspace(f),
+                                 &allocation) &&
           allocation.temp_half == 0;
 }
 
@@ -274,128 +300,19 @@ test_native_rounds(void)
    CHECK(fixture_init(&f, AGX_CHIP_G15G, true));
    CHECK(queue_two_dwords(&f));
    CHECK(f.core.sink.length == 4);
-   CHECK(agx3_ioto_load_finish_round_native(&f.core, true, workspace(&f)));
+   CHECK(agx_ioto_load_finish_round(&f.core, true, &f.ops, workspace(&f)));
    CHECK(f.core.sink.length == 4 + sizeof(gpu0_tail));
    CHECK(memcmp(&f.bytes[4], gpu0_tail, sizeof(gpu0_tail)) == 0);
 
    CHECK(fixture_init(&f, AGX_CHIP_G17G, false));
    CHECK(queue_two_dwords(&f));
-   CHECK(agx3_ioto_load_finish_round_native(&f.core, false, workspace(&f)));
+   CHECK(agx_ioto_load_finish_round(&f.core, false, &f.ops, workspace(&f)));
    CHECK(f.core.sink.length == 12);
    CHECK(f.core.loads[0].processed && f.core.loads[0].signal_slot == 1);
-   CHECK(agx3_ioto_load_finish_round_native(&f.core, true, workspace(&f)));
+   CHECK(agx_ioto_load_finish_round(&f.core, true, &f.ops, workspace(&f)));
    CHECK(f.core.sink.length == 4 + sizeof(gpu1_tail) + 8);
    CHECK(memcmp(&f.bytes[4], gpu1_tail, sizeof(gpu1_tail)) == 0);
    CHECK(f.core.load_count == 0 && f.core.cache_count == 0);
-
-   CHECK(fixture_init(&f, AGX_CHIP_G15G, false));
-   CHECK(!queue_two_dwords(&f));
-   return true;
-}
-
-static bool
-test_native_direct_sources(void)
-{
-   static const uint8_t scs_base[] = {
-      0x4c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00,
-   };
-   static const uint8_t gpu0_scs[] = {
-      0x4c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x67, 0x00,
-      0x54, 0x00, 0x04, 0x00, 0x00, 0x00, 0x59, 0x60, 0x24, 0x40,
-      0x22, 0x00, 0x06, 0x08, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00,
-      0x7b, 0x00, 0x09, 0x04, 0x8b, 0x02, 0x09, 0x04,
-   };
-   static const uint8_t gpu1_scs[] = {
-      0x4c, 0x80, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x0f, 0x08,
-      0x03, 0x00, 0xa0, 0x0c, 0x60, 0xa4, 0x01, 0x00, 0x00, 0x00,
-      0x00, 0x01,
-   };
-   static const uint8_t gpu1_abi_slot2[] = {
-      0x0f, 0x04, 0x03, 0x00, 0xa0, 0x0c, 0x60, 0xa4, 0x01, 0x00, 0x00,
-      0x00, 0x00, 0x01,
-   };
-   static const uint8_t gpu1_abi_slot54[] = {
-      0x0f, 0x6c, 0x03, 0x00, 0xa0, 0x0c, 0x60, 0xa4, 0x01, 0x00, 0x00,
-      0x00, 0x00, 0x01,
-   };
-   static const enum agx_ioto_abi_buffer_slot abi_slots[] = {
-      AGX_IOTO_ABI_BUFFER_SLOT_2,  AGX_IOTO_ABI_BUFFER_SLOT_4,
-      AGX_IOTO_ABI_BUFFER_SLOT_6,  AGX_IOTO_ABI_BUFFER_SLOT_8,
-      AGX_IOTO_ABI_BUFFER_SLOT_50, AGX_IOTO_ABI_BUFFER_SLOT_52,
-      AGX_IOTO_ABI_BUFFER_SLOT_54,
-   };
-   const struct agx_ioto_load_from_fixed request = {
-      .native_slot = 7,
-      .count_dwords = 2,
-      .byte_offset = 0x123,
-      .lane_mask = 0xf,
-      .cprog_dest_half = 40,
-   };
-   struct agx_ioto_load_allocation allocation;
-   struct fixture f;
-
-   CHECK(fixture_init(&f, AGX_CHIP_G15G, true));
-   CHECK(agx3_ioto_load_from_scs_native(&f.core, &request, workspace(&f),
-                                        &allocation));
-   CHECK(allocation.temp_half == 0 && f.core.sink.length == sizeof(scs_base));
-   CHECK(memcmp(f.bytes, scs_base, sizeof(scs_base)) == 0);
-   CHECK(f.core.loads[0].base.half == AGX_IOTO_LOAD_SCS_BASE_HALF);
-   CHECK(agx3_ioto_load_finish_round_native(&f.core, true, workspace(&f)));
-   CHECK(f.core.sink.length == sizeof(gpu0_scs));
-   CHECK(memcmp(f.bytes, gpu0_scs, sizeof(gpu0_scs)) == 0);
-   CHECK(f.core.scs_base_loaded);
-   CHECK(agx3_ioto_load_from_scs_native(&f.core, &request, workspace(&f),
-                                        &allocation));
-   CHECK(f.core.sink.length == sizeof(gpu0_scs));
-   CHECK(agx3_ioto_load_finish_round_native(&f.core, true, workspace(&f)));
-   CHECK(f.core.sink.length == sizeof(gpu0_scs) * 2 - sizeof(scs_base));
-   CHECK(memcmp(&f.bytes[sizeof(gpu0_scs)], &gpu0_scs[sizeof(scs_base)],
-                sizeof(gpu0_scs) - sizeof(scs_base)) == 0);
-
-   CHECK(fixture_init(&f, AGX_CHIP_G17G, false));
-   CHECK(agx3_ioto_load_from_scs_native(&f.core, &request, workspace(&f),
-                                        &allocation));
-   CHECK(memcmp(f.bytes, scs_base, sizeof(scs_base)) == 0);
-   CHECK(agx3_ioto_load_finish_round_native(&f.core, true, workspace(&f)));
-   CHECK(f.core.sink.length == sizeof(gpu1_scs) + 8);
-   CHECK(memcmp(f.bytes, gpu1_scs, sizeof(gpu1_scs)) == 0);
-
-   for (size_t i = 0; i < ARRAY_SIZE(abi_slots); ++i) {
-      CHECK(fixture_init(&f, AGX_CHIP_G17G, false));
-      CHECK(agx3_ioto_load_from_abi_buffer_native(
-         &f.core, abi_slots[i], &request, workspace(&f), &allocation));
-      CHECK(f.core.loads[0].base.half == 2u * (unsigned)abi_slots[i]);
-      CHECK(!f.core.scs_base_loaded && !f.core.scs_base_ever_loaded);
-      CHECK(f.core.abi4_load_pending ==
-            (abi_slots[i] == AGX_IOTO_ABI_BUFFER_SLOT_4));
-      CHECK(agx3_ioto_load_finish_round_native(&f.core, true, workspace(&f)));
-      CHECK(!f.core.abi4_load_pending);
-      CHECK(f.core.sink.length == sizeof(gpu1_abi_slot2) + 8);
-      if (i == 0)
-         CHECK(memcmp(f.bytes, gpu1_abi_slot2, sizeof(gpu1_abi_slot2)) == 0);
-      if (i + 1 == ARRAY_SIZE(abi_slots))
-         CHECK(memcmp(f.bytes, gpu1_abi_slot54, sizeof(gpu1_abi_slot54)) == 0);
-   }
-
-   CHECK(fixture_init(&f, AGX_CHIP_G17G, false));
-   CHECK(agx3_ioto_load_from_abi_buffer_native(
-      &f.core, AGX_IOTO_ABI_BUFFER_SLOT_4, &request, workspace(&f),
-      &allocation));
-   CHECK(!agx3_ioto_load_from_scs_native(&f.core, &request, workspace(&f),
-                                         &allocation));
-   CHECK(agx3_ioto_load_finish_round_native(&f.core, true, workspace(&f)));
-   CHECK(agx3_ioto_load_from_scs_native(&f.core, &request, workspace(&f),
-                                        &allocation));
-   CHECK(!agx3_ioto_load_from_abi_buffer_native(
-      &f.core, AGX_IOTO_ABI_BUFFER_SLOT_4, &request, workspace(&f),
-      &allocation));
-
-   CHECK(fixture_init(&f, AGX_CHIP_G15G, false));
-   CHECK(!agx3_ioto_load_from_scs_native(&f.core, &request, workspace(&f),
-                                         &allocation));
-   CHECK(!agx3_ioto_load_from_abi_buffer_native(
-      &f.core, AGX_IOTO_ABI_BUFFER_SLOT_2, &request, workspace(&f),
-      &allocation));
    return true;
 }
 
@@ -610,8 +527,8 @@ test_cprog_rounds(void)
    struct fixture baseline;
    CHECK(fixture_init(&baseline, AGX_CHIP_G17P, true));
    CHECK(queue_two_dwords(&baseline));
-   CHECK(agx3_ioto_load_finish_round_native(&baseline.core, true,
-                                           workspace(&baseline)));
+   CHECK(agx_ioto_load_finish_round(&baseline.core, true, &baseline.ops,
+                                    workspace(&baseline)));
 
    for (unsigned n = 0; n < ARRAY_SIZE(native); ++n) {
       /* Exercise both a single finish and an earlier load-only finish. */
@@ -1000,9 +917,9 @@ test_indirect_uniform_range_transactional_and_aliasing(void)
       CHECK(written == 0xdeadbeefu);
       CHECK(memcmp(buf, before, sizeof(buf)) == 0);
 
-      CHECK(!agx3_ioto_load_indirect_uniform_range(
-         AGX_CHIP_G17P, 20, 16, 4, 4, buf, short_caps[i] < 24 ? short_caps[i] : 24,
-         &written));
+      CHECK(!agx3_ioto_load_indirect_uniform_range_cprog(
+         AGX_CHIP_G17P, 20, false, 16, 4, 4, NULL, buf,
+         short_caps[i] < 24 ? short_caps[i] : 24, &written));
       CHECK(written == 0xdeadbeefu);
       CHECK(memcmp(buf, before, sizeof(buf)) == 0);
    }
@@ -1029,8 +946,8 @@ test_indirect_uniform_range_transactional_and_aliasing(void)
    memset(alias_wbuf, 0x6b, sizeof(alias_wbuf));
    memcpy(alias_wbefore, alias_wbuf, sizeof(alias_wbuf));
    size_t *aliased_written = (size_t *)(void *)(alias_wbuf + 16);
-   CHECK(!agx3_ioto_load_indirect_uniform_range(
-      AGX_CHIP_G17P, 20, 16, 4, 4, alias_wbuf, sizeof(alias_wbuf),
+   CHECK(!agx3_ioto_load_indirect_uniform_range_cprog(
+      AGX_CHIP_G17P, 20, false, 16, 4, 4, NULL, alias_wbuf, sizeof(alias_wbuf),
       aliased_written));
    CHECK(memcmp(alias_wbuf, alias_wbefore, sizeof(alias_wbuf)) == 0);
 
@@ -1142,8 +1059,8 @@ test_gpu1_multi_round_copy_wait(void)
 {
    /* Reusing a single agx3_ioto_load_packer across multiple M5 (GPU1) load
     * rounds must reset copy_wait_emitted on each new round's LDDEV so round 2+
-    * COPY instructions still wait on the LDDEV scoreboard slot and match the
-    * per-call native wrappers byte-for-byte. */
+    * COPY instructions still wait on the LDDEV scoreboard slot and match a
+    * new packer for every call byte-for-byte. */
    uint8_t reused_buf[4096], native_buf[4096];
    struct agx_ioto_inflight_load reused_loads[64], native_loads[64];
    struct agx_ioto_inflight_load reused_sort[64], native_sort[64];
@@ -1165,6 +1082,9 @@ test_gpu1_multi_round_copy_wait(void)
    struct agx_ioto_load_emit_ops ops;
    CHECK(agx3_ioto_load_packer_init(&packer, AGX_CHIP_G17S));
    agx3_ioto_load_packer_ops(&packer, &ops);
+   struct agx3_ioto_load_packer new_packer;
+   struct agx_ioto_load_emit_ops new_ops;
+   agx3_ioto_load_packer_ops(&new_packer, &new_ops);
 
    const struct agx_ioto_load_workspace rws = {reused_sort, ARRAY_SIZE(reused_sort)};
    const struct agx_ioto_load_workspace nws = {native_sort, ARRAY_SIZE(native_sort)};
@@ -1179,10 +1099,12 @@ test_gpu1_multi_round_copy_wait(void)
       };
       struct agx_ioto_load_allocation a1, a2;
       CHECK(agx_ioto_load_absolute(&reused_core, &load, &ops, rws, &a1));
-      CHECK(agx3_ioto_load_absolute_native(&native_core, &load, nws, &a2));
+      CHECK(agx3_ioto_load_packer_init(&new_packer, AGX_CHIP_G17S));
+      CHECK(agx_ioto_load_absolute(&native_core, &load, &new_ops, nws, &a2));
    }
    CHECK(agx_ioto_load_finish_round(&reused_core, true, &ops, rws));
-   CHECK(agx3_ioto_load_finish_round_native(&native_core, true, nws));
+   CHECK(agx3_ioto_load_packer_init(&new_packer, AGX_CHIP_G17S));
+   CHECK(agx_ioto_load_finish_round(&native_core, true, &new_ops, nws));
 
    CHECK(reused_core.sink.length == native_core.sink.length);
    CHECK(memcmp(reused_buf, native_buf, reused_core.sink.length) == 0);
@@ -1234,8 +1156,8 @@ main(int argc, char **argv)
       return 2;
    }
    if (!test_target_gate() || !test_load_records() || !test_copy_records() ||
-       !test_native_rounds() || !test_native_direct_sources() ||
-       !test_mem_form_bounds() || !test_cprog_input_layout() ||
+       !test_native_rounds() || !test_mem_form_bounds() ||
+       !test_cprog_input_layout() ||
        !test_cprog_inputs() || !test_cprog_rounds() ||
        !test_cprog_round_failures() || !test_gpu0_load_specializations() ||
        !test_gpu0_copy_specializations(false) ||

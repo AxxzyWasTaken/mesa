@@ -763,8 +763,12 @@ test_load_completion_wait(enum agx_chip chip)
       };
       struct agx_ioto_load_allocation allocation;
       struct agx_ioto_load_workspace workspace = {sorted, ARRAY_SIZE(sorted)};
-      CHECK(agx3_ioto_load_absolute_native(&core, &load, workspace, &allocation));
-      CHECK(agx3_ioto_load_finish_round_native(&core, true, workspace));
+      struct agx3_ioto_load_packer packer;
+      struct agx_ioto_load_emit_ops ops;
+      CHECK(agx3_ioto_load_packer_init(&packer, chip));
+      agx3_ioto_load_packer_ops(&packer, &ops);
+      CHECK(agx_ioto_load_absolute(&core, &load, &ops, workspace, &allocation));
+      CHECK(agx_ioto_load_finish_round(&core, true, &ops, workspace));
       /* Physical load slot 1 is wait bit zero, independently of length. */
       const struct agx3_field_kv fields[] = {
          {9, 3}, {10, 2}, {23, 2}, {24, 2}, {27, 1}, {28, 1}, {29, 35},
