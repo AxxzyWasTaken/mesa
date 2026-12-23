@@ -31833,6 +31833,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    obj->long_texel_lowered = src_obj->long_texel_lowered;
    obj->clip_m1_1 = src_obj->clip_m1_1;
    obj->viewport_remap = src_obj->viewport_remap;
+   /* From here on, hk_api_shader_destroy() also releases the entry. */
    obj->binary_cache_entry = entry;
 
    if (src_obj->sample_source) {
@@ -31841,8 +31842,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       void *nir = src ? malloc(from->nir_size) : NULL;
       if (!nir) {
          free(src);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
       *src = *from;
@@ -31855,8 +31855,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
          if (!src->lr_nir) {
             free(nir);
             free(src);
-            vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-            hk_shader_binary_cache_entry_unref(dev, entry);
+            hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
          memcpy(src->lr_nir, from->lr_nir, from->lr_nir_size);
@@ -31872,149 +31871,27 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       obj->sample_source = src;
    }
 
-   if (src_obj->border_source) {
-      obj->border_source = hk_border_source_clone(src_obj->border_source);
-      if (!obj->border_source) {
-         hk_fs_sample_source_destroy(obj->sample_source);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (src_obj->minmax_source) {
-      obj->minmax_source = hk_border_source_clone(src_obj->minmax_source);
-      if (!obj->minmax_source) {
-         hk_border_source_destroy(dev, obj->border_source);
-         hk_fs_sample_source_destroy(obj->sample_source);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (src_obj->mesh_source) {
-      obj->mesh_source = hk_border_source_clone(src_obj->mesh_source);
-      if (!obj->mesh_source) {
-         hk_border_source_destroy(dev, obj->minmax_source);
-         hk_border_source_destroy(dev, obj->border_source);
-         hk_fs_sample_source_destroy(obj->sample_source);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (src_obj->fbl_source) {
-      obj->fbl_source = hk_border_source_clone(src_obj->fbl_source);
-      if (!obj->fbl_source) {
-         hk_border_source_destroy(dev, obj->mesh_source);
-         hk_border_source_destroy(dev, obj->minmax_source);
-         hk_border_source_destroy(dev, obj->border_source);
-         hk_fs_sample_source_destroy(obj->sample_source);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (src_obj->min_lod_source) {
-      obj->min_lod_source = hk_border_source_clone(src_obj->min_lod_source);
-      if (!obj->min_lod_source) {
-         hk_border_source_destroy(dev, obj->fbl_source);
-         hk_border_source_destroy(dev, obj->mesh_source);
-         hk_border_source_destroy(dev, obj->minmax_source);
-         hk_border_source_destroy(dev, obj->border_source);
-         hk_fs_sample_source_destroy(obj->sample_source);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (src_obj->sparse_bda_source) {
-      obj->sparse_bda_source =
-         hk_border_source_clone(src_obj->sparse_bda_source);
-      if (!obj->sparse_bda_source) {
-         hk_border_source_destroy(dev, obj->min_lod_source);
-         hk_border_source_destroy(dev, obj->fbl_source);
-         hk_border_source_destroy(dev, obj->mesh_source);
-         hk_border_source_destroy(dev, obj->minmax_source);
-         hk_border_source_destroy(dev, obj->border_source);
-         hk_fs_sample_source_destroy(obj->sample_source);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (src_obj->sw_vs_source) {
-      obj->sw_vs_source = hk_border_source_clone(src_obj->sw_vs_source);
-      if (!obj->sw_vs_source) {
-         hk_border_source_destroy(dev, obj->sparse_bda_source);
-         hk_border_source_destroy(dev, obj->min_lod_source);
-         hk_border_source_destroy(dev, obj->fbl_source);
-         hk_border_source_destroy(dev, obj->mesh_source);
-         hk_border_source_destroy(dev, obj->minmax_source);
-         hk_border_source_destroy(dev, obj->border_source);
-         hk_fs_sample_source_destroy(obj->sample_source);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (src_obj->viewport_source) {
-      obj->viewport_source = hk_border_source_clone(src_obj->viewport_source);
-      if (!obj->viewport_source) {
-         hk_border_source_destroy(dev, obj->sw_vs_source);
-         hk_border_source_destroy(dev, obj->sparse_bda_source);
-         hk_border_source_destroy(dev, obj->min_lod_source);
-         hk_border_source_destroy(dev, obj->fbl_source);
-         hk_border_source_destroy(dev, obj->mesh_source);
-         hk_border_source_destroy(dev, obj->minmax_source);
-         hk_border_source_destroy(dev, obj->border_source);
-         hk_fs_sample_source_destroy(obj->sample_source);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (src_obj->lod_bias_source) {
-      obj->lod_bias_source = hk_border_source_clone(src_obj->lod_bias_source);
-      if (!obj->lod_bias_source) {
-         hk_border_source_destroy(dev, obj->viewport_source);
-         hk_border_source_destroy(dev, obj->sw_vs_source);
-         hk_border_source_destroy(dev, obj->sparse_bda_source);
-         hk_border_source_destroy(dev, obj->min_lod_source);
-         hk_border_source_destroy(dev, obj->fbl_source);
-         hk_border_source_destroy(dev, obj->mesh_source);
-         hk_border_source_destroy(dev, obj->minmax_source);
-         hk_border_source_destroy(dev, obj->border_source);
-         hk_fs_sample_source_destroy(obj->sample_source);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (src_obj->long_texel_source) {
-      obj->long_texel_source =
-         hk_border_source_clone(src_obj->long_texel_source);
-      if (!obj->long_texel_source) {
-         hk_border_source_destroy(dev, obj->lod_bias_source);
-         hk_border_source_destroy(dev, obj->viewport_source);
-         hk_border_source_destroy(dev, obj->sw_vs_source);
-         hk_border_source_destroy(dev, obj->sparse_bda_source);
-         hk_border_source_destroy(dev, obj->min_lod_source);
-         hk_border_source_destroy(dev, obj->fbl_source);
-         hk_border_source_destroy(dev, obj->mesh_source);
-         hk_border_source_destroy(dev, obj->minmax_source);
-         hk_border_source_destroy(dev, obj->border_source);
-         hk_fs_sample_source_destroy(obj->sample_source);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
+   const struct {
+      const struct hk_border_source *from;
+      struct hk_border_source **to;
+   } sources[] = {
+      {src_obj->border_source, &obj->border_source},
+      {src_obj->minmax_source, &obj->minmax_source},
+      {src_obj->mesh_source, &obj->mesh_source},
+      {src_obj->fbl_source, &obj->fbl_source},
+      {src_obj->min_lod_source, &obj->min_lod_source},
+      {src_obj->sparse_bda_source, &obj->sparse_bda_source},
+      {src_obj->sw_vs_source, &obj->sw_vs_source},
+      {src_obj->viewport_source, &obj->viewport_source},
+      {src_obj->lod_bias_source, &obj->lod_bias_source},
+      {src_obj->long_texel_source, &obj->long_texel_source},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(sources); ++i) {
+      if (!sources[i].from)
+         continue;
+      *sources[i].to = hk_border_source_clone(sources[i].from);
+      if (!*sources[i].to) {
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
    }
@@ -32024,19 +31901,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
         obj->lod_bias_source || obj->long_texel_source)) {
       obj->lazy_twin_ref = hk_lazy_twin_ref_create(obj);
       if (!obj->lazy_twin_ref) {
-         hk_border_source_destroy(dev, obj->long_texel_source);
-         hk_border_source_destroy(dev, obj->lod_bias_source);
-         hk_border_source_destroy(dev, obj->viewport_source);
-         hk_border_source_destroy(dev, obj->sw_vs_source);
-         hk_border_source_destroy(dev, obj->sparse_bda_source);
-         hk_border_source_destroy(dev, obj->min_lod_source);
-         hk_border_source_destroy(dev, obj->fbl_source);
-         hk_border_source_destroy(dev, obj->mesh_source);
-         hk_border_source_destroy(dev, obj->minmax_source);
-         hk_border_source_destroy(dev, obj->border_source);
-         hk_fs_sample_source_destroy(obj->sample_source);
-         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-         hk_shader_binary_cache_entry_unref(dev, entry);
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
    }
