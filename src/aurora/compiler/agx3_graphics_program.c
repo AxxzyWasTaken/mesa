@@ -52,9 +52,7 @@ graphics_state_tail(const struct agx3_g17p_graphics_program_desc *desc,
       if (desc->fragment || desc->threadgroup_memory_size_B > 32768)
          return false;
 
-      struct agx_ioto_state_tail local = {
-         .type = AGX_IOTO_STATE_TAIL_TYPE0,
-      };
+      struct agx_ioto_state_tail local = {0};
       local.speclm.f[18] = ALIGN_POT(desc->threadgroup_memory_size_B, 64);
       local.speclm.f[24] = 1;
       local.ldshdr.f[0] = desc->shader_va;
