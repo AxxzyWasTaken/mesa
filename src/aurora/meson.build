@@ -356,6 +356,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     suite : ['asahi'],
   )
 
+  # The BVH planners solve the budgets of a node without a loop. For shaderdb
+  # the driver compiles its optimized binary at once, not a quick one first.
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-plan-loops',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_plan_loops,
+      ],
+      env : [
+        'AGX_MESA_DEBUG=shaderdb',
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Pipelines whose ray queries the optimizer removes, all or none of them, on
   # kernels that admit the native queries of G15, G16G and G17P. M5 (G17S) has
   # another lowering.

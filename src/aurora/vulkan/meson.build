@@ -2706,6 +2706,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_plan_loops = executable(
+    'hk-vulkan-plan-loops',
+    files('tests/hk_vulkan_plan_loops.c'), hk_bvh_spv,
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [cc.find_library('vulkan'), idep_vulkan_runtime_headers],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_dead_ray_query = executable(
     'hk-vulkan-dead-ray-query',
     files('tests/hk_vulkan_dead_ray_query.c'),

@@ -331,41 +331,66 @@ load_forest(uint index, bool solved)
    return f;
 }
 
+/* A budget split over the two children of a node. */
+struct budget_split {
+   float cost;
+   uint16_t share; /* of child a */
+   uint16_t height;
+};
+
+/* The cheapest split of budget `n`: the most even one, unless another costs
+ * less. An undefined cost compares false, which leaves an even split.
+ *
+ * `n` must be a constant at every call. NIR never unrolls a loop with this many
+ * budgets around another loop, and the loop below only once its bound is known.
+ * A loop over the budgets would thus stay a loop nest at run time, where every
+ * read of a forest is a select over its eight entries. */
+budget_split
+best_split(uint n, forest a, forest b)
+{
+   uint even = n >> 1;
+   budget_split best;
+   best.cost = a.cost[even - 1u] + b.cost[n - even - 1u];
+   best.share = uint16_t(even);
+   best.height = max(a.height[even - 1u], b.height[n - even - 1u]);
+   [[unroll]]
+   for (uint j = 1u; j < n; ++j) {
+      if (j != even) {
+         float c = a.cost[j - 1u] + b.cost[n - j - 1u];
+         bool better = c < best.cost;
+         best.cost = better ? c : best.cost;
+         best.share = better ? uint16_t(j) : best.share;
+         best.height = better ? max(a.height[j - 1u], b.height[n - j - 1u])
+                              : best.height;
+      }
+   }
+   return best;
+}
+
 /* Solve node `id` from the forests of its children, a that of the child with
  * the greater index, so that the plan does not depend on their arrival. */
 forest
 solve(uint id, collapse_node node, forest a, forest b)
 {
-   /* The best split of every budget. An undefined cost compares false, which
-    * leaves an even split. */
-   float cost[9];
-   uint16_t share[9], height[9];
-   [[unroll]]
-   for (uint n = 2u; n <= 8u; ++n) {
-      uint k = n >> 1;
-      cost[n] = a.cost[k - 1u] + b.cost[n - k - 1u];
-      share[n] = uint16_t(k);
-      height[n] = max(a.height[k - 1u], b.height[n - k - 1u]);
-      [[unroll]]
-      for (uint j = 1u; j < n; ++j) {
-         float c = a.cost[j - 1u] + b.cost[n - j - 1u];
-         bool better = c < cost[n];
-         cost[n] = better ? c : cost[n];
-         share[n] = better ? uint16_t(j) : share[n];
-         height[n] = better ? max(a.height[j - 1u], b.height[n - j - 1u])
-                            : height[n];
-      }
-   }
+   budget_split split[9];
+   split[2] = best_split(2u, a, b);
+   split[3] = best_split(3u, a, b);
+   split[4] = best_split(4u, a, b);
+   split[5] = best_split(5u, a, b);
+   split[6] = best_split(6u, a, b);
+   split[7] = best_split(7u, a, b);
+   split[8] = best_split(8u, a, b);
 
    /* One native node, or a split where the budget pays for one. Equal costs
     * keep a cluster whole, but go for a wider node above the clusters, which
     * keeps a tree of empty boxes shallow. */
    bool cluster = (node.leaf_count & HK_AGX3_LEAF_COUNT) <= 8u;
-   float best = half_area(id) + (cluster ? 0.0 : cost[8]);
-   uint first = cluster ? 0u : uint(share[8]);
+   float best = half_area(id) + (cluster ? 0.0 : split[8].cost);
+   uint first = cluster ? 0u : uint(split[8].share);
    uint second = cluster ? 0u : 8u - first;
    uint16_t levels =
-      cluster ? uint16_t(1u) : uint16_t(min(uint(height[8]) + 1u, 0xffffu));
+      cluster ? uint16_t(1u)
+              : uint16_t(min(uint(split[8].height) + 1u, 0xffffu));
    bool native = true;
    forest f;
    f.cost[0] = best;
@@ -375,11 +400,11 @@ solve(uint id, collapse_node node, forest a, forest b)
    record.second_budgets = second;
    [[unroll]]
    for (uint n = 2u; n <= 8u; ++n) {
-      bool better = cluster ? cost[n] < best : cost[n] <= best;
-      best = better ? cost[n] : best;
-      first = better ? uint(share[n]) : first;
-      second = better ? n - uint(share[n]) : second;
-      levels = better ? height[n] : levels;
+      bool better = cluster ? split[n].cost < best : split[n].cost <= best;
+      best = better ? split[n].cost : best;
+      first = better ? uint(split[n].share) : first;
+      second = better ? n - uint(split[n].share) : second;
+      levels = better ? split[n].height : levels;
       native = native && !better;
       f.cost[n - 1u] = best;
       f.height[n - 1u] = levels;
