@@ -475,6 +475,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    unsigned nr_gprs = 0, scratch_size = 0, agx3_spectpr_scratch_size = 0;
    unsigned staging_halfs = 0;
    unsigned colour_classes = 0;
+   bool interlock = false;
    bool staging_known = true;
    bool reads_tib = false, writes_sample_mask = false,
         disable_tri_merging = false, tag_write_disable = true;
@@ -516,7 +517,15 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
           ~BITFIELD_MASK(AGX3_G17P_MAX_COLOUR_PARTITIONS))
          return false;
       colour_classes |= part->info.agx3_colour_link.colour_classes;
+      interlock |= part->info.agx3_colour_link.interlock;
    }
+
+   /* The state loader releases every class pair the program does not name
+    * before the program starts. An interlock waits for pair 0, which would no
+    * longer hold back later fragments, so name it beside the colour
+    * partitions. Zero (no colour store) already keeps pair 0. */
+   if (interlock && colour_classes)
+      colour_classes |= BITFIELD_BIT(0);
 
    if (colour_fused)
       size = sizeof(fused_colour);

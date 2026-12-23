@@ -22762,6 +22762,57 @@ agx_save_sched_snapshot(struct agx_pre_ilp_snapshot *snap,
    slot->key = *ctx->key;
 }
 
+/* On AGX3 an interlock belongs to the pixel transaction, which
+ * agx3_pack_binary.c opens once, at the first colour wait, and closes at the
+ * end of the program. Inside control flow, that wait would leave out the
+ * fragments that take another path: SPIR-V may begin the interlock in each arm
+ * of an if, and agx_fast_link() relies on every path having opened the
+ * transaction. Begin the interlock ahead of the outermost if or loop around
+ * the first colour wait instead, which only lengthens the critical section.
+ * agx_wait_pixel_mask() then finds the classes held at every later wait.
+ */
+static void
+agx_nir_begin_interlock_uniformly(nir_function_impl *impl)
+{
+   nir_block *first = NULL;
+   bool interlock = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_begin_invocation_interlock:
+            interlock = true;
+            break;
+         case nir_intrinsic_load_local_pixel_agx:
+         case nir_intrinsic_store_local_pixel_agx:
+         case nir_intrinsic_load_sample_groups_agx:
+            break;
+         default:
+            continue;
+         }
+
+         if (!first)
+            first = block;
+      }
+   }
+
+   if (!interlock)
+      return;
+
+   nir_cf_node *node = &first->cf_node;
+   while (node->parent->type != nir_cf_node_function)
+      node = node->parent;
+
+   if (node->type == nir_cf_node_block)
+      return;
+
+   nir_builder b = nir_builder_at(nir_before_cf_node(node));
+   nir_begin_invocation_interlock(&b);
+}
+
 static bool
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
@@ -22921,6 +22972,9 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    /* AGX3 uniform control-flow hints need divergence metadata for this final
     * IR. AGX2 keeps upstream's conservative hints. */
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2) {
+      if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
+         agx_nir_begin_interlock_uniformly(impl);
+
       nir_divergence_analysis(nir);
       nir_metadata_require(impl,
                            nir_metadata_dominance | nir_metadata_block_index);

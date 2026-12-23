@@ -279,6 +279,9 @@ struct agx3_colour_link_info {
     * every consumed class acquired until the shader's terminal ST_TILE
     * releases it, and releases the others itself. */
    uint8_t colour_classes;
+   /* This part has a fragment shader interlock, whose critical section is
+    * ordered on class pair 0 even where colour_classes does not name it. */
+   bool interlock;
 
    bool copy_only;
    uint8_t copy_count;

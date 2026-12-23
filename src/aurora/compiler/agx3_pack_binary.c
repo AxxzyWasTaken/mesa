@@ -11048,8 +11048,9 @@ struct agx3_g17p_mrt_protocol {
    /* First tile op is inside control flow, so acquire combined_classes ahead
     * of block 0's first control-flow instruction. */
    bool entry_at_block0_cf;
-   /* Emit the final combined_classes release at STOP (no stores, or the final
-    * store is not in the unique exit block). */
+   /* Emit the final combined_classes release at STOP (no stores, the final
+    * store is not in the unique exit block, or an interlock's critical
+    * section ends there). */
    bool release_at_stop;
    /* Scalar32 and RGBA32 MS layouts have distinct native release profiles. */
    uint8_t ms_tile_stride;
@@ -15547,8 +15548,24 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    /* The valid G17P colour-only corpus has one class-12 wait/store bracket.
     * Multi-RT shaders instead select read/write classes by sorted tile
     * partition and release each partition in descending order. */
-   const struct agx3_g17p_mrt_protocol g17p_mrt =
-      agx3_g17p_mrt_protocol(ctx);
+   struct agx3_g17p_mrt_protocol g17p_mrt = agx3_g17p_mrt_protocol(ctx);
+   /* A fragment shader interlock orders its critical section on class pair 0,
+    * whatever the section accesses: the spilled render targets of an epilog
+    * (agx_nir_lower_tilebuffer.c), which are images, or an application's own
+    * resources. The accesses are ordered only while the pair is held, so it
+    * is acquired at the interlock's wait, not beside the first tile access,
+    * and released at STOP, after the fence that makes the image writes
+    * visible to the next fragment, not after the last tile store. The wait is
+    * outside control flow (agx_nir_begin_interlock_uniformly), so one serves
+    * every path. */
+   const bool interlock =
+      ctx->any_interlock && ctx->stage == MESA_SHADER_FRAGMENT &&
+      !ctx->is_preamble && !ctx->key->fs.ignore_tib_dependencies;
+   if (g17p_mrt.valid && interlock) {
+      g17p_mrt.combined_classes |= 12;
+      g17p_mrt.local_read_phase_split = false;
+      g17p_mrt.release_at_stop = true;
+   }
    ctx->agx3_g18_mixed_protocol =
       g17p_mrt.valid &&
       (g17p_mrt.native_mixed ||
@@ -15571,7 +15588,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
        ctx->stage == MESA_SHADER_FRAGMENT &&
        !ctx->key->fs.ignore_tib_dependencies &&
        (tile_stores_left == 1 || g17p_sample_colour_stores) &&
-       tile_loads_left == 0) || g17p_mrt.valid;
+       /* An interlock already holds both classes when the tile is read. */
+       (tile_loads_left == 0 ||
+        (interlock && agx3_g17p_lone_colour_pair(ctx, &(unsigned){0})))) ||
+      g17p_mrt.valid;
 
    /* Multiple colour stores need an attachment-specific pixel transaction.
     * Emitting individual tile operations without a proven partition graph
@@ -15675,6 +15695,18 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
        ctx->key->no_stop || ctx->key->fs.ignore_tib_dependencies ||
        tile_stores_left != 0)
       g17p_final_release = NULL;
+   /* The final release gives up every class, so an interlock's program takes
+    * it at STOP, behind the critical section, and releases depth plainly.
+    * G18G needs one after a depth write, and at 2x and 4x, where a draw hung
+    * without it (agx_emit_local_store_pixel). */
+   const bool interlock_final_release =
+      interlock && !ctx->key->no_stop &&
+      (g17p_final_release != NULL ||
+       (agx_is_g18g(&ctx->key->dev) &&
+        (has_zs_emit || ctx->key->fs.nr_samples == 2 ||
+         ctx->key->fs.nr_samples == 4)));
+   if (interlock)
+      g17p_final_release = NULL;
    const bool g17p_pixel_protocol =
       g17p_colour_protocol || g17p_blend_protocol || has_coverage_write;
    const bool g17p_colourless_fragment =
@@ -15684,13 +15716,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       !(ctx->nir && (ctx->nir->info.outputs_written &
                      BITFIELD64_RANGE(FRAG_RESULT_DATA0, AGX_MAX_RTS)));
    const agx_instr *g17p_deferred_write =
-      g17p_pixel_protocol && !g17p_mrt.valid
+      g17p_pixel_protocol && !g17p_mrt.valid && !interlock
          ? agx3_g17p_deferred_write_wait(ctx, g17p_blend_protocol)
          : NULL;
    const agx_instr *g17g_deferred_write =
       enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
       ctx->stage == MESA_SHADER_FRAGMENT &&
-      !ctx->key->fs.ignore_tib_dependencies && !g17p_mrt.valid
+      !ctx->key->fs.ignore_tib_dependencies && !g17p_mrt.valid && !interlock
          ? agx3_g17g_deferred_colour_wait(ctx) : NULL;
    /* The partition a non-MRT colour transaction belongs to selects its
     * classes, exactly as the MRT protocol selects a lone store's. */
@@ -15709,6 +15741,20 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      : (g17p_colour_protocol || g17p_blend_protocol
                            ? BITFIELD_BIT(g17p_lone_pair)
                            : 0);
+   ctx->agx3_colour_link.interlock = interlock;
+   /* The interlock's own bracket, for a program that also accesses the tile
+    * or needs a final release: the classes acquired at its wait and released
+    * at STOP. The 2x/4x form holds every partition's classes there; otherwise
+    * partitions 1 and 2 bracket their own accesses within it. In any other
+    * program the wait is the whole protocol, and the end of the program
+    * releases it. */
+   const bool interlock_bracket =
+      interlock && (g17p_colour_protocol || g17p_blend_protocol ||
+                    interlock_final_release);
+   const uint32_t interlock_classes =
+      g17p_mrt.valid
+         ? (g17p_mrt.multisample_combined ? g17p_mrt.combined_classes : 12)
+         : 12 | agx3_g17p_colour_writeout(12, g17p_lone_pair);
    ctx->agx3_colour_link.straight_line = list_length(&ctx->blocks) == 1;
    agx_foreach_instr_global(ctx, entry_I) {
       if (agx3_is_cf_op(entry_I) ||
@@ -17215,8 +17261,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          block->last_offset = emission->size;
 
          if (I->op == AGX_OPCODE_STOP) {
-            if (g17p_mrt.valid && g17p_mrt.local_read_combined &&
-                g17p_mrt.release_at_stop) {
+            if (interlock_bracket ||
+                (g17p_mrt.valid && g17p_mrt.local_read_combined &&
+                 g17p_mrt.release_at_stop)) {
                if (outstanding != 0 &&
                    !agx3_retire_slots_noop(emission, enc, outstanding))
                   AGX3_REFUSE(I);
@@ -17225,9 +17272,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                r0_waited = 0;
                r0_issued = 0;
                uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len = 0;
+               const uint32_t classes =
+                  interleaved_zs ? 0
+                  : interlock_bracket ? interlock_classes
+                                      : g17p_mrt.combined_classes;
                if (!g17p_mrt_acquired ||
-                   !agx3_pixel_release(enc, g17p_mrt.combined_classes, true, 0,
-                                       bytes, &len) ||
+                   !agx3_pixel_release(enc, classes, true, 0, bytes, &len) ||
                    !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
             }
@@ -19342,6 +19392,50 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
          if (I->op == AGX_OPCODE_WAIT_PIX ||
              I->op == AGX_OPCODE_SIGNAL_PIX) {
+            /* The first colour wait opens the interlock's bracket. Later
+             * waits find the classes held, and releases wait for STOP. */
+            if (interlock_bracket && I->writeout != 1) {
+               uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len = 0;
+               if (!g17p_colour_open) {
+                  if (!agx3_pixel_colour_entry(enc, bytes, &len) ||
+                      !agx3_append(emission, bytes, len))
+                     AGX3_REFUSE(I);
+                  ctx->agx3_colour_link.entry_emitted = true;
+                  ctx->agx3_colour_link.entry_offset =
+                     emission->size - len - initial_size;
+                  g17p_colour_open = true;
+               }
+               if (!agx3_retire_slots_noop(emission, enc, wait))
+                  AGX3_REFUSE(I);
+               if (g17p_mrt_acquired)
+                  continue;
+
+               if (g17p_mrt.valid && g17p_mrt.multisample_combined) {
+                  if (!agx3_pixel_wait(enc, interlock_classes, 0, bytes,
+                                       &len) ||
+                      !agx3_append(emission, bytes, len))
+                     AGX3_REFUSE(I);
+               } else {
+                  /* A multisample eMRT epilog that does not store every
+                   * partition fails closed, as it does without an interlock.
+                   * Pair 0 has a wait of its own: agx_fast_link rewrites it
+                   * behind a main part that holds the write class. */
+                  const agx_instr pair0 = {
+                     .op = AGX_OPCODE_WAIT_PIX,
+                     .writeout = 12,
+                  };
+                  const uint32_t others = interlock_classes & ~12u;
+                  if ((ctx->key->g17p_emrt && g17p_mrt.multisample) ||
+                      !agx3_emit_pixel(emission, enc, &pair0, 0, false, 0,
+                                       &ctx->agx3_colour_link, initial_size) ||
+                      (others &&
+                       (!agx3_pixel_wait(enc, others, 0, bytes, &len) ||
+                        !agx3_append(emission, bytes, len))))
+                     AGX3_REFUSE(I);
+               }
+               g17p_mrt_acquired = true;
+               continue;
+            }
             if (g18_sample_colour_stores) {
                if (I->op == AGX_OPCODE_WAIT_PIX) {
                   uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len = 0;
@@ -19461,9 +19555,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                !ctx->key->fs.ignore_tib_dependencies &&
                ctx->key->dev.emit_agx3d &&
                (ctx->key->fs.nr_samples == 2 || ctx->key->fs.nr_samples == 4);
-            /* G18G: j873's depth-only and 4x colour final release. */
+            /* G18G: j873's depth-only and 4x colour final release. An
+             * interlock's program takes it at STOP. */
             const bool final_release =
-               agx_is_g18g(&ctx->key->dev) &&
+               agx_is_g18g(&ctx->key->dev) && !interlock &&
                (has_zs_emit || g18_msaa4_colour) &&
                I->op == AGX_OPCODE_SIGNAL_PIX && I == g17g_final_signal &&
                !g17g_store_after_final_signal;
@@ -19659,7 +19754,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                const bool single_blend =
                   g17p_mrt.count == 1 && g17p_mrt.targets[0] == 0 &&
                   g17p_mrt.has_loads && !ctx->key->g17p_emrt &&
-                  !interleaved_zs && !g17p_mrt.local_read_combined;
+                  !interleaved_zs && !g17p_mrt.local_read_combined &&
+                  !interlock_bracket;
                const bool acquire = single_blend
                   ? (load ? first : g17p_mrt_stores_seen == 0)
                   : !g17p_mrt_acquired &&
@@ -19754,8 +19850,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
                const bool load = I->op == AGX_OPCODE_LD_TILE;
                /* Class 12 opens before the first load or store using it and
-                * stays held until the last store; the other pairs bracket
-                * their own loads and store. */
+                * stays held until the last store, or for all of an
+                * interlock's bracket; the other pairs bracket their own loads
+                * and store. */
                const bool shared =
                   agx3_g17p_mrt_class_pair(g17p_mrt.targets[partition]) == 0;
                const bool loaded = shared ? g17p_mrt.shared_loaded
@@ -19763,10 +19860,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                const uint32_t acquire =
                   load ? read_class : loaded ? write_class : combined_class;
                const bool acquire_class =
-                  !shared || partition == (load ? g17p_mrt.shared_load_first
-                                                : g17p_mrt.shared_first);
+                  !shared || (!interlock_bracket &&
+                              partition == (load ? g17p_mrt.shared_load_first
+                                                 : g17p_mrt.shared_first));
                const bool release_class =
-                  !shared || partition == g17p_mrt.shared_last;
+                  !shared || (!interlock_bracket &&
+                              partition == g17p_mrt.shared_last);
                /* No leading-store f13 hint on a payload a later attachment
                 * reuses (it reads back as zero on G17P and G18G); the hint
                 * stays on unique / last-use payloads. */
@@ -19813,8 +19912,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                                          store_f13,
                                          agx3_g18_msaa4_tile_shader(ctx))) ||
                    (!load && release_class &&
-                    (!agx3_pixel_release(enc, combined_class, last, 0, bytes,
-                                        &len) ||
+                    (!agx3_pixel_release(enc, combined_class,
+                                         last && !interlock_bracket, 0, bytes,
+                                         &len) ||
                      !agx3_append(emission, bytes, len))))
                   AGX3_REFUSE(I);
                continue;
@@ -19872,7 +19972,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                has_coverage_write && g17g_final_signal &&
                !g17g_store_after_final_signal;
             if (g17p_pixel_protocol && I->op == AGX_OPCODE_ST_TILE && last &&
-                !g18_ir_final_release) {
+                !g18_ir_final_release && !interlock_bracket) {
                uint8_t release[AGX3_PIXEL_MAX_LENGTH];
                uint8_t release_len = 0;
                if (!g17p_colour_open ||
@@ -19888,7 +19988,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                    !agx3_append(emission, release, release_len))
                   AGX3_REFUSE(I);
             }
-            if (g18_sample_colour_stores && I->op == AGX_OPCODE_ST_TILE && last) {
+            if (g18_sample_colour_stores && I->op == AGX_OPCODE_ST_TILE &&
+                last && !interlock_bracket) {
                uint8_t release[AGX3_PIXEL_MAX_LENGTH], release_len = 0;
                if (!g17p_colour_open ||
                    !agx3_pixel_release(enc, 12, true, 0, release, &release_len) ||
