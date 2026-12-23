@@ -9738,6 +9738,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
       perf_debug(cmd, "eMRT render pass");
 
+      bool decomp_unbarriered = false;
       for (unsigned i = 0; i < render->color_att_count; ++i) {
          /* Resident targets retain compression. Only memory-backed targets
           * need their compressed contents converted before shader stores.
@@ -9765,6 +9766,27 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                                                   view->vk.base_mip_level)) {
 
                perf_debug(cmd, "Decompressing in-place");
+
+               /* An attachment with NONE/NONE (no Vulkan access) or LOAD/NONE
+                * (read-only access) needs no application write barrier before
+                * or after the pass, yet in-place decompression rewrites its
+                * tiles and metadata. Record that pre_gfx must wait for all
+                * earlier work and order all later work after it. */
+               const VkAttachmentLoadOp eff_load =
+                  (render->flags & VK_RENDERING_RESUMING_BIT)
+                     ? VK_ATTACHMENT_LOAD_OP_NONE
+                     : pRenderingInfo->pColorAttachments[i].loadOp;
+               const VkAttachmentStoreOp eff_store =
+                  (render->flags & VK_RENDERING_SUSPENDING_BIT)
+                     ? VK_ATTACHMENT_STORE_OP_NONE
+                     : pRenderingInfo->pColorAttachments[i].storeOp;
+               if (eff_store == VK_ATTACHMENT_STORE_OP_NONE &&
+                   pRenderingInfo->pColorAttachments[i].resolveMode ==
+                      VK_RESOLVE_MODE_NONE &&
+                   (eff_load == VK_ATTACHMENT_LOAD_OP_NONE ||
+                    eff_load == VK_ATTACHMENT_LOAD_OP_LOAD)) {
+                  decomp_unbarriered = true;
+               }
 
                unsigned level = view->vk.base_mip_level;
                unsigned layer = view->vk.base_array_layer;
@@ -9884,6 +9906,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             }
          }
       }
+
+      if (decomp_unbarriered && cmd->current_cs.pre_gfx)
+         hk_sync_pre_gfx_unbarriered_write(cmd, cmd->current_cs.pre_gfx);
    }
 
    const bool suspending = (render->flags & VK_RENDERING_SUSPENDING_BIT) != 0;

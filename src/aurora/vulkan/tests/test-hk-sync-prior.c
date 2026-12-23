@@ -12120,6 +12120,81 @@ test_ta_gfx_mem_gate(void)
 }
 
 static void
+test_pre_gfx_unbarriered_write(void)
+{
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *cmd = new_cmd();
+
+   /* Earlier render and open compute stream, with NO application barrier. */
+   hk_sync_begin_rendering(cmd, false);
+   struct hk_cs *pass1 = add_slot(cmd, &cmd->current_cs.gfx, false);
+   pass1->stats.cmds = 1;
+   hk_sync_end_rendering(cmd, false);
+   cmd->current_cs.gfx = NULL;
+
+   struct hk_cs *cs1 = add_slot(cmd, &cmd->current_cs.cs, true);
+   cs1->stats.cmds = 1;
+
+   /* Pass 2 begins with a spilled NONE/NONE compressed colour attachment
+    * decompressed into pre_gfx (no barrier before or after). */
+   hk_sync_begin_rendering(cmd, false);
+   struct hk_cs *pass2 = add_slot(cmd, &cmd->current_cs.gfx, false);
+   pass2->stats.cmds = 1;
+   struct hk_cs *pre = add_slot(cmd, &cmd->current_cs.pre_gfx, true);
+   pre->stats.cmds = 1;
+   /* pre_gfx precedes pass2 in list order, as hk_cmd_buffer_begin_compute_internal does. */
+   list_del(&pre->node);
+   list_addtail(&pre->node, &pass2->node);
+   pass2->sync.dep[HK_SYNC_CDM].cut = pre;
+   pre->sync.depth_only_pre_gfx = true;
+   pre->sync.pre_gfx_no_img_sync = true;
+
+   hk_sync_pre_gfx_unbarriered_write(cmd, pre);
+
+   T("unbarriered pre_gfx clears narrowing flags",
+     !pre->sync.depth_only_pre_gfx && !pre->sync.pre_gfx_no_img_sync);
+   T("unbarriered pre_gfx closes open earlier compute stream",
+     cmd->current_cs.cs == NULL);
+   T("unbarriered pre_gfx waits on earlier unbarriered render and prior VDM",
+     pre->sync.dep[HK_SYNC_VDM].cut == pass1 &&
+     pre->sync.dep[HK_SYNC_VDM].prior == hk_sync_first_scope(HK_SYNC_ALL));
+   T("unbarriered pre_gfx waits on earlier unbarriered compute and prior CDM",
+     pre->sync.dep[HK_SYNC_CDM].cut == cs1 &&
+     pre->sync.dep[HK_SYNC_CDM].prior == hk_sync_first_scope(HK_SYNC_ALL));
+
+   hk_sync_end_rendering(cmd, false);
+   cmd->current_cs.gfx = NULL;
+   cmd->current_cs.pre_gfx = NULL;
+
+   /* Later pass and compute stream with NO barrier after Pass 2 still wait on pre_gfx. */
+   hk_sync_begin_rendering(cmd, false);
+   struct hk_cs *pass3 = add_slot(cmd, &cmd->current_cs.gfx, false);
+   pass3->stats.cmds = 1;
+   hk_sync_end_rendering(cmd, false);
+   cmd->current_cs.gfx = NULL;
+
+   struct hk_cs *cs2 = add_slot(cmd, &cmd->current_cs.cs, true);
+   cs2->stats.cmds = 1;
+
+   T("later unbarriered render waits on pre_gfx decompression",
+     pass3->sync.dep[HK_SYNC_CDM].cut == pre);
+   T("later unbarriered compute waits on pre_gfx decompression",
+     cs2->sync.dep[HK_SYNC_CDM].cut == pre);
+   T("unbarriered pre_gfx submit resolves cleanly without cycles",
+     submit(q, cmd));
+
+   /* A second submission with no barriers also waits on pre_gfx from sub 1. */
+   struct hk_cmd_buffer *cmd2 = new_cmd();
+   hk_sync_begin_rendering(cmd2, false);
+   struct hk_cs *sub2_pass = add_slot(cmd2, &cmd2->current_cs.gfx, false);
+   sub2_pass->stats.cmds = 1;
+   hk_sync_end_rendering(cmd2, false);
+   T("second submission resolves cleanly", submit(q, cmd2));
+   T("second submission VDM waits on pre_gfx CDM stamp from first submission",
+     sub2_pass->sync.resolved.prior[HK_SYNC_CDM] > 0);
+}
+
+static void
 test_pre_gfx_wait_all_clears_narrowing(void)
 {
    struct hk_cmd_buffer *cmd = new_cmd();
@@ -17522,6 +17597,7 @@ main(void)
    test_cdm_general_to_ro_frag_sync();
    test_robust_index_pre_gfx_sync();
    test_pre_gfx_wait_all_clears_narrowing();
+   test_pre_gfx_unbarriered_write();
    test_alias_bit_exact_va_bloom();
    test_hal200_vdm_bloom_and_ta_fast_copy();
    test_m5_fs2cs_compute_coalesce();

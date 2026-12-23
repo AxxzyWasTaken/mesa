@@ -1754,6 +1754,13 @@ void hk_sync_after_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * existing pre_gfx stream). */
 void hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx);
 
+/* Make a pre-graphics stream that performs an unannounced in-place image write
+ * (such as decompressing a spilled NONE/NONE or LOAD/NONE colour attachment)
+ * wait on all earlier work in this command buffer and prior submissions, and
+ * order all later work after it. */
+void hk_sync_pre_gfx_unbarriered_write(struct hk_cmd_buffer *cmd,
+                                       struct hk_cs *pre_gfx);
+
 /* The pre-graphics stream of the open render overwrites shader programs that
  * earlier renders of this command buffer run: wait for those renders, and keep
  * the instruction cache invalidate at the start of the open one. */
