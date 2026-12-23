@@ -20,7 +20,8 @@
  * op is and also where it clears with a draw. Other passes must still skip
  * them. What the tile doesn't resolve has to be resolved by streams that the
  * end of the pass adds, once, also if the pass was suspended or its stream is
- * closed already.
+ * closed already. If the pass began in an earlier command buffer, those streams
+ * have to wait for it: nothing else does if nothing is drawn after it resumes.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -124,8 +125,8 @@ enum area { WHOLE, PART, LARGER_RESOLVE };
 
 /* A pass in one piece, one whose stream is closed when it ends (as a barrier
  * does), one suspended and resumed in the same command buffer or in the next
- * one. */
-enum how { PLAIN, CLOSED, RESUMED, RESUMED_IN_NEXT };
+ * one, there without a stream or with one that stays empty. */
+enum how { PLAIN, CLOSED, RESUMED, RESUMED_IN_NEXT, RESUMED_EMPTY };
 #define LOAD   VK_ATTACHMENT_LOAD_OP_LOAD
 #define CLEAR  VK_ATTACHMENT_LOAD_OP_CLEAR
 #define ANY    VK_ATTACHMENT_LOAD_OP_DONT_CARE
@@ -148,6 +149,7 @@ static const struct test {
    uint32_t view_mask;
    VkImageAspectFlags zs; /* resolved as well */
    VkResolveModeFlagBits zs_mode;
+   bool keep_last; /* The last colour is loaded and stored, not resolved. */
 } tests[] = {
    {"narrow, any, resolve", NARROW, 1, ANY, DROP, true, WHOLE},
    {"narrow, any, store and resolve", NARROW, 1, ANY, STORE, true, WHOLE},
@@ -175,6 +177,8 @@ static const struct test {
    {"resumed, part", NARROW, 1, ANY, DROP, true, PART, RESUMED},
    {"resumed in next", NARROW, 1, ANY, DROP, true, WHOLE, RESUMED_IN_NEXT},
    {"resumed in next, part", NARROW, 1, ANY, DROP, true, PART, RESUMED_IN_NEXT},
+   {"resumed empty", NARROW, 1, ANY, DROP, true, WHOLE, RESUMED_EMPTY},
+   {"resumed empty, wide", WIDE, 2, ANY, DROP, true, WHOLE, RESUMED_EMPTY},
    {"two layers", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 2},
    {"two layers, part", NARROW, 1, ANY, DROP, true, PART, PLAIN, 2},
    {"both views", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 2, 3},
@@ -194,20 +198,44 @@ static const struct test {
    {"both, part", NARROW, 1, ANY, DROP, true, PART, PLAIN, 1, 0, ZS, LEAST},
    {"both, resumed in next", NARROW, 1, ANY, DROP, true, WHOLE, RESUMED_IN_NEXT,
     1, 0, ZS, LEAST},
+   /* AGX3 can't resolve one colour in the tile and store another. Nothing is
+    * drawn, so the end of the pass drops the kept colour from its programs.
+    * That must not change who resolves the other one. */
+   {"narrow, one kept", NARROW, 2, ANY, DROP, true, WHOLE, .keep_last = true},
+   {"wide, one kept", WIDE, 2, ANY, DROP, true, WHOLE, .keep_last = true},
 };
 
-/* End the pass and return how many streams that adds. A pass without draws may
- * lose its own stream at the same time. */
+/* Whether both halves of a render wait for all graphics work of earlier command
+ * buffers, which may be a compute clear. */
+static bool
+waits_on_earlier(const struct hk_cs *cs)
+{
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (!(cs->sync.dep[sq].prior & HK_SYNC_GFX) ||
+          !(cs->sync.dep_ta[sq].prior & HK_SYNC_GFX))
+         return false;
+   }
+   return true;
+}
+
+/* End the pass and return how many streams that adds, and how many of them wait
+ * for earlier command buffers. A pass without draws may lose its own stream at
+ * the same time. */
 static unsigned
-end_rendering(VkCommandBuffer cb)
+end_rendering(VkCommandBuffer cb, unsigned *waiting)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
    const uint32_t last = cmd->sync.next_seq;
    PROC(CmdEndRendering)(cb);
    CHECK(!vk_command_buffer_has_error(&cmd->vk));
    unsigned added = 0;
-   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
-      added += cs->sync.seq > last;
+   *waiting = 0;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->sync.seq > last) {
+         added++;
+         *waiting += waits_on_earlier(cs);
+      }
+   }
    return added;
 }
 
@@ -238,6 +266,8 @@ check_pass(VkCommandPool pool, const struct test *t,
    struct target ms[2], one[2], zs[2];
    VkRenderingAttachmentInfo att[2], zs_att;
    for (unsigned i = 0; i < t->colors; ++i) {
+      const bool keep = t->keep_last && i == t->colors - 1;
+      const bool resolve = t->resolve && !keep;
       ms[i] = create_target(t->format, samples, SIZE, layers);
       one[i] = create_target(t->format, VK_SAMPLE_COUNT_1_BIT,
                              t->area == LARGER_RESOLVE ? 2 * SIZE : SIZE,
@@ -246,13 +276,13 @@ check_pass(VkCommandPool pool, const struct test *t,
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
          .imageView = ms[i].view,
          .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-         .resolveMode = !t->resolve ? VK_RESOLVE_MODE_NONE
+         .resolveMode = !resolve            ? VK_RESOLVE_MODE_NONE
                         : t->format == UINT ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
                                             : VK_RESOLVE_MODE_AVERAGE_BIT,
-         .resolveImageView = t->resolve ? one[i].view : VK_NULL_HANDLE,
+         .resolveImageView = resolve ? one[i].view : VK_NULL_HANDLE,
          .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
-         .loadOp = t->load,
-         .storeOp = t->store,
+         .loadOp = keep ? LOAD : t->load,
+         .storeOp = keep ? STORE : t->store,
          .clearValue.color.float32 = {0.25f, 0.5f, 0.75f, 1.0f},
       };
    }
@@ -289,11 +319,12 @@ check_pass(VkCommandPool pool, const struct test *t,
       .pStencilAttachment = t->zs & S ? &zs_att : NULL,
    };
    bool once = true;
-   if (t->how == RESUMED || t->how == RESUMED_IN_NEXT) {
+   unsigned waiting;
+   if (t->how >= RESUMED) {
       info.flags = VK_RENDERING_SUSPENDING_BIT;
       PROC(CmdBeginRendering)(cb, &info);
-      once = end_rendering(cb) == 0;
-      if (t->how == RESUMED_IN_NEXT) {
+      once = end_rendering(cb, &waiting) == 0;
+      if (t->how != RESUMED) {
          CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
          first = cb;
          cb = begin_commands(pool);
@@ -314,7 +345,9 @@ check_pass(VkCommandPool pool, const struct test *t,
 
    if (t->how == CLOSED)
       hk_cmd_buffer_end_graphics(cmd);
-   const unsigned resolves = end_rendering(cb);
+   else if (t->how == RESUMED_EMPTY)
+      CHECK(hk_cmd_buffer_get_cs(cmd, false));
+   const unsigned resolves = end_rendering(cb, &waiting);
 
    /* AGX2 asks for empty tiles in a pass that clears, also where a smaller
     * render area makes it clear with a draw. */
@@ -331,14 +364,17 @@ check_pass(VkCommandPool pool, const struct test *t,
                             !agx_chip_agx3_path(chip);
    const unsigned zs_later =
       t->zs == ZS && agx_chip_is_agx2(chip) ? 2 : t->zs != 0;
-   const unsigned later = (t->resolve && !in_tile ? t->colors * views : 0) +
+   const unsigned resolved = t->colors - t->keep_last;
+   const unsigned later = (t->resolve && !in_tile ? resolved * views : 0) +
                           zs_later + image_clear;
-   const bool ok = (may || !in_tile) && once && resolves == later &&
+   const bool waits = !first || waiting == resolves;
+   const bool ok = (may || !in_tile) && once && resolves == later && waits &&
                    (empty == want || info.flags);
-   printf("%s %ux %-32s resolves %s, %u streams after it, empty tiles %s%s\n",
+   printf("%s %ux %-32s resolves %s, %u streams after it%s, empty tiles %s%s\n",
           agx_chip_name(chip), samples, t->name,
           in_tile ? "in the tile" : "not in the tile", resolves,
-          empty ? "processed" : "skipped", ok ? "" : "   WRONG");
+          waits ? "" : " that don't wait", empty ? "processed" : "skipped",
+          ok ? "" : "   WRONG");
    failures += !ok;
 
    CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
