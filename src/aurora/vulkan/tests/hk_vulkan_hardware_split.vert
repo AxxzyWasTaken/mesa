@@ -33,7 +33,7 @@ main()
 
    layer = gl_InstanceIndex;
    gl_Layer = int(layer);
-   gl_Position = vec4(at / vec2(p.size) * 2.0 - 1.0, 0.5, 1.0);
+   gl_Position = vec4(at / vec2(p.size) * 2.0 - 1.0, p.depth, 1.0);
    for (uint i = 0; i < 4; ++i) {
       const uvec4 n = uvec4(0, 1, 2, 3) + 4 * i + id * 31u;
       v[i] = uintBitsToFloat(0x3f800000u | (n * 0x9e3779b1u >> 9));

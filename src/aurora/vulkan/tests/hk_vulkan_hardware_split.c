@@ -14,10 +14,14 @@
  * submission of its own. The pass then draws over the left half of the picture:
  * a rectangle, and on it enough small triangles to fill the heap. Only after
  * that it draws into the right half, which has four bands. The second one gets
- * a rectangle ("drawn late"). If depth or stencil was cleared, that rectangle
- * only passes the test where the clear is. The third one gets a small triangle
- * in the corner of every 16x16 pixels, and nothing is drawn into the other two.
- * At the end compute shaders compare every sample of what the pass stores.
+ * a rectangle ("drawn late"). The third one gets a small triangle in the corner
+ * of every 16x16 pixels, and nothing is drawn into the other two. If depth was
+ * cleared, the late draws only pass the test where the clear is, and not where
+ * older depth or that of another draw is. If stencil was cleared, all draws
+ * only pass where the clear is.
+ *
+ * At the end compute shaders compare what is in memory, sample by sample. They
+ * leave out the pixels on the edge of a small triangle.
  *
  * Every pass first runs with few triangles. That must be right on every device,
  * and nothing may split it. Then it runs with many. The proof that the hardware
@@ -31,7 +35,8 @@
  *   depth                  unstored depth; also with one sample
  *   depth-wide             the same with a color of 16 bytes a sample
  *   depth-two-colors       the same with two colors of 8 bytes a sample
- *   depth-part             depth-wide with a render area smaller than the image
+ *   depth-part             depth-wide with a render area smaller than the
+ *                          image; outside of it, depth has to stay as well
  *   depth-last-layer       four layers; nothing is drawn into the last one
  *                          until the late draws
  *   depth-first-layer      the same with the first one
@@ -68,7 +73,8 @@
  *
  * Usage: hk-vulkan-hardware-split [--shim] [--triangles N] [PASS...]
  *        N is for a pass with many triangles, 48000000 by default.
- * Exit status 0 = pass, 1 = fail, 77 = not supported on this device.
+ * Exit status 0 = pass, 1 = fail, 77 = not supported on this device. It is also
+ * 0 if the device can't run some of the passes; the last line says how many.
  */
 #include <fcntl.h>
 #include <inttypes.h>
@@ -190,6 +196,7 @@ struct push {
    uint32_t part;
    float zero;
    float scale;
+   float depth;
 };
 struct seen {
    uint32_t ran;
@@ -201,9 +208,18 @@ struct seen {
 #define PARTS 16
 
 /* The same as in hk_vulkan_hardware_split.comp */
-enum where { DRAWN, DRAWN_LATE, NOT_DRAWN, OUTSIDE, NUM_WHERE };
-static const char *const where_name[] = {"drawn", "drawn late", "not drawn",
-                                         "outside the render area"};
+enum where {
+   DRAWN,
+   DRAWN_LATE,
+   OTHER_LATE, /* the small triangles, and the layer that was empty */
+   NOT_DRAWN,
+   OUTSIDE,
+   NUM_WHERE,
+};
+static const char *const where_name[] = {
+   "drawn", "drawn late", "other late draws", "not drawn",
+   "outside the render area",
+};
 struct check {
    float want[NUM_WHERE][4];
    uint32_t size[2];
@@ -213,12 +229,14 @@ struct check {
    uint32_t samples;
    uint32_t components;
    uint32_t check;
+   uint32_t late_layer;
+   uint32_t only_outside;
 };
 struct result {
    uint32_t wrong[NUM_WHERE];
    uint32_t checked;
    uint32_t first;
-   uint32_t pad[2];
+   uint32_t pad;
    float got[4];
 };
 
@@ -640,15 +658,19 @@ drawn_color(unsigned color, unsigned channel)
 
 #define DRAWN_PER_LAYER 16
 
-/* The draws are at depth 0.5. A pass that clears depth finds a nearer one in
- * memory, so that a draw fails where it sees that. */
-#define CLEAR_DEPTH 1.0f
-#define DRAWN_DEPTH 0.5f
+/* A pass that clears depth finds a nearer one in memory, so that a draw fails
+ * where it sees that. The late draws are farther away than the others, so they
+ * also fail where they see the depth of those. */
+#define CLEAR_DEPTH  1.0f
+#define LOADED_DEPTH 0.875f
+#define LATE_DEPTH   0.75f
+#define DRAWN_DEPTH  0.5f
+#define OLD_DEPTH    0.25f
 
 static float
 old_depth(const struct test *t)
 {
-   return t->depth == LOADED ? CLEAR_DEPTH : 0.0f;
+   return t->depth == LOADED ? LOADED_DEPTH : OLD_DEPTH;
 }
 
 /* The draws pass where stencil is 1. */
@@ -703,6 +725,7 @@ record_draws(struct recording *r, const struct test *t, unsigned layers,
    const unsigned first = t->empty == FIRST_LAYER;
    const unsigned count = layers - (t->empty != ONE_LAYER);
 
+   r->push.depth = DRAWN_DEPTH;
    if (t->stencil == KEPT)
       draw_rectangle(r, TEST_STENCIL, left_half, 0, layers);
 
@@ -721,6 +744,7 @@ record_draws(struct recording *r, const struct test *t, unsigned layers,
    }
 
    /* The late draws */
+   r->push.depth = LATE_DEPTH;
    if (t->empty)
       draw_rectangle(r, DRAW, left_half, first ? 0 : layers - 1, 1);
    if (t->stencil == KEPT)
@@ -743,7 +767,7 @@ check_color(const struct test *t, unsigned color)
       c.want[OUTSIDE][i] = old_color(color, i);
       c.want[NOT_DRAWN][i] = before;
       c.want[DRAWN][i] = drawn ? drawn_color(color, i) : before;
-      c.want[DRAWN_LATE][i] = c.want[DRAWN][i];
+      c.want[DRAWN_LATE][i] = c.want[OTHER_LATE][i] = c.want[DRAWN][i];
       if (drawn && t->reads) {
          c.want[DRAWN_LATE][i] = is_cleared(t->color[t->reads].use)
                                     ? clear_color(t->reads, i)
@@ -759,8 +783,9 @@ check_depth(const struct test *t)
 {
    struct check c = {.components = 1};
    c.want[OUTSIDE][0] = old_depth(t);
-   c.want[NOT_DRAWN][0] = CLEAR_DEPTH;
-   c.want[DRAWN][0] = c.want[DRAWN_LATE][0] = DRAWN_DEPTH;
+   c.want[NOT_DRAWN][0] = is_cleared(t->depth) ? CLEAR_DEPTH : old_depth(t);
+   c.want[DRAWN][0] = DRAWN_DEPTH;
+   c.want[DRAWN_LATE][0] = c.want[OTHER_LATE][0] = LATE_DEPTH;
    return c;
 }
 
@@ -1076,10 +1101,12 @@ run(const struct test *t, VkSampleCountFlagBits samples, unsigned width,
       checks[num_checks].check.scale = scale;
       checks[num_checks++].kind = resolved || samples == 1 ? SINGLE : MULTI;
    }
-   if (t->depth == LOADED || t->depth == CLEARED) {
+   const bool depth_stored = t->depth == LOADED || t->depth == CLEARED;
+   if (depth_stored || t->part) {
       checks[num_checks].what = "depth";
       checks[num_checks].image = colors;
       checks[num_checks].check = check_depth(t);
+      checks[num_checks].check.only_outside = !depth_stored;
       checks[num_checks].check.scale = 1;
       checks[num_checks++].kind = samples == 1 ? SINGLE : MULTI;
    } else if (t->stencil == KEPT) {
@@ -1173,6 +1200,9 @@ run(const struct test *t, VkSampleCountFlagBits samples, unsigned width,
       c->area[1] = area.height;
       c->samples = checks[i].kind == SINGLE ? 1 : samples;
       c->check = i;
+      c->late_layer = t->empty == FIRST_LAYER  ? 0
+                      : t->empty == LAST_LAYER ? layers - 1
+                                               : UINT32_MAX;
       vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE,
                         check_pipelines[checks[i].kind]);
       vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, check_layout,
@@ -1196,8 +1226,12 @@ run(const struct test *t, VkSampleCountFlagBits samples, unsigned width,
    const unsigned pieces = 1 + __builtin_popcount(seen->parts);
    bool complete = seen->ran == PARTS + 1, wrong = false;
    for (unsigned i = 0; i < num_checks; ++i) {
-      complete &= results[i].checked ==
-                  width * height * layers * checks[i].check.samples;
+      /* A small triangle has 7 pixels on its edge. */
+      const struct check *c = &checks[i].check;
+      const unsigned pixels =
+         c->only_outside ? width * height - area.width * area.height
+                         : width * height - 7 * (width / 32) * (height / 64);
+      complete &= results[i].checked >= pixels * layers * c->samples;
       for (unsigned w = 0; w < NUM_WHERE; ++w)
          wrong |= results[i].wrong[w] != 0;
    }

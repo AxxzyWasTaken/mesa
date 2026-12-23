@@ -13,6 +13,7 @@ layout(push_constant) uniform Push {
    uint part;
    float zero;
    float scale;
+   float depth;
 } p;
 
 layout(set = 0, binding = 0, std430) buffer Seen {
