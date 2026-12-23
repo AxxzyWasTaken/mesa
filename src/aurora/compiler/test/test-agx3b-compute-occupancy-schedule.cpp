@@ -1008,12 +1008,17 @@ build_multi_output_tex_reduction(agx_builder *b, unsigned nr_tex,
    else
       b->cursor = agx_after_block(blk);
 
-   agx_index tex_lo = agx_preload(b, agx_register(0, AGX_SIZE_32));
-   agx_index tex_hi = agx_preload(b, agx_register(2, AGX_SIZE_32));
    agx_index tex_h = agx_temp(ctx, AGX_SIZE_64);
-   agx_instr *tc = agx_collect_to(b, tex_h, 2);
-   tc->src[0] = tex_lo;
-   tc->src[1] = tex_hi;
+   if (blk == agx_start_block(ctx)) {
+      agx_index tex_lo = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index tex_hi = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_instr *tc = agx_collect_to(b, tex_h, 2);
+      tc->src[0] = tex_lo;
+      tc->src[1] = tex_hi;
+   } else {
+      /* Only the first block can preload registers. */
+      agx_mov_to(b, tex_h, agx_uniform(28, AGX_SIZE_64));
+   }
    agx_index smp_h = agx_mov(b, agx_uniform(20, AGX_SIZE_64));
    agx_index img_h = agx_mov(b, agx_uniform(24, AGX_SIZE_64));
 
@@ -1218,10 +1223,47 @@ TEST_F(Agx3bComputeOccupancySchedule,
    EXPECT_LE(ctx->max_reg + 1, 104u);
 }
 
+/* A texture reduction in a middle block, with f32 values that stay live across
+ * it. `nr_pinned` of them come from a value that is dead by the last block, so
+ * nothing can recompute them there. `nr_cheap` come from `seed`, which the last
+ * block still reads, so agx_remat_high_pressure_chains() can move them past the
+ * reduction. */
+static agx_block *
+build_tex_reduction_under_held_values(agx_builder *b, unsigned nr_tex,
+                                      unsigned nr_outputs, bool fp16,
+                                      unsigned nr_pinned, unsigned nr_cheap)
+{
+   agx_context *ctx = b->shader;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *body = agx_test_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, body);
+   agx_block_add_successor(body, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index seed = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index dead = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < nr_pinned + nr_cheap; ++i) {
+      held.push_back(agx_fadd(b, i < nr_pinned ? dead : seed,
+                              agx_uniform(32 + 2 * i, AGX_SIZE_32)));
+   }
+
+   build_multi_output_tex_reduction(b, nr_tex, nr_outputs, fp16, body);
+
+   b->cursor = agx_after_block(exit);
+   agx_index sum = seed;
+   for (agx_index value : held)
+      sum = agx_fadd(b, sum, value);
+   agx_unit_test(b, sum);
+   return body;
+}
+
 /* Contrasting control B: when unavoidable live-across accumulator pressure
  * prevents crossing up into target_tier (144 halves / 704 threads from the
- * 160-half / 640-thread tier), the texture-slice retry declines cleanly and
- * leaves the block order unchanged (no gratuitous latency-hiding loss). */
+ * 160-half / 640-thread tier), neither texture slicing nor any later pass can
+ * reach the tier. The retry may lower the pressure of the block, but the
+ * program still does not fit, so agx_compile.c keeps the program it had. */
 TEST_F(Agx3bComputeOccupancySchedule,
        TextureSliceDeclinesWhenLiveAccumulatorsCannotLiftTier)
 {
@@ -1231,55 +1273,101 @@ TEST_F(Agx3bComputeOccupancySchedule,
       agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
                                            AGX_CHIP_G17P, 64);
       agx_context *ctx = b->shader;
-      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
-      agx_block *body = agx_test_block(ctx);
-      agx_block *exit = agx_test_block(ctx);
-      agx_block_add_successor(entry, body);
-      agx_block_add_successor(body, exit);
 
-      /* 62 non-rematerializable live-across f32 values = 124 halves live in
-       * and out of `body`, plus 8 fp16 outputs + texture/coord temporaries
+      /* 62 live-across f32 values (61 and the seed) = 124 halves live in and
+       * out of the reduction, plus 8 fp16 outputs + texture/coord temporaries
        * (~24+ halves) -> irreducible peak > 144 halves even with slicing,
        * while sitting inside the 160-half (640-thread) or 184-half (576-thread)
        * tier with target_tier = 144. */
-      b->cursor = agx_after_block(entry);
-      agx_index seed = agx_preload(b, agx_register(4, AGX_SIZE_32));
-      std::vector<agx_index> held;
-      for (unsigned i = 0; i < 62; ++i)
-         held.push_back(agx_fadd(b, seed, agx_uniform(32 + 2 * i, AGX_SIZE_32)));
-
-      build_multi_output_tex_reduction(b, 6, 8, true, body);
-
-      b->cursor = agx_after_block(exit);
-      agx_index sum = held[0];
-      for (unsigned i = 1; i < held.size(); ++i)
-         sum = agx_fadd(b, sum, held[i]);
-      agx_unit_test(b, sum);
-
+      agx_block *body =
+         build_tex_reduction_under_held_values(b, 6, 8, true, 61, 0);
       ctx->sample_sched_mode = mode;
       ctx->occupancy_remat_cap = 144;
       ctx->compute_split_remat = true;
 
-      agx_pressure_schedule(ctx);
-      agx_validate(ctx, "after unavoidable-accumulator pressure schedule");
+      agx_schedule_before_hoist(ctx);
+      agx_validate(ctx, "after unavoidable-accumulator schedule");
       *peak_out = block_peak_halves(ctx, body);
 
-      std::vector<enum agx_opcode> ops;
-      agx_foreach_instr_in_block(body, I)
-         ops.push_back(I->op);
-      return ops;
+      agx_ra(ctx);
+      return !ctx->ra_failed && ctx->max_reg + 1 <= 144;
    };
 
    int default_peak = 0, retry_peak = 0;
-   auto default_ops =
-      run_mode(agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, &default_peak);
-   auto retry_ops = run_mode(
-      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES, &retry_peak);
+   EXPECT_FALSE(
+      run_mode(agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, &default_peak));
+   EXPECT_FALSE(run_mode(
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES, &retry_peak));
 
    ASSERT_GT(default_peak, 144);
    ASSERT_LE(default_peak, 192);
    EXPECT_GT(retry_peak, 144);
-   EXPECT_EQ(retry_ops, default_ops);
+   EXPECT_LE(retry_peak, default_peak);
+}
+
+/* The texture retry keeps a block order that lowers the pressure without
+ * reaching target_tier (104 halves / 1024 threads) by itself. Splitting the
+ * cheap held values frees the rest afterwards. From the original order the same
+ * split is not enough, which is why the pressure-first trial, which skips the
+ * texture block, does not fit. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       TextureCliffRetryKeepsOrderThatLaterPassesFinish)
+{
+   const int cap = 104;
+   auto build = [&](struct agx_shader_key *key, enum agx_chip chip,
+                    enum agx_context::agx_m5_sample_sched_mode mode,
+                    agx_block **body) {
+      agx_builder *b =
+         make_compute_shader(key, AGX_ISA_ENCODING_AGX3B, chip, 64);
+      agx_context *ctx = b->shader;
+      *body = build_tex_reduction_under_held_values(b, 8, 4, false, 28, 12);
+      ctx->sample_sched_mode = mode;
+      ctx->occupancy_remat_cap = cap;
+      ctx->compute_split_remat = true;
+      return ctx;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      SCOPED_TRACE(testing::Message() << "chip " << chip);
+      struct agx_shader_key key;
+      agx_block *body;
+
+      agx_context *ctx = build(
+         &key, chip, agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, &body);
+      agx_pressure_schedule(ctx);
+      EXPECT_TRUE(ctx->skipped_texture_cliff);
+      const int skipped_peak = block_peak_halves(ctx, body);
+
+      ctx = build(&key, chip, agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+                  &body);
+      agx_schedule_before_hoist(ctx);
+      agx_validate(ctx, "after pressure-first schedule");
+      EXPECT_GT(block_peak_halves(ctx, body), cap);
+
+      ctx =
+         build(&key, chip,
+               agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES, &body);
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after texture retry pressure schedule");
+      const int retry_peak = block_peak_halves(ctx, body);
+      EXPECT_LT(retry_peak, skipped_peak);
+      EXPECT_GT(retry_peak, cap);
+
+      ctx =
+         build(&key, chip,
+               agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES, &body);
+      agx_schedule_before_hoist(ctx);
+      agx_validate(ctx, "after texture retry schedule");
+      EXPECT_LE(block_peak_halves(ctx, body), cap);
+
+      agx_ra(ctx);
+      EXPECT_FALSE(ctx->ra_failed);
+      EXPECT_EQ(ctx->out->stats.spills, 0u);
+      EXPECT_EQ(ctx->out->stats.fills, 0u);
+      EXPECT_LE(ctx->max_reg + 1, (unsigned)cap);
+      EXPECT_EQ(agx_occupancy_for_register_count(ctx->max_reg + 1).max_threads,
+                1024u);
+   }
 }
 
 /* Contrasting control C: a shader with many independent outputs (48 f32

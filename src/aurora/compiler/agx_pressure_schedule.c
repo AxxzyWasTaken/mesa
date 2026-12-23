@@ -1838,13 +1838,12 @@ agx_pressure_schedule(agx_context *ctx)
                         }
                      }
 
-                     if (ctx->sample_sched_mode ==
-                            AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES &&
-                         best_order && best_remat > target_tier) {
-                        free(best_order);
-                        best_order = NULL;
-                     }
-
+                     /* In a remat trial, best_order may still be above
+                      * target_tier. Keep it: agx_remat_high_pressure_chains()
+                      * and RA often free the last registers, and only when the
+                      * block gets close enough here. If the finished program
+                      * misses the tier, agx_compile.c drops the whole trial, so
+                      * no overlap is lost for nothing. */
                      if (!best_order) {
                         restore_block_order(block, orig_order, nr_orig);
                         free(orig_order);
