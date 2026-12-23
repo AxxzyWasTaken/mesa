@@ -670,8 +670,8 @@ agx_twiddled_allowed(const struct agx_resource *pres)
 /* G17P depth: a private, single-level Z32_FLOAT or Z16_UNORM depth buffer,
  * including the separated Z32_FLOAT plane of Z32F_S8 and Z24S8. Single-layer
  * 1x/2x/4x 2D targets and single-sample 2D arrays are admitted across chips
- * with AGX_CAP_GEN9_2D_COMPRESSION (where layered ZLS, Gen9 compressed 2D
- * textures, and per-layer compressed 2D PBE paths are qualified), except on
+ * with agx_chip_gen9_depth_compression() (where layered ZLS, Gen9 compressed
+ * 2D textures, and per-layer compressed 2D PBE paths are qualified), except on
  * legacy G15 kernels (without DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH),
  * which reject compressed depth whenever layers != 1 or samples != 1
  * (EOPNOTSUPP / ENOTSUPP) and therefore keep multisampled and multi-layer

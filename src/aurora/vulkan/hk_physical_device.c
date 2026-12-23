@@ -333,8 +333,8 @@ hk_get_device_extensions(const struct agx_device *dev,
        * AGX2, native AGX3, M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G). */
       .EXT_depth_clip_control = agx_chip_has_depth_clip_control(dev->chip),
       .EXT_depth_clip_enable = true,
-      /* Descriptor buffers use AGX_CAP_DESCRIPTOR_BUFFER (agx_chip_caps.h);
-       * G18G additionally requires DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH for
+      /* Every admitted chip (agx_chip_has_descriptor_buffer()); G18G
+       * additionally requires DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH for
        * spilling graphics shaders (agx_has_descriptor_buffer). */
       .EXT_descriptor_buffer = agx_has_descriptor_buffer(dev),
       .EXT_descriptor_indexing = true,

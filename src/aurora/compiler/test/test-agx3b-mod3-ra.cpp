@@ -273,8 +273,8 @@ TEST(G17PMod3RA, LoopRmwChainAvoidsBackedgeXorSwaps)
 TEST(G17PMod3RA, NonG17PAndPreambleGating)
 {
    /* Verify mod-3 tie-breaking, loop_phi_targets, and rmw_web stay strictly
-    * gated on AGX_CAP_MOD3_REG_BANK_RA and non-preamble shaders: disabled on
-    * AGX3D (G18G), on non-capable AGX2 chips (G13G), and on G17P/M5
+    * gated on the AGX3B/AGX3C encodings and non-preamble shaders: disabled on
+    * AGX3D (G18G), on AGX2 (G13G), and on G17P/M5
     * preambles. Use the same k/pad0/pad1/m loop that AGX3B and M5 resolve to 0
     * conflicts and confirm it stays untouched (k=r1, m=r4) when gated off. */
    for (unsigned mode = 0; mode < 4; ++mode) {
@@ -353,9 +353,8 @@ TEST(G17PMod3RA, NonG17PAndPreambleGating)
 
 TEST(G17PMod3RA, M5ResolvesMod3Conflicts)
 {
-   /* Verify native AGX3 (G15, G16G) and M5 (G17G, G17S, G17C) carry
-    * AGX_CAP_MOD3_REG_BANK_RA and resolve the same co-read loop to zero
-    * mod-3 bank conflicts without spilling. */
+   /* Verify native AGX3 (G15, G16G) and M5 (G17G, G17S, G17C) resolve the
+    * same co-read loop to zero mod-3 bank conflicts without spilling. */
    const enum agx_chip cap_chips[] = {
       AGX_CHIP_G15G,
       AGX_CHIP_G15S,

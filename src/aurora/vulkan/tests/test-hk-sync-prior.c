@@ -8735,7 +8735,7 @@ test_false_gfx_mem_alias_split(void)
    }
 
    /* 2. Part B: Optimal ALIAS_BIT RT on a Tier 2 mixed heap (full-usage buffer)
-    * does NOT set HK_SYNC_GFX_MEM, enables AGX_CAP_VDM_USC_INVAL_ELIDE,
+    * does NOT set HK_SYNC_GFX_MEM, allows agx_chip_vdm_usc_inval_elide(),
     * preserves TA||3D overlap across GFX->VERTEX read barriers (even when a
     * global memory barrier names SHADER_WRITE for other stages), and keeps
     * conservative UINT64_MAX att_bloom for ALIAS_BIT images. */

@@ -5,8 +5,8 @@
 /* Under the no-op DRM shim with the M5 kernel's submission checks
  * (ASAHI_SHIM_CHIP=g17s-kernel, ASAHI_SHIM_M5_EXPECT_VALID=1), check which
  * private 2D colour and depth images Gallium compresses on M5
- * (AGX_CAP_GEN10_2D_COMPRESSION), and that the renders it makes of them at
- * 1x, 2x and 4x are ones the kernel admits.
+ * (agx_gen10_private_compression_allowed()), and that the renders it makes of
+ * them at 1x, 2x and 4x are ones the kernel admits.
  *
  * 2x/4x Z32_FLOAT depth compresses only where the kernel reports
  * DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION. With

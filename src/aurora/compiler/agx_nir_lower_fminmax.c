@@ -162,7 +162,7 @@ zero_constant(nir_scalar s)
  * its second operand. Integer min/max of the bits orders the two zeros as
  * IEEE 754-2019 does (-0 < +0) and returns either operand of any other tie,
  * as they are identical. That needs feq to compare denormals exactly when
- * the shader preserves them (AGX_CAP_SIGNED_ZERO_MINMAX_SELECT): a compare
+ * the shader preserves them (AGX3B and AGX3C do): a compare
  * that flushed its inputs would tie two different denormals of one sign and
  * imin/imax would pick by bit pattern. Where denormals may be flushed, such
  * a pick differs from the exact result only by a denormal. NaNs never

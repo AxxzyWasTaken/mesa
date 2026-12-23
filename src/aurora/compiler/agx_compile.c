@@ -25474,7 +25474,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
                                       16))
          NIR_PASS(_, nir, agx_nir_lower_fp16_ftz_early);
       NIR_PASS(_, nir, nir_lower_frexp);
-      /* On chips with AGX_CAP_SIGNED_ZERO_MINMAX_SELECT, defer
+      /* On the AGX3B and AGX3C paths (agx_chip_agx3bc_path()), defer
        * agx_nir_lower_fminmax_signed_zero to agx_run_nir_prelude() (after I/O
        * lowering, pipeline output no_signed_zero marking, and inter-stage
        * varying linking) so shaders whose outputs cannot distinguish -0 from +0
