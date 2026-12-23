@@ -99,6 +99,245 @@ agx_nir_lower_cull_distance_vs(nir_shader *s)
    return true;
 }
 
+/*
+ * gl_ClipDistance and gl_CullDistance are two arrays, each with an
+ * interpolation qualifier of its own, but nir_merge_clip_cull_distance_vars()
+ * packs the cull distances behind the clip distances in the CLIP_DIST slots.
+ * A slot of the vertex output and a coefficient binding have one qualifier, so
+ * once nothing needs the packed form, the cull distances move to the CULL_DIST
+ * slots.
+ *
+ * Distances are counted here in words from CLIP_DIST0.x. The CULL_DIST slots
+ * follow the CLIP_DIST ones, so they start at word 8.
+ */
+#define CULL_DIST_WORD 8
+static_assert(VARYING_SLOT_CULL_DIST0 ==
+                 VARYING_SLOT_CLIP_DIST0 + CULL_DIST_WORD / 4,
+              "word order");
+
+#define DISTANCE_SLOTS                                                         \
+   (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 | VARYING_BIT_CULL_DIST0 | \
+    VARYING_BIT_CULL_DIST1)
+
+struct distance_move {
+   /* The sizes of the arrays as they are packed now */
+   unsigned clip, cull;
+
+   /* The sizes afterwards, and the word that the cull distances move to */
+   unsigned new_clip, new_cull, cull_word;
+
+   /* Whether to move PerVertexKHR inputs too */
+   bool per_vertex;
+};
+
+/* Returns the new word of a distance, or -1 if it is past the end of its array
+ * afterwards. */
+static int
+moved_word(const struct distance_move *move, unsigned word)
+{
+   if (word < move->clip)
+      return word < move->new_clip ? (int)word : -1;
+
+   const unsigned i = word - move->clip;
+   if (i >= move->cull)
+      return word;
+
+   return i < move->new_cull ? (int)(move->cull_word + i) : -1;
+}
+
+static void
+set_distance_word(nir_intrinsic_instr *intr, unsigned word)
+{
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   sem.location = VARYING_SLOT_CLIP_DIST0 + word / 4;
+   nir_intrinsic_set_io_semantics(intr, sem);
+   nir_intrinsic_set_component(intr, word % 4);
+}
+
+static bool
+move_distance(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct distance_move *move = data;
+   const bool fs = b->shader->info.stage == MESA_SHADER_FRAGMENT;
+   const bool store = !nir_intrinsic_infos[intr->intrinsic].has_dest;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_input_vertex:
+      if (!move->per_vertex)
+         return false;
+      FALLTHROUGH;
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+      if (!fs)
+         return false;
+      break;
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+      if (fs)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location != VARYING_SLOT_CLIP_DIST0 &&
+       sem.location != VARYING_SLOT_CLIP_DIST1)
+      return false;
+
+   nir_src *offset = nir_get_io_offset_src(intr);
+   unsigned word = 4 * (sem.location - VARYING_SLOT_CLIP_DIST0) +
+                   nir_intrinsic_component(intr);
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   /* An access with a computed index stays in the array whose base it has. */
+   if (!nir_src_is_const(*offset)) {
+      const int to = moved_word(move, word);
+      if (to == (int)word)
+         return false;
+
+      if (to >= 0) {
+         set_distance_word(intr, to);
+      } else {
+         if (!store) {
+            nir_def_rewrite_uses(
+               &intr->def,
+               nir_undef(b, intr->def.num_components, intr->def.bit_size));
+         }
+         nir_instr_remove(&intr->instr);
+      }
+      return true;
+   }
+
+   word += 4 * nir_src_as_uint(*offset);
+
+   const unsigned mask = store ? nir_intrinsic_write_mask(intr)
+                               : BITFIELD_MASK(intr->def.num_components);
+   bool moves = false;
+   u_foreach_bit(c, mask)
+      moves |= moved_word(move, word + c) != (int)(word + c);
+
+   if (!moves)
+      return false;
+
+   /* The components can be of both arrays, so access each on its own. */
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *channels[NIR_MAX_VEC_COMPONENTS];
+   u_foreach_bit(c, mask) {
+      const int to = moved_word(move, word + c);
+      if (to < 0) {
+         if (!store)
+            channels[c] = nir_undef(b, 1, intr->def.bit_size);
+         continue;
+      }
+
+      nir_intrinsic_instr *one =
+         nir_intrinsic_instr_create(b->shader, intr->intrinsic);
+      nir_intrinsic_copy_const_indices(one, intr);
+      one->num_components = 1;
+      for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs;
+           ++i)
+         one->src[i] = nir_src_for_ssa(intr->src[i].ssa);
+      *nir_get_io_offset_src(one) = nir_src_for_ssa(zero);
+
+      if (store) {
+         one->src[0] = nir_src_for_ssa(nir_channel(b, intr->src[0].ssa, c));
+         nir_intrinsic_set_write_mask(one, 1);
+      } else {
+         nir_def_init(&one->instr, &one->def, 1, intr->def.bit_size);
+         channels[c] = &one->def;
+      }
+
+      nir_io_semantics one_sem = sem;
+      one_sem.num_slots = 1;
+      nir_intrinsic_set_io_semantics(one, one_sem);
+      set_distance_word(one, to);
+      nir_builder_instr_insert(b, &one->instr);
+   }
+
+   if (!store) {
+      nir_def_rewrite_uses(&intr->def,
+                           nir_vec(b, channels, intr->def.num_components));
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+gather_distance_outputs(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                        void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output &&
+       intr->intrinsic != nir_intrinsic_store_per_vertex_output)
+      return false;
+
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   const nir_src *offset = nir_get_io_offset_src(intr);
+   uint64_t *written = data;
+   *written |= nir_src_is_const(*offset)
+                  ? BITFIELD64_BIT(sem.location + nir_src_as_uint(*offset))
+                  : BITFIELD64_RANGE(sem.location, sem.num_slots);
+   return false;
+}
+
+static bool
+move_distances(nir_shader *s, struct distance_move *move)
+{
+   if (!nir_shader_intrinsics_pass(s, move_distance, nir_metadata_control_flow,
+                                   move))
+      return false;
+
+   if (s->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+   } else {
+      uint64_t written = 0;
+      nir_shader_intrinsics_pass(s, gather_distance_outputs, nir_metadata_all,
+                                 &written);
+      s->info.outputs_written = (s->info.outputs_written & ~DISTANCE_SLOTS) |
+                                (written & DISTANCE_SLOTS);
+   }
+
+   return true;
+}
+
+bool
+agx_nir_separate_cull_distances(nir_shader *s)
+{
+   const unsigned clip = s->info.clip_distance_array_size;
+   const unsigned cull = s->info.cull_distance_array_size;
+
+   return cull && move_distances(s, &(struct distance_move){
+                                       .clip = clip,
+                                       .cull = cull,
+                                       .new_clip = clip,
+                                       .new_cull = cull,
+                                       .cull_word = CULL_DIST_WORD,
+                                    });
+}
+
+bool
+agx_nir_link_distance_inputs(nir_shader *fs, const nir_shader *producer)
+{
+   assert(fs->info.stage == MESA_SHADER_FRAGMENT);
+
+   struct distance_move move = {
+      .clip = fs->info.clip_distance_array_size,
+      .cull = fs->info.cull_distance_array_size,
+      .new_clip = producer->info.clip_distance_array_size,
+      .new_cull = producer->info.cull_distance_array_size,
+      .cull_word = producer->info.clip_distance_array_size,
+      .per_vertex = true,
+   };
+   assert(move.new_clip + move.new_cull <= CULL_DIST_WORD);
+
+   fs->info.clip_distance_array_size = move.new_clip;
+   fs->info.cull_distance_array_size = move.new_cull;
+
+   return move_distances(fs, &move);
+}
+
 bool
 agx_nir_lower_cull_distance_fs(nir_shader *s, unsigned nr_distances)
 {

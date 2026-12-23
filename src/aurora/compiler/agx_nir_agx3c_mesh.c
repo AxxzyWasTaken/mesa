@@ -368,7 +368,8 @@ vertex_output_slot(nir_intrinsic_instr *i)
 /* nir_opt_varyings marks clip distances with no fragment consumer as
  * no_varying. Keep their fixed raster planes, but omit the duplicate user
  * words from both the UVS and the shared arena. Cull distances can follow
- * clip distances in the same slot and have no fixed plane. */
+ * clip distances in the same slot, unless agx_nir_separate_cull_distances()
+ * moved them, and have no fixed plane. */
 static bool
 fixed_clip_only(nir_intrinsic_instr *i, unsigned slot, unsigned clips)
 {
@@ -499,8 +500,8 @@ lower(nir_builder *b,nir_intrinsic_instr *i,void *data)
 }
 
 #define USER_VARYINGS BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32)
-#define MESH_VERTEX_VARYINGS \
-   (USER_VARYINGS | VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 | \
+#define MESH_VERTEX_VARYINGS                                                   \
+   (USER_VARYINGS | BITFIELD64_RANGE(VARYING_SLOT_CLIP_DIST0, 4) |             \
     BITFIELD64_RANGE(VARYING_SLOT_CULL_PRIMITIVE, 2))
 /* Per-primitive outputs exported as user words of private vertices. */
 #define MESH_PRIMITIVE_WORDS (USER_VARYINGS | VARYING_BIT_PRIMITIVE_ID)

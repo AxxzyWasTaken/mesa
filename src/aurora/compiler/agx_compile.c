@@ -217,6 +217,13 @@ bitset_for_interp(struct coefficient_info *info, enum glsl_interp_mode mode)
    /* clang-format on */
 }
 
+/* gl_ClipDistance and gl_CullDistance are arrays of scalars packed in slots. */
+static bool
+is_distance_slot(unsigned slot)
+{
+   return slot >= VARYING_SLOT_CLIP_DIST0 && slot <= VARYING_SLOT_CULL_DIST1;
+}
+
 static bool
 gather_cf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -275,9 +282,7 @@ gather_cf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       BITSET_SET_COUNT(set, start_comp, nr);
    } else {
       unsigned start_comp = (sem.location * 4) + nir_intrinsic_component(intr);
-      bool compact = sem.location == VARYING_SLOT_CLIP_DIST0 ||
-                     sem.location == VARYING_SLOT_CLIP_DIST1;
-      unsigned stride = compact ? 1 : 4;
+      unsigned stride = is_distance_slot(sem.location) ? 1 : 4;
 
       /* For now we have to assign CF for the whole vec4 to make indirect
        * indexiing work. This could be optimized later.
@@ -367,43 +372,57 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
        *    and interpolation qualification.
        *
        * SPIR-V should obey this as well although the spec text is muddier.
+       *
+       * The distances are no user varyings, and gl_ClipDistance and
+       * gl_CullDistance can share a slot with a qualifier each. A binding has
+       * one, so give each qualifier in the slot its own.
        */
-      assert((smooth + (flat || any_explicit) + noperspective) == 1 &&
+      assert(((smooth + (flat || any_explicit) + noperspective) == 1 ||
+              is_distance_slot(i)) &&
              "slots must have consistent interpolation");
 
-      if (!(smooth || flat || noperspective))
-         continue;
-
-      BITSET_WORD *set = smooth ? info.smooth
-                         : flat ? info.flat
-                                : info.noperspective;
-
-      /* Find the start offset */
-      unsigned offset = 0;
-      for (offset = 0; offset < 4 && !BITSET_TEST(set, (i * 4) + offset);
-           ++offset)
-         ;
-
-      /* Find the end offset. TODO: Do we ever need to split into two bindings
-       * to handle e.g. x_zw read masks?
-       */
-      unsigned count = 0;
-      for (unsigned c = offset; c < 4; ++c) {
-         if (BITSET_TEST(set, (i * 4) + c))
-            count = c - offset + 1;
-      }
-      assert(count >= 1 && (count + offset) <= 4);
-
-      var->bindings[var->nr_bindings++] = (struct agx_cf_binding){
-         .cf_base = var->nr_cf,
-         .slot = i,
-         .offset = offset,
-         .count = count,
-         .smooth = !flat,
-         .perspective = smooth,
+      const struct {
+         const BITSET_WORD *set;
+         bool used, smooth, perspective;
+      } modes[] = {
+         {info.smooth, smooth, true, true},
+         {info.flat, flat, false, false},
+         {info.noperspective, noperspective, true, false},
       };
 
-      var->nr_cf += count;
+      for (unsigned m = 0; m < ARRAY_SIZE(modes); ++m) {
+         if (!modes[m].used)
+            continue;
+
+         const BITSET_WORD *set = modes[m].set;
+
+         /* Find the start offset */
+         unsigned offset = 0;
+         for (offset = 0; offset < 4 && !BITSET_TEST(set, (i * 4) + offset);
+              ++offset)
+            ;
+
+         /* Find the end offset. TODO: Do we ever need to split into two
+          * bindings to handle e.g. x_zw read masks?
+          */
+         unsigned count = 0;
+         for (unsigned c = offset; c < 4; ++c) {
+            if (BITSET_TEST(set, (i * 4) + c))
+               count = c - offset + 1;
+         }
+         assert(count >= 1 && (count + offset) <= 4);
+
+         var->bindings[var->nr_bindings++] = (struct agx_cf_binding){
+            .cf_base = var->nr_cf,
+            .slot = i,
+            .offset = offset,
+            .count = count,
+            .smooth = modes[m].smooth,
+            .perspective = modes[m].perspective,
+         };
+
+         var->nr_cf += count;
+      }
    }
 
    for (unsigned v = 0; v < 3; ++v) {
@@ -442,8 +461,10 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
 
 static agx_index
 agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
-              bool explicit_vertex, unsigned vertex)
+              enum glsl_interp_mode mode, bool explicit_vertex, unsigned vertex)
 {
+   const bool smooth = mode != INTERP_MODE_FLAT;
+   const bool perspective = smooth && mode != INTERP_MODE_NOPERSPECTIVE;
    struct agx_varyings_fs *varyings = &ctx->out->varyings.fs;
 
    /* We already have an appropriate binding, find it */
@@ -451,8 +472,10 @@ agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
       if (varyings->bindings[b].slot == slot &&
           (bool)varyings->bindings[b].explicit_vertex == explicit_vertex &&
           (!explicit_vertex || varyings->bindings[b].vertex == vertex) &&
-          (slot != VARYING_SLOT_POS ||
-           offset == varyings->bindings[b].offset)) {
+          (slot == VARYING_SLOT_POS
+              ? offset == varyings->bindings[b].offset
+              : (varyings->bindings[b].smooth == smooth &&
+                 varyings->bindings[b].perspective == perspective))) {
 
          signed cf_offset = offset - varyings->bindings[b].offset;
          assert(cf_offset >= 0 && cf_offset < varyings->bindings[b].count);
@@ -467,7 +490,8 @@ agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
 static agx_index
 agx_get_cf(agx_context *ctx, gl_varying_slot slot, unsigned offset)
 {
-   return agx_get_cf_ex(ctx, slot, offset, false, 0);
+   assert(slot == VARYING_SLOT_POS && "the others depend on the qualifier");
+   return agx_get_cf_ex(ctx, slot, offset, INTERP_MODE_NOPERSPECTIVE, false, 0);
 }
 
 /* Builds a 64-bit hash table key for an index */
@@ -737,8 +761,7 @@ cf_for_intrinsic(agx_builder *b, nir_intrinsic_instr *intr)
 {
    /* Determine the base location, taking into account a constant offset */
    unsigned location = nir_intrinsic_io_semantics(intr).location;
-   bool compact = location == VARYING_SLOT_CLIP_DIST0 ||
-                  location == VARYING_SLOT_CLIP_DIST1;
+   bool compact = is_distance_slot(location);
 
    nir_src *offset = nir_get_io_offset_src(intr);
    if (nir_src_is_const(*offset)) {
@@ -760,8 +783,14 @@ cf_for_intrinsic(agx_builder *b, nir_intrinsic_instr *intr)
       }
    }
 
-   agx_index I = agx_get_cf_ex(b->shader, location, nir_intrinsic_component(intr),
-                               explicit_vertex, vertex);
+   nir_intrinsic_instr *bary =
+      intr->intrinsic == nir_intrinsic_load_interpolated_input
+         ? nir_src_as_intrinsic(intr->src[0])
+         : intr;
+
+   agx_index I =
+      agx_get_cf_ex(b->shader, location, nir_intrinsic_component(intr),
+                    nir_intrinsic_interp_mode(bary), explicit_vertex, vertex);
 
    /* If we have a non-constant offset, we add it to the CF. Offsets are in
     * vec4 slots (unless we're compact) but the CF is in components, so we need

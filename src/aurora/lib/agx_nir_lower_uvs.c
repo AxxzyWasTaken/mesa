@@ -156,10 +156,6 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       }
    }
 
-   /* Combined clip/cull used */
-   assert(sem.location != VARYING_SLOT_CULL_DIST0);
-   assert(sem.location != VARYING_SLOT_CULL_DIST1);
-
    return true;
 }
 
@@ -260,6 +256,20 @@ agx_nir_link_unread_distances(nir_shader *s, uint64_t fs_inputs_read)
 {
    s->info.perspective_varyings |=
       AGX_DISTANCE_SLOTS & ~fs_inputs_read & ~s->info.linear_varyings;
+}
+
+void
+agx_nir_link_distances(nir_shader *producer, const nir_shader *fs)
+{
+   assert(fs->info.stage == MESA_SHADER_FRAGMENT);
+
+   producer->info.linear_varyings =
+      (producer->info.linear_varyings & ~AGX_DISTANCE_SLOTS) |
+      (fs->info.linear_varyings & AGX_DISTANCE_SLOTS);
+   producer->info.perspective_varyings =
+      (producer->info.perspective_varyings & ~AGX_DISTANCE_SLOTS) |
+      (fs->info.perspective_varyings & AGX_DISTANCE_SLOTS);
+   agx_nir_link_unread_distances(producer, fs->info.inputs_read);
 }
 
 /* Count the same slot extents as UVS lowering, before scalarization. */
