@@ -1786,14 +1786,10 @@ count_fault(const char *fault, const struct kept_draw *d)
    return ++fault_counts[i].count;
 }
 
-/* Two faults of the driver, both in draws that blend one target in the tile and
- * leave another alone whose colour the shader does not write and whose write
- * mask is 0. Remove each together with its fault.
- *
- * All targets in the tile: the pixel class of the blended one is released with
- * the first sample's store. Some in memory: each sample's tile loads come in an
- * order that the compiler does not take. It refuses the epilog, and on M5 it
- * waits for the class of the first target only. */
+/* A fault of the driver, in draws that blend one target and leave another alone
+ * whose colour the shader does not write and whose write mask is 0, with all
+ * targets in the tile. The pixel class of the blended one is released with the
+ * first sample's store. Remove this together with the fault. */
 static bool
 known_fault(const struct kept_draw *d, const struct agx_tilebuffer_layout *tib,
             const char *fault)
@@ -1805,14 +1801,8 @@ known_fault(const struct kept_draw *d, const struct agx_tilebuffer_layout *tib,
       blended |= d->use[rt] == BLENDED;
       unwritten |= d->use[rt] == MASK_NONE && (d->no_output & BITFIELD_BIT(rt));
    }
-   if (!blended || !unwritten)
-      return false;
-   return agx_tilebuffer_spills(tib)
-             ? !strcmp(fault, agx_chip_g17_m5(d->chip)
-                                 ? "a tile access without its pixel class"
-                                 : "refused by the compiler")
-             : !strcmp(fault, "a tile access behind the release of its pixel "
-                              "class");
+   return blended && unwritten && !agx_tilebuffer_spills(tib) &&
+          !strcmp(fault, "a tile access behind the release of its pixel class");
 }
 
 static unsigned known_faults;

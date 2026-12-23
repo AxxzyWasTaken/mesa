@@ -1071,6 +1071,25 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                                     : api_mask;
    }
 
+   /* With targets in memory, a multisampled epilog loads and stores every
+    * target in the tile (agx_nir_lower_tilebuffer()). One that the shader does
+    * not write takes its turn in rt_order, as with its write off. Behind the
+    * others its loads break the order that the compiler needs in each sample.
+    */
+   uint8_t preserve_rt = key->preserve_rt;
+   if (preserve_zero_mask && key->native_spills && key->nr_samples > 1 &&
+       agx_tilebuffer_spills(&tib)) {
+      for (unsigned rt = 0; rt < ARRAY_SIZE(key->remap); ++rt) {
+         const int location = key->remap[rt];
+         if (key->rt_formats[rt] != PIPE_FORMAT_NONE && !tib.spilled[rt] &&
+             (location < 0 ||
+              !(key->link.loc_written & BITFIELD_BIT(location))) &&
+             agx_fs_epilog_clear_fill_for_rt(key, rt) ==
+                AGX_EPILOG_CLEAR_FILL_NONE)
+            preserve_rt |= BITFIELD_BIT(rt);
+      }
+   }
+
    /* First, construct a passthrough shader reading each colour and outputting
     * the value.
     */
@@ -1091,7 +1110,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
        * and the depth/stencil write, and alpha-to-coverage still sees the
        * shader's alpha. A colour that the shader does not write is undefined;
        * take an opaque one. */
-      if ((key->preserve_rt & BITFIELD_BIT(rt)) &&
+      if ((preserve_rt & BITFIELD_BIT(rt)) &&
           key->rt_formats[rt] != PIPE_FORMAT_NONE) {
          if (preserve_zero_mask && written) {
             copy_colour(b, key, rt, location, false);
@@ -1262,7 +1281,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
       } else if (key->blend.rt[i].colormask == 0 ||
-                 (preserve_zero_mask && (key->preserve_rt & BITFIELD_BIT(i)))) {
+                 (preserve_zero_mask && (preserve_rt & BITFIELD_BIT(i)))) {
          /* Writing nothing needs no masked store, so this costs nothing even
           * where the tilebuffer cannot mask -- and it must go this way. Left
           * to nir_lower_blend, a mask of zero deletes the store outright, and
