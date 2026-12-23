@@ -5614,14 +5614,15 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
          /* Fragment layer and gl_ViewportIndex are ordinary flat varyings
           * that the vertex shader also writes out as user words. Clip-distance
           * inputs use the compiler's compact coefficient layout while the
-          * fixed-function clipper consumes the same VS output. Cull-distance
+          * fixed-function clipper consumes the same VS output, and
+          * cull-distance inputs have slots of their own. Cull-distance
           * emulation similarly links the VS-generated CULL_PRIMITIVE words
           * into its FS prolog as noperspective coefficients. */
          const bool cull_slot =
             b->slot == VARYING_SLOT_CULL_PRIMITIVE ||
             b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1;
-         const bool clip_slot = b->slot == VARYING_SLOT_CLIP_DIST0 ||
-                                b->slot == VARYING_SLOT_CLIP_DIST1;
+         const bool clip_slot = b->slot >= VARYING_SLOT_CLIP_DIST0 &&
+                                b->slot <= VARYING_SLOT_CULL_DIST1;
          /* gl_PrimitiveID that the hardware vertex program does not write is
           * not a UVS word at all: agx_link_varyings_vs_fs() gives its binding
           * AGX_COEFFICIENT_SOURCE_PRIMITIVE_ID and asks the VDM to generate

@@ -1361,6 +1361,16 @@ if with_tests
       '-Wl,--wrap=disk_cache_get', '-Wl,--wrap=disk_cache_put',
       '-Wl,--wrap=disk_cache_compute_key',
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('hk_clip_cull_interpolation',
+    executable('hk_clip_cull_interpolation_test',
+    files('tests/test-hk-clip-cull-interpolation.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']),
+    timeout : 90, suite : ['asahi'])
   test('hk_sampler_minmax', executable('hk_sampler_minmax_test',
     files('tests/test-hk-sampler-minmax.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

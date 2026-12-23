@@ -352,6 +352,10 @@ sim_slot(struct sim_vertex *v, unsigned slot)
       return v->dist;
    case VARYING_SLOT_CLIP_DIST1:
       return v->dist + 4;
+   case VARYING_SLOT_CULL_DIST0:
+      return v->dist + sim->draw->vs.clips;
+   case VARYING_SLOT_CULL_DIST1:
+      return v->dist + sim->draw->vs.clips + 4;
    case VARYING_SLOT_VAR0:
       return v->var;
    case VARYING_SLOT_PSIZ:
@@ -1206,7 +1210,9 @@ test_cull_distance(void)
                },
             .conservative = true,
             .capture = xfb == 2,
-            .flat = read ? ~dist_slots : ~UINT64_C(0),
+            .flat = read ? ~(dist_slots | VARYING_BIT_CULL_DIST0 |
+                             VARYING_BIT_CULL_DIST1)
+                         : ~UINT64_C(0),
          };
          struct sim_result *r = &result[0];
          sim_run_draw(&draw, r);

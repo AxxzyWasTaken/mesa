@@ -23743,6 +23743,56 @@ hk_conservative_clip_halfplane(nir_builder *b, nir_variable *in_arr,
    nir_pop_loop(b, NULL);
 }
 
+/* The number of components of a varying slot of the input vertices, which have
+ * the cull distances packed behind the clip distances. */
+static unsigned
+hk_conservative_components(const struct poly_passthrough_gs_key *key,
+                           unsigned loc)
+{
+   assert(loc != VARYING_SLOT_CULL_DIST0 && loc != VARYING_SLOT_CULL_DIST1);
+   if (loc != VARYING_SLOT_CLIP_DIST0 && loc != VARYING_SLOT_CLIP_DIST1)
+      return key->output_components[loc];
+
+   const unsigned words =
+      key->clip_distance_array_size + key->cull_distance_array_size;
+   return MIN2(words - 4 * (loc - VARYING_SLOT_CLIP_DIST0), 4);
+}
+
+/* The output component for one of those. The geometry shader leaves the clipper
+ * no distances, so agx_nir_separate_cull_distances() cannot tell the arrays in
+ * its outputs apart. Put the cull distances in their own slots here. */
+static unsigned
+hk_conservative_output_slot(const struct poly_passthrough_gs_key *key,
+                            unsigned loc, unsigned *component)
+{
+   if (loc != VARYING_SLOT_CLIP_DIST0 && loc != VARYING_SLOT_CLIP_DIST1)
+      return loc;
+
+   const unsigned word = 4 * (loc - VARYING_SLOT_CLIP_DIST0) + *component;
+   if (word < key->clip_distance_array_size)
+      return loc;
+
+   const unsigned i = word - key->clip_distance_array_size;
+   *component = i % 4;
+   return VARYING_SLOT_CULL_DIST0 + i / 4;
+}
+
+static uint64_t
+hk_conservative_outputs_written(const struct poly_passthrough_gs_key *key,
+                                uint64_t outputs)
+{
+   uint64_t written = 0;
+   u_foreach_bit64(loc, outputs) {
+      const unsigned comps = hk_conservative_components(key, loc);
+      for (unsigned c = 0; c < comps; ++c) {
+         unsigned component = c;
+         written |=
+            BITFIELD64_BIT(hk_conservative_output_slot(key, loc, &component));
+      }
+   }
+   return written;
+}
+
 static void
 hk_conservative_emit_vertex(nir_builder *b,
                             const struct poly_passthrough_gs_key *key,
@@ -23754,7 +23804,6 @@ hk_conservative_emit_vertex(nir_builder *b,
                             nir_def *b0_nopersp, nir_def *b1_nopersp)
 {
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *one = nir_imm_int(b, 1);
 
    /* A flat output has the value of the provoking vertex of the input triangle
     * at every vertex emitted for it. Input assembly puts that vertex first or
@@ -23762,30 +23811,13 @@ hk_conservative_emit_vertex(nir_builder *b,
    nir_def *provoking_last = nir_i2b(b, nir_load_provoking_last(b));
 
    u_foreach_bit64(loc, outputs) {
-      unsigned adjusted_loc = loc;
-      nir_def *offset = zero;
-      unsigned num_slots = 1;
-      unsigned comps = key->output_components[loc];
-      if (loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST1) {
-         adjusted_loc--;
-         offset = one;
-      }
-      if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
-          adjusted_loc == VARYING_SLOT_CULL_DIST0) {
-         num_slots =
-            key->cull_distance_array_size + key->clip_distance_array_size;
-         comps = (loc > adjusted_loc) ? (num_slots - 4) : MIN2(num_slots, 4);
-      }
-      nir_io_semantics sem = {
-         .location = adjusted_loc,
-         .num_slots = num_slots,
-      };
+      const unsigned comps = hk_conservative_components(key, loc);
       nir_alu_type type =
          (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
 
       nir_def *flat =
          nir_bcsel(b, provoking_last, in_vals[loc][2], in_vals[loc][0]);
-      nir_def *val;
+      nir_def *val, *interp = NULL;
       if (loc == VARYING_SLOT_POS) {
          val = pos_out;
       } else if (loc == VARYING_SLOT_LAYER || loc == VARYING_SLOT_VIEWPORT ||
@@ -23793,20 +23825,26 @@ hk_conservative_emit_vertex(nir_builder *b,
                  nir_alu_type_get_type_size(type) != 32) {
          val = flat;
       } else {
-         nir_def *interp =
-            nir_fadd(b,
-                     nir_fadd(b, nir_fmul(b, in_vals[loc][0], k0),
-                              nir_fmul(b, in_vals[loc][1], k1)),
-                     nir_fmul(b, in_vals[loc][2], k2));
-         nir_def *is_flat = nir_ine_imm(
-            b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
-         val = nir_bcsel(b, is_flat, flat, interp);
+         interp = nir_fadd(b,
+                           nir_fadd(b, nir_fmul(b, in_vals[loc][0], k0),
+                                    nir_fmul(b, in_vals[loc][1], k1)),
+                           nir_fmul(b, in_vals[loc][2], k2));
+         val = flat;
       }
 
       for (unsigned c = 0; c < comps; ++c) {
-         nir_store_output(b, nir_channel(b, val, c), offset,
-                          .io_semantics = sem, .src_type = type,
-                          .component = c);
+         unsigned component = c;
+         const unsigned slot =
+            hk_conservative_output_slot(key, loc, &component);
+         nir_def *channel = nir_channel(b, val, c);
+         if (interp) {
+            nir_def *is_flat = nir_ine_imm(
+               b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(slot)), 0);
+            channel = nir_bcsel(b, is_flat, channel, nir_channel(b, interp, c));
+         }
+         nir_store_output(b, channel, zero, .src_type = type,
+                          .component = component, .io_semantics.location = slot,
+                          .io_semantics.num_slots = 1);
       }
    }
 
@@ -24494,7 +24532,7 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    assert(!key->primitive_id || !(inputs & VARYING_BIT_PRIMITIVE_ID));
 
    s->info.inputs_read = inputs;
-   s->info.outputs_written = outputs;
+   s->info.outputs_written = hk_conservative_outputs_written(key, outputs);
    if (key->vertex_indices)
       s->info.outputs_written |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
    const unsigned weight_slots[2] = {POLY_BARYCENTRIC_SLOT,
@@ -24526,7 +24564,6 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
 
    unsigned step = key->prim == MESA_PRIM_TRIANGLES_ADJACENCY ? 2 : 1;
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *one = nir_imm_int(b, 1);
 
    nir_def *indices = NULL;
    if (key->vertex_indices) {
@@ -25093,26 +25130,7 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
          {
             for (unsigned v = 0; v < 3; ++v) {
                u_foreach_bit64(loc, outputs) {
-                  unsigned adjusted_loc = loc;
-                  nir_def *offset = zero;
-                  unsigned num_slots = 1;
-                  unsigned comps = key->output_components[loc];
-                  if (loc == VARYING_SLOT_CLIP_DIST1 ||
-                      loc == VARYING_SLOT_CULL_DIST1) {
-                     adjusted_loc--;
-                     offset = one;
-                  }
-                  if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
-                      adjusted_loc == VARYING_SLOT_CULL_DIST0) {
-                     num_slots = key->cull_distance_array_size +
-                                 key->clip_distance_array_size;
-                     comps = (loc > adjusted_loc) ? (num_slots - 4)
-                                                  : MIN2(num_slots, 4);
-                  }
-                  nir_io_semantics sem = {
-                     .location = adjusted_loc,
-                     .num_slots = num_slots,
-                  };
+                  const unsigned comps = hk_conservative_components(key, loc);
                   nir_alu_type type = (loc == VARYING_SLOT_POS)
                                          ? nir_type_float32
                                          : key->output_types[loc];
@@ -25122,9 +25140,13 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                                                       nir_imm_int(b, v * step));
                   }
                   for (unsigned c = 0; c < comps; ++c) {
-                     nir_store_output(b, nir_channel(b, val, c), offset,
-                                      .io_semantics = sem, .src_type = type,
-                                      .component = c);
+                     unsigned component = c;
+                     const unsigned slot =
+                        hk_conservative_output_slot(key, loc, &component);
+                     nir_store_output(b, nir_channel(b, val, c), zero,
+                                      .src_type = type, .component = component,
+                                      .io_semantics.location = slot,
+                                      .io_semantics.num_slots = 1);
                   }
                }
                if (indices) {

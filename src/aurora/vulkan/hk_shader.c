@@ -15821,6 +15821,7 @@ hk_lower_hw_vs(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader,
 
    NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
    NIR_PASS(_, nir, agx_nir_lower_cull_distance_vs);
+   NIR_PASS(_, nir, agx_nir_separate_cull_distances);
 
    /* Hardware rasterizer Layer defaults to 0 when the last pre-rasterization
     * stage does not explicitly write Layer and is not viewport-relative.
@@ -24874,6 +24875,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
          NIR_PASS(_, nir, agx_nir_lower_cull_distance_vs);
       }
+      NIR_PASS(_, nir, agx_nir_separate_cull_distances);
       const bool m5_mesh = agx_chip_g17_m5(dev->dev.chip);
       /* The layer word must fit the native output limits
        * (agx_nir_lower_m5_mesh()). Keep the shader as it was to compile
@@ -24922,11 +24924,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             .src_type = nir_type_uint32,
             .io_semantics = {.location = VARYING_SLOT_LAYER, .num_slots = 1});
       }
-      /* The CLIP_DIST slots also carry cull distances (user words only). */
+      /* The CULL_DIST slots are user words only. */
       if (layout_ok && !m5_mesh) {
          layout.shader->info.clip_distance_array_size = varyings.clip_count;
          for (unsigned slot = VARYING_SLOT_CLIP_DIST0;
-              slot <= VARYING_SLOT_CLIP_DIST1; ++slot) {
+              slot <= VARYING_SLOT_CULL_DIST1; ++slot) {
             const unsigned n = varyings.components[slot];
             if (!n)
                continue;
@@ -28778,6 +28780,18 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          break;
       }
    }
+   if (active_count > 1 &&
+       active_shaders[active_count - 1]->info.stage == MESA_SHADER_FRAGMENT) {
+      const nir_shader *producer = active_shaders[active_count - 2];
+      for (uint32_t i = 0; i < shader_count; i++) {
+         if (shaders[i]->info.stage != MESA_SHADER_FRAGMENT)
+            continue;
+
+         NIR_PASS(_, shaders[i], agx_nir_link_distance_inputs, producer);
+         if (lr_nirs[i])
+            NIR_PASS(_, lr_nirs[i], agx_nir_link_distance_inputs, producer);
+      }
+   }
    for (uint32_t i = 0; i < shader_count; i++) {
       if (shaders[i]->info.stage == MESA_SHADER_FRAGMENT) {
          hk_prune_unused_fragment_colors(shaders[i], &color_key);
@@ -28826,17 +28840,25 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
       nir_opt_varyings_bulk(active_shaders, active_count, true, UINT32_MAX,
                             UINT32_MAX, nir_opts, NULL, NULL);
-      const nir_shader *last = active_shaders[active_count - 1];
-      if (active_count > 1 && last->info.stage == MESA_SHADER_FRAGMENT) {
-         agx_nir_link_unread_distances(active_shaders[active_count - 2],
-                                       last->info.inputs_read);
+      nir_shader *last = active_shaders[active_count - 1];
+      if (last->info.stage == MESA_SHADER_FRAGMENT) {
+         NIR_PASS(_, last, agx_nir_separate_cull_distances);
+         if (active_count > 1)
+            agx_nir_link_distances(active_shaders[active_count - 2], last);
       }
       if (fs_for_sw) {
          nir_shader *sw_pair[2] = {mesh_sw_nirs[mesh_sw_idx], fs_for_sw};
          nir_opt_varyings_bulk(sw_pair, 2, true, UINT32_MAX, UINT32_MAX,
                                nir_opts, NULL, NULL);
-         agx_nir_link_unread_distances(sw_pair[0], fs_for_sw->info.inputs_read);
+         NIR_PASS(_, fs_for_sw, agx_nir_separate_cull_distances);
+         agx_nir_link_distances(sw_pair[0], fs_for_sw);
          ralloc_free(fs_for_sw);
+      }
+   }
+   for (uint32_t i = 0; i < shader_count; i++) {
+      if (lr_nirs[i]) {
+         NIR_PASS(_, shaders[i], agx_nir_separate_cull_distances);
+         NIR_PASS(_, lr_nirs[i], agx_nir_separate_cull_distances);
       }
    }
 
@@ -33089,8 +33111,8 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
          const bool user =
             (b->slot >= VARYING_SLOT_VAR0 && b->slot <= VARYING_SLOT_VAR31) ||
             b->slot == VARYING_SLOT_LAYER || b->slot == VARYING_SLOT_VIEWPORT ||
-            b->slot == VARYING_SLOT_CLIP_DIST0 ||
-            b->slot == VARYING_SLOT_CLIP_DIST1 ||
+            (b->slot >= VARYING_SLOT_CLIP_DIST0 &&
+             b->slot <= VARYING_SLOT_CULL_DIST1) ||
             b->slot == VARYING_SLOT_CULL_PRIMITIVE ||
             b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1 ||
             b->slot == AGX_LINE_STIPPLE_SLOT ||
