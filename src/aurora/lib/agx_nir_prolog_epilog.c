@@ -1001,6 +1001,17 @@ hoist_ssa_before(nir_def *def, nir_instr *target)
 }
 
 static void
+disable_blend(nir_lower_blend_rt *rt)
+{
+   rt->advanced_blend = false;
+   rt->rgb = rt->alpha = (nir_lower_blend_channel){
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_ZERO,
+   };
+}
+
+static void
 agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                          struct agx_fs_epilog_result *res)
 {
@@ -1077,8 +1088,10 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     * others its loads break the order that the compiler needs in each sample.
     */
    uint8_t preserve_rt = key->preserve_rt;
-   if (preserve_zero_mask && key->native_spills && key->nr_samples > 1 &&
-       agx_tilebuffer_spills(&tib)) {
+   const bool stores_every_target =
+      preserve_zero_mask && key->native_spills && key->nr_samples > 1 &&
+      agx_tilebuffer_spills(&tib);
+   if (stores_every_target) {
       for (unsigned rt = 0; rt < ARRAY_SIZE(key->remap); ++rt) {
          const int location = key->remap[rt];
          if (key->rt_formats[rt] != PIPE_FORMAT_NONE && !tib.spilled[rt] &&
@@ -1198,6 +1211,16 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       .logicop_func = key->blend.logicop_func,
    };
 
+   /* The logic op NO_OP leaves a target alone, unless its format is float or
+    * sRGB, to which logic ops do not apply. nir_lower_blend deletes the store
+    * for it. Where every target has to be stored in its turn, take NO_OP as an
+    * empty write mask instead, and no blending.
+    */
+   const bool no_op_as_mask = stores_every_target && opts.logicop_enable &&
+                              opts.logicop_func == PIPE_LOGICOP_NOOP;
+   if (no_op_as_mask)
+      opts.logicop_enable = false;
+
    static_assert(ARRAY_SIZE(opts.rt) == 8, "max RTs out of sync");
 
    for (unsigned i = 0; i < 8; ++i) {
@@ -1250,6 +1273,9 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
             .colormask = key->blend.rt[i].colormask,
          };
       }
+
+      if (no_op_as_mask)
+         disable_blend(&opts.rt[i]);
    }
 
    /* It's more efficient to use masked stores (with
@@ -1281,7 +1307,9 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
       } else if (key->blend.rt[i].colormask == 0 ||
-                 (preserve_zero_mask && (preserve_rt & BITFIELD_BIT(i)))) {
+                 (preserve_zero_mask && (preserve_rt & BITFIELD_BIT(i))) ||
+                 (no_op_as_mask && !util_format_is_float(opts.rt[i].format) &&
+                  !util_format_is_srgb(opts.rt[i].format))) {
          /* Writing nothing needs no masked store, so this costs nothing even
           * where the tilebuffer cannot mask -- and it must go this way. Left
           * to nir_lower_blend, a mask of zero deletes the store outright, and
