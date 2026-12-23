@@ -22527,6 +22527,9 @@ struct agx_pack_gate {
    bool allow_same_occ_tie_spills;
    bool rejected;
 
+   /* Result: agx_context::skipped_texture_cliff of the trial. */
+   bool skipped_texture_cliff;
+
    /* If allocation fails, a trial falls back to pressure-first scheduling and
     * then to smaller register budgets. With this set, the fallback is packed
     * even if it misses the gate, and the caller's own check drops it. Only a
@@ -22753,8 +22756,9 @@ agx_pack_gate_allows(const struct agx_pack_gate *gate, const agx_context *ctx,
    if (gate->max_gprs && nr_gprs > gate->max_gprs)
       return false;
 
-   const unsigned cand_scratch =
-      MAX2(out->scratch_size, out->agx3_spectpr_scratch_size);
+   /* Ignore agx3_spectpr_scratch_size here: it is the fixed 16-byte AGX3B
+    * returned-atomic ABI slot, not allocator-created spill scratch. */
+   const unsigned cand_scratch = out->scratch_size;
    if (gate->require_zero_spills && cand_scratch > 0)
       return false;
    if (gate->require_no_more_spills && cand_scratch > gate->cur_scratch)
@@ -22847,7 +22851,7 @@ agx_schedule_before_hoist(agx_context *ctx)
    }
 
    const bool m5_pf_subpeak_chained =
-      ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+      ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT &&
       ctx->stage == MESA_SHADER_COMPUTE &&
       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
@@ -22858,7 +22862,7 @@ agx_schedule_before_hoist(agx_context *ctx)
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
        !ctx->key->fast_compile &&
        (ctx->is_preamble ||
-        ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST ||
+        ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT ||
         agx2_pressure_first || m5_pf_subpeak_chained || dense_sample_trial))
       AGX_PASS(ctx, agx_ilp_schedule);
 
@@ -22984,8 +22988,10 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                             struct agx_pre_ilp_snapshot *snap,
                             struct agx_pack_gate *pack_gate)
 {
-   if (pack_gate)
+   if (pack_gate) {
       pack_gate->rejected = false;
+      pack_gate->skipped_texture_cliff = false;
+   }
    if (did_select_shifted_half)
       *did_select_shifted_half = false;
    if (hoist_max_dist_out)
@@ -23491,6 +23497,9 @@ after_pre_ilp:
       agx_save_sched_snapshot(snap, &sched_params, ctx, nir);
 
 after_schedule:
+   if (pack_gate)
+      pack_gate->skipped_texture_cliff = ctx->skipped_texture_cliff;
+
    if (m5_hoist_ra_cap)
       ctx->m5_hoist_ra_cap = m5_hoist_ra_cap;
 
@@ -23651,7 +23660,7 @@ after_schedule:
 
    if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
        !key->is_helper && !key->fast_compile &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d)
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d)
       AGX_PASS(ctx, agx3_schedule_filter_taps);
 
    if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
@@ -23720,7 +23729,7 @@ after_schedule:
        * shader. Keep this trial non-destructive so shaders that still require
        * ra_budget_cut spilling fall through cleanly. */
       if (!occupancy_remat_cap && !ra_budget_cut &&
-          sample_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+          sample_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT &&
           !ctx->is_preamble && !key->fast_compile &&
           !(agx_compiler_debug & AGX_DBG_NOSCHED)) {
          struct util_dynarray trial = {0};
@@ -23966,8 +23975,12 @@ after_schedule:
         ctx->stage == MESA_SHADER_FRAGMENT ||
         ctx->stage == MESA_SHADER_VERTEX))
       agx3_schedule_static_fills(ctx);
+   /* These passes only relink instructions whose physical register ranges are
+    * proven disjoint, so they hold for both AGX3B and AGX3C. None of them
+    * moves a device load or fetch across a sample, which would end the reuse
+    * of texture publications on AGX3B. */
    if (!ctx->is_preamble && !key->is_helper && !key->fast_compile &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d) {
       const struct agx_shader_profile *profile = agx_shader_profile(nir);
       if ((ctx->stage == MESA_SHADER_FRAGMENT &&
            profile->remat == AGX_REMAT_OPAQUE) ||
@@ -29178,11 +29191,13 @@ agx_compile_function_with_rt_budget_retries(
    return compiled;
 }
 
+/* Allocator and NIR scratch size in bytes, excluding the fixed 16-byte AGX3B
+ * returned-atomic ABI reservation (agx3_spectpr_scratch_size) so spill-free
+ * shaders with returned atomics remain eligible for occupancy retries. */
 static unsigned
 agx_effective_scratch_B(const struct agx_shader_info *info)
 {
-   return MAX2(info->stats.scratch,
-               MAX2(info->scratch_size, info->agx3_spectpr_scratch_size));
+   return MAX2(info->stats.scratch, info->scratch_size);
 }
 
 bool
@@ -29573,8 +29588,20 @@ agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
    if (agx_spill_ops(&cand->stats) != 0 || agx_effective_scratch_B(cand) != 0)
       return false;
 
-   if (cand->stats.cf_drains > base->stats.cf_drains ||
-       cand->stats.loop_cf_drains > base->stats.loop_cf_drains)
+   /* Unhoisting a load across a non-loop branch can add one non-loop
+    * control-flow drain while eliminating the hoisted live-range copies and
+    * lifting occupancy with zero spills and zero loop drains. Allow that
+    * single non-loop drain only when both AIR and native instruction counts
+    * strictly shrink and wait carriers do not increase. */
+   const bool allow_one_nonloop_cf_drain =
+      cand->stats.loop_cf_drains == 0 &&
+      cand->stats.cf_drains == base->stats.cf_drains + 1u &&
+      cand->stats.instrs < base->stats.instrs &&
+      cand->stats.native < base->stats.native &&
+      cand->stats.carriers <= base->stats.carriers;
+   if (cand->stats.loop_cf_drains > base->stats.loop_cf_drains ||
+       (cand->stats.cf_drains > base->stats.cf_drains &&
+        !allow_one_nonloop_cf_drain))
       return false;
 
    /* Allow at most 3% instruction overhead (both AIR and native). */
@@ -29585,6 +29612,32 @@ agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
       return false;
 
    return true;
+}
+
+/* Retrying an occupancy cliff on a texture block issues its reads one at a
+ * time, and the later sample-batching trial cannot overlap them again. That is
+ * only worth it for a tier the shader does not reach otherwise. So the other
+ * trials must have skipped such a block and left the best program in the tier
+ * they started from. */
+bool
+agx3b_should_retry_texture_cliffs(const struct agx_shader_info *best,
+                                  unsigned base_threads,
+                                  bool skipped_texture_cliff)
+{
+   if (!best || !best->nr_gprs || !skipped_texture_cliff)
+      return false;
+
+   return agx_occupancy_for_register_count(best->nr_gprs).max_threads <=
+          base_threads;
+}
+
+/* A loop body repeats the cost of the lost overlap on every iteration. Keep the
+ * lower tier there, so that the unroll choice still sees the better loop. */
+bool
+agx3b_texture_cliff_retry_better(const struct agx_shader_info *base,
+                                 const struct agx_shader_info *cand)
+{
+   return cand->loop_sample_overlaps >= base->loop_sample_overlaps;
 }
 
 bool
@@ -31168,12 +31221,17 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          m5_compute && remat_cap != 0 && !m5_dense_tex_remat &&
          !m5_loose_tex_remat &&
          (out->stats.texture_operations > 0 || out->uses_ray_traversal) &&
-         selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+         selected_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT;
       const bool agx3_compute_cliff_pf =
          agx3_main && m5_compute && remat_cap != 0 && !try_compute_pf &&
          !(m5_dense_tex_remat && !has_loop && gprs > 112) &&
-         selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+         selected_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT &&
          agx3b_should_try_cliff_rescue(out);
+      /* The loop below stops at the first trial that lifts the tier, so keep
+       * the texture-block retry last. AGX3C does without it: its texture
+       * blocks rely on overlap, as above. */
+      const bool agx3b_texture_cliff_pf =
+         agx3b_main && m5_compute && remat_cap != 0;
       const struct {
          unsigned cap;
          bool split_remat;
@@ -31182,6 +31240,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool unhoist;
          bool cliff_rescue;
          bool gfx_split_remat;
+         bool texture_cliffs;
       } trials[] = {
          {remat_cap, false,
           remat_cap != 0 && (!spilling || (m5_rt_fixed_frame && !had_ra_spills)),
@@ -31197,18 +31256,18 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          {0, true, compute_spill_remat && hoist_window != 0 && agx3_main, false, true, false, false},
          {0, true,
           compute_spill_remat && !g18g_main &&
-             selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+             selected_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT,
           true, false, false, false},
          {0, true, agx3_gfx_spill_remat, false, false, false, false},
          {0, true, agx3_gfx_spill_remat && hoist_window != 0, false, true, false, true},
          {0, true,
           agx3_gfx_spill_remat &&
-             selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+             selected_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT,
           true, true, false, false},
          {remat_cap, agx3_main,
           (m5_fragment || m5_vertex) && remat_cap != 0 &&
              (agx3_main ||
-              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST),
+              selected_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT),
           true, false, false, false},
          {remat_cap, agx3_main,
           try_unhoisted && agx3_main && !spilling &&
@@ -31221,14 +31280,23 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          {remat_cap, true,
           agx3_compute_cliff_pf && try_unhoisted && hoist_window != 0,
           true, true, true, false},
+         {remat_cap, true, agx3b_texture_cliff_pf, true, false, false, false,
+          true},
+         {remat_cap, true, agx3b_texture_cliff_pf && hoist_window != 0, true,
+          true, false, false, true},
       };
 
       bool lifted_tier = false;
+      bool skipped_texture_cliff = false;
       bool skip_unhoisted[ARRAY_SIZE(trials)] = {false};
       for (unsigned i = 0; i < ARRAY_SIZE(trials); ++i) {
          const unsigned target = trials[i].cap;
          const bool split_remat = trials[i].split_remat;
          if (!trials[i].enabled || (target && gprs <= target))
+            continue;
+         if (trials[i].texture_cliffs &&
+             !agx3b_should_retry_texture_cliffs(out, threads,
+                                                skipped_texture_cliff))
             continue;
          if (trials[i].unhoist) {
             bool redundant = false;
@@ -31236,7 +31304,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                if (skip_unhoisted[j] && !trials[j].unhoist &&
                    trials[j].cap == target &&
                    trials[j].split_remat == split_remat &&
-                   trials[j].pressure_first == trials[i].pressure_first) {
+                   trials[j].pressure_first == trials[i].pressure_first &&
+                   trials[j].texture_cliffs == trials[i].texture_cliffs) {
                   redundant = true;
                   break;
                }
@@ -31264,9 +31333,14 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
               !spilling && !has_loop && trials[i].pressure_first))
                ? 0
                : hoist_window;
+         const enum agx_m5_sample_sched_mode trial_sched_mode =
+            trials[i].texture_cliffs
+               ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES
+               : (trials[i].pressure_first ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST
+                                           : selected_sched_mode);
          unsigned trial_hoist_dist = 0;
+         /* An empty gate allows every program. */
          struct agx_pack_gate remat_gate = {0};
-         struct agx_pack_gate *remat_gate_ptr = NULL;
          if (!m5_rt_fixed_frame) {
             if (target != 0) {
                remat_gate = (struct agx_pack_gate){
@@ -31275,7 +31349,6 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   .max_gprs = target,
                   .require_zero_spills = true,
                };
-               remat_gate_ptr = &remat_gate;
             } else if (!trials[i].cliff_rescue && !trials[i].gfx_split_remat) {
                remat_gate = (struct agx_pack_gate){
                   .cur_gprs = out->nr_gprs,
@@ -31287,19 +31360,16 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   .require_occ_or_spill_win = true,
                   .allow_same_occ_tie_spills = true,
                };
-               remat_gate_ptr = &remat_gate;
             }
          }
          const bool ok = agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
             selected_budget, opt_select_shifted_half, &shifted, target,
-            split_remat,
-            trials[i].pressure_first ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST
-                                     : selected_sched_mode,
-            trial_hoist_window,
+            split_remat, trial_sched_mode, trial_hoist_window,
             trial_hoist_window ? selected_hoist_ra_cap : 0u, 0, 0, 0,
-            &trial_hoist_dist, NULL, &snap, remat_gate_ptr);
+            &trial_hoist_dist, NULL, &snap, &remat_gate);
+         skipped_texture_cliff |= remat_gate.skipped_texture_cliff;
          skip_unhoisted[i] =
             !agx_needs_unhoisted_trial(trial_hoist_window,
                                        ok || remat_gate.rejected,
@@ -31448,6 +31518,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
               agx3b_cliff_unhoist_better(out, &info)) &&
              (!trials[i].gfx_split_remat ||
               agx3b_gfx_split_remat_better(out, &info)) &&
+             (trial_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES ||
+              agx3b_texture_cliff_retry_better(out, &info)) &&
              info.stats.instrs <= out->stats.instrs + air_slack &&
              info.stats.native <= out->stats.native + native_slack &&
              remat_better) {
@@ -31458,8 +31530,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             *offset_out = offset;
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
-            if (trials[i].pressure_first)
-               selected_sched_mode = AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+            selected_sched_mode = trial_sched_mode;
             selected_remat_cap = target;
             selected_split_remat = split_remat;
             selected_sampled_cap =
