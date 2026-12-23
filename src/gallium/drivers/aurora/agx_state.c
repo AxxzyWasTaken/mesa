@@ -3707,7 +3707,7 @@ agx_gallium_preprocess_nir(struct agx_device *dev, nir_shader *nir)
  * (agx_draw_patches_split). Each part numbers its patches from its first
  * one, so the API patch ID adds poly_tess_params::first_patch: in the
  * control and evaluation shaders' own reads, and in the patch ID an
- * evaluation shader hands a geometry shader.
+ * evaluation shader hands a geometry or fragment shader.
  */
 static nir_def *
 agx_nir_load_first_patch(nir_builder *b)
@@ -3736,6 +3736,34 @@ agx_nir_offset_patch_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    return false;
+}
+
+/* Turn an evaluation shader into a vertex shader, for the hardware or to run
+ * as compute ahead of a geometry shader. split is set where a draw may be drawn
+ * in parts.
+ *
+ * write_patch_id is set if the fragment shader reads gl_PrimitiveID. That is
+ * the index of the patch in its instance, but the hardware can only count the
+ * primitives the patches were split into, so hand it over with each vertex. A
+ * geometry shader always gets it.
+ */
+void
+agx_nir_lower_tes(nir_shader *nir, bool to_hw_vs, bool split,
+                  bool write_patch_id)
+{
+   if (split)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_nir_offset_patch_id,
+               nir_metadata_control_flow, NULL);
+
+   if (write_patch_id)
+      NIR_PASS(_, nir, poly_nir_write_tes_patch_id);
+
+   NIR_PASS(_, nir, poly_nir_lower_tes, to_hw_vs);
+
+   /* The reads are lowered by now, which leaves the ID just written. */
+   if (split)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_nir_offset_patch_id,
+               nir_metadata_control_flow, NULL);
 }
 
 /* Likewise the API instance ID of a software VS adds
@@ -3924,15 +3952,8 @@ agx_compile_variant(struct agx_device *dev,
       struct asahi_vs_shader_key *key = &key_->vs;
 
       if (nir->info.vs.tes_poly) {
-         const bool split = agx_chip_g17_m5(dev->chip);
-         if (split)
-            NIR_PASS(_, nir, nir_shader_intrinsics_pass,
-                     agx_nir_offset_patch_id, nir_metadata_control_flow, NULL);
-         NIR_PASS(_, nir, poly_nir_lower_tes, key->hw);
-         /* The patch ID stored for a geometry shader */
-         if (split && !key->hw)
-            NIR_PASS(_, nir, nir_shader_intrinsics_pass,
-                     agx_nir_offset_patch_id, nir_metadata_control_flow, NULL);
+         agx_nir_lower_tes(nir, key->hw, agx_chip_g17_m5(dev->chip),
+                           key->write_patch_id);
       } else {
          NIR_PASS(_, nir, agx_nir_gather_vs_inputs, attrib_components_read);
          NIR_PASS(_, nir, agx_nir_lower_vs_input_to_prolog);
@@ -7217,6 +7238,15 @@ agx_populate_velem_coalesce_keys(const struct agx_context *ctx,
 }
 
 static bool
+agx_fs_reads_prim_id(const struct agx_context *ctx)
+{
+   const struct agx_uncompiled_shader *fs =
+      ctx->stage[MESA_SHADER_FRAGMENT].shader;
+
+   return fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID);
+}
+
+static bool
 agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
 {
    struct agx_context *ctx = batch->ctx;
@@ -7265,6 +7295,7 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
                          batch->reduced_prim == MESA_PRIM_LINES;
    key.layer_as_varying = key.hw && agx_chip_is_agx3d(dev->chip) && fs &&
                          (fs->info.inputs_flat_shaded & VARYING_BIT_LAYER);
+   key.write_patch_id = key.hw && ctx->in_tess && agx_fs_reads_prim_id(ctx);
 
    agx_update_shader(ctx, &ctx->vs, MESA_SHADER_VERTEX,
                      (union asahi_shader_key *)&key);
@@ -7991,9 +8022,11 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
    for (unsigned i = 0; i < MESA_PRIM_COUNT; ++i) {
       for (unsigned j = 0; j < 3; ++j) {
          for (unsigned k = 0; k < 2; ++k) {
-            if (so->passthrough_progs[i][j][k])
-               agx_delete_uncompiled_shader(dev,
-                                            so->passthrough_progs[i][j][k]);
+            for (unsigned l = 0; l < 2; ++l) {
+               if (so->passthrough_progs[i][j][k][l])
+                  agx_delete_uncompiled_shader(
+                     dev, so->passthrough_progs[i][j][k][l]);
+            }
          }
       }
    }
@@ -18887,8 +18920,13 @@ agx_get_passthrough_gs(struct agx_context *ctx,
    unsigned poly_mode =
       edgeflags ? ctx->rast->base.fill_front : PIPE_POLYGON_MODE_FILL;
 
-   if (prev_cso->passthrough_progs[mode][poly_mode][edgeflags])
-      return prev_cso->passthrough_progs[mode][poly_mode][edgeflags];
+   /* The hardware would count the primitives this stage outputs. */
+   const bool prim_id = agx_fs_reads_prim_id(ctx);
+
+   struct agx_uncompiled_shader **cached =
+      &prev_cso->passthrough_progs[mode][poly_mode][edgeflags][prim_id];
+   if (*cached)
+      return *cached;
 
    struct blob_reader reader;
    blob_reader_init(&reader, prev_cso->early_serialized_nir.data,
@@ -18897,7 +18935,18 @@ agx_get_passthrough_gs(struct agx_context *ctx,
 
    nir_shader *gs = nir_create_passthrough_gs(
       &agx_nir_options, prev, mode, rast_prim(mode, poly_mode), edgeflags,
-      false /* force line strip out */, false);
+      false /* force line strip out */, prim_id);
+
+   if (prim_id) {
+      /* gl_PrimitiveIDIn is a system value here, as in glsl_to_nir. */
+      nir_variable *in = nir_find_variable_with_location(
+         gs, nir_var_shader_in, VARYING_SLOT_PRIMITIVE_ID);
+      in->data.mode = nir_var_system_value;
+      in->data.location = SYSTEM_VALUE_PRIMITIVE_ID;
+      NIR_PASS(_, gs, nir_fixup_deref_modes);
+      NIR_PASS(_, gs, nir_lower_system_values);
+      nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
+   }
 
    /* The passthrough program takes the vertex shader's place in front of the
     * fragment shader, so it inherits what linking told the vertex shader
@@ -18920,12 +18969,15 @@ agx_get_passthrough_gs(struct agx_context *ctx,
       .type = PIPE_SHADER_IR_NIR,
       .ir.nir = gs,
    };
-   if (gs->xfb_info) {
+   if (gs->xfb_info || prim_id) {
       /* Compact input and output driver locations (and update num_inputs /
        * num_outputs for compact arrays like gl_ClipDistance[8]) so both
-       * draw_llvm (NIR) and nir_to_tgsi() match register_index. */
+       * draw_llvm (NIR) and nir_to_tgsi() match register_index. The primitive
+       * ID would share one with another output otherwise. */
       nir_assign_io_var_locations(gs, nir_var_shader_in);
       nir_assign_io_var_locations(gs, nir_var_shader_out);
+   }
+   if (gs->xfb_info) {
       const nir_xfb_info *xfb = gs->xfb_info;
       const unsigned count = MIN2(xfb->output_count, PIPE_MAX_SO_OUTPUTS);
       for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
@@ -18964,7 +19016,7 @@ agx_get_passthrough_gs(struct agx_context *ctx,
    struct agx_uncompiled_shader *cso =
       ctx->base.create_gs_state(&ctx->base, &state);
    cso->is_xfb_passthrough = xfb_passthrough;
-   prev_cso->passthrough_progs[mode][poly_mode][edgeflags] = cso;
+   *cached = cso;
    return cso;
 }
 
@@ -19601,7 +19653,9 @@ agx_drop_unread_varying(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
    nir_src *offset = nir_get_io_offset_src(intr);
-   if (sem.location < VARYING_SLOT_VAR0 || !nir_src_is_const(*offset))
+   if ((sem.location < VARYING_SLOT_VAR0 &&
+        sem.location != VARYING_SLOT_PRIMITIVE_ID) ||
+       !nir_src_is_const(*offset))
       return false;
 
    const unsigned slot = sem.location + nir_src_as_uint(*offset);

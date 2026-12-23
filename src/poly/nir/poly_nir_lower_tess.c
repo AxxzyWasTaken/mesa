@@ -330,7 +330,9 @@ lower_tes_indexing(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 bool
 poly_nir_write_tes_patch_id(nir_shader *tes)
 {
-   assert(tes->info.stage == MESA_SHADER_TESS_EVAL);
+   /* Aurora marks it as a vertex shader before it lowers it. */
+   assert(tes->info.stage == MESA_SHADER_TESS_EVAL ||
+          (tes->info.stage == MESA_SHADER_VERTEX && tes->info.vs.tes_poly));
 
    nir_function_impl *impl = nir_shader_get_entrypoint(tes);
    if (tes->info.outputs_written & VARYING_BIT_PRIMITIVE_ID)

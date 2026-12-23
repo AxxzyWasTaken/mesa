@@ -1305,6 +1305,40 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  asahi_tess_primitive_id_test = executable(
+    'asahi-tess-primitive-id',
+    files('tests/test-agx-tess-primitive-id.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  # M5 tessellates in the draw module if that has LLVM, otherwise on the GPU.
+  foreach config : [
+    ['g13g', []], ['g14g', []], ['g15s', []], ['g16g', []], ['g17p', []],
+    ['g18g', []], ['g17s-kernel', []],
+    ['g17s-kernel', ['DRAW_USE_LLVM=false']],
+  ]
+    test(
+      'asahi-' + config[0] + (config[1].length() > 0 ? '-gpu' : '') + '-tess-primitive-id',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_tess_primitive_id_test],
+      env : ['ASAHI_SHIM_CHIP=' + config[0], 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'] + config[1],
+      timeout : 120,
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_g17g_unused_varyings_test = executable(
     'asahi-g17g-unused-varyings',
     files('tests/test-agx-g17g-unused-varyings.c'),
