@@ -772,6 +772,19 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+  test(
+    'agx3_matrix_core',
+    executable(
+      'agx3_matrix_core_test',
+      files('test/test-agx3-matrix-core.cpp'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      cpp_args : [cpp_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
 
   test(
     'agx3_wide_imad',
