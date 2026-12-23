@@ -473,6 +473,7 @@ if with_tests and not with_nir_headers_only
           'tests/opt_varyings_tests_dead_output.cpp',
           'tests/opt_varyings_tests_dedup.cpp',
           'tests/opt_varyings_tests_dedup_multiple.cpp',
+          'tests/opt_varyings_tests_mesh_loop.cpp',
           'tests/opt_varyings_tests_prop_const.cpp',
           'tests/opt_varyings_tests_prop_ubo.cpp',
           'tests/opt_varyings_tests_prop_uniform.cpp',
