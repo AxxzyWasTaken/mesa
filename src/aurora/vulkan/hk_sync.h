@@ -1800,8 +1800,9 @@ bool hk_sync_submit_needs_prior_prune(const struct hk_queue *queue,
                                       const uint64_t wait_floor[HK_SYNC_NUM_SQ],
                                       bool host_flush);
 
-/* The driver's own resolve pass after a render: waits on the render. */
-void hk_sync_resolve_begin(struct hk_cmd_buffer *cmd);
+/* The driver's own resolve pass after a render: waits on the render, also on
+ * the parts of a resumed one in earlier command buffers. */
+void hk_sync_resolve_begin(struct hk_cmd_buffer *cmd, bool resumed);
 void hk_sync_resolve_end(struct hk_cmd_buffer *cmd);
 
 struct hk_image;

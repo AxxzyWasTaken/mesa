@@ -10051,7 +10051,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
        * later dependency, like the resolve operation of the pass itself
        * (Vulkan 1.3, 8.4: resolves are part of the render pass instance in
        * the COLOR_ATTACHMENT_OUTPUT stage). */
-      hk_sync_resolve_begin(cmd);
+      hk_sync_resolve_begin(cmd, sr_flags & VK_RENDERING_RESUMING_BIT);
       hk_meta_resolve_rendering(cmd, &vk_render);
       hk_sync_resolve_end(cmd);
       z_pending.cs = NULL;
