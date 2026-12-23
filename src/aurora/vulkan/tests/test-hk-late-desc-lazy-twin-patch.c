@@ -2743,13 +2743,15 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
    gfx->render.tilebuffer = rgba32f_tilebuffer(chip, rt_count, samples);
    gfx->render.g17p_rt0_layout_supported = true;
    gfx->render.color_att_count = rt_count;
-   gfx->render.active_color_mask = BITFIELD_MASK(rt_count);
+   const unsigned all_rts = BITFIELD_MASK(rt_count);
+   gfx->render.active_color_mask = all_rts;
    gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
    CHECK(agx_tilebuffer_spills(&gfx->render.tilebuffer) == spills);
    dyn->ms.rasterization_samples = samples;
-   dyn->ms.sample_mask = BITFIELD_MASK(samples);
+   const unsigned all_samples = BITFIELD_MASK(samples);
+   dyn->ms.sample_mask = all_samples;
    dyn->cb.attachment_count = rt_count;
-   dyn->cb.color_write_enables = BITFIELD_MASK(rt_count);
+   dyn->cb.color_write_enables = all_rts;
    for (unsigned i = 0; i < ARRAY_SIZE(dyn->cal.color_map); ++i)
       dyn->cal.color_map[i] = i < rt_count ? i : MESA_VK_ATTACHMENT_UNUSED;
    for (unsigned i = 0; i < rt_count; ++i) {

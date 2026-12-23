@@ -286,10 +286,10 @@ agx_tilebuffer_allocate(struct agx_tilebuffer_layout *tib,
 
    uint32_t greedy_resident_B = 0;
    bool any_spilled = false;
+   const unsigned all_rts = BITFIELD_MASK(nr_cbufs);
    uint32_t offset_B = agx_tilebuffer_allocate_ordered(
       tib, formats, order, nr_cbufs, nr_samples, max_bytes_per_sample,
-      tile_capacity, first_mask, BITFIELD_MASK(nr_cbufs), &greedy_resident_B,
-      &any_spilled);
+      tile_capacity, first_mask, all_rts, &greedy_resident_B, &any_spilled);
    if (!any_spilled || nr_samples == 0)
       return offset_B;
 
