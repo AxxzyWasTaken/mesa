@@ -10402,8 +10402,13 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
       cs->tile_resources.secondary_bytes =
          MAX2(cs->tile_resources.secondary_bytes, eot.staging_storage_B);
    }
-   if (p.src_load_op != VK_ATTACHMENT_LOAD_OP_CLEAR)
+   if (p.src_load_op != VK_ATTACHMENT_LOAD_OP_CLEAR) {
       cs->cr.process_empty_tiles = true;
+      /* The resolve still needs them if the pass's depth or stencil store turns
+       * out to be dead (hk_kill_pending_z_store_aspects()). */
+      if (cmd->state.pending_z_store.cs == cs)
+         cmd->state.pending_z_store.empty_tiles_other = true;
+   }
 
    if (agx_uses_fragment_attachments(&dev->dev)) {
       hk_drm_attachment_set_add_subresource(

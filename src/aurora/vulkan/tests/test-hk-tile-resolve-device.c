@@ -26,6 +26,10 @@
  * already. In the last case the pass needs another stream to resolve in the
  * tile as well. If the pass began in an earlier command buffer, the streams
  * have to wait for it: nothing else does if nothing is drawn after it resumes.
+ *
+ * A vkCmdResolveImage after the pass can become a resolve in the tile as well.
+ * Then the pass has to process empty tiles even if its depth store is dropped
+ * later, because a clear overwrites the depth image before anything reads it.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -77,7 +81,7 @@ struct target {
 
 static struct target
 create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned size,
-              unsigned layers)
+              unsigned layers, VkImageUsageFlags usage)
 {
    struct target t;
    const VkImageAspectFlags aspects = vk_format_aspects(format);
@@ -90,8 +94,9 @@ create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned size,
       .arrayLayers = layers,
       .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = aspects & ZS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                            : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .usage = usage | (aspects & ZS
+                           ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                           : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
    };
    CHECK(PROC(CreateImage)(device, &info, NULL, &t.image) == VK_SUCCESS);
    VkMemoryRequirements req;
@@ -332,10 +337,10 @@ check_pass(VkCommandPool pool, const struct test *t,
    for (unsigned i = 0; i < t->colors; ++i) {
       const bool keep = t->keep_last && i == t->colors - 1;
       const bool resolve = t->resolve && !keep;
-      ms[i] = create_target(t->format, samples, SIZE, layers);
+      ms[i] = create_target(t->format, samples, SIZE, layers, 0);
       one[i] = create_target(t->format, VK_SAMPLE_COUNT_1_BIT,
                              t->area == LARGER_RESOLVE ? 2 * SIZE : SIZE,
-                             layers);
+                             layers, 0);
       att[i] = (VkRenderingAttachmentInfo){
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
          .imageView = ms[i].view,
@@ -355,8 +360,8 @@ check_pass(VkCommandPool pool, const struct test *t,
       const VkFormat format = t->zs == Z   ? VK_FORMAT_D32_SFLOAT
                               : t->zs == S ? VK_FORMAT_S8_UINT
                                            : VK_FORMAT_D32_SFLOAT_S8_UINT;
-      zs[0] = create_target(format, samples, SIZE, layers);
-      zs[1] = create_target(format, VK_SAMPLE_COUNT_1_BIT, SIZE, layers);
+      zs[0] = create_target(format, samples, SIZE, layers, 0);
+      zs[1] = create_target(format, VK_SAMPLE_COUNT_1_BIT, SIZE, layers, 0);
       zs_att = (VkRenderingAttachmentInfo){
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
          .imageView = zs[0].view,
@@ -477,6 +482,97 @@ check_pass(VkCommandPool pool, const struct test *t,
    return in_tile;
 }
 
+/* Whether vkCmdResolveImage after a pass becomes a part of it, and that the
+ * pass then processes empty tiles. It has to do so even if its depth store is
+ * dropped because the next pass clears the depth image. */
+static bool
+check_resolve_after(VkCommandPool pool, VkSampleCountFlagBits samples,
+                    VkAttachmentLoadOp load, bool resolve)
+{
+   struct target ms = create_target(NARROW, samples, SIZE, 1,
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   struct target one = create_target(NARROW, VK_SAMPLE_COUNT_1_BIT, SIZE, 1,
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+   struct target z = create_target(VK_FORMAT_D32_SFLOAT, samples, SIZE, 1, 0);
+   const VkRenderingAttachmentInfo color = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = ms.view,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = load,
+      .storeOp = STORE,
+   };
+   const VkRenderingAttachmentInfo depth = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = z.view,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = CLEAR,
+      .storeOp = STORE,
+      .clearValue.depthStencil = {0.5f, 0},
+   };
+   const VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {SIZE, SIZE}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &color,
+      .pDepthAttachment = &depth,
+   };
+
+   VkCommandBuffer cb = begin_commands(pool);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   PROC(CmdBeginRendering)(cb, &info);
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   CHECK(cs && !resolves_in_tile(cmd));
+   cs->stats.cmds = 1;
+   cmd->state.gfx.render.color_written = 1;
+   unsigned waiting;
+   CHECK(end_rendering(cb, &waiting) == 0);
+
+   const uint32_t last = cmd->sync.next_seq;
+   const uint64_t store_only = cs->cr.eot.main.usc;
+   if (resolve) {
+      const VkImageResolve region = {
+         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .extent = {SIZE, SIZE, 1},
+      };
+      PROC(CmdResolveImage)(cb, ms.image, VK_IMAGE_LAYOUT_GENERAL, one.image,
+                            VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+   }
+   const bool folded =
+      cmd->sync.next_seq == last && cs->cr.eot.main.usc != store_only;
+   const bool droppable = cmd->state.pending_z_store.cs == cs;
+   const bool empty = cs->cr.process_empty_tiles;
+
+   PROC(CmdBeginRendering)(cb, &info);
+   end_rendering(cb, &waiting);
+   CHECK(!vk_command_buffer_has_error(&cmd->vk));
+   agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zls);
+   const bool dropped = droppable && !zls.z_store;
+   const bool empty_at_end = cs->cr.process_empty_tiles;
+
+   /* The clear needs empty tiles as long as its result is stored. */
+   const bool ok = empty && dropped == droppable &&
+                   empty_at_end == (folded || load == CLEAR || !dropped);
+   printf("%s %ux %s, %s: %s, depth store %s, empty tiles %s%s\n",
+          agx_chip_name(dev->dev.chip), samples,
+          load == LOAD    ? "load"
+          : load == CLEAR ? "clear"
+                          : "any",
+          resolve ? "resolve after the pass" : "no resolve",
+          folded ? "resolves in the tile" : "not in the tile",
+          dropped ? "dropped" : "kept", empty_at_end ? "processed" : "skipped",
+          ok ? "" : "   WRONG");
+   failures += !ok;
+
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   destroy_target(&ms);
+   destroy_target(&one);
+   destroy_target(&z);
+   return folded && dropped;
+}
+
 int
 main(void)
 {
@@ -533,7 +629,7 @@ main(void)
    CHECK(PROC(CreateCommandPool)(device, &pool_info, NULL, &pool) ==
          VK_SUCCESS);
 
-   unsigned narrow = 0;
+   unsigned narrow = 0, dropped = 0;
    for (unsigned samples = 2; samples <= 4; samples *= 2) {
       for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
          context = tests[i].name;
@@ -543,10 +639,18 @@ main(void)
          const bool in_tile = check_pass(pool, &tests[i], samples);
          narrow += in_tile && tests[i].format == NARROW;
       }
+
+      context = "resolve after the pass";
+      for (unsigned i = 0; i < 6; ++i) {
+         const VkAttachmentLoadOp load = i < 2 ? LOAD : i < 4 ? ANY : CLEAR;
+         dropped += check_resolve_after(pool, samples, load, i & 1);
+      }
    }
    /* The checks above mean nothing if the driver never resolves in the tile. */
    context = "no narrow pass resolves in the tile";
    CHECK(narrow);
+   context = "no depth store is dropped after such a resolve";
+   CHECK(dropped || !agx_chip_agx3bc_path(dev->dev.chip));
 
    context = "teardown";
    PROC(DestroyCommandPool)(device, pool, NULL);
