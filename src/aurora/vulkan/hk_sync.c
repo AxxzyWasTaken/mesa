@@ -638,6 +638,7 @@ pass_footprints_commit(struct hk_cmd_buffer *cmd)
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
    st->pass_tile_wait_frag = NULL;
    st->pass_att_wait = NULL;
+   st->pass_pre_gfx_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
 }
 
@@ -670,6 +671,10 @@ records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
       if (cmd->sync.pass_tile_wait[sq] == from)
          cmd->sync.pass_tile_wait[sq] = to;
    }
+   if (cmd->sync.pass_pre_gfx_wait == from)
+      cmd->sync.pass_pre_gfx_wait = to;
+   if (cmd->sync.suspended_pre_gfx_wait == from)
+      cmd->sync.suspended_pre_gfx_wait = to;
    /* A render replaced by compute is no longer a render: wait on it whole. */
    if (cmd->sync.pass_tile_wait_frag == from) {
       cmd->sync.pass_tile_wait_frag = NULL;
@@ -5270,6 +5275,11 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             stream_wait_frag(cs, cdep);
          }
       }
+      if (st->in_pass && st->pass_pre_gfx_wait) {
+         const struct hk_sync_dep pre[HK_SYNC_NUM_SQ] = {
+            {0}, {.cut = st->pass_pre_gfx_wait}};
+         hk_sync_stream_wait(cs, pre);
+      }
       if (st->in_pass && (st->pass_tile_last || st->resume_pending)) {
          struct hk_sync_dep cont[HK_SYNC_NUM_SQ] = {0};
          if (st->pass_tile_last) {
@@ -6242,6 +6252,16 @@ xfer_replace_stream(struct hk_sync_state *st, struct hk_cs *from,
 
 /* Every reference to cs moves to its predecessor on the subqueue: a prefix
  * that ended at cs now ends just before it. */
+void
+hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   if (!cs || !st->in_pass)
+      return;
+   assert(cs->type == HK_CS_CDM);
+   st->pass_pre_gfx_wait = hk_sync_later(st->pass_pre_gfx_wait, cs);
+}
+
 void
 hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -8238,6 +8258,8 @@ hk_sync_begin_rendering(struct hk_cmd_buffer *cmd, bool resuming)
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
    st->pass_tile_wait_frag = NULL;
    st->pass_att_wait = NULL;
+   st->pass_pre_gfx_wait = resuming ? st->suspended_pre_gfx_wait : NULL;
+   st->suspended_pre_gfx_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
 
    /* A resuming instance is the same render pass instance as the suspended
@@ -8278,6 +8300,7 @@ hk_sync_end_rendering(struct hk_cmd_buffer *cmd, bool suspending)
    flush_pass_heap_slot(st);
    st->epoch++;
    st->suspended_last = suspending ? st->pass_tile_last : NULL;
+   st->suspended_pre_gfx_wait = suspending ? st->pass_pre_gfx_wait : NULL;
    const bool single_render =
       !suspending && !st->heap_pass && st->lead_ts_vdm &&
       st->pass_vdm == st->lead_ts_vdm &&
@@ -8422,6 +8445,8 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
    st->pass_tile_wait_frag = NULL;
    st->pass_att_wait = NULL;
+   st->pass_pre_gfx_wait = NULL;
+   st->suspended_pre_gfx_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = cs;
    st->suspended_last = NULL;
 }
@@ -8443,6 +8468,7 @@ hk_sync_undo_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
    st->pass_tile_wait_frag = NULL;
    st->pass_att_wait = NULL;
+   st->pass_pre_gfx_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
    if (unlikely(st->pass_req_mask)) {
       memset(st->pass_req, 0, sizeof(st->pass_req));

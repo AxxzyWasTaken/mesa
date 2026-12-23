@@ -1213,6 +1213,11 @@ struct hk_sync_state {
     * across a deferred COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT
     * memory barrier. */
    struct hk_cs *pass_att_wait;
+   /* Latest CDM stream (pre_gfx / post_gfx) left behind when an empty mid-pass
+    * render is dropped without fills. Applied to both halves of subsequent
+    * renders in the pass without clobbering pass_tile_first / pass_tile_last. */
+   struct hk_cs *pass_pre_gfx_wait;
+   struct hk_cs *suspended_pre_gfx_wait;
    /* Latest intra-CB VDM render covered only by attachment-only memory or
     * image barriers (COLOR_ATTACHMENT_OUTPUT / EARLY_FRAGMENT_TESTS /
     * LATE_FRAGMENT_TESTS), resolved against exact attachment overlap on later
@@ -1769,6 +1774,8 @@ void hk_sync_check_cs(struct hk_cmd_buffer *cmd);
     : (cmd)->sync.indirect ? HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT            \
                            : HK_SYNC_COMPUTE)
 void hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd,
+                                    struct hk_cs *cs);
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                    struct hk_cs *from);
 

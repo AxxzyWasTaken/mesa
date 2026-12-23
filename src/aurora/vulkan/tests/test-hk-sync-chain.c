@@ -750,10 +750,126 @@ test_merging(enum scope scope)
    }
 }
 
+static void
+test_dropped_midpass_pre_gfx(void)
+{
+   struct hk_device *dev = new_device(AGX_CHIP_G17P);
+   struct hk_cmd_buffer *cmd = new_cmd(dev);
+   const uint64_t read_bloom = hk_image_att_bloom(&images[2].vk);
+
+   /* 1. Prior non-empty vdm0 + dropped empty vdm1 with open pre_gfx -> vdm2
+    *    must wait on BOTH vdm0 (VDM) and pre_gfx (CDM) in both halves, and
+    *    keep vdm0's read_img_bloom without clobbering pass_tile_first/last. */
+   hk_sync_begin_rendering(cmd, false);
+   cmd->state.gfx.render.att_bloom = hk_image_att_bloom_cmd(cmd, &images[0].vk);
+   const uint64_t addr0 = images[0].planes[0].addr;
+   hk_sync_pass_footprint_va(cmd, &images[0].vk, 0, 0, 1, 256, 128,
+                             (VkRect2D){{0, 0}, {256, 128}}, false, false, true,
+                             addr0, addr0 + 0x10000);
+   hk_sync_pass_footprints_done(cmd);
+
+   struct hk_cs *vdm0 = test_alloc(sizeof(*vdm0));
+   vdm0->type = HK_CS_VDM;
+   list_addtail(&vdm0->node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, vdm0, &cmd->current_cs.gfx, false);
+   vdm0->sync.read_img_bloom = read_bloom;
+
+   struct hk_cs *vdm1 = test_alloc(sizeof(*vdm1));
+   vdm1->type = HK_CS_VDM;
+   list_addtail(&vdm1->node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, vdm1, &cmd->current_cs.gfx, false);
+
+   struct hk_cs *pre_gfx = test_alloc(sizeof(*pre_gfx));
+   pre_gfx->type = HK_CS_CDM;
+   list_addtail(&pre_gfx->node, &vdm1->node);
+   cmd->current_cs.pre_gfx = pre_gfx;
+   hk_sync_stream_created(cmd, pre_gfx, &cmd->current_cs.pre_gfx, true);
+   hk_sync_forget_stream(cmd, vdm1);
+   hk_sync_note_pass_pre_gfx_wait(cmd, pre_gfx);
+   list_del(&vdm1->node);
+   cmd->current_cs.pre_gfx = NULL;
+
+   T("pass_tile_first stays vdm0 after dropping empty vdm1",
+     cmd->sync.pass_tile_first == vdm0);
+   T("pass_tile_last stays vdm0 after dropping empty vdm1",
+     cmd->sync.pass_tile_last == vdm0);
+
+   struct hk_cs *vdm2 = test_alloc(sizeof(*vdm2));
+   vdm2->type = HK_CS_VDM;
+   list_addtail(&vdm2->node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, vdm2, &cmd->current_cs.gfx, false);
+
+   T("vdm2 waits on dropped pre_gfx in TA",
+     vdm2->sync.dep_ta[HK_SYNC_CDM].cut == pre_gfx);
+   T("vdm2 waits on dropped pre_gfx in fragment",
+     vdm2->sync.dep[HK_SYNC_CDM].cut == pre_gfx);
+   T("vdm2 still waits on prior vdm0 in TA",
+     vdm2->sync.dep_ta[HK_SYNC_VDM].cut == vdm0);
+   T("vdm2 still waits on prior vdm0 in fragment",
+     vdm2->sync.dep[HK_SYNC_VDM].cut == vdm0);
+   T("vdm2 preserves prior vdm0 read_img_bloom",
+     (vdm2->sync.read_img_bloom & read_bloom) == read_bloom);
+
+   hk_sync_end_rendering(cmd, false);
+   T("pass_pre_gfx_wait cleared on end_rendering",
+     cmd->sync.pass_pre_gfx_wait == NULL);
+
+   /* 2. Dropping the only VDM with pre_gfx and ending the pass must not record
+    *    pre_gfx as a tile attachment producer in sync_pass_records. */
+   const unsigned records_before =
+      util_dynarray_num_elements(&cmd->sync_pass_records,
+                                 struct hk_sync_pass_record);
+   hk_sync_begin_rendering(cmd, false);
+   cmd->state.gfx.render.att_bloom = hk_image_att_bloom_cmd(cmd, &images[1].vk);
+   const uint64_t addr1 = images[1].planes[0].addr;
+   hk_sync_pass_footprint_va(cmd, &images[1].vk, 0, 0, 1, 256, 128,
+                             (VkRect2D){{0, 0}, {256, 128}}, false, false, true,
+                             addr1, addr1 + 0x10000);
+   hk_sync_pass_footprints_done(cmd);
+
+   struct hk_cs *empty_vdm = test_alloc(sizeof(*empty_vdm));
+   empty_vdm->type = HK_CS_VDM;
+   list_addtail(&empty_vdm->node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, empty_vdm, &cmd->current_cs.gfx, false);
+
+   struct hk_cs *pre2 = test_alloc(sizeof(*pre2));
+   pre2->type = HK_CS_CDM;
+   list_addtail(&pre2->node, &empty_vdm->node);
+   cmd->current_cs.pre_gfx = pre2;
+   hk_sync_stream_created(cmd, pre2, &cmd->current_cs.pre_gfx, true);
+
+   hk_sync_forget_stream(cmd, empty_vdm);
+   hk_sync_note_pass_pre_gfx_wait(cmd, pre2);
+   list_del(&empty_vdm->node);
+   cmd->current_cs.pre_gfx = NULL;
+   hk_sync_end_rendering(cmd, false);
+
+   const unsigned records_after =
+      util_dynarray_num_elements(&cmd->sync_pass_records,
+                                 struct hk_sync_pass_record);
+   T("dropped empty pass with pre_gfx adds no attachment tile record",
+     records_after == records_before);
+
+   /* 3. Forgetting pre_gfx itself clears pass_pre_gfx_wait cleanly. */
+   hk_sync_begin_rendering(cmd, false);
+   struct hk_cs *pre3 = test_alloc(sizeof(*pre3));
+   pre3->type = HK_CS_CDM;
+   list_addtail(&pre3->node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, pre3, &cmd->current_cs.pre_gfx, true);
+   hk_sync_note_pass_pre_gfx_wait(cmd, pre3);
+   T("pass_pre_gfx_wait records pre3", cmd->sync.pass_pre_gfx_wait == pre3);
+   hk_sync_forget_stream(cmd, pre3);
+   list_del(&pre3->node);
+   T("forgetting pre3 updates pass_pre_gfx_wait away from pre3",
+     cmd->sync.pass_pre_gfx_wait != pre3);
+   hk_sync_end_rendering(cmd, false);
+}
+
 int
 main(void)
 {
    init_images();
+   test_dropped_midpass_pre_gfx();
    test_split_programs(AGX_CHIP_G17C, true, MEMORY, MEMORY, false);
    test_split_programs(AGX_CHIP_G17P, true, MEMORY, MEMORY, false);
    test_split_programs(AGX_CHIP_G17C, false, MEMORY, MEMORY, false);

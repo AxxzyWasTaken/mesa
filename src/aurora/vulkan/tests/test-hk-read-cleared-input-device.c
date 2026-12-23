@@ -91,6 +91,8 @@ static const struct test {
    bool reads_clear;
 } tests[] = {
    {"cleared color", 2, 0x2, .reads_clear = true},
+   {"loaded color, barrier, no draw before", 2, 0, .writes_depth = true,
+    .barriers = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT},
    {"cleared color, not stored", 2, 0x2, .unstored = true,
     .reads_clear = true},
    {"cleared color, dynamic rendering", 2, 0x2, .dynamic = true,
@@ -461,6 +463,41 @@ create_pipeline(const struct test *t, bool reads, VkSampleCountFlagBits samples,
 }
 
 /* Whether a stream is still part of the command buffer. */
+static struct hk_cs *
+last_cdm(struct hk_cmd_buffer *cmd)
+{
+   struct hk_cs *last = NULL;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_CDM)
+         last = cs;
+   }
+   return last;
+}
+
+/* Whether a VDM stream's vertex (ta) or fragment half waits on target_cdm,
+ * either directly on the CDM subqueue or transitively through an earlier VDM
+ * stream that itself waits on target_cdm. */
+static bool
+vdm_waits_on_cdm(const struct hk_cs *vdm, const struct hk_cs *target_cdm,
+                 bool ta)
+{
+   const struct hk_sync_dep *d = ta ? vdm->sync.dep_ta : vdm->sync.dep;
+   if (d[HK_SYNC_CDM].cut && d[HK_SYNC_CDM].cut->sync.seq >= target_cdm->sync.seq)
+      return true;
+   const struct hk_cs *prev_vdm = d[HK_SYNC_VDM].cut;
+   while (prev_vdm) {
+      if (prev_vdm->sync.dep[HK_SYNC_CDM].cut &&
+          prev_vdm->sync.dep[HK_SYNC_CDM].cut->sync.seq >= target_cdm->sync.seq)
+         return true;
+      if (prev_vdm->sync.dep_ta[HK_SYNC_CDM].cut &&
+          prev_vdm->sync.dep_ta[HK_SYNC_CDM].cut->sync.seq >=
+             target_cdm->sync.seq)
+         return true;
+      prev_vdm = prev_vdm->sync.dep[HK_SYNC_VDM].cut;
+   }
+   return false;
+}
+
 static bool
 recorded(struct hk_cmd_buffer *cmd, const struct hk_cs *stream)
 {
@@ -669,6 +706,8 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
 
       struct hk_cs *cs[2];
       bool tile = false;
+      struct hk_cs *cdm_before_first = last_cdm(cmd);
+      bool waits_ta = true, waits_frag = true;
       for (unsigned i = 0; i < ARRAY_SIZE(cs); ++i) {
          record_draw(cb, kind);
          if (vk_command_buffer_has_error(&cmd->vk)) {
@@ -683,6 +722,13 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
          CHECK(!i || linked->uses_local_read_tile == tile);
          tile = linked->uses_local_read_tile;
          cs[i] = cmd->current_cs.gfx;
+         if (i == 0) {
+            struct hk_cs *first_draw_cdm = last_cdm(cmd);
+            if (first_draw_cdm && first_draw_cdm != cdm_before_first) {
+               waits_ta = vdm_waits_on_cdm(cs[0], first_draw_cdm, true);
+               waits_frag = vdm_waits_on_cdm(cs[0], first_draw_cdm, false);
+            }
+         }
       }
       CHECK(!(tile && (t->writes_depth || t->reads_depth || t->reads_stencil)));
 
@@ -706,16 +752,19 @@ check_passes(const struct test *t, VkSampleCountFlagBits samples)
          (filled ? !t->drawn_before && !drawn_clears &&
                       (kind == 0 ? fills == clears : fills >= clears)
                  : stores_clear(t, first, drawn_clears));
+
       const bool ok = split == ((t->reads_clear || t->barriers) && !tile) &&
-                      stored && cs[1] == cs[0];
-      printf("%s %ux %-46s %-20s reads %s: %s%s%s%s\n", agx_chip_name(chip),
+                      stored && cs[1] == cs[0] && waits_ta && waits_frag;
+      printf("%s %ux %-46s %-20s reads %s: %s%s%s%s%s\n", agx_chip_name(chip),
              samples, t->name, draw_names[kind],
              tile ? "the tile" : "memory  ",
              !split   ? "one piece"
              : filled ? "split, filled"
                       : "split",
              stored ? "" : ", clear not stored",
-             cs[1] == cs[0] ? "" : ", split again", ok ? "" : "   WRONG");
+             cs[1] == cs[0] ? "" : ", split again",
+             (waits_ta && waits_frag) ? "" : ", misses pre-gfx wait",
+             ok ? "" : "   WRONG");
       failures += !ok;
    }
 
