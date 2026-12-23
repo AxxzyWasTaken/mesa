@@ -2264,6 +2264,7 @@ agx_nir_lower_stats_fs(nir_shader *s)
 
    nir_def *addr = nir_load_stat_query_address_poly(b, .base = query);
    nir_global_atomic(b, 32, addr, samples, .atomic_op = nir_atomic_op_iadd);
+   s->info.writes_memory = true;
 
    nir_pop_if(b, NULL);
    return nir_progress(true, b->impl, nir_metadata_control_flow);

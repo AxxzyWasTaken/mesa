@@ -361,6 +361,52 @@ run_for_chip(enum agx_chip chip, uint64_t features)
       hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
    }
 
+
+   /* 11. Fragment-invocation pipeline statistics must not enable prolog
+    * counting or inhibit pure_noop when only dev->null_fs is bound, while
+    * an explicit application fragment shader (even an empty one) must still
+    * count and stay un-elided (issue #4021). */
+   {
+      struct hk_shader hw_vs = {0};
+      nir_builder app_nb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "app empty FS");
+      struct hk_api_shader *app_empty = compile_fs(dev, app_nb.shader);
+
+      for (unsigned si = 0; si < 2; ++si) {
+         const unsigned samples = si ? 4u : 1u;
+         struct hk_cmd_buffer cmd = {0};
+         cmd.vk.base.device = &dev->vk;
+         cmd.vk.dynamic_graphics_state.ms.rasterization_samples = samples;
+         cmd.vk.dynamic_graphics_state.ms.sample_mask =
+            (1u << samples) - 1u;
+         cmd.vk.dynamic_graphics_state.cb.attachment_count = 0;
+         cmd.state.gfx.render.tilebuffer =
+            agx_build_tilebuffer_layout(NULL, 0, samples, false);
+         cmd.state.gfx.render.depth_att.vk_format = VK_FORMAT_D32_SFLOAT;
+         cmd.state.gfx.descriptors.root.draw.pipeline_stats_flags =
+            VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+         cmd.state.gfx.descriptors.root.draw.pipeline_stats =
+            UINT64_C(0x200000000);
+
+         /* No application fragment shader -> dev->null_fs is bound. */
+         cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = dev->null_fs;
+         struct hk_fast_link_key_fs key_null;
+         CHECK(hk_fill_fast_link_key_fs(&cmd, hk_fs_variant(dev->null_fs, samples),
+                                        &hw_vs, &key_null, false));
+         CHECK(!key_null.prolog.statistics);
+         CHECK(key_null.pure_noop);
+
+         /* Explicit application empty fragment shader -> must count. */
+         cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = app_empty;
+         struct hk_fast_link_key_fs key_app;
+         CHECK(hk_fill_fast_link_key_fs(&cmd, hk_fs_variant(app_empty, samples),
+                                        &hw_vs, &key_app, false));
+         CHECK(key_app.prolog.statistics);
+         CHECK(!key_app.pure_noop);
+      }
+      hk_api_shader_destroy(&dev->vk, &app_empty->vk, &dev->vk.alloc);
+   }
+
    hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, &dev->vk.alloc);
    hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
    free_fake_bos();
