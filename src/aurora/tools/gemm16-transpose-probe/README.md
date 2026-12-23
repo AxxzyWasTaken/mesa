@@ -30,7 +30,6 @@ or for none (`k_relabel_legal()`), and only where they are reached by nothing
 but `coopMatLoad`, products, construction, copies and elementwise operations:
 no store, element access, conversion, transpose, bitcast, tensor access or
 call. B takes the `transpose_b` layout where all its loads are column-major.
-`AGX_MESA_DEBUG=nocmatk` keeps K in order and B in the usual layout.
 
 ## Build
 
@@ -45,17 +44,16 @@ so the build needs no shader compiler.
 
 ## Run
 
-Disable the shader cache, so each setting recompiles:
+Disable the shader cache, so the shaders are compiled by the driver under test:
 
 ```sh
 export VK_ICD_FILENAMES=<build>/src/aurora/vulkan/aurora_devenv_icd.aarch64.json
 export MESA_SHADER_CACHE_DISABLE=true
-./probe > probe-default.txt 2>&1; echo "default exit $?"
-AGX_MESA_DEBUG=nocmatk ./probe > probe-nocmatk.txt 2>&1; echo "nocmatk exit $?"
-grep -E '^(RESULT|SUMMARY|FAIL)' probe-default.txt probe-nocmatk.txt
+./probe > probe.txt 2>&1; echo "exit $?"
+grep -E '^(RESULT|SUMMARY|FAIL)' probe.txt
 ```
 
-Each run prints, for six shader variants and three inputs, the 16x16 result
+The probe prints, for six shader variants and three inputs, the 16x16 result
 and one `RESULT` line. The variants:
 
 - `b_row_global`, `b_col_global`, `b_row_shared`, `b_col_shared`: B row- or
@@ -81,7 +79,7 @@ The inputs:
 
 ## Reading the results
 
-Both settings must give `same` / `same` / `A*B` in all six variants.
+The run must give `same` / `same` / `A*B` in all six variants.
 
 | result | meaning |
 | --- | --- |
@@ -89,7 +87,7 @@ Both settings must give `same` / `same` / `A*B` in all six variants.
 | `index_x_ident` not `same` (`ident_x_index` `same`) | A loaded to the wrong places: `layout_16_ak` |
 | both `other-permutation` with the same K mixed | A and B relabelled differently: the GEMM pairs the wrong K |
 
-`AGX_MESA_DEBUG=shaders` shows the loads: by default `ab_shared_padded` has
+`AGX_MESA_DEBUG=shaders` shows the loads: `ab_shared_padded` has
 four `local_load ... xyzw` of 16-bit elements in all (two for A, two for B)
 and no `icmpsel` or `mov1` feeding the `matmad16`, whose last operand has bit
 0x800 (`transpose_b`) set.
