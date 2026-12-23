@@ -484,7 +484,6 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
 
       const struct agx_gen1_ray_query_layout cs_layout =
          hk_gen1_ray_query_layout(&f->dev, cs, 0);
-      assert(cs_layout.instance_traversal);
       assert(!cs_layout.candidates);
       assert(cs_layout.launch_header == 0x110000);
       assert(cs_layout.payload_uniform == 124);

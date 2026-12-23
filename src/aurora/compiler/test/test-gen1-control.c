@@ -34,8 +34,8 @@ control_word(unsigned ray_flags)
    nir_shader_gather_info(b.shader, b.impl);
    struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .launch_header = 0x210000, .instance_traversal = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .launch_header = 0x210000,
       .candidates = true, .compute_kernel = true,
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));

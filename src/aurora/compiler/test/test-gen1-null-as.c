@@ -45,7 +45,6 @@ check(bool fragment, bool null)
       .status_uniform = 128,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .instance_traversal = true,
       .candidates = true,
       .fragment_shader = fragment,
       .launch_header = 0x210000,
@@ -145,7 +144,6 @@ check_nan_bounds(unsigned nan)
       .status_uniform = 128,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .instance_traversal = true,
       .candidates = true,
       .launch_header = 0x210000,
    };

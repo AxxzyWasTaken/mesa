@@ -295,9 +295,7 @@ check_lowering(void)
       .status_uniform = 128,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .as_table_first = 1,
       .launch_header = 0x210000,
-      .instance_traversal = true,
       .candidates = true,
       .compute_kernel = true,
    };

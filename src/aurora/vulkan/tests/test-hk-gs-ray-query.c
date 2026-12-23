@@ -14,12 +14,12 @@
 } } while (0)
 
 static bool
-check_variant(nir_shader *nir, bool raster, bool require_query, bool instances)
+check_variant(nir_shader *nir, bool raster, bool require_query)
 {
    if (!nir)
       return !require_query;
    nir_validate_shader(nir, "GS native query split");
-   unsigned intersects = 0, context_footers = 0, as_loads = 0, table_stores = 0;
+   unsigned intersects = 0, context_footers = 0, as_loads = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -37,22 +37,16 @@ check_variant(nir_shader *nir, bool raster, bool require_query, bool instances)
              intr->def.bit_size == 64 && nir_src_is_const(intr->src[0]) &&
              nir_src_as_uint(intr->src[0]) == 0x10003000000ull)
             ++as_loads;
-         if (intr->intrinsic == nir_intrinsic_store_global &&
-             intr->src[0].ssa->bit_size == 64)
-            ++table_stores;
       }
    }
    CHECK(nir->info.ray_queries == 0);
-   if (require_query) {
+   if (require_query)
       CHECK(intersects && context_footers && as_loads);
-      if (!instances)
-         CHECK(table_stores);
-   }
    return true;
 }
 
 static bool
-check_split(bool dynamic_count, bool instances)
+check_split(bool dynamic_count)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_GEOMETRY, &agx_nir_options, "GS AS descriptor query");
@@ -94,15 +88,13 @@ check_split(bool dynamic_count, bool instances)
    CHECK(b.shader->info.ray_queries == 1);
    agx_preprocess_nir_g17p(b.shader);
    const struct agx_gen1_ray_query_layout layout = {
-      .payload_uniform = instances ? 118 : 124,
+      .payload_uniform = 118,
       .bvh_uniform = 96,
       .status_uniform = 128,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .as_table_first = 1,
-      .launch_header = instances ? 0x210000 : 0x110000,
-      .instance_traversal = instances,
-      .candidates = instances,
+      .launch_header = 0x210000,
+      .candidates = true,
       .compute_kernel = true,
       .graphics_stage = true,
    };
@@ -113,14 +105,14 @@ check_split(bool dynamic_count, bool instances)
                          NULL, false));
    CHECK(rast && rast->info.stage == MESA_SHADER_VERTEX);
    CHECK(!!count == dynamic_count);
-   CHECK(check_variant(rast, true, true, instances));
-   CHECK(check_variant(b.shader, false, dynamic_count, instances));
-   CHECK(check_variant(count, false, dynamic_count, instances));
+   CHECK(check_variant(rast, true, true));
+   CHECK(check_variant(b.shader, false, dynamic_count));
+   CHECK(check_variant(count, false, dynamic_count));
    ralloc_free(b.shader);
    ralloc_free(count);
    ralloc_free(rast);
    ralloc_free(pre_gs);
-   printf("GS query split: dynamic=%u instances=%u PASS\n", dynamic_count, instances);
+   printf("GS query split: dynamic=%u PASS\n", dynamic_count);
    return true;
 }
 
@@ -134,7 +126,7 @@ static unsigned count_intrinsics(nir_shader *nir, nir_intrinsic_op op);
  */
 static bool
 check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
-                   bool instances, enum poly_gs_side_effects side_effects)
+                   bool candidates, enum poly_gs_side_effects side_effects)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_GEOMETRY, &agx_nir_options, "GS query atomic guard");
@@ -157,7 +149,7 @@ check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
    nir_push_if(&b, nir_ieq_imm(&b, flag, 0));
    nir_def *as = nir_load_global_constant(&b, 1, 64,
       nir_imm_int64(&b, 0x10003000000ull), .align_mul = 8);
-   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, instances ? 0 : 1),
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, candidates ? 0 : 1),
       nir_imm_int(&b, 255),
       nir_imm_vec3(&b, 0, 0, 0), nir_imm_float(&b, 1),
       nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 10));
@@ -167,7 +159,7 @@ check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
    nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
    nir_def *type = nir_rq_load(&b, 1, 32, rq,
       .ray_query_value = nir_ray_query_value_intersection_type,
-      .committed = !instances);
+      .committed = !candidates);
    nir_store_var(&b, found, nir_ior(&b, nir_load_var(&b, found),
       nir_ine_imm(&b, type, 0)), 1);
    nir_pop_loop(&b, NULL);
@@ -186,15 +178,13 @@ check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
    const struct agx_gen1_ray_query_layout layout = {
-      .payload_uniform = instances ? 118 : 124,
+      .payload_uniform = 118,
       .bvh_uniform = 96,
       .status_uniform = 128,
       .context_uniform = 160,
       .as_table_uniform = 164,
-      .as_table_first = 1,
-      .launch_header = instances ? 0x210000 : 0x110000,
-      .instance_traversal = instances,
-      .candidates = instances,
+      .launch_header = 0x210000,
+      .candidates = true,
       .compute_kernel = true,
       .graphics_stage = true,
    };
@@ -246,7 +236,7 @@ check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
    nir_validate_shader(b.shader, "GS prepass query policy");
    nir_validate_shader(rast, "GS replay retains query election and success");
    if (native)
-      CHECK(check_variant(rast, true, true, instances));
+      CHECK(check_variant(rast, true, true));
    if (sw) {
       /* The replay keeps the election and runs the lowered traversal. */
       CHECK(count_intrinsics(rast, nir_intrinsic_rq_initialize) == 0);
@@ -254,8 +244,8 @@ check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
       CHECK(rast->info.ray_queries == 0 && b.shader->info.ray_queries == 0);
       CHECK(has_loop(rast));
    }
-   printf("GS query election: native=%u sw_mode=%u instances=%u PASS\n", native,
-          sw_mode, instances);
+   printf("GS query election: native=%u sw_mode=%u candidates=%u PASS\n", native,
+          sw_mode, candidates);
    ralloc_free(b.shader); ralloc_free(count); ralloc_free(rast); ralloc_free(pre);
    return true;
 }
@@ -1102,8 +1092,8 @@ check_gen1_gs_rq_compile_g17p(void)
 
    const struct agx_gen1_ray_query_layout rq_layout = {
       .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
-      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
-      .launch_header = 0x210000, .instance_traversal = true,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .launch_header = 0x210000,
       .candidates = true, .graphics_stage = true, .compute_kernel = true,
    };
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
@@ -1175,8 +1165,7 @@ main(void)
    valid &= check_atomic_guard(false, HK_GS_RAY_QUERY_M5_SW, false,
                                POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT);
    for (unsigned dynamic = 0; dynamic < 2; ++dynamic)
-      for (unsigned instances = 0; instances < 2; ++instances)
-         valid &= check_split(dynamic, instances);
+      valid &= check_split(dynamic);
    valid &= check_main_side_effects(false, false);
    valid &= check_main_side_effects(true, false);
    valid &= check_main_side_effects(true, true);

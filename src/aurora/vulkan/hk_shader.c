@@ -29,7 +29,6 @@
 #include "aurora/compiler/agx_nir_agx3c_mesh.h"
 #include "aurora/compiler/agx3_mesh_core.h"
 #include "hk_nir_sampler_bias.h"
-#include "hk_gen1_rt_indirect_contract.h"
 #include "aurora/compiler/agx_nir_agx3c_mesh.h"
 #include "aurora/compiler/agx3_mesh_core.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
@@ -12771,9 +12770,7 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
       .payload_uniform = candidates ? 118 : 124,
       .bvh_uniform = 96,
       .status_uniform = candidates ? 128 : 130,
-      .instance_traversal = true,
       .candidates = candidates,
-      .as_table_first = HK_GEN1_AS_TABLE_AS_SLOTS,
       .launch_header = candidates ? 0x210000 : 0x110000,
       .context_uniform = 160,
       .as_table_uniform = 164,

@@ -1103,9 +1103,7 @@ test_rt_pipeline_optimizations(void)
          .status_uniform = 128,
          .context_uniform = 160,
          .as_table_uniform = 164,
-         .as_table_first = 1,
          .launch_header = 0x210000,
-         .instance_traversal = true,
          .candidates = true,
       };
       CHECK(agx_nir_lower_gen1_ray_query(captured_nir, &gen1_layout));
@@ -1203,9 +1201,7 @@ test_rt_pipeline_optimizations(void)
          .status_uniform = 128,
          .context_uniform = 160,
          .as_table_uniform = 164,
-         .as_table_first = 1,
          .launch_header = 0x210000,
-         .instance_traversal = true,
          .candidates = true,
       };
       CHECK(agx_nir_lower_gen1_ray_query(captured_nir, &gen1_layout));
