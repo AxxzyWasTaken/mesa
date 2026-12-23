@@ -644,25 +644,25 @@ test_local_read(void)
          kept_local_read_barrier, 1);
    check("deferred split: draw without input attachments keeps pass",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                false, false),
+                                                false, false, false),
          0);
    check("deferred split: on-chip local_read draw keeps pass",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, true),
+                                                false, true, true),
          0);
    check("deferred split: meta draw keeps pass",
-         hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, true,
-                                                true, false),
+         hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
+                                                true, true, false),
          0);
    check("deferred split: texture-path input-attachment draw splits",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, false),
+                                                false, true, false),
          1);
    /* Ending graphics clears kept_local_read_barrier. */
    kept_local_read_barrier = false;
    check("deferred split: after split, subsequent fallback draw does not split",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, false),
+                                                false, true, false),
          0);
 
    /* Unrelated kept barrier with INPUT_ATTACHMENT_READ does not arm a split. */
@@ -672,8 +672,44 @@ test_local_read(void)
       kept_local_read_barrier = true;
    check("deferred split: unrelated barrier does not arm split",
          hk_barrier_local_read_draw_needs_split(kept_local_read_barrier, false,
-                                                true, false),
+                                                false, true, false),
          0);
+
+   /* What the pass cleared at its start needs no barrier. */
+   check("tile clear: texture-path input-attachment draw splits",
+         hk_barrier_local_read_draw_needs_split(false, true, false, true,
+                                                false),
+         1);
+   check("tile clear: on-chip local_read draw keeps pass",
+         hk_barrier_local_read_draw_needs_split(false, true, false, true, true),
+         0);
+   check("tile clear: meta draw keeps pass",
+         hk_barrier_local_read_draw_needs_split(false, true, true, true, false),
+         0);
+}
+
+/* Which attachments of the pass a fragment shader may read. */
+static void
+test_input_attachment_may_read(void)
+{
+   check("input read: mapped index the shader reads",
+         hk_input_attachment_may_read(true, 1, 0x2), 1);
+   check("input read: mapped index the shader does not read",
+         hk_input_attachment_may_read(true, 0, 0x2), 0);
+   check("input read: index beyond the mask",
+         hk_input_attachment_may_read(true, 0xfe, 0x2), 0);
+   check("input read: reads not known",
+         hk_input_attachment_may_read(true, 3, 0), 1);
+   check("input read: not mapped",
+         hk_input_attachment_may_read(false, 0xff, 0), 0);
+
+   check("input reads: all of them in the map",
+         hk_input_attachment_known_reads(0x3, 0x7), 0x3);
+   /* An attachment that is listed as 1 and 2 is only in the map as 2. */
+   check("input reads: one that isn't in the map",
+         hk_input_attachment_known_reads(0x2, 0x5), 0);
+   check("input reads: not known",
+         hk_input_attachment_known_reads(0, 0x7), 0);
 }
 
 /* Which draws read their own depth/stencil attachment through the
@@ -1706,6 +1742,7 @@ main(int argc, char **argv)
    test_read_only_attachments();
    test_resources_and_fallbacks();
    test_local_read();
+   test_input_attachment_may_read();
    test_local_read_zs_loop();
    test_pure_compute_ssbo();
    test_compute_stream_ssbo();

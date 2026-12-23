@@ -58,17 +58,45 @@ hk_barrier_classify(const VkDependencyInfo *info,
    return hk_barrier_classify_ex(info, state, NULL);
 }
 
-/* Whether a kept local-read barrier must split the physical render pass before
- * emitting a draw whose fragment shader reads input attachments via the DRAM
- * texture path rather than on-chip tile memory. */
+/* Whether the physical render pass must be split before a draw whose fragment
+ * shader reads input attachments via the DRAM texture path rather than on-chip
+ * tile memory: if a kept local-read barrier made a draw's writes visible to it,
+ * or if it reads what the pass cleared at its start. */
 static inline bool
 hk_barrier_local_read_draw_needs_split(bool kept_local_read_barrier,
+                                       bool reads_tile_clear,
                                        bool in_meta,
                                        bool fs_has_input_attachments,
                                        bool uses_local_read_tile)
 {
-   return kept_local_read_barrier && !in_meta && fs_has_input_attachments &&
-          !uses_local_read_tile;
+   return (kept_local_read_barrier || reads_tile_clear) && !in_meta &&
+          fs_has_input_attachments && !uses_local_read_tile;
+}
+
+/* Whether a fragment shader may read an attachment that the input-attachment
+ * map routes to an input attachment at all (mapped), and to which one (index).
+ * read_mask: the input attachment indices the shader reads, when its
+ * tile-memory local read was prepared (hk_nir_scan_input_attachments() admits
+ * only indexed reads below the mask's width); 0 when not known, in which case
+ * the shader may read any input attachment. */
+static inline bool
+hk_input_attachment_may_read(bool mapped, unsigned index, uint8_t read_mask)
+{
+   if (!mapped)
+      return false;
+   if (!read_mask)
+      return true;
+   return index < 8 * sizeof(read_mask) && (read_mask & (1u << index));
+}
+
+/* The input-attachment map has one index per attachment (mapped: all of them).
+ * If a render pass lists an attachment twice, that is the last one. So if the
+ * shader reads an index that the map doesn't have, it may read any attachment
+ * that is in the map: return 0, "not known", instead of read_mask then. */
+static inline uint8_t
+hk_input_attachment_known_reads(uint8_t read_mask, uint8_t mapped)
+{
+   return read_mask & ~mapped ? 0 : read_mask;
 }
 
 /* Whether a draw's fragment shader may read the pass's depth or stencil
@@ -78,21 +106,13 @@ hk_barrier_local_read_draw_needs_split(bool kept_local_read_barrier,
  * rather than VK_EXT_attachment_feedback_loop_layout.
  *
  * active: the pass has this aspect and its layout lets draws write it (a
- * read-only aspect cannot be in the loop). mapped: the input-attachment map routes it
- * to an input attachment at all; index: the input attachment index it routes
- * it to. read_mask: the input attachment indices the shader reads, when its
- * tile-memory local read was prepared (hk_nir_scan_input_attachments() admits
- * only indexed reads below the mask's width); 0 when not known, in which case
- * the shader may read any input attachment. */
+ * read-only aspect cannot be in the loop). The others are those of
+ * hk_input_attachment_may_read(). */
 static inline bool
 hk_local_read_zs_aspect_read(bool active, bool mapped, unsigned index,
                              uint8_t read_mask)
 {
-   if (!active || !mapped)
-      return false;
-   if (!read_mask)
-      return true;
-   return index < 8 * sizeof(read_mask) && (read_mask & (1u << index));
+   return active && hk_input_attachment_may_read(mapped, index, read_mask);
 }
 
 
