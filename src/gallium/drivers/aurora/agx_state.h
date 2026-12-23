@@ -756,8 +756,9 @@ struct agx_batch {
    uint32_t clear, draw, load, resolve, feedback;
    /* Colour load bits elided by a tile-aligned scissored first draw, together
     * with the scissor pixel box covering all 32x32 REGION_CLIP tiles. Any
-    * subsequent draw escaping elided_tile_box or any clear enabling
-    * PROCESS_EMPTY_TILES restores batch->load |= elided_load_mask. */
+    * subsequent draw escaping elided_tile_box, any clear enabling
+    * PROCESS_EMPTY_TILES or any use of depth or stencil restores
+    * batch->load |= elided_load_mask. */
    uint32_t elided_load_mask;
    struct pipe_scissor_state elided_tile_box;
    /* RT0 is not loaded because the first draw replaces every pixel of it */

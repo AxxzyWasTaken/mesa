@@ -33,6 +33,16 @@ reset_captured_renders(void)
    captured_render_count = 0;
 }
 
+/* Whether the background program does what the one for a split render does,
+ * which loads every colour that the batch doesn't clear. HAL300 has the same
+ * resource words for both kinds of program, so it can't tell them apart. */
+static bool
+bg_like_partial(const struct drm_asahi_cmd_render *c)
+{
+   return c->bg.rsrc_spec == c->partial_bg.rsrc_spec &&
+          c->bg_rsrc_spec_hi == c->bg_partial_rsrc_spec_hi;
+}
+
 static int
 capture_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                struct agx_submit_virt *virt)
@@ -1326,7 +1336,8 @@ check_draw_elision(void)
          /* Verify BG skips load while partial_bg still reloads. */
          struct asahi_bg_eot bg = agx_build_bg_eot(b, false, false);
          struct asahi_bg_eot partial_bg = agx_build_bg_eot(b, false, true);
-         CHECK(bg.rsrc_spec != partial_bg.rsrc_spec);
+         if (!agx_chip_hal300_path(dev->chip))
+            CHECK(bg.rsrc_spec != partial_bg.rsrc_spec);
          CHECK(!b->native_rejected);
       }
       pctx->flush(pctx, NULL, 0);
@@ -1448,11 +1459,8 @@ check_draw_elision(void)
             pctx->flush(pctx, NULL, 0);
             CHECK(captured_render_count == 1);
             CHECK((captured_renders[0].depth.base != 0) == depth);
-            const bool loads = captured_renders[0].bg.rsrc_spec ==
-                                  captured_renders[0].partial_bg.rsrc_spec &&
-                               captured_renders[0].bg_rsrc_spec_hi ==
-                                  captured_renders[0].bg_partial_rsrc_spec_hi;
-            CHECK(loads == depth);
+            if (!agx_chip_hal300_path(dev->chip))
+               CHECK(bg_like_partial(&captured_renders[0]) == depth);
          }
          pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
          pctx->delete_depth_stencil_alpha_state(pctx, z_test_cso);
@@ -1544,7 +1552,8 @@ check_draw_elision(void)
 
       /* (f) Only the depth and stencil planes that a draw uses are attached: the
        *     kernel stores every attached plane if the hardware splits the
-       *     render, and an unused one isn't loaded before. */
+       *     render, and an unused one isn't loaded before. The colour outside
+       *     the scissor box is loaded exactly if one of them is attached. */
       struct pipe_resource *zss256 = create_rt_format(
          screen, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, 256, 256, 1);
       agx_resource_set_valid(agx_resource(zss256), 0);
@@ -1577,8 +1586,70 @@ check_draw_elision(void)
          CHECK(captured_render_count == 1);
          CHECK((captured_renders[0].depth.base != 0) == (use == 1));
          CHECK((captured_renders[0].stencil.base != 0) == (use == 2));
+         if (!agx_chip_hal300_path(dev->chip))
+            CHECK(bg_like_partial(&captured_renders[0]) == (use != 0));
       }
       pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+
+      /* A plane also stays attached if the batch only clears it, if it clears
+       * or writes it and then drops the contents (a split render still needs
+       * them between its parts), or if it writes it after its load was dropped,
+       * as agx_blit_elide_reload() does. */
+      struct pipe_depth_stencil_alpha_state z_write = z_test;
+      z_write.depth_writemask = 1;
+      void *z_write_cso = pctx->create_depth_stencil_alpha_state(pctx, &z_write);
+      const struct {
+         void *zs;
+         bool clear, drop_load, invalidate;
+      } keeps[] = {
+         {zs_cso, true, false, false},
+         {uses[1], true, false, true},
+         {z_write_cso, false, true, false},
+         {z_write_cso, false, true, true},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(keeps); ++i) {
+         pctx->set_framebuffer_state(pctx, &fb256_zs);
+         if (keeps[i].clear)
+            pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &zero_col, 1.0, 0);
+         pctx->bind_depth_stencil_alpha_state(pctx, keeps[i].zs);
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+         if (keeps[i].drop_load)
+            agx_get_batch(ctx)->load &= ~PIPE_CLEAR_DEPTH;
+         if (keeps[i].invalidate)
+            pctx->invalidate_resource(pctx, zss256);
+         reset_captured_renders();
+         pctx->flush(pctx, NULL, 0);
+         CHECK(captured_render_count == 1);
+         CHECK(captured_renders[0].depth.base != 0);
+         CHECK(captured_renders[0].stencil.base == 0);
+         agx_unpack(NULL, &captured_renders[0].zls_ctrl, ZLS_CONTROL, zls);
+         CHECK(zls.z_store == !keeps[i].invalidate);
+         CHECK(!zls.z_load && !zls.s_load && !zls.s_store && !zls.unknown_0);
+         pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+         agx_resource_set_valid(agx_resource(zss256), 0);
+      }
+
+      /* A pass without colour that only uses the depth of a depth and stencil
+       * image is a depth-only pass. */
+      struct pipe_framebuffer_state fb256_only_zs = fb256_zs;
+      fb256_only_zs.nr_cbufs = 0;
+      memset(fb256_only_zs.cbufs, 0, sizeof(fb256_only_zs.cbufs));
+      pctx->set_framebuffer_state(pctx, &fb256_only_zs);
+      pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &zero_col, 1.0, 0);
+      pctx->bind_depth_stencil_alpha_state(pctx, z_write_cso);
+      pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+      reset_captured_renders();
+      pctx->flush(pctx, NULL, 0);
+      CHECK(captured_render_count == 1);
+      CHECK(captured_renders[0].depth.base != 0);
+      CHECK(captured_renders[0].stencil.base == 0);
+      {
+         agx_unpack(NULL, &captured_renders[0].zls_ctrl, ZLS_CONTROL, zls);
+         CHECK(zls.unknown_0 == agx_has_zls_depth_only(dev));
+      }
+
+      pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+      pctx->delete_depth_stencil_alpha_state(pctx, z_write_cso);
       pctx->delete_depth_stencil_alpha_state(pctx, uses[1]);
       pctx->delete_depth_stencil_alpha_state(pctx, uses[2]);
       pctx->set_framebuffer_state(pctx, &fb256);

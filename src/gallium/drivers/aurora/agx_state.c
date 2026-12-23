@@ -22324,7 +22324,9 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
           * to 32x32 hardware REGION_CLIP tiles (which also covers all four
           * 16x16 utiles per tile) and the batch does not process empty tiles.
           * Subsequent draws escaping sub_box or later clears restore
-          * batch->load via batch->elided_load_mask.
+          * batch->load via batch->elided_load_mask. So does a depth or stencil
+          * plane that the batch uses, when it is submitted: with one, all tiles
+          * can be stored if the tiler heap runs out.
           */
          if (minx >= maxx || miny >= maxy || maxx > 16384 || maxy > 16384 ||
              (minx % 32) != 0 || (miny % 32) != 0 ||

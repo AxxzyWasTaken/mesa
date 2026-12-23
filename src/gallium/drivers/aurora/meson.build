@@ -1095,7 +1095,7 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
-  foreach chip : ['g13g', 'g17p']
+  foreach chip : ['g13g', 'g17p', 'g17s']
     test(
       'asahi-' + chip + '-reload-elision',
       prog_python,

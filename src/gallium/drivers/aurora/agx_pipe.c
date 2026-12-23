@@ -3061,13 +3061,14 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
 
    /* A colour whose load was elided isn't loaded in any tile, as only the tiles
     * in the scissor box are expected to be processed. That doesn't hold for a
-    * render with a depth or stencil plane: if the tiler heap runs out, all
+    * render that uses a depth or stencil plane: if the tiler heap runs out, all
     * tiles can be stored half way (seen on M3 Pro and M5 Pro), and those outside
-    * the box would lose their colour. Load it in that case.
+    * the box would lose their colour. Load it in that case. A plane that the
+    * batch doesn't use isn't attached (see agx_cmdbuf()).
     */
    if (batch->elided_load_mask &&
        ((batch->clear & batch->resolve) || batch->key.resolve ||
-        batch->key.zsbuf.texture)) {
+        (batch->key.zsbuf.texture && agx_batch_used_zs(batch)))) {
       batch->load |= batch->elided_load_mask;
       batch->elided_load_mask = 0;
    }
