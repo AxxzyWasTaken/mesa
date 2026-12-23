@@ -1332,8 +1332,12 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
                            DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
 
    /* Splitting a long submission lets the GPU start work from the first ioctl
-    * while the kernel validates later ioctls, so a profile may cap batch size. */
-   dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
+    * while the kernel validates later ioctls, so a profile may cap batch size.
+    * Not on the legacy command stream, where no gain was measured: the G15
+    * kernel backend groups renders for the firmware only within a submission,
+    * so short submissions leave the GPU idle between groups. */
+   if (dev->dev.params.gpu_hal_generation != DRM_ASAHI_GPU_HAL_LEGACY)
+      dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
    dev->host_qcopy_enabled = hk_queue_host_qcopy_supported(&dev->dev);
