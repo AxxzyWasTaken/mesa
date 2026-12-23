@@ -18112,6 +18112,17 @@ hk_sibling_loop_ops(nir_shader *nir)
 static bool hk_lower_fs_per_vertex_input(nir_builder *b,
                                          nir_intrinsic_instr *intr, void *data);
 
+/* Every program of a fragment shader that is not drawn with a mesh shader has
+ * to read its PerVertexKHR inputs like this: the geometry shader of the draw
+ * need not write them as varyings (hk_handle_passthrough_gs()). */
+static void
+hk_lower_fs_per_vertex_inputs(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_lower_fs_per_vertex_input,
+            nir_metadata_control_flow, NULL);
+   nir->info.inputs_read |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
+}
+
 static VkResult
 hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                nir_shader *nir, VkShaderCreateFlagsEXT shader_flags,
@@ -18145,10 +18156,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
             nir->info.inputs_read &
             (BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) |
              BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT));
-         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
-                  hk_lower_fs_per_vertex_input, nir_metadata_control_flow,
-                  NULL);
-         nir->info.inputs_read |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
+         hk_lower_fs_per_vertex_inputs(nir);
       }
       if (agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip))
          shader->info.fs.may_kill = hk_fs_may_kill(nir);
@@ -20393,6 +20401,11 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.writes_images = hk_shader_writes_images(nir);
    meta.reads_storage_images = hk_shader_reads_storage_images(nir);
    meta.may_kill = hk_fs_may_kill(nir);
+
+   /* As in hk_compile_nir_impl(): the draw prepares one source for both
+    * programs. */
+   if (agx_nir_per_vertex_inputs(nir))
+      hk_lower_fs_per_vertex_inputs(nir);
 
    if (agx_chip_uses_indexed_sampler_path(dev->dev.chip)) {
       const bool native_agx3 = agx_chip_native_agx3(dev->dev.chip);
