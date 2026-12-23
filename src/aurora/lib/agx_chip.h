@@ -1875,7 +1875,9 @@ agx_chip_has_shader_quad_control(enum agx_chip chip)
 
 /* Whether an image load misses a store made earlier in the same invocation,
  * so Honeykrisp forwards the stored value to the load. A18 Pro's loads
- * behave this way; G15 loads observe the invocation's own stores. */
+ * behave this way. G15S, G16G and G17S loads observe the invocation's own
+ * stores: dEQP-VK.image.*, with image.store_load_consistency, passes there
+ * without the forwarding (mesa#2223, mesa#2247). */
 static inline bool
 agx_chip_image_load_misses_own_store(enum agx_chip chip)
 {
