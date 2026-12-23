@@ -710,8 +710,9 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # Indirect count draws that the driver adds a geometry shader to: the kernels
-  # of the draws behind the count must not run, on each generation.
+  # Draws that the driver adds a geometry shader to, on each generation: the
+  # kernels of indirect draws behind the count must not run, and the first
+  # direct draw must count the primitives that the shader can emit.
   foreach chip : ['g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
     test(
       'hk-' + chip + '-count-added-gs',

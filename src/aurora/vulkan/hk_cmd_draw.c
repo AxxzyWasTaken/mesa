@@ -29633,9 +29633,6 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
    }
    const struct agx_draw api_draw = draw_;
    bool conditional_direct_indexed = false;
-   const uint64_t primitive_bound =
-      agx_chip_is_admitted(dev->dev.chip)
-         ? hk_draw_primitive_bound(cmd, &api_draw) : 0;
 
    /* There is no native conditional-render packet on AGX. Lower the command
     * to the API's indirect record and let an ordered compute kernel either
@@ -29795,11 +29792,16 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          return;
       hk_g17p_note_stream_draw(cmd, cs, draw_);
 
-      /* Each view's draw counts: multiview replays the draw per view. */
-      cs->g17p_primitive_bound =
-         primitive_bound > UINT64_MAX - cs->g17p_primitive_bound
-            ? UINT64_MAX
-            : cs->g17p_primitive_bound + primitive_bound;
+      /* Each view's draw counts: multiview replays the draw per view. Count
+       * after the flush, which binds the geometry shader the driver adds to
+       * some draws. */
+      if (agx_chip_is_admitted(dev->dev.chip)) {
+         const uint64_t bound = hk_draw_primitive_bound(cmd, &api_draw);
+         cs->g17p_primitive_bound =
+            bound > UINT64_MAX - cs->g17p_primitive_bound
+               ? UINT64_MAX
+               : cs->g17p_primitive_bound + bound;
+      }
 
       struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
       bool geom = cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY];

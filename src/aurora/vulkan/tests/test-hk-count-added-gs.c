@@ -10,6 +10,11 @@
  * running, so the records behind the count have to be zeroed first. A draw
  * that needs no geometry shader must stay without that extra pass.
  *
+ * A small pass also counts its primitives, for the kernel. The shader added for
+ * conservative rasterization can emit more of them than the draw has, so the
+ * first direct draw that gets it has to count like the next one. The others
+ * emit one for each of the draw, and the count has to say so.
+ *
  * On a GPU the draws also run. The vertex shader counts its runs per draw:
  * none may be behind the count, and the picture must be that of the same draws
  * without a count buffer. The no-op DRM shim runs nothing, so --shim leaves
@@ -18,6 +23,7 @@
  * Usage: hk_count_added_gs_test [--shim]
  * Exit status 0 = pass.
  */
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +57,7 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
    X(AllocateCommandBuffers) X(AllocateMemory) X(BeginCommandBuffer)           \
    X(BindBufferMemory) X(BindImageMemory) X(CmdBeginRendering)                 \
    X(CmdBindIndexBuffer) X(CmdBindPipeline) X(CmdCopyImageToBuffer)            \
+   X(CmdDraw) X(CmdDrawIndexed)                                                \
    X(CmdDrawIndexedIndirect) X(CmdDrawIndexedIndirectCount)                    \
    X(CmdDrawIndirect) X(CmdDrawIndirectCount) X(CmdEndRendering)               \
    X(CmdPipelineBarrier) X(CmdPushConstants) X(CreateBuffer)                   \
@@ -294,11 +301,9 @@ barrier(VkCommandBuffer cmd)
       &all, 0, NULL, 0, NULL);
 }
 
-/* One render pass, with a count buffer or, as what to compare it with, with the
- * first `count` draws and no count buffer. */
 static void
-render(VkCommandBuffer cmd, const struct test_case *t, VkPipeline pipeline,
-       bool with_buffer, uint32_t count)
+begin_pass(VkCommandBuffer cmd, const struct test_case *t, VkPipeline pipeline,
+           VkDeviceAddress runs)
 {
    const VkRenderingAttachmentInfo color = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -314,16 +319,24 @@ render(VkCommandBuffer cmd, const struct test_case *t, VkPipeline pipeline,
       .colorAttachmentCount = 1,
       .pColorAttachments = &color,
    };
-   const VkDeviceAddress runs =
-      buffer_address + RUNS_AT + (with_buffer ? 0 : RUNS_B);
 
    vk.CmdBeginRendering(cmd, &rendering);
-   vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   if (pipeline)
+      vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
    vk.CmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(runs),
                        &runs);
    if (t->indexed)
       vk.CmdBindIndexBuffer(cmd, buffer, INDICES_AT, VK_INDEX_TYPE_UINT32);
+}
 
+/* One render pass, with a count buffer or, as what to compare it with, with the
+ * first `count` draws and no count buffer. */
+static void
+render(VkCommandBuffer cmd, const struct test_case *t, VkPipeline pipeline,
+       bool with_buffer, uint32_t count)
+{
+   begin_pass(cmd, t, pipeline,
+              buffer_address + RUNS_AT + (with_buffer ? 0 : RUNS_B));
    if (with_buffer && t->indexed) {
       vk.CmdDrawIndexedIndirectCount(cmd, buffer, RECORDS_AT, buffer, COUNT_AT,
                                      DRAWS, RECORD_STRIDE);
@@ -409,6 +422,60 @@ check_recording(const struct test_case *t)
    if (!ok) {
       printf("  %u passes that zero the records behind the count, %u jumps\n",
              zero_passes, jumps);
+   }
+   return ok;
+}
+
+/* The most primitives that the last recorded render can have. */
+static uint64_t
+recorded_primitives(VkCommandBuffer handle)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, handle);
+   list_for_each_entry_rev(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_VDM)
+         return cs->g17p_primitive_bound;
+   }
+   CHECK(!"no render");
+   return 0;
+}
+
+/* Two equal passes with one direct draw each, never submitted. The second one
+ * binds no pipeline: a bind, even of the same pipeline, would remove the
+ * geometry shader that the driver added in the first. With at most four
+ * primitives the driver sets DRM_ASAHI_RENDER_FEW_PRIMITIVES. */
+static bool
+check_primitives(VkCommandBuffer cmd, const struct test_case *t,
+                 VkPipeline pipeline)
+{
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   uint64_t primitives[2];
+   VK(vk.BeginCommandBuffer(cmd, &begin));
+   for (unsigned i = 0; i < ARRAY_SIZE(primitives); ++i) {
+      begin_pass(cmd, t, i ? VK_NULL_HANDLE : pipeline,
+                 buffer_address + RUNS_AT);
+      if (t->indexed) {
+         vk.CmdDrawIndexed(cmd, t->restart ? RESTART_COUNT : 6, 1,
+                           t->restart ? RESTART_FIRST : 0, 0, 0);
+      } else {
+         vk.CmdDraw(cmd, 6, 1, 0, 0);
+      }
+      vk.CmdEndRendering(cmd);
+      primitives[i] = recorded_primitives(cmd);
+      barrier(cmd);
+   }
+   VK(vk.EndCommandBuffer(cmd));
+
+   const unsigned in_draw = t->topology == LINES ? 3 : 2;
+   const bool ok = primitives[0] == primitives[1] &&
+                   (t->added == CONSERVATIVE ? primitives[0] > 4
+                                             : primitives[0] == in_draw);
+   if (!ok) {
+      printf("  at most %" PRIu64 " primitives in the first pass, %" PRIu64
+             " in the second\n",
+             primitives[0], primitives[1]);
    }
    return ok;
 }
@@ -608,15 +675,18 @@ main(int argc, char **argv)
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       const struct test_case *t = &cases[i];
       VkPipeline pipeline = create_pipeline(t);
-      bool ok = true;
+      const VkCommandBufferAllocateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = pool,
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1,
+      };
+      VkCommandBuffer cmd;
+      VK(vk.AllocateCommandBuffers(dev, &info, &cmd));
+      fill_buffer(t, 0);
+      bool ok = check_primitives(cmd, t, pipeline);
+      vk.FreeCommandBuffers(dev, pool, 1, &cmd);
       for (unsigned j = 0; j < ARRAY_SIZE(counts); ++j) {
-         const VkCommandBufferAllocateInfo info = {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            .commandPool = pool,
-            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            .commandBufferCount = 1,
-         };
-         VkCommandBuffer cmd;
          VK(vk.AllocateCommandBuffers(dev, &info, &cmd));
          fill_buffer(t, counts[j]);
          zero_passes = jumps = 0;

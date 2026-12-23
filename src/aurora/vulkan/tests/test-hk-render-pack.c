@@ -4636,6 +4636,7 @@ test_gs_draw_primitive_bound(void)
    gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
       .mode = MESA_PRIM_TRIANGLE_STRIP,
       .max_indices = 4,
+      .shape = POLY_GS_SHAPE_STATIC_PER_PRIM,
    };
    struct agx_draw small_fog = {.b = agx_3d(3, 64, 1)};
    T("small bounded GS layered quad draw returns exact 128-tri bound",
@@ -4660,6 +4661,7 @@ test_gs_draw_primitive_bound(void)
    gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
       .mode = MESA_PRIM_TRIANGLE_STRIP,
       .max_indices = 6,
+      .shape = POLY_GS_SHAPE_STATIC_PER_PRIM,
    };
    struct agx_draw large_gs = {.b = agx_3d(30000, 1, 1)};
    T("large bounded GS draw returns exact 40000-tri bound (> 12288)",
@@ -4702,10 +4704,35 @@ test_gs_draw_primitive_bound(void)
    gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
       .mode = MESA_PRIM_LINE_STRIP,
       .max_indices = 5,
+      .shape = POLY_GS_SHAPE_STATIC_PER_PRIM,
    };
    struct agx_draw adj_gs = {.b = agx_3d(18, 2, 1)};
    T("adjacency GS with line-strip output returns 3*2*4 = 24",
      hk_draw_primitive_bound(&cmd, &adj_gs) == 24);
+
+   /* 7. A dynamic topology also counts the restart index behind the last strip,
+    * which makes no primitive. From 64 indices on the larger bound stays. */
+   static const struct {
+      enum mesa_prim mode;
+      unsigned max_indices, primitives;
+   } dynamic[] = {
+      {MESA_PRIM_POINTS, 1, 1},          {MESA_PRIM_LINE_STRIP, 0, 0},
+      {MESA_PRIM_LINE_STRIP, 1, 0},      {MESA_PRIM_LINE_STRIP, 3, 1},
+      {MESA_PRIM_LINE_STRIP, 63, 61},    {MESA_PRIM_LINE_STRIP, 64, 63},
+      {MESA_PRIM_TRIANGLE_STRIP, 0, 0},  {MESA_PRIM_TRIANGLE_STRIP, 2, 0},
+      {MESA_PRIM_TRIANGLE_STRIP, 4, 1},  {MESA_PRIM_TRIANGLE_STRIP, 63, 60},
+      {MESA_PRIM_TRIANGLE_STRIP, 64, 62},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(dynamic); ++i) {
+      gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+         .mode = dynamic[i].mode,
+         .max_indices = dynamic[i].max_indices,
+         .shape = POLY_GS_SHAPE_DYNAMIC_INDEXED,
+      };
+      T("dynamic GS topology does not count the last restart index",
+        hk_draw_primitive_bound(&cmd, &adj_gs) ==
+           3 * 2 * dynamic[i].primitives);
+   }
 
    free(tes);
    free(gs);

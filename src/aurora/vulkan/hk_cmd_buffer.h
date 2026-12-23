@@ -6825,7 +6825,10 @@ hk_uses_blend_constant(const struct vk_color_blend_state *cb)
 
 /* Upper bound on rasterized output primitives emitted per input primitive by a
  * geometry shader, or UINT64_MAX if unbounded (multistream or unknown mode).
- * poly_nir_lower_gs() already folds gs.invocations into gsi->max_indices. */
+ * poly_nir_lower_gs() already folds gs.invocations into gsi->max_indices.
+ *
+ * A dynamic topology also counts the restart index behind the last strip,
+ * which makes no primitive. Long lists keep the larger bound. */
 static inline uint64_t
 hk_gs_max_output_primitives(const struct poly_gs_info *gsi)
 {
@@ -6833,17 +6836,21 @@ hk_gs_max_output_primitives(const struct poly_gs_info *gsi)
       return UINT64_MAX;
 
    const uint64_t idx = gsi->max_indices;
+   const uint64_t last_restart = gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED &&
+                                 idx < ARRAY_SIZE(gsi->topology);
+   /* One long strip makes the most primitives. */
+   const uint64_t strip = idx - MIN2(idx, last_restart);
    switch (gsi->mode) {
    case MESA_PRIM_POINTS:
       return idx;
    case MESA_PRIM_LINES:
       return idx / 2;
    case MESA_PRIM_LINE_STRIP:
-      return idx >= 1 ? idx - 1 : 0;
+      return strip >= 1 ? strip - 1 : 0;
    case MESA_PRIM_TRIANGLES:
       return idx / 3;
    case MESA_PRIM_TRIANGLE_STRIP:
-      return idx >= 2 ? idx - 2 : 0;
+      return strip >= 2 ? strip - 2 : 0;
    default:
       return UINT64_MAX;
    }
