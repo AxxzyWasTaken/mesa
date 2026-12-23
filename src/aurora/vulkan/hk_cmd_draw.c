@@ -9694,6 +9694,15 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    }
    hk_fs2cs_end_deferred_cdm(cmd);
 
+   /* An earlier stream ended mid-pass with partial MSAA stores (e.g. an in-pass
+    * barrier or query) and no draw ran before EndRendering. Only the
+    * end-of-tile program of the pass's last stream resolves, so open a final
+    * continuation stream that loads and resolves those stored samples. */
+   if (!cmd->current_cs.gfx && !(render->flags & VK_RENDERING_SUSPENDING_BIT) &&
+       (render->agx2_resolve_mask || render->g17p_direct_color_resolve) &&
+       render->zls_first_cs && !vk_command_buffer_has_error(&cmd->vk))
+      hk_cmd_buffer_get_cs(cmd, false /* compute */);
+
    /* The last control stream of the render pass is special since it gets its
     * stores dropped. Swap it in.
     */
@@ -9747,15 +9756,6 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    cmd->state.render_suspended = suspending_pass;
    const VkImageAspectFlags zls_elided =
       render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
-
-   if (!cs && !suspending_pass && render->agx2_resolve_mask &&
-       render->zls_first_cs && !vk_command_buffer_has_error(&cmd->vk)) {
-      /* An earlier stream ended mid-pass with partial MSAA stores (e.g. an
-       * in-pass barrier or query) and no draw ran before EndRendering. Open a
-       * final continuation stream so the AGX2 direct-resolve EOT still loads
-       * and resolves those stored MSAA samples. */
-      cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
-   }
 
    if (cs) {
       if (!suspending_pass) {
