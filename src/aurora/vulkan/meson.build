@@ -3267,7 +3267,8 @@ if with_tests
     dependencies : [hk_deps, dep_thread], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
-      '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=os_time_get_nano']),
+      '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=__vk_log_impl',
+      '-Wl,--wrap=_vk_device_set_lost', '-Wl,--wrap=os_time_get_nano']),
     timeout : 30, suite : ['asahi'])
   test('hk_code_heap', executable('hk_code_heap_test',
     files('tests/test-hk-code-heap.c'),
@@ -3851,6 +3852,38 @@ if with_tests
     files('tests/test-hk-tess-winding.c'), hk_test_tessellator,
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil, idep_libpoly, dep_m],
+    link_args : [hk_test_ld_args]),
+    timeout : 60, suite : ['asahi'])
+endif
+
+if with_tests
+  # What libagx does with a draw the geometry heap has no room for, as NIR.
+  hk_test_heap_overflow_spv = custom_target(
+    input : 'tests/hk_test_heap_overflow.cl',
+    output : 'hk_test_heap_overflow.spv',
+    command : [
+      prog_mesa_clc, '-o', '@OUTPUT@', '--depfile', '@DEPFILE@', '@INPUT@', '--',
+      '-I' + join_paths(meson.project_source_root(), 'include'),
+      '-I' + join_paths(meson.project_source_root(), 'src/compiler/libcl'),
+      '-I' + join_paths(meson.project_source_root(), 'src'),
+      '-I' + join_paths(meson.project_source_root(), 'src/aurora'),
+      '-I' + join_paths(meson.project_source_root(), 'src/aurora/libagx'),
+      '-I' + join_paths(meson.current_build_dir(), '../genxml'),
+      cl_args,
+      '-DNDEBUG',
+    ],
+    depends : [agx_pack],
+    depfile : 'hk_test_heap_overflow.h.d',
+  )
+  hk_test_heap_overflow = custom_target(
+    input : hk_test_heap_overflow_spv,
+    output : ['hk_test_heap_overflow.cpp', 'hk_test_heap_overflow.h'],
+    command : [prog_vtn_bindgen2, '@INPUT@', '@OUTPUT0@', '@OUTPUT1@'],
+  )
+  test('hk_heap_overflow_draws', executable('hk_heap_overflow_draws_test',
+    files('tests/test-hk-heap-overflow-draws.c'), hk_test_heap_overflow,
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil, dep_m],
     link_args : [hk_test_ld_args]),
     timeout : 60, suite : ['asahi'])
 endif

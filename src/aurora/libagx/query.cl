@@ -191,16 +191,23 @@ libagx_apply_imm_write(constant struct libagx_imm_write *entry)
    global uint32_t *address = entry->address;
    if (entry->kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
       global struct poly_heap *heap = (global struct poly_heap *)address;
-      if (heap->bottom > heap->size / POLY_HEAP_UNIT_B) {
-         /* Report the size of the slot that overflowed, in MiB (at least 1),
-          * so the driver can grow the slots past it
-          * (hk_device_grow_geometry_heap()). */
+      uint report = 0;
+      if (heap->bottom > heap->size / POLY_HEAP_UNIT_B ||
+          (heap->refused & POLY_HEAP_REFUSED_ROOM)) {
+         /* Report the size of the slot that overflowed, in MiB, so the driver
+          * can grow the slots past it (hk_device_grow_geometry_heap()). */
+         report = max(heap->size >> 20, LIBAGX_HEAP_REPORT_SIZE + 1u);
+      } else if (heap->refused) {
+         report = LIBAGX_HEAP_REPORT_SIZE;
+      }
+      if (report) {
          volatile global atomic_uint *status =
             (volatile global atomic_uint *)((global uchar *)address + entry->value);
-         atomic_fetch_max(status, max(heap->size >> 20, 1u));
+         atomic_fetch_max(status, report);
       }
       heap->bottom = 0;
       heap->large_demand = 0;
+      heap->refused = 0;
    } else {
       *address = entry->value;
    }

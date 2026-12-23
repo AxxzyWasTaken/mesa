@@ -290,23 +290,11 @@ libagx_prefix_sum_geom(constant struct poly_geometry_params *p)
                    p->count_buffer_stride / 4, cl_group_id.x, 1024);
 }
 
-KERNEL(1024)
-libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
-                       global uint *c_invs, global uint *prims_generated,
-                       uint increment_stats__2)
+/* Allocate the index buffer for the `total` indices of a tessellated draw and
+ * write the draw. Returns the number of indices drawn: 0 without room. */
+static uint
+tess_write_draw(global struct poly_tess_params *p, uint64_t total)
 {
-   local uint scratch[32];
-   /* Each workgroup sums at most 1024 patches of bounded tessellation
-    * output. Across groups the index count can exceed 32 bits. */
-   uint64_t total = poly_prefix_sum(scratch, p->counts, p->nr_patches,
-                                    1 /* words */, 0 /* word */, 1024);
-
-   /* After prefix summing, we know the total # of indices, so allocate the
-    * index buffer now. Elect a thread for the allocation.
-    */
-   if (cl_local_id.x != 0)
-      return;
-
    /* Allocate 4-byte indices */
    uint32_t elsize_B = sizeof(uint32_t);
    uint64_t size_B = total * elsize_B;
@@ -327,8 +315,30 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
    desc[3] = 0;                  /* index_bias */
    desc[4] = 0;                  /* start_instance */
 
-   if (!allocated)
+   if (!allocated && !p->no_abort_on_overflow)
       abort();
+
+   return total;
+}
+
+KERNEL(1024)
+libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
+                       global uint *c_invs, global uint *prims_generated,
+                       uint increment_stats__2)
+{
+   local uint scratch[32];
+   /* Each workgroup sums at most 1024 patches of bounded tessellation
+    * output. Across groups the index count can exceed 32 bits. */
+   uint64_t total = poly_prefix_sum(scratch, p->counts, p->nr_patches,
+                                    1 /* words */, 0 /* word */, 1024);
+
+   /* After prefix summing, we know the total # of indices, so allocate the
+    * index buffer now. Elect a thread for the allocation.
+    */
+   if (cl_local_id.x != 0)
+      return;
+
+   total = tess_write_draw(p, total);
 
    /* If necessary, increment clipper statistics too. This is only used when
     * there's no geometry shader following us. See poly_nir_lower_gs.c for more

@@ -2929,8 +2929,6 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
       flags |= HK_CMD_SUBMIT_HAS_ALIAS_SITES;
    if (cmd->sparse_sites.size != 0)
       flags |= HK_CMD_SUBMIT_HAS_SPARSE_SITES;
-   if (cmd->heap_leased != 0)
-      flags |= HK_CMD_SUBMIT_HAS_HEAP_LEASED;
    if (cmd->zclear.has_passes)
       flags |= HK_CMD_SUBMIT_HAS_ZCLEAR;
    if ((flags & HK_CMD_SUBMIT_HAS_VDM) &&

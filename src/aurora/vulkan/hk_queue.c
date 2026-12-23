@@ -17477,10 +17477,6 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       ((effective_submit_flags & HK_CMD_SUBMIT_FLAGS_VALID)
           ? ((effective_submit_flags & HK_CMD_SUBMIT_HAS_COMPUTE) != 0)
           : hk_submit_has_compute(effective_submit));
-   if (unlikely(effective_submit != submit ||
-                (effective_submit_flags & HK_CMD_SUBMIT_HAS_HEAP_LEASED)))
-      hk_submit_count_heap_slots(dev, effective_submit->command_buffers,
-                                 effective_submit->command_buffer_count);
 
    const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;

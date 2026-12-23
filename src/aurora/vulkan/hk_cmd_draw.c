@@ -110,6 +110,7 @@
 #include "vk_enum_to_str.h"
 #include "vk_format.h"
 #include "vk_graphics_state.h"
+#include "vk_log.h"
 #include "vk_pipeline.h"
 #include "vk_render_pass.h"
 #include "vk_shader.h"
@@ -10704,108 +10705,107 @@ hk_geometry_heap_max_size_B(uint64_t heap_B)
    return CLAMP(max_B, HK_GEOMETRY_HEAP_SIZE_B, HK_GEOMETRY_HEAP_MAX_SIZE_B);
 }
 
+static_assert(AGX_ROBUST_INDEX_MAX_COPY_B <= HK_GEOMETRY_HEAP_SIZE_B,
+              "every heap slot must hold the largest index copy");
+
+/* To stderr, and to the debug messengers of the application: in release builds
+ * vk_logw() reaches only those. */
+#define hk_heap_logw(dev, ...)                                                 \
+   do {                                                                        \
+      mesa_logw(__VA_ARGS__);                                                  \
+      vk_logw(VK_LOG_OBJS(&(dev)->vk.base), __VA_ARGS__);                      \
+   } while (0)
+
 /*
- * Handle the overflow reports of the slots (one word per slot, raised by
- * LIBAGX_IMM_WRITE_HEAP_RESET to the slot's size in MiB). The pass dropped
- * its draws: every allocator that fails zeroes the draw it would have fed.
+ * Handle the reports of the slots (one word per slot, raised by
+ * LIBAGX_IMM_WRITE_HEAP_RESET, usually to the slot's size in MiB). The pass left
+ * out the draws that got no memory: every allocator that fails zeroes the draw
+ * it would have fed, or cuts it to what needs less memory. The device is never
+ * lost for it, so say what is missing.
  *
  * If the device leases slots (one backing graphics queue), the slot size
- * doubles past a slot of the current size that overflowed. Recordings made
- * afterwards fit, as idle smaller slots are replaced when next leased
- * (hk_cmd_lease_heap_slot()). A command buffer recorded before the growth
- * keeps its smaller slot until it is reset, as its commands hold the slot's
- * address and size. Its pending submissions may overflow it again, which is
- * allowed; but if a recording leasing that slot is submitted once more after
- * the report (hk_submit_count_heap_slots() counts only such resubmissions)
- * and the slot overflows again, a command buffer is being reused without
- * re-recording and would drop its draws on every submission: the device is
- * lost instead.
+ * doubles past a slot of the current size that overflowed, up to
+ * heap_slot_max_B. Recordings made afterwards fit, as idle smaller slots are
+ * replaced when next leased (hk_cmd_lease_heap_slot()). A command buffer
+ * recorded before the growth keeps its smaller slot until it is reset, as its
+ * commands hold the slot's address and size, and may overflow it again.
  *
- * Returns false, after saying why on stderr, when the device is to be lost:
- * at heap_slot_max_B, on the reuse above, and on a round-robin ring, whose
- * slots any queue may still use.
+ * The slots of a round-robin ring keep their size: any queue may still use
+ * them.
  */
-bool
+void
 hk_device_grow_geometry_heap(struct hk_device *dev)
 {
    assert(!dev->rodata.heap_bo ||
           (dev->rodata.heap_bo->flags & AGX_BO_WRITEBACK));
    uint32_t *status = dev->rodata.heap_overflow;
-   const bool can_grow = dev->heap_slot_reuse_enabled;
-   bool ok = true;
+
+   /* What to say after unlocking: a debug messenger may wait for a thread that
+    * waits for heap_lock. In MiB, 0 for nothing. */
+   uint32_t grown_from = 0, stale = 0, dropped = 0;
+   bool copy = false;
 
    simple_mtx_lock(&dev->heap_lock);
-   for (unsigned s = 0; s < HK_HEAP_SLOTS && ok; ++s) {
-      const uint32_t overflow_MiB = p_atomic_read(&status[s]);
-      if (!overflow_MiB)
+   const uint32_t max_B = dev->heap_slot_reuse_enabled ? dev->heap_slot_max_B
+                                                       : dev->heap_slot_size_B;
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
+      const uint32_t report = p_atomic_read(&status[s]);
+      if (!report)
          continue;
 
-      const uint64_t overflow_B = (uint64_t)overflow_MiB << 20;
-      const uint32_t old_B = dev->heap_slot_size_B;
-      if (!can_grow || old_B >= dev->heap_slot_max_B) {
-         if (overflow_B >= old_B) {
-            mesa_loge("geometry heap overflow: a geometry, tessellation or "
-                      "index pass needed more than its %u MiB heap slot; "
-                      "device lost",
-                      overflow_MiB);
-            ok = false;
-            break;
+      const uint64_t slot_B = (uint64_t)report << 20;
+      if (report == LIBAGX_HEAP_REPORT_SIZE) {
+         if (!dev->heap_copy_logged) {
+            dev->heap_copy_logged = true;
+            copy = true;
          }
-      } else if (overflow_B >= old_B) {
-         dev->heap_slot_size_B = MIN2(overflow_B * 2, dev->heap_slot_max_B);
-         mesa_logw("geometry heap: a geometry, tessellation or index pass "
-                   "needed more than its %u MiB slot and dropped its draws; "
-                   "slots grow to %u MiB",
-                   overflow_MiB, dev->heap_slot_size_B >> 20);
-      }
-
-      /* The slot is now smaller than new slots. A report of a different size
-       * is about a BO the slot no longer has: it was replaced while idle, so
-       * its recordings are gone. */
-      if (dev->heap_leases[s] &&
-          (uint64_t)dev->heap_slot_bytes[s] == overflow_B) {
-         const uint32_t submits = p_atomic_read(&dev->heap_slot_submits[s]);
-         if (dev->heap_slot_stale_submits[s] &&
-             dev->heap_slot_stale_submits[s] != submits + 1) {
-            mesa_loge("geometry heap overflow: a command buffer recorded "
-                      "against a %u MiB geometry heap slot, before the slots "
-                      "grew to %u MiB, was submitted again and overflowed it "
-                      "again; device lost (re-record it)",
-                      overflow_MiB, dev->heap_slot_size_B >> 20);
-            ok = false;
-            break;
+      } else if (slot_B < dev->heap_slot_size_B) {
+         /* Older than the last growth. If it is not leased at that size any
+          * more, the recording is gone. */
+         if (dev->heap_leases[s] && dev->heap_slot_bytes[s] == slot_B &&
+             !dev->heap_stale_logged) {
+            dev->heap_stale_logged = true;
+            stale = report;
          }
-         dev->heap_slot_stale_submits[s] = submits + 1;
+      } else if (dev->heap_slot_size_B < max_B) {
+         dev->heap_slot_size_B = MIN2(slot_B * 2, max_B);
+         grown_from = report;
+      } else if (!dev->heap_drop_logged) {
+         dev->heap_drop_logged = true;
+         dropped = report;
       }
 
       /* Clear only what was read: a later report raised the word again and is
        * handled on the next check. */
-      p_atomic_cmpxchg(&status[s], overflow_MiB, 0);
+      p_atomic_cmpxchg(&status[s], report, 0);
    }
+   const uint32_t size = dev->heap_slot_size_B >> 20;
    simple_mtx_unlock(&dev->heap_lock);
-   return ok;
-}
 
-/* Count, per slot, the submissions of recordings that were already
- * submitted before (reuse without re-recording), for
- * hk_device_grow_geometry_heap(). A first submission is not counted, so fresh
- * recordings sharing a slot are never taken for reuse. Called before the
- * command buffers are with the kernel, while they cannot be reset. */
-void
-hk_submit_count_heap_slots(struct hk_device *dev,
-                           struct vk_command_buffer *const *cmds,
-                           uint32_t count)
-{
-   if (!dev->heap_slot_reuse_enabled)
-      return;
-
-   for (uint32_t i = 0; i < count; ++i) {
-      struct hk_cmd_buffer *cmd = (struct hk_cmd_buffer *)cmds[i];
-      if (!cmd->heap_leased || !p_atomic_xchg(&cmd->heap_submitted, 1))
-         continue;
-      u_foreach_bit(s, cmd->heap_leased)
-         p_atomic_inc(&dev->heap_slot_submits[s]);
-   }
+   if (grown_from)
+      hk_heap_logw(dev,
+                   "geometry heap: a geometry, tessellation or index pass "
+                   "needed more than its %u MiB slot, so some of its draws are "
+                   "missing; command buffers recorded from now on get %u MiB",
+                   grown_from, size);
+   if (stale)
+      hk_heap_logw(dev,
+                   "geometry heap: a command buffer from before the slots grew "
+                   "to %u MiB needed more than its %u MiB slot, so some of its "
+                   "draws are missing each time it is submitted, until it is "
+                   "recorded again (reported once)",
+                   size, stale);
+   if (dropped)
+      hk_heap_logw(dev,
+                   "geometry heap: a geometry, tessellation or index pass "
+                   "needed more than its %u MiB slot, the largest on this "
+                   "device, so some of its draws are missing (reported once)",
+                   dropped);
+   if (copy)
+      hk_heap_logw(dev,
+                   "geometry heap: a draw reads past the end of its index buffer "
+                   "and needs too large a copy of it, so some of its indices are "
+                   "not drawn (reported once)");
 }
 
 /* Replace an idle slot smaller than heap_slot_size_B. No command buffer holds
@@ -11024,14 +11024,12 @@ hk_cmd_release_heap_slots(struct hk_cmd_buffer *cmd)
    u_foreach_bit(s, cmd->heap_leased) {
       assert(dev->heap_leases[s] > 0);
       if (--dev->heap_leases[s] == 0) {
-         dev->heap_slot_stale_submits[s] = 0;
          dev->heap_idle_ns[s] = now_ns;
          if (s > 0)
             p_atomic_inc(&dev->heap_idle_extra);
       }
    }
    cmd->heap_leased = 0;
-   cmd->heap_submitted = 0;
    hk_device_trim_heap_slots_locked(dev, now_ns);
    simple_mtx_unlock(&dev->heap_lock);
 }
@@ -27092,9 +27090,7 @@ hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
    hk_zclear_internal_begin(cmd);
    libagx_draw_robust_index_batch(cmd, agx_1d(32 * batch->count),
                                   AGX_BARRIER_ALL | AGX_PREGFX, batch->jobs.gpu,
-                                  hk_heap(cmd),
-                                  dev->dev.printf_buffer_address,
-                                  draw->index_buffer,
+                                  hk_heap(cmd), draw->index_buffer,
                                   draw->index_buffer_range_B, draw->restart,
                                   batch->restart_index,
                                   hk_libagx_record_chip(dev),
@@ -27159,8 +27155,8 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_zclear_internal_begin(cmd);
    libagx_draw_robust_index_jobs(
       cmd, agx_1d(32 * count), barrier, jobs,
-      cs->robust_index_pending.heap, dev->dev.printf_buffer_address,
-      cs->robust_index_pending.restart, cs->robust_index_pending.restart_index,
+      cs->robust_index_pending.heap, cs->robust_index_pending.restart,
+      cs->robust_index_pending.restart_index,
       hk_libagx_record_chip(dev), cs->robust_index_pending.topology,
       cs->robust_index_pending.index_size);
    hk_zclear_internal_end(cmd);
@@ -27448,8 +27444,8 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_zclear_internal_begin(cmd);
       libagx_draw_robust_index(
          cmd, agx_1d(32), AGX_BARRIER_ALL | AGX_PREGFX, target, hk_heap(cmd),
-         dev->dev.printf_buffer_address, draw.b.ptr, draw.index_buffer,
-         draw.index_buffer_range_B, draw.restart, restart_index,
+         draw.b.ptr, draw.index_buffer, draw.index_buffer_range_B, draw.restart,
+         restart_index,
          hk_libagx_record_chip(dev), topology, draw_state_offset,
          tail_emitted, empty_draw_jump, draw.index_size);
       hk_zclear_internal_end(cmd);
