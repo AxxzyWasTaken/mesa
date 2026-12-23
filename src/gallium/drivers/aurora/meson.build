@@ -953,6 +953,24 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  # Only the M5 build of libagx has the AX12 and AX03 decode programs.
+  foreach chip : ['g13g', 'g17p', 'g17s']
+    test(
+      'asahi-' + chip + '-gallium-video-interchange-export',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        asahi_g17p_blit_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'AGX_TEST_VIDEO_INTERCHANGE_EXPORT=1',
+      ] + (chip == 'g17s' ? ['AGX_TEST_VIDEO_INTERCHANGE_IMPORTS=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
   foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g18g']
     test(
       'asahi-' + chip + '-gallium-filtered-mipmap',
