@@ -61,8 +61,10 @@ static const struct test {
    /* RGBA32F: at 4x some chips clear it with a draw if the pass stores it. */
    bool wide;
    /* Follows a pass that only has the depth image. From G15 on the driver
-    * merges the two: the clear of the color goes into the first one's stream. */
+    * merges the two: the clear of the color goes into its stream. */
    bool follows;
+   /* A buffer marker in the pass, and a first stream without draws. */
+   bool marker;
 } tests[] = {
    {"depth not stored", C | Z, Z, C},
    {"stencil not stored", C | S, S, C},
@@ -87,6 +89,8 @@ static const struct test {
    {"wide color stored, depth loaded", C | Z, C, C | Z, .wide = true},
    {"color not stored, second pass", C | Z, C, Z, .follows = true},
    {"color stored, second pass", C | Z, C, C | Z, .follows = true},
+   {"depth not stored, marker", C | Z, Z, C, .marker = true},
+   {"nothing stored, marker", C | ZS, C | ZS, 0, .marker = true},
 };
 
 struct target {
@@ -139,6 +143,42 @@ destroy_target(struct target *t)
    PROC(DestroyImageView)(device, t->view, NULL);
    PROC(DestroyImage)(device, t->image, NULL);
    PROC(FreeMemory)(device, t->memory, NULL);
+}
+
+static VkBuffer marker_buffer;
+static VkDeviceMemory marker_memory;
+
+static void
+create_marker_buffer(void)
+{
+   const VkBufferCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 4,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+   };
+   CHECK(PROC(CreateBuffer)(device, &info, NULL, &marker_buffer) == VK_SUCCESS);
+   VkMemoryRequirements req;
+   PROC(GetBufferMemoryRequirements)(device, marker_buffer, &req);
+   const VkMemoryAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size,
+      .memoryTypeIndex = ffs(req.memoryTypeBits) - 1,
+   };
+   CHECK(PROC(AllocateMemory)(device, &alloc, NULL, &marker_memory) ==
+         VK_SUCCESS);
+   CHECK(PROC(BindBufferMemory)(device, marker_buffer, marker_memory, 0) ==
+         VK_SUCCESS);
+}
+
+/* Whether a stream is still part of the command buffer. */
+static bool
+recorded(struct hk_cmd_buffer *cmd, const struct hk_cs *stream)
+{
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs == stream)
+         return true;
+   }
+   return false;
 }
 
 static VkRenderingAttachmentInfo
@@ -222,9 +262,20 @@ check_pass(VkCommandPool pool, const struct test *t,
    const bool merged = first == before;
    CHECK(merged || !t->follows || samples > 1 || !agx_chip_agx3_path(chip));
    const bool in_one_piece = first->cr.process_empty_tiles;
-   CHECK(draw(cmd, t) == first);
+   if (t->marker) {
+      PROC(CmdWriteBufferMarker2AMD)(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                                     marker_buffer, 0, 1);
+      CHECK(cmd->sync.in_pass_marker_cs && cmd->current_cs.gfx == first);
+   }
+   if (!t->marker || streams == 1)
+      CHECK(draw(cmd, t) == first);
+   bool dropped = false;
    for (unsigned i = 1; i < streams; ++i) {
       hk_cmd_buffer_end_graphics(cmd);
+      if (!recorded(cmd, first)) {
+         dropped = true;
+         break;
+      }
       last = draw(cmd, t);
       CHECK(last != first);
    }
@@ -233,7 +284,7 @@ check_pass(VkCommandPool pool, const struct test *t,
 
    /* Why it matters: the first stream stores what draws use, and the next one
     * loads it, whatever the pass asks for. */
-   if (last != first) {
+   if (last != first && !dropped) {
       const VkImageAspectFlags used = t->attached & ~t->untouched;
       agx_unpack(NULL, &first->cr.zls_control, ZLS_CONTROL, stored);
       agx_unpack(NULL, &last->cr.zls_control, ZLS_CONTROL, loaded);
@@ -253,6 +304,7 @@ check_pass(VkCommandPool pool, const struct test *t,
    const bool empty = first->cr.process_empty_tiles;
    /* AGX2 also asks for them where a draw clears what the pass stores. */
    const bool ok =
+      !dropped &&
       in_one_piece ==
          (stores_clear || (t->part && (t->cleared & t->stored) &&
                            !agx_chip_agx3_path(chip))) &&
@@ -260,7 +312,8 @@ check_pass(VkCommandPool pool, const struct test *t,
       (last == first || !last->cr.process_empty_tiles);
    printf("%s %ux %-36s %u streams%s, first one: empty tiles %s%s\n",
           agx_chip_name(chip), samples, t->name, streams,
-          merged ? ", merged" : "", empty ? "processed" : "skipped",
+          merged ? ", merged" : "",
+          dropped ? "lost" : empty ? "processed" : "skipped",
           ok ? "" : "   WRONG");
    failures += !ok;
 
@@ -304,9 +357,12 @@ main(void)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
       .dynamicRendering = VK_TRUE,
    };
+   const char *const extension = VK_AMD_BUFFER_MARKER_EXTENSION_NAME;
    const VkDeviceCreateInfo device_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &f13,
+      .enabledExtensionCount = 1,
+      .ppEnabledExtensionNames = &extension,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue,
    };
@@ -321,6 +377,8 @@ main(void)
    CHECK(PROC(CreateCommandPool)(device, &pool_info, NULL, &pool) ==
          VK_SUCCESS);
 
+   create_marker_buffer();
+
    for (unsigned samples = 1; samples <= 4; samples *= 4) {
       for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
          context = tests[i].name;
@@ -330,6 +388,8 @@ main(void)
    }
 
    context = "teardown";
+   PROC(DestroyBuffer)(device, marker_buffer, NULL);
+   PROC(FreeMemory)(device, marker_memory, NULL);
    PROC(DestroyCommandPool)(device, pool, NULL);
    IPROC(DestroyDevice)(device, NULL);
    IPROC(DestroyInstance)(instance, NULL);
