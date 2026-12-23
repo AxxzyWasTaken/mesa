@@ -571,6 +571,15 @@ emit_callee(nir_builder *b, mesa_shader_stage stage, unsigned which)
       return;
    }
    if (stage == MESA_SHADER_MISS) {
+      if (test.depth) {
+         /* Never runs: only a pipeline whose shaders can recurse is deep. */
+         nir_push_if(b, nir_flt_imm(b, nir_load_ray_t_min(b), 0.0));
+         emit_trace(b,
+                    nir_local_variable_create(b->impl, payload_type(false),
+                                              "again"),
+                    false, x, y, 1, 0, TRIANGLES, 0, nir_imm_float(b, 0.0f));
+         nir_pop_if(b, NULL);
+      }
       x = nir_iadd(b, nir_ixor(b, x, nir_imm_int(b, which ? 0x5555 : 0x1234)), y);
       if (wide)
          extra = nir_iadd(b, nir_imul_imm(b, extra, 3), nir_u2u64(b, x));

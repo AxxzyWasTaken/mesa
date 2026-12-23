@@ -4075,6 +4075,55 @@ hk_rt_stage_calls_out(nir_shader *nir, bool raygen)
    return false;
 }
 
+/*
+ * How many traces can be active at once, at most the declared maximum.
+ * Applications declare what the device supports, or what another pipeline of
+ * theirs needs.  But without a trace in a hit or miss shader there is no
+ * recursion, and a ray from a closest-hit shader that skips closest-hit shaders
+ * can only run a miss shader.  Callable shaders cannot trace.
+ */
+static uint32_t
+hk_rt_reachable_depth(const struct hk_ray_tracing_pipeline *pipeline,
+                      uint32_t declared)
+{
+   uint32_t depth = 1;
+
+   for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
+      nir_shader *stage = pipeline->stages[i]->nir;
+      const bool miss = stage->info.stage == MESA_SHADER_MISS;
+      if (!miss && stage->info.stage != MESA_SHADER_CLOSEST_HIT)
+         continue;
+
+      nir_foreach_block(block, nir_shader_get_entrypoint(stage)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_trace_ray: {
+               const struct hk_m5_rt_flag_bits bits =
+                  hk_m5_rt_analyze_flags(nir_get_scalar(intr->src[1].ssa, 0));
+               if (miss || !(bits.ones & SpvRayFlagsSkipClosestHitShaderKHRMask))
+                  return declared;
+               depth = 2;
+               break;
+            }
+            case nir_intrinsic_hit_object_trace_ray:
+               if (miss)
+                  return declared;
+               depth = 2;
+               break;
+            case nir_intrinsic_hit_object_execute_shader:
+               return declared;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return MIN2(depth, declared);
+}
+
 /* Collect what all trace sites agree on, and how many NIR instructions their
  * inlined callees would take.  False if a payload has no fixed place. */
 static bool
@@ -5801,7 +5850,8 @@ hk_compile_rt_kernel_as(
                                       MESA_SHADER_CLOSEST_HIT),
       .has_miss = hk_rt_pipeline_runs(pipeline, HK_RT_GROUP_RECURSIVE,
                                       MESA_SHADER_MISS),
-      .max_depth = create_info->maxPipelineRayRecursionDepth,
+      .max_depth = hk_rt_reachable_depth(
+         pipeline, create_info->maxPipelineRayRecursionDepth),
    };
    hk_ray_tracing_state_init(b->shader, &compiler);
    compiler.functions = rzalloc_array(b->shader, struct hash_table *,
@@ -5856,8 +5906,7 @@ hk_compile_rt_kernel_as(
    }
 
    if (agx_chip_is_agx3d(dev->dev.chip) &&
-       hk_rt_estimate_stack_size(&compiler, pipeline,
-                                 create_info->maxPipelineRayRecursionDepth) >
+       hk_rt_estimate_stack_size(&compiler, pipeline, compiler.max_depth) >
           HK_G18G_RT_TPS_STACK_LIMIT) {
       compiler.global_stack = true;
       compiler.state.launch_id_var = nir_variable_create(
@@ -6137,8 +6186,8 @@ hk_compile_rt_kernel_as(
     * Each kernel reserves exactly what its own raygen needs; the pipeline
     * reports the maximum over its kernels. */
    const uint32_t stack_depth = compiler.has_hit_object_frame
-      ? MAX2(create_info->maxPipelineRayRecursionDepth, 1u)
-      : create_info->maxPipelineRayRecursionDepth;
+      ? MAX2(compiler.max_depth, 1u)
+      : compiler.max_depth;
    const uint32_t stack_size =
       compiler.continuation ? compiler.cont_stack_size :
       compiler.shared_site ? compiler.shared_stack_size :
