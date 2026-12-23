@@ -4052,7 +4052,9 @@ agx_g18_all_sample_targets(nir_src target, unsigned samples)
 
 /* Native1121 psdiscard updates one sample per loop iteration. Admit the
  * unrolled equivalent only: a top-level update whose 16-bit TARGET is masked
- * to exactly one of the framebuffer's samples and whose LIVE is dynamic. */
+ * to exactly one of the framebuffer's samples and whose LIVE is either
+ * dynamic or 0xff (nothing left to kill after an earlier discard or on an
+ * undiscarded sample). */
 static bool
 agx_g18_single_sample_target(nir_intrinsic_instr *instr, unsigned samples)
 {
@@ -4060,7 +4062,9 @@ agx_g18_single_sample_target(nir_intrinsic_instr *instr, unsigned samples)
        instr->src[0].ssa->num_components != 1 ||
        instr->src[0].ssa->bit_size != 16 ||
        instr->src[1].ssa->num_components != 1 ||
-       instr->src[1].ssa->bit_size != 16 || nir_src_is_const(instr->src[1]))
+       instr->src[1].ssa->bit_size != 16 ||
+       (nir_src_is_const(instr->src[1]) &&
+        (nir_src_as_uint(instr->src[1]) & 0xffu) != 0xffu))
       return false;
 
    nir_alu_instr *mask = nir_src_as_alu(instr->src[0]);
@@ -4501,16 +4505,20 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
             agx_wait_pixel_mask(b, 0x1);
          b->shader->out->g18_sample_mask_forms |= AGX_G18_SAMPLE_MASK_SAMPLE;
          agx_index target = agx_src_index(&instr->src[0]);
-         agx_index live = agx_src_index(&instr->src[1]);
-         agx_index killed =
-            agx_and(b, target, agx_xor(b, live, agx_immediate(0xff)));
-         agx_sample_mask_agx3(
-            b, agx_immediate(1),
-            agx_g18_sample_mask_word(b, killed, agx_immediate(0), true), 0);
+         agx_index target_live = target;
+         if (!nir_src_is_const(instr->src[1])) {
+            agx_index live = agx_src_index(&instr->src[1]);
+            agx_index killed =
+               agx_and(b, target, agx_xor(b, live, agx_immediate(0xff)));
+            agx_sample_mask_agx3(
+               b, agx_immediate(1),
+               agx_g18_sample_mask_word(b, killed, agx_immediate(0), true), 0);
+            target_live = agx_and(b, target, live);
+         }
          agx_index coverage = agx_temp(b->shader, AGX_SIZE_16);
          agx_get_sr_coverage_to(b, coverage, AGX_SR_INPUT_SAMPLE_MASK);
          agx_index tested = agx_and(b, coverage, agx_immediate(0xff));
-         tested = agx_and(b, tested, agx_and(b, target, live));
+         tested = agx_and(b, tested, target_live);
          agx_index api = agx_and(b, coverage, agx_mov_imm(b, 16, 0xff00));
          agx_index low = agx_iadd(b, tested, api, 0);
          agx_index high =

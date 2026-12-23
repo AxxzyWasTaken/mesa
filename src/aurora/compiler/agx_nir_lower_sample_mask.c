@@ -321,12 +321,14 @@ mark_g18_sample_mask_tests(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
       target = rest;
       subset = true;
    }
-   if (!subset && nir_scalar_is_const(live) &&
+   if (nir_scalar_is_const(live) &&
        nir_scalar_as_uint(live) == ALL_SAMPLES) {
       nir_intrinsic_instr *testing = nir_def_as_intrinsic_or_null(target.def);
       if (testing && testing->intrinsic ==
                         nir_intrinsic_load_shader_part_tests_zs_agx) {
-         nir_intrinsic_set_flags(intr, AGX_SAMPLE_MASK_FULL_OR_KILL);
+         nir_intrinsic_set_flags(intr, subset
+                                          ? AGX_SAMPLE_MASK_SUBSET_FULL_OR_KILL
+                                          : AGX_SAMPLE_MASK_FULL_OR_KILL);
          return true;
       }
    }

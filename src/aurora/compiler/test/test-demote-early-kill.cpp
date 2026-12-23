@@ -1186,3 +1186,65 @@ TEST_F(DemoteEarlyKill, M6CompilesMultisampledDiscardInBranch)
    expect_m6_multisampled_discard(
       true, AGX_G18_SAMPLE_MASK_FULL | AGX_G18_SAMPLE_MASK_KILL);
 }
+
+/* Per-sample discard by gl_SampleID alone or inside a branch mixes kill-only
+ * updates (AGX_G18_SAMPLE_MASK_KILL) with single-sample test-only updates
+ * sample_mask(testing & bit, 0xff) (AGX_G18_SAMPLE_MASK_SAMPLE). */
+static void
+expect_m6_per_sample_discard(bool in_branch)
+{
+   for (unsigned samples : {2u, 4u}) {
+      SCOPED_TRACE(samples);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "m6 per-sample discard");
+      nir_def *testing = nir_load_shader_part_tests_zs_agx(&b);
+      nir_def *x = nir_channel(&b, nir_load_pixel_coord(&b), 0);
+
+      for (unsigned s = 0; s < samples; ++s) {
+         nir_def *bit = nir_imm_intN_t(&b, 1u << s, 16);
+         if (in_branch) {
+            nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, x, 32));
+            nir_sample_mask_agx(&b, bit, nir_imm_intN_t(&b, 0, 16));
+            nir_pop_if(&b, nif);
+            nir_sample_mask_agx(&b, nir_iand(&b, testing, bit),
+                                nir_imm_intN_t(&b, 0xff, 16));
+         } else if (s & 1u) {
+            nir_sample_mask_agx(&b, bit, nir_imm_intN_t(&b, 0, 16));
+         } else {
+            nir_sample_mask_agx(&b, nir_iand(&b, testing, bit),
+                                nir_imm_intN_t(&b, 0xff, 16));
+         }
+      }
+      nir_export_agx(&b, nir_imm_float(&b, 1.0), .base = 8);
+      b.shader->info.fs.uses_discard = true;
+
+      agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
+      EXPECT_TRUE(agx_nir_mark_g18_sample_mask_tests(b.shader));
+      NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+               lower_tests_zs_to_uniform, nir_metadata_control_flow, NULL);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.no_preamble = true;
+      key.fs.nr_samples = samples;
+
+      agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_EQ(part.info.g18_sample_mask_forms,
+                AGX_G18_SAMPLE_MASK_SAMPLE | AGX_G18_SAMPLE_MASK_KILL);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(DemoteEarlyKill, M6CompilesPerSampleDiscardBySampleId)
+{
+   expect_m6_per_sample_discard(false);
+}
+
+TEST_F(DemoteEarlyKill, M6CompilesPerSampleDiscardInBranch)
+{
+   expect_m6_per_sample_discard(true);
+}

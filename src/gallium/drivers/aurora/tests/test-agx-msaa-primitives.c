@@ -47,6 +47,10 @@ enum shader {
    ONE_COLOR,
    /* Leaves out every other sample */
    DISCARD_SAMPLES,
+   /* Leaves out odd samples by gl_SampleID alone */
+   DISCARD_SAMPLE_ID,
+   /* Leaves out a sample inside a kept branch */
+   DISCARD_SAMPLE_BRANCH,
    /* Reads each sample of the target, as advanced blending does */
    READ_TARGET,
    NUM_SHADERS,
@@ -72,6 +76,10 @@ static const struct {
     {.alpha_to_coverage = true, OPAQUE}},
    {"discard per sample", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_NONE, ~0,
     {OPAQUE}, DISCARD_SAMPLES},
+   {"discard by sample id", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_NONE, ~0,
+    {OPAQUE}, DISCARD_SAMPLE_ID},
+   {"discard sample in branch", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_NONE, ~0,
+    {OPAQUE}, DISCARD_SAMPLE_BRANCH},
    {"advanced blend", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_NONE, ~0,
     {OPAQUE}, READ_TARGET},
 };
@@ -105,7 +113,9 @@ build_vs(void)
 static nir_shader *
 build_fs(enum shader shader)
 {
-   static const char *names[] = {"one-color", "discard-samples", "read-target"};
+   static const char *names[] = {"one-color", "discard-samples",
+                                 "discard-sample-id",
+                                 "discard-sample-branch", "read-target"};
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", names[shader]);
    nir_def *color = nir_imm_vec4(&b, 0.25, 0.5, 0.75, 0.5);
@@ -113,6 +123,15 @@ build_fs(enum shader shader)
       nir_def *x = nir_f2i32(&b, nir_channel(&b, nir_load_frag_coord(&b), 0));
       nir_def *sum = nir_iadd(&b, x, nir_load_sample_id(&b));
       nir_demote_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, sum, 1), 0));
+   } else if (shader == DISCARD_SAMPLE_ID) {
+      nir_def *sid = nir_load_sample_id(&b);
+      nir_demote_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, sid, 1), 0));
+   } else if (shader == DISCARD_SAMPLE_BRANCH) {
+      nir_def *x = nir_f2i32(&b, nir_channel(&b, nir_load_frag_coord(&b), 0));
+      nir_def *sid = nir_load_sample_id(&b);
+      nir_if *nif = nir_push_if(&b, nir_ilt_imm(&b, x, 32));
+      nir_demote_if(&b, nir_ieq_imm(&b, sid, 1));
+      nir_pop_if(&b, nif);
    } else if (shader == READ_TARGET) {
       nir_def *target =
          nir_load_output(&b, 4, 32, nir_imm_int(&b, 0), .base = 0,

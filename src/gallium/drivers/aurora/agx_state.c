@@ -16994,12 +16994,16 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
     * 0x44000200, captured with triangles) whose fragment holds class 1 from
     * its first update and kills/updates each sample with the
     * staging-0/staging-2 movmsk words (agx_compile.c,
-    * AGX_G18_SAMPLE_MASK_SAMPLE). Admit only programs whose mask updates all
-    * have the per-sample form, with any primitive. */
+    * AGX_G18_SAMPLE_MASK_SAMPLE). Admit programs whose mask updates use the
+    * per-sample form, with optional kill-only updates (from per-sample
+    * discards by gl_SampleID alone or inside branches/loops), with any
+    * primitive. */
    const bool unrolled_colour_sample_discard =
       unrolled_colour &&
       !fs->b.info.early_fragment_tests &&
-      fs->b.info.g18_sample_mask_forms == AGX_G18_SAMPLE_MASK_SAMPLE &&
+      (fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_SAMPLE) &&
+      !(fs->b.info.g18_sample_mask_forms &
+        ~(AGX_G18_SAMPLE_MASK_SAMPLE | AGX_G18_SAMPLE_MASK_KILL)) &&
       !fs->so->info.uses_fbfetch && !fs->b.info.reads_tib &&
       fragment_pass == AGX_PASS_TYPE_PUNCH_THROUGH &&
       batch->key.nr_cbufs == 1 &&
@@ -17615,8 +17619,8 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
        * profile (agx_g18_msaa4_draw_admitted). Native1121's 2x/4x
        * per-sample discard draws (run 1128) set the same word 1
        * (0x44000200); Mesa's unrolled program does not carry the bit, so it
-       * is set for the admitted per-sample discard profile, whose only mask
-       * form is AGX_G18_SAMPLE_MASK_SAMPLE. */
+       * is set for the admitted per-sample discard profile
+       * (AGX_G18_SAMPLE_MASK_SAMPLE with optional AGX_G18_SAMPLE_MASK_KILL). */
       .disable_tri_merging =
          (fs->fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0 ||
          (agx_chip_is_agx3d(dev->chip) &&
@@ -17624,8 +17628,9 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
           ctx->blend->key.alpha_to_coverage) ||
          (agx_chip_is_agx3d(dev->chip) &&
           batch->tilebuffer_layout.nr_samples > 1 &&
-          ctx->fs->b.info.g18_sample_mask_forms ==
-             AGX_G18_SAMPLE_MASK_SAMPLE),
+          (ctx->fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_SAMPLE) &&
+          !(ctx->fs->b.info.g18_sample_mask_forms &
+            ~(AGX_G18_SAMPLE_MASK_SAMPLE | AGX_G18_SAMPLE_MASK_KILL))),
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .cull_mode = rast->base.cull_face,
