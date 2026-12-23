@@ -298,7 +298,7 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
               dev->accel_struct_args.morton_phase_dispatch &&
               dev->accel_struct_args.morton_sort_kvs_per_thread == 2 &&
               !dev->accel_struct_args.hploc_short_search_tlas);
-   hk_gen1_rq_finish(dev);
+   hk_device_finish_accel_struct_state(dev);
    snprintf(what, sizeof(what), "%s: finish touches nothing", name);
    T(what, unbinds == 0 && rt_resources_released(dev) &&
               rt_state_absent(dev));
@@ -331,7 +331,8 @@ test_each_feature_requests_native_state(void)
 }
 
 /* With ray tracing enabled, initialization creates the full native state,
- * exactly as every G17P device with a capable kernel used to. */
+ * exactly as every G17P device with a capable kernel used to. The call that
+ * device creation and destruction undo it with releases all of it. */
 static void
 test_device_with_rt(const char *name, const struct vk_features *features)
 {
@@ -376,7 +377,7 @@ test_device_with_rt(const char *name, const struct vk_features *features)
               dev->accel_struct_args.has_update &&
               dev->accel_struct_args.morton_phase_dispatch);
    const unsigned bound = binds;
-   hk_gen1_rq_finish(dev);
+   hk_device_finish_accel_struct_state(dev);
    snprintf(what, sizeof(what), "%s: finish releases everything", name);
    T(what, rt_resources_released(dev) && unbinds >= RQ_CODE_MAPS &&
               unbinds <= bound);
