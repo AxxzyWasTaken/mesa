@@ -286,6 +286,13 @@ poly_pre_gs(global struct poly_geometry_params *p, uint streams,
                                                  count_index[i], count_words,
                                                  prefix_sum, unrolled_in_prims);
 
+      /* Without a prefix sum, the count kernel atomically accumulates into the
+       * single per-stream count word. Reset it after reading so resubmitting
+       * the same command buffer does not accumulate counts across submits.
+       */
+      if (!prefix_sum && static_count[i] < 0 && count_index[i] >= 0)
+         p->count_buffer[count_index[i]] = 0;
+
       *(p->prims_generated_counter[i]) += in_prims[i];
       *(p->query_prims_generated_counter[i]) += in_prims[i];
    }
