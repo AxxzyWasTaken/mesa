@@ -1347,6 +1347,13 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args])
+  hk_tiled_batch_drain_device_test = executable(
+    'hk_tiled_batch_drain_device_test',
+    files('tests/test-hk-tiled-batch-drain-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args])
   hk_xfer_overlap_device_test = executable('hk_xfer_overlap_device_test',
     files('tests/test-hk-xfer-overlap-device.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

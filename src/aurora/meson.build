@@ -145,6 +145,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Dispatching queued tiled uploads keeps the state of the meta operation that
+  # is being recorded.
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g17d']
+    test(
+      'hk-' + chip + '-tiled-batch-drain',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_tiled_batch_drain_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Without soft faults, a zero guard page follows the memory of a sparse buffer.
   foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
     test(

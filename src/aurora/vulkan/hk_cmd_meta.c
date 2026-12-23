@@ -6651,10 +6651,11 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
    cmd->state.xfer_upload_recording = true;
    cmd->state.xfer_global_store_recording = true;
 
+   /* Save the state inside another meta operation too. Its own vkCmdDispatch()
+    * may drain the queue, and still needs the pipeline, push constants and
+    * descriptors it has bound. */
    struct hk_meta_save save;
-   const bool need_meta = !cmd->in_meta;
-   if (need_meta)
-      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 
    /* Reserve compute attachments for any uncompressed entries. */
    uint64_t prev_base = 0, prev_size = 0;
@@ -6780,8 +6781,7 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
       }
    }
 
-   if (need_meta)
-      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->state.xfer_global_store_recording = was_global_store;
    cmd->state.xfer_upload_recording = was_xfer_upload;
    hk_sync_xfer_end(cmd);
