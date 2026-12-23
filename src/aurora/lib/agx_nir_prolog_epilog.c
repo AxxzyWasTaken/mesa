@@ -1341,7 +1341,19 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       key->link.already_ran_zs && key->nr_samples > 1 &&
       !(key->link.write_z || key->link.write_s);
 
-   if (manual_msaa_mask && key->blend.alpha_to_coverage && !key->a2c_in_main) {
+   /* An M5 epilog that writes depth or stencil at pixel rate takes alpha
+    * coverage into write_samples as well. Its depth words name the samples to
+    * write, and need no separate kill: a MOVMSK ahead of them would be a second
+    * coverage update. But a sample that they leave out stays alive. The colour
+    * stores need the same mask, or they write that sample too: seen on an M5
+    * Pro, with colour stores left unmasked as the native G17G compiler has them
+    * in these fragments. Sample-rate epilogs keep the kill: they are lowered
+    * per sample below. */
+   const bool m5_zs_mask = key->m5_coverage && zs_carries_write_samples &&
+                           !key->link.sample_shading;
+
+   if ((manual_msaa_mask || m5_zs_mask) && key->blend.alpha_to_coverage &&
+       !key->a2c_in_main) {
       nir_block *start = nir_start_block(b->impl);
       nir_instr *first_store = NULL;
       nir_foreach_instr(instr, start) {
@@ -1377,34 +1389,6 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                nir_u2u16(&mask_b, nir_inot(&mask_b, intr->src[0].ssa));
             write_samples = write_samples
                ? nir_iand(&mask_b, write_samples, covered) : covered;
-            nir_instr_remove(instr);
-         }
-      }
-      b->shader->info.fs.uses_discard = discards_before_a2c;
-   }
-
-   /* M5 carries alpha coverage the same way. Native G17G multisample
-    * fragments that write depth (native G17G compiler zs_depth_4x_a2c,
-    * zs_cdepth_4x_a2c and zs_depth_2x_a2c) evaluate it into each sample's
-    * DEPTHF coverage word and issue no MOVMSK; the colour store follows
-    * unmasked. A separate kill ahead of the words would be a second coverage
-    * update. Sample-rate epilogs keep the kill: they are lowered per sample
-    * below. */
-   nir_def *zs_alpha_coverage = NULL;
-   if (key->m5_coverage && zs_carries_write_samples &&
-       key->blend.alpha_to_coverage && !key->link.sample_shading) {
-      nir_foreach_block(block, b->impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_demote_samples)
-               continue;
-            nir_builder mask_b = nir_builder_at(nir_before_instr(instr));
-            nir_def *covered =
-               nir_u2u16(&mask_b, nir_inot(&mask_b, intr->src[0].ssa));
-            zs_alpha_coverage = zs_alpha_coverage
-               ? nir_iand(&mask_b, zs_alpha_coverage, covered) : covered;
             nir_instr_remove(instr);
          }
       }
@@ -1486,8 +1470,6 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                          : nir_iand(b, write_samples,
                                     nir_load_active_samples_agx(b));
       }
-      if (zs_alpha_coverage)
-         zs_samples = nir_iand(b, zs_samples, zs_alpha_coverage);
       nir_def *depth =
          nir_load_exported_agx(b, 1, 32, .base = AGX_ABI_FOUT_Z);
 

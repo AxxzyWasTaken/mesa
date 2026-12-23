@@ -7,7 +7,7 @@
  *    covered samples, with class 1 taken once ahead of it;
  *  - depth and stencil together, whole pixel: one DEPTHF word;
  *  - alpha-to-coverage: one DEPTHF per sample with the alpha coverage folded
- *    into its word, and no separate MOVMSK;
+ *    into its word, no separate MOVMSK, and the colour stores masked with it;
  *  - blended alpha-to-coverage without a depth write: one MOVMSK per pixel,
  *    ahead of the per-sample blend;
  *  - blended with a depth write: all of the depth words above, ahead of the
@@ -15,6 +15,7 @@
  */
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <set>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -46,7 +47,26 @@ struct epilog_shape {
    /* Late sample masks: the API's if not 0, and one that the shader exports. */
    uint8_t api_mask = 0;
    bool shader_mask = false;
+   /* A second colour target of the same format. */
+   bool second = false, second_blend = false;
+   unsigned second_colormask = 0xf;
+   /* The targets that are switched off with VK_EXT_color_write_enable. */
+   unsigned preserve_rt = 0;
 };
+
+static uint32_t
+blend_mode(bool blend)
+{
+   return blend
+             ? agx_pack_blend_standard(
+                  PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA,
+                  PIPE_BLENDFACTOR_INV_SRC_ALPHA, PIPE_BLEND_ADD,
+                  PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_INV_SRC_ALPHA)
+             : agx_pack_blend_standard(PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
+                                       PIPE_BLENDFACTOR_ZERO, PIPE_BLEND_ADD,
+                                       PIPE_BLENDFACTOR_ONE,
+                                       PIPE_BLENDFACTOR_ZERO);
+}
 
 static nir_shader *
 build_epilog(const epilog_shape &shape)
@@ -72,15 +92,18 @@ build_epilog(const epilog_shape &shape)
    for (unsigned rt = 1; rt < ARRAY_SIZE(fs.remap); ++rt)
       fs.remap[rt] = -1;
    fs.blend.rt[0].colormask = shape.colormask;
-   fs.blend.rt[0].mode =
-      shape.blend
-         ? agx_pack_blend_standard(PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA,
-                                   PIPE_BLENDFACTOR_INV_SRC_ALPHA,
-                                   PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
-                                   PIPE_BLENDFACTOR_INV_SRC_ALPHA)
-         : agx_pack_blend_standard(PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
-                                   PIPE_BLENDFACTOR_ZERO, PIPE_BLEND_ADD,
-                                   PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+   fs.blend.rt[0].mode = blend_mode(shape.blend);
+
+   if (shape.second) {
+      fs.link.loc_written |= 2;
+      fs.link.size_32 |= 2;
+      fs.link.colour_comps |= BITFIELD_MASK(4) << 4;
+      fs.rt_formats[1] = shape.format;
+      fs.remap[1] = 1;
+      fs.blend.rt[1].colormask = shape.second_colormask;
+      fs.blend.rt[1].mode = blend_mode(shape.second_blend);
+   }
+   fs.preserve_rt = shape.preserve_rt;
 
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "M5 depth export epilog");
@@ -122,6 +145,30 @@ count_nir(nir_shader *s)
       }
    }
    return c;
+}
+
+/* Whether a value is computed from what the main shader exports. */
+static bool
+uses_export(nir_def *def, std::set<nir_def *> &seen)
+{
+   if (!seen.insert(def).second)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_intrinsic &&
+       nir_instr_as_intrinsic(instr)->intrinsic ==
+          nir_intrinsic_load_exported_agx)
+      return true;
+
+   struct search {
+      std::set<nir_def *> &seen;
+      bool found;
+   } search = {seen, false};
+   nir_foreach_src(instr, [](nir_src *src, void *data) {
+      struct search *s = (struct search *)data;
+      s->found = s->found || uses_export(src->ssa, s->seen);
+      return true;
+   }, &search);
+   return search.found;
 }
 
 /* Mnemonics of an AGX3c binary, in order. */
@@ -188,7 +235,7 @@ index_of(const std::vector<std::string> &m, const char *name)
 
 static bool
 compile_m5(nir_shader *s, unsigned samples, agx_shader_part *part,
-           bool preprocessed = false)
+           bool preprocessed = false, unsigned second_offset_B = 0)
 {
    if (!preprocessed)
       agx_preprocess_nir(s);
@@ -201,6 +248,7 @@ compile_m5(nir_shader *s, unsigned samples, agx_shader_part *part,
    key.secondary = true;
    key.fs.nr_samples = samples;
    BITSET_SET(key.g17p_tile_partitions, 0);
+   BITSET_SET(key.g17p_tile_partitions, second_offset_B);
    return agx_compile_shader_nir(s, &key, part);
 }
 
@@ -293,6 +341,76 @@ TEST_F(M5DepthExport, AlphaToCoverageFoldsIntoSampleWords)
          free(part.binary);
          ralloc_free(s);
       }
+   }
+}
+
+/* A sample that the depth words leave out stays alive, so every colour store
+ * has to leave it out too: also the store of a blended target and the one that
+ * writes a target's own value back. Two targets: one is blended, switched off
+ * or masked, and the other one gets a plain or a blended colour. */
+TEST_F(M5DepthExport, AlphaToCoverageMasksTheColourStores)
+{
+   enum { MIXED, OFF, MASKED, SHAPES };
+   const char *const names[SHAPES] = {"blended", "switched off", "masked"};
+   for (unsigned at = 0; at < 2 * 2 * 3 * 3 * 2 * SHAPES * 2; ++at) {
+      unsigned i = at;
+      auto pick = [&i](unsigned n) {
+         const unsigned v = i % n;
+         i /= n;
+         return v;
+      };
+      const bool a2c = pick(2), half = pick(2);
+      const unsigned samples = 2u << pick(3), zs = 1 + pick(3);
+      const bool blend = pick(2);
+      const unsigned how = pick(SHAPES), special = pick(2);
+      SCOPED_TRACE(::testing::Message()
+                   << samples << " samples, zs=" << zs << ", target " << special
+                   << " " << names[how] << ", the other one "
+                   << (blend ? "blended" : "plain")
+                   << (half ? ", RGBA16F" : ", RGBA8")
+                   << (a2c ? ", alpha to coverage" : ""));
+
+      epilog_shape shape = {AGX_CHIP_G17S, samples, !!(zs & 1), !!(zs & 2),
+                            a2c};
+      if (half)
+         shape.format = PIPE_FORMAT_R16G16B16A16_FLOAT;
+      shape.second = true;
+      shape.blend = special == 0 ? how == MIXED : blend;
+      shape.second_blend = special == 1 ? how == MIXED : blend;
+      if (how == MASKED)
+         (special ? shape.second_colormask : shape.colormask) = 0;
+      if (how == OFF)
+         shape.preserve_rt = 1u << special;
+      nir_shader *s = build_epilog(shape);
+
+      unsigned depth = 0, stores[2] = {0};
+      nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            std::set<nir_def *> seen;
+            if (intr->intrinsic == nir_intrinsic_store_zs_agx) {
+               depth++;
+               EXPECT_EQ(uses_export(intr->src[0].ssa, seen), a2c);
+            } else if (intr->intrinsic == nir_intrinsic_store_local_pixel_agx) {
+               stores[nir_intrinsic_base(intr) != 0]++;
+               EXPECT_EQ(uses_export(intr->src[1].ssa, seen), a2c);
+            }
+         }
+      }
+      EXPECT_EQ(depth, 1u);
+      EXPECT_EQ(stores[0], 1u);
+      EXPECT_EQ(stores[1], 1u);
+      /* What is behind the samples left out has to be drawn. */
+      EXPECT_TRUE(!a2c || s->info.fs.uses_fbfetch_output);
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(compile_m5(s, samples, &part, false, half ? 8 : 4))
+         << agx_last_compile_refusal();
+      EXPECT_EQ(count_of(mnemonics(part), "movmsk"), 0u);
+      free(part.binary);
+      ralloc_free(s);
    }
 }
 
