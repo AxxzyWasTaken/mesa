@@ -20000,11 +20000,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   AGX3_REFUSE(I);
             }
             /* Native C multisample stores retain a reused payload with
-             * f13=0 and release it only at its last use. B's raw32 stores
-             * retain their own policy. */
+             * f13=0 and release it only at its last use: a released payload
+             * reads back as zero, and the samples of a pixel often store the
+             * same one. That holds for every multisample shape, also for one
+             * that reads the tile or that no protocol above recognizes. B's
+             * raw32 stores retain their own policy. */
             const bool store_f13 = enc == AGX_ISA_ENCODING_AGX3C &&
-               ((!g17p_multi_background &&
-                 (!g17p_sample_colour_stores || ctx->key->fs.nr_samples <= 1)) ||
+               ((!g17p_multi_background && ctx->key->fs.nr_samples <= 1) ||
                 I->src[0].kill || I->src[0].discard);
             if (!agx3_emit_tile(emission, enc, I, slot, wait, first, last,
                                 g17p_multi_background ||

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <gtest/gtest.h>
+#include <array>
 #include "aurora/compiler/agx_compile.h"
 #include "compiler/nir/nir_builder.h"
 #include "agx_tilebuffer.h"
@@ -967,20 +968,44 @@ TEST_F(G17PMSAAEpilog, BroadcastNoopPreservesBoundTargets)
          agx_nir_fs_epilog_g17p(&b, &fs);
          agx_preprocess_nir(b.shader);
          agx_nir_lower_g17p_tile_samples(b.shader, samples);
-         unsigned loads = 0, stores = 0;
+         /* A tile load returns one value, so every sample needs its own. */
+         unsigned loads[4] = {}, stores[4] = {};
          nir_foreach_function_impl(impl, b.shader) {
             nir_foreach_block(block, impl) {
                nir_foreach_instr(instr, block) {
                   if (instr->type != nir_instr_type_intrinsic)
                      continue;
-                  nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
-                  loads += op == nir_intrinsic_load_local_pixel_agx;
-                  stores += op == nir_intrinsic_store_local_pixel_agx;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  const bool load =
+                     intr->intrinsic == nir_intrinsic_load_local_pixel_agx;
+                  if (!load &&
+                      intr->intrinsic != nir_intrinsic_store_local_pixel_agx)
+                     continue;
+
+                  unsigned sample = 0;
+                  if (samples > 1) {
+                     const nir_scalar mask =
+                        nir_scalar_resolved(intr->src[load ? 0 : 1].ssa, 0);
+                     ASSERT_TRUE(nir_scalar_is_alu(mask));
+                     ASSERT_EQ(nir_scalar_alu_op(mask), nir_op_iand);
+                     unsigned bit = 0;
+                     for (unsigned i = 0; i < 2; ++i) {
+                        const nir_scalar arg = nir_scalar_chase_alu_src(mask, i);
+                        if (nir_scalar_is_const(arg))
+                           bit = nir_scalar_as_uint(arg);
+                     }
+                     ASSERT_TRUE(util_is_power_of_two_nonzero(bit));
+                     sample = ffs(bit) - 1;
+                     ASSERT_LT(sample, samples);
+                  }
+                  ++(load ? loads : stores)[sample];
                }
             }
          }
-         EXPECT_EQ(loads, targets);
-         EXPECT_EQ(stores, targets);
+         for (unsigned i = 0; i < samples; ++i) {
+            EXPECT_EQ(loads[i], targets) << "sample " << i;
+            EXPECT_EQ(stores[i], targets) << "sample " << i;
+         }
          EXPECT_TRUE(b.shader->info.fs.uses_fbfetch_output);
          ralloc_free(b.shader);
       }
@@ -2459,6 +2484,63 @@ TEST(G17PMsaaEpilog, AlreadyRanZsMultisampleMasksStoresWithoutKill)
             }
          }
       }
+   }
+}
+
+/* A fragment shader that writes memory or gl_SampleMask without early tests runs
+ * the tests itself, and hands its sample mask to the epilog. That mask names
+ * every sample the shader kept, also those that the triangle does not cover, and
+ * the epilog runs once for the pixel. So each store has to stay within the live
+ * coverage. */
+TEST(G17PMsaaEpilog, LateSampleMaskStoresOnlyCoveredSamples)
+{
+   for (unsigned v = 0; v < 3 * 8; ++v) {
+      const enum agx_chip chip =
+         std::array{AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}[v / 8];
+      const unsigned samples = v & 1 ? 4 : 2;
+      const bool write_z = v & 2, blend = v & 4;
+      SCOPED_TRACE(::testing::Message()
+                   << "chip=" << chip << " samples=" << samples
+                   << " write_z=" << write_z << " blend=" << blend);
+      agx_fs_epilog_key fs = {};
+      fs.nr_samples = samples;
+      agx_fs_epilog_apply_device_policy(chip, &fs);
+      for (auto &r : fs.remap)
+         r = -1;
+      fs.remap[0] = 0;
+      fs.link.loc_written = 1;
+      fs.link.size_32 = 1;
+      fs.link.colour_comps = 0xf;
+      fs.link.sample_mask_after_force_early = true;
+      fs.link.write_z = write_z;
+      fs.rt_formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      fs.blend.rt[0].colormask = 0xf;
+      fs.blend.rt[0].mode = agx_pack_blend_standard(
+         PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
+         blend ? PIPE_BLENDFACTOR_ONE : PIPE_BLENDFACTOR_ZERO, PIPE_BLEND_ADD,
+         PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "late-mask-msaa-epilog");
+      agx_nir_fs_epilog_g17p(&b, &fs);
+      agx_preprocess_nir(b.shader);
+      agx_nir_lower_g17p_tile_samples(b.shader, samples);
+      nir_validate_shader(b.shader, "late-mask-msaa-epilog");
+
+      unsigned stores = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_local_pixel_agx)
+               continue;
+            stores++;
+            EXPECT_TRUE(mask_reaches_load_sample_mask(intr->src[1].ssa));
+         }
+      }
+      EXPECT_EQ(stores, blend ? samples : 1u);
+      ralloc_free(b.shader);
    }
 }
 

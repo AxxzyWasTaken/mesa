@@ -2120,7 +2120,8 @@ m5_pixel_rate_prefix(nir_shader *shader, nir_cursor *end)
  * epilogs must be used, which have separate lowerings.
  */
 static bool
-lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples, bool m5)
+lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples, bool m5,
+                      bool pixel_rate_prefix)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
    assert(nr_samples == 1 || nr_samples == 2 || nr_samples == 4 || nr_samples == 8);
@@ -2139,12 +2140,14 @@ lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples, bool m5)
       };
       nir_lower_single_sampled(shader, &lss_opts);
    } else if (shader->info.fs.uses_sample_shading) {
-      /* M5 keeps a pixel-rate coverage update and depth/stencil write ahead
-       * of the sample loop: set them aside while the rest becomes
-       * per-sample, then put them back in front of the loop. */
+      /* With pixel_rate_prefix, a pixel-rate coverage update and
+       * depth/stencil write stay ahead of the sample loop: set them aside
+       * while the rest becomes per-sample, then put them back in front of the
+       * loop. */
       nir_function_impl *impl = nir_shader_get_entrypoint(shader);
       nir_cursor prefix_end;
-      const bool split = m5 && m5_pixel_rate_prefix(shader, &prefix_end);
+      const bool split =
+         pixel_rate_prefix && m5_pixel_rate_prefix(shader, &prefix_end);
       nir_cf_list prefix;
       if (split)
          nir_cf_extract(&prefix, nir_before_impl(impl), prefix_end);
@@ -2193,11 +2196,17 @@ agx_nir_lower_monolithic_msaa_agx2(nir_shader *shader, uint8_t nr_samples)
 bool
 agx_nir_lower_monolithic_msaa(nir_shader *shader, uint8_t nr_samples)
 {
-   return lower_monolithic_msaa(shader, nr_samples, false);
+   return lower_monolithic_msaa(shader, nr_samples, false, false);
+}
+
+bool
+agx_nir_lower_monolithic_msaa_preserve(nir_shader *shader, uint8_t nr_samples)
+{
+   return lower_monolithic_msaa(shader, nr_samples, false, true);
 }
 
 bool
 agx_nir_lower_monolithic_msaa_m5(nir_shader *shader, uint8_t nr_samples)
 {
-   return lower_monolithic_msaa(shader, nr_samples, true);
+   return lower_monolithic_msaa(shader, nr_samples, true, true);
 }
