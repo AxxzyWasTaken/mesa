@@ -10904,6 +10904,90 @@ test_mixed_distance_bindings(void)
    return ok;
 }
 
+/* The rasterizer makes the point coordinate, always from X on. So a shader that
+ * reads only Y needs a binding of X and Y, and must read the second register.
+ * gl_TexCoord can become the point coordinate when linking. Other inputs start
+ * at the first component that is read. */
+static bool
+test_point_coord_binding(void)
+{
+   static const enum agx_isa_encoding encodings[] = {
+      AGX_ISA_ENCODING_AGX2,
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+   };
+   static const struct {
+      gl_varying_slot slot;
+      bool from_x;
+   } inputs[] = {
+      {VARYING_SLOT_PNTC, true},
+      {VARYING_SLOT_TEX0, true},
+      {VARYING_SLOT_TEX7, true},
+      {VARYING_SLOT_VAR0, false},
+   };
+   bool all_ok = true;
+
+   for (unsigned t = 0; t < ARRAY_SIZE(encodings) * ARRAY_SIZE(inputs); ++t) {
+      const enum agx_isa_encoding encoding = encodings[t / ARRAY_SIZE(inputs)];
+      const gl_varying_slot slot = inputs[t % ARRAY_SIZE(inputs)].slot;
+      const bool from_x = inputs[t % ARRAY_SIZE(inputs)].from_x;
+      struct agx_shader_part part[2] = {0};
+      bool ok = true;
+
+      for (unsigned c = 0; c < 2; ++c) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-point-coord");
+         nir_def *bary = nir_load_barycentric_pixel(
+            &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+         nir_def *in = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0), .component = c,
+            .dest_type = nir_type_float32, .io_semantics.location = slot,
+            .io_semantics.num_slots = 1);
+         fs_store_colour(&b, nir_replicate(&b, in, 4));
+         nir_shader *s = fs_finish(&b);
+
+         struct agx_shader_key key = {0};
+         key.dev.encoding = encoding;
+         key.no_preamble = true;
+         key.reserved_preamble = 8;
+         key.fs.nr_samples = 1;
+         ok &= agx_compile_shader_nir(s, &key, &part[c]) &&
+               part[c].info.binary_size;
+         ralloc_free(s);
+
+         const struct agx_varyings_fs *cf = &part[c].info.varyings.fs;
+         unsigned found = 0;
+         for (unsigned j = 0; j < cf->nr_bindings; ++j) {
+            const struct agx_cf_binding *binding = &cf->bindings[j];
+            if (binding->slot != slot)
+               continue;
+
+            ++found;
+            ok &= binding->offset == (from_x ? 0 : c) &&
+                  binding->count == (from_x ? c + 1 : 1) &&
+                  binding->cf_base + binding->count == cf->nr_cf;
+         }
+         ok &= found == 1;
+      }
+
+      /* With bindings that both start at X, the same shader would read X. */
+      if (ok && from_x) {
+         ok = part[0].info.binary_size != part[1].info.binary_size ||
+              memcmp(part[0].binary, part[1].binary,
+                     part[0].info.binary_size) != 0;
+      }
+
+      if (!ok) {
+         fprintf(stderr, "encoding %u: wrong binding for a read of slot %u.y\n",
+                 encoding, slot);
+      }
+      all_ok &= ok;
+      free(part[0].binary);
+      free(part[1].binary);
+   }
+   return all_ok;
+}
+
 /* agx_nir_per_vertex_inputs() decides whether a fragment shader's draws store
  * and read PerVertexKHR values (a passthrough geometry shader, a mesh vertex
  * area): BaryCoordKHR and flat inputs alone must not count. */
@@ -12224,6 +12308,7 @@ main(int argc, char **argv)
    RUN(test_g18g_raw_vbo_packed_loads);
    RUN(test_g17p_barycentric_coords);
    RUN(test_mixed_distance_bindings);
+   RUN(test_point_coord_binding);
    RUN(test_per_vertex_inputs_slots);
    RUN(test_barycentric_first_fan);
    RUN(test_agx_16bit_tex_src_legalize);

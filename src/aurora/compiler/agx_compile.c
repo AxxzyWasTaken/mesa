@@ -390,6 +390,15 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
               ++offset)
             ;
 
+         /* The rasterizer makes the point coordinate, and it always starts at
+          * X: a binding cannot select Y alone. gl_TexCoord becomes the point
+          * coordinate when sprite coordinates are enabled, which is only known
+          * when linking.
+          */
+         if (i == VARYING_SLOT_PNTC ||
+             (i >= VARYING_SLOT_TEX0 && i <= VARYING_SLOT_TEX7))
+            offset = 0;
+
          /* Find the end offset. TODO: Do we ever need to split into two
           * bindings to handle e.g. x_zw read masks?
           */

@@ -5856,8 +5856,9 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
           * in the native tail changes.
           *
           * agx_link_varyings_vs_fs() asserts base offset 0 and overwrites the
-          * base slot, so a partial read starting at .y has no correct encoding
-          * on any chip; keep it refused rather than rendering it wrong.
+          * base slot, so a binding starting at .y has no correct encoding on
+          * any chip. The compiler starts it at .x even if the shader reads only
+          * .y (assign_coefficient_regs()).
           *
           * The CF entry carries no topology or provoking selector, so this is
           * not gated on point topology: a dynamic-topology pipeline may bind
