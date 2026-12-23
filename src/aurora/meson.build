@@ -153,6 +153,26 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Full-screen passes recorded in a secondary command buffer, as DXVK does.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-fs2cs-secondary',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_fs2cs_secondary_device_test,
+      ],
+      # The test reads the statistics.
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'HK_FS2CS_STATS=true',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # What a render's shaders stored is flushed before memory with a second GPU
   # address is used again, where a flush reaches it.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',

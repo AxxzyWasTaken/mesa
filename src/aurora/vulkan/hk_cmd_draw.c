@@ -8406,6 +8406,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.holds_secondary_state = false;
 
    if (unlikely(cmd->suspended_pass.valid) &&
        hk_agx3_resume_suspended_pass(cmd, pRenderingInfo))

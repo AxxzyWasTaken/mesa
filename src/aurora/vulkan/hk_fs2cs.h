@@ -207,9 +207,13 @@ struct hk_fs2cs_cache {
    struct hk_fs2cs_stats stats;
 };
 
-/* Deferred 1st draw state embedded in struct hk_graphics_state. */
+/* Deferred 1st draw state embedded in struct hk_cmd_buffer. */
 struct hk_fs2cs_pending {
    bool pending;
+   /* The draw came from a secondary command buffer and outlived its
+    * vkCmdExecuteCommands(). The graphics state is what the secondary left
+    * bound, and is invalidated as soon as the draw is recorded. */
+   bool holds_secondary_state;
    bool indexed;
    uint32_t count;
    uint32_t first;

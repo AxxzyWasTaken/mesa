@@ -706,10 +706,12 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       return false;
    }
 
+   /* Secondaries replay into the primary, so a draw from one is a draw like
+    * any other here. hk_CmdExecuteCommands() decides whether it may stay
+    * deferred after the replay. */
    const struct hk_rendering_state *render = &gfx->render;
-   if ((render->flags & (VK_RENDERING_SUSPENDING_BIT |
-                         VK_RENDERING_RESUMING_BIT |
-                         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
+   if ((render->flags &
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
        render->view_mask != 0 || render->layer_count != 1 ||
        render->no_attachments || render->tilebuffer.nr_samples != 1) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PASS_SHAPE);
@@ -940,6 +942,19 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    return true;
 }
 
+/* The deferred draw is recorded: do the invalidation that
+ * hk_CmdExecuteCommands() left for later. */
+static void
+fs2cs_release_secondary_state(struct hk_cmd_buffer *cmd)
+{
+   assert(!cmd->state.fs2cs.pending);
+   if (likely(!cmd->state.fs2cs.holds_secondary_state))
+      return;
+
+   cmd->state.fs2cs.holds_secondary_state = false;
+   hk_cmd_invalidate_graphics_state(cmd);
+}
+
 void
 hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
 {
@@ -992,6 +1007,8 @@ hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
       vk_dynamic_graphics_state_dirty_all(dyn);
       dyn->generation++;
    }
+
+   fs2cs_release_secondary_state(cmd);
 }
 
 static bool
@@ -1904,6 +1921,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    hk_cs_recycle_for_cmd(cmd, vdm_cs);
    cmd->current_cs.gfx = NULL;
    cmd->state.fs2cs.pending = false;
+   fs2cs_release_secondary_state(cmd);
 
    if (unlikely(hk_fs2cs_stats_enabled())) {
       p_atomic_inc(&dev->fs2cs.stats.hits);

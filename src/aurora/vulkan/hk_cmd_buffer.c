@@ -1711,6 +1711,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    memset(&cmd->state, 0, state_tail);
    cmd->state.pending_msaa_resolve.cs = NULL;
    cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.holds_secondary_state = false;
    if (cmd->used_cs) {
       static_assert(offsetof(struct hk_compute_state, descriptors) == 0,
                     "descriptors must be first in hk_compute_state");
@@ -1883,6 +1884,49 @@ const struct vk_command_buffer_ops hk_cmd_buffer_ops = {
 };
 
 VKAPI_ATTR void VKAPI_CALL
+hk_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+                       const VkRenderPassBeginInfo *pRenderPassBegin,
+                       const VkSubpassBeginInfo *pSubpassBeginInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.subpass_contents = pSubpassBeginInfo->contents;
+   vk_common_CmdBeginRenderPass2(commandBuffer, pRenderPassBegin,
+                                 pSubpassBeginInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdNextSubpass2(VkCommandBuffer commandBuffer,
+                   const VkSubpassBeginInfo *pSubpassBeginInfo,
+                   const VkSubpassEndInfo *pSubpassEndInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.subpass_contents = pSubpassBeginInfo->contents;
+   vk_common_CmdNextSubpass2(commandBuffer, pSubpassBeginInfo, pSubpassEndInfo);
+}
+
+/* Whether vkCmdExecuteCommands() is the only valid command until the end of the
+ * subpass or render pass instance being recorded. With the nestedCommandBuffer
+ * feature, secondaries may execute secondaries and go on recording, and a pass
+ * for secondaries may have inline contents too. */
+static bool
+hk_pass_has_only_secondaries(const struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->sync.in_pass ||
+       cmd->vk.base.device->enabled_features.nestedCommandBuffer)
+      return false;
+
+   if (cmd->vk.render_pass)
+      return cmd->state.subpass_contents ==
+             VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+
+   const VkRenderingFlags contents =
+      VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+      VK_RENDERING_CONTENTS_INLINE_BIT_KHR;
+   return (cmd->state.gfx.render.flags & contents) ==
+          VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+}
+
+VKAPI_ATTR void VKAPI_CALL
 hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                       uint32_t commandBufferCount,
                       const VkCommandBuffer *pCommandBuffers)
@@ -1912,7 +1956,15 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
     * makes that state undefined (except for the active render pass), so an
     * application is required to bind it again.  Invalidate here so binding
     * the same object used by the secondary cannot be incorrectly elided.
+    *
+    * A draw that hk_fs2cs_try_defer_draw() deferred needs that state until it
+    * is recorded, at the end of the pass if it is the only one (DXVK records
+    * whole passes in a secondary on tilers). If nothing can bind other state
+    * before then, leave the state in place, and let whatever records the draw
+    * invalidate it (hk_fs2cs_pending::holds_secondary_state).
     */
+   const bool may_defer =
+      !primary_conditional.active && hk_pass_has_only_secondaries(cmd);
    for (uint32_t i = 0; i < commandBufferCount; ++i) {
       VK_FROM_HANDLE(hk_cmd_buffer, secondary, pCommandBuffers[i]);
 
@@ -1925,14 +1977,19 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
          &primary_conditional, secondary->state.conditional.inherited);
       vk_cmd_queue_execute(&secondary->vk.cmd_queue, commandBuffer, disp);
       /* Copies and deferred FS2CS draws queued by the secondary end with it,
-       * before restoring conditional state and invalidating graphics state. */
-      hk_fs2cs_flush_pending(cmd);
+       * before restoring conditional state and invalidating graphics state,
+       * unless the draw may wait for the end of the pass. */
+      if (!may_defer)
+         hk_fs2cs_flush_pending(cmd);
       hk_copy_pending_drain(cmd);
       cmd->state.conditional = primary_conditional;
    }
    hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
 
-   hk_cmd_invalidate_graphics_state(cmd);
+   if (cmd->state.fs2cs.pending)
+      cmd->state.fs2cs.holds_secondary_state = true;
+   else
+      hk_cmd_invalidate_graphics_state(cmd);
    hk_cmd_invalidate_compute_state(cmd);
 }
 
@@ -5042,7 +5099,11 @@ hk_CmdBindDescriptorBuffersEXT(
    const VkDescriptorBufferBindingInfoEXT *pBindingInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_fs2cs_flush_pending(cmd);
+
+   /* Only vkCmdSetDescriptorBufferOffsets2EXT() reads these addresses, so a
+    * deferred FS2CS draw keeps the sets it was recorded with. DXVK binds the
+    * buffers in the primary again between vkCmdExecuteCommands() and
+    * vkCmdEndRendering(). */
 
    /* Push descriptors keep their own command-buffer storage
     * (bufferlessPushDescriptors is true) and do not require or read a bound

@@ -1973,6 +1973,117 @@ test_secondary_cmd_buffer_lifecycle(void)
    finish_mock_device(&dev);
 }
 
+/* A deferred FS2CS draw stays deferred after vkCmdExecuteCommands(), with the
+ * state it needs, only if the pass gets all its commands from secondaries. */
+static void
+test_fs2cs_secondary_contents(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   dev.cmd_dispatch.CmdSetLineWidth = mock_replay_cmd_set_line_width;
+   dev.vk.command_dispatch_table = &dev.cmd_dispatch;
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_primary = NULL, *vk_sec = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_primary) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd =
+      container_of(vk_primary, struct hk_cmd_buffer, vk);
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   VkCommandBuffer sec =
+      hk_cmd_buffer_to_handle(container_of(vk_sec, struct hk_cmd_buffer, vk));
+
+   const VkCommandBufferInheritanceInfo inheritance = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+   };
+   const VkCommandBufferBeginInfo sec_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+      .pInheritanceInfo = &inheritance,
+   };
+   assert(hk_BeginCommandBuffer(sec, &sec_begin) == VK_SUCCESS);
+   /* Leaves a deferred draw and its vertex shader. */
+   vk_cmd_enqueue_CmdSetLineWidth(sec, 1.0f);
+   assert(hk_EndCommandBuffer(sec) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+
+   struct hk_api_shader mock_vs;
+   memset(&mock_vs, 0, sizeof(mock_vs));
+   secondary_replay_mock_vs = &mock_vs;
+   wrap_fs2cs_flush_intercept = true;
+
+   const VkRenderingFlags secondary =
+      VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+   const struct {
+      const char *name;
+      bool in_pass;
+      VkRenderingFlags flags;
+      bool predicate, nested, stays;
+   } cases[] = {
+      {"secondaries only", true, secondary, false, false, true},
+      {"secondaries and inline", true,
+       secondary | VK_RENDERING_CONTENTS_INLINE_BIT_KHR, false, false, false},
+      {"inline", true, 0, false, false, false},
+      {"no pass", false, secondary, false, false, false},
+      {"predicate of the primary", true, secondary, true, false, false},
+      {"nestedCommandBuffer", true, secondary, false, true, false},
+   };
+   unsigned failures = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      secondary_replay_calls = 0;
+      wrap_fs2cs_flush_calls = 0;
+      cmd->sync.in_pass = cases[i].in_pass;
+      cmd->state.gfx.render.flags = cases[i].flags;
+      cmd->state.conditional.active = cases[i].predicate;
+      dev.vk.enabled_features.nestedCommandBuffer = cases[i].nested;
+      hk_CmdExecuteCommands(cb, 1, &sec);
+
+      const bool bound = cmd->state.gfx.shaders[MESA_SHADER_VERTEX] != NULL;
+      bool ok = cmd->state.fs2cs.pending == cases[i].stays &&
+                bound == cases[i].stays &&
+                wrap_fs2cs_flush_calls == !cases[i].stays &&
+                (cases[i].stays || wrap_fs2cs_flush_saw_vs[0]);
+
+      /* The next one records the draw before it replays anything. */
+      if (ok && cases[i].stays) {
+         hk_CmdExecuteCommands(cb, 1, &sec);
+         ok = wrap_fs2cs_flush_calls == 1 && wrap_fs2cs_flush_saw_vs[0] &&
+              secondary_replay_calls == 2 && cmd->state.fs2cs.pending;
+      }
+      if (!ok) {
+         fprintf(stderr, "FAIL test_fs2cs_secondary_contents: %s\n",
+                 cases[i].name);
+         failures++;
+      }
+      cmd->state.fs2cs.pending = false;
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = NULL;
+   }
+   if (failures != 0)
+      abort();
+
+   wrap_fs2cs_flush_intercept = false;
+   secondary_replay_mock_vs = NULL;
+   cmd->sync.in_pass = false;
+   cmd->state.conditional.active = false;
+   hk_cmd_buffer_ops.destroy(vk_sec);
+   hk_cmd_buffer_ops.destroy(vk_primary);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
 static void
 test_dirty_cmds_pool_reset_and_destroy(void)
 {
@@ -2698,6 +2809,7 @@ main(void)
    test_partial_reset_and_cs_create_poisoning();
    test_reset_command_pool_and_pristine_skip();
    test_secondary_cmd_buffer_lifecycle();
+   test_fs2cs_secondary_contents();
    test_fs2cs_entry_point_flushes();
    test_fs2cs_multi_draw_deferral();
    test_dirty_cmds_pool_reset_and_destroy();

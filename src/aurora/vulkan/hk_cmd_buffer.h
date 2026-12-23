@@ -5404,6 +5404,10 @@ struct hk_cmd_buffer {
       uint64_t descriptor_buffers[HK_MAX_DESCRIPTOR_BUFFERS];
       struct hk_conditional_render_state conditional;
 
+      /* How the subpass being recorded gets its commands. The runtime begins
+       * it with vkCmdBeginRendering() and leaves this out of the flags. */
+      VkSubpassContents subpass_contents;
+
       uint8_t deferred_clear_count;
       bool deferred_clear_flushing;
       /* Flushing deferred clears at vkEndCommandBuffer(), where no subsequent
