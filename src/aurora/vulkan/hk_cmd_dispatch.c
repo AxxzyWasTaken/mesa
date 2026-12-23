@@ -4050,6 +4050,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &cmd->state.cs.descriptors,
                                         api->minmax_set_mask);
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+   } else if (internal) {
+      hk_cmd_note_mesh_kernel_lazy_twin_site(cmd, cs, s, sink.data, grid,
+                                             local_size, texture_pointers,
+                                             NULL);
    }
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    cs->weak_barrier_end = cs->current;
@@ -5515,6 +5519,12 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             sink.data + sink.length - AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE,
             root_ptr, texture_pointers, local_size, rq_range);
          hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+      } else if (internal_graphics) {
+         assert(sink.length >= AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
+         hk_cmd_note_mesh_kernel_lazy_twin_site(
+            cmd, cs, s,
+            sink.data + sink.length - AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE,
+            grid, local_size, texture_pointers, &rq_range);
       }
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       /* The indirect pair ends in the deferred launch's own weak ordering
@@ -5716,6 +5726,10 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &cmd->state.cs.descriptors,
                                         api->minmax_set_mask);
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+   } else if (internal_graphics) {
+      hk_cmd_note_mesh_kernel_lazy_twin_site(cmd, cs, s, sink.data, grid,
+                                             local_size, texture_pointers,
+                                             &rq_range);
    }
 
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
@@ -11584,14 +11598,14 @@ hk_patch_compute_lazy_twin_site(struct hk_device *dev,
                                 struct hk_api_shader *twin,
                                 struct hk_lazy_twin_staged_patch *out)
 {
-   struct hk_shader *s = hk_only_variant(twin);
-   struct hk_linked_shader *linked = s ? s->only_linked : NULL;
-   if (!s || !linked || !linked->b.bo || !linked->b.bo->va)
+   struct hk_shader *s = &twin->variants[site->comp.variant];
+   struct hk_linked_shader *linked = s->only_linked;
+   if (!linked || !linked->b.bo || !linked->b.bo->va)
       return false;
 
    const struct hk_root_descriptor_table *root_cpu = NULL;
    const uint64_t root_ptr = hk_lazy_twin_patch_build_root(
-      alloc, site, s, MESA_SHADER_COMPUTE, &root_cpu);
+      alloc, site, s, twin->vk.stage, &root_cpu);
    if (!root_ptr)
       return false;
 

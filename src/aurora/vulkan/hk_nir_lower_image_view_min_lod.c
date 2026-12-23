@@ -352,6 +352,8 @@ hk_nir_has_lod_bias_ops(const nir_shader *nir)
    return false;
 }
 
+/* The load may be a wider one: the clamp-to-0 index follows the sampler index,
+ * and the two are vectorized where a shader needs both. */
 static bool
 can_resolve_clamp0_lod_bias_addr(nir_scalar s)
 {
@@ -362,7 +364,7 @@ can_resolve_clamp0_lod_bias_addr(nir_scalar s)
    nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
    return (load->intrinsic == nir_intrinsic_load_global_constant ||
            load->intrinsic == nir_intrinsic_load_global_constant_offset) &&
-          load->def.bit_size == 16 && load->def.num_components == 1;
+          load->def.bit_size == 16;
 }
 
 static nir_def *
@@ -374,11 +376,13 @@ resolve_clamp0_lod_bias_addr(nir_builder *b, nir_scalar s,
    if (instr->type != nir_instr_type_intrinsic)
       return NULL;
    nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-   if (load->intrinsic == nir_intrinsic_load_global_constant &&
-       load->def.bit_size == 16 && load->def.num_components == 1) {
+   if (load->def.bit_size != 16)
+      return NULL;
+   /* From the start of the load. */
+   clamp0_delta_B += 2 * s.comp;
+   if (load->intrinsic == nir_intrinsic_load_global_constant) {
       return nir_iadd_imm(b, load->src[0].ssa, clamp0_delta_B);
-   } else if (load->intrinsic == nir_intrinsic_load_global_constant_offset &&
-              load->def.bit_size == 16 && load->def.num_components == 1) {
+   } else if (load->intrinsic == nir_intrinsic_load_global_constant_offset) {
       if (clamp0_delta_B > 0) {
          nir_def *offset =
             nir_iadd_imm(b, load->src[1].ssa, (uint32_t)clamp0_delta_B);
@@ -775,8 +779,15 @@ rewrite_g17p_unbiased_handle(nir_builder *b, nir_scalar s,
    }
 
    nir_alu_instr *alu = nir_instr_as_alu(instr);
-   if (alu->op == nir_op_iand)
-      return unbiased_idx;
+   if (alu->op == nir_op_iand) {
+      /* Keep the mask, by which hk_is_border_emulation_if() knows the probes of
+       * the custom-border emulation. */
+      const unsigned mask =
+         can_resolve_clamp0_lod_bias_addr(nir_scalar_chase_alu_src(s, 0)) ? 1
+                                                                          : 0;
+      return nir_iand(b, unbiased_idx,
+                      nir_mov_scalar(b, nir_scalar_chase_alu_src(s, mask)));
+   }
 
    assert(alu->op == nir_op_bcsel);
    nir_def *cond = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 0));

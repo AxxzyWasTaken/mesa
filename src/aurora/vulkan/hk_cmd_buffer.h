@@ -6116,6 +6116,10 @@ enum hk_lazy_twin_site_kind {
    HK_LAZY_TWIN_SITE_FS2CS,
    HK_LAZY_TWIN_SITE_AGX3_VDM_VS,
    HK_LAZY_TWIN_SITE_AGX2_VDM_VS,
+   /* The mesh program and, on M5, the task (object) program of a native mesh
+    * state record. The two are patched apart. */
+   HK_LAZY_TWIN_SITE_AGX3_VDM_MESH,
+   HK_LAZY_TWIN_SITE_AGX3_VDM_TASK,
    HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
    HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
    HK_LAZY_TWIN_SITE_LEGACY_PPP_FS,
@@ -6170,7 +6174,14 @@ struct hk_lazy_twin_site {
          bool split_local;
          bool in_threads;
          bool g15_hal200_launch;
+         /* The variant launched: not 0 for some kernels of a mesh or task
+          * shader, which run ahead of the render with the graphics root. */
+         uint8_t variant;
       } comp;
+      struct {
+         /* gfx->mesh.launch of the record. */
+         uint32_t launch;
+      } mesh;
       struct {
          struct hk_fast_link_key_vs link_key;
          uint64_t draw_params;
@@ -6250,6 +6261,8 @@ struct hk_lazy_twin_staged_patch {
    bool m5_vertex_tps;
    uint32_t m5_render_primary_B;
    uint32_t m5_render_secondary_B;
+   bool has_m5_mesh_program;
+   struct drm_asahi_render_program_v2 m5_mesh_program;
    bool has_g18_compute_res;
    struct drm_asahi_g18_compute_resources g18_compute_res;
    bool has_g18_render_res;
@@ -6345,6 +6358,15 @@ void hk_m5_note_render_stage_resource(const struct hk_device *dev,
                                       struct hk_cs *cs, bool fragment,
                                       uint32_t primary_B,
                                       uint32_t secondary_B);
+void hk_m5_note_render_program(const struct hk_device *dev, struct hk_cs *cs,
+                               const struct drm_asahi_render_program_v2 *prog);
+void hk_cmd_note_mesh_lazy_twin_sites(struct hk_cmd_buffer *cmd,
+                                      struct hk_cs *cs, void *record,
+                                      bool task);
+void hk_cmd_note_mesh_kernel_lazy_twin_site(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, const struct hk_shader *s,
+   void *record, struct agx_grid grid, struct agx_workgroup local_size,
+   uint64_t texture_pointers, const struct agx3_ioto_uniform_range *rq_range);
 void hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                    enum hk_lazy_twin_site_kind kind,
                                    void *record,

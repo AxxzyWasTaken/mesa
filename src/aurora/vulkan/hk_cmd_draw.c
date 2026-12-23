@@ -2310,6 +2310,9 @@ hk_m5_vertex_secondary_storage(const struct agx_linked_shader *linked)
 }
 
 
+/* agx_vdm_mesh_state_info::raw_mesh_template of an M5 mesh program. */
+#define HK_M5_MESH_PROGRAM_TEMPLATE 0x40
+
 /* The object program of a native mesh draw: the compiled API task shader when
  * one is bound (opt-in, G17S), else the mesh shader's passthrough or
  * predicated object. */
@@ -2329,6 +2332,26 @@ hk_native_mesh_object(struct hk_graphics_state *gfx, bool *task)
    return &mesh->variants[gfx->mesh.object_params ||
                           !mesh->variants[HK_MESH_VARIANT_RAST].compiled
       ? HK_MESH_VARIANT_PREDICATED_OBJECT : HK_MESH_VARIANT_RAST];
+}
+
+static uint32_t
+hk_workgroup_threads(const struct hk_shader *s)
+{
+   return s->b.info.workgroup_size[0] * s->b.info.workgroup_size[1] *
+          s->b.info.workgroup_size[2];
+}
+
+/* What the task (object) program of a native mesh draw asks of the kernel. A
+ * task stage compiled for the native object->mesh record asks for the TA mesh
+ * rendering buffer that backs it. That buffer backs the payload too, so a task
+ * whose mesh reads no grid (hk_mesh_info::m5_no_grid_record) asks for it the
+ * same way. */
+static uint32_t
+hk_m5_object_usage_flags(const struct hk_device *dev, bool task)
+{
+   return DRM_ASAHI_RENDER_PROGRAM_OBJECT |
+          (task && hk_m5_task_record(dev->dev.params.features)
+              ? DRM_ASAHI_RENDER_PROGRAM_TASK : 0);
 }
 
 static ATTRIBUTE_NOINLINE void
@@ -2408,8 +2431,7 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          return;
       }
       programs[0].legacy.threadgroup_bytes = vs->b.info.local_size;
-      programs[0].threads = vs->b.info.workgroup_size[0] *
-         vs->b.info.workgroup_size[1] * vs->b.info.workgroup_size[2];
+      programs[0].threads = hk_workgroup_threads(vs);
       programs[0].usage_flags = DRM_ASAHI_RENDER_PROGRAM_MESH;
       bool task;
       struct hk_shader *object = hk_native_mesh_object(gfx, &task);
@@ -2422,17 +2444,8 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                            object->b.info.preamble_scratch_size;
       programs[2].legacy.secondary_bytes =
          hk_m5_vertex_secondary_storage(&object->only_linked->b);
-      programs[2].threads = task ? object->b.info.workgroup_size[0] *
-                                   object->b.info.workgroup_size[1] *
-                                   object->b.info.workgroup_size[2]
-                                 : 3;
-      programs[2].usage_flags = DRM_ASAHI_RENDER_PROGRAM_OBJECT;
-      /* A task stage compiled for the native object->mesh record asks the
-       * kernel for the TA mesh rendering buffer that backs it. That buffer
-       * backs the payload too, so a task whose mesh reads no grid
-       * (hk_mesh_info::m5_no_grid_record) asks for it the same way. */
-      if (task && hk_m5_task_record(dev->dev.params.features))
-         programs[2].usage_flags |= DRM_ASAHI_RENDER_PROGRAM_TASK;
+      programs[2].threads = task ? hk_workgroup_threads(object) : 3;
+      programs[2].usage_flags = hk_m5_object_usage_flags(dev, task);
    }
    const struct drm_asahi_render_program legacy[2] = {programs[0].legacy, programs[1].legacy};
    const size_t count = mesh ? 3 : 2;
@@ -2451,13 +2464,31 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_m5_note_render_program(const struct hk_device *dev, struct hk_cs *cs,
+                          const struct drm_asahi_render_program_v2 *prog)
+{
+   const bool v2 =
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2) != 0;
+   const void *value = v2 ? (const void *)prog : (const void *)&prog->legacy;
+   const size_t entry_bytes = v2 ? sizeof(*prog) : sizeof(prog->legacy);
+
+   for (size_t off = 0; off + entry_bytes <= cs->render_resources.size;
+        off += entry_bytes) {
+      if (!memcmp((const uint8_t *)cs->render_resources.data + off, value,
+                  entry_bytes))
+         return;
+   }
+   util_dynarray_append_array(&cs->render_resources, uint8_t, value,
+                              entry_bytes);
+   cs->m5_render_resources_last_size = 0;
+}
+
+void
 hk_m5_note_render_stage_resource(const struct hk_device *dev,
                                  struct hk_cs *cs, bool fragment,
                                  uint32_t primary_B, uint32_t secondary_B)
 {
-   const bool v2 =
-      (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2) != 0;
-   struct drm_asahi_render_program_v2 prog = {
+   const struct drm_asahi_render_program_v2 prog = {
       .legacy = {
          .stage = fragment ? 1u : 0u,
          .primary_bytes = primary_B,
@@ -2470,18 +2501,7 @@ hk_m5_note_render_stage_resource(const struct hk_device *dev,
             fragment ? cs->tile_resources.multisample_bytes : 0u,
       },
    };
-   const void *value = v2 ? (const void *)&prog : (const void *)&prog.legacy;
-   const size_t entry_bytes = v2 ? sizeof(prog) : sizeof(prog.legacy);
-
-   for (size_t off = 0; off + entry_bytes <= cs->render_resources.size;
-        off += entry_bytes) {
-      if (!memcmp((const uint8_t *)cs->render_resources.data + off, value,
-                  entry_bytes))
-         return;
-   }
-   util_dynarray_append_array(&cs->render_resources, uint8_t, value,
-                              entry_bytes);
-   cs->m5_render_resources_last_size = 0;
+   hk_m5_note_render_program(dev, cs, &prog);
 }
 
 static void
@@ -20981,6 +21001,106 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
 }
 
+/* A site of a stage of the bound graphics shaders: what follows from the
+ * shader and the root that the draw uploaded. */
+static struct hk_lazy_twin_site
+hk_gfx_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                      enum hk_lazy_twin_site_kind kind, void *record,
+                      const struct hk_api_shader *api)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_lazy_twin_site site = {
+      .kind = kind,
+      .ref = api->lazy_twin_ref,
+      .cs = cs,
+      .record = record,
+      .needs_border = api->border_source != NULL,
+      .needs_minmax = api->minmax_source != NULL,
+      .lod_bias_trigger_mask =
+         api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
+      .needs_long_texel = api->long_texel_source != NULL,
+      .min_lod_unemulated_mask =
+         api->min_lod_source
+            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
+            : 0,
+      .root_gpu = gfx->root,
+      .root_cpu = gfx->root_cpu,
+      .root_size = gfx->root_size,
+   };
+   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
+                                     api->minmax_set_mask);
+   return site;
+}
+
+/* `record` is the state record of a native mesh launch, `task` whether its
+ * object program is the application's task shader. */
+void
+hk_cmd_note_mesh_lazy_twin_sites(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                 void *record, bool task)
+{
+   if (cmd->in_meta)
+      return;
+
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_api_shader *mesh_api = gfx->shaders[MESA_SHADER_MESH];
+   if (hk_api_shader_is_late_lazy(mesh_api)) {
+      struct hk_lazy_twin_site site = hk_gfx_lazy_twin_site(
+         cmd, cs, HK_LAZY_TWIN_SITE_AGX3_VDM_MESH, record, mesh_api);
+      site.mesh.launch = gfx->mesh.launch;
+      hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+   }
+
+   /* The object that replays a task kernel's record is the driver's. */
+   const struct hk_api_shader *task_api = gfx->shaders[MESA_SHADER_TASK];
+   if (task && hk_api_shader_is_late_lazy(task_api) &&
+       !task_api->variants[HK_TASK_VARIANT_MAIN].info.mesh.m5_task_replay) {
+      const struct hk_lazy_twin_site site = hk_gfx_lazy_twin_site(
+         cmd, cs, HK_LAZY_TWIN_SITE_AGX3_VDM_TASK, record, task_api);
+      hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+   }
+}
+
+/* `record` is the launch of `s`, a kernel of a graphics stage, which runs
+ * ahead of the render. */
+void
+hk_cmd_note_mesh_kernel_lazy_twin_site(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, const struct hk_shader *s,
+   void *record, struct agx_grid grid, struct agx_workgroup local_size,
+   uint64_t texture_pointers, const struct agx3_ioto_uniform_range *rq_range)
+{
+   if (cmd->in_meta ||
+       (s->info.stage != MESA_SHADER_TASK && s->info.stage != MESA_SHADER_MESH))
+      return;
+
+   /* A Gen1 mesh kernel has every emulation compiled in. */
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (s->info.stage == MESA_SHADER_MESH && agx_chip_gen1_mesh(dev->dev.chip))
+      return;
+
+   const struct hk_api_shader *api = cmd->state.gfx.shaders[s->info.stage];
+   if (!hk_api_shader_is_late_lazy(api))
+      return;
+
+   const bool indirect = agx_is_indirect(grid);
+   struct hk_lazy_twin_site site = hk_gfx_lazy_twin_site(
+      cmd, cs,
+      indirect ? HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT
+               : HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
+      record, api);
+   if (rq_range)
+      site.rq_range = *rq_range;
+   site.comp.texture_pointers = texture_pointers;
+   site.comp.local_size[0] = local_size.x;
+   site.comp.local_size[1] = local_size.y;
+   site.comp.local_size[2] = local_size.z;
+   if (!indirect)
+      memcpy(site.comp.global_size, grid.count, sizeof(site.comp.global_size));
+   site.comp.g15_hal200_launch = agx_dev_g15_spill_launch(&dev->dev);
+   assert(s >= api->variants && s < api->variants + UINT8_MAX);
+   site.comp.variant = s - api->variants;
+   hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+}
+
 static bool
 hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              uint8_t **out_p, struct hk_shader *hw_vs,
@@ -22119,7 +22239,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                .object_pipeline = object_program,
                .mesh_pipeline = pipeline_program,
                .raw_object_template = 0,
-               .raw_mesh_template = 0x40,
+               .raw_mesh_template = HK_M5_MESH_PROGRAM_TEMPLATE,
                .raw_tail = {0, 1, mesh_threadgroup, 0, 0},
             };
             if (agx_chip_g17_m5(dev->dev.chip) &&
@@ -22153,14 +22273,13 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          if (agx_chip_gen1_mesh(dev->dev.chip)) {
             mesh_vdm_emitted = hk_cs_should_emit_agx3_vdm_vs(
                cs, mesh_vdm, AGX_VDM_MESH_STATE_LENGTH);
-            if (mesh_vdm_emitted) {
-               memcpy(out, mesh_vdm, AGX_VDM_MESH_STATE_LENGTH);
-               out += AGX_VDM_MESH_STATE_LENGTH;
-            }
          } else {
-            memcpy(out, mesh_vdm, AGX_VDM_MESH_STATE_LENGTH);
-            out += AGX_VDM_MESH_STATE_LENGTH;
             hk_cs_invalidate_vdm_vertex_state(cs);
+         }
+         if (mesh_vdm_emitted) {
+            memcpy(out, mesh_vdm, AGX_VDM_MESH_STATE_LENGTH);
+            hk_cmd_note_mesh_lazy_twin_sites(cmd, cs, out, task);
+            out += AGX_VDM_MESH_STATE_LENGTH;
          }
          if (unlikely(dev->frame_anatomy) && mesh_vdm_emitted) {
             cs->anatomy_vdm++;
@@ -29623,6 +29742,7 @@ hk_record_mesh_launch_continuation(
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
    }
+   hk_cmd_note_mesh_lazy_twin_sites(cmd, cs, cs->current, task);
    cs->current += AGX_VDM_MESH_STATE_LENGTH;
    /* Continuation updates the VDM's active mesh state directly; invalidate
     * the cached launch-0 mesh state so the next draw does not elide its
@@ -34497,6 +34617,92 @@ hk_CmdBeginConditionalRendering2EXT(
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
+/* The other fields of the record, the draw's fragment shader and its partner
+ * stage are laid out for the recorded shader. Emulation in its body changes
+ * none of what they depend on. */
+static bool
+hk_mesh_twin_interface_matches(const struct hk_shader *orig,
+                               const struct hk_shader *twin)
+{
+   const struct hk_mesh_info *a = &orig->info.mesh, *b = &twin->info.mesh;
+   return orig->info.uvs.size == twin->info.uvs.size &&
+          !memcmp(orig->b.info.workgroup_size, twin->b.info.workgroup_size,
+                  sizeof(orig->b.info.workgroup_size)) &&
+          a->max_vertices == b->max_vertices &&
+          a->max_primitives == b->max_primitives &&
+          a->primitive_stride_B == b->primitive_stride_B &&
+          a->g17p_storage_B == b->g17p_storage_B &&
+          a->payload_size_B == b->payload_size_B &&
+          /* The root names the pool bound for the recorded shader. */
+          a->spill_B >= b->spill_B;
+}
+
+/* Replace one program of a native mesh state record. The rest of it stays:
+ * a job on the GPU can rewrite its first words (hk_g17p_queue_mesh_skip_link()). */
+static bool
+hk_patch_mesh_lazy_twin_site(struct hk_device *dev,
+                             struct hk_lazy_twin_patch_alloc *alloc,
+                             const struct hk_lazy_twin_site *site,
+                             struct hk_api_shader *twin,
+                             struct hk_lazy_twin_staged_patch *out)
+{
+   const bool mesh = site->kind == HK_LAZY_TWIN_SITE_AGX3_VDM_MESH;
+   static_assert(HK_MESH_VARIANT_MAIN == 0 && HK_TASK_VARIANT_MAIN == 0,
+                 "the native program is the first variant");
+   struct hk_shader *s = &twin->variants[0];
+   struct hk_linked_shader *linked = s->only_linked;
+   if (!s->compiled || !linked || !linked->b.bo || !linked->b.bo->va ||
+       !hk_mesh_twin_interface_matches(&site->ref->shader->variants[0], s))
+      return false;
+
+   const struct hk_root_descriptor_table *root_cpu = NULL;
+   const uint64_t root_ptr = hk_lazy_twin_patch_build_root(
+      alloc, site, s, twin->vk.stage, &root_cpu);
+   if (!root_ptr)
+      return false;
+
+   const uint64_t program = hk_lazy_twin_upload_agx3_graphics_program(
+      dev, alloc, s, linked, root_ptr, root_cpu, site);
+   if (!program)
+      return false;
+
+   uint32_t template = 0;
+   if (agx_chip_g17_m5(dev->dev.chip)) {
+      template = mesh ? HK_M5_MESH_PROGRAM_TEMPLATE : 0;
+
+      const uint32_t scratch = MAX2(linked->b.scratch_size,
+                                    linked->b.agx3_spectpr_scratch_size);
+      out->m5_vertex_tps = scratch != 0 || s->b.info.scratch_size != 0 ||
+                           s->b.info.preamble_scratch_size != 0;
+      out->has_m5_mesh_program = true;
+      out->m5_mesh_program = (struct drm_asahi_render_program_v2){
+         .legacy = {
+            .primary_bytes = scratch,
+            .secondary_bytes = hk_m5_vertex_secondary_storage(&linked->b),
+            .threadgroup_bytes = s->b.info.local_size,
+         },
+         .threads = hk_workgroup_threads(s),
+         .usage_flags = mesh ? DRM_ASAHI_RENDER_PROGRAM_MESH
+                             : hk_m5_object_usage_flags(dev, true),
+      };
+   } else if (s->b.info.has_preamble &&
+              (!hk_g17p_native_cprog_qualified(&s->b.info) ||
+               !hk_g17p_mesh_cprog_template(&s->b.info, &template))) {
+      return false;
+   }
+
+   struct agx_vdm_state_vertex_pipeline_pair pair;
+   if (!agx_vdm_state_vertex_pipeline_pair_pack(dev->dev.chip, program,
+                                                template, &pair))
+      return false;
+   out->hw_stage = MESA_SHADER_VERTEX;
+   out->offset = mesh ? AGX_VDM_MESH_STATE_MESH_PAIR_OFFSET
+                      : AGX_VDM_MESH_STATE_OBJECT_PAIR_OFFSET;
+   out->size = sizeof(pair.bytes);
+   memcpy(out->bytes, pair.bytes, sizeof(pair.bytes));
+   return true;
+}
+
 bool
 hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
                                  struct hk_lazy_twin_patch_alloc *alloc,
@@ -34508,6 +34714,10 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
    out->cs = site->cs;
    out->offset = 0;
    out->extra_size = 0;
+
+   if (site->kind == HK_LAZY_TWIN_SITE_AGX3_VDM_MESH ||
+       site->kind == HK_LAZY_TWIN_SITE_AGX3_VDM_TASK)
+      return hk_patch_mesh_lazy_twin_site(dev, alloc, site, twin, out);
 
    if (site->kind == HK_LAZY_TWIN_SITE_AGX3_VDM_VS ||
        site->kind == HK_LAZY_TWIN_SITE_AGX2_VDM_VS) {

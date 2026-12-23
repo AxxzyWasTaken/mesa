@@ -1064,6 +1064,10 @@ struct hk_api_shader {
    /* That twin of a mesh or geometry shader, or its own minLod twin. */
    bool per_vertex_twin;
 
+   /* Twin of a Gen1 mesh shader: the software variant of that shader, which
+    * owns this one, or NULL (hk_sw_mesh_variant()). */
+   const struct hk_shader *mesh_sw;
+
    /* Non-NULL for a fragment shader whose depth/stencil feedback loop is only
     * known at draw time: what its zs_self_dep twin compiles from. */
    struct hk_border_source *fbl_source;
@@ -1493,11 +1497,22 @@ hk_main_mesh_variant(struct hk_api_shader *obj)
    return &obj->variants[HK_MESH_VARIANT_MAIN];
 }
 
+/* Whether draws and dispatches with the shader have to record patch sites
+ * (struct hk_lazy_twin_site). */
+static inline bool
+hk_api_shader_is_late_lazy(const struct hk_api_shader *api)
+{
+   return api && api->late_desc_lazy_twin &&
+          (api->border_source || api->minmax_source || api->min_lod_source ||
+           api->lod_bias_source || api->long_texel_source);
+}
+
 static struct hk_shader *
 hk_sw_mesh_variant(struct hk_api_shader *obj)
 {
    assert(obj->vk.stage == MESA_SHADER_MESH);
-   return &obj->variants[HK_MESH_VARIANT_SW];
+   return obj->mesh_sw ? (struct hk_shader *)obj->mesh_sw
+                       : &obj->variants[HK_MESH_VARIANT_SW];
 }
 
 static struct hk_shader *

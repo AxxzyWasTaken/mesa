@@ -1353,6 +1353,8 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
                   dev, p->cs, p->hw_stage == MESA_SHADER_FRAGMENT,
                   p->m5_render_primary_B, p->m5_render_secondary_B);
             }
+            if (p->has_m5_mesh_program)
+               hk_m5_note_render_program(dev, p->cs, &p->m5_mesh_program);
             if (p->has_g18_compute_res) {
                hk_g18_merge_compute_resources(&p->cs->g18_compute_resources,
                                               &p->g18_compute_res);
@@ -8721,6 +8723,29 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    return published;
 }
 
+/* The native mesh or object program of an M5 draw, but for its address. */
+static struct agx3_g17p_graphics_program_desc
+hk_m5_mesh_program_desc(const struct hk_device *dev, const struct hk_shader *s,
+                        const struct hk_linked_shader *linked,
+                        const struct agx3_ioto_uniform_range *ranges,
+                        size_t count)
+{
+   return (struct agx3_g17p_graphics_program_desc){
+      .usc_clusters = dev->dev.params.num_clusters_total,
+      .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
+      .uniform_ranges = ranges, .uniform_range_count = count,
+      .shader_binary_size = linked->b.size,
+      /* The thread-private frame also holds returned atomic words
+       * (agx3_spectpr_scratch_size), as for the vertex and fragment programs. */
+      .scratch_size = MAX2(linked->b.scratch_size,
+                           linked->b.agx3_spectpr_scratch_size),
+      .nr_gprs = linked->b.nr_gprs,
+      .compiler_d_valid = linked->b.g17p_compiler_d_valid,
+      .compiler_d = linked->b.g17p_compiler_d,
+      .threadgroup_memory_size_B = s->b.info.local_size,
+   };
+}
+
 uint64_t
 hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                               struct hk_linked_shader *linked, bool object,
@@ -8795,20 +8820,8 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        bo->va->addr > UINT64_MAX - entry)
       goto refused;
 
-   struct agx3_g17p_graphics_program_desc d = {
-      .usc_clusters = dev->dev.params.num_clusters_total,
-      .shader_va = bo->va->addr + entry,
-      .uniform_ranges = ranges, .uniform_range_count = count,
-      .shader_binary_size = linked->b.size,
-      /* The thread-private frame also holds returned atomic words
-       * (agx3_spectpr_scratch_size), as for the vertex and fragment programs. */
-      .scratch_size = MAX2(linked->b.scratch_size,
-                           linked->b.agx3_spectpr_scratch_size),
-      .nr_gprs = linked->b.nr_gprs,
-      .compiler_d_valid = linked->b.g17p_compiler_d_valid,
-      .compiler_d = linked->b.g17p_compiler_d,
-      .threadgroup_memory_size_B = s->b.info.local_size,
-   };
+   struct agx3_g17p_graphics_program_desc d =
+      hk_m5_mesh_program_desc(dev, s, linked, ranges, count);
    size_t bound;
    if (!agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count, &bound))
       goto refused;
@@ -11342,6 +11355,8 @@ hk_lazy_twin_upload_agx3_graphics_program(
    if (s->info.agx3_combined_sampler_valid)
       return 0;
    const bool fragment = s->info.stage == MESA_SHADER_FRAGMENT;
+   const bool mesh = s->info.stage == MESA_SHADER_MESH;
+   const bool native_mesh = mesh || s->info.stage == MESA_SHADER_TASK;
    const bool native_spills =
       fragment && agx_tilebuffer_spills(&site->fs.tilebuffer);
    const unsigned root_uniform = s->info.agx3_root_uniform;
@@ -11360,7 +11375,7 @@ hk_lazy_twin_upload_agx3_graphics_program(
       ranges[count++] = site->rq_range;
    }
 
-   if (!fragment) {
+   if (!fragment && !native_mesh) {
       const unsigned nr_attribs = DIV_ROUND_UP(
          BITSET_LAST_BIT(s->info.vs.attrib_components_read), 4);
       const unsigned uniform_base =
@@ -11411,7 +11426,7 @@ hk_lazy_twin_upload_agx3_graphics_program(
             .address = site->vs.draw_id_ptr,
          };
       }
-   } else {
+   } else if (fragment) {
       if (native_spills) {
          if (!site->fs.spilled_rt_descs_gpu || !linked->g17p_emrt_heap_base)
             return 0;
@@ -11455,9 +11470,24 @@ hk_lazy_twin_upload_agx3_graphics_program(
       };
    }
 
+   /* Which launch of the draw this record is. The twin may keep its root, and
+    * with it this word, in other uniforms than the recorded program. */
+   if (mesh && agx_chip_gen1_mesh(dev->dev.chip)) {
+      if (root_uniform < 4 || !dev->rodata.mesh_launch_indices ||
+          site->mesh.launch >= HK_MESH_LAUNCHES_MAX ||
+          count >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES)
+         return 0;
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = root_uniform - 4,
+         .size_halfs = 2,
+         .address = dev->rodata.mesh_launch_indices + 4u * site->mesh.launch,
+      };
+   }
+
    bool effective_uses_root = s->info.agx3_uses_root;
    uint8_t live_set_count = s->info.set_count;
-   if ((!fragment || (!s->info.agx3_gen1_fragment_rq &&
+   if (!native_mesh &&
+       (!fragment || (!s->info.agx3_gen1_fragment_rq &&
                       !linked->g17p_unrecorded_reads)) &&
        s->b.info.agx3_root_uniform_usage_valid) {
       effective_uses_root = s->b.info.agx3_main_uses_root_uniform ||
@@ -11490,6 +11520,27 @@ hk_lazy_twin_upload_agx3_graphics_program(
                                 HK_AGX3_G17P_GRAPHICS_MAX_RANGES, &count))
       return 0;
 
+   if (native_mesh && agx_chip_g17_m5(dev->dev.chip)) {
+      struct agx3_g17p_graphics_program_desc d =
+         hk_m5_mesh_program_desc(dev, s, linked, ranges, count);
+      size_t bound, written;
+      if (!agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count,
+                                            &bound))
+         return 0;
+      struct agx_ptr dst = hk_lazy_twin_patch_alloc_bytes(
+         alloc, bound, AGX_IOTO_PROGRAM_ALIGNMENT);
+      if (!dst.cpu)
+         return 0;
+      d.program_va = dst.gpu;
+      if (!agx3_g17g_mesh_program_upload(dev->dev.chip, &d, !mesh, NULL,
+                                         dst.cpu, bound, &written))
+         return 0;
+      hk_lazy_twin_patch_retain_bo(alloc, linked->b.bo);
+      if (s->b.info.rodata.size_16)
+         hk_lazy_twin_patch_retain_bo(alloc, s->bo);
+      return dst.gpu;
+   }
+
    const uint32_t pass_type = linked->b.fragment_control.opaque[0] >> 29;
    struct hk_agx3_g17p_graphics_program_desc desc = {
       .usc_clusters = dev->dev.params.num_clusters_total,
@@ -11497,8 +11548,10 @@ hk_lazy_twin_upload_agx3_graphics_program(
       .uniform_ranges = ranges,
       .uniform_range_count = count,
       .shader_binary_size = linked->b.size,
-      .scratch_size =
-         MAX2(linked->b.scratch_size, linked->b.agx3_spectpr_scratch_size),
+      .scratch_size = MAX3(linked->b.scratch_size,
+                           mesh ? s->b.info.scratch_size : 0,
+                           linked->b.agx3_spectpr_scratch_size),
+      .threadgroup_memory_size_B = mesh ? s->b.info.local_size : 0,
       .nr_gprs = linked->b.nr_gprs,
       .compiler_d_valid = linked->b.g17p_compiler_d_valid,
       .compiler_d = linked->b.g17p_compiler_d,
