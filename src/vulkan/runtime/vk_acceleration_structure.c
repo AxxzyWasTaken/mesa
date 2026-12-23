@@ -1760,14 +1760,6 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
 
       vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
 
-      const char *stop_after = getenv("AURORA_G17P_AS_STOP_AFTER");
-      if (!stop_after)
-         stop_after = getenv("ASAHI_G17P_AS_STOP_AFTER");
-      if (args->emit_markers && stop_after && strcmp(stop_after, "morton") == 0) {
-         free(states);
-         return;
-      }
-
       if (batch_state.any_late_pair_compression) {
          vk_build_stage(pair_triangles, commandBuffer, device, meta, args, states, infoCount, VK_PAIR_TRIANGLES_BUILD_FLAGS, false);
          vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
