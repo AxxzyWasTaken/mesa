@@ -148,7 +148,12 @@ nir_live_defs_impl(nir_function_impl *impl)
        */
       nir_block *block = nir_block_worklist_pop_head(&state.worklist);
 
-      u_sparse_bitset_dup(&block->live_in, &block->live_out);
+      /* Dup initializes a fresh set. A back edge can queue a block again
+       * while its previous live_in still owns nodes under the impl.
+       */
+      u_sparse_bitset_free(&block->live_in);
+      u_sparse_bitset_dup_with_ctx(&block->live_in, &block->live_out,
+                                  state.mem_ctx);
 
       nir_if *following_if = nir_block_get_following_if(block);
       if (following_if)

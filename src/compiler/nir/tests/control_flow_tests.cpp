@@ -50,6 +50,45 @@ protected:
    }
 };
 
+TEST_F(nir_cf_test, live_sets_on_loop_revisit)
+{
+   nir_def *cond = nir_unit_test_uniform_input(b, 1, 1);
+   nir_def *x = nir_unit_test_uniform_input(b, 1, 32, 1);
+   nir_loop *loop = nir_push_loop(b);
+   nir_push_if(b, cond);
+   nir_def *a = nir_iadd_imm(b, x, 1);
+   nir_push_else(b, NULL);
+   nir_def *c = nir_iadd_imm(b, x, 2);
+   nir_pop_if(b, NULL);
+   nir_def *phi = nir_if_phi(b, a, c);
+   nir_use(b, phi);
+   nir_break_if(b, nir_unit_test_uniform_input(b, 1, 1, 2));
+   nir_pop_loop(b, loop);
+
+   nir_function_impl *impl = b->impl;
+   nir_metadata_require(impl, nir_metadata_block_index);
+#ifndef NDEBUG
+   const size_t before = ralloc_total_size(impl);
+#endif
+   for (unsigned i = 0; i < 2; i++) {
+      nir_metadata_require(impl, nir_metadata_live_defs);
+      nir_block *header = nir_loop_first_block(loop);
+      EXPECT_TRUE(u_sparse_bitset_test(&header->live_in, x->index));
+      EXPECT_TRUE(u_sparse_bitset_test(&header->live_in, cond->index));
+      EXPECT_TRUE(u_sparse_bitset_test(&nir_def_block(a)->live_out, a->index));
+      EXPECT_FALSE(u_sparse_bitset_test(&nir_def_block(a)->live_out, c->index));
+      EXPECT_TRUE(u_sparse_bitset_test(&nir_def_block(c)->live_out, c->index));
+      EXPECT_FALSE(u_sparse_bitset_test(&nir_def_block(c)->live_out, a->index));
+      EXPECT_TRUE(u_sparse_bitset_test(&nir_def_block(phi)->live_in, phi->index));
+      EXPECT_FALSE(u_sparse_bitset_test(&header->live_in, phi->index));
+
+      nir_progress(true, impl, nir_metadata_block_index);
+#ifndef NDEBUG
+      EXPECT_EQ(before, ralloc_total_size(impl));
+#endif
+   }
+}
+
 TEST_F(nir_cf_test, delete_break_in_loop)
 {
    /* Create IR:
