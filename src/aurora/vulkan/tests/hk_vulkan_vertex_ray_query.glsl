@@ -5,10 +5,11 @@
  * above the left half of the target. */
 layout(push_constant) uniform Push {
    uvec2 scene;
+   uint rows; /* That the target has: one for each instance. */
 };
 
 #ifdef QUERY
-#define MISS 0.0625
+#define MISS 0.03125
 
 /* 1 for a hit, MISS for a miss. */
 float probe(vec2 at)
@@ -39,11 +40,11 @@ layout(location = 0) flat out float value;
 layout(set = 0, binding = 0) uniform sampler2D numbers;
 #endif
 
-/* Eight columns side by side, of two triangles each. */
-vec2 place(uint column, uint corner)
+/* Sixteen columns side by side, of two triangles each, in every row. */
+vec2 place(uint column, uint row, uint corner)
 {
-   return vec2(float(column + (corner & 1u)) / 4.0 - 1.0,
-               float(corner >> 1) * 2.0 - 1.0);
+   return vec2(float(column + (corner & 1u)) / 8.0 - 1.0,
+               float(row + (corner >> 1)) / float(rows) * 2.0 - 1.0);
 }
 
 void main()
@@ -51,16 +52,18 @@ void main()
    /* Corners 0, 1, 2 and 3, 2, 1. */
    const uint i = uint(gl_VertexIndex) % 6u;
    const uint column = uint(gl_VertexIndex) / 6u;
+   const uint row = uint(gl_InstanceIndex);
    uint corner = i < 3u ? i : 6u - i;
    float result = 1.0;
 
 #ifdef QUERY
    /* Each vertex has a ray of its own, halfway to the middle of the column. */
-   const vec2 middle = vec2((float(column) + 0.5) / 4.0 - 1.0, 0);
-   result = probe(mix(place(column, corner), middle, 0.5));
-   float wanted = column < 4u ? 1.0 : MISS;
+   const vec2 middle = vec2((float(column) + 0.5) / 8.0 - 1.0, 0);
+   result = probe(mix(place(column, row, corner), middle, 0.5));
+   float wanted = column < 8u ? 1.0 : MISS;
 #ifdef TEXTURE
-   result *= textureLod(numbers, vec2((float(column) + 0.5) / 8.0, 0.5), 0.0).r;
+   result *=
+      textureLod(numbers, vec2((float(column) + 0.5) / 16.0, 0.5), 0.0).r;
    wanted *= float(column + 1u);
 #endif
    /* The first vertex gives a triangle its value. Another one with a wrong
@@ -69,8 +72,39 @@ void main()
       corner = i < 3u ? 0u : 3u;
 #endif
 
-   gl_Position = vec4(place(column, corner), 0, 1);
-   value = result;
+   gl_Position = vec4(place(column, row, corner), 0, 1);
+   value = result + float(row) * 32.0;
+}
+#endif
+
+#ifdef TESC
+layout(vertices = 3) out;
+layout(location = 0) in float value[];
+layout(location = 0) out float corner_value[];
+
+void main()
+{
+   gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;
+   corner_value[gl_InvocationID] = value[gl_InvocationID];
+   gl_TessLevelOuter[0] = 1.0;
+   gl_TessLevelOuter[1] = 1.0;
+   gl_TessLevelOuter[2] = 1.0;
+   gl_TessLevelInner[0] = 1.0;
+}
+#endif
+
+#ifdef TESE
+/* At level 1 the patch stays one triangle. */
+layout(triangles, equal_spacing, ccw) in;
+layout(location = 0) in float corner_value[];
+layout(location = 0) flat out float value;
+
+void main()
+{
+   gl_Position = gl_TessCoord.x * gl_in[0].gl_Position +
+                 gl_TessCoord.y * gl_in[1].gl_Position +
+                 gl_TessCoord.z * gl_in[2].gl_Position;
+   value = corner_value[0];
 }
 #endif
 

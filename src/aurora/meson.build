@@ -603,8 +603,9 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   endforeach
 
   # Ray queries in vertex shaders, in renders and in compute kernels, with and
-  # without a texture, and a draw without a whole triangle in front of a geometry
-  # shader with a query: all must record on the same chips.
+  # without a texture, with direct and indirect draws, and a draw without a whole
+  # triangle in front of a geometry shader with a query: all must record on the
+  # same chips.
   foreach chip : ['g15s', 'g16g', 'g17p']
     test(
       'hk-' + chip + '-vertex-ray-query',
