@@ -564,6 +564,7 @@ add_stage(VkPipelineShaderStageCreateInfo *stages, uint32_t *count,
    };
 }
 
+/* Prints the error if there is one, so that the other cases still run. */
 static VkPipeline
 create_pipeline(VkPipelineLayout layout, unsigned c)
 {
@@ -638,7 +639,7 @@ create_pipeline(VkPipelineLayout layout, unsigned c)
          },
    };
    VkPipeline pipeline;
-   CHECK(vkCreateGraphicsPipelines(
+   const VkResult result = vkCreateGraphicsPipelines(
       dev, VK_NULL_HANDLE, 1,
       &(VkGraphicsPipelineCreateInfo){
          .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -654,9 +655,14 @@ create_pipeline(VkPipelineLayout layout, unsigned c)
          .pColorBlendState = &blend,
          .layout = layout,
       },
-      NULL, &pipeline));
+      NULL, &pipeline);
    for (uint32_t i = 0; i < stage_count; ++i)
       vkDestroyShaderModule(dev, stages[i].module, NULL);
+   if (result != VK_SUCCESS) {
+      printf("%s: FAIL, vkCreateGraphicsPipelines returned %d\n", cases[c].name,
+             result);
+      return VK_NULL_HANDLE;
+   }
    return pipeline;
 }
 
@@ -982,6 +988,10 @@ main(int argc, char **argv)
       if (arrays != (cases[c].queries != 0))
          continue;
       const VkPipeline pipeline = create_pipeline(layout, c);
+      if (!pipeline) {
+         ++failed;
+         continue;
+      }
       const bool indexed = cases[c].restart;
       push.corners = cases[c].tesc.code || indexed ? 4 : 6;
       const uint32_t vertices = COLUMNS * push.corners;
