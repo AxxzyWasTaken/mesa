@@ -664,7 +664,7 @@ projective_tail(const agx_context *ctx, agx_block *block, unsigned nodes,
 {
    if (ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
        !ctx->key || ctx->key->is_helper || ctx->key->dev.emit_agx3d ||
-       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       !agx_isa_is_agx3(ctx->key->dev.encoding) ||
        nodes < 48 || nodes > 192 || end < 16 || peak < 48 || peak > 64)
       return false;
 
@@ -692,7 +692,7 @@ compact_fragment_order(const agx_context *ctx, agx_block *block, unsigned nodes,
 {
    if (ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
        !ctx->key || ctx->key->is_helper || ctx->key->dev.emit_agx3d ||
-       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       !agx_isa_is_agx3(ctx->key->dev.encoding) ||
        end <= live_out || peak > 48 || nodes > 128)
       return false;
 

@@ -16315,7 +16315,6 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    const bool agx3_compute_math = (agx3b || m5) && !g18_scans &&
                                   !graphics_kernel &&
                                   nir->info.stage == MESA_SHADER_COMPUTE;
-   const bool m5_compute_math = m5 && agx3_compute_math;
    const bool agx2_compute =
       !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
       !nir->info.ray_queries;
@@ -16444,7 +16443,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          agx3b && nir->info.stage == MESA_SHADER_COMPUTE;
       NIR_PASS(unrolled, nir, agx_nir_unroll_runtime_loops_ex, m5_unroll_factor,
                320, m5_unroll_widest, rotate_main,
-               m5 && nir->info.stage == MESA_SHADER_COMPUTE);
+               (agx3b || m5) && nir->info.stage == MESA_SHADER_COMPUTE);
       if (unrolled)
          agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
                                loop_nir_opts);
@@ -16614,7 +16613,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
        * fast variants, which are more likely to spill the extra live values.
        */
       const struct agx_shader_profile *profile = agx_shader_profile(nir);
-      if (m5 && !fast_compile &&
+      if (!fast_compile &&
           (profile->kind == AGX_PROFILE_LIGHT ||
            profile->remat == AGX_REMAT_COMPOSITE ||
            nir->info.stage == MESA_SHADER_VERTEX))
@@ -17297,7 +17296,7 @@ pre_preamble:
    /* After the selects of trivial if-else statements exist and before
     * multiply-adds are fused.
     */
-   if (m5_compute_math && !fast_compile && !nir->info.internal) {
+   if (agx3_compute_math && !fast_compile && !nir->info.internal) {
       bool unswitched = false;
       NIR_PASS(unswitched, nir, agx_nir_unswitch_uniform_mode);
       if (unswitched) {
@@ -23350,7 +23349,7 @@ after_schedule:
 
    if ((ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE) &&
        !ctx->is_preamble && !key->is_helper && !key->fast_compile &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d) {
       const struct agx_shader_profile *profile = agx_shader_profile(nir);
       if (ctx->stage == MESA_SHADER_FRAGMENT && profile->remat == AGX_REMAT_OPAQUE) {
          AGX_PASS(ctx, agx3_space_material_reads, 9);
@@ -32232,7 +32231,7 @@ static bool agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
                                 bool opt_select_shifted_half,
                                 bool *cprog_rejected);
 
-/* On AGX3C compute/vertex shaders, expanding the general preamble uniform cap
+/* On AGX3 compute/vertex shaders, expanding the general preamble uniform cap
  * from 480 to 504 halves can lift occupancy or reduce spills, but on already-
  * spilling shaders an extra preamble promotion can occasionally add spills at
  * unchanged occupancy. Roll back to the 480-half cap when the 504-half compile
@@ -32394,7 +32393,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       maybe_coarse_rollback ? nir_shader_clone(NULL, nir) : NULL;
    const bool maybe_preamble_480_rollback =
       !key->fast_compile && !post_opt_skip && !key->secondary &&
-      !key->no_preamble && key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !key->no_preamble && is_agx3_early &&
       (nir->info.stage == MESA_SHADER_COMPUTE ||
        nir->info.stage == MESA_SHADER_VERTEX) &&
       (key->max_preamble_uniforms == 0 || key->max_preamble_uniforms > 480u);
@@ -32661,7 +32660,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       blob_finish(&base_blob);
    }
 
-   /* When the expanded 504-half AGX3C general preamble budget still leaves a
+   /* When the expanded 504-half general preamble budget still leaves a
     * spilling shader (above the 480-half threshold), compare against the
     * legacy 480-half cap and roll back if the wider budget added spills at
     * unchanged occupancy or lost occupancy. Promoted constants are part of

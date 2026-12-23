@@ -1820,8 +1820,7 @@ agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
    return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
            (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
             ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
-            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d &&
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) ||
+            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
           agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_SPLIT && I->src[0].kill;
