@@ -6,6 +6,8 @@
 #include "hk_drm_prior_core.h"
 #include "hk_drm_render_core.h"
 
+/* Every check in this test is an assert(); keep them in NDEBUG builds. */
+#undef NDEBUG
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>

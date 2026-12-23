@@ -11,6 +11,8 @@
 #include "hk_image.h"
 #include "hk_image_view.h"
 
+/* Every check in this test is an assert(); keep them in NDEBUG builds. */
+#undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

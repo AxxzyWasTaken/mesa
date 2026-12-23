@@ -6,7 +6,6 @@
  * deep-copy isolation, conservative VA hazard detection, and drain points.
  */
 
-#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -18,6 +17,10 @@
 #include "hk_physical_device.h"
 #include "hk_query_pool.h"
 #include "vk_acceleration_structure.h"
+
+/* Every check in this test is an assert(); keep them in NDEBUG builds. */
+#undef NDEBUG
+#include <assert.h>
 
 struct recorded_batch {
    uint32_t info_count;
