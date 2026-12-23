@@ -4384,6 +4384,34 @@ test_carriers_fold_into_query_copy(void)
    }
 }
 
+/* The stream of the copy may hold launches that use other queries, as when the
+ * command buffer joins it with a copy of occlusion queries. */
+static void
+test_carriers_fold_into_joined_copy(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(fold_chips); ++c) {
+      const enum agx_chip chip = fold_chips[c];
+      uint64_t table[2] = {0}, first[1] = {0};
+      struct hk_cmd_buffer *mid = new_cmd(chip, true);
+      struct hk_cmd_buffer *res = new_cmd(chip, true);
+      struct hk_cmd_buffer *cmds[] = {carrier_cmd(chip, 0),
+                                      carrier_cmd(chip, 1), mid, res};
+      struct hk_cs *streams[] = {resolve_queries(mid, 0, 1, first),
+                                 resolve_queries(res, 0, 2, table)};
+      for (unsigned i = 0; i < ARRAY_SIZE(streams); ++i) {
+         streams[i]->stats.query_copy_dispatches++;
+         hk_cs_note_query_range(streams[i], 2, 0, 8);
+         hk_cs_note_query_range(streams[i], 2, 0, 3 * 8);
+         hk_cs_note_query_range(streams[i], 1, 8 * 5, 8);
+         hk_cs_note_imm_write_query_range(streams[i], 2, 8 * 4, 8);
+      }
+      struct fold f = fold_submit(chip, cmds, 4, true, NULL);
+      T("carrier folds into a copy next to other queries",
+        f.ok && f.mask[1] && f.absorbed == 1 && !first[0] && !table[0] &&
+           table[1] == query(0).addr);
+   }
+}
+
 /* Everything that must keep the carrier. Each case is the two-carrier
  * submission below with one thing changed. */
 static void
@@ -4451,7 +4479,7 @@ test_carriers_keep_when_copy_cannot_take_them(void)
             copy = resolve_queries(res, 0, 2, k == PLAIN_COPY ? NULL : table);
          if (k == COPY_WITH_RESET) {
             copy->stats.query_reset_dispatches++;
-            hk_cs_note_query_range(copy, 1, 8 * 5, 8);
+            hk_cs_note_query_range(copy, 1, 8 * 1, 8);
          }
          if (k == COPY_UNORDERED)
             memset(copy->sync.dep, 0, sizeof(copy->sync.dep));
@@ -4590,6 +4618,8 @@ test_fold_random_submissions(void)
             break;
          case 3:
             resolve_queries(cmd, q, 1 + RND(FOLD_QUERIES - q), tables[i]);
+            if (RND(2))
+               hk_cs_note_query_range(last_cs(cmd), 2, 0, 8 * FOLD_QUERIES);
             break;
          default:
             cmds[i] = carrier_cmd(chip, q);
@@ -4680,6 +4710,7 @@ main(void)
    test_absorb_bare_cdm_stamp_carriers();
    test_launch_carrier_tracking();
    test_carriers_fold_into_query_copy();
+   test_carriers_fold_into_joined_copy();
    test_carriers_keep_when_copy_cannot_take_them();
    test_resubmitted_copy_forgets_redirects();
    test_fold_random_submissions();

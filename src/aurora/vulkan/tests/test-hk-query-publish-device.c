@@ -16,10 +16,14 @@
  * transform feedback query is in the stream of the geometry helpers that
  * write its counters, or in one that waits for their render. And if a query
  * is reset and used again, check that the reset is between the two stores.
+ *
+ * Copies of timestamps are recorded the same way, to check which ones the host
+ * may run and which ones can read other queries (struct hk_stamp_redirect).
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_event.h"
+#include "hk_physical_device.h"
 #include "hk_query_pool.h"
 #include "libagx_shaders.h"
 
@@ -557,6 +561,236 @@ check_gpu_only(void)
    PROC(DestroyQueryPool)(device, q, NULL);
 }
 
+/* The usage of every vkd3d-proton buffer, which spans its whole allocation and
+ * is what ResolveQueryData writes, also on a readback heap. */
+#define VKD3D_USAGE                                                            \
+   (VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |                                \
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |      \
+    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |  \
+    VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |                                 \
+    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |                                 \
+    VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |     \
+    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)
+
+static VkBuffer
+create_buffer(VkBufferUsageFlags usage)
+{
+   const VkBufferCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 65536,
+      .usage = usage,
+   };
+   VkBuffer buf;
+   CHECK(PROC(CreateBuffer)(device, &info, NULL, &buf) == VK_SUCCESS);
+   return buf;
+}
+
+/* The table of cs if it has exactly one, else NULL. */
+static const struct hk_stamp_redirect *
+only_table(const struct hk_cs *cs)
+{
+   return util_dynarray_num_elements(&cs->stamp_redirects,
+                                     struct hk_stamp_redirect) == 1
+             ? cs->stamp_redirects.data
+             : NULL;
+}
+
+/* Whether every query of the table's copy can take its value elsewhere. */
+static bool
+table_usable(const struct hk_cs *cs, const struct hk_stamp_redirect *r)
+{
+   for (uint32_t i = 0; i < r->count; ++i) {
+      if (r->table[i] ||
+          hk_cs_query_word_use(cs, r->handle, r->offset_B + i * r->stride_B) !=
+             HK_QUERY_WORD_COPIED)
+         return false;
+   }
+   return true;
+}
+
+static uint64_t saved_features;
+static bool saved_host_qcopy;
+
+/* Record as for a kernel that publishes timestamps on the host. */
+static void
+begin_host_stamps(void)
+{
+   saved_features = dev->dev.params.features;
+   saved_host_qcopy = dev->host_qcopy_enabled;
+   dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+   dev->host_qcopy_enabled = true;
+}
+
+static void
+end_host_stamps(void)
+{
+   dev->dev.params.features = saved_features;
+   dev->host_qcopy_enabled = saved_host_qcopy;
+}
+
+/* Copy timestamps to a buffer of the given usage, whose memory another buffer
+ * of usage alias also is bound to. The worker of the queue may only take the
+ * copy if nothing on the GPU can read the memory: a later submission may, with
+ * nothing but a barrier in between. In every case the copy must have a table
+ * to take the values of other queries from, up to the largest one. */
+static void
+check_timestamp_copy(const char *name, VkBufferUsageFlags usage,
+                     VkBufferUsageFlags alias, uint32_t count,
+                     VkQueryResultFlags flags, bool host, bool table)
+{
+   begin_host_stamps();
+   VkBuffer dst = create_buffer(usage), other = VK_NULL_HANDLE;
+   VkMemoryRequirements req;
+   PROC(GetBufferMemoryRequirements)(device, dst, &req);
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   uint32_t type = 0;
+   while (type < pdev->mem_type_count &&
+          !((req.memoryTypeBits & BITFIELD_BIT(type)) &&
+            (pdev->mem_types[type].propertyFlags &
+             VK_MEMORY_PROPERTY_HOST_CACHED_BIT)))
+      ++type;
+   CHECK(type < pdev->mem_type_count);
+   const VkMemoryAllocateFlagsInfo alloc_flags = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+   };
+   const VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &alloc_flags,
+      .allocationSize = req.size,
+      .memoryTypeIndex = type,
+   };
+   VkDeviceMemory memory;
+   CHECK(PROC(AllocateMemory)(device, &mai, NULL, &memory) == VK_SUCCESS);
+   CHECK(PROC(BindBufferMemory)(device, dst, memory, 0) == VK_SUCCESS);
+   if (alias) {
+      other = create_buffer(alias);
+      CHECK(PROC(BindBufferMemory)(device, other, memory, 0) == VK_SUCCESS);
+   }
+
+   const VkQueryPoolCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP,
+      .queryCount = count + 8,
+   };
+   VkQueryPool q;
+   CHECK(PROC(CreateQueryPool)(device, &info, NULL, &q) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_query_pool, hq, q);
+   CHECK(hq->handle);
+
+   VkCommandBuffer cb = begin(name);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   PROC(CmdCopyQueryPoolResults)(cb, q, 8, count, dst, 256, 8, flags);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+   unsigned copies = 0, tables = 0, host_copies = 0;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      copies += cs->stats.query_copy_dispatches;
+      host_copies += util_dynarray_num_elements(&cs->host_qcopies,
+                                                struct hk_host_qcopy_op);
+      util_dynarray_foreach(&cs->stamp_redirects, struct hk_stamp_redirect, r) {
+         tables++;
+         CHECK(r->handle == hq->handle && r->count == count &&
+               r->stride_B == hq->query_stride &&
+               r->offset_B == hq->query_start + 8 * hq->query_stride &&
+               r->wait == !!(flags & VK_QUERY_RESULT_WAIT_BIT));
+         CHECK(table_usable(cs, r));
+      }
+   }
+   const bool ok = copies == 1 && tables == table && host_copies == host;
+   printf("%s %-24s %u queries, %u tables, %u for the host\n",
+          ok ? "ok  " : "FAIL", name, count, tables, host_copies);
+   failed |= !ok;
+
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyQueryPool)(device, q, NULL);
+   PROC(DestroyBuffer)(device, dst, NULL);
+   PROC(DestroyBuffer)(device, other, NULL);
+   PROC(FreeMemory)(device, memory, NULL);
+   end_host_stamps();
+}
+
+/* Occlusion queries and timestamps resolved at the end of a frame. The command
+ * buffer joins both copies into one stream, and the timestamps of other
+ * commands must still find a table there. */
+static void
+check_joined_copies(void)
+{
+   begin_host_stamps();
+   VkQueryPool q[2];
+   const VkQueryType types[] = {VK_QUERY_TYPE_OCCLUSION,
+                                VK_QUERY_TYPE_TIMESTAMP};
+   for (unsigned i = 0; i < 2; ++i) {
+      const VkQueryPoolCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+         .queryType = types[i],
+         .queryCount = 72,
+      };
+      CHECK(PROC(CreateQueryPool)(device, &info, NULL, &q[i]) == VK_SUCCESS);
+   }
+   VK_FROM_HANDLE(hk_query_pool, timestamps, q[1]);
+
+   VkCommandBuffer cb = begin("copies in one stream");
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   begin_rendering(cb, 0);
+   PROC(CmdBeginQuery)(cb, q[0], 0, 0);
+   draw_with_helper(cmd);
+   PROC(CmdEndQuery)(cb, q[0], 0);
+   PROC(CmdEndRendering)(cb);
+   const VkQueryResultFlags wait =
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+   PROC(CmdCopyQueryPoolResults)(cb, q[0], 0, 1, buffer, 0, 8, wait);
+   PROC(CmdCopyQueryPoolResults)(cb, q[1], 0, 72, buffer, 4096, 8, wait);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+   const struct hk_cs *found = NULL;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->stamp_redirects.size) {
+         CHECK(!found);
+         found = cs;
+      }
+   }
+   CHECK(found);
+   const struct hk_stamp_redirect *r = only_table(found);
+   const bool ok = found->stats.query_copy_dispatches == 2 && r &&
+                   r->handle == timestamps->handle && r->count == 72 &&
+                   table_usable(found, r);
+   printf("%s %-24s %u copies joined\n", ok ? "ok  " : "FAIL", case_name,
+          (unsigned)found->stats.query_copy_dispatches);
+   failed |= !ok;
+
+   watch_lo = watch_hi = 0;
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   for (unsigned i = 0; i < 2; ++i)
+      PROC(DestroyQueryPool)(device, q[i], NULL);
+   end_host_stamps();
+}
+
+static void
+check_timestamp_copies(void)
+{
+   const VkBufferUsageFlags dst = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+   const VkBufferUsageFlags src = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+   const VkQueryResultFlags wait =
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+
+   check_timestamp_copy("copy to private", dst, 0, 72, wait, true, true);
+   check_timestamp_copy("copy, no wait", dst, 0, 72, VK_QUERY_RESULT_64_BIT,
+                        true, true);
+   check_timestamp_copy("copy to source", dst | src, 0, 72, wait, false, true);
+   check_timestamp_copy("copy to address",
+                        dst | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, 0, 72,
+                        wait, false, true);
+   check_timestamp_copy("copy to vkd3d", VKD3D_USAGE, 0, 72, wait, false, true);
+   check_timestamp_copy("copy to shared", dst, src, 72, wait, false, true);
+   check_timestamp_copy("copy to shared vkd3d", dst, VKD3D_USAGE, 72, wait,
+                        false, true);
+   check_timestamp_copy("copy of a heap", VKD3D_USAGE, 0,
+                        HK_STAMP_REDIRECT_MAX_QUERIES, wait, false, true);
+   check_timestamp_copy("copy of too many", VKD3D_USAGE, 0,
+                        HK_STAMP_REDIRECT_MAX_QUERIES + 1, wait, false, false);
+}
+
 int
 main(void)
 {
@@ -703,6 +937,8 @@ main(void)
       check_acceleration_structure_size();
    check_event();
    check_gpu_only();
+   check_timestamp_copies();
+   check_joined_copies();
 
    PROC(DestroyBuffer)(device, buffer, NULL);
    PROC(FreeMemory)(device, memory, NULL);

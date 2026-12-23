@@ -416,6 +416,10 @@ struct hk_queue {
       struct util_dynarray cbs;
       struct util_dynarray cs_buf;
       struct util_dynarray pass_recs;
+      /* Aliases left to the host worker, struct hk_host_ts_alias_op. */
+      struct util_dynarray host_ops;
+      /* Redirect table entries to set, struct hk_ts_alias_patch. */
+      struct util_dynarray patches;
    } ts_mat;
 
    /* Compute kick (hk_compute_kick.c). watched is set at device creation
@@ -893,6 +897,17 @@ bool hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 bool hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
                               const struct vk_queue_submit *submit,
                               struct vk_queue_submit *effective);
+
+struct hk_ts_alias_patch {
+   uint64_t *entry;
+   uint64_t addr;
+};
+
+bool hk_queue_route_ts_aliases(struct hk_queue *queue,
+                               struct hk_cs *const *streams,
+                               unsigned stream_count, const bool *strip_mask,
+                               bool host_ok, bool *mat_mask,
+                               unsigned *copy_count);
 
 VkResult hk_queue_materialize_ts_aliases(
    struct hk_device *dev, struct hk_queue *queue,

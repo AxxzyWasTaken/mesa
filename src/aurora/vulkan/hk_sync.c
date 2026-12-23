@@ -11512,33 +11512,6 @@ sync_cs_stamps_slot(const struct hk_cs *cs, const struct agx_timestamp_req *slot
                            slot->offset_B);
 }
 
-static bool
-sync_ranges_touch_slot(const struct util_dynarray *ranges,
-                       const struct agx_timestamp_req *slot)
-{
-   util_dynarray_foreach(ranges, struct hk_query_access_range, r) {
-      if (r->handle == slot->handle && r->start_B < slot->offset_B + UINT64_C(8) &&
-          r->end_B > slot->offset_B)
-         return true;
-   }
-   return false;
-}
-
-/* Whether every query access of cs is a copy that reads through a table, so
- * nothing in cs writes a query or reads one past the tables. */
-static bool
-sync_cs_only_copies_queries(const struct hk_cs *cs)
-{
-   const unsigned copies =
-      util_dynarray_num_elements(&cs->stamp_redirects, struct hk_stamp_redirect);
-   return cs->type == HK_CS_CDM && copies &&
-          cs->stats.query_copy_dispatches == copies &&
-          util_dynarray_num_elements(&cs->query_access_ranges,
-                                     struct hk_query_access_range) == copies &&
-          !cs->query_access_untracked && !cs->imm_write_query_untracked &&
-          !cs->imm_write_query_ranges.size && !cs->query_reset_pending;
-}
-
 /* Give the query of a carrier about to be dropped the value of src, the end
  * timestamp of the command at stream prev_idx, by patching the copies of that
  * query. Succeeds only if the first stream of the submission after prev that
@@ -11577,22 +11550,19 @@ sync_redirect_stamp(struct hk_cmd_buffer *const *cmdbufs, unsigned cmdbuf_count,
          ++idx;
          if (idx == carrier_idx || absorbed_mask[idx])
             continue;
-         if (sync_cs_stamps_slot(cs, src) || sync_cs_stamps_slot(cs, dst) ||
-             cs->query_access_untracked || cs->imm_write_query_untracked ||
-             sync_ranges_touch_slot(&cs->imm_write_query_ranges, src) ||
-             sync_ranges_touch_slot(&cs->imm_write_query_ranges, dst))
+         if (sync_cs_stamps_slot(cs, src) || sync_cs_stamps_slot(cs, dst))
             return false;
 
-         const bool reads_src =
-            sync_ranges_touch_slot(&cs->query_access_ranges, src);
-         if (!sync_ranges_touch_slot(&cs->query_access_ranges, dst)) {
-            if (reads_src && !sync_cs_only_copies_queries(cs))
-               return false;
+         const enum hk_query_word_use src_use =
+            hk_cs_query_word_use(cs, src->handle, src->offset_B);
+         const enum hk_query_word_use dst_use =
+            hk_cs_query_word_use(cs, dst->handle, dst->offset_B);
+         if (src_use == HK_QUERY_WORD_OTHER || dst_use == HK_QUERY_WORD_OTHER)
+            return false;
+         if (dst_use == HK_QUERY_WORD_UNUSED)
             continue;
-         }
 
-         if (!reads_src || !sync_cs_only_copies_queries(cs) ||
-             (skip_mask && skip_mask[idx]) ||
+         if (src_use == HK_QUERY_WORD_UNUSED || (skip_mask && skip_mask[idx]) ||
              sync_cdm_dep_off(resolved[idx].barrier[HK_SYNC_CDM],
                               resolved[idx].prior[HK_SYNC_CDM], prior_base_cdm,
                               cdm_total) < resolved[carrier_idx].index)
