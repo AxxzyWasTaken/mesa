@@ -15205,8 +15205,17 @@ hk_g17p_local_read_inline_epilog_part(
    /* The main part runs the tests unless an earlier part did: draws whose
     * epilog would (alpha to coverage) do not get here. Choosing at draw time
     * instead would put the coverage update in a branch, which the AGX3 backends
-    * refuse ahead of a tile read. */
+    * refuse ahead of a tile read. Fold the draw key's API sample mask for the
+    * same reason: a run-time mask on a forced-early coverage update splits into
+    * an if/else in agx_nir_split_g17p_sample_tests() on AGX3B, which
+    * agx3_order_g17p_local_read_tile_ops() refuses ahead of a tile read. */
    NIR_PASS(_, nir, hk_nir_fold_tests_zs, !lr_ekey.link.already_ran_zs);
+   const unsigned all_samples = BITFIELD_MASK(samples);
+   const unsigned api_sample_mask =
+      (lr_ekey.api_sample_mask & all_samples) == all_samples
+         ? 0xffu
+         : (lr_ekey.api_sample_mask & all_samples);
+   NIR_PASS(_, nir, hk_nir_fold_api_sample_mask, api_sample_mask);
 
    NIR_PASS(_, nir, agx_nir_lower_tilebuffer_with_conversions, &tib, NULL, NULL,
             NULL, NULL, false, lr_ekey.lower_srgb, lr_ekey.lower_r11g11b10,
