@@ -189,11 +189,11 @@ enum agx_chip_record {
     * timestamp carrier of stamp_carrier_launch_cs(), and queue->ts_carrier_bo,
     * which carries unordered start stamps and the render packer's overflow
     * stamps. Hardware results on G17P (J616C, mesa#2119), the M5 parts, and
-    * G18G (J873g). On G15S that command never completes: the compute pipe
-    * makes no completion-stamp progress and the kernel fail-stops the GPU
-    * (mesa#2233). The other native chips have no result with it, so their
-    * carriers keep a launch and the render packer gives them no overflow
-    * stamps. */
+    * G18G (J873g). On G15S (mesa#2233) and G16G (J773g, mesa#2239) that
+    * command never completes: the compute pipe makes no completion-stamp
+    * progress and the kernel fail-stops the GPU. G15G and G15C have no result
+    * and are treated like G15S. On these chips the carriers keep a launch and
+    * the render packer writes no overflow stamps. */
    AGX_RECORD_CDM_BARRIER_ONLY_COMMAND = 1 << 26,
 };
 
@@ -283,7 +283,9 @@ enum agx_chip_quirk {
    /* Queue recovers from stalled event-wait polls. */
    AGX_QUIRK_EVENT_WAIT_POLLS = 1 << 21,
    /* GEN1 ray-tracing and mesh paths are enabled without separate classic
-    * kernel feature gating. */
+    * kernel feature gating. Only for G17P: on 27.2 firmware the A18 Pro takes
+    * the M5 command set, for which the kernel does not report
+    * DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT, although mesh shaders work. */
    AGX_QUIRK_GEN1_IMPLICIT_RT_MESH = 1 << 22,
    /* Multi-die packaging (excluded from single-die AGX3C gates). */
    AGX_QUIRK_MULTI_DIE = 1 << 23,
