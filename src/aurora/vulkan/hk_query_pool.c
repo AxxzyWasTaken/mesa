@@ -2007,9 +2007,19 @@ hk_query_is_available(struct hk_device *dev, struct hk_query_pool *pool,
 
 #define HK_QUERY_TIMEOUT 2000000000ull
 
-/* The point of a query while hk_query_note_submit() replaces its submission.
- * No timeline gets that far. */
-#define HK_OQ_POINT_CHANGING UINT64_MAX
+/* Change the latest submission of a query. Readers must not pair the queue of
+ * one submission with the point of another, and going back to an earlier
+ * submission brings an old point back: a point that did not change does not
+ * tell them that nothing did, but the sequence number does. */
+static void
+hk_oq_set_latest_submit(struct hk_oq_submit *s, struct hk_queue *queue,
+                        uint64_t point)
+{
+   p_atomic_inc(&s->seq);
+   p_atomic_set(&s->queue, queue);
+   p_atomic_set(&s->point, point);
+   p_atomic_inc(&s->seq);
+}
 
 void
 hk_query_note_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
@@ -2017,26 +2027,31 @@ hk_query_note_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
 {
    util_dynarray_foreach(&cmd->oq_ends, struct hk_oq_end, e) {
       struct hk_oq_submit *s = &e->pool->oq_submit[e->query];
-      /* Readers check the point again after the queue: change it first so
-       * they never pair this queue with the previous point. Not to 0, which
-       * is a query without a submission: the previous one may still run, with
-       * its mark set and its counts on their way. */
-      p_atomic_set(&s->point, HK_OQ_POINT_CHANGING);
-      p_atomic_set(&s->queue, queue);
-      p_atomic_set(&s->point, point);
+      /* A submission can end a query more than once, with resets in between.
+       * The one before it is still the one before it. */
+      if (s->queue == queue && s->point == point)
+         continue;
+      s->prev_queue = s->queue;
+      s->prev_point = s->point;
+      hk_oq_set_latest_submit(s, queue, point);
    }
 }
 
-/* The submission at point was refused before the kernel took it: its
- * queries are pending in no submission again. */
+/* The kernel did not get the submission at point: it was refused, or the
+ * driver submits it again in another way. The submission before it is the
+ * latest one again. That one may still run, with its mark set and its counts on
+ * their way, so its queries are not without a submission. */
 void
 hk_query_forget_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
                        uint64_t point)
 {
    util_dynarray_foreach(&cmd->oq_ends, struct hk_oq_end, e) {
       struct hk_oq_submit *s = &e->pool->oq_submit[e->query];
-      if (p_atomic_read(&s->queue) == queue && p_atomic_read(&s->point) == point)
-         p_atomic_set(&s->point, 0);
+      if (s->queue != queue || s->point != point)
+         continue;
+      hk_oq_set_latest_submit(s, s->prev_queue, s->prev_point);
+      /* Last, so that whoever sees this count finds the change as well. */
+      p_atomic_inc(&s->forgotten);
    }
 }
 
@@ -2051,12 +2066,13 @@ static struct hk_oq_submit
 hk_oq_latest_submit(struct hk_query_pool *pool, uint32_t query)
 {
    struct hk_oq_submit *s = &pool->oq_submit[query];
-   struct hk_oq_submit latest;
+   struct hk_oq_submit latest = {0};
+   uint32_t seq;
    do {
+      seq = p_atomic_read(&s->seq);
       latest.point = p_atomic_read(&s->point);
       latest.queue = p_atomic_read(&s->queue);
-   } while (latest.point == HK_OQ_POINT_CHANGING ||
-            latest.point != p_atomic_read(&s->point));
+   } while ((seq & 1) || seq != p_atomic_read(&s->seq));
    return latest;
 }
 
@@ -3410,6 +3426,13 @@ hk_query_stamps_note_untracked_access(struct hk_device *dev,
  * That says nothing about a mark that is read afterwards
  * (hk_oq_latest_submit()).
  *
+ * A submission is noted before the kernel gets it, and forgotten again if the
+ * kernel does not (hk_query_forget_submit()). Nothing signals its point then,
+ * until the queue happens to use it for other work. A wait that finds a
+ * submission forgotten looks the latest one up again. It does not do so for one
+ * that was only replaced: that one completes, and a query that is submitted
+ * over and over could keep the wait going forever.
+ *
  * pending is what a read of several queries found incomplete so far, zero at
  * first: queries of one submission share one syncobj query.
  */
@@ -3422,7 +3445,10 @@ hk_oq_submission_done(struct hk_device *dev, struct hk_query_pool *pool,
    if (!pool->oq_submit)
       return VK_SUCCESS;
 
-   const struct hk_oq_submit latest = hk_oq_latest_submit(pool, query);
+   /* The count before the submission: if that is forgotten, the count changes
+    * afterwards. */
+   uint32_t forgotten = p_atomic_read(&pool->oq_submit[query].forgotten);
+   struct hk_oq_submit latest = hk_oq_latest_submit(pool, query);
    if (hk_oq_submit_signalled(latest))
       return VK_SUCCESS;
 
@@ -3479,6 +3505,23 @@ hk_oq_submission_done(struct hk_device *dev, struct hk_query_pool *pool,
       result = vk_device_check_status(&dev->vk);
       if (result != VK_SUCCESS)
          break;
+
+      const uint32_t now = p_atomic_read(&pool->oq_submit[query].forgotten);
+      if (now != forgotten) {
+         forgotten = now;
+         latest = hk_oq_latest_submit(pool, query);
+         if (hk_oq_submit_signalled(latest))
+            break;
+
+         /* The eventfd waits for the submission before. */
+         if (done_fd >= 0)
+            close(done_fd);
+         done_fd = -1;
+         queue = latest.queue;
+         point = latest.point;
+         syncobj = queue->drm.syncobj;
+         continue;
+      }
 
       if (!mark) {
          /* The submission ends the sleep when it completes, also if the

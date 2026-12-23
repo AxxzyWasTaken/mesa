@@ -19,6 +19,10 @@
  *
  * Another thread can submit while a read waits. The test stops the read at
  * each of its looks at shared memory in turn, and submits there.
+ *
+ * The kernel can refuse a submission, or the driver can take it back to submit
+ * it in another way. The query then belongs to the submission before it again,
+ * also for a read that already waits for the one that never came.
  */
 #include "c11/threads.h"
 #include "util/os_time.h"
@@ -198,10 +202,33 @@ static struct replaced_read {
    thrd_t thread;
    unsigned looks;
    bool returned, available;
-} replaced[4];
+} replaced[8];
 static unsigned nr_replaced;
 static struct hk_query_pool *replaced_pool;
 static _Thread_local struct replaced_read *replaced_self;
+
+/* A submission that the kernel never gets, so nothing signals its point: how
+ * often a read looked whether it is done, and the read's eventfd for it. With a
+ * command buffer, it is forgotten at look REFUSED_LOOK, and then submitted for
+ * good if it is a retry. */
+#define REFUSED_LOOK 3
+static struct {
+   struct hk_queue *queue;
+   uint64_t point;
+   VkCommandBuffer cb;
+   bool retry;
+   unsigned looks;
+   int fd;
+} refused;
+
+static void submit(VkCommandBuffer cb);
+
+static bool
+is_refused(uint32_t handle, uint64_t point)
+{
+   return refused.queue && handle == refused.queue->drm.syncobj &&
+          point == refused.point;
+}
 
 static int submit_overlapping(void *data);
 static int read_replaced(void *data);
@@ -277,6 +304,17 @@ __wrap_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
                               unsigned num_handles, int64_t timeout_nsec,
                               unsigned flags, uint32_t *first_signaled)
 {
+   if (num_handles == 1 && is_refused(handles[0], points[0])) {
+      const unsigned look = p_atomic_inc_return(&refused.looks);
+      if (look == REFUSED_LOOK && refused.cb) {
+         hk_query_forget_submit(hk_cmd_buffer_from_handle(refused.cb),
+                                refused.queue, refused.point);
+         if (refused.retry)
+            submit(refused.cb);
+      }
+      /* Give up on a read that waits for it forever. */
+      return look < 1000 ? -ETIME : 0;
+   }
    if (running && num_handles == 1 && handles[0] == queue->drm.syncobj &&
        points[0] >= running_point) {
       if (!timeout_nsec) {
@@ -306,6 +344,12 @@ int
 __wrap_drmSyncobjEventfd(int fd, uint32_t handle, uint64_t point, int ev_fd,
                          uint32_t flags)
 {
+   if (is_refused(handle, point)) {
+      CHECK(refused.fd < 0);
+      refused.fd = fcntl(ev_fd, F_DUPFD_CLOEXEC, 0);
+      CHECK(refused.fd >= 0);
+      return 0;
+   }
    /* Completion is what counts, not that the kernel has the submission. */
    CHECK(running && handle == queue->drm.syncobj && point >= running_point);
    CHECK(!flags);
@@ -755,6 +799,183 @@ check_replaced(void)
    return ok;
 }
 
+/* The submission that check_forgotten() and check_refused() note, but never
+ * make: on the queue of the others, at a point that they do not get to, or on
+ * another queue. */
+static void
+refuse_on(struct hk_queue *other)
+{
+   refused.queue = other ? other : queue;
+   refused.point = queue->drm.timeline_value + 100;
+   refused.cb = VK_NULL_HANDLE;
+   refused.retry = false;
+   refused.looks = 0;
+   refused.fd = -1;
+}
+
+static struct hk_queue *
+create_other_queue(void)
+{
+   struct hk_queue *other = calloc(1, sizeof(*other));
+   CHECK(other);
+   other->drm.syncobj = UINT32_MAX;
+   return other;
+}
+
+/* The kernel refuses a submission that ends a query again, in two command
+ * buffers, while an earlier one that ended it still runs, with its mark set.
+ * Whatever a read finds in between, the query is not complete, and afterwards
+ * it belongs to the earlier submission. */
+static bool
+check_forgotten(bool other_queue)
+{
+   const struct query_case *c = &cases[0];
+   VkQueryPool handle = create_pool(c);
+   VK_FROM_HANDLE(hk_query_pool, q, handle);
+   VkCommandBuffer cbs[3] = {record(c, handle, false), record(c, handle, true),
+                             record(c, handle, true)};
+
+   counts = (uint64_t *)hk_query_report_map(dev, q, 0);
+   nr_counts = 1;
+   event = NOTHING;
+   running = true;
+   running_point = queue->drm.timeline_value + 1;
+   submit(cbs[0]);
+   p_atomic_set((uint32_t *)q->bo_map, 1);
+   const struct hk_oq_submit first = q->oq_submit[0];
+   CHECK(first.queue == queue && first.point >= running_point);
+
+   struct hk_queue *other = other_queue ? create_other_queue() : NULL;
+   refuse_on(other);
+   nr_replaced = 0;
+   replaced_pool = q;
+   for (unsigned i = 1; i < ARRAY_SIZE(cbs); ++i)
+      hk_query_note_submit(hk_cmd_buffer_from_handle(cbs[i]), refused.queue,
+                           refused.point);
+   CHECK(q->oq_submit[0].queue == refused.queue &&
+         q->oq_submit[0].point == refused.point);
+   const unsigned noted = nr_replaced;
+   for (unsigned i = 1; i < ARRAY_SIZE(cbs); ++i)
+      hk_query_forget_submit(hk_cmd_buffer_from_handle(cbs[i]), refused.queue,
+                             refused.point);
+   for (unsigned i = 0; i < nr_replaced; ++i)
+      thrd_join(replaced[i].thread, NULL);
+   replaced_pool = NULL;
+
+   bool ok = noted && nr_replaced > noted && running;
+   for (unsigned i = 0; i < nr_replaced; ++i)
+      ok &= !replaced[i].available;
+   const bool restored = q->oq_submit[0].queue == first.queue &&
+                         q->oq_submit[0].point == first.point;
+   uint64_t sum;
+   const bool early = read_query(handle, 1, 0, &sum);
+   ok &= restored && !early;
+   printf("%s submission refused, %s queue: %u reads, available",
+          ok ? "ok  " : "FAIL", other_queue ? "other" : "same", nr_replaced);
+   for (unsigned i = 0; i < nr_replaced; ++i)
+      printf(" %u", replaced[i].available);
+   printf(", then %u, earlier one %s\n", early, restored ? "back" : "lost");
+
+   complete();
+   if (!read_query(handle, 1, 0, &sum) || sum != COUNT) {
+      printf("FAIL submission refused: not ready once completed\n");
+      ok = false;
+   }
+   nr_counts = 0;
+   CHECK(PROC(DeviceWaitIdle)(device) == VK_SUCCESS);
+
+   /* After a host reset there is no earlier submission to go back to. */
+   PROC(ResetQueryPool)(device, handle, 0, QUERIES);
+   hk_query_note_submit(hk_cmd_buffer_from_handle(cbs[1]), refused.queue,
+                        refused.point);
+   hk_query_forget_submit(hk_cmd_buffer_from_handle(cbs[1]), refused.queue,
+                          refused.point);
+   if (q->oq_submit[0].point) {
+      printf("FAIL submission refused after a reset: still noted\n");
+      ok = false;
+   }
+
+   refused.queue = NULL;
+   PROC(FreeCommandBuffers)(device, pool, ARRAY_SIZE(cbs), cbs);
+   PROC(DestroyQueryPool)(device, handle, NULL);
+   free(other);
+   return ok;
+}
+
+/* A read waits for a submission that is then refused. It goes on to wait for
+ * the retry, or else for the earlier submission that ended the query, and
+ * returns its counts. A query that a render can mark keeps the read asleep
+ * until then: only the submission that it waits for now may wake it. */
+static bool
+check_refused(const struct query_case *c, bool earlier, bool retry,
+              bool other_queue)
+{
+   CHECK(earlier || retry);
+   VkQueryPool handle = create_pool(c);
+   VK_FROM_HANDLE(hk_query_pool, q, handle);
+   VkCommandBuffer cbs[2] = {record(c, handle, false),
+                             record(c, handle, earlier)};
+
+   const bool occlusion = c->type == VK_QUERY_TYPE_OCCLUSION;
+   CHECK(!occlusion || q->avail_shift);
+   counts = occlusion ? NULL : (uint64_t *)hk_query_report_map(dev, q, 0);
+   nr_counts = occlusion ? 0 : 1;
+
+   running = true;
+   running_point = queue->drm.timeline_value + 1;
+   if (earlier)
+      submit(cbs[0]);
+
+   struct hk_queue *other = other_queue ? create_other_queue() : NULL;
+   refuse_on(other);
+   refused.cb = cbs[1];
+   refused.retry = retry;
+   hk_query_note_submit(hk_cmd_buffer_from_handle(cbs[1]), refused.queue,
+                        refused.point);
+
+   const unsigned fds = open_fds();
+   event = occlusion ? COMPLETES : NOTHING;
+   looks = 0;
+   sleeps = 0;
+   woken = false;
+   if (occlusion)
+      completing = q->bo_map;
+   else
+      p_atomic_set((uint32_t *)q->bo_map, 1);
+
+   uint64_t sum;
+   const bool available = read_query(handle, 1, VK_QUERY_RESULT_WAIT_BIT, &sum);
+   completing = NULL;
+   if (refused.fd >= 0)
+      close(refused.fd);
+
+   bool ok = available && !running && sum == (occlusion ? 0 : COUNT) &&
+             refused.looks == REFUSED_LOOK;
+   if (occlusion)
+      ok &= woken && sleeps == LAST_SLEEP;
+   printf("%s %-24s wait while refused, %s queue, %s%s: %s, count %llu, "
+          "%u looks at it\n",
+          ok ? "ok  " : "FAIL", c->name, other_queue ? "other" : "same",
+          earlier ? "after another" : "first", retry ? ", retried" : "",
+          available ? "available" : "not ready", (unsigned long long)sum,
+          refused.looks);
+   if (!retry && open_fds() != fds) {
+      printf("FAIL %-24s left %d file descriptors\n", c->name,
+             (int)(open_fds() - fds));
+      ok = false;
+   }
+
+   refused.queue = NULL;
+   if (running)
+      complete();
+   nr_counts = 0;
+   CHECK(PROC(DeviceWaitIdle)(device) == VK_SUCCESS);
+   PROC(FreeCommandBuffers)(device, pool, ARRAY_SIZE(cbs), cbs);
+   PROC(DestroyQueryPool)(device, handle, NULL);
+   free(other);
+   return ok;
+}
+
 /* Read queries of three submissions at once, the first of which is done: each
  * gets its own answer, but the driver looks at the pending ones only once. */
 static bool
@@ -992,8 +1213,22 @@ main(void)
       if (cases[i].retires && hk_oq_render_stamps_supported(&dev->dev))
          ok &= check_overlapping(&cases[i], true, false);
    }
-   if (agx_chip_agx3_path(dev->dev.chip))
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       ok &= check_replaced();
+      /* The other queue first: a read that gives up on the refused point makes
+       * the driver take every earlier point of that queue for complete. */
+      for (int other = 1; other >= 0; --other) {
+         ok &= check_forgotten(other);
+         for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+            if (i &&
+                !(cases[i].retires && hk_oq_render_stamps_supported(&dev->dev)))
+               continue;
+            ok &= check_refused(&cases[i], true, false, other);
+            ok &= check_refused(&cases[i], false, true, other);
+            ok &= check_refused(&cases[i], true, true, other);
+         }
+      }
+   }
    ok &= check_several();
    if (hk_oq_render_stamps_supported(&dev->dev))
       ok &= check_lost();

@@ -44,6 +44,14 @@ struct hk_query_pool {
    struct hk_oq_submit {
       struct hk_queue *queue;
       uint64_t point;
+      /* The submission before that one, which hk_query_forget_submit() goes
+       * back to. Only submitting threads use it. */
+      struct hk_queue *prev_queue;
+      uint64_t prev_point;
+      /* Odd while queue and point change. */
+      uint32_t seq;
+      /* How many submissions were forgotten, for a read that waits for one. */
+      uint32_t forgotten;
    } *oq_submit;
 };
 
@@ -96,7 +104,7 @@ enum hk_host_qreset_conflict {
 /* Record the queue timeline point that the submission of cmd signals. */
 void hk_query_note_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
                           uint64_t point);
-/* Forget it again when the kernel refused that submission. */
+/* Go back to the submission before it when the kernel did not get that one. */
 void hk_query_forget_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
                             uint64_t point);
 
