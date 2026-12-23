@@ -1407,7 +1407,9 @@ if with_tests
       idep_vulkan_runtime_headers, idep_vulkan_util_headers,
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
-    link_args : [hk_test_ld_args])
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_fs2cs_dispatch_m5', '-Wl,--wrap=hk_fs2cs_dispatch_g17p',
+      '-Wl,--wrap=hk_fs2cs_dispatch_agx2', '-Wl,--wrap=hk_fs2cs_replay_draw'])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_input_attachment_wait_device_test = executable(
     'hk_input_attachment_wait_device_test',

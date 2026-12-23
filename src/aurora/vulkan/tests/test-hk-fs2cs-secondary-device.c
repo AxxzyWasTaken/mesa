@@ -10,10 +10,15 @@
  * its commands from secondaries. Each test counts the passes that ran as a
  * dispatch and the draws left in renders: together these are all the draws the
  * test recorded, so that none is lost or done twice.
+ *
+ * The draw waits for the end of the pass with the state that the secondary left
+ * bound. Some tests look at what the dispatch, or the draw that is recorded
+ * instead, then reads its inputs from (note_dispatch(), replayed).
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_fs2cs_order_shaders.h"
+#include "hk_fs2cs_secondary_shaders.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -60,9 +65,17 @@ image_size(enum image image)
    return image == LARGE ? 1024 : SIZE;
 }
 
-/* For dynamic rendering, a render pass object with one subpass that writes X,
- * and one with two subpasses that write X and Y. */
-enum pipeline { DYNAMIC, ONE_SUBPASS, SUBPASS_0, SUBPASS_1, NUM_PIPELINES };
+/* For dynamic rendering, without and with vertices and push constants, a render
+ * pass object with one subpass that writes X, and one with two subpasses that
+ * write X and Y. */
+enum pipeline {
+   DYNAMIC,
+   DYNAMIC_INPUTS,
+   ONE_SUBPASS,
+   SUBPASS_0,
+   SUBPASS_1,
+   NUM_PIPELINES
+};
 
 static VkImage images[NUM_IMAGES];
 static VkImageView views[NUM_IMAGES];
@@ -79,6 +92,14 @@ static VkCommandPool pool;
 static VkQueryPool occlusion_pool, timestamp_pool;
 static VkBuffer buffer;
 static VkDeviceMemory buffer_memory;
+/* The vertices and indices of DYNAMIC_INPUTS in the buffer. */
+#define VERTEX_OFFSET 1024
+#define INDEX_OFFSET  2048
+
+struct push_constants {
+   float scale[2];
+   uint32_t add;
+};
 
 /* What the chip has, and what the device was created with. */
 static bool conditional_rendering, descriptor_buffer, nested_command_buffer;
@@ -127,7 +148,7 @@ begin_secondary_with(enum pipeline pipeline, VkCommandBufferUsageFlags usage,
       .pColorAttachmentFormats = &format,
       .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
    };
-   const bool object = pipeline != DYNAMIC;
+   const bool object = pipeline >= ONE_SUBPASS;
    const VkCommandBufferInheritanceInfo inheritance = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
       .pNext = object ? NULL : &rendering,
@@ -311,6 +332,178 @@ memory_barrier(VkCommandBuffer cb)
                                  });
 }
 
+/* --- What a dispatch and a draw read their inputs from --- */
+
+/* The last dispatch, with the root table and the parameters uploaded for it,
+ * but without the addresses of uploads that every pass makes for itself. */
+struct dispatch {
+   const struct hk_shader *shader;
+   struct hk_root_descriptor_table root;
+   struct hk_fs2cs_params params;
+};
+static struct dispatch dispatched;
+
+/* The last deferred draw that was recorded as a draw. */
+static struct {
+   struct hk_root_descriptor_table root;
+   uint64_t index_buffer;
+} replayed;
+
+/* No dispatch can be recorded, as if out of memory. */
+static bool fail_dispatches;
+
+static void
+read_upload(struct hk_cmd_buffer *cmd, uint64_t gpu, void *dst, size_t size)
+{
+   list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos, link) {
+      if (gpu >= bo->addr && gpu + size <= bo->addr + bo->size) {
+         memcpy(dst, (const uint8_t *)bo->map + (gpu - bo->addr), size);
+         return;
+      }
+   }
+   CHECK(!"an upload of the command buffer");
+}
+
+/* Whether to go on and record the dispatch. */
+static bool
+note_dispatch(struct hk_cmd_buffer *cmd, const struct hk_shader *shader,
+              uint64_t root_gpu)
+{
+   struct dispatch *d = &dispatched;
+   memset(d, 0, sizeof(*d));
+   d->shader = shader;
+   read_upload(cmd, root_gpu, &d->root, hk_shader_root_size(shader));
+   read_upload(cmd, d->root.draw.geometry_params, &d->params,
+               sizeof(d->params));
+   CHECK(d->root.root_desc_addr == root_gpu);
+   d->root.root_desc_addr = 0;
+   d->root.draw.geometry_params = 0;
+   /* The render targets, after the set of the application. */
+   CHECK(d->root.sets[1]);
+   d->root.sets[1] = 0;
+   return !fail_dispatches;
+}
+
+__typeof__(hk_fs2cs_dispatch_m5) __real_hk_fs2cs_dispatch_m5,
+   __wrap_hk_fs2cs_dispatch_m5;
+__typeof__(hk_fs2cs_dispatch_g17p) __real_hk_fs2cs_dispatch_g17p,
+   __wrap_hk_fs2cs_dispatch_g17p;
+__typeof__(hk_fs2cs_dispatch_agx2) __real_hk_fs2cs_dispatch_agx2,
+   __wrap_hk_fs2cs_dispatch_agx2;
+__typeof__(hk_fs2cs_replay_draw) __real_hk_fs2cs_replay_draw,
+   __wrap_hk_fs2cs_replay_draw;
+
+bool
+__wrap_hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            struct hk_shader *s,
+                            const struct hk_root_descriptor_table *root_copy,
+                            uint64_t root_gpu, uint32_t tiles_x,
+                            uint32_t tiles_y, uint32_t wg_sz, void **record_out)
+{
+   return note_dispatch(cmd, s, root_gpu) &&
+          __real_hk_fs2cs_dispatch_m5(cmd, cs, s, root_copy, root_gpu, tiles_x,
+                                      tiles_y, wg_sz, record_out);
+}
+
+bool
+__wrap_hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                              struct hk_shader *s,
+                              const struct hk_root_descriptor_table *root_copy,
+                              uint64_t root_gpu, uint32_t tiles_x,
+                              uint32_t tiles_y, uint32_t wg_sz,
+                              void **record_out)
+{
+   return note_dispatch(cmd, s, root_gpu) &&
+          __real_hk_fs2cs_dispatch_g17p(cmd, cs, s, root_copy, root_gpu,
+                                        tiles_x, tiles_y, wg_sz, record_out);
+}
+
+bool
+__wrap_hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                              struct hk_shader *s, uint64_t root_gpu,
+                              uint32_t tiles_x, uint32_t tiles_y,
+                              uint32_t wg_sz)
+{
+   return note_dispatch(cmd, s, root_gpu) &&
+          __real_hk_fs2cs_dispatch_agx2(cmd, cs, s, root_gpu, tiles_x, tiles_y,
+                                        wg_sz);
+}
+
+void
+__wrap_hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed,
+                            uint32_t count, uint32_t first,
+                            int32_t vertex_offset, uint32_t first_instance)
+{
+   replayed.root = cmd->state.gfx.descriptors.root;
+   replayed.index_buffer = cmd->state.gfx.index.buffer.addr;
+   __real_hk_fs2cs_replay_draw(cmd, indexed, count, first, vertex_offset,
+                               first_instance);
+}
+
+static uint64_t
+buffer_address(void)
+{
+   const VkBufferDeviceAddressInfo info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+      .buffer = buffer,
+   };
+   return PROC(GetBufferDeviceAddress)(device, &info);
+}
+
+/* A draw with a descriptor set, push constants, a vertex and an index buffer. */
+static void
+bind_and_draw_inputs(VkCommandBuffer cb, uint32_t add)
+{
+   const struct push_constants push = {{2.0f, 3.0f}, add};
+   const VkDeviceSize offset = VERTEX_OFFSET;
+   bind(cb, DYNAMIC_INPUTS);
+   PROC(CmdPushConstants)(
+      cb, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+      sizeof(push), &push);
+   PROC(CmdBindVertexBuffers)(cb, 0, 1, &buffer, &offset);
+   PROC(CmdBindIndexBuffer)(cb, buffer, INDEX_OFFSET, VK_INDEX_TYPE_UINT16);
+   PROC(CmdDrawIndexed)(cb, 3, 1, 0, 0, 0);
+}
+
+static VkCommandBuffer
+inputs_secondary(uint32_t add)
+{
+   VkCommandBuffer cb = begin_secondary(DYNAMIC_INPUTS);
+   bind_and_draw_inputs(cb, add);
+   end(cb);
+   return cb;
+}
+
+static void
+check_inputs(const struct hk_root_descriptor_table *root, uint64_t index_buffer,
+             uint32_t add)
+{
+   VK_FROM_HANDLE(hk_descriptor_set, bound, set);
+   const struct push_constants push = {{2.0f, 3.0f}, add};
+   CHECK(root->sets[0] == hk_descriptor_set_addr(bound));
+   CHECK(!memcmp(root->push, &push, sizeof(push)));
+   CHECK(root->draw.attrib_base[0] == buffer_address() + VERTEX_OFFSET);
+   CHECK(index_buffer == buffer_address() + INDEX_OFFSET);
+}
+
+/* Nothing that the secondary bound is left, as after any
+ * vkCmdExecuteCommands(). Otherwise binding it again could be skipped. */
+static void
+check_unbound(VkCommandBuffer cb)
+{
+   static const struct hk_root_descriptor_table none;
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   CHECK(!cmd->state.fs2cs.pending && !cmd->state.fs2cs.holds_secondary_state);
+   CHECK(!cmd->vk.last_graphics_pipeline);
+   CHECK(!gfx->shaders[MESA_SHADER_VERTEX]);
+   CHECK(!gfx->shaders[MESA_SHADER_FRAGMENT]);
+   CHECK(!gfx->descriptors.bound_sets_mask);
+   CHECK(!gfx->descriptors.root.sets[0]);
+   CHECK(!memcmp(gfx->descriptors.root.push, none.push, sizeof(none.push)));
+   CHECK(!gfx->vb[0].addr && !gfx->index.buffer.addr);
+}
+
 /* --- Passes that run as a dispatch --- */
 
 static void
@@ -336,13 +529,9 @@ dxvk_clear_quad(VkCommandBuffer cb)
 static void
 dxvk_descriptor_buffer(VkCommandBuffer cb)
 {
-   const VkBufferDeviceAddressInfo address = {
-      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-      .buffer = buffer,
-   };
    const VkDescriptorBufferBindingInfoEXT info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
-      .address = PROC(GetBufferDeviceAddress)(device, &address),
+      .address = buffer_address(),
       .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT,
    };
    VkCommandBuffer sec = draw_secondary(DYNAMIC);
@@ -366,9 +555,7 @@ static void
 then_inline_pass(VkCommandBuffer cb)
 {
    secondary_pass(cb, X, draw_secondary(DYNAMIC));
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
-   CHECK(!cmd->state.gfx.shaders[MESA_SHADER_VERTEX]);
-   CHECK(!cmd->vk.last_graphics_pipeline);
+   check_unbound(cb);
    begin_pass(cb, Y, 0);
    bind_and_draw(cb, DYNAMIC);
    end_pass(cb);
@@ -460,6 +647,27 @@ inline_draw_in_mixed_pass(VkCommandBuffer cb)
    end_pass(cb);
 }
 
+/* The dispatch reads what that of the same pass recorded inline reads. */
+static void
+same_inputs_as_inline(VkCommandBuffer cb)
+{
+   VkCommandBuffer other = begin_primary();
+   begin_pass(other, X, 0);
+   bind_and_draw_inputs(other, 5);
+   end_pass(other);
+   end(other);
+   const struct dispatch expected = dispatched;
+   check_inputs(&expected.root, expected.params.index_buffer_addr, 5);
+
+   memset(&dispatched, 0, sizeof(dispatched));
+   secondary_pass(cb, X, inputs_secondary(5));
+   CHECK(dispatched.shader == expected.shader);
+   CHECK(!memcmp(&dispatched.root, &expected.root, sizeof(expected.root)));
+   CHECK(
+      !memcmp(&dispatched.params, &expected.params, sizeof(expected.params)));
+   check_unbound(cb);
+}
+
 static void
 render_pass_object(VkCommandBuffer cb)
 {
@@ -524,6 +732,38 @@ two_secondaries(VkCommandBuffer cb)
    begin_pass(cb, X, SECONDARY);
    PROC(CmdExecuteCommands)(cb, ARRAY_SIZE(secs), secs);
    end_pass(cb);
+}
+
+/* The draw of the first is recorded before the second binds anything. */
+static void
+two_secondaries_with_inputs(VkCommandBuffer cb)
+{
+   const VkCommandBuffer secs[] = {inputs_secondary(5), inputs_secondary(6)};
+   memset(&replayed, 0, sizeof(replayed));
+   begin_pass(cb, X, SECONDARY);
+   PROC(CmdExecuteCommands)(cb, ARRAY_SIZE(secs), secs);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   uint32_t add;
+   memcpy(&add, replayed.root.push + offsetof(struct push_constants, add),
+          sizeof(add));
+   CHECK(add == 5);
+   CHECK(!cmd->state.fs2cs.pending);
+   end_pass(cb);
+   check_unbound(cb);
+}
+
+/* At the end of the pass, the draw still has its state if there can be no
+ * dispatch. */
+static void
+failed_dispatch(VkCommandBuffer cb)
+{
+   VkCommandBuffer sec = inputs_secondary(5);
+   memset(&replayed, 0, sizeof(replayed));
+   fail_dispatches = true;
+   secondary_pass(cb, X, sec);
+   fail_dispatches = false;
+   check_inputs(&replayed.root, replayed.index_buffer, 5);
+   check_unbound(cb);
 }
 
 static void
@@ -731,12 +971,15 @@ static const struct test tests[] = {
    {"draw in the second vkCmdExecuteCommands", draw_in_second_execute, 1, 0},
    {"empty scissor after the draw", scissor_after_draw, 1, 0},
    {"inline draw in a pass for both", inline_draw_in_mixed_pass, 1, 0},
+   {"the same inputs as an inline pass", same_inputs_as_inline, 2, 0},
    {"render pass object", render_pass_object, 1, 0},
    {"second subpass for secondaries", second_subpass, 1, 2},
    {"passes begun in a secondary", pass_in_secondary, 2, 0},
 
    {"two draws", two_draws, 0, 2},
    {"two secondaries with a draw", two_secondaries, 0, 2},
+   {"two secondaries with inputs", two_secondaries_with_inputs, 0, 2},
+   {"failed dispatch", failed_dispatch, 0, 1},
    {"two vkCmdExecuteCommands with a draw", two_executes, 0, 2},
    {"draw in the first vkCmdExecuteCommands", draw_in_first_execute, 0, 1},
    {"pass for both", mixed_pass, 0, 1},
@@ -864,8 +1107,17 @@ create_pipeline(VkShaderModule vs, VkShaderModule fs, enum pipeline pipeline)
          .pName = "main",
       },
    };
+   const VkVertexInputBindingDescription binding = {.stride = 8};
+   const VkVertexInputAttributeDescription attribute = {
+      .format = VK_FORMAT_R32G32_SFLOAT,
+   };
+   const bool inputs = pipeline == DYNAMIC_INPUTS;
    const VkPipelineVertexInputStateCreateInfo vi = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      .vertexBindingDescriptionCount = inputs,
+      .pVertexBindingDescriptions = &binding,
+      .vertexAttributeDescriptionCount = inputs,
+      .pVertexAttributeDescriptions = &attribute,
    };
    const VkPipelineInputAssemblyStateCreateInfo ia = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -905,7 +1157,7 @@ create_pipeline(VkShaderModule vs, VkShaderModule fs, enum pipeline pipeline)
       .colorAttachmentCount = 1,
       .pColorAttachmentFormats = &format,
    };
-   const bool object = pipeline != DYNAMIC;
+   const bool object = pipeline >= ONE_SUBPASS;
    const VkGraphicsPipelineCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = object ? NULL : &rendering,
@@ -1059,10 +1311,16 @@ create_set(void)
    };
    CHECK(PROC(CreateDescriptorSetLayout)(device, &set_layout_info, NULL,
                                          &set_layout) == VK_SUCCESS);
+   const VkPushConstantRange push = {
+      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .size = sizeof(struct push_constants),
+   };
    const VkPipelineLayoutCreateInfo layout_info = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
       .setLayoutCount = 1,
       .pSetLayouts = &set_layout,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &push,
    };
    CHECK(PROC(CreatePipelineLayout)(device, &layout_info, NULL, &layout) ==
          VK_SUCCESS);
@@ -1098,7 +1356,8 @@ create_set(void)
    PROC(UpdateDescriptorSets)(device, 1, &write, 0, NULL);
 }
 
-/* The predicate, and a descriptor buffer that nothing reads. */
+/* The predicate, vertices, indices, and a descriptor buffer that nothing
+ * reads. */
 static void
 create_buffer(void)
 {
@@ -1107,6 +1366,7 @@ create_buffer(void)
       .size = 4096,
       .usage =
          VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
          (conditional_rendering ? VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT
                                 : 0) |
          (descriptor_buffer ? VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
@@ -1222,8 +1482,15 @@ run(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkPhysicalDevice pdev,
       shader_module(hk_fs2cs_order_vert, sizeof(hk_fs2cs_order_vert));
    VkShaderModule fs =
       shader_module(hk_fs2cs_order_frag, sizeof(hk_fs2cs_order_frag));
-   for (enum pipeline i = 0; i < NUM_PIPELINES; ++i)
-      pipelines[i] = create_pipeline(vs, fs, i);
+   VkShaderModule inputs_vs =
+      shader_module(hk_fs2cs_secondary_vert, sizeof(hk_fs2cs_secondary_vert));
+   VkShaderModule inputs_fs =
+      shader_module(hk_fs2cs_secondary_frag, sizeof(hk_fs2cs_secondary_frag));
+   for (enum pipeline i = 0; i < NUM_PIPELINES; ++i) {
+      const bool inputs = i == DYNAMIC_INPUTS;
+      pipelines[i] =
+         create_pipeline(inputs ? inputs_vs : vs, inputs ? inputs_fs : fs, i);
+   }
    occlusion_pool = create_query_pool(VK_QUERY_TYPE_OCCLUSION);
    timestamp_pool = create_query_pool(VK_QUERY_TYPE_TIMESTAMP);
    const VkCommandPoolCreateInfo pool_info = {
@@ -1243,6 +1510,8 @@ run(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkPhysicalDevice pdev,
       PROC(DestroyPipeline)(device, pipelines[i], NULL);
    PROC(DestroyShaderModule)(device, vs, NULL);
    PROC(DestroyShaderModule)(device, fs, NULL);
+   PROC(DestroyShaderModule)(device, inputs_vs, NULL);
+   PROC(DestroyShaderModule)(device, inputs_fs, NULL);
    for (unsigned i = 0; i < ARRAY_SIZE(render_passes); ++i) {
       PROC(DestroyFramebuffer)(device, framebuffers[i], NULL);
       PROC(DestroyRenderPass)(device, render_passes[i], NULL);
