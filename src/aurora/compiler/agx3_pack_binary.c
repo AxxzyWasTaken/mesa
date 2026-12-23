@@ -9220,14 +9220,14 @@ agx3_retire_result_wait(struct util_dynarray *emission,
    return agx3_retire_wait_on(emission, enc, I->dest[0], mask);
 }
 
-/* The compact register+minifloat ALU forms (agx3_alu_fadd_minifloat(),
- * agx3_alu_fadd_minifloat_mod() at ep1, agx3_alu_fmul_minifloat_narrow())
- * take only the wait masks {0x00, 0x01, 0x02, 0x03, 0x04, 0x08, 0x10, 0x20};
- * the long forms take all 64. A wait on two unrelated producers outside that
- * set is retired first through an identity on the instruction's destination
- * (a partial wait on r0 could race an unrelated producer of r0, one on the
- * destination could miss its WAW dependency). Encodable masks still take one
- * instruction. */
+/* G18G's compact register+minifloat adds (agx3_alu_fadd_minifloat_g18g(),
+ * agx3_alu_fadd_minifloat_mod_g18g() at ep1) take only the wait masks
+ * {0x00, 0x01, 0x02, 0x03, 0x04, 0x08, 0x10, 0x20}; the long forms take all
+ * 64, and AGX3B's encoders select them when needed. A wait on two unrelated
+ * producers outside that set is retired first through an identity on the
+ * instruction's destination (a partial wait on r0 could race an unrelated
+ * producer of r0, one on the destination could miss its WAW dependency).
+ * Encodable masks still take one instruction. */
 static bool
 agx3_fuse_compact_minifloat_wait(struct util_dynarray *emission,
                                  enum agx_isa_encoding enc, const agx_instr *I,
@@ -25695,10 +25695,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
             bool encoded;
             if (!multiply && !reg.abs && (I->saturate || reg.neg)) {
-               /* Saturation selects the long ep2, which carries all six wait
-                * bits; a bare negation stays on the compact ep1. */
+               /* AGX3B's ep2 carries saturation and all six wait bits; a bare
+                * negation takes the compact ep1 when that can name the wait.
+                * The G18G form has only the compact waits. */
                uint16_t encoded_wait = wait;
-               if (!I->saturate &&
+               if (enc != AGX_ISA_ENCODING_AGX3B && !I->saturate &&
                    !agx3_fuse_compact_minifloat_wait(emission, enc, I,
                                                      &encoded_wait))
                   AGX3_REFUSE(I);
@@ -25722,44 +25723,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   I->saturate, agx3_post_ra_hint(reg), encoded_wait, bytes,
                   &len);
             } else if (multiply) {
-               /* The recovered six-byte minifloat endpoint fixes bits 32:33.
-                * Treating bit 33 as an ABS modifier produced wrong values on
-                * G17P: abs(0.027...) * 2.0 saturated above 1.0 while the
-                * identical plain multiply was exact. Use two independently
-                * Apple-grounded instructions instead. FABS writes the final
-                * destination as a retained intermediate; the plain FMUL then
-                * consumes it in place. This adds no register, spill, wait, or
-                * serialization and preserves the source's real lifetime. */
-               if (reg.abs && !I->saturate && enc != AGX_ISA_ENCODING_AGX3C) {
-                  uint8_t abs_bytes[AGX3_ALU_MAX_LENGTH], abs_len = 0;
-                  uint8_t mul_bytes[AGX3_ALU_MAX_LENGTH], mul_len = 0;
-                  if (I->dest[0].size != AGX_SIZE_32 ||
-                      !agx3_alu_fadd_abs_negzero(
-                         enc, I->dest[0].value, reg.value, true,
-                         agx3_post_ra_hint(reg), wait, abs_bytes, &abs_len) ||
-                      !agx3_alu_fmul_minifloat_mod(
-                         enc, I->dest[0].value, I->dest[0].value, imm.value,
-                         I->dest[0].cache, false, AGX3_ALU_HINT_DISCARD, 0,
-                         mul_bytes, &mul_len) ||
-                      !agx3_append(emission, abs_bytes, abs_len) ||
-                      !agx3_append(emission, mul_bytes, mul_len))
-                     AGX3_REFUSE(I);
-                  continue;
-               }
-               /* Unsaturated AGX3B minifloat multiplies stay on compact ep1,
-                * so a multi-slot wait needs the identity prelude; saturated
-                * ep2/ep3 carry all six wait bits natively. */
-               uint16_t encoded_wait = wait;
-               if (enc == AGX_ISA_ENCODING_AGX3B && !I->saturate &&
-                   !agx3_fuse_compact_minifloat_wait(emission, enc, I,
-                                                     &encoded_wait))
-                  AGX3_REFUSE(I);
                encoded = agx3_alu_fmul_minifloat_narrow(
                   enc, I->dest[0].value, reg.value, imm.value,
                   I->dest[0].cache, reg.abs,
                   I->dest[0].size == AGX_SIZE_16, I->saturate,
-                  agx3_post_ra_hint(reg),
-                  encoded_wait, bytes, &len);
+                  agx3_post_ra_hint(reg), wait, bytes, &len);
             } else if (reg.abs && enc == AGX_ISA_ENCODING_AGX3C) {
                /* sat(|x| + k), which is what clamp(|x|, 0, 1) becomes once
                 * the absolute value folds into the saturate. The modifiers,
@@ -25816,9 +25784,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             } else {
                /* A real sky shader reaches this operation with one source
                 * dependency and an independent write-after-write dependency
-                * on its retained destination. */
+                * on its retained destination. AGX3B encodes both waits in the
+                * add itself. */
                uint16_t encoded_wait = wait;
-               if (!agx3_fuse_compact_minifloat_wait(emission, enc, I,
+               if (enc != AGX_ISA_ENCODING_AGX3B &&
+                   !agx3_fuse_compact_minifloat_wait(emission, enc, I,
                                                      &encoded_wait))
                   AGX3_REFUSE(I);
                encoded = (agx_is_g18g(&ctx->key->dev)

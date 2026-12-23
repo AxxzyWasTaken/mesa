@@ -3478,7 +3478,7 @@ TEST_F(AGX3PackBinary, FmulMinifloatPreservesWaitLivenessAndCommutativity)
    }
 }
 
-TEST_F(AGX3PackBinary, FmulAbsoluteMinifloatUsesGroundedPair)
+TEST_F(AGX3PackBinary, FmulAbsoluteMinifloatIsOneInstruction)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
    agx_index src = agx_abs(agx_register(2, AGX_SIZE_32));
@@ -3489,13 +3489,9 @@ TEST_F(AGX3PackBinary, FmulAbsoluteMinifloatUsesGroundedPair)
 
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
    std::vector<uint8_t> want;
-   ASSERT_TRUE(agx3_alu_fadd_abs_negzero(
-      AGX_ISA_ENCODING_AGX3B, 0, 2, true, AGX3_ALU_HINT_CACHE, 0,
-      bytes, &len));
-   append(want, bytes, len);
    ASSERT_TRUE(agx3_alu_fmul_minifloat_mod(
-      AGX_ISA_ENCODING_AGX3B, 0, 0, 0x40, false, false,
-      AGX3_ALU_HINT_DISCARD, 0, bytes, &len));
+      AGX_ISA_ENCODING_AGX3B, 0, 2, 0x40, false, true,
+      AGX3_ALU_HINT_CACHE, 0, bytes, &len));
    append(want, bytes, len);
    struct agx3_encoded_end end;
    ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
@@ -3503,7 +3499,7 @@ TEST_F(AGX3PackBinary, FmulAbsoluteMinifloatUsesGroundedPair)
    EXPECT_EQ(pack(b), want);
 }
 
-TEST_F(AGX3PackBinary, FmulAbsoluteMinifloatMatchesQtHiQStage6)
+TEST_F(AGX3PackBinary, FmulAbsoluteMinifloatCachesQtHiQStage6Result)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
    agx_index dest = agx_register(64, AGX_SIZE_32);
@@ -3514,13 +3510,9 @@ TEST_F(AGX3PackBinary, FmulAbsoluteMinifloatMatchesQtHiQStage6)
 
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
    std::vector<uint8_t> want;
-   ASSERT_TRUE(agx3_alu_fadd_abs_negzero(
-      AGX_ISA_ENCODING_AGX3B, 64, 2, true, AGX3_ALU_HINT_NONE, 0,
-      bytes, &len));
-   append(want, bytes, len);
    ASSERT_TRUE(agx3_alu_fmul_minifloat_mod(
-      AGX_ISA_ENCODING_AGX3B, 64, 64, 0x40, true, false,
-      AGX3_ALU_HINT_DISCARD, 0, bytes, &len));
+      AGX_ISA_ENCODING_AGX3B, 64, 2, 0x40, true, true,
+      AGX3_ALU_HINT_NONE, 0, bytes, &len));
    append(want, bytes, len);
    struct agx3_encoded_end end;
    ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
@@ -3531,7 +3523,7 @@ TEST_F(AGX3PackBinary, FmulAbsoluteMinifloatMatchesQtHiQStage6)
 TEST_F(AGX3PackBinary, FmulMinifloatRefusesUngroundedModes)
 {
    for (unsigned variant = 1; variant < 10; ++variant) {
-      /* Absolute f32 sources have an exact grounded two-instruction lowering;
+      /* Absolute f32 sources take the 12-byte multiply;
        * scalar-half sources have an exact native witness. So does variant 1,
        * a 32-bit source narrowed into a half destination: f10 selects the
        * destination width independently of f26, and Apple emits the
@@ -12058,13 +12050,78 @@ TEST_F(AGX3PackBinary, G17PAbsoluteMultiplierImmediateAddend)
    agx_stop(b);
 
    /* applegpu-nt v32023.255, -arch applegpu_g17p, for
-    * fma(a, fabs(b), 1.0f), followed by the canonical end. */
+    * fma(a, fabs(b), 1.0f), followed by the canonical end. Apple's specimen
+    * waits on slot 6 (0x80 in the tenth byte) for the load of its operands,
+    * and nothing is in flight here. */
    static const uint8_t native[] = {
-      0x09,0x01,0x1e,0x03,0x23,0xb0,0x02,0x00,0x00,0x80,0x02,0x00,
+      0x09,0x01,0x1e,0x03,0x23,0xb0,0x02,0x00,0x00,0x00,0x02,0x00,
       0x0e,0x00,0x00,0x00,
    };
    EXPECT_EQ(pack(b), std::vector<uint8_t>(std::begin(native),
                                             std::end(native)));
+}
+
+/* With every slot in flight, a multiply-add with an immediate waits for the
+ * producers of its own operands and for no other slot. */
+TEST_F(AGX3PackBinary, Agx3bImmediateFmaWaitsOnlyForItsOperands)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   uint16_t seen = 0;
+   for (unsigned form = 0; form < 5; ++form) {
+      /* Operand 6 is not written by any of the six producers. */
+      for (unsigned producer = 0; producer <= 6; ++producer) {
+         SCOPED_TRACE(::testing::Message() << form << " " << producer);
+         agx_builder *b = builder(enc);
+         for (unsigned n = 0; n < 6; ++n)
+            agx_get_sr_to(b, agx_register(16 + 2 * n, AGX_SIZE_32),
+                          AGX_SR_THREAD_POSITION_IN_GRID_X);
+         agx_index x = agx_register(producer < 6 ? 16 + 2 * producer : 2,
+                                    AGX_SIZE_32);
+         agx_index y = agx_register(4, AGX_SIZE_32);
+         agx_index dst = agx_register(0, AGX_SIZE_32);
+         agx_index k = agx_immediate(0x20);
+         if (form == 0)
+            agx_ffma_to(b, dst, x, y, k);
+         else if (form == 1)
+            agx_ffma_to(b, dst, x, agx_neg(y), k);
+         else if (form == 2)
+            agx_ffma_to(b, dst, x, agx_abs(y), k);
+         else if (form == 3)
+            agx_ffma_to(b, dst, x, k, agx_neg(y));
+         else
+            agx_ffma_to(b, dst, x, k, y)->saturate = true;
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+         unsigned fmas = 0;
+         for (size_t pos = 0; pos < code.size();) {
+            const char *op = nullptr;
+            const signed size = agx3b_instr_length(
+               code.data() + pos, code.size() - pos, &op);
+            ASSERT_GT(size, 0);
+            if (op && !strncmp(op, "f32fma", 6)) {
+               uint64_t fields[AGX3_MAX_FIELDS] = {0};
+               ASSERT_GE(agx3_decode(&agx3b_table, code.data() + pos, size,
+                                     AGX3_MN_f32fma, fields), 0);
+               uint16_t wait = 0;
+               for (unsigned s = 0; s < 6; ++s)
+                  wait |= (fields[97 + s] & 1) << s;
+               if (producer < 6) {
+                  EXPECT_EQ(__builtin_popcount(wait), 1);
+                  seen |= wait;
+               } else {
+                  EXPECT_EQ(wait, 0u);
+               }
+               ++fmas;
+            }
+            pos += size;
+         }
+         EXPECT_EQ(fmas, 1u);
+      }
+   }
+   /* The six producers did use all six slots. */
+   EXPECT_EQ(seen, 0x3fu);
 }
 
 TEST_F(AGX3PackBinary, FloatRegisterLivenessPreservedThroughBackend)
@@ -27849,17 +27906,19 @@ TEST_F(AGX3PackBinary, Agx3bSatImmFmulEncodeDecodeAndPack)
       }
    }
 
-   /* AGX3B still rejects unsaturated abs and half-dest saturate. */
+   /* AGX3B still rejects half-dest abs and half-dest saturate. */
    uint8_t bad[AGX3_ALU_MAX_LENGTH], bad_len = 0;
    EXPECT_FALSE(agx3_alu_fmul_minifloat_narrow(
-      AGX_ISA_ENCODING_AGX3B, 2, 2, 0x30, false, true, false, false,
+      AGX_ISA_ENCODING_AGX3B, 2, 2, 0x30, false, true, true, false,
       AGX3_ALU_HINT_NONE, 0, bad, &bad_len));
    EXPECT_FALSE(agx3_alu_fmul_minifloat_narrow(
       AGX_ISA_ENCODING_AGX3B, 2, 2, 0x30, false, false, true, true,
       AGX3_ALU_HINT_NONE, 0, bad, &bad_len));
 
-   /* End-to-end agx3_pack_binary: FMUL.sat(r, #imm), (-r, #imm), (|r|, #imm),
-    * (-|r|, #imm) in both operand orders with a multi-slot wait. */
+   /* End-to-end agx3_pack_binary: FMUL(r, #imm), (-r, #imm), (|r|, #imm),
+    * (-|r|, #imm), clamped and not, in both operand orders with a multi-slot
+    * wait. Slots 1 and 2 alone fit the six-byte plain multiply. */
+   for (bool saturate : {false, true})
    for (bool swap : {false, true}) {
       for (bool neg : {false, true}) {
          for (bool abs : {false, true}) {
@@ -27882,14 +27941,14 @@ TEST_F(AGX3PackBinary, Agx3bSatImmFmulEncodeDecodeAndPack)
             agx_index imm = agx_immediate(0x40);
             agx_instr *I = agx_fmul_to(b, dst, swap ? imm : reg,
                                        swap ? reg : imm);
-            I->saturate = true;
+            I->saturate = saturate;
             agx_stop(b);
 
             const std::vector<uint8_t> code = pack(b);
             ASSERT_FALSE(code.empty())
                << "swap=" << swap << " neg=" << neg << " abs=" << abs;
 
-            /* Walk instructions: 2 loads + 1 single f32mul.sat + 1 stop (4B). */
+            /* Walk instructions: 2 loads + 1 single f32mul + 1 stop (4B). */
             size_t pos = 0;
             unsigned instrs = 0;
             size_t mul_pos = 0;
@@ -27908,7 +27967,6 @@ TEST_F(AGX3PackBinary, Agx3bSatImmFmulEncodeDecodeAndPack)
             }
             EXPECT_EQ(instrs, 4u)
                << "swap=" << swap << " neg=" << neg << " abs=" << abs;
-            ASSERT_EQ(mul_len, abs ? 12 : 8);
             uint64_t df[AGX3_MAX_FIELDS];
             memset(df, 0xff, sizeof(df));
             ASSERT_GE(agx3_decode(&agx3b_table, code.data() + mul_pos,
@@ -27919,15 +27977,85 @@ TEST_F(AGX3PackBinary, Agx3bSatImmFmulEncodeDecodeAndPack)
                   actual_wait |= 1u << s;
             /* Both async loads must be waited on natively in one instruction. */
             EXPECT_EQ(__builtin_popcount(actual_wait), 2);
+            ASSERT_EQ(mul_len,
+                      abs ? 12 : saturate || actual_wait != 0x3 ? 8 : 6);
             uint8_t want_mul[AGX3_ALU_MAX_LENGTH] = {0}, want_len = 0;
             ASSERT_TRUE(agx3_alu_fmul_minifloat_narrow(
                AGX_ISA_ENCODING_AGX3B, 6, 4, (uint8_t)(neg ? 0xc0 : 0x40), true,
-               abs, false, true, AGX3_ALU_HINT_DISCARD, actual_wait, want_mul,
-               &want_len));
+               abs, false, saturate, AGX3_ALU_HINT_DISCARD, actual_wait,
+               want_mul, &want_len));
             ASSERT_EQ((signed)want_len, mul_len);
             EXPECT_EQ(memcmp(code.data() + mul_pos, want_mul, want_len), 0)
                << "swap=" << swap << " neg=" << neg << " abs=" << abs;
          }
+      }
+   }
+}
+
+/* A minifloat add or multiply that waits on two slots its six-byte form cannot
+ * name together takes the eight-byte form, not an identity in front of it. */
+TEST_F(AGX3PackBinary, Agx3bMinifloatAluNamesTwoLateSlots)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   for (bool multiply : {false, true}) {
+      for (bool neg : {false, true}) {
+         SCOPED_TRACE(::testing::Message() << multiply << neg);
+         agx_builder *b = builder(enc);
+         /* Three slots; the operation reads the first result and overwrites
+          * the third. */
+         for (unsigned n = 0; n < 3; ++n)
+            agx_device_load_to(b, agx_register(4 + 2 * n, AGX_SIZE_32),
+                               agx_register(16, AGX_SIZE_64),
+                               agx_register(20 + 2 * n, AGX_SIZE_32),
+                               AGX_FORMAT_I32, 1, 0, false);
+         agx_index src = agx_register(4, AGX_SIZE_32);
+         src.neg = neg;
+         agx_index dst = agx_register(8, AGX_SIZE_32);
+         if (multiply)
+            agx_fmul_to(b, dst, src, agx_immediate(0x40));
+         else
+            agx_fadd_to(b, dst, src, agx_immediate(0x40));
+         agx_stop(b);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+         std::vector<size_t> starts;
+         for (size_t pos = 0; pos < code.size();) {
+            const signed size = agx3b_instr_length(
+               code.data() + pos, code.size() - pos, nullptr);
+            ASSERT_GT(size, 0);
+            starts.push_back(pos);
+            pos += size;
+         }
+         /* Three producers, the operation and the stop. */
+         ASSERT_EQ(starts.size(), 5u);
+         const uint8_t *alu = code.data() + starts[3];
+         ASSERT_EQ(starts[4] - starts[3], 8u);
+
+         uint64_t fields[AGX3_MAX_FIELDS] = {0};
+         ASSERT_GE(agx3_decode(&agx3b_table, alu, 8,
+                               multiply ? AGX3_MN_f32mul : AGX3_MN_f32add,
+                               fields), 0);
+         uint16_t wait = 0;
+         for (unsigned s = 0; s < 6; ++s)
+            wait |= (fields[(multiply ? 80 : 52) + s] & 1) << s;
+         EXPECT_EQ(__builtin_popcount(wait), 2);
+         EXPECT_NE(wait, 0x3u);
+
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
+         if (multiply)
+            ASSERT_TRUE(agx3_alu_fmul_minifloat_mod(
+               enc, 8, 4, neg ? 0xc0 : 0x40, false, false, AGX3_ALU_HINT_NONE,
+               wait, bytes, &len));
+         else if (neg)
+            ASSERT_TRUE(agx3_alu_fadd_minifloat_mod(
+               enc, 8, 4, 0x40, true, false, AGX3_ALU_HINT_NONE, wait, bytes,
+               &len));
+         else
+            ASSERT_TRUE(agx3_alu_fadd_minifloat(
+               enc, 8, 4, 0x40, false, AGX3_ALU_HINT_NONE, wait, bytes, &len));
+         ASSERT_EQ(len, 8u);
+         EXPECT_EQ(memcmp(alu, bytes, len), 0);
       }
    }
 }
