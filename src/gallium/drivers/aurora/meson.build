@@ -146,6 +146,15 @@ if with_tests
     )
     # Hardware test, run by hand: needs the GPU.
     executable(
+      'aurora-gl-multisample-primitives',
+      files('tests/aurora_gl_multisample_primitives.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_aurora_egl, dep_m],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    )
+    # Hardware test, run by hand: needs the GPU.
+    executable(
       'aurora-gl-viewport-edge',
       files('tests/aurora_gl_viewport_edge.c'),
       include_directories : [inc_include],
@@ -1352,6 +1361,34 @@ if with_tests and with_tools.contains('drm-shim')
       prog_python,
       args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_repeat_draw_test],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  asahi_msaa_primitives_test = executable(
+    'asahi-msaa-primitives',
+    files('tests/test-agx-msaa-primitives.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  foreach chip : ['g17p', 'g17s', 'g18g']
+    test(
+      'asahi-' + chip + '-msaa-primitives',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_msaa_primitives_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
       suite : ['asahi'],
     )
   endforeach

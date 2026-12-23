@@ -16855,18 +16855,18 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       !(fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_OTHER);
    /* Native1121 psdiscard (Apple M6, verified capture 1121, run 1128): a
     * sample-shaded fragment discarding per sample at 2x/4x on one RGBA8
-    * target without depth is a punch-through triangle draw (PPP 0x02000062
-    * word 1 0x44000200) whose fragment holds class 1 from its first update
-    * and kills/updates each sample with the staging-0/staging-2 movmsk words
-    * (agx_compile.c, AGX_G18_SAMPLE_MASK_SAMPLE). Admit exactly that shape:
-    * every mask update of the program is the per-sample form. */
+    * target without depth is a punch-through draw (PPP 0x02000062 word 1
+    * 0x44000200, captured with triangles) whose fragment holds class 1 from
+    * its first update and kills/updates each sample with the
+    * staging-0/staging-2 movmsk words (agx_compile.c,
+    * AGX_G18_SAMPLE_MASK_SAMPLE). Admit only programs whose mask updates all
+    * have the per-sample form, with any primitive. */
    const bool unrolled_colour_sample_discard =
       unrolled_colour &&
       !fs->b.info.early_fragment_tests &&
       fs->b.info.g18_sample_mask_forms == AGX_G18_SAMPLE_MASK_SAMPLE &&
       !fs->so->info.uses_fbfetch && !fs->b.info.reads_tib &&
       fragment_pass == AGX_PASS_TYPE_PUNCH_THROUGH &&
-      batch->reduced_prim == MESA_PRIM_TRIANGLES &&
       batch->key.nr_cbufs == 1 &&
       batch->key.cbufs[0].format == PIPE_FORMAT_R8G8B8A8_UNORM &&
       !batch->key.zsbuf.texture;
@@ -16908,19 +16908,6 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       fs &&
       util_bitcount(agx_g18g_ms_mrt_mask(&batch->tilebuffer_layout)) == 3 &&
       fragment_pass == AGX_PASS_TYPE_TRANSLUCENT;
-   /* Native point captures at 1x/2x/4x reproduce the existing PPP
-    * packer byte for byte. Keep this initial MSAA profile to the same
-    * opaque per-pixel RGBA8 state; other point features need their own
-    * output qualification. Point size and varying validation remain in
-    * the ordinary draw-state builder below. */
-   const bool per_pixel_points =
-      batch->reduced_prim == MESA_PRIM_POINTS && per_pixel_api_mask &&
-      !fs->so->info.uses_fbfetch && fragment_pass == AGX_PASS_TYPE_OPAQUE &&
-      batch->key.nr_cbufs == 1 &&
-      batch->key.cbufs[0].format == PIPE_FORMAT_R8G8B8A8_UNORM &&
-      !batch->key.zsbuf.texture &&
-      (ctx->sample_mask & BITFIELD_MASK(batch->tilebuffer_layout.nr_samples)) ==
-         BITFIELD_MASK(batch->tilebuffer_layout.nr_samples);
    /* Native1094 a2c (Apple M6, verified): alpha-to-coverage at 2x and 4x on
     * one RGBA8 target without depth is a punch-through draw (PPP 0x02000062
     * word 1 0x44000200, set below) whose fragment computes its coverage, then
@@ -16938,7 +16925,6 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       ctx->blend->key.alpha_to_coverage &&
       per_pixel_api_mask && !fs->so->info.uses_fbfetch &&
       fragment_pass == AGX_PASS_TYPE_PUNCH_THROUGH &&
-      batch->reduced_prim == MESA_PRIM_TRIANGLES &&
       batch->key.nr_cbufs == 1 &&
       batch->key.cbufs[0].format == PIPE_FORMAT_R8G8B8A8_UNORM &&
       !batch->key.zsbuf.texture;
@@ -16956,7 +16942,6 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       fs && fs->so &&
       fs->so->info.uses_fbfetch && unrolled_colour &&
       fragment_pass == AGX_PASS_TYPE_TRANSLUCENT &&
-      batch->reduced_prim == MESA_PRIM_TRIANGLES &&
       batch->key.nr_cbufs == 1 &&
       batch->key.cbufs[0].format == PIPE_FORMAT_R8G8B8A8_UNORM &&
       !batch->key.zsbuf.texture && !fs->b.info.early_fragment_tests &&
@@ -16974,17 +16959,18 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       per_pixel_api_mask && !fs->so->info.uses_fbfetch &&
       (fragment_pass == AGX_PASS_TYPE_TRANSLUCENT ||
        fragment_pass == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH) &&
-      batch->reduced_prim == MESA_PRIM_TRIANGLES &&
       batch->key.nr_cbufs == 1 &&
       (batch->key.cbufs[0].format == PIPE_FORMAT_R8G8B8A8_UNORM ||
        batch->key.cbufs[0].format == PIPE_FORMAT_R11G11B10_FLOAT ||
        batch->key.cbufs[0].format == PIPE_FORMAT_R16G16B16A16_FLOAT) &&
       ctx->blend->key.rt[0].colormask != 0;
+   /* All of this is about the target and the fragment program. Points, lines
+    * and triangles share both, so the kind of primitive doesn't matter here.
+    * The draw record has a field of its own for it, and native point captures
+    * at 2x and 4x match what the PPP packer makes. */
    const bool admitted = agx_g18_msaa4_tile_layout(dev, &batch->tilebuffer_layout) &&
           (no_color || agx_g18_msaa_color_surfaces(batch)) &&
           agx_g18_msaa4_zs_surface(dev, &batch->key.zsbuf) &&
-          (batch->reduced_prim == MESA_PRIM_TRIANGLES ||
-           batch->reduced_prim == MESA_PRIM_LINES || per_pixel_points) &&
           (fragment_pass == AGX_PASS_TYPE_OPAQUE ||
            fragment_pass == AGX_PASS_TYPE_PUNCH_THROUGH ||
            (unrolled_memory &&
