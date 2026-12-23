@@ -31,6 +31,7 @@
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "hk_gen1_rt_indirect_contract.h"
 #include "aurora/lib/agx3b_grid_helper_core.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
 #include "aurora/libagx/gen1_as.h"
 #include "util/u_debug.h"
@@ -4239,8 +4240,12 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    dev->gen1_rq_code_alias = agx_va_alloc(&dev->dev, 0x1a224000, 0x4000,
       AGX_VA_USC | AGX_VA_FIXED, UINT64_C(0x10010000000));
    if (!dev->gen1_rq_code_alias) goto fail;
+   /* Nothing writes the programs after this function, so like the shader heaps
+    * they are GPU-cached on drm/aurora. The fixed binds below alias this BO's
+    * own mapping and must have the same memory attribute. */
    dev->gen1_rq_code = agx_bo_create(&dev->dev, 11108352, 0x4000,
-      AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK, "Gen1 ray query programs");
+      AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP | AGX_BO_WRITEBACK,
+      "Gen1 ray query programs");
    dev->gen1_rq_ift = agx_bo_create(&dev->dev, 0x4000, 0x4000,
       AGX_BO_WRITEBACK, "Gen1 intersection table");
    if (!dev->gen1_rq_code || !dev->gen1_rq_ift) goto fail;
@@ -4370,10 +4375,13 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
       util_flush_range(code, 11108352);
       util_flush_range(ift, 0x4000);
    }
+   const uint32_t code_bind_flags =
+      DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+      agx_aurora_bind_cache_flags(&dev->dev, dev->gen1_rq_code);
    for (unsigned i = 0; i < AGX3_RT_GEN1_RUNTIME_MAP_ROWS; i++) {
       uint64_t *r = dev->gen1_rq_maps + 3 * i;
       if (agx_bo_bind(&dev->dev, dev->gen1_rq_code, r[2], r[1], r[0],
-                      DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE))
+                      code_bind_flags))
          goto fail;
       dev->gen1_rq_bound_maps++;
    }

@@ -1235,6 +1235,34 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       }
    }
 
+   /* After a single-kick trace the ordering record is in the launch slot,
+    * which the GPU fills from one of the templates, or leaves without a launch
+    * if the trace is empty. Then the strong barrier before the link is the
+    * last record. Patch it and the templates. */
+   if (cs->current == cs->link_weak_end) {
+      if (cs->current == cs->alias_pin)
+         return;
+
+      const uint32_t count = cs->link_template_count + 1;
+      struct hk_alias_site *site =
+         util_dynarray_grow(&cmd->alias_sites, struct hk_alias_site, count);
+      if (site) {
+         for (uint32_t i = 0; i < count; ++i) {
+            site[i] = (struct hk_alias_site){
+               .word = i == 0 ? cs->link_tail
+                              : cs->link_template_tails +
+                                   (i - 1) *
+                                      (AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE /
+                                       sizeof(uint32_t)),
+               .value = dev->host_alias.flush_word,
+            };
+         }
+         cs->alias_sites += count;
+         cs->alias_pin = cs->current;
+         return;
+      }
+   }
+
    /* No record to write later: give the dependency memory scope now. */
    hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
    hk_cdm_visibility_flush(dev, cs, true);
@@ -5018,14 +5046,18 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid)) {
          struct agx_precompiled_shader *setup = NULL;
-         /* The shared native indirect helper already publishes a private
-          * six-u32 geometry block. Admit only RT's 32x1x1 profile and the
-          * validated Gen1 resident window under an explicit diagnostic. */
+         /* The six-u32 geometry block is private to this launch: the trace's
+          * own setup kernel publishes it (INDIRECT_LOCAL), or the shared
+          * native indirect helper does from the group counts of a kernel the
+          * GPU selected (INDIRECT_GLOBAL, hk_trace_rays_select_and_dispatch()).
+          * Admit only RT's 32x1x1 profile and the validated Gen1 resident
+          * window under an explicit diagnostic. */
          valid = valid &&
             dev->gen1_rq_instances &&
             (rq_compact ? dev->gen1_rq_compact_state != NULL
                         : dev->gen1_rq_candidates) &&
-            grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
+            (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL ||
+             grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL) &&
             local_size.x == 32 && local_size.y == 1 && local_size.z == 1 &&
             cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0 &&
             cmd->state.cs.descriptors.root.cs.grid_helper_sparse_map_addr == 0 &&
@@ -5426,9 +5458,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             return;
       }
 
+      const bool trace_ok =
+         !cmd->state.cs.descriptors.root.cs.trace_rays_addr ||
+         !cs->rt_global_stack_bo;
       const bool can_overlap =
-         s && s->info.stage == MESA_SHADER_COMPUTE && linked &&
-         !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+         s && s->info.stage == MESA_SHADER_COMPUTE && linked && trace_ok &&
          MAX3(s->b.info.scratch_size, linked->b.scratch_size,
               linked->b.agx3_spectpr_scratch_size) <=
             HK_M5_OVERLAP_MAX_SCRATCH_B &&
@@ -5590,8 +5624,14 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * strengthened, and let this launch's own tail end the stream instead.
     * Indirect launches (which use a separate grid-helper launch on G17P,
     * unlike M5's single-record hardware indirect launch in
-    * hk_dispatch_m5_native()), ray-tracing pipeline launches, and kernels
-    * with a large per-thread scratch frame keep their barrier.
+    * hk_dispatch_m5_native()), and kernels with a large per-thread scratch
+    * frame keep their barrier.
+    *
+    * Ray-tracing pipeline launches (trace_rays_addr) overlap too, as in
+    * hk_dispatch_m5_native(): each has a record and a root of its own, and
+    * the scratch limit above holds for it. Only the global stack of a stream
+    * (rt_global_stack_bo) is shared between its launches, so a trace in a
+    * stream that has one keeps its barrier.
     *
     * Ray-query kernels overlap like any other: nothing a Gen1 native query
     * writes is shared between launches. Its traversal state goes to the SCS
@@ -5606,10 +5646,13 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            linked->b.agx3_spectpr_scratch_size) <=
          HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   const bool trace_ok =
+      !cmd->state.cs.descriptors.root.cs.trace_rays_addr ||
+      !cs->rt_global_stack_bo;
    const bool app_dispatch =
       s && s->info.stage == MESA_SHADER_COMPUTE &&
       (overlap_meta ||
-       (!cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+       (trace_ok &&
         ((!cmd->in_meta && linked &&
           MAX3(s->b.info.scratch_size, linked->b.scratch_size,
                linked->b.agx3_spectpr_scratch_size) <=

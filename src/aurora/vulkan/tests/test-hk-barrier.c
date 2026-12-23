@@ -1176,6 +1176,29 @@ test_compute_stream_ssbo(void)
    check("compute_stream_ssbo: missing COMPUTE_SHADER rejected",
          hk_dependency_is_compute_stream_ssbo(&dep), 0);
 
+   /* Ray-tracing pipelines run in the compute stream as well. */
+   const VkPipelineStageFlags2 rt =
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+   mb.srcStageMask = rt;
+   mb.dstStageMask = cs;
+   check("compute_stream_ssbo: RAY_TRACING -> COMPUTE admitted",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
+   mb.srcStageMask = cs;
+   mb.dstStageMask = rt;
+   check("compute_stream_ssbo: COMPUTE -> RAY_TRACING admitted",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
+   mb.srcStageMask = rt;
+   check("compute_stream_ssbo: RAY_TRACING -> RAY_TRACING admitted",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
+   mb.dstAccessMask |= VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR;
+   check("compute_stream_ssbo: SHADER_BINDING_TABLE_READ rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   check("compute_stream_ssbo: RAY_TRACING -> FRAGMENT rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+   mb.srcStageMask = cs_gfx;
+
    VkImageMemoryBarrier2 ib = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
       .srcStageMask = cs,

@@ -4329,12 +4329,14 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        weak_only && weak_alias_ok && weak_scope_ok &&
        !hk_sync_dependency_has_host_access(pDependencyInfo) &&
        (cs->current == cs->weak_barrier_end ||
+        cs->current == cs->link_weak_end ||
         !hk_cdm_visibility_flush_needed(dev, cs,
                                         no_cache_flush ? false : alias_scope))) {
       /* Keep the preceding launch's weak ordering record in place (do not let
-       * the next application dispatch elide it) and skip the flags-5 cache
-       * flush when the barrier is execution-only/WAR, a pure compute-stream
-       * SSBO barrier (agx_chip_cdm_pure_ssbo_weak() chips, no prior image
+       * the next application dispatch elide it; that of a single-kick trace is
+       * in its launch slot, link_weak_end) and skip the flags-5 cache flush
+       * when the barrier is execution-only/WAR, a pure compute-stream SSBO
+       * barrier (agx_chip_cdm_pure_ssbo_weak() chips, no prior image
        * accesses or buffer-only barrier with no live linear shader images, and
        * no VA aliasing). Pure execution/WAR barriers have no write availability
        * or read visibility accesses even under VA aliasing, so they need
@@ -4342,7 +4344,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (pure_ssbo_weak && !no_cache_flush &&
-          cs->current == cs->weak_barrier_end) {
+          (cs->current == cs->weak_barrier_end ||
+           cs->current == cs->link_weak_end)) {
          cs->pending_ssbo_barrier_end = cs->current;
          cs->pending_ssbo_image_flush = true;
          const VkPipelineStageFlags2 indirect_dst_stages =

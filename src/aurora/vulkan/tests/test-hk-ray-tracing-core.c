@@ -37,6 +37,45 @@ indirect_group_count(uint32_t width, uint32_t height, uint32_t depth,
    out->z = depth;
 }
 
+/* Mirror of the geometry block that libagx_trace_rays_indirect_setup() writes
+ * for an indirect-local launch: threads, then the workgroup size. */
+static void
+indirect_setup_geometry(uint32_t width, uint32_t height, uint32_t depth,
+                        uint32_t out[6])
+{
+   VkDispatchIndirectCommand groups;
+   indirect_group_count(width, height, depth, &groups);
+   out[0] = groups.x << 5u;
+   out[1] = groups.y;
+   out[2] = depth;
+   out[3] = 32u;
+   out[4] = 1u;
+   out[5] = 1u;
+}
+
+/* The block must be the one that the grid helper of an indirect dispatch
+ * publishes for the same group counts (hk_build_g17p_grid_helper()): each
+ * count times the workgroup size, in 32 bits, and the size. A trace that is
+ * empty on an axis has no threads on it either way. */
+static void
+check_geometry(uint32_t w, uint32_t h, uint32_t d)
+{
+   const uint32_t local[3] = {
+      HK_RT_WORKGROUP_SIZE_X,
+      HK_RT_WORKGROUP_SIZE_Y,
+      HK_RT_WORKGROUP_SIZE_Z,
+   };
+   uint32_t groups[3], geometry[6];
+   hk_rt_launch_group_count(w, h, d, groups);
+   indirect_setup_geometry(w, h, d, geometry);
+   for (unsigned i = 0; i < 3; ++i) {
+      assert(geometry[i] == groups[i] * local[i]);
+      assert(geometry[3 + i] == local[i]);
+   }
+   if (!w || !h || !d)
+      assert(!geometry[0] || !geometry[1] || !geometry[2]);
+}
+
 /* Host model of libagx_trace_rays_select_setup() for multi-kernel indirect
  * dispatch: only the kernel matching `selected_handle` receives the tiled
  * group count; every other kernel receives (0, 0, 0). */
@@ -83,6 +122,8 @@ check_groups(uint32_t w, uint32_t h, uint32_t d,
    assert(sel[0].x == 0 && sel[0].y == 0 && sel[0].z == 0);
    assert(sel[1].x == exp_x && sel[1].y == exp_y && sel[1].z == exp_z);
    assert(sel[2].x == 0 && sel[2].y == 0 && sel[2].z == 0);
+
+   check_geometry(w, h, d);
 }
 
 /* Verify that every (x, y, z) in [0, w) x [0, h) x [0, d) is visited exactly

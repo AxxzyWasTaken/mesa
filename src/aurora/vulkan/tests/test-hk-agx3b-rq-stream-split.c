@@ -336,7 +336,7 @@ test_agx3b_rq_indirect_contract(void)
 
    /* Every native AGX3B libagx table must satisfy the indirect trace-rays
     * setup metadata contract (including when rodata folds away and push_count
-    * equals AGX_ABI_AGX3_PRECOMP_ARG_HALFS + sizeof(args) / 2 == 24). */
+    * equals AGX_ABI_AGX3_PRECOMP_ARG_HALFS + sizeof(args) / 2 == 28). */
    const uint32_t *const *agx3b_tables[] = {
       libagx_g15g,
       libagx_g15s,

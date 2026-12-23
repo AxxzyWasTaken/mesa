@@ -2932,9 +2932,28 @@ struct hk_cs {
     * barrier it follows orders the writer of their geometry. */
    void *indirect_helper_end;
 
-   /* AGX3 CDM: weak_barrier_end kept in place for a pure compute SSBO barrier.
-    * Upgraded in place to a strong flush if the immediately following launch
-    * accesses images, textures, samplers, indirect args, or meta shaders. */
+   /* AGX3 CDM: the value of current just after the returning Stream Link of a
+    * single-kick trace (hk_trace_rays_single_kick()). The launch in the slot
+    * ends in the weak ordering barrier of its template, so the stream is
+    * ordered here as it is at weak_barrier_end. That record is outside the
+    * stream, though: a strong flush is appended after the link, never written
+    * in place.
+    *
+    * link_tail is the strong barrier before the link, which ends the stream if
+    * the trace turns out to launch nothing. link_template_tails is the barrier
+    * word of the first of link_template_count launch templates,
+    * AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE bytes apart; the select kernel
+    * copies the word of the one it launches. A patch site here covers them all
+    * (hk_cdm_note_alias_site()). */
+   void *link_weak_end;
+   uint32_t *link_tail;
+   uint32_t *link_template_tails;
+   uint32_t link_template_count;
+
+   /* AGX3 CDM: weak_barrier_end (or link_weak_end) kept in place for a pure
+    * compute SSBO barrier. Upgraded to a strong flush if the immediately
+    * following launch accesses images, textures, samplers, indirect args, or
+    * meta shaders. */
    void *pending_ssbo_barrier_end;
 
    /* AGX2/AGX3 CDM: sticky deferred visibility obligation from a narrowed pure
@@ -4459,6 +4478,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
                  b_skip
          : (a_memory && b_skip && a->current == dst) ? dst
                                                      : NULL;
+      a->link_weak_end = NULL;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;
@@ -4488,6 +4508,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->alias_pin = b->alias_pin;
       if (b->lazy_twin_sites && a->cmd == b->cmd)
          hk_cmd_buffer_retarget_lazy_twin_sites(a->cmd, b, a);
+      a->link_weak_end = NULL;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;

@@ -436,7 +436,7 @@ target_supports_program(const char *target, const nir_function *func)
            * 8-byte VDM record header with a pre-packed VDM_STREAM_LINK. */
           !strcmp(func->name, "libagx_patch_vdm_indirect_count") ||
           /* VK_KHR_ray_tracing_pipeline's indirect trace-rays setup.  One
-           * invocation, three constant loads, three global stores and a shift
+           * invocation, three constant loads, global stores and shifts
            * -- no atomics, no barriers, no printf, no scratch.  Its ARITHMETIC
            * has a host oracle (test-hk-ray-tracing-core's launch
            * decomposition, which the direct path uses for the same numbers);

@@ -14,6 +14,7 @@
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
 #include "hk_gen1_rt_indirect_contract.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "aurora/libagx/gen1_as.h"
 #include "vk_acceleration_structure.h"
 #include "vk_alloc.h"
@@ -30,6 +31,7 @@ static struct vk_instance instance;
 static bool fail_insert;
 static unsigned fail_page;
 static unsigned pages;
+static struct agx_aurora_v2_state aurora;
 
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *, size_t, unsigned,
                                     enum agx_bo_flags, const char *);
@@ -42,6 +44,7 @@ __wrap_agx_bo_create(struct agx_device *d, size_t size, unsigned align,
    struct agx_bo *bo = calloc(1, sizeof(*bo));
    assert(bo);
    bo->size = size;
+   bo->flags = flags;
    bo->_map = calloc(1, size);
    bo->_map_size = size;
    assert(bo->_map);
@@ -50,7 +53,11 @@ __wrap_agx_bo_create(struct agx_device *d, size_t size, unsigned align,
 __typeof__(agx_bo_bind) __wrap_agx_bo_bind;
 int __wrap_agx_bo_bind(struct agx_device *d, struct agx_bo *b, uint64_t addr,
                       size_t size, uint64_t offset, uint32_t flags)
-{ return 0; }
+{
+   /* The CPU edits every page bound here while the GPU may read it. */
+   assert(!(flags & AGX_BIND_CACHED));
+   return 0;
+}
 static uint64_t next_va = 0x1000000000;
 struct agx_va *__wrap_agx_va_alloc(struct agx_device *, uint64_t, uint64_t,
                                    enum agx_va_flags, uint64_t);
@@ -205,6 +212,7 @@ static void windows(void)
    enum { COUNT = 300, PAGE = 16384 };
    const uint64_t buffer = 0x2000000000, first_window = next_va;
    VkAccelerationStructureKHR handles[COUNT];
+   dev.dev.aurora_v2 = &aurora;
    for (unsigned i = 0; i < COUNT; ++i) {
       const uint64_t offset = 256 + (uint64_t)i * 512;
       assert(create_at(&handles[i], buffer, offset) == VK_SUCCESS);
@@ -223,6 +231,10 @@ static void windows(void)
    }
    assert(util_dynarray_num_elements(&dev.gen1_as_windows,
                                      struct hk_gen1_as_window) == 2);
+   dev.dev.aurora_v2 = NULL;
+   assert(!agx_aurora_cache_mapping(dev.gen1_as_window_roots->flags));
+   util_dynarray_foreach(&dev.gen1_as_windows, struct hk_gen1_as_window, win)
+      assert(!agx_aurora_cache_mapping(win->trampolines->flags));
    /* An aligned structure is its own base; one below every window has none. */
    VkAccelerationStructureKHR aligned, below;
    assert(create_at(&aligned, buffer, 3 * PAGE) == VK_SUCCESS);

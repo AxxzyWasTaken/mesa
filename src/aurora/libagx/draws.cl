@@ -1053,9 +1053,15 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
    slot[11] = t[10];
 }
 
+/* `out_geometry`, if not null, receives the same launch as the six words an
+ * AGX_CDM_MODE_INDIRECT_LOCAL launch reads: the grid in threads, then the
+ * workgroup size. It is what the grid helper of an indirect dispatch would
+ * publish for `out_groups`, in the same wrapping 32-bit arithmetic, so an empty
+ * trace stays an empty launch. */
 KERNEL(1)
 libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
                                  global VkDispatchIndirectCommand *out_groups,
+                                 global uint32_t *out_geometry,
                                  constant uint32_t *in_dims)
 {
    uint32_t width = in_dims[0];
@@ -1090,6 +1096,15 @@ libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
       .y = groups_xy.y,
       .z = depth,
    };
+
+   if (out_geometry) {
+      out_geometry[0] = groups_xy.x << 5u;
+      out_geometry[1] = groups_xy.y;
+      out_geometry[2] = depth;
+      out_geometry[3] = 32u;
+      out_geometry[4] = 1u;
+      out_geometry[5] = 1u;
+   }
 }
 
 /* Minimal 1-thread no-op helper used as the zero-grid fallback launch on G18G
