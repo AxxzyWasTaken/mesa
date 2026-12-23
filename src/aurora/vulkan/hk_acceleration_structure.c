@@ -4942,12 +4942,6 @@ hk_GetDeviceAccelerationStructureCompatibilityKHR(
                         : VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
 }
 
-/*
- * Host-side builds and the copy/serialize family are unimplemented and, in
- * the case of the host builds, unadvertised: accelerationStructureHostCommands
- * stays false, so a conformant application never reaches them.  They fail
- * loudly rather than silently returning success on an untouched structure.
- */
 /* What a launch of a copy ends in when a later launch of the same copy reads
  * what it wrote. All of them load and store memory through one address, which
  * needs no cache flush where dependencies between storage buffers take none
