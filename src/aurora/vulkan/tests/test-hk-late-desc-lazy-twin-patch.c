@@ -3238,6 +3238,148 @@ test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(enum agx_chip chip)
    free(f);
 }
 
+static nir_shader *
+build_sampled_2d_dynbuf_push_fragment_shader(void)
+{
+   nir_shader *nir = build_sampled_2d_fragment_shader();
+   nir_intrinsic_instr *store = final_store(nir);
+   nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
+
+   nir_def *ubo_idx = nir_vulkan_resource_index(
+      &b, 4, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 1,
+      .desc_type = nir_descriptor_type_uniform_buffer,
+      .resource_type = nir_resource_type_uniform_buffer);
+   nir_def *ubo_desc = nir_load_vulkan_descriptor(
+      &b, 4, 32, ubo_idx, .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_deref_instr *ubo_deref = nir_build_deref_cast_with_alignment(
+      &b, ubo_desc, nir_var_mem_ubo, glsl_vec4_type(), 16, 16, 0);
+   nir_def *ubo_val = nir_load_deref_with_access(
+      &b, ubo_deref, ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def *push_val = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0),
+                                              .base = 32, .range = 16);
+   nir_src_rewrite(&store->src[1],
+                   nir_fadd(&b, nir_fadd(&b, store->src[1].ssa, ubo_val),
+                            push_val));
+   return nir;
+}
+
+/* A fragment program that reads its push constants from a copy
+ * (hk_agx3_try_root_bypass_fs_program()): the root of its lazy twin holds the
+ * copied bytes, not the ones uploaded before. Dynamic buffers are not recorded
+ * with the site, so a change to one must upload the root. */
+static void
+test_agx3_root_bypass_fs_with_late_lazy(enum agx_chip chip)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+
+   struct hk_descriptor_set_layout *late_layout =
+      create_late_sampler_and_dynbuf_layout(&f->pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+   struct hk_api_shader *vs_api = compile_stage(
+      &f->dev, MESA_SHADER_VERTEX, build_sampled_2d_dynbuf_push_vertex_shader(),
+      1, layouts);
+   struct hk_api_shader *fs_api = compile_stage(
+      &f->dev, MESA_SHADER_FRAGMENT,
+      build_sampled_2d_dynbuf_push_fragment_shader(), 1, layouts);
+   CHECK(fs_api->late_desc_lazy_twin);
+
+   struct hk_shader *hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs = hk_fs_variant(fs_api, 1);
+   struct hk_fast_link_key_vs vs_key = {.prolog = {.hw = true}};
+   struct hk_fast_link_key_fs fs_key = make_rgba8_fs_link_key(fs);
+   struct hk_linked_shader *linked_vs =
+      hk_get_fast_linked(&f->dev, hw_vs, &vs_key);
+   struct hk_linked_shader *linked_fs =
+      hk_get_fast_linked(&f->dev, fs, &fs_key);
+   CHECK(linked_vs && linked_fs);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   enum pipe_format rt0_fmt = PIPE_FORMAT_R8G8B8A8_UNORM;
+   gfx->render.tilebuffer = agx_build_tilebuffer_layout(&rt0_fmt, 1, 1, false);
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   gfx->linked[MESA_SHADER_VERTEX] = linked_vs;
+   gfx->linked[MESA_SHADER_FRAGMENT] = linked_fs;
+   gfx->fast_link_fs.key = fs_key;
+   gfx->fast_link_fs.valid = true;
+
+   const uint64_t set_va = UINT64_C(0x75000000);
+   desc->root.sets[0] = set_va;
+   desc->buffer_active = BITFIELD_BIT(0);
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x79000000),
+      .size = 256,
+   };
+   memset(desc->root.push, 0x11, 64);
+   hk_root_mark_dirty(desc);
+   gfx->root = hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(desc);
+   const uint64_t root = gfx->root;
+
+   CHECK(hk_upload_usc_words(&f->cmd, hw_vs, linked_vs) != 0);
+   const uint64_t prog1 = hk_upload_usc_words(&f->cmd, fs, linked_fs);
+   CHECK(prog1 != 0 && !gfx->fs_root_slice.launched);
+
+   memset(desc->root.push + 32, 0x22, 16);
+   hk_root_mark_push_dirty_range(desc, 32, 16);
+   const uint64_t prog2 =
+      hk_agx3_try_root_bypass_fs_program(&f->cmd, fs, linked_fs, hw_vs);
+   CHECK(prog2 != 0 && prog2 != prog1);
+   CHECK(gfx->root == root && gfx->fs_root_slice.launched);
+
+   uint8_t rec[32] = {0};
+   hk_cmd_note_fs_lazy_twin_site(
+      &f->cmd, &f->gfx_cs,
+      agx_chip_g17_m5(chip) ? HK_LAZY_TWIN_SITE_HAL300_PPP_FS
+                            : HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
+      rec, NULL);
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == 1);
+   const struct hk_lazy_twin_site *site = f->cmd.lazy_twin_sites.data;
+   CHECK(site->root_gpu == root);
+
+   /* What the application sets for later draws is not in this one. */
+   memset(desc->root.push + 32, 0x33, 16);
+
+   struct hk_lazy_twin_patch_alloc alloc = {.dev = &f->dev, .cmd = &f->cmd};
+   const struct hk_root_descriptor_table *twin_root = NULL;
+   CHECK(hk_lazy_twin_patch_build_root(&alloc, site, fs, MESA_SHADER_FRAGMENT,
+                                       &twin_root) != 0);
+   CHECK(twin_root && twin_root->sets[0] == set_va);
+   for (unsigned i = 0; i < 64; ++i)
+      CHECK(twin_root->push[i] == (i >= 32 && i < 48 ? 0x22 : 0x11));
+
+   /* A program over the uploaded root again: so is its twin. */
+   memset(desc->root.push, 0x44, 64);
+   hk_root_mark_dirty(desc);
+   gfx->root = hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   hk_root_mark_clean(desc);
+   CHECK(hk_upload_usc_words(&f->cmd, fs, linked_fs) != 0);
+   CHECK(!gfx->fs_root_slice.launched);
+
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x7a000000);
+   hk_root_mark_dynbuf_dirty(desc, 1ull);
+   CHECK(hk_agx3_try_root_bypass_fs_program(&f->cmd, fs, linked_fs, hw_vs) == 0);
+   fs_api->late_desc_lazy_twin = false;
+   CHECK(hk_agx3_try_root_bypass_fs_program(&f->cmd, fs, linked_fs, hw_vs) != 0);
+   fs_api->late_desc_lazy_twin = true;
+
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
 static void
 test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy(void)
 {
@@ -5493,6 +5635,8 @@ main(int argc, char **argv)
    test_agx3_indirect_multi_declines_late_lazy_vs(AGX_CHIP_G17S);
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17P);
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17S);
+   test_agx3_root_bypass_fs_with_late_lazy(AGX_CHIP_G17P);
+   test_agx3_root_bypass_fs_with_late_lazy(AGX_CHIP_G17S);
    test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy();
    test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17S,
                                                  HK_FS2CS_BLOCK_NONE);

@@ -157,10 +157,10 @@ hk_agx3_g17p_mixed_direct_color_resolve_supported(
    /* Partial renders and suspended/resumed dynamic rendering instances must
     * not direct-resolve: suspended halves keep unresolved samples for resume,
     * and resumed halves return early from hk_begin_rendering() before
-    * loaded_resolve/process_empty_tiles are configured so a direct-resolving
-    * EOT could miss tiles drawn only by the suspended half. Mixed BG has no
-    * preserve_resolve_outside path for incomplete render areas (partial
-    * renderArea or sparse multiview viewMask). Direct resolve also sets the
+    * tile_resolve/process_empty_tiles are configured so a direct-resolving
+    * EOT could miss tiles drawn only by the suspended half. The EOT writes
+    * whole tiles, so incomplete render areas (partial renderArea or sparse
+    * multiview viewMask) resolve after the pass. Direct resolve also sets the
     * pass-wide g17p_direct_color_resolve flag, so every resolving attachment
     * must be stored in-tile (no spills, no unstored resolves) and retained
     * color+resolve views must leave headroom for depth and stencil within the
@@ -220,9 +220,7 @@ hk_agx3_g17p_store_and_resolve_supported(
     * pass: the samples through a multisample PBE and their average through a
     * single-sample one. A partial render must keep the samples for its
     * reload and must not resolve yet. The resolve writes whole tiles, so the
-    * render area must cover the attachments exactly: there is no background
-    * merge for the area outside it, unlike the resolve-only program
-    * (agx_bg_eot_key::preserve_resolve_outside). The layered and spilled
+    * render area must cover the attachments exactly. The layered and spilled
     * forms of the two-output program are not built (agx_bg_eot.c). */
    if (target->color_attachment_count != 1 || !target->final_store ||
        !target->whole_attachments || !target->store_source ||

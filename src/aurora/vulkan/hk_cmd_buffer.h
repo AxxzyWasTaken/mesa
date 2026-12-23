@@ -32,6 +32,7 @@
 #include "aurora/lib/agx_vdm_hal200_bind_tail_core.h"
 #include "aurora/lib/agx_vdm_mesh_core.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
+#include "aurora/lib/agx_viewport.h"
 #include "aurora/libagx/query.h"
 #include "hk_query_oq.h"
 #include "hk_query_pool.h"
@@ -195,6 +196,8 @@ struct hk_g17p_prepared_bind_tail {
    uint8_t topology;
    uint8_t object_type;
    uint8_t provoking;
+   /* hk_graphics_state::viewport_inset of the scissors below. */
+   struct agx_pixel_inset viewport_inset;
    uint8_t occlusion_mode;
    uint8_t effective_fragment_pass_type;
    bool generate_primitive_id;
@@ -1702,6 +1705,10 @@ hk_g17p_launch_slot_index(const struct hk_linked_shader *linked,
    return (unsigned)(h >> 58) & (HK_G17P_LAUNCH_SLOTS - 1);
 }
 
+/* The most root bytes worth copying for a fragment shader; with more, a draw
+ * uploads the root. */
+#define HK_FS_ROOT_COPY_MAX_B 512
+
 struct hk_g17p_launch {
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
@@ -1721,7 +1728,8 @@ struct hk_g17p_launch {
    uint8_t flags;
    uint8_t count;
    /* Vertex launch eligible for root-upload bypass (push constants, dynamic
-    * buffer offsets, and/or VB attrib bases/clamps). */
+    * buffer offsets, and/or VB attrib bases/clamps), or fragment launch that
+    * can read those bytes of the root from a copy (fs_root_copy). */
    bool root_bypass_ok;
    /* True when the launch carries an opaque HK_G17P_RANGE_SOURCE_ROOT range
     * (gated by s->info.agx3_root_reads / agx3_dynbuf_reads on bypass). */
@@ -1747,6 +1755,12 @@ struct hk_g17p_launch {
    uint32_t root_src_mask;
    uint16_t push_min_B;
    uint16_t push_size_B;
+   /* What a bypassing fragment launch copies of the root: the bytes its shader
+    * reads through uniform ranges and through root_desc_addr. If it reads any
+    * through the latter, the range that loads the [root_desc_addr, sets[]]
+    * header, fs_root_header_B of it, loads one naming the copy. */
+   struct hk_root_spans fs_root_copy;
+   uint8_t fs_root_header_B;
    /* Immutable combined-sampler upload in offset[], keyed by set 0 and
     * the device sampler heap used to construct the pointer pair. */
    const struct hk_descriptor_set *sampler_set;
@@ -2171,6 +2185,11 @@ struct hk_graphics_state {
    enum agx_primitive topology;
    enum agx_object_type object_type;
 
+   /* What the scissors in the stream were clipped to the viewports for. See
+    * hk_viewport_pixel_inset().
+    */
+   struct agx_pixel_inset viewport_inset;
+
    /* Provoking vertex 0, 1, or 2. Usually 0 or 2 for FIRST/LAST. 1 can only be
     * set for tri fans.
     */
@@ -2399,7 +2418,8 @@ struct hk_graphics_state {
 
    /* Narrow root-bypass slices from the last hk_agx3_try_push_only_vs_program()
     * or hk_agx3_try_blend_const_only_fs_program() call, captured by late-desc
-    * lazy-twin patch sites so root bypass stays active on the fast path. */
+    * lazy-twin patch sites so root bypass stays active on the fast path (and
+    * fs_root_slice below). */
    struct {
       const void *vb_base_cpu;
       const void *vb_clamp_cpu;
@@ -2411,6 +2431,22 @@ struct hk_graphics_state {
       bool active;
    } lazy_vs_bypass;
    const void *lazy_fs_blend_cpu;
+
+   /* The last hk_agx3_try_root_bypass_fs_program() upload: spans of the root
+    * laid out as in a root at address root, whose first byte copied is at cpu,
+    * and the header at address header, if the launch has one. bytes is a host
+    * copy to compare with: root.sets[] of the header, then the spans.
+    * launched says the published fragment program reads them, not the ones in
+    * the uploaded root. */
+   struct {
+      const uint8_t *cpu;
+      uint64_t root;
+      uint64_t header;
+      struct hk_root_spans spans;
+      uint8_t header_B;
+      bool launched;
+      uint8_t bytes[HK_MAX_SETS * sizeof(uint64_t) + HK_FS_ROOT_COPY_MAX_B];
+   } fs_root_slice;
    uint64_t lazy_fs_root_gpu;
    const struct hk_root_descriptor_table *lazy_fs_root_cpu;
    uint32_t lazy_fs_root_size;
@@ -2475,6 +2511,20 @@ hk_g17p_launch_slot_valid(const struct hk_graphics_state *gfx, unsigned stage,
    static_assert(HK_G17P_LAUNCH_SLOTS <= 64,
                  "g17p_launch_valid_mask requires <= 64 slots");
    return (gfx->g17p_launch_valid_mask[stage] & BITFIELD64_BIT(slot)) != 0;
+}
+
+/* Whether the recorded launch of the linked fragment program can take a draw
+ * with bypassable root bytes dirty, if it still matches the draw
+ * (hk_agx3_try_root_bypass_fs_program()). */
+static inline bool
+hk_agx3_fs_root_bypass_ok(const struct hk_graphics_state *gfx,
+                          const struct hk_linked_shader *linked,
+                          const struct hk_shader *hw_vs)
+{
+   const unsigned slot = hk_g17p_launch_slot_index(linked, hw_vs);
+   return hk_g17p_launch_slot_valid(gfx, 1, slot) &&
+          gfx->g17p_launch[1][slot].linked == linked &&
+          gfx->g17p_launch[1][slot].root_bypass_ok;
 }
 
 static inline void
@@ -2617,6 +2667,14 @@ hk_gfx_note_lazy_fs_root(struct hk_graphics_state *gfx, bool used_fs_root)
       gfx->lazy_fs_root_cpu = gfx->root_cpu;
       gfx->lazy_fs_root_size = gfx->root_size;
    }
+}
+
+/* The fragment program about to be published reads the root as uploaded. */
+static inline void
+hk_gfx_reset_fs_slices(struct hk_graphics_state *gfx)
+{
+   gfx->lazy_fs_blend_cpu = NULL;
+   gfx->fs_root_slice.launched = false;
 }
 
 static inline void
@@ -5072,7 +5130,6 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_CDM_ATOMICS    = BITFIELD_BIT(3),
    HK_CMD_SUBMIT_HAS_ALIAS_SITES    = BITFIELD_BIT(4),
    HK_CMD_SUBMIT_HAS_SPARSE_SITES   = BITFIELD_BIT(5),
-   HK_CMD_SUBMIT_HAS_HEAP_LEASED    = BITFIELD_BIT(6),
    HK_CMD_SUBMIT_HAS_ZCLEAR         = BITFIELD_BIT(7),
    HK_CMD_SUBMIT_HAS_LEAD_TS        = BITFIELD_BIT(8),
    HK_CMD_SUBMIT_HAS_PURE_TS_QRESET  = BITFIELD_BIT(9),
@@ -5085,8 +5142,8 @@ enum hk_cmd_submit_flag {
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
    (HK_CMD_SUBMIT_HAS_VDM | HK_CMD_SUBMIT_HAS_COMPUTE |                        \
     HK_CMD_SUBMIT_HAS_CDM_ATOMICS | HK_CMD_SUBMIT_HAS_ALIAS_SITES |            \
-    HK_CMD_SUBMIT_HAS_SPARSE_SITES | HK_CMD_SUBMIT_HAS_HEAP_LEASED |           \
-    HK_CMD_SUBMIT_HAS_ZCLEAR | HK_CMD_SUBMIT_HAS_LEAD_TS |                     \
+    HK_CMD_SUBMIT_HAS_SPARSE_SITES | HK_CMD_SUBMIT_HAS_ZCLEAR |                \
+    HK_CMD_SUBMIT_HAS_LEAD_TS |                                                \
     HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
     HK_CMD_SUBMIT_HAS_COVER_COPIES | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT |       \
     HK_CMD_SUBMIT_HAS_RT_REPLAY)
@@ -5851,9 +5908,6 @@ struct hk_cmd_buffer {
    /* Geometry heap ring slots this recording leases, one bit per slot,
     * returned by hk_cmd_release_heap_slots() on reset or free. */
    uint8_t heap_leased;
-   /* Set by the first submission of this recording that leases heap slots
-    * (hk_submit_count_heap_slots()); cleared on reset or free. */
-   uint32_t heap_submitted;
 
    /* The push descriptor sets hk_meta_begin() saves, each only as long as
     * its layout, stacked in the order nested meta operations begin. */
@@ -6289,6 +6343,9 @@ struct hk_lazy_twin_site {
          struct agx_tilebuffer_layout tilebuffer;
          uint64_t spilled_rt_descs_gpu;
          const void *blend_cpu;
+         const void *push_cpu;
+         uint16_t push_min_B;
+         uint16_t push_size_B;
          struct agx_ppp_hal200_fragment_fields hal200_fields;
          /* The site drew the first-provoking-fan form (gfx->first_fan). */
          bool first_fan;
@@ -9530,6 +9587,10 @@ bool hk_agx2_build_vs_usc_template(struct hk_cmd_buffer *cmd,
 uint64_t hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd,
                                           struct hk_shader *s,
                                           struct hk_linked_shader *linked);
+uint64_t hk_agx3_try_root_bypass_fs_program(struct hk_cmd_buffer *cmd,
+                                            struct hk_shader *s,
+                                            struct hk_linked_shader *linked,
+                                            const struct hk_shader *hw_vs);
 uint64_t hk_agx3_try_blend_const_only_fs_program(
    struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_linked_shader *linked, const struct hk_shader *hw_vs);
@@ -9965,34 +10026,4 @@ static inline bool
 hk_line_is_wide(float width)
 {
    return agx_pack_line_width(width) > 15;
-}
-
-/* The rows or columns of a framebuffer that a viewport covers, from *min to
- * *max - 1. A flipped viewport has a negative @size.
- *
- * The hardware rounds window coordinates to 1/256 pixel, and halves up. Do the
- * same with the edges: a flipped viewport can start at 99.99994 instead of 100,
- * and the row above must stay hidden, as stippled lines do not count it
- * (libagx_line_stipple_visible_col()).
- *
- * Round the upper edge up to a whole pixel so a fractional end does not clip
- * off the last covered row or column (pixel centers when > 0.5, and MSAA
- * samples or 1x points/lines when > 0). Like floor on the lower edge (and
- * matching RADV/Turnip), this also permits oversized geometry past the viewport
- * to reach that boundary pixel when the hardware relies on scissor clipping.
- */
-static inline void
-hk_viewport_pixel_range(float start, float size, uint32_t limit, unsigned *min,
-                        unsigned *max)
-{
-   const float a = floorf(start * 256.0f + 0.5f) / 256.0f;
-   const float b = floorf((start + size) * 256.0f + 0.5f) / 256.0f;
-   const float lo = MIN2(a, b);
-   const float hi = ceilf(MAX2(a, b));
-
-   /* Clamp before the conversion to unsigned, so that negative edges become
-    * zero instead of wrapping to huge coordinates.
-    */
-   *min = CLAMP(lo, 0.0f, (float)limit);
-   *max = CLAMP(hi, 0.0f, (float)limit);
 }

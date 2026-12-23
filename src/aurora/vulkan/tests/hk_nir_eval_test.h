@@ -304,10 +304,10 @@ hk_eval_alu(struct hk_eval_env *env, const nir_alu_instr *alu)
             r = (uint32_t)MAX2((int32_t)(uint32_t)s0, (int32_t)(uint32_t)s1);
             break;
          case nir_op_umin:
-            r = MIN2((uint32_t)s0, (uint32_t)s1);
+            r = (bs == 64) ? MIN2(s0, s1) : MIN2((uint32_t)s0, (uint32_t)s1);
             break;
          case nir_op_umax:
-            r = MAX2((uint32_t)s0, (uint32_t)s1);
+            r = (bs == 64) ? MAX2(s0, s1) : MAX2((uint32_t)s0, (uint32_t)s1);
             break;
          case nir_op_bcsel:
             r = (s0 & 1) ? s1 : s2;
@@ -664,7 +664,7 @@ hk_eval_block(struct hk_eval_env *env, nir_block *block, nir_block **prev_block)
             flow = HK_EVAL_FLOW_BREAK;
          else if (j->type == nir_jump_continue)
             flow = HK_EVAL_FLOW_CONTINUE;
-         else if (j->type == nir_jump_return)
+         else if (j->type == nir_jump_return || j->type == nir_jump_halt)
             flow = HK_EVAL_FLOW_RETURN;
          break;
       }

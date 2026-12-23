@@ -28,6 +28,7 @@
 #include "hk_device_memory.h"
 #include "hk_identity_copy4.h"
 #include "hk_meta_gs_cache.h"
+#include "hk_nir_root_size.h"
 #include "hk_nir_tensor_ops.h"
 #include "hk_pack_loop_bound.h"
 #include "hk_private.h"
@@ -367,6 +368,8 @@ struct hk_shader_info {
    /* Bitmask of 32-bit root.push[] dwords read by this shader (UINT64_MAX on
     * non-constant push indexing). Only meaningful when HK_ROOT_READS_PUSH is set. */
    uint64_t agx3_push_read_dwords;
+   /* Fragment shaders: hk_nir_root_spans(), split at root.push. */
+   struct hk_root_spans agx3_root_spans;
    /* Actual uniform address selected after stage and resource lowering. */
    unsigned agx3_root_uniform;
    bool agx3_txf_texture_valid;
@@ -2138,8 +2141,9 @@ hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
 
 bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
                         unsigned nr_vbos, unsigned uniform_base);
-bool hk_lower_uvs_index_keep_tests_zs(nir_shader *s);
+bool hk_lower_uvs_index_local_read(nir_shader *s);
 bool hk_nir_fold_tests_zs(nir_shader *s, bool tests);
+bool hk_nir_fold_api_sample_mask(nir_shader *s, unsigned mask);
 
 bool hk_nir_version_aligned_robust_loops(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,

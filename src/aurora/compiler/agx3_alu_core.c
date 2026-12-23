@@ -569,18 +569,6 @@ agx3_alu_sqrt_step_half(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
 }
 
 bool
-agx3_alu_fmul_minifloat_mod(
-   enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
-   uint16_t immediate, bool dest_cache, bool src_abs,
-   enum agx3_alu_hint hint, uint16_t wait_mask,
-   uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
-{
-   return agx3_alu_fmul_minifloat_narrow(enc, dest, src, immediate,
-                                         dest_cache, src_abs, false, false, hint,
-                                         wait_mask, out, len);
-}
-
-bool
 agx3_alu_fmul_minifloat_narrow(
    enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
    uint16_t immediate, bool dest_cache, bool src_abs, bool dest_half,
@@ -6709,16 +6697,6 @@ agx3_alu_f32_to_s16(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
       return false;
    return agx3_alu_float_to_int16(enc, dest, src, false, true, hint,
                                   dest_cache, wait_mask, out, len);
-}
-
-bool
-agx3_alu_fmul_minifloat(enum agx_isa_encoding enc, uint16_t dest,
-                        uint16_t src, uint16_t immediate,
-                        enum agx3_alu_hint hint, uint16_t wait_mask,
-                        uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
-{
-   return agx3_alu_fmul_minifloat_mod(
-      enc, dest, src, immediate, false, false, hint, wait_mask, out, len);
 }
 
 bool

@@ -346,10 +346,10 @@ main(void)
       CHECK(nan_batch->draws == draws_before + 1);
    }
 
-   /* Fractional viewport scissor rounding checks (e.g. glViewportIndexedf):
-    * upper edge rounds up after 1/256 snap so the last covered row/column is
-    * preserved for both > 0.5 centers and < 0.5 MSAA samples, including
-    * flipped (negative-scale) viewports and framebuffer clamping.
+   /* Fractional viewport scissor rounding checks (e.g. glViewportIndexedf) for
+    * filled triangles with one sample: a row or column is shown if its center
+    * is in the viewport after the 1/256 snap, including flipped
+    * (negative-scale) viewports and framebuffer clamping.
     */
    pipe->bind_rasterizer_state(pipe, raster_state);
    static const struct {
@@ -357,19 +357,20 @@ main(void)
       float scale_x, scale_y, trans_x, trans_y;
       unsigned minx, miny, maxx, maxy;
    } frac_vps[] = {
-      /* [0, 50.7] x [0, 40.2] -> [0, 51) x [0, 41) */
-      {"fractional >0.5 and <0.5", 25.35f, 20.1f, 25.35f, 20.1f, 0, 0, 51, 41},
-      /* Flipped Y: [10.7, 20.7] x [10.0, 50.2] -> [10, 21) x [10, 51) */
-      {"fractional flipped Y", 5.0f, -20.1f, 15.7f, 30.1f, 10, 10, 21, 51},
+      /* [0, 50.7] x [0, 40.2] -> [0, 51) x [0, 40) */
+      {"fractional >0.5 and <0.5", 25.35f, 20.1f, 25.35f, 20.1f, 0, 0, 51, 40},
+      /* Flipped Y: [10.7, 20.7] x [10.0, 50.2] -> [11, 21) x [10, 50) */
+      {"fractional flipped Y", 5.0f, -20.1f, 15.7f, 30.1f, 11, 10, 21, 50},
       /* Sub-1/512 rounding: [9.999, 49.999] snaps to [10, 50);
        * [10.0, 50.001] snaps to [10, 50). */
       {"sub-1/512 snap to integer", 20.0f, 20.0005f, 29.999f, 30.0005f, 10, 10, 50, 50},
-      /* Beyond 1/512: [9.997, 49.997] -> [9, 50); [10.0, 50.003] -> [10, 51). */
-      {"beyond 1/512 rounds out", 20.0f, 20.0015f, 29.997f, 30.0015f, 9, 10, 50, 51},
+      /* Beyond 1/512, but far from a center: [9.997, 49.997] -> [10, 50);
+       * [10.0, 50.003] -> [10, 50). */
+      {"beyond 1/512 of an edge", 20.0f, 20.0015f, 29.997f, 30.0015f, 10, 10, 50, 50},
       /* Clamped at 64x64 framebuffer edge. */
       {"fractional clamped to fb", 32.35f, 31.85f, 32.35f, 31.85f, 0, 0, 64, 64},
-      /* Zero-size: integer stays empty [10, 10), fractional encloses [10, 11). */
-      {"zero-size int and frac", 0.0f, 0.0f, 10.0f, 10.5f, 10, 10, 10, 11},
+      /* Zero-size viewports are empty, on an edge and on a center. */
+      {"zero-size int and frac", 0.0f, 0.0f, 10.0f, 10.5f, 10, 10, 10, 10},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(frac_vps); ++i) {
       struct pipe_viewport_state fvp = {

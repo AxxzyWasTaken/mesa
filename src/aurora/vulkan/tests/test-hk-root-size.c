@@ -110,6 +110,76 @@ check_lowered_root_offsets(void)
 }
 
 static void
+check_root_spans(void)
+{
+   const unsigned full = 8192, split = 512;
+   nir_builder b = builder();
+   struct hk_root_spans spans = hk_nir_root_spans(b.shader, split, full);
+   assert(hk_root_spans_empty(&spans));
+
+   /* Reads on either side of the split, and one that ends or starts there. */
+   load(&b, nir_iadd_imm(&b, nir_load_root_agx(&b), 600), 2, 32);
+   spans = hk_nir_root_spans(b.shader, split, full);
+   assert(!hk_root_spans_empty(&spans) && !spans.end_B[0]);
+   assert(spans.start_B[1] == 600 && spans.end_B[1] == 608);
+   load_lowered(&b, nir_iadd_imm(&b, nir_imm_int(&b, 28), 512), 1);
+   nir_def *base = nir_iadd_imm(&b, nir_load_root_agx(&b), 100);
+   load(&b, base, 1, 16);
+   load(&b, nir_iadd_imm(&b, base, 200), 1, 64);
+   spans = hk_nir_root_spans(b.shader, split, full);
+   assert(spans.start_B[0] == 100 && spans.end_B[0] == 308);
+   assert(spans.start_B[1] == 540 && spans.end_B[1] == 608);
+   load(&b, nir_iadd_imm(&b, nir_load_root_agx(&b), 508), 1, 32);
+   load(&b, nir_iadd_imm(&b, nir_load_root_agx(&b), 512), 1, 32);
+   spans = hk_nir_root_spans(b.shader, split, full);
+   assert(spans.start_B[0] == 100 && spans.end_B[0] == 512);
+   assert(spans.start_B[1] == 512 && spans.end_B[1] == 608);
+   /* The other analyses agree on what is not read. */
+   assert(!hk_nir_root_reads_range(b.shader, 308, 508, full));
+   assert(hk_nir_root_size(b.shader, full) == 608);
+   ralloc_free(b.shader);
+
+   /* One use that may read anything leaves nothing known. */
+   for (unsigned i = 0; i < 7; ++i) {
+      b = builder();
+      load(&b, nir_iadd_imm(&b, nir_load_root_agx(&b), 600), 1, 32);
+      nir_def *root = nir_load_root_agx(&b);
+      switch (i) {
+      case 0: /* across the split */
+         load(&b, nir_iadd_imm(&b, root, 508), 2, 32);
+         break;
+      case 1: /* the self pointer */
+         load(&b, root, 1, 64);
+         break;
+      case 2: /* past the end */
+         load(&b, nir_iadd_imm(&b, root, full - 4), 2, 32);
+         break;
+      case 3: /* an index */
+         load_lowered(&b, nir_iadd_imm(
+                             &b, nir_load_local_invocation_index(&b), 512), 1);
+         break;
+      case 4: /* the address as data */
+         nir_store_global(&b, root, nir_imm_int64(&b, 4096), .align_mul = 8,
+                          .write_mask = 1);
+         break;
+      case 5: /* other arithmetic */
+         load(&b, nir_iand_imm(&b, nir_iadd_imm(&b, root, 600), ~15ull), 1, 32);
+         break;
+      case 6: /* a call */
+         nir_builder_instr_insert(
+            &b, &nir_call_instr_create(
+                    b.shader, nir_function_create(b.shader, "callee"))->instr);
+         break;
+      }
+      spans = hk_nir_root_spans(b.shader, split, full);
+      assert(hk_root_spans_empty(&spans));
+      ralloc_free(b.shader);
+   }
+   spans = hk_nir_root_spans(NULL, split, full);
+   assert(hk_root_spans_empty(&spans));
+}
+
+static void
 check_null_inputs(void)
 {
    const unsigned full = 8192;
@@ -287,6 +357,7 @@ int main(int argc, char **argv)
    }
 
    check_lowered_root_offsets();
+   check_root_spans();
 
    const unsigned full = 8192;
    nir_builder b = builder();

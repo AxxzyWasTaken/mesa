@@ -981,6 +981,13 @@ agx_robust_index_shadow_sizes(uint32_t count, enum agx_index_size index_size,
    return true;
 }
 
+/*
+ * One workgroup copies an index buffer, byte by byte. Limit what it may have to
+ * write, whatever size the geometry heap has grown to. The smallest heap slot of
+ * the driver holds a copy of this size.
+ */
+#define AGX_ROBUST_INDEX_MAX_COPY_B (128u << 20)
+
 /* Record-time upper bound on the zero-padded shadow index buffer required for
  * any indirect draw against a binding of range_B bytes. Only bounded for
  * non-point topologies where agx_robust_index_clamped_count() caps extension

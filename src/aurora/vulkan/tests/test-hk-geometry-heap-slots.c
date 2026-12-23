@@ -56,6 +56,12 @@ struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, size_t size,
 void __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);
 VkResult __wrap___vk_errorf(const void *object, VkResult error,
                             const char *file, int line, const char *format, ...);
+void __wrap___vk_log_impl(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                          VkDebugUtilsMessageTypeFlagsEXT types,
+                          int object_count, const void **objects,
+                          const char *file, int line, const char *format, ...);
+VkResult __wrap__vk_device_set_lost(struct vk_device *device, const char *file,
+                                    int line, const char *msg, ...);
 int64_t __wrap_os_time_get_nano(void);
 
 struct agx_bo *
@@ -99,6 +105,52 @@ __wrap___vk_errorf(const void *object, VkResult error, const char *file,
                    int line, const char *format, ...)
 {
    return error;
+}
+
+/* What debug messengers get */
+static char last_message[512];
+static unsigned messages;
+
+void
+__wrap___vk_log_impl(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                     VkDebugUtilsMessageTypeFlagsEXT types, int object_count,
+                     const void **objects, const char *file, int line,
+                     const char *format, ...)
+{
+   CHECK(severity == VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT);
+   CHECK(object_count == 1 && objects[0]);
+
+   /* The application's messenger may wait for a thread that takes this lock. */
+   const struct hk_device *dev =
+      container_of(objects[0], struct hk_device, vk.base);
+   CHECK(dev->heap_lock.val == 0);
+
+   va_list args;
+   va_start(args, format);
+   vsnprintf(last_message, sizeof(last_message), format, args);
+   va_end(args);
+   messages++;
+}
+
+static unsigned lost_calls;
+
+VkResult
+__wrap__vk_device_set_lost(struct vk_device *device, const char *file, int line,
+                           const char *msg, ...)
+{
+   lost_calls++;
+   return VK_ERROR_DEVICE_LOST;
+}
+
+/* Whether there is one new message, with this text in it */
+static bool
+one_message(const char *text)
+{
+   const bool ok = messages == 1 && strstr(last_message, text);
+   if (!ok)
+      fprintf(stderr, "%u messages, last: %s\n", messages, last_message);
+   messages = 0;
+   return ok;
 }
 
 static void
@@ -672,7 +724,7 @@ test_agx2_ring_and_growth(void)
 
       /* Overflow on slot 0 grows slot size for subsequent leases on AGX2 too. */
       status[0] = 128;
-      CHECK(hk_device_grow_geometry_heap(&f.dev));
+      hk_device_grow_geometry_heap(&f.dev);
       CHECK(f.dev.heap_slot_size_B == 256 * (UINT64_C(1) << 20));
       CHECK(status[0] == 0);
 
@@ -736,20 +788,11 @@ test_multithreaded_stress(void)
 
 #define MIB (UINT64_C(1) << 20)
 
-static void
-submit_cmd(struct test_fixture *f, struct hk_cmd_buffer *cmd)
-{
-   struct vk_command_buffer *list[] = {&cmd->vk};
-   hk_submit_count_heap_slots(&f->dev, list, 1);
-}
-
 /* A pass overflows a slot (each slot reports into its own word): lease-mode
- * devices double the slot size (up to heap_slot_max_B) instead of losing the
- * device. Held slots keep their size; new and idle slots come back at the new
- * size. A held smaller slot may report again from submissions already made,
- * but one submitted again after reporting that overflows again loses the
- * device. At the cap, and on a round-robin ring, the device is lost as
- * before. */
+ * devices double the slot size (up to heap_slot_max_B). Held slots keep their
+ * size and may report again; new and idle slots come back at the new size. At
+ * the cap, and on a round-robin ring, the size stays. Each kind of report is
+ * logged. */
 static void
 test_overflow_grows_slots(void)
 {
@@ -759,6 +802,7 @@ test_overflow_grows_slots(void)
    f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    f.dev.heap_slot_max_B = 512 * MIB;
    f.dev.rodata.heap_overflow = status;
+   messages = 0;
    CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
    CHECK(f.dev.heap_slot_bytes[0] == 128 * MIB);
 
@@ -769,16 +813,13 @@ test_overflow_grows_slots(void)
    cmd_init(&f, &d);
    CHECK(hk_cmd_ensure_geometry_heap(&a));
    CHECK(a.heap_slot == 0 && f.rodata_map[0].size == 128 * MIB);
-   /* Only resubmissions of a recording are counted. */
-   submit_cmd(&f, &a);
-   CHECK(f.dev.heap_slot_submits[0] == 0 && a.heap_submitted);
 
    /* A's 128 MiB slot overflowed: the slots grow. */
    status[0] = 128;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
+   hk_device_grow_geometry_heap(&f.dev);
    CHECK(f.dev.heap_slot_size_B == 256 * MIB);
    CHECK(status[0] == 0);
-   CHECK(f.dev.heap_slot_stale_submits[0] == 1);
+   CHECK(one_message("get 256 MiB"));
 
    /* A still holds slot 0 at its old size; B gets a new 256 MiB slot. */
    CHECK(hk_cmd_ensure_geometry_heap(&b));
@@ -788,23 +829,26 @@ test_overflow_grows_slots(void)
    CHECK(f.dev.heap_slot_bytes[1] == 256 * MIB);
    CHECK(f.rodata_map[1].base == f.dev.heap_slots[1]->va->addr);
 
-   /* A pass of a submission already made reports slot 0 again: allowed. */
-   status[0] = 128;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
-   CHECK(status[0] == 0 && f.dev.heap_slot_size_B == 256 * MIB);
+   /* A is submitted again and again without re-recording. */
+   for (unsigned i = 0; i < 3; ++i) {
+      status[0] = 128;
+      hk_device_grow_geometry_heap(&f.dev);
+      CHECK(status[0] == 0 && f.dev.heap_slot_size_B == 256 * MIB);
+   }
+   CHECK(one_message("until it is recorded again"));
 
-   /* A is submitted again without re-recording and overflows again. */
-   submit_cmd(&f, &a);
-   CHECK(f.dev.heap_slot_submits[0] == 1);
-   status[0] = 128;
-   CHECK(!hk_device_grow_geometry_heap(&f.dev));
-   CHECK(status[0] == 128);
-   status[0] = 0;
+   /* An index copy over the size limit: no larger slots. */
+   for (unsigned i = 0; i < 3; ++i) {
+      status[0] = status[1] = LIBAGX_HEAP_REPORT_SIZE;
+      hk_device_grow_geometry_heap(&f.dev);
+      CHECK(status[0] == 0 && status[1] == 0);
+      CHECK(f.dev.heap_slot_size_B == 256 * MIB);
+   }
+   CHECK(one_message("too large a copy"));
 
    /* Once A is reset, slot 0 is idle and is replaced when next leased. */
    const uint32_t unrefs = fake_bo_unref_calls;
    cmd_reset(&a);
-   CHECK(f.dev.heap_slot_stale_submits[0] == 0 && !a.heap_submitted);
    CHECK(hk_cmd_ensure_geometry_heap(&c));
    CHECK(c.heap_slot == 0);
    CHECK(f.rodata_map[0].size == 256 * MIB);
@@ -813,31 +857,32 @@ test_overflow_grows_slots(void)
    CHECK(f.rodata_map[0].base == f.dev.heap_slots[0]->va->addr);
    CHECK(fake_bo_unref_calls == unrefs + 1);
 
-   /* A late report about the replaced 128 MiB BO: cleared, and C's lease of
-    * the new slot is not charged with it. */
-   submit_cmd(&f, &c);
+   /* A late report about the replaced 128 MiB BO: cleared. */
    status[0] = 128;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
-   CHECK(status[0] == 0 && f.dev.heap_slot_stale_submits[0] == 0);
-   submit_cmd(&f, &c);
+   f.dev.heap_stale_logged = false;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(status[0] == 0 && f.dev.heap_slot_size_B == 256 * MIB);
+   CHECK(messages == 0);
 
-   /* Two slots of the current size report at once: one doubling, and both
-    * are then held smaller slots. */
+   /* Two slots of the current size report at once: one doubling. */
    status[0] = 256;
    status[1] = 256;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
+   hk_device_grow_geometry_heap(&f.dev);
    CHECK(f.dev.heap_slot_size_B == 512 * MIB);
    CHECK(status[0] == 0 && status[1] == 0);
-   CHECK(f.dev.heap_slot_stale_submits[0] != 0);
-   CHECK(f.dev.heap_slot_stale_submits[1] != 0);
+   CHECK(messages == 2 &&
+         strstr(last_message, "until it is recorded again"));
+   messages = 0;
 
-   /* At the cap the overflow is fatal again. */
+   /* At the cap the draws are left out, and the device stays. */
    CHECK(hk_cmd_ensure_geometry_heap(&d));
    CHECK(d.heap_slot == 2 && f.dev.heap_slot_bytes[2] == 512 * MIB);
-   status[2] = 512;
-   CHECK(!hk_device_grow_geometry_heap(&f.dev));
-   CHECK(f.dev.heap_slot_size_B == 512 * MIB && status[2] == 512);
-   status[2] = 0;
+   for (unsigned i = 0; i < 3; ++i) {
+      status[2] = 512;
+      hk_device_grow_geometry_heap(&f.dev);
+      CHECK(f.dev.heap_slot_size_B == 512 * MIB && status[2] == 0);
+   }
+   CHECK(one_message("the largest on this device"));
 
    /* A replacement that cannot be allocated keeps the old slot. */
    cmd_reset(&b);
@@ -870,7 +915,7 @@ test_overflow_grows_slots(void)
    cmd_init(&f, &a);
    CHECK(hk_cmd_ensure_geometry_heap(&a));
    status[0] = 128;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
+   hk_device_grow_geometry_heap(&f.dev);
    CHECK(f.dev.heap_slot_size_B == 256 * MIB);
    cmd_reset(&a);
    CHECK(hk_cmd_ensure_geometry_heap(&a));
@@ -881,8 +926,7 @@ test_overflow_grows_slots(void)
    fixture_fini(&f);
 
    /* All slots held: a new recording shares a slot of the current size
-    * rather than one held since before the growth; fresh recordings sharing
-    * a slot are not counted as resubmissions. */
+    * rather than one held since before the growth. */
    fixture_init(&f, AGX_CHIP_G17P, true);
    f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    f.dev.heap_slot_max_B = 512 * MIB;
@@ -894,7 +938,7 @@ test_overflow_grows_slots(void)
       CHECK(held[i].heap_slot == i);
    }
    status[3] = 128;
-   CHECK(hk_device_grow_geometry_heap(&f.dev));
+   hk_device_grow_geometry_heap(&f.dev);
    CHECK(f.dev.heap_slot_size_B == 256 * MIB);
    cmd_reset(&held[5]);
    CHECK(hk_cmd_ensure_geometry_heap(&held[5]));
@@ -903,9 +947,7 @@ test_overflow_grows_slots(void)
       cmd_init(&f, &late[i]);
       CHECK(hk_cmd_ensure_geometry_heap(&late[i]));
       CHECK(late[i].heap_slot == 5);
-      submit_cmd(&f, &late[i]);
    }
-   CHECK(f.dev.heap_slot_submits[5] == 0);
    for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i)
       cmd_reset(&held[i]);
    cmd_reset(&late[0]);
@@ -913,19 +955,16 @@ test_overflow_grows_slots(void)
    check_no_leases(&f.dev);
    fixture_fini(&f);
 
-   /* Round-robin ring (several backing graphics queues): never grows, and
-    * submissions are not counted. */
+   /* Round-robin ring (several backing graphics queues): never grows. */
    fixture_init(&f, AGX_CHIP_G17P, false);
    f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    f.dev.heap_slot_max_B = 512 * MIB;
    f.dev.rodata.heap_overflow = status;
-   cmd_init(&f, &a);
-   a.heap_leased = 1;
-   submit_cmd(&f, &a);
-   CHECK(f.dev.heap_slot_submits[0] == 0);
    status[0] = 128;
-   CHECK(!hk_device_grow_geometry_heap(&f.dev));
-   CHECK(f.dev.heap_slot_size_B == HK_GEOMETRY_HEAP_SIZE_B && status[0] == 128);
+   messages = 0;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == HK_GEOMETRY_HEAP_SIZE_B && status[0] == 0);
+   CHECK(one_message("the largest on this device"));
    fixture_fini(&f);
 
    /* The cap scales with memory: 1/32, power of two, 128 MiB..2 GiB. */
@@ -936,6 +975,48 @@ test_overflow_grows_slots(void)
    CHECK(hk_geometry_heap_max_size_B(36864 * MIB) == 1024 * MIB);
    CHECK(hk_geometry_heap_max_size_B(49152 * MIB) == 1024 * MIB);
    CHECK(hk_geometry_heap_max_size_B(262144 * MIB) == 2048 * MIB);
+}
+
+/* No report loses the device, however often it comes: a slot that grows, a
+ * recording from before the growth, the cap, an index copy over the limit. */
+static void
+test_overflow_keeps_device(void)
+{
+   for (unsigned grows = 0; grows < 2; ++grows) {
+      static struct test_fixture f;
+      uint32_t status[HK_HEAP_SLOTS] = {0};
+      uint32_t printf_map[2];
+      int32_t vm_error = 0;
+      fixture_init(&f, AGX_CHIP_G17P, grows);
+      f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+      f.dev.heap_slot_max_B = 256 * MIB;
+      f.dev.rodata.heap_overflow = status;
+      f.dev.vm_status_mirror.word = &vm_error;
+      u_printf_init(&f.dev.dev.printf, NULL, printf_map);
+
+      struct hk_cmd_buffer cmd;
+      cmd_init(&f, &cmd);
+      CHECK(hk_cmd_ensure_geometry_heap(&cmd));
+      CHECK(cmd.heap_slot == 0 && f.dev.heap_slot_bytes[0] == 128 * MIB);
+
+      lost_calls = 0;
+      const uint32_t reports[] = {128, 128, 128, 256, 256,
+                                  LIBAGX_HEAP_REPORT_SIZE};
+      for (unsigned i = 0; i < ARRAY_SIZE(reports); ++i) {
+         status[0] = reports[i];
+         CHECK(hk_check_status(&f.dev.vk) == VK_SUCCESS);
+         CHECK(status[0] == 0 && lost_calls == 0);
+      }
+
+      /* A real failure still does. */
+      vm_error = -5;
+      CHECK(hk_check_status(&f.dev.vk) == VK_ERROR_DEVICE_LOST);
+      CHECK(lost_calls == 1);
+
+      cmd_reset(&cmd);
+      u_printf_destroy(&f.dev.dev.printf);
+      fixture_fini(&f);
+   }
 }
 
 /* hk_device_grow_geometry_heap() clears per-slot overflow words with
@@ -972,7 +1053,7 @@ test_heap_rodata_writeback(void)
       f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
       f.dev.heap_slot_max_B = 512 * MIB;
       f.dev.rodata.heap_overflow[0] = 128;
-      CHECK(hk_device_grow_geometry_heap(&f.dev));
+      hk_device_grow_geometry_heap(&f.dev);
       CHECK(f.dev.heap_slot_size_B == 256 * MIB);
       CHECK(f.dev.rodata.heap_overflow[0] == 0);
 
@@ -1182,6 +1263,7 @@ main(void)
    test_oom_rotates_across_allocated_slots();
    test_agx2_ring_and_growth();
    test_multithreaded_stress();
+   test_overflow_keeps_device();
    test_overflow_grows_slots();
    test_heap_rodata_writeback();
    test_m5_heap_reset_recording_path();

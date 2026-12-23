@@ -451,6 +451,24 @@ static const struct row {
     {{-1e20f, -1e20f, -1e20f}, {1e20f, 1e20f, 1e20f}}, FITS},
    {"+-1e-20 on every axis",
     {{-1e-20f, -1e-20f, -1e-20f}, {1e-20f, 1e-20f, 1e-20f}}, FITS},
+   /* Planes, which the Gen1 envelope pads: to FLT_MAX at 0x1.fffdfep127, and
+    * downwards from there on. */
+   {"plane at x 0x1.fffcp127", {{0x1.fffcp127f, 0, 0}, {0x1.fffcp127f, 1, 1}}, FITS},
+   {"plane at x 0x1.fffdfep127",
+    {{0x1.fffdfep127f, 0, 0}, {0x1.fffdfep127f, 1, 1}}, FITS},
+   {"plane at x 0x1.fffep127", {{0x1.fffep127f, 0, 0}, {0x1.fffep127f, 1, 1}}, FITS},
+   {"plane at x FLT_MAX", {{FLT_MAX, 0, 0}, {FLT_MAX, 1, 1}}, FITS},
+   {"plane at y FLT_MAX", {{0, FLT_MAX, 0}, {1, FLT_MAX, 1}}, FITS},
+   {"plane at z FLT_MAX", {{0, 0, FLT_MAX}, {1, 1, FLT_MAX}}, FITS},
+   {"point at FLT_MAX on every axis",
+    {{FLT_MAX, FLT_MAX, FLT_MAX}, {FLT_MAX, FLT_MAX, FLT_MAX}}, FITS},
+   {"plane at x INFINITY", {{INFINITY, 0, 0}, {INFINITY, 1, 1}}, WIDE},
+   /* No origin is lower than -0x1.fep127. */
+   {"plane at x -0x1.fep127", {{-0x1.fep127f, 0, 0}, {-0x1.fep127f, 1, 1}}, FITS},
+   {"plane at x -0x1.fe0002p127",
+    {{-0x1.fe0002p127f, 0, 0}, {-0x1.fe0002p127f, 1, 1}}, WIDE},
+   {"plane at x -FLT_MAX", {{-FLT_MAX, 0, 0}, {-FLT_MAX, 1, 1}}, WIDE},
+   {"plane at x -INFINITY", {{-INFINITY, 0, 0}, {-INFINITY, 1, 1}}, WIDE},
 };
 
 static const struct vk_aabb unit = {{-1, -1, -1}, {1, 1, 1}};
@@ -535,8 +553,13 @@ check_as(struct context *ctx, const struct as *as, enum fit fit)
       float lo, hi;
       memcpy(&lo, &box[a], sizeof(lo));
       memcpy(&hi, &box[3 + a], sizeof(hi));
-      if (gen1 && hi - lo == 0) /* its envelope pads flat axes */
-         box[3 + a] = bits(lo + fmaxf(fabsf(lo), 1) * 0x1p-16f);
+      if (gen1 && hi - lo == 0) { /* its envelope pads flat axes */
+         const float pad = fmaxf(fabsf(lo), 1) * 0x1p-16f, above = lo + pad;
+         if (isinf(above))
+            box[a] = bits(lo - pad);
+         else
+            box[3 + a] = bits(above);
+      }
    }
    if (!live) {
       for (unsigned i = 0; i < 6; ++i)

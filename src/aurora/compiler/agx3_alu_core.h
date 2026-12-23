@@ -666,24 +666,16 @@ bool agx3_alu_fadd_abs_negzero(enum agx_isa_encoding enc, uint16_t dest,
                                enum agx3_alu_hint hint, uint16_t wait_mask,
                                uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
-/* Full grounded G17P minifloat multiply form, including destination
- * retention. `src_abs` is retained as a fail-closed API guard but is always
- * rejected; lower ABS through fadd_abs_negzero followed by a plain FMUL. */
-bool agx3_alu_fmul_minifloat_mod(
-   enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
-   uint16_t immediate, bool dest_cache, bool src_abs,
-   enum agx3_alu_hint hint, uint16_t wait_mask,
-   uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
-
 /*
- * The same multiply with an independently selected destination width: f10
+ * Minifloat multiply with an independently selected destination width: f10
  * chooses a scalar half (1) or a float (2) result while f26 keeps the source
  * at 32 bits. `packHalf2x16` narrows a 32-bit product to a half, and the
  * optimizer folds that f2f16 into the multiply, so this mixed-width form is
  * what actually reaches the packer. See the witnesses in agx3_alu_core.c.
  *
- * G17P refuses ABS and saturation. G17G carries them directly in its longer
- * endpoint, independently of the result width and producer dependency waits.
+ * G17P refuses ABS and saturation with a half result. G17G carries them
+ * directly in its longer endpoint, independently of the result width and
+ * producer dependency waits.
  */
 bool agx3_alu_fmul_minifloat_narrow(
    enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
@@ -1154,11 +1146,6 @@ bool agx3_alu_f32_to_s16(enum agx_isa_encoding enc, uint16_t dest,
                         uint16_t src, enum agx3_alu_hint hint,
                         bool dest_cache, uint16_t wait_mask,
                         uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
-
-bool agx3_alu_fmul_minifloat(enum agx_isa_encoding enc, uint16_t dest,
-                            uint16_t src, uint16_t immediate, enum agx3_alu_hint hint,
-                            uint16_t wait_mask,
-                            uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
 bool agx3_alu_hrcp(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
                    enum agx3_alu_hint hint, bool dest_cache,

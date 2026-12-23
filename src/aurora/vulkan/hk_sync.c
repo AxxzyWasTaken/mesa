@@ -8330,17 +8330,24 @@ hk_sync_heap_slot_used(struct hk_cmd_buffer *cmd, uint8_t slot)
 }
 
 void
-hk_sync_resolve_begin(struct hk_cmd_buffer *cmd)
+hk_sync_resolve_begin(struct hk_cmd_buffer *cmd, bool resumed)
 {
    if (unlikely(cmd->state.oq_pending_render))
       hk_flush_oq_pending(cmd);
    struct hk_sync_state *st = &cmd->sync;
    st->epoch++;
+   /* The first stream of a resumed pass waits on the parts in earlier command
+    * buffers, but if nothing is drawn after the pass resumes there is none, or
+    * it was dropped with its waits. As there, compute clears may stand in for
+    * a part. */
+   const uint16_t prior = resumed ? HK_SYNC_GFX : 0;
    st->internal[HK_SYNC_VDM] = (struct hk_sync_dep){
       .cut = st->last_any[HK_SYNC_VDM],
+      .prior = prior,
    };
    st->internal[HK_SYNC_CDM] = (struct hk_sync_dep){
       .cut = st->last_any[HK_SYNC_CDM],
+      .prior = prior,
    };
    st->internal_active = true;
    st->kind_override = HK_SYNC_GFX;

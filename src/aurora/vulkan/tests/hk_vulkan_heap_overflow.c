@@ -1,19 +1,20 @@
 /* SPDX-License-Identifier: MIT
- * A geometry pass that needs more geometry heap than a slot holds must not
- * drop its draws without a word: the device grows its slots (doubling, up to
- * hk_geometry_heap_max_size_B() of its memory) so that a re-recorded draw
- * renders, and loses the device when the slots cannot grow past the need
- * (hk_queue_reset_heap(), hk_check_status(), hk_device_grow_geometry_heap()).
+ * A geometry pass that needs more geometry heap than a slot holds leaves out
+ * draws, but must not lose the device. The device grows its slots (doubling, up
+ * to hk_geometry_heap_max_size_B() of its memory) so that a re-recorded draw
+ * renders. A draw too large for the largest slot stays out, and the next draw
+ * that fits still renders (hk_queue_reset_heap(), hk_check_status(),
+ * hk_device_grow_geometry_heap()).
  *
  * An indirect draw of points through a pass-through geometry shader: the GS
  * setup allocates the vertex shader's outputs for every point from the heap
  * (poly_heap_try_alloc_offs()). 1024 points fit and must render. 32M points
  * keep 16 bytes each (512 MiB), overflowing 128 MiB and 256 MiB slots and
  * fitting once slots grow to 512 MiB: re-recorded after each overflow, the
- * draw must render once the slots have grown to 512 MiB, or, if this device's
- * cap is too small for it, lose the device. 160M points (at least 2.5 GiB)
- * exceed every cap and must lose it. An overflowing draw writes nothing, so
- * the GPU never runs on unallocated memory. Needs the GPU.
+ * draw must render once the slots have grown to 512 MiB, or never, if this
+ * device's cap is too small for it. 160M points (at least 2.5 GiB) exceed every
+ * cap. An overflowing draw writes nothing, so the GPU never runs on unallocated
+ * memory. Needs the GPU.
  *
  * --tess runs the same check through the tessellator's per-patch reservations
  * (poly_heap_alloc_points(), the single-add path of poly_heap_try_alloc_offs()):
@@ -24,9 +25,16 @@
  * 336 MB in all: clearly past a 256 MiB slot, well within 512 MiB); 1M
  * patches (2.6 GiB of points) exceed every cap.
  *
+ * --index draws points with more 16-bit indices than the index buffer holds.
+ * The driver makes a copy with zeros at the end in the heap
+ * (libagx_resolve_robust_index()). The copy for 1024 points fits; those for 100M
+ * and 4G points are larger than a copy may be. Their draws get a copy with a few
+ * zeros, so all must render. The binding is not aligned to 4 bytes, so that no
+ * chip relies on its own index bounds.
+ *
  * --resubmit records overflowing draw [1] (geometry shader) once and submits
- * it again and again: the recording keeps its slot, so after one report the
- * device must be lost rather than drop the draw on every submission.
+ * it again and again: the recording keeps its slot, so the draw stays out every
+ * time, and renders after it is recorded again.
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -35,6 +43,10 @@
 #include <vulkan/vulkan.h>
 
 #include "hk_vulkan_heap_overflow_shaders.h"
+
+/* The index buffer, after the indirect commands and the pixel */
+#define INDEX_OFFSET (3 * sizeof(VkDrawIndirectCommand) + 6)
+#define INDEX_COUNT  8
 
 #define CK(x)                                                                  \
    do {                                                                        \
@@ -86,6 +98,8 @@ module(const uint32_t *code, size_t size)
 /* Records and submits draw i with a readback of the pixel (0 when the draw
  * was dropped, white when it rendered); returns the fence wait. */
 struct run_ctx {
+   bool index;
+   const VkDrawIndirectCommand *cmds;
    VkQueue q;
    VkCommandPool pool;
    VkImage img;
@@ -122,7 +136,12 @@ record_draw(const struct run_ctx *c, unsigned i)
          .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE}});
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipe);
-   vkCmdDrawIndirect(cb, c->ind, i * sizeof(VkDrawIndirectCommand), 1, 0);
+   if (c->index) {
+      vkCmdBindIndexBuffer(cb, c->ind, INDEX_OFFSET, VK_INDEX_TYPE_UINT16);
+      vkCmdDrawIndexed(cb, c->cmds[i].vertexCount, 1, 0, 0, 0);
+   } else {
+      vkCmdDrawIndirect(cb, c->ind, i * sizeof(VkDrawIndirectCommand), 1, 0);
+   }
    vkCmdEndRendering(cb);
    {
       image_barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -158,6 +177,15 @@ submit_draw(const struct run_ctx *c, VkCommandBuffer cb)
    return r;
 }
 
+static const char *
+result_name(VkResult r)
+{
+   return r == VK_SUCCESS             ? "success"
+          : r == VK_ERROR_DEVICE_LOST ? "device lost"
+          : r == VK_TIMEOUT           ? "timeout"
+                                      : "error";
+}
+
 static VkResult
 run_draw(const struct run_ctx *c, unsigned i)
 {
@@ -175,12 +203,11 @@ main(int argc, char **argv)
 {
    bool fit_only = argc == 2 && !strcmp(argv[1], "--fit-only");
    bool tess = argc == 2 && !strcmp(argv[1], "--tess");
-   /* Submit one recording of overflowing draw [1] again and again: it keeps
-    * its slot, so after one report it must lose the device rather than drop
-    * its draws on every submission. */
+   bool index = argc == 2 && !strcmp(argv[1], "--index");
    bool resubmit = argc == 2 && !strcmp(argv[1], "--resubmit");
-   if (argc != 1 && !fit_only && !tess && !resubmit) {
-      fprintf(stderr, "usage: %s [--fit-only | --tess | --resubmit]\n",
+   if (argc != 1 && !fit_only && !tess && !index && !resubmit) {
+      fprintf(stderr,
+              "usage: %s [--fit-only | --tess | --index | --resubmit]\n",
               argv[0]);
       return 2;
    }
@@ -195,16 +222,25 @@ main(int argc, char **argv)
    if (!n || (enumerate != VK_SUCCESS && enumerate != VK_INCOMPLETE))
       return 2;
    float prio = 1;
+   /* Indices past the end of the index buffer */
+   VkPhysicalDeviceRobustness2FeaturesEXT robustness2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+      .robustBufferAccess2 = VK_TRUE};
    CK(vkCreateDevice(pd, &(VkDeviceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .enabledExtensionCount = index,
+      .ppEnabledExtensionNames =
+         &(const char *){VK_EXT_ROBUSTNESS_2_EXTENSION_NAME},
       .pNext = &(VkPhysicalDeviceVulkan13Features){
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+         .pNext = index ? &robustness2 : NULL,
          .dynamicRendering = VK_TRUE},
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
          .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
          .queueCount = 1, .pQueuePriorities = &prio},
       .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
+         .robustBufferAccess = index,
          .geometryShader = VK_TRUE, .tessellationShader = VK_TRUE,
          .shaderTessellationAndGeometryPointSize = VK_TRUE}},
       NULL, &dev));
@@ -229,12 +265,14 @@ main(int argc, char **argv)
       .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}, NULL, &view));
 
    /* Indirect commands: [0] 1024 points or 341 patches, [1] 32M points or
-    * 81920 patches, [2] 160M points or 1M patches; then the pixel. */
+    * 81920 patches, [2] 160M points or 1M patches; then the pixel and the
+    * index buffer. With --index the draws are direct. */
    VkBuffer ind;
    CK(vkCreateBuffer(dev, &(VkBufferCreateInfo){
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .size = 3 * sizeof(VkDrawIndirectCommand) + 4,
-      .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT}, NULL, &ind));
+      .size = INDEX_OFFSET + INDEX_COUNT * sizeof(uint16_t),
+      .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_TRANSFER_DST_BIT}, NULL, &ind));
    vkGetBufferMemoryRequirements(dev, ind, &mr);
    VkDeviceMemory ind_mem = bind(mr, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -248,8 +286,16 @@ main(int argc, char **argv)
    cmds[2] = (VkDrawIndirectCommand){.vertexCount = tess ? (1u << 20) * 3 : 160u << 20,
                                      .instanceCount = 1};
 
+   if (index) {
+      cmds[1].vertexCount = 100000000;
+      cmds[2].vertexCount = UINT32_MAX;
+   }
+
    uint32_t *pixel = (uint32_t *)&cmds[3];
    *pixel = 0;
+   uint16_t *indices = (uint16_t *)((char *)cmds + INDEX_OFFSET);
+   for (unsigned i = 0; i < INDEX_COUNT; ++i)
+      indices[i] = i + 1;
 
    VkPipelineLayout layout;
    CK(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
@@ -271,13 +317,18 @@ main(int argc, char **argv)
        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, module(ho_tese, sizeof(ho_tese)), "main"},
       gs_stages[2],
    };
+   const VkPipelineShaderStageCreateInfo vs_stages[] = {
+      gs_stages[0],
+      gs_stages[2],
+   };
    VkPipeline pipe;
    CK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &(VkPipelineRenderingCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
          .colorAttachmentCount = 1, .pColorAttachmentFormats = &fmt},
-      .stageCount = tess ? 4 : 3, .pStages = tess ? tess_stages : gs_stages,
+      .stageCount = tess ? 4 : index ? 2 : 3,
+      .pStages = tess ? tess_stages : index ? vs_stages : gs_stages,
       .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO},
       .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
@@ -300,7 +351,15 @@ main(int argc, char **argv)
       .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
          .attachmentCount = 1,
+         /* Vertex 0, which the indices past the end read, is black. */
          .pAttachments = &(VkPipelineColorBlendAttachmentState){
+            .blendEnable = index,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .colorBlendOp = VK_BLEND_OP_MAX,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .alphaBlendOp = VK_BLEND_OP_MAX,
             .colorWriteMask = 0xf}},
       .layout = layout}, NULL, &pipe));
 
@@ -308,7 +367,7 @@ main(int argc, char **argv)
    CK(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, NULL, &pool));
 
-   const struct run_ctx ctx = {q, pool, img, view, pipe, ind};
+   const struct run_ctx ctx = {index, cmds, q, pool, img, view, pipe, ind};
 #define RUN(i, out)                                                            \
    do {                                                                        \
       *pixel = 0;                                                              \
@@ -342,43 +401,30 @@ main(int argc, char **argv)
    const bool grows = cap >= (512ull << 20);
 
    /* Each growth step doubles the slot and drops at most one submission, so
-    * the whole run drops at most log2(cap / 128 MiB) of them. At a 128 MiB
-    * cap nothing can grow and the first overflow loses the device. */
+    * the draws that render drop at most log2(cap / 128 MiB) of them. */
    unsigned steps = 0;
    for (uint64_t s = 128ull << 20; s < cap; s *= 2)
       steps++;
 
+   bool ok = true;
    if (resubmit) {
       VkCommandBuffer cb = record_draw(&ctx, 1);
       VkResult r = VK_SUCCESS;
       unsigned dropped = 0;
-      for (unsigned n = 1; n <= 4; ++n) {
+      for (unsigned n = 1; n <= 4 && r == VK_SUCCESS; ++n) {
          *pixel = 0;
          r = submit_draw(&ctx, cb);
-         if (r != VK_SUCCESS || *pixel == UINT32_MAX)
-            break;
-         dropped++;
+         dropped += r == VK_SUCCESS && *pixel == 0;
       }
-      /* The first submission grows the slots if it can (one drop); the
-       * second overflows the same, smaller slot again. */
-      const unsigned max_dropped = steps ? 1 : 0;
-      const bool ok = r == VK_ERROR_DEVICE_LOST && dropped <= max_dropped;
-      printf("resubmitted overflowing draw 1 (%u points): %s after %u dropped "
-             "submission(s), expected device lost after at most %u\n",
-             cmds[1].vertexCount,
-             r == VK_ERROR_DEVICE_LOST    ? "device lost"
-             : r != VK_SUCCESS            ? "neither"
-             : *pixel == UINT32_MAX       ? "rendered"
-                                          : "still dropping",
-             dropped, max_dropped);
-      printf("hk_vulkan_heap_overflow: %s\n", ok ? "OK" : "FAIL");
-      return !ok;
+      ok = r == VK_SUCCESS && dropped == 4;
+      printf("resubmitted overflowing draw 1 (%u points): %s, dropped %u of 4 "
+             "submissions, expected 4\n",
+             cmds[1].vertexCount, result_name(r), dropped);
    }
 
-   bool ok = true;
    unsigned total_dropped = 0;
    for (unsigned i = 1; i <= 2 && ok; ++i) {
-      const bool expect_render = i == 1 && grows;
+      const bool expect_render = index || (i == 1 && grows);
       VkResult r = VK_SUCCESS;
       unsigned attempt, dropped = 0;
       for (attempt = 1; attempt <= 8; ++attempt) {
@@ -388,21 +434,30 @@ main(int argc, char **argv)
          dropped++;
       }
       const bool rendered = r == VK_SUCCESS && *pixel == UINT32_MAX;
-      printf("overflowing draw %u (%u %s): %s after %u dropped submission(s), "
-             "expected %s (slot cap %llu MiB, %u growth step(s))\n",
+      printf("overflowing draw %u (%u %s): %s, %s after %u dropped "
+             "submission(s), expected %s (slot cap %llu MiB, %u growth "
+             "step(s))\n",
              i, tess ? cmds[i].vertexCount / 3 : cmds[i].vertexCount,
-             tess ? "patches" : "points",
-             rendered ? "rendered" : r == VK_ERROR_DEVICE_LOST ? "device lost" : "neither",
-             dropped, expect_render ? "rendered" : "device lost",
+             tess ? "patches" : "points", result_name(r),
+             rendered ? "rendered" : "not rendered", dropped,
+             expect_render ? "rendered" : "not rendered",
              (unsigned long long)(cap >> 20), steps);
-      ok = expect_render ? rendered : r == VK_ERROR_DEVICE_LOST;
-      total_dropped += dropped;
-      ok &= total_dropped <= steps;
-      /* The first overflow must grow the slot when the cap allows it. */
-      if (i == 1 && steps)
-         ok &= dropped >= 1;
-      if (r == VK_ERROR_DEVICE_LOST)
-         break;
+      ok = r == VK_SUCCESS && rendered == expect_render;
+      if (expect_render) {
+         total_dropped += dropped;
+         ok &= total_dropped <= (index ? 0 : steps);
+         /* The first overflow of a recording made before the slots grew */
+         if (!index && !resubmit)
+            ok &= dropped >= 1;
+      }
+
+      /* The device still draws. */
+      if (r == VK_SUCCESS) {
+         RUN(0, r0);
+         printf("fitting draw after it: %s, %s\n", result_name(r0),
+                *pixel == UINT32_MAX ? "white" : "not white");
+         ok &= r0 == VK_SUCCESS && *pixel == UINT32_MAX;
+      }
    }
    printf("hk_vulkan_heap_overflow: %s\n", ok ? "OK" : "FAIL");
    return !ok;

@@ -325,8 +325,8 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
     * 32-bit word in the tilebuffer. Reloading them through a raw R32_UINT
     * descriptor avoids both float3 unpack in the texture unit and PACK_RGB10A2
     * repack in the shader, while preserving exact bit patterns. Keep the typed
-    * background descriptors intact for paths such as preserve_resolve_outside
-    * that read float3 colours from the same view. */
+    * background descriptors intact for paths that read float3 colours from the
+    * same view. */
    const bool raw32_bg =
       usage == HK_DESC_USAGE_BG_EOT_RAW32 ||
       usage == HK_DESC_USAGE_LAYERED_BG_EOT_RAW32;

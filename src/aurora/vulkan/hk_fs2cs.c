@@ -902,14 +902,13 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       const int32_t sc_y1 =
          CLAMP((int64_t)sc.offset.y + sc.extent.height, sc_y0, (int64_t)ra_y1);
       const VkViewport vp = dyn->vp.viewports[0];
-      const int32_t vpx0 = (int32_t)floorf(MIN2(vp.x, vp.x + vp.width));
-      const int32_t vpy0 = (int32_t)floorf(MIN2(vp.y, vp.y + vp.height));
-      const int32_t vpx1 = (int32_t)ceilf(MAX2(vp.x, vp.x + vp.width));
-      const int32_t vpy1 = (int32_t)ceilf(MAX2(vp.y, vp.y + vp.height));
-      disp_x0 = CLAMP(vpx0, sc_x0, sc_x1);
-      disp_y0 = CLAMP(vpy0, sc_y0, sc_y1);
-      disp_x1 = CLAMP(vpx1, disp_x0, sc_x1);
-      disp_y1 = CLAMP(vpy1, disp_y0, sc_y1);
+      unsigned vpx0, vpy0, vpx1, vpy1;
+      hk_fs2cs_viewport_pixel_range(vp.x, vp.width, ra_x1, &vpx0, &vpx1);
+      hk_fs2cs_viewport_pixel_range(vp.y, vp.height, ra_y1, &vpy0, &vpy1);
+      disp_x0 = CLAMP((int32_t)vpx0, sc_x0, sc_x1);
+      disp_y0 = CLAMP((int32_t)vpy0, sc_y0, sc_y1);
+      disp_x1 = CLAMP((int32_t)vpx1, disp_x0, sc_x1);
+      disp_y1 = CLAMP((int32_t)vpy1, disp_y0, sc_y1);
    }
    const uint32_t disp_w = (uint32_t)MAX2(disp_x1 - disp_x0, 0);
    const uint32_t disp_h = (uint32_t)MAX2(disp_y1 - disp_y0, 0);
@@ -1433,10 +1432,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       CLAMP((int64_t)sc.offset.y + sc.extent.height, sc_y0, (int64_t)ra_y1);
 
    const VkViewport vp = dyn->vp.viewports[0];
-   const float vp_min_x = MIN2(vp.x, vp.x + vp.width);
-   const float vp_max_x = MAX2(vp.x, vp.x + vp.width);
-   const float vp_min_y = MIN2(vp.y, vp.y + vp.height);
-   const float vp_max_y = MAX2(vp.y, vp.y + vp.height);
+   unsigned vpx0, vpy0, vpx1, vpy1;
+   hk_fs2cs_viewport_pixel_range(vp.x, vp.width, ra_x1, &vpx0, &vpx1);
+   hk_fs2cs_viewport_pixel_range(vp.y, vp.height, ra_y1, &vpy0, &vpy1);
 
    const bool load_clear = load_clear_mask != 0;
    int32_t disp_x0, disp_y0, disp_x1, disp_y1;
@@ -1446,14 +1444,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       disp_x1 = ra_x1;
       disp_y1 = ra_y1;
    } else {
-      const int32_t vpx0 = (int32_t)floorf(vp_min_x);
-      const int32_t vpy0 = (int32_t)floorf(vp_min_y);
-      const int32_t vpx1 = (int32_t)ceilf(vp_max_x);
-      const int32_t vpy1 = (int32_t)ceilf(vp_max_y);
-      disp_x0 = CLAMP(vpx0, sc_x0, sc_x1);
-      disp_y0 = CLAMP(vpy0, sc_y0, sc_y1);
-      disp_x1 = CLAMP(vpx1, disp_x0, sc_x1);
-      disp_y1 = CLAMP(vpy1, disp_y0, sc_y1);
+      disp_x0 = CLAMP((int32_t)vpx0, sc_x0, sc_x1);
+      disp_y0 = CLAMP((int32_t)vpy0, sc_y0, sc_y1);
+      disp_x1 = CLAMP((int32_t)vpx1, disp_x0, sc_x1);
+      disp_y1 = CLAMP((int32_t)vpy1, disp_y0, sc_y1);
    }
 
    const uint32_t disp_w = (uint32_t)MAX2(disp_x1 - disp_x0, 0);
@@ -1628,10 +1622,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       .vp_z_bias = vp_z_bias,
       .vp_min_z = vp_min_z,
       .vp_max_z = vp_max_z,
-      .vp_min_x = vp_min_x,
-      .vp_max_x = vp_max_x,
-      .vp_min_y = vp_min_y,
-      .vp_max_y = vp_max_y,
+      .vp_min_x = vpx0,
+      .vp_max_x = vpx1,
+      .vp_min_y = vpy0,
+      .vp_max_y = vpy1,
       .origin_x = orig_x,
       .origin_y = orig_y,
       .disp_x0 = disp_x0,

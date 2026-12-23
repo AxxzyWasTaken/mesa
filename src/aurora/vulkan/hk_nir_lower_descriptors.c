@@ -1501,7 +1501,7 @@ struct lower_uvs_args {
    mesa_shader_stage sw_stage;
    unsigned nr_vbos;
    unsigned uniform_base;
-   bool keep_tests_zs;
+   bool keep_draw_key_sysvals;
 };
 
 static bool
@@ -1521,7 +1521,7 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
    }
 
    case nir_intrinsic_load_shader_part_tests_zs_agx:
-      if (args->keep_tests_zs)
+      if (args->keep_draw_key_sysvals)
          return false;
 
       return lower_sysval_to_root_table(b, intrin, draw.no_epilog_discard);
@@ -1530,6 +1530,9 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
       return lower_sysval_to_root_table(b, intrin, clip_z_coeff);
 
    case nir_intrinsic_load_api_sample_mask_agx:
+      if (args->keep_draw_key_sysvals)
+         return false;
+
       return lower_sysval_to_root_table(b, intrin, draw.api_sample_mask);
 
    case nir_intrinsic_load_alpha_to_coverage_agx:
@@ -1726,14 +1729,15 @@ hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage, unsigned nr_vbos,
                                      nir_metadata_control_flow, &args);
 }
 
-/* For a fragment program compiled for one draw key: the caller folds
- * load_shader_part_tests_zs_agx with hk_nir_fold_tests_zs(). */
+/* For a local-read fragment program compiled for one draw key: the caller
+ * folds load_shader_part_tests_zs_agx with hk_nir_fold_tests_zs() and
+ * load_api_sample_mask_agx with hk_nir_fold_api_sample_mask(). */
 bool
-hk_lower_uvs_index_keep_tests_zs(nir_shader *s)
+hk_lower_uvs_index_local_read(nir_shader *s)
 {
    struct lower_uvs_args args = {
       .sw_stage = MESA_SHADER_FRAGMENT,
-      .keep_tests_zs = true,
+      .keep_draw_key_sysvals = true,
    };
    return nir_shader_intrinsics_pass(s, lower_uvs_index,
                                      nir_metadata_control_flow, &args);
