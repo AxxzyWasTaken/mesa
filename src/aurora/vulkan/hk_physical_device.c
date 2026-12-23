@@ -175,13 +175,6 @@ hk_get_device_extensions(const struct agx_device *dev,
                          const struct hk_instance *instance,
                          struct vk_device_extension_table *ext)
 {
-   /* Keep the upstream AGX2 extension profile until the newly added common
-    * implementations have been qualified there. Every chip on the native
-    * graphics path (G15, G16G, G17P) and M5 takes the extended profile.
-    */
-   const bool native_agx3 =
-      agx_chip_native_agx3(dev->chip) || agx_chip_g17_m5(dev->chip);
-
    /*
     * VK_KHR_ray_query and everything it depends on, through the software
     * traversal (hk_nir_lower_ray_queries.c) and the software BVH builder
