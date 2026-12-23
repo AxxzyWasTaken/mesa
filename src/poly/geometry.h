@@ -429,9 +429,14 @@ struct poly_geometry_params {
     * VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT. */
    float conservative_ndc_half_x;
    float conservative_ndc_half_y;
+
+   /* Those are for the first viewport. If the geometry shader that dilates
+    * passes gl_ViewportIndex on, this is the address of such a pair for every
+    * viewport. */
+   uint64_t conservative_ndc_half;
 } PACKED;
-static_assert(sizeof(struct poly_geometry_params) == 94 * 4,
-              "struct poly_geometry_params must be 94 words");
+static_assert(sizeof(struct poly_geometry_params) == 96 * 4,
+              "struct poly_geometry_params must be 96 words");
 
 static inline void
 poly_geometry_params_init(struct poly_geometry_params *p,

@@ -11194,6 +11194,37 @@ hk_rast_prim(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* Tell hk_nir_passthrough_gs_conservative() how large half a pixel is. That
+ * depends on the viewport, which a stage before it that writes gl_ViewportIndex
+ * selects. `outputs` are those of that stage. Drawing to a viewport that is not
+ * set is undefined, so its size does not matter. */
+static bool
+hk_set_conservative_half_px(struct hk_cmd_buffer *cmd, uint64_t outputs,
+                            struct poly_geometry_params *params)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   float half[HK_MAX_VIEWPORTS][2] = {0};
+   for (unsigned i = 0; i < MIN2(dyn->vp.viewport_count, HK_MAX_VIEWPORTS);
+        ++i) {
+      const VkViewport *vp = &dyn->vp.viewports[i];
+      half[i][0] = hk_conservative_ndc_half_px(vp->width);
+      half[i][1] = hk_conservative_ndc_half_px(vp->height);
+   }
+
+   params->conservative_ndc_half_x = half[0][0];
+   params->conservative_ndc_half_y = half[0][1];
+   if (!(outputs & VARYING_BIT_VIEWPORT))
+      return true;
+
+   params->conservative_ndc_half = hk_pool_upload(cmd, half, sizeof(half), 8);
+   if (!params->conservative_ndc_half) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+   return true;
+}
+
 static uint64_t
 hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
@@ -11217,17 +11248,11 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    poly_geometry_params_init(&params, mode, wg_size);
 
    params.flat_outputs = fs->info.fs.interp.flat;
-   {
-      const struct vk_dynamic_graphics_state *dyn =
-         &cmd->vk.dynamic_graphics_state;
-      if (dyn->rs.conservative_mode ==
-             VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT &&
-          dyn->vp.viewport_count > 0) {
-         const VkViewport *vp = &dyn->vp.viewports[0];
-         params.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
-         params.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
-      }
-   }
+   if (cmd->vk.dynamic_graphics_state.rs.conservative_mode ==
+          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT &&
+       !hk_set_conservative_half_px(
+          cmd, hk_bound_sw_vs_before_gs(gfx)->b.info.outputs, &params))
+      return 0;
 
    if (gfx->xfb_enabled) {
       for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
@@ -12065,8 +12090,6 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_shader *cons_count = hk_count_gs_variant(cons_gs);
    struct poly_gs_info *cons_gsi = &cons_count->info.gs;
    struct hk_shader *fs = hk_bound_fs(cmd);
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
    const uint32_t wg_size[3] = {64, 1, 1};
    const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
 
@@ -12099,11 +12122,8 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct poly_geometry_params gp_cpu;
    poly_geometry_params_init(&gp_cpu, mode2, wg_size);
    gp_cpu.flat_outputs = fs->info.fs.interp.flat;
-   if (dyn->vp.viewport_count > 0) {
-      const VkViewport *vp = &dyn->vp.viewports[0];
-      gp_cpu.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
-      gp_cpu.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
-   }
+   if (!hk_set_conservative_half_px(cmd, vp_cpu.outputs, &gp_cpu))
+      return (struct agx_draw){0};
    for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
       gp_cpu.xfb_offs_ptrs[i] = AGX_ZERO_PAGE_ADDRESS;
       gp_cpu.xfb_base_original[i] = AGX_ZERO_PAGE_ADDRESS;
@@ -24956,12 +24976,30 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    }
 
    nir_def *gp = nir_load_geometry_param_buffer_poly(b);
-   nir_def *half_px = nir_load_global(
-      b, 2, 32,
-      nir_iadd_imm(b, gp,
-                   offsetof(struct poly_geometry_params,
-                            conservative_ndc_half_x)),
-      .align_mul = 4);
+   nir_def *half_px_addr = nir_iadd_imm(
+      b, gp, offsetof(struct poly_geometry_params, conservative_ndc_half_x));
+   if (inputs & VARYING_BIT_VIEWPORT) {
+      /* The triangle goes to the viewport of its provoking vertex, as
+       * hk_conservative_emit_vertex() writes it. Its pixels are not those of
+       * the first viewport. */
+      nir_def *vertex =
+         nir_bcsel(b, nir_i2b(b, nir_load_provoking_last(b)),
+                   nir_imm_int(b, 2 * step), nir_imm_int(b, 0));
+      nir_def *viewport = nir_umin_imm(
+         b,
+         hk_conservative_load_input(b, key, VARYING_SLOT_VIEWPORT, vertex),
+         HK_MAX_VIEWPORTS - 1);
+      nir_def *table = nir_load_global(
+         b, 1, 64,
+         nir_iadd_imm(
+            b, gp,
+            offsetof(struct poly_geometry_params, conservative_ndc_half)),
+         .align_mul = 8);
+      half_px_addr = nir_iadd(
+         b, table,
+         nir_u2u64(b, nir_imul_imm(b, viewport, 2 * sizeof(float))));
+   }
+   nir_def *half_px = nir_load_global(b, 2, 32, half_px_addr, .align_mul = 4);
    nir_def *hx = nir_channel(b, half_px, 0);
    nir_def *hy = nir_channel(b, half_px, 1);
    nir_def *flat_outputs = nir_load_global(
@@ -30694,16 +30732,11 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    memcpy(vp2.cpu, &vp_cpu, sizeof(vp_cpu));
 
    struct hk_shader *fs = hk_bound_fs(cmd);
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
    struct poly_geometry_params gp_cpu;
    poly_geometry_params_init(&gp_cpu, sw_prim, wg_size);
    gp_cpu.flat_outputs = fs->info.fs.interp.flat;
-   if (dyn->vp.viewport_count > 0) {
-      const VkViewport *vp = &dyn->vp.viewports[0];
-      gp_cpu.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
-      gp_cpu.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
-   }
+   if (!hk_set_conservative_half_px(cmd, vp_cpu.outputs, &gp_cpu))
+      return;
    for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
       gp_cpu.xfb_offs_ptrs[i] = AGX_ZERO_PAGE_ADDRESS;
       gp_cpu.xfb_base_original[i] = AGX_ZERO_PAGE_ADDRESS;

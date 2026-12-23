@@ -6,7 +6,8 @@
  * primitive that the vertex stage writes, not its dilated polygon, and leaves
  * culling by gl_CullDistance to that primitive (issues #3622 and #3658). The
  * stages that do so hand on the patch index of tessellation (issue #3675), and
- * no more words than the hardware interpolates (issues #3763 and #3770).
+ * no more words than the hardware interpolates (issues #3763 and #3770). They
+ * dilate by the pixels of the viewport that gl_ViewportIndex selects.
  *
  * The driver selects, compiles and launches the geometry stages. This file
  * replaces the GPU below it: each dispatch and the final draw run the NIR of
@@ -186,6 +187,7 @@ struct sim_draw {
    uint64_t flat, per_vertex;
    bool primitive_id; /* the fragment shader reads gl_PrimitiveID */
    bool folded_gs;
+   unsigned viewport; /* the one of size VIEW. Those before it are tiny. */
 };
 
 #define VIEW     64
@@ -957,6 +959,10 @@ sim_run_draw(const struct sim_draw *in, struct sim_result *r)
    dyn->ia.primitive_topology = in->topology;
    sim_set_conservative(in->conservative);
    gfx->folded_gs = in->folded_gs;
+   dyn->vp.viewport_count = in->viewport + 1;
+   dyn->vp.viewports[in->viewport] = dyn->vp.viewports[0];
+   for (unsigned i = 0; i < in->viewport; ++i)
+      dyn->vp.viewports[i] = (VkViewport){.width = 0.001f, .height = 0.001f};
 
    struct agx_ptr xfb = hk_pool_alloc(cmd, XFB_SIZE, 16);
    memset(xfb.cpu, XFB_FILL, XFB_SIZE);
@@ -2115,6 +2121,87 @@ test_full_interfaces(void)
    test_full_interface();
 }
 
+/* Overestimation grows each triangle by half a pixel on every side. The first
+ * component of VAR0 tells the triangles apart. */
+static void
+check_dilation(const struct sim_result *r, const struct sim_vertex *verts,
+               unsigned prims)
+{
+   const float half = hk_conservative_ndc_half_px(VIEW);
+   for (unsigned prim = 0; prim < prims; ++prim) {
+      for (unsigned axis = 0; axis < 2; ++axis) {
+         float in[2] = {INFINITY, -INFINITY}, out[2] = {INFINITY, -INFINITY};
+         for (unsigned v = 0; v < 3; ++v) {
+            const float *pos = verts[3 * prim + v].pos;
+            in[0] = MIN2(in[0], pos[axis] / pos[3]);
+            in[1] = MAX2(in[1], pos[axis] / pos[3]);
+         }
+         for (unsigned t = 0; t < r->tris; ++t) {
+            if ((unsigned)(r->tri[t][0].var[0] / 30.0f) != prim)
+               continue;
+            for (unsigned v = 0; v < 3; ++v) {
+               const float *pos = r->tri[t][v].pos;
+               out[0] = MIN2(out[0], pos[axis] / pos[3]);
+               out[1] = MAX2(out[1], pos[axis] / pos[3]);
+            }
+         }
+         if (!(fabsf(out[0] - in[0] + half) < 1e-4f &&
+               fabsf(out[1] - in[1] - half) < 1e-4f)) {
+            fprintf(stderr, "triangle %u axis %u: %g to %g became %g to %g\n",
+                    prim, axis, in[0], in[1], out[0], out[1]);
+            CHECK(!"dilated by half a pixel");
+         }
+      }
+   }
+}
+
+/* The size of a pixel is that of the viewport which the provoking vertex
+ * selects, also where the clipping loads the outputs late. */
+static void
+test_viewport_index(void)
+{
+   struct sim_vertex verts[6];
+   circle_vertices(verts, ARRAY_SIZE(verts));
+   for (unsigned v = 0; v < ARRAY_SIZE(verts); ++v)
+      verts[v].dist[0] = 1.0f;
+
+   for (unsigned i = 0; i < 16; ++i) {
+      const bool xfb = i & 1, last = i & 2, clip = i & 4, one = i & 8;
+      /* The other vertices select a tiny viewport. */
+      const unsigned viewport = one ? 0 : HK_MAX_VIEWPORTS - 1;
+      for (unsigned v = 0; v < ARRAY_SIZE(verts); ++v)
+         verts[v].viewport = one || v % 3 == (last ? 2 : 0) ? viewport : 1;
+
+      const struct sim_draw draw = {
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         .verts = verts,
+         .count = ARRAY_SIZE(verts),
+         .instances = 1,
+         .vs =
+            {
+               .outputs = VARYING_BIT_POS | VARYING_BIT_VAR(0) |
+                          VARYING_BIT_VIEWPORT |
+                          (clip ? VARYING_BIT_CLIP_DIST0 : 0),
+               .clips = clip,
+               .xfb = xfb,
+            },
+         .conservative = true,
+         .provoking_last = last,
+         .capture = xfb,
+         .flat = ~UINT64_C(0),
+         .viewport = viewport,
+      };
+      struct sim_result *r = &result[0];
+      sim_run_draw(&draw, r);
+      CHECK(r->tris > 2);
+      check_dilation(r, verts, 2);
+      for (unsigned t = 0; t < r->tris; ++t) {
+         for (unsigned v = 0; v < 3; ++v)
+            CHECK(r->tri[t][v].viewport == viewport);
+      }
+   }
+}
+
 /* An interface of `vec3s` vec3 outputs and `vec4s` vec4 outputs after them. */
 static struct sim_stage
 narrow_stage(unsigned vec3s, unsigned vec4s, uint64_t others)
@@ -2174,7 +2261,7 @@ test_narrow_outputs(void)
       }
       verts[v].prim = 5;
       verts[v].layer = 3;
-      verts[v].viewport = 2;
+      verts[v].viewport = v % 3 ? 1 : 2;
    }
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -2196,6 +2283,7 @@ test_narrow_outputs(void)
             .flat = ~UINT64_C(0),
             .per_vertex = cases[i].per_vertex ? VARYING_BIT_VAR(0) : 0,
             .primitive_id = reads_id,
+            .viewport = others & VARYING_BIT_VIEWPORT ? 2 : 0,
          };
          draw.vs.xfb = xfb;
          draw.vs.culls = cases[i].culls;
@@ -2230,6 +2318,8 @@ test_narrow_outputs(void)
             check_capture(r, &draw, order, 2, 2);
 
          CHECK(conservative ? r->tris > 2 : r->tris == 2);
+         if (conservative)
+            check_dilation(r, verts, 2);
          unsigned seen = 0;
          for (unsigned t = 0; t < r->tris; ++t) {
             const unsigned prim = r->tri[t][0].var[0] / 30.0f;
@@ -2486,6 +2576,7 @@ main(int argc, char **argv)
       test_per_vertex();
       test_primitive_id();
       test_primitive_id_of_draw();
+      test_viewport_index();
       sim_fini();
       tested++;
    }
