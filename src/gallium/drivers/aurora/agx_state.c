@@ -15753,6 +15753,18 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
 static uint32_t
 agx_g17p_stencil_word(const struct pipe_stencil_state *stencil);
 
+/* An input that the rasterizer makes, not the vertex shader: gl_PointCoord, and
+ * the texture coordinates that it replaces in point sprites. The linker,
+ * agx_link_varyings_vs_fs(), has the same rule. */
+static bool
+agx_cf_is_point_coord(const struct agx_cf_binding *b,
+                      uint8_t sprite_coord_enable)
+{
+   return b->slot == VARYING_SLOT_PNTC ||
+          (b->slot >= VARYING_SLOT_TEX0 && b->slot <= VARYING_SLOT_TEX7 &&
+           (sprite_coord_enable & BITFIELD_BIT(b->slot - VARYING_SLOT_TEX0)));
+}
+
 static uint8_t *
 agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
 {
@@ -15765,15 +15777,24 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
    struct agx_linked_shader *fs = ctx->linked.fs;
    const struct agx_rasterizer *rast = ctx->rast;
    struct agx_varyings_fs *cf = fs ? &fs->cf : NULL;
+   const uint8_t sprite_coord_enable =
+      batch->reduced_prim == MESA_PRIM_POINTS ? rast->base.sprite_coord_enable
+                                              : 0;
    /* The reference binding whose interpolation the record carries: the last
     * one, or with flat bindings beside interpolated ones (alacritty), the
-    * last interpolated one. */
+    * last interpolated one. A point coordinate is not counted in the record,
+    * so it is the reference only if there is no other binding. */
    const struct agx_cf_binding *color = NULL;
    bool cf_flat = false, cf_interp = false, cf_persp = false, cf_linear = false;
+   unsigned point_coords = 0;
    if (cf && cf->nr_bindings >= 1 && cf->nr_bindings <= 16) {
       for (unsigned i = 0; i < cf->nr_bindings; ++i) {
          if (cf->bindings[i].slot == VARYING_SLOT_POS)
             continue;
+         if (agx_cf_is_point_coord(&cf->bindings[i], sprite_coord_enable)) {
+            ++point_coords;
+            continue;
+         }
          if (cf->bindings[i].smooth) {
             cf_interp = true;
             cf_persp |= cf->bindings[i].perspective;
@@ -15786,8 +15807,12 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
             cf_flat = true;
          }
       }
-      if (!(cf_flat && cf_interp) && !(cf_persp && cf_linear))
+      if (!(cf_flat && cf_interp) && !(cf_persp && cf_linear)) {
          color = &cf->bindings[cf->nr_bindings - 1];
+         while (color > cf->bindings &&
+                agx_cf_is_point_coord(color, sprite_coord_enable))
+            --color;
+      }
    }
    /* Perspective and noperspective varyings side by side: the record counts
     * them together (each binding carries its own mode), as it counts flat
@@ -15823,6 +15848,11 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
                              (b->offset == 2 || b->offset == 3) &&
                              b->count >= 1 && b->offset + b->count <= 4 &&
                              b->smooth && !b->perspective;
+         } else if (agx_cf_is_point_coord(b, sprite_coord_enable)) {
+            /* It reads no vertex export. Its binding carries its own mode. */
+            color_varying &= b->offset == 0 && b->count > 0 && b->smooth &&
+                             (!b->perspective ||
+                              cf->bindings[0].slot == VARYING_SLOT_POS);
          } else {
             /* Every binding must interpolate the same way as the colour
              * binding; smooth and perspective are independent, and a
@@ -15862,16 +15892,16 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
     * position and flags the coefficient read in OUTPUT_SELECT
     * (gpu/g17g-witness/ppp/state-plain, position_coefficients). */
    bool position_only = vs && cf && cf->nr_bindings >= 1 &&
-      cf->nr_bindings <= 2 && vs->uvs.user_size == 0 &&
+      cf->nr_bindings <= 2 + point_coords && vs->uvs.user_size == 0 &&
       vs->uvs.size == 4 + psiz + clip_dist_words;
    unsigned position_components = 0;
    for (unsigned i = 0; position_only && i < cf->nr_bindings; ++i) {
       const struct agx_cf_binding *b = &cf->bindings[i];
       /* gl_PointCoord is a coefficient the rasterizer generates (the
-       * linker's point-coord source), so it reads no vertex export either. */
-      position_only &= b->slot == VARYING_SLOT_PNTC
-         ? b->offset == 0 && b->count >= 1 && b->count <= 2 && b->smooth &&
-              batch->reduced_prim == MESA_PRIM_POINTS
+       * linker's point-coord source), so it reads no vertex export either.
+       * It is undefined in other primitives, but they are still drawn. */
+      position_only &= agx_cf_is_point_coord(b, sprite_coord_enable)
+         ? b->offset == 0 && b->count >= 1 && b->smooth
          : b->slot == VARYING_SLOT_POS &&
               (b->offset == 2 || b->offset == 3) && b->count >= 1 &&
               b->offset + b->count <= 4 && b->smooth && !b->perspective;
@@ -16088,7 +16118,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       if (!t.cpu)
          return NULL;
       agx_link_varyings_vs_fs(t.cpu, &batch->linked_varyings, vs->uvs.user_size,
-                              cf, rast->base.flatshade_first ? 0 : 2, 0,
+                              cf, rast->base.flatshade_first ? 0 : 2,
+                              sprite_coord_enable,
                               &batch->generate_primitive_id);
       if (agx_chip_uses_shade_model_5(dev->chip))
          agx_cf_bindings_select_perspective(t.cpu, cf);
@@ -16114,9 +16145,10 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
        * two flat ones, and has no flat form for a render without colour
        * (agx_ppp_hal300_graphics_core_pack). A layout past one of these limits
        * takes the linker's counts instead. For flat varyings within them, both
-       * ways give the same record. */
+       * ways give the same record. A point coordinate has a binding but no
+       * varying component, so it takes them too. */
       if (color_varying &&
-          (mixed_cf || !color->perspective ||
+          (mixed_cf || point_coords || !color->perspective ||
            vs->uvs.user_size > 8 || cf->nr_bindings > 3 ||
            !single_mode_counts))
          general_varyings = true;
