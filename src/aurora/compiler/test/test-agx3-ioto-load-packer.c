@@ -78,17 +78,15 @@ test_target_gate(void)
    struct agx3_ioto_load_packer packer;
    struct agx_ioto_load_emit_ops ops;
    for (size_t i = 0; i < ARRAY_SIZE(gpu0_targets); ++i) {
-      CHECK(agx3_ioto_load_absolute_packer_ready(gpu0_targets[i]));
       CHECK(agx3_ioto_load_packer_init(&packer, gpu0_targets[i]));
       CHECK(packer.encoding == AGX_IOTO_LOAD_ENCODING_GPU0);
    }
    for (size_t i = 0; i < ARRAY_SIZE(gpu1_targets); ++i) {
-      CHECK(agx3_ioto_load_absolute_packer_ready(gpu1_targets[i]));
       CHECK(agx3_ioto_load_packer_init(&packer, gpu1_targets[i]));
       CHECK(packer.encoding == AGX_IOTO_LOAD_ENCODING_GPU1);
    }
-   CHECK(!agx3_ioto_load_absolute_packer_ready(AGX_CHIP_G14G));
-   CHECK(!agx3_ioto_load_absolute_packer_ready(AGX_CHIP_G15P));
+   CHECK(!agx3_ioto_load_packer_init(&packer, AGX_CHIP_G14G));
+   CHECK(!agx3_ioto_load_packer_init(&packer, AGX_CHIP_G15P));
    CHECK(!agx3_ioto_load_packer_init(&packer, AGX_CHIP_UNKNOWN));
    CHECK(agx3_ioto_load_packer_init(&packer, AGX_CHIP_G17P));
    agx3_ioto_load_packer_ops(&packer, &ops);

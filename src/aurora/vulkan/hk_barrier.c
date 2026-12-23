@@ -445,20 +445,23 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
 
    const VkPipelineStageFlags2 compute_src_stage =
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
       (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0);
    const VkPipelineStageFlags2 compute_dst_stage =
       compute_src_stage |
       (allow_draw_indirect_dst ? VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT : 0);
-   /* Admitted alongside COMPUTE_SHADER_BIT / ACCELERATION_STRUCTURE_BUILD_BIT
-    * when no graphics stream or transfer is open (!gfx_open &&
-    * !cdm_stream_has_images && !xfer_blocks_weak && !copy_pending &&
-    * !imm_writes). AS build/update dispatches run as pure-SSBO compute shaders
-    * in the CDM stream; any subsequent image/sampler/texel-buffer, indirect,
-    * transfer/meta, or ray-traversal dispatch triggers the deferred
-    * pending_ssbo_image_flush via hk_agx3_prepare_cdm_dispatch_ex(), and
-    * stream end flushes via hk_cdm_end_stream_flush() before any graphics or
-    * ray-tracing consumer runs. ALL_COMMANDS_BIT excludes HOST_BIT (Vulkan 1.4
+   /* Admitted alongside COMPUTE_SHADER_BIT / RAY_TRACING_SHADER_BIT /
+    * ACCELERATION_STRUCTURE_BUILD_BIT when no graphics stream or transfer is
+    * open (!gfx_open && !cdm_stream_has_images && !xfer_blocks_weak &&
+    * !copy_pending && !imm_writes). Ray-tracing pipelines and AS build/update
+    * dispatches run as compute shaders in the CDM stream. A raygen kernel that
+    * writes images sets cdm_stream_has_images; any subsequent
+    * image/sampler/texel-buffer, indirect or transfer/meta dispatch, and ray
+    * traversal after an AS build (cdm_stream_has_as_build), triggers the
+    * deferred pending_ssbo_image_flush via hk_agx3_prepare_cdm_dispatch_ex(),
+    * and stream end flushes via hk_cdm_end_stream_flush() before any consumer
+    * outside the stream runs. ALL_COMMANDS_BIT excludes HOST_BIT (Vulkan 1.4
     * Table 4). TOP_OF_PIPE (src) and BOTTOM_OF_PIPE (dst) are empty endpoint
     * stages; their opposites (BOTTOM_OF_PIPE in src, TOP_OF_PIPE in dst) stay
     * rejected. */

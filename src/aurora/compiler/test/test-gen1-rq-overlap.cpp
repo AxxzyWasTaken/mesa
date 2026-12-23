@@ -126,7 +126,9 @@ private:
    void traverse()
    {
       ASSERT_NE(scene, nullptr);
-      const uint32_t override = read(QUERY + LANE * 8) & 0xd800;
+      const uint32_t qctrl = read(QUERY + LANE * 8);
+      const uint32_t override = qctrl & 0xd800;
+      const bool cull_no_opaque = qctrl & (2u << 17);
       const bool first_hit = read(PAYLOAD + 28) & (1u << 16);
       uint32_t control = read(QUERY + 1792 + LANE * 4);
       EXPECT_EQ(control & 0x1e00001, 0u) << "the queue was not reset";
@@ -143,6 +145,8 @@ private:
             break;
          }
          if (p.t > uif(read(PAYLOAD + 24)))
+            continue;
+         if (cull_no_opaque && !opaque && !p.opaque)
             continue;
          if (opaque) {
             write(QUERY + 256 + LANE * 8, p.index() | 1u << 30);
@@ -448,6 +452,19 @@ protected:
       nir_pop_if(&b, NULL);
    }
 
+   void triangle_alpha_test(nir_def *q)
+   {
+      nir_def *is_tri = nir_ieq_imm(&b,
+         load(q, nir_ray_query_value_intersection_type, false),
+         SpvRayQueryCandidateIntersectionTypeRayQueryCandidateIntersectionTriangleKHR);
+      nir_def *index =
+         load(q, nir_ray_query_value_intersection_primitive_index, false);
+      nir_def *pass = nir_uge_imm(&b, nir_iand_imm(&b, index, 7), 6);
+      nir_push_if(&b, nir_iand(&b, is_tri, pass));
+      nir_rq_confirm_intersection(&b, q);
+      nir_pop_if(&b, NULL);
+   }
+
    void loop(const std::function<nir_def *()> &proceed,
              const std::function<void()> &body)
    {
@@ -483,7 +500,7 @@ protected:
       log(Q_COMMITTED, q, true);
    }
 
-   void lower()
+   void lower(bool opt_candidate_type = false)
    {
       struct agx_gen1_ray_query_layout layout = {};
       layout.payload_uniform = 118;
@@ -493,6 +510,8 @@ protected:
       layout.candidates = true;
       layout.launch_header = LAUNCH_HEADER;
       nir_validate_shader(b.shader, "before lowering");
+      if (opt_candidate_type)
+         NIR_PASS(_, b.shader, agx_nir_opt_gen1_candidate_type);
       ASSERT_TRUE(agx_nir_lower_gen1_ray_query(b.shader, &layout));
       nir_validate_shader(b.shader, "after lowering");
       /* The model has no variables. */
@@ -534,15 +553,20 @@ protected:
    /* Check one complete query. `events` are its candidates in the order the
     * shader saw them. */
    static void check(const Scene &scene, const std::vector<Event> &events,
-                     const Event &committed, bool first_hit = false)
+                     const Event &committed, bool first_hit = false,
+                     bool opaque_skip_aabbs = false)
    {
       using Id = std::tuple<unsigned, unsigned>;
       std::map<Id, const Prim *> prims;
       std::set<float> hits;
       for (const Prim &p : scene) {
          prims[Id(p.instance, p.index())] = &p;
-         if (p.aabb ? accepts(p.index()) : p.opaque || accepts(p.index()))
+         if (opaque_skip_aabbs) {
+            if (!p.aabb)
+               hits.insert(p.t);
+         } else if (p.aabb ? accepts(p.index()) : p.opaque || accepts(p.index())) {
             hits.insert(p.t + (p.aabb ? 0.25f : 0));
+         }
       }
 
       std::set<Id> seen;
@@ -564,6 +588,17 @@ protected:
       }
       if (!hits.empty()) {
          EXPECT_EQ(t, *hits.begin());
+      }
+      if (opaque_skip_aabbs) {
+         EXPECT_TRUE(events.empty());
+         if (!hits.empty()) {
+            const Id id(committed.data[3], committed.data[2]);
+            ASSERT_TRUE(prims.count(id)) << "committed hit not in this scene";
+            const Prim &p = *prims[id];
+            EXPECT_FALSE(p.aabb);
+            EXPECT_EQ(p.t, *hits.begin());
+         }
+         return;
       }
       for (const auto &entry : prims) {
          const Prim &p = *entry.second;
@@ -590,7 +625,8 @@ protected:
 
    /* Run the lowered shader on random scenes and check every query. */
    void run(const std::function<void(const Launches &)> &check_launches = {},
-            bool first_hit = false, unsigned index = 0)
+            bool first_hit = false, unsigned index = 0,
+            bool r_opaque_skip_aabbs = false)
    {
       std::mt19937 rng(3793);
       for (unsigned i = 0; i < 150; ++i) {
@@ -616,7 +652,7 @@ protected:
             } else if (e.tag == R_CANDIDATE) {
                r.push_back(e);
             } else if (e.tag == R_COMMITTED) {
-               check(r_scene, r, e);
+               check(r_scene, r, e, false, r_opaque_skip_aabbs);
             }
          }
          if (check_launches)
@@ -712,6 +748,55 @@ TEST_F(Gen1RqOverlap, TakingTurns)
    log(R_COMMITTED, r, true);
    lower();
    run();
+   compile();
+}
+
+/* A finished Opaque|SkipAABBs query whose triangle candidate branch is folded
+ * away does not trace on later Proceeds. Another query tracing in between
+ * overwrites SCS, so committed hit fields must not be loaded late. */
+TEST_F(Gen1RqOverlap, TakingTurnsWithOpaqueSkipAABBs)
+{
+   nir_def *q = query(), *r = query();
+   nir_store_global(&b, nir_imm_int(&b, 0),
+                    nir_imm_int64(&b, LOG_VA + R_START * 16));
+   initialize(q, 0);
+   initialize(r, 1, SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask);
+   nir_push_loop(&b);
+   nir_def *more_q = nir_rq_proceed(&b, 1, q);
+   nir_push_if(&b, more_q);
+   candidate(Q_CANDIDATE, q);
+   nir_pop_if(&b, NULL);
+   nir_def *more_r = nir_rq_proceed(&b, 1, r);
+   nir_push_if(&b, more_r);
+   triangle_alpha_test(r);
+   nir_pop_if(&b, NULL);
+   nir_break_if(&b, nir_inot(&b, nir_ior(&b, more_q, more_r)));
+   nir_pop_loop(&b, NULL);
+   log(Q_COMMITTED, q, true);
+   log(R_COMMITTED, r, true);
+   lower(true);
+   run({}, false, 0, true);
+   compile();
+}
+
+TEST_F(Gen1RqOverlap, FinishedOpaqueProceedsAfterOtherQuery)
+{
+   nir_def *q = query(), *r = query();
+   nir_store_global(&b, nir_imm_int(&b, 0),
+                    nir_imm_int64(&b, LOG_VA + R_START * 16));
+   initialize(q, 0);
+   initialize(r, 1, SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask);
+   nir_push_if(&b, nir_rq_proceed(&b, 1, r));
+   triangle_alpha_test(r);
+   nir_pop_if(&b, NULL);
+   run_to_end(Q_CANDIDATE, q);
+   loop([&] { return nir_rq_proceed(&b, 1, r); }, [&] {
+      triangle_alpha_test(r);
+   });
+   log(Q_COMMITTED, q, true);
+   log(R_COMMITTED, r, true);
+   lower(true);
+   run({}, false, 0, true);
    compile();
 }
 

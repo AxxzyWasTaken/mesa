@@ -161,19 +161,27 @@ enum hk_sync_kind {
     * (hk_sync_vertex_ubo()). */
    HK_SYNC_GFX_VTX_UBO = 1 << 11,
 
-   /* Destination scopes only, never a stream's kind: the DRAW_INDIRECT stage
-    * that ALL_GRAPHICS includes. It is the first stage of dispatches and ray
-    * tracing too, so COPY -> ALL_GRAPHICS then COMPUTE_SHADER -> COPY orders
-    * the two copies: the second barrier takes this class's requirement over
-    * (indirect_chain()). A destination that names compute work as well has
-    * HK_SYNC_COMPUTE instead of this class.
+   /* The DRAW_INDIRECT and CONDITIONAL_RENDERING stages that ALL_GRAPHICS
+    * includes. Both are stages of compute work too.
     *
-    * No stream waits for the class itself. Not covered:
+    * In a stream's kind: the compute work that reads its parameters from
+    * application memory there, which is an indirect dispatch or trace, or a
+    * dispatch under a predicate. Such a stream is always HK_SYNC_COMPUTE too, so
+    * whatever names compute work names it. The driver's own indirect launches,
+    * whose parameters it writes itself, are plain HK_SYNC_COMPUTE.
+    *
+    * As a destination scope: that work without the other dispatches. A
+    * destination that names compute work as well has HK_SYNC_COMPUTE instead of
+    * this class. DRAW_INDIRECT is the first stage of every dispatch and ray
+    * trace, so COPY -> ALL_GRAPHICS then COMPUTE_SHADER -> COPY orders the two
+    * copies: the second barrier takes this class's requirement over
+    * (indirect_chain()).
+    *
+    * Not covered:
     *  - Direct dispatches and traces right after a barrier to ALL_GRAPHICS. A
     *    second scope includes the logically later stages, so Vulkan orders
     *    them too. Not waiting is a deliberate, pre-existing gap: it avoids
     *    extra waits of compute work for renders at every such barrier.
-    *  - Indirect ones, which also read their parameters in DRAW_INDIRECT.
     *  - Chains across command buffers: hk_sync_chain_kinds() does not take
     *    the class over. */
    HK_SYNC_GFX_INDIRECT = 1 << 12,
@@ -939,6 +947,11 @@ struct hk_sync_state {
 
    /* Kind for streams created now. 0 infers from the recording context. */
    uint16_t kind_override;
+
+   /* The dispatch being recorded reads indirect parameters or a predicate of
+    * the application (HK_SYNC_GFX_INDIRECT). Set for the whole command, so that
+    * the launches that prepare its grid and its own go to the same stream. */
+   bool indirect;
    bool oq_single_render_post_gfx;
    bool heap_reset_recording;
 
@@ -1569,6 +1582,12 @@ void hk_sync_after_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * existing pre_gfx stream). */
 void hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx);
 
+/* The pre-graphics stream of the open render overwrites shader programs that
+ * earlier renders of this command buffer run: wait for those renders, and keep
+ * the instruction cache invalidate at the start of the open one. */
+void hk_sync_pre_gfx_overwrites_programs(struct hk_cmd_buffer *cmd,
+                                         struct hk_cs *pre_gfx);
+
 /* Hooks from the control-stream machinery. */
 void hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_cs **slot, bool compute);
@@ -1580,7 +1599,8 @@ void hk_sync_check_cs(struct hk_cmd_buffer *cmd);
    ((cmd)->sync.kind_override ? (cmd)->sync.kind_override                      \
     : ((cmd)->sync.xfer_depth || (cmd)->sync.brl_transition_active)            \
        ? HK_SYNC_XFER                                                          \
-       : HK_SYNC_COMPUTE)
+    : (cmd)->sync.indirect ? HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT            \
+                           : HK_SYNC_COMPUTE)
 void hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                    struct hk_cs *from);
@@ -1854,6 +1874,36 @@ uint16_t hk_sync_queue_kinds(const struct hk_sync_queue *q, unsigned sq);
  * Only through these does a chain (hk_sync_chain_kinds()) add a wait to such a
  * stream. */
 uint16_t hk_sync_queue_carried(const struct hk_sync_queue *q, unsigned sq);
+
+/* What the barriers of command buffers merged into one command make each
+ * destination class wait for on each subqueue. */
+struct hk_sync_tails {
+   /* The kinds the barriers name, and those they chain to. */
+   uint16_t kinds[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   /* Those that a barrier only chains to, in an earlier member. */
+   uint16_t chained[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+};
+
+/* Command buffers merged into one command resolve as one. For later work and
+ * for the renders in it, the merged command keeps the chains between the
+ * barriers of its members (hk_render_pack_add_ex()). For the compute work it
+ * moves, and for work it does not know, a chain from one member to the next can
+ * lose a wait. Note the barriers of each member, and end the run before a
+ * stream that would lose one. Barrier-only command buffers are folded into the
+ * packet directly by render_pack_fold_bridge_reqs(); hk_sync_tails_chain() is
+ * kept for unit-test coverage of raw tail chaining.
+ * `inside` are the kinds of the members' work on each subqueue that the merged
+ * command does not order by itself, and `sqs` the subqueues on which the stream
+ * can lose a wait. The kinds of work do not tell a member from work before the
+ * run, so this can end a run that loses nothing. */
+void hk_sync_note_tails(struct hk_sync_tails *tails,
+                        const struct hk_cmd_buffer *cmd);
+bool hk_sync_stream_chains(const struct hk_sync_tails *tails,
+                           const uint16_t inside[HK_SYNC_NUM_SQ],
+                           const struct hk_cs *cs, unsigned sqs);
+bool hk_sync_tails_chain(const struct hk_sync_tails *tails,
+                         const uint16_t inside[HK_SYNC_NUM_SQ],
+                         const struct hk_cmd_buffer *cmd);
 
 /* The barrier fields of the compute command that ends a submission with the
  * host flush its command buffers deferred (hk_sync_defer_host_flush()),

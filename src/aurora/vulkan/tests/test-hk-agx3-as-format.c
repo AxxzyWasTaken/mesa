@@ -20,6 +20,7 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/spirv/nir_spirv.h"
+#include "util/hash_table.h"
 #include "bvh/hk_build_interface.h"
 #include "bvh/vk_bvh_defines.h"
 #include <assert.h>
@@ -27,6 +28,16 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+static const uint32_t hploc_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal.spv.h"
+};
+static const uint32_t hploc_shuffle_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal_shuffle.spv.h"
+};
+static const uint32_t hploc_short_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal_short.spv.h"
+};
 
 /* x of the LocalSize execution mode of a SPIR-V compute module. */
 static unsigned
@@ -500,6 +511,9 @@ check_m5_updateable_hploc_config(void)
       assert(m5_build_config_probe.updateable == cases[i].expect_updateable);
       assert(((m5_build_config_probe.build_flags &
                VK_BUILD_FLAG_ALWAYS_ACTIVE) != 0) == cases[i].expect_updateable);
+      /* The envelope refuses infinite bounds in builds and in updates. */
+      assert(m5_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
+             VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
       /* Top-level builds use packed 64-bit Morton keys up to
        * VK_PACKED64_MAX_LEAVES (65534) and fall back to 12-byte u64 keys
        * above that; updates and bottom-level builds keep 32-bit keys. */
@@ -515,6 +529,9 @@ check_m5_updateable_hploc_config(void)
                VK_BUILD_FLAG_UNIFORM_MORTON) != 0) ==
              (expect_tlas_build &&
               cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
+      assert(((m5_build_config_probe.build_flags &
+               VK_BUILD_FLAG_HPLOC_MERGE_CREDIT) != 0) ==
+             (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
    }
 
    /* Top-level builds select packed 64-bit keys for <= 65534 leaves (both
@@ -760,6 +777,9 @@ check_agx3b_updateable_hploc_config(void)
                             &dev.accel_struct_args);
       assert(agx3b_build_config_probe.internal_type == cases[i].expect_type);
       assert(agx3b_build_config_probe.updateable == cases[i].expect_updateable);
+      /* The envelope refuses infinite bounds in builds and in updates. */
+      assert(agx3b_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
+             VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
       /* Top-level builds too large for the fused leaf and Morton pass sort by
        * 64-bit keys, with one Morton cell size for all axes. */
       const bool sorts_tlas =
@@ -773,6 +793,8 @@ check_agx3b_updateable_hploc_config(void)
       assert(agx3b_build_config_probe.uniform_morton == sorts_tlas);
       assert(((agx3b_build_config_probe.build_flags &
                VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == sorts_tlas);
+      assert(agx3b_build_config_probe.hploc_merge_credit ==
+             (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
       assert(sizes.accelerationStructureSize > 0);
       /* 2048 keys per workgroup, then one pass for each doubling. */
       const uint32_t sort_workgroups = DIV_ROUND_UP(cases[i].leaves, 2048);
@@ -989,177 +1011,63 @@ check_m5_plan_schedule(void)
           m_area.phase[4] == HK_M5_PLAN_EMIT &&
           m_area.phase[5] == HK_M5_PLAN_FINISH);
 
-   /* Small static BLASes (1..384 leaves, node_bound <= 768) keep pairs = false,
-    * use bottom-up SAH collapse, and stay on the 1-dispatch fused planner. */
-   const uint32_t small_leaves[] = {1, 16, 64, 256, 384};
-   const VkBuildAccelerationStructureFlagsKHR static_flags[] = {0, fast_trace, compact};
-   for (unsigned f = 0; f < ARRAY_SIZE(static_flags); f++) {
-      assert(hk_m5_plan_by_area(VK_GEOMETRY_TYPE_TRIANGLES_KHR, static_flags[f]));
-      assert(!hk_m5_plan_use_binary_collapse(VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                                             static_flags[f]));
-      assert(hk_m5_plan_by_area(VK_GEOMETRY_TYPE_AABBS_KHR, static_flags[f]));
-      assert(!hk_m5_plan_use_binary_collapse(VK_GEOMETRY_TYPE_AABBS_KHR,
-                                             static_flags[f]));
-      for (unsigned i = 0; i < ARRAY_SIZE(small_leaves); i++) {
-         struct hk_agx3_as_layout layout;
-         assert(hk_agx3_as_layout_init(small_leaves[i], &layout));
-         assert(layout.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES);
-         const bool pairs = hk_m5_plan_use_pairs(
-            VK_GEOMETRY_TYPE_TRIANGLES_KHR, layout.node_bound,
-            HK_AGX3_PLAN_FUSED_MAX_NODES, static_flags[f]);
-         const bool fused = hk_m5_plan_is_fused(
-            layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, pairs);
-         assert(!pairs && fused);
-         const struct hk_m5_plan_schedule s = hk_m5_schedule_plan(
-            fused, hk_m5_plan_by_area(VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                                      static_flags[f]));
-         assert(s.count == 1 && s.phase[0] == HK_M5_PLAN_INIT);
-      }
+   /* Every build of up to 384 leaves is planned in one dispatch, every other one
+    * in fixed phases. */
+   const uint32_t leaves[] = {
+      1, 16, 64, 256, 384, 385, 2000, 4096, 4097, 10000, 36000, 65536, 1048576
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(leaves); ++i) {
+      struct hk_agx3_as_layout layout;
+      assert(hk_agx3_as_layout_init(leaves[i], &layout));
+      assert(hk_m5_plan_is_fused(layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES) ==
+             (leaves[i] <= 384));
    }
 
-   /* Large PREFER_FAST_BUILD BLASes (triangles & AABBs) stay on fixed 3-level
-    * binary collapse (5 direct phases, no pairs, no COLLAPSE). */
-   const uint32_t blas_types[] = {
-      VK_GEOMETRY_TYPE_TRIANGLES_KHR, VK_GEOMETRY_TYPE_AABBS_KHR
-   };
-   const uint32_t fast_build_large[] = {385, 65536, 1048576};
-   for (unsigned t = 0; t < ARRAY_SIZE(blas_types); t++) {
-      assert(!hk_m5_plan_by_area(blas_types[t], fast_build));
-      assert(hk_m5_plan_use_binary_collapse(blas_types[t], fast_build));
-      for (unsigned i = 0; i < ARRAY_SIZE(fast_build_large); i++) {
-         struct hk_agx3_as_layout layout;
-         assert(hk_agx3_as_layout_init(fast_build_large[i], &layout));
-         assert(layout.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
-         const bool pairs = hk_m5_plan_use_pairs(
-            blas_types[t], layout.node_bound,
-            HK_AGX3_PLAN_FUSED_MAX_NODES, fast_build);
-         const bool fused = hk_m5_plan_is_fused(
-            layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, pairs);
-         assert(!pairs && !fused);
-         const struct hk_m5_plan_schedule s = hk_m5_schedule_plan(
-            fused, hk_m5_plan_by_area(blas_types[t], fast_build));
-         assert(s.count == 5 && s.phase[2] == HK_M5_PLAN_CLASSIFY);
-      }
-      /* Small PREFER_FAST_BUILD BLASes also stay fused without pairs. */
-      for (unsigned i = 0; i < ARRAY_SIZE(small_leaves); i++) {
-         struct hk_agx3_as_layout layout;
-         assert(hk_agx3_as_layout_init(small_leaves[i], &layout));
-         const bool pairs = hk_m5_plan_use_pairs(
-            blas_types[t], layout.node_bound,
-            HK_AGX3_PLAN_FUSED_MAX_NODES, fast_build);
-         const bool fused = hk_m5_plan_is_fused(
-            layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, pairs);
-         assert(!pairs && fused);
-         const struct hk_m5_plan_schedule s = hk_m5_schedule_plan(
-            fused, hk_m5_plan_by_area(blas_types[t], fast_build));
-         assert(s.count == 1 && s.phase[0] == HK_M5_PLAN_INIT);
-      }
-   }
-
-   /* ALLOW_UPDATE structures (BLAS and TLAS, with or without FAST_TRACE or
-    * FAST_BUILD) stay on fixed 3-level binary collapse without pairs so
-    * refit can retain the topology. */
-   const VkBuildAccelerationStructureFlagsKHR upd_flags[] = {
-      upd, upd | fast_trace, upd | fast_build, upd | compact
-   };
+   /* Plans are by area unless PREFER_FAST_BUILD is set, at both levels:
+    * updatable structures without PREFER_FAST_BUILD still benefit from area
+    * planning, while fast builds collapse whole binary levels so per-frame
+    * rebuilds do not pay the extra planner cost.
+    *
+    * Static bottom levels pair triangles. A fast build does not spend the time
+    * on it, and with updates two triangles need not keep a common edge. */
    const uint32_t all_types[] = {
       VK_GEOMETRY_TYPE_TRIANGLES_KHR,
       VK_GEOMETRY_TYPE_AABBS_KHR,
       VK_GEOMETRY_TYPE_INSTANCES_KHR,
    };
-   for (unsigned t = 0; t < ARRAY_SIZE(all_types); t++) {
-      for (unsigned f = 0; f < ARRAY_SIZE(upd_flags); f++) {
-         assert(!hk_m5_plan_by_area(all_types[t], upd_flags[f]));
-         assert(hk_m5_plan_use_binary_collapse(all_types[t], upd_flags[f]));
-         struct hk_agx3_as_layout small_layout, large_layout;
-         assert(hk_agx3_as_layout_init(384, &small_layout));
-         assert(hk_agx3_as_layout_init(65536, &large_layout));
-         assert(!hk_m5_plan_use_pairs(all_types[t], small_layout.node_bound,
-                                      HK_AGX3_PLAN_FUSED_MAX_NODES, upd_flags[f]));
-         assert(!hk_m5_plan_use_pairs(all_types[t], large_layout.node_bound,
-                                      HK_AGX3_PLAN_FUSED_MAX_NODES, upd_flags[f]));
-         const struct hk_m5_plan_schedule s_large =
-            hk_m5_schedule_plan(false, hk_m5_plan_by_area(all_types[t], upd_flags[f]));
-         assert(s_large.count == 5 && s_large.phase[2] == HK_M5_PLAN_CLASSIFY &&
-                s_large.phase[3] == HK_M5_PLAN_EMIT &&
-                s_large.phase[4] == HK_M5_PLAN_FINISH);
-      }
-   }
-
-   /* Large static BLASes (node_bound > 768) keep pairs = true for triangles
-    * (false for AABBs/instances) and use 6-phase bottom-up SAH collapse. */
-   {
-      struct hk_agx3_as_layout layout;
-      assert(hk_agx3_as_layout_init(385, &layout));
-      assert(layout.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
-      assert(hk_m5_plan_use_pairs(VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-                                  layout.node_bound,
-                                  HK_AGX3_PLAN_FUSED_MAX_NODES, fast_trace));
-      assert(!hk_m5_plan_use_pairs(VK_GEOMETRY_TYPE_AABBS_KHR,
-                                   layout.node_bound,
-                                   HK_AGX3_PLAN_FUSED_MAX_NODES, fast_trace));
-      assert(!hk_m5_plan_use_pairs(VK_GEOMETRY_TYPE_INSTANCES_KHR,
-                                   layout.node_bound,
-                                   HK_AGX3_PLAN_FUSED_MAX_NODES, fast_trace));
-      assert(!hk_m5_plan_is_fused(layout.node_bound,
-                                  HK_AGX3_PLAN_FUSED_MAX_NODES, true));
-      const struct hk_m5_plan_schedule s_blas = hk_m5_schedule_plan(
-         false, hk_m5_plan_by_area(VK_GEOMETRY_TYPE_TRIANGLES_KHR, fast_trace));
-      assert(s_blas.count == 6 && s_blas.phase[2] == HK_M5_PLAN_COLLAPSE);
-   }
-
-   /* Non-updatable TLAS builds of any size use bottom-up SAH collapse unless
-    * PREFER_FAST_BUILD is set: fused (1 phase) for <= 384 instances and 6 fixed
-    * direct phases for >= 385 instances. PREFER_FAST_BUILD TLASes stay on the
-    * fast binary-collapse planner (5 phases multi-phase, 1 phase fused). */
-   const uint32_t tlas_leaves[] = {
-      1, 64, 384, 385, 2000, 4096, 4097, 10000, 20000, 36000, 65536, 1048576
+   const struct {
+      VkBuildAccelerationStructureFlagsKHR flags;
+      bool by_area, pairs;
+   } policies[] = {
+      {0, true, true},
+      {fast_trace, true, true},
+      {compact, true, true},
+      {fast_trace | compact, true, true},
+      {upd, true, false},
+      {upd | fast_trace, true, false},
+      {upd | compact, true, false},
+      {fast_build, false, false},
+      {fast_build | compact, false, false},
+      {upd | fast_build, false, false},
    };
-   const VkBuildAccelerationStructureFlagsKHR tlas_flags[] = {
-      0, fast_trace, compact, fast_trace | compact
-   };
-   assert(!hk_m5_plan_by_area(VK_GEOMETRY_TYPE_INSTANCES_KHR, fast_build));
-   assert(hk_m5_plan_use_binary_collapse(VK_GEOMETRY_TYPE_INSTANCES_KHR, fast_build));
-   assert(!hk_m5_plan_by_area(VK_GEOMETRY_TYPE_INSTANCES_KHR, fast_build | compact));
-   for (unsigned f = 0; f < ARRAY_SIZE(tlas_flags); ++f) {
-      assert(hk_m5_plan_by_area(VK_GEOMETRY_TYPE_INSTANCES_KHR, tlas_flags[f]));
-      assert(!hk_m5_plan_use_binary_collapse(VK_GEOMETRY_TYPE_INSTANCES_KHR,
-                                             tlas_flags[f]));
-      for (unsigned i = 0; i < ARRAY_SIZE(tlas_leaves); ++i) {
-         const uint32_t n = tlas_leaves[i];
-         struct hk_agx3_as_layout layout;
-         assert(hk_agx3_as_layout_init(n, &layout));
-         const bool pairs = hk_m5_plan_use_pairs(
-            VK_GEOMETRY_TYPE_INSTANCES_KHR, layout.node_bound,
-            HK_AGX3_PLAN_FUSED_MAX_NODES, tlas_flags[f]);
-         const bool fused = hk_m5_plan_is_fused(
-            layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, pairs);
-         assert(!pairs && fused == (n <= 384));
-         const struct hk_m5_plan_schedule s = hk_m5_schedule_plan(
-            fused, hk_m5_plan_by_area(VK_GEOMETRY_TYPE_INSTANCES_KHR,
-                                      tlas_flags[f]));
-         if (fused) {
-            assert(s.count == 1 && s.phase[0] == HK_M5_PLAN_INIT);
-         } else {
-            assert(s.count == 6 &&
-                   s.phase[0] == HK_M5_PLAN_INIT &&
-                   s.phase[1] == HK_M5_PLAN_LINK &&
-                   s.phase[2] == HK_M5_PLAN_COLLAPSE &&
-                   s.phase[3] == HK_M5_PLAN_CLASSIFY &&
-                   s.phase[4] == HK_M5_PLAN_EMIT &&
-                   s.phase[5] == HK_M5_PLAN_FINISH);
-         }
-      }
-   }
-
-   /* Verify the shared GLSL/C macro matches hk_m5_plan_by_area(). */
    for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
+      const bool triangles = all_types[t] == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+      for (unsigned f = 0; f < ARRAY_SIZE(policies); ++f) {
+         assert(HK_AGX3_PLAN_BY_AREA(policies[f].flags) == policies[f].by_area);
+         assert(hk_m5_plan_use_pairs(all_types[t], policies[f].flags) ==
+                (triangles && policies[f].pairs));
+      }
+   }
+
+   /* AGX3B keeps its separate TLAS area-plan policy. */
+   for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
+      const bool tlas = all_types[t] == VK_GEOMETRY_TYPE_INSTANCES_KHR;
       const VkBuildAccelerationStructureFlagsKHR all_flags[] = {
          0, fast_trace, fast_build, compact, upd, upd | fast_build, upd | fast_trace
       };
       for (unsigned f = 0; f < ARRAY_SIZE(all_flags); ++f) {
-         assert(HK_AGX3_PLAN_BY_AREA(all_flags[f], all_types[t]) ==
-                hk_m5_plan_by_area(all_types[t], all_flags[f]));
+         assert(HK_AGX3B_PLAN_BY_AREA(all_flags[f], all_types[t]) ==
+                (tlas || !(all_flags[f] & fast_build)));
       }
    }
 }
@@ -1185,40 +1093,18 @@ m5_lower_root_agx(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
-static void
-check_m5_plan_spirv_and_compile(void)
+struct compiled {
+   unsigned threads;
+   unsigned scratch_size;
+   unsigned spill_ops;
+   uint32_t hash;
+};
+
+/* Compile a build shader offline. */
+static struct compiled
+compile_spirv(enum agx_chip chip, const char *name, const uint32_t *code,
+                 size_t size_B, struct nir_spirv_specialization *spec)
 {
-   const struct {
-      const char *name;
-      bool fused;
-      bool pairs;
-      bool area_or_collapse;
-      unsigned expected_local_x;
-      unsigned min_threads;
-   } variants[] = {
-      {"plan",            false, false, false, 64u,                         1024u},
-      {"plan_pairs",      false, true,  false, 64u,                         1024u},
-      {"plan_collapse",   false, false, true,  64u,                          512u},
-      {"plan_fused",      true,  false, false, HK_AGX3_PLAN_FUSED_GROUP_SIZE, 1024u},
-      {"plan_fused_area", true,  false, true,  HK_AGX3_PLAN_FUSED_GROUP_SIZE,  512u},
-   };
-
-   const uint32_t *codes[ARRAY_SIZE(variants)];
-   size_t sizes[ARRAY_SIZE(variants)];
-   for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i) {
-      codes[i] = hk_m5_agx3_plan_spirv(variants[i].fused, variants[i].pairs,
-                                       variants[i].area_or_collapse, &sizes[i]);
-      assert(codes[i] && sizes[i] > 0);
-      assert(spirv_local_size_x(codes[i], sizes[i]) ==
-             variants[i].expected_local_x);
-      for (unsigned j = 0; j < i; ++j)
-         assert(codes[i] != codes[j]);
-   }
-
-   const enum agx_chip chips[] = { AGX_CHIP_G17S, AGX_CHIP_G18G };
-   const char *chip_names[] = { "G17S (AGX3C)", "G18G (AGX3D)" };
-   glsl_type_singleton_init_or_ref();
-
    const struct spirv_capabilities caps = {
       .Shader = true,
       .Int8 = true,
@@ -1237,86 +1123,208 @@ check_m5_plan_spirv_and_compile(void)
       .GroupNonUniformShuffle = true,
       .GroupNonUniformShuffleRelative = true,
       .GroupNonUniformClustered = true,
+      .WorkgroupMemoryExplicitLayoutKHR = true,
    };
 
+   struct hk_instance instance = {0};
+   struct hk_physical_device pdev = {0};
+   pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev.vk.instance = &instance.vk;
+   pdev.dev.chip = chip;
+   const struct vk_pipeline_robustness_state rs = {
+      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+   };
+   struct spirv_to_nir_options spv_opts =
+      hk_get_spirv_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
+   spv_opts.environment = NIR_SPIRV_VULKAN;
+   spv_opts.capabilities = &caps;
+   spv_opts.push_const_addr_format = nir_address_format_32bit_offset;
+   spv_opts.skip_os_break_in_debug_build = true;
+   const nir_shader_compiler_options *nir_opts =
+      hk_get_nir_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
+
+   nir_shader *nir = spirv_to_nir(code, size_B / 4, spec,
+                                  MESA_SHADER_COMPUTE, "main",
+                                  &spv_opts, nir_opts);
+   assert(nir != NULL);
+   nir->info.internal = true;
+   nir_lower_variable_initializers(nir, nir_var_function_temp);
+   nir_lower_returns(nir);
+   nir_inline_functions(nir);
+   nir_opt_copy_prop(nir);
+   nir_opt_constant_folding(nir);
+   nir_opt_deref(nir);
+   nir_remove_non_entrypoints(nir);
+   nir_lower_variable_initializers(nir, ~nir_var_function_temp);
+   hk_preprocess_nir_internal(&pdev.vk, nir);
+   nir_lower_explicit_io(nir, nir_var_mem_push_const,
+                         nir_address_format_32bit_offset);
+   nir_lower_explicit_io(nir, nir_var_mem_global,
+                         nir_address_format_64bit_global);
+   nir_lower_vars_to_explicit_types(nir, nir_var_mem_shared,
+                                    m5_shared_var_info);
+   nir_lower_explicit_io(nir, nir_var_mem_shared,
+                         nir_address_format_32bit_offset);
+   hk_nir_lower_descriptors(nir, &rs, 0, NULL, false, false, 0, false,
+                            false, false, false, false, false, false);
+   nir_shader_intrinsics_pass(nir, m5_lower_root_agx,
+                              nir_metadata_control_flow, NULL);
+   nir->info.io_lowered = true;
+   if (agx_chip_native_agx3(chip))
+      agx_preprocess_nir_native(nir, chip);
+   else if (agx_chip_g17_m5(chip) || agx_chip_is_agx3d(chip))
+      agx_preprocess_nir_m5_chip(nir, chip);
+   else
+      agx_preprocess_nir_for_encoding(nir, agx_chip_isa_encoding(chip));
+
+   struct agx_shader_key key = {
+      .reserved_preamble = 4,
+      .has_scratch = true,
+      .max_scratch_B = 1u << 16,
+      .promote_constants = true,
+      .promote_textures = true,
+      .agx3_native_cprog = agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip),
+      .no_preamble = chip == AGX_CHIP_G18G,
+   };
+   agx_device_key_set_target(&key.dev, chip);
+   key.dev.soft_fault = chip != AGX_CHIP_G16G;
+   key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+
+   struct agx_shader_part part = {0};
+   const bool ok = agx_compile_shader_nir(nir, &key, &part);
+   assert(ok && part.binary != NULL && part.info.binary_size > 0);
+   const struct agx_occupancy occ =
+      agx_occupancy_for_register_count(part.info.nr_gprs);
+   printf("  %s %-20s: gprs=%3u threads=%4u scratch=%uB spills=%u shared=%uB bin=%uB\n",
+          chip == AGX_CHIP_G17S   ? "G17S (AGX3C)"
+          : chip == AGX_CHIP_G18G ? "G18G (AGX3D)"
+          : chip == AGX_CHIP_G17P ? "G17P (AGX3B)"
+          : chip == AGX_CHIP_G16G ? "G16G (AGX3B)"
+                                  : "G13G (AGX2)",
+          name,
+          part.info.nr_gprs, occ.max_threads, part.info.scratch_size,
+          part.info.ra_spill_ops, nir->info.shared_size,
+          part.info.binary_size);
+   const struct compiled compiled = {
+      .threads = occ.max_threads,
+      .scratch_size = part.info.scratch_size,
+      .spill_ops = part.info.ra_spill_ops,
+      .hash = _mesa_hash_data(part.binary, part.info.binary_size),
+   };
+   free(part.binary);
+   ralloc_free(nir);
+   return compiled;
+}
+
+static void
+check_m5_plan_spirv_and_compile(void)
+{
+   const struct {
+      const char *name;
+      bool fused;
+      bool pairs;
+      bool area_or_collapse;
+      unsigned expected_local_x;
+      unsigned min_threads;
+   } variants[] = {
+      {"plan",             false, false, false, 64u,                         1024u},
+      {"plan_pairs",       false, true,  false, 64u,                         1024u},
+      {"plan_collapse",    false, false, true,  64u,                          512u},
+      {"plan_fused",       true,  false, false, HK_AGX3_PLAN_FUSED_GROUP_SIZE, 1024u},
+      {"plan_fused_area",  true,  false, true,  HK_AGX3_PLAN_FUSED_GROUP_SIZE,  512u},
+      {"plan_fused_pairs", true,  true,  true,  HK_AGX3_PLAN_FUSED_GROUP_SIZE,  512u},
+   };
+
+   const uint32_t *codes[ARRAY_SIZE(variants)];
+   size_t sizes[ARRAY_SIZE(variants)];
+   for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i) {
+      codes[i] = hk_m5_agx3_plan_spirv(variants[i].fused, variants[i].pairs,
+                                       variants[i].area_or_collapse, &sizes[i]);
+      assert(codes[i] && sizes[i] > 0);
+      assert(spirv_local_size_x(codes[i], sizes[i]) ==
+             variants[i].expected_local_x);
+      for (unsigned j = 0; j < i; ++j)
+         assert(codes[i] != codes[j]);
+   }
+
+   const enum agx_chip chips[] = { AGX_CHIP_G17S, AGX_CHIP_G18G };
+   glsl_type_singleton_init_or_ref();
+
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      struct hk_instance instance = {0};
-      struct hk_physical_device pdev = {0};
-      pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
-      pdev.vk.instance = &instance.vk;
-      pdev.dev.chip = chips[c];
-      const struct vk_pipeline_robustness_state rs = {
-         .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-         .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-         .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-         .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
-      };
-      struct spirv_to_nir_options spv_opts =
-         hk_get_spirv_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
-      spv_opts.environment = NIR_SPIRV_VULKAN;
-      spv_opts.capabilities = &caps;
-      spv_opts.push_const_addr_format = nir_address_format_32bit_offset;
-      spv_opts.skip_os_break_in_debug_build = true;
-      const nir_shader_compiler_options *nir_opts =
-         hk_get_nir_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
-
       for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i) {
-         nir_shader *nir = spirv_to_nir(codes[i], sizes[i] / 4, NULL,
-                                        MESA_SHADER_COMPUTE, "main",
-                                        &spv_opts, nir_opts);
-         assert(nir != NULL);
-         nir->info.internal = true;
-         nir_lower_variable_initializers(nir, nir_var_function_temp);
-         nir_lower_returns(nir);
-         nir_inline_functions(nir);
-         nir_opt_copy_prop(nir);
-         nir_opt_constant_folding(nir);
-         nir_opt_deref(nir);
-         nir_remove_non_entrypoints(nir);
-         nir_lower_variable_initializers(nir, ~nir_var_function_temp);
-         hk_preprocess_nir_internal(&pdev.vk, nir);
-         nir_lower_explicit_io(nir, nir_var_mem_push_const,
-                               nir_address_format_32bit_offset);
-         nir_lower_explicit_io(nir, nir_var_mem_global,
-                               nir_address_format_64bit_global);
-         nir_lower_vars_to_explicit_types(nir, nir_var_mem_shared,
-                                          m5_shared_var_info);
-         nir_lower_explicit_io(nir, nir_var_mem_shared,
-                               nir_address_format_32bit_offset);
-         hk_nir_lower_descriptors(nir, &rs, 0, NULL, false, false, 0, false,
-                                  false, false, false, false, false, false);
-         nir_shader_intrinsics_pass(nir, m5_lower_root_agx,
-                                    nir_metadata_control_flow, NULL);
-         nir->info.io_lowered = true;
-         agx_preprocess_nir_m5_chip(nir, chips[c]);
+         const struct compiled compiled = compile_spirv(
+            chips[c], variants[i].name, codes[i], sizes[i], NULL);
+         assert(compiled.scratch_size == 0 && compiled.spill_ops == 0);
+         assert(compiled.threads >= variants[i].min_threads);
+      }
+   }
+   glsl_type_singleton_decref();
+}
 
-         struct agx_shader_key key = {
-            .reserved_preamble = 4,
-            .has_scratch = true,
-            .max_scratch_B = 1u << 16,
-            .promote_constants = true,
-            .promote_textures = true,
-            .agx3_native_cprog = chips[c] != AGX_CHIP_G18G,
-            .no_preamble = chips[c] == AGX_CHIP_G18G,
-         };
-         agx_device_key_set_target(&key.dev, chips[c]);
-         key.dev.soft_fault = true;
+/* The merge credit keeps the occupancy of the H-PLOC shaders, and adds no
+ * spills, on the chips of every builder. */
+static void
+check_merge_credit_compile(void)
+{
+   const struct {
+      const char *name;
+      const uint32_t *code;
+      size_t size_B;
+      uint32_t flags;
+   } shaders[] = {
+      {"hploc", hploc_spv, sizeof(hploc_spv), 0},
+      {"hploc_shuffle", hploc_shuffle_spv, sizeof(hploc_shuffle_spv), 0},
+      {"hploc_shuffle_tlas", hploc_shuffle_spv, sizeof(hploc_shuffle_spv),
+       VK_PACKED_64BIT_BUILD_FLAGS},
+      {"hploc_short_tlas", hploc_short_spv, sizeof(hploc_short_spv),
+       VK_PACKED_64BIT_BUILD_FLAGS},
+   };
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17S, AGX_CHIP_G18G, AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G13G,
+   };
 
-         struct agx_shader_part part = {0};
-         const bool ok = agx_compile_shader_nir(nir, &key, &part);
-         assert(ok && part.binary != NULL && part.info.binary_size > 0);
-         const struct agx_occupancy occ =
-            agx_occupancy_for_register_count(part.info.nr_gprs);
-         printf("  %s %-15s: gprs=%3u threads=%4u scratch=%uB spills=%u shared=%uB bin=%uB\n",
-                chip_names[c], variants[i].name, part.info.nr_gprs,
-                occ.max_threads, part.info.scratch_size,
-                part.info.ra_spill_ops, nir->info.shared_size,
-                part.info.binary_size);
-         assert(part.info.scratch_size == 0);
-         assert(part.info.ra_spill_ops == 0);
-         assert(occ.max_threads >= variants[i].min_threads);
-         free(part.binary);
-         ralloc_free(nir);
+   glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const bool m5 = chips[c] == AGX_CHIP_G17S || chips[c] == AGX_CHIP_G18G;
+      for (unsigned i = 0; i < ARRAY_SIZE(shaders); ++i) {
+         struct compiled compiled[2];
+         for (unsigned on = 0; on < 2; ++on) {
+            /* As in dev->accel_struct_args. */
+            const uint32_t constants[][2] = {
+               {SUBGROUP_SIZE_ID, 32},
+               {BVH_BOUNDS_OFFSET_ID, 0x50},
+               {BUILD_FLAGS_ID,
+                shaders[i].flags | (on ? VK_BUILD_FLAG_HPLOC_MERGE_CREDIT : 0)},
+               {ROOT_FLAGS_OFFSET_ID, 0},
+               {MORTON_SORT_WORKGROUP_SIZE_ID, 512},
+               {MORTON_SORT_KVS_PER_THREAD_ID, m5 ? 4 : 2},
+               {MORTON_PHASE_DISPATCH_ID, true},
+            };
+            struct nir_spirv_specialization *spec =
+               vtn_alloc_specialization(ARRAY_SIZE(constants));
+            assert(spec);
+            for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k) {
+               const bool added = vtn_add_specialization_entry(
+                  spec, k, constants[k][0], sizeof(uint32_t),
+                  &constants[k][1], false);
+               assert(added);
+            }
+            char name[32];
+            snprintf(name, sizeof(name), "%s%s", shaders[i].name,
+                     on ? "+credit" : "");
+            compiled[on] = compile_spirv(chips[c], name, shaders[i].code,
+                                         shaders[i].size_B, spec);
+            vtn_free_specialization(spec);
+         }
+         /* The flag has to reach the shader. */
+         assert(compiled[1].hash != compiled[0].hash);
+         assert(compiled[1].threads >= compiled[0].threads);
+         assert(compiled[1].scratch_size <= compiled[0].scratch_size);
+         assert(compiled[1].spill_ops <= compiled[0].spill_ops);
+         assert(!m5 || (compiled[1].scratch_size == 0 && compiled[1].spill_ops == 0));
       }
    }
    glsl_type_singleton_decref();
@@ -1464,6 +1472,7 @@ main(void)
    check_m5_plan_opacity_hint();
    check_m5_plan_schedule();
    check_m5_plan_spirv_and_compile();
+   check_merge_credit_compile();
    unsigned m5 = 0, gen1 = 0;
    for (enum agx_chip chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip) {
       const enum hk_agx3_as_format format = hk_agx3_as_format_for_chip(chip);

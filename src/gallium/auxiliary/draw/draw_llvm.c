@@ -3898,6 +3898,9 @@ draw_tes_llvm_make_variant_key(struct draw_llvm *llvm, char *store)
       key->primid_needed = true;
    }
 
+   /* The size of a vertex is built into the variant. */
+   key->num_outputs = draw_total_tes_outputs(llvm->draw);
+
    key->clamp_vertex_color = llvm->draw->rasterizer->clamp_vertex_color &&
       llvm->draw->gs.geometry_shader == NULL;
 
@@ -3947,6 +3950,7 @@ draw_tes_llvm_dump_variant_key(struct draw_tes_llvm_variant_key *key)
 
    if (key->primid_needed)
       debug_printf("prim id output %d\n", key->primid_output);
+   debug_printf("num_outputs = %u\n", key->num_outputs);
    debug_printf("clamp_vertex_color = %u\n", key->clamp_vertex_color);
    for (unsigned i = 0 ; i < key->nr_sampler_views; i++) {
       debug_printf("sampler[%i].src_format = %s\n", i,

@@ -395,22 +395,6 @@ agx_pack_float_mod(agx_index src)
    return (src.abs ? (1 << 0) : 0) | (src.neg ? (1 << 1) : 0);
 }
 
-static bool
-agx_all_16(agx_instr *I)
-{
-   agx_foreach_dest(I, d) {
-      if (!agx_is_null(I->dest[d]) && I->dest[d].size != AGX_SIZE_16)
-         return false;
-   }
-
-   agx_foreach_src(I, s) {
-      if (!agx_is_null(I->src[s]) && I->src[s].size != AGX_SIZE_16)
-         return false;
-   }
-
-   return true;
-}
-
 /* Generic pack for ALU instructions, which are quite regular */
 
 static void

@@ -2620,10 +2620,6 @@ system_value("clip_z_coeff", 1)
 # This affects flatshading, which is defined weirdly for fans with first.
 system_value("is_first_fan_agx", 1, bit_sizes=[1])
 
-# True if drawing point primitives on HAL300 explicit-vertex PerVertexKHR
-# paths, where FLAT_VERTEX_1 places the vertex value in coefficient A.
-system_value("is_point_agx", 1, bit_sizes=[1])
-
 # Root descriptor address
 system_value("root_agx", 1, bit_sizes=[64])
 # A direct refit versions its reads on the execution-time sparse page count.
@@ -2673,12 +2669,10 @@ intrinsic("load_from_texture_handle_agx", [1], 1, [],
 # Load the coefficient register corresponding to a given fragment shader input.
 # Coefficient registers are vec3s that are dotted with <x, y, 1> to interpolate
 # the input, where x and y are relative to the 32x32 supertile.
-# FLAGS: 0 = normal (uses interp_mode / draw provoking vertex),
-#        1..3 = explicit per-vertex flat vertex (flags - 1) in {0, 1, 2}.
 intrinsic("load_coefficients_agx", [1],
           bit_sizes = [32],
           dest_comp = 3,
-          indices=[COMPONENT, IO_SEMANTICS, INTERP_MODE, FLAGS],
+          indices=[COMPONENT, IO_SEMANTICS, INTERP_MODE],
           flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # src[] = { value, index }

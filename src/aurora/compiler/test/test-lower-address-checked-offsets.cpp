@@ -1793,9 +1793,7 @@ TEST(CheckedRecordAddress, G18GNoPreambleSharesFieldBounds)
                              .format = PIPE_FORMAT_R32_UINT);
 
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_preamble = true;
    key.checked_offsets = true;
    key.reserved_preamble = 16;

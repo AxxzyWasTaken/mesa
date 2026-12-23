@@ -317,9 +317,7 @@ TEST(AGX3CubeScratch, G18GMsArrayUsesLowScratchUnderHighPressure)
 {
    void *mem = ralloc_context(NULL);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    agx_shader_info out = {};
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;

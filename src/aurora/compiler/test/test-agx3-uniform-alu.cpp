@@ -910,11 +910,9 @@ TEST(AGX3FetchBanks, OnlyStandaloneM5ArrayZeroIsLiteral)
       SCOPED_TRACE(op);
       void *mem = ralloc_context(nullptr);
       agx_shader_key key = {};
-      key.dev.encoding = op == AGX3B ? AGX_ISA_ENCODING_AGX3B
-                                     : AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = op == G18G ? AGX_CHIP_G18G :
-                     op == AGX3B ? AGX_CHIP_G17P : AGX_CHIP_G17C;
-      key.dev.emit_agx3d = op == G18G;
+      agx_device_key_set_target(&key.dev,
+                                op == G18G ? AGX_CHIP_G18G :
+                                op == AGX3B ? AGX_CHIP_G17P : AGX_CHIP_G17C);
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
       b->shader->stage = op == SHARED_CS ? MESA_SHADER_COMPUTE
@@ -1422,7 +1420,8 @@ TEST(AGX3UniformALU, M5TextureUniformMixedOperands)
             void *mem = ralloc_context(NULL);
             agx_shader_key key = {};
             key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-            key.dev.emit_agx3d = g18g;
+            if (g18g)
+               agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
             agx_builder *b = agx_test_builder(mem);
             b->shader->key = &key;
             b->shader->stage = MESA_SHADER_FRAGMENT;
@@ -2846,7 +2845,8 @@ TEST(AGX3UniformALU, M5IntegerSelectPromotesConstantAndCanonicalizesUniformCmp)
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
       key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.emit_agx3d = g18 != 0;
+      if (g18)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.promote_constants = true;
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
@@ -2966,9 +2966,8 @@ TEST(AGX3UniformALU, M5HalfFcmpselPreservesSmallIntegerImmediate)
       for (unsigned g18 = 0; g18 < 2; ++g18) {
          void *mem = ralloc_context(NULL);
          agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = g18 ? AGX_CHIP_G18G : AGX_CHIP_G17S;
-         key.dev.emit_agx3d = g18 != 0;
+         agx_device_key_set_target(&key.dev,
+                                   g18 ? AGX_CHIP_G18G : AGX_CHIP_G17S);
          agx_builder *b = agx_test_builder(mem);
          b->shader->key = &key;
          b->shader->stage = MESA_SHADER_COMPUTE;
@@ -3389,9 +3388,7 @@ TEST(AGX3UniformALU, M5PromoteIselLeftConstantAndFcmpselAndFmaPair)
    for (unsigned g18 = 0; g18 < 2; ++g18) {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = g18 ? AGX_CHIP_G18G : AGX_CHIP_G17S;
-      key.dev.emit_agx3d = g18 != 0;
+      agx_device_key_set_target(&key.dev, g18 ? AGX_CHIP_G18G : AGX_CHIP_G17S);
       key.promote_constants = true;
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
@@ -3526,9 +3523,8 @@ TEST(AGX3UniformALU, M5PromotedSelectsKeepTheirMeaning)
       {
          mem = ralloc_context(NULL);
          key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = g18g ? AGX_CHIP_G18G : AGX_CHIP_G17S;
-         key.dev.emit_agx3d = g18g;
+         agx_device_key_set_target(&key.dev,
+                                   g18g ? AGX_CHIP_G18G : AGX_CHIP_G17S);
          key.promote_constants = true;
          b = agx_test_builder(mem);
          b->shader->key = &key;
@@ -4118,9 +4114,7 @@ TEST(AGX3UniformALU, G18gSelectAndBranchUniformCopyElimination)
    {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_FRAGMENT;
@@ -4174,9 +4168,7 @@ TEST(AGX3UniformALU, G18gSelectAndBranchUniformCopyElimination)
         {MESA_SHADER_COMPUTE, MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
       b->shader->stage = stage;
@@ -4209,9 +4201,7 @@ TEST(AGX3UniformALU, G18gSelectAndBranchUniformCopyElimination)
    {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
@@ -4244,15 +4234,13 @@ TEST(AGX3UniformALU, Agx3CollectKeepsAligned32BitUniforms)
    }
 
    struct Target {
-      enum agx_isa_encoding enc;
       enum agx_chip chip;
-      bool emit_agx3d;
       const char *name;
    };
    const Target targets[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, "AGX3B/G17P"},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, "AGX3C/G17S"},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, "AGX3C/G18G"},
+      {AGX_CHIP_G17P, "AGX3B/G17P"},
+      {AGX_CHIP_G17S, "AGX3C/G17S"},
+      {AGX_CHIP_G18G, "AGX3C/G18G"},
    };
 
    /* 1. Aligned 32-bit uniform sources across both low and upper uniform banks
@@ -4262,9 +4250,7 @@ TEST(AGX3UniformALU, Agx3CollectKeepsAligned32BitUniforms)
    for (const Target &t : targets) {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = t.enc;
-      key.dev.chip = t.chip;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, t.chip);
 
       agx_shader_info info = {};
       nir_shader nir = {};
@@ -4333,9 +4319,7 @@ TEST(AGX3UniformALU, Agx3CollectKeepsAligned32BitUniforms)
    for (const Target &t : targets) {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
-      key.dev.encoding = t.enc;
-      key.dev.chip = t.chip;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, t.chip);
 
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;

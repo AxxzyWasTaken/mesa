@@ -2118,7 +2118,7 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
    /* G18G stages an array fetch's layer: SMP's direct f31/f37 = 3 layer
     * names a uniform half, and
     * for a per-lane layer Apple's G18G compiler stages it with PACK_SMPIR in
-    * every read and sample (agx3_tex_stage_array_layer_g18g), a shape the
+    * every read and sample (agx3_tex_stage_array_layer_g18g_at), a shape the
     * G18G transcoder carries while it refuses the direct f77 = 1 form. So a
     * G18G array fetch takes G18G's staged block: X at 4, Y at 0, the layer
     * at 2 -- the layer word two halves above Y, as in every G18G witness,
@@ -2204,7 +2204,7 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
     * halves above SMP's Y (m6-fetch-array-two). A runtime level shares that
     * word with the layer in the integer PACK_SMPIR form (native541). */
    /* A per-lane level shares the array block's layer word, packed with the
-    * layer in one PACK_SMPIR (agx3_tex_stage_array_typed_lod_g18g, the
+    * layer in one PACK_SMPIR (agx3_tex_stage_array_typed_lod_g18g_at, the
     * integer form Apple's G18G read(coord, layer, lod) emits). */
    /* Native541 retains the Y/layer record at halves0/2 for array reads in
     * read/write programs, including indexed images. G18 writes and vertex
@@ -2515,7 +2515,6 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
       .coord_kill = stage_coordinates || I->src[0].kill,
       .final = final,
       .array = I->dim == AGX_DIM_2D_ARRAY || ms_array,
-      .staged_array = g18g_array,
       .multisample = ms_2d || ms_array,
       .staged_sample = (ms_2d || ms_array) && stage_coordinates,
       .g18g_ms = g18g_ms,
@@ -4270,7 +4269,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       enc == AGX_ISA_ENCODING_AGX3C && agx3_g17g_staged_block(I, g18g);
    const uint16_t base = g17g_block ? 8u * (stage_slot - 1) : 0;
    /* G18G stages an array sample in its own block layout: X at 4, Y at 0
-    * (SMP f56 = 0) and the layer word at 2 (agx3_tex_stage_array_layer_g18g).
+    * (SMP f56 = 0) and the layer word at 2
+    * (agx3_tex_stage_array_layer_g18g_at).
     * The G18G transcoder moves SMP's f19 to 4 but no staging write, so the
     * G17G layout (X 0, Y 2, layer 6) would sample the wrong halves. Apple's
     * G18G witnesses cover the implicit, per-lane level and per-lane bias
@@ -9220,14 +9220,14 @@ agx3_retire_result_wait(struct util_dynarray *emission,
    return agx3_retire_wait_on(emission, enc, I->dest[0], mask);
 }
 
-/* The compact register+minifloat ALU forms (agx3_alu_fadd_minifloat(),
- * agx3_alu_fadd_minifloat_mod() at ep1, agx3_alu_fmul_minifloat_narrow())
- * take only the wait masks {0x00, 0x01, 0x02, 0x03, 0x04, 0x08, 0x10, 0x20};
- * the long forms take all 64. A wait on two unrelated producers outside that
- * set is retired first through an identity on the instruction's destination
- * (a partial wait on r0 could race an unrelated producer of r0, one on the
- * destination could miss its WAW dependency). Encodable masks still take one
- * instruction. */
+/* G18G's compact register+minifloat adds (agx3_alu_fadd_minifloat_g18g(),
+ * agx3_alu_fadd_minifloat_mod_g18g() at ep1) take only the wait masks
+ * {0x00, 0x01, 0x02, 0x03, 0x04, 0x08, 0x10, 0x20}; the long forms take all
+ * 64, and AGX3B's encoders select them when needed. A wait on two unrelated
+ * producers outside that set is retired first through an identity on the
+ * instruction's destination (a partial wait on r0 could race an unrelated
+ * producer of r0, one on the destination could miss its WAW dependency).
+ * Encodable masks still take one instruction. */
 static bool
 agx3_fuse_compact_minifloat_wait(struct util_dynarray *emission,
                                  enum agx_isa_encoding enc, const agx_instr *I,
@@ -11226,8 +11226,10 @@ agx3_g17p_sample_store_protocol(agx_context *ctx, bool colour)
          depth = 2;
          continue;
       }
+      /* A tail may only release the class: its loop is ahead of the tail
+       * (agx_reconverged_mrt_tail). */
       if (colour && I->op == AGX_OPCODE_SIGNAL_PIX && I->writeout == 1 &&
-          depth == 2) {
+          (depth == 2 || (tail && depth == 0 && !waited))) {
          depth = 3;
          continue;
       }
@@ -12072,8 +12074,12 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
    bool depth_written = false, tile_ops = false, tile_loads = false;
    bool partial_stores = false;
    agx_foreach_block(ctx, block) {
-      if (tail && block != tail)
+      if (tail && block != tail) {
+         /* The tail releases class 1 for the depth loop ahead of it. */
+         agx_foreach_instr_in_block(block, I)
+            depth_written |= I->op == AGX_OPCODE_ZS_EMIT_AGX3;
          continue;
+      }
       agx_foreach_instr_in_block(block, I) {
          /* A depth export may finish its own class-1 transaction first. */
          if (I->op == AGX_OPCODE_ZS_EMIT_AGX3 && !tile_ops)
@@ -19179,16 +19185,19 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   bool next_reuse_grad = false;
                   const bool allow_interleaved =
                      ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open;
+                  const bool array = I->dim == AGX_DIM_2D_ARRAY;
                   if (I->lod_mode == AGX_LOD_MODE_LOD_GRAD &&
                       (m5_banked_2d_grad ||
-                       (I->dim == AGX_DIM_2D && bank_base == 0)) &&
+                       ((I->dim == AGX_DIM_2D || array) && bank_base == 0)) &&
                       sample_span == 16) {
                      next_sample = agx3_m5_next_grad_sample(
                         block, I, allow_interleaved, &next_reuse_grad);
                      /* Keep a relocatable bank only for an exact match,
                       * including the array layer. Otherwise stage the new
-                      * gradients in a disjoint bank while this one is live. */
-                     if (m5_banked_2d_grad && !next_reuse_grad)
+                      * gradients in a disjoint bank while this one is live.
+                      * AGX3B gradients all stage at bank 0, but an array hit
+                      * reuses the full bank there too. */
+                     if ((m5_banked_2d_grad || array) && !next_reuse_grad)
                         next_sample = NULL;
                   } else if (relocatable_2d_array && relocatable_coordinates &&
                              (enc == AGX_ISA_ENCODING_AGX3B ||
@@ -25689,10 +25698,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
             bool encoded;
             if (!multiply && !reg.abs && (I->saturate || reg.neg)) {
-               /* Saturation selects the long ep2, which carries all six wait
-                * bits; a bare negation stays on the compact ep1. */
+               /* AGX3B's ep2 carries saturation and all six wait bits; a bare
+                * negation takes the compact ep1 when that can name the wait.
+                * The G18G form has only the compact waits. */
                uint16_t encoded_wait = wait;
-               if (!I->saturate &&
+               if (enc != AGX_ISA_ENCODING_AGX3B && !I->saturate &&
                    !agx3_fuse_compact_minifloat_wait(emission, enc, I,
                                                      &encoded_wait))
                   AGX3_REFUSE(I);
@@ -25716,44 +25726,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   I->saturate, agx3_post_ra_hint(reg), encoded_wait, bytes,
                   &len);
             } else if (multiply) {
-               /* The recovered six-byte minifloat endpoint fixes bits 32:33.
-                * Treating bit 33 as an ABS modifier produced wrong values on
-                * G17P: abs(0.027...) * 2.0 saturated above 1.0 while the
-                * identical plain multiply was exact. Use two independently
-                * Apple-grounded instructions instead. FABS writes the final
-                * destination as a retained intermediate; the plain FMUL then
-                * consumes it in place. This adds no register, spill, wait, or
-                * serialization and preserves the source's real lifetime. */
-               if (reg.abs && !I->saturate && enc != AGX_ISA_ENCODING_AGX3C) {
-                  uint8_t abs_bytes[AGX3_ALU_MAX_LENGTH], abs_len = 0;
-                  uint8_t mul_bytes[AGX3_ALU_MAX_LENGTH], mul_len = 0;
-                  if (I->dest[0].size != AGX_SIZE_32 ||
-                      !agx3_alu_fadd_abs_negzero(
-                         enc, I->dest[0].value, reg.value, true,
-                         agx3_post_ra_hint(reg), wait, abs_bytes, &abs_len) ||
-                      !agx3_alu_fmul_minifloat_mod(
-                         enc, I->dest[0].value, I->dest[0].value, imm.value,
-                         I->dest[0].cache, false, AGX3_ALU_HINT_DISCARD, 0,
-                         mul_bytes, &mul_len) ||
-                      !agx3_append(emission, abs_bytes, abs_len) ||
-                      !agx3_append(emission, mul_bytes, mul_len))
-                     AGX3_REFUSE(I);
-                  continue;
-               }
-               /* Unsaturated AGX3B minifloat multiplies stay on compact ep1,
-                * so a multi-slot wait needs the identity prelude; saturated
-                * ep2/ep3 carry all six wait bits natively. */
-               uint16_t encoded_wait = wait;
-               if (enc == AGX_ISA_ENCODING_AGX3B && !I->saturate &&
-                   !agx3_fuse_compact_minifloat_wait(emission, enc, I,
-                                                     &encoded_wait))
-                  AGX3_REFUSE(I);
                encoded = agx3_alu_fmul_minifloat_narrow(
                   enc, I->dest[0].value, reg.value, imm.value,
                   I->dest[0].cache, reg.abs,
                   I->dest[0].size == AGX_SIZE_16, I->saturate,
-                  agx3_post_ra_hint(reg),
-                  encoded_wait, bytes, &len);
+                  agx3_post_ra_hint(reg), wait, bytes, &len);
             } else if (reg.abs && enc == AGX_ISA_ENCODING_AGX3C) {
                /* sat(|x| + k), which is what clamp(|x|, 0, 1) becomes once
                 * the absolute value folds into the saturate. The modifiers,
@@ -25810,9 +25787,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             } else {
                /* A real sky shader reaches this operation with one source
                 * dependency and an independent write-after-write dependency
-                * on its retained destination. */
+                * on its retained destination. AGX3B encodes both waits in the
+                * add itself. */
                uint16_t encoded_wait = wait;
-               if (!agx3_fuse_compact_minifloat_wait(emission, enc, I,
+               if (enc != AGX_ISA_ENCODING_AGX3B &&
+                   !agx3_fuse_compact_minifloat_wait(emission, enc, I,
                                                      &encoded_wait))
                   AGX3_REFUSE(I);
                encoded = (agx_is_g18g(&ctx->key->dev)

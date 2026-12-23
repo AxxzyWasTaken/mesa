@@ -505,7 +505,8 @@ struct agx_uncompiled_shader {
    struct hash_table *variants;
    /* Fast-path cache for compute variants indexed by custom_borders (0/1). */
    struct agx_compiled_shader *cached_cs[2];
-   struct agx_uncompiled_shader *passthrough_progs[MESA_PRIM_COUNT][3][2];
+   /* [output primitive][polygon mode][edge flags][primitive ID] */
+   struct agx_uncompiled_shader *passthrough_progs[MESA_PRIM_COUNT][3][2][2];
    struct agx_uncompiled_shader *passthrough_tcs[32];
 
    /* agx_fast_link_key -> agx_linked_shader */
@@ -1012,6 +1013,9 @@ struct asahi_vs_shader_key {
    bool omit_point_size;
    /* Export Layer as a flat input only when the fragment shader reads it. */
    bool layer_as_varying;
+   /* Evaluation shader only: export the index of the patch, as the fragment
+    * shader reads gl_PrimitiveID. */
+   bool write_patch_id;
 
    /* G17G has no UVS store with a register index, so its vertex shaders
     * take the UVS layout linked against the bound fragment shader's
@@ -1022,7 +1026,8 @@ struct asahi_vs_shader_key {
    uint64_t linear_varyings;
 
    /* Nonzero: export only these generic varyings (VARYING_SLOT_VAR0 and
-    * up), the ones a split MRT pass's fragment program reads. */
+    * up) and primitive ID, the ones a split MRT pass's fragment program
+    * reads. */
    uint64_t g17g_fs_inputs;
 };
 
@@ -2137,6 +2142,8 @@ struct agx_lower_bindings_options {
 
 bool agx_nir_lower_bindings(nir_shader *shader,
                        struct agx_lower_bindings_options *options);
+void agx_nir_lower_tes(nir_shader *nir, bool to_hw_vs, bool split,
+                       bool write_patch_id);
 uint32_t agx_lod_bias_samplers(nir_shader *nir);
 bool agx_nir_fold_zero_lod_bias(nir_shader *nir, uint32_t zero_lod_bias);
 bool agx_nir_lower_custom_border_g17p(nir_shader *shader, bool shadow_gather);
@@ -2448,9 +2455,6 @@ bool agx_generate_mipmap_agx3_supported(const struct agx_device *dev,
                                         unsigned last_level,
                                         unsigned first_layer,
                                         unsigned last_layer);
-
-bool agx_g17p_compressed_mip_chain_allowed(const struct agx_device *dev,
-                                           const struct pipe_resource *templ);
 
 bool agx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
                          enum pipe_format format, unsigned base_level,

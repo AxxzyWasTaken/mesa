@@ -11,6 +11,7 @@
 
 #include "util/u_atomic.h"
 #include "util/u_queue.h"
+#include "util/vma.h"
 
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/lib/agx_device.h"
@@ -497,19 +498,17 @@ struct hk_device {
    /* General 1-draw depthless render-pass-to-compute lowering cache (hk_fs2cs.c). */
    struct hk_fs2cs_cache fs2cs;
 
-   /* VK_KHR_ray_tracing_pipeline shader group handles.  A handle is one
-    * device-unique index, so a handle captured from a pipeline library keeps
-    * naming the same group in every pipeline that imports the library.  It
-    * starts at one: zero is the value an unwritten shader binding table
-    * record has, and no group may collide with it. */
-   uint32_t rt_group_handle_alloc;
-
-   /* Own group handles of each RT pipeline library content key created on
-    * this device, so a library loaded from a pipeline cache takes the handles
-    * an identical library got here rather than ones from another device.
-    * Created on first use (hk_ray_tracing_pipeline.c). */
+   /* Device-unique shader group handles. Index zero is reserved for
+    * unwritten SBT records. Track gaps so cached libraries can reclaim
+    * available indices in any order. New indices go above `high`, the
+    * highest one in use, so they stay clear of gaps that a library or a
+    * replay handle may still claim. The lock covers these and the most
+    * recent handles for each library content key.
+    */
    struct {
       simple_mtx_t lock;
+      struct util_vma_heap available;
+      uint32_t high;
       struct hash_table *table;
    } rt_library_handles;
 

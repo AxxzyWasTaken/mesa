@@ -311,8 +311,7 @@ TEST(M5CopySchedule, G18GComputeLoopRotatedSamplesIssueAheadOfUses)
 {
    copy_shader s;
    copy_shader_init(&s, MESA_SHADER_COMPUTE, true);
-   s.key.dev.chip = AGX_CHIP_G18G;
-   s.key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&s.key.dev, AGX_CHIP_G18G);
    s.b->shader->nir->info.workgroup_size[0] = 16;
    s.b->shader->nir->info.workgroup_size[1] = 16;
    s.b->shader->nir->info.workgroup_size[2] = 1;
@@ -1263,7 +1262,8 @@ TEST(M5CopySchedule, VertexStraightLineDeviceLoads)
          SCOPED_TRACE(emit_agx3d);
          copy_shader s;
          copy_shader_init(&s, MESA_SHADER_VERTEX, false);
-         s.key.dev.emit_agx3d = emit_agx3d;
+         if (emit_agx3d)
+            agx_device_key_set_target(&s.key.dev, AGX_CHIP_G18G);
          emit_load_uses(&s, n);
          agx_ilp_schedule(s.b->shader);
          agx_validate(s.b->shader, "straight-line vertex load schedule");
@@ -4495,9 +4495,7 @@ TEST(M5CopySchedule, G18GTrialCoalescesSplitAndRematsCrossBlockAlu)
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       struct agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->compute_split_remat = split_remat;
@@ -4516,9 +4514,7 @@ TEST(M5CopySchedule, G18GTrialCoalescesSplitAndRematsCrossBlockAlu)
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       struct agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->compute_split_remat = split_remat;
@@ -4774,7 +4770,7 @@ TEST(M5DenseSampleSchedule, SkipsLoopsAndNonDenseShaders)
    {
       copy_shader s;
       copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
-      s.key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&s.key.dev, AGX_CHIP_G18G);
       s.key.has_scratch = true;
       s.key.optional_spills = true;
       agx_builder *b = s.b;

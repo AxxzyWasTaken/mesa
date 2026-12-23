@@ -113,7 +113,8 @@ TEST(AGX3UniformShift, CopiesUnsupportedOperands)
       agx_shader_key key = {};
       key.dev.encoding =
          variant >= 15 ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
-      key.dev.emit_agx3d = variant == 16;
+      if (variant == 16)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
       agx_instr *I =

@@ -5223,19 +5223,93 @@ hk_compile_ray_tracing_stages(
  * size, below which no process memory can be mapped. */
 #define HK_RT_MIN_REPLAY_HANDLE_ADDRESS 4096
 
-/* Keep new handles above one that came from elsewhere (capture/replay or a
- * pipeline cache). */
-static void
-hk_rt_handle_alloc_above(struct hk_device *dev, uint32_t index)
+static bool hk_rt_cache_supported(const struct hk_device *dev);
+
+/* Library handles are compiled into the shaders of every linked executable.
+ * A single high-water mark loses usable cached handles as soon as the
+ * libraries are loaded in a different order. Keep the unclaimed ranges of
+ * nonzero IDs as well. New IDs still start at one and go up.
+ *
+ * Hold rt_library_handles.lock through allocation and library lookup/record.
+ */
+static struct util_vma_heap *
+hk_rt_handle_heap_locked(struct hk_device *dev)
 {
-   uint32_t current = p_atomic_read(&dev->rt_group_handle_alloc);
-   while (current < index) {
-      uint32_t seen =
-         p_atomic_cmpxchg(&dev->rt_group_handle_alloc, current, index);
-      if (seen == current)
-         break;
-      current = seen;
+   struct util_vma_heap *heap = &dev->rt_library_handles.available;
+   if (!heap->holes.next) {
+      util_vma_heap_init(heap, 1, UINT32_MAX);
+      heap->alloc_high = false;
    }
+   return heap;
+}
+
+static uint32_t
+hk_rt_new_handle_locked(struct hk_device *dev)
+{
+   struct util_vma_heap *heap = hk_rt_handle_heap_locked(dev);
+   uint32_t *high = &dev->rt_library_handles.high;
+   if (*high != UINT32_MAX && util_vma_heap_alloc_addr(heap, *high + 1, 1))
+      return ++*high;
+   return util_vma_heap_alloc(heap, 1, 1);
+}
+
+/* Reserve fixed handles first so a fallback cannot take a later group's
+ * handle. Replay handles are explicit and may have been reserved already.
+ * A handle from the cache is only a hint. Replace it if it is taken. A
+ * library with the capture/replay flag never uses it: only those can be
+ * linked with replay handles, which may still name any ID handed out before.
+ */
+static bool
+hk_rt_assign_handles_locked(struct hk_device *dev,
+                            struct hk_ray_tracing_group *groups,
+                            const VkRayTracingPipelineCreateInfoKHR *info)
+{
+   struct util_vma_heap *heap = hk_rt_handle_heap_locked(dev);
+   uint32_t *high = &dev->rt_library_handles.high;
+   const bool replay = vk_rt_pipeline_create_flags(info) &
+      VK_PIPELINE_CREATE_2_RAY_TRACING_SHADER_GROUP_HANDLE_CAPTURE_REPLAY_BIT_KHR;
+   for (uint32_t i = 0; i < info->groupCount; ++i) {
+      uint32_t *id = &groups[i].handle.index;
+      if (!*id)
+         continue;
+      if (replay && info->pGroups[i].pShaderGroupCaptureReplayHandle) {
+         util_vma_heap_alloc_addr(heap, *id, 1);
+      } else if (replay || !util_vma_heap_alloc_addr(heap, *id, 1)) {
+         *id = 0;
+      }
+      *high = MAX2(*high, *id);
+   }
+   for (uint32_t i = 0; i < info->groupCount; ++i) {
+      if (!groups[i].handle.index) {
+         groups[i].handle.index = hk_rt_new_handle_locked(dev);
+         if (!groups[i].handle.index)
+            return false;
+      }
+   }
+   return true;
+}
+
+/* An executable's shader or a supplied pipeline binary already uses these
+ * indices. Keep subsequent allocations clear of them.
+ */
+static void
+hk_rt_reserve_fixed_handles(struct hk_device *dev,
+                            const struct hk_ray_tracing_group *groups,
+                            uint32_t count)
+{
+   if (!count)
+      return;
+
+   simple_mtx_lock(&dev->rt_library_handles.lock);
+   struct util_vma_heap *heap = hk_rt_handle_heap_locked(dev);
+   for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t id = groups[i].handle.index;
+      if (id) {
+         util_vma_heap_alloc_addr(heap, id, 1);
+         dev->rt_library_handles.high = MAX2(dev->rt_library_handles.high, id);
+      }
+   }
+   simple_mtx_unlock(&dev->rt_library_handles.lock);
 }
 
 struct hk_rt_library_handles {
@@ -5259,11 +5333,10 @@ hk_rt_library_key_equal(const void *a, const void *b)
 /* Remember the own group handles of the latest library with content `key`,
  * which a library loaded from a cache with that content will take. */
 static void
-hk_rt_library_handles_record(struct hk_device *dev, const uint8_t *key,
-                             const struct hk_ray_tracing_group *groups,
-                             uint32_t count)
+hk_rt_library_handles_record_locked(struct hk_device *dev, const uint8_t *key,
+                                    const struct hk_ray_tracing_group *groups,
+                                    uint32_t count)
 {
-   simple_mtx_lock(&dev->rt_library_handles.lock);
    if (!dev->rt_library_handles.table) {
       dev->rt_library_handles.table = _mesa_hash_table_create(
          NULL, hk_rt_library_key_hash, hk_rt_library_key_equal);
@@ -5291,15 +5364,14 @@ hk_rt_library_handles_record(struct hk_device *dev, const uint8_t *key,
       for (uint32_t i = 0; i < count; ++i)
          entry->index[i] = groups[i].handle.index;
    }
-   simple_mtx_unlock(&dev->rt_library_handles.lock);
 }
 
 static bool
-hk_rt_library_handles_find(struct hk_device *dev, const uint8_t *key,
-                           struct hk_ray_tracing_group *groups, uint32_t count)
+hk_rt_library_handles_find_locked(struct hk_device *dev, const uint8_t *key,
+                                  struct hk_ray_tracing_group *groups,
+                                  uint32_t count)
 {
    bool found = false;
-   simple_mtx_lock(&dev->rt_library_handles.lock);
    struct hash_entry *he = dev->rt_library_handles.table ?
       _mesa_hash_table_search(dev->rt_library_handles.table, key) : NULL;
    if (he) {
@@ -5310,13 +5382,18 @@ hk_rt_library_handles_find(struct hk_device *dev, const uint8_t *key,
          found = true;
       }
    }
-   simple_mtx_unlock(&dev->rt_library_handles.lock);
    return found;
 }
 
 void
 hk_rt_device_finish(struct hk_device *dev)
 {
+   struct util_vma_heap *heap = &dev->rt_library_handles.available;
+   if (heap->holes.next) {
+      util_vma_heap_finish(heap);
+      *heap = (struct util_vma_heap){0};
+      dev->rt_library_handles.high = 0;
+   }
    if (!dev->rt_library_handles.table)
       return;
    hash_table_foreach (dev->rt_library_handles.table, he)
@@ -5376,7 +5453,7 @@ hk_init_ray_tracing_groups(
          uint32_t replay;
          memcpy(&replay, group_info->pShaderGroupCaptureReplayHandle,
                 sizeof(replay));
-         /* Handles start at 1 (p_atomic_inc_return below), so 0 was never
+         /* Handles start at 1, so 0 was never
           * returned by vkGetRayTracingCaptureReplayShaderGroupHandlesKHR. */
          if (!replay) {
             return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
@@ -5384,17 +5461,24 @@ hk_init_ray_tracing_groups(
                              "was never issued", i);
          }
          pipeline->groups[i].handle.index = replay;
-         hk_rt_handle_alloc_above(dev, replay);
       } else {
          pipeline->groups[i].handle.index = 0;
       }
    }
 
-   for (i = 0; i < create_info->groupCount; i++) {
-      if (!pipeline->groups[i].handle.index)
-         pipeline->groups[i].handle.index =
-            p_atomic_inc_return(&dev->rt_group_handle_alloc);
+   simple_mtx_lock(&dev->rt_library_handles.lock);
+   const bool assigned =
+      hk_rt_assign_handles_locked(dev, pipeline->groups, create_info);
+   if (assigned && (vk_rt_pipeline_create_flags(create_info) &
+                    VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
+       hk_rt_cache_supported(dev)) {
+      hk_rt_library_handles_record_locked(dev, pipeline->binary_key,
+                                          pipeline->groups,
+                                          create_info->groupCount);
    }
+   simple_mtx_unlock(&dev->rt_library_handles.lock);
+   if (!assigned)
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    if (!create_info->pLibraryInfo)
       return VK_SUCCESS;
@@ -7092,8 +7176,8 @@ hk_rt_cache_insert(struct hk_device *dev, struct vk_pipeline_cache *cache,
 
 /* Group handles of a pipeline loaded from a cache. An executable keeps the
  * handles compiled into it. A library takes the handles an identical library
- * got on this device (or new ones) and those of the libraries it links now,
- * never handles issued on another device. */
+ * got on this device. On first use, try the serialized indices and use new
+ * ones for conflicts. Imported groups always come from the live libraries. */
 static bool
 hk_rt_cache_loaded_handles(struct hk_device *dev,
                            struct hk_ray_tracing_pipeline *pipeline,
@@ -7113,20 +7197,17 @@ hk_rt_cache_loaded_handles(struct hk_device *dev,
       return false;
 
    if (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) {
-      if (!hk_rt_library_handles_find(dev, pipeline->binary_key,
-                                      pipeline->groups, info->groupCount)) {
-         for (uint32_t i = 0; i < info->groupCount; ++i) {
-            /* Replay handles are part of the key, so the entry has them. */
-            if (!(flags &
-                  VK_PIPELINE_CREATE_2_RAY_TRACING_SHADER_GROUP_HANDLE_CAPTURE_REPLAY_BIT_KHR) ||
-                !info->pGroups[i].pShaderGroupCaptureReplayHandle) {
-               pipeline->groups[i].handle.index =
-                  p_atomic_inc_return(&dev->rt_group_handle_alloc);
-            }
+      simple_mtx_lock(&dev->rt_library_handles.lock);
+      if (!hk_rt_library_handles_find_locked(dev, pipeline->binary_key,
+                                             pipeline->groups, info->groupCount)) {
+         if (!hk_rt_assign_handles_locked(dev, pipeline->groups, info)) {
+            simple_mtx_unlock(&dev->rt_library_handles.lock);
+            return false;
          }
-         hk_rt_library_handles_record(dev, pipeline->binary_key,
-                                      pipeline->groups, info->groupCount);
+         hk_rt_library_handles_record_locked(dev, pipeline->binary_key,
+                                             pipeline->groups, info->groupCount);
       }
+      simple_mtx_unlock(&dev->rt_library_handles.lock);
       uint32_t i = info->groupCount;
       for (uint32_t l = 0; l < libs; ++l) {
          VK_FROM_HANDLE(hk_ray_tracing_pipeline, lib,
@@ -7134,10 +7215,9 @@ hk_rt_cache_loaded_handles(struct hk_device *dev,
          for (uint32_t g = 0; g < lib->group_count; ++g)
             pipeline->groups[i++].handle = lib->groups[g].handle;
       }
+   } else {
+      hk_rt_reserve_fixed_handles(dev, pipeline->groups, info->groupCount);
    }
-
-   for (uint32_t i = 0; i < pipeline->group_count; ++i)
-      hk_rt_handle_alloc_above(dev, pipeline->groups[i].handle.index);
    return true;
 }
 
@@ -7198,6 +7278,7 @@ hk_create_ray_tracing_pipeline(
          dev, pipeline, binaries->pPipelineBinaries[0], pAllocator);
       if (result != VK_SUCCESS)
          goto fail;
+      hk_rt_reserve_fixed_handles(dev, pipeline->groups, pipeline->group_count);
       *out_pipeline = vk_pipeline_to_handle(&pipeline->base);
       return VK_SUCCESS;
    }
@@ -7265,15 +7346,19 @@ hk_create_ray_tracing_pipeline(
    if (result != VK_SUCCESS)
       goto fail;
 
+   /* Libraries retain stage NIR, not a compiled megakernel.  Linking an
+    * executable without a cache hit still requires backend compilation, even
+    * with no new stages.  Refuse it before it takes any group handles.
+    */
+   if (!(flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
+       (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)) {
+      result = VK_PIPELINE_COMPILE_REQUIRED;
+      goto fail;
+   }
+
    result = hk_init_ray_tracing_groups(dev, pipeline, create_info);
    if (result != VK_SUCCESS)
       goto fail;
-
-   if ((flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
-       hk_rt_cache_supported(dev)) {
-      hk_rt_library_handles_record(dev, pipeline->binary_key, pipeline->groups,
-                                   create_info->groupCount);
-   }
 
    for (uint32_t i = 0; i < pipeline->stage_count; i++)
       pipeline->base.stages |= mesa_to_vk_shader_stage(
@@ -7282,16 +7367,6 @@ hk_create_ray_tracing_pipeline(
    /* A library is a container of stages and groups; it is never executable and
     * compiling a megakernel for it would be wasted work. */
    if (!(flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
-      /* Libraries retain stage NIR, not a compiled megakernel.  Linking an
-       * executable without a cache hit still requires backend compilation,
-       * even with no new stages.
-       */
-      if (flags &
-          VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
-         result = VK_PIPELINE_COMPILE_REQUIRED;
-         goto fail;
-      }
-
       result = hk_compile_ray_tracing_pipeline(dev, pipeline, create_info,
                                                pAllocator);
       if (result != VK_SUCCESS)

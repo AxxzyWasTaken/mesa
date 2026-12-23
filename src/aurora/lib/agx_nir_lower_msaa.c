@@ -1702,9 +1702,13 @@ agx_block_runs_once(nir_function_impl *impl, nir_block *block)
  * recognizes the interleaved form and holds depth and colour classes together
  * until the final colour store; it never reacquires depth per sample while
  * holding colour classes.
+ *
+ * Only the AGX3B packer implements the interleaved form. On M5, finish every
+ * sample's depth word before the first colour access
+ * (agx_nir_hoist_m5_zs_writes).
  */
-bool
-agx_nir_hoist_g17p_zs_writes(nir_shader *shader)
+static bool
+hoist_zs_writes(nir_shader *shader, bool interleave_depth)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    nir_intrinsic_instr *kills[8];
@@ -1765,7 +1769,7 @@ agx_nir_hoist_g17p_zs_writes(nir_shader *shader)
     * sample order, including zero-colour epilogs. Kills still coalesce below.
     * The packer retains one shared
     * depth/colour transaction, so this does not reacquire class 1 per sample. */
-   bool per_sample_depth = count == 2 || count == 4;
+   bool per_sample_depth = interleave_depth && (count == 2 || count == 4);
    unsigned targets = 0;
    for (unsigned w = 0; w < count; ++w) {
       const unsigned target = possible_sample_targets(writes[w]->src[0].ssa);
@@ -1829,6 +1833,18 @@ agx_nir_hoist_g17p_zs_writes(nir_shader *shader)
    _mesa_set_destroy(state.moved, NULL);
 
    return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+bool
+agx_nir_hoist_g17p_zs_writes(nir_shader *shader)
+{
+   return hoist_zs_writes(shader, true);
+}
+
+bool
+agx_nir_hoist_m5_zs_writes(nir_shader *shader)
+{
+   return hoist_zs_writes(shader, false);
 }
 
 /*

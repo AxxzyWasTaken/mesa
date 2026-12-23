@@ -77,6 +77,23 @@ delta(uint32_t index)
 #define SEARCH_RADIUS 16
 #endif
 
+/* The part of the surface area of two clusters that their merge is credited
+ * with. Without any, the smallest clusters merge first, even across a gap,
+ * while two large ones that fill their common box have to wait. From a half
+ * on, a merge into a much larger cluster around it is free, and small clusters
+ * pile up on large ones one by one. */
+#define MERGE_CREDIT 0.4
+
+/* The cost of merging clusters a and b, the same for (b, a). */
+float
+merge_cost(vk_aabb a, vk_aabb b)
+{
+   float cost = aabb_half_surface_area(vk_aabb(min(a.min, b.min), max(a.max, b.max)));
+   if ((BUILD_FLAGS & VK_BUILD_FLAG_HPLOC_MERGE_CREDIT) != 0)
+      cost -= MERGE_CREDIT * (aabb_half_surface_area(a) + aabb_half_surface_area(b));
+   return cost;
+}
+
 shared uint32_t node_ids[SUBGROUP_SIZE];
 shared vk_aabb node_aabbs[SUBGROUP_SIZE];
 shared uint32_t candidate_infos[SUBGROUP_SIZE];
@@ -229,7 +246,7 @@ main(void)
              */
 #ifdef HPLOC_SHUFFLE_SEARCH
             /* The same candidates and minimum as the shared-atomic search
-             * below: each invocation computes the merged surface area with
+             * below: each invocation computes the cost of a merge with
              * each left neighbour and hands it to that neighbour by a
              * shuffle, so no shared atomics order the steps. Uniform control
              * flow; past node_count - 1 steps no candidate exists. */
@@ -239,18 +256,14 @@ main(void)
                if (i >= node_count)
                   break;
                int32_t index = int32_t(gl_SubgroupInvocationID) - int(i);
-               vk_aabb other = node_aabbs[max(index, 0)];
-               vk_aabb shared_bounds;
-               shared_bounds.min = min(other.min, node_aabb.min);
-               shared_bounds.max = max(other.max, node_aabb.max);
-               uint32_t shared_sa = (floatBitsToUint(aabb_half_surface_area(shared_bounds)) << 1u) & (~(SUBGROUP_SIZE - 1));
+               uint32_t cost = (floatBitsToUint(merge_cost(node_aabbs[max(index, 0)], node_aabb)) << 1u) & (~(SUBGROUP_SIZE - 1));
                if (index >= 0)
-                  best_candidate = min(best_candidate, shared_sa | (gl_SubgroupInvocationID ^ uint32_t(index)));
-               /* The invocation i to the right computed this pair's area. */
+                  best_candidate = min(best_candidate, cost | (gl_SubgroupInvocationID ^ uint32_t(index)));
+               /* The invocation i to the right computed this pair's cost. */
                uint32_t right = gl_SubgroupInvocationID + i;
-               uint32_t right_sa = subgroupShuffleDown(shared_sa, i);
+               uint32_t right_cost = subgroupShuffleDown(cost, i);
                if (right < node_count)
-                  best_candidate = min(best_candidate, right_sa | (gl_SubgroupInvocationID ^ right));
+                  best_candidate = min(best_candidate, right_cost | (gl_SubgroupInvocationID ^ right));
             }
 #endif
             if (gl_SubgroupInvocationID < node_count) {
@@ -260,13 +273,9 @@ main(void)
                for (uint32_t i = 1; i <= SEARCH_RADIUS; i++) {
                   int32_t index = int32_t(gl_SubgroupInvocationID) - int(i);
 
-                  vk_aabb shared_bounds;
-                  shared_bounds.min = min(node_aabbs[index].min, node_aabb.min);
-                  shared_bounds.max = max(node_aabbs[index].max, node_aabb.max);
-
-                  uint32_t shared_sa = (floatBitsToUint(aabb_half_surface_area(shared_bounds)) << 1u) & (~(SUBGROUP_SIZE - 1));
+                  uint32_t cost = (floatBitsToUint(merge_cost(node_aabbs[index], node_aabb)) << 1u) & (~(SUBGROUP_SIZE - 1));
                   if (index >= 0) {
-                     uint32_t candidate = shared_sa | (gl_SubgroupInvocationID ^ uint32_t(index));
+                     uint32_t candidate = cost | (gl_SubgroupInvocationID ^ uint32_t(index));
                      best_candidate = min(best_candidate, candidate);
                      atomicMin(candidate_infos[index], candidate);
                   }
@@ -282,7 +291,7 @@ main(void)
                shared_bounds.max = max(node_aabbs[best_index].max, node_aabb.max);
 
                /* There is always at least on pair of invocations that can be merged because there is a finite number of pairs and
-                * one of them therefore has a minimum surface area. If several pairs have the exact same surface area, the
+                * one of them therefore has a minimum cost. If several pairs have the exact same cost, the
                 * neighbor search prioritizes the lowest XOR of the invocation indices, which differs for each neighbor of a node.
                 */
                bool merge = best_index < SUBGROUP_SIZE && subgroupShuffle(best_index, best_index) == gl_SubgroupInvocationID;

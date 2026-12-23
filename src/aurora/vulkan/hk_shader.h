@@ -252,8 +252,14 @@ struct hk_shader_info {
          bool a2c_in_main;
          /* Fragment shader reads gl_Layer (VARYING_SLOT_LAYER or LAYER_ID). */
          bool reads_layer;
+         /* Fragment shader reads gl_PrimitiveID (VARYING_SLOT_PRIMITIVE_ID).
+          * The same for every sample count. */
+         bool reads_primitive_id;
          /* Slots of the PerVertexKHR inputs the fragment shader reads. */
          uint64_t per_vertex_inputs;
+         /* Those of them where it also reads an input that is not PerVertexKHR,
+          * in other components. The same for every sample count. */
+         uint64_t per_vertex_shared;
          /* Fragment shader declares or reads any subpass input attachment. */
          bool has_input_attachments;
          /* AGX3: this main folded the coefficient select of a first-provoking
@@ -370,7 +376,6 @@ struct hk_shader_info {
    bool g18_unlowered_image;
    bool agx3_sampled_storage_valid;
    bool agx3_indexed_sampler_valid;
-   bool agx3_indexed_storage_valid;
    struct agx_g17p_combined_sampler_binding agx3_combined_sampler;
    struct agx_g17p_txf_binding agx3_txf_texture;
    struct agx_g17p_storage_image_binding agx3_storage_image;
@@ -379,7 +384,6 @@ struct hk_shader_info {
    bool agx3_g18_tables_valid;
    struct agx_g18g_table_binding agx3_g18_tables;
    struct agx_g17p_sampled_storage_binding agx3_sampled_storage;
-   struct agx_g17p_indexed_storage_binding agx3_indexed_storage;
 
    /* XXX: is there a less goofy way to do this? I really don't want dynamic
     * allocation here.
@@ -450,13 +454,11 @@ struct hk_local_read_shader_meta {
    bool agx3_storage_image_valid;
    bool agx3_sampled_storage_valid;
    bool agx3_indexed_sampler_valid;
-   bool agx3_indexed_storage_valid;
    unsigned agx3_root_uniform;
    struct agx_g17p_combined_sampler_binding agx3_combined_sampler;
    struct agx_g17p_txf_binding agx3_txf_texture;
    struct agx_g17p_storage_image_binding agx3_storage_image;
    struct agx_g17p_sampled_storage_binding agx3_sampled_storage;
-   struct agx_g17p_indexed_storage_binding agx3_indexed_storage;
 };
 
 struct hk_local_read_link_key {
@@ -1064,6 +1066,10 @@ struct hk_api_shader {
    /* That twin of a mesh or geometry shader, or its own minLod twin. */
    bool per_vertex_twin;
 
+   /* Twin of a Gen1 mesh shader: the software variant of that shader, which
+    * owns this one, or NULL (hk_sw_mesh_variant()). */
+   const struct hk_shader *mesh_sw;
+
    /* Non-NULL for a fragment shader whose depth/stencil feedback loop is only
     * known at draw time: what its zs_self_dep twin compiles from. */
    struct hk_border_source *fbl_source;
@@ -1493,11 +1499,22 @@ hk_main_mesh_variant(struct hk_api_shader *obj)
    return &obj->variants[HK_MESH_VARIANT_MAIN];
 }
 
+/* Whether draws and dispatches with the shader have to record patch sites
+ * (struct hk_lazy_twin_site). */
+static inline bool
+hk_api_shader_is_late_lazy(const struct hk_api_shader *api)
+{
+   return api && api->late_desc_lazy_twin &&
+          (api->border_source || api->minmax_source || api->min_lod_source ||
+           api->lod_bias_source || api->long_texel_source);
+}
+
 static struct hk_shader *
 hk_sw_mesh_variant(struct hk_api_shader *obj)
 {
    assert(obj->vk.stage == MESA_SHADER_MESH);
-   return &obj->variants[HK_MESH_VARIANT_SW];
+   return obj->mesh_sw ? (struct hk_shader *)obj->mesh_sw
+                       : &obj->variants[HK_MESH_VARIANT_SW];
 }
 
 static struct hk_shader *
@@ -1901,7 +1918,6 @@ hk_agx3_compute_cprog_supported(enum agx_chip chip, bool native_preamble,
        ((hk_info->agx3_txf_texture_valid ||
          hk_info->agx3_storage_image_valid ||
          hk_info->agx3_sampled_storage_valid ||
-         hk_info->agx3_indexed_storage_valid ||
          hk_info->agx3_indexed_sampler_valid) &&
         info->sampler_state_count == 1));
 

@@ -2654,9 +2654,7 @@ TEST(AGX3VisionOpts, SharedIndexSortCompilesOnG18G)
       }
    }
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_preamble = true;
    key.reserved_preamble = 24;
    agx_preprocess_nir(s);
@@ -4812,7 +4810,8 @@ TEST(AGX3VisionOpts, MergeWordLoadsVectorsAndAcrossIcmpsel)
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
       key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.emit_agx3d = (mode == 5);
+      if (mode == 5)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_FRAGMENT;
 
@@ -4889,7 +4888,8 @@ TEST(AGX3VisionOpts, MergeWordLoadsUsesFullFourWordDistanceOnG18g)
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
       key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.emit_agx3d = emit_agx3d;
+      if (emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_FRAGMENT;
 
@@ -5030,9 +5030,7 @@ TEST(AGX3VisionOpts, MergeWordLoadsG18gVertexComputeOccupancyGuard)
          void *mem = ralloc_context(NULL);
          agx_builder *b = agx_test_builder(mem);
          agx_shader_key key = {};
-         key.dev.chip = AGX_CHIP_G18G;
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.emit_agx3d = true;
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
          b->shader->key = &key;
          b->shader->stage = stage;
 
@@ -5073,9 +5071,7 @@ TEST(AGX3VisionOpts, MergeWordLoadsG18gVertexComputeOccupancyGuard)
          void *mem = ralloc_context(NULL);
          agx_builder *b = agx_test_builder(mem);
          agx_shader_key key = {};
-         key.dev.chip = AGX_CHIP_G18G;
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.emit_agx3d = true;
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
          b->shader->key = &key;
          b->shader->stage = stage;
 

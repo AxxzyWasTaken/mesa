@@ -436,7 +436,7 @@ target_supports_program(const char *target, const nir_function *func)
            * 8-byte VDM record header with a pre-packed VDM_STREAM_LINK. */
           !strcmp(func->name, "libagx_patch_vdm_indirect_count") ||
           /* VK_KHR_ray_tracing_pipeline's indirect trace-rays setup.  One
-           * invocation, three constant loads, three global stores and a shift
+           * invocation, three constant loads, global stores and shifts
            * -- no atomics, no barriers, no printf, no scratch.  Its ARITHMETIC
            * has a host oracle (test-hk-ray-tracing-core's launch
            * decomposition, which the direct path uses for the same numbers);
@@ -499,12 +499,18 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_increment_ia") ||
           !strcmp(func->name, "libagx_increment_ia_restart") ||
           !strcmp(func->name, "libagx_increment_ia_restart_nonnull") ||
+          /* Its loads are libagx_increment_ia's, its subgroup scan is
+           * libagx_build_indirect_vdm_coalesce's, and its global 32-bit atomic
+           * add is the one the geometry heap allocates with. */
+          !strcmp(func->name, "libagx_increment_ia_multi") ||
           !strcmp(func->name, "libagx_copy_query") ||
           !strcmp(func->name, "libagx_copy_query_gl") ||
           !strcmp(func->name, "libagx_increment_cs_invocations") ||
           !strcmp(func->name, "libagx_setup_indirect_dispatch") ||
           !strcmp(func->name, "libagx_copy_timestamps") ||
           !strcmp(func->name, "libagx_increment_statistic") ||
+          /* One global atomic add, as libagx_write_u32s has a global maximum. */
+          !strcmp(func->name, "libagx_count_event_reset") ||
           /* One invocation of uniform loads, global loads and stores. */
           !strcmp(func->name, "libagx_merge_occlusion") ||
           /* Software tessellation */

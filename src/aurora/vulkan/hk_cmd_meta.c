@@ -11629,9 +11629,10 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
 
    /* Unlike transfer/meta operations, CmdClearAttachments is explicitly a
-    * rendering command and remains inside an active conditional scope. */
+    * rendering command and remains inside an active conditional scope. The
+    * clears that begin a pass are load operations, which no condition skips. */
    assert(!cmd->conditional_meta);
-   cmd->conditional_meta = true;
+   cmd->conditional_meta = !cmd->in_begin_rendering_clear;
    cmd->in_clear_attachments = true;
    vk_meta_clear_attachments(&cmd->vk, &dev->meta, &render_info,
                              filtered_count, filtered, rectCount, pRects);

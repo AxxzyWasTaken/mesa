@@ -45,7 +45,20 @@ enum hk_fs2cs_topology {
 };
 
 #define HK_FS2CS_MAX_COALESCED_BATCH 512u
-#define HK_FS2CS_MAX_PIXELS 600000u
+#define HK_FS2CS_MAX_PIXELS_HAL300 600000u
+/* Classic and HAL200 command streams (AGX2, G15, HAL200) benefit from folding
+ * a 1024x640 top bloom level into the same compute stream. HAL300 typed kicks
+ * have lower per-kick overhead and cross the tile-vs-compute store breakeven
+ * earlier, so keep the tighter 600k cap there. */
+#define HK_FS2CS_MAX_PIXELS (1024u * 640u)
+
+static inline uint64_t
+hk_fs2cs_max_pixels(enum agx_chip chip)
+{
+   if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL300)
+      return HK_FS2CS_MAX_PIXELS_HAL300;
+   return HK_FS2CS_MAX_PIXELS;
+}
 
 #define HK_FS2CS_MAX_RTS 4
 
@@ -207,9 +220,13 @@ struct hk_fs2cs_cache {
    struct hk_fs2cs_stats stats;
 };
 
-/* Deferred 1st draw state embedded in struct hk_graphics_state. */
+/* Deferred 1st draw state embedded in struct hk_cmd_buffer. */
 struct hk_fs2cs_pending {
    bool pending;
+   /* The draw came from a secondary command buffer and outlived its
+    * vkCmdExecuteCommands(). The graphics state is what the secondary left
+    * bound, and is invalidated as soon as the draw is recorded. */
+   bool holds_secondary_state;
    bool indexed;
    uint32_t count;
    uint32_t first;

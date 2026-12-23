@@ -3315,9 +3315,7 @@ TEST(M5RuntimeLoops, G18GUnrollsRuntimeLoopByEight)
    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 16;
    key.no_preamble = true;
 
@@ -3387,9 +3385,7 @@ TEST(M5RuntimeLoops, G18GComputeOptsUnrollAndJamNestedLoop)
    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 24;
    key.no_preamble = true;
 

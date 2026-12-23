@@ -430,17 +430,6 @@ struct agx_g17p_sampled_storage_binding {
    uint8_t pbe_set;
 };
 
-/* Indexed texture/sampler heaps occupy native slots 0/0; a formatted storage
- * destination shares that ABI by occupying PBE state 1. */
-struct agx_g17p_indexed_storage_binding {
-   uint32_t pbe_offset_B;
-   uint8_t pbe_set;
-};
-
-bool agx_nir_lower_g17p_indexed_storage(
-   struct nir_shader *s,
-   struct agx_g17p_indexed_storage_binding *binding);
-
 /* Turn one statically indexed set-0 Gen9 combined image/sampler used by the
  * initial G17P graphics or compute path into texture-state 0 / sampler-state
  * 0. The caller must place the corresponding native states in those CProg
@@ -455,10 +444,6 @@ bool agx_nir_lower_g17p_combined_sampler(
    struct nir_shader *s, struct agx_g17p_combined_sampler_binding *binding,
    bool g17p);
 
-/* Gen10 shares the 32-byte texture/eight-byte sampler descriptor layout.
- * Initially admit only a single 2D float sample at explicit level zero. */
-bool agx_nir_lower_g17g_combined_sampler(
-   struct nir_shader *s, struct agx_g17p_combined_sampler_binding *binding);
 bool agx_nir_lower_g17g_indexed_reads(struct nir_shader *s);
 
 /* Turn the one statically indexed set-0 Gen9 texture used by the initial
@@ -567,6 +552,7 @@ bool agx_nir_lower_texture_early_with_2d_robustness(struct nir_shader *s,
                                                     bool lower_2d_robustness);
 
 bool agx_nir_opt_shared_tree_reduce(struct nir_shader *shader);
+bool agx_nir_opt_shared_flat_reduce(struct nir_shader *shader);
 bool agx_nir_opt_sink_single_lane_select(struct nir_shader *shader);
 
 bool agx_nir_opt_nonneg_idiv(struct nir_shader *shader);
@@ -577,7 +563,6 @@ bool agx_nir_lower_integer_division(struct nir_shader *nir,
 bool agx_nir_has_loop(const struct nir_shader *nir);
 bool agx_nir_limit_heavy_branch_unroll(struct nir_shader *nir);
 bool agx_nir_opt_u8x4_hsum(struct nir_shader *shader);
-bool agx_nir_uniform_unit_global_id(struct nir_shader *nir);
 bool agx_nir_opt_uniform_stride_chains(struct nir_shader *shader,
                                        bool no_textures);
 bool agx_nir_opt_unswitch_affine_bounds(struct nir_shader *shader);

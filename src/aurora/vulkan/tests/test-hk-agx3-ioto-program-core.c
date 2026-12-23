@@ -1017,33 +1017,6 @@ test_g17p_combined_sampler_pointers(void)
    invalid.pbe_descriptor_set_va = UINT64_MAX - 64;
    CHECK(!hk_agx3_g17p_sampled_storage_pointers(&invalid, four));
    CHECK(memcmp(four, four_before, sizeof(four)) == 0);
-
-   const struct hk_agx3_g17p_indexed_storage_heap indexed_storage = {
-      .texture_heap_va = UINT64_C(0x9000000000),
-      .sampler_heap_va = UINT64_C(0x9100000000),
-      .pbe_descriptor_set_va = UINT64_C(0x9200000000),
-      .write_control_va = UINT64_C(0x9300000000),
-      .pbe_offset_B = 176,
-   };
-   CHECK(hk_agx3_g17p_indexed_storage_pointers(&indexed_storage, four));
-   CHECK(four[0] == indexed_storage.texture_heap_va);
-   CHECK(four[1] == indexed_storage.sampler_heap_va);
-   CHECK(four[2] == UINT64_C(0x92000000b0));
-   CHECK(four[3] == indexed_storage.write_control_va);
-
-   const uint64_t indexed_before[4] = {
-      four[0], four[1], four[2], four[3],
-   };
-   struct hk_agx3_g17p_indexed_storage_heap bad_indexed = indexed_storage;
-   for (unsigned i = 0; i < 3; ++i) {
-      bad_indexed.write_control_va = bad_controls[i];
-      CHECK(!hk_agx3_g17p_indexed_storage_pointers(&bad_indexed, four));
-      CHECK(memcmp(four, indexed_before, sizeof(four)) == 0);
-   }
-   bad_indexed = indexed_storage;
-   bad_indexed.pbe_offset_B++;
-   CHECK(!hk_agx3_g17p_indexed_storage_pointers(&bad_indexed, four));
-   CHECK(memcmp(four, indexed_before, sizeof(four)) == 0);
    return 0;
 }
 
@@ -2551,31 +2524,6 @@ test_rodata_and_blend_va_bounds(void)
 }
 
 static int
-test_indexed_storage_va_wrap(void)
-{
-   const struct hk_agx3_g17p_indexed_storage_heap base = {
-      .texture_heap_va = UINT64_C(0x9000000000),
-      .sampler_heap_va = UINT64_C(0x9100000000),
-      .pbe_descriptor_set_va = UINT64_C(0x9200000000),
-      .write_control_va = UINT64_C(0x9300000000),
-      .pbe_offset_B = 176,
-   };
-   uint64_t four[4] = {1, 2, 3, 4};
-   const uint64_t before[4] = {1, 2, 3, 4};
-
-   struct hk_agx3_g17p_indexed_storage_heap bad = base;
-   bad.texture_heap_va = UINT64_MAX - 15;
-   CHECK(!hk_agx3_g17p_indexed_storage_pointers(&bad, four));
-   CHECK(memcmp(four, before, sizeof(four)) == 0);
-
-   bad = base;
-   bad.sampler_heap_va = UINT64_MAX - 15;
-   CHECK(!hk_agx3_g17p_indexed_storage_pointers(&bad, four));
-   CHECK(memcmp(four, before, sizeof(four)) == 0);
-   return 0;
-}
-
-static int
 test_compute_imageblock_stride_truncation(void)
 {
    struct agx3_cdm_direct_template_sources sources;
@@ -2803,8 +2751,6 @@ main(int argc, char **argv)
          return test_root_range_bounds_and_va();
       if (strcmp(argv[1], "--check-rodata-and-blend-va") == 0)
          return test_rodata_and_blend_va_bounds();
-      if (strcmp(argv[1], "--check-indexed-storage-va") == 0)
-         return test_indexed_storage_va_wrap();
       if (strcmp(argv[1], "--check-compute-imageblock") == 0)
          return test_compute_imageblock_stride_truncation();
       if (strcmp(argv[1], "--check-compute-reloc") == 0)
@@ -2830,7 +2776,7 @@ main(int argc, char **argv)
        test_g17p_mixed_direct_color_resolve() || test_g17p_store_and_resolve() ||
        test_format_bounds_guards() || test_live_set_count_null_guard() ||
        test_live_set_count_overflow_wrap() || test_root_range_bounds_and_va() ||
-       test_rodata_and_blend_va_bounds() || test_indexed_storage_va_wrap() ||
+       test_rodata_and_blend_va_bounds() ||
        test_compute_imageblock_stride_truncation() ||
        test_compute_relocation_transactional_guards() ||
        test_g17p_twenty_range_vertex_loader())

@@ -201,7 +201,6 @@ struct coefficient_info {
    BITSET_DECLARE(smooth, VARYING_NUM_COMPONENTS);
    BITSET_DECLARE(flat, VARYING_NUM_COMPONENTS);
    BITSET_DECLARE(noperspective, VARYING_NUM_COMPONENTS);
-   BITSET_DECLARE(explicit_flat[3], VARYING_NUM_COMPONENTS);
 };
 
 static BITSET_WORD *
@@ -242,11 +241,9 @@ gather_cf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    /* Look for input loads and grab the instruction with the interp mode */
    nir_intrinsic_instr *bary;
    unsigned nr = 1;
-   unsigned explicit_flags = 0;
 
    if (intr->intrinsic == nir_intrinsic_load_coefficients_agx) {
       bary = intr;
-      explicit_flags = nir_intrinsic_flags(intr);
       /* Always load a scalar */
    } else if (intr->intrinsic == nir_intrinsic_load_interpolated_input) {
       bary = nir_src_as_intrinsic(intr->src[0]);
@@ -263,14 +260,8 @@ gather_cf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (sem.location == AGX_BARYCENTRIC_PERSP_SLOT)
       BITSET_SET(info->noperspective, VARYING_SLOT_POS + 3);
 
-   BITSET_WORD *set;
-   if (explicit_flags) {
-      assert(explicit_flags <= 3 &&
-             nir_intrinsic_interp_mode(bary) == INTERP_MODE_FLAT);
-      set = info->explicit_flat[explicit_flags - 1];
-   } else {
-      set = bitset_for_interp(data, nir_intrinsic_interp_mode(bary));
-   }
+   BITSET_WORD *set =
+      bitset_for_interp(data, nir_intrinsic_interp_mode(bary));
    nir_src *offset = nir_get_io_offset_src(intr);
 
    /* Mark the exact range for direct loads to minimize CF registers, but mark a
@@ -338,17 +329,14 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
       bool smooth = BITSET_TEST_COUNT(info.smooth, i * 4, 4);
       bool flat = BITSET_TEST_COUNT(info.flat, i * 4, 4);
       bool noperspective = BITSET_TEST_COUNT(info.noperspective, i * 4, 4);
-      bool any_explicit = BITSET_TEST_COUNT(info.explicit_flat[0], i * 4, 4) ||
-                          BITSET_TEST_COUNT(info.explicit_flat[1], i * 4, 4) ||
-                          BITSET_TEST_COUNT(info.explicit_flat[2], i * 4, 4);
 
-      if (!(smooth || flat || noperspective || any_explicit))
+      if (!(smooth || flat || noperspective))
          continue;
 
       if (i == AGX_BARYCENTRIC_PERSP_SLOT || i == AGX_BARYCENTRIC_LINEAR_SLOT) {
          bool persp = (i == AGX_BARYCENTRIC_PERSP_SLOT);
-         assert(persp ? (smooth && !flat && !noperspective && !any_explicit)
-                      : (noperspective && !smooth && !flat && !any_explicit));
+         assert(persp ? (smooth && !flat && !noperspective)
+                      : (noperspective && !smooth && !flat));
 
          var->bindings[var->nr_bindings++] = (struct agx_cf_binding){
             .cf_base = var->nr_cf,
@@ -378,8 +366,7 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
        * gl_CullDistance can share a slot with a qualifier each. A binding has
        * one, so give each qualifier in the slot its own.
        */
-      assert(((smooth + (flat || any_explicit) + noperspective) == 1 ||
-              is_distance_slot(i)) &&
+      assert(((smooth + flat + noperspective) == 1 || is_distance_slot(i)) &&
              "slots must have consistent interpolation");
 
       const struct {
@@ -425,44 +412,11 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
          var->nr_cf += count;
       }
    }
-
-   for (unsigned v = 0; v < 3; ++v) {
-      for (unsigned i = VARYING_SLOT_POS + 1; i < VARYING_SLOT_MAX; ++i) {
-         if (!BITSET_TEST_COUNT(info.explicit_flat[v], i * 4, 4))
-            continue;
-
-         unsigned offset = 0;
-         for (offset = 0;
-              offset < 4 && !BITSET_TEST(info.explicit_flat[v], (i * 4) + offset);
-              ++offset)
-            ;
-
-         unsigned count = 0;
-         for (unsigned c = offset; c < 4; ++c) {
-            if (BITSET_TEST(info.explicit_flat[v], (i * 4) + c))
-               count = c - offset + 1;
-         }
-         assert(count >= 1 && (count + offset) <= 4);
-
-         var->bindings[var->nr_bindings++] = (struct agx_cf_binding){
-            .cf_base = var->nr_cf,
-            .slot = i,
-            .offset = offset,
-            .count = count,
-            .smooth = false,
-            .perspective = false,
-            .explicit_vertex = 1,
-            .vertex = v,
-         };
-
-         var->nr_cf += count;
-      }
-   }
 }
 
 static agx_index
 agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
-              enum glsl_interp_mode mode, bool explicit_vertex, unsigned vertex)
+              enum glsl_interp_mode mode)
 {
    const bool smooth = mode != INTERP_MODE_FLAT;
    const bool perspective = smooth && mode != INTERP_MODE_NOPERSPECTIVE;
@@ -471,8 +425,6 @@ agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
    /* We already have an appropriate binding, find it */
    for (unsigned b = 0; b < varyings->nr_bindings; ++b) {
       if (varyings->bindings[b].slot == slot &&
-          (bool)varyings->bindings[b].explicit_vertex == explicit_vertex &&
-          (!explicit_vertex || varyings->bindings[b].vertex == vertex) &&
           (slot == VARYING_SLOT_POS
               ? offset == varyings->bindings[b].offset
               : (varyings->bindings[b].smooth == smooth &&
@@ -492,7 +444,7 @@ static agx_index
 agx_get_cf(agx_context *ctx, gl_varying_slot slot, unsigned offset)
 {
    assert(slot == VARYING_SLOT_POS && "the others depend on the qualifier");
-   return agx_get_cf_ex(ctx, slot, offset, INTERP_MODE_NOPERSPECTIVE, false, 0);
+   return agx_get_cf_ex(ctx, slot, offset, INTERP_MODE_NOPERSPECTIVE);
 }
 
 /* Builds a 64-bit hash table key for an index */
@@ -773,17 +725,6 @@ cf_for_intrinsic(agx_builder *b, nir_intrinsic_instr *intr)
       location += nir_src_as_uint(*offset);
    }
 
-   bool explicit_vertex = false;
-   unsigned vertex = 0;
-   if (intr->intrinsic == nir_intrinsic_load_coefficients_agx) {
-      unsigned flags = nir_intrinsic_flags(intr);
-      if (flags) {
-         assert(flags <= 3);
-         explicit_vertex = true;
-         vertex = flags - 1;
-      }
-   }
-
    nir_intrinsic_instr *bary =
       intr->intrinsic == nir_intrinsic_load_interpolated_input
          ? nir_src_as_intrinsic(intr->src[0])
@@ -791,7 +732,7 @@ cf_for_intrinsic(agx_builder *b, nir_intrinsic_instr *intr)
 
    agx_index I =
       agx_get_cf_ex(b->shader, location, nir_intrinsic_component(intr),
-                    nir_intrinsic_interp_mode(bary), explicit_vertex, vertex);
+                    nir_intrinsic_interp_mode(bary));
 
    /* If we have a non-constant offset, we add it to the CF. Offsets are in
     * vec4 slots (unless we're compact) but the CF is in components, so we need
@@ -15239,86 +15180,6 @@ agx_preamble_allowed(const nir_shader *nir)
    return !(agx_compiler_debug & AGX_DBG_NOPREAMBLE) || nir->info.internal;
 }
 
-/* When a compute workgroup has static size 1 along an axis, every invocation
- * in the workgroup has local_invocation_id[c] == 0, so
- * global_invocation_id[c] == workgroup_id[c]. Replacing those components with
- * load_workgroup_id exposes their workgroup-uniformity to divergence analysis,
- * preamble hoisting, and uniform addressing. */
-bool
-agx_nir_uniform_unit_global_id(nir_shader *nir)
-{
-   if (nir->info.internal ||
-       (nir->info.stage != MESA_SHADER_COMPUTE &&
-        nir->info.stage != MESA_SHADER_KERNEL) ||
-       nir->info.workgroup_size_variable ||
-       !nir->info.workgroup_size[0] || !nir->info.workgroup_size[1] ||
-       !nir->info.workgroup_size[2])
-      return false;
-
-   /* Only multi-thread workgroups benefit from exposing unit axes as
-    * workgroup-uniform; single-thread (1x1x1) dispatches have no
-    * intra-workgroup uniformity to expose. Driver-generated EOT and
-    * background programs are marked info.internal = true explicitly and
-    * filtered above regardless of workgroup shape. */
-   const uint64_t wg_threads = (uint64_t)nir->info.workgroup_size[0] *
-                               nir->info.workgroup_size[1] *
-                               nir->info.workgroup_size[2];
-   if (wg_threads <= 1)
-      return false;
-
-   bool any_unit = false;
-   for (unsigned c = 0; c < 3; ++c)
-      any_unit |= nir->info.workgroup_size[c] == 1;
-   if (!any_unit)
-      return false;
-
-   bool progress = false;
-   nir_foreach_function_impl(impl, nir) {
-      bool impl_progress = false;
-      nir_builder b = nir_builder_create(impl);
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
-            if (intrin->intrinsic != nir_intrinsic_load_global_invocation_id)
-               continue;
-
-            const unsigned ncomp = intrin->def.num_components;
-            bool hit = false, all = true;
-            for (unsigned c = 0; c < ncomp; ++c) {
-               const bool unit = c < 3 && nir->info.workgroup_size[c] == 1;
-               hit |= unit;
-               all &= unit;
-            }
-            if (!hit)
-               continue;
-
-            b.cursor = nir_after_instr(instr);
-            nir_def *wg =
-               nir_u2uN(&b, nir_load_workgroup_id(&b), intrin->def.bit_size);
-            nir_def *chans[4];
-            for (unsigned c = 0; c < ncomp; ++c) {
-               if (c < 3 && nir->info.workgroup_size[c] == 1)
-                  chans[c] = nir_channel(&b, wg, c);
-               else
-                  chans[c] = nir_channel(&b, &intrin->def, c);
-            }
-            nir_def *vec = nir_vec(&b, chans, ncomp);
-            if (all) {
-               nir_def_rewrite_uses(&intrin->def, vec);
-               nir_instr_remove(instr);
-            } else {
-               nir_def_rewrite_uses_after(&intrin->def, vec);
-            }
-            impl_progress = true;
-         }
-      }
-      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
-   }
-   return progress;
-}
-
 /* Split loop-invariant additive address chains and factor loop-invariant and
  * linear-IV integer MAC reductions. Run after every nir_opt_reassociate_loop
  * (so reassociation cannot pull hoisted loop-invariant sums back into inner
@@ -16133,10 +15994,10 @@ agx_run_pre_unroll_nir(nir_shader *nir, bool byte_indices, bool m5,
    NIR_PASS(_, nir, agx_nir_cleanup_amul);
    NIR_PASS(_, nir, nir_opt_uub, &(nir_opt_uub_options){0});
    NIR_PASS(_, nir, nir_opt_if_merge);
-   /* Do not run agx_nir_uniform_unit_global_id here: Borealis workgroup
-    * coalescing (hk_coalesce_workgroup_size_ex) checks eligibility before
-    * backend compile and widens size-1 axes at dispatch, so rewriting
-    * global_invocation_id[c] to workgroup_id[c] corrupts coalesced dispatches.
+   /* Do not rewrite global_invocation_id[c] to workgroup_id[c] on size-1 axes,
+    * although the two are equal in the API: Borealis workgroup coalescing
+    * (hk_coalesce_workgroup_size_ex) checks eligibility before backend compile
+    * and widens those axes at dispatch, so the rewritten reads are wrong.
     */
 
    agx_optimize_loop_nir_ex(nir, loop_nir_opts, loop_nir_opts, loop_nir_opts,
@@ -16395,7 +16256,6 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    const bool agx3_compute_math = (agx3b || m5) && !g18_scans &&
                                   !graphics_kernel &&
                                   nir->info.stage == MESA_SHADER_COMPUTE;
-   const bool m5_compute_math = m5 && agx3_compute_math;
    const bool agx2_compute =
       !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
       !nir->info.ray_queries;
@@ -16524,7 +16384,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          agx3b && nir->info.stage == MESA_SHADER_COMPUTE;
       NIR_PASS(unrolled, nir, agx_nir_unroll_runtime_loops_ex, m5_unroll_factor,
                320, m5_unroll_widest, rotate_main,
-               m5 && nir->info.stage == MESA_SHADER_COMPUTE);
+               (agx3b || m5) && nir->info.stage == MESA_SHADER_COMPUTE);
       if (unrolled)
          agx_optimize_loop_nir(nir, loop_nir_opts, loop_nir_opts,
                                loop_nir_opts);
@@ -16694,7 +16554,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
        * fast variants, which are more likely to spill the extra live values.
        */
       const struct agx_shader_profile *profile = agx_shader_profile(nir);
-      if (m5 && !fast_compile &&
+      if (!fast_compile &&
           (profile->kind == AGX_PROFILE_LIGHT ||
            profile->remat == AGX_REMAT_COMPOSITE ||
            nir->info.stage == MESA_SHADER_VERTEX))
@@ -17377,7 +17237,7 @@ pre_preamble:
    /* After the selects of trivial if-else statements exist and before
     * multiply-adds are fused.
     */
-   if (m5_compute_math && !fast_compile && !nir->info.internal) {
+   if (agx3_compute_math && !fast_compile && !nir->info.internal) {
       bool unswitched = false;
       NIR_PASS(unswitched, nir, agx_nir_unswitch_uniform_mode);
       if (unswitched) {
@@ -19972,12 +19832,10 @@ agx3_sink_vertex_outputs(agx_context *ctx)
 }
 
 static bool
-agx3_vertex_alu_operand(agx_index x, bool allow_uniform, bool allow_immediate)
+agx3_vertex_alu_operand(agx_index x, bool allow_uniform)
 {
    if (agx_channels(x) != 1 || x.abs || x.neg || x.memory)
       return false;
-   if (allow_immediate && x.type == AGX_INDEX_IMMEDIATE)
-      return x.size == AGX_SIZE_16 && x.value < 256;
    if (x.size != AGX_SIZE_32)
       return false;
    /* The staged FFMA names its aligned 32-bit uniform with an 8-bit half index. */
@@ -20107,9 +19965,9 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
             a = b;
             b = t;
          }
-         if (!agx3_vertex_alu_operand(a, fma, false) ||
-             !agx3_vertex_alu_operand(b, false, false) ||
-             (fma && !agx3_vertex_alu_operand(c, false, false)))
+         if (!agx3_vertex_alu_operand(a, fma) ||
+             !agx3_vertex_alu_operand(b, false) ||
+             (fma && !agx3_vertex_alu_operand(c, false)))
             continue;
       }
 
@@ -20674,7 +20532,11 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
             depth_ops = 2;
             break;
          case AGX_OPCODE_SIGNAL_PIX:
-            if (depth_ops != 2 || I->writeout != 1)
+            /* A tail may open with the release of the covered-sample loop
+             * ahead of it (agx_reconverged_mrt_tail). */
+            if (I->writeout != 1 ||
+                !(depth_ops == 2 ||
+                  (tail && depth_ops == 0 && !colour_started)))
                return false;
             depth_ops = 3;
             break;
@@ -23428,7 +23290,7 @@ after_schedule:
 
    if ((ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE) &&
        !ctx->is_preamble && !key->is_helper && !key->fast_compile &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d) {
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d) {
       const struct agx_shader_profile *profile = agx_shader_profile(nir);
       if (ctx->stage == MESA_SHADER_FRAGMENT && profile->remat == AGX_REMAT_OPAQUE) {
          AGX_PASS(ctx, agx3_space_material_reads, 9);
@@ -25874,7 +25736,6 @@ lower_indirect_fs_input(nir_builder *b, nir_intrinsic_instr *intr,
             b, nir_imm_int(b, 0),
             .component = nir_intrinsic_component(intr),
             .interp_mode = nir_intrinsic_interp_mode(intr),
-            .flags = nir_intrinsic_flags(intr),
             .io_semantics = one_sem);
       } else {
          one = nir_load_input(
@@ -32310,7 +32171,7 @@ static bool agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
                                 bool opt_select_shifted_half,
                                 bool *cprog_rejected);
 
-/* On AGX3C compute/vertex shaders, expanding the general preamble uniform cap
+/* On AGX3 compute/vertex shaders, expanding the general preamble uniform cap
  * from 480 to 504 halves can lift occupancy or reduce spills, but on already-
  * spilling shaders an extra preamble promotion can occasionally add spills at
  * unchanged occupancy. Roll back to the 480-half cap when the 504-half compile
@@ -32472,7 +32333,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       maybe_coarse_rollback ? nir_shader_clone(NULL, nir) : NULL;
    const bool maybe_preamble_480_rollback =
       !key->fast_compile && !post_opt_skip && !key->secondary &&
-      !key->no_preamble && key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !key->no_preamble && is_agx3_early &&
       (nir->info.stage == MESA_SHADER_COMPUTE ||
        nir->info.stage == MESA_SHADER_VERTEX) &&
       (key->max_preamble_uniforms == 0 || key->max_preamble_uniforms > 480u);
@@ -32739,7 +32600,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       blob_finish(&base_blob);
    }
 
-   /* When the expanded 504-half AGX3C general preamble budget still leaves a
+   /* When the expanded 504-half general preamble budget still leaves a
     * spilling shader (above the 480-half threshold), compare against the
     * legacy 480-half cap and roll back if the wider budget added spills at
     * unchanged occupancy or lost occupancy. Promoted constants are part of
@@ -33398,6 +33259,9 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       bool reduced = false;
       if (agx3_compute_opt && nir->info.shared_size)
          NIR_PASS(reduced, nir, agx_nir_opt_shared_tree_reduce);
+      /* Emits integer subgroup reductions only, native to every ISA. */
+      if (nir->info.shared_size)
+         NIR_PASS(reduced, nir, agx_nir_opt_shared_flat_reduce);
       bool sunk = false;
       NIR_PASS(sunk, nir, agx_nir_opt_sink_single_lane_select);
       if (reduced || sunk) {

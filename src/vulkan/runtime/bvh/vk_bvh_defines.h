@@ -466,12 +466,18 @@ TYPE(vk_prefix_scan_partition, 4);
  * axis instead of each axis against its own side, as long as that leaves the
  * shorter sides enough cells. See morton_extent(). */
 #define VK_BUILD_FLAG_UNIFORM_MORTON (1 << 7)
-#define VK_BUILD_FLAG_COUNT 8
+/* H-PLOC credits a merge with part of the surface area of the two clusters. */
+#define VK_BUILD_FLAG_HPLOC_MERGE_CREDIT (1 << 8)
+/* The encoder refuses a structure whose bounds are not finite, so leave out the
+ * instances that would make them so. */
+#define VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS (1 << 9)
+#define VK_BUILD_FLAG_COUNT 10
 
 #define VK_PACKED_64BIT_BUILD_FLAGS (VK_BUILD_FLAG_PACKED_64BIT_KEYS | VK_BUILD_FLAG_PACKED_64BIT_MORTON17)
 
 #define VK_LEAF_BUILD_FLAGS (VK_BUILD_FLAG_ALWAYS_ACTIVE | VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | \
-                             VK_BUILD_FLAG_HAS_QUADS | VK_BUILD_FLAG_NO_HEADER_BOUNDS)
+                             VK_BUILD_FLAG_HAS_QUADS | VK_BUILD_FLAG_NO_HEADER_BOUNDS | \
+                             VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS)
 
 struct leaf_args {
    VOID_REF bvh;
@@ -566,7 +572,8 @@ struct ploc_args {
    uint32_t ir_leaf_type;
 };
 
-#define VK_HPLOC_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS | VK_PACKED_64BIT_BUILD_FLAGS)
+#define VK_HPLOC_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_64BIT_KEYS | VK_PACKED_64BIT_BUILD_FLAGS | \
+                              VK_BUILD_FLAG_HPLOC_MERGE_CREDIT)
 
 struct hploc_args {
    REF(vk_ir_header) header;

@@ -31,6 +31,7 @@
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "hk_gen1_rt_indirect_contract.h"
 #include "aurora/lib/agx3b_grid_helper_core.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
 #include "aurora/libagx/gen1_as.h"
 #include "util/u_debug.h"
@@ -89,6 +90,7 @@ struct hk_vertex_table_args {
    uint64_t leaves, table;
    uint32_t leaf_count, geometry_count, vertices_offset, leaf_stride;
    uint64_t header;
+   uint32_t dense, pad;
 };
 static_assert(offsetof(struct vk_ir_header, active_leaf_count) == 24,
               "vertex_table.comp reads the active leaf count");
@@ -2301,9 +2303,9 @@ hk_vertex_tables_build(VkCommandBuffer commandBuffer,
          .geometry_count = table.geometry_count,
          .vertices_offset = table.vertices_offset,
          .leaf_stride = sizeof(struct vk_ir_triangle_node),
-         .header = vk_dense_indirect_leaf_count(state)
-                      ? state->build_info->scratchData.deviceAddress +
-                           state->scratch.header_offset : 0,
+         .header = state->build_info->scratchData.deviceAddress +
+                   state->scratch.header_offset,
+         .dense = vk_dense_indirect_leaf_count(state) != 0,
       };
       /* Publishes in between are write dispatches with their own pipeline. */
       vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -3850,8 +3852,12 @@ hk_agx3b_native_build_config(VkDevice device,
       state->config.uniform_morton =
          state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    }
+   state->config.hploc_merge_credit =
+      state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+   /* agx3_envelope.comp refuses infinite bounds. */
+   state->config.finite_instance_bounds = true;
 }
 
 static VkDeviceSize
@@ -4234,8 +4240,12 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    dev->gen1_rq_code_alias = agx_va_alloc(&dev->dev, 0x1a224000, 0x4000,
       AGX_VA_USC | AGX_VA_FIXED, UINT64_C(0x10010000000));
    if (!dev->gen1_rq_code_alias) goto fail;
+   /* Nothing writes the programs after this function, so like the shader heaps
+    * they are GPU-cached on drm/aurora. The fixed binds below alias this BO's
+    * own mapping and must have the same memory attribute. */
    dev->gen1_rq_code = agx_bo_create(&dev->dev, 11108352, 0x4000,
-      AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK, "Gen1 ray query programs");
+      AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP | AGX_BO_WRITEBACK,
+      "Gen1 ray query programs");
    dev->gen1_rq_ift = agx_bo_create(&dev->dev, 0x4000, 0x4000,
       AGX_BO_WRITEBACK, "Gen1 intersection table");
    if (!dev->gen1_rq_code || !dev->gen1_rq_ift) goto fail;
@@ -4365,10 +4375,13 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
       util_flush_range(code, 11108352);
       util_flush_range(ift, 0x4000);
    }
+   const uint32_t code_bind_flags =
+      DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+      agx_aurora_bind_cache_flags(&dev->dev, dev->gen1_rq_code);
    for (unsigned i = 0; i < AGX3_RT_GEN1_RUNTIME_MAP_ROWS; i++) {
       uint64_t *r = dev->gen1_rq_maps + 3 * i;
       if (agx_bo_bind(&dev->dev, dev->gen1_rq_code, r[2], r[1], r[0],
-                      DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE))
+                      code_bind_flags))
          goto fail;
       dev->gen1_rq_bound_maps++;
    }
@@ -4935,6 +4948,22 @@ hk_GetDeviceAccelerationStructureCompatibilityKHR(
  * stays false, so a conformant application never reaches them.  They fail
  * loudly rather than silently returning success on an untouched structure.
  */
+/* What a launch of a copy ends in when a later launch of the same copy reads
+ * what it wrote. All of them load and store memory through one address, which
+ * needs no cache flush where dependencies between storage buffers take none
+ * (hk_CmdPipelineBarrier2()): the ordering record is enough. The last launch
+ * keeps the flush that consumers of the copy rely on. */
+static enum agx_barrier
+hk_gen1_as_chain_barrier(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+                !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER)
+             ? AGX_BARRIER_NONE
+             : AGX_BARRIER_ALL;
+}
+
 /* Moves the image at image (serialized: inside a serialized blob) by delta
  * slots relative to its traversal base, then restores the instance-record
  * slots the node scan cannot tell apart from nodes, from source. bytes bounds
@@ -4947,7 +4976,8 @@ hk_gen1_as_rebase(struct hk_cmd_buffer *cmd, uint64_t image, bool serialized,
    if (!delta)
       return;
    libagx_gen1_as_rebase(cmd, agx_1d(DIV_ROUND_UP(bytes, LIBAGX_GEN1_AS_SLOT_BYTES)),
-                         AGX_BARRIER_ALL, image, serialized, delta);
+                         hk_gen1_as_chain_barrier(cmd), image, serialized,
+                         delta);
    libagx_gen1_as_restore_records(cmd, agx_1d(MAX2(bytes / 128, 1)),
                                   AGX_BARRIER_ALL, image, serialized, source,
                                   source_serialized, metadata);
@@ -4999,13 +5029,15 @@ hk_CmdCopyAccelerationStructureKHR(
    if (!hk_vertex_table_entry(cmd, dst, &dst_entry) ||
        !hk_vertex_table_entry(cmd, src, &src_entry))
       return;
+   const uint32_t delta =
+      hk_gen1_as_slot_bias(dev, dst) - hk_gen1_as_slot_bias(dev, src);
    libagx_gen1_as_copy(cmd, agx_1d(DIV_ROUND_UP(src->size, 16)),
-                      AGX_BARRIER_ALL, hk_as_native_va(dst),
+                      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
+                      hk_as_native_va(dst),
                       hk_as_native_va(src), dst_metadata, src_metadata, dst_id,
                       info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
                       dst_entry, src_entry, dst->size, src->size);
-   hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size,
-                     hk_gen1_as_slot_bias(dev, dst) - hk_gen1_as_slot_bias(dev, src),
+   hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size, delta,
                      hk_as_native_va(src), false, src_metadata);
 }
 

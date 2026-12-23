@@ -94,6 +94,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_agx3b_combined_sampler.c',
   'agx_nir_ray_query.c',
   'agx_nir_gen1_ray_query.c',
+  'agx_nir_rq_loops.c',
   'agx_nir_lower_math.c',
   'agx_nir_lower_shared_bitsize.c',
   'agx_nir_opt_shared_phase_cse.c',
@@ -593,6 +594,21 @@ if with_tests
       files(
         'agx3_slot_core.c',
         'test/test-agx3-slot-core.c',
+      ),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx3_resource_ir',
+    executable(
+      'agx3_resource_ir_test',
+      files(
+        'agx3_resource_ir.c',
+        'test/test-agx3-resource-ir.c',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
@@ -1314,18 +1330,6 @@ if with_tests
     executable(
       'agx_nir_reassoc_loop_fma_test',
       files('test/test-reassoc-loop-fma.c'),
-      c_args : [c_msvc_compat_args, no_override_init_args],
-      gnu_symbol_visibility : 'hidden',
-      dependencies : [idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-    ),
-    suite : ['asahi'],
-  )
-  test(
-    'agx_nir_uniform_unit_global_id',
-    executable(
-      'agx_nir_uniform_unit_global_id_test',
-      files('test/test-uniform-unit-global-id.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
