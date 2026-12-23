@@ -99,10 +99,20 @@ lower_tes_load(nir_builder *b, nir_intrinsic_instr *intr)
 static nir_def *
 tcs_load_input(nir_builder *b, nir_intrinsic_instr *intr)
 {
-   nir_def *base = nir_imul(
-      b, tcs_unrolled_id(b),
+   nir_def *wg_id = nir_load_workgroup_id(b);
+
+   /* The vertex shader stores every vertex of an instance, also those at the
+    * end that do not fill a patch (poly_nir_lower_vs_before_gs()). The next
+    * instance starts after them.
+    */
+   nir_def *instance_base =
+      nir_imul(b, nir_channel(b, wg_id, 1),
+               poly_input_vertices(b, nir_load_vertex_param_buffer_poly(b)));
+   nir_def *patch_base = nir_imul(
+      b, nir_channel(b, wg_id, 0),
       poly_tcs_patch_vertices_in(b, nir_load_tess_param_buffer_poly(b)));
-   nir_def *vertex = nir_iadd(b, base, intr->src[0].ssa);
+   nir_def *vertex = nir_iadd(b, nir_iadd(b, instance_base, patch_base),
+                              intr->src[0].ssa);
 
    return poly_load_per_vertex_input(b, intr, vertex);
 }

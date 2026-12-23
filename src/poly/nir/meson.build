@@ -65,6 +65,17 @@ if with_tests
     suite : 'poly',
   )
   test(
+    'poly-tcs-inputs',
+    executable(
+      'poly-tcs-inputs',
+      '../tests/poly_tcs_input_tests.c',
+      include_directories : [inc_poly],
+      link_with : [libpoly_nir],
+      dependencies : [idep_nir, idep_mesautil, idep_libpoly],
+    ),
+    suite : 'poly',
+  )
+  test(
     'poly-adj-map',
     executable(
       'poly-adj-map',
