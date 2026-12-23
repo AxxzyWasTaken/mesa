@@ -25214,8 +25214,8 @@ hk_added_gs_words(const struct poly_passthrough_gs_key *key, uint64_t outputs,
 
 /* Let the first geometry shader that the driver adds pass gl_PrimitiveID on if
  * the fragment shader reads it: the index of the patch, which the last stage
- * writes after tessellation (poly_nir_lower_tes()), or that of the primitive.
- * The hardware would number the primitives that are rasterized.
+ * writes after tessellation (poly_nir_write_tes_patch_id()), or that of the
+ * primitive. The hardware would number the primitives that are rasterized.
  *
  * 31 vec4 outputs leave no word for it. The fragment shader then does get the
  * number of the hardware, as one more word would lose the device. `words` are
