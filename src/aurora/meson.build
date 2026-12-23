@@ -1199,6 +1199,24 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     suite : ['asahi'],
   )
 
+  # Sparse buffers bind in single 16 KiB pages.
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-sparse-buffer-pages',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_vulkan_sparse_buffer_pages, 'bind-only',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   foreach chip : ['g15g', 'g15s', 'g15c', 'g16g', 'g17p', 'g17s']
     # Descriptor buffer sizes and strides as vkd3d-proton lays out its heaps.
     test(
