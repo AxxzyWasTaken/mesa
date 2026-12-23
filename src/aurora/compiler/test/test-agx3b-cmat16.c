@@ -16,7 +16,6 @@
 #include "agx_nir.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
-#include <vulkan/vulkan_core.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1101,7 +1100,7 @@ check_tensor_ssbo_index_cap(unsigned ptr_bits, unsigned dim)
 
    nir_def *desc_idx = nir_load_vulkan_descriptor(
       &b, 1, ptr_bits, nir_imm_int(&b, 0),
-      .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      .desc_type = nir_descriptor_type_storage_buffer);
    nir_deref_instr *ssbo = nir_build_deref_cast(
       &b, desc_idx, nir_var_mem_ssbo, glsl_float_type(), 4);
 

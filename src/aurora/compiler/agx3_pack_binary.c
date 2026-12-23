@@ -11409,7 +11409,7 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
       uint8_t coverage;
    } halves[192] = {0};
    const unsigned samples = ctx->key->fs.nr_samples;
-   const uint8_t full_cov = BITFIELD_MASK(samples);
+   const unsigned full_cov = BITFIELD_MASK(samples);
    bool stopped = false;
 
    agx_foreach_instr_global(ctx, I) {
@@ -11477,7 +11477,7 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
          value = I->imm;
       } else if (scalar && I->op == AGX_OPCODE_GET_SR_COVERAGE &&
                  I->sr == AGX_SR_INPUT_SAMPLE_MASK) {
-         coverage = BITFIELD_MASK(samples);
+         coverage = full_cov;
       } else if (scalar && I->op == AGX_OPCODE_BITOP &&
                  I->nr_srcs == 2 && !I->saturate) {
          bool known[2] = {false};

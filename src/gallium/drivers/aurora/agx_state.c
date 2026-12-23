@@ -24383,9 +24383,6 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
          .layout = AGX_LAYOUT_GPU,
          .channels = channels,
          .address = base + ail_get_layer_offset_B(layout, layer),
-         .width = layout->width_px,
-         .height = layout->height_px,
-         .depth = layered ? layer_count : 1,
          .first_level = level,
          .last_level = level,
          .unk_mipmapped = layout->levels > 1,
@@ -24396,6 +24393,9 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
             ((uint64_t)layer * layout->compression_layer_stride_B),
          .page_aligned_layers = layout->page_aligned_layers,
       };
+      cfg.width = layout->width_px;
+      cfg.height = layout->height_px;
+      cfg.depth = layered ? layer_count : 1;
       agx_g17p_decompress_texture_format(channels, &cfg);
       if (msaa)
          cfg.samples = agx_translate_sample_count(layout->sample_count_sa);
