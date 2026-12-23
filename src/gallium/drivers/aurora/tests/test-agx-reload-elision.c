@@ -1426,6 +1426,38 @@ check_draw_elision(void)
       CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) != 0);
       pctx->flush(pctx, NULL, 0);
 
+      /* A depth plane without any clear: if the tiler heap runs out, tiles
+       * outside the box can be stored too, so the submitted background program
+       * MUST load the colour like the partial one does. Without a depth plane
+       * it stays elided. */
+      {
+         struct pipe_depth_stencil_alpha_state z_test = base_zs;
+         z_test.depth_enabled = true;
+         z_test.depth_func = PIPE_FUNC_LEQUAL;
+         void *z_test_cso = pctx->create_depth_stencil_alpha_state(pctx, &z_test);
+         agx_resource_set_valid(agx_resource(zs256), 0);
+         for (unsigned depth = 0; depth < 2; ++depth) {
+            pctx->set_framebuffer_state(pctx, depth ? &fb256_z : &fb256);
+            pctx->set_scissor_states(pctx, 0, 1, &aligned_ss);
+            pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+            CHECK((agx_get_batch(ctx)->load & PIPE_CLEAR_COLOR0) == 0);
+            if (depth)
+               pctx->bind_depth_stencil_alpha_state(pctx, z_test_cso);
+            pctx->draw_vbo(pctx, &dinfo, 0, NULL, &draw3, 1);
+            reset_captured_renders();
+            pctx->flush(pctx, NULL, 0);
+            CHECK(captured_render_count == 1);
+            CHECK((captured_renders[0].depth.base != 0) == depth);
+            const bool loads = captured_renders[0].bg.rsrc_spec ==
+                                  captured_renders[0].partial_bg.rsrc_spec &&
+                               captured_renders[0].bg_rsrc_spec_hi ==
+                                  captured_renders[0].bg_partial_rsrc_spec_hi;
+            CHECK(loads == depth);
+         }
+         pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+         pctx->delete_depth_stencil_alpha_state(pctx, z_test_cso);
+      }
+
       /* (e) 4x MSAA direct and staged resolve after sub-rect reload elision:
        *     attaching key.resolve to a batch with elided_load_mask MUST
        *     restore batch->load and set DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES
