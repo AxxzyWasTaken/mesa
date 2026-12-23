@@ -567,6 +567,7 @@ bool agx_nir_lower_texture_early_with_2d_robustness(struct nir_shader *s,
                                                     bool lower_2d_robustness);
 
 bool agx_nir_opt_shared_tree_reduce(struct nir_shader *shader);
+bool agx_nir_opt_shared_flat_reduce(struct nir_shader *shader);
 bool agx_nir_opt_sink_single_lane_select(struct nir_shader *shader);
 
 bool agx_nir_opt_nonneg_idiv(struct nir_shader *shader);
