@@ -12137,7 +12137,7 @@ TEST_F(AGX3PackBinary, FloatRegisterLivenessRetiresUnsupportedCompactWaits)
     * with zero wait carriers, matching the expected native encoding verbatim. */
    EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
    const struct agx3_falu_mods m = {0};
-   struct agx3_falu_runtime rt = {0};
+   struct agx3_falu_runtime rt = {};
    rt.cache[1] = true;
    rt.wait_mask = 0x5; /* slots 1 (x) and 3 (y) */
    uint8_t expected[AGX3_FALU_MOD_MAX_LENGTH], expected_len = 0;

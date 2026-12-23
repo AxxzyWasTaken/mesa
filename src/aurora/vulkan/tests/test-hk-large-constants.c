@@ -77,7 +77,7 @@ build_const_lut_shader(mesa_shader_stage stage, unsigned count)
       nir_store_global(&b, loaded, nir_imm_int64(&b, 0x2000000000ull),
                        .write_mask = 0x1, .align_mul = 4);
    } else {
-      gl_varying_slot loc =
+      unsigned loc =
          stage == MESA_SHADER_VERTEX ? VARYING_SLOT_VAR0 : FRAG_RESULT_DATA0;
       nir_store_output(&b, loaded, nir_imm_int(&b, 0), .write_mask = 0x1,
                        .io_semantics = {.location = loc, .num_slots = 1},

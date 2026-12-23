@@ -89,8 +89,11 @@ check(nir_op op, const uint32_t (*cases)[3], bool half_operands)
          }
       }
    }
-   while (nir_opt_constant_folding(b.shader) | nir_opt_dce(b.shader))
-      ;
+   bool progress;
+   do {
+      progress = nir_opt_constant_folding(b.shader);
+      progress |= nir_opt_dce(b.shader);
+   } while (progress);
 
    unsigned i = 0, bad = 0;
    nir_foreach_block(block, impl) {
