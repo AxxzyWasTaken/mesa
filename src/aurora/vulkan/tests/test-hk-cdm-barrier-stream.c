@@ -607,6 +607,7 @@ agx3_reset_cs_with_weak_barrier(struct fixture *f)
    f->cs.memory_flush_end = NULL;
    f->cs.pending_ssbo_barrier_end = NULL;
    f->cs.pending_ssbo_image_flush = false;
+   f->cs.pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
    f->cs.pending_indirect_arg_flush = false;
    f->cs.has_unflushed_xfer_write = false;
    f->cs.pending_xfer_visibility_flush = false;

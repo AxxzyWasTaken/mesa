@@ -164,6 +164,23 @@ enum hk_sync_kind {
 
 #define HK_SYNC_NUM_KINDS 12
 
+/* The graphics stages in the order of the pipeline, as coarse as a dependency
+ * chain through them is tracked (hk_cs::pending_gfx_chain). A second scope
+ * includes all logically later stages and a first scope all logically earlier
+ * ones, so a barrier continues a chain if its latest source stage is the
+ * earliest stage the chain has reached, or a later one. */
+enum hk_sync_gfx_stage {
+   HK_SYNC_GFX_STAGE_NONE = 0,
+   /* Indirect draw parameters and conditional rendering. */
+   HK_SYNC_GFX_STAGE_INDIRECT,
+   /* Index and vertex attribute fetch. */
+   HK_SYNC_GFX_STAGE_VERTEX_INPUT,
+   /* Vertex to mesh shaders, and transform feedback. */
+   HK_SYNC_GFX_STAGE_PRE_RASTER,
+   /* Fragment work and attachment accesses. */
+   HK_SYNC_GFX_STAGE_FRAGMENT,
+};
+
 static inline uint16_t
 hk_sync_with_xfer_mem(uint16_t kind, bool is_vdm)
 {
@@ -1393,6 +1410,17 @@ void hk_sync_dependency_kinds(const VkDependencyInfo *info, bool image_class,
  * barrier names a host access, or MEMORY_READ or MEMORY_WRITE with the host
  * stage in its destination scope. */
 bool hk_sync_dependency_has_host_access(const VkDependencyInfo *info);
+
+/* Whether a memory or buffer barrier of the dependency continues the chain of
+ * cs, an open compute stream (hk_cs::pending_gfx_chain), to compute work that
+ * may read memory other than through shader loads, such as descriptor buffers.
+ * Ask before hk_sync_note_gfx_chain() for the same dependency. */
+bool hk_sync_dependency_chains_cdm_fetch(const struct hk_cs *cs,
+                                         const VkDependencyInfo *info);
+
+/* Record the graphics stages that the dependency makes wait for writes which
+ * cs, an open compute stream or NULL, has yet to flush. */
+void hk_sync_note_gfx_chain(struct hk_cs *cs, const VkDependencyInfo *info);
 
 /* The first synchronization scopes, as kinds, of the barriers of a dependency
  * that perform a device-to-host domain operation. Zero when none does, or

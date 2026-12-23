@@ -731,6 +731,36 @@ records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |                              \
     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
 
+/* The other graphics stages by their place in the pipeline
+ * (enum hk_sync_gfx_stage): vertex and index fetch, the shaders in front of
+ * rasterization, and what follows it. */
+#define HK_SYNC_VTX_INPUT_STAGES                                               \
+   (VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |                                     \
+    VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |                                      \
+    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT)
+
+#define HK_SYNC_PRE_RASTER_STAGES                                              \
+   (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |                                    \
+    VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |                      \
+    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |                   \
+    VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |                           \
+    VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |                                  \
+    VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |                                  \
+    VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT)
+
+#define HK_SYNC_RASTER_STAGES                                                  \
+   (HK_SYNC_FRAG_STAGES |                                                      \
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |             \
+    VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT)
+
+/* Every stage that is not graphics work or has a place in its pipeline. The
+ * rest may stand anywhere in it: ALL_GRAPHICS, ALL_COMMANDS, unknown bits. */
+#define HK_SYNC_PLACED_STAGES                                                  \
+   (HK_SYNC_BOTH_STAGES | HK_SYNC_VTX_INPUT_STAGES |                           \
+    HK_SYNC_PRE_RASTER_STAGES | HK_SYNC_RASTER_STAGES |                        \
+    HK_SYNC_COMPUTE_STAGES | HK_SYNC_XFER_STAGES | HK_SYNC_NO_STAGES)
+
 static uint16_t
 stage_kinds(VkPipelineStageFlags2 stages, bool dst)
 {
@@ -953,6 +983,143 @@ hk_sync_dependency_has_host_access(const VkDependencyInfo *info)
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
       if (barrier_has_host_access(b->dstStageMask, b->dstAccessMask))
+         return true;
+   }
+
+   return false;
+}
+
+/* The earliest graphics stage in a second scope, which includes every
+ * logically later stage as well. */
+static enum hk_sync_gfx_stage
+earliest_gfx_stage(VkPipelineStageFlags2 dst_stages)
+{
+   /* In the second scope BOTTOM_OF_PIPE is NONE. */
+   dst_stages &= ~VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+   if (dst_stages & (HK_SYNC_BOTH_STAGES | ~HK_SYNC_PLACED_STAGES))
+      return HK_SYNC_GFX_STAGE_INDIRECT;
+   if (dst_stages & HK_SYNC_VTX_INPUT_STAGES)
+      return HK_SYNC_GFX_STAGE_VERTEX_INPUT;
+   if (dst_stages & HK_SYNC_PRE_RASTER_STAGES)
+      return HK_SYNC_GFX_STAGE_PRE_RASTER;
+   if (dst_stages & HK_SYNC_RASTER_STAGES)
+      return HK_SYNC_GFX_STAGE_FRAGMENT;
+   return HK_SYNC_GFX_STAGE_NONE;
+}
+
+/* The latest graphics stage in a first scope, which includes every logically
+ * earlier stage as well. */
+static enum hk_sync_gfx_stage
+latest_gfx_stage(VkPipelineStageFlags2 src_stages)
+{
+   /* In the first scope TOP_OF_PIPE is NONE. */
+   src_stages &= ~VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   if (src_stages & (HK_SYNC_RASTER_STAGES | ~HK_SYNC_PLACED_STAGES))
+      return HK_SYNC_GFX_STAGE_FRAGMENT;
+   if (src_stages & HK_SYNC_PRE_RASTER_STAGES)
+      return HK_SYNC_GFX_STAGE_PRE_RASTER;
+   if (src_stages & HK_SYNC_VTX_INPUT_STAGES)
+      return HK_SYNC_GFX_STAGE_VERTEX_INPUT;
+   if (src_stages & HK_SYNC_BOTH_STAGES)
+      return HK_SYNC_GFX_STAGE_INDIRECT;
+   return HK_SYNC_GFX_STAGE_NONE;
+}
+
+/* Whether a barrier continues a chain that has reached the given graphics
+ * stage: the first scope of the one and the second scope of the other share a
+ * stage. */
+static bool
+barrier_continues_gfx_chain(enum hk_sync_gfx_stage chain,
+                            VkPipelineStageFlags2 src_stages)
+{
+   return chain != HK_SYNC_GFX_STAGE_NONE &&
+          latest_gfx_stage(src_stages) >= chain;
+}
+
+/* Lower *earliest to the first graphics stage that a barrier makes wait for
+ * the stream: one that starts at compute or transfer work, or that continues
+ * the chain. */
+static void
+barrier_note_gfx_chain(enum hk_sync_gfx_stage chain,
+                       VkPipelineStageFlags2 src_stages,
+                       VkPipelineStageFlags2 dst_stages,
+                       enum hk_sync_gfx_stage *earliest)
+{
+   const enum hk_sync_gfx_stage reached = earliest_gfx_stage(dst_stages);
+   if (reached == HK_SYNC_GFX_STAGE_NONE ||
+       (*earliest != HK_SYNC_GFX_STAGE_NONE && *earliest <= reached))
+      return;
+
+   if ((hk_sync_kinds_src(src_stages) & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) ||
+       barrier_continues_gfx_chain(chain, src_stages))
+      *earliest = reached;
+}
+
+void
+hk_sync_note_gfx_chain(struct hk_cs *cs, const VkDependencyInfo *info)
+{
+   if (!cs ||
+       !(cs->pending_xfer_visibility_flush || cs->pending_ssbo_image_flush))
+      return;
+
+   /* The barriers of one dependency do not continue each other. Image barriers
+    * count: as links of a chain they order all work of their stages. */
+   const enum hk_sync_gfx_stage chain = cs->pending_gfx_chain;
+   enum hk_sync_gfx_stage *earliest = &cs->pending_gfx_chain;
+
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      barrier_note_gfx_chain(chain, b->srcStageMask, b->dstStageMask, earliest);
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      barrier_note_gfx_chain(chain, b->srcStageMask, b->dstStageMask, earliest);
+   }
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      barrier_note_gfx_chain(chain, b->srcStageMask, b->dstStageMask, earliest);
+   }
+}
+
+/* Whether a barrier continues the chain to compute work that may read memory
+ * other than through shader loads: a descriptor buffer, or anything
+ * (MEMORY_READ). An earlier barrier of the chain made the writes available, so
+ * this one need not name them or the stages that wrote them. */
+static bool
+barrier_chains_cdm_fetch(enum hk_sync_gfx_stage chain,
+                         VkPipelineStageFlags2 src_stages,
+                         VkPipelineStageFlags2 dst_stages,
+                         VkAccessFlags2 dst_access)
+{
+   const VkAccessFlags2 fetch_access =
+      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+      VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | VK_ACCESS_2_MEMORY_READ_BIT;
+   return (dst_access & fetch_access) &&
+          (hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE) &&
+          barrier_continues_gfx_chain(chain, src_stages);
+}
+
+/* Image barriers do not count: they make only the image visible. */
+bool
+hk_sync_dependency_chains_cdm_fetch(const struct hk_cs *cs,
+                                    const VkDependencyInfo *info)
+{
+   if (!cs || cs->pending_gfx_chain == HK_SYNC_GFX_STAGE_NONE)
+      return false;
+
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (barrier_chains_cdm_fetch(cs->pending_gfx_chain, b->srcStageMask,
+                                   b->dstStageMask, b->dstAccessMask))
+         return true;
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (barrier_chains_cdm_fetch(cs->pending_gfx_chain, b->srcStageMask,
+                                   b->dstStageMask, b->dstAccessMask))
          return true;
    }
 
