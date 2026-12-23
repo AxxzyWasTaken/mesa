@@ -11071,9 +11071,9 @@ struct agx3_g17p_mrt_protocol {
    /* A G18 single-sample mixed-format fragment of native1130 forms
     * (agx3_g18_native_mixed_shader, run 1139). */
    bool native_mixed;
-   /* Stores carry the coverage register. When every partition is stored,
-    * all of their classes are acquired and released once, around all the
-    * stores. */
+   /* Stores carry the coverage register. When every partition is stored, or
+    * the stored ones sample by sample, all of their classes are acquired and
+    * released once, around all the stores. */
    bool multisample;
    bool multisample_combined;
    /* Monolithic fragment with on-chip tile loads (local_read / subpassLoad)
@@ -12416,9 +12416,16 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
    }
 
    unsigned store_count = 0;
-   p.multisample_combined = p.multisample;
+   /* A fragment that writes only some targets brackets each on its own, and
+    * the release behind a store lets the next fragment have that target. A
+    * sample loop comes back to the target for its other samples, so it holds
+    * the classes of all stored targets until its last store. An eMRT epilog
+    * stores every target in the tile, or is refused at its colour wait. */
+   p.multisample_combined =
+      p.multisample &&
+      (stored_partitions == p.count ||
+       (stores_per_partition > 1 && !ctx->key->g17p_emrt));
    for (int i = p.count - 1; i >= 0; --i) {
-      p.multisample_combined &= p.stores[i] != 0;
       /* `partitions` already enumerates every framebuffer attachment, so its
        * ordinal is the identity; otherwise the attachment names itself.
        * Apple's sparse-target fragments all disagree with the ordinal: an
@@ -16963,6 +16970,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       g17p_mrt.multisample_combined &&
       (g17p_mrt.combined_classes == 12 || g17p_mrt.combined_classes == 48 ||
        g17p_mrt.combined_classes == 60 || g17p_mrt.combined_classes == 192 ||
+       g17p_mrt.combined_classes == 204 || g17p_mrt.combined_classes == 240 ||
        g17p_mrt.combined_classes == 252);
    unsigned vertex_loads_seen = 0;
    unsigned loop_depth = 0;
@@ -17021,8 +17029,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
    if (interleaved_zs) {
       uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len;
-      if (!agx3_pixel_wait(enc, g17p_mrt.combined_classes | 1, 0, bytes,
-                           &len) ||
+      /* Together with the depth class, only one pair or a leading run of pairs
+       * is known. Two pairs with a gap take all three; the final release ends
+       * every class held. */
+      const uint32_t classes =
+         g17p_mrt.combined_classes == 204 || g17p_mrt.combined_classes == 240
+            ? 252 : g17p_mrt.combined_classes;
+      if (!agx3_pixel_wait(enc, classes | 1, 0, bytes, &len) ||
           !agx3_append(emission, bytes, len))
          AGX3_PACK_FAIL();
       g17p_mrt_acquired = true;
@@ -19796,8 +19809,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 * through the coverage register and release those classes once
                 * (msaa/native/persample/msmrt*.py). Blended fragments open the
                 * same lifetime at their first load and keep it through the
-                * final store. Fragments writing only some targets bracket each
-                * partition as at one sample (mssubset.py). */
+                * final store, also when they leave other targets alone.
+                * Fragments that store only some targets, all samples at once,
+                * bracket each partition as at one sample (mssubset.py). */
                uint8_t bytes[AGX3_PIXEL_MAX_LENGTH];
                uint8_t len = 0;
                const bool load = I->op == AGX_OPCODE_LD_TILE;
