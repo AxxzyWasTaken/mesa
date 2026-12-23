@@ -927,9 +927,16 @@ typedef struct {
     * near-tier AGX3C rematerialization retries. */
    unsigned occupancy_remat_cap;
    bool compute_split_remat;
+   /* Set by agx_pressure_schedule() when it left a compute block above the
+    * targeted occupancy tier because the block has texture reads and no buffer
+    * loads. */
+   bool skipped_texture_cliff;
    enum agx_m5_sample_sched_mode {
       AGX_M5_SAMPLE_SCHED_DEFAULT = 0,
       AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+      /* Pressure-first, and also retry occupancy cliffs on the texture blocks
+       * that the other modes skip. */
+      AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES,
    } sample_sched_mode;
 
    /* Run agx_hoist_loads on this M5 vertex, fragment, or compute program with
@@ -1690,6 +1697,11 @@ bool agx3b_in_register_cliff_band(unsigned nr_gprs);
 bool agx3b_should_try_cliff_rescue(const struct agx_shader_info *base);
 bool agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
                                 const struct agx_shader_info *cand);
+bool agx3b_should_retry_texture_cliffs(const struct agx_shader_info *best,
+                                       unsigned base_threads,
+                                       bool skipped_texture_cliff);
+bool agx3b_texture_cliff_retry_better(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand);
 bool agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base);
 bool agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);

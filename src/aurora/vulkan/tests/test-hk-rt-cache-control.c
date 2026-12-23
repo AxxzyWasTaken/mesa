@@ -3661,12 +3661,13 @@ main(void)
          .intersection = 48, .callable = 100,
       };
       uint32_t leaf;
+      const uint32_t rec = HK_RT_RETURN_RECORD_SIZE;
       CHECK(hk_rt_continuation_stack_size(&sizes, 5, false, 0, &leaf) ==
-            32 + (48 + 32) + 5 * (80 + 32) + 112 && leaf == 112);
+            rec + (48 + rec) + 5 * (80 + rec) + 112 && leaf == 112);
       CHECK(hk_rt_continuation_stack_size(&sizes, 5, true, 0, &leaf) ==
-            32 + (48 + 32) + 5 * (80 + 32) + 31 * (112 + 32) + 112);
+            rec + (48 + rec) + 5 * (80 + rec) + 31 * (112 + rec) + 112);
       CHECK(hk_rt_continuation_stack_size(&sizes, 5, false, 72, &leaf) ==
-            32 + (48 + 32) + 5 * (80 + 32) + 160 && leaf == 80 + 80);
+            rec + (48 + rec) + 5 * (80 + rec) + 160 && leaf == 80 + 80);
       /* Verify real compiled NIR launch-ID reconstruction and OOB guard across
        * partial edge tiles at heights 1, 2, 4, and 5. */
       ci = info(0);

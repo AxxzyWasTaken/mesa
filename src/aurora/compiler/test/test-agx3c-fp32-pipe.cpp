@@ -267,6 +267,126 @@ TEST_F(Fp32Pipe, HalfProductBesideFullProduct)
    EXPECT_EQ(count(b.shader, nir_op_fmul), 1u);
 }
 
+/* dot(n, v * s), as normalizing v leaves it */
+TEST_F(Fp32Pipe, FactorScaledDot)
+{
+   for (unsigned signs : {0u, 7u, 2u}) {
+      nir_def *s = input(), *sum = NULL;
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_def *x = nir_fmul(&b, input(), s);
+         x = i == 1 ? nir_fmul(&b, x, input()) : nir_fmul(&b, input(), x);
+         if (signs & (1u << i))
+            x = nir_fneg(&b, x);
+         sum = sum ? nir_fadd(&b, x, sum) : x;
+      }
+      output(sum);
+   }
+   check(agx_nir_opt_factor_sums, true, 1e-6);
+   EXPECT_EQ(count(b.shader, nir_op_fmul), 3u * 4);
+   EXPECT_EQ(count(b.shader, nir_op_fadd), 3u * 2);
+   EXPECT_FALSE(agx_nir_opt_factor_sums(b.shader));
+}
+
+/* s * (t * (a * b + c * d) + e * f) + g */
+TEST_F(Fp32Pipe, FactorNestedSums)
+{
+   nir_def *s = input(), *t = input();
+   nir_def *st = nir_fmul(&b, s, t);
+   nir_def *x = nir_fmul(&b, nir_fmul(&b, input(), input()), st);
+   nir_def *y = nir_fmul(&b, input(), nir_fmul(&b, s, t));
+   y = nir_fmul(&b, y, input());
+   nir_def *z = nir_fmul(&b, nir_fmul(&b, s, input()), input());
+   output(nir_fadd(&b, nir_fadd(&b, x, input()), nir_fadd(&b, y, z)));
+   check(agx_nir_opt_factor_sums, true, 1e-6);
+   EXPECT_EQ(count(b.shader, nir_op_fmul), 5u);
+   EXPECT_EQ(count(b.shader, nir_op_fadd), 3u);
+}
+
+/* Factoring these saves nothing once the additions fuse and the products of
+ * uniforms move to the preamble.
+ */
+TEST_F(Fp32Pipe, FactorKeepsCheapSums)
+{
+   nir_def *s = input(), *u[3];
+   for (unsigned i = 0; i < 3; ++i)
+      u[i] = nir_load_preamble(&b, 1, 32, .base = static_cast<int>(2 * i));
+
+   output(nir_fadd(&b, nir_fmul(&b, s, input()), nir_fmul(&b, s, input())));
+   output(nir_fadd(&b, nir_fmul(&b, s, input()), s));
+   output(nir_fadd(&b, nir_fmul(&b, nir_fmul(&b, u[0], u[1]), input()),
+                   nir_fmul(&b, nir_fmul(&b, u[0], u[2]), input())));
+   check(agx_nir_opt_factor_sums, false, 0);
+}
+
+TEST_F(Fp32Pipe, FactorKeepsSharedAndPreciseProducts)
+{
+   for (unsigned trial = 0; trial < 3; ++trial) {
+      nir_def *s = input(), *x[2];
+      if (trial == 1)
+         b.fp_math_ctrl = nir_fp_exact;
+      for (auto &p : x)
+         p = nir_fmul(&b, input(), s);
+      nir_def *y[2];
+      for (unsigned i = 0; i < 2; ++i)
+         y[i] = nir_fmul(&b, x[i], input());
+      if (trial == 2)
+         b.fp_math_ctrl = nir_fp_no_reassoc | nir_fp_no_transform;
+      output(nir_fadd(&b, y[0], y[1]));
+      b.fp_math_ctrl = nir_fp_fast_math;
+      if (trial == 0) {
+         output(x[0]);
+         output(x[1]);
+      }
+   }
+   check(agx_nir_opt_factor_sums, false, 0);
+}
+
+/* if (valid) { m1 += x; m2 += x * x; m3 += -0.5 * x; } for some texels */
+TEST_F(Fp32Pipe, ConditionalMoments)
+{
+   nir_def *m[3] = {input(), input(), input()};
+   for (unsigned t = 0; t < 3; ++t) {
+      nir_def *x = input();
+      nir_def *valid = nir_flt(&b, nir_imm_float(&b, 0.0), input());
+      nir_def *invalid = nir_inot(&b, valid);
+      nir_def *add[3] = {x, nir_fmul(&b, x, x),
+                         nir_fmul_imm(&b, nir_fneg(&b, x), 0.5)};
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_def *sum = nir_fadd(&b, m[i], add[i]);
+         m[i] = t == 1 ? nir_bcsel(&b, invalid, m[i], sum)
+                       : nir_bcsel(&b, valid, sum, m[i]);
+      }
+   }
+   for (nir_def *x : m)
+      output(x);
+   check(agx_nir_opt_conditional_sums, true, 1e-6);
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 3u);
+   EXPECT_EQ(count(b.shader, nir_op_fadd), 9u);
+   EXPECT_FALSE(agx_nir_opt_conditional_sums(b.shader));
+}
+
+/* One sum has nothing to share. The weight may be infinite if the texel is not
+ * valid. Different conditions do not combine.
+ */
+TEST_F(Fp32Pipe, KeepConditionalSums)
+{
+   for (unsigned trial = 0; trial < 3; ++trial) {
+      nir_def *x = input(), *weight = input();
+      nir_def *valid = nir_flt(&b, nir_imm_float(&b, 0.0), input());
+      nir_def *other = nir_flt(&b, nir_imm_float(&b, 0.0), input());
+      nir_def *m1 = input(), *m2 = input();
+      output(nir_bcsel(&b, valid, nir_fadd(&b, m1, x), m1));
+      if (trial == 1) {
+         nir_def *y = nir_fmul(&b, x, weight);
+         output(nir_bcsel(&b, valid, nir_fadd(&b, m2, y), m2));
+      } else if (trial == 2) {
+         nir_def *y = nir_fmul(&b, x, x);
+         output(nir_bcsel(&b, other, nir_fadd(&b, m2, y), m2));
+      }
+   }
+   check(agx_nir_opt_conditional_sums, false, 0);
+}
+
 /* rgb += w * c; lum += w * dot(c, k) */
 class LinearSums : public Fp32Pipe {
  protected:

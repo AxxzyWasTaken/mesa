@@ -1460,8 +1460,12 @@ agx_pressure_schedule(agx_context *ctx)
                      /* Uncapped dynamic compute sample hoisting in
                       * agx_ilp_schedule() rewrites texture-sample-only compute
                       * blocks immediately after pressure scheduling; avoid
-                      * perturbing their pre-ILP order. */
-                     if (ctx->stage == MESA_SHADER_COMPUTE) {
+                      * perturbing their pre-ILP order. A pressure-first trial
+                      * never runs that uncapped hoist, but the retry shortens
+                      * the overlap of the samples, so only do it on request. */
+                     if (ctx->stage == MESA_SHADER_COMPUTE &&
+                         ctx->sample_sched_mode !=
+                            AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES) {
                         unsigned nr_tex = 0, nr_dev = 0;
                         agx_foreach_instr_in_block(block, I) {
                            if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
@@ -1473,6 +1477,7 @@ agx_pressure_schedule(agx_context *ctx)
                               nr_dev++;
                         }
                         if (nr_tex >= 4 && nr_dev == 0) {
+                           ctx->skipped_texture_cliff = true;
                            all_promoted = false;
                            break;
                         }
@@ -4954,7 +4959,7 @@ agx_ilp_schedule(agx_context *ctx)
       m5_dense_sample_trial = total_samples >= 4;
    }
    const bool pf_subpeak_only =
-      ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+      ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT &&
       !ctx->is_preamble;
    const bool agx3_pf_compute =
       agx3b_compute || (m5_compute && !ctx->key->dev.emit_agx3d);
@@ -5457,7 +5462,7 @@ agx_ilp_schedule(agx_context *ctx)
        * using the dependency scheduler, without a sample hoist window.
        * Allow four more scalar values locally within the occupancy step.
        */
-      if (samples == 1 && device_loads == 1 && loads == 1 && m5_compute &&
+      if (samples == 1 && device_loads == 1 && loads == 1 &&
           agx3_cs_subpeak_small && !in_loop[block->index] && !ctx->ra_budget_cut &&
           ra_size16 && agx_shader_profile(ctx->nir)->kind == AGX_PROFILE_FOG &&
           ilp_schedule_block(
@@ -7556,7 +7561,6 @@ agx_hoist_loads(agx_context *ctx)
    const bool hoist_tex = agx3 && !ctx->is_preamble;
    const bool keep_tex_order =
       hoist_tex && ctx->stage == MESA_SHADER_COMPUTE &&
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !ctx->key->dev.emit_agx3d && !ctx->key->fast_compile &&
       agx_shader_profile(ctx->nir)->kind == AGX_PROFILE_FOG;
    const unsigned chain_limit = agx3 ? 8u : 4u;

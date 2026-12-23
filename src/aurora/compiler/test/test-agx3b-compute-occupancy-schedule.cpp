@@ -868,6 +868,127 @@ TEST_F(Agx3bComputeOccupancySchedule, OccupancyCliffPressureSchedulePromotesTier
    EXPECT_LT(after_peak, before_peak);
 }
 
+/* 16 samples of one bindless texture, all held for a sum at the end: a block
+ * of texture reads without a buffer load, above the 1024-thread tier in program
+ * order. */
+static agx_block *
+build_texture_cliff(agx_builder *b)
+{
+   agx_context *ctx = b->shader;
+   agx_block *blk = agx_start_block(ctx);
+
+   agx_index tex_lo = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index tex_hi = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index tex_h = agx_temp(ctx, AGX_SIZE_64);
+   agx_instr *tc = agx_collect_to(b, tex_h, 2);
+   tc->src[0] = tex_lo;
+   tc->src[1] = tex_hi;
+   agx_index smp_h = agx_mov(b, agx_uniform(20, AGX_SIZE_64));
+
+   agx_index xs[4], ys[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      xs[i] = agx_fadd(b, agx_uniform(2 * i, AGX_SIZE_32),
+                       agx_immediate_f(1.0f));
+      ys[i] = agx_fadd(b, agx_uniform(8 + 2 * i, AGX_SIZE_32),
+                       agx_immediate_f(2.0f));
+   }
+
+   agx_index samples[16];
+   for (unsigned i = 0; i < ARRAY_SIZE(samples); ++i) {
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = xs[i & 3];
+      col->src[1] = ys[i >> 2];
+      samples[i] = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, samples[i], coord, agx_immediate(0),
+                            agx_immediate(0), tex_h, smp_h, agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf, false,
+                            false, false, AGX_GATHER_NONE, false);
+   }
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(samples); ++i) {
+      agx_instr *sp = agx_split(b, 4, samples[i]);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+   return blk;
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, TextureCliffRetryNeedsItsOwnMode)
+{
+   /* Default and pressure-first trials report a texture block above the tier
+    * and keep it there. Only the mode for the last trials schedules it into the
+    * tier. */
+   for (auto mode :
+        {agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT,
+         agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+         agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES}) {
+      SCOPED_TRACE(testing::Message() << "mode " << mode);
+      struct agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                           AGX_CHIP_G15S, 64);
+      agx_context *ctx = b->shader;
+      agx_block *blk = build_texture_cliff(b);
+      ctx->sample_sched_mode = mode;
+      ctx->occupancy_remat_cap = 104;
+      ctx->compute_split_remat = true;
+      ASSERT_GT(block_peak_halves(ctx, blk), 104);
+
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after texture cliff pressure schedule");
+
+      const bool retried =
+         mode == agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES;
+      EXPECT_EQ(ctx->skipped_texture_cliff, !retried);
+      if (retried)
+         EXPECT_LE(block_peak_halves(ctx, blk), 104);
+      else
+         EXPECT_GT(block_peak_halves(ctx, blk), 104);
+   }
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, TextureCliffRetryOnlyWithoutTierLift)
+{
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(144).max_threads;
+
+   /* The other trials skipped a texture block and stayed in the tier. */
+   struct agx_shader_info best = {};
+   best.nr_gprs = 144;
+   EXPECT_TRUE(agx3b_should_retry_texture_cliffs(&best, base_threads, true));
+
+   /* One of them reached the next tier. Its schedule keeps the overlap that the
+    * sample-batching trial restores. */
+   best.nr_gprs = 136;
+   ASSERT_GT(agx_occupancy_for_register_count(136).max_threads, base_threads);
+   EXPECT_FALSE(agx3b_should_retry_texture_cliffs(&best, base_threads, true));
+
+   /* No texture block was skipped, so the retry would repeat a trial. */
+   best.nr_gprs = 144;
+   EXPECT_FALSE(agx3b_should_retry_texture_cliffs(&best, base_threads, false));
+   EXPECT_FALSE(agx3b_should_retry_texture_cliffs(NULL, base_threads, true));
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, TextureCliffRetryKeepsLoopOverlap)
+{
+   struct agx_shader_info base = {}, cand = {};
+   base.loop_sample_overlaps = 12;
+   cand.loop_sample_overlaps = 0;
+   EXPECT_FALSE(agx3b_texture_cliff_retry_better(&base, &cand));
+
+   cand.loop_sample_overlaps = 12;
+   EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
+
+   /* Outside loops, the tier is worth the overlap of a single pass. */
+   base = cand = {};
+   base.nonloop_sample_overlaps = 6;
+   EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
+}
+
 TEST_F(Agx3bComputeOccupancySchedule, StraightLineLoadHoistRespectsRaStepClamp)
 {
    /* Straight-line AGX3B compute block near the 128-half (832-thread) step

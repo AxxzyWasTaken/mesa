@@ -25,11 +25,13 @@
  * GPU readback; omit --shim on hardware to verify every rendered pixel.
  */
 
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "agx3b_vulkan_indirect_multi_shaders.h"
@@ -1369,8 +1371,15 @@ main(int argc, char **argv)
 
    run_suite(pdev, qf, true, shim, non_indexed_only, direct_only,
              many_only);
+
+   /* Take the fd number that the first device had, so the second one gets
+    * another: the memory of the first has to be free either way. */
+   const int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+
    run_suite(pdev, qf, false, shim, non_indexed_only, direct_only,
              many_only);
+   if (fd >= 0)
+      close(fd);
 
    vkDestroyInstance(inst, NULL);
    printf("PASS g17p_vulkan_indirect_multi (%s)\n", shim ? "shim" : "hw");

@@ -65,6 +65,9 @@ struct shim_device {
 
    void (*driver_bo_free)(struct shim_bo *bo);
 
+   /* Called when a GEM handle closes, by itself or with its device fd. */
+   void (*driver_bo_close)(struct shim_bo *bo);
+
    /* Called when a device fd closes, before its GEM handles go. */
    void (*driver_fd_close)(struct shim_fd *shim_fd);
 

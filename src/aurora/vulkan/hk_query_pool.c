@@ -3876,10 +3876,9 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
  * recording, so only a command buffer with one pending execution gets one;
  * others, and copies that fail to allocate it, always read their queries. */
 static bool
-hk_alloc_stamp_redirect(struct hk_cmd_buffer *cmd,
-                        struct hk_query_pool *pool, uint32_t first_query,
-                        uint32_t count, struct hk_stamp_redirect *out,
-                        uint64_t *addr_out)
+hk_alloc_stamp_redirect(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
+                        uint32_t first_query, uint32_t count, bool wait,
+                        struct hk_stamp_redirect *out, uint64_t *addr_out)
 {
    if (pool->vk.query_type != VK_QUERY_TYPE_TIMESTAMP || !pool->handle ||
        hk_has_available(pool) || count > HK_STAMP_REDIRECT_MAX_QUERIES ||
@@ -3900,6 +3899,7 @@ hk_alloc_stamp_redirect(struct hk_cmd_buffer *cmd,
       .count = count,
       .offset_B = hk_query_offset(pool, first_query),
       .stride_B = pool->query_stride,
+      .wait = wait,
    };
    *addr_out = table.gpu;
    return true;
@@ -4001,7 +4001,8 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    struct hk_stamp_redirect redirect;
    uint64_t redirect_addr = 0;
    const bool redirectable = hk_alloc_stamp_redirect(
-      cmd, pool, firstQuery, queryCount, &redirect, &redirect_addr);
+      cmd, pool, firstQuery, queryCount,
+      (flags & VK_QUERY_RESULT_WAIT_BIT) != 0, &redirect, &redirect_addr);
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 

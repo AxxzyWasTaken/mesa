@@ -80,6 +80,7 @@ bool agx_nir_opt_half_bitfield_extract(struct nir_shader *shader);
 bool agx_nir_opt_bypass_packed_byte_extract(struct nir_shader *shader);
 bool agx_nir_opt_narrow_signed_half(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
+bool agx_nir_cleanup_pack(struct nir_shader *shader);
 bool agx_nir_fuse_lea(struct nir_shader *shader);
 bool agx_nir_lower_lea(struct nir_shader *shader);
 bool agx_nir_fuse_selects(struct nir_shader *shader);
@@ -93,6 +94,9 @@ bool agx_nir_unswitch_wrapped_coords(struct nir_shader *shader);
 bool agx_nir_unswitch_uniform_mode(struct nir_shader *shader);
 bool agx_nir_fuse_sum_addend(struct nir_shader *shader, bool agx3b);
 bool agx_nir_share_linear_sums(struct nir_shader *shader);
+bool agx_nir_opt_factor_sums(struct nir_shader *shader);
+bool agx_nir_opt_finite_checks(struct nir_shader *shader);
+bool agx_nir_opt_conditional_sums(struct nir_shader *shader);
 bool agx_nir_fold_pixel_center(struct nir_shader *shader);
 bool agx_nir_pipeline_link_reads(struct nir_shader *shader);
 bool agx_nir_opt_narrow_subword_loads(struct nir_shader *shader);
@@ -131,6 +135,8 @@ bool agx_nir_opt_hoist_loop_samples(struct nir_shader *shader);
 bool agx_nir_opt_pair_cond_tex(struct nir_shader *shader);
 bool agx_nir_opt_factor_const_mul(struct nir_shader *shader);
 bool agx_nir_opt_hoist_fanin_alu(struct nir_shader *shader);
+bool agx_nir_has_phi_load_candidate(struct nir_shader *shader);
+bool agx_nir_opt_phi_loads(struct nir_shader *shader);
 bool agx_nir_fold_u16_layer(struct nir_shader *shader);
 bool agx_nir_fuse_algebraic_late(struct nir_shader *shader);
 bool agx_nir_fuse_doubled_add(struct nir_shader *shader);
@@ -321,6 +327,11 @@ bool agx_nir_needs_texture_crawl(struct nir_instr *instr);
 /* Local arrays larger than this many bytes are lowered to scratch memory by
  * agx_preprocess_nir(); smaller ones become csel ladders. */
 #define AGX_SCRATCH_ARRAY_THRESHOLD_B 256
+
+/* The step of agx_preprocess_nir() that does so, for passes that add such
+ * arrays after it: the backend cannot take a variable with an indirect index.
+ * AGX3 needs scratch_words. */
+bool agx_nir_lower_indexed_temps(struct nir_shader *nir, bool scratch_words);
 
 /* Existing reserved software tail, relative to a Gen9 sampled texture. */
 #define AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET 68

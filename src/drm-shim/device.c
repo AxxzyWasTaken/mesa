@@ -143,9 +143,20 @@ void drm_shim_fd_register(int fd, struct shim_fd *shim_fd)
    mtx_unlock(&shim_device.lock);
 }
 
+/* Drop a GEM handle's reference, without handle_lock: ioctls look handles up
+ * with the driver's locks held, and the hook may take those. */
+static void
+drm_shim_bo_close(struct shim_bo *bo)
+{
+   if (shim_device.driver_bo_close)
+      shim_device.driver_bo_close(bo);
+
+   drm_shim_bo_put(bo);
+}
+
 static void handle_delete_fxn(struct hash_entry *entry)
 {
-   drm_shim_bo_put(entry->data);
+   drm_shim_bo_close(entry->data);
 }
 
 void drm_shim_fd_unregister(int fd)
@@ -265,8 +276,9 @@ drm_shim_ioctl_gem_close(int fd, unsigned long request, void *arg)
 
    struct shim_bo *bo = entry->data;
    _mesa_hash_table_remove(shim_fd->handles, entry);
-   drm_shim_bo_put(bo);
    mtx_unlock(&shim_fd->handle_lock);
+
+   drm_shim_bo_close(bo);
    return 0;
 }
 

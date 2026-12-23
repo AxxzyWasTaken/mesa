@@ -10154,6 +10154,50 @@ hk_ail_level_metadata_size_B(const struct ail_layout *layout, unsigned level)
 }
 
 /*
+ * Whether a whole-image copy between two compressed colour images should go
+ * through the tile renderer instead of the raw copy below.
+ *
+ * Lossless compression keeps the full-size backing store, and the raw copy
+ * loads and stores all of it, however little of it the compressed data uses.
+ * The tile pass samples the source and stores the destination compressed, so
+ * it moves only the compressed bytes. It does not load the destination: the
+ * region covers it.
+ *
+ * Only take it when it is exact and a render is allowed:
+ *  - both images are copied through the same integer view, so no channel is
+ *    converted (B10G11R11 and the packed UNORM formats have no such view);
+ *  - one single-sample 2D layer and level, which is one render;
+ *  - the queue family has graphics. The others are there to run beside the
+ *    renders, not to add one.
+ */
+static bool
+hk_compressed_copy_use_tile_pass(const struct hk_cmd_buffer *cmd,
+                                 const struct hk_image *src,
+                                 const struct hk_image *dst,
+                                 const VkCopyImageInfo2 *info)
+{
+   const struct hk_physical_device *pdev =
+      hk_device_physical(hk_cmd_buffer_device(cmd));
+   const uint32_t family = cmd->vk.pool->queue_family_index;
+
+   if (info->regionCount != 1 || src->plane_count != 1 ||
+       dst->plane_count != 1 || src->vk.image_type != VK_IMAGE_TYPE_2D ||
+       src->vk.samples != VK_SAMPLE_COUNT_1_BIT || src->vk.mip_levels != 1 ||
+       src->vk.array_layers != 1 ||
+       info->pRegions[0].srcSubresource.aspectMask !=
+          VK_IMAGE_ASPECT_COLOR_BIT ||
+       !src->planes[0].layout.compressed || !dst->planes[0].layout.compressed ||
+       !hk_tile_copy_worth_pass(src->planes[0].layout.size_B) ||
+       family >= pdev->queue_family_count ||
+       !(pdev->queue_families[family].queue_flags & VK_QUEUE_GRAPHICS_BIT))
+      return false;
+
+   const VkFormat view = hk_meta_compressed_copy_format(src->vk.format);
+   return vk_format_is_int(view) &&
+          view == hk_meta_compressed_copy_format(dst->vk.format);
+}
+
+/*
  * Fast 128-bit raw compute copy for identical GPU-tiled images (AGX3 / M5).
  *
  * When source and destination have byte-identical AIL layouts (including
@@ -10161,7 +10205,9 @@ hk_ail_level_metadata_size_B(const struct ail_layout *layout, unsigned level)
  * uncompressed MSAA images) and the copy covers whole planes or whole
  * single-mip layers, copy the tiled body (and compression metadata) directly
  * with 128-bit uvec4 compute loads/stores via hk_copy_batch — avoiding
- * decompress+recompress or multi-pass graphics render passes.
+ * decompress+recompress or multi-pass graphics render passes. Large compressed
+ * colour images are left to the tile renderer, which moves fewer bytes
+ * (hk_compressed_copy_use_tile_pass()).
  */
 static bool
 hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
@@ -10285,6 +10331,9 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                return false;
 
             if (whole_plane) {
+               if (src_base != dst_base &&
+                   hk_compressed_copy_use_tile_pass(cmd, src, dst, info))
+                  return false;
                if (span_count >= ARRAY_SIZE(spans))
                   return false;
                spans[span_count++] = (struct raw_span){

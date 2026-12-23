@@ -423,6 +423,38 @@ check_cont_null_max_frame(void)
    assert(without_ptr == with_ptr);
 }
 
+/* The ranges must select for every handle what a search through the entries
+ * does, and never need more ranges than runs of equal targets. */
+static void
+check_handle_ranges(const uint32_t (*entries)[2], uint32_t count,
+                    uint32_t expected)
+{
+   struct hk_rt_handle_range r[16];
+   assert(count <= 16);
+   for (uint32_t i = 0; i < count; ++i)
+      r[i] = (struct hk_rt_handle_range){.first = entries[i][0],
+                                         .target = entries[i][1]};
+   const uint32_t n = hk_rt_merge_handle_ranges(r, count);
+   assert(n == expected);
+   for (uint32_t i = 0; i < n; ++i) {
+      assert(r[i].first <= r[i].last);
+      assert(!i || r[i - 1].last < r[i].first);
+   }
+   for (uint32_t i = 0; i < 3 * count; ++i) {
+      const uint32_t handle = entries[i / 3][0] + i % 3 - 1;
+      uint32_t want = UINT32_MAX, got = UINT32_MAX;
+      for (uint32_t j = count; j-- > 0;)
+         want = entries[j][0] == handle ? entries[j][1] : want;
+      for (uint32_t j = 0; j < n; ++j)
+         got = handle >= r[j].first && handle <= r[j].last ? r[j].target : got;
+      assert(got == want);
+   }
+}
+
+#define CHECK_RANGES(expected, ...)                                            \
+   check_handle_ranges((const uint32_t[][2]){__VA_ARGS__},                     \
+                       sizeof((const uint32_t[][2]){__VA_ARGS__}) / 8, expected)
+
 static void
 check_total_scratch_overflow(void)
 {
@@ -552,6 +584,20 @@ main(int argc, char **argv)
    check_bijection(5, 3, 1);
    check_bijection(17, 9, 3);
    check_bijection(64, 36, 2);
+
+   assert(hk_rt_merge_handle_ranges(NULL, 0) == 0);
+   CHECK_RANGES(1, {7, 0});
+   /* One shader for all groups, in any order. */
+   CHECK_RANGES(1, {5, 2}, {6, 2}, {7, 2}, {8, 2});
+   CHECK_RANGES(1, {8, 2}, {5, 2}, {7, 2}, {6, 2});
+   /* Handles in between belong to other groups. */
+   CHECK_RANGES(2, {5, 2}, {6, 2}, {8, 2});
+   CHECK_RANGES(4, {5, 0}, {6, 1}, {7, 0}, {8, 1});
+   CHECK_RANGES(3, {9, 1}, {4, 0}, {5, 0}, {6, 1}, {7, 1});
+   /* Repeated handles mean the first group. */
+   CHECK_RANGES(1, {5, 3}, {5, 4}, {5, 5});
+   CHECK_RANGES(3, {4, 1}, {5, 3}, {6, 1}, {5, 1});
+   CHECK_RANGES(2, {0xffffffffu, 0}, {0xfffffffeu, 0}, {1, 0});
 
    printf("HK_RAY_TRACING_CORE_PASS\n");
    return 0;

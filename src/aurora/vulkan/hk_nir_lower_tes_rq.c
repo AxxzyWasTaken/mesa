@@ -58,7 +58,7 @@ hk_nir_lower_tes_variant(nir_shader *tes, bool hardware,
    layout.graphics_stage = hardware && rq_layout->graphics_stage;
 
    nir_opt_ray_query_ranges(tes);
-   if (!agx_nir_lower_gen1_ray_query(tes, &layout))
+   if (!agx_nir_lower_gen1_ray_query_late(tes, &layout))
       return false;
 
    /* Every query is now ordinary temporaries; the backend refuses a shader

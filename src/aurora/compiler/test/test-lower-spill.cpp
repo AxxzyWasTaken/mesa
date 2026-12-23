@@ -585,6 +585,93 @@ TEST(SpillSlots, FullCompileAtomicReturnRespectsTargetCeiling)
    glsl_type_singleton_decref();
 }
 
+TEST(SpillSlots, AtomicReturnAbiScratchDoesNotBlockZeroSpillOccupancyHelpers)
+{
+   /* AGX3B reserves 16 bytes in agx3_spectpr_scratch_size when a shader
+    * consumes a device atomic's return value. That fixed ABI slot is not
+    * allocator-created spill traffic and must not block zero-spill occupancy
+    * retries. */
+   struct agx_shader_info base = {};
+   base.nr_gprs = 136;
+   base.agx3_spectpr_scratch_size = 16;
+   base.stats.instrs = 1000;
+   base.stats.native = 1000;
+
+   struct agx_shader_info cand = base;
+   cand.nr_gprs = 128;
+   cand.stats.instrs = 1010;
+   cand.stats.native = 1010;
+
+   EXPECT_TRUE(agx3b_should_try_cliff_rescue(&base));
+   EXPECT_TRUE(agx3b_cliff_unhoist_better(&base, &cand));
+   EXPECT_TRUE(agx_m5_sampled_sched_better(&base, &cand));
+   EXPECT_TRUE(agx_m5_fragment_remat_better(&base, &cand));
+
+   /* Real spill scratch still disqualifies zero-spill helpers even when
+    * agx3_spectpr_scratch_size is also populated. */
+   struct agx_shader_info spilled = cand;
+   spilled.scratch_size = 4;
+   spilled.agx3_spectpr_scratch_size = 20;
+   EXPECT_FALSE(agx3b_should_try_cliff_rescue(&spilled));
+   EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &spilled));
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &spilled));
+   EXPECT_FALSE(agx_m5_fragment_remat_better(&base, &spilled));
+}
+
+TEST(SpillSlots, FullCompileAtomicReturnRetainsZeroSpillOccupancyLift)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder nb = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "atomic_return_occ_lift");
+   nb.shader->info.internal = false;
+   nb.shader->info.workgroup_size[0] = 64;
+   nb.shader->info.workgroup_size[1] = 1;
+   nb.shader->info.workgroup_size[2] = 1;
+
+   nir_def *addr = nir_load_preamble(&nb, 1, 64, .base = 0);
+   nir_def *lid = nir_channel(&nb, nir_load_local_invocation_id(&nb), 0);
+   nir_def *x = nir_u2f32(&nb, lid);
+
+   /* Build a live set of 54 32-bit values (108 halves > 104-half max-occ tier),
+    * where part of the set is cheap rematerializable ALU from x, plus a
+    * returned global atomic so AGX3B populates agx3_spectpr_scratch_size = 16. */
+   nir_def *old = nir_global_atomic(&nb, 32, addr, lid,
+                                    .atomic_op = nir_atomic_op_iadd);
+   nir_def *vals[54];
+   for (unsigned i = 0; i < 40; ++i) {
+      nir_def *off = nir_iadd_imm(&nb, nir_imul_imm(&nb, lid, 4u), i * 256u);
+      vals[i] = nir_load_global(&nb, 1, 32,
+                                nir_iadd(&nb, addr, nir_u2u64(&nb, off)),
+                                .align_mul = 4);
+   }
+   for (unsigned i = 40; i < 54; ++i)
+      vals[i] = nir_fadd_imm(&nb, x, (double)(i + 1) * 0.25);
+
+   nir_def *acc = nir_u2f32(&nb, old);
+   for (unsigned i = 0; i < 54; ++i)
+      acc = nir_fadd(&nb, acc, vals[i]);
+   nir_store_global(&nb, acc, addr, .align_mul = 4);
+   agx_preprocess_nir(nb.shader);
+
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G15S;
+   key.has_scratch = true;
+   key.no_preamble = true;
+
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
+   EXPECT_EQ(part.info.scratch_size, 0u);
+   EXPECT_EQ(part.info.agx3_spectpr_scratch_size, 16u);
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   EXPECT_EQ(part.info.stats.fills, 0u);
+   EXPECT_LE(part.info.nr_gprs, 104u);
+
+   free(part.binary);
+   ralloc_free(nb.shader);
+   glsl_type_singleton_decref();
+}
+
 TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
 {
    /* AGX3B returned atomic reserves 16 bytes above align(scratch_size_B, 4).

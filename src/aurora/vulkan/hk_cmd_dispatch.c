@@ -1788,17 +1788,20 @@ hk_g17p_internal_graphics_uniform_ranges(
 
    if (!!texture_pointers != s->info.agx3_indexed_sampler_valid)
       return false;
+   /* The state of a native ray query owns halves 0..167. The heap pointers
+    * follow it, as in a render (hk_g17p_graphics_uniform_ranges()). */
+   const unsigned texture_uniform_base =
+      s->info.agx3_gen1_fragment_rq ? 168 : 0;
    const unsigned uniform_base = (s->info.agx3_indexed_sampler_valid
-      ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS : 0) +
-      (s->info.agx3_gen1_fragment_rq ? 168 : 0);
+      ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS : 0) + texture_uniform_base;
 
    const unsigned nr_vbos = DIV_ROUND_UP(
       BITSET_LAST_BIT(s->info.vs.attrib_components_read), 4);
    size_t count = 0;
    if (texture_pointers) {
       ranges[count++] = (struct agx3_ioto_uniform_range){
-         .start_halfs = 0,
-         .size_halfs = uniform_base,
+         .start_halfs = texture_uniform_base,
+         .size_halfs = AGX_ABI_G17P_TEXTURE_POINTER_HALFS,
          .address = texture_pointers,
       };
    }
@@ -5003,15 +5006,25 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const uint64_t scs_layout =
          hk_gen1_ray_query_scs_layout_for(!rq_compact);
       struct hk_gen1_rt_indirect_contract contract;
-      if (agx_is_indirect(grid) && internal_graphics &&
-          s->info.stage == MESA_SHADER_TESS_EVAL) {
-         /* Poly's TES-before-GS kernel (hk_launch_gs_prerast()) always has
-          * a driver-written indirect grid, since the tessellator decides its
-          * size. It is an ordinary 64x1x1 graphics kernel: its query context
-          * is the direct one and SCS slots are addressed by resident
-          * warp/lane, independent of the grid. */
+      if (agx_is_indirect(grid) &&
+          (s->info.stage == MESA_SHADER_TESS_CTRL ||
+           s->info.stage == MESA_SHADER_TESS_EVAL ||
+           s->info.stage == MESA_SHADER_GEOMETRY)) {
+         /* Poly's kernels for these stages have a grid that the driver wrote
+          * on the GPU if the draw is indirect (hk_launch_tess(),
+          * hk_launch_gs_prerast()). With primitive restart, and behind the
+          * tessellator, every draw is. They are ordinary graphics kernels: the
+          * query context is the direct one, sized from the workgroup of the
+          * launch, and SCS slots are addressed by resident warp/lane,
+          * independent of the grid.
+          *
+          * A vertex shader ahead of them stays refused below: no draw has
+          * been checked with its kernel on such a grid yet. */
+         const unsigned threads = s->info.stage == MESA_SHADER_TESS_CTRL
+                                     ? s->info.tess.tcs_output_patch_size
+                                     : 64;
          valid = grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
-            local_size.x == 64 && local_size.y == 1 && local_size.z == 1 &&
+            local_size.x == threads && local_size.y == 1 && local_size.z == 1 &&
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid) &&
                  (s->info.stage == MESA_SHADER_TASK ||
@@ -5054,7 +5067,10 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          valid = valid && setup &&
             hk_gen1_trace_rays_indirect_setup_info_valid(&setup->info);
       } else {
-         valid = grid.count[0] && grid.count[1] && grid.count[2];
+         /* Legal draws can leave a geometry or tessellation control kernel
+          * nothing to run on, as two vertices of a triangle list do. That is
+          * no error: the check for an empty grid below returns. */
+         valid = true;
       }
       if (!valid) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);

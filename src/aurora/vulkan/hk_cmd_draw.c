@@ -4384,6 +4384,24 @@ hk_attachment_store_undefined(const struct hk_attachment *att)
    return !image->swapchain_memory;
 }
 
+/* A pass that clears an attachment and doesn't store it skips the tiles that
+ * have no geometry: nobody could see the clear there. If the pass was split,
+ * though, its first stream stores every attachment and the next one loads them,
+ * so the first one has to write the clear to all tiles. Otherwise the next one
+ * finds what was in memory before the pass, and for example its depth tests
+ * fail in tiles that nothing was drawn into before the split. */
+static void
+hk_split_pass_keeps_clears(struct hk_cmd_buffer *cmd)
+{
+   const void *first = cmd->state.gfx.render.zls_first_cs;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs == first) {
+         cs->cr.process_empty_tiles = true;
+         return;
+      }
+   }
+}
+
 /* The first failed proof is more useful than a subsequent failure to
  * select its background. Keep the note on the recording, never on a shader. */
 #define HK_COVER_REJECT(reason)                                               \
@@ -6930,9 +6948,12 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                render->m5_attachments_reach_memory = true;
             }
          }
-         if (vk_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-             is_attachment_stored(vk_att))
-            added_color_clear_stored = true;
+         if (vk_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            if (is_attachment_stored(vk_att))
+               added_color_clear_stored = true;
+            else if (!need_boundary_color_clear)
+               render->unstored_clears |= VK_IMAGE_ASPECT_COLOR_BIT;
+         }
       }
       if (unlikely(has_alias_bit)) {
          for (uint32_t i = 0; i < render->color_att_count; ++i) {
@@ -8726,7 +8747,12 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
     * blends the reloaded value back, does not help on M4 Pro: the tile it
     * reads is already truncated.) Multiview has a second, separate defect that
     * the clear draw does not cover either. Those two spill, except a reload
-    * where the defect does not reach it (M4 Pro at 2x). */
+    * where the defect does not reach it (M4 Pro at 2x). That includes a reload
+    * the pass doesn't store: if the pass is split, its first stream stores the
+    * attachment in every tile that it processes, and the next one loads it. An
+    * attachment with LOAD_OP_NONE and STORE_OP_NONE is reloaded too
+    * (hk_build_bg_eot_program()), and what is in memory has to survive the
+    * pass. With LOAD_OP_DONT_CARE it doesn't have to. */
    bool g17p_wide_ms_to_memory = false;
    if (agx_chip_uncovered_tile_ms_defect(dev->dev.chip) &&
        render->tilebuffer.nr_samples > 1) {
@@ -8738,10 +8764,13 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          const VkRenderingAttachmentInfo *att =
             &pRenderingInfo->pColorAttachments[i];
 
-         g17p_wide_ms_to_memory |= reload_spills &&
-                                   att->imageView != VK_NULL_HANDLE &&
-                                   att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
-                                   is_attachment_stored(att);
+         const bool reload =
+            att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
+            (att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE &&
+             att->storeOp == VK_ATTACHMENT_STORE_OP_NONE);
+
+         g17p_wide_ms_to_memory |=
+            reload_spills && att->imageView != VK_NULL_HANDLE && reload;
       }
    }
    render->tilebuffer = hk_tilebuffer_layout(
@@ -9508,6 +9537,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
 
       resolved_clear |= stored;
+      if (!stored)
+         render->unstored_clears |= VK_IMAGE_ASPECT_COLOR_BIT;
    }
 
    const uint32_t color_clear_count = clear_count;
@@ -9527,6 +9558,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          fui(attach_z->clearValue.depthStencil.depth);
 
       resolved_clear_z = suspending || is_attachment_stored(attach_z);
+      if (!resolved_clear_z)
+         render->unstored_clears |= VK_IMAGE_ASPECT_DEPTH_BIT;
    }
 
    if (attach_s != NULL && attach_s->imageView != VK_NULL_HANDLE &&
@@ -9540,6 +9573,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          attach_s->clearValue.depthStencil.stencil & 0xff;
 
       resolved_clear_s = suspending || is_attachment_stored(attach_s);
+      if (!resolved_clear_s)
+         render->unstored_clears |= VK_IMAGE_ASPECT_STENCIL_BIT;
    }
 
    if (clear_att[clear_count].aspectMask != 0)
@@ -9633,6 +9668,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       hk_CmdClearAttachments(hk_cmd_buffer_to_handle(cmd), clear_count,
                              clear_att, 1, &clear_rect);
       cmd->in_begin_rendering_clear = false;
+      /* The draw gives geometry to every tile that needs a clear, so no tile
+       * misses what the background program and the depth hardware clear. */
+      render->unstored_clears = 0;
    } else {
       /* If a tile is empty, we do not want to process it, as the redundant
        * roundtrip of memory-->tilebuffer-->memory wastes a tremendous amount of
@@ -9924,6 +9962,12 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       ~render->g17p_zls_written;
    hk_g17p_zls_elide(cmd, zls_elided);
    hk_g17p_zls_elide_store(cmd, zls_elided_store);
+
+   /* The last stream may have ended already, with no draw after it. */
+   const struct hk_cs *last = cs ? cs : cmd->sync.pass_tile_last;
+   if (last && last != render->zls_first_cs &&
+       (render->unstored_clears & ~zls_elided))
+      hk_split_pass_keeps_clears(cmd);
 
    /* Depth/stencil stores of a single-stream pass on a whole 2D single-mip
     * single-layer image (depth-only, stencil-only, or combined D32S8/D24S8)

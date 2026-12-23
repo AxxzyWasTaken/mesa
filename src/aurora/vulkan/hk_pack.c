@@ -403,7 +403,7 @@ hk_pack_cmd_carried(const struct hk_cmd_buffer *cmd, uint16_t render_kinds,
       const struct hk_sync_dep *req = &cmd->sync.req[k][HK_SYNC_VDM];
       tail[k].cut = req->cut;
       tail[k].prior = req->prior & render_kinds;
-      tail[k].chain = hk_sync_chain_kinds(req->prior) & carried;
+      tail[k].chain = hk_sync_chain_kinds_any(req->prior) & carried;
    }
 
    uint16_t raised = 0;
@@ -443,7 +443,7 @@ hk_pack_describe(struct hk_pack_member *member, const struct hk_cmd_buffer *cmd,
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const uint16_t prior = cmd->sync.req[k][HK_SYNC_VDM].prior;
          member->render_tail[k] = prior & render_kinds;
-         member->chain_tail[k] = hk_sync_chain_kinds(prior);
+         member->chain_tail[k] = hk_sync_chain_kinds_any(prior);
       }
       member->carried = carried;
       member->render_ran = render_kinds != 0;
@@ -459,11 +459,12 @@ hk_pack_describe(struct hk_pack_member *member, const struct hk_cmd_buffer *cmd,
       (const uint8_t *)cs->current - (const uint8_t *)cs->start - terminate_size;
    member->kinds = cs->sync.kind;
    member->render_waits = cs->sync.dep[HK_SYNC_VDM].prior & render_kinds;
-   member->chain_waits = hk_sync_chain_kinds(cs->sync.dep[HK_SYNC_VDM].prior);
+   member->chain_waits =
+      hk_sync_chain_kinds_any(cs->sync.dep[HK_SYNC_VDM].prior);
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
       const uint16_t prior = cmd->sync.req[k][HK_SYNC_VDM].prior;
       member->render_tail[k] = prior & render_kinds;
-      member->chain_tail[k] = hk_sync_chain_kinds(prior);
+      member->chain_tail[k] = hk_sync_chain_kinds_any(prior);
    }
    member->carried = carried;
    member->render_ran = render_kinds != 0;
@@ -838,6 +839,11 @@ hk_pack_chain(const struct hk_pack_left *left, uint16_t prior)
        (left->prior[util_logbase2(HK_SYNC_XFER)] &
         (HK_SYNC_GFX | HK_SYNC_COMPUTE)))
       kinds |= HK_SYNC_GFX_MEM;
+   /* The same for a vertex half and what the compute stages wait for. */
+   if (prior & HK_SYNC_CHAIN_COMPUTE_MEM) {
+      u_foreach_bit(k, (HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE) & left->any)
+         kinds |= hk_sync_vertex_prior(left->prior[k]);
+   }
    return kinds;
 }
 
