@@ -444,8 +444,9 @@ struct hk_rt_callable_context {
    struct hash_table *entries;
 };
 
-/* A callable return record precedes the callee's scratch frame. */
-#define HK_RT_CALLABLE_RETURN_SIZE 32
+/* A callable return record precedes the callee's scratch frame: resume pc and
+ * caller stack pointer. */
+#define HK_RT_CALLABLE_RETURN_SIZE 16
 
 struct hk_rt_const_slice {
    uint32_t offset;
@@ -1548,6 +1549,30 @@ hk_callable_dispatch_needed(const struct hk_ray_tracing_pipeline *pipeline)
    return false;
 }
 
+static bool
+hk_rt_cont_has_intrinsic(nir_shader *nir, nir_intrinsic_op op)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == op)
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Return records do not hold the payload offset and shader record pointer of the
+ * caller. Stages read both at their entry, so a part that resumes one finds
+ * them in its frame if it needs them. */
+static ASSERTED bool
+hk_rt_resumes_from_frame(nir_shader *resume)
+{
+   return !hk_rt_cont_has_intrinsic(resume, nir_intrinsic_load_shader_record_ptr) &&
+          !hk_rt_cont_has_intrinsic(resume,
+                                    nir_intrinsic_load_shader_call_data_offset_lvp);
+}
+
 /* Split callable stages at shader calls. The resulting functions are leaves
  * of the C/NIR call graph; a per-invocation dispatcher selects their entry and
  * resume parts. In particular, a dynamic SBT index must not make the inliner
@@ -1595,6 +1620,7 @@ hk_callable_context(nir_builder *b, struct hk_rt_compiler *compiler)
             .nir = j ? resumes[j - 1] : entry,
             .context = ctx, .pc = first + j, .resume_base = first + 1,
          };
+         assert(!j || hk_rt_resumes_from_frame(part->nir));
          util_dynarray_append(&ctx->parts, part);
          _mesa_hash_table_insert(compiler->callable_parts, part->nir, part);
       }
@@ -1685,12 +1711,8 @@ hk_callable_push(nir_builder *b, struct hk_rt_compiler *compiler,
    unsigned delta = ALIGN_POT(frame_size, 16) + HK_RT_CALLABLE_RETURN_SIZE;
    nir_def *next_sp = nir_iadd_imm(b, sp, delta);
    nir_def *record = nir_iadd_imm(b, next_sp, -HK_RT_CALLABLE_RETURN_SIZE);
-   nir_store_scratch(b,
-      nir_vec4(b, nir_imm_int(b, resume_pc), sp,
-               nir_load_var(b, state->shader_call_data_offset), nir_imm_int(b, 0)),
-      record, .align_mul = 16, .write_mask = 15);
-   nir_store_scratch(b, nir_load_var(b, state->shader_record_ptr),
-      nir_iadd_imm(b, record, 16), .align_mul = 8, .write_mask = 1);
+   nir_store_scratch(b, nir_vec2(b, nir_imm_int(b, resume_pc), sp), record,
+                     .align_mul = 16, .write_mask = 3);
    nir_store_var(b, state->stack_ptr, next_sp, 1);
    nir_store_var(b, state->shader_call_data_offset,
                  nir_iadd_imm(b, payload, -(int)delta), 1);
@@ -1708,13 +1730,9 @@ hk_callable_pop(nir_builder *b, struct hk_rt_compiler *compiler,
    struct hk_rt_shader_state *state = &compiler->state;
    nir_def *record = nir_iadd_imm(b, nir_load_var(b, state->stack_ptr),
                                  -HK_RT_CALLABLE_RETURN_SIZE);
-   nir_def *saved = nir_load_scratch(b, 4, 32, record, .align_mul = 16);
-   nir_def *shader_record = nir_load_scratch(b, 1, 64,
-      nir_iadd_imm(b, record, 16), .align_mul = 8);
+   nir_def *saved = nir_load_scratch(b, 2, 32, record, .align_mul = 16);
    nir_store_var(b, ctx->pc, nir_channel(b, saved, 0), 1);
    nir_store_var(b, state->stack_ptr, nir_channel(b, saved, 1), 1);
-   nir_store_var(b, state->shader_call_data_offset, nir_channel(b, saved, 2), 1);
-   nir_store_var(b, state->shader_record_ptr, shader_record, 1);
 }
 
 static void
@@ -3355,11 +3373,12 @@ hk_hit_object_load(nir_builder *b, struct hk_rt_compiler *compiler,
  * A part ends in a call (pc = traversal or the callee's entry, called = true)
  * or by returning, in which case the scheduler pops the record and resumes
  * the caller.  Builtins a stage reads are hoisted to its entry so a resumed
- * part takes them from its spills, not from state a callee overwrote.  The
- * instance loads they imply are valid in any closest-hit; on non-M5 targets
- * vertex positions are not (an AABB hit has none), so the record carries their
- * address, whereas on M5 they read the pre-fetched tri_pos locals without
- * dereferencing memory and can be hoisted safely.
+ * part takes them from its spills, not from state a callee overwrote, and the
+ * record need not hold them.  The instance loads they imply are valid in any
+ * closest-hit; on non-M5 targets vertex positions are not (an AABB hit has
+ * none), so the record carries their address, whereas on M5 they read the
+ * pre-fetched tri_pos locals without dereferencing memory and can be hoisted
+ * safely.
  */
 #define HK_RT_CONT_PC_DONE       0 /* what hk_rt_entry_pc() returns for no entry */
 #define HK_RT_CONT_PC_TRAVERSE   1
@@ -3414,19 +3433,6 @@ hk_rt_cont_splits(const nir_shader *stage)
           stage->info.stage == MESA_SHADER_CLOSEST_HIT ||
           stage->info.stage == MESA_SHADER_MISS ||
           stage->info.stage == MESA_SHADER_CALLABLE;
-}
-
-static bool
-hk_rt_cont_has_intrinsic(nir_shader *nir, nir_intrinsic_op op)
-{
-   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_intrinsic &&
-             nir_instr_as_intrinsic(instr)->intrinsic == op)
-            return true;
-      }
-   }
-   return false;
 }
 
 /* nir_lower_shader_calls leaves scratch_size at the last call's packed
@@ -3633,6 +3639,7 @@ hk_rt_cont_split(struct hk_rt_compiler *compiler, void *mem_ctx,
          };
          if (!hk_rt_cont_objects_local(part->nir, part->pc, objects))
             return false;
+         assert(!j || hk_rt_resumes_from_frame(part->nir));
          /* Every part of a stage shares its frame. */
          part->nir->scratch_size = frame;
          util_dynarray_append(leaf ? &ctx->leaves : &ctx->parts, part);
@@ -3673,17 +3680,12 @@ hk_rt_cont_push(nir_builder *b, struct hk_rt_compiler *compiler,
    struct hk_rt_shader_state *state = &compiler->state;
    nir_def *record = nir_iadd_imm(b, next_sp, -HK_RT_RETURN_RECORD_SIZE);
 
-   nir_store_scratch(b,
-      nir_vec4(b, nir_imm_int(b, resume_pc), sp,
-               nir_load_var(b, state->shader_call_data_offset), nir_imm_int(b, 0)),
-      record, .align_mul = 16, .write_mask = 0xf);
-   nir_store_scratch(b, nir_load_var(b, state->shader_record_ptr),
-                     nir_iadd_imm(b, record, 16), .align_mul = 16,
-                     .write_mask = 0x1);
+   nir_store_scratch(b, nir_vec2(b, nir_imm_int(b, resume_pc), sp), record,
+                     .align_mul = 16, .write_mask = 0x3);
    if (state->primitive_addr)
       nir_store_scratch(b, nir_load_var(b, state->primitive_addr),
-                        nir_iadd_imm(b, record, 24), .align_mul = 8,
-                        .write_mask = 0x1);
+                        nir_iadd_imm(b, record, 8), .align_mul = 16,
+                        .align_offset = 8, .write_mask = 0x1);
    nir_store_var(b, state->stack_ptr, next_sp, 0x1);
    nir_store_var(b, state->shader_call_data_offset,
                  nir_iadd_imm(b, payload, -(int32_t)delta), 0x1);
@@ -3935,8 +3937,6 @@ hk_rt_cont_build(nir_builder *b, struct hk_rt_compiler *compiler,
    /* Raygen's return record: popping it ends the invocation. */
    nir_store_scratch(b, nir_imm_zero(b, 4, 32), nir_imm_int(b, 0),
                      .align_mul = 16, .write_mask = 0xf);
-   nir_store_scratch(b, nir_imm_int64(b, 0), nir_imm_int(b, 16),
-                     .align_mul = 16, .write_mask = 0x1);
    nir_def *base = nir_load_var(b, state->stack_ptr);
    nir_store_var(b, state->stack_ptr,
                  nir_iadd_imm(b, base, HK_RT_RETURN_RECORD_SIZE), 0x1);
@@ -3991,18 +3991,12 @@ hk_rt_cont_build(nir_builder *b, struct hk_rt_compiler *compiler,
       nir_push_if(b, nir_inot(b, nir_load_var(b, ctx->called)));
       {
          nir_def *record = nir_load_scratch(
-            b, 4, 32, nir_imm_int(b, -HK_RT_RETURN_RECORD_SIZE), .align_mul = 16);
-         nir_def *shader_record = nir_load_scratch(
-            b, 1, 64, nir_imm_int(b, -HK_RT_RETURN_RECORD_SIZE + 16),
-            .align_mul = 16);
+            b, 2, 32, nir_imm_int(b, -HK_RT_RETURN_RECORD_SIZE), .align_mul = 16);
          nir_def *primitive = state->primitive_addr ? nir_load_scratch(
-            b, 1, 64, nir_imm_int(b, -HK_RT_RETURN_RECORD_SIZE + 24),
-            .align_mul = 8) : NULL;
+            b, 1, 64, nir_imm_int(b, -HK_RT_RETURN_RECORD_SIZE + 8),
+            .align_mul = 16, .align_offset = 8) : NULL;
          nir_store_var(b, ctx->pc, nir_channel(b, record, 0), 0x1);
          nir_store_var(b, state->stack_ptr, nir_channel(b, record, 1), 0x1);
-         nir_store_var(b, state->shader_call_data_offset,
-                       nir_channel(b, record, 2), 0x1);
-         nir_store_var(b, state->shader_record_ptr, shader_record, 0x1);
          if (primitive)
             nir_store_var(b, state->primitive_addr, primitive, 0x1);
       }

@@ -204,11 +204,10 @@ uint32_t hk_rt_pipeline_stack_size(const struct hk_rt_stack_sizes *sizes,
                                    bool callables_nest);
 
 /*
- * A continuation call record: resume pc, caller stack pointer, caller payload
- * offset, padding, caller shader record pointer, caller vertex position
- * address. It sits between the caller's frame and the callee's.
+ * A continuation call record: resume pc, caller stack pointer, caller vertex
+ * position address. It sits between the caller's frame and the callee's.
  */
-#define HK_RT_RETURN_RECORD_SIZE 32
+#define HK_RT_RETURN_RECORD_SIZE 16
 
 /*
  * Scratch a continuation-mode pipeline reserves above its own frame, for
