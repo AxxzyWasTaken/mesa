@@ -1488,6 +1488,18 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
+  hk_feedback_loop_clear_device_test = executable(
+    'hk_feedback_loop_clear_device_test',
+    [files('tests/test-hk-feedback-loop-clear-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
   hk_as_batch_memory_test = executable('hk_as_batch_memory_test',
     files('tests/test-hk-as-batch-memory.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
