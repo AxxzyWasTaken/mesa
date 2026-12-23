@@ -3385,4 +3385,181 @@ TEST(AGXSharedFlatReduce, CompilesOnEveryISA)
    }
 }
 
+static unsigned
+count_var_deref_intr(const nir_shader *nir, nir_intrinsic_op op,
+                     const nir_variable *var)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != op)
+               continue;
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (d && nir_deref_instr_get_variable(d) == var)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+TEST(Agx3cSubgroupReduce, SharedVar2DLinearizedMixedOpWithSeparateDynamicArray)
+{
+   /* 8x8x1 workgroup with linearized tid = lid.x + (lid.y << 3), separate
+    * dynamically-indexed shared array g_other[64], mixed-op vec4 reduction
+    * (fadd, fadd, fadd, fmin) on g_mover[32], trailing WG barrier, all lanes
+    * reading g_mover[0], and pre/post non-shared memory traffic. */
+   glsl_type_singleton_init_or_ref();
+   for (bool with_deref_cast : {false, true}) {
+      SCOPED_TRACE(with_deref_cast);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shared-var-2d-mixed-op");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *other = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_float_type(), 64, 0), "g_other");
+      nir_variable *mover = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_vec4_type(), 32, 0), "g_mover");
+
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *tid = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, lid, 1), 3),
+                              nir_channel(&b, lid, 0));
+      nir_def *in_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *dyn_idx = nir_load_preamble(&b, 1, 32, .base = 8);
+
+      nir_def *v = nir_load_global(
+         &b, 4, 32, nir_iadd(&b, in_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 4))),
+         .align_mul = 16);
+
+      /* Separate shared array written before the reduction. */
+      nir_deref_instr *other_w =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, other), tid);
+      nir_store_deref(&b, other_w, nir_channel(&b, v, 0), 0x1);
+
+      nir_push_if(&b, nir_ult_imm(&b, tid, 32));
+      nir_deref_instr *m_w =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, mover), tid);
+      nir_store_deref(&b, m_w, v, 0xf);
+      nir_pop_if(&b, NULL);
+      emit_shared_barrier(&b);
+
+      for (unsigned stride = 16; stride >= 1; stride >>= 1) {
+         nir_def *cond = (stride == 1) ? nir_ieq_imm(&b, tid, 0)
+                                       : nir_ult_imm(&b, tid, stride);
+         nir_push_if(&b, cond);
+         nir_deref_instr *m_var = nir_build_deref_var(&b, mover);
+         nir_deref_instr *d_hi = nir_build_deref_array(
+            &b, m_var, nir_iadd_imm(&b, tid, stride));
+         nir_deref_instr *d_lo = nir_build_deref_array(&b, m_var, tid);
+         nir_def *hi = nir_load_deref(&b, d_hi);
+         nir_def *lo = nir_load_deref(&b, d_lo);
+         nir_def *rx = nir_fadd(&b, nir_channel(&b, lo, 0), nir_channel(&b, hi, 0));
+         nir_def *ry = nir_fadd(&b, nir_channel(&b, lo, 1), nir_channel(&b, hi, 1));
+         nir_def *rz = nir_fadd(&b, nir_channel(&b, lo, 2), nir_channel(&b, hi, 2));
+         b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+         nir_def *rw = nir_fmin(&b, nir_channel(&b, lo, 3), nir_channel(&b, hi, 3));
+         b.fp_math_ctrl = 0;
+         nir_store_deref(&b, d_lo, nir_vec4(&b, rx, ry, rz, rw), 0xf);
+         nir_pop_if(&b, NULL);
+         emit_shared_barrier(&b);
+      }
+
+      /* All 64 lanes read mover[0] and dynamically index g_other[dyn_idx]. */
+      nir_deref_instr *m0 =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, mover), 0);
+      nir_def *mv = nir_load_deref(&b, m0);
+      nir_deref_instr *other_r =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, other), dyn_idx);
+      if (with_deref_cast) {
+         other_r = nir_build_deref_cast(&b, &other_r->def, nir_var_mem_shared,
+                                        glsl_float_type(), 0);
+      }
+      nir_def *ov = nir_load_deref(&b, other_r);
+      nir_def *out = nir_vec4(&b, nir_fadd(&b, nir_channel(&b, mv, 0), ov),
+                              nir_channel(&b, mv, 1), nir_channel(&b, mv, 2),
+                              nir_channel(&b, mv, 3));
+      nir_store_global(
+         &b, out,
+         nir_iadd(&b, out_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 4))),
+         .align_mul = 16);
+
+      nir_validate_shader(b.shader, "before shared var tree reduce");
+      EXPECT_EQ(agx_nir_opt_shared_var_tree_reduce(b.shader), !with_deref_cast);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "after shared var tree reduce");
+
+      if (!with_deref_cast) {
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 20u);
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 1u);
+         EXPECT_EQ(count_var_deref_intr(b.shader, nir_intrinsic_store_deref, mover),
+                   1u);
+         EXPECT_EQ(count_var_deref_intr(b.shader, nir_intrinsic_load_deref, mover),
+                   1u);
+      } else {
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 0u);
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 6u);
+      }
+      ralloc_free(b.shader);
+   }
+   glsl_type_singleton_decref();
+}
+
+TEST(Agx3cSubgroupReduce, OneDOnZAxisAndTransposed2DRejected)
+{
+   for (bool transposed : {false, true}) {
+      SCOPED_TRACE(transposed);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         transposed ? "transposed-2d-neg" : "one-d-z-pos");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = transposed ? 8 : 1;
+      b.shader->info.workgroup_size[1] = transposed ? 8 : 1;
+      b.shader->info.workgroup_size[2] = transposed ? 1 : 32;
+      b.shader->info.shared_size = 256;
+
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *tid = transposed
+                        ? nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, lid, 0), 3),
+                                   nir_channel(&b, lid, 1))
+                        : nir_channel(&b, lid, 2);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *off = nir_ishl_imm(&b, tid, 2);
+
+      if (transposed) {
+         nir_push_if(&b, nir_ult_imm(&b, tid, 32));
+         nir_store_shared(&b, tid, off, .base = 0, .write_mask = 0x1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      } else {
+         nir_store_shared(&b, tid, off, .base = 0, .write_mask = 0x1, .align_mul = 4);
+      }
+      emit_shared_barrier(&b);
+      emit_subgroup0_tree_steps(&b, tid, off, false);
+
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_def *res = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
+                                     .align_mul = 4);
+      nir_store_global(&b, res, out_addr, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_validate_shader(b.shader, "before axis/transposed test");
+      EXPECT_EQ(agx_nir_opt_shared_tree_reduce(b.shader), !transposed);
+      nir_validate_shader(b.shader, "after axis/transposed test");
+      if (!transposed)
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 1u);
+      else
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
 } /* namespace */
