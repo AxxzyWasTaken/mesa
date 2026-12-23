@@ -21,10 +21,16 @@
  * once, and the value shows their rays. A miss multiplies it by 1/2 in the
  * control shader, by 1/4 in the evaluation shader and by 1/16 in the replay.
  *
+ * With --arrays only the cases run that pick a ray query from an array with a
+ * variable index (issue #3972). An array of 3 becomes selects, one of 17 goes
+ * to scratch. The value is the sum of the results, each weighted by its index.
+ * The geometry shader completes its triangle only if the sum is right. These
+ * draws are direct ones, so that no other case has to work first.
+ *
  * The no-op DRM shim runs nothing, so --shim stops after vkEndCommandBuffer. No
  * ray is traced then, and the shaders get an address with nothing behind it.
  *
- * Usage: hk-vulkan-geometry-ray-query [--shim]
+ * Usage: hk-vulkan-geometry-ray-query [--shim] [--arrays]
  * Prints the name of the GPU, a line for each case, then "pass" or "FAIL".
  * Exit status 0 = pass, 1 = fail, 77 = no Apple GPU, or not supported on it.
  */
@@ -41,8 +47,12 @@
 #include "hk_vulkan_geometry_ray_query_tesc_query.spv.h"
 #include "hk_vulkan_geometry_ray_query_tese.spv.h"
 #include "hk_vulkan_geometry_ray_query_tese_query.spv.h"
+#include "hk_vulkan_geometry_ray_query_tese_array3.spv.h"
+#include "hk_vulkan_geometry_ray_query_tese_array17.spv.h"
 #include "hk_vulkan_geometry_ray_query_geom_query.spv.h"
 #include "hk_vulkan_geometry_ray_query_geom_tess_query.spv.h"
+#include "hk_vulkan_geometry_ray_query_geom_array3.spv.h"
+#include "hk_vulkan_geometry_ray_query_geom_array17.spv.h"
 #include "hk_vulkan_geometry_ray_query_frag.spv.h"
 
 #define CHECK(call)                                                            \
@@ -73,7 +83,7 @@ static const struct shader frag = SHADER(frag_spv);
 /* When a geometry shader completes its triangle: EMIT in the shader. */
 enum emit {
    EMIT_ALWAYS,
-   EMIT_ON_HIT,
+   EMIT_ON_HIT, /* With an array: if the sum is right. */
    EMIT_ON_MISS,
 };
 
@@ -84,6 +94,7 @@ static const struct {
    bool restart;        /* Indexed strips, with a restart after each column. */
    const char *shading; /* What traces the rays that the value shows. */
    float hit, miss;     /* Left and right half of the target. */
+   uint32_t queries;    /* Size of the array: array_sum() is the value. */
 } cases[] = {
    {
       .name = "tessellation control",
@@ -170,6 +181,34 @@ static const struct {
       .shading = "control kernel, evaluation kernel or replay",
       .hit = 1.0f,
       .miss = 1.0f / 128,
+   },
+   {
+      .name = "tessellation evaluation, array of 3 queries",
+      .tesc = SHADER(tesc_spv),
+      .tese = SHADER(tese_array3_spv),
+      .shading = "evaluation kernel",
+      .queries = 3,
+   },
+   {
+      .name = "tessellation evaluation, array of 17 queries",
+      .tesc = SHADER(tesc_spv),
+      .tese = SHADER(tese_array17_spv),
+      .shading = "evaluation kernel",
+      .queries = 17,
+   },
+   {
+      .name = "geometry, array of 3 queries",
+      .geom = SHADER(geom_array3_spv),
+      .emit = EMIT_ON_HIT,
+      .shading = "replay",
+      .queries = 3,
+   },
+   {
+      .name = "geometry, array of 17 queries",
+      .geom = SHADER(geom_array17_spv),
+      .emit = EMIT_ON_HIT,
+      .shading = "replay",
+      .queries = 17,
    },
 };
 
@@ -561,10 +600,23 @@ make_stale(VkQueue queue, VkCommandBuffer cmd, VkImage image)
    submit(queue, cmd);
 }
 
+/* wanted() in the shader. */
+static float
+array_sum(uint32_t queries, uint32_t column)
+{
+   uint32_t sum = 0;
+   for (uint32_t i = 0; i < queries; ++i)
+      sum += (((i + 1) >> (column % 5)) & 1) << i;
+   return sum;
+}
+
 static float
 expected(unsigned c, uint32_t pixel)
 {
-   return pixel % SIZE < SIZE / 2 ? cases[c].hit : cases[c].miss;
+   const uint32_t x = pixel % SIZE;
+   if (cases[c].queries)
+      return array_sum(cases[c].queries, x * COLUMNS / SIZE);
+   return x < SIZE / 2 ? cases[c].hit : cases[c].miss;
 }
 
 /* Print the result of a case and which program is at fault. */
@@ -641,7 +693,11 @@ supported(void)
 int
 main(int argc, char **argv)
 {
-   const bool shim = argc > 1 && !strcmp(argv[1], "--shim");
+   bool shim = false, arrays = false;
+   for (int i = 1; i < argc; ++i) {
+      shim |= !strcmp(argv[i], "--shim");
+      arrays |= !strcmp(argv[i], "--arrays");
+   }
    VkInstance instance;
    CHECK(vkCreateInstance(
       &(VkInstanceCreateInfo){
@@ -789,6 +845,8 @@ main(int argc, char **argv)
 
    unsigned failed = 0;
    for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      if (arrays != (cases[c].queries != 0))
+         continue;
       const VkPipeline pipeline = create_pipeline(layout, c);
       const bool indexed = cases[c].restart;
       push.corners = cases[c].tesc.code || indexed ? 4 : 6;
@@ -798,7 +856,7 @@ main(int argc, char **argv)
       };
       memcpy(args.map, &draws, sizeof(draws));
 
-      for (unsigned indirect = 0; indirect < 2; ++indirect) {
+      for (unsigned indirect = 0; indirect < (arrays ? 1u : 2u); ++indirect) {
          printf("%s, %s draw: ", cases[c].name,
                 indirect ? "indirect" : "direct");
          fflush(stdout);
