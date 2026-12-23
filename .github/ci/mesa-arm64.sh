@@ -31,7 +31,7 @@ meson compile -C build
 # Per-test timeouts only catch hangs. The default ones (30 s for most tests) are
 # close to the compile-heavy unit tests' runtime on a loaded shared runner, where
 # several of them time out together and pass on re-run, so give them 3x.
-meson test -C build --suite asahi --suite poly --num-processes "$(nproc)" \
+meson test -C build --suite asahi --suite poly --suite gallivm --num-processes "$(nproc)" \
   --timeout-multiplier 3 --print-errorlogs
 ccache --show-stats
 # Hits refresh an object's timestamp, so this keeps what the current tree uses
