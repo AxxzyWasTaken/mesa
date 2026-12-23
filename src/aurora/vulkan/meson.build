@@ -2778,7 +2778,7 @@ if with_tests
   executable(
     'aurora-viewport-range',
     files('tests/aurora_viewport_range.c'),
-    include_directories : [inc_include],
+    include_directories : [inc_include, inc_src],
     dependencies : [cc.find_library('vulkan'), dep_m],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',

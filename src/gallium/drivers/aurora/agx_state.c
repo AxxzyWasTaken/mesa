@@ -1609,9 +1609,16 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
    memcpy(&ctx->viewport[start_slot], vp, sizeof(*vp) * num_viewports);
    ctx->dirty |= AGX_DIRTY_VIEWPORT;
 
+   uint16_t misfit = 0;
+   static_assert(AGX_MAX_VIEWPORTS <= 16, "one bit for each");
+
    ctx->viewport_fractional = false;
    for (unsigned i = 0; i < AGX_MAX_VIEWPORTS; ++i) {
       for (unsigned c = 0; c < 2; ++c) {
+         if (!agx_viewport_transform_fits(ctx->viewport[i].translate[c],
+                                          ctx->viewport[i].scale[c]))
+            misfit |= BITFIELD_BIT(i);
+
          const float center = ctx->viewport[i].translate[c];
          const float extent = fabsf(ctx->viewport[i].scale[c]);
 
@@ -1619,6 +1626,12 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
             agx_viewport_edge_is_fractional(center - extent) ||
             agx_viewport_edge_is_fractional(center + extent);
       }
+   }
+
+   /* The last vertex stage depends on it (agx_remaps_viewport()). */
+   if (misfit != ctx->viewport_misfit) {
+      ctx->viewport_misfit = misfit;
+      ctx->dirty |= AGX_DIRTY_VS_PROG;
    }
 }
 
@@ -1744,12 +1757,17 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
 
    /* Upload viewports */
    for (unsigned i = 0; i < count; ++i) {
+      const struct agx_viewport_axis x =
+         agx_viewport_transform(vp[i].translate[0], vp[i].scale[0]);
+      const struct agx_viewport_axis y =
+         agx_viewport_transform(vp[i].translate[1], vp[i].scale[1]);
+
       agx_ppp_push(&ppp, VIEWPORT, cfg) {
-         cfg.translate_x = vp[i].translate[0];
-         cfg.translate_y = vp[i].translate[1];
+         cfg.translate_x = x.translate;
+         cfg.translate_y = y.translate;
          cfg.translate_z = vp[i].translate[2];
-         cfg.scale_x = vp[i].scale[0];
-         cfg.scale_y = vp[i].scale[1];
+         cfg.scale_x = x.scale;
+         cfg.scale_y = y.scale;
          cfg.scale_z = vp[i].scale[2];
 
          if (!clip_halfz) {
@@ -3981,6 +3999,9 @@ agx_compile_variant(struct agx_device *dev,
             NIR_PASS(_, nir, agx_nir_lower_point_size, true);
          }
          NIR_PASS(_, nir, agx_nir_lower_clip_m1_1);
+         if (key->viewport_remap)
+            NIR_PASS(_, nir, agx_nir_lower_viewport_remap,
+                     offsetof(struct agx_draw_uniforms, viewport_remap));
 
          NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out, NULL,
                   NULL);
@@ -4461,6 +4482,9 @@ agx_compile_variant(struct agx_device *dev,
       NIR_PASS(_, gs_copy, agx_nir_lower_point_size, false);
 
       NIR_PASS(_, gs_copy, agx_nir_lower_clip_m1_1);
+      if (key_->gs.viewport_remap)
+         NIR_PASS(_, gs_copy, agx_nir_lower_viewport_remap,
+                  offsetof(struct agx_draw_uniforms, viewport_remap));
 
       NIR_PASS(_, gs_copy, nir_lower_io_to_scalar, nir_var_shader_out, NULL,
                NULL);
@@ -5947,6 +5971,8 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
          nir->info.clip_distance_array_size > 0;
       so->info.cull_distance_size = nir->info.cull_distance_array_size;
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
+      so->info.writes_viewport =
+         nir->info.outputs_written & VARYING_BIT_VIEWPORT;
       so->info.cull_distance_size = nir->info.cull_distance_array_size;
    }
 
@@ -7255,6 +7281,61 @@ agx_fs_reads_prim_id(const struct agx_context *ctx)
    return fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID);
 }
 
+/* Tessellation ignored here due to the hard rebinding we do atm */
+static struct agx_uncompiled_shader *
+agx_last_uncompiled_vgt(const struct agx_context *ctx)
+{
+   if (ctx->stage[MESA_SHADER_GEOMETRY].shader)
+      return ctx->stage[MESA_SHADER_GEOMETRY].shader;
+   else
+      return ctx->stage[MESA_SHADER_VERTEX].shader;
+}
+
+/* Whether the last vertex stage has to move the positions, because the hardware
+ * cannot take a viewport that it can select. The state then has another one
+ * (agx_viewport_transform()). */
+static bool
+agx_remaps_viewport(const struct agx_context *ctx)
+{
+   if (likely(!ctx->viewport_misfit))
+      return false;
+
+   return (ctx->viewport_misfit & BITFIELD_BIT(0)) ||
+          agx_last_uncompiled_vgt(ctx)->info.writes_viewport;
+}
+
+/* Tell the last vertex stage how to move them. */
+static void
+agx_update_viewport_remap(struct agx_batch *batch)
+{
+   struct agx_context *ctx = batch->ctx;
+   const bool remaps = agx_remaps_viewport(ctx);
+   uint64_t table = 0;
+
+   /* A change of only the shader can make a difference as well, so do not rely
+    * on the dirty bits for that. */
+   if (likely(remaps == (batch->uniforms.viewport_remap != 0)) &&
+       !(remaps && (ctx->dirty & AGX_DIRTY_VIEWPORT)))
+      return;
+
+   if (remaps) {
+      struct agx_viewport_remap remap[AGX_MAX_VIEWPORTS];
+
+      for (unsigned i = 0; i < AGX_MAX_VIEWPORTS; ++i) {
+         const struct pipe_viewport_state *vp = &ctx->viewport[i];
+
+         remap[i] = agx_viewport_remap(
+            agx_viewport_transform(vp->translate[0], vp->scale[0]),
+            agx_viewport_transform(vp->translate[1], vp->scale[1]));
+      }
+
+      table = agx_pool_upload_aligned(&batch->pool, remap, sizeof(remap), 16);
+   }
+
+   batch->uniforms.viewport_remap = table;
+   ctx->dirty |= AGX_DIRTY_VS;
+}
+
 static bool
 agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
 {
@@ -7264,6 +7345,7 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
    /* Only proceed if the shader or anything the key depends on changes
     *
     * vb_mask, attributes, vertex_buffers: VERTEX
+    * viewport_misfit: VS_PROG
     * G18G also keys the primitive (omit_point_size) and the fragment shader
     * (layer_as_varying): PRIM, FS_PROG
     */
@@ -7305,6 +7387,7 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
    key.layer_as_varying = key.hw && agx_chip_is_agx3d(dev->chip) && fs &&
                          (fs->info.inputs_flat_shaded & VARYING_BIT_LAYER);
    key.write_patch_id = key.hw && ctx->in_tess && agx_fs_reads_prim_id(ctx);
+   key.viewport_remap = key.hw && agx_remaps_viewport(ctx);
 
    agx_update_shader(ctx, &ctx->vs, MESA_SHADER_VERTEX,
                      (union asahi_shader_key *)&key);
@@ -7442,7 +7525,9 @@ agx_update_gs(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
-   struct asahi_gs_shader_key key = {0};
+   struct asahi_gs_shader_key key = {
+      .viewport_remap = agx_remaps_viewport(ctx),
+   };
    if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip)) {
       key.link_uvs = true;
       if (fs) {
@@ -7507,16 +7592,6 @@ agx_g17p_fragment_blend_constant_base(enum agx_chip chip,
 
    return agx3_g17p_fragment_blend_constant_base(
       chip, agx_g17p_fragment_uniform_end(&cs->b.info), base);
-}
-
-/* Tessellation ignored here due to the hard rebinding we do atm */
-static struct agx_uncompiled_shader *
-agx_last_uncompiled_vgt(struct agx_context *ctx)
-{
-   if (ctx->stage[MESA_SHADER_GEOMETRY].shader)
-      return ctx->stage[MESA_SHADER_GEOMETRY].shader;
-   else
-      return ctx->stage[MESA_SHADER_VERTEX].shader;
 }
 
 /* The compiled shader whose uniform layout and constant program launch the
@@ -15731,11 +15806,15 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
       cfg.max_x = max_x;
       cfg.max_y = max_y;
    }
+   const struct agx_viewport_axis x =
+      agx_viewport_transform(vp->translate[0], vp->scale[0]);
+   const struct agx_viewport_axis y =
+      agx_viewport_transform(vp->translate[1], vp->scale[1]);
    struct agx_ppp_viewport_payload_fields viewport_fields = {
       .viewport_count = 1,
       .viewports[0] = {
-         .translate_x = fui(vp->translate[0]), .scale_x = fui(vp->scale[0]),
-         .translate_y = fui(vp->translate[1]), .scale_y = fui(vp->scale[1]),
+         .translate_x = fui(x.translate), .scale_x = fui(x.scale),
+         .translate_y = fui(y.translate), .scale_y = fui(y.scale),
          .translate_z = fui(rast->base.clip_halfz ? vp->translate[2]
                                 : vp->translate[2] - vp->scale[2]),
          .scale_z = fui(rast->base.clip_halfz ? vp->scale[2] : vp->scale[2] * 2.0f),
@@ -16501,6 +16580,10 @@ agx_g17p_draw_state(struct agx_batch *batch,
                               &batch->key, batch->viewport_inset, &minx, &miny,
                               &maxx, &maxy);
       util_viewport_zmin_zmax(vp, halfz, &minz, &maxz);
+      const struct agx_viewport_axis x =
+         agx_viewport_transform(vp->translate[0], vp->scale[0]);
+      const struct agx_viewport_axis y =
+         agx_viewport_transform(vp->translate[1], vp->scale[1]);
 
       state->viewports[i] = (struct agx_hal200_viewport){
          .min_x = minx,
@@ -16510,10 +16593,10 @@ agx_g17p_draw_state(struct agx_batch *batch,
          .min_z_raw = fui(minz),
          .max_z_raw = fui(maxz),
          .transform = {
-            .translate_x = fui(vp->translate[0]),
-            .scale_x = fui(vp->scale[0]),
-            .translate_y = fui(vp->translate[1]),
-            .scale_y = fui(vp->scale[1]),
+            .translate_x = fui(x.translate),
+            .scale_x = fui(x.scale),
+            .translate_y = fui(y.translate),
+            .scale_y = fui(y.scale),
             .translate_z = fui(halfz ? vp->translate[2]
                                      : vp->translate[2] - vp->scale[2]),
             .scale_z = fui(halfz ? vp->scale[2] : vp->scale[2] * 2.0f),
@@ -16604,17 +16687,23 @@ agx_g18_viewports_overlap(const struct pipe_viewport_state *viewports,
    /* Native597: control bit 0 is set when any two viewport rectangles overlap.
     * Use double precision for their endpoints, which matches the native
     * results. Negative scales reverse the transform without changing its
-    * bounds. */
+    * bounds. These are the viewports that the hardware gets. */
+   struct agx_viewport_axis x[AGX_MAX_VIEWPORTS], y[AGX_MAX_VIEWPORTS];
+   for (unsigned i = 0; i < count; ++i) {
+      x[i] = agx_viewport_transform(viewports[i].translate[0],
+                                    viewports[i].scale[0]);
+      y[i] = agx_viewport_transform(viewports[i].translate[1],
+                                    viewports[i].scale[1]);
+   }
+
    for (unsigned i = 1; i < count; ++i) {
-      const double ix = viewports[i].translate[0];
-      const double iy = viewports[i].translate[1];
-      const double iw = fabs((double)viewports[i].scale[0]);
-      const double ih = fabs((double)viewports[i].scale[1]);
+      const double ix = x[i].translate, iy = y[i].translate;
+      const double iw = fabs((double)x[i].scale);
+      const double ih = fabs((double)y[i].scale);
       for (unsigned j = 0; j < i; ++j) {
-         const double jx = viewports[j].translate[0];
-         const double jy = viewports[j].translate[1];
-         const double jw = fabs((double)viewports[j].scale[0]);
-         const double jh = fabs((double)viewports[j].scale[1]);
+         const double jx = x[j].translate, jy = y[j].translate;
+         const double jw = fabs((double)x[j].scale);
+         const double jh = fabs((double)y[j].scale);
          if (ix + iw > jx - jw && ix - iw < jx + jw &&
              iy + ih > jy - jh && iy - ih < jy + jh)
             return true;
@@ -16673,9 +16762,13 @@ agx_g17g_viewport_scissor_records(struct agx_batch *batch,
          cfg.max_y = max_y;
       }
       memcpy(&viewport_fields.region_clip_raw[i], &region_clip, sizeof(region_clip));
+      const struct agx_viewport_axis x =
+         agx_viewport_transform(vp->translate[0], vp->scale[0]);
+      const struct agx_viewport_axis y =
+         agx_viewport_transform(vp->translate[1], vp->scale[1]);
       viewport_fields.viewports[i] = (struct agx_ppp_viewport_transform_raw){
-         .translate_x = fui(vp->translate[0]), .scale_x = fui(vp->scale[0]),
-         .translate_y = fui(vp->translate[1]), .scale_y = fui(vp->scale[1]),
+         .translate_x = fui(x.translate), .scale_x = fui(x.scale),
+         .translate_y = fui(y.translate), .scale_y = fui(y.scale),
          .translate_z = fui(rast->base.clip_halfz ? vp->translate[2]
                                 : vp->translate[2] - vp->scale[2]),
          .scale_z = fui(rast->base.clip_halfz ? vp->scale[2] : vp->scale[2] * 2.0f),
@@ -23242,6 +23335,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
 
    agx_update_gs_copy_link(ctx, batch);
+
+   agx_update_viewport_remap(batch);
 
    if (ctx->dirty & (AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG)) {
       struct agx_compiled_shader *vs = ctx->vs;

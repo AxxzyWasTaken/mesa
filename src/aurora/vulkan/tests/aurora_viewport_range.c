@@ -22,6 +22,7 @@
 #include <string.h>
 #include <vulkan/vulkan.h>
 
+#include "aurora/lib/tests/viewport_range.h"
 #include "aurora_viewport_range_shaders.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -35,12 +36,7 @@
       }                                                                        \
    } while (0)
 
-#define SIZE       384
-#define BAND       (SIZE / 3)
-#define FORMAT     VK_FORMAT_R32G32B32A32_SFLOAT
-#define SHAPES     8
-#define POINT_SIZE 9.0f
-#define CLIP_X     100.0
+#define FORMAT VK_FORMAT_R32G32B32A32_SFLOAT
 
 enum stage {
    VERT,
@@ -98,27 +94,29 @@ static const struct mode {
    bool fixed_viewport, index;
    unsigned samples;
 } modes[] = {
-#define TRIANGLES VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
-   {"vertex shader", 1 << VERT, 0, TRIANGLES, false, false, 1},
-   {"viewport fixed in the pipeline", 1 << VERT, 0, TRIANGLES, true, false, 1},
-   {"4 samples", 1 << VERT, 0, TRIANGLES, false, false, 4},
+#define TRIANGLE_LIST VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+   {"vertex shader", 1 << VERT, 0, TRIANGLE_LIST, false, false, 1},
+   {"viewport fixed in the pipeline", 1 << VERT, 0, TRIANGLE_LIST, true, false,
+    1},
+   {"4 samples", 1 << VERT, 0, TRIANGLE_LIST, false, false, 4},
    {"viewport index", 1 << VERT_INDEX, NEED_VIEWPORTS | NEED_VERTEX_INDEX,
-    TRIANGLES, false, true, 1},
-   {"clip distance", 1 << VERT_CLIP, NEED_CLIP, TRIANGLES, false, false, 1},
-   {"transform feedback", 1 << VERT_XFB, NEED_XFB, TRIANGLES, false, false, 1},
+    TRIANGLE_LIST, false, true, 1},
+   {"clip distance", 1 << VERT_CLIP, NEED_CLIP, TRIANGLE_LIST, false, false, 1},
+   {"transform feedback", 1 << VERT_XFB, NEED_XFB, TRIANGLE_LIST, false, false,
+    1},
    {"feedback buffer without an output", 1 << VERT_XFB_EMPTY, NEED_XFB,
-    TRIANGLES, false, false, 1},
-   {"conservative rasterization", 1 << VERT, NEED_CONSERVATIVE, TRIANGLES,
+    TRIANGLE_LIST, false, false, 1},
+   {"conservative rasterization", 1 << VERT, NEED_CONSERVATIVE, TRIANGLE_LIST,
     false, false, 1},
    {"tessellation", 1 << VERT | 1 << TESC | 1 << TESE, NEED_TESSELLATION,
     VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, false, false, 1},
-   {"geometry shader", 1 << VERT | 1 << GEOM, NEED_GEOMETRY, TRIANGLES, false,
-    false, 1},
+   {"geometry shader", 1 << VERT | 1 << GEOM, NEED_GEOMETRY, TRIANGLE_LIST,
+    false, false, 1},
    {"geometry shader, viewport index", 1 << VERT | 1 << GEOM_INDEX,
-    NEED_GEOMETRY | NEED_VIEWPORTS, TRIANGLES, false, true, 1},
-   {"mesh shader", 1 << MESH, NEED_MESH, TRIANGLES, false, false, 1},
+    NEED_GEOMETRY | NEED_VIEWPORTS, TRIANGLE_LIST, false, true, 1},
+   {"mesh shader", 1 << MESH, NEED_MESH, TRIANGLE_LIST, false, false, 1},
    {"mesh shader, viewport index", 1 << MESH_INDEX, NEED_MESH | NEED_VIEWPORTS,
-    TRIANGLES, false, true, 1},
+    TRIANGLE_LIST, false, true, 1},
    {"lines", 1 << VERT, 0, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, false, 1},
    {"points", 1 << VERT, NEED_LARGE_POINTS, VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
     false, false, 1},
@@ -451,244 +449,18 @@ render(const struct mode *mode, const VkPipeline pipelines[2], VkViewport vp,
    VK(vkResetFences(dev, 1, &fence));
 }
 
-struct result {
-   unsigned missing, extra, moved, depth, captured;
-   unsigned ordinary; /* of these pixels, in the ordinary viewports */
-   double worst;
-};
-
-static double
-cross(const double a[3], const double b[3], double x, double y)
+/* The positions that all three draws have captured. */
+static unsigned
+check_bands(VkViewport vp, const double corner[3][3])
 {
-   return ((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])) /
-          hypot(b[0] - a[0], b[1] - a[1]);
-}
-
-/* The weight of each corner at a point, in clip space, where a corner can also
- * be behind the viewer. All have the sign of the return value if the point is
- * inside of the triangle and in front of the viewer. distance: how far that
- * point is inside of the opposite edge, in pixels. */
-static double
-weights(const double c[3][3], double x, double y, double weight[3],
-        double distance[3])
-{
-   double line[3][3], sum = 0;
-   for (unsigned i = 0; i < 3; ++i) {
-      const double *a = c[(i + 1) % 3], *b = c[(i + 2) % 3];
-      const double ww = a[2] * b[2];
-      line[i][0] = ww * (a[1] - b[1]);
-      line[i][1] = ww * (b[0] - a[0]);
-      line[i][2] = ww * (a[0] * b[1] - a[1] * b[0]);
+   unsigned wrong = 0;
+   for (unsigned band = 0; band < 3; ++band) {
+      const VkViewport v = band == 1 ? vp : ordinary;
+      const struct viewport viewport = {v.x, v.y, v.width, v.height};
+      wrong += check_captured((const float (*)[4])positions + band * 9, 9,
+                              &viewport, corner, 0);
    }
-   const double turn = c[0][2] * (line[0][0] * c[0][0] + line[0][1] * c[0][1] +
-                                  line[0][2]) < 0 ? -1 : 1;
-   for (unsigned i = 0; i < 3; ++i) {
-      weight[i] = line[i][0] * x + line[i][1] * y + line[i][2];
-      distance[i] = turn * weight[i] / hypot(line[i][0], line[i][1]);
-      sum += weight[i];
-   }
-   return sum;
-}
-
-/* How far a point is inside of the triangle, in pixels. */
-static double
-inside_triangle(const double c[3][3], double x, double y)
-{
-   double weight[3], distance[3];
-   weights(c, x, y, weight, distance);
-   return fmin(distance[0], fmin(distance[1], distance[2]));
-}
-
-/* How far a point is from the line through a and b, along the shorter direction
- * of the line, which is how lines without a width are drawn. */
-static double
-from_line(const double a[3], const double b[3], double x, double y)
-{
-   const double dx = b[0] - a[0], dy = b[1] - a[1];
-   const double major = fmax(fabs(dx), fabs(dy)) / hypot(dx, dy);
-   return fabs(cross(a, b, x, y)) / major;
-}
-
-/* The place of the corners, interpolated with perspective. That is not the
- * place of the pixel if the corners differ in w. line: 0 to 2 for the one that
- * starts at this corner, or -1 for the triangle. */
-static void
-expected(const double c[3][3], int line, double x, double y, double at[2])
-{
-   double weight[3] = {0}, distance[3];
-   double sum;
-   if (line < 0) {
-      sum = weights(c, x, y, weight, distance);
-   } else {
-      const unsigned next = (line + 1) % 3;
-      const double *a = c[line], *b = c[next];
-      const double dx = b[0] - a[0], dy = b[1] - a[1];
-      const double t =
-         ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy);
-      weight[line] = (1 - t) / a[2];
-      weight[next] = t / b[2];
-      sum = weight[line] + weight[next];
-   }
-
-   for (unsigned j = 0; j < 2; ++j) {
-      at[j] = 0;
-      for (unsigned i = 0; i < 3; ++i)
-         at[j] += weight[i] * c[i][j] / sum;
-   }
-}
-
-/* How many pixels away from here the interpolated position belongs. */
-static double
-moved(const double c[3][3], int line, double x, double y, const float *got)
-{
-   double at[2], right[2], below[2];
-   expected(c, line, x, y, at);
-   expected(c, line, x + 1, y, right);
-   expected(c, line, x, y + 1, below);
-
-   double step = 1;
-   for (unsigned i = 0; i < 2; ++i)
-      step = fmax(step, fmax(fabs(right[i] - at[i]), fabs(below[i] - at[i])));
-   return fmax(fabs(got[0] - at[0]), fabs(got[1] - at[1])) / step;
-}
-
-static struct result
-check(const struct mode *mode, VkViewport vp, const double corner[3][3])
-{
-   struct result r = {0};
-
-   for (unsigned i = 0; i < SIZE * SIZE; ++i) {
-      const double x = i % SIZE + 0.5, y = i / SIZE + 0.5;
-      const float *p = pixels[i];
-      const bool drawn = p[3] != 0.0f;
-      double inside, slack = 0.06, tolerance = 0.25, off = INFINITY;
-      double depth_x = x;
-
-      if (mode->topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) {
-         inside = -INFINITY;
-         for (unsigned c = 0; c < 3; ++c) {
-            const double d = POINT_SIZE / 2 - fmax(fabs(x - corner[c][0]),
-                                                   fabs(y - corner[c][1]));
-            if (d > inside) {
-               inside = d;
-               depth_x = corner[c][0];
-               off = fmax(fabs(p[0] - corner[c][0]), fabs(p[1] - corner[c][1]));
-            }
-         }
-      } else if (mode->topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST) {
-         /* Where two lines cross, either is right. */
-         inside = -INFINITY;
-         for (unsigned c = 0; c < 3; ++c) {
-            const double d =
-               0.5 - from_line(corner[c], corner[(c + 1) % 3], x, y);
-            inside = fmax(inside, d);
-            if (d > -1)
-               off = fmin(off, moved(corner, c, x, y, p));
-         }
-         slack = 0.2;
-         tolerance = 1.0;
-      } else {
-         inside = inside_triangle(corner, x, y);
-         off = moved(corner, -1, x, y, p);
-         if (mode->need & NEED_CLIP)
-            inside = fmin(inside, x - CLIP_X);
-         /* Pixels at an edge get a mixed color. */
-         if (mode->samples > 1)
-            slack = 0.8;
-         /* Every pixel that the triangle touches is drawn. */
-         if (mode->need & NEED_CONSERVATIVE) {
-            inside += 0.75;
-            slack = 0.75;
-            tolerance = 1.0;
-         }
-      }
-
-      if (fabs(inside) < slack)
-         continue;
-      const bool ordinary_band = i / SIZE / BAND != 1;
-      if (inside < 0 || !drawn) {
-         r.extra += inside < 0 && drawn;
-         r.missing += inside > 0;
-         r.ordinary += ordinary_band && (inside > 0 || drawn);
-         continue;
-      }
-      const bool moved_here = !(off <= tolerance);
-      const bool depth_here = !(fabs(p[2] - (0.5 + depth_x * 1e-6)) <= 2e-6);
-      r.moved += moved_here;
-      r.depth += depth_here;
-      r.ordinary += ordinary_band && (moved_here || depth_here);
-      r.worst = fmax(r.worst, off);
-   }
-
-   if (mode->stages & (1 << VERT_XFB)) {
-      for (unsigned i = 0; i < 27; ++i) {
-         const VkViewport v = i / 9 == 1 ? vp : ordinary;
-         const double *c = corner[i % 3];
-         const double want[4] = {
-            ((c[0] - v.x) / v.width * 2 - 1) * c[2],
-            ((c[1] - v.y) / v.height * 2 - 1) * c[2],
-            (0.5 + c[0] * 1e-6) * c[2],
-            c[2],
-         };
-         bool ok = true;
-         for (unsigned j = 0; j < 4; ++j)
-            ok &= fabs(positions[i][j] - want[j]) <=
-                  1e-5 * fmax(1.0, fabs(want[j]));
-         r.captured += !ok;
-      }
-   }
-   return r;
-}
-
-static uint32_t seed;
-
-static double
-random_in(double low, double high)
-{
-   seed = seed * 1664525u + 1013904223u;
-   return low + (high - low) * ((seed >> 8) / (double)(1 << 24));
-}
-
-/* A primitive with an edge through the target and corners up to one and a half
- * times the viewport away, so that some get out of the range of the hardware.
- * Points have all three in the target. */
-static void
-shape(const struct mode *mode, VkViewport vp, unsigned index,
-      double corner[3][3])
-{
-   seed = index * 7919u + 17u;
-   const double x = random_in(120, 260), y = random_in(140, 244);
-   const double angle = random_in(0, 2 * M_PI);
-   const double reach = 1.5 * fmax(fabs(vp.width), fabs(vp.height));
-
-   for (unsigned i = 0; i < 3; ++i) {
-      /* Two against each other, and the third at a right angle. */
-      const double a = angle + M_PI * (i == 2 ? 0.5 : i);
-      const double far = random_in(0.3, 1.0) * reach;
-      double at[2] = {x + cos(a) * far, y + sin(a) * far};
-      if (mode->topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) {
-         at[0] = random_in(20, 100) + 120 * i;
-         at[1] = random_in(20, 360);
-      }
-      /* The shader gets floats, so these are the real places. */
-      corner[i][0] = (float)at[0];
-      corner[i][1] = (float)at[1];
-      corner[i][2] = index & 1 ? (float)random_in(1, 4) : 1.0;
-   }
-
-   /* The first corner behind the viewer. The triangle then starts at the edge
-    * between the others and goes on away from this corner without an end, so
-    * both ends of the edge through the target are on the same side of it. */
-   if (index % 4 == 3 && mode->topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
-       mode->topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST) {
-      const double near = random_in(0.2, 0.5) * reach;
-      const double far = near * random_in(1.5, 2.0);
-      corner[0][0] = (float)(x + cos(angle) * far);
-      corner[0][1] = (float)(y + sin(angle) * far);
-      corner[0][2] = -corner[0][2];
-      corner[1][0] = (float)(x + cos(angle) * near);
-      corner[1][1] = (float)(y + sin(angle) * near);
-   }
+   return wrong;
 }
 
 static void
@@ -904,31 +676,44 @@ main(void)
          continue;
       }
 
+      const struct look look = {
+         .primitive =
+            mode->topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST  ? POINTS
+            : mode->topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? LINES
+                                                                : TRIANGLES,
+         .clip = mode->need & NEED_CLIP,
+         .conservative = mode->need & NEED_CONSERVATIVE,
+         .samples = mode->samples,
+      };
       unsigned mode_wrong = 0;
       double worst = 0;
       for (unsigned v = 0; v < ARRAY_SIZE(viewports); ++v) {
          const VkViewport vp = viewports[v].vp;
+         const struct viewport tested = {vp.x, vp.y, vp.width, vp.height};
          VkPipeline pipelines[2];
          for (unsigned i = 0; i < 2; ++i)
             pipelines[i] = create_pipeline(mode, i ? vp : ordinary);
 
          unsigned viewport_wrong = 0;
          struct result sum = {0};
+         unsigned sum_captured = 0;
          for (unsigned i = 0; i < SHAPES; ++i) {
             double corner[3][3];
-            shape(mode, vp, i, corner);
+            shape(look.primitive, &tested, i, corner);
             memset(positions, 0, 27 * 16);
             render(mode, pipelines, vp, corner);
-            const struct result r = check(mode, vp, corner);
+            const struct result r = check_pixels(&look, pixels, corner);
+            const unsigned captured_wrong =
+               mode->stages & (1 << VERT_XFB) ? check_bands(vp, corner) : 0;
             const bool bad =
-               r.missing || r.extra || r.moved || r.depth || r.captured;
+               r.missing || r.extra || r.moved || r.depth || captured_wrong;
             ++draws;
             viewport_wrong += bad;
             sum.missing += r.missing;
             sum.extra += r.extra;
             sum.moved += r.moved;
             sum.depth += r.depth;
-            sum.captured += r.captured;
+            sum_captured += captured_wrong;
             sum.ordinary += r.ordinary;
             worst = fmax(worst, r.worst);
          }
@@ -938,7 +723,7 @@ main(void)
                    "these in the ordinary viewports), %u captured vertices\n",
                    mode->name, viewports[v].name, viewport_wrong, SHAPES,
                    sum.missing, sum.extra, sum.moved, sum.depth, sum.ordinary,
-                   sum.captured);
+                   sum_captured);
          mode_wrong += viewport_wrong;
          for (unsigned i = 0; i < 2; ++i)
             vkDestroyPipeline(dev, pipelines[i], NULL);

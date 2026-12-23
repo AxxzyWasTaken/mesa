@@ -151,13 +151,20 @@ struct agx_viewport_axis {
 };
 
 static inline bool
-agx_viewport_axis_fits(float start, float size)
+agx_viewport_transform_fits(float translate, float scale)
 {
-   const float scale = 0.5f * size, translate = start + scale;
    const float reach = AGX_GUARD_BAND * fabsf(scale);
 
    return translate - reach >= AGX_MIN_WINDOW_COORD &&
           translate + reach <= AGX_MAX_WINDOW_COORD;
+}
+
+static inline bool
+agx_viewport_axis_fits(float start, float size)
+{
+   const float scale = 0.5f * size;
+
+   return agx_viewport_transform_fits(start + scale, scale);
 }
 
 static inline struct agx_viewport_axis
@@ -169,12 +176,10 @@ agx_viewport_axis_unchanged(float start, float size)
 }
 
 static inline struct agx_viewport_axis
-agx_viewport_axis(float start, float size)
+agx_viewport_transform(float translate, float scale)
 {
-   const float scale = 0.5f * size, translate = start + scale;
-
-   if (likely(agx_viewport_axis_fits(start, size)))
-      return agx_viewport_axis_unchanged(start, size);
+   if (likely(agx_viewport_transform_fits(translate, scale)))
+      return (struct agx_viewport_axis){translate, scale, 1.0f, 0.0f};
 
    const float center = 0.5f * AGX_MAX_HW_VIEWPORT;
    return (struct agx_viewport_axis){
@@ -183,6 +188,14 @@ agx_viewport_axis(float start, float size)
       .pos_scale = scale / center,
       .pos_offset = (translate - center) / center,
    };
+}
+
+static inline struct agx_viewport_axis
+agx_viewport_axis(float start, float size)
+{
+   const float scale = 0.5f * size;
+
+   return agx_viewport_transform(start + scale, scale);
 }
 
 /* What the last vertex stage needs to know of a viewport, in the layout that
