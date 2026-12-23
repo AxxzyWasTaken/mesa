@@ -1444,6 +1444,13 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                nir_u2u16(&mask_b, nir_inot(&mask_b, intr->src[0].ssa));
             write_samples = write_samples
                ? nir_iand(&mask_b, write_samples, covered) : covered;
+            if (key->defer_api_sample_mask) {
+               /* Keep the constant API sample mask at the outermost iand so
+                * per-sample unrolling folds (write_samples & (1 << s)) to 0
+                * for excluded samples and drops their tile stores (#4018). */
+               write_samples = nir_iand_imm(&mask_b, write_samples,
+                                            key->api_sample_mask);
+            }
             nir_instr_remove(instr);
          }
       }

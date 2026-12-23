@@ -542,6 +542,44 @@ TEST_F(M5DepthExport, LateSampleMaskDepthWritesPrecedeTheBlend)
 
 /* Native blend_depth_{2,4,8}x and a2cb_depth_{2,4,8}x: a blended fragment
  * that writes depth finishes its depth words before blending any sample. */
+/* Issue #4018: alpha-to-coverage with a partial pSampleMask, shader
+ * gl_SampleMask export, blending/partial colormask, and depth/stencil write
+ * must drop stores to samples excluded by pSampleMask instead of leaving
+ * st_tile with a constant zero mask. */
+TEST_F(M5DepthExport, AlphaToCoveragePartialApiAndShaderMaskWithDepth)
+{
+   for (unsigned samples : {2u, 4u, 8u}) {
+      for (unsigned zs : {1u, 2u, 3u}) {
+         SCOPED_TRACE(::testing::Message() << samples << " samples, zs=" << zs);
+         epilog_shape shape = {AGX_CHIP_G17S, samples, !!(zs & 1),
+                               !!(zs & 2), true};
+         shape.blend = true;
+         shape.api_mask = 0x5;
+         shape.shader_mask = true;
+         nir_shader *s = build_epilog(shape);
+         agx_preprocess_nir(s);
+         counts c = count_nir(s);
+         EXPECT_EQ(c.store_zs, 1u);
+         EXPECT_EQ(c.coverage_updates, 0u);
+
+         agx_shader_part part = {};
+         ASSERT_TRUE(compile_m5(s, samples, &part, true))
+            << agx_last_compile_refusal();
+         std::vector<std::string> m = mnemonics(part);
+         EXPECT_EQ(count_of(m, "depthf"), samples == 2 ? 1u : 2u);
+         EXPECT_EQ(count_of(m, "movmsk"), 0u);
+         int last_depthf = -1;
+         for (unsigned i = 0; i < m.size(); ++i) {
+            if (m[i] == "depthf")
+               last_depthf = i;
+         }
+         EXPECT_LT(last_depthf, index_of(m, "lldcol"));
+         free(part.binary);
+         ralloc_free(s);
+      }
+   }
+}
+
 TEST_F(M5DepthExport, BlendedDepthWritesPrecedeTheBlend)
 {
    for (bool a2c : {false, true}) {
