@@ -7853,13 +7853,52 @@ hk_render_pack_leading_ts_only(const struct hk_cmd_buffer *cmd)
    return true;
 }
 
+/* What the barriers of one dependency order. They do not chain with each
+ * other. A layout transition is no work and only orders accesses. */
+static struct hk_render_pack_order
+hk_render_pack_dependency_order(const VkDependencyInfo *info)
+{
+   struct hk_render_pack_order o = {0};
+#define NOTE(b, buffer)                                                        \
+   do {                                                                        \
+      const VkPipelineStageFlags2 gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;  \
+      const uint8_t from = hk_sync_kinds_src((b)->srcStageMask) & HK_SYNC_ALL; \
+      const uint16_t kinds = hk_sync_kinds_dst((b)->dstStageMask);             \
+      const uint8_t to =                                                       \
+         (kinds & HK_SYNC_ALL) | (kinds & HK_SYNC_GFX_FRAG ? HK_SYNC_GFX : 0); \
+      u_foreach_bit(k, from)                                                   \
+         o.to[k] |= to;                                                        \
+      if (hk_m5_pass_merge_dependency(gfx, (b)->dstStageMask,                  \
+                                      (b)->dstAccessMask, buffer,              \
+                                      false) != HK_M5_MERGE_DEP_LOCAL)         \
+         o.ordered |= from;                                                    \
+      if (hk_m5_pass_merge_non_local_src(gfx, (b)->dstStageMask))              \
+         o.non_local_src |= from & ~HK_SYNC_GFX;                               \
+      if (hk_m5_pass_merge_non_local_src((b)->srcStageMask,                    \
+                                         (b)->dstStageMask))                   \
+         o.non_local_src |= from & HK_SYNC_GFX;                                \
+   } while (0)
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i)
+      NOTE(&info->pMemoryBarriers[i], false);
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i)
+      NOTE(&info->pBufferMemoryBarriers[i], true);
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i)
+      NOTE(&info->pImageMemoryBarriers[i], false);
+#undef NOTE
+   return o;
+}
+
 /* A pipeline barrier beside the command buffer's first (head) or last (tail)
- * render pass instance. */
+ * render pass instance, or between two that may share a stream. */
 void
 hk_render_pack_note_barrier(struct hk_cmd_buffer *cmd,
                             const VkDependencyInfo *info)
 {
    struct hk_render_pack_edges *e = &cmd->render_pack;
+   const struct hk_render_pack_order order =
+      hk_render_pack_dependency_order(info);
+   hk_render_pack_order_append(e->head_open ? &e->head_order : &e->tail_order,
+                               &order);
    if (e->head_open) {
       if (!list_is_empty(&cmd->control_streams) &&
           !hk_render_pack_leading_buf_compute(cmd) &&
@@ -8112,6 +8151,8 @@ hk_render_pack_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    e->tail_why = refusal;
    e->tail_open = !refusal;
    e->tail_has_g17p_storage_dirty = false;
+   hk_render_pack_order_instance(e, cs && cs->m5_continued_pass,
+                                 e->head_stream == cs);
    if (refusal)
       return;
 

@@ -495,6 +495,28 @@ if with_tests
       suite : ['asahi'],
     )
 
+    # Execution dependency chains across command buffers.
+    test(
+      'hk_sync_chain',
+      executable(
+        'hk_sync_chain_test',
+        files('tests/test-hk-sync-chain.c', 'hk_sync.c'),
+        include_directories : [
+          include_directories('.'),
+          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+          inc_virtio_gpu, inc_virtio_vdrm,
+        ],
+        dependencies : [
+          idep_nir_headers, idep_mesautil, idep_libagx,
+          idep_libagx_shaders_h, idep_agx_pack,
+          idep_vulkan_runtime_headers, idep_vulkan_util,
+        ],
+        link_args : [hk_test_ld_args],
+        gnu_symbol_visibility : 'hidden',
+      ),
+      suite : ['asahi'],
+    )
+
     # Timestamp carriers, copies and their launches through the real
     # hk_sync recorder, on CPU-allocated streams; no device or GPU.
     test(
@@ -3618,6 +3640,22 @@ if with_tests
       '-Wl,--wrap=util_flush_range_no_fence',
       '-Wl,--wrap=util_post_flush_fence']),
     timeout : 30, suite : ['asahi'])
+  # Barrier chains through packed renders, on a chip each, and every pair of
+  # barriers between renders that only write attachments on its own.
+  hk_render_pack_chain_test = executable('hk_render_pack_chain_test',
+    files('tests/test-hk-render-pack-chain.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args])
+  foreach chip : ['G15S', 'G16G', 'G17P', 'G17S', 'G18G']
+    test('hk_render_pack_chain_' + chip.to_lower(), hk_render_pack_chain_test,
+      args : [chip], timeout : 180, suite : ['asahi'])
+    test('hk_render_pack_chain_attachments_' + chip.to_lower(),
+      hk_render_pack_chain_test, args : [chip, 'attachments'], timeout : 180,
+      suite : ['asahi'])
+  endforeach
   test('hk_g16g_ts_carrier', executable('hk_g16g_ts_carrier_test',
     files('tests/test-hk-g16g-ts-carrier.c'),
     hk_entrypoints[0],

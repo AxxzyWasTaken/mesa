@@ -3968,7 +3968,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (unlikely(cmd->pass_merge.valid))
          hk_m5_pass_merge_barrier(cmd, pDependencyInfo);
       if (hk_pass_merge_supported(dev->dev.chip) &&
-          (cmd->render_pack.head_open || cmd->render_pack.tail_open))
+          (cmd->render_pack.head_open || cmd->render_pack.tail_open ||
+           cmd->pass_merge.valid))
          hk_render_pack_note_barrier(cmd, pDependencyInfo);
 
       if (cmd->state.deferred_clear_count) {
@@ -4063,7 +4064,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_m5_pass_merge_barrier(cmd, pDependencyInfo);
    /* Likewise across command buffers, at submission (hk_render_pack.h): a
     * barrier before the first instance or after the last. */
-   if (cmd->render_pack.head_open || cmd->render_pack.tail_open)
+   if (cmd->render_pack.head_open || cmd->render_pack.tail_open ||
+       cmd->pass_merge.valid)
       hk_render_pack_note_barrier(cmd, pDependencyInfo);
 
    /* Host availability, non-attachment alias visibility, and overlapping alias

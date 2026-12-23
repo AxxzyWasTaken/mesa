@@ -1875,6 +1875,36 @@ uint16_t hk_sync_queue_kinds(const struct hk_sync_queue *q, unsigned sq);
  * stream. */
 uint16_t hk_sync_queue_carried(const struct hk_sync_queue *q, unsigned sq);
 
+/* What the barriers of command buffers merged into one command make each
+ * destination class wait for on each subqueue. */
+struct hk_sync_tails {
+   /* The kinds the barriers name, and those they chain to. */
+   uint16_t kinds[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   /* Those that a barrier only chains to, in an earlier member. */
+   uint16_t chained[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+};
+
+/* Command buffers merged into one command resolve as one. For later work and
+ * for the renders in it, the merged command keeps the chains between the
+ * barriers of its members (hk_render_pack_add_ex()). For the compute work it
+ * moves, and for work it does not know, a chain from one member to the next can
+ * lose a wait. Note the barriers of each member, and end the run before a
+ * stream that would lose one. Barrier-only command buffers are folded into the
+ * packet directly by render_pack_fold_bridge_reqs(); hk_sync_tails_chain() is
+ * kept for unit-test coverage of raw tail chaining.
+ * `inside` are the kinds of the members' work on each subqueue that the merged
+ * command does not order by itself, and `sqs` the subqueues on which the stream
+ * can lose a wait. The kinds of work do not tell a member from work before the
+ * run, so this can end a run that loses nothing. */
+void hk_sync_note_tails(struct hk_sync_tails *tails,
+                        const struct hk_cmd_buffer *cmd);
+bool hk_sync_stream_chains(const struct hk_sync_tails *tails,
+                           const uint16_t inside[HK_SYNC_NUM_SQ],
+                           const struct hk_cs *cs, unsigned sqs);
+bool hk_sync_tails_chain(const struct hk_sync_tails *tails,
+                         const uint16_t inside[HK_SYNC_NUM_SQ],
+                         const struct hk_cmd_buffer *cmd);
+
 /* The barrier fields of the compute command that ends a submission with the
  * host flush its command buffers deferred (hk_sync_defer_host_flush()),
  * called after hk_sync_resolve_submit(). With exact priors it follows the
