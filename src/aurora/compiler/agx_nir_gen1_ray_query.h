@@ -21,7 +21,12 @@ nir_def *agx_nir_gen1_vertex_position_address(struct nir_builder *b, nir_def *in
 bool agx_nir_opt_gen1_candidate_type(nir_shader *shader);
 bool agx3b_nir_ray_query_can_use_compact_scs(const nir_shader *shader,
                                              bool position_fetch);
+/* Run it before agx_preprocess_nir(): an array of queries that the shader
+ * indexes becomes arrays of temporaries, and only preprocessing removes those. */
 bool agx_nir_lower_gen1_ray_query(nir_shader *shader,
+   const struct agx_gen1_ray_query_layout *layout);
+/* The same for a shader that agx_preprocess_nir() has already seen. */
+bool agx_nir_lower_gen1_ray_query_late(nir_shader *shader,
    const struct agx_gen1_ray_query_layout *layout);
 
 /* Native G17P candidate profile: 20-byte records, ten records per lane.

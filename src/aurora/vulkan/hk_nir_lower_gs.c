@@ -96,7 +96,7 @@ hk_nir_lower_gs_ex(nir_shader *gs, nir_shader **count, nir_shader **rast,
       nir_opt_ray_query_ranges(nir);
       const struct agx_gen1_ray_query_layout *use_layout =
          (i == 3) ? &cdm_layout : rq_layout;
-      if (!agx_nir_lower_gen1_ray_query(nir, use_layout))
+      if (!agx_nir_lower_gen1_ray_query_late(nir, use_layout))
          return false;
    }
 

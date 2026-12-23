@@ -322,6 +322,11 @@ bool agx_nir_needs_texture_crawl(struct nir_instr *instr);
  * agx_preprocess_nir(); smaller ones become csel ladders. */
 #define AGX_SCRATCH_ARRAY_THRESHOLD_B 256
 
+/* The step of agx_preprocess_nir() that does so, for passes that add such
+ * arrays after it: the backend cannot take a variable with an indirect index.
+ * AGX3 needs scratch_words. */
+bool agx_nir_lower_indexed_temps(struct nir_shader *nir, bool scratch_words);
+
 /* Existing reserved software tail, relative to a Gen9 sampled texture. */
 #define AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET 68
 /* G17P appends one native texture-heap index after the 64-byte texture/PBE

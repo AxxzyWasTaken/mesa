@@ -25371,6 +25371,29 @@ agx3_nir_lower_scratch_words(nir_shader *nir)
    return progress;
 }
 
+bool
+agx_nir_lower_indexed_temps(nir_shader *nir, bool scratch_words)
+{
+   bool progress = false;
+
+   /* Lower large arrays to scratch and small arrays to csel */
+   NIR_PASS(progress, nir, nir_lower_vars_to_scratch,
+            AGX_SCRATCH_ARRAY_THRESHOLD_B, glsl_get_natural_size_align_bytes,
+            glsl_get_word_size_align_bytes);
+
+   /* The native stack protocol is grounded for 32-bit words and single
+    * static halves only. Access scratch in whole words on AGX3: loads
+    * over-read within the private frame and narrow stores become the
+    * pass's read-modify-write of the containing word
+    * (subgroups.ballot_broadcast.*.subgroupbroadcast_{f,i,u}16vec*,
+    * {i,u}8vec*). */
+   if (scratch_words)
+      progress |= agx3_nir_lower_scratch_words(nir);
+   NIR_PASS(progress, nir, nir_lower_indirect_derefs_to_if_else_trees,
+            nir_var_function_temp, ~0);
+   return progress;
+}
+
 static void
 agx_preserve_quad_control(nir_shader *nir)
 {
@@ -25517,21 +25540,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, agx_nir_opt_popcount_idiom);
 
-      /* Lower large arrays to scratch and small arrays to csel */
-      NIR_PASS(_, nir, nir_lower_vars_to_scratch, AGX_SCRATCH_ARRAY_THRESHOLD_B,
-               glsl_get_natural_size_align_bytes,
-               glsl_get_word_size_align_bytes);
-
-      /* The native stack protocol is grounded for 32-bit words and single
-       * static halves only. Access scratch in whole words on AGX3: loads
-       * over-read within the private frame and narrow stores become the
-       * pass's read-modify-write of the containing word
-       * (subgroups.ballot_broadcast.*.subgroupbroadcast_{f,i,u}16vec*,
-       * {i,u}8vec*). */
-      if (g17p)
-         agx3_nir_lower_scratch_words(nir);
-      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
-               nir_var_function_temp, ~0);
+      agx_nir_lower_indexed_temps(nir, g17p);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_lower_var_copies);
    }
