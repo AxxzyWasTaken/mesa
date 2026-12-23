@@ -20720,6 +20720,11 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
             stores[store_count++] = I;
             break;
          case AGX_OPCODE_LD_TILE:
+            /* The loads move to the first wait below. One ahead of it reads
+             * under a class that the main part still holds, which a depth
+             * write of this part would then follow. */
+            if (!first_wait)
+               return false;
             if (load_count >= ARRAY_SIZE(loads) || I->nr_dests != 1 ||
                 I->nr_srcs != 2 || I->explicit_coords ||
                 !(multisample_stores
@@ -20795,17 +20800,17 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
     * Each class's read acquisition remains held through its final store.
     * Native596 R32Uint/RGBA8 witnesses also finish a leading class-1 depth
     * transaction before the first store-only colour transaction. The scan
-    * above requires its wait/export/signal to finish before colour starts.
-    * Keep depth plus framebuffer fetch separate: native loads can precede
-    * depth, which needs a different ordering proof. Sample masks and
-    * backgrounds likewise remain separate protocols. */
+    * above requires its wait/export/signal to finish before colour starts,
+    * so the loads of blended targets follow it as their stores do. It
+    * refuses a load ahead of depth, which native programs may have and which
+    * needs a different ordering proof. Sample masks and backgrounds likewise
+    * remain separate protocols. */
    /* Backgrounds use the separately validated transaction-free protocol;
     * this optional fragment ordering pass must not transform them. */
    if (g18 && ctx->key->fs.ignore_tib_dependencies)
       return false;
-   if (g18 && (!store_count || store_count > AGX_MAX_RTS ||
-                sample_masks || (depth_ops && load_count)))
-       AGX3_ORDER_REFUSE();
+   if (g18 && (!store_count || store_count > AGX_MAX_RTS || sample_masks))
+      AGX3_ORDER_REFUSE();
 
    /* Native raw32 BG clear/reload keeps ascending stores and has no
     * ordinary colour transactions, including two/three RGBA32 targets. Other
@@ -20829,9 +20834,6 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
       if (ctx->key->g17p_mrt_bg || store_count >= 4 || rgba32 || rgba8)
          return false;
    }
-
-   if (load_count && !first_wait)
-      return false;
 
    /* Constant sample masks can remove any subset of the unrolled samples.
     * Count the complete surviving target sets, not the framebuffer samples.
