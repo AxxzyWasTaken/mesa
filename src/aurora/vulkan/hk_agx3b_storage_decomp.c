@@ -1596,6 +1596,34 @@ hk_g17p_storage_cmd_mark_dirty(struct hk_cmd_buffer *cmd,
                   false);
 }
 
+static bool
+cmd_range_is_exposed(const struct hk_g17p_storage_cmd_state *st,
+                     const struct hk_image *image, uint32_t base_mip,
+                     uint32_t mip_count, uint32_t base_layer,
+                     uint32_t layer_count)
+{
+   const struct hk_g17p_storage_dirty_entry query = {
+      .image = (struct hk_image *)image,
+      .base_mip = (uint16_t)base_mip,
+      .mip_count = (uint16_t)mip_count,
+      .base_layer = (uint16_t)base_layer,
+      .layer_count = (uint16_t)layer_count,
+   };
+   util_dynarray_foreach(&st->dirty, struct hk_g17p_storage_dirty_entry, e) {
+      if (!e->layout_hidden && entry_overlaps(e, &query))
+         return true;
+   }
+   util_dynarray_foreach(&st->exposing, struct hk_g17p_storage_dirty_entry, e) {
+      if (entry_overlaps(e, &query))
+         return true;
+   }
+   util_dynarray_foreach(&st->exposed, struct hk_g17p_storage_dirty_entry, e) {
+      if (entry_overlaps(e, &query))
+         return true;
+   }
+   return false;
+}
+
 void
 hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
                                   const struct hk_rendering_state *render,
@@ -1629,10 +1657,19 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
                                                             : 1u;
             const uint32_t layers =
                MIN2(pass_layers, att->iview->vk.layer_count);
+            const bool active =
+               (render->active_color_mask & BITFIELD_BIT(i)) != 0;
             /* The driver's own passes need not name the layout the
-             * application has the image in. */
+             * application has the image in. An inactive attachment carried
+             * over from an earlier half of a merged pass may already have been
+             * moved to a storage-capable layout by a barrier since that half
+             * ended, so do not re-hide it. */
             const bool hidden =
-               !cmd->in_meta && layout_hides_storage(att->layout);
+               !cmd->in_meta && layout_hides_storage(att->layout) &&
+               (active ||
+                !cmd_range_is_exposed(&cmd->g17p_storage, img,
+                                      att->iview->vk.base_mip_level, 1,
+                                      att->iview->vk.base_array_layer, layers));
             if (att->g17p_uncompressed_eot) {
                cmd_note_uncompressed_render(&cmd->g17p_storage, img, layers,
                                             sweep_weight, hidden);
@@ -2162,6 +2199,40 @@ hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
          if (srv_layout || unified_srv)
             p_atomic_inc(&dev->g17p_storage_decomp.stats.skipped_srv);
       }
+   }
+}
+
+void
+hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,
+                                            struct hk_image *image,
+                                            uint32_t base_mip,
+                                            uint32_t base_layer,
+                                            uint32_t layer_count,
+                                            VkImageLayout new_layout)
+{
+   if (!cmd || !image || !image->g17p_storage_decomp ||
+       layout_hides_storage(new_layout))
+      return;
+
+   struct hk_device *dev =
+      cmd->vk.base.device ? hk_cmd_buffer_device(cmd) : NULL;
+   if (dev && !dev->g17p_storage_decomp.enabled)
+      return;
+
+   struct hk_g17p_storage_dirty_entry range;
+   if (!make_dirty_entry(image, base_mip, 1, base_layer, layer_count, &range))
+      return;
+
+   struct hk_g17p_storage_cmd_state *st = &cmd->g17p_storage;
+   dynarray_set_layout_hidden(&st->dirty, &range, false);
+   dynarray_add_entry(&st->exposing, &range);
+
+   struct hk_g17p_storage_use *u = cmd_find_use(st, image);
+   if (!u && __atomic_load_n(&image->g17p_storage_demoted, __ATOMIC_ACQUIRE))
+      u = cmd_get_use(st, image);
+   if (u && !u->clean) {
+      u->exposed = true;
+      st->any_use_exposed = true;
    }
 }
 
