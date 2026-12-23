@@ -2080,6 +2080,10 @@ struct hk_graphics_state {
    /* Last render-pass template signature for consecutive-pass dirty-state
     * elision (cleared automatically by hk_cmd_invalidate_graphics_state()). */
    struct hk_render_pass_template_sig prev_rp_sig;
+   /* Subpass input-attachment index masks (< 8) aliasing the active depth and
+    * stencil attachments in the current VkRenderPass subpass. */
+   uint8_t subpass_depth_ia_mask;
+   uint8_t subpass_stencil_ia_mask;
 
    /* CPU-cached copies of the fragment-visible published bytes live in the
     * skipped cache region below; these pointer keys guard them and stay in the

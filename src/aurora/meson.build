@@ -1901,6 +1901,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Merged subpass changing duplicate depth/stencil input-attachment indices
+  # without changing the last mapped index must still re-select fbl_fs.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-merged-subpass-zs-ia',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_merged_subpass_zs_ia_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # The same with the stream check, for A18 Pro and M4 Max. It refuses a draw
   # whose Cull and Cull 2 words disagree on whether it is discarded, but cannot
   # tell which draws should be. Left out:

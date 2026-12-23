@@ -273,6 +273,56 @@ hk_cmd_buffer_dirty_render_pass(struct hk_cmd_buffer *cmd)
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP);
 }
 
+/* Bitmasks of subpass input attachment indices (< 8) aliasing the current
+ * subpass's depth/stencil attachment. vk_render_pass records only the last
+ * index in ial->depth_att / ial->stencil_att, so merging a subpass whose
+ * duplicate indices change without moving the last index leaves
+ * MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP clean unless we detect it here. */
+static void
+hk_subpass_zs_ia_masks(const struct hk_cmd_buffer *cmd,
+                       uint8_t *depth_ia_mask_out,
+                       uint8_t *stencil_ia_mask_out)
+{
+   uint8_t depth_mask = 0, stencil_mask = 0;
+   const struct vk_subpass *subpass =
+      &cmd->vk.render_pass->subpasses[cmd->vk.subpass_idx];
+   if (subpass->depth_stencil_attachment &&
+       subpass->depth_stencil_attachment->attachment != VK_ATTACHMENT_UNUSED) {
+      const uint32_t ds_att = subpass->depth_stencil_attachment->attachment;
+      const uint32_t limit = MIN2(subpass->input_count, 8u);
+      for (uint32_t j = 0; j < limit; ++j) {
+         if (subpass->input_attachments[j].attachment == ds_att) {
+            if (subpass->input_attachments[j].aspects &
+                VK_IMAGE_ASPECT_DEPTH_BIT)
+               depth_mask |= BITFIELD_BIT(j);
+            if (subpass->input_attachments[j].aspects &
+                VK_IMAGE_ASPECT_STENCIL_BIT)
+               stencil_mask |= BITFIELD_BIT(j);
+         }
+      }
+   }
+   *depth_ia_mask_out = depth_mask;
+   *stencil_ia_mask_out = stencil_mask;
+}
+
+static inline void
+hk_sync_subpass_zs_ia_masks(struct hk_cmd_buffer *cmd, bool dirty_on_change)
+{
+   uint8_t depth_mask = 0, stencil_mask = 0;
+   if (unlikely(cmd->vk.render_pass && !cmd->in_meta))
+      hk_subpass_zs_ia_masks(cmd, &depth_mask, &stencil_mask);
+
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (dirty_on_change &&
+       (gfx->subpass_depth_ia_mask != depth_mask ||
+        gfx->subpass_stencil_ia_mask != stencil_mask)) {
+      BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
+                 MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP);
+   }
+   gfx->subpass_depth_ia_mask = depth_mask;
+   gfx->subpass_stencil_ia_mask = stencil_mask;
+}
+
 void
 hk_cmd_buffer_begin_graphics(struct hk_cmd_buffer *cmd,
                              const VkCommandBufferBeginInfo *pBeginInfo)
@@ -7670,6 +7720,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       hk_cmd_buffer_dirty_render_pass(cmd);
    }
    cmd->state.gfx.prev_rp_sig = cur_rp_sig;
+   hk_sync_subpass_zs_ia_masks(cmd, true);
    cmd->state.gfx.fast_link_fs.valid = false;
    cmd->state.gfx.g17p_bind_tail.valid = false;
    cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
@@ -7842,6 +7893,7 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
       hk_cmd_buffer_dirty_render_pass(cmd);
    }
    cmd->state.gfx.prev_rp_sig = cur_rp_sig;
+   hk_sync_subpass_zs_ia_masks(cmd, true);
 
    if (cmd->state.gfx.descriptors.root.draw.view_index != 0) {
       cmd->state.gfx.descriptors.root.draw.view_index = 0;
@@ -9185,6 +9237,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       hk_cmd_buffer_dirty_render_pass(cmd);
    }
    cmd->state.gfx.prev_rp_sig = cur_rp_sig;
+   hk_sync_subpass_zs_ia_masks(cmd,
+                               (render->flags & VK_RENDERING_RESUMING_BIT) != 0);
 
    /* Determine whether the render area is complete, enabling us to use a
     * fast-clear.
@@ -13305,23 +13359,8 @@ hk_fs_reads_zs_attachment(const struct hk_cmd_buffer *cmd,
       const struct vk_subpass *subpass =
          &cmd->vk.render_pass->subpasses[cmd->vk.subpass_idx];
       if (subpass->depth_stencil_attachment &&
-          subpass->depth_stencil_attachment->attachment !=
-             VK_ATTACHMENT_UNUSED) {
-         const uint32_t ds_att = subpass->depth_stencil_attachment->attachment;
-         const uint32_t limit = MIN2(subpass->input_count, 8u);
-         depth_ia_mask = 0;
-         stencil_ia_mask = 0;
-         for (uint32_t j = 0; j < limit; ++j) {
-            if (subpass->input_attachments[j].attachment == ds_att) {
-               if (subpass->input_attachments[j].aspects &
-                   VK_IMAGE_ASPECT_DEPTH_BIT)
-                  depth_ia_mask |= BITFIELD_BIT(j);
-               if (subpass->input_attachments[j].aspects &
-                   VK_IMAGE_ASPECT_STENCIL_BIT)
-                  stencil_ia_mask |= BITFIELD_BIT(j);
-            }
-         }
-      }
+          subpass->depth_stencil_attachment->attachment != VK_ATTACHMENT_UNUSED)
+         hk_subpass_zs_ia_masks(cmd, &depth_ia_mask, &stencil_ia_mask);
    }
 
    return hk_local_read_zs_aspect_read_mask(depth_written, depth_mapped,
