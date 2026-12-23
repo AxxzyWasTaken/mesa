@@ -903,12 +903,6 @@ main(void)
    assert(agx_chip_native_hal200(AGX_CHIP_G17P));
    assert(!agx_chip_native_hal200(AGX_CHIP_G15S));
    assert(!agx_chip_native_hal200(AGX_CHIP_G17G));
-   assert(hk_chip_event_wait_polls(AGX_CHIP_G17P));
-   assert(!hk_chip_event_wait_polls(AGX_CHIP_G16G));
-   assert(!hk_chip_event_wait_polls(AGX_CHIP_G15S));
-   assert(!hk_chip_event_wait_polls(AGX_CHIP_G15C));
-   assert(!hk_chip_event_wait_polls(AGX_CHIP_G17G));
-   assert(!hk_chip_event_wait_polls(AGX_CHIP_G18G));
    assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G16G));
    assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G17P));
    assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G15S));

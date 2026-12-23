@@ -20,7 +20,7 @@
    } while (0)
 
 static int entered, complete, expire, binds;
-static bool wait_error, no_wait;
+static bool wait_error;
 
 /* Flags change under `lock` and are broadcast on `cond`. */
 static mtx_t lock;
@@ -116,7 +116,7 @@ static int
 bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
         uint32_t count)
 {
-   CHECK(no_wait || p_atomic_read(&complete));
+   CHECK(p_atomic_read(&complete));
    CHECK(count == 2);
    CHECK(ops[0].handle == 42 && ops[1].handle == 42);
    CHECK(ops[0].addr == 0x10000 && ops[0].range == 0x4000);
@@ -147,12 +147,7 @@ run(unsigned mode)
    struct vk_device *dev = &f.dev->vk;
    vk_object_base_init(dev, &dev->base, VK_OBJECT_TYPE_DEVICE);
    dev->_lost.reported = true;
-   /* G17P's GPU can poll for a host vkSetEvent, so binds there must not
-    * wait for their inputs on the submitting thread. M5, G16G, G15S, and G15G do not
-    * poll on host events and wait for input completion before updating
-    * mappings. */
-   no_wait = mode == 4;
-   f.dev->dev.chip = no_wait     ? AGX_CHIP_G17P
+   f.dev->dev.chip = mode == 4   ? AGX_CHIP_G17P
                      : mode == 5 ? AGX_CHIP_G15S
                      : mode == 6 ? AGX_CHIP_G16G
                      : mode == 7 ? AGX_CHIP_G15G
@@ -186,13 +181,12 @@ run(unsigned mode)
    CHECK(vk_sync_wait(dev, &sync, 7, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS);
    thrd_t thread;
    CHECK(thrd_create(&thread, submit, &f) == thrd_success);
-   if (!no_wait)
-      await(&entered);
-   if (mode < 2 || mode >= 5) {
+   await(&entered);
+   if (mode < 2 || mode >= 4) {
       /* The bind thread is inside the completion wait, and the wait cannot
        * return until this thread lets it: nothing may be bound yet. */
       CHECK(!p_atomic_read(&binds));
-      if (mode == 0 || mode >= 5) {
+      if (mode == 0 || mode >= 4) {
          set(&complete);
       } else {
          /* Lose the device, then end the bounded wait in progress: the bind
@@ -206,7 +200,6 @@ run(unsigned mode)
                       : mode == 2 ? VK_ERROR_UNKNOWN
                                   : VK_SUCCESS));
    CHECK(p_atomic_read(&binds) == (mode == 0 || mode >= 3));
-   CHECK(!no_wait || !p_atomic_read(&entered));
    vk_sync_finish(dev, &sync);
    vk_object_base_finish(&memory.vk.base);
    vk_object_base_finish(&buffer.vk.base);

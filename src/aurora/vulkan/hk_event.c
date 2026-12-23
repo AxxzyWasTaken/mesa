@@ -460,12 +460,6 @@ hk_dependency_waits_for_host(const VkDependencyInfo *info)
    return src == VK_PIPELINE_STAGE_2_NONE;
 }
 
-static bool
-hk_event_wait_polls(const struct hk_device *dev)
-{
-   return hk_chip_event_wait_polls(dev->dev.chip);
-}
-
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                   const VkEvent *pEvents,
@@ -511,15 +505,11 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    }
 
    hk_flush_deferred_clears(cmd);
-   /* Close any open physical render stream before emitting a CDM event poll
-    * or recording wait dependencies via hk_sync_pipeline_barrier_info().
-    * This is intentionally unconditional across polling and non-polling chips:
-    * on polling chips (G17P), post-wait draws must open a resumed VDM stream
-    * ordered after the CDM poll P1 rather than continuing V1 ahead of P1; on
-    * non-polling chips, hk_sync_pipeline_barrier_info() updates cmd->sync.req
-    * for future streams rather than retrofitting cmd->current_cs.gfx->sync.dep,
-    * so leaving V1 open would drop dependencies (e.g., on pre-pass compute
-    * work) for post-wait draws. */
+   /* Close any open physical render stream before recording the wait:
+    * hk_sync_pipeline_barrier_info() updates cmd->sync.req for future streams
+    * rather than retrofitting cmd->current_cs.gfx->sync.dep, so leaving the
+    * stream open would drop dependencies (e.g., on pre-pass compute work) for
+    * post-wait draws. */
    if (eventCount && cmd->sync.in_pass &&
        (cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
         cmd->current_cs.post_gfx)) {
@@ -551,62 +541,26 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       /* Vulkan 1.3, 7.5: the first synchronization scope of vkCmdWaitEvents2
        * is the union of the set operations' scopes, which are earlier in
        * submission order; the second scope is every later command in the
-       * destination stages. The wait itself is a compute stream that polls
-       * the status word on G17P, so a host-side vkSetEvent is honoured;
-       * ordering behind the set's source scope then carries through it. */
-      uint16_t wait_scope = src_kinds;
-      if (event->ts_handle)
-         wait_scope |= HK_SYNC_STAMP;
-      struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
-      hk_sync_src_dep(cmd, wait_scope, cmd->current_cs.cs, dep);
-
-      if (hk_event_wait_polls(dev)) {
-         cmd->sync.kind_override = HK_SYNC_ALL;
-         struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
-         if (cs)
-            hk_g17p_meta_wait_addr(cmd, event->addr, 1);
-         cmd->sync.kind_override = 0;
-         if (vk_command_buffer_has_error(&cmd->vk))
-            return;
-
-         /* Later work of the destination kinds runs after the poll. The
-          * poll stream is ended so it cannot absorb that work. */
-         cs = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
-         if (cs) {
-            /* A polling wait can spin for an external vkSetEvent(), so
-             * deferred occlusion availability must never fold into or stamp
-             * past it even when the event carries no timestamp binding. */
-            cs->query_access = true;
-            if (event->ts_handle) {
-               hk_cmd_note_query_range(cmd, cs, event->ts_handle,
-                                       event->ts_offset_B, HK_EVENT_SLOT_SIZE);
-            }
-         }
-         hk_sync_after_stream(cmd, cs, dst_kinds);
-         hk_cmd_buffer_end_compute(cmd);
-         brl_sync_event_poll(cmd, cs);
-      }
+       * destination stages. The wait orders the two like a pipeline barrier
+       * and does not look at the event: the host sets an event before it
+       * submits the wait (VUID-vkSetEvent-event-09543). */
+      if ((src_kinds & HK_SYNC_STAMP) || event->ts_handle)
+         hk_flush_oq_pending(cmd);
 
       /* A layout transition of this wait (brl_discard_init_prepare()) follows
-       * the polls recorded so far, so the legacy route below, whose image
-       * barriers come in a pipeline barrier after the last wait, stays
-       * ordered after every event it waits for. Without a poll it follows
        * the wait's first scope as the stage history has it now; an AX03
        * acquire, whose own source stages the ownership transfer drops, gets
-       * that scope passed in so its decode waits for the set's work. A host
-       * operation there needs no GPU wait: the host sets the event before it
-       * submits the wait (VUID-vkSetEvent-event-09543). */
+       * that scope passed in so its decode waits for the set's work. */
       hk_g17p_storage_cmd_note_barrier(cmd, &pDependencyInfos[i]);
       uint16_t init_dst;
-      const bool init = brl_discard_init_prepare(
-         cmd, &pDependencyInfos[i],
-         hk_event_wait_polls(dev) ? 0 : src_kinds, &init_dst);
+      const bool init = brl_discard_init_prepare(cmd, &pDependencyInfos[i],
+                                                 src_kinds, &init_dst);
 
       if (cmd->current_cs.cs) {
          cmd->current_cs.cs->app_dispatch_end = NULL;
          cmd->current_cs.cs->overlap_precomp_end = NULL;
       }
-      /* AGX2 has no polling wait; this boundary is an ordering dependency
+      /* On AGX2 this boundary is an ordering dependency
        * like a pipeline barrier. Carry it to the next CDM launch (or to the
        * trailing edge of the open compute stream when it closes). */
       if (agx_chip_command_stream_generation(dev->dev.chip) ==

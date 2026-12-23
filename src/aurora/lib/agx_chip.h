@@ -280,8 +280,6 @@ enum agx_chip_quirk {
    AGX_QUIRK_NO_SUBMIT_BATCH = 1 << 19,
    /* Firmware requires periodic compute kicks to prevent starvation. */
    AGX_QUIRK_COMPUTE_KICK_PREEMPT = 1 << 20,
-   /* Queue recovers from stalled event-wait polls. */
-   AGX_QUIRK_EVENT_WAIT_POLLS = 1 << 21,
    /* GEN1 ray-tracing and mesh paths are enabled without separate classic
     * kernel feature gating. */
    AGX_QUIRK_GEN1_IMPLICIT_RT_MESH = 1 << 22,
@@ -316,7 +314,7 @@ enum agx_chip_quirk {
     AGX_QUIRK_UNORDERED_START_STAMPS | AGX_QUIRK_SPARSE_UNMAPPED_ALIAS |       \
     AGX_QUIRK_ALWAYS_SPARSE_MAP | AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK |   \
     AGX_QUIRK_VA_TAGGED_CACHES | AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES |         \
-    AGX_QUIRK_RELOCATABLE_UVS | AGX_QUIRK_EVENT_WAIT_POLLS |                   \
+    AGX_QUIRK_RELOCATABLE_UVS |                                                \
     AGX_QUIRK_GEN1_IMPLICIT_RT_MESH | AGX_QUIRK_RELOAD_2X_DESKTOP_ID |         \
     AGX_QUIRK_RA_PREFER_HIGH_BANK)
 
@@ -1236,12 +1234,6 @@ static inline bool
 agx_chip_needs_compute_kick(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_COMPUTE_KICK_PREEMPT;
-}
-
-static inline bool
-agx_chip_event_wait_polls(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_EVENT_WAIT_POLLS;
 }
 
 static inline bool

@@ -778,7 +778,6 @@ main(void)
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_EQ(agx_chip_supports_submit_batching(c), true);
       CHECK_EQ(agx_chip_needs_compute_kick(c), c == AGX_CHIP_G17C);
-      CHECK_EQ(agx_chip_event_wait_polls(c), c == AGX_CHIP_G17P);
       CHECK_EQ(agx_chip_gen1_implicit_rt_mesh(c), c == AGX_CHIP_G17P);
       CHECK_EQ(agx_chip_ra_prefer_high_bank(c),
                c == AGX_CHIP_G17P || agx_chip_g17_m5(c));
