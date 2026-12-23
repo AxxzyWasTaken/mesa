@@ -18460,9 +18460,9 @@ TEST_F(AGX3PackBinary, IndexedShadowLevelZeroKeepsNativeHandles)
           * dimension already owns -- the cube beside its face, the noncube
           * array beside its layer -- so both are native. An immediate
           * nonzero level would have to share SMP's immediate slot with that
-          * same operand; the noncube array keeps it in a register instead
-          * (agx_optimizer_inline_imm), the cube has no such form. */
-         const bool native = level == 0 || level == 2 || !cube;
+          * same operand, so both keep it in a register instead
+          * (agx_optimizer_inline_imm, #3926). */
+         const bool native = true;
          EXPECT_EQ(agx_nir_lower_g17p_indexed_samplers(b.shader, true), native);
          if (native) {
             const int texture = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
@@ -18523,10 +18523,10 @@ TEST_F(AGX3PackBinary, IndexedShadowGradientAndRegisterBiasKeepNativeHandles)
                           .align_mul = 4);
          /* A per-lane bias is published beside the layer or CEM's face, so
           * both dimensions take it; a constant one would have to share SMP's
-          * immediate slot with that same operand, so the noncube array keeps
-          * it in a register and the cube refuses it. The gradient composes
-          * with the packed layer, and the cube has no gradient form at all. */
-         const bool native = grad ? !cube : kind == 0 || !cube;
+          * immediate slot with that same operand, so both keep it in a
+          * register (#3926). The gradient composes with the packed layer, and
+          * the cube has no gradient form at all. */
+         const bool native = grad ? !cube : true;
          EXPECT_EQ(agx_nir_lower_g17p_indexed_samplers(b.shader, true), native);
          ralloc_free(b.shader);
       }

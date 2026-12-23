@@ -2421,7 +2421,7 @@ TEST(NativeForms, CubeArrayShadowZeroLodUsesNativeDescriptors)
          nir_def_init(&tex->instr, &tex->def, 1, 32);
          nir_builder_instr_insert(&b, &tex->instr);
          nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 0));
-         EXPECT_EQ(agx_nir_lower_g17p_indexed_samplers(b.shader, true), lod == 0.0f);
+         EXPECT_TRUE(agx_nir_lower_g17p_indexed_samplers(b.shader, true));
          ralloc_free(b.shader);
       }
    }
@@ -2430,6 +2430,98 @@ TEST(NativeForms, CubeArrayShadowZeroLodUsesNativeDescriptors)
 /* A constant descriptor may be read ahead of its sample. A dynamic index is
  * only known to be in range where the sample runs, and there are no soft
  * faults: speculating `if (i >= 0) sample(tex[i])` would read element -1. */
+/* Issue #3926: cube and cube-array depth comparisons with a constant nonzero
+ * level or bias must keep that operand in a register on AGX3B and AGX3C so
+ * native indexed-sampler lowering and binary packing accept them. */
+TEST(NativeForms, CubeShadowConstantNonzeroLevelAndBiasCompileOnAgx3)
+{
+   static const struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+   } chips[] = {
+      {AGX_CHIP_G15G, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true},
+   };
+   for (const auto &c : chips) {
+      for (bool is_array : {false, true}) {
+         for (bool is_bias : {false, true}) {
+            for (float val : {0.3f, 2.0f}) {
+               SCOPED_TRACE(::testing::Message()
+                            << "chip=" << c.chip << " array=" << is_array
+                            << " bias=" << is_bias << " val=" << val);
+               nir_builder b = nir_builder_init_simple_shader(
+                  MESA_SHADER_FRAGMENT, &agx_nir_options, "cube shadow const lod");
+               nir_def *set = nir_load_descriptor_set_agx(&b, 0);
+               nir_def *sampler_index = nir_load_global_constant(
+                  &b, 1, 16, nir_iadd_imm(&b, set, 40), .align_mul = 2);
+               nir_def *texture =
+                  nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+               nir_def *sampler = nir_bindless_sampler_agx(
+                  &b, nir_imm_int(&b, 32), sampler_index, .desc_set = 0);
+               nir_tex_instr *tex = nir_tex_instr_create(b.shader, 5);
+               tex->op = is_bias ? nir_texop_txb : nir_texop_txl;
+               tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+               tex->is_array = is_array;
+               tex->is_shadow = true;
+               tex->is_new_style_shadow = true;
+               tex->coord_components = is_array ? 4 : 3;
+               tex->dest_type = nir_type_float32;
+               tex->src[0] = nir_tex_src_for_ssa(
+                  nir_tex_src_backend1,
+                  is_array ? nir_imm_vec4(&b, 1, 0, 0, 0)
+                           : nir_imm_vec3(&b, 1, 0, 0));
+               tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator,
+                                                 nir_imm_float(&b, 0.5f));
+               tex->src[2] = nir_tex_src_for_ssa(
+                  is_bias ? nir_tex_src_bias : nir_tex_src_lod,
+                  nir_imm_float16(&b, val));
+               tex->src[3] =
+                  nir_tex_src_for_ssa(nir_tex_src_texture_handle, texture);
+               tex->src[4] =
+                  nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
+               nir_def_init(&tex->instr, &tex->def, 1, 32);
+               nir_builder_instr_insert(&b, &tex->instr);
+               nir_export_agx(&b, &tex->def, .base = 0);
+
+               ASSERT_TRUE(agx_nir_lower_g17p_indexed_samplers(b.shader, agx_chip_native_agx3(c.chip)));
+               nir_foreach_block(block, b.impl) {
+                  nir_foreach_instr_safe(instr, block) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (intr->intrinsic == nir_intrinsic_load_descriptor_set_agx) {
+                        b.cursor = nir_before_instr(instr);
+                        nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 16);
+                        nir_def_rewrite_uses(&intr->def, addr);
+                        nir_instr_remove(instr);
+                     }
+                  }
+               }
+               agx_preprocess_nir(b.shader);
+
+               agx_shader_key key = {};
+               key.dev.encoding = c.enc;
+               key.dev.chip = c.chip;
+               key.dev.emit_agx3d = c.emit_agx3d;
+               key.no_preamble = true;
+               key.reserved_preamble = 8;
+               agx_shader_part part = {};
+               EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+                  << agx_last_compile_refusal();
+               EXPECT_GT(part.info.main_size, 0u);
+               free(part.binary);
+               ralloc_free(b.shader);
+            }
+         }
+      }
+   }
+}
+
 TEST(NativeForms, HeapIndexReadsSpeculateOnlyForConstantDescriptors)
 {
    for (bool dynamic : {false, true}) {

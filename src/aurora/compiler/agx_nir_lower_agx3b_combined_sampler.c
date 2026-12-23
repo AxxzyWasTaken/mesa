@@ -115,6 +115,11 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
       !nir_src_is_const(tex->src[level_src].src);
    const bool register_bias = tex->op == nir_texop_txb && bias_src >= 0 &&
       !nir_src_is_const(tex->src[bias_src].src);
+   /* Native AGX3 backends keep a cube or cube-array comparison's nonzero
+    * constant level or bias in a register (agx_optimizer_inline_imm on AGX3B;
+    * all nonzero LODs stay in registers on AGX3C), so it stages beside the
+    * cube face (and layer) just like a per-lane level or bias (#3926). */
+   const bool cube_shadow_const_lod = tex->is_shadow && cube;
 
    if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
        tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
@@ -162,14 +167,17 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
         (tex->op != nir_texop_tex && tex->op != nir_texop_tg4 && !query_lod &&
          !((!tex->is_shadow || shadow_level_zero ||
             (!cube_array && level_src >= 0 &&
-             !nir_src_is_const(tex->src[level_src].src)) ||
-            (cube_array && register_level)) &&
+             (!nir_src_is_const(tex->src[level_src].src) ||
+              cube_shadow_const_lod)) ||
+            (cube_array &&
+             (register_level || (cube_shadow_const_lod && level_src >= 0)))) &&
             tex->op == nir_texop_txl) &&
          !(tex->op == nir_texop_txb &&
            (!tex->is_shadow ||
             nir_tex_instr_src_index(tex, nir_tex_src_lod_bias_min_agx) >= 0 ||
-            register_bias) &&
-           !(tex->is_shadow && cube_array && !register_bias)))) ||
+            register_bias || (cube_shadow_const_lod && bias_src >= 0)) &&
+           !(tex->is_shadow && cube_array && !register_bias &&
+             !(cube_shadow_const_lod && bias_src >= 0))))) ||
        /* Sparse residency rides on the ordinary sample: the encoder sets
         * three extra fields and the instruction writes one more register.
         * A depth comparison and a LOD query have no sparse witness. */
@@ -230,7 +238,7 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
            /* AGX3B native backends also take a constant level or bias: the
             * backend keeps it in a register (agx_optimizer_inline_imm), so it
             * is staged beside the layer like a per-lane one. */
-           !(g17p && !cube &&
+           !(((g17p || m5) || cube) &&
              ((tex->op == nir_texop_txl && level_src >= 0) ||
               (tex->op == nir_texop_txb && bias_src >= 0))) &&
            tex->op != nir_texop_txd &&

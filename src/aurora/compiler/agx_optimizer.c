@@ -1114,19 +1114,23 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * has to stay a register. */
       if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && s != 4 && !agx3b_texture_lod)
          continue;
-      /* An AGX3B array comparison without an offset stages its level or bias
-       * beside the layer from a register; an immediate would share SMP's
-       * operand with that layer, which agx3_emit_texture_sample() refuses.
-       * A zero level or bias, and an explicit level in a stage the packer
-       * treats as vertex_explicit_lod, encode as immediates and keep them. */
-      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && s == 1 && I->shadow &&
-          !I->offset && I->dim == AGX_DIM_2D_ARRAY &&
-          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      /* An AGX3B array or cube comparison stages its nonzero level or bias
+       * beside the layer or cube face from a register; an immediate would share
+       * SMP's operand with that layer or face, which agx3_emit_texture_sample()
+       * refuses. A zero level or bias, and for 2D arrays an explicit level in a
+       * stage the packer treats as vertex_explicit_lod, encode as immediates
+       * and keep them (#3926). */
+      const bool agx3b_shadow_reg_lod =
+         I->op == AGX_OPCODE_TEXTURE_SAMPLE && s == 1 && I->shadow &&
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+         ((!I->offset && I->dim == AGX_DIM_2D_ARRAY &&
+           !(I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+             agx3_vertex_explicit_lod_stage(ctx->stage,
+                                            AGX_ISA_ENCODING_AGX3B))) ||
+          I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY);
+      if (agx3b_shadow_reg_lod &&
           (def->dest[0].size == AGX_SIZE_16 ? _mesa_half_to_float(def->imm)
-                                            : uif(def->imm)) != 0.0f &&
-          !(I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
-            agx3_vertex_explicit_lod_stage(ctx->stage,
-                                           AGX_ISA_ENCODING_AGX3B)))
+                                            : uif(def->imm)) != 0.0f)
          continue;
       /* AGX3 sampler indices past 15 have only a register form. */
       if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && s == 4 &&
