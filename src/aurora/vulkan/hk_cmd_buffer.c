@@ -3843,6 +3843,49 @@ hk_split_pass_at_barrier(struct hk_cmd_buffer *cmd, uint32_t reasons)
       cmd->render_pack.head_split = true;
 }
 
+/* Host availability, non-attachment alias visibility, and overlapping alias
+ * transitions must observe or precede deferred clears in recorded order.
+ * An in-pass barrier that exposes a deferred clear to non-attachment stages
+ * commits its kept VDM stream in place before the active render pass so a
+ * later pass cannot drop a clear this pass already observed. */
+static void
+hk_barrier_deferred_clears(struct hk_cmd_buffer *cmd,
+                           const VkDependencyInfo *info)
+{
+   if (!cmd->state.deferred_clear_count)
+      return;
+   if (hk_deferred_clear_barrier_flushes(cmd, info))
+      hk_flush_deferred_clears(cmd);
+   else if (hk_deferred_clear_note_barrier(cmd, info) && cmd->sync.in_pass)
+      hk_flush_deferred_clears(cmd);
+}
+
+/* In-pass dependencies stay scoped to the API pass, even when its
+ * physical render must end. Keep local attachment operations in tile
+ * memory; descriptor/input-attachment reads still require a store because
+ * the compiler lowers them to texture fetches. Software vertex work needs
+ * a boundary only when the destination scope can name it.
+ */
+static void
+hk_pipeline_barrier_in_pass(struct hk_cmd_buffer *cmd,
+                            const VkDependencyInfo *info)
+{
+   bool used_local_read = false;
+   const uint32_t reasons =
+      hk_classify_pass_barrier(cmd, info, &used_local_read);
+   if (reasons) {
+      hk_split_pass_at_barrier(cmd, reasons);
+   } else {
+      if (cmd->current_cs.gfx)
+         cmd->state.barrier_stats.kept++;
+      if (used_local_read)
+         cmd->state.gfx.render.kept_local_read_barrier = true;
+   }
+   /* Ending an empty render can replace its clear with a CDM job. Capture
+    * the first scope only after that replacement has its physical stream. */
+   hk_sync_pass_pipeline_barrier(cmd, info, hk_sync_image_class(cmd));
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
@@ -3950,35 +3993,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
            cmd->pass_merge.valid))
          hk_render_pack_note_barrier(cmd, pDependencyInfo);
 
-      if (cmd->state.deferred_clear_count) {
-         if (hk_deferred_clear_barrier_flushes(cmd, pDependencyInfo))
-            hk_flush_deferred_clears(cmd);
-         else if (hk_deferred_clear_note_barrier(cmd, pDependencyInfo) &&
-                  cmd->sync.in_pass)
-            hk_flush_deferred_clears(cmd);
-      }
+      hk_barrier_deferred_clears(cmd, pDependencyInfo);
 
-      /* Classify in-pass barriers identically to native AGX3 and M5: keep
-       * local attachment, BY_REGION local-read, and other non-splitting
-       * barriers inside the active physical render pass, and split only when
-       * hk_classify_pass_barrier() reports a real split reason. */
       if (cmd->sync.in_pass) {
-         bool used_local_read = false;
-         const uint32_t reasons =
-            hk_classify_pass_barrier(cmd, pDependencyInfo, &used_local_read);
-         if (reasons) {
-            hk_split_pass_at_barrier(cmd, reasons);
-         } else {
-            if (cmd->current_cs.gfx)
-               cmd->state.barrier_stats.kept++;
-            if (used_local_read)
-               cmd->state.gfx.render.kept_local_read_barrier = true;
-         }
-         /* Ending an empty render can replace its clear with a CDM job.
-          * Capture the first scope only after that replacement has its
-          * physical stream. */
-         hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
-                                       hk_sync_image_class(cmd));
+         hk_pipeline_barrier_in_pass(cmd, pDependencyInfo);
          if (cmd->current_cs.cs) {
             cmd->current_cs.cs->app_dispatch_end = NULL;
             cmd->current_cs.cs->overlap_precomp_end = NULL;
@@ -4051,45 +4069,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        cmd->pass_merge.valid)
       hk_render_pack_note_barrier(cmd, pDependencyInfo);
 
-   /* Host availability, non-attachment alias visibility, and overlapping alias
-    * transitions must observe or precede deferred clears in recorded order.
-    * An in-pass barrier that exposes a deferred clear to non-attachment stages
-    * commits its kept VDM stream in place before the active render pass so a
-    * later pass cannot drop a clear this pass already observed. */
-   if (cmd->state.deferred_clear_count) {
-      if (hk_deferred_clear_barrier_flushes(cmd, pDependencyInfo))
-         hk_flush_deferred_clears(cmd);
-      else if (hk_deferred_clear_note_barrier(cmd, pDependencyInfo) &&
-               cmd->sync.in_pass)
-         hk_flush_deferred_clears(cmd);
-   }
+   hk_barrier_deferred_clears(cmd, pDependencyInfo);
 
-   /* In-pass dependencies stay scoped to the API pass, even when its
-    * physical render must end. Keep local attachment operations in tile
-    * memory; descriptor/input-attachment reads still require a store because
-    * the compiler lowers them to texture fetches. Software vertex work needs
-    * a boundary only when the destination scope can name it.
-    */
    if (cmd->sync.in_pass) {
       hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
-      uint16_t src_kinds, dst_kinds;
-      hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
-                            &src_kinds, &dst_kinds);
-      bool used_local_read = false;
-      const uint32_t reasons =
-         hk_classify_pass_barrier(cmd, pDependencyInfo, &used_local_read);
-      if (reasons) {
-         hk_split_pass_at_barrier(cmd, reasons);
-      } else {
-         if (cmd->current_cs.gfx)
-            cmd->state.barrier_stats.kept++;
-         if (used_local_read)
-            cmd->state.gfx.render.kept_local_read_barrier = true;
-      }
-      /* Ending an empty render can replace its clear with a CDM job. Capture
-       * the first scope only after that replacement has its physical stream. */
-      hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
-                                    hk_sync_image_class(cmd));
+      hk_pipeline_barrier_in_pass(cmd, pDependencyInfo);
       return;
    }
 
