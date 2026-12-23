@@ -4212,6 +4212,9 @@ typedef struct nir_function_impl {
    nir_metadata valid_metadata;
    nir_variable_mode loop_analysis_indirect_mask;
    bool loop_analysis_force_unroll_sampler_indirect;
+
+   /** True if the blocks own live sets, even if they are no longer valid */
+   bool live_defs_allocated;
 } nir_function_impl;
 
 #define nir_foreach_function_temp_variable(var, impl) \
@@ -7126,6 +7129,7 @@ bool nir_normalize_cubemap_coords(nir_shader *shader);
 bool nir_shader_supports_implicit_lod(nir_shader *shader);
 
 void nir_live_defs_impl(nir_function_impl *impl);
+void nir_free_live_defs_impl(nir_function_impl *impl);
 
 struct u_sparse_bitset *nir_get_live_defs(nir_cursor cursor, void *mem_ctx);
 

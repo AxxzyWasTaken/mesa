@@ -89,6 +89,98 @@ TEST_F(nir_cf_test, live_sets_on_loop_revisit)
    }
 }
 
+/* The live sets have to be freed even if something cleared the valid bit before
+ * nir_progress(), such as a new def or a reindex.
+ */
+TEST_F(nir_cf_test, live_sets_freed_after_invalidation)
+{
+   nir_def *x = nir_unit_test_uniform_input(b, 1, 32);
+   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1, 1));
+   nir_def *a = nir_iadd_imm(b, x, 1);
+   nir_push_else(b, NULL);
+   nir_def *c = nir_iadd_imm(b, x, 2);
+   nir_pop_if(b, NULL);
+   nir_use(b, nir_if_phi(b, a, c));
+
+   nir_function_impl *impl = b->impl;
+
+   enum { NOTHING, REINDEX, ADD_DEF, REQUIRE_TWICE, INVALIDATE };
+   for (unsigned step = NOTHING; step <= INVALIDATE; step++) {
+      SCOPED_TRACE(step);
+      for (unsigned round = 0; round < 3; round++) {
+         nir_metadata_require(impl, nir_metadata_block_index);
+#ifndef NDEBUG
+         const size_t before = ralloc_total_size(impl);
+#endif
+         nir_metadata_require(impl, nir_metadata_live_defs);
+         EXPECT_TRUE(u_sparse_bitset_test(&nir_def_block(a)->live_in, x->index));
+#ifndef NDEBUG
+         EXPECT_LT(before, ralloc_total_size(impl));
+#endif
+
+         if (step == REINDEX) {
+            nir_index_ssa_defs(impl);
+         } else if (step != NOTHING) {
+            b->cursor = nir_before_impl(impl);
+            nir_imm_int(b, round);
+            EXPECT_FALSE(impl->valid_metadata & nir_metadata_live_defs);
+         }
+
+         if (step == REQUIRE_TWICE) {
+            nir_metadata_require(impl, nir_metadata_live_defs);
+            EXPECT_TRUE(u_sparse_bitset_test(&nir_def_block(a)->live_in, x->index));
+         }
+
+         if (step == INVALIDATE)
+            nir_metadata_invalidate(b->shader);
+         else
+            nir_progress(true, impl, nir_metadata_block_index);
+#ifndef NDEBUG
+         EXPECT_EQ(before, ralloc_total_size(impl));
+#endif
+      }
+   }
+}
+
+/* Divergence analysis calls nir_progress() while the live sets that were just
+ * computed are not marked as valid yet. It has to leave them alone.
+ */
+TEST_F(nir_cf_test, live_sets_kept_by_divergence_analysis)
+{
+   nir_def *x = nir_unit_test_uniform_input(b, 1, 32);
+   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1, 1));
+   nir_def *a = nir_iadd_imm(b, x, 1);
+   nir_use(b, a);
+   nir_pop_if(b, NULL);
+
+   nir_metadata_require(b->impl, nir_metadata_block_index |
+                                 nir_metadata_live_defs |
+                                 nir_metadata_divergence);
+   EXPECT_TRUE(b->impl->valid_metadata & nir_metadata_live_defs);
+   EXPECT_TRUE(u_sparse_bitset_test(&nir_def_block(a)->live_in, x->index));
+}
+
+/* A sweep frees the live sets, so nothing may free them again later. */
+TEST_F(nir_cf_test, live_sets_after_sweep)
+{
+   nir_def *x = nir_unit_test_uniform_input(b, 1, 32);
+   nir_push_if(b, nir_unit_test_uniform_input(b, 1, 1, 1));
+   nir_def *a = nir_iadd_imm(b, x, 1);
+   nir_push_else(b, NULL);
+   nir_def *c = nir_iadd_imm(b, x, 2);
+   nir_pop_if(b, NULL);
+   nir_use(b, nir_if_phi(b, a, c));
+
+   for (unsigned i = 0; i < 2; i++) {
+      nir_metadata_require(b->impl, nir_metadata_block_index | nir_metadata_live_defs);
+      nir_index_ssa_defs(b->impl);
+      nir_sweep(b->shader);
+      nir_metadata_require(b->impl, nir_metadata_block_index | nir_metadata_live_defs);
+      EXPECT_TRUE(u_sparse_bitset_test(&nir_def_block(a)->live_in, x->index));
+      nir_progress(true, b->impl, nir_metadata_none);
+   }
+}
+
 TEST_F(nir_cf_test, delete_break_in_loop)
 {
    /* Create IR:
