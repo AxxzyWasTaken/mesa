@@ -1,0 +1,540 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+/* The queries that count what the vertex stages of a draw do, on M5.
+ *
+ * With a geometry shader, and with tessellation if the draw module has LLVM,
+ * the draw module runs these stages on the CPU. So the results are right under
+ * the no-op DRM shim, too.
+ */
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "compiler/glsl_types.h"
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_xfb_info.h"
+#include "pipe/p_context.h"
+#include "pipe/p_screen.h"
+#include "pipe/p_state.h"
+#include "util/driconf.h"
+#include "util/u_dynarray.h"
+#include "util/u_inlines.h"
+#include "util/xmlconfig.h"
+#include "agx_public.h"
+#include "agx_state.h"
+
+#define CHECK(expr)                                                            \
+   do {                                                                        \
+      if (!(expr)) {                                                           \
+         fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr);            \
+         exit(1);                                                              \
+      }                                                                        \
+   } while (0)
+
+/* Report every case that fails, not only the first. */
+static unsigned failures;
+
+static void
+expect(const char *draw, const char *what, uint64_t value, uint64_t expected)
+{
+   if (value != expected) {
+      printf("FAIL: %s: %s is %llu, not %llu\n", draw, what,
+             (unsigned long long)value, (unsigned long long)expected);
+      failures++;
+   }
+}
+
+/*
+ * Shaders
+ */
+static const struct pipe_shader_state *
+finish(nir_builder *b, struct pipe_shader_state *state)
+{
+   nir_shader_gather_info(b->shader, b->impl);
+   nir_validate_shader(b->shader, "test shader");
+   *state = (struct pipe_shader_state){
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b->shader,
+   };
+   return state;
+}
+
+static nir_variable *
+output(nir_builder *b, gl_varying_slot slot, const struct glsl_type *type)
+{
+   return nir_create_variable_with_location(b->shader, nir_var_shader_out, slot,
+                                            type);
+}
+
+static void *
+create_vs(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "vs");
+   nir_def *x = nir_fmul_imm(&b, nir_u2f32(&b, nir_load_vertex_id(&b)), 0.01);
+   nir_store_var(&b, output(&b, VARYING_SLOT_POS, glsl_vec4_type()),
+                 nir_vec4(&b, x, x, nir_imm_float(&b, 0), nir_imm_float(&b, 1)),
+                 0xf);
+   struct pipe_shader_state state;
+   return pctx->create_vs_state(pctx, finish(&b, &state));
+}
+
+static void *
+create_tcs(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TESS_CTRL,
+                                                  &agx_nir_options, "tcs");
+   b.shader->info.tess.tcs_vertices_out = 3;
+   nir_variable *inner =
+      output(&b, VARYING_SLOT_TESS_LEVEL_INNER, glsl_vec2_type());
+   nir_variable *outer =
+      output(&b, VARYING_SLOT_TESS_LEVEL_OUTER, glsl_vec4_type());
+   inner->data.patch = true;
+   outer->data.patch = true;
+   nir_store_var(&b, inner, nir_imm_vec2(&b, 1, 1), 0x3);
+   nir_store_var(&b, outer, nir_imm_vec4(&b, 1, 1, 1, 1), 0xf);
+
+   /* nir_create_variable_with_location() does not take a sized array. */
+   const struct glsl_type *unsized = glsl_array_type(glsl_vec4_type(), 0, 0);
+   nir_variable *in = nir_create_variable_with_location(
+      b.shader, nir_var_shader_in, VARYING_SLOT_POS, unsized);
+   nir_variable *out = output(&b, VARYING_SLOT_POS, unsized);
+   in->type = glsl_array_type(glsl_vec4_type(), 32, 0);
+   out->type = glsl_array_type(glsl_vec4_type(), 3, 0);
+   nir_def *id = nir_load_invocation_id(&b);
+   nir_store_array_var(&b, out, id, nir_load_array_var(&b, in, id), 0xf);
+   struct pipe_shader_state state;
+   return pctx->create_tcs_state(pctx, finish(&b, &state));
+}
+
+static void *
+create_tes(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TESS_EVAL,
+                                                  &agx_nir_options, "tes");
+   b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+   b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+   nir_def *coord = nir_load_tess_coord(&b);
+   nir_store_var(
+      &b, output(&b, VARYING_SLOT_POS, glsl_vec4_type()),
+      nir_vec4(&b, nir_channel(&b, coord, 0), nir_channel(&b, coord, 1),
+               nir_imm_float(&b, 0), nir_imm_float(&b, 1)),
+      0xf);
+   struct pipe_shader_state state;
+   return pctx->create_tes_state(pctx, finish(&b, &state));
+}
+
+static nir_builder
+begin_gs(enum mesa_prim prim, unsigned vertices, unsigned stream)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY,
+                                                  &agx_nir_options, "gs");
+   b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+   b.shader->info.gs.output_primitive = prim;
+   b.shader->info.gs.vertices_in = 3;
+   b.shader->info.gs.vertices_out = vertices;
+   b.shader->info.gs.invocations = 1;
+   b.shader->info.gs.active_stream_mask = BITFIELD_BIT(stream);
+   return b;
+}
+
+/* Two triangles for each triangle */
+static void *
+create_gs(struct pipe_context *pctx)
+{
+   nir_builder b = begin_gs(MESA_PRIM_TRIANGLE_STRIP, 4, 0);
+   nir_variable *pos = output(&b, VARYING_SLOT_POS, glsl_vec4_type());
+   for (unsigned v = 0; v < 4; ++v) {
+      nir_store_var(&b, pos, nir_imm_vec4(&b, v & 1, v >> 1, 0, 1), 0xf);
+      nir_emit_vertex(&b, .stream_id = 0);
+   }
+   nir_end_primitive(&b, .stream_id = 0);
+   struct pipe_shader_state state;
+   return pctx->create_gs_state(pctx, finish(&b, &state));
+}
+
+/* One point for each triangle, in stream 1 and for transform feedback only */
+#define POINT_VALUE 5.0f
+
+static void *
+create_stream_gs(struct pipe_context *pctx)
+{
+   nir_builder b = begin_gs(MESA_PRIM_POINTS, 1, 1);
+   nir_store_var(&b, output(&b, VARYING_SLOT_POS, glsl_vec4_type()),
+                 nir_imm_vec4(&b, 0, 0, 0, 1), 0xf);
+   nir_variable *var = output(&b, VARYING_SLOT_VAR0, glsl_vec4_type());
+   var->data.stream = 1;
+   var->data.explicit_xfb_buffer = 1;
+   var->data.xfb.stride = 16;
+   var->data.explicit_offset = 1;
+   nir_store_var(&b, var, nir_replicate(&b, nir_imm_float(&b, POINT_VALUE), 4),
+                 0xf);
+   nir_emit_vertex(&b, .stream_id = 1);
+   nir_end_primitive(&b, .stream_id = 1);
+
+   struct pipe_shader_state state;
+   finish(&b, &state);
+   nir_shader_gather_xfb_info(b.shader);
+   b.shader->info.has_transform_feedback_varyings = true;
+   b.shader->info.xfb_stride[0] = 4;
+   state.stream_output = (struct pipe_stream_output_info){
+      .num_outputs = 1,
+      .stride = {4},
+      .output[0] = {.register_index = 1, .num_components = 4, .stream = 1},
+   };
+   return pctx->create_gs_state(pctx, &state);
+}
+
+static void *
+create_fs(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "fs");
+   nir_variable *out = nir_create_variable_with_location(
+      b.shader, nir_var_shader_out, FRAG_RESULT_DATA0, glsl_vec4_type());
+   nir_store_var(&b, out, nir_imm_vec4(&b, 0, 1, 0, 1), 0xf);
+   struct pipe_shader_state state;
+   return pctx->create_fs_state(pctx, finish(&b, &state));
+}
+
+/*
+ * Watch the draws that reach the hardware, which are the innermost ones: the
+ * driver calls draw_vbo again for each part of a draw that it takes apart.
+ */
+static void (*real_draw_vbo)(struct pipe_context *,
+                             const struct pipe_draw_info *, unsigned,
+                             const struct pipe_draw_indirect_info *,
+                             const struct pipe_draw_start_count_bias *,
+                             unsigned);
+static bool nested;
+static unsigned hw_draws, lost_draws, kernels;
+
+static void
+hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+              unsigned drawid_offset,
+              const struct pipe_draw_indirect_info *indirect,
+              const struct pipe_draw_start_count_bias *draws,
+              unsigned num_draws)
+{
+   nested = false;
+   real_draw_vbo(pctx, info, drawid_offset, indirect, draws, num_draws);
+
+   if (!nested) {
+      const struct agx_batch *batch = agx_context(pctx)->batch;
+      hw_draws++;
+      lost_draws += !batch || !batch->draws || batch->draws_refused ||
+                    batch->native_rejected;
+      if (batch) {
+         kernels += util_dynarray_num_elements(&batch->cdm_dispatch,
+                                               struct agx_cdm_dispatch);
+      }
+   }
+   nested = true;
+}
+
+/* The result of a query that is active for one draw */
+static uint64_t
+query_draw(struct pipe_context *pctx, unsigned type, unsigned index,
+           const struct pipe_draw_info *info, unsigned count)
+{
+   const struct pipe_draw_start_count_bias draw = {.count = count};
+   struct pipe_query *query = pctx->create_query(pctx, type, index);
+   CHECK(query && pctx->begin_query(pctx, query));
+
+   hw_draws = lost_draws = kernels = 0;
+   pctx->draw_vbo(pctx, info, 0, NULL, &draw, 1);
+   CHECK(pctx->end_query(pctx, query));
+
+   union pipe_query_result result = {0};
+   CHECK(pctx->get_query_result(pctx, query, true, &result));
+   pctx->destroy_query(pctx, query);
+   pctx->flush(pctx, NULL, 0);
+   return result.u64;
+}
+
+/*
+ * Draws whose vertex stages run on the CPU
+ */
+#define NOT_CHECKED UINT64_MAX
+
+static const char *const statistics[] = {
+   [PIPE_STAT_QUERY_IA_VERTICES] = "input vertices",
+   [PIPE_STAT_QUERY_IA_PRIMITIVES] = "input primitives",
+   [PIPE_STAT_QUERY_VS_INVOCATIONS] = "vertex shader invocations",
+   [PIPE_STAT_QUERY_GS_INVOCATIONS] = "geometry shader invocations",
+   [PIPE_STAT_QUERY_GS_PRIMITIVES] = "geometry shader primitives",
+   [PIPE_STAT_QUERY_C_INVOCATIONS] = "clipper input primitives",
+   [PIPE_STAT_QUERY_C_PRIMITIVES] = "clipper output primitives",
+   [PIPE_STAT_QUERY_HS_INVOCATIONS] = "control shader patches",
+   [PIPE_STAT_QUERY_DS_INVOCATIONS] = "evaluation shader invocations",
+};
+
+static void
+test_cpu_stages(struct pipe_context *pctx, const char *name,
+                const struct pipe_draw_info *info, unsigned count,
+                const uint64_t *expected)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(statistics); ++i) {
+      if (!statistics[i])
+         continue;
+
+      const uint64_t value = query_draw(
+         pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE, i, info, count);
+      if (expected[i] != NOT_CHECKED)
+         expect(name, statistics[i], value, expected[i]);
+      expect(name, "number of draws on the GPU", hw_draws, 1);
+      expect(name, "number of lost draws", lost_draws, 0);
+      expect(name, "number of kernels", kernels, 0);
+   }
+
+   expect(name, "generated primitives",
+          query_draw(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0, info, count),
+          expected[PIPE_STAT_QUERY_C_INVOCATIONS]);
+}
+
+/* A geometry shader that has no output but transform feedback, in stream 1 */
+static void
+test_stream(struct pipe_context *pctx, struct pipe_screen *screen)
+{
+   const struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 2,
+   };
+   const unsigned count = 6, points = 4, point_B = 16;
+   struct pipe_resource *buf = pipe_buffer_create(
+      screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, points * point_B);
+   CHECK(buf);
+
+   /* No target, one that is too small by a point, and one for all points */
+   for (unsigned room = 0; room <= points; room += room ? 1 : points - 1) {
+      char name[64];
+      snprintf(name, sizeof(name), "stream 1, a target for %u points", room);
+
+      static const struct {
+         const char *name;
+         unsigned type;
+      } queries[] = {
+         {"generated primitives", PIPE_QUERY_PRIMITIVES_GENERATED},
+         {"captured primitives", PIPE_QUERY_PRIMITIVES_EMITTED},
+         {"overflow", PIPE_QUERY_SO_OVERFLOW_PREDICATE},
+         {"overflow of any stream", PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE},
+      };
+      const bool overflow = room == points - 1;
+      const uint64_t expected[] = {points, room, overflow, overflow};
+
+      for (unsigned q = 0; q < ARRAY_SIZE(queries); ++q) {
+         const float zeros[4 * 4] = {0};
+         pipe_buffer_write(pctx, buf, 0, sizeof(zeros), zeros);
+
+         struct pipe_stream_output_target *target = NULL;
+         if (room) {
+            const unsigned offset = 0;
+            target =
+               pctx->create_stream_output_target(pctx, buf, 0, room * point_B);
+            CHECK(target);
+            pctx->set_stream_output_targets(pctx, 1, &target, &offset,
+                                            MESA_PRIM_POINTS);
+         }
+
+         const bool any =
+            queries[q].type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE;
+         expect(name, queries[q].name,
+                query_draw(pctx, queries[q].type, any ? 0 : 1, &info, count),
+                expected[q]);
+
+         pctx->set_stream_output_targets(pctx, 0, NULL, NULL, MESA_PRIM_POINTS);
+         pipe_so_target_reference(&target, NULL);
+
+         float out[4 * 4];
+         pipe_buffer_read(pctx, buf, 0, sizeof(out), out);
+         unsigned captured = 0;
+         for (unsigned i = 0; i < ARRAY_SIZE(out); ++i)
+            captured += out[i] == POINT_VALUE;
+         expect(name, "captured values", captured, room * 4);
+      }
+   }
+   pipe_resource_reference(&buf, NULL);
+}
+
+int
+main(void)
+{
+   setvbuf(stdout, NULL, _IOLBF, 0);
+   const char *chip = getenv("ASAHI_SHIM_CHIP");
+   CHECK(chip);
+   glsl_type_singleton_init_or_ref();
+
+   int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+   CHECK(fd >= 0);
+   static const driOptionDescription descriptions[] = {
+#include "driinfo_asahi.h"
+   };
+   driOptionCache info, options;
+   driParseOptionInfo(&info, descriptions, ARRAY_SIZE(descriptions));
+   struct pipe_screen_config config = {
+      .options = &options,
+      .options_info = &info,
+   };
+   struct pipe_screen *screen = agx_screen_create(fd, NULL, &config);
+   CHECK(screen && agx_chip_g17_m5(agx_device(screen)->chip));
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   const bool cpu_tess = !agx_m5_gpu_tess(agx_context(pctx));
+   real_draw_vbo = pctx->draw_vbo;
+   pctx->draw_vbo = hook_draw_vbo;
+
+   const struct pipe_rasterizer_state rast = {
+      .depth_clip_near = true,
+      .depth_clip_far = true,
+      .multisample = true,
+      .point_size = 1,
+      .line_width = 1,
+   };
+   const struct pipe_blend_state blend = {.rt[0].colormask = 0xf};
+   const struct pipe_depth_stencil_alpha_state depth = {0};
+   void *cso_rast = pctx->create_rasterizer_state(pctx, &rast);
+   void *cso_blend = pctx->create_blend_state(pctx, &blend);
+   void *cso_depth = pctx->create_depth_stencil_alpha_state(pctx, &depth);
+   void *cso_ve = pctx->create_vertex_elements_state(pctx, 0, NULL);
+   CHECK(cso_rast && cso_blend && cso_depth && cso_ve);
+   pctx->bind_rasterizer_state(pctx, cso_rast);
+   pctx->bind_blend_state(pctx, cso_blend);
+   pctx->bind_depth_stencil_alpha_state(pctx, cso_depth);
+   pctx->bind_vertex_elements_state(pctx, cso_ve);
+
+   const struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_RENDER_TARGET,
+   };
+   struct pipe_resource *rt = screen->resource_create(screen, &templ);
+   CHECK(rt);
+   const struct pipe_framebuffer_state fb = {
+      .width = 64,
+      .height = 64,
+      .layers = 1,
+      .nr_cbufs = 1,
+      .cbufs[0] = {.texture = rt, .format = rt->format},
+   };
+   const struct pipe_viewport_state vp = {
+      .scale = {32, 32, 0.5},
+      .translate = {32, 32, 0.5},
+   };
+   pctx->set_framebuffer_state(pctx, &fb);
+   pctx->set_viewport_states(pctx, 0, 1, &vp);
+   pctx->set_sample_mask(pctx, ~0u);
+   pctx->set_patch_vertices(pctx, 3);
+
+   void *vs = create_vs(pctx), *fs = create_fs(pctx);
+   void *tcs = create_tcs(pctx), *tes = create_tes(pctx);
+   void *gs = create_gs(pctx), *stream_gs = create_stream_gs(pctx);
+   CHECK(vs && fs && tcs && tes && gs && stream_gs);
+   pctx->bind_vs_state(pctx, vs);
+   pctx->bind_fs_state(pctx, fs);
+
+   /* Two triangles that share an edge */
+   static const uint16_t indices[] = {0, 1, 2, 2, 1, 3};
+   struct pipe_resource *ib = pipe_buffer_create_with_data(
+      pctx, PIPE_BIND_INDEX_BUFFER, PIPE_USAGE_DEFAULT, sizeof(indices),
+      indices);
+   CHECK(ib);
+
+   const struct pipe_draw_info triangles = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 2,
+   };
+   const struct pipe_draw_info indexed = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 2,
+      .index_size = 2,
+      .index.resource = ib,
+      .max_index = 3,
+   };
+
+   uint64_t expected[] = {
+      [PIPE_STAT_QUERY_IA_VERTICES] = 12,
+      [PIPE_STAT_QUERY_IA_PRIMITIVES] = 4,
+      [PIPE_STAT_QUERY_VS_INVOCATIONS] = 12,
+      [PIPE_STAT_QUERY_GS_INVOCATIONS] = 4,
+      [PIPE_STAT_QUERY_GS_PRIMITIVES] = 8,
+      [PIPE_STAT_QUERY_C_INVOCATIONS] = 8,
+      [PIPE_STAT_QUERY_C_PRIMITIVES] = 8,
+      [PIPE_STAT_QUERY_HS_INVOCATIONS] = 0,
+      [PIPE_STAT_QUERY_DS_INVOCATIONS] = 0,
+   };
+   pctx->bind_gs_state(pctx, gs);
+   test_cpu_stages(pctx, "geometry shader", &triangles, 6, expected);
+
+   /* A vertex that two triangles use can be shaded once or twice. */
+   expected[PIPE_STAT_QUERY_VS_INVOCATIONS] = NOT_CHECKED;
+   test_cpu_stages(pctx, "geometry shader, indices", &indexed, 6, expected);
+   pctx->bind_gs_state(pctx, stream_gs);
+   test_stream(pctx, screen);
+   pctx->bind_gs_state(pctx, NULL);
+
+   /* The driver adds a geometry shader for adjacency. It is not counted. */
+   const struct pipe_draw_info adjacency = {
+      .mode = MESA_PRIM_TRIANGLES_ADJACENCY,
+      .instance_count = 2,
+   };
+   const uint64_t expected_adjacency[ARRAY_SIZE(expected)] = {
+      [PIPE_STAT_QUERY_IA_VERTICES] = 24,
+      [PIPE_STAT_QUERY_IA_PRIMITIVES] = 4,
+      [PIPE_STAT_QUERY_VS_INVOCATIONS] = 24,
+      [PIPE_STAT_QUERY_C_INVOCATIONS] = 4,
+      [PIPE_STAT_QUERY_C_PRIMITIVES] = 4,
+   };
+   test_cpu_stages(pctx, "adjacency", &adjacency, 12, expected_adjacency);
+
+   if (cpu_tess) {
+      /* Each instance has two patches, and two vertices are left over. One
+       * triangle comes out of a patch. */
+      const struct pipe_draw_info patches = {
+         .mode = MESA_PRIM_PATCHES,
+         .instance_count = 2,
+      };
+      const uint64_t expected_tess[ARRAY_SIZE(expected)] = {
+         [PIPE_STAT_QUERY_IA_VERTICES] = NOT_CHECKED,
+         [PIPE_STAT_QUERY_IA_PRIMITIVES] = 4,
+         [PIPE_STAT_QUERY_VS_INVOCATIONS] = NOT_CHECKED,
+         [PIPE_STAT_QUERY_C_INVOCATIONS] = 4,
+         [PIPE_STAT_QUERY_C_PRIMITIVES] = 4,
+         [PIPE_STAT_QUERY_HS_INVOCATIONS] = 4,
+         [PIPE_STAT_QUERY_DS_INVOCATIONS] = 12,
+      };
+      pctx->bind_tcs_state(pctx, tcs);
+      pctx->bind_tes_state(pctx, tes);
+      test_cpu_stages(pctx, "tessellation", &patches, 8, expected_tess);
+      pctx->bind_tcs_state(pctx, NULL);
+      pctx->bind_tes_state(pctx, NULL);
+   }
+
+   pctx->bind_vs_state(pctx, NULL);
+   pctx->bind_fs_state(pctx, NULL);
+   pctx->delete_vs_state(pctx, vs);
+   pctx->delete_fs_state(pctx, fs);
+   pctx->delete_tcs_state(pctx, tcs);
+   pctx->delete_tes_state(pctx, tes);
+   pctx->delete_gs_state(pctx, gs);
+   pctx->delete_gs_state(pctx, stream_gs);
+   pctx->delete_rasterizer_state(pctx, cso_rast);
+   pctx->delete_blend_state(pctx, cso_blend);
+   pctx->delete_depth_stencil_alpha_state(pctx, cso_depth);
+   pctx->delete_vertex_elements_state(pctx, cso_ve);
+   pipe_resource_reference(&ib, NULL);
+   pctx->destroy(pctx);
+   pipe_resource_reference(&rt, NULL);
+   screen->destroy(screen);
+   glsl_type_singleton_decref();
+
+   printf("%s, tessellation on the %s: %u failures\n", chip,
+          cpu_tess ? "CPU" : "GPU", failures);
+   return failures ? 1 : 0;
+}

@@ -107,6 +107,7 @@ struct agx_swtnl_render {
 
    uint64_t written[PIPE_MAX_VERTEX_STREAMS];
    uint64_t generated[PIPE_MAX_VERTEX_STREAMS];
+   struct pipe_query_data_pipeline_statistics statistics;
 };
 
 static struct agx_swtnl_render *
@@ -210,6 +211,14 @@ swtnl_set_stream_output_info(struct vbuf_render *render, unsigned stream,
 
    r->written[stream] += primitive_count;
    r->generated[stream] += primitive_generated;
+}
+
+static void
+swtnl_pipeline_statistics(
+   struct vbuf_render *render,
+   const struct pipe_query_data_pipeline_statistics *statistics)
+{
+   agx_swtnl_render(render)->statistics = *statistics;
 }
 
 static void
@@ -1403,6 +1412,7 @@ agx_swtnl_init(struct agx_context *ctx)
    r->base.draw_arrays = swtnl_draw_arrays;
    r->base.release_vertices = swtnl_release_vertices;
    r->base.set_stream_output_info = swtnl_set_stream_output_info;
+   r->base.pipeline_statistics = swtnl_pipeline_statistics;
    r->base.destroy = swtnl_destroy;
 
    struct draw_stage *stage = draw_vbuf_stage(draw, &r->base);
@@ -2615,9 +2625,11 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    draw_set_mapped_so_targets(draw, last->has_xfb_info ? num_targets : 0,
                               target_ptrs);
    draw_collect_primitives_generated(draw, true);
+   draw_collect_pipeline_statistics(draw, ctx->active_queries);
 
    memset(r->written, 0, sizeof(r->written));
    memset(r->generated, 0, sizeof(r->generated));
+   memset(&r->statistics, 0, sizeof(r->statistics));
 
    util_dynarray_clear(&r->acc_vertices);
    util_dynarray_clear(&r->acc_indices);
@@ -2720,12 +2732,31 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       agx_swtnl_flush(r);
 
    if (mapped && ctx->active_queries) {
-      agx_query_increment_cpu(ctx, ctx->prims_generated[0], r->generated[0]);
       for (unsigned s = 0; s < ARRAY_SIZE(ctx->tf_prims_generated); ++s) {
+         agx_query_increment_cpu(ctx, ctx->prims_generated[s], r->generated[s]);
          agx_query_increment_cpu(ctx, ctx->tf_prims_generated[s], r->written[s]);
-         if (r->written[s] < r->generated[s] && last->has_xfb_info) {
+         /* Without a target nothing is captured, and nothing overflows. */
+         if (r->written[s] < r->generated[s] && last->has_xfb_info &&
+             num_targets) {
             agx_query_increment_cpu(ctx, ctx->tf_overflow[s], 1);
             agx_query_increment_cpu(ctx, ctx->tf_any_overflow, 1);
+         }
+      }
+
+      /* The draw module leaves out the clipper's output. The GPU path counts
+       * it like the input, too. */
+      r->statistics.c_primitives = r->statistics.c_invocations;
+
+      /* The application does not know of the driver's geometry shaders. */
+      if (gs && gs->is_passthrough_gs)
+         r->statistics.gs_invocations = r->statistics.gs_primitives = 0;
+
+      /* The fragment shader counts its invocations on the GPU: do not wait for
+       * that to add nothing. */
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->pipeline_statistics); ++i) {
+         if (r->statistics.counters[i]) {
+            agx_query_increment_cpu(ctx, ctx->pipeline_statistics[i],
+                                    r->statistics.counters[i]);
          }
       }
    }

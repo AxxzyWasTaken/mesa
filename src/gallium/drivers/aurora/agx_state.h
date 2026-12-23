@@ -516,6 +516,7 @@ struct agx_uncompiled_shader {
    uint32_t xfb_strides[4];
    bool has_xfb_info;
    bool is_xfb_passthrough;
+   bool is_passthrough_gs;
 
    /* G17G: this vertex shader for the draw module, which captures transform
     * feedback on the CPU (agx_xfb_cpu.c). */

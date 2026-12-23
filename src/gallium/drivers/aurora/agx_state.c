@@ -18922,6 +18922,7 @@ agx_get_passthrough_gs(struct agx_context *ctx,
    struct agx_uncompiled_shader *cso =
       ctx->base.create_gs_state(&ctx->base, &state);
    cso->is_xfb_passthrough = xfb_passthrough;
+   cso->is_passthrough_gs = true;
    *cached = cso;
    return cso;
 }
@@ -23075,9 +23076,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
 
    /* Increment IA statistics before lowering tessellation. This ensures we
-    * count the patches instead of counting the tessellated outputs.
+    * count the patches instead of counting the tessellated outputs. The draw of
+    * the CPU stages' output is not the application's: agx_swtnl_draw() counts
+    * that one.
     */
-   if (ctx->active_queries && !ctx->in_tess &&
+   if (ctx->active_queries && !ctx->in_tess && !ctx->swtnl_inner &&
        !ctx->active_draw_without_restart &&
        (ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_VERTICES] ||
         ctx->pipeline_statistics[PIPE_STAT_QUERY_IA_PRIMITIVES] ||
