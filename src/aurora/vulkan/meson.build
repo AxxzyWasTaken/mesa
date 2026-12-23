@@ -1846,7 +1846,7 @@ if with_tests
     test('hk_agx3c_lazy_sparse_bda_' + group, lazy_sparse_bda_test,
       args : [group], suite : ['asahi'])
   endforeach
-  test('hk_late_desc_lazy_twin_patch', executable('hk_late_desc_lazy_twin_patch_test',
+  lazy_twin_patch_test = executable('hk_late_desc_lazy_twin_patch_test',
     files('tests/test-hk-late-desc-lazy-twin-patch.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
@@ -1858,8 +1858,10 @@ if with_tests
       '-Wl,--wrap=agx3_g17p_compute_program_generate',
       '-Wl,--wrap=hk_agx3_g17p_graphics_program_template_generate',
       '-Wl,--wrap=hk_agx3_g17g_basic_graphics_program_generate',
-      '-Wl,--wrap=hk_agx3_g18g_graphics_program_template_generate']),
-    suite : ['asahi'])
+      '-Wl,--wrap=hk_agx3_g18g_graphics_program_template_generate'])
+  test('hk_late_desc_lazy_twin_patch', lazy_twin_patch_test, suite : ['asahi'])
+  test('hk_batch_indirect_late_lazy', lazy_twin_patch_test,
+    args : ['batched_indirect'], suite : ['asahi'])
   test('hk_scoped_sampler_minmax', executable('hk_scoped_sampler_minmax_test',
     files('tests/test-hk-scoped-sampler-minmax.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

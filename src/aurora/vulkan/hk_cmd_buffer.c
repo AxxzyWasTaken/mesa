@@ -874,27 +874,25 @@ hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
       site->needs_minmax = false;
 }
 
-void
-hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
-                                  const struct hk_lazy_twin_site *site)
+uint32_t
+hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
+                                 const struct hk_lazy_twin_site *site)
 {
-   if (!site || !site->record)
-      return;
    if (!site->needs_border && !site->needs_minmax &&
        !site->lod_bias_trigger_mask && !site->needs_long_texel &&
        !site->min_lod_unemulated_mask)
-      return;
+      return 0;
    if (site->kind == HK_LAZY_TWIN_SITE_FS2CS) {
       if (!site->fs2cs.vs_ref || !site->fs2cs.fs_ref)
-         return;
+         return 0;
    } else if (!site->ref) {
-      return;
+      return 0;
    }
    struct hk_lazy_twin_site *dst =
       util_dynarray_grow(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, 1);
    if (!dst) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      return;
+      return 0;
    }
    *dst = *site;
    if (dst->kind == HK_LAZY_TWIN_SITE_FS2CS) {
@@ -913,6 +911,16 @@ hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
    cmd->lazy_twin_min_lod_mask |= dst->min_lod_unemulated_mask;
    if (dst->cs && hk_lazy_twin_site_is_cdm(dst->kind))
       dst->cs->lazy_twin_sites++;
+   return util_dynarray_num_elements(&cmd->lazy_twin_sites,
+                                     struct hk_lazy_twin_site);
+}
+
+void
+hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
+                                  const struct hk_lazy_twin_site *site)
+{
+   if (site && site->record)
+      hk_cmd_buffer_add_lazy_twin_site(cmd, site);
 }
 
 void
@@ -1172,6 +1180,12 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    VkResult res = VK_SUCCESS;
 
    util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, site) {
+      /* Recording failed before the batch that holds this launch was emitted.
+       * The command buffer never runs, and there is nothing to patch. */
+      if (unlikely(!site->record)) {
+         assert(vk_command_buffer_has_error(&cmd->vk));
+         continue;
+      }
       const bool site_need_border =
          site->needs_border && border_active && !prev_patched_border;
       const bool site_need_minmax =

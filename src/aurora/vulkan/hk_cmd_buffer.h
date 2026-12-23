@@ -3985,6 +3985,12 @@ struct hk_g17p_pending_indirect {
    struct agx3_compute_program launch;
    uint64_t geometry_va;
    bool can_overlap;
+   /* The shader writes images. No flush recorded before the batch is emitted
+    * covers those writes. */
+   bool writes_images;
+   /* What hk_cmd_buffer_add_lazy_twin_site() returned for this launch, or 0.
+    * hk_flush_pending_indirect() gives that site its record. */
+   uint32_t lazy_twin_site;
 };
 
 static inline unsigned
@@ -6049,10 +6055,12 @@ bool hk_g17p_append_indirect_helper(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                     const struct agx3_compute_program *helper);
 
 /* Queue an indirect launch whose geometry is, or by the end of the batch's
- * helpers will be, at geometry_va. Emits nothing. */
-void hk_g17p_queue_indirect(struct hk_cs *cs,
-                            const struct agx3_compute_program *launch,
-                            uint64_t geometry_va, bool can_overlap);
+ * helpers will be, at geometry_va. Emits nothing. The returned entry is valid
+ * until the next launch is queued or the batch is flushed. */
+struct hk_g17p_pending_indirect *
+hk_g17p_queue_indirect(struct hk_cs *cs,
+                       const struct agx3_compute_program *launch,
+                       uint64_t geometry_va, bool can_overlap);
 
 /* Writes the command buffer's patch sites, once. Callers ensure no reset
  * runs concurrently; two writers write the same words. */
@@ -6095,6 +6103,8 @@ struct hk_lazy_twin_site {
    enum hk_lazy_twin_site_kind kind;
    struct hk_lazy_twin_ref *ref;
    struct hk_cs *cs;
+   /* The launch or state record to patch. NULL while an indirect launch waits
+    * in hk_cs::pending_indirect. */
    void *record;
 
    bool needs_border;
@@ -6233,6 +6243,11 @@ void hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
                                        struct hk_lazy_twin_site *site,
                                        const struct hk_descriptor_state *desc,
                                        uint16_t minmax_set_mask);
+/* Add a patch site if a lazy twin may still replace its shader. Returns one
+ * more than the site's index in cmd->lazy_twin_sites, or 0 if none was added. */
+uint32_t hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
+                                          const struct hk_lazy_twin_site *site);
+/* As above, for a record that is already in the stream. */
 void hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                        const struct hk_lazy_twin_site *site);
 
