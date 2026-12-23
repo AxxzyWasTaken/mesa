@@ -838,8 +838,16 @@ leaf_morton_generate(VkCommandBuffer commandBuffer, struct vk_device *device,
    VkPipeline pipeline;
    VkPipelineLayout layout;
 
+   const uint32_t *spirv = leaf_morton32_spv;
+   size_t spirv_size = sizeof(leaf_morton32_spv);
+
+   if (device->as_build_ops->leaf_morton_spirv_override) {
+      spirv = device->as_build_ops->leaf_morton_spirv_override;
+      spirv_size = device->as_build_ops->leaf_morton_spirv_override_size;
+   }
+
    VkResult result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_LEAF_MORTON,
-                                                   leaf_morton32_spv, sizeof(leaf_morton32_spv),
+                                                   spirv, spirv_size,
                                                    sizeof(struct leaf_morton_args), args,
                                                    build_flags, &pipeline,
                                                    false /* unaligned_dispatch */);

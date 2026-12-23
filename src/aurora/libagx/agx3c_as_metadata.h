@@ -51,7 +51,8 @@ struct libagx_m5_as_metadata {
  * what root_word() in bvh/agx3c_legacy_leaf.comp packs. The low halves hold
  * the grid that child bounds are quantized to: power-of-two step exponents in
  * words 0 and 4 and the upper half of each binary32 base in words 1 to 3. Word
- * 7 holds the child count, whose place depends on the kind of node.
+ * 7 holds the child count, whose place depends on the kind of node. GEN1 nodes
+ * (root_word() in bvh/agx3_node.h) hold all of these in the same places.
  */
 #define LIBAGX_M5_NODE_EXPONENT_X(word0) (((word0) >> 8) & 255u)
 #define LIBAGX_M5_NODE_EXPONENT_Y(word4) (((word4) >> 8) & 255u)

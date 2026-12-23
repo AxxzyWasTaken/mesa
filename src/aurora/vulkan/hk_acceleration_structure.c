@@ -113,6 +113,10 @@ static const uint32_t agx3_gen1_batch_build_leaf_spv[] = {
 #include "bvh/hk_agx3_gen1_batch_build_leaf.spv.h"
 };
 
+static const uint32_t agx3_gen1_leaf_morton_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_morton.spv.h"
+};
+
 static const uint32_t agx3_plan_spv[] = {
 #include "bvh/hk_agx3_gen1_plan.spv.h"
 };
@@ -3773,6 +3777,11 @@ hk_agx3b_native_build_config(VkDevice device,
          state->config.packed_u64_keys = true;
       else
          state->config.u64_keys = true;
+      /* A world is much wider than it is tall. Cells squashed to its shape put
+       * instances that are far apart on the ground next to each other in the
+       * sort, out of reach of the few neighbours H-PLOC looks at. */
+      state->config.uniform_morton =
+         state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    }
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
@@ -3966,6 +3975,8 @@ static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops =
    .encode = hk_encode,
    .build_leaves = hk_gen1_build_leaves_batched,
    .allow_fused_leaf_morton = true,
+   .leaf_morton_spirv_override = agx3_gen1_leaf_morton_spv,
+   .leaf_morton_spirv_override_size = sizeof(agx3_gen1_leaf_morton_spv),
 };
 
 /* PLOC merges clusters in rounds that workgroups wait on each other to
@@ -4441,7 +4452,9 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       /* This software node format does not store propagated cull flags. */
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
-      .morton_sort_kvs_per_thread = 2,
+      /* Workgroups that sort more keys leave fewer passes over all of them.
+       * The largest keys, 12 bytes, then take 24 KiB of threadgroup memory. */
+      .morton_sort_kvs_per_thread = dev->g17p_native_as ? 4 : 2,
       .propagate_cull_flags = false,
       .has_update = true,
       /* One dispatch per sort pass. The single-dispatch sort has later
@@ -4452,6 +4465,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       /* On G17P the shuffle search is faster up to 4K leaves and slower
        * from 16K (gpubench rt.asbuild on the Neo). */
       .hploc_shuffle_max_leaves = dev->g17p_native_as ? 4096 : 0,
+      .hploc_short_search_tlas = dev->g17p_native_as,
    };
 
    dev->vk.as_build_ops = dev->g17p_native_as ? &hk_native_as_build_ops : &hk_as_build_ops;

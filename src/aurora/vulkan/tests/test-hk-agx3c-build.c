@@ -19,6 +19,7 @@
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_layout.h"
 #include "libagx/agx3c_as_metadata.h"
+#include "libagx/gen1_as.h"
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "vulkan/runtime/bvh/vk_bvh_defines.h"
@@ -55,6 +56,27 @@ static const uint32_t node_pairs_spv[] = {
 static const uint32_t batch_leaf_spv[] = {
 #include "bvh/hk_agx3_batch_build_leaf.spv.h"
 };
+static const uint32_t gen1_node_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf.spv.h"
+};
+static const uint32_t gen1_batch_leaf_spv[] = {
+#include "bvh/hk_agx3_gen1_batch_build_leaf.spv.h"
+};
+static const uint32_t gen1_leaf_morton_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_morton.spv.h"
+};
+static const uint32_t morton_sort_32_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_32.spv.h"
+};
+static const uint32_t morton_sort_64_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_64.spv.h"
+};
+static const uint32_t morton_sort_packed64_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_packed64.spv.h"
+};
+static const uint32_t leaf_morton_spv[] = {
+#include "vulkan/runtime/bvh/leaf_morton_32.spv.h"
+};
 static const uint32_t envelope_spv[] = {
 #include "bvh/hk_agx3c_legacy_envelope.spv.h"
 };
@@ -69,6 +91,25 @@ enum planner {
    PLAN_COUNT,
 };
 
+/* The passes that compute the bounds of instances. */
+enum leaf_pass {
+   M5_BATCH,
+   GEN1_BATCH,
+   GEN1_SINGLE_GEOMETRY,
+   GEN1_FUSED, /* the fused leaf and Morton pass */
+   LEAF_PASS_COUNT,
+};
+
+/* What the transform of an instance does besides moving and rotating it. */
+enum transform {
+   SIMILAR, /* one scale for every axis */
+   REFLECTED,
+   STRETCHED, /* another scale for each axis */
+   SHEARED,
+   COLLAPSED, /* a scale of zero for one, two or all axes */
+   TRANSFORM_COUNT,
+};
+
 struct context {
    VkInstance instance;
    VkPhysicalDevice physical;
@@ -79,11 +120,12 @@ struct context {
    VkBuffer buffer;
    VkDeviceMemory memory;
    VkPipelineLayout layout;
-   VkPipeline plan[PLAN_COUNT], node, node_pairs, envelope, batch_leaf;
+   VkPipeline plan[PLAN_COUNT], node, node_pairs, envelope, gen1_node;
+   VkPipeline leaves[LEAF_PASS_COUNT];
    uint8_t *map;
    uint64_t address;
    size_t used;
-   bool can_encode;
+   bool can_encode, can_sort;
 };
 
 static uint64_t
@@ -160,8 +202,12 @@ select_device(struct context *ctx, uint32_t *family)
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
          .pNext = &subgroup,
       };
+      VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR shared = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR,
+      };
       VkPhysicalDeviceVulkan12Features f12 = {
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+         .pNext = &shared,
       };
       VkPhysicalDeviceVulkan11Features f11 = {
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -197,6 +243,16 @@ select_device(struct context *ctx, uint32_t *family)
                VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
             ctx->can_encode = subgroup.subgroupSize >= 8 &&
                               (subgroup.supportedOperations & encode) == encode;
+            /* Sorting takes workgroups of 512 threads that alias blocks of
+             * 24 KiB in shared memory. */
+            const VkPhysicalDeviceLimits *limits = &props.properties.limits;
+            ctx->can_sort = ctx->can_encode &&
+                            shared.workgroupMemoryExplicitLayout &&
+                            shared.workgroupMemoryExplicitLayoutScalarBlockLayout &&
+                            f12.vulkanMemoryModel && f12.vulkanMemoryModelDeviceScope &&
+                            limits->maxComputeWorkGroupSize[0] >= 512 &&
+                            limits->maxComputeWorkGroupInvocations >= 512 &&
+                            limits->maxComputeSharedMemorySize >= 24 * 1024;
             printf("Executing AGX3C build SPIR-V on %s (subgroupSize=%u)\n",
                    props.properties.deviceName, subgroup.subgroupSize);
             break;
@@ -236,8 +292,18 @@ init(struct context *ctx)
       .queueCount = 1,
       .pQueuePriorities = &prio,
    };
+   const VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR shared = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR,
+      .workgroupMemoryExplicitLayout = VK_TRUE,
+      .workgroupMemoryExplicitLayoutScalarBlockLayout = VK_TRUE,
+   };
+   const char *const shared_extension =
+      VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME;
    const VkPhysicalDeviceVulkan12Features f12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = ctx->can_sort ? (void *)&shared : NULL,
+      .vulkanMemoryModel = ctx->can_sort,
+      .vulkanMemoryModelDeviceScope = ctx->can_sort,
       .storageBuffer8BitAccess = VK_TRUE,
       .shaderInt8 = VK_TRUE,
       .bufferDeviceAddress = VK_TRUE,
@@ -257,6 +323,8 @@ init(struct context *ctx)
       .pNext = &f11,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &qinfo,
+      .enabledExtensionCount = ctx->can_sort,
+      .ppEnabledExtensionNames = &shared_extension,
       .pEnabledFeatures = &features,
    };
    VK_OK(vkCreateDevice(ctx->physical, &dinfo, NULL, &ctx->device));
@@ -344,10 +412,17 @@ init(struct context *ctx)
       {SUBGROUP_SIZE_ID, 0, 4}, {BVH_BOUNDS_OFFSET_ID, 4, 4},
       {BUILD_FLAGS_ID, 8, 4}, {ROOT_FLAGS_OFFSET_ID, 12, 4},
    };
-   ctx->batch_leaf = make_special_pipeline(
-      ctx, batch_leaf_spv, sizeof(batch_leaf_spv),
-      &(VkSpecializationInfo){4, entries, sizeof(values), values});
+   const VkSpecializationInfo special = {4, entries, sizeof(values), values};
+   ctx->leaves[M5_BATCH] = make_special_pipeline(
+      ctx, batch_leaf_spv, sizeof(batch_leaf_spv), &special);
    if (ctx->can_encode) {
+      ctx->leaves[GEN1_BATCH] = make_special_pipeline(
+         ctx, gen1_batch_leaf_spv, sizeof(gen1_batch_leaf_spv), &special);
+      ctx->leaves[GEN1_SINGLE_GEOMETRY] = make_special_pipeline(
+         ctx, gen1_batch_leaf_spv, sizeof(gen1_batch_leaf_spv), &special);
+      ctx->leaves[GEN1_FUSED] = make_special_pipeline(
+         ctx, gen1_leaf_morton_spv, sizeof(gen1_leaf_morton_spv), &special);
+      ctx->gen1_node = make_pipeline(ctx, gen1_node_spv, sizeof(gen1_node_spv));
       ctx->node = make_pipeline(ctx, node_spv, sizeof(node_spv));
       ctx->node_pairs =
          make_pipeline(ctx, node_pairs_spv, sizeof(node_pairs_spv));
@@ -361,7 +436,9 @@ fini(struct context *ctx)
    for (unsigned i = 0; i < PLAN_COUNT; ++i)
       vkDestroyPipeline(ctx->device, ctx->plan[i], NULL);
    vkDestroyPipeline(ctx->device, ctx->envelope, NULL);
-   vkDestroyPipeline(ctx->device, ctx->batch_leaf, NULL);
+   for (unsigned i = 0; i < LEAF_PASS_COUNT; ++i)
+      vkDestroyPipeline(ctx->device, ctx->leaves[i], NULL);
+   vkDestroyPipeline(ctx->device, ctx->gen1_node, NULL);
    vkDestroyPipeline(ctx->device, ctx->node, NULL);
    vkDestroyPipeline(ctx->device, ctx->node_pairs, NULL);
    vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
@@ -2099,45 +2176,80 @@ check_end_to_end_native(struct context *ctx, const char *label,
    free_tree(&t);
 }
 
+/* Copies a GEN1 image to a structure whose traversal base is `delta` slots
+ * further from it, as libagx_gen1_as_copy() and libagx_gen1_as_rebase() do. */
+static void
+copy_gen1_image(uint64_t *dst, const uint64_t *src, uint32_t bytes,
+                uint64_t address, uint32_t delta)
+{
+   for (uint32_t w = 0; w < bytes / 8; ++w)
+      dst[w] = libagx_gen1_as_relocate_word(src[w], w, bytes, address, 0x5a5a);
+   uint32_t *root = (uint32_t *)dst;
+   assert(libagx_gen1_as_is_node(root[0]));
+   const uint32_t child = libagx_gen1_as_child_slot(root[10], root[12]) + delta;
+   root[10] = (root[10] & 0xffff0000u) | child >> 16;
+   root[12] = (root[12] & 0xffff0000u) | (child & 0xffffu);
+}
+
 /* Bounds of instances of bottom levels with every kind and size of root node.
  * They must hold what the root's children hold, and only shrink the box around
  * the transformed bounds of the structure. */
 static void
-check_instance_bounds(struct context *ctx)
+check_instance_bounds(struct context *ctx, enum leaf_pass pass)
 {
-   enum { COUNT = 4096, IMAGE = LIBAGX_M5_AS_IMAGE_ALIGN };
+   enum { COUNT = 4096, SLOT = 2048, IMAGE = SLOT - 3 * 256, EMPTY = 7,
+          FUSED = LEAF_MORTON_WORKGROUP_SIZE };
+   static const char *const names[] = {
+      "M5 batch", "GEN1 batch", "GEN1 single geometry", "GEN1 fused",
+   };
+   static const char *const transforms[] = {
+      "similar", "reflected", "stretched", "sheared", "collapsed",
+   };
+   static_assert(ARRAY_SIZE(transforms) == TRANSFORM_COUNT, "transform names");
+   static_assert(SLOT % LIBAGX_M5_AS_IMAGE_ALIGN == 0, "M5 image alignment");
    struct task { /* hk_leaf_task */
       struct leaf_args leaf;
       uint32_t first, count;
    };
    static_assert(sizeof(struct task) == 88, "leaf task ABI");
+   const bool gen1 = pass != M5_BATCH, fused = pass == GEN1_FUSED;
    ctx->used = 0;
-   uint64_t boxes_gpu, jobs_gpu, images_gpu, status_gpu, state_gpu, ir_gpu,
-      header_gpu, ids_gpu, tasks_gpu, instances_gpu;
-   struct vk_ir_node *boxes = alloc_arena(ctx, COUNT * 8 * sizeof(*boxes), 64, &boxes_gpu);
+   uint64_t children_gpu, jobs_gpu, encoded_gpu, images_gpu, status_gpu,
+      state_gpu, ir_gpu, headers_gpu, ids_gpu, sorted_gpu, tasks_gpu, instances_gpu;
+   struct vk_ir_triangle_node *children =
+      alloc_arena(ctx, COUNT * 8 * sizeof(*children), 64, &children_gpu);
    struct hk_agx3_leaf_job *jobs = alloc_arena(ctx, COUNT * sizeof(*jobs), 64, &jobs_gpu);
-   uint8_t *images = alloc_arena(ctx, COUNT * IMAGE, IMAGE, &images_gpu);
+   uint8_t *encoded = alloc_arena(ctx, COUNT * SLOT, SLOT, &encoded_gpu);
+   uint8_t *images = alloc_arena(ctx, COUNT * SLOT, SLOT, &images_gpu);
    uint32_t *status = alloc_arena(ctx, COUNT * 4, 64, &status_gpu);
    struct hk_agx3_plan_state *state =
       alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &state_gpu);
    struct vk_ir_instance_node *ir = alloc_arena(ctx, COUNT * sizeof(*ir), 64, &ir_gpu);
-   struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 64, &header_gpu);
+   struct vk_ir_header *headers =
+      alloc_arena(ctx, COUNT / FUSED * sizeof(*headers), 64, &headers_gpu);
    uint32_t *ids = alloc_arena(ctx, COUNT * 4, 64, &ids_gpu);
+   struct key32_id_pair *sorted = alloc_arena(ctx, COUNT * sizeof(*sorted), 64, &sorted_gpu);
    struct task *tasks = alloc_arena(ctx, COUNT / LEAF_GROUP * sizeof(*tasks), 64, &tasks_gpu);
    VkAccelerationStructureInstanceKHR *instances =
       alloc_arena(ctx, COUNT * sizeof(*instances), 64, &instances_gpu);
-   memset(images, 0xee, COUNT * IMAGE);
+   memset(children, 0, COUNT * 8 * sizeof(*children));
+   memset(encoded, 0xee, COUNT * SLOT);
+   memset(images, 0xee, COUNT * SLOT);
    memset(status, 0xff, COUNT * 4);
-   memset(header, 0, sizeof(*header));
+   memset(headers, 0, COUNT / FUSED * sizeof(*headers));
    *state = (struct hk_agx3_plan_state){.job_count = COUNT};
 
    for (uint32_t j = 0; j < COUNT; ++j) {
+      static const uint32_t kinds[] = {
+         HK_AGX3_NODE_INNER, HK_AGX3_NODE_LEAF, HK_AGX3_NODE_AABBS,
+      };
       jobs[j] = (struct hk_agx3_leaf_job){
-         .intermediate_bvh = boxes_gpu, .output_bvh = images_gpu + j * IMAGE,
+         .intermediate_bvh = children_gpu, .output_bvh = encoded_gpu + j * SLOT,
          .child_slot = 3, .child_count = 1 + hash(j) % 8,
-         .node_kind = HK_AGX3_NODE_INNER,
+         .node_kind = gen1 ? kinds[j % 3] : HK_AGX3_NODE_INNER,
       };
       for (uint32_t c = 0; c < 8; ++c) {
+         struct vk_ir_triangle_node *child = &children[j * 8 + c];
          float lo[3], hi[3];
          for (unsigned a = 0; a < 3; ++a) {
             const uint32_t seed = (j * 8 + c) * 6 + a;
@@ -2145,91 +2257,195 @@ check_instance_bounds(struct context *ctx)
             /* Some structures are flat. */
             hi[a] = lo[a] + (a == j % 7 ? 0 : fabsf(random_float(seed + 3, 4)));
          }
-         memcpy(&boxes[j * 8 + c].aabb.min, lo, sizeof(lo));
-         memcpy(&boxes[j * 8 + c].aabb.max, hi, sizeof(hi));
-         jobs[j].triangle_offsets[c] = (j * 8 + c) * sizeof(*boxes);
+         memcpy(&child->base.aabb.min, lo, sizeof(lo));
+         memcpy(&child->base.aabb.max, hi, sizeof(hi));
+         if (jobs[j].node_kind == HK_AGX3_NODE_LEAF) {
+            /* A triangle with those bounds. */
+            for (unsigned a = 0; a < 3; ++a) {
+               child->coords[0][a] = lo[a];
+               child->coords[1][a] = hi[a];
+               child->coords[2][a] = a == 1 ? hi[a] : lo[a];
+            }
+            child->geometry_id_and_flags = j % 2 ? VK_GEOMETRY_OPAQUE : 0;
+         }
+         jobs[j].triangle_offsets[c] = (j * 8 + c) * sizeof(*children);
       }
    }
    const struct hk_agx3_leaf_args push = {
       .jobs = jobs_gpu, .status = status_gpu, .job_count = COUNT, .counts = state_gpu,
    };
-   begin(ctx, ctx->node);
+   begin(ctx, gen1 ? ctx->gen1_node : ctx->node);
    vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                       sizeof(push), &push);
    vkCmdDispatch(ctx->cmd, COUNT / HK_AGX3_NODE_JOBS_PER_GROUP, 1, 1);
    submit(ctx);
 
+   /* Bounds of the instanced structures. */
+   float (*objects)[6] = calloc(COUNT, sizeof(*objects));
+   assert(objects);
    for (uint32_t j = 0; j < COUNT; ++j) {
       assert(status[j] == HK_AGX3_LEAF_SUCCESS);
       const uint32_t count = jobs[j].child_count;
-      uint64_t *root = (uint64_t *)(images + j * IMAGE);
-      /* A root that is a leaf differs in the low half of its words only. */
-      const uint32_t leaf_count = count == 8 ? 0x3f : count << 3;
-      if (j % 3)
-         root[7] = (root[7] & ~UINT64_C(0xffff)) |
-                   (j % 3 == 1 ? 0x40c0 | (j % 2) << 8 : 0x18c0) | leaf_count;
-      float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
-      for (uint32_t c = 0; c < count; ++c) {
-         const float *box = (const float *)&boxes[j * 8 + c].aabb;
-         for (unsigned a = 0; a < 3; ++a) {
+      uint64_t *source = (uint64_t *)(encoded + j * SLOT);
+      float *lo = objects[j], *hi = objects[j] + 3;
+      for (unsigned a = 0; a < 3; ++a) {
+         lo[a] = INFINITY;
+         hi[a] = -INFINITY;
+         for (uint32_t c = 0; c < count; ++c) {
+            const float *box = (const float *)&children[j * 8 + c].base.aabb;
             lo[a] = fminf(lo[a], box[a]);
             hi[a] = fmaxf(hi[a], box[a + 3]);
          }
       }
-      memcpy(images + j * IMAGE + 0x50, lo, sizeof(lo));
-      memcpy(images + j * IMAGE + 0x5c, hi, sizeof(hi));
+      memcpy((uint8_t *)source + 0x50, objects[j], sizeof(objects[j]));
+
+      /* A GEN1 reference is the address of the image. An M5 reference is only
+       * 256-byte aligned, and the image starts at the next multiple of 1024. */
+      const uint32_t offset = gen1 ? j % 4 * 256 : 0;
+      const uint64_t image = images_gpu + j * SLOT + offset;
+      uint64_t *root = (uint64_t *)(images + j * SLOT + offset);
+      if (gen1 && hash(j) & 8)
+         copy_gen1_image(root, source, IMAGE, image, 0x12345);
+      else
+         memcpy(root, source, IMAGE);
+      if (!gen1 && j % 3) {
+         /* A root that is a leaf differs in the low half of its words only. */
+         const uint32_t leaf_count = count == 8 ? 0x3f : count << 3;
+         root[7] = (root[7] & ~UINT64_C(0xffff)) |
+                   (j % 3 == 1 ? 0x40c0 | (j % 2) << 8 : 0x18c0) | leaf_count;
+      }
+      /* Roots without a valid child count. */
+      if (j % 64 == 5)
+         root[7] = (root[7] & ~UINT64_C(0xffff)) | 0x18c0;
+      if (j % 64 == 9)
+         root[7] = (root[7] & ~UINT64_C(0xffff)) | 0x1f09;
+      if (j == EMPTY) {
+         memset(root, 0, 192);
+         for (unsigned i = 0; i < 6; ++i)
+            ((uint32_t *)root)[20 + i] = 0x7fc00000;
+      }
 
       /* Every fourth instance is only moved, the others also rotate. */
       const float x = j % 4 ? random_float(j * 9 + 1, 2) : 0;
       const float y = j % 4 ? random_float(j * 9 + 2, 2) : 0;
       const float scale = 0.5f + fabsf(random_float(j * 9 + 3, 1));
       const float cx = cosf(x), sx = sinf(x), cy = cosf(y), sy = sinf(y);
+      float m[3][3] = {
+         {scale * cy, scale * sy * sx, scale * sy * cx},
+         {0, scale * cx, scale * -sx},
+         {scale * -sy, scale * cy * sx, scale * cy * cx},
+      };
+      const enum transform kind = j / 64 % TRANSFORM_COUNT;
+      const unsigned axis = j / 4 % 3, next = (axis + 1) % 3;
+      for (unsigned a = 0; a < 3; ++a) {
+         if (kind == REFLECTED) {
+            m[a][axis] = -m[a][axis];
+         } else if (kind == STRETCHED) {
+            m[a][axis] *= 0.25f;
+            m[a][next] *= 0.0625f;
+         } else if (kind == SHEARED) {
+            m[a][axis] += 0.5f * m[a][next];
+         } else if (kind == COLLAPSED) {
+            for (unsigned c = 0; c <= axis; ++c)
+               m[a][c] = 0;
+         }
+      }
       instances[j] = (VkAccelerationStructureInstanceKHR){
          .transform = {{
-            {scale * cy, scale * sy * sx, scale * sy * cx, random_float(j * 9 + 4, 13)},
-            {0, scale * cx, scale * -sx, random_float(j * 9 + 5, 13)},
-            {scale * -sy, scale * cy * sx, scale * cy * cx, random_float(j * 9 + 6, 8)},
+            {m[0][0], m[0][1], m[0][2], random_float(j * 9 + 4, 13)},
+            {m[1][0], m[1][1], m[1][2], random_float(j * 9 + 5, 13)},
+            {m[2][0], m[2][1], m[2][2], random_float(j * 9 + 6, 8)},
          }},
          .instanceCustomIndex = j, .mask = 0xff,
-         /* A reference is only 256-byte aligned. */
-         .accelerationStructureReference = images_gpu + j * IMAGE - (j % 4) * 256,
+         .accelerationStructureReference = gen1 ? image : image - (j % 4) * 256,
       };
    }
-   /* The first image has nothing before it to refer to. */
-   instances[0].accelerationStructureReference = images_gpu;
-   for (uint32_t i = 0; i < 3; ++i) {
+
+   struct vk_ir_header *const header = &headers[0];
+   for (uint32_t i = 0; i < 3 && !fused; ++i) {
       header->min_bounds[i] = INT32_MAX;
       header->max_bounds[i] = INT32_MIN;
    }
    for (uint32_t t = 0; t < COUNT / LEAF_GROUP; ++t)
       tasks[t] = (struct task){
          .leaf = {
-            .bvh = ir_gpu, .header = header_gpu, .ids = ids_gpu,
+            .bvh = ir_gpu, .header = headers_gpu, .ids = ids_gpu,
             .geom_data = {.data = instances_gpu, .geometry_type = INSTANCES,
                           .stride = sizeof(*instances)},
          },
-         .first = t * LEAF_GROUP, .count = LEAF_GROUP,
+         .first = t * LEAF_GROUP,
+         .count = pass == GEN1_SINGLE_GEOMETRY ? COUNT : LEAF_GROUP,
       };
-   begin(ctx, ctx->batch_leaf);
-   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                      sizeof(tasks_gpu), &tasks_gpu);
-   vkCmdDispatch(ctx->cmd, COUNT / LEAF_GROUP, 1, 1);
+   begin(ctx, ctx->leaves[pass]);
+   if (fused) {
+      for (uint32_t t = 0; t < COUNT / FUSED; ++t) {
+         const struct leaf_morton_args args = {
+            .bvh = ir_gpu + t * FUSED * sizeof(*ir),
+            .header = headers_gpu + t * sizeof(*headers),
+            .ids_dst = sorted_gpu + t * FUSED * sizeof(*sorted),
+            .geom_data = {.data = instances_gpu + t * FUSED * sizeof(*instances),
+                          .geometry_type = INSTANCES, .stride = sizeof(*instances)},
+            .leaf_count = FUSED,
+         };
+         vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                            0, sizeof(args), &args);
+         vkCmdDispatch(ctx->cmd, 1, 1, 1);
+      }
+   } else {
+      /* hk_gen1_leaf_batch_consts; M5 reads the address only. */
+      const struct {
+         uint64_t tasks;
+         uint32_t single_geom, pad;
+      } args = {.tasks = tasks_gpu, .single_geom = pass == GEN1_SINGLE_GEOMETRY};
+      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                         sizeof(args), &args);
+      vkCmdDispatch(ctx->cmd, COUNT / LEAF_GROUP, 1, 1);
+   }
    submit(ctx);
 
-   assert(header->active_leaf_count == COUNT);
-   double fine_area = 0, coarse_area = 0;
+   if (fused) {
+      /* Gather the IDs from their sorted order. */
+      memset(ids, 0xff, COUNT * 4);
+      for (uint32_t i = 0; i < COUNT; ++i) {
+         const uint32_t first = i - i % FUSED;
+         assert(i == first || sorted[i - 1].key <= sorted[i].key);
+         if (sorted[i].id == VK_BVH_INVALID_NODE) {
+            assert(i == first + FUSED - 1 && first == EMPTY - EMPTY % FUSED);
+            continue;
+         }
+         const uint32_t leaf = first + (sorted[i].id & ~3u) / sizeof(*ir);
+         assert(leaf < first + FUSED && ids[leaf] == UINT32_MAX);
+         ids[leaf] = sorted[i].id + first * sizeof(*ir);
+      }
+      for (uint32_t t = 0; t < COUNT / FUSED; ++t)
+         assert(headers[t].active_leaf_count == FUSED - (t == EMPTY / FUSED));
+   } else {
+      assert(header->active_leaf_count == COUNT - 1);
+   }
+
+   double fine_area[TRANSFORM_COUNT] = {0}, coarse_area[TRANSFORM_COUNT] = {0};
    for (uint32_t j = 0; j < COUNT; ++j) {
+      if (j == EMPTY) {
+         assert(ids[j] == VK_BVH_INVALID_NODE);
+         continue;
+      }
       const float *got = (const float *)&ir[j].base.aabb;
-      const float *object = (const float *)(images + j * IMAGE + 0x50);
+      const float *object = objects[j];
+      const enum transform kind = j / 64 % TRANSFORM_COUNT;
+      /* Boxes stay boxes, so that the coarse bounds are exact. */
+      const bool aligned = j % 4 == 0 && kind != SHEARED;
+      const bool readable = j % 64 != 5 && j % 64 != 9;
       double fine[2], coarse[2], size[3], coarse_size[3];
       assert(ids[j] == (j * sizeof(*ir) | vk_ir_node_instance));
+      assert(ir[j].base_ptr == instances[j].accelerationStructureReference);
       for (unsigned a = 0; a < 3; ++a) {
          const float *m = instances[j].transform.matrix[a];
          fine[0] = coarse[0] = INFINITY;
          fine[1] = coarse[1] = -INFINITY;
          for (uint32_t c = 0; c <= jobs[j].child_count; ++c) {
             const bool whole = c == jobs[j].child_count;
-            const float *box = whole ? object : (const float *)&boxes[j * 8 + c].aabb;
+            const float *box =
+               whole ? object : (const float *)&children[j * 8 + c].base.aabb;
             for (unsigned corner = 0; corner < 8; ++corner) {
                double v = m[3];
                for (unsigned k = 0; k < 3; ++k)
@@ -2241,22 +2457,277 @@ check_instance_bounds(struct context *ctx)
          }
          /* The rounding of the coarse box, which also clips the fine one. */
          const double error = 0x1p-22 * (fabs(coarse[0]) + fabs(coarse[1]) + 256);
+         assert(got[a] <= got[a + 3]);
          assert(got[a] <= fine[0] + error && got[a + 3] >= fine[1] - error);
          assert(got[a] >= coarse[0] - error && got[a + 3] <= coarse[1] + error);
-         if (j % 4 == 0)
+         if (aligned || !readable)
             assert(got[a] <= coarse[0] + error && got[a + 3] >= coarse[1] - error);
          size[a] = got[a + 3] - got[a];
          coarse_size[a] = coarse[1] - coarse[0];
       }
-      if (j % 4) {
-         fine_area += size[0] * (size[1] + size[2]) + size[1] * size[2];
-         coarse_area += coarse_size[0] * (coarse_size[1] + coarse_size[2]) +
-                        coarse_size[1] * coarse_size[2];
+      if (!aligned && readable) {
+         fine_area[kind] += size[0] * (size[1] + size[2]) + size[1] * size[2];
+         coarse_area[kind] += coarse_size[0] * (coarse_size[1] + coarse_size[2]) +
+                              coarse_size[1] * coarse_size[2];
       }
    }
-   printf("instance bounds: %.1f%% of the area around the rotated bounds\n",
-          100 * fine_area / coarse_area);
-   assert(fine_area < 0.9 * coarse_area);
+   for (unsigned k = 0; k < TRANSFORM_COUNT; ++k) {
+      printf("instance bounds, %s, %s: %.1f%% of the area around the transformed bounds\n",
+             names[pass], transforms[k], 100 * fine_area[k] / coarse_area[k]);
+      assert(fine_area[k] < 0.9 * coarse_area[k]);
+   }
+   free(objects);
+}
+
+/* 8 bits per axis, interleaved from the top down: x first, then y and z. */
+static uint32_t
+morton_key(uint32_t x, uint32_t y, uint32_t z)
+{
+   uint32_t key = 0;
+   for (int bit = 7; bit >= 0; --bit)
+      key = key << 3 | (x >> bit & 1) << 2 | (y >> bit & 1) << 1 | (z >> bit & 1);
+   return key << 8;
+}
+
+/* The fused leaf and Morton pass on a slab of 255 x 255 x 15 unit boxes, with
+ * and without uniform Morton cells. Every box is centred in a cell of either
+ * kind, so its key does not depend on rounding. */
+static void
+check_fused_morton(struct context *ctx, const uint32_t *spv, size_t spv_bytes)
+{
+   enum { MAX = LEAF_MORTON_WORKGROUP_SIZE, WIDTH = 255, HEIGHT = 15 };
+   const uint32_t sizes[] = {2, 5, 64, 255, MAX};
+   const uint32_t flags[] = {
+      0, VK_BUILD_FLAG_UNIFORM_MORTON,
+      VK_BUILD_FLAG_UNIFORM_MORTON | VK_BUILD_FLAG_ALWAYS_ACTIVE,
+   };
+   static_assert(sizeof(struct leaf_morton_args) <=
+                    sizeof(struct hk_agx3_plan_args), "push constant range");
+   for (unsigned f = 0; f < ARRAY_SIZE(flags); ++f) {
+      const bool uniform = flags[f] & VK_BUILD_FLAG_UNIFORM_MORTON;
+      /* As vk_get_bvh_build_pipeline_spv() specializes it. */
+      const uint32_t values[] = {8, 0x50, flags[f], 0};
+      const VkSpecializationMapEntry entries[] = {
+         {SUBGROUP_SIZE_ID, 0, 4}, {BVH_BOUNDS_OFFSET_ID, 4, 4},
+         {BUILD_FLAGS_ID, 8, 4}, {ROOT_FLAGS_OFFSET_ID, 12, 4},
+      };
+      VkPipeline pipeline = make_special_pipeline(
+         ctx, spv, spv_bytes,
+         &(VkSpecializationInfo){4, entries, sizeof(values), values});
+      for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
+         const uint32_t count = sizes[s];
+         uint64_t aabbs_gpu, ir_gpu, header_gpu, ids_gpu, ranges_gpu;
+         ctx->used = 0;
+         VkAabbPositionsKHR *aabbs = alloc_arena(ctx, MAX * sizeof(*aabbs), 64, &aabbs_gpu);
+         struct vk_ir_aabb_node *ir = alloc_arena(ctx, MAX * sizeof(*ir), 64, &ir_gpu);
+         struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 64, &header_gpu);
+         struct key32_id_pair *sorted =
+            alloc_arena(ctx, (MAX + 1) * sizeof(*sorted), 64, &ids_gpu);
+         uint32_t *ranges = alloc_arena(ctx, MAX * 4, 64, &ranges_gpu);
+         uint32_t cells[MAX][3];
+         memset(sorted, 0xab, (MAX + 1) * sizeof(*sorted));
+         memset(ranges, 0, MAX * 4);
+         for (uint32_t i = 0; i < count; ++i) {
+            /* The first and the last box span the whole slab. */
+            const bool last = i == count - 1;
+            cells[i][0] = last ? WIDTH - 1 : i ? hash(i * 3) % WIDTH : 0;
+            cells[i][1] = last ? WIDTH - 1 : i ? hash(i * 3 + 1) % WIDTH : 0;
+            cells[i][2] = last ? HEIGHT - 1 : i ? hash(i * 3 + 2) % HEIGHT : 0;
+            aabbs[i] = (VkAabbPositionsKHR){
+               cells[i][0], cells[i][1], cells[i][2],
+               cells[i][0] + 1, cells[i][1] + 1, cells[i][2] + 1,
+            };
+         }
+         const struct leaf_morton_args push = {
+            .bvh = ir_gpu, .header = header_gpu, .ids_dst = ids_gpu,
+            .hploc_ranges = ranges_gpu,
+            .geom_data = {.data = aabbs_gpu, .geometry_type = AABBS,
+                          .stride = sizeof(*aabbs)},
+            .leaf_count = count,
+         };
+         begin(ctx, pipeline);
+         vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                            0, sizeof(push), &push);
+         vkCmdDispatch(ctx->cmd, 1, 1, 1);
+         submit(ctx);
+
+         assert(header->active_leaf_count == count);
+         bool seen[MAX] = {false};
+         for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t leaf = (sorted[i].id & ~3u) / sizeof(*ir);
+            assert(leaf < count && !seen[leaf]);
+            seen[leaf] = true;
+            assert(sorted[i].id == (leaf * sizeof(*ir) | vk_ir_node_aabb));
+            assert(!memcmp(&ir[leaf].base.aabb, &aabbs[leaf], sizeof(aabbs[leaf])));
+            /* A squashed cell is a 17th of a box tall, a uniform one a box. */
+            const uint32_t z = cells[leaf][2];
+            assert(sorted[i].key == morton_key(cells[leaf][0], cells[leaf][1],
+                                               uniform ? z : z * 17 + 8));
+            assert(!i || sorted[i - 1].key <= sorted[i].key);
+            assert(ranges[i] == (i + 1 < count ? UINT32_MAX : 0));
+         }
+         assert(sorted[count].id == 0xabababab);
+      }
+      vkDestroyPipeline(ctx->device, pipeline, NULL);
+   }
+}
+
+/* The Morton sort of every key format, with two and with four keys per thread.
+ * Both must sort the same keys, however many workgroups and passes that takes,
+ * and leave unused leaves and nothing else at the end. */
+static void
+check_morton_sort(struct context *ctx)
+{
+   static const struct {
+      const char *name;
+      const uint32_t *spv;
+      size_t spv_bytes;
+      uint32_t flags, key_bytes, max_leaves;
+   } formats[] = {
+      {"32-bit", morton_sort_32_spv, sizeof(morton_sort_32_spv), 0,
+       sizeof(struct key32_id_pair), UINT32_MAX},
+      {"64-bit", morton_sort_64_spv, sizeof(morton_sort_64_spv),
+       VK_BUILD_FLAG_64BIT_KEYS, sizeof(struct key64_id_pair), UINT32_MAX},
+      {"packed", morton_sort_packed64_spv, sizeof(morton_sort_packed64_spv),
+       VK_BUILD_FLAG_PACKED_64BIT_KEYS, sizeof(struct key_packed64_pair),
+       VK_PACKED64_MAX_LEAVES},
+      {"packed, 17 bits per axis", morton_sort_packed64_spv,
+       sizeof(morton_sort_packed64_spv), VK_PACKED_64BIT_BUILD_FLAGS,
+       sizeof(struct key_packed64_pair), VK_PACKED64_MORTON17_MAX_LEAVES},
+   };
+   /* Around the ends of a thread's, a subgroup's and a workgroup's keys, and
+    * an odd and an even number of passes for each. */
+   static const uint32_t sizes[] = {
+      1, 3, 4, 5, 31, 33, 257, 1023, 1024, 1025, 2047, 2048, 2049, 4096, 4097,
+      6001, 8192, 16385, VK_PACKED64_MAX_LEAVES, 70000,
+   };
+   enum { WORKGROUP = 512, MAX = 70000 };
+   /* Threadgroup memory of an Apple GPU. */
+   static_assert(WORKGROUP * 4 * sizeof(struct key64_id_pair) <= 32 * 1024,
+                 "four of the largest keys per thread");
+
+   for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+      const uint32_t key_words = formats[f].key_bytes / 4;
+      VkPipeline pipelines[2];
+      for (unsigned p = 0; p < 2; ++p) {
+         const uint32_t values[] = {
+            32, 0x50, formats[f].flags | VK_BUILD_FLAG_UNIFORM_MORTON, 0,
+            WORKGROUP, p ? 4 : 2, VK_TRUE,
+         };
+         VkSpecializationMapEntry entries[ARRAY_SIZE(values)];
+         for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
+            entries[i] = (VkSpecializationMapEntry){i, i * 4, 4};
+         static_assert(SUBGROUP_SIZE_ID == 0 && BVH_BOUNDS_OFFSET_ID == 1 &&
+                       BUILD_FLAGS_ID == 2 && ROOT_FLAGS_OFFSET_ID == 3 &&
+                       MORTON_SORT_WORKGROUP_SIZE_ID == 4 &&
+                       MORTON_SORT_KVS_PER_THREAD_ID == 5 &&
+                       MORTON_PHASE_DISPATCH_ID == 6, "constant IDs");
+         pipelines[p] = make_special_pipeline(
+            ctx, formats[f].spv, formats[f].spv_bytes,
+            &(VkSpecializationInfo){ARRAY_SIZE(values), entries, sizeof(values), values});
+      }
+
+      for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
+         const uint32_t count = sizes[s];
+         if (count > formats[f].max_leaves)
+            continue;
+         ctx->used = 0;
+         uint64_t ir_gpu, header_gpu, buffers_gpu[2][2];
+         struct vk_ir_aabb_node *ir = alloc_arena(ctx, MAX * sizeof(*ir), 64, &ir_gpu);
+         struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 64, &header_gpu);
+         uint32_t *buffers[2][2];
+         for (unsigned p = 0; p < 2; ++p)
+            for (unsigned b = 0; b < 2; ++b)
+               buffers[p][b] = alloc_arena(ctx, (count + 1) * 4 * key_words, 64,
+                                           &buffers_gpu[p][b]);
+         memset(header, 0, sizeof(*header));
+         const float side = 1024;
+         for (unsigned a = 0; a < 3; ++a)
+            memcpy(&header->max_bounds[a], &side, 4);
+         uint32_t active = 0;
+         for (uint32_t i = 0; i < count; ++i) {
+            /* Many leaves share a place, and some are inactive. */
+            const uint32_t place = hash(i) % 5 ? i : i % 16;
+            float *box = (float *)&ir[i].base.aabb;
+            for (unsigned a = 0; a < 3; ++a)
+               box[a] = box[a + 3] = (float)(hash(place * 3 + a) % 1024);
+            const bool inactive = hash(i + 7) % 9 == 0;
+            active += !inactive;
+            for (unsigned p = 0; p < 2; ++p)
+               buffers[p][0][i] =
+                  inactive ? VK_BVH_INVALID_NODE : i * sizeof(*ir) | vk_ir_node_aabb;
+         }
+
+         const uint32_t *sorted[2];
+         for (unsigned p = 0; p < 2; ++p) {
+            /* As vk_acceleration_structure_build_state_init() counts them. */
+            const uint32_t groups = DIV_ROUND_UP(count, WORKGROUP * (p ? 4 : 2));
+            const uint32_t passes = util_logbase2_ceil(groups) + 1;
+            for (unsigned b = 0; b < 2; ++b)
+               memset(buffers[p][b] + count * key_words, 0xab, 4 * key_words);
+            begin(ctx, pipelines[p]);
+            for (uint32_t pass = 0; pass < passes; ++pass) {
+               const struct morton_sort_args push = {
+                  .bvh = ir_gpu, .header = header_gpu,
+                  .ids_even = buffers_gpu[p][0], .ids_odd = buffers_gpu[p][1],
+                  .leaf_count = count, .pass = pass,
+               };
+               const VkMemoryBarrier barrier = {
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                  .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                  .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+               };
+               vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                  0, sizeof(push), &push);
+               vkCmdDispatch(ctx->cmd, groups, 1, 1);
+               vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                    1, &barrier, 0, NULL, 0, NULL);
+            }
+            submit(ctx);
+            sorted[p] = buffers[p][passes & 1];
+            for (unsigned b = 0; b < 2; ++b)
+               for (uint32_t w = 0; w < key_words; ++w)
+                  assert(buffers[p][b][count * key_words + w] == 0xabababab);
+         }
+
+         /* The key of each leaf, from the sort with two keys per thread. */
+         const bool packed = formats[f].flags & VK_BUILD_FLAG_PACKED_64BIT_KEYS;
+         const uint32_t leaf_mask = formats[f].flags & VK_BUILD_FLAG_PACKED_64BIT_MORTON17
+                                       ? VK_PACKED64_MORTON17_LEAF_MASK
+                                       : VK_PACKED64_INVALID_LEAF;
+         uint64_t *keys = calloc(count, sizeof(*keys));
+         uint8_t *seen = calloc(count, 1);
+         assert(keys && seen);
+         for (unsigned p = 0; p < 2; ++p) {
+            uint64_t last = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+               const uint32_t *kv = sorted[p] + i * key_words;
+               /* {id, key}, {id, low, high} or {low, high} */
+               const uint64_t key = key_words == 3 ? kv[1] | (uint64_t)kv[2] << 32
+                                    : packed ? kv[0] | (uint64_t)kv[1] << 32 : kv[1];
+               assert(key >= last);
+               last = key;
+               if (i >= active) {
+                  assert(packed ? key == UINT64_MAX : kv[0] == VK_BVH_INVALID_NODE);
+                  continue;
+               }
+               const uint32_t leaf = packed ? kv[0] & leaf_mask : (kv[0] & ~3u) / sizeof(*ir);
+               assert(leaf < count && hash(leaf + 7) % 9 && seen[leaf] == p);
+               assert(packed || kv[0] == (leaf * sizeof(*ir) | vk_ir_node_aabb));
+               ++seen[leaf];
+               if (!p)
+                  keys[leaf] = key;
+               assert(keys[leaf] == key);
+            }
+         }
+         free(keys);
+         free(seen);
+      }
+      for (unsigned p = 0; p < 2; ++p)
+         vkDestroyPipeline(ctx->device, pipelines[p], NULL);
+      printf("Morton sort, %s keys: two and four keys per thread agree\n", formats[f].name);
+   }
 }
 
 int
@@ -2335,11 +2806,19 @@ main(void)
       check_end_to_end_native(&ctx, "BLAS 1k pairs", TRIANGLES, PLAN_PAIRS,
                               0, 1024);
       check_end_to_end_native(&ctx, "BLAS 512 AABBs", AABBS, PLAN, 0, 512);
-      check_instance_bounds(&ctx);
+      for (enum leaf_pass pass = 0; pass < LEAF_PASS_COUNT; ++pass)
+         check_instance_bounds(&ctx, pass);
+      check_fused_morton(&ctx, leaf_morton_spv, sizeof(leaf_morton_spv));
+      check_fused_morton(&ctx, gen1_leaf_morton_spv, sizeof(gen1_leaf_morton_spv));
    } else {
       printf("Skipping node encoding: no subgroup of eight lanes with "
              "clustered and shuffle operations\n");
    }
+   if (ctx.can_sort)
+      check_morton_sort(&ctx);
+   else
+      printf("Skipping Morton sorting: no workgroups of 512 threads that "
+             "alias 24 KiB of shared memory\n");
 
    printf("hk_agx3c_build: all plans and images match the model\n");
    fini(&ctx);

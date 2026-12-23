@@ -4,6 +4,7 @@
 hk_bvh_include_dir = dir_source_root + '/src/aurora/vulkan/bvh'
 
 hk_bvh_includes = files(
+  'agx3_instance_bounds.h',
   'agx3_node.h',
   'agx3c_legacy_scale.h',
   'hk_build_interface.h',
@@ -38,6 +39,7 @@ foreach s : [['encode.comp', 'hk_encode'], ['write.comp', 'hk_bvh_write'],
              ['agx3_leaf.comp', 'hk_agx3_refit_encode_triangles_direct_batched_f16', ['-DHK_AGX3_REFIT_DIRECT=1', '-DHK_AGX3_REFIT_BATCHED=1', '-DHK_AGX3_REFIT_DIRECT_FAST_F16=1']],
              ['agx3_batch_build_leaf.comp', 'hk_agx3_batch_build_leaf'],
              ['agx3_batch_build_leaf.comp', 'hk_agx3_gen1_batch_build_leaf', '-DHK_GEN1_BATCH_LEAVES=1'],
+             ['agx3_leaf_morton.comp', 'hk_agx3_gen1_leaf_morton'],
              ['agx3_refit.comp', 'hk_agx3_refit'],
              ['agx3_refit.comp', 'hk_agx3_refit_save_batched', '-DHK_AGX3_REFIT_SAVE_BATCHED=1'],
              ['agx3_refit.comp', 'hk_agx3_refit_prepare_batched', '-DHK_AGX3_REFIT_PREPARE_BATCHED=1'],

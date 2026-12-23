@@ -40,6 +40,9 @@ static const uint32_t leaf_spv[] = {
 static const uint32_t leaf_morton_spv[] = {
 #include "vulkan/runtime/bvh/leaf_morton_32.spv.h"
 };
+static const uint32_t gen1_leaf_morton_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_morton.spv.h"
+};
 static const uint32_t gen1_leaf_spv[] = {
 #include "bvh/hk_agx3_gen1_batch_build_leaf.spv.h"
 };
@@ -57,10 +60,18 @@ static const uint32_t sort_packed64_spv[] = {
 };
 
 enum pipe {
-   LEAF, LEAF_MORTON, GEN1_LEAF, M5_LEAF, SORT_32, SORT_64, SORT_PACKED64,
+   LEAF, LEAF_MORTON, GEN1_LEAF_MORTON, GEN1_LEAF, M5_LEAF,
+   SORT_32, SORT_64, SORT_PACKED64,
    PIPE_COUNT,
 };
 #define LEAF_PIPE_COUNT (M5_LEAF + 1)
+
+/* Whether a shader generates leaves and sorts them in one workgroup. */
+static bool
+is_fused(enum pipe pipe)
+{
+   return pipe == LEAF_MORTON || pipe == GEN1_LEAF_MORTON;
+}
 
 static const struct {
    const char *name;
@@ -69,6 +80,8 @@ static const struct {
 } shaders[PIPE_COUNT] = {
    [LEAF] = {"leaf", leaf_spv, sizeof(leaf_spv)},
    [LEAF_MORTON] = {"fused leaf and sort", leaf_morton_spv, sizeof(leaf_morton_spv)},
+   [GEN1_LEAF_MORTON] = {"Gen1 fused leaf and sort", gen1_leaf_morton_spv,
+                         sizeof(gen1_leaf_morton_spv)},
    [GEN1_LEAF] = {"Gen1 batched leaf", gen1_leaf_spv, sizeof(gen1_leaf_spv)},
    [M5_LEAF] = {"M5 batched leaf", m5_leaf_spv, sizeof(m5_leaf_spv)},
    [SORT_32] = {"32-bit sort", sort_32_spv, sizeof(sort_32_spv)},
@@ -365,7 +378,7 @@ build_leaves(struct context *ctx, enum pipe pipe, uint32_t build_flags,
    };
    if (pipe == LEAF) {
       run(ctx, pipe, build_flags, &leaf, sizeof(leaf), groups);
-   } else if (pipe == LEAF_MORTON) {
+   } else if (is_fused(pipe)) {
       const struct leaf_morton_args args = {
          .bvh = ir, .header = header, .ids_dst = ids, .geom_data = *geom,
          .leaf_count = LEAVES,
@@ -486,7 +499,7 @@ test_instances(struct context *ctx, enum pipe pipe, bool always_active)
 
    bool found[LEAVES] = {false};
    for (uint32_t i = 0; i < LEAVES; ++i) {
-      const uint32_t id = pipe == LEAF_MORTON ? ids[i].id : ((uint32_t *)ids)[i];
+      const uint32_t id = is_fused(pipe) ? ids[i].id : ((uint32_t *)ids)[i];
       if (id == VK_BVH_INVALID_NODE)
          continue;
       const uint32_t leaf = (id & ~3u) / sizeof(*ir);
@@ -509,11 +522,12 @@ test_instances(struct context *ctx, enum pipe pipe, bool always_active)
          header->active_leaf_count, active);
 }
 
-/* The M5 leaf bounds a turned instance by the children of the root node, whose
- * boxes end at grid lines. The line above FLT_MAX is infinite. */
+/* The Gen1 and M5 leaves bound a turned instance by the children of the root
+ * node, whose boxes end at grid lines. The line above FLT_MAX is infinite. */
 static void
-test_turned_children(struct context *ctx)
+test_turned_children(struct context *ctx, enum pipe pipe)
 {
+   const char *name = shaders[pipe].name;
    ctx->used = 0;
    uint64_t blas_gpu, instances_gpu, ir_gpu, header_gpu, ids_gpu;
    uint8_t *blas = alloc_arena(ctx, BLAS_BYTES, BLAS_BYTES, &blas_gpu);
@@ -521,7 +535,8 @@ test_turned_children(struct context *ctx)
       alloc_arena(ctx, LEAVES * sizeof(*instances), 16, &instances_gpu);
    struct vk_ir_instance_node *ir = alloc_arena(ctx, LEAVES * sizeof(*ir), 8, &ir_gpu);
    struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 8, &header_gpu);
-   uint32_t *ids = alloc_arena(ctx, LEAVES * sizeof(*ids), 8, &ids_gpu);
+   /* A fused shader writes the key of a leaf after its ID. */
+   uint32_t *ids = alloc_arena(ctx, LEAVES * sizeof(struct key32_id_pair), 8, &ids_gpu);
 
    /* Steps of 2^121 from 2^127 along x, and of 2^-10 from 0 along y and z. */
    uint32_t(*word)[2] = (void *)blas;
@@ -547,16 +562,16 @@ test_turned_children(struct context *ctx)
       .data = instances_gpu, .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
       .stride = sizeof(*instances),
    };
-   build_leaves(ctx, M5_LEAF, 0, &geom, ir_gpu, header_gpu, ids_gpu);
+   build_leaves(ctx, pipe, 0, &geom, ir_gpu, header_gpu, ids_gpu);
 
    check(ids[0] == vk_ir_node_instance && header->active_leaf_count == 1,
-         "turned children: the instance is not active");
+         "%s: turned children: the instance is not active", name);
    const float *got = (const float *)&ir[0].base.aabb;
    for (unsigned a = 0; a < 3; ++a) {
       const double lo = a == 2 ? 0 : 0.7071 * FAR, hi = a == 2 ? bounds[5] : 0.7071 * FLT_MAX;
       check(isfinite(got[a]) && isfinite(got[a + 3]) && got[a] <= lo * 1.001 &&
-            got[a + 3] >= hi, "turned children: axis %u is %a..%a, not %a..%a", a, got[a],
-            got[a + 3], lo, hi);
+            got[a + 3] >= hi, "%s: turned children: axis %u is %a..%a, not %a..%a", name, a,
+            got[a], got[a + 3], lo, hi);
    }
 }
 
@@ -584,7 +599,7 @@ test_sort(struct context *ctx, enum pipe pipe, const char *name, float first, fl
    memcpy(&header->min_bounds, &boxes[LEAVES - 1].minX, 12);
    memcpy(&header->max_bounds, &boxes[0].maxX, 12);
 
-   if (pipe == LEAF_MORTON) {
+   if (is_fused(pipe)) {
       const struct vk_bvh_geometry_data geom = {
          .data = boxes_gpu, .geometry_type = VK_GEOMETRY_TYPE_AABBS_KHR,
          .stride = sizeof(*boxes),
@@ -620,7 +635,7 @@ main(void)
 
    for (enum pipe pipe = 0; pipe < PIPE_COUNT; ++pipe) {
       /* It keeps a slot for each of up to 32 subgroups in a group of 256. */
-      if (pipe == LEAF_MORTON && ctx.lanes < 8) {
+      if (is_fused(pipe) && ctx.lanes < 8) {
          printf("Skipping %s: not eight lanes\n", shaders[pipe].name);
          continue;
       }
@@ -628,12 +643,13 @@ main(void)
          test_instances(&ctx, pipe, false);
          test_instances(&ctx, pipe, true);
       }
-      if (pipe == LEAF_MORTON || pipe >= LEAF_PIPE_COUNT) {
+      if (pipe == GEN1_LEAF_MORTON || pipe == GEN1_LEAF || pipe == M5_LEAF)
+         test_turned_children(&ctx, pipe);
+      if (is_fused(pipe) || pipe >= LEAF_PIPE_COUNT) {
          test_sort(&ctx, pipe, "near", 0, 1);
          test_sort(&ctx, pipe, "far", FAR, 0x1p120f);
       }
    }
-   test_turned_children(&ctx);
 
    fini(&ctx);
    if (failures)
