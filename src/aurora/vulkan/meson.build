@@ -3519,7 +3519,8 @@ if with_tests
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap'])
   foreach chip : ['g13g', 'g16g', 'g17p', 'full_g15g', 'full_g16g',
-                  'full_g17p', 'full_g17g', 'full_g18g']
+                  'full_g17p', 'full_g17g', 'full_g18g',
+                  'shared_g13g', 'shared_g17p', 'shared_g17g']
     test('hk_conservative_xfb_' + chip, hk_conservative_xfb_test,
       args : [chip], timeout : 120, suite : ['asahi'])
   endforeach

@@ -25175,6 +25175,16 @@ hk_fs_reads_primitive_id(const struct hk_graphics_state *gfx)
    return false;
 }
 
+/* The slots that the fragment shader reads per vertex only. Nothing
+ * interpolates them, so the last geometry shader that the driver adds need not
+ * write them. An input in other components of the same location still has to be
+ * written. */
+static uint64_t
+hk_fs_per_vertex_only(const struct hk_shader *fs)
+{
+   return fs->info.fs.per_vertex_inputs & ~fs->info.fs.per_vertex_shared;
+}
+
 /* The words beside gl_PrimitiveID that the last geometry shader that the driver
  * adds passes on to be interpolated: `outputs`, and what stands in for the
  * per-vertex inputs. */
@@ -25225,15 +25235,16 @@ hk_added_gs_set_primitive_id(const struct hk_graphics_state *gfx,
  * that the compute raster variant of `gs` writes. */
 static struct hk_api_shader *
 hk_conservative_gs_after(struct hk_cmd_buffer *cmd, struct hk_api_shader *gs,
-                         uint64_t per_vertex)
+                         const struct hk_shader *fs)
 {
+   const uint64_t per_vertex = fs->info.fs.per_vertex_inputs;
    struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
    assert(rast_sw->compiled);
    size_t key_size = poly_passthrough_gs_key_size(0);
    struct poly_passthrough_gs_key *key = alloca(key_size);
    *key = (struct poly_passthrough_gs_key){
       .prim = MESA_PRIM_TRIANGLES,
-      .outputs = rast_sw->b.info.outputs & ~per_vertex,
+      .outputs = rast_sw->b.info.outputs & ~hk_fs_per_vertex_only(fs),
       .clip_distance_array_size = rast_sw->info.clip_distance_array_size,
       .cull_distance_array_size = rast_sw->info.cull_distance_array_size,
       .vertex_indices = per_vertex != 0,
@@ -25292,9 +25303,7 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       struct hk_api_shader *cons = NULL;
       if (hk_conservative_rast_user_gs_active(cmd)) {
          cons = hk_conservative_gs_after(
-            cmd, gs,
-            hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
-               ->info.fs.per_vertex_inputs);
+            cmd, gs, hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT]));
          if (!cons)
             return;
       }
@@ -25311,9 +25320,9 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    const bool conservative = hk_conservative_rast_active(cmd);
    /* A fragment shader reading PerVertexKHR inputs reads them from the
     * vertex output buffer, where the passthrough's vertices point it. */
-   const uint64_t per_vertex =
-      hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
-         ->info.fs.per_vertex_inputs;
+   const struct hk_shader *fs =
+      hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+   const uint64_t per_vertex = fs->info.fs.per_vertex_inputs;
    struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
                                 gfx->shaders[MESA_SHADER_VERTEX];
    if ((line_stipple || conservative || per_vertex) && last &&
@@ -25387,11 +25396,11 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
              : 0),
    };
 
-   /* Nothing interpolates what the fragment shader reads per vertex: leave
-    * the words to the vertex indices, unless transform feedback captures
-    * them. */
+   /* Leave the words of what is read per vertex only to the vertex indices,
+    * unless transform feedback captures them. */
+   const uint64_t per_vertex_only = hk_fs_per_vertex_only(fs);
    if (!xfb_outputs)
-      key->outputs &= ~per_vertex;
+      key->outputs &= ~per_vertex_only;
 
    for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
       unsigned num_comps = 0;
@@ -25412,9 +25421,9 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       key->output_types[i] = nir_type_uint32;
    }
 
-   /* The chained stage does not pass on what is read per vertex. Line stipple
-    * has a vec2 of its own (AGX_LINE_STIPPLE_SLOT). */
-   const uint64_t chained_outputs = key->outputs & ~per_vertex;
+   /* The chained stage does not pass on what is read per vertex only. Line
+    * stipple has a vec2 of its own (AGX_LINE_STIPPLE_SLOT). */
+   const uint64_t chained_outputs = key->outputs & ~per_vertex_only;
    const unsigned words = hk_added_gs_words(
       key, capture_first ? chained_outputs : key->outputs, per_vertex);
    hk_added_gs_set_primitive_id(
@@ -25445,7 +25454,7 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    }
    struct hk_api_shader *cons = NULL;
    if (capture_first) {
-      cons = hk_conservative_gs_after(cmd, gs, per_vertex);
+      cons = hk_conservative_gs_after(cmd, gs, fs);
       if (!cons)
          return;
    }
@@ -25501,7 +25510,8 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
    struct poly_passthrough_gs_key *key = alloca(key_size);
    *key = (struct poly_passthrough_gs_key){
       .prim = mesh_sw->info.mesh.prim,
-      .outputs = mesh_sw->b.info.outputs & ~per_vertex,
+      .outputs = mesh_sw->b.info.outputs &
+                 ~hk_fs_per_vertex_only(hk_any_variant(cons_fs)),
       .clip_distance_array_size = mesh_sw->info.clip_distance_array_size,
       .cull_distance_array_size = mesh_sw->info.cull_distance_array_size,
       .vertex_indices = per_vertex != 0,
