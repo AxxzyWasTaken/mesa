@@ -254,6 +254,9 @@ struct hk_shader_info {
          bool reads_layer;
          /* Slots of the PerVertexKHR inputs the fragment shader reads. */
          uint64_t per_vertex_inputs;
+         /* Those of them where it also reads an input that is not PerVertexKHR,
+          * in other components. The same for every sample count. */
+         uint64_t per_vertex_shared;
          /* Fragment shader declares or reads any subpass input attachment. */
          bool has_input_attachments;
          /* AGX3: this main folded the coefficient select of a first-provoking

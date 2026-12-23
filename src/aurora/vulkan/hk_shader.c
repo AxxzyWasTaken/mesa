@@ -18111,6 +18111,32 @@ hk_lower_fs_per_vertex_inputs(nir_shader *nir)
    nir->info.inputs_read |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
 }
 
+/* The slots of the inputs that a fragment shader reads as varyings. */
+static uint64_t
+hk_fs_varying_slots(nir_shader *nir)
+{
+   uint64_t slots = 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_input &&
+                intr->intrinsic != nir_intrinsic_load_interpolated_input)
+               continue;
+
+            nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            slots |= BITFIELD64_RANGE(sem.location, sem.num_slots);
+         }
+      }
+   }
+
+   return slots;
+}
+
 static VkResult
 hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                nir_shader *nir, VkShaderCreateFlagsEXT shader_flags,
@@ -18138,6 +18164,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       /* A mesh shader's fragment twin read them already. */
       shader->info.fs.per_vertex_inputs = agx_nir_per_vertex_inputs(nir);
       if (shader->info.fs.per_vertex_inputs) {
+         /* Look before dead code is removed. A draw goes by the program for one
+          * sample, where gl_SampleID is 0, but can bind one that reads more. */
+         shader->info.fs.per_vertex_shared =
+            shader->info.fs.per_vertex_inputs & hk_fs_varying_slots(nir);
          /* And the weight varyings (hk_lower_fs_barycentric_weights()). */
          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
          shader->info.fs.per_vertex_inputs |=
