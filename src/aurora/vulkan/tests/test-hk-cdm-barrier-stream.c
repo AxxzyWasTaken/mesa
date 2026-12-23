@@ -3684,13 +3684,11 @@ test_g17p_scoped_alias_fd(void)
    const struct agx3_cdm_barrier_info mem_info = {
       .chip = AGX_CHIP_G17P,
       .flags = 0x5,
-      .wide_visibility = agx_chip_cdm_wide_visibility(AGX_CHIP_G17P),
       .flush_memory = true,
    };
    const struct agx3_cdm_barrier_info va_info = {
       .chip = AGX_CHIP_G17P,
       .flags = 0x5,
-      .wide_visibility = agx_chip_cdm_wide_visibility(AGX_CHIP_G17P),
       .flush_memory = false,
    };
    uint8_t mem_packed[AGX3_CDM_BARRIER_SIZE];

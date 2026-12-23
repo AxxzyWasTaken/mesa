@@ -166,7 +166,6 @@ enum agx_chip_record {
    AGX_RECORD_CDM_STREAM_LINK = 1 << 12,
    AGX_RECORD_CDM_LINK_PADDING = 1 << 13,
    AGX_RECORD_CDM_BARRIER = 1 << 14,
-   /* G16G has it too, unlike agx_chip_cdm_wide_visibility(). */
    AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY = 1 << 15,
    AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY = 1 << 16,
    AGX_RECORD_CDM_SUBSTREAM_BARRIER = 1 << 17,
@@ -1102,35 +1101,6 @@ agx_chip_indirect_geometry_flush(enum agx_chip chip)
 }
 
 /*
- * Whether a CDM cache flush must use the wide-visibility barrier (0x600215fe
- * = 0x60000160 | flags=5 [0x1400] | AGX3_CDM_BARRIER_WIDE_VISIBILITY
- * [0x0002009e]) instead of the ordinary flags-5 word (0x60001560) that
- * suffices on HAL200 when no VA alias is live.
- *
- * Compared to the weak ordering record (0x60000160), 0x600215fe flushes the
- * texture/PBE/USC caches (flags=5), writes VA-tagged GPU caches back to memory
- * (bits 4:2 = 0x1c, needed for VA-aliased buffers/heaps and host visibility),
- * and sets G15's wide-visibility bits (17, 7, 1, needed for CDM front-end
- * indirect geometry fetch and cross-unit visibility).  Apple's G15 encoder
- * emits 0x600215fe as its single general-purpose in-stream barrier; the
- * kernel's end-of-command flush does not cover dependencies inside a stream.
- *
- * Whether every strong CDM barrier unconditionally forces the wide-visibility
- * encoding (0x600215fe) even for non-memory-scope barriers.
- *
- * Native G15 (M3 family) and HAL200 G16G (M4) both use the standard strong
- * flush (0x60001560) for non-alias barriers and reserve 0x600215fe for
- * memory-scoped/VA-alias flushes via agx_chip_cdm_memory_scope_wide_vis()
- * and G15 intra-stream indirect geometry flushes.
- */
-static inline bool
-agx_chip_cdm_wide_visibility(enum agx_chip chip)
-{
-   (void)chip;
-   return false;
-}
-
-/*
  * Whether the Gallium driver takes its M5 paths on this chip: draw admission,
  * native descriptors, the VDM/PPP streams and the M5 kernel contract. Both
  * drivers ask it for the G17G-form compute dispatch, and the Vulkan driver
@@ -1313,8 +1283,24 @@ agx_chip_has_va_tagged_caches(enum agx_chip chip)
    return agx_chip_info(chip)->quirks & AGX_QUIRK_VA_TAGGED_CACHES;
 }
 
-/* Whether a native G15 or HAL200 chip implements memory-scoped CDM flushes
- * via the wide-visibility barrier record (0x600215fe). */
+/*
+ * Whether a native G15 or HAL200 chip implements memory-scoped CDM flushes
+ * via the wide-visibility barrier record: 0x600215fe = 0x60000160 | flags=5
+ * [0x1400] | AGX3_CDM_BARRIER_WIDE_VISIBILITY [0x0002009e].
+ *
+ * Compared to the weak ordering record (0x60000160), 0x600215fe flushes the
+ * texture/PBE/USC caches (flags=5), writes VA-tagged GPU caches back to memory
+ * (bits 4:2 = 0x1c, needed for VA-aliased buffers/heaps and host visibility),
+ * and sets G15's wide-visibility bits (17, 7, 1, needed for CDM front-end
+ * indirect geometry fetch and cross-unit visibility).  Apple's G15 encoder
+ * emits 0x600215fe as its single general-purpose in-stream barrier; the
+ * kernel's end-of-command flush does not cover dependencies inside a stream.
+ *
+ * Native G15 (M3 family) and HAL200 G16G (M4) both use the standard strong
+ * flush (0x60001560) for non-alias barriers and reserve 0x600215fe for
+ * memory-scoped/VA-alias flushes and G15 intra-stream indirect geometry
+ * flushes (agx_chip_indirect_geometry_flush()).
+ */
 static inline bool
 agx_chip_cdm_memory_scope_wide_vis(enum agx_chip chip)
 {
