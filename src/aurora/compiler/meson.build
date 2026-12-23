@@ -1369,19 +1369,6 @@ if with_tests
   )
 
   test(
-    'agx3_ray_query_prerequisites',
-    executable(
-      'agx3_ray_query_prerequisites_test',
-      files('test/test-agx3-ray-query-prerequisites.c'),
-      c_args : [c_msvc_compat_args, no_override_init_args],
-      gnu_symbol_visibility : 'hidden',
-      dependencies : [idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-    ),
-    suite : ['asahi'],
-  )
-
-  test(
     'agx3_g17p_task_kernel_shared',
     executable(
       'agx3_g17p_task_kernel_shared_test',

@@ -1994,15 +1994,6 @@ agx_chip_has_memory_budget(enum agx_chip chip)
    return agx_chip_is_admitted(chip);
 }
 
-/* Hardware ray-query opcodes (intersect_ray, continue_ray, inc_stk) share one
- * instruction encoding per AGX3B / AGX3C ISA family; AGX3D (G18G) and AGX2
- * parts do not use these packers. */
-static inline bool
-agx_chip_has_agx3_ray_opcodes(enum agx_chip chip)
-{
-   return agx_isa_is_agx3(agx_chip_isa_encoding(chip));
-}
-
 /* Whether Borealis exposes VK_KHR_unified_image_layouts (unifiedImageLayouts).
  * Borealis does not act on VkImageLayout transitions and treats
  * VK_IMAGE_LAYOUT_GENERAL as equivalent to every other layout. Enabled on
