@@ -16269,11 +16269,62 @@ hk_fs_depth_clamp_range(const struct vk_dynamic_graphics_state *dyn,
    }
 }
 
+static inline uint64_t
+hk_draw_sample_locations_ctrl(const struct vk_dynamic_graphics_state *dyn);
+
+/* What the scissors for the coming draw have to be clipped to the viewports for.
+ *
+ * It only makes a difference for viewports with an edge between two pixels. It
+ * is zero for all others, so that draws do not emit the scissors again just
+ * because the primitive or the sample locations change.
+ */
+static struct agx_pixel_inset
+hk_viewport_pixel_inset(const struct hk_cmd_buffer *cmd)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   bool fractional = false;
+
+   for (unsigned i = 0; i < dyn->vp.viewport_count; ++i) {
+      const VkViewport *vp = &dyn->vp.viewports[i];
+
+      fractional |= agx_viewport_edge_is_fractional(vp->x) ||
+                    agx_viewport_edge_is_fractional(vp->x + vp->width) ||
+                    agx_viewport_edge_is_fractional(vp->y) ||
+                    agx_viewport_edge_is_fractional(vp->y + vp->height);
+   }
+
+   const unsigned nr_samples = dyn->ms.sample_locations_enable
+                                  ? dyn->ms.sample_locations->per_pixel
+                                  : dyn->ms.rasterization_samples;
+
+   if (!fractional || !nr_samples ||
+       cmd->state.gfx.object_type != AGX_OBJECT_TYPE_TRIANGLE ||
+       dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ||
+       hk_conservative_rast_active(cmd))
+      return (struct agx_pixel_inset){0};
+
+   return agx_pixel_inset_samples(hk_draw_sample_locations_ctrl(dyn),
+                                  nr_samples);
+}
+
+/* Returns whether that makes the scissors in the stream out of date. */
+static bool
+hk_update_viewport_inset(struct hk_cmd_buffer *cmd)
+{
+   const struct agx_pixel_inset inset = hk_viewport_pixel_inset(cmd);
+   const bool changed =
+      !agx_pixel_inset_equal(inset, cmd->state.gfx.viewport_inset);
+
+   cmd->state.gfx.viewport_inset = inset;
+   return changed;
+}
+
 static void
 hk_compute_vp_scissor_rects(const struct vk_dynamic_graphics_state *dyn,
-                            uint32_t fb_width, uint32_t fb_height,
-                            unsigned count, unsigned minx[], unsigned miny[],
-                            unsigned maxx[], unsigned maxy[])
+                            struct agx_pixel_inset inset, uint32_t fb_width,
+                            uint32_t fb_height, unsigned count, unsigned minx[],
+                            unsigned miny[], unsigned maxx[], unsigned maxy[])
 {
    const unsigned api_viewports = MIN2(dyn->vp.viewport_count, count);
    const unsigned api_scissors = MIN2(dyn->vp.scissor_count, count);
@@ -16282,8 +16333,10 @@ hk_compute_vp_scissor_rects(const struct vk_dynamic_graphics_state *dyn,
    for (uint32_t i = 0; i < api_viewports; i++) {
       const VkViewport *vp = &dyn->vp.viewports[i];
 
-      hk_viewport_pixel_range(vp->x, vp->width, fb_width, &minx[i], &maxx[i]);
-      hk_viewport_pixel_range(vp->y, vp->height, fb_height, &miny[i], &maxy[i]);
+      agx_viewport_pixel_range(vp->x, vp->x + vp->width, inset.left,
+                               inset.right, fb_width, &minx[i], &maxx[i]);
+      agx_viewport_pixel_range(vp->y, vp->y + vp->height, inset.top,
+                               inset.bottom, fb_height, &miny[i], &maxy[i]);
    }
 
    /* Additionally clamp to the framebuffer so we don't rasterize
@@ -16342,7 +16395,9 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    unsigned minx[HK_MAX_VIEWPORTS] = {0}, miny[HK_MAX_VIEWPORTS] = {0};
    unsigned maxx[HK_MAX_VIEWPORTS] = {0}, maxy[HK_MAX_VIEWPORTS] = {0};
 
-   hk_compute_vp_scissor_rects(dyn, cmd->state.gfx.render.cr.width,
+   hk_update_viewport_inset(cmd);
+   hk_compute_vp_scissor_rects(dyn, cmd->state.gfx.viewport_inset,
+                               cmd->state.gfx.render.cr.width,
                                cmd->state.gfx.render.cr.height, count, minx,
                                miny, maxx, maxy);
 
@@ -16899,6 +16954,8 @@ hk_g17p_bind_tail_viewport_matches(
           prepared->rasterizer_discard == hk_rast_discard(cmd) &&
           (prepared->object_type == AGX_OBJECT_TYPE_TRIANGLE) ==
              (gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE) &&
+          agx_pixel_inset_equal(prepared->viewport_inset,
+                                gfx->viewport_inset) &&
           (prepared->dynamic_generation == dyn->generation ||
            hk_g17p_bind_tail_viewport_dyn_matches(dyn,
                                                   &gfx->g17p_bind_tail_dyn));
@@ -17163,7 +17220,9 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
    unsigned minx[HK_MAX_VIEWPORTS] = {0}, miny[HK_MAX_VIEWPORTS] = {0};
    unsigned maxx[HK_MAX_VIEWPORTS] = {0}, maxy[HK_MAX_VIEWPORTS] = {0};
 
-   hk_compute_vp_scissor_rects(dyn, render->cr.width, render->cr.height,
+   hk_update_viewport_inset(cmd);
+   hk_compute_vp_scissor_rects(dyn, cmd->state.gfx.viewport_inset,
+                               render->cr.width, render->cr.height,
                                state->viewport_count, minx, miny, maxx, maxy);
 
    for (unsigned i = 0; i < state->viewport_count; ++i) {
@@ -17621,6 +17680,7 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    prepared->occlusion_index = gfx->occlusion.index;
    prepared->topology = gfx->topology;
    prepared->object_type = gfx->object_type;
+   prepared->viewport_inset = gfx->viewport_inset;
    prepared->provoking = gfx->provoking;
    prepared->occlusion_mode = gfx->occlusion.mode;
    prepared->viewport_count = viewport_count;
@@ -17704,6 +17764,8 @@ hk_g17p_bind_tail_state_matches_impl(
           prepared->occlusion_index == gfx->occlusion.index &&
           prepared->topology == gfx->topology &&
           prepared->object_type == gfx->object_type &&
+          agx_pixel_inset_equal(prepared->viewport_inset,
+                                gfx->viewport_inset) &&
           prepared->provoking == gfx->provoking &&
           prepared->occlusion_mode == gfx->occlusion.mode &&
           prepared->viewport_count == MAX2(dyn->vp.viewport_count, 1) &&
@@ -18249,6 +18311,7 @@ hk_g17p_commit_viewport_update(struct hk_cmd_buffer *cmd,
       fui(dyn->rs.depth_bias.slope_factor);
 
    gfx->g17p_bind_tail_memo.viewport_valid = false;
+   prepared->viewport_inset = gfx->viewport_inset;
    if (prepared->valid) {
       const unsigned scissor_bytes = vp_count * AGX_SCISSOR_LENGTH;
       const unsigned depth_bias_bytes = vp_count * AGX_DEPTH_BIAS_LENGTH;
@@ -22151,6 +22214,12 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_root_mark_dirty(&gfx->descriptors);
       }
    }
+
+   /* The scissors also depend on the primitive, the polygon mode and the sample
+    * locations if a viewport has an edge between two pixels.
+    */
+   if (hk_update_viewport_inset(cmd))
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
 
    /* Link varyings before uploading tessellation state, becuase the
     * gfx->generate_primitive_id boolean needs to be plumbed.
@@ -26984,7 +27053,8 @@ hk_note_attachmentless_draws(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       unsigned minx[HK_MAX_VIEWPORTS] = {0}, miny[HK_MAX_VIEWPORTS] = {0};
       unsigned maxx[HK_MAX_VIEWPORTS] = {0}, maxy[HK_MAX_VIEWPORTS] = {0};
 
-      hk_compute_vp_scissor_rects(dyn, cs->cr.width, cs->cr.height, count, minx,
+      hk_compute_vp_scissor_rects(dyn, (struct agx_pixel_inset){0},
+                                  cs->cr.width, cs->cr.height, count, minx,
                                   miny, maxx, maxy);
       for (unsigned i = 0; i < count; ++i) {
          if (minx[i] < maxx[i] && miny[i] < maxy[i]) {

@@ -1608,48 +1608,56 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
 
    memcpy(&ctx->viewport[start_slot], vp, sizeof(*vp) * num_viewports);
    ctx->dirty |= AGX_DIRTY_VIEWPORT;
+
+   ctx->viewport_fractional = false;
+   for (unsigned i = 0; i < AGX_MAX_VIEWPORTS; ++i) {
+      for (unsigned c = 0; c < 2; ++c) {
+         const float center = ctx->viewport[i].translate[c];
+         const float extent = fabsf(ctx->viewport[i].scale[c]);
+
+         ctx->viewport_fractional |=
+            agx_viewport_edge_is_fractional(center - extent) ||
+            agx_viewport_edge_is_fractional(center + extent);
+      }
+   }
 }
 
-static float
-agx_snap_viewport_coord(float v)
+/* What the scissors for the coming draw have to be clipped to the viewports for.
+ *
+ * It only makes a difference for viewports with an edge between two pixels. It
+ * is zero for all others, so that draws do not emit the scissors again just
+ * because the primitive changes.
+ */
+static struct agx_pixel_inset
+agx_viewport_pixel_inset(const struct agx_batch *batch)
 {
-   return floorf(v * 256.0f + 0.5f) / 256.0f;
-}
+   const struct agx_context *ctx = batch->ctx;
+   const struct pipe_rasterizer_state *rast = &ctx->rast->base;
 
-static unsigned
-agx_clamp_viewport_coord(float v, unsigned max_val)
-{
-   if (!(v > 0.0f))
-      return 0;
-   if (v >= (float)max_val)
-      return max_val;
-   return (unsigned)v;
+   if (!ctx->viewport_fractional ||
+       batch->reduced_prim != MESA_PRIM_TRIANGLES ||
+       rast->fill_front != PIPE_POLYGON_MODE_FILL ||
+       rast->fill_back != PIPE_POLYGON_MODE_FILL)
+      return (struct agx_pixel_inset){0};
+
+   return agx_pixel_inset_samples(batch->uniforms.ppp_multisamplectl,
+                                  batch->tilebuffer_layout.nr_samples);
 }
 
 static void
 agx_get_scissor_extents(const struct pipe_viewport_state *vp,
                         const struct pipe_scissor_state *ss,
-                        const struct pipe_framebuffer_state *fb, unsigned *minx,
+                        const struct pipe_framebuffer_state *fb,
+                        struct agx_pixel_inset inset, unsigned *minx,
                         unsigned *miny, unsigned *maxx, unsigned *maxy)
 {
    float trans_x = vp->translate[0], trans_y = vp->translate[1];
    float abs_scale_x = fabsf(vp->scale[0]), abs_scale_y = fabsf(vp->scale[1]);
 
-   /* Calculate the pixel extent of the viewport, matching the hardware's 1/256
-    * subpixel rounding (halves up). Round the upper edge up so fractional
-    * viewports (e.g. glViewportIndexedf) do not clip off the last covered row
-    * or column (pixel centers when > 0.5, MSAA samples or 1x points/lines when
-    * > 0; like floor on the lower edge, oversized primitives can reach that
-    * boundary pixel). Clamp in float before converting to unsigned so NaN, Inf,
-    * or out-of-range coordinates cannot trigger float-to-int UB. */
-   *minx = agx_clamp_viewport_coord(
-      agx_snap_viewport_coord(trans_x - abs_scale_x), fb->width);
-   *miny = agx_clamp_viewport_coord(
-      agx_snap_viewport_coord(trans_y - abs_scale_y), fb->height);
-   *maxx = agx_clamp_viewport_coord(
-      ceilf(agx_snap_viewport_coord(trans_x + abs_scale_x)), fb->width);
-   *maxy = agx_clamp_viewport_coord(
-      ceilf(agx_snap_viewport_coord(trans_y + abs_scale_y)), fb->height);
+   agx_viewport_pixel_range(trans_x - abs_scale_x, trans_x + abs_scale_x,
+                            inset.left, inset.right, fb->width, minx, maxx);
+   agx_viewport_pixel_range(trans_y - abs_scale_y, trans_y + abs_scale_y,
+                            inset.top, inset.bottom, fb->height, miny, maxy);
 
    if (ss) {
       *maxx = MIN2(ss->maxx, *maxx);
@@ -1681,8 +1689,9 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
 
    /* Upload each scissor */
    for (unsigned i = 0; i < count; ++i) {
-      agx_get_scissor_extents(&vp[i], ss ? &ss[i] : NULL, &batch->key, &minx[i],
-                              &miny[i], &maxx[i], &maxy[i]);
+      agx_get_scissor_extents(&vp[i], ss ? &ss[i] : NULL, &batch->key,
+                              batch->viewport_inset, &minx[i], &miny[i],
+                              &maxx[i], &maxy[i]);
 
       float minz, maxz;
       util_viewport_zmin_zmax(&vp[i], clip_halfz, &minz, &maxz);
@@ -15658,7 +15667,8 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
    unsigned minx, miny, maxx, maxy;
    const struct pipe_viewport_state *vp = &ctx->viewport[0];
    agx_get_scissor_extents(vp, rast->base.scissor ? &ctx->scissor[0] : NULL,
-                           &batch->key, &minx, &miny, &maxx, &maxy);
+                           &batch->key, batch->viewport_inset, &minx, &miny,
+                           &maxx, &maxy);
    float minz, maxz;
    util_viewport_zmin_zmax(vp, rast->base.clip_halfz, &minz, &maxz);
    const struct agx_ppp_hal300_scissor_record_fields scissor_fields = {
@@ -16422,7 +16432,8 @@ agx_g17p_draw_state(struct agx_batch *batch,
       unsigned minx, miny, maxx, maxy;
       float minz, maxz;
       agx_get_scissor_extents(vp, rast->base.scissor ? &ctx->scissor[i] : NULL,
-                              &batch->key, &minx, &miny, &maxx, &maxy);
+                              &batch->key, batch->viewport_inset, &minx, &miny,
+                              &maxx, &maxy);
       util_viewport_zmin_zmax(vp, halfz, &minz, &maxz);
 
       state->viewports[i] = (struct agx_hal200_viewport){
@@ -16568,7 +16579,8 @@ agx_g17g_viewport_scissor_records(struct agx_batch *batch,
       const struct pipe_viewport_state *vp = &ctx->viewport[i];
       unsigned minx, miny, maxx, maxy;
       agx_get_scissor_extents(vp, rast->base.scissor ? &ctx->scissor[i] : NULL,
-                             &batch->key, &minx, &miny, &maxx, &maxy);
+                              &batch->key, batch->viewport_inset, &minx, &miny,
+                              &maxx, &maxy);
       float minz, maxz;
       util_viewport_zmin_zmax(vp, rast->base.clip_halfz, &minz, &maxz);
       const struct agx_ppp_hal300_scissor_record_fields scissor_fields = {
@@ -17598,6 +17610,16 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
 
    if (draw_state_offset)
       *draw_state_offset = 0;
+
+   /* The scissors also depend on the primitive and the polygon mode if a
+    * viewport has an edge between two pixels.
+    */
+   const struct agx_pixel_inset viewport_inset =
+      agx_viewport_pixel_inset(batch);
+   if (!agx_pixel_inset_equal(viewport_inset, batch->viewport_inset)) {
+      batch->viewport_inset = viewport_inset;
+      ctx->dirty |= AGX_DIRTY_VIEWPORT;
+   }
 
    if (agx_chip_hal300_path(dev->chip)) {
       uint8_t *encoded = agx_chip_g17_m5(dev->chip)
@@ -22292,8 +22314,9 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
    struct pipe_scissor_state sub_box = {0};
    if (rs->scissor) {
       unsigned minx, miny, maxx, maxy;
-      agx_get_scissor_extents(vp, &ctx->scissor[0], &batch->key, &minx, &miny,
-                              &maxx, &maxy);
+      agx_get_scissor_extents(vp, &ctx->scissor[0], &batch->key,
+                              (struct agx_pixel_inset){0}, &minx, &miny, &maxx,
+                              &maxy);
       if (minx > 0 || miny > 0 || maxx < batch->key.width ||
           maxy < batch->key.height) {
          /* Sub-rect scissor reload elision is safe when the clipped box aligns
@@ -22435,7 +22458,8 @@ agx_check_elided_tile_box(struct agx_context *ctx, struct agx_batch *batch)
 
    unsigned minx, miny, maxx, maxy;
    agx_get_scissor_extents(&ctx->viewport[0], &ctx->scissor[0], &batch->key,
-                           &minx, &miny, &maxx, &maxy);
+                           (struct agx_pixel_inset){0}, &minx, &miny, &maxx,
+                           &maxy);
    const struct pipe_scissor_state *box = &batch->elided_tile_box;
    if (minx >= maxx || miny >= maxy || minx < box->minx || miny < box->miny ||
        maxx > box->maxx || maxy > box->maxy) {

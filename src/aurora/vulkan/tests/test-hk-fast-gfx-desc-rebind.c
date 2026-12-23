@@ -1468,9 +1468,9 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
    VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
    hk_agx3_direct_draw_fast_drop(gfx);
 
-   /* 0. Fractional viewport update (> 0.5 in X, < 0.5 in Y with clamped
-    *    negative start): must round upper scissor edges up via
-    *    hk_g17p_draw_state_viewports() -> hk_compute_vp_scissor_rects(). */
+   /* 0. Fractional viewport update with a clamped negative start, for filled
+    *    triangles: the scissor ends after the last pixel with its center in the
+    *    viewport, which is 50 in X (50.5 < 50.7) and 39 in Y (40.5 > 40.2). */
    {
       dyn->vp.viewports[0] = (VkViewport){0.0f, -23.8f, 50.7f, 64.0f, 0.0f, 1.0f};
       BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
@@ -1484,7 +1484,7 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       ds_frac.viewports[0].min_x = 0;
       ds_frac.viewports[0].max_x = 51;
       ds_frac.viewports[0].min_y = 0;
-      ds_frac.viewports[0].max_y = 41;
+      ds_frac.viewports[0].max_y = 40;
       ds_frac.viewports[0].transform.translate_x = fui(0.0f + 0.5f * 50.7f);
       ds_frac.viewports[0].transform.scale_x = fui(50.7f * 0.5f);
       ds_frac.viewports[0].transform.translate_y = fui(-23.8f + 0.5f * 64.0f);

@@ -638,6 +638,7 @@ agx_batch_init(struct agx_context *ctx,
 
    /* We need to emit prim state at the start. Max collides with all. */
    batch->reduced_prim = MESA_PRIM_COUNT;
+   batch->viewport_inset = (struct agx_pixel_inset){0};
 
    if (!batch->syncobj) {
       int ret = drmSyncobjCreate(dev->fd, 0, &batch->syncobj);

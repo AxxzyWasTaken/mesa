@@ -32,6 +32,7 @@
 #include "aurora/lib/agx_vdm_hal200_bind_tail_core.h"
 #include "aurora/lib/agx_vdm_mesh_core.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
+#include "aurora/lib/agx_viewport.h"
 #include "aurora/libagx/query.h"
 #include "hk_query_oq.h"
 #include "hk_query_pool.h"
@@ -195,6 +196,8 @@ struct hk_g17p_prepared_bind_tail {
    uint8_t topology;
    uint8_t object_type;
    uint8_t provoking;
+   /* hk_graphics_state::viewport_inset of the scissors below. */
+   struct agx_pixel_inset viewport_inset;
    uint8_t occlusion_mode;
    uint8_t effective_fragment_pass_type;
    bool generate_primitive_id;
@@ -2175,6 +2178,11 @@ struct hk_graphics_state {
    struct hk_index_buffer_state index;
    enum agx_primitive topology;
    enum agx_object_type object_type;
+
+   /* What the scissors in the stream were clipped to the viewports for. See
+    * hk_viewport_pixel_inset().
+    */
+   struct agx_pixel_inset viewport_inset;
 
    /* Provoking vertex 0, 1, or 2. Usually 0 or 2 for FIRST/LAST. 1 can only be
     * set for tri fans.
@@ -10016,34 +10024,4 @@ static inline bool
 hk_line_is_wide(float width)
 {
    return agx_pack_line_width(width) > 15;
-}
-
-/* The rows or columns of a framebuffer that a viewport covers, from *min to
- * *max - 1. A flipped viewport has a negative @size.
- *
- * The hardware rounds window coordinates to 1/256 pixel, and halves up. Do the
- * same with the edges: a flipped viewport can start at 99.99994 instead of 100,
- * and the row above must stay hidden, as stippled lines do not count it
- * (libagx_line_stipple_visible_col()).
- *
- * Round the upper edge up to a whole pixel so a fractional end does not clip
- * off the last covered row or column (pixel centers when > 0.5, and MSAA
- * samples or 1x points/lines when > 0). Like floor on the lower edge (and
- * matching RADV/Turnip), this also permits oversized geometry past the viewport
- * to reach that boundary pixel when the hardware relies on scissor clipping.
- */
-static inline void
-hk_viewport_pixel_range(float start, float size, uint32_t limit, unsigned *min,
-                        unsigned *max)
-{
-   const float a = floorf(start * 256.0f + 0.5f) / 256.0f;
-   const float b = floorf((start + size) * 256.0f + 0.5f) / 256.0f;
-   const float lo = MIN2(a, b);
-   const float hi = ceilf(MAX2(a, b));
-
-   /* Clamp before the conversion to unsigned, so that negative edges become
-    * zero instead of wrapping to huge coordinates.
-    */
-   *min = CLAMP(lo, 0.0f, (float)limit);
-   *max = CLAMP(hi, 0.0f, (float)limit);
 }
