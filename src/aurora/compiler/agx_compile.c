@@ -17104,6 +17104,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (nir->info.stage == MESA_SHADER_COMPUTE && !graphics_kernel) {
       bool factored_sums = false;
       NIR_PASS(factored_sums, nir, agx_nir_opt_factor_sums);
+      NIR_PASS(factored_sums, nir, agx_nir_opt_conditional_sums);
       if (factored_sums) {
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_constant_folding);

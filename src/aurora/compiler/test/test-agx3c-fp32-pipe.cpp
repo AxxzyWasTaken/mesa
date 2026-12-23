@@ -341,6 +341,52 @@ TEST_F(Fp32Pipe, FactorKeepsSharedAndPreciseProducts)
    check(agx_nir_opt_factor_sums, false, 0);
 }
 
+/* if (valid) { m1 += x; m2 += x * x; m3 += -0.5 * x; } for some texels */
+TEST_F(Fp32Pipe, ConditionalMoments)
+{
+   nir_def *m[3] = {input(), input(), input()};
+   for (unsigned t = 0; t < 3; ++t) {
+      nir_def *x = input();
+      nir_def *valid = nir_flt(&b, nir_imm_float(&b, 0.0), input());
+      nir_def *invalid = nir_inot(&b, valid);
+      nir_def *add[3] = {x, nir_fmul(&b, x, x),
+                         nir_fmul_imm(&b, nir_fneg(&b, x), 0.5)};
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_def *sum = nir_fadd(&b, m[i], add[i]);
+         m[i] = t == 1 ? nir_bcsel(&b, invalid, m[i], sum)
+                       : nir_bcsel(&b, valid, sum, m[i]);
+      }
+   }
+   for (nir_def *x : m)
+      output(x);
+   check(agx_nir_opt_conditional_sums, true, 1e-6);
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 3u);
+   EXPECT_EQ(count(b.shader, nir_op_fadd), 9u);
+   EXPECT_FALSE(agx_nir_opt_conditional_sums(b.shader));
+}
+
+/* One sum has nothing to share. The weight may be infinite if the texel is not
+ * valid. Different conditions do not combine.
+ */
+TEST_F(Fp32Pipe, KeepConditionalSums)
+{
+   for (unsigned trial = 0; trial < 3; ++trial) {
+      nir_def *x = input(), *weight = input();
+      nir_def *valid = nir_flt(&b, nir_imm_float(&b, 0.0), input());
+      nir_def *other = nir_flt(&b, nir_imm_float(&b, 0.0), input());
+      nir_def *m1 = input(), *m2 = input();
+      output(nir_bcsel(&b, valid, nir_fadd(&b, m1, x), m1));
+      if (trial == 1) {
+         nir_def *y = nir_fmul(&b, x, weight);
+         output(nir_bcsel(&b, valid, nir_fadd(&b, m2, y), m2));
+      } else if (trial == 2) {
+         nir_def *y = nir_fmul(&b, x, x);
+         output(nir_bcsel(&b, other, nir_fadd(&b, m2, y), m2));
+      }
+   }
+   check(agx_nir_opt_conditional_sums, false, 0);
+}
+
 /* rgb += w * c; lum += w * dot(c, k) */
 class LinearSums : public Fp32Pipe {
  protected:
