@@ -1676,6 +1676,7 @@ bool agx_opt_cse_bounded_cap(agx_context *ctx, unsigned max_demand);
 bool agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I);
 bool agx_has_uniform_store(const agx_context *ctx);
 void agx_opt_compact_constants(agx_context *ctx);
+bool agx3_opt_pair_mov_imm16(agx_context *ctx, unsigned demand_cap);
 void agx_opt_promote_constants(agx_context *ctx);
 void agx_opt_promote_m5_float_constants(agx_context *ctx);
 void agx_dce(agx_context *ctx, bool partial);
@@ -1827,14 +1828,20 @@ agx_reserved_registers(const agx_context *ctx)
  * fails if a lane's physical constraints prevent coalescing.
  */
 static inline bool
-agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
+agx_trial_coalesces_killed_split(const agx_context *ctx)
 {
    return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
            (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
             ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
             !ctx->key->is_helper && !ctx->key->dev.emit_agx3d) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
-          agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          agx_isa_is_agx3(ctx->key->dev.encoding);
+}
+
+static inline bool
+agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
+{
+   return agx_trial_coalesces_killed_split(ctx) &&
           I->op == AGX_OPCODE_SPLIT && I->src[0].kill;
 }
 
