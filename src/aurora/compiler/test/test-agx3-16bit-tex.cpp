@@ -1,0 +1,646 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <array>
+#include <string>
+#include <vector>
+
+#include "agx_compiler.h"
+#include "compiler/nir/nir_builder.h"
+
+extern "C" {
+#include "agx3_compose/agx3_decode.h"
+#include "agx3_tex_core.h"
+#include "agx_compile.h"
+#include "aurora/isa/disasm.h"
+#include "aurora/lib/agx_chip.h"
+}
+
+#include <gtest/gtest.h>
+
+namespace {
+
+struct decoded_tex_stats {
+   unsigned smp_w16 = 0;
+   unsigned smp_w32 = 0;
+   unsigned narrow_f2f16 = 0;
+};
+
+static void
+decode_agx3_binary(const struct agx_device_key *dev, const uint8_t *code,
+                   size_t size, decoded_tex_stats *out)
+{
+   const bool m6 = dev->emit_agx3d;
+   const bool m5 = dev->encoding == AGX_ISA_ENCODING_AGX3C && !m6;
+   const agx3_table *table = m6 ? &agx3d_table
+                                : (m5 ? &agx3c_table : &agx3b_table);
+   auto length_fn = m6 ? agx3d_instr_length
+                       : (m5 ? agx3c_instr_length : agx3b_instr_length);
+
+   *out = {};
+   for (size_t at = 0; at < size;) {
+      int len = length_fn(code + at, size - at, nullptr);
+      ASSERT_GT(len, 0) << "failed to measure instruction at byte " << at;
+
+      uint64_t f[AGX3_MAX_FIELDS] = {};
+      if (agx3_decode(table, code + at, len, AGX3_MN_smp, f) >= 0) {
+         if (f[10] == AGX3_TEX_W16)
+            out->smp_w16++;
+         else if (f[10] == AGX3_TEX_W32)
+            out->smp_w32++;
+      } else if (agx3_decode(table, code + at, len, AGX3_MN_f32add, f) >= 0 &&
+                 f[10] == 1) {
+         out->narrow_f2f16++;
+      } else if (agx3_decode(table, code + at, len, AGX3_MN_f16add, f) >= 0) {
+         out->narrow_f2f16++;
+      }
+      at += (size_t)len;
+   }
+}
+
+static nir_tex_instr *
+build_tex_2d(nir_builder *b, nir_texop op, nir_alu_type dest_type,
+             nir_def *coord, nir_def *lod, nir_def *tex_handle,
+             nir_def *smp_handle, unsigned texture_index,
+             unsigned sampler_index, bool is_sparse = false)
+{
+   unsigned nr_srcs = 1; /* coord */
+   if (lod)
+      nr_srcs++;
+   if (tex_handle)
+      nr_srcs++;
+   if (smp_handle)
+      nr_srcs++;
+
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, nr_srcs);
+   tex->op = op;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = dest_type;
+   tex->coord_components = 2;
+   tex->texture_index = texture_index;
+   tex->sampler_index = sampler_index;
+   tex->is_sparse = is_sparse;
+   if (op == nir_texop_tg4)
+      tex->component = 0;
+
+   unsigned s = 0;
+   tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_backend1, coord);
+   if (lod) {
+      nir_tex_src_type lod_type =
+         op == nir_texop_txb ? nir_tex_src_bias : nir_tex_src_lod;
+      tex->src[s++] = nir_tex_src_for_ssa(lod_type, lod);
+   }
+   if (tex_handle)
+      tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_handle);
+   if (smp_handle)
+      tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_handle);
+
+   unsigned comps = op == nir_texop_lod ? 2u : (is_sparse ? 5u : 4u);
+   nir_def_init(&tex->instr, &tex->def, comps, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return tex;
+}
+
+static nir_shader *
+make_compute_tex_shader(const char *name, nir_texop op,
+                        nir_alu_type dest_type, unsigned mask,
+                        bool non_immediate_handles, unsigned texture_index,
+                        nir_op convert_op, unsigned fp_math_ctrl,
+                        uint32_t float_controls, bool extra_f32_use,
+                        bool is_sparse = false)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "%s", name);
+   b.shader->info.io_lowered = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.float_controls_execution_mode = float_controls;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *idx = nir_channel(&b, gid, 0);
+   nir_def *ptr = nir_iadd(&b, out_addr, nir_u2u64(&b, nir_ishl_imm(&b, idx, 4)));
+
+   nir_def *coord = NULL;
+   nir_def *lod = NULL;
+   if (op == nir_texop_txf) {
+      coord = nir_channels(&b, gid, 0x3);
+      lod = nir_imm_int(&b, 0);
+   } else {
+      nir_def *u = nir_fmul_imm(&b, nir_u2f32(&b, nir_channel(&b, gid, 0)), 0.015625);
+      nir_def *v = nir_fmul_imm(&b, nir_u2f32(&b, nir_channel(&b, gid, 1)), 0.015625);
+      coord = nir_vec2(&b, u, v);
+      if (op == nir_texop_txl)
+         lod = nir_imm_float16(&b, 0.0);
+   }
+
+   nir_def *tex_handle =
+      non_immediate_handles
+         ? nir_load_global(&b, 1, 64, nir_iadd_imm(&b, out_addr, 256))
+         : NULL;
+   nir_def *smp_handle =
+      (non_immediate_handles && op != nir_texop_txf)
+         ? nir_load_global(&b, 1, 64, nir_iadd_imm(&b, out_addr, 264))
+         : NULL;
+
+   nir_tex_instr *tex =
+      build_tex_2d(&b, op, dest_type, coord, lod, tex_handle, smp_handle,
+                   texture_index, 0, is_sparse);
+
+   nir_def *out_comps[4];
+   unsigned out_n = 0;
+   for (unsigned c = 0; c < 4; ++c) {
+      if (!(mask & (1u << c)))
+         continue;
+      nir_def *ch = nir_channel(&b, &tex->def, c);
+      if (convert_op == nir_op_mov) {
+         out_comps[out_n++] = ch;
+      } else {
+         unsigned saved = b.fp_math_ctrl;
+         b.fp_math_ctrl = fp_math_ctrl;
+         nir_def *cv = nir_build_alu1(&b, convert_op, ch);
+         b.fp_math_ctrl = saved;
+         out_comps[out_n++] = cv;
+      }
+   }
+
+   nir_def *vec = nir_vec(&b, out_comps, out_n);
+   nir_store_global(&b, vec, ptr);
+
+   if (extra_f32_use) {
+      nir_def *ptr2 = nir_iadd_imm(&b, ptr, 8);
+      nir_store_global(&b, nir_channel(&b, &tex->def, 1), ptr2);
+   }
+
+   if (is_sparse) {
+      nir_def *ptr2 = nir_iadd_imm(&b, ptr, 8);
+      nir_store_global(&b, nir_channel(&b, &tex->def, 4), ptr2);
+   }
+
+   return b.shader;
+}
+
+static bool
+compile_and_decode(nir_shader *s, enum agx_chip chip, struct agx_shader_info *info,
+                   decoded_tex_stats *decoded)
+{
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, chip);
+
+   struct agx_shader_part part = {};
+   bool ok = agx_compile_shader_nir(s, &key, &part);
+   if (!ok)
+      return false;
+
+   if (info)
+      *info = part.info;
+   if (decoded && agx_isa_is_agx3(key.dev.encoding)) {
+      const uint8_t *bin =
+         static_cast<const uint8_t *>(part.binary) + part.info.main_offset;
+      const size_t sz =
+         part.info.main_size ? part.info.main_size : part.info.binary_size;
+      decode_agx3_binary(&key.dev, bin, sz, decoded);
+   }
+
+   free(part.binary);
+   return true;
+}
+
+} /* namespace */
+
+/*
+ * Positive end-to-end test: float32 texture samples and immediate fetches whose
+ * only consumers are non-exact f2f16 narrowings emit AGX3_TEX_W16 with zero
+ * narrowing f16add conversions across AGX3B (G15S/G16G/G17P) and AGX3C
+ * (G17S/G17G).
+ */
+TEST(Agx3Tex16BitReturns, PositiveSampleAndFetchAcrossAgx3Targets)
+{
+   const std::array<enum agx_chip, 5> chips = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17G,
+   };
+   const struct {
+      const char *name;
+      nir_texop op;
+      unsigned mask;
+      bool non_imm;
+   } cases[] = {
+      {"txl_imm_xyzw", nir_texop_txl, 0xf, false},
+      {"txl_imm_xyz", nir_texop_txl, 0x7, false},
+      {"txl_imm_xy", nir_texop_txl, 0x3, false},
+      {"txl_imm_x", nir_texop_txl, 0x1, false},
+      {"txl_imm_yw", nir_texop_txl, 0xa, false},
+      {"txl_handle_xyz", nir_texop_txl, 0x7, true},
+      {"tg4_imm_xyzw", nir_texop_tg4, 0xf, false},
+      {"txf_imm_xyzw", nir_texop_txf, 0xf, false},
+      {"txf_imm_xyz", nir_texop_txf, 0x7, false},
+   };
+
+   for (enum agx_chip chip : chips) {
+      for (const auto &tc : cases) {
+         SCOPED_TRACE(std::string(agx_chip_name(chip)) + "/" + tc.name);
+         nir_shader *s = make_compute_tex_shader(
+            tc.name, tc.op, nir_type_float32, tc.mask, tc.non_imm, 0,
+            nir_op_f2f16, nir_fp_fast_math, 0, false);
+
+         struct agx_shader_info info = {};
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(s, chip, &info, &stats));
+         EXPECT_EQ(info.stats.spills, 0u);
+         EXPECT_EQ(info.stats.fills, 0u);
+         EXPECT_EQ(stats.smp_w16, 1u);
+         EXPECT_EQ(stats.smp_w32, 0u);
+         EXPECT_EQ(stats.narrow_f2f16, 0u);
+
+         ralloc_free(s);
+      }
+   }
+}
+
+/*
+ * Positive fragment shader coverage: implicit-LOD tex and biased txb on both
+ * AGX3B and AGX3C, plus gradient txd on AGX3B.
+ */
+TEST(Agx3Tex16BitReturns, PositiveFragmentTexTxbTxd)
+{
+   const std::array<enum agx_chip, 5> chips = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17G,
+   };
+   const std::array<nir_texop, 3> ops = {
+      nir_texop_tex, nir_texop_txb, nir_texop_txd,
+   };
+
+   for (enum agx_chip chip : chips) {
+      struct agx_device_key dev = {};
+      agx_device_key_set_target(&dev, chip);
+      const bool agx3b = dev.encoding == AGX_ISA_ENCODING_AGX3B;
+
+      for (nir_texop op : ops) {
+         if (op == nir_texop_txd && !agx3b)
+            continue;
+
+         SCOPED_TRACE(std::string(agx_chip_name(chip)) + " op=" +
+                      std::to_string((int)op));
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "frag_tex16");
+         b.shader->info.io_lowered = true;
+
+         nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *xy = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+
+         nir_tex_instr *tex = NULL;
+         if (op == nir_texop_txd) {
+            tex = nir_tex_instr_create(b.shader, 3);
+            tex->op = nir_texop_txd;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, xy);
+            tex->src[1] = nir_tex_src_for_ssa(
+               nir_tex_src_ddx, nir_vec2(&b, nir_imm_float(&b, 0.01f),
+                                         nir_imm_float(&b, 0.0f)));
+            tex->src[2] = nir_tex_src_for_ssa(
+               nir_tex_src_ddy, nir_vec2(&b, nir_imm_float(&b, 0.0f),
+                                         nir_imm_float(&b, 0.01f)));
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+         } else {
+            nir_def *bias = op == nir_texop_txb ? nir_imm_float16(&b, 0.5f) : NULL;
+            tex = build_tex_2d(&b, op, nir_type_float32, xy, bias, NULL, NULL,
+                               0, 0);
+         }
+
+         nir_def *h = nir_f2f16(&b, &tex->def);
+         nir_store_global(&b, h, out_addr);
+
+         struct agx_shader_info info = {};
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(b.shader, chip, &info, &stats));
+         EXPECT_EQ(stats.smp_w16, 1u);
+         EXPECT_EQ(stats.smp_w32, 0u);
+         EXPECT_EQ(stats.narrow_f2f16, 0u);
+
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/*
+ * Positive AGX3B indexed fetch: AGX3B supports AGX3_TEX_W16 on non-immediate
+ * (ep4) fetches as well as immediate (ep3) fetches.
+ */
+TEST(Agx3Tex16BitReturns, PositiveAgx3bIndexedFetchEmitsW16)
+{
+   const std::array<enum agx_chip, 3> agx3b_chips = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+   };
+
+   for (enum agx_chip chip : agx3b_chips) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      nir_shader *s = make_compute_tex_shader(
+         "txf_indexed_agx3b", nir_texop_txf, nir_type_float32, 0xf, true, 0,
+         nir_op_f2f16, nir_fp_fast_math, 0, false);
+
+      struct agx_shader_info info = {};
+      decoded_tex_stats stats = {};
+      ASSERT_TRUE(compile_and_decode(s, chip, &info, &stats));
+      EXPECT_EQ(stats.smp_w16, 1u);
+      EXPECT_EQ(stats.smp_w32, 0u);
+      EXPECT_EQ(stats.narrow_f2f16, 0u);
+
+      ralloc_free(s);
+   }
+}
+
+/*
+ * Positive multi-sample FP16 kernel (modeled on LSFG 4.0): 6 live vec4 samples
+ * all narrowed to fp16 must emit 6 W16 samples, zero narrowing f16add
+ * instructions, zero spills, and strictly fewer GPRs than the contrasting W32
+ * variant.
+ */
+TEST(Agx3Tex16BitReturns, PositiveMultiSampleReducesRegsAndConversions)
+{
+   auto make_multi = [](bool keep_w32) -> nir_shader * {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         keep_w32 ? "multi_w32" : "multi_w16");
+      b.shader->info.io_lowered = true;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *tex_h =
+         nir_load_global(&b, 1, 64, nir_iadd_imm(&b, out_addr, 256));
+      nir_def *smp_h =
+         nir_load_global(&b, 1, 64, nir_iadd_imm(&b, out_addr, 264));
+      nir_def *u = nir_fmul_imm(&b, nir_u2f32(&b, nir_channel(&b, gid, 0)), 0.015625);
+      nir_def *v = nir_fmul_imm(&b, nir_u2f32(&b, nir_channel(&b, gid, 1)), 0.015625);
+
+      nir_def *vals[6];
+      nir_def *f32_keep = nir_imm_float(&b, 0.0f);
+      for (unsigned i = 0; i < 6; ++i) {
+         nir_def *coord = nir_vec2(&b, nir_fadd_imm(&b, u, 0.01 * i),
+                                   nir_fadd_imm(&b, v, 0.02 * i));
+         nir_tex_instr *tex = build_tex_2d(
+            &b, nir_texop_txl, nir_type_float32, coord, nir_imm_float16(&b, 0.0),
+            tex_h, smp_h, 0, 0);
+         vals[i] = nir_f2f16(&b, &tex->def);
+         if (keep_w32)
+            f32_keep = nir_fadd(&b, f32_keep, nir_channel(&b, &tex->def, 0));
+      }
+
+      nir_def *acc = vals[0];
+      for (unsigned i = 1; i < 6; ++i)
+         acc = nir_ffma(&b, vals[i], nir_imm_float16(&b, 0.25), acc);
+
+      nir_def *ptr =
+         nir_iadd(&b, out_addr, nir_u2u64(&b, nir_ishl_imm(&b, nir_channel(&b, gid, 0), 4)));
+      nir_store_global(&b, acc, ptr);
+      if (keep_w32)
+         nir_store_global(&b, f32_keep, nir_iadd_imm(&b, ptr, 8));
+      return b.shader;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      nir_shader *s_w16 = make_multi(false);
+      nir_shader *s_w32 = make_multi(true);
+
+      struct agx_shader_info info_w16 = {}, info_w32 = {};
+      decoded_tex_stats st_w16 = {}, st_w32 = {};
+      ASSERT_TRUE(compile_and_decode(s_w16, chip, &info_w16, &st_w16));
+      ASSERT_TRUE(compile_and_decode(s_w32, chip, &info_w32, &st_w32));
+
+      EXPECT_EQ(st_w16.smp_w16, 6u);
+      EXPECT_EQ(st_w16.smp_w32, 0u);
+      EXPECT_EQ(st_w16.narrow_f2f16, 0u);
+      EXPECT_EQ(st_w32.smp_w16, 0u);
+      EXPECT_EQ(st_w32.smp_w32, 6u);
+      EXPECT_EQ(info_w16.stats.spills, 0u);
+      EXPECT_EQ(info_w16.stats.fills, 0u);
+      EXPECT_EQ(agx_occupancy_for_register_count(info_w16.nr_gprs).max_threads,
+                1024u);
+      EXPECT_LT(info_w16.nr_gprs, info_w32.nr_gprs);
+      EXPECT_LT(info_w16.stats.instrs, info_w32.stats.instrs);
+
+      ralloc_free(s_w16);
+      ralloc_free(s_w32);
+   }
+}
+
+/*
+ * Positive shader with an explicit @preamble function: verifying
+ * agx_nir_opt_16bit_tex_returns() narrows the entrypoint while preserving NIR
+ * metadata cleanly on non-entrypoint functions (no nir_metadata validation
+ * failure).
+ */
+TEST(Agx3Tex16BitReturns, PositiveShaderWithPreamblePreservesMetadata)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      nir_shader *s = make_compute_tex_shader(
+         "with_preamble", nir_texop_txl, nir_type_float32, 0xf, false, 0,
+         nir_op_f2f16, nir_fp_fast_math, 0, false);
+
+      nir_function *pre = nir_function_create(s, "preamble");
+      pre->is_preamble = true;
+      nir_function_impl *pre_impl = nir_function_impl_create(pre);
+      nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+      nir_def *u = nir_imm_int64(&pb, 0x100000ull);
+      nir_store_preamble(&pb, u, .base = 0);
+
+      struct agx_shader_info info = {};
+      decoded_tex_stats stats = {};
+      ASSERT_TRUE(compile_and_decode(s, chip, &info, &stats));
+      EXPECT_EQ(stats.smp_w16, 1u);
+      EXPECT_EQ(stats.smp_w32, 0u);
+      EXPECT_EQ(stats.narrow_f2f16, 0u);
+
+      ralloc_free(s);
+   }
+}
+
+/*
+ * Negative / precision controls: exact f2f16, SignedZeroInfNanPreserve,
+ * explicit f2f16_rtz/f2f16_rtne opcodes, and FP16 rounding/denorm execution
+ * modes must stay AGX3_TEX_W32. FP32-only FTZ does not block W16.
+ */
+TEST(Agx3Tex16BitReturns, NegativePrecisionAndFloatControlsStayW32)
+{
+   const struct {
+      const char *name;
+      nir_op conv;
+      unsigned fp_math_ctrl;
+      uint32_t float_controls;
+      bool expect_w16;
+   } cases[] = {
+      {"exact_f2f16", nir_op_f2f16, nir_fp_exact, 0, false},
+      {"preserve_sz_inf_nan", nir_op_f2f16, nir_fp_preserve_sz_inf_nan, 0, false},
+      {"explicit_f2f16_rtz", nir_op_f2f16_rtz, nir_fp_fast_math, 0, false},
+      {"explicit_f2f16_rtne", nir_op_f2f16_rtne, nir_fp_fast_math, 0, false},
+      {"mode_rtz_fp16", nir_op_f2f16, nir_fp_fast_math,
+       FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16, false},
+      {"mode_rte_fp16", nir_op_f2f16, nir_fp_fast_math,
+       FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16, false},
+      {"mode_denorm_preserve_fp16", nir_op_f2f16, nir_fp_fast_math,
+       FLOAT_CONTROLS_DENORM_PRESERVE_FP16, false},
+      {"mode_denorm_ftz_fp16", nir_op_f2f16, nir_fp_fast_math,
+       FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16, false},
+      {"mode_denorm_ftz_fp32_allows_w16", nir_op_f2f16, nir_fp_fast_math,
+       FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32, true},
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+      for (const auto &tc : cases) {
+         SCOPED_TRACE(std::string(agx_chip_name(chip)) + "/" + tc.name);
+         nir_shader *s = make_compute_tex_shader(
+            tc.name, nir_texop_txl, nir_type_float32, 0xf, false, 0, tc.conv,
+            tc.fp_math_ctrl, tc.float_controls, false);
+
+         struct agx_shader_info info = {};
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(s, chip, &info, &stats));
+         EXPECT_EQ(stats.smp_w16, tc.expect_w16 ? 1u : 0u);
+         EXPECT_EQ(stats.smp_w32, tc.expect_w16 ? 0u : 1u);
+
+         ralloc_free(s);
+      }
+   }
+}
+
+/*
+ * Negative controls: mixed 32-bit/16-bit consumers, pure 32-bit consumers,
+ * integer fetches, sparse samples, and LOD queries must stay AGX3_TEX_W32.
+ */
+TEST(Agx3Tex16BitReturns, NegativeMixedConsumersIntSparseAndQueryStayW32)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+
+      /* Mixed consumer: .x -> f2f16, .y -> raw f32 store. */
+      {
+         nir_shader *s = make_compute_tex_shader(
+            "mixed_f32_f16", nir_texop_txl, nir_type_float32, 0x1, false, 0,
+            nir_op_f2f16, nir_fp_fast_math, 0, true);
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(s, chip, NULL, &stats));
+         EXPECT_EQ(stats.smp_w16, 0u);
+         EXPECT_EQ(stats.smp_w32, 1u);
+         ralloc_free(s);
+      }
+
+      /* Pure 32-bit consumer. */
+      {
+         nir_shader *s = make_compute_tex_shader(
+            "pure_f32", nir_texop_txl, nir_type_float32, 0xf, false, 0,
+            nir_op_mov, nir_fp_fast_math, 0, false);
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(s, chip, NULL, &stats));
+         EXPECT_EQ(stats.smp_w16, 0u);
+         EXPECT_EQ(stats.smp_w32, 1u);
+         ralloc_free(s);
+      }
+
+      /* Integer txf (uint32 and int32 -> u2u16). */
+      for (nir_alu_type dtype : {nir_type_uint32, nir_type_int32}) {
+         nir_shader *s = make_compute_tex_shader(
+            "int_txf", nir_texop_txf, dtype, 0xf, false, 0, nir_op_u2u16,
+            nir_fp_fast_math, 0, false);
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(s, chip, NULL, &stats));
+         EXPECT_EQ(stats.smp_w16, 0u);
+         EXPECT_EQ(stats.smp_w32, 1u);
+         ralloc_free(s);
+      }
+
+      /* Sparse txl must stay W32. */
+      {
+         nir_shader *s = make_compute_tex_shader(
+            "sparse_txl", nir_texop_txl, nir_type_float32, 0xf, false, 0,
+            nir_op_f2f16, nir_fp_fast_math, 0, false, true);
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(s, chip, NULL, &stats));
+         EXPECT_EQ(stats.smp_w16, 0u);
+         EXPECT_EQ(stats.smp_w32, 1u);
+         ralloc_free(s);
+      }
+
+      /* Fragment LOD query (nir_texop_lod) must stay W32. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "frag_lod_query");
+         b.shader->info.io_lowered = true;
+         nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *xy = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+         nir_tex_instr *tex = build_tex_2d(
+            &b, nir_texop_lod, nir_type_float32, xy, NULL, NULL, NULL, 0, 0);
+         nir_store_global(&b, nir_f2f16(&b, &tex->def), out_addr);
+
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(b.shader, chip, NULL, &stats));
+         EXPECT_EQ(stats.smp_w16, 0u);
+         EXPECT_EQ(stats.smp_w32, 1u);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/*
+ * Negative architecture controls:
+ * - M5 (G17S/G17G) non-immediate txf (texture_index > 15 or handle) must stay
+ *   W32 and pack cleanly (agx3_tex_encode_fetch rejects W16 on AGX3C indexed
+ *   fetches).
+ * - G18G (AGX3D, emit_agx3d=true) must stay W32 and pack cleanly across txl,
+ *   txf, and tg4.
+ * - AGX2 (G14G) is excluded and compiles cleanly without narrowing.
+ */
+TEST(Agx3Tex16BitReturns, NegativeM5IndexedFetchG18GAndAgx2StayW32)
+{
+   /* M5 non-immediate txf: handle and texture_index > 15. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G17G}) {
+      for (bool use_handle : {true, false}) {
+         SCOPED_TRACE(std::string(agx_chip_name(chip)) +
+                      (use_handle ? "/handle" : "/idx20"));
+         nir_shader *s = make_compute_tex_shader(
+            "m5_indexed_txf", nir_texop_txf, nir_type_float32, 0xf, use_handle,
+            use_handle ? 0 : 20, nir_op_f2f16, nir_fp_fast_math, 0, false);
+
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(s, chip, NULL, &stats));
+         EXPECT_EQ(stats.smp_w16, 0u);
+         EXPECT_EQ(stats.smp_w32, 1u);
+         ralloc_free(s);
+      }
+   }
+
+   /* G18G (emit_agx3d=true) must stay W32 and never refuse packing. */
+   for (nir_texop op : {nir_texop_txl, nir_texop_txf, nir_texop_tg4}) {
+      SCOPED_TRACE(std::string("g18g/op=") + std::to_string((int)op));
+      nir_shader *s = make_compute_tex_shader(
+         "g18g_tex", op, nir_type_float32, 0xf, false, 0, nir_op_f2f16,
+         nir_fp_fast_math, 0, false);
+
+      decoded_tex_stats stats = {};
+      ASSERT_TRUE(compile_and_decode(s, AGX_CHIP_G18G, NULL, &stats));
+      EXPECT_EQ(stats.smp_w16, 0u);
+      EXPECT_EQ(stats.smp_w32, 1u);
+      ralloc_free(s);
+   }
+
+   /* AGX2 (G14G) stays untouched and compiles cleanly. */
+   {
+      nir_shader *s = make_compute_tex_shader(
+         "agx2_tex", nir_texop_txl, nir_type_float32, 0xf, false, 0,
+         nir_op_f2f16, nir_fp_fast_math, 0, false);
+      struct agx_shader_info info = {};
+      ASSERT_TRUE(compile_and_decode(s, AGX_CHIP_G14G, &info, NULL));
+      /* 4 f2f16 narrowing ALUs remain on AGX2 (in addition to coord setup). */
+      EXPECT_GE(info.stats.alu, 4u);
+      ralloc_free(s);
+   }
+}

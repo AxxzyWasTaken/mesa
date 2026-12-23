@@ -1781,8 +1781,12 @@ agx_pressure_schedule(agx_context *ctx)
                      const bool need_tex_slice =
                         nr_tex >= 4 &&
                         (!best_order ||
-                         (remat_trial ? best_remat > target_tier
-                                      : best_ra > target_tier));
+                         (remat_trial
+                             ? (best_remat > target_tier ||
+                                (ctx->sample_sched_mode ==
+                                    AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES &&
+                                 best_ra > target_tier))
+                             : best_ra > target_tier));
                      const bool allow_tex_slice =
                         ra_spill_rescue || ctx->stage != MESA_SHADER_COMPUTE ||
                         ctx->sample_sched_mode ==
@@ -1813,7 +1817,11 @@ agx_pressure_schedule(agx_context *ctx)
                               remat_trial
                                  ? (cand_remat <= target_tier &&
                                     cand_ra <= orig_ra &&
-                                    (cand_remat < best_remat ||
+                                    ((ctx->sample_sched_mode ==
+                                         AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES &&
+                                      cand_ra <= target_tier &&
+                                      best_ra > target_tier) ||
+                                     cand_remat < best_remat ||
                                      (cand_remat == best_remat &&
                                       cand_ra < best_ra)))
                                  : (cand_ra <= target_tier &&
