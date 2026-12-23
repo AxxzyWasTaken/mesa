@@ -19621,8 +19621,12 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       fields.depth_bias_enable = !discard && bias_active;
       fields.depth_clip_disable = !vk_rasterization_state_depth_clip_enable(&dyn->rs);
       fields.polygon_mode = translate_polygon_mode(dyn->rs.polygon_mode);
-      fields.line_width_valid = is_line;
-      fields.line_width = is_line ? agx_pack_line_width(dyn->rs.line.width) : 0;
+      /* The edges of triangles are lines too, and as wide. */
+      fields.line_width_valid =
+         is_line || (gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE &&
+                     dyn->rs.polygon_mode == VK_POLYGON_MODE_LINE);
+      if (fields.line_width_valid)
+         fields.line_width = agx_pack_line_width(dyn->rs.line.width);
       fields.primitive_msaa = hk_primitive_msaa_enable(
          gfx->object_type, hk_line_uses_bresenham(dyn),
          hk_conservative_rast_active(cmd));

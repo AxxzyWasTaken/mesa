@@ -679,6 +679,22 @@ main(void)
       const uint32_t face = r4[8] | ((uint32_t)r4[9] << 8) |
                             ((uint32_t)r4[10] << 16) | ((uint32_t)r4[11] << 24);
       CHECK(((face >> 18) & 0x3u) == 1u);
+      CHECK(((face >> 8) & 0xffu) == 0xfu);
+
+      /* Triangles take the line width if they are drawn as lines. */
+      struct agx_ppp_hal300_graphics_core wide;
+      g.line_width_valid = true;
+      g.line_width = 0x2f;
+      CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &wide));
+      for (unsigned word = 2; word <= 3; ++word) {
+         const uint8_t *w = wide.bytes + wide.offsets[4] + word * 4;
+         CHECK((w[1] | ((w[2] & 0xcu) << 6)) == 0x12fu);
+      }
+      for (g.polygon_mode = 0; g.polygon_mode <= 2; g.polygon_mode += 2)
+         CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &wide));
+      g.polygon_mode = 1;
+      g.line_width_valid = false;
+      g.line_width = 0;
 
       const uint8_t *r5 = g_out.bytes + g_out.offsets[5];
       const uint32_t isp = r5[4] | ((uint32_t)r5[5] << 8) |

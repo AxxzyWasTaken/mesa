@@ -83,7 +83,8 @@ struct agx_ppp_hal300_graphics_fields {
     * On G18 the line width goes into both PPP face words, each carrying
     * (width * 16) - 1 in bits 8..17, clamped to 0xff for lines. On G18G an
     * absent field (line_width_valid clear) preserves width 1; an explicit
-    * width is admitted only for G18 lines. */
+    * width is admitted only for G18 lines, and for G18 triangles that are
+    * drawn as lines (polygon_mode). */
    bool line_width_valid;
 
    unsigned vertex_varying_components;
