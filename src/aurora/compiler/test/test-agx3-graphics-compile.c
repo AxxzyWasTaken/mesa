@@ -36,6 +36,7 @@
 #include "agx3_stage_core.h"
 #include "agx3_zs_core.h"
 #include "agx3_tex_core.h"
+#include "agx3_compose/agx3_decode.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "aurora/isa/agx_minifloat.h"
@@ -6774,11 +6775,54 @@ test_indexed_compute_cube_array_shadow_level(void)
    return compiled;
 }
 
+/* Whether a G17P program reads a texture and then makes one image store, to a
+ * 2D image named by its record: a uniform holds the PBE heap and a register,
+ * loaded with the record number, picks the PBE. */
 static bool
-test_buffer_fetch_keeps_bindless_store(void)
+stores_g17p_image_record(const struct agx_shader_part *part, unsigned heap,
+                         unsigned record, bool is_float)
 {
-   /* Lower the buffer fetch to the native indexed texture heap and leave the
-    * image store bindless (hk_shader.c says why). */
+   const uint8_t *code = part->binary;
+   const unsigned size = part->info.binary_size;
+   uint64_t f[AGX3_MAX_FIELDS], loaded[256] = {0};
+   unsigned stores = 0;
+   bool fetched = false, match = false;
+
+   for (unsigned off = 0; off < size;) {
+      const char *op = NULL;
+      const int len = agx3b_instr_length(code + off, size - off, &op);
+      if (len <= 0 || !op)
+         return false;
+
+      if (agx3_decode(&agx3b_table, code + off, len, AGX3_MN_ldimm, f) >= 0) {
+         loaded[f[2] & 0xff] = f[14];
+      } else if (agx3_decode(&agx3b_table, code + off, len, AGX3_MN_imgwci,
+                             f) >= 0) {
+         /* f70: float data. f72 and f73: 2D, no layer. f79: the heap.
+          * f99 = 2: the record is in register f92. */
+         match = fetched && f[70] == is_float && f[72] == 1 && f[73] == 0 &&
+                 f[79] == heap && f[99] == 2 && loaded[f[92] & 0xff] == record;
+         stores++;
+      }
+      fetched |= !strncmp(op, "smp", 3);
+      off += len;
+   }
+
+   return stores == 1 && match;
+}
+
+static bool
+test_buffer_fetch_keeps_bindless_store(bool r32)
+{
+   /* Lower the buffer fetch to the native indexed texture heap, leave the
+    * image store bindless (hk_shader.c says why) and compile both. With r32
+    * the store has one component, as in CTS buffer_view_memory_test_*_compute
+    * after nir_opt_shrink_stores.
+    *
+    * The store names its image as the driver does after lower_uniforms() and
+    * hk_g17p_lower_storage_records(): the uniform of set 0 and a record. */
+   const unsigned heap = AGX_G17P_TXF_ROOT_HALFS + 4, record = 4;
+   const nir_alu_type type = r32 ? nir_type_uint32 : nir_type_float32;
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
       "G17P buffer fetch to bindless store");
@@ -6790,14 +6834,15 @@ test_buffer_fetch_keeps_bindless_store(void)
    nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
    nir_def *value = nir_build_tex(
       &b, nir_texop_txf, .texture_handle = handle, .coord = index,
-      .lod = zero, .dim = GLSL_SAMPLER_DIM_BUF, .dest_type = nir_type_float32);
+      .lod = zero, .dim = GLSL_SAMPLER_DIM_BUF, .dest_type = type);
    nir_def *pbe = nir_bindless_image_agx(
-      &b, nir_imm_int(&b, 128), .desc_set = 0);
+      &b, nir_imm_int(&b, record), .desc_set = heap);
    nir_bindless_image_store(
-      &b, pbe, nir_vec4(&b, index, index, zero, zero), zero, value, zero,
+      &b, pbe, nir_vec4(&b, index, index, zero, zero), zero,
+      r32 ? nir_channel(&b, value, 0) : value, zero,
       .image_dim = GLSL_SAMPLER_DIM_2D,
-      .format = PIPE_FORMAT_R8G8B8A8_UNORM, .src_type = nir_type_float32,
-      .access = ACCESS_NON_READABLE);
+      .format = r32 ? PIPE_FORMAT_R32_UINT : PIPE_FORMAT_R8G8B8A8_UNORM,
+      .src_type = type, .access = ACCESS_NON_READABLE);
 
    agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, false, 0, false);
    struct buffer_metadata_fixture fixture = {.elements = 64};
@@ -6825,8 +6870,30 @@ test_buffer_fetch_keeps_bindless_store(void)
       }
    }
    ok &= bindless_stores == 1 && ordinary_stores == 0;
+
+   NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+            lower_test_descriptor_set, nir_metadata_control_flow, NULL);
+   agx_preprocess_nir_g17p(b.shader);
+   struct agx_shader_key key = {.no_preamble = true, .reserved_preamble = 32};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+   struct agx_shader_part part = {0};
+   const bool compiled = ok && agx_compile_shader_nir(b.shader, &key, &part) &&
+                         part.binary != NULL;
+   const bool stored =
+      compiled && stores_g17p_image_record(&part, heap, record, !r32);
+   /* The same program must not pass for another data type, heap or record. */
+   const bool strict =
+      compiled && !stores_g17p_image_record(&part, heap, record, r32) &&
+      !stores_g17p_image_record(&part, 0, record, !r32) &&
+      !stores_g17p_image_record(&part, heap, record + 1, !r32);
+   if (!stored || !strict)
+      fprintf(stderr,
+              "buffer fetch to bindless %s store: lowered=%u compiled=%u "
+              "stored=%u strict=%u\n",
+              r32 ? "R32_UINT" : "RGBA8_UNORM", ok, compiled, stored, strict);
+   free(part.binary);
    ralloc_free(b.shader);
-   return ok;
+   return stored && strict;
 }
 
 /* Apple's builtin end-of-tile factory, asked for a 2D-multisample attachment
@@ -11952,7 +12019,8 @@ main(int argc, char **argv)
       const bool ok = test_g17p_buffer_metadata() &&
                       test_g17p_buffer_atomic_address() &&
                       test_g17p_buffer_image_metadata() &&
-                      test_buffer_fetch_keeps_bindless_store();
+                      test_buffer_fetch_keeps_bindless_store(false) &&
+                      test_buffer_fetch_keeps_bindless_store(true);
       fprintf(stderr, "G17P buffer metadata lowering: %s\n", ok ? "PASS" : "FAIL");
       return ok ? 0 : 1;
    }
@@ -12154,7 +12222,8 @@ main(int argc, char **argv)
 
    if (!test_g17p_buffer_metadata() || !test_g17p_buffer_atomic_address() ||
        !test_g17p_buffer_image_metadata() ||
-       !test_buffer_fetch_keeps_bindless_store()) {
+       !test_buffer_fetch_keeps_bindless_store(false) ||
+       !test_buffer_fetch_keeps_bindless_store(true)) {
       fputs("buffer metadata lowering mismatch\n", stderr);
       all_ok = false;
    }

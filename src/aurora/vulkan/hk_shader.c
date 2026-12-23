@@ -18422,7 +18422,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
              * nowhere at all -- the destination reads back
              * byte-identical to its pre-dispatch clear -- at resource
              * index 1 and at index 2 alike.  After a texel-buffer fetch,
-             * a normalized store at index 1 wrote zeros instead.  The
+             * only the normalized store at index 1 failed (it wrote
+             * zeros); an integer store at index 1 was seen to work.  The
              * ordinary bindless image write, which the fragment stage
              * and every non-sampling compute shader already use on this
              * chip, stores correctly: 8 fail -> 0 fail, with 2823
