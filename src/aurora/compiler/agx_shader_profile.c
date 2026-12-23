@@ -1687,6 +1687,299 @@ guard_shadow_descriptor(nir_shader *nir)
    return false;
 }
 
+/* The low- and high-roughness paths begin with the same explicit-LOD
+ * sample. Prove equality up to and including the fetch before changing
+ * either arm. Only preamble reads and pure ALU may precede it.
+ */
+static unsigned
+common_ray_fetch(nir_shader *nir, nir_if *nif)
+{
+   nir_instr *x = nir_block_first_instr(nir_if_first_then_block(nif));
+   nir_instr *y = nir_block_first_instr(nir_if_first_else_block(nif));
+   if (!x || !y || x->type != nir_instr_type_intrinsic ||
+       nir_instr_as_intrinsic(x)->intrinsic != nir_intrinsic_load_preamble)
+      return 0;
+
+   unsigned count = 0;
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   for (unsigned n = 1; x && y && n <= 32;
+        x = nir_instr_next(x), y = nir_instr_next(y), ++n) {
+      if (x->type != y->type)
+         break;
+
+      if (x->type == nir_instr_type_intrinsic) {
+         if (nir_instr_as_intrinsic(x)->intrinsic != nir_intrinsic_load_preamble ||
+             nir_instr_as_intrinsic(y)->intrinsic != nir_intrinsic_load_preamble)
+            break;
+      } else if (x->type == nir_instr_type_alu) {
+         /* nir_instrs_equal permits merging different FP controls. */
+         if (nir_instr_as_alu(x)->fp_math_ctrl !=
+             nir_instr_as_alu(y)->fp_math_ctrl)
+            break;
+      } else if (x->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(x);
+         if (tex->op != nir_texop_txl || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+             tex->is_shadow || tex->is_sparse || tex->texture_non_uniform ||
+             tex->sampler_non_uniform || tex->def.bit_size != 32)
+            break;
+      } else {
+         break;
+      }
+
+      if (nir_instr_def(x)->bit_size != nir_instr_def(y)->bit_size)
+         break;
+
+      /* Compare using the earlier matched definitions, without editing
+       * the live instructions or their use lists on a mismatch.
+       */
+      nir_instr *copy = nir_instr_clone_deep(nir, y, remap);
+      bool same = nir_instrs_equal(x, copy);
+      _mesa_hash_table_insert(remap, nir_instr_def(y), nir_instr_def(x));
+      nir_instr_free(copy);
+      if (!same)
+         break;
+
+      if (x->type == nir_instr_type_tex) {
+         count = n;
+         break;
+      }
+   }
+   _mesa_hash_table_destroy(remap, NULL);
+   return count;
+}
+
+bool
+agx_share_ray_fetches(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_if *nif = nir_block_get_following_if(block);
+      if (!nif)
+         continue;
+
+      unsigned n = common_ray_fetch(nir, nif);
+      if (n < 12)
+         continue;
+
+      /* Keep the first fetch branch-local. Carrying that first result
+       * through the following march introduces two scoreboard drains
+       * and loses the spill-free allocation. Share its coordinates too.
+       */
+      if (!progress)
+         --n;
+
+      for (unsigned i = 0; i < n; ++i) {
+         nir_instr *a = nir_block_first_instr(nir_if_first_then_block(nif));
+         nir_instr *b = nir_block_first_instr(nir_if_first_else_block(nif));
+         nir_instr_move(nir_after_block(block), a);
+         nir_def_rewrite_uses(nir_instr_def(b), nir_instr_def(a));
+         nir_instr_remove(b);
+      }
+      progress = true;
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/* Move vertex inputs across a read-only diamond, keeping the conditional
+ * texture load guarded. Only consider reads in the immediate merge, executed
+ * by all invocations in the entry block. Include their local address chains
+ * but never move a phi or an instruction dependent on the texture result.
+ */
+static bool
+vertex_input_diamond(nir_if *nif)
+{
+   nir_block *yes = nir_if_first_then_block(nif);
+   nir_block *no = nir_if_first_else_block(nif);
+   if (yes != nir_if_last_then_block(nif) || no != nir_if_last_else_block(nif) ||
+       nir_block_first_instr(no))
+      return false;
+
+   unsigned loads = 0;
+   nir_foreach_instr(I, yes) {
+      switch (I->type) {
+      case nir_instr_type_alu:
+      case nir_instr_type_load_const:
+         break;
+      case nir_instr_type_tex:
+         if (nir_instr_as_tex(I)->op != nir_texop_txf)
+            return false;
+         loads++;
+         break;
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(I);
+         if (intr->intrinsic == nir_intrinsic_load_preamble)
+            break;
+         if (intr->intrinsic != nir_intrinsic_load_constant_agx ||
+             (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+   }
+   return loads == 1;
+}
+
+static bool
+early_vertex_inputs(nir_block *entry, nir_block *merge)
+{
+   nir_instr *prefix[64];
+   uint64_t needed = 0;
+   unsigned count = 0, loads = 0;
+   nir_foreach_instr(I, merge) {
+      if (count == ARRAY_SIZE(prefix))
+         return false;
+
+      prefix[count++] = I;
+      if (I->type == nir_instr_type_phi || I->type == nir_instr_type_alu ||
+          I->type == nir_instr_type_load_const)
+         continue;
+      if (I->type != nir_instr_type_intrinsic)
+         return false;
+
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(I);
+      if (intr->intrinsic == nir_intrinsic_load_preamble)
+         continue;
+      if (intr->intrinsic != nir_intrinsic_load_constant_agx ||
+          !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) ||
+          (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
+         return false;
+
+      needed |= BITFIELD64_BIT(count - 1);
+      if (++loads == 3)
+         break;
+   }
+
+   if (loads != 3)
+      return false;
+
+   for (int i = (int)count - 1; i >= 0; --i) {
+      if (!(needed & BITFIELD64_BIT(i)))
+         continue;
+
+      nir_instr *I = prefix[i];
+      if (I->type == nir_instr_type_phi)
+         return false;
+      if (I->type == nir_instr_type_load_const)
+         continue;
+
+      nir_alu_instr *alu = I->type == nir_instr_type_alu
+                              ? nir_instr_as_alu(I) : NULL;
+      nir_intrinsic_instr *intr = alu ? NULL : nir_instr_as_intrinsic(I);
+      unsigned n = alu ? nir_op_infos[alu->op].num_inputs
+                       : nir_intrinsic_infos[intr->intrinsic].num_srcs;
+      for (unsigned k = 0; k < n; ++k) {
+         nir_src src = alu ? alu->src[k].src : intr->src[k];
+         nir_instr *producer = nir_def_instr(src.ssa);
+         if (producer->block == entry)
+            continue;
+
+         int j = i - 1;
+         while (j >= 0 && prefix[j] != producer)
+            --j;
+         if (j < 0)
+            return false;
+         needed |= BITFIELD64_BIT(j);
+      }
+   }
+
+   u_foreach_bit64(i, needed)
+      nir_instr_move(nir_after_block(entry), prefix[i]);
+
+   return true;
+}
+
+/* The current and previous position loops compute the same capped record
+ * count. Lift only bounded integer arithmetic, so CSE can share the count
+ * without carrying an extra pointer or a load through either loop.
+ */
+static bool
+lift_vertex_count(nir_instr *I, nir_block *body, nir_block *dest,
+                  unsigned depth, bool commit)
+{
+   if (I->block != body)
+      return nir_block_dominates(I->block, dest);
+
+   if (depth > 8)
+      return false;
+
+   if (I->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(I);
+      switch (alu->op) {
+      case nir_op_iadd:
+      case nir_op_iand:
+      case nir_op_ushr:
+      case nir_op_bcsel:
+      case nir_op_ine:
+      case nir_op_umin:
+         break;
+      default:
+         return false;
+      }
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (!lift_vertex_count(nir_def_instr(alu->src[i].src.ssa), body,
+                                dest, depth + 1, commit))
+            return false;
+      }
+   } else if (I->type != nir_instr_type_load_const) {
+      return false;
+   }
+
+   if (commit)
+      nir_instr_move(nir_after_block_before_jump(dest), I);
+   return true;
+}
+
+bool
+agx_vertex_loop_setup(nir_shader *nir, bool move_inputs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_block *entry = nir_start_block(impl);
+   nir_if *nif = nir_block_get_following_if(entry);
+   if (!nif || !vertex_input_diamond(nif))
+      return false;
+
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_instr *counts[8];
+   unsigned n = 0;
+   nir_foreach_block(block, impl) {
+      if (block->cf_node.parent->type != nir_cf_node_loop ||
+          nir_loop_first_block(nir_cf_node_as_loop(block->cf_node.parent)) != block ||
+          !nir_block_dominates(merge, block))
+         continue;
+
+      nir_foreach_instr(I, block) {
+         if (I->type != nir_instr_type_alu)
+            continue;
+
+         nir_alu_instr *alu = nir_instr_as_alu(I);
+         if (alu->op != nir_op_umin || alu->def.num_components != 1 ||
+             alu->def.bit_size != 32 || !nir_src_is_const(alu->src[1].src) ||
+             !util_is_power_of_two_nonzero(nir_alu_src_as_uint(alu->src[1])) ||
+             !lift_vertex_count(I, block, merge, 0, false))
+            continue;
+
+         if (n == ARRAY_SIZE(counts))
+            return false;
+         counts[n++] = I;
+         break;
+      }
+   }
+
+   if (n < 2)
+      return false;
+
+   if (move_inputs)
+      early_vertex_inputs(entry, merge);
+   for (unsigned i = 0; i < n; ++i)
+      lift_vertex_count(counts[i], counts[i]->block, merge, 0, true);
+
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 void
 agx_opt_profile_nir(nir_shader *nir)
 {
@@ -1741,4 +2034,238 @@ agx_opt_profile_nir(nir_shader *nir)
       nir_divergence_analysis(nir);
       nir_validate_shader(nir, "full record path");
    }
+}
+
+/* A constant read can survive in both programs even when the preamble
+ * already uses it for other calculations. Match the entire address tree,
+ * including every swizzle, bounds check and zero-page selection.
+ */
+static bool
+fog_input_equal(nir_def *a, nir_def *b, unsigned reserved, unsigned *budget)
+{
+   if (!*budget || a->num_components != b->num_components ||
+       a->bit_size != b->bit_size)
+      return false;
+   --*budget;
+
+   nir_instr *i = nir_def_instr(a), *j = nir_def_instr(b);
+   if (i->type != j->type)
+      return false;
+
+   switch (i->type) {
+   case nir_instr_type_load_const:
+      return nir_instrs_equal(i, j);
+   case nir_instr_type_alu: {
+      nir_alu_instr *x = nir_instr_as_alu(i), *y = nir_instr_as_alu(j);
+      if (x->op != y->op || a->num_components != 1 ||
+          x->no_signed_wrap != y->no_signed_wrap ||
+          x->no_unsigned_wrap != y->no_unsigned_wrap)
+         return false;
+      switch (x->op) {
+      case nir_op_iadd:
+      case nir_op_umin:
+      case nir_op_ishl:
+      case nir_op_ult:
+      case nir_op_bcsel:
+      case nir_op_pack_64_2x32_split:
+         break;
+      default:
+         return false;
+      }
+      for (unsigned n = 0; n < nir_op_infos[x->op].num_inputs; ++n) {
+         if (x->src[n].swizzle[0] != y->src[n].swizzle[0] ||
+             !fog_input_equal(x->src[n].src.ssa, y->src[n].src.ssa,
+                              reserved, budget))
+            return false;
+      }
+      return true;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *x = nir_instr_as_intrinsic(i);
+      nir_intrinsic_instr *y = nir_instr_as_intrinsic(j);
+      if (x->intrinsic != y->intrinsic)
+         return false;
+      if (x->intrinsic == nir_intrinsic_load_preamble) {
+         return nir_intrinsic_preamble_class(x) == nir_preamble_class_general &&
+                a->bit_size == 64 && a->num_components == 1 &&
+                reserved >= 4 && nir_intrinsic_base(x) <= reserved - 4 && nir_instrs_equal(i, j);
+      }
+      if (x->intrinsic != nir_intrinsic_load_constant_agx)
+         return false;
+      unsigned access = nir_intrinsic_access(x);
+      if (!(access & ACCESS_CAN_SPECULATE) || (access & ACCESS_VOLATILE) ||
+          (access | ACCESS_IS_SPECULATED) != nir_intrinsic_access(y) ||
+          nir_intrinsic_base(x) != nir_intrinsic_base(y) ||
+          nir_intrinsic_format(x) != nir_intrinsic_format(y) ||
+          nir_intrinsic_sign_extend(x) != nir_intrinsic_sign_extend(y))
+         return false;
+      return fog_input_equal(x->src[1].ssa, y->src[1].ssa, reserved, budget) &&
+             fog_input_equal(x->src[0].ssa, y->src[0].ssa, reserved, budget);
+   }
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+fog_find_input(nir_function_impl *pre, nir_def *target, unsigned reserved)
+{
+   nir_foreach_instr(i, nir_start_block(pre)) {
+      if (i->type != nir_instr_type_intrinsic ||
+          nir_instr_as_intrinsic(i)->intrinsic != nir_intrinsic_load_constant_agx)
+         continue;
+      unsigned budget = 96;
+      if (fog_input_equal(target, nir_instr_def(i), reserved, &budget))
+         return nir_instr_def(i);
+   }
+   return NULL;
+}
+
+/* Find a checked address with a descriptor the preamble already fetches.
+ * Reproduce its original integer comparison and both pointer lanes.
+ */
+static nir_def *
+fog_address_input(nir_function_impl *pre, nir_alu_instr *pack, unsigned reserved,
+                  uint32_t *limit)
+{
+   if (pack->op != nir_op_pack_64_2x32_split ||
+       pack->def.num_components != 1 || pack->def.divergent)
+      return NULL;
+   nir_alu_instr *lo = nir_src_as_alu(pack->src[0].src);
+   nir_alu_instr *hi = nir_src_as_alu(pack->src[1].src);
+   if (!lo || !hi || lo->op != nir_op_bcsel || hi->op != nir_op_bcsel ||
+       lo->def.num_components != 1 || hi->def.num_components != 1 ||
+       lo->src[0].src.ssa != hi->src[0].src.ssa ||
+       !nir_src_is_const(lo->src[2].src) || nir_alu_src_as_uint(lo->src[2]) ||
+       !nir_src_is_const(hi->src[2].src) || nir_alu_src_as_uint(hi->src[2]) != 1 ||
+       lo->src[1].swizzle[0] != 0 || hi->src[1].swizzle[0] != 1 ||
+       lo->src[1].src.ssa != hi->src[1].src.ssa)
+      return NULL;
+
+   nir_def *d = lo->src[1].src.ssa;
+   nir_alu_instr *ok = nir_src_as_alu(lo->src[0].src);
+   if (!ok || ok->op != nir_op_ult || ok->def.num_components != 1 ||
+       ok->src[1].src.ssa != d || ok->src[1].swizzle[0] != 2 ||
+       !nir_src_is_const(ok->src[0].src) || d->bit_size != 32 ||
+       d->num_components != 4)
+      return NULL;
+   *limit = nir_alu_src_as_uint(ok->src[0]);
+   return fog_find_input(pre, d, reserved);
+}
+
+/* Reuse gaps left by dead exports. Count partial reads, writes and
+ * implicit bindless pairs, and keep all launch inputs immutable.
+ */
+static bool
+fog_free_inputs(nir_shader *nir, unsigned reserved, unsigned end,
+                unsigned *wide, unsigned *word)
+{
+   bool used[512] = {0};
+   if (end > ARRAY_SIZE(used) || reserved >= end)
+      return false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(i, block) {
+            if (i->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(i);
+            bool store = in->intrinsic == nir_intrinsic_store_preamble;
+            unsigned base, count;
+            if (store || in->intrinsic == nir_intrinsic_load_preamble) {
+               if (nir_intrinsic_preamble_class(in) != nir_preamble_class_general)
+                  continue;
+               base = nir_intrinsic_base(in);
+               if (store && base < reserved)
+                  return false;
+               nir_def *d = store ? in->src[0].ssa : &in->def;
+               count = DIV_ROUND_UP(d->bit_size, 16) * d->num_components;
+            } else if (in->intrinsic == nir_intrinsic_bindless_image_agx ||
+                       in->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+               base = nir_intrinsic_desc_set(in);
+               count = 4;
+            } else {
+               continue;
+            }
+            if (base >= end || count > end - base)
+               return false;
+            for (unsigned j = 0; j < count; ++j)
+               used[base + j] = true;
+         }
+      }
+   }
+   unsigned start = end;
+   while (start > reserved && !used[start - 1])
+      --start;
+   *wide = ALIGN_POT(start, 4);
+   if (*wide + 8 > end)
+      return false;
+   for (unsigned j = ALIGN_POT(reserved, 2); j + 2 <= *wide; j += 2) {
+      if (!used[j] && !used[j + 1]) {
+         *word = j;
+         return true;
+      }
+   }
+   return false;
+}
+
+bool
+agx_reuse_fog_inputs(nir_shader *nir, unsigned reserved, unsigned end)
+{
+   nir_function_impl *main = nir_shader_get_entrypoint(nir);
+   unsigned wide, word;
+   if (!main->preamble || !fog_free_inputs(nir, reserved, end, &wide, &word))
+      return false;
+   nir_function_impl *pre = main->preamble->impl;
+   nir_def *vec = NULL, *value = NULL, *address = NULL, *desc = NULL;
+   uint32_t limit = 0;
+   nir_foreach_block(block, main) {
+      nir_foreach_instr(i, block) {
+         if (i->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *ld = nir_instr_as_intrinsic(i);
+         if (ld->intrinsic != nir_intrinsic_load_constant_agx ||
+             ld->def.bit_size != 32 || ld->def.divergent)
+            continue;
+         if (!vec && ld->def.num_components == 3) {
+            value = fog_find_input(pre, &ld->def, reserved);
+            if (value)
+               vec = &ld->def;
+         }
+         if (!desc && ld->def.num_components == 4) {
+            nir_alu_instr *pack = nir_src_as_alu(ld->src[0]);
+            if (!pack || pack->op != nir_op_pack_64_2x32_split)
+               continue;
+            unsigned uses = 0;
+            nir_foreach_use(src, &pack->def)
+               ++uses;
+            if (uses < 4)
+               continue;
+            desc = fog_address_input(pre, pack, reserved, &limit);
+            if (desc)
+               address = &pack->def;
+         }
+      }
+   }
+   if (!vec || !desc)
+      return false;
+
+   nir_builder p = nir_builder_at(nir_after_block_before_jump(nir_start_block(pre)));
+   nir_def *ok = nir_ult(&p, nir_imm_int(&p, limit), nir_channel(&p, desc, 2));
+   nir_def *lo = nir_bcsel(&p, ok, nir_channel(&p, desc, 0), nir_imm_int(&p, 0));
+   nir_def *hi = nir_bcsel(&p, ok, nir_channel(&p, desc, 1), nir_imm_int(&p, 1));
+   nir_store_preamble(&p, nir_pack_64_2x32_split(&p, lo, hi), .base = wide);
+   nir_store_preamble(&p, nir_channel(&p, value, 0), .base = word);
+   nir_def *pair = nir_vec2(&p, nir_channel(&p, value, 1),
+                            nir_channel(&p, value, 2));
+   nir_store_preamble(&p, pair, .base = wide + 4);
+   nir_progress(true, pre, nir_metadata_control_flow);
+
+   nir_builder b = nir_builder_at(nir_before_instr(nir_def_instr(address)));
+   nir_def_replace(address, nir_load_preamble(&b, 1, 64, .base = wide));
+   b.cursor = nir_before_instr(nir_def_instr(vec));
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = word);
+   nir_def *yz = nir_load_preamble(&b, 2, 32, .base = wide + 4);
+   nir_def_replace(vec, nir_vec3(&b, x, nir_channel(&b, yz, 0),
+                                 nir_channel(&b, yz, 1)));
+   return nir_progress(true, main, nir_metadata_control_flow);
 }

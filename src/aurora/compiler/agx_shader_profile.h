@@ -71,6 +71,9 @@ agx_ray_unroll_fits(const struct agx_device_key *dev)
 
 bool agx_pair_fog_loads(nir_shader *nir);
 void agx_opt_profile_nir(nir_shader *nir);
+bool agx_vertex_loop_setup(nir_shader *nir, bool move_inputs);
+bool agx_share_ray_fetches(nir_shader *nir);
+bool agx_reuse_fog_inputs(nir_shader *nir, unsigned reserved, unsigned end);
 void agx_schedule_profile(agx_context *ctx,
                           const struct agx_shader_profile *profile);
 bool agx_remat_profile(agx_context *ctx, enum agx_profile_remat group);

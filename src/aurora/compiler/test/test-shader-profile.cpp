@@ -1107,3 +1107,187 @@ TEST(ShaderProfile, VolumeWriteJoinsAtLastCommonEdge)
       ralloc_free(b.shader);
    }
 }
+
+TEST(ShaderProfile, ShareOnlyMatchingExplicitRaySamples)
+{
+   enum Case { Good, Preamble, Arithmetic, FpMode, Lod, Source, Index,
+               NonUniform, Short, OtherOp, Extra };
+   for (unsigned mode = Good; mode <= Extra; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "ray_prefix");
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *u = nir_u2f32(&b, lane);
+      nir_def *v = nir_fneg(&b, u);
+      nir_def *lod = nir_imm_float(&b, 0);
+      nir_def *value = lod;
+      for (unsigned step = 0; step < 3; ++step) {
+         auto arm = [&](bool other) {
+            nir_def *base = nir_load_preamble(
+               &b, 1, 32, .base = other && mode == Preamble ? 8 : 4);
+            nir_def *x = base;
+            if (other && mode == Extra)
+               nir_load_local_invocation_index(&b);
+            for (unsigned j = 0; j < (mode == Short ? 2u : 12u); ++j) {
+               x = other && mode == Arithmetic && j == 7
+                      ? nir_fmul(&b, x, u)
+                      : nir_fadd(&b, x, u);
+               if (other && mode == FpMode && j == 5)
+                  nir_def_as_alu(x)->fp_math_ctrl ^= nir_fp_exact;
+            }
+
+            nir_def *uv = nir_vec2(&b, x, other && mode == Source ? u : v);
+            nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+            tex->op = mode == OtherOp ? nir_texop_txb : nir_texop_txl;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->texture_index = other && mode == Index ? 1 : 0;
+            tex->texture_non_uniform = mode == NonUniform;
+            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+            tex->src[1] = nir_tex_src_for_ssa(
+               mode == OtherOp ? nir_tex_src_bias : nir_tex_src_lod,
+               other && mode == Lod ? u : lod);
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            return nir_channel(&b, &tex->def, other ? 0 : 1);
+         };
+         nir_if *nif = nir_push_if(&b, nir_ieq_imm(&b, lane, step));
+         nir_def *a = arm(false);
+         nir_push_else(&b, nif);
+         nir_def *d = arm(true);
+         nir_pop_if(&b, nif);
+         value = nir_fadd(&b, value, nir_if_phi(&b, a, d));
+      }
+      nir_store_global(&b, value, nir_imm_int64(&b, 4096), .align_mul = 4);
+      EXPECT_EQ(agx_share_ray_fetches(b.shader), mode == Good);
+      unsigned samples = 0, bases = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(I, block) {
+            samples += I->type == nir_instr_type_tex;
+            bases += I->type == nir_instr_type_intrinsic &&
+                     nir_instr_as_intrinsic(I)->intrinsic ==
+                        nir_intrinsic_load_preamble;
+         }
+      }
+      EXPECT_EQ(samples, mode == Good ? 4u : 6u);
+      EXPECT_EQ(bases, mode == Good ? 3u : 6u);
+      if (mode == Good)
+         nir_validate_shader(b.shader, "common ray fetch");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(ShaderProfile, VertexCountAndIndependentReads)
+{
+   enum Case { Good, DependentRead, UnsafeRead, DependentLimit, SingleLoop,
+               NonEmptyElse, CountsOnly, Multiple, NotFetch };
+   for (unsigned mode = Good; mode <= NotFetch; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vertex_counts");
+      nir_def *id = nir_load_vertex_id(&b);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *base = nir_imm_int64(&b, 4096);
+      nir_block *entry = nir_def_instr(id)->block;
+      nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, id, 0));
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = mode == NotFetch ? nir_texop_txl : nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_uint32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, id, id));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, zero);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_def *hit = nir_channel(&b, &tex->def, 0);
+      nir_push_else(&b, nif);
+      if (mode == NonEmptyElse)
+         nir_load_vertex_id(&b);
+      nir_pop_if(&b, nif);
+      nir_def *val = nir_if_phi(&b, hit, zero);
+      nir_block *merge = nir_def_instr(val)->block;
+      nir_def *reads[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_def *index = mode == DependentRead && i == 2 ? val : id;
+         reads[i] = nir_load_constant_agx(
+            &b, 1, 32, base, nir_iadd_imm(&b, index, i + 1),
+            .access = (enum gl_access_qualifier)(
+               mode == UnsafeRead && i == 2 ? 0 : ACCESS_CAN_SPECULATE),
+            .format = PIPE_FORMAT_R32_UINT);
+      }
+
+      nir_def *cap[5];
+      unsigned loops = mode == SingleLoop ? 1 : mode == Multiple ? 5 : 2;
+      for (unsigned i = 0; i < loops; ++i) {
+         nir_loop *loop = nir_push_loop(&b);
+         nir_def *n = mode == DependentLimit ? nir_load_vertex_id(&b) : reads[2];
+         cap[i] = nir_umin(&b, nir_iand_imm(&b, n, ~3u), nir_imm_int(&b, 4096));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_loop(&b, loop);
+      }
+      bool early = mode == Good || mode == Multiple;
+      bool changed = early || mode == DependentRead || mode == UnsafeRead ||
+                     mode == CountsOnly;
+      EXPECT_EQ(agx_vertex_loop_setup(b.shader, mode != CountsOnly), changed);
+      for (auto *r : reads)
+         EXPECT_EQ(nir_def_instr(r)->block, early ? entry : merge);
+      for (unsigned i = 0; i < loops; ++i)
+         EXPECT_EQ(nir_def_instr(cap[i])->block == merge, changed);
+      EXPECT_EQ(tex->instr.block, nir_if_first_then_block(nif));
+      EXPECT_FALSE(agx_vertex_loop_setup(b.shader, mode != CountsOnly));
+      nir_validate_shader(b.shader, "vertex record counts");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(ShaderProfile, FogInputsRequireIdenticalReadsAndPrivateSlots)
+{
+   enum Case { Good, NoRoom, ReadOverlap, WriteOverlap, LoadOffset,
+               OtherRoot, OtherDescriptor, Swizzle, WrongGuard, Volatile };
+   for (unsigned mode = Good; mode <= Volatile; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fog_inputs");
+      nir_function *fn = nir_function_create(b.shader, "preamble");
+      b.impl->preamble = fn;
+      fn->is_preamble = true;
+      nir_builder p = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));
+      auto load = [&](nir_builder *q, unsigned n, unsigned off) {
+         bool pre = q == &p;
+         return nir_load_constant_agx(
+            q, n, 32, nir_load_preamble(q, 1, 64,
+               .base = (int)(pre && mode == OtherRoot ? 4 : 0)),
+            nir_imm_int(q, off),
+            .access = (enum gl_access_qualifier)(
+               ACCESS_CAN_SPECULATE | (pre ? ACCESS_IS_SPECULATED : 0) |
+               (mode == Volatile ? ACCESS_VOLATILE : 0)),
+            .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      };
+      load(&p, 4, mode == OtherDescriptor ? 8 : 7);
+      load(&p, 3, mode == LoadOffset ? 9 : 5);
+      nir_def *d = load(&b, 4, 7);
+      nir_def *ok = nir_ult(&b, nir_imm_int(&b, 192),
+                            nir_channel(&b, d, mode == Swizzle ? 3 : 2));
+      nir_def *lo = nir_bcsel(&b, ok, nir_channel(&b, d, 0), nir_imm_int(&b, 0));
+      nir_def *hi = nir_bcsel(&b, ok, nir_channel(&b, d, 1),
+                              nir_imm_int(&b, mode == WrongGuard ? 0 : 1));
+      nir_def *address = nir_pack_64_2x32_split(&b, lo, hi);
+      for (unsigned i = 0; i < 4; ++i)
+         nir_load_constant_agx(&b, 4, 32, address, nir_imm_int(&b, i),
+                               .format = PIPE_FORMAT_R32_UINT);
+      load(&b, 3, 5);
+      nir_load_preamble(&b, 1, 32, .base = 10);
+      if (mode == ReadOverlap)
+         nir_load_preamble(&b, 1, 16, .base = 13);
+      if (mode == WriteOverlap)
+         nir_store_preamble(&p, nir_imm_int(&p, 1), .base = 16);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      nir_divergence_analysis(b.shader);
+      EXPECT_EQ(agx_reuse_fog_inputs(b.shader, 8, mode == NoRoom ? 16 : 20),
+                mode == Good);
+      if (mode == Good)
+         nir_validate_shader(b.shader, "shared fog inputs");
+      ralloc_free(b.shader);
+   }
+}

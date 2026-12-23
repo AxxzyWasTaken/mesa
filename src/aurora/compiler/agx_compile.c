@@ -33684,8 +33684,34 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       nir_divergence_analysis(nir);
    }
 
+   if (stage == MESA_SHADER_COMPUTE && !key->is_helper && !key->secondary &&
+       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       !info->agx3_uniform_dma_count &&
+       agx_shader_profile(nir)->kind == AGX_PROFILE_FOG &&
+       agx_reuse_fog_inputs(nir, key->reserved_preamble, info->push_count)) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_divergence_analysis(nir);
+   }
+
    if (is_agx3 && !key->is_helper)
       agx_opt_profile_nir(nir);
+
+   if (stage == MESA_SHADER_VERTEX && !key->fast_compile && !key->is_helper &&
+       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       agx_vertex_loop_setup(nir, agx_shader_profile(nir)->kind == AGX_PROFILE_VERTEX)) {
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_divergence_analysis(nir);
+   }
+
+   if (stage == MESA_SHADER_COMPUTE && !key->fast_compile && !key->is_helper &&
+       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       agx_profile_ray(nir) && agx_share_ray_fetches(nir)) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_divergence_analysis(nir);
+   }
 
    if (stage == MESA_SHADER_COMPUTE && !key->fast_compile && !key->is_helper &&
        agx3_native_compute && agx_nir_join_volume_writes(nir)) {
