@@ -1415,9 +1415,26 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
       dyn->generation++;
 
+      /* By then the PPP updates have also appended a scissor and a depth-bias
+       * record and selected them. */
+      const size_t saved_scissor = f.cs.scissor.size;
+      const size_t saved_dbias = f.cs.depth_bias.size;
+      const uint32_t saved_bt_scissor = f.cs.g17p_bind_tail.scissor_size;
+      const uint32_t saved_bt_dbias = f.cs.g17p_bind_tail.depth_bias_size;
+      const uint32_t saved_ds_offset = f.cs.g17p_draw_state.offset;
+      const uint32_t saved_ds_scissor = f.cs.g17p_draw_state.scissor_size;
+      const uint32_t saved_ds_dbias = f.cs.g17p_draw_state.depth_bias_size;
+
       uint8_t *vdm_rb = f.cs.current;
       CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 9, 4));
       CHECK(f.cs.current == vdm_rb);
+      CHECK(f.cs.scissor.size == saved_scissor);
+      CHECK(f.cs.depth_bias.size == saved_dbias);
+      CHECK(f.cs.g17p_bind_tail.scissor_size == saved_bt_scissor);
+      CHECK(f.cs.g17p_bind_tail.depth_bias_size == saved_bt_dbias);
+      CHECK(f.cs.g17p_draw_state.offset == saved_ds_offset);
+      CHECK(f.cs.g17p_draw_state.scissor_size == saved_ds_scissor);
+      CHECK(f.cs.g17p_draw_state.depth_bias_size == saved_ds_dbias);
       CHECK(f.cs.g17p_bind_tail.depth_bias_enable);
       CHECK(gfx->g17p_bind_tail_memo.raster_fragment_control == saved_rc);
 
