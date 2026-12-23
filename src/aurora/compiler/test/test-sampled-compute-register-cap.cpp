@@ -1478,46 +1478,76 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
    narrow.ra_spill_bytes = 120;
    narrow.device_loads = 820;
    narrow.stats.native = 13660;
-   EXPECT_TRUE(agx_m5_rt_straight_spill_worthwhile(&wide, &narrow));
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&wide, &narrow));
 
    agx_shader_info bad = narrow;
    bad.loop_ra_spill_ops = AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
    /* A few loop spills are fine: later rematerialization can remove them. */
    agx_shader_info few = narrow;
    few.loop_ra_spill_ops = few.innermost_loop_ra_spill_ops = 9;
-   EXPECT_TRUE(agx_m5_rt_straight_spill_worthwhile(&wide, &few));
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&wide, &few));
 
    bad = narrow;
    bad.ra_spill_bytes = AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B + 4;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
    bad = narrow;
    bad.ra_spill_ops = bad.stats.instrs / 64 + 1;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
    bad = narrow;
    bad.device_loads = 900;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
    /* 176 and 184 halves admit the same threads. */
    bad = narrow;
    bad.nr_gprs = 176;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
-   /* A kernel already at the default budget keeps its schedule. */
-   agx_shader_info fits = wide;
-   fits.nr_gprs = 160;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&fits, &narrow));
+   /* A kernel that fits the default budget may spill for 30 % more threads. */
+   for (unsigned gprs : {152u, 160u}) {
+      agx_shader_info fits = wide;
+      fits.nr_gprs = gprs;
+      EXPECT_TRUE(agx_rt_straight_spill_needed(&fits));
+      EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&fits, &narrow));
+   }
 
-   /* AGX3B default RT budget is 144 GPRs, so a 152-GPR shader qualifies when
-    * checked against AGX_AGX3B_RT_REGISTER_BUDGET even though <= 160. */
-   struct agx_shader_info agx3b_wide = wide;
-   agx3b_wide.nr_gprs = 152;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&agx3b_wide, &narrow));
-   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(
-      &agx3b_wide, &narrow, AGX_AGX3B_RT_REGISTER_BUDGET));
+   /* From 704 threads on, 832 are too few more to pay for the spills. */
+   for (unsigned gprs : {144u, 136u, 128u}) {
+      agx_shader_info fits = wide;
+      fits.nr_gprs = gprs;
+      EXPECT_FALSE(agx_rt_straight_spill_needed(&fits));
+      EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&fits, &narrow));
+   }
+
+   /* A kernel that spills in loops with a larger budget is not tried. */
+   agx_shader_info loops = wide;
+   loops.loop_ra_spill_ops = AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS;
+   EXPECT_FALSE(agx_rt_straight_spill_needed(&loops));
+}
+
+TEST(M5ComputeRegisterRetry, StepUpFallsBackTo768Threads)
+{
+   EXPECT_EQ(
+      agx_occupancy_for_register_count(AGX_M5_RT_STEP_UP_MID_BUDGET).max_threads,
+      768u);
+
+   /* Every step is kept */
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(160, true), 144u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(144, true), 128u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(128, true), 112u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(112, true), 104u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(104, true), 0u);
+
+   /* A miss ends the steps, except that 136 comes after 128 */
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(144, false), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(128, false), 136u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(136, true), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(136, false), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(112, false), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(104, false), 0u);
 }
 
 TEST(M5ComputeRegisterRetry, OnlyGiantSpillingKernelsSkipBudgets)

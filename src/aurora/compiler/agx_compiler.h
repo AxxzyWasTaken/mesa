@@ -54,13 +54,18 @@ extern "C" {
  * budgets, in order: 144 halves (704 threads), 128 halves (832 threads),
  * 112 halves (896 threads), and 104 halves (1024 threads).
  * It keeps each step that adds threads within the same allocator-only spill
- * bound, and stops at the first step that does not.
+ * bound, and stops at the first step that does not. The step from 144 to
+ * MISS_BUDGET passes over the 768 threads of MID_BUDGET, so a kernel that
+ * cannot hold the former tries the latter before it stops.
  */
 #define AGX_M5_RT_STEP_UP_BUDGETS {144u, 128u, 112u, 104u}
+#define AGX_M5_RT_STEP_UP_MISS_BUDGET 128u
+#define AGX_M5_RT_STEP_UP_MID_BUDGET  136u
 
-/* An M5 RT kernel that cannot hold the 640-thread tier within that bound may
- * still run at 832 threads if fewer than LOOP_OPS of its allocator spills are
- * in loops. Straight-line spills run at most once per thread, while the extra
+/* An RT kernel that ends at 640 threads or fewer, because every tighter budget
+ * spills more than that bound, may still run at 832 threads if fewer than
+ * LOOP_OPS of its allocator spills are in loops.
+ * Straight-line spills run at most once per thread, while the extra
  * threads hide traversal and texture latency for the whole program. On M5 Max a
  * reflection kernel ran 15 % faster this way than at 576 threads with almost no
  * spills. Such kernels still have 8 or 9 spill ops in a traversal loop at this
@@ -88,12 +93,11 @@ bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
                                      const struct agx_shader_info *trial);
 bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
+unsigned agx_m5_rt_next_step_up_budget(unsigned budget, bool kept);
 bool agx_rt_budget_hopeless(const struct agx_shader_info *info);
+bool agx_rt_straight_spill_needed(const struct agx_shader_info *current);
 bool agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
-                                      const struct agx_shader_info *trial,
-                                      unsigned default_budget);
-bool agx_m5_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
-                                         const struct agx_shader_info *trial);
+                                      const struct agx_shader_info *trial);
 bool agx_m5_sample_batch_worthwhile(const struct agx_shader_info *current,
                                     const struct agx_shader_info *trial);
 bool agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
