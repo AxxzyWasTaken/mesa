@@ -477,6 +477,19 @@ is_attachment_stored(const VkRenderingAttachmentInfo *att)
           att->resolveMode != VK_RESOLVE_MODE_NONE;
 }
 
+/* An end-of-tile program writes whole tiles, so it only resolves in passes that
+ * cover their attachments and resolve targets completely. It is part of a
+ * stream, which the last part of a suspended pass doesn't have if nothing is
+ * drawn there. All other passes store their samples and resolve the render area
+ * afterwards. */
+static bool
+hk_render_may_resolve_in_tile(const struct hk_rendering_state *render)
+{
+   return render->cr.whole_attachments &&
+          !hk_render_forbids_direct_resolve(render->flags,
+                                            render->resumed_in_cb);
+}
+
 static struct agx_bg_eot_shader *
 hk_get_bg_eot_shader(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key)
 {
@@ -607,7 +620,7 @@ static struct hk_bg_eot
 hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
                            const struct agx_bg_eot_key *framebuffer_key,
                            const VkRenderingInfo *info, bool store,
-                           bool partial_render, bool incomplete_render_area,
+                           bool partial_render,
                            struct hk_g17p_bg_eot_dev_cache *dc,
                            bool *in_device)
 {
@@ -710,7 +723,7 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
 
       direct_resolve = hk_agx3_g17p_mixed_direct_color_resolve_supported(
          &framebuffer_key->tib, resolve_targets, count, partial_render,
-         incomplete_render_area, suspend_resume, any_unstored_resolve,
+         !render->cr.whole_attachments, suspend_resume, any_unstored_resolve,
          color_and_resolve_views);
    }
    key.multisample_store = store && !direct_resolve && key.tib.nr_samples > 1;
@@ -1257,10 +1270,6 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
    const bool sparse_view_mask =
       incomplete_render_area && render->view_mask &&
       render->view_mask != BITFIELD64_MASK(render->cr.layers);
-   const bool partial_area = incomplete_render_area &&
-      (render->area.offset.x || render->area.offset.y ||
-       render->area.extent.width < render->cr.width ||
-       render->area.extent.height < render->cr.height);
 
    const uint16_t key_size = (uint16_t)(
       offsetof(struct hk_g17p_bg_eot_dev_key, att) +
@@ -1297,8 +1306,6 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
       const bool has_resolve =
          att->resolveMode != VK_RESOLVE_MODE_NONE &&
          att->resolveImageView != VK_NULL_HANDLE;
-      if (has_resolve && (hal300 || partial_area))
-         return false;
       if (hal300 && (att->resolveMode != VK_RESOLVE_MODE_NONE ||
                      att->resolveImageView != VK_NULL_HANDLE))
          return false;
@@ -1424,8 +1431,8 @@ static struct hk_bg_eot
 hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
                      struct agx_bg_eot_key *key,
                      const VkRenderingInfo *info, bool store,
-                     bool partial_render, bool incomplete_render_area,
-                     struct hk_g17p_bg_eot_dev_cache *dc, bool *in_device)
+                     bool partial_render, struct hk_g17p_bg_eot_dev_cache *dc,
+                     bool *in_device)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (in_device)
@@ -1438,7 +1445,7 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
        mrt == AGX_G17P_MRT_MIXED ||
        !hk_g17p_bg_eot_ops_uniform(key)) {
       return hk_build_g17p_mixed_bg_eot(cmd, key, info, store, partial_render,
-                                        incomplete_render_area, dc, in_device);
+                                        dc, in_device);
    }
 
    /* Vulkan keeps unused colour attachments as holes in the logical array.
@@ -1467,33 +1474,7 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
    info = &compact_info;
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
    const bool r11g11b10_own_class = hk_eot_r11g11b10_own_class(&dev->dev);
-   const bool suspend_resume =
-      hk_render_forbids_direct_resolve(render->flags, render->resumed_in_cb);
-   /* Single-target direct resolve supports partial renderArea via
-    * preserve_resolve_outside, while refusing sparse multiview viewMask.
-    * Both are false whenever incomplete_render_area is false. */
-   const bool sparse_view_mask =
-      incomplete_render_area && render->view_mask &&
-      render->view_mask != BITFIELD64_MASK(render->cr.layers);
-   if (!store && !partial_render && active_count == 1) {
-      const VkRenderingAttachmentInfo *att = &attachments[0];
-      const bool partial_area = incomplete_render_area &&
-         (render->area.offset.x || render->area.offset.y ||
-          render->area.extent.width < render->cr.width ||
-          render->area.extent.height < render->cr.height);
-      /* The EOT resolve writes full tiles. Merge the destination outside the
-       * API rectangle before that store, retaining native MSAA resolution.
-       * Suspended/resumed passes and sparse multiview masks must not
-       * direct-resolve. */
-      key->preserve_resolve_outside = partial_area && !suspend_resume &&
-         !sparse_view_mask &&
-         hk_agx3_g17p_direct_color_resolve_supported(
-            &key->tib, active_count,
-            att->resolveImageView != VK_NULL_HANDLE,
-            att->resolveMode == VK_RESOLVE_MODE_AVERAGE_BIT,
-            att->storeOp == VK_ATTACHMENT_STORE_OP_STORE,
-            r11g11b10_own_class);
-   }
+   const bool resolve_after_pass = !hk_render_may_resolve_in_tile(render);
    if (!hk_agx3_g17p_rt0_tile_layout_supported(&key->tib)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return (struct hk_bg_eot){0};
@@ -1520,7 +1501,7 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
       const bool has_resolve = att->resolveImageView != VK_NULL_HANDLE &&
                                att->resolveMode != VK_RESOLVE_MODE_NONE;
       const bool resolved_after_pass = has_resolve &&
-         (suspend_resume || sparse_view_mask ||
+         (resolve_after_pass ||
           !hk_agx3_g17p_direct_color_resolve_supported(
              &key->tib, active_count, has_resolve,
              att->resolveMode == VK_RESOLVE_MODE_AVERAGE_BIT, store_source,
@@ -1549,8 +1530,7 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
          .source_pbe_valid = iview && iview->planes[0].eot_pbe_valid,
          .resolve_pbe_valid = resolve && resolve->planes[0].eot_pbe_valid,
       };
-      key->store_and_resolve = key->multisample_store && !suspend_resume &&
-         !sparse_view_mask &&
+      key->store_and_resolve = key->multisample_store && !resolve_after_pass &&
          hk_agx3_g17p_store_and_resolve_supported(&key->tib, &fused);
    }
 
@@ -1648,7 +1628,7 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
          if (key->op[rt] == AGX_BG_CLEAR &&
              agx_m5_packed_clear_rt_ok(&key->tib, rt))
             key->packed_clear_mask |= BITFIELD_BIT(rt);
-         if (key->op[rt] == AGX_BG_LOAD && !key->preserve_resolve_outside &&
+         if (key->op[rt] == AGX_BG_LOAD &&
              color_att[rt].iview &&
              color_att[rt].iview->planes[0].background_raw32 &&
              !key->tib.spilled[rt] &&
@@ -1741,7 +1721,7 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
        * which is what key->multisample_store selects below.
        */
       const bool direct_resolve =
-         !partial_render && !suspend_resume && !sparse_view_mask &&
+         !partial_render && !resolve_after_pass &&
          hk_agx3_g17p_direct_color_resolve_supported(
             &key->tib, info->colorAttachmentCount,
             att->resolveImageView != VK_NULL_HANDLE,
@@ -2028,21 +2008,6 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
                iview, key->tib.layered,
                (key->raw32_load_mask & BITFIELD_BIT(0)) != 0),
          };
-         if (key->preserve_resolve_outside) {
-            const struct hk_image_view *resolve = color_att[0].resolve_iview;
-            textures[2] =
-               *hk_bg_load_texture_desc(resolve, key->tib.layered, false);
-            const VkRect2D area = cmd->state.gfx.render.area;
-            const uint32_t bounds[4] = {
-               area.offset.x, area.offset.y,
-               area.offset.x + area.extent.width,
-               area.offset.y + area.extent.height,
-            };
-            desc.resolve_bounds_va = hk_g17p_bg_eot_upload(
-               cmd, dc, bounds, sizeof(bounds), 16);
-            if (!desc.resolve_bounds_va)
-               return (struct hk_bg_eot){0};
-         }
          if (dual_mrt_active)
             textures[2] = *hk_bg_load_texture_desc(
                iview1, key->tib.layered,
@@ -2053,8 +2018,7 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
                   color_att[rt].iview, key->tib.layered,
                   (key->raw32_load_mask & BITFIELD_BIT(rt)) != 0);
          }
-         const size_t texture_size = key->preserve_resolve_outside
-            ? 3 * AGX_TEXTURE_GEN9_LENGTH : multi_mrt_active
+         const size_t texture_size = multi_mrt_active
             ? (2 * attachment_count - 1) * AGX_TEXTURE_GEN9_LENGTH : dual_mrt_active
             ? 3 * AGX_TEXTURE_GEN9_LENGTH : AGX_TEXTURE_GEN9_LENGTH;
          const uint64_t texture_va =
@@ -2110,7 +2074,8 @@ struct hk_g17p_bg_eot_cache_key {
    uint32_t layers;
    uint8_t color_attachment_count;
    uint8_t agx2_resolve_mask;
-   bool incomplete_render_area;
+   bool incomplete_render_area : 1;
+   bool whole_attachments : 1;
    bool suspend_resume;
    _Alignas(8) struct {
       uint64_t image_view;
@@ -2166,6 +2131,7 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
    cache_key.color_attachment_count = info->colorAttachmentCount;
    cache_key.agx2_resolve_mask = cmd->state.gfx.render.agx2_resolve_mask;
    cache_key.incomplete_render_area = incomplete_render_area;
+   cache_key.whole_attachments = cmd->state.gfx.render.cr.whole_attachments;
    cache_key.suspend_resume = hk_render_forbids_direct_resolve(
       cmd->state.gfx.render.flags, cmd->state.gfx.render.resumed_in_cb);
    for (unsigned i = 0; i < info->colorAttachmentCount; ++i) {
@@ -2976,7 +2942,8 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       }
       /* Raw tile words need floating-point arithmetic after the store.
        * Keep all attachments together on the shared shader resolve path. */
-      resolving &= !shader_resolve && !agx_tilebuffer_spills(&render->tilebuffer);
+      resolving &= !shader_resolve && hk_render_may_resolve_in_tile(render) &&
+                   !agx_tilebuffer_spills(&render->tilebuffer);
    }
    for (unsigned rt = 0; rt < count; ++rt) {
       const VkRenderingAttachmentInfo *att = &info->pColorAttachments[rt];
@@ -3304,7 +3271,8 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    struct hk_image_view *resolve =
       cmd->state.gfx.render.color_att[logical].resolve_iview;
    const bool has_resolve = att && att->resolveMode != VK_RESOLVE_MODE_NONE;
-   const bool final_resolve = store && !partial_render && has_resolve;
+   const bool final_resolve = store && !partial_render && has_resolve &&
+                              hk_render_may_resolve_in_tile(render);
    const bool store_source = att && att->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
    if (!view || info->colorAttachmentCount != 1 || !sample_stride ||
        (has_resolve &&
@@ -3842,7 +3810,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                ? hk_build_m5_bg_eot(cmd, &key, info, store, partial_render,
                                     dc, &in_device)
                : hk_build_g17p_bg_eot(cmd, &key, info, store, partial_render,
-                                      incomplete_render_area, dc, &in_device);
+                                      dc, &in_device);
             const bool built_direct_resolve = render->g17p_direct_color_resolve;
             render->g17p_direct_color_resolve =
                prev_direct_resolve || built_direct_resolve;
@@ -3874,7 +3842,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
             ? hk_build_m5_bg_eot(cmd, &key, info, store, partial_render,
                                  NULL, NULL)
             : hk_build_g17p_bg_eot(cmd, &key, info, store, partial_render,
-                                   incomplete_render_area, NULL, NULL);
+                                   NULL, NULL);
       if (cache && program.usc && !vk_command_buffer_has_error(&cmd->vk)) {
          cache->program[variant] = program;
          cache->valid_variants |= BITFIELD_BIT(variant);
@@ -4396,10 +4364,6 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       render->area.offset.x > 0 || render->area.offset.y > 0 ||
       render->area.extent.width < render->cr.width ||
       render->area.extent.height < render->cr.height;
-   /* A direct resolve writes whole tiles; outside a partial render area its
-    * background program merges the destination (preserve_resolve_outside),
-    * which is built from the attachment's own load. */
-   HK_COVER_REJECT_IF(direct_resolve && incomplete_render_area, "resolve_area");
 
    VkRenderingAttachmentInfo atts[HK_MAX_RTS], bg_atts[HK_MAX_RTS];
    uint8_t elide = 0, covered = 0;
@@ -9437,30 +9401,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
     * geometry after that is skipped, and its part of the resolve target is
     * never written, unless the pass processes empty tiles. That can't be known
     * here, so every pass that resolves in the tile asks for it. Loaded samples
-    * need it in any case: they are resolved even where nothing is drawn.
-    *
-    * With a smaller render area this also visits the tiles outside of it. The
-    * native AGX3 background program puts the resolve target's own pixels there
-    * (preserve_resolve_outside), so the target keeps them. A partial render
-    * stores them to the multisample image too, as it always did in tiles on
-    * the border of the area. HAL300 has no such program, so there only loaded
-    * samples still ask for it. */
-   bool tile_resolve =
-      render->agx2_resolve_mask ||
-      (render->g17p_direct_color_resolve &&
-       (!incomplete_render_area || agx_chip_native_agx3(dev->dev.chip)));
-   if (render->g17p_direct_color_resolve && !tile_resolve) {
-      for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {
-         const VkRenderingAttachmentInfo *att =
-            &pRenderingInfo->pColorAttachments[i];
-         if (att->imageView != VK_NULL_HANDLE &&
-             att->resolveMode != VK_RESOLVE_MODE_NONE &&
-             att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
-            tile_resolve = true;
-            break;
-         }
-      }
-   }
+    * need it in any case: they are resolved even where nothing is drawn. */
+   const bool tile_resolve =
+      render->g17p_direct_color_resolve || render->agx2_resolve_mask;
    const bool process_empty_tiles =
       resolved_clear || resolved_clear_z || resolved_clear_s || tile_resolve;
    render->empty_tiles_other = resolved_clear || tile_resolve;

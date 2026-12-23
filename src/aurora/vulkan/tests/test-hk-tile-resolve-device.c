@@ -2,8 +2,12 @@
  * Copyright 2026 Aurora Silicon contributors
  * SPDX-License-Identifier: MIT
  *
- * Which passes process empty tiles because they resolve in the tile (run under
- * the no-op DRM shim, one run per chip).
+ * Which passes resolve in the tile, and that they process empty tiles (run
+ * under the no-op DRM shim, one run per chip).
+ *
+ * An end-of-tile program writes whole tiles. A pass whose render area doesn't
+ * cover its images has to resolve afterwards, or it writes pixels outside of
+ * the area.
  *
  * Only the last end-of-tile program of a pass resolves in the tile. If the
  * hardware runs out of tiler heap during the pass, it stores the samples and
@@ -13,8 +17,10 @@
  *
  * Begin passes through the API and look at their control stream. Where the
  * driver resolves in the tile it has to process empty tiles, whatever the load
- * op is and also where it clears with a draw. Passes that don't resolve must
- * still skip them.
+ * op is and also where it clears with a draw. Other passes must still skip
+ * them. What the tile doesn't resolve has to be resolved by streams that the
+ * end of the pass adds, once, also if the pass was suspended or its stream is
+ * closed already.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -51,6 +57,8 @@ static PFN_vkGetDeviceProcAddr gdpa;
  * in a tile that nothing covers, so they clear those with a draw. */
 #define NARROW VK_FORMAT_R8G8B8A8_UNORM
 #define WIDE   VK_FORMAT_R16G16B16A16_SFLOAT
+#define UINT   VK_FORMAT_R8G8B8A8_UINT
+#define DEPTH  VK_FORMAT_D32_SFLOAT
 
 struct target {
    VkImage image;
@@ -59,19 +67,22 @@ struct target {
 };
 
 static struct target
-create_target(VkFormat format, VkSampleCountFlagBits samples)
+create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned size,
+              unsigned layers)
 {
    struct target t;
+   const bool depth = format == DEPTH;
    const VkImageCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
       .format = format,
-      .extent = {SIZE, SIZE, 1},
+      .extent = {size, size, 1},
       .mipLevels = 1,
-      .arrayLayers = 1,
+      .arrayLayers = layers,
       .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                     : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
    };
    CHECK(PROC(CreateImage)(device, &info, NULL, &t.image) == VK_SUCCESS);
    VkMemoryRequirements req;
@@ -86,9 +97,12 @@ create_target(VkFormat format, VkSampleCountFlagBits samples)
    const VkImageViewCreateInfo view = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = t.image,
-      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .viewType =
+         layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
       .format = format,
-      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      .subresourceRange = {depth ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                 : VK_IMAGE_ASPECT_COLOR_BIT,
+                           0, 1, 0, layers},
    };
    CHECK(PROC(CreateImageView)(device, &view, NULL, &t.view) == VK_SUCCESS);
    return t;
@@ -102,7 +116,14 @@ destroy_target(struct target *t)
    PROC(FreeMemory)(device, t->memory, NULL);
 }
 
-enum area { WHOLE, PART };
+/* The render area covers all images, a part of them, or all of the multisample
+ * images but not the larger resolve images. */
+enum area { WHOLE, PART, LARGER_RESOLVE };
+
+/* A pass in one piece, one whose stream is closed when it ends (as a barrier
+ * does), one suspended and resumed in the same command buffer or in the next
+ * one. */
+enum how { PLAIN, CLOSED, RESUMED, RESUMED_IN_NEXT };
 #define LOAD   VK_ATTACHMENT_LOAD_OP_LOAD
 #define CLEAR  VK_ATTACHMENT_LOAD_OP_CLEAR
 #define ANY    VK_ATTACHMENT_LOAD_OP_DONT_CARE
@@ -117,49 +138,65 @@ static const struct test {
    VkAttachmentStoreOp store;
    bool resolve;
    enum area area;
-   /* Without a resolve in the tile: does the pass still process empty tiles?
-    * -1 if that depends on how the chip clears. */
-   int otherwise;
+   enum how how;
+   unsigned layers; /* 0 for one */
+   uint32_t view_mask;
+   bool depth_resolve;
 } tests[] = {
-   {"narrow, any, resolve", NARROW, 1, ANY, DROP, true, WHOLE, 0},
-   {"narrow, any, store and resolve", NARROW, 1, ANY, STORE, true, WHOLE, 0},
-   {"narrow, clear, resolve", NARROW, 1, CLEAR, DROP, true, WHOLE, 1},
-   {"narrow, load, resolve", NARROW, 1, LOAD, DROP, true, WHOLE, 0},
-   {"wide, any, resolve", WIDE, 2, ANY, DROP, true, WHOLE, 0},
-   {"wide, clear, resolve", WIDE, 2, CLEAR, DROP, true, WHOLE, -1},
-   {"narrow, any, resolve, part", NARROW, 1, ANY, DROP, true, PART, 0},
-   {"narrow, clear, resolve, part", NARROW, 1, CLEAR, DROP, true, PART, -1},
-   {"wide, clear, resolve, part", WIDE, 2, CLEAR, DROP, true, PART, -1},
+   {"narrow, any, resolve", NARROW, 1, ANY, DROP, true, WHOLE},
+   {"narrow, any, store and resolve", NARROW, 1, ANY, STORE, true, WHOLE},
+   {"narrow, clear, resolve", NARROW, 1, CLEAR, DROP, true, WHOLE},
+   {"narrow, load, resolve", NARROW, 1, LOAD, DROP, true, WHOLE},
+   {"wide, any, resolve", WIDE, 2, ANY, DROP, true, WHOLE},
+   {"wide, clear, resolve", WIDE, 2, CLEAR, DROP, true, WHOLE},
+   /* These resolve after the pass. */
+   {"narrow, any, resolve, part", NARROW, 1, ANY, DROP, true, PART},
+   {"narrow, any, both, part", NARROW, 1, ANY, STORE, true, PART},
+   {"narrow, clear, resolve, part", NARROW, 1, CLEAR, DROP, true, PART},
+   {"narrow, load, resolve, part", NARROW, 1, LOAD, DROP, true, PART},
+   {"wide, any, resolve, part", WIDE, 2, ANY, DROP, true, PART},
+   {"wide, clear, resolve, part", WIDE, 2, CLEAR, DROP, true, PART},
+   {"narrow, any, larger resolve", NARROW, 1, ANY, DROP, true, LARGER_RESOLVE},
+   {"wide, any, larger resolve", WIDE, 2, ANY, DROP, true, LARGER_RESOLVE},
    /* Nothing resolves: visiting tiles without geometry would only cost. */
-   {"narrow, any, store", NARROW, 1, ANY, STORE, false, WHOLE, 0},
-   {"narrow, load, store", NARROW, 1, LOAD, STORE, false, WHOLE, 0},
-   {"wide, any, store", WIDE, 2, ANY, STORE, false, WHOLE, 0},
+   {"narrow, any, store", NARROW, 1, ANY, STORE, false, WHOLE},
+   {"narrow, load, store", NARROW, 1, LOAD, STORE, false, WHOLE},
+   {"wide, any, store", WIDE, 2, ANY, STORE, false, WHOLE},
+   /* Who resolves, however the pass ends. */
+   {"closed, part", NARROW, 1, ANY, DROP, true, PART, CLOSED},
+   {"closed, wide, part", WIDE, 2, ANY, DROP, true, PART, CLOSED},
+   {"resumed", NARROW, 1, ANY, DROP, true, WHOLE, RESUMED},
+   {"resumed, part", NARROW, 1, ANY, DROP, true, PART, RESUMED},
+   {"resumed in next", NARROW, 1, ANY, DROP, true, WHOLE, RESUMED_IN_NEXT},
+   {"resumed in next, part", NARROW, 1, ANY, DROP, true, PART, RESUMED_IN_NEXT},
+   {"two layers", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 2},
+   {"two layers, part", NARROW, 1, ANY, DROP, true, PART, PLAIN, 2},
+   {"both views", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 2, 3},
+   {"second view only", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 2, 2},
+   {"integer", UINT, 1, ANY, DROP, true, WHOLE},
+   {"integer, part", UINT, 1, ANY, DROP, true, PART},
+   {"depth too", NARROW, 1, ANY, DROP, true, WHOLE, PLAIN, 1, 0, true},
+   {"depth too, part", NARROW, 1, ANY, DROP, true, PART, PLAIN, 1, 0, true},
 };
 
-static bool
-check_pass(VkCommandPool pool, const struct test *t,
-           VkSampleCountFlagBits samples)
+/* End the pass and return how many streams that adds. A pass without draws may
+ * lose its own stream at the same time. */
+static unsigned
+end_rendering(VkCommandBuffer cb)
 {
-   const enum agx_chip chip = dev->dev.chip;
-   struct target ms[2], one[2];
-   VkRenderingAttachmentInfo att[2];
-   for (unsigned i = 0; i < t->colors; ++i) {
-      ms[i] = create_target(t->format, samples);
-      one[i] = create_target(t->format, VK_SAMPLE_COUNT_1_BIT);
-      att[i] = (VkRenderingAttachmentInfo){
-         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-         .imageView = ms[i].view,
-         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-         .resolveMode =
-            t->resolve ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE,
-         .resolveImageView = t->resolve ? one[i].view : VK_NULL_HANDLE,
-         .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
-         .loadOp = t->load,
-         .storeOp = t->store,
-         .clearValue.color.float32 = {0.25f, 0.5f, 0.75f, 1.0f},
-      };
-   }
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   const uint32_t last = cmd->sync.next_seq;
+   PROC(CmdEndRendering)(cb);
+   CHECK(!vk_command_buffer_has_error(&cmd->vk));
+   unsigned added = 0;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
+      added += cs->sync.seq > last;
+   return added;
+}
 
+static VkCommandBuffer
+begin_commands(VkCommandPool pool)
+{
    const VkCommandBufferAllocateInfo alloc = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
       .commandPool = pool,
@@ -172,38 +209,122 @@ check_pass(VkCommandPool pool, const struct test *t,
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
    };
    CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
-   const VkRenderingInfo info = {
+   return cb;
+}
+
+static bool
+check_pass(VkCommandPool pool, const struct test *t,
+           VkSampleCountFlagBits samples)
+{
+   const enum agx_chip chip = dev->dev.chip;
+   const unsigned layers = MAX2(t->layers, 1);
+   struct target ms[2], one[2], depth[2];
+   VkRenderingAttachmentInfo att[2], depth_att;
+   for (unsigned i = 0; i < t->colors; ++i) {
+      ms[i] = create_target(t->format, samples, SIZE, layers);
+      one[i] = create_target(t->format, VK_SAMPLE_COUNT_1_BIT,
+                             t->area == LARGER_RESOLVE ? 2 * SIZE : SIZE,
+                             layers);
+      att[i] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ms[i].view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .resolveMode = !t->resolve ? VK_RESOLVE_MODE_NONE
+                        : t->format == UINT ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+                                            : VK_RESOLVE_MODE_AVERAGE_BIT,
+         .resolveImageView = t->resolve ? one[i].view : VK_NULL_HANDLE,
+         .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = t->load,
+         .storeOp = t->store,
+         .clearValue.color.float32 = {0.25f, 0.5f, 0.75f, 1.0f},
+      };
+   }
+
+   if (t->depth_resolve) {
+      depth[0] = create_target(DEPTH, samples, SIZE, layers);
+      depth[1] = create_target(DEPTH, VK_SAMPLE_COUNT_1_BIT, SIZE, layers);
+      depth_att = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = depth[0].view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+         .resolveImageView = depth[1].view,
+         .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = ANY,
+         .storeOp = DROP,
+      };
+   }
+
+   VkCommandBuffer cb = begin_commands(pool), first = VK_NULL_HANDLE;
+   VkRenderingInfo info = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .renderArea = t->area == PART
                        ? (VkRect2D){{40, 24}, {SIZE / 2, SIZE / 2}}
                        : (VkRect2D){{0, 0}, {SIZE, SIZE}},
-      .layerCount = 1,
+      .layerCount = layers,
+      .viewMask = t->view_mask,
       .colorAttachmentCount = t->colors,
       .pColorAttachments = att,
+      .pDepthAttachment = t->depth_resolve ? &depth_att : NULL,
    };
+   bool once = true;
+   if (t->how == RESUMED || t->how == RESUMED_IN_NEXT) {
+      info.flags = VK_RENDERING_SUSPENDING_BIT;
+      PROC(CmdBeginRendering)(cb, &info);
+      once = end_rendering(cb) == 0;
+      if (t->how == RESUMED_IN_NEXT) {
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         first = cb;
+         cb = begin_commands(pool);
+      }
+      info.flags = VK_RENDERING_RESUMING_BIT;
+   }
    PROC(CmdBeginRendering)(cb, &info);
 
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
-   CHECK(!vk_command_buffer_has_error(&cmd->vk) && cmd->current_cs.gfx);
+   CHECK(!vk_command_buffer_has_error(&cmd->vk));
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
    const bool in_tile =
       render->g17p_direct_color_resolve || render->agx2_resolve_mask;
-   const bool empty = cmd->current_cs.gfx->cr.process_empty_tiles;
+   /* A resumed pass opens its stream with the first draw. */
+   CHECK(cmd->current_cs.gfx || info.flags);
+   const bool empty =
+      cmd->current_cs.gfx && cmd->current_cs.gfx->cr.process_empty_tiles;
 
-   int want = in_tile ? 1 : t->otherwise;
-   /* HAL300 can't keep the resolve target's pixels outside of the render area,
-    * so it must not visit the tiles there. */
-   if (in_tile && t->area == PART && agx_chip_hal300_path(chip))
-      want = t->load == LOAD;
-   const bool ok = (t->resolve || !in_tile) && (want < 0 || empty == want);
-   printf("%s %ux %-32s resolves %s, empty tiles %s%s\n", agx_chip_name(chip),
-          samples, t->name, in_tile ? "in the tile" : "not in the tile",
+   if (t->how == CLOSED)
+      hk_cmd_buffer_end_graphics(cmd);
+   const unsigned resolves = end_rendering(cb);
+
+   /* AGX2 asks for empty tiles in a pass that clears, also where a smaller
+    * render area makes it clear with a draw. */
+   const bool want = in_tile ||
+      (t->load == CLEAR && (t->area == WHOLE || !agx_chip_agx3_path(chip)));
+   const bool may = t->resolve && t->area == WHOLE && t->format != UINT &&
+                    (!t->view_mask || t->view_mask == BITFIELD_MASK(layers)) &&
+                    !info.flags;
+   /* One render for each image and view. AGX2 also replaces a pass that only
+    * clears with an image clear. */
+   const unsigned views = t->view_mask ? util_bitcount(t->view_mask) : 1;
+   const bool image_clear = t->load == CLEAR && t->area == WHOLE && !in_tile &&
+                            !agx_chip_agx3_path(chip);
+   const unsigned later = (t->resolve && !in_tile ? t->colors * views : 0) +
+                          t->depth_resolve + image_clear;
+   const bool ok = (may || !in_tile) && once && resolves == later &&
+                   (empty == want || info.flags);
+   printf("%s %ux %-32s resolves %s, %u streams after it, empty tiles %s%s\n",
+          agx_chip_name(chip), samples, t->name,
+          in_tile ? "in the tile" : "not in the tile", resolves,
           empty ? "processed" : "skipped", ok ? "" : "   WRONG");
    failures += !ok;
 
-   PROC(CmdEndRendering)(cb);
    CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   if (first)
+      PROC(FreeCommandBuffers)(device, pool, 1, &first);
+   if (t->depth_resolve) {
+      destroy_target(&depth[0]);
+      destroy_target(&depth[1]);
+   }
    for (unsigned i = 0; i < t->colors; ++i) {
       destroy_target(&ms[i]);
       destroy_target(&one[i]);
@@ -241,8 +362,13 @@ main(void)
       .queueCount = 1,
       .pQueuePriorities = &priority,
    };
+   VkPhysicalDeviceVulkan11Features f11 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+      .multiview = VK_TRUE,
+   };
    const VkPhysicalDeviceVulkan13Features f13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &f11,
       .dynamicRendering = VK_TRUE,
    };
    const VkDeviceCreateInfo device_info = {
