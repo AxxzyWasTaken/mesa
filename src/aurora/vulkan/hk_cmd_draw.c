@@ -8746,8 +8746,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
     * where the defect does not reach it (M4 Pro at 2x). That includes a reload
     * the pass doesn't store: if the pass is split, its first stream stores the
     * attachment in every tile that it processes, and the next one loads it. An
-    * attachment with STORE_OP_NONE is reloaded unless it is cleared, whatever
-    * its load op (hk_build_bg_eot_program()). */
+    * attachment with LOAD_OP_NONE and STORE_OP_NONE is reloaded too
+    * (hk_build_bg_eot_program()), and what is in memory has to survive the
+    * pass. With LOAD_OP_DONT_CARE it doesn't have to. */
    bool g17p_wide_ms_to_memory = false;
    if (agx_chip_uncovered_tile_ms_defect(dev->dev.chip) &&
        render->tilebuffer.nr_samples > 1) {
@@ -8761,8 +8762,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
          const bool reload =
             att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
-            (att->storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
-             att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR);
+            (att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE &&
+             att->storeOp == VK_ATTACHMENT_STORE_OP_NONE);
 
          g17p_wide_ms_to_memory |=
             reload_spills && att->imageView != VK_NULL_HANDLE && reload;
