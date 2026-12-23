@@ -539,6 +539,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       cmd->state.alias_host_wait |=
          hk_dependency_waits_for_host(&pDependencyInfos[i]);
    }
+   for (uint32_t i = 0; i < eventCount; ++i)
+      hk_render_stores_barrier(cmd, &pDependencyInfos[i]);
 
    for (uint32_t i = 0; i < eventCount; ++i) {
       VK_FROM_HANDLE(hk_event, event, pEvents[i]);

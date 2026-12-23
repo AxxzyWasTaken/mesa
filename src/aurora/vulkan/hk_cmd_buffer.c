@@ -2866,6 +2866,102 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
    cmd->submit_flags = flags;
 }
 
+/* Whether memory may have a second GPU address that later work can reach the
+ * stores of a render's shaders through. Chips without VA-tagged caches have no
+ * hk_cdm_alias_scope(): the caches of a render keep its stores all the same,
+ * and there the count of such resources decides. */
+static bool
+hk_render_stores_may_alias(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   return hk_cmd_alias_scope(cmd) ||
+          (!dev->host_alias.dynamic &&
+           p_atomic_read(&dev->va_alias_resources) != 0);
+}
+
+/*
+ * Make what the shaders of earlier renders stored visible at every address of
+ * the memory. The end of a render does not: its stores can reach memory after
+ * a later write through another address, and then replace it for good.
+ *
+ * The flush that does is the memory-scoped one of a compute command that runs
+ * after the render. It follows a launch, a small one of its own if the stream
+ * has none yet: a command that holds nothing but a flush hangs the compute pipe
+ * of the M4 (hk_cdm_host_flush_needed()) and never completes on the M3 Pro
+ * (AGX_RECORD_CDM_BARRIER_ONLY_COMMAND).
+ *
+ * The stream is the driver's own, so every later source scope covers it. Work
+ * of the kinds in dst_kinds waits for it at once.
+ */
+static void
+hk_flush_render_stores(struct hk_cmd_buffer *cmd, uint16_t dst_kinds)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   hk_fs2cs_flush_pending(cmd);
+   hk_copy_pending_drain(cmd);
+   hk_flush_deferred_clears(cmd);
+   hk_sync_fold_att_barrier(cmd);
+   hk_sync_fold_barrier_skip(cmd);
+   hk_sync_invalidate_usc_anchor(cmd);
+   hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
+
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   hk_sync_src_dep(cmd, HK_SYNC_GFX, cmd->current_cs.cs, dep);
+
+   cmd->sync.kind_override = HK_SYNC_ALL;
+   struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
+   if (cs && unlikely(cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cs);
+
+   if (cs && cs->stats.cmds == 0) {
+      const struct agx_ptr scratch = hk_pool_alloc(cmd, 16, 16);
+      if (scratch.gpu && agx_chip_native_agx3(dev->dev.chip)) {
+         hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, scratch.gpu,
+                                sizeof(uint32_t), 0);
+      } else if (scratch.gpu) {
+         libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL, scratch.gpu, 0);
+      }
+      cs = cmd->current_cs.cs;
+   }
+
+   if (cs && hk_cdm_visibility_flush_needed(dev, cs, true)) {
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_visibility_flush(dev, cs, true);
+   }
+   cmd->sync.kind_override = 0;
+
+   if (cs && dst_kinds)
+      hk_sync_after_stream(cmd, cs, dst_kinds);
+
+   /* An ended pass instance cannot continue across this work. */
+   cmd->pass_merge.valid = false;
+   cmd->render_pack.tail_open = false;
+   cmd->render_pack.tail_why = "render store flush";
+   cmd->state.render_stores = 0;
+}
+
+/* The flush goes ahead of the dependency, whose own work, such as a layout
+ * transition, may already use the memory. Within a render pass instance there
+ * is no place for it: the stores stay noted for the next dependency after the
+ * instance, or for the end of the command buffer. */
+void
+hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
+                         const VkDependencyInfo *info)
+{
+   if (likely(!cmd->state.render_stores) || !hk_render_stores_may_alias(cmd))
+      return;
+
+   if (!hk_dependency_exposes_render_stores(info, &cmd->state.render_stores) ||
+       cmd->sync.in_pass)
+      return;
+
+   uint16_t src_kinds, dst_kinds;
+   hk_sync_dependency_kinds(info, hk_sync_image_class(cmd), &src_kinds,
+                            &dst_kinds);
+   hk_flush_render_stores(cmd, dst_kinds);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -2892,6 +2988,14 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    cmd->state.deferred_clear_flushing_at_end = true;
    hk_flush_deferred_clears(cmd);
    cmd->state.deferred_clear_flushing_at_end = false;
+
+   /* Later command buffers do not know of the stores, and a semaphore may be
+    * all that comes between. After a suspended instance no work may be
+    * recorded: the one that resumes it notes the stores again. */
+   if (unlikely(cmd->state.render_stores) && !cmd->state.render_suspended &&
+       hk_render_stores_may_alias(cmd))
+      hk_flush_render_stores(cmd, 0);
+
    hk_flush_oq_merges(cmd);
    hk_sync_flush_stamp_copies(cmd);
    hk_sync_flush_pending_timestamp(cmd);
@@ -3683,7 +3787,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    if (unlikely(cmd->as_build_pending.infos.size)) {
-      if (hk_as_build_pending_barrier_keeps(cmd, pDependencyInfo)) {
+      if (!(cmd->state.render_stores & HK_RENDER_STORES_AVAILABLE) &&
+          hk_as_build_pending_barrier_keeps(cmd, pDependencyInfo)) {
          hk_as_build_pending_note_kept_barrier(cmd, pDependencyInfo);
          if (pDependencyInfo->bufferMemoryBarrierCount)
             hk_cmd_note_alias_fd_dep(cmd, pDependencyInfo);
@@ -3763,6 +3868,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    cmd->suspended_pass.valid = false;
 
    perf_debug(cmd, "Pipeline barrier");
+
+   hk_render_stores_barrier(cmd, pDependencyInfo);
 
    if (unlikely(cmd->state.pending_msaa_resolve.cs) && !cmd->sync.in_pass &&
        hk_resolve_fold_barrier_orders_fs(pDependencyInfo))

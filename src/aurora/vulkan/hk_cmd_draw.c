@@ -8421,6 +8421,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    /* The preceding suspended instance may have written storage memory. */
    render->barrier_shader_writes =
       (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0;
+   if (render->barrier_shader_writes)
+      hk_note_render_stores(cmd);
    render->area = pRenderingInfo->renderArea;
    render->view_mask = pRenderingInfo->viewMask;
    render->layer_count = pRenderingInfo->layerCount;
@@ -9689,6 +9691,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
     * (hk_g17p_zls_portion_loads()). */
    const bool suspending_pass =
       (render->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
+   cmd->state.render_suspended = suspending_pass;
    const VkImageAspectFlags zls_elided =
       render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
 
@@ -26148,8 +26151,10 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    hk_flush_dynamic_state(cmd, cs, draw_id, *draw,
                           ordinary_draw_path || g17p_transformed_path,
                           g17p_native_bind_tail_emitted);
-   cmd->state.gfx.render.barrier_shader_writes |=
-      gfx->shaders_write_memory || gfx->xfb_enabled;
+   if (unlikely(gfx->shaders_write_memory || gfx->xfb_enabled)) {
+      cmd->state.gfx.render.barrier_shader_writes = true;
+      hk_note_render_stores(cmd);
+   }
    return cs;
 }
 

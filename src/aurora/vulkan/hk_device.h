@@ -873,9 +873,12 @@ hk_va_tagged_caches(enum agx_chip chip)
  * active. G17P streams end without it: the end of a G17P command already
  * publishes its writes to every address.
  *
- * Not covered: graphics-only sources writing through a sparse image read via
- * a plain alias receive only the ordinary post-graphics strong flush
- * (untested).
+ * That covers what compute and transfer work wrote. What the shaders of a
+ * render stored gets a flush of its own (hk_flush_render_stores()) on chips
+ * where one reaches it (agx_chip_cdm_flush_reaches_render_stores()): not on
+ * G17P and M5. Not covered on any chip: stores of a render recorded before the
+ * second address existed, which leave no patch site, and a use through the
+ * other address within the same render pass instance.
  */
 static inline bool
 hk_cdm_alias_scope(const struct hk_device *dev)

@@ -5429,6 +5429,15 @@ struct hk_cmd_buffer {
        * GPU address only (hk_buffer_has_one_address()). */
       bool xfer_one_address_recording;
 
+      /* Stores of earlier renders' shaders that a use of the same memory
+       * through another address does not see yet (enum hk_render_stores).
+       * Only where a flush can make them visible
+       * (hk_flush_render_stores()). */
+      uint8_t render_stores;
+      /* The last render pass instance was suspended: only the one that resumes
+       * it may follow, if need be in the next command buffer. */
+      bool render_suspended;
+
       /* Render stream holding unstamped inline occlusion availability records
        * (cs->oq_pending). Cleared by hk_flush_oq_pending() or
        * hk_resolve_pending_oq_available(). */
@@ -5912,6 +5921,21 @@ hk_cmd_note_alias_fd(struct hk_cmd_buffer *cmd)
 
 void hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *dep);
+
+/* The shaders of a render may store to memory. Kept where a flush can make the
+ * stores visible at every address of the memory. */
+static inline void
+hk_note_render_stores(struct hk_cmd_buffer *cmd)
+{
+   if (agx_chip_cdm_flush_reaches_render_stores(
+          hk_cmd_buffer_device(cmd)->dev.chip))
+      cmd->state.render_stores |= HK_RENDER_STORES_PENDING;
+}
+
+/* Flush such stores before a dependency that lets later work use their memory,
+ * while memory may have a second address. */
+void hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
+                              const VkDependencyInfo *info);
 
 /* Whether an application dependency recorded now needs memory scope: as
  * hk_cdm_alias_scope(), and also, with host_alias.dynamic, in a command

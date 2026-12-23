@@ -272,6 +272,9 @@ enum agx_chip_quirk {
    /* Unlinked vertex shaders write varyings at constant indices relocated at
     * link time so concurrent contexts do not collide on runtime UVS loads. */
    AGX_QUIRK_RELOCATABLE_UVS = 1 << 17,
+   /* The memory-scoped CDM flush of a later compute command also writes back
+    * what the shaders of a render stored. */
+   AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES = 1 << 18,
    /* Firmware requires periodic compute kicks to prevent starvation. */
    AGX_QUIRK_COMPUTE_KICK_PREEMPT = 1 << 20,
    /* Queue recovers from stalled event-wait polls. */
@@ -295,7 +298,9 @@ enum agx_chip_quirk {
    AGX_QUIRK_RA_PREFER_HIGH_BANK = 1u << 30,
 };
 
-#define AGX_QUIRKS_AGX2 AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK
+#define AGX_QUIRKS_AGX2                                                        \
+   (AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK |                                 \
+    AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES)
 
 /* What the five native AGX3 chips share. */
 #define AGX_QUIRKS_NATIVE (AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT)
@@ -303,7 +308,8 @@ enum agx_chip_quirk {
 /* The native chips that are not G17P: G15G, G15S, G15C and G16G. */
 #define AGX_QUIRKS_NATIVE_PRE_G17                                              \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS |               \
-    AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RELOAD_2X_CLEAN)
+    AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RELOAD_2X_CLEAN |              \
+    AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES)
 
 #define AGX_QUIRKS_G17P                                                        \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_NATIVE_RENDER_CONTEXT |                      \
@@ -1283,6 +1289,30 @@ static inline bool
 agx_chip_has_va_tagged_caches(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_VA_TAGGED_CACHES;
+}
+
+/*
+ * Whether a memory-scoped CDM flush in a compute command after a render writes
+ * back what the render's shaders stored, so that memory with a second GPU
+ * address can be used through that one next (hk_flush_render_stores()).
+ *
+ * Measured with a render that stores through one address, a barrier, a small
+ * dispatch, a barrier, and a dispatch that writes through the other:
+ *   - M1 (G13G) and M4 (G16G): the later write stays, in every round. M2 and
+ *     M3 have the same caches and flush records and are not measured.
+ *   - A18 Pro (G17P) and M5 Max (G17C): the render's stores land on top of the
+ *     later write, in every round, though the flush is recorded. On the A18 Pro
+ *     a compute command, a render or a submission in between does not help
+ *     either. A read of all the bytes through the first address does, and so
+ *     did a long dispatch in between, but a driver can use neither: it does not
+ *     know the bytes, nor how long is enough.
+ * The M4 Pro and M4 Max are G17P. The M6 is not measured.
+ */
+static inline bool
+agx_chip_cdm_flush_reaches_render_stores(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks &
+          AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES;
 }
 
 /*
