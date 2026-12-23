@@ -2412,35 +2412,35 @@ test_combined_sampler_root(void)
 }
 
 static bool
-test_g17g_combined_sampler_scope(void)
+test_combined_sampler_binding_scope(void)
 {
-   /* Positive layout plus independent rejection axes: API LOD, descriptor
-    * set, sampler offset, implicit derivatives, and integer interpretation. */
-   for (unsigned variant = 0; variant < 6; variant++) {
+   /* Positive layout, then a texture in descriptor set 1 and a sampler that
+    * does not follow its texture. */
+   for (unsigned variant = 0; variant < 3; variant++) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "G17G copy sampler scope");
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "combined sampler binding");
       nir_def *image = nir_bindless_image_agx(
-         &b, nir_imm_int(&b, 64), .desc_set = variant == 2 ? 1 : 0);
+         &b, nir_imm_int(&b, 64), .desc_set = variant == 1 ? 1 : 0);
       nir_def *sampler = nir_bindless_sampler_agx(
-         &b, nir_imm_int(&b, variant == 3 ? 104 : 96),
+         &b, nir_imm_int(&b, variant == 2 ? 104 : 96),
          nir_imm_intN_t(&b, 3, 16), .desc_set = 0);
-      nir_tex_instr *tex = nir_tex_instr_create(b.shader, variant == 4 ? 3 : 4);
-      tex->op = variant == 4 ? nir_texop_tex : nir_texop_txl;
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-      tex->dest_type = variant == 5 ? nir_type_uint32 : nir_type_float32;
+      tex->dest_type = nir_type_float32;
       tex->coord_components = 2;
       tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
                                        nir_imm_vec2(&b, 0.5, 0.5));
       tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
       tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
-      if (variant != 4)
-         tex->src[3] = nir_tex_src_for_ssa(
-            nir_tex_src_lod, nir_imm_float(&b, variant == 1 ? 1.0 : 0.0));
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                       nir_imm_float(&b, 0.0));
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
       fs_store_colour(&b, &tex->def);
       struct agx_g17p_combined_sampler_binding binding = {0};
-      const bool lowered = agx_nir_lower_g17g_combined_sampler(b.shader, &binding);
+      const bool lowered =
+         agx_nir_lower_g17p_combined_sampler(b.shader, &binding, false);
       const bool ok = lowered == (variant == 0) &&
          (!lowered || (binding.texture_offset_B == 64 &&
                        binding.sampler_index_offset_B == 104));
@@ -12048,7 +12048,7 @@ main(int argc, char **argv)
       return ok ? 0 : 1;
    }
    if (argc == 2 && !strcmp(argv[1], "--sampler-root-only")) {
-      const bool ok = test_g17g_combined_sampler_scope() &&
+      const bool ok = test_combined_sampler_binding_scope() &&
                       test_combined_sampler_root() &&
                       test_combined_sampler_scope() &&
                       test_combined_sampler_integer_scope();
@@ -12211,7 +12211,8 @@ main(int argc, char **argv)
       all_ok = false;
    }
 
-   if (!test_g17g_texture_queries() || !test_g17g_combined_sampler_scope() ||
+   if (!test_g17g_texture_queries() ||
+       !test_combined_sampler_binding_scope() ||
        !test_combined_sampler_scope() || !test_combined_sampler_root() ||
        !test_combined_sampler_integer_scope()) {
       fputs("combined sampler lowering consumed a non-sampler bias\n", stderr);
