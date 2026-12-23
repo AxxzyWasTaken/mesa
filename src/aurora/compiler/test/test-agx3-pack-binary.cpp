@@ -20279,14 +20279,236 @@ TEST_F(AGX3PackBinary, OverlappingComputeReadsStageDisjointBanks)
       uint8_t copy[AGX3_TEX_MAX_LENGTH], len = 0;
       const uint16_t bank = retired ? 0 : 8;
       for (unsigned c = 0; c < 2; ++c) {
-         ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, bank + 2 * c, 4 + 2 * c, 1, 0,
-                                               false, false, copy, &len));
+         ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, bank + 2 * c, 4 + 2 * c,
+                                               2, 0, false, false, copy, &len));
          append(second, copy, len);
       }
       EXPECT_NE(std::search(code.begin(), code.end(), second.begin(),
                             second.end()),
                 code.end()) << "retired=" << retired;
       EXPECT_EQ(b->shader->agx3_staging_halfs, retired ? 4u : 12u);
+   }
+}
+
+static agx_instr *
+compute_image_load(agx_builder *b, unsigned dest, unsigned coord)
+{
+   agx_index xy = agx_register(coord, AGX_SIZE_32);
+   xy.channels_m1 = 1;
+   return agx_image_load_to(b, agx_register(dest, AGX_SIZE_32), xy,
+                            agx_immediate(0), agx_uniform(12, AGX_SIZE_64),
+                            agx_register(120, AGX_SIZE_64), agx_immediate(0),
+                            agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 1,
+                            false, false, false);
+}
+
+/* Image loads that overlap take a slot and a coordinate bank each, so that
+ * each TEX waits for its own coordinates alone. */
+TEST_F(AGX3PackBinary, ComputeImageLoadsRotateSlots)
+{
+   for (unsigned n : {2u, 6u, 7u, 12u}) {
+      SCOPED_TRACE(n);
+      key.dev.chip = AGX_CHIP_G16G;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      for (unsigned i = 0; i < n; ++i)
+         compute_image_load(b, 48 + 2 * i, 4 * i);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto ops = decode_tex_ops(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                      code.size());
+      ASSERT_EQ(ops.size(), n);
+      for (unsigned i = 0; i < n; ++i) {
+         SCOPED_TRACE(i);
+         EXPECT_EQ(ops[i].slot, i % 6 + 1);
+         EXPECT_EQ(ops[i].wait, 1u << (i % 6));
+         if (i < 6)
+            EXPECT_EQ(ops[i].coord, 8 * i);
+      }
+      /* A load beyond the sixth first retires the read that holds the bank
+       * it takes. */
+      EXPECT_EQ(agx3_native_stats.wait_carriers, n > 6 ? n - 6 : 0);
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 8 * MIN2(n, 6u) - 4);
+   }
+}
+
+/* A write that may alias image loads in flight waits for the slots of all of
+ * them, although it reads none of their results. */
+TEST_F(AGX3PackBinary, WritesWaitForAllInFlightImageLoads)
+{
+   enum { STORE, ATOMIC, IMAGE_WRITE };
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   for (unsigned n : {2u, 6u}) {
+      for (unsigned mode : {STORE, ATOMIC, IMAGE_WRITE}) {
+         SCOPED_TRACE(n);
+         SCOPED_TRACE(mode);
+         key.dev.chip = AGX_CHIP_G16G;
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         for (unsigned i = 0; i < n; ++i)
+            compute_image_load(b, 48 + 2 * i, 4 * i);
+
+         const uint16_t wait = BITFIELD_MASK(n);
+         const agx_index data = agx_register(80, AGX_SIZE_32);
+         uint8_t want[AGX3_MEM_MAX_LENGTH > AGX3_ATOMIC_MAX_LENGTH
+                         ? AGX3_MEM_MAX_LENGTH
+                         : AGX3_ATOMIC_MAX_LENGTH];
+         uint8_t len = 0;
+         if (mode == STORE) {
+            agx_device_store(b, data, agx_uniform(0, AGX_SIZE_64),
+                             agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+            struct agx3_mem_desc d = {};
+            d.data = data.value;
+            d.width = AGX3_MEM_W32;
+            d.mask = 1;
+            d.base_is_uniform = true;
+            d.idx_kind = AGX3_MEM_IDX_IMM;
+            d.wait_mask = wait;
+            d.coherent = true;
+            ASSERT_TRUE(agx3_mem_encode_store(enc, &d, want, &len));
+         } else if (mode == ATOMIC) {
+            agx_atomic_to(b, agx_null(), data, agx_uniform(0, AGX_SIZE_64),
+                          agx_immediate(0), AGX_ATOMIC_OPC_XCHG);
+            struct agx3_device_atomic_desc d = {
+               .op = AGX3_ATOMIC_XCHG,
+               .value = (uint16_t)data.value,
+               .base_kind = AGX3_ATOMIC_BASE_UNIFORM,
+               .index_kind = AGX3_ATOMIC_INDEX_IMMEDIATE,
+               .wait_mask = wait,
+            };
+            ASSERT_TRUE(agx3_atomic_encode_device(enc, &d, want, &len));
+         } else {
+            /* The texel of the first load */
+            agx_index colour = data, xy = agx_register(0, AGX_SIZE_32);
+            colour.channels_m1 = 3;
+            xy.channels_m1 = 1;
+            agx_image_write(b, colour, xy, agx_immediate(0),
+                            agx_uniform(20, AGX_SIZE_64),
+                            agx_register(96, AGX_SIZE_32), AGX_DIM_2D, false);
+         }
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         const auto ops = decode_tex_ops(enc, code.data(), code.size());
+         ASSERT_EQ(ops.size(), n);
+         for (unsigned i = 0; i < n; ++i)
+            EXPECT_EQ(ops[i].slot, i + 1);
+
+         const auto tail = code.begin() + ops.back().end;
+         if (mode != IMAGE_WRITE) {
+            EXPECT_NE(std::search(tail, code.end(), want, want + len),
+                      code.end());
+            continue;
+         }
+
+         /* The wait is on the first COPY behind the loads, which publishes
+          * the x coordinate on whichever bank and slot the write took. */
+         unsigned copies = 0;
+         for (unsigned bank = 0; bank < AGX3_STAGED_WRITE_LIMIT; bank += 8) {
+            for (uint8_t slot = 1; slot <= 6; ++slot) {
+               uint8_t copy[AGX3_STAGE_MAX_LENGTH], copy_len = 0;
+               ASSERT_TRUE(agx3_stage_copy_source(enc, bank, 0, false, slot,
+                                                  wait, copy, &copy_len));
+               copies += (size_t)(code.end() - tail) >= copy_len &&
+                         std::equal(copy, copy + copy_len, tail);
+            }
+         }
+         EXPECT_EQ(copies, 1u);
+      }
+   }
+}
+
+/* A level in a register stages on slot 2, or on slot 1 with the layer of an
+ * array, and its result returns on slot 1. */
+TEST_F(AGX3PackBinary, RegisterLODImageLoadKeepsSlotOne)
+{
+   for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY, AGX_DIM_3D}) {
+      for (unsigned position : {0u, 1u, 2u}) {
+         SCOPED_TRACE(dim);
+         SCOPED_TRACE(position);
+         key.dev.chip = AGX_CHIP_G16G;
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         for (unsigned i = 0; i < 3; ++i) {
+            agx_instr *I = compute_image_load(b, 48 + 2 * i, 8 * i);
+            if (i == position) {
+               I->dim = dim;
+               I->lod_mode = AGX_LOD_MODE_LOD_MIN;
+               I->src[0].channels_m1 = dim == AGX_DIM_2D ? 1 : 2;
+               I->src[1] = agx_register(100, AGX_SIZE_32);
+            }
+         }
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         const auto ops = decode_tex_ops(AGX_ISA_ENCODING_AGX3B, code.data(),
+                                         code.size());
+         ASSERT_EQ(ops.size(), 3u);
+         EXPECT_EQ(ops[position].slot, 1u);
+         EXPECT_EQ(ops[position].wait, dim == AGX_DIM_2D_ARRAY ? 1u : 2u);
+         for (unsigned i = 0; i < 3; ++i) {
+            if (i != position)
+               EXPECT_EQ(ops[i].wait, 1u << (ops[i].slot - 1));
+         }
+      }
+   }
+}
+
+/* An image load behind device loads on every slot retires those on the slot
+ * it takes. The others stay in flight. */
+TEST_F(AGX3PackBinary, ImageLoadsBehindDeviceLoads)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16G;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   const unsigned nr_device_loads = 8;
+   for (unsigned i = 0; i < nr_device_loads; ++i)
+      agx_device_load_to(b, agx_register(64 + 2 * i, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(i),
+                         AGX_FORMAT_I32, 1, 0, false);
+   for (unsigned i = 0; i < 3; ++i)
+      compute_image_load(b, 48 + 2 * i, 4 * i)->memory_can_reorder = true;
+   /* Store the third and the fourth device load. */
+   for (unsigned i : {2u, 3u})
+      agx_device_store(b, agx_register(64 + 2 * i, AGX_SIZE_32),
+                       agx_uniform(4, AGX_SIZE_64), agx_immediate(i),
+                       AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   const auto code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+   const auto ops = decode_tex_ops(enc, code.data(), code.size());
+   ASSERT_EQ(ops.size(), 3u);
+   EXPECT_EQ(ops[0].slot, 3u);
+   for (const auto &op : ops)
+      EXPECT_EQ(op.wait, 1u << (op.slot - 1));
+
+   uint8_t copy[AGX3_TEX_MAX_LENGTH], len = 0;
+   ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, 0, 0, 3, 1u << 2, false, false,
+                                         copy, &len));
+   EXPECT_NE(std::search(code.begin(), code.end(), copy, copy + len),
+             code.end());
+   for (unsigned i : {2u, 3u}) {
+      SCOPED_TRACE(i);
+      struct agx3_mem_desc d = {};
+      d.data = 64 + 2 * i;
+      d.width = AGX3_MEM_W32;
+      d.mask = 1;
+      d.base_is_uniform = true;
+      d.base = 4;
+      d.idx_kind = AGX3_MEM_IDX_IMM;
+      d.byte_off = 4 * i;
+      d.wait_mask = i == 2 ? 0 : 1u << i;
+      d.coherent = true;
+      uint8_t store[AGX3_MEM_MAX_LENGTH];
+      ASSERT_TRUE(agx3_mem_encode_store(enc, &d, store, &len));
+      EXPECT_NE(std::search(code.begin(), code.end(), store, store + len),
+                code.end());
    }
 }
 

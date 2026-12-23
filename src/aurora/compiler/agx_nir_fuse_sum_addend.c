@@ -18,6 +18,10 @@
  *
  * Runs after multiply-add fusion. Only touches operations that allow any
  * reassociation and contraction.
+ *
+ * AGX3B reads a 16-bit register as an operand of an FP32 multiply-add, but not
+ * negated and not next to a constant addend. A product of such a value would
+ * need a conversion after the change, so leave those sums alone there.
  */
 
 /* Longer chains are accumulations, not dot products. */
@@ -40,7 +44,20 @@ struct chain {
 };
 
 static bool
-get_chain(nir_alu_instr *add, unsigned s, struct chain *c)
+multiplies_half(const nir_alu_instr *mul)
+{
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_alu_instr *src = nir_def_as_alu_or_null(mul->src[i].src.ssa);
+      while (src && src->op == nir_op_fneg)
+         src = nir_def_as_alu_or_null(src->src[0].src.ssa);
+      if (src && src->op == nir_op_f2f32 && src->src[0].src.ssa->bit_size == 16)
+         return true;
+   }
+   return false;
+}
+
+static bool
+get_chain(nir_alu_instr *add, unsigned s, bool agx3b, struct chain *c)
 {
    nir_def *def = add->src[s].src.ssa;
    bool neg = false;
@@ -59,7 +76,7 @@ get_chain(nir_alu_instr *add, unsigned s, struct chain *c)
       }
 
       if ((alu->op != nir_op_ffma && alu->op != nir_op_fmul) ||
-          c->n == MAX_PRODUCTS)
+          c->n == MAX_PRODUCTS || (agx3b && multiplies_half(alu)))
          return false;
 
       c->mul[c->n] = alu;
@@ -76,8 +93,12 @@ fuse(nir_builder *b, nir_alu_instr *add, void *data)
    if (add->op != nir_op_fadd || !fast_fp32(&add->def))
       return false;
 
+   const bool agx3b = *(const bool *)data;
    struct chain c[2];
-   bool ok[2] = {get_chain(add, 0, &c[0]), get_chain(add, 1, &c[1])};
+   bool ok[2] = {
+      get_chain(add, 0, agx3b, &c[0]),
+      get_chain(add, 1, agx3b, &c[1]),
+   };
    if (!ok[0] && !ok[1])
       return false;
 
@@ -118,7 +139,7 @@ fuse(nir_builder *b, nir_alu_instr *add, void *data)
 }
 
 bool
-agx_nir_fuse_sum_addend(nir_shader *nir)
+agx_nir_fuse_sum_addend(nir_shader *nir, bool agx3b)
 {
    /* Two shaders that compute one position must agree on its rounding, and
     * not all of them say so.
@@ -130,5 +151,5 @@ agx_nir_fuse_sum_addend(nir_shader *nir)
       nir_metadata_require(impl, nir_metadata_dominance |
                                     nir_metadata_instr_index);
    }
-   return nir_shader_alu_pass(nir, fuse, nir_metadata_control_flow, NULL);
+   return nir_shader_alu_pass(nir, fuse, nir_metadata_control_flow, &agx3b);
 }

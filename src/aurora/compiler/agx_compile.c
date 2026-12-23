@@ -17452,7 +17452,7 @@ pre_preamble:
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
    if (agx3_compute_math && !nir->info.internal) {
       bool fused = false;
-      NIR_PASS(fused, nir, agx_nir_fuse_sum_addend);
+      NIR_PASS(fused, nir, agx_nir_fuse_sum_addend, agx3b);
       NIR_PASS(fused, nir, agx_nir_share_linear_sums);
       if (fused) {
          late_progress = true;
