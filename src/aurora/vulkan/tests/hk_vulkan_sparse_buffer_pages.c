@@ -3,9 +3,11 @@
  *
  * Sparse buffers bind in single 16 KiB pages. The program checks what the
  * driver reports for them, then binds the pages of one buffer to memory in
- * reverse order, leaves one page without memory, and moves one to other
- * memory. Unless called with "bind-only", which also works without a GPU, it
- * fills each page through the buffer and looks for the values in the memory.
+ * reverse order, leaves one page without memory, moves one to other memory, and
+ * takes the memory of a third one away. Last, it binds a buffer that needs all
+ * of its memory. Unless called with "bind-only", which also works without a
+ * GPU, it fills each page through the buffer and looks for the values in the
+ * memory.
  *
  * Addresses stay on 64 KiB boundaries, where D3D12 expects its tiles.
  */
@@ -20,6 +22,7 @@
 #define PAGES     16u
 #define HOLE      5u
 #define MOVED     9u
+#define UNBOUND   2u
 #define TIMEOUT   5000000000ull
 #define UNTOUCHED 0xdeadbeefu
 
@@ -90,15 +93,19 @@ bind_pages(VkBuffer buffer, const VkSparseMemoryBind *binds, uint32_t count)
 
 /* Fill page p of the buffer with base + p, and copy the buffer back. */
 static void
-fill_and_read(VkBuffer sparse, VkBuffer linear, uint32_t base)
+fill_and_read(VkBuffer sparse, VkDeviceSize size, VkBuffer linear,
+              uint32_t base)
 {
    const VkCommandBufferBeginInfo begin = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
    };
    CHECK(vkBeginCommandBuffer(cmd, &begin));
-   for (uint32_t p = 0; p < PAGES; p++)
-      vkCmdFillBuffer(cmd, sparse, p * PAGE_B, PAGE_B, base + p);
+   for (uint32_t p = 0; p * PAGE_B < size; p++) {
+      const VkDeviceSize left = size - p * PAGE_B;
+      vkCmdFillBuffer(cmd, sparse, p * PAGE_B, left < PAGE_B ? left : PAGE_B,
+                      base + p);
+   }
    const VkMemoryBarrier to_copy = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -107,7 +114,7 @@ fill_and_read(VkBuffer sparse, VkBuffer linear, uint32_t base)
    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_copy, 0, NULL,
                         0, NULL);
-   const VkBufferCopy region = {.size = PAGES * PAGE_B};
+   const VkBufferCopy region = {.size = size};
    vkCmdCopyBuffer(cmd, sparse, linear, 1, &region);
    const VkMemoryBarrier to_host = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -173,6 +180,9 @@ main(int argc, char **argv)
    VkPhysicalDeviceProperties props;
    vkGetPhysicalDeviceProperties(pdev, &props);
    printf("device: %s\n", props.deviceName);
+
+   /* Else a page without memory may read as anything. */
+   const bool strict = props.sparseProperties.residencyNonResidentStrict;
 
    const VkQueueFlags wanted = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT;
    VkQueueFamilyProperties families[8];
@@ -320,12 +330,13 @@ main(int argc, char **argv)
    CHECK(vkAllocateCommandBuffers(dev, &cmd_info, &cmd));
 
    if (!bind_only) {
-      fill_and_read(sparse, linear, 0x100);
+      fill_and_read(sparse, PAGES * PAGE_B, linear, 0x100);
       for (uint32_t p = 0; p < PAGES; p++) {
          expect_page(page_map, PAGES - 1 - p, p == HOLE ? UNTOUCHED : 0x100 + p,
                      "memory after the first fill");
-         if (p != HOLE)
-            expect_page(linear_map, p, 0x100 + p, "copy of the first fill");
+         if (p != HOLE || strict)
+            expect_page(linear_map, p, p == HOLE ? 0 : 0x100 + p,
+                        "copy of the first fill");
       }
    }
 
@@ -339,20 +350,70 @@ main(int argc, char **argv)
    bind_pages(sparse, binds, 1);
 
    if (!bind_only) {
-      fill_and_read(sparse, linear, 0x200);
+      fill_and_read(sparse, PAGES * PAGE_B, linear, 0x200);
       for (uint32_t p = 0; p < PAGES; p++) {
          const uint32_t want = p == HOLE    ? UNTOUCHED
                                : p == MOVED ? 0x100 + p
                                             : 0x200 + p;
          expect_page(page_map, PAGES - 1 - p, want, "memory after the move");
-         if (p != HOLE)
-            expect_page(linear_map, p, 0x200 + p, "copy after the move");
+         if (p != HOLE || strict)
+            expect_page(linear_map, p, p == HOLE ? 0 : 0x200 + p,
+                        "copy after the move");
       }
       expect_page(page_map, PAGES, 0x200 + MOVED, "the moved page's memory");
    }
 
-   vkDestroyCommandPool(dev, pool, NULL);
+   /* A page whose memory is taken away leaves that memory alone. */
+   binds[0] = (VkSparseMemoryBind){
+      .resourceOffset = UNBOUND * PAGE_B,
+      .size = PAGE_B,
+   };
+   bind_pages(sparse, binds, 1);
+
+   if (!bind_only) {
+      fill_and_read(sparse, PAGES * PAGE_B, linear, 0x300);
+      for (uint32_t p = 0; p < PAGES; p++) {
+         const bool none = p == HOLE || p == UNBOUND;
+         const uint32_t want = p == HOLE      ? UNTOUCHED
+                               : p == MOVED   ? 0x100 + p
+                               : p == UNBOUND ? 0x200 + p
+                                              : 0x300 + p;
+         expect_page(page_map, PAGES - 1 - p, want, "memory after the unbind");
+         if (!none || strict)
+            expect_page(linear_map, p, none ? 0 : 0x300 + p,
+                        "copy after the unbind");
+      }
+   }
    vkDestroyBuffer(dev, sparse, NULL);
+
+   /* Without residency, a buffer needs memory for each page. The second page of
+    * this one has a single word. */
+   VkBuffer full = create_buffer(PAGE_B + 4, kinds[0]);
+   for (uint32_t p = 0; p < 2; p++) {
+      binds[p] = (VkSparseMemoryBind){
+         .resourceOffset = p * PAGE_B,
+         .size = PAGE_B,
+         .memory = pages,
+         .memoryOffset = (1 - p) * PAGE_B,
+      };
+   }
+   bind_pages(full, binds, 2);
+
+   if (!bind_only) {
+      for (uint32_t i = 0; i < 2 * PAGE_B / 4; i++)
+         page_map[i] = UNTOUCHED;
+      fill_and_read(full, PAGE_B + 4, linear, 0x400);
+      expect_page(page_map, 1, 0x400, "memory of the full buffer");
+      expect_page(linear_map, 0, 0x400, "copy of the full buffer");
+      expect(page_map[0] == 0x401, "its last word", page_map[0], 0x401);
+      expect(page_map[1] == UNTOUCHED, "the word behind it", page_map[1],
+             UNTOUCHED);
+      expect(linear_map[PAGE_B / 4] == 0x401, "copy of its last word",
+             linear_map[PAGE_B / 4], 0x401);
+   }
+
+   vkDestroyCommandPool(dev, pool, NULL);
+   vkDestroyBuffer(dev, full, NULL);
    vkDestroyBuffer(dev, linear, NULL);
    vkFreeMemory(dev, pages, NULL);
    vkFreeMemory(dev, readback, NULL);
