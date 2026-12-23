@@ -1747,6 +1747,7 @@ if with_tests
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_bo_unreference',
       '-Wl,--wrap=hk_gen1_upload_rq_uniforms_ex',
+      '-Wl,--wrap=agx3_g17p_compute_program_generate',
       '-Wl,--wrap=__vk_errorf']), suite : ['asahi'])
   test('hk_m5_task_writes', executable('hk_m5_task_writes_test',
     files('tests/test-hk-m5-task-writes.c'),
