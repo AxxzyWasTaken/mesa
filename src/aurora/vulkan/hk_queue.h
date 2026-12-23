@@ -257,15 +257,22 @@ struct hk_queue {
        * image view before calling vkSetEvent(). */
       uint64_t pending_host_wait_point;
 
-      /* Latest timeline / empty-wait points of a submission carrying an
-       * unsignalled timeline/external wait (not proven pure device-internal
-       * GPU work), cleared atomically to 0 once observed complete. While live,
-       * subsequent CBs submitted on any device queue eagerly patch their
-       * late-descriptor lazy-twin sites to full emulation because the host may
-       * create a custom-border sampler or minLod > base image view and update
-       * late descriptors before signalling the semaphore. */
+      /* Latest timeline / empty-wait points of a submission carrying a wait
+       * the kernel had no fence for, cleared atomically to 0 once observed
+       * complete. While live, subsequent CBs submitted on any device queue
+       * eagerly patch their late-descriptor lazy-twin sites to full emulation
+       * because the host may create a custom-border sampler or minLod > base
+       * image view and update late descriptors before signalling the
+       * semaphore. This point and pending_host_wait_point are UINT64_MAX while
+       * such a submission is being made. */
       uint64_t pending_external_wait_point;
       uint64_t pending_empty_external_wait_point;
+
+      /* The same for any unsignalled wait not proven pure device-internal GPU
+       * work, whether or not the kernel had its fence. While live,
+       * cover_inputs_ready stays off on every device queue. */
+      uint64_t unsignalled_wait_point;
+      uint64_t unsignalled_empty_wait_point;
    } drm;
 
    /* Host-CPU async query copy worker state for this queue. */

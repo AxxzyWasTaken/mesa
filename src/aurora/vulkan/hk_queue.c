@@ -531,6 +531,28 @@ hk_submit_waits_host_or_gpu_internal(struct hk_device *dev,
    return true;
 }
 
+/* True iff the kernel already has a fence for this wait, signalled or not.
+ * The work behind the fence is then submitted, and nothing the host does from
+ * now on can hold it back, except vkSetEvent() (pending_host_wait_point). An
+ * error counts as no.
+ *
+ * DRM_IOCTL_SYNCOBJ_WAIT rejects WAIT_AVAILABLE, so binary syncobjs also use
+ * the timeline ioctl, at point 0: any fence they hold satisfies it. */
+static bool
+hk_wait_is_materialized(struct hk_device *dev, const struct vk_sync_wait *wait)
+{
+   struct vk_sync *sync = wait->sync;
+   if (!sync || !vk_sync_type_is_drm_syncobj(sync->type))
+      return false;
+
+   uint32_t handle = vk_sync_as_drm_syncobj(sync)->syncobj;
+   uint64_t point =
+      (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) ? wait->wait_value : 0;
+   return drmSyncobjTimelineWait(dev->dev.fd, &handle, &point, 1, 0,
+                                 DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                 NULL) == 0;
+}
+
 bool
 hk_queue_track_external_waits(struct hk_device *dev, struct hk_queue *queue,
                               const struct vk_queue_submit *submit,
@@ -17052,16 +17074,36 @@ hk_single_queue_has_pending_host_wait(struct hk_device *dev,
       dev, queue, &queue->drm.pending_host_wait_point);
 }
 
-static bool
-hk_single_queue_has_pending_external_wait_atomic(struct hk_device *dev,
-                                                 struct hk_queue *queue)
+/* Mark a wait of the submission about to be made as pending, and return the
+ * point it replaces. This comes before the kernel can publish a fence of the
+ * submission: a submission on another queue may find that fence, take its own
+ * wait for materialized and look for this mark, all before queue_submit()
+ * returns here. No queue reaches point UINT64_MAX, so the mark stays until
+ * hk_queue_end_pending_wait(). */
+static uint64_t
+hk_queue_begin_pending_wait(uint64_t *point_field)
 {
-   if (hk_single_queue_timeline_point_pending(
-          dev, queue, &queue->drm.pending_external_wait_point))
+   return p_atomic_xchg(point_field, UINT64_MAX);
+}
+
+/* Replace the mark with the submission's point. If it took none (0), the
+ * replaced point comes back. */
+static void
+hk_queue_end_pending_wait(uint64_t *point_field, uint64_t prev, uint64_t point)
+{
+   p_atomic_set(point_field, MAX2(prev, point));
+}
+
+static bool
+hk_single_queue_wait_points_pending(struct hk_device *dev,
+                                    struct hk_queue *queue,
+                                    uint64_t *point_field,
+                                    uint64_t *empty_point_field)
+{
+   if (hk_single_queue_timeline_point_pending(dev, queue, point_field))
       return true;
 
-   const uint64_t ept =
-      p_atomic_read(&queue->drm.pending_empty_external_wait_point);
+   const uint64_t ept = p_atomic_read(empty_point_field);
    if (likely(!ept))
       return false;
    uint64_t done = 0;
@@ -17070,13 +17112,30 @@ hk_single_queue_has_pending_external_wait_atomic(struct hk_device *dev,
                        1) == 0 &&
        done >= ept) {
       uint64_t expected = ept;
-      if (__atomic_compare_exchange_n(
-             &queue->drm.pending_empty_external_wait_point, &expected, 0, false,
-             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      if (__atomic_compare_exchange_n(empty_point_field, &expected, 0, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
          return false;
       return expected != 0;
    }
    return true;
+}
+
+static bool
+hk_single_queue_has_pending_external_wait_atomic(struct hk_device *dev,
+                                                 struct hk_queue *queue)
+{
+   return hk_single_queue_wait_points_pending(
+      dev, queue, &queue->drm.pending_external_wait_point,
+      &queue->drm.pending_empty_external_wait_point);
+}
+
+static bool
+hk_single_queue_has_unsignalled_wait(struct hk_device *dev,
+                                     struct hk_queue *queue)
+{
+   return hk_single_queue_wait_points_pending(
+      dev, queue, &queue->drm.unsignalled_wait_point,
+      &queue->drm.unsignalled_empty_wait_point);
 }
 
 bool
@@ -17111,6 +17170,28 @@ hk_device_has_pending_external_wait(struct hk_device *dev,
    return false;
 }
 
+/* Whether a submission on any queue still has an unsignalled external wait,
+ * materialized or not. */
+static bool
+hk_device_has_unsignalled_wait(struct hk_device *dev, struct hk_queue *queue)
+{
+   if (hk_single_queue_has_unsignalled_wait(dev, queue))
+      return true;
+   if (dev->vk.queues.next) {
+      list_for_each_entry(struct vk_queue, vk_q, &dev->vk.queues, link) {
+         struct hk_queue *other = container_of(vk_q, struct hk_queue, vk);
+         if (other != queue && hk_single_queue_has_unsignalled_wait(dev, other))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Whether a wait is unsignalled and not proven to be for this device's own GPU
+ * work. The wait may be materialized: something else can still write memory
+ * before it signals, so host query resets, the purity of this submission's
+ * signals and draw-input proofs need this, not
+ * hk_submit_has_unmaterialized_wait(). */
 bool
 hk_submit_has_external_wait(struct hk_device *dev,
                             const struct vk_queue_submit *submit)
@@ -17119,13 +17200,34 @@ hk_submit_has_external_wait(struct hk_device *dev,
           !hk_submit_waits_host_or_gpu_internal(dev, submit);
 }
 
+/* Whether the signal of a wait may still be up to the host: the kernel has no
+ * fence for it. */
+static bool
+hk_submit_has_unmaterialized_wait(struct hk_device *dev,
+                                  const struct vk_queue_submit *submit)
+{
+   for (unsigned i = 0; i < submit->wait_count; ++i) {
+      if (!hk_wait_is_materialized(dev, &submit->waits[i]) &&
+          !hk_wait_host_or_gpu_internal(dev, &submit->waits[i]))
+         return true;
+   }
+   return false;
+}
+
+/* Whether the host may still create a custom-border sampler, a minLod > base
+ * image view or a long texel buffer view, and write its descriptor, before
+ * this submission executes. That takes a dependency on the host that is
+ * unresolved now: a VkEvent it has yet to set, or a semaphore whose signal is
+ * not submitted, here or in an earlier submission on any queue. A wait for
+ * work that is already submitted is no such dependency. */
 static bool
 hk_submit_forces_full_lazy_twins_flags(struct hk_device *dev,
                                        struct hk_queue *queue,
                                        const struct vk_queue_submit *submit,
                                        uint32_t submit_flags,
                                        bool *submit_has_host_wait_out,
-                                       bool *submit_has_external_wait_out)
+                                       bool *submit_has_external_wait_out,
+                                       bool *submit_has_unmaterialized_wait_out)
 {
    bool submit_has_host_wait = false;
    if (submit &&
@@ -17140,13 +17242,20 @@ hk_submit_forces_full_lazy_twins_flags(struct hk_device *dev,
          }
       }
    }
+   /* Probe the waits before reading the pending points below: a wait that is
+    * materialized by a submission with such a point then finds it. */
    const bool submit_has_external_wait =
       hk_submit_has_external_wait(dev, submit);
+   const bool submit_has_unmaterialized_wait =
+      submit_has_external_wait &&
+      hk_submit_has_unmaterialized_wait(dev, submit);
    if (submit_has_host_wait_out)
       *submit_has_host_wait_out = submit_has_host_wait;
    if (submit_has_external_wait_out)
       *submit_has_external_wait_out = submit_has_external_wait;
-   if (submit_has_host_wait || submit_has_external_wait)
+   if (submit_has_unmaterialized_wait_out)
+      *submit_has_unmaterialized_wait_out = submit_has_unmaterialized_wait;
+   if (submit_has_host_wait || submit_has_unmaterialized_wait)
       return true;
    if (queue && (hk_single_queue_has_pending_host_wait(dev, queue) ||
                  hk_single_queue_has_pending_external_wait_atomic(dev, queue)))
@@ -17171,7 +17280,7 @@ hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
 {
    return hk_submit_forces_full_lazy_twins_flags(
       dev, queue, submit, 0, submit_has_host_wait_out,
-      submit_has_external_wait_out);
+      submit_has_external_wait_out, NULL);
 }
 
 /* Single-pass entry scan over submit->command_buffers[]: detects any failed
@@ -17261,16 +17370,16 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * image view existed on a late-descriptor layout carry the fast twin at
     * their patch sites; switch those sites to the emulating twin before the
     * streams are packed or submitted. If this submit carries a host-set
-    * VkEvent wait or an unsignalled timeline/external wait, or an earlier
-    * host/external wait is still pending on any device queue, force full
-    * emulation so a sampler/view created before vkSetEvent() or
-    * vkSignalSemaphore() cannot execute against an unpatched CB queued behind
-    * it. */
+    * VkEvent wait or a wait whose signal is not submitted yet, or an earlier
+    * one is still pending on any device queue, force full emulation so a
+    * sampler/view created before vkSetEvent() or vkSignalSemaphore() cannot
+    * execute against an unpatched CB queued behind it. */
    bool submit_has_host_wait = false;
    bool submit_has_external_wait = false;
+   bool submit_has_unmaterialized_wait = false;
    const bool force_full_lazy_twins = hk_submit_forces_full_lazy_twins_flags(
       dev, queue, submit, submit_flags, &submit_has_host_wait,
-      &submit_has_external_wait);
+      &submit_has_external_wait, &submit_has_unmaterialized_wait);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||
@@ -17314,11 +17423,16 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       (effective_submit == submit) && !submit_has_external_wait;
    queue->waits_known_internal_waits = submit->waits;
    queue->waits_known_internal_wait_count = submit->wait_count;
-   /* The same host-event and semaphore checks that protect lazy twins
-    * exclude late host writes to draw inputs. Keep the original LOAD if
-    * this submission (including any segment) could wait for such a write.
+   /* The host-event and semaphore checks that protect lazy twins exclude late
+    * host writes to draw inputs. The proof also reads those inputs now, so
+    * unlike the twins it cannot run ahead of any external wait that has yet
+    * to signal, even a materialized one. Keep the original LOAD if this
+    * submission (including any segment) could wait for such a write.
     * Never patch the recording: simultaneous submissions share it. */
-   queue->cover_inputs_ready = !force_full_lazy_twins && effective_submit == submit;
+   queue->cover_inputs_ready = effective_submit == submit &&
+                               !force_full_lazy_twins &&
+                               !submit_has_external_wait &&
+                               !hk_device_has_unsignalled_wait(dev, queue);
    struct hk_cover_shadow *pending_copies = NULL;
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
@@ -17327,6 +17441,15 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    }
    queue->cover_submit = submit;
    queue->cover_pending = pending_copies;
+   uint64_t prev_host_wait = 0, prev_external_wait = 0;
+   if (unlikely(submit_has_host_wait)) {
+      prev_host_wait =
+         hk_queue_begin_pending_wait(&queue->drm.pending_host_wait_point);
+   }
+   if (unlikely(submit_has_unmaterialized_wait)) {
+      prev_external_wait =
+         hk_queue_begin_pending_wait(&queue->drm.pending_external_wait_point);
+   }
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
    queue->cover_pending = NULL;
@@ -17338,20 +17461,30 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->waits_known_internal_wait_count = 0;
    hk_g17p_storage_submit_retire(dev, queue, &storage_prep_ctx, result,
                                  queue->drm.timeline_value);
+   if (unlikely(submit_has_host_wait)) {
+      hk_queue_end_pending_wait(
+         &queue->drm.pending_host_wait_point, prev_host_wait,
+         result == VK_SUCCESS ? queue->drm.timeline_value : 0);
+   }
+   if (unlikely(submit_has_external_wait)) {
+      const uint64_t point =
+         result == VK_SUCCESS && queue->drm.timeline_value > prev_timeline
+            ? queue->drm.timeline_value : 0;
+      const uint64_t empty_point =
+         result == VK_SUCCESS ? queue->drm.empty_wait_external_point : 0;
+      hk_atomic_max_u64(&queue->drm.unsignalled_wait_point, point);
+      hk_atomic_max_u64(&queue->drm.unsignalled_empty_wait_point, empty_point);
+      if (submit_has_unmaterialized_wait) {
+         /* The mark goes last: its readers check the empty point after it. */
+         hk_atomic_max_u64(&queue->drm.pending_empty_external_wait_point,
+                           empty_point);
+         hk_queue_end_pending_wait(&queue->drm.pending_external_wait_point,
+                                   prev_external_wait, point);
+      }
+   }
    if (result != VK_SUCCESS && !untouched)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
    else if (result == VK_SUCCESS) {
-      if (unlikely(submit_has_host_wait && queue->drm.timeline_value > 0))
-         hk_atomic_max_u64(&queue->drm.pending_host_wait_point,
-                           queue->drm.timeline_value);
-      if (unlikely(submit_has_external_wait)) {
-         if (queue->drm.timeline_value > prev_timeline)
-            hk_atomic_max_u64(&queue->drm.pending_external_wait_point,
-                              queue->drm.timeline_value);
-         if (queue->drm.empty_wait_external_point > 0)
-            hk_atomic_max_u64(&queue->drm.pending_empty_external_wait_point,
-                              queue->drm.empty_wait_external_point);
-      }
       if (has_compute && queue->drm.timeline_value > prev_timeline)
          hk_compute_kick_note(dev, queue);
    }
