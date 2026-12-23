@@ -136,6 +136,18 @@ if with_tests
       ),
       suite : ['zink'],
     )
+    test(
+      'zink_instance_test',
+      executable(
+        'zink_instance_test',
+        ['zink_instance_test.c', zink_device_info, zink_instance, vk_dispatch_table, spirv_info_h],
+        dependencies : [idep_nir_headers, idep_mesautil, idep_vulkan_util_headers,
+                        idep_vulkan_util, idep_vulkan_wsi_defines, dep_libdrm, vulkan_wsi_deps],
+        include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_vulkan_util],
+        c_args : ['-UNDEBUG'],
+      ),
+      suite : ['zink'],
+    )
     if dep_libdrm.found()
       test(
         'zink_scanout_test',
