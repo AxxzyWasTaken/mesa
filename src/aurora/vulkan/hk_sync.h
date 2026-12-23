@@ -160,9 +160,26 @@ enum hk_sync_kind {
     * once it draws with a pre-rasterization shader that may read a UBO
     * (hk_sync_vertex_ubo()). */
    HK_SYNC_GFX_VTX_UBO = 1 << 11,
+
+   /* Destination scopes only, never a stream's kind: the DRAW_INDIRECT stage
+    * that ALL_GRAPHICS includes. It is the first stage of dispatches and ray
+    * tracing too, so COPY -> ALL_GRAPHICS then COMPUTE_SHADER -> COPY orders
+    * the two copies: the second barrier takes this class's requirement over
+    * (indirect_chain()). A destination that names compute work as well has
+    * HK_SYNC_COMPUTE instead of this class.
+    *
+    * No stream waits for the class itself. Not covered:
+    *  - Direct dispatches and traces right after a barrier to ALL_GRAPHICS. A
+    *    second scope includes the logically later stages, so Vulkan orders
+    *    them too. Not waiting is a deliberate, pre-existing gap: it avoids
+    *    extra waits of compute work for renders at every such barrier.
+    *  - Indirect ones, which also read their parameters in DRAW_INDIRECT.
+    *  - Chains across command buffers: hk_sync_chain_kinds() does not take
+    *    the class over. */
+   HK_SYNC_GFX_INDIRECT = 1 << 12,
 };
 
-#define HK_SYNC_NUM_KINDS 12
+#define HK_SYNC_NUM_KINDS 13
 
 /* The graphics stages in the order of the pipeline, as coarse as a dependency
  * chain through them is tracked (hk_cs::pending_gfx_chain). A second scope
@@ -1347,6 +1364,12 @@ uint16_t hk_sync_kinds_src(VkPipelineStageFlags2 stages);
 /* And for a second synchronization scope. */
 uint16_t hk_sync_kinds_dst(VkPipelineStageFlags2 stages);
 
+/* Whether a first scope with these stages includes DRAW_INDIRECT as the stage
+ * that dispatches and ray tracing start with, and so continues a chain through
+ * HK_SYNC_GFX_INDIRECT. Graphics stages do not count: a first scope that names
+ * them takes over what graphics work waits for (hk_sync_full_kinds()). */
+bool hk_sync_src_after_indirect(VkPipelineStageFlags2 stages);
+
 /* Adds the scopes of one image barrier to src and dst, as
  * hk_sync_dependency_kinds() counts them. */
 void brl_sync_image_barrier_kinds(const VkImageMemoryBarrier2 *barrier,
@@ -1365,6 +1388,8 @@ void brl_sync_image_barrier_kinds(const VkImageMemoryBarrier2 *barrier,
  *    brl_sync_transition_prepare() before the dependency's hk_sync_barrier(),
  *                                  so other barriers of the dependency do not
  *                                  widen the first scope
+ *    brl_sync_transition_chain()   then, if brl_sync_transition_kinds() is true
+ *                                  for one of them
  *    brl_sync_transition_begin()   streams created from here on wait on that
  *                                  requirement alone, not on what the recorded
  *                                  dependencies ask of transfer-class work,
@@ -1384,11 +1409,13 @@ void brl_sync_image_barrier_kinds(const VkImageMemoryBarrier2 *barrier,
  * transition of a render pass (render_pass: the common runtime's
  * runtime_rp_barrier) is ordered by the subpass dependencies, which arrive as
  * the dependency's memory barriers while the image barrier names no source
- * stage; their scopes are added too. */
-void brl_sync_transition_kinds(const VkDependencyInfo *info,
+ * stage; their scopes are added too. Returns whether the first scope added
+ * continues a chain through HK_SYNC_GFX_INDIRECT
+ * (hk_sync_src_after_indirect()). */
+bool brl_sync_transition_kinds(const VkDependencyInfo *info,
                                const VkImageMemoryBarrier2 *barrier,
-                               bool image_class, bool acquire,
-                               bool render_pass, uint16_t *src, uint16_t *dst);
+                               bool image_class, bool acquire, bool render_pass,
+                               uint16_t *src, uint16_t *dst);
 
 /* The event wait being recorded: transitions it performs also follow its poll
  * stream cs (G17P, hk_event_wait_polls()). brl_sync_event_done() ends the
@@ -1397,6 +1424,7 @@ void brl_sync_event_poll(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void brl_sync_event_done(struct hk_cmd_buffer *cmd);
 
 void brl_sync_transition_prepare(struct hk_cmd_buffer *cmd, uint16_t src_kinds);
+void brl_sync_transition_chain(struct hk_cmd_buffer *cmd);
 void brl_sync_transition_begin(struct hk_cmd_buffer *cmd);
 void brl_sync_transition_end(struct hk_cmd_buffer *cmd, uint16_t dst_kinds);
 
@@ -1449,6 +1477,13 @@ uint16_t hk_sync_take_host_flush(struct hk_cmd_buffer *cmd);
  * complete before any later stream of the destination kinds starts. */
 void hk_sync_barrier(struct hk_cmd_buffer *cmd, uint16_t src_kinds,
                      uint16_t dst_kinds);
+
+/* The same for the union of an application dependency's scopes
+ * (hk_sync_dependency_kinds()), with the chains through HK_SYNC_GFX_INDIRECT
+ * that its barriers continue. hk_sync_pipeline_barrier_info() records each
+ * barrier's scopes instead of their union. */
+void hk_sync_dependency_barrier(struct hk_cmd_buffer *cmd,
+                                const VkDependencyInfo *info, bool image_class);
 void hk_sync_note_buffer_bind(struct hk_device *dev,
                               struct hk_device_memory *mem,
                               VkBufferUsageFlags2 usage);

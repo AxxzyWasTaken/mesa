@@ -3423,9 +3423,11 @@ transition(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
            const VkImageMemoryBarrier2 *bar, bool acquire, bool render_pass)
 {
    uint16_t src = 0, dst = 0;
-   brl_sync_transition_kinds(info, bar, true, acquire, render_pass, &src,
-                             &dst);
+   const bool after_indirect = brl_sync_transition_kinds(
+      info, bar, true, acquire, render_pass, &src, &dst);
    brl_sync_transition_prepare(cmd, src);
+   if (after_indirect)
+      brl_sync_transition_chain(cmd);
 
    uint16_t all_src, all_dst;
    hk_sync_dependency_kinds(info, true, &all_src, &all_dst);
@@ -4352,6 +4354,374 @@ test_barrier_chains_across_command_buffers(void)
       T(merged ? "a dispatch keeps its chain when a transition joins it"
                : "a transition takes the chain that leads to its first scope",
         waiter->sync.resolved.prior[HK_SYNC_VDM] == 1);
+   }
+}
+
+/* Work for the dependency chains below, in a stream of its own. */
+enum chain_work { CHAIN_COPY, CHAIN_DISPATCH, CHAIN_RENDER };
+
+static struct hk_cs *
+add_chain_work(struct hk_cmd_buffer *cmd, enum chain_work work)
+{
+   if (work == CHAIN_COPY)
+      return add_copy(cmd);
+   if (work == CHAIN_DISPATCH)
+      return add(cmd, true);
+   return add_pass(cmd, 1);
+}
+
+static VkMemoryBarrier2
+chain_barrier(VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst,
+              VkAccessFlags2 dst_access)
+{
+   return (VkMemoryBarrier2){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = src,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = dst,
+      .dstAccessMask = dst_access,
+   };
+}
+
+/* The barriers of one vkCmdPipelineBarrier2(), recorded the way it does
+ * outside a render pass. */
+static void
+record_barriers(struct hk_cmd_buffer *cmd, const VkMemoryBarrier2 *barriers,
+                unsigned count)
+{
+   const VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = count,
+      .pMemoryBarriers = barriers,
+   };
+   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
+   if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2)
+      hk_sync_dependency_barrier(cmd, &info, hk_sync_image_class(cmd));
+   else
+      hk_sync_pipeline_barrier_info(cmd, &info, hk_sync_image_class(cmd));
+}
+
+static void
+record_barrier(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
+               VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access)
+{
+   const VkMemoryBarrier2 barrier = chain_barrier(src, dst, dst_access);
+   record_barriers(cmd, &barrier, 1);
+}
+
+/* Whether cs waits for the work first, or for earlier command buffers' work of
+ * its kind. */
+static bool
+chain_waits_for(const struct hk_cs *cs, const struct hk_cs *first)
+{
+   const struct hk_sync_dep *dep = &cs->sync.dep[hk_sync_sq(first)];
+   return (dep->cut && dep->cut->sync.seq >= first->sync.seq) ||
+          (dep->prior & first->sync.kind & HK_SYNC_ALL);
+}
+
+/* An acceleration-structure build of two launches with the build's own barrier
+ * between them. Returns the first one, which waits for what the build does. */
+static struct hk_cs *
+add_build(struct hk_cmd_buffer *cmd)
+{
+   cmd->sync.as_build = true;
+   struct hk_cs *build = add(cmd, true);
+   record_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_2_MEMORY_READ_BIT);
+   add(cmd, true);
+   cmd->sync.as_build = false;
+   return build;
+}
+
+static uint32_t
+chain_cut_seq(const struct hk_sync_dep *dep)
+{
+   return dep->cut ? dep->cut->sync.seq : 0;
+}
+
+/* ALL_GRAPHICS includes DRAW_INDIRECT, which is a stage of dispatches too,
+ * ahead of COMPUTE_SHADER. A barrier into ALL_GRAPHICS and one out of
+ * COMPUTE_SHADER are thus a chain, whatever the first one makes visible and
+ * whatever was recorded between them. One out of an acceleration-structure
+ * build is not: nothing comes before that stage. */
+static void
+test_all_graphics_chains(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G14G, AGX_CHIP_G15S,
+                                         AGX_CHIP_G16G, AGX_CHIP_G17P,
+                                         AGX_CHIP_G17S, AGX_CHIP_G18G};
+   static const struct {
+      const char *name;
+      VkPipelineStageFlags2 stage;
+      bool chain;
+   } links[] = {
+      {"ALL_GRAPHICS", VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, true},
+      {"ALL_COMMANDS", VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, true},
+      {"DRAW_INDIRECT", VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, true},
+      {"COMPUTE_SHADER", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, true},
+      {"ALL_GRAPHICS|COMPUTE_SHADER",
+       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+       true},
+      /* No stage of a dispatch. */
+      {"VERTEX_SHADER", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, false},
+      {"FRAGMENT_SHADER", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, false},
+   };
+   const VkPipelineStageFlags2 as_build =
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+   /* The other first scopes that the second barrier can have. */
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 stage;
+      bool chain;
+   } sources[] = {
+      {"RAY_TRACING_SHADER", VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+       true},
+      {"DRAW_INDIRECT", VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, true},
+      {"ALL_COMMANDS", VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, true},
+      {"an unknown stage", 1ull << 62, true},
+      {"COMPUTE_SHADER|ACCELERATION_STRUCTURE_BUILD",
+       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | as_build, true},
+      {"ACCELERATION_STRUCTURE_BUILD", as_build, false},
+      {"ACCELERATION_STRUCTURE_COPY",
+       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR, false},
+      {"MICROMAP_BUILD", VK_PIPELINE_STAGE_2_MICROMAP_BUILD_BIT_EXT, false},
+   };
+   static const VkAccessFlags2 accesses[] = {
+      0, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_ACCESS_2_MEMORY_READ_BIT};
+   static const char *const work_names[] = {"copy", "dispatch", "render"};
+   static const VkPipelineStageFlags2 stages[] = {
+      VK_PIPELINE_STAGE_2_COPY_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT};
+   const VkPipelineStageFlags2 all_gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkAccessFlags2 sampled = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+   const VkAccessFlags2 write = VK_ACCESS_2_MEMORY_WRITE_BIT;
+   char name[160];
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const char *const chip_name = agx_chip_name(chip);
+
+      for (unsigned i = 0; i < 2 * 2 * ARRAY_SIZE(links); ++i) {
+         const enum chain_work first_work = i & 1 ? CHAIN_RENDER : CHAIN_COPY;
+         const enum chain_work next_work = i & 2 ? CHAIN_DISPATCH : CHAIN_COPY;
+         const unsigned l = i / 4;
+
+         for (unsigned a = 0; a < ARRAY_SIZE(accesses); ++a) {
+            for (unsigned between = 0; between < 2; ++between) {
+               struct hk_cmd_buffer *cmd = timestamp_cmd(chip, true);
+               struct hk_cs *first = add_chain_work(cmd, first_work);
+               record_barrier(cmd, stages[first_work], links[l].stage,
+                              accesses[a]);
+               if (between)
+                  add_chain_work(cmd, CHAIN_RENDER);
+               record_barrier(cmd, comp, stages[next_work], write);
+               struct hk_cs *next = add_chain_work(cmd, next_work);
+               snprintf(name, sizeof(name),
+                        "%s: %s -> %s (access %u)%s, COMPUTE_SHADER -> %s %s",
+                        chip_name, work_names[first_work], links[l].name, a,
+                        between ? ", render" : "", work_names[next_work],
+                        links[l].chain ? "is a chain" : "is no chain");
+               T(name, chain_waits_for(next, first) == links[l].chain);
+            }
+         }
+      }
+
+      for (unsigned w = 0; w < 2; ++w) {
+         const enum chain_work first_work = w ? CHAIN_RENDER : CHAIN_COPY;
+         const VkPipelineStageFlags2 first_stage = stages[first_work];
+
+         struct hk_cmd_buffer *cmd;
+         struct hk_cs *first;
+         for (unsigned i = 0; i < 3 * ARRAY_SIZE(sources); ++i) {
+            const enum chain_work next_work =
+               i % 3 == 0 ? CHAIN_COPY : CHAIN_DISPATCH;
+            const bool build = i % 3 == 2;
+            cmd = timestamp_cmd(chip, true);
+            first = add_chain_work(cmd, first_work);
+            record_barrier(cmd, first_stage, all_gfx, sampled);
+            record_barrier(cmd, sources[i / 3].stage,
+                           build ? as_build : stages[next_work], write);
+            struct hk_cs *next =
+               build ? add_build(cmd) : add_chain_work(cmd, next_work);
+            snprintf(name, sizeof(name), "%s: %s -> ALL_GRAPHICS, %s -> %s %s",
+                     chip_name, work_names[first_work], sources[i / 3].name,
+                     build ? "build" : work_names[next_work],
+                     sources[i / 3].chain ? "is a chain" : "is no chain");
+            T(name, chain_waits_for(next, first) == sources[i / 3].chain);
+         }
+
+         /* More links, by way of compute and of graphics stages. */
+         cmd = timestamp_cmd(chip, true);
+         first = add_chain_work(cmd, first_work);
+         record_barrier(cmd, first_stage, all_gfx, sampled);
+         record_barrier(cmd, comp, comp, 0);
+         record_barrier(cmd, comp, stages[CHAIN_COPY], write);
+         snprintf(name, sizeof(name), "%s: %s chains on through compute",
+                  chip_name, work_names[first_work]);
+         T(name, chain_waits_for(add_copy(cmd), first));
+
+         cmd = timestamp_cmd(chip, true);
+         first = add_chain_work(cmd, first_work);
+         record_barrier(cmd, first_stage, all_gfx, sampled);
+         record_barrier(cmd, comp, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0);
+         record_barrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        stages[CHAIN_COPY], write);
+         snprintf(name, sizeof(name), "%s: %s chains on through graphics",
+                  chip_name, work_names[first_work]);
+         T(name, chain_waits_for(add_copy(cmd), first));
+
+         /* A last link that names graphics stages as well. */
+         cmd = timestamp_cmd(chip, true);
+         first = add_chain_work(cmd, first_work);
+         record_barrier(cmd, first_stage, all_gfx, sampled);
+         record_barrier(cmd, comp, all_gfx | stages[CHAIN_COPY], 0);
+         snprintf(name, sizeof(name),
+                  "%s: %s chains on to a copy and graphics alike", chip_name,
+                  work_names[first_work]);
+         T(name, chain_waits_for(add_copy(cmd), first));
+
+         /* The driver's transition of a discarded image is work of the second
+          * barrier. */
+         for (unsigned chain = 0; chain < 2; ++chain) {
+            const VkImageMemoryBarrier2 discard = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .srcStageMask = chain ? comp : as_build,
+               .dstStageMask = stages[CHAIN_COPY],
+               .dstAccessMask = write,
+               .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+               .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            };
+            const VkDependencyInfo discard_info = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .imageMemoryBarrierCount = 1,
+               .pImageMemoryBarriers = &discard,
+            };
+            cmd = timestamp_cmd(chip, true);
+            first = add_chain_work(cmd, first_work);
+            record_barrier(cmd, first_stage, all_gfx, sampled);
+            struct hk_cs *clear =
+               transition(cmd, &discard_info, &discard, false, false);
+            /* A transition follows all transfer work of earlier command
+             * buffers, whatever its first scope: look at the cut alone. */
+            const struct hk_cs *cut = clear->sync.dep[hk_sync_sq(first)].cut;
+            snprintf(name, sizeof(name), "%s: a transition after %s %s a %s",
+                     chip_name, chain ? "COMPUTE_SHADER" : "a build",
+                     chain ? "chains with" : "does not chain with",
+                     work_names[first_work]);
+            T(name, (cut && cut->sync.seq >= first->sync.seq) == chain);
+         }
+
+         /* Barriers of one command do not chain, nor do those that come in
+          * the other order. The AGX2 path takes the union of a command's
+          * scopes. */
+         if (agx_chip_command_stream_generation(chip) !=
+             AGX_CS_GENERATION_AGX2) {
+            const VkMemoryBarrier2 both[] = {
+               chain_barrier(first_stage, all_gfx, sampled),
+               chain_barrier(comp, stages[CHAIN_COPY], write),
+            };
+            cmd = timestamp_cmd(chip, true);
+            first = add_chain_work(cmd, first_work);
+            record_barriers(cmd, both, 2);
+            snprintf(name, sizeof(name),
+                     "%s: barriers of one command do not chain with a %s",
+                     chip_name, work_names[first_work]);
+            T(name, !chain_waits_for(add_copy(cmd), first));
+         }
+
+         cmd = timestamp_cmd(chip, true);
+         first = add_chain_work(cmd, first_work);
+         record_barrier(cmd, comp, stages[CHAIN_COPY], write);
+         record_barrier(cmd, first_stage, all_gfx, sampled);
+         snprintf(name, sizeof(name),
+                  "%s: the reverse order is no chain with a %s", chip_name,
+                  work_names[first_work]);
+         T(name, !chain_waits_for(add_copy(cmd), first));
+
+         /* A direct dispatch right after a barrier to ALL_GRAPHICS is in its
+          * second scope, which includes the logically later COMPUTE_SHADER. That
+          * it does not wait is a deliberate, pre-existing gap that avoids extra
+          * waits (HK_SYNC_GFX_INDIRECT). The chains must not change it. */
+         cmd = timestamp_cmd(chip, true);
+         first = add_chain_work(cmd, first_work);
+         record_barrier(cmd, first_stage, all_gfx, sampled);
+         snprintf(name, sizeof(name),
+                  "%s: a direct dispatch overlaps a %s that graphics waits for",
+                  chip_name, work_names[first_work]);
+         T(name, !chain_waits_for(add(cmd, true), first));
+
+         if (first_work == CHAIN_RENDER) {
+            /* Acceleration-structure builds are not in that scope: their stage
+             * comes after no other. Builds that wait for each other overlap the
+             * render. The trace after them does so by the gap above. */
+            cmd = timestamp_cmd(chip, true);
+            first = add_chain_work(cmd, first_work);
+            record_barrier(cmd, first_stage, all_gfx, sampled);
+            struct hk_cs *blas = add_build(cmd);
+            record_barrier(cmd, as_build, as_build,
+                           VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+            struct hk_cs *tlas = add_build(cmd);
+            record_barrier(cmd, as_build, comp,
+                           VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+            struct hk_cs *trace = add(cmd, true);
+            snprintf(name, sizeof(name),
+                     "%s: a BLAS build, a TLAS build and a trace wait for each "
+                     "other",
+                     chip_name);
+            T(name,
+              chain_waits_for(tlas, blas) && chain_waits_for(trace, tlas));
+            bool overlap = true;
+            list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
+               overlap &= cs == first || !chain_waits_for(cs, first);
+            snprintf(name, sizeof(name),
+                     "%s: a BLAS build, a TLAS build and a trace overlap a "
+                     "render that graphics waits for",
+                     chip_name);
+            T(name, overlap);
+
+            /* Of the barriers in one command, only the destinations of those
+             * that continue the chain take it over. */
+            const VkMemoryBarrier2 mixed[] = {
+               chain_barrier(as_build, as_build, write),
+               chain_barrier(comp, stages[CHAIN_COPY], write),
+            };
+            cmd = timestamp_cmd(chip, true);
+            first = add_chain_work(cmd, first_work);
+            record_barrier(cmd, first_stage, all_gfx, sampled);
+            record_barriers(cmd, mixed, 2);
+            struct hk_cs *build = add_build(cmd);
+            snprintf(name, sizeof(name),
+                     "%s: a chain to a copy does not hold a build", chip_name);
+            T(name, !chain_waits_for(build, first) &&
+                       chain_waits_for(add_copy(cmd), first));
+         }
+
+         /* The second barrier asks no more of a render than the first one
+          * alone: both halves keep the overlap they had. */
+         struct hk_cs *renders[2];
+         for (unsigned second = 0; second < 2; ++second) {
+            cmd = timestamp_cmd(chip, true);
+            add_chain_work(cmd, first_work);
+            record_barrier(cmd, first_stage, all_gfx, sampled);
+            if (second)
+               record_barrier(cmd, comp, all_gfx, sampled);
+            renders[second] = add_pass(cmd, 2);
+         }
+         bool same = true;
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+            same &= chain_cut_seq(&renders[0]->sync.dep[sq]) ==
+                       chain_cut_seq(&renders[1]->sync.dep[sq]) &&
+                    chain_cut_seq(&renders[0]->sync.dep_ta[sq]) ==
+                       chain_cut_seq(&renders[1]->sync.dep_ta[sq]);
+         }
+         snprintf(name, sizeof(name),
+                  "%s: COMPUTE_SHADER -> ALL_GRAPHICS adds no wait for a %s",
+                  chip_name, work_names[first_work]);
+         T(name, same);
+      }
    }
 }
 
@@ -5321,6 +5691,27 @@ test_image_barrier_execution_scope(void)
         submit(new_queue(true), cmd));
       T("pre-graphics work that writes memory waits for the skipped render",
         waits_for(pre, HK_SYNC_VDM, reader));
+   }
+
+   /* ALL_GRAPHICS leaves the same render out for later renders, also after a
+    * barrier that compute work and the graphics stages chain through. The chain
+    * from there to a copy has all of the first scope. */
+   {
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+      struct hk_cs *writer = exec_scope_render(cmd, a, NULL);
+      struct hk_cs *reader = exec_scope_render(cmd, c, b);
+      exec_scope_barrier(cmd, a, color, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
+      exec_scope_barrier(cmd, a, comp, frag);
+      struct hk_cs *other = exec_scope_render(cmd, d, a);
+      exec_scope_barrier(cmd, b, comp, copy);
+      struct hk_cs *x = exec_scope_copy(cmd, b);
+      T("ALL_GRAPHICS and compute barriers resolve",
+        submit(new_queue(true), cmd));
+      T("a render after compute barriers still passes the skipped render",
+        !waits_for(other, HK_SYNC_VDM, reader) &&
+           waits_for(other, HK_SYNC_VDM, writer));
+      T("a copy at the end of the chain waits for the skipped render",
+        waits_for(x, HK_SYNC_VDM, reader));
    }
 
    /* A render that continues a tile pass is a later render like any other: it
@@ -14304,6 +14695,7 @@ main(void)
    test_m5_as_update_barrier();
    test_barrier_chains_without_work();
    test_barrier_chains_across_command_buffers();
+   test_all_graphics_chains();
    test_multiview_layer_preservation();
    test_compute_clear_layer_preservation();
    test_compute_clear_complete_writes();
