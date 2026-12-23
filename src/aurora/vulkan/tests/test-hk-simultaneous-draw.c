@@ -13,6 +13,9 @@
  * name one slot. Other recordings must stay off the heap, because it makes
  * unrelated passes wait.
  *
+ * One of the draws also checks the statistic of the patches of the tessellation
+ * control shader, which the driver knows when it records a direct draw.
+ *
  * Records under the no-op DRM shim (run-shim.py) and submits nothing.
  *
  * Exit status 0 = pass.
@@ -23,6 +26,7 @@
 #include <string.h>
 
 #include "hk_cmd_buffer.h"
+#include "libagx_shaders.h"
 
 #include "hk_simultaneous_draw_shaders.h"
 
@@ -69,6 +73,30 @@ static struct {
 #undef X
 } vk;
 
+/* The patches that kernels add to the statistic. Direct draws with tessellation
+ * alone use this kernel. */
+static unsigned counted_patches;
+
+void __real_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier,
+                                enum libagx_program idx, void *data,
+                                size_t data_size);
+void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier,
+                                enum libagx_program idx, void *data,
+                                size_t data_size);
+
+void
+__wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                           enum agx_barrier barrier, enum libagx_program idx,
+                           void *data, size_t data_size)
+{
+   if (idx == LIBAGX_INCREMENT_STATISTIC)
+      counted_patches +=
+         ((const struct libagx_increment_statistic_args *)data)->delta;
+   __real_hk_dispatch_precomp(cmd, grid, barrier, idx, data, data_size);
+}
+
 static VkDevice dev;
 static VkPhysicalDeviceMemoryProperties mem_props;
 static VkPipelineLayout layout;
@@ -89,6 +117,7 @@ struct test_case {
    enum draw draw;
    enum gs geom;
    bool tess, xfb, restart, conservative, statistics;
+   unsigned instances; /* of DRAW, 0 for one */
    /* Whether the pass uses the heap if its command buffer allows simultaneous
     * use, and if it does not. */
    bool heap_simultaneous, heap_otherwise;
@@ -132,6 +161,9 @@ static const struct test_case cases[] = {
     .heap_otherwise = true},
    {"tessellation, geometry shader", PATCHES, .tess = true, .geom = GS_DYNAMIC,
     .heap_simultaneous = true, .heap_otherwise = true},
+   {"tessellation, instances, statistics", PATCHES, .tess = true,
+    .statistics = true, .instances = 3, .heap_simultaneous = true,
+    .heap_otherwise = true},
 };
 
 static const struct usage {
@@ -297,7 +329,7 @@ record_draw(VkCommandBuffer cmd, const struct test_case *t, VkPipeline pipeline)
 
    switch (t->draw) {
    case DRAW:
-      vk.CmdDraw(cmd, 6, 1, 0, 0);
+      vk.CmdDraw(cmd, 6, MAX2(t->instances, 1), 0, 0);
       break;
    case DRAW_INDEXED:
       vk.CmdBindIndexBuffer(cmd, buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -403,6 +435,17 @@ check_streams(VkCommandBuffer handle, bool heap)
              slots, cmd->submit_summary.heap_slots);
    }
    return ok;
+}
+
+/* The control shader runs for each patch of 3 vertices in every instance. */
+static bool
+check_patches(const struct test_case *t)
+{
+   const unsigned patches =
+      t->tess && t->statistics ? 6 / 3 * MAX2(t->instances, 1) : 0;
+   if (counted_patches != patches)
+      printf("  want %u patches, counted %u\n", patches, counted_patches);
+   return counted_patches == patches;
 }
 
 int
@@ -519,7 +562,8 @@ main(void)
       .queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS,
       .queryCount = 1,
       .pipelineStatistics =
-         VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT,
+         VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT |
+         VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT,
    };
    VK(vk.CreateQueryPool(dev, &query_info, NULL, &queries));
    const VkPipelineLayoutCreateInfo layout_info = {
@@ -550,11 +594,14 @@ main(void)
             VK(vk.AllocateCommandBuffers(dev, &info, &cmd[k]));
          }
 
+         counted_patches = 0;
          record(cmd[0], cmd[1], t, u, pipeline);
          const bool simultaneous =
             u->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
-         const bool ok = check_streams(
-            cmd[0], simultaneous ? t->heap_simultaneous : t->heap_otherwise);
+         const bool heap =
+            simultaneous ? t->heap_simultaneous : t->heap_otherwise;
+         const bool streams_ok = check_streams(cmd[0], heap);
+         const bool ok = check_patches(t) && streams_ok;
          printf("%s %s, %s\n", ok ? "ok  " : "FAIL", t->name, u->name);
          failed += !ok;
          vk.FreeCommandBuffers(dev, pool, ARRAY_SIZE(cmd), cmd);
