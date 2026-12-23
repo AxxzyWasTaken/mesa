@@ -89,10 +89,22 @@ static const char *const geometry_names[] = {"plain", "transform feedback",
                                              "conservative transform feedback"};
 
 /* DISCARDS is compiled once for each sample count on the chips with AGX3
- * shaders, from a copy of the tile-memory program that its shader keeps. */
-enum fragment { TEXTURELESS, ONE_VERTEX, WEIGHTS, DISCARDS, NUM_FRAGMENTS };
-static const char *const fragment_names[] = {"no attachment read", "one vertex",
-                                             "barycentric weights", "discard"};
+ * shaders, from a copy of the tile-memory program that its shader keeps.
+ * The FLAT ones declare the input Flat as well, which must not matter. A
+ * pipeline links its shaders only if none reads an attachment, so there is one
+ * of each. */
+enum fragment {
+   TEXTURELESS,
+   FLAT_TEXTURELESS,
+   ONE_VERTEX,
+   FLAT_ONE_VERTEX,
+   WEIGHTS,
+   DISCARDS,
+   NUM_FRAGMENTS
+};
+static const char *const fragment_names[] = {
+   "no attachment read", "flat, no attachment read", "one vertex",
+   "flat, one vertex",   "barycentric weights",      "discard"};
 
 struct code {
    const uint32_t *words;
@@ -104,7 +116,9 @@ static const struct code vertex_code[] = {CODE(hk_local_read_per_vertex_vert),
 static const struct code geometry_code = CODE(hk_local_read_per_vertex_geom);
 static const struct code fragment_code[NUM_FRAGMENTS] = {
    CODE(hk_local_read_per_vertex_frag),
+   CODE(hk_local_read_per_vertex_frag_flat),
    CODE(hk_local_read_per_vertex_frag_read),
+   CODE(hk_local_read_per_vertex_frag_flat_read),
    CODE(hk_local_read_per_vertex_frag_weights),
    CODE(hk_local_read_per_vertex_frag_discard),
 };
@@ -128,6 +142,12 @@ static bool
 dilates(enum geometry g)
 {
    return g == DILATE || g == CAPTURE_DILATE;
+}
+
+static bool
+reads_attachment(enum fragment f)
+{
+   return f != TEXTURELESS && f != FLAT_TEXTURELESS;
 }
 
 static void
@@ -410,9 +430,9 @@ check_draw(VkCommandBuffer cb, enum fragment fragment)
    /* The draw goes by these to prepare the per-vertex values. */
    report(fs->info.fs.per_vertex_inputs & VARYING_BIT_VAR(0),
           "the shader has a per-vertex input");
-   report(linked->uses_local_read_tile == (fragment != TEXTURELESS),
-          fragment == TEXTURELESS ? "the draw uses the normal program"
-                                  : "the draw uses the tile-memory program");
+   report(linked->uses_local_read_tile == reads_attachment(fragment),
+          reads_attachment(fragment) ? "the draw uses the tile-memory program"
+                                     : "the draw uses the normal program");
 
    bool written = true, indexed = false, same = true;
    const struct agx_varyings_fs *cf = &linked->b.cf;
@@ -437,7 +457,7 @@ check_draw(VkCommandBuffer cb, enum fragment fragment)
    report(indexed, "it reads the vertex indices");
    report(same, "it reads the varyings of the normal program");
 
-   if (fragment != TEXTURELESS) {
+   if (reads_attachment(fragment)) {
       const struct hk_shader *program = linked->g17p_layout;
       CHECK(program && fs->local_read_nir);
       /* The addresses of the buffer come from the root. Only the chips with

@@ -36,7 +36,11 @@ void main()
 #ifdef LOCAL_READ
 layout(input_attachment_index = 0, set = 0, binding = 0) uniform subpassInput prior;
 #endif
+#ifdef FLAT
+layout(location = 0) flat pervertexEXT in vec4 value[];
+#else
 layout(location = 0) pervertexEXT in vec4 value[];
+#endif
 layout(location = 0) out vec4 color;
 void main()
 {

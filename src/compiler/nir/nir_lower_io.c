@@ -361,9 +361,10 @@ emit_load(struct lower_io_state *state,
    nir_intrinsic_op op;
    switch (mode) {
    case nir_var_shader_in:
+      /* A load that names its vertex is the same with and without Flat. */
       if (nir->info.stage == MESA_SHADER_FRAGMENT &&
           state->options & nir_lower_io_use_interpolated_input_intrinsics &&
-          var->data.interpolation != INTERP_MODE_FLAT &&
+          (var->data.interpolation != INTERP_MODE_FLAT || array_index) &&
           !var->data.per_primitive) {
          if (var->data.interpolation == INTERP_MODE_EXPLICIT ||
              var->data.per_vertex) {
