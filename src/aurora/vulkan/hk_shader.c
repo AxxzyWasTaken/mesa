@@ -14421,8 +14421,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    /* G17P's texture/PBE accesses stay inside mapped memory, but native 2D
     * image accesses outside the Vulkan view can alias another texel in the
     * same image. Use the common NIR image-size predicate when the selected
-    * pipeline robustness mode requires view-bounds semantics. Older Apple
-    * generations already return the specified value in hardware. */
+    * pipeline robustness mode requires view-bounds semantics. G15 and G16G
+    * need the same bounds and take them from native_robust_images below. AGX2
+    * and the Gen10 units (M5, G18G) return the specified value in hardware. */
    const bool lower_g17p_robust_images =
       agx_chip_view_bounds_robust_images(dev->dev.chip) &&
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;

@@ -492,9 +492,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       allowed_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
    const VkPipelineStageFlags2 allowed_dst_stages =
       allowed_stages | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
-   /* On chips with AGX_CAP_CDM_PURE_SSBO_WEAK (G17P, G16G
-    * including AGX_QUIRK_NATIVE_PREAMBLE, 2-cluster G15S, G17G, G17S,
-    * and G17C): same-VA compute
+   /* On agx_chip_cdm_pure_ssbo_weak() chips (single-die AGX3B and AGX3C):
+    * same-VA compute
     * SSBO writes/atomics are coherent with subsequent SSBO reads/atomics and
     * UBO reads (both main-program and native CProg preamble loads via
     * agx_dev_native_compute_preamble()) under the weak 0x60000160 CDM ordering

@@ -5558,8 +5558,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * does not make the producer's writes visible to the consumer. Every other
     * compute path in the driver flushes: hk_dispatch_with_usc_launch() calls
     * hk_cdm_cache_flush() after each AGX2 launch (or defers it until the next
-    * barrier, non-deferred launch, or stream close on AGX_CAP_CDM_DEFER_FLUSH
-    * chips), and hk_dispatch_precomp_g17p()
+    * barrier, non-deferred launch, or stream close), and
+    * hk_dispatch_precomp_g17p()
     * passes Apple's witnessed strong value 5 for AGX_BARRIER_ALL. So the
     * "flush after every launch" policy hk_cdm_cache_flush() documents is not
     * actually held on the one path every API dispatch and every vk_meta copy,

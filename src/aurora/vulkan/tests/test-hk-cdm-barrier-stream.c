@@ -906,9 +906,9 @@ test_agx3_war_and_layout_barrier_flushes(void)
 
       p_atomic_set(&f.dev.alias_live, 0);
 
-      /* 12. Pure compute-stream SSBO barriers on chips with
-       * AGX_CAP_CDM_PURE_SSBO_WEAK keep the weak 0x60000160 ordering record
-       * when !alias_scope, !cdm_stream_has_images, !gfx_open, and
+      /* 12. Pure compute-stream SSBO barriers on
+       * agx_chip_cdm_pure_ssbo_weak() chips keep the weak 0x60000160 ordering
+       * record when !alias_scope, !cdm_stream_has_images, !gfx_open, and
        * !xfer_pending, while recording pending_ssbo_barrier_end and an alias
        * patch site; other chips, image-stream, fullcdmbarrier, and
        * active-alias cases still emit a strong flush. */
@@ -1174,7 +1174,7 @@ test_m5_indirect_refit_visibility(void)
                              hk_m5_update_barrier_info());
 
       if (agx_chip_cdm_pure_ssbo_weak(chips[i].chip)) {
-         /* On M5 chips with AGX_CAP_CDM_PURE_SSBO_WEAK, the pure compute
+         /* On agx_chip_cdm_pure_ssbo_weak() M5 chips, the pure compute
           * barrier defers the visibility flush until the indirect refit
           * dispatch calls hk_agx3_prepare_cdm_dispatch_ex(...,
           * needs_flush=true, ...), which upgrades the barrier word in place
@@ -5384,10 +5384,11 @@ test_agx3_tiled_upload_pending_barrier_keep(void)
    test_agx3_tiled_upload_pending_barrier_keep_chip(AGX_CHIP_G17C, 17);
 }
 
-/* Pure-SSBO acceleration-structure build/update barriers stay weak on single-die
- * AGX_CAP_CDM_PURE_SSBO_WEAK chips (direct-to-direct AS phases), while indirect
- * launches, ray-traversal shaders, transfers, non-AS meta, dual-die chips, and
- * stream end still materialize a strong CDM visibility flush. */
+/* Pure-SSBO acceleration-structure build/update barriers stay weak on
+ * single-die agx_chip_cdm_pure_ssbo_weak() chips (direct-to-direct AS phases),
+ * while indirect launches, ray-traversal shaders, transfers, non-AS meta,
+ * dual-die chips, and stream end still materialize a strong CDM visibility
+ * flush. */
 static void
 test_as_build_pure_ssbo_weak_barrier(void)
 {

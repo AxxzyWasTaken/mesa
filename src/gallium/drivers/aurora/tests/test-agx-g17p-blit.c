@@ -5467,8 +5467,8 @@ main(void)
           agx_chip_name(dev->chip), vs_ok ? "ok" : "refused",
           fs_ok ? "ok" : "refused", linked_ok ? "ok" : "refused");
 
-   /* Gen9 colour-compression parts (G17P, G16G) and Gen10 ones
-    * (AGX_CAP_GEN10_2D_COMPRESSION, the M5) compress this 2408x1506 RGBA8
+   /* Gen9 colour-compression parts (G15, G16G, G17P) and the M5
+    * (agx_gen10_private_compression_allowed()) compress this 2408x1506 RGBA8
     * render target, so the clear, the flush and the blit above took the
     * compressed end-of-tile PBE and background texture; an unencodable
     * descriptor would have aborted in agx_native_descriptor_rejected(). Other
@@ -5483,9 +5483,10 @@ main(void)
       status = 1;
    }
 
-   /* Verify private Gen9 2D depth compression follows AGX_CAP_GEN9_2D_COMPRESSION
-    * across 1x/2x/4x 2D and 1x 2D-array Z32F/Z16 targets on native AGX3B,
-    * keeping 2x/4x MSAA and 2D-array depth plain on legacy G15 kernels. */
+   /* Verify private Gen9 2D depth compression follows
+    * agx_chip_gen9_depth_compression() across 1x/2x/4x 2D and 1x 2D-array
+    * Z32F/Z16 targets on native AGX3B, keeping 2x/4x MSAA and 2D-array depth
+    * plain on legacy G15 kernels. */
    if (agx_chip_native_agx3(dev->chip)) {
       const bool want_depth_comp =
          agx_chip_gen9_depth_compression(dev->chip);
