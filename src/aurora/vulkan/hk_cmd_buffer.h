@@ -9776,6 +9776,12 @@ hk_line_is_wide(float width)
  * same with the edges: a flipped viewport can start at 99.99994 instead of 100,
  * and the row above must stay hidden, as stippled lines do not count it
  * (libagx_line_stipple_visible_col()).
+ *
+ * Round the upper edge up to a whole pixel so a fractional end does not clip
+ * off the last covered row or column (pixel centers when > 0.5, and MSAA
+ * samples or 1x points/lines when > 0). Like floor on the lower edge (and
+ * matching RADV/Turnip), this also permits oversized geometry past the viewport
+ * to reach that boundary pixel when the hardware relies on scissor clipping.
  */
 static inline void
 hk_viewport_pixel_range(float start, float size, uint32_t limit, unsigned *min,
@@ -9783,10 +9789,12 @@ hk_viewport_pixel_range(float start, float size, uint32_t limit, unsigned *min,
 {
    const float a = floorf(start * 256.0f + 0.5f) / 256.0f;
    const float b = floorf((start + size) * 256.0f + 0.5f) / 256.0f;
+   const float lo = MIN2(a, b);
+   const float hi = ceilf(MAX2(a, b));
 
    /* Clamp before the conversion to unsigned, so that negative edges become
     * zero instead of wrapping to huge coordinates.
     */
-   *min = CLAMP(MIN2(a, b), 0.0f, (float)limit);
-   *max = CLAMP(MAX2(a, b), 0.0f, (float)limit);
+   *min = CLAMP(lo, 0.0f, (float)limit);
+   *max = CLAMP(hi, 0.0f, (float)limit);
 }

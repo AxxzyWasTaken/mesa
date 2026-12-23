@@ -1163,6 +1163,40 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
    VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
    hk_agx3_direct_draw_fast_drop(gfx);
 
+   /* 0. Fractional viewport update (> 0.5 in X, < 0.5 in Y with clamped
+    *    negative start): must round upper scissor edges up via
+    *    hk_g17p_draw_state_viewports() -> hk_compute_vp_scissor_rects(). */
+   {
+      dyn->vp.viewports[0] = (VkViewport){0.0f, -23.8f, 50.7f, 64.0f, 0.0f, 1.0f};
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      dyn->generation++;
+      uint8_t *vdm_frac = f.cs.current;
+      hk_CmdDraw(cb, 3, 1, 0, 0);
+      CHECK(!vk_dynamic_graphics_state_any_dirty(dyn));
+      CHECK((size_t)((uint8_t *)f.cs.current - vdm_frac) ==
+            2u * AGX_VDM_PPP_STATE_CORE_LENGTH + 16u);
+      struct agx_hal200_draw_state ds_frac = ds_ref;
+      ds_frac.viewports[0].min_x = 0;
+      ds_frac.viewports[0].max_x = 51;
+      ds_frac.viewports[0].min_y = 0;
+      ds_frac.viewports[0].max_y = 41;
+      ds_frac.viewports[0].transform.translate_x = fui(0.0f + 0.5f * 50.7f);
+      ds_frac.viewports[0].transform.scale_x = fui(50.7f * 0.5f);
+      ds_frac.viewports[0].transform.translate_y = fui(-23.8f + 0.5f * 64.0f);
+      ds_frac.viewports[0].transform.scale_y = fui(64.0f * 0.5f);
+      struct agx_hal200_draw_state_packed packed_frac = {0};
+      CHECK(agx_hal200_draw_state_pack_viewports(AGX_CHIP_G17P, &ds_frac,
+                                                 &packed_frac));
+      size_t frac_vp_len = 0;
+      const uint8_t *frac_vp_rec = decode_ppp_record(&f, vdm_frac, &frac_vp_len);
+      CHECK(frac_vp_len == packed_frac.viewport.length);
+      CHECK(memcmp(frac_vp_rec, packed_frac.viewport.bytes, frac_vp_len) == 0);
+      CHECK(memcmp((const uint8_t *)f.cs.scissor.data + f.cs.scissor.size -
+                      AGX_SCISSOR_LENGTH,
+                   packed_frac.scissors[0], AGX_SCISSOR_LENGTH) == 0);
+      hk_agx3_direct_draw_fast_drop(gfx);
+   }
+
    /* 1. Viewport update: must stay on fast path and match slow-path VIEWPORT
     *    payload and scissor record word-for-word. */
    dyn->vp.viewports[0] = (VkViewport){16.0f, 16.0f, 64.0f, 64.0f, 0.0f, 1.0f};

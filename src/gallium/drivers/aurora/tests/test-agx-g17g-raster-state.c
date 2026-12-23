@@ -346,7 +346,84 @@ main(void)
       CHECK(nan_batch->draws == draws_before + 1);
    }
 
+   /* Fractional viewport scissor rounding checks (e.g. glViewportIndexedf):
+    * upper edge rounds up after 1/256 snap so the last covered row/column is
+    * preserved for both > 0.5 centers and < 0.5 MSAA samples, including
+    * flipped (negative-scale) viewports and framebuffer clamping.
+    */
+   pipe->bind_rasterizer_state(pipe, raster_state);
+   static const struct {
+      const char *label;
+      float scale_x, scale_y, trans_x, trans_y;
+      unsigned minx, miny, maxx, maxy;
+   } frac_vps[] = {
+      /* [0, 50.7] x [0, 40.2] -> [0, 51) x [0, 41) */
+      {"fractional >0.5 and <0.5", 25.35f, 20.1f, 25.35f, 20.1f, 0, 0, 51, 41},
+      /* Flipped Y: [10.7, 20.7] x [10.0, 50.2] -> [10, 21) x [10, 51) */
+      {"fractional flipped Y", 5.0f, -20.1f, 15.7f, 30.1f, 10, 10, 21, 51},
+      /* Sub-1/512 rounding: [9.999, 49.999] snaps to [10, 50);
+       * [10.0, 50.001] snaps to [10, 50). */
+      {"sub-1/512 snap to integer", 20.0f, 20.0005f, 29.999f, 30.0005f, 10, 10, 50, 50},
+      /* Beyond 1/512: [9.997, 49.997] -> [9, 50); [10.0, 50.003] -> [10, 51). */
+      {"beyond 1/512 rounds out", 20.0f, 20.0015f, 29.997f, 30.0015f, 9, 10, 50, 51},
+      /* Clamped at 64x64 framebuffer edge. */
+      {"fractional clamped to fb", 32.35f, 31.85f, 32.35f, 31.85f, 0, 0, 64, 64},
+      /* Zero-size: integer stays empty [10, 10), fractional encloses [10, 11). */
+      {"zero-size int and frac", 0.0f, 0.0f, 10.0f, 10.5f, 10, 10, 10, 11},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(frac_vps); ++i) {
+      struct pipe_viewport_state fvp = {
+         .scale = {frac_vps[i].scale_x, frac_vps[i].scale_y, 1.0f},
+         .translate = {frac_vps[i].trans_x, frac_vps[i].trans_y, 0.0f},
+      };
+      pipe->set_viewport_states(pipe, 0, 1, &fvp);
+      struct agx_context *fctx = agx_context(pipe);
+      struct agx_batch *fbatch = agx_get_batch(fctx);
+      uint8_t *fstart = fbatch->vdm.current;
+      struct pipe_draw_info finfo = {
+         .mode = MESA_PRIM_TRIANGLES, .instance_count = 1,
+      };
+      struct pipe_draw_start_count_bias fdraw = {.count = 3};
+      pipe->draw_vbo(pipe, &finfo, 0, NULL, &fdraw, 1);
+      uint8_t *fend = fbatch->vdm.current;
+      uint8_t *cur = fstart;
+      for (; cur + 4 <= fend; cur += 4) {
+         uint32_t word;
+         memcpy(&word, cur, sizeof(word));
+         if (word == AGX_VDM_STATE_UPDATE_HEADER)
+            break;
+      }
+      CHECK(cur + AGX_VDM_STATE_UPDATE_LENGTH <= fend);
+      cur += AGX_VDM_STATE_UPDATE_LENGTH;
+      /* Record 0 is viewport payload; record 1 is depth_bias/scissor bases. */
+      uint64_t addr = 0;
+      uint32_t words = 0;
+      CHECK(agx_vdm_ppp_state_core_unpack(AGX_CHIP_G18G, cur,
+                                          AGX_VDM_PPP_STATE_CORE_LENGTH,
+                                          &addr, &words));
+      cur += AGX_VDM_PPP_STATE_CORE_LENGTH;
+      CHECK(agx_vdm_ppp_state_core_unpack(AGX_CHIP_G18G, cur,
+                                          AGX_VDM_PPP_STATE_CORE_LENGTH,
+                                          &addr, &words));
+      struct agx_ppp_hal300_depth_bias_scissor_bases_fields bases;
+      CHECK(agx_ppp_hal300_depth_bias_scissor_bases_unpack(
+         AGX_CHIP_G18G,
+         batch_data(fbatch, AGX_M5_DRIVER_BASE + addr, words * 4),
+         words * 4, &bases));
+      struct agx_ppp_hal300_scissor_record_fields sc;
+      CHECK(agx_ppp_hal300_scissor_record_unpack(
+         AGX_CHIP_G18G,
+         batch_data(fbatch, bases.scissor_base,
+                    AGX_PPP_HAL300_SCISSOR_RECORD_LENGTH),
+         AGX_PPP_HAL300_SCISSOR_RECORD_LENGTH, &sc));
+      CHECK(sc.min_x == frac_vps[i].minx && sc.min_y == frac_vps[i].miny);
+      CHECK(sc.max_x == frac_vps[i].maxx && sc.max_y == frac_vps[i].maxy);
+      printf("fractional viewport (%s): scissor=[%u,%u)..[%u,%u)\n",
+             frac_vps[i].label, sc.min_x, sc.min_y, sc.max_x, sc.max_y);
+   }
+
    /* Restore valid viewport/scissor before state-binding bounds checks. */
+   pipe->bind_rasterizer_state(pipe, scissored);
    pipe->set_viewport_states(pipe, 0, 1, &viewport);
    pipe->set_scissor_states(pipe, 0, 1, &scissor);
 
