@@ -15,21 +15,6 @@
 
 /* live_in[s] = GEN[s] + (live_out[s] - KILL[s]) */
 
-void
-agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I)
-{
-   agx_foreach_ssa_dest(I, d)
-      u_sparse_bitset_clear(live, I->dest[d].value);
-
-   agx_foreach_ssa_src(I, s) {
-      /* If the source is not live after this instruction, but becomes live
-       * at this instruction, this is the use that kills the source
-       */
-      I->src[s].kill = !u_sparse_bitset_test(live, I->src[s].value);
-      u_sparse_bitset_set(live, I->src[s].value);
-   }
-}
-
 static inline void
 liveness_ins_update_dense(BITSET_WORD *live, agx_instr *I)
 {
@@ -543,6 +528,41 @@ liveness_from_dense64_range(struct u_sparse_bitset *s, agx_block *block,
 
    path_finish(s, &cursor);
    return true;
+}
+
+/* Refresh the kill flags of one block after a change within it that kept its
+ * live-in and live-out sets, which must be current. Every other block's
+ * liveness still holds, so this leaves the shader as agx_compute_liveness()
+ * would.
+ */
+void
+agx_update_block_kills(agx_context *ctx, agx_block *block)
+{
+   BITSET_DECLARE(stack_live, 4096);
+   BITSET_WORD *live =
+      ctx->alloc <= 4096 ? stack_live : BITSET_CALLOC(ctx->alloc);
+   if (live == stack_live)
+      memset(stack_live, 0, BITSET_BYTES(ctx->alloc));
+
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
+      BITSET_SET(live, v);
+
+   agx_foreach_instr_in_block_rev(block, I) {
+      if (I->op != AGX_OPCODE_PHI)
+         liveness_ins_update_dense(live, I);
+   }
+
+#ifndef NDEBUG
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
+      assert(BITSET_TEST(live, v) && "live-in set shrank");
+      BITSET_CLEAR(live, v);
+   }
+   for (unsigned w = 0; w < BITSET_WORDS(ctx->alloc); ++w)
+      assert(!live[w] && "live-in set grew");
+#endif
+
+   if (live != stack_live)
+      free(live);
 }
 
 /* Globally, liveness analysis uses a fixed-point algorithm based on a

@@ -88,15 +88,6 @@ struct agx3_tex_fetch_desc {
    bool coord_kill;
    bool final;          /* witnessed final texture-op marker */
    bool array;          /* 2D array: layer in the register after the pair */
-   /* j873's G17G literal-layer half (f31). agx3_tex_encode_fetch() does
-    * not read it: the G17G-family encoding (agx3c) stages the layer. */
-   uint16_t layer_half;
-   /*
-    * G18G stages a per-lane layer with PACK_SMPIR in its own block
-    * (agx3_tex_stage_array_layer_g18g) even for an immediate-operand fetch,
-    * so the sample takes the staged form f77 = 2.
-    */
-   bool staged_array;
    bool multisample;    /* 2D MS read; sample/layer may be staged separately */
    bool staged_sample;  /* MS sample and optional array layer in staging half4 */
    bool g18g_ms;        /* G18 X/Y = 4/0, packed sample/layer at 2 */
@@ -361,11 +352,6 @@ bool agx3_tex_stage_array_layer_g18g_at(uint16_t bank, uint16_t src,
                                         bool src_cache, bool src_discard,
                                         uint8_t out[AGX3_TEX_MAX_LENGTH],
                                         uint8_t *len);
-bool agx3_tex_stage_array_layer_g18g(uint16_t src, uint8_t slot,
-                                     uint16_t wait_mask, bool src_cache,
-                                     bool src_discard,
-                                     uint8_t out[AGX3_TEX_MAX_LENGTH],
-                                     uint8_t *len);
 
 /* The same block's layer paired with a per-lane float level or bias in one
  * PACK_SMPIR word (f37 = 2, f76 = 2, f77 = 16), at bank + 2. */
@@ -376,12 +362,6 @@ bool agx3_tex_stage_array_lod_g18g_at(uint16_t bank, uint16_t layer,
                                       bool lod_discard,
                                       uint8_t out[AGX3_TEX_MAX_LENGTH],
                                       uint8_t *len);
-bool agx3_tex_stage_array_lod_g18g(uint16_t layer, uint16_t lod, uint8_t slot,
-                                   uint16_t wait_mask, bool layer_cache,
-                                   bool layer_discard, bool lod_cache,
-                                   bool lod_discard,
-                                   uint8_t out[AGX3_TEX_MAX_LENGTH],
-                                   uint8_t *len);
 
 /* The same pair with the level's kind explicit: AGX3_TEX_LEVEL_FLOAT for a
  * filtered sample's level or bias (above), AGX3_TEX_LEVEL_INTEGER (f76 = 3)
@@ -401,13 +381,6 @@ bool agx3_tex_stage_array_typed_lod_g18g_at(uint16_t bank, uint16_t layer,
                                             bool lod_cache, bool lod_discard,
                                             uint8_t out[AGX3_TEX_MAX_LENGTH],
                                             uint8_t *len);
-bool agx3_tex_stage_array_typed_lod_g18g(uint16_t layer, uint16_t lod,
-                                         enum agx3_tex_level_kind kind,
-                                         uint8_t slot, uint16_t wait_mask,
-                                         bool layer_cache, bool layer_discard,
-                                         bool lod_cache, bool lod_discard,
-                                         uint8_t out[AGX3_TEX_MAX_LENGTH],
-                                         uint8_t *len);
 
 /*
  * Where G18G reads a staged block's non-array operand words. G17G implies Y

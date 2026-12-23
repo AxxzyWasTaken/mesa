@@ -49,17 +49,15 @@ spans_overlap(const void *a, size_t a_size, const void *b, size_t b_size)
 }
 
 bool
-agx3_ioto_uniform_program_body_bound_with_inputs(
+agx3_ioto_uniform_program_body_bound(
    enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
-   size_t range_count, const struct agx_ioto_cprog_inputs *inputs,
-   size_t *bytes, size_t *chunks)
+   size_t range_count, size_t *bytes, size_t *chunks)
 {
    if (bytes == NULL || chunks == NULL ||
        spans_overlap(bytes, sizeof(*bytes), chunks, sizeof(*chunks)) ||
        agx_ioto_load_target_encoding(chip) ==
           AGX_IOTO_LOAD_ENCODING_UNSUPPORTED ||
-       (range_count != 0 && ranges == NULL) ||
-       (inputs != NULL && (!agx_chip_supports_cprog(chip) || !inputs->known)))
+       (range_count != 0 && ranges == NULL))
       return false;
 
    size_t staged_bytes =
@@ -68,7 +66,6 @@ agx3_ioto_uniform_program_body_bound_with_inputs(
          ? AGX_IOTO_LOAD_GPU0_ROUND_NOP_SIZE
          : 0;
    size_t staged_chunks = 0;
-   uint64_t covered[AGX_IOTO_CPROG_UNIFORM_WORDS] = {0};
    const size_t per_chunk =
       agx_ioto_load_target_encoding(chip) == AGX_IOTO_LOAD_ENCODING_GPU0
          ? GPU0_CHUNK_BODY_BOUND
@@ -83,26 +80,6 @@ agx3_ioto_uniform_program_body_bound_with_inputs(
           range_chunks > SIZE_MAX / per_chunk ||
           !add_size(&staged_bytes, range_chunks * per_chunk))
          return false;
-
-      if (inputs != NULL) {
-         for (unsigned half = ranges[i].start_halfs;
-              half < ranges[i].start_halfs + ranges[i].size_halfs; ++half) {
-            const uint64_t bit = UINT64_C(1) << (half % 64);
-            if (!(inputs->uniform_halfs[half / 64] & bit))
-               continue;
-            if ((covered[half / 64] & bit) ||
-                !add_size(&staged_bytes, AGX_IOTO_LOAD_GPU0_COPY_MAX_SIZE))
-               return false;
-            covered[half / 64] |= bit;
-         }
-      }
-   }
-
-   if (inputs != NULL) {
-      for (unsigned i = 0; i < AGX_IOTO_CPROG_UNIFORM_WORDS; ++i) {
-         if (covered[i] != inputs->uniform_halfs[i])
-            return false;
-      }
    }
 
    *bytes = staged_bytes;
@@ -118,9 +95,8 @@ agx3_ioto_uniform_program_desc_body_bound(
    size_t bound, count;
    if (!desc || !bytes || !chunks ||
        spans_overlap(bytes, sizeof(*bytes), chunks, sizeof(*chunks)) ||
-       (desc->preshader_inputs && (desc->cprog_inputs || desc->fast_path_enabled)) ||
-       !agx3_ioto_uniform_program_body_bound_with_inputs(chip, desc->ranges,
-          desc->range_count, desc->preshader_inputs, &bound, &count))
+       !agx3_ioto_uniform_program_body_bound(chip, desc->ranges,
+                                             desc->range_count, &bound, &count))
       return false;
    if (desc->cprog_inputs) {
       struct agx3_cprog_inputs checked;
@@ -176,15 +152,6 @@ agx3_ioto_uniform_program_desc_body_bound(
    *bytes = bound;
    *chunks = count;
    return true;
-}
-
-bool
-agx3_ioto_uniform_program_body_bound(
-   enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
-   size_t range_count, size_t *bytes, size_t *chunks)
-{
-   return agx3_ioto_uniform_program_body_bound_with_inputs(
-      chip, ranges, range_count, NULL, bytes, chunks);
 }
 
 static bool
@@ -340,8 +307,6 @@ agx3_ioto_uniform_program_body_generate(
    struct agx_ioto_load_emit_ops ops;
    if (!agx3_ioto_load_packer_init(&packer, chip))
       return false;
-   if (desc->preshader_inputs != NULL)
-      packer.cprog_inputs = desc->preshader_inputs;
    agx3_ioto_load_packer_ops(&packer, &ops);
    uint32_t cprog_dest_half = 0;
 
@@ -402,59 +367,5 @@ agx3_ioto_uniform_program_body_generate(
          core.first_copy_offset == SIZE_MAX ? core.sink.length
                                             : core.first_copy_offset;
    }
-   return true;
-}
-
-bool
-agx3_ioto_uniform_program_generate(
-   enum agx_chip chip, const struct agx3_ioto_uniform_program_desc *desc,
-   struct agx3_ioto_uniform_program_workspace workspace, void *output,
-   size_t capacity, size_t *written)
-{
-   size_t body_bound, chunk_count;
-   if (desc == NULL || output == NULL || written == NULL ||
-       spans_overlap(output, capacity, written, sizeof(*written)) ||
-       !agx3_ioto_uniform_program_desc_body_bound(
-          chip, desc, &body_bound, &chunk_count) ||
-       (body_bound > workspace.body_capacity &&
-        !(desc->cprog_inputs && desc->cprog_inputs->count)) ||
-       (workspace.body_capacity != 0 && workspace.body == NULL) ||
-       (workspace.relocation_capacity && !workspace.relocations) ||
-       (workspace.relocations && !workspace.relocation_count) ||
-       workspace_overlaps(workspace) ||
-       span_overlaps_workspace(workspace, output, capacity) ||
-       span_overlaps_workspace(workspace, written, sizeof(*written)))
-      return false;
-
-   (void)body_bound;
-   (void)chunk_count;
-   size_t body_size, copy_offset, staged_relocation_count = 0;
-   size_t staged_first_copy = 0;
-   struct agx3_ioto_uniform_program_workspace staged_ws = workspace;
-   if (staged_ws.relocations != NULL)
-      staged_ws.relocation_count = &staged_relocation_count;
-   if (staged_ws.first_copy_offset != NULL)
-      staged_ws.first_copy_offset = &staged_first_copy;
-   if (!agx3_ioto_uniform_program_body_generate(chip, desc, staged_ws,
-                                                &body_size, &copy_offset))
-      return false;
-   (void)copy_offset;
-
-   const struct agx_ioto_profile_control profile = {
-      .chip = chip,
-      .payload0 = desc->profile_payload0,
-      .payload1 = desc->profile_payload1,
-   };
-   size_t staged_written = 0;
-   if (!agx_ioto_program_compose_no_pixrel(
-          chip, desc->program_va, workspace.body, body_size, &desc->tail,
-          &profile, &desc->preshader, output, capacity, &staged_written))
-      return false;
-
-   *written = staged_written;
-   if (workspace.relocations != NULL)
-      *workspace.relocation_count = staged_relocation_count;
-   if (workspace.first_copy_offset != NULL)
-      *workspace.first_copy_offset = staged_first_copy;
    return true;
 }

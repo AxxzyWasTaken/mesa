@@ -650,6 +650,7 @@ test_begin_rendering_footprints(void)
          formats, ARRAY_SIZE(formats), src.vk.samples, layers > 1,
          AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
       render->cr.layers = layers;
+      render->cr.whole_attachments = !info.viewMask;
       render->flags = info.flags;
       struct hk_g17p_bg_eot_cache_entry *cached =
          hk_g17p_bg_eot_cache_get(&f.cmd, &info, i != 0);
@@ -779,6 +780,7 @@ seed_empty_bg_eot_cache(struct test_fixture *f, const VkRenderingInfo *info)
    struct hk_rendering_state *render = &f->cmd.state.gfx.render;
    render->tilebuffer = empty_tilebuffer_for_chip(f->dev.dev.chip);
    render->cr.layers = 1;
+   render->cr.whole_attachments = true;
    render->flags = info->flags;
    struct hk_g17p_bg_eot_cache_entry *cached =
       hk_g17p_bg_eot_cache_get(&f->cmd, info, false);
@@ -1425,6 +1427,97 @@ test_split_continuation_direct_resolve_empty_tiles(void)
    return 0;
 }
 
+static bool fake_stream;
+
+bool __real_hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+bool __wrap_hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+bool
+__wrap_hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!fake_stream)
+      return __real_hk_cs_init_graphics(cmd, cs);
+
+   /* What a stream in the middle of a pass has, without its GPU state. */
+   cs->agx3_active_context_selector_valid = true;
+   cs->cr = cmd->state.gfx.render.cr;
+   cs->cr.eot.main = cs->cr.eot.partial;
+   cs->uploaded_scissor = 1;
+   cs->uploaded_zbias = 1;
+   return true;
+}
+
+/* A barrier ended the pass's stream and nothing is drawn after it. The
+ * end-of-tile program of the pass's last stream resolves, so there has to be
+ * one, and it has to visit the tiles that only the earlier stream drew into. */
+static int
+test_barrier_last_opens_stream_to_resolve(void)
+{
+   const VkRenderingEndInfoKHR end = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+   };
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                  AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G};
+   enum { RESOLVE, NO_RESOLVE, SUSPEND, KINDS };
+   for (unsigned i = 0; i < ARRAY_SIZE(chips) * KINDS; ++i) {
+      const enum agx_chip chip = chips[i / KINDS];
+      const unsigned kind = i % KINDS;
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = chip;
+      list_inithead(&f.pool.free_cs);
+      _Alignas(1024) uint8_t streams[0x20000];
+      f.cmd.uploader.streams.map = streams;
+      f.cmd.uploader.streams.capacity = sizeof(streams);
+      /* A stream uploads its scissors and depth biases when it ends. */
+      _Alignas(1024) uint8_t main_buf[0x1000], usc_buf[0x1000];
+      f.cmd.uploader.main.map = main_buf;
+      f.cmd.uploader.main.base = UINT64_C(0x100000);
+      f.cmd.uploader.main.capacity = sizeof(main_buf);
+      f.cmd.uploader.usc.map = usc_buf;
+      f.cmd.uploader.usc.base = f.dev.dev.shader_base + 0x1000;
+      f.cmd.uploader.usc.capacity = sizeof(usc_buf);
+
+      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+      if (kind != NO_RESOLVE) {
+         if (agx_chip_agx3_path(chip))
+            render->g17p_direct_color_resolve = true;
+         else
+            render->agx2_resolve_mask = BITFIELD_BIT(0);
+      }
+      if (kind == SUSPEND)
+         render->flags = VK_RENDERING_SUSPENDING_BIT;
+      render->cr.eot.main.usc = 0x1111;
+      render->cr.eot.partial.usc = 0x2222;
+      f.cs.cr.eot.main = render->cr.eot.partial;
+      f.cs.g17p_pass_begins = true;
+      hk_sync_begin_rendering(&f.cmd, false);
+      render->zls_first_cs = &f.cs;
+
+      fake_stream = true;
+      hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(&f.cmd), &end);
+      fake_stream = false;
+
+      CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+      CHECK(f.cs.cr.eot.main.usc == 0x2222);
+      struct hk_cs *last =
+         list_last_entry(&f.cmd.control_streams, struct hk_cs, node);
+      if (kind == RESOLVE) {
+         CHECK(last != &f.cs && last->type == HK_CS_VDM);
+         CHECK(last->node.prev == &f.cs.node);
+         CHECK(last->cr.eot.main.usc == 0x1111);
+         CHECK(last->cr.process_empty_tiles);
+         CHECK(last->g17p_pass_ends);
+         list_del(&last->node);
+         hk_cs_destroy(last);
+      } else {
+         CHECK(last == &f.cs);
+      }
+      fixture_fini(&f);
+   }
+
+   return 0;
+}
+
 static int
 test_depth_stencil_clear_bgobj_sanitized(void)
 {
@@ -1544,6 +1637,7 @@ main(void)
    if (test_begin_rendering_footprints() || test_end_rendering_meta_resolve() ||
        test_stencil_only_zls_precise() ||
        test_split_continuation_direct_resolve_empty_tiles() ||
+       test_barrier_last_opens_stream_to_resolve() ||
        test_depth_stencil_clear_bgobj_sanitized())
       return 1;
 

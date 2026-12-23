@@ -1277,7 +1277,6 @@ main(void)
       assert(alloc(dev, reuse_sizes[i], &memory) == VK_SUCCESS);
       assert(bo_calls == before + 1 && bind_calls == binds_before);
       struct agx_bo *first_bo = hk_device_memory_from_handle(memory)->bo;
-      assert(!first_bo->ro_shadow_bound);
       hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
 
       for (unsigned iter = 0; iter < 3; ++iter) {
@@ -1307,7 +1306,6 @@ main(void)
    binds_before = bind_calls;
    assert(alloc(dev, 2 * MIB, &memory) == VK_SUCCESS);
    assert(bind_calls == binds_before);
-   assert(!hk_device_memory_from_handle(memory)->bo->ro_shadow_bound);
    bind_fails = false;
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
 

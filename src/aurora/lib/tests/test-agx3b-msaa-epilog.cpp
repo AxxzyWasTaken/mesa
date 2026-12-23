@@ -2592,3 +2592,256 @@ TEST(G17PMsaaEpilog, AlreadyRanZsSingleSampleKeepsKillOnlyMask)
    EXPECT_TRUE(b.shader->info.fs.uses_fbfetch_output);
    ralloc_free(b.shader);
 }
+
+TEST(G17PMsaaEpilog, UnrollForceEarlyPreservesApiSampleMask)
+{
+   enum mask_mode { MODE_PLAIN, MODE_SYSVAL, MODE_LOWERED_ROOT };
+   for (unsigned samples : {2u, 4u}) {
+      for (mask_mode mode : {MODE_PLAIN, MODE_SYSVAL, MODE_LOWERED_ROOT}) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "force-early-unroll");
+         b.shader->info.fs.early_fragment_tests = true;
+         b.shader->info.fs.uses_sample_shading = true;
+
+         nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
+                             nir_imm_intN_t(&b, 0xff, 16));
+         nir_def *sid = nir_u2f32(&b, nir_load_sample_id(&b));
+         nir_export_agx(&b, nir_vec4(&b, sid, sid, sid, sid),
+                        .base = AGX_ABI_FOUT_COLOUR(0));
+
+         if (mode != MODE_PLAIN) {
+            EXPECT_TRUE(agx_nir_apply_api_mask_to_force_early(
+               b.shader, AGX_CHIP_G17P));
+         }
+         if (mode == MODE_LOWERED_ROOT) {
+            /* Simulate a caller that already lowered load_api_sample_mask_agx
+             * to a root-table load before unrolling. */
+            nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+               nir_foreach_instr_safe(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic != nir_intrinsic_load_api_sample_mask_agx)
+                     continue;
+                  nir_builder rb = nir_builder_at(nir_before_instr(instr));
+                  nir_def *base = nir_load_preamble(&rb, 1, 64, .base = 0);
+                  nir_def *addr = nir_iadd_imm(&rb, base, 64);
+                  nir_def *val = nir_load_global_constant(&rb, 1, 16, addr);
+                  nir_def_rewrite_uses(&intr->def, val);
+                  nir_instr_remove(instr);
+               }
+            }
+         }
+
+         struct agx_fs_epilog_link_info link = {};
+         link.loc_written = 1;
+         link.size_32 = 1;
+         link.colour_comps = 0xf;
+         EXPECT_TRUE(agx_nir_lower_g17p_sample_shading(b.shader, &link,
+                                                       samples));
+         nir_validate_shader(b.shader, "unrolled-force-early");
+
+         unsigned mask_updates = 0;
+         unsigned source_loads = 0;
+         nir_intrinsic_instr *mask_intr = NULL;
+         nir_intrinsic_instr *source_intr = NULL;
+         nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if ((mode == MODE_SYSVAL &&
+                    intr->intrinsic == nir_intrinsic_load_api_sample_mask_agx) ||
+                   (mode == MODE_LOWERED_ROOT &&
+                    intr->intrinsic == nir_intrinsic_load_global_constant)) {
+                  source_loads++;
+                  source_intr = intr;
+               } else if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+                  mask_updates++;
+                  mask_intr = intr;
+               }
+            }
+         }
+
+         ASSERT_EQ(mask_updates, 1u);
+         EXPECT_EQ(source_loads, mode == MODE_PLAIN ? 0u : 1u);
+         ASSERT_NE(mask_intr, nullptr);
+         ASSERT_TRUE(nir_src_is_const(mask_intr->src[0]));
+         EXPECT_EQ(nir_src_as_uint(mask_intr->src[0]), 0xffu);
+
+         if (mode == MODE_PLAIN) {
+            ASSERT_TRUE(nir_src_is_const(mask_intr->src[1]));
+            EXPECT_EQ(nir_src_as_uint(mask_intr->src[1]), 0xffu);
+         } else {
+            EXPECT_FALSE(nir_src_is_const(mask_intr->src[1]));
+            ASSERT_NE(source_intr, nullptr);
+            /* Substitute concrete API mask 0x5 and fold to verify exact math. */
+            nir_builder fb = nir_builder_at(nir_before_instr(&source_intr->instr));
+            nir_def *const_mask =
+               nir_imm_intN_t(&fb, 0x5u, source_intr->def.bit_size);
+            nir_def_rewrite_uses(&source_intr->def, const_mask);
+            nir_instr_remove(&source_intr->instr);
+            nir_opt_constant_folding(b.shader);
+            ASSERT_TRUE(nir_src_is_const(mask_intr->src[1]));
+            EXPECT_EQ(nir_src_as_uint(mask_intr->src[1]), 0x5u);
+         }
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+TEST(G17PMsaaEpilog, UnrollForceEarlyLocalReadBackendCompiles)
+{
+   enum lr_mask_case {
+      LR_PLAIN,
+      LR_CONST_ALL,
+      LR_CONST_PARTIAL,
+      LR_CONST_ZERO,
+      LR_RUNTIME_LOAD,
+   };
+
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+
+   for (enum agx_chip chip : chips) {
+      for (unsigned samples : {2u, 4u}) {
+         const unsigned partial = samples == 2u ? 0x1u : 0x5u;
+         auto compile_case = [&](lr_mask_case mode, agx_shader_part *out) -> bool {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "force-early-lr-msaa");
+            b.shader->info.fs.early_fragment_tests = true;
+            b.shader->info.fs.uses_sample_shading = true;
+            b.shader->info.writes_memory = true;
+
+            nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_imm_intN_t(&b, 0xff, 16));
+            nir_def *sid = nir_load_sample_id(&b);
+            nir_def *buf_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+            nir_store_global(&b, sid, buf_addr, .write_mask = 0x1,
+                             .align_mul = 4);
+
+            nir_def *prior = nir_load_local_pixel_agx(
+               &b, 4, 32, nir_imm_intN_t(&b, 0xff, 16), .base = 0,
+               .format = PIPE_FORMAT_R8_UNORM, .target = 0);
+            nir_def *scale =
+               nir_fadd_imm(&b, nir_fmul_imm(&b, nir_u2f32(&b, sid), 0.1f), 0.5f);
+            nir_def *col = nir_vec4(&b, nir_fmul(&b, nir_channel(&b, prior, 0), scale),
+                                    nir_channel(&b, prior, 1),
+                                    nir_channel(&b, prior, 2),
+                                    nir_imm_float(&b, 1.0f));
+            nir_store_local_pixel_agx(
+               &b, col, nir_imm_intN_t(&b, 0xff, 16), nir_undef(&b, 2, 16),
+               .base = 0, .write_mask = 0xf, .format = PIPE_FORMAT_R8_UNORM,
+               .target = 0);
+
+            if (mode != LR_PLAIN) {
+               EXPECT_TRUE(agx_nir_apply_api_mask_to_force_early(b.shader, chip));
+               nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+                  nir_foreach_instr_safe(instr, block) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (intr->intrinsic != nir_intrinsic_load_api_sample_mask_agx)
+                        continue;
+                     nir_builder rb = nir_builder_at(nir_before_instr(instr));
+                     nir_def *val = NULL;
+                     if (mode == LR_RUNTIME_LOAD) {
+                        nir_def *base = nir_load_preamble(&rb, 1, 64, .base = 0);
+                        nir_def *addr = nir_iadd_imm(&rb, base, 64);
+                        val = nir_load_global_constant(&rb, 1, 16, addr);
+                     } else {
+                        const unsigned c = mode == LR_CONST_ALL     ? 0xffu
+                                         : mode == LR_CONST_PARTIAL ? partial
+                                                                    : 0x0u;
+                        val = nir_imm_intN_t(&rb, c, intr->def.bit_size);
+                     }
+                     nir_def_rewrite_uses(&intr->def, val);
+                     nir_instr_remove(instr);
+                  }
+               }
+               nir_opt_constant_folding(b.shader);
+               nir_opt_dce(b.shader);
+            }
+
+            struct agx_g17p_colour_layout layout;
+            agx_g17p_colour_layout_init(&layout, BITFIELD_BIT(0),
+                                        BITFIELD_BIT(0), 0xf, false);
+            EXPECT_TRUE(agx_nir_lower_to_per_sample(b.shader));
+            EXPECT_TRUE(
+               agx_nir_unroll_g17p_samples_layout(b.shader, samples, &layout));
+
+            bool progress;
+            do {
+               progress = false;
+               progress |= nir_opt_constant_folding(b.shader);
+               progress |= nir_opt_algebraic(b.shader);
+               progress |= nir_opt_dce(b.shader);
+            } while (progress);
+            agx_nir_hoist_g17p_zs_writes(b.shader);
+            agx_nir_lower_g17p_tile_samples(b.shader, samples);
+            b.shader->info.fs.uses_sample_shading = false;
+            agx_preprocess_nir(b.shader);
+
+            agx_shader_key key = {};
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+            key.dev.chip = chip;
+            key.no_preamble = true;
+            key.agx3_local_read = true;
+            key.fs.nr_samples = samples;
+            key.reserved_preamble = 8;
+
+            bool ok = agx_compile_shader_nir(b.shader, &key, out);
+            ralloc_free(b.shader);
+            return ok;
+         };
+
+         agx_shader_part plain = {}, all_ones = {}, part_mask = {}, zero_mask = {},
+                         runtime = {};
+         ASSERT_TRUE(compile_case(LR_PLAIN, &plain)) << agx_last_compile_refusal();
+         ASSERT_TRUE(compile_case(LR_CONST_ALL, &all_ones))
+            << agx_last_compile_refusal();
+         ASSERT_TRUE(compile_case(LR_CONST_PARTIAL, &part_mask))
+            << agx_last_compile_refusal();
+         ASSERT_TRUE(compile_case(LR_CONST_ZERO, &zero_mask))
+            << agx_last_compile_refusal();
+
+         EXPECT_TRUE(all_ones.info.agx3_colour_link.entry_emitted);
+         EXPECT_NE(all_ones.info.agx3_colour_link.colour_classes, 0u);
+         EXPECT_TRUE(part_mask.info.agx3_colour_link.entry_emitted);
+         EXPECT_NE(part_mask.info.agx3_colour_link.colour_classes, 0u);
+         EXPECT_TRUE(zero_mask.info.agx3_colour_link.entry_emitted);
+         EXPECT_NE(zero_mask.info.agx3_colour_link.colour_classes, 0u);
+
+         /* Folded all-ones mask emits the exact same binary as plain 0xff/0xff. */
+         ASSERT_EQ(plain.info.main_size, all_ones.info.main_size);
+         EXPECT_EQ(memcmp((const uint8_t *)plain.binary + plain.info.main_offset,
+                          (const uint8_t *)all_ones.binary + all_ones.info.main_offset,
+                          plain.info.main_size),
+                   0);
+
+         /* Partial and zero masks produce distinct valid local-read programs. */
+         auto same_bin = [](const agx_shader_part &a, const agx_shader_part &b) {
+            return a.info.main_size == b.info.main_size &&
+                   memcmp((const uint8_t *)a.binary + a.info.main_offset,
+                          (const uint8_t *)b.binary + b.info.main_offset,
+                          a.info.main_size) == 0;
+         };
+         EXPECT_FALSE(same_bin(all_ones, part_mask));
+         EXPECT_FALSE(same_bin(all_ones, zero_mask));
+         EXPECT_FALSE(same_bin(part_mask, zero_mask));
+
+         /* Negative control: leaving a runtime root load un-folded triggers the
+          * AGX3B split into control flow and backend local-read refusal. */
+         EXPECT_FALSE(compile_case(LR_RUNTIME_LOAD, &runtime));
+
+         free(plain.binary);
+         free(all_ones.binary);
+         free(part_mask.binary);
+         free(zero_mask.binary);
+         free(runtime.binary);
+      }
+   }
+}

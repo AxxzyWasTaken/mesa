@@ -109,46 +109,24 @@ struct hk_m5_plan_schedule {
    uint8_t phase[6];
 };
 
-/* Choose native wide nodes by surface area for non-updatable builds that do
- * not prefer fast build. Matches HK_AGX3_PLAN_BY_AREA(). */
+/* Pair adjacent triangles in static BLASes. Fast builds skip pairing to
+ * minimize build latency, and updatable builds keep one record per triangle
+ * because shared coordinates at build time can diverge on refit. */
 static inline bool
-hk_m5_plan_by_area(VkGeometryTypeKHR geometry_type,
-                   VkBuildAccelerationStructureFlagsKHR build_flags)
-{
-   (void)geometry_type;
-   return (build_flags &
-           (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
-            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)) == 0;
-}
-
-/* Updatable builds retain binary-collapse topology for refit; fast builds
- * select the same fixed-round binary-collapse planner without saving refit
- * metadata. */
-static inline bool
-hk_m5_plan_use_binary_collapse(VkGeometryTypeKHR geometry_type,
-                               VkBuildAccelerationStructureFlagsKHR build_flags)
-{
-   return !hk_m5_plan_by_area(geometry_type, build_flags);
-}
-
-/* Pair adjacent triangles only on multi-dispatch static trace-oriented BLASes.
- * Small static builds stay on the single-workgroup fused planner, fast builds
- * skip pairing to minimize build latency, and updatable builds keep one record
- * per triangle because shared coordinates at build time can diverge on refit. */
-static inline bool
-hk_m5_plan_use_pairs(VkGeometryTypeKHR geometry_type, uint32_t node_bound,
-                     uint32_t fused_max_nodes,
+hk_m5_plan_use_pairs(VkGeometryTypeKHR geometry_type,
                      VkBuildAccelerationStructureFlagsKHR build_flags)
 {
-   return node_bound > fused_max_nodes &&
-          geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
-          hk_m5_plan_by_area(geometry_type, build_flags);
+   return geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+          !(build_flags &
+            (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+             VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR));
 }
 
+/* Small builds are planned in a single workgroup. */
 static inline bool
-hk_m5_plan_is_fused(uint32_t node_bound, uint32_t fused_max_nodes, bool pairs)
+hk_m5_plan_is_fused(uint32_t node_bound, uint32_t fused_max_nodes)
 {
-   return !pairs && node_bound <= fused_max_nodes;
+   return node_bound <= fused_max_nodes;
 }
 
 /* Whether every geometry of a build has the same opacity, so that no triangle

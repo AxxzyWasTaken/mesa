@@ -620,6 +620,19 @@ fold_u16_layer = [
     for pack in ('unpack_32_2x16_split_x', 'u2u16')
 ]
 
+fold_u16_layer += [
+    # Wider layers need the clamp but not the round trip: the conversion is
+    # exact up to the bound and monotonic above it.
+    (('f2u32', ('fmin_agx', ('u2f32', 'a@32'), 0x477fff00)),
+     ('umin', a, 0xffff)),
+
+    # Shaders that pick a cube face themselves select it among floats and then
+    # convert it. Select among the integers instead.
+    (('f2u32', ('bcsel(is_used_once)', a, 'b(agx_is_unsigned_select)',
+                'c(agx_is_unsigned_select)')),
+     ('bcsel', a, ('f2u32', b), ('f2u32', c))),
+]
+
 fold_selected_f2i32 = [
     (('bcsel@32(agx_selected_f2i32_controls_match)', 'a@1',
       ('f2i32(is_used_once)', 'b@32'), ('f2i32(is_used_once)', 'c@32')),
@@ -943,6 +956,37 @@ agx_is_not_fusable_cmp(UNUSED const nir_search_state *state,
                        unsigned num_components, const uint8_t *swizzle)
 {
    return !agx_is_fusable_cmp(state, instr, src, num_components, swizzle);
+}
+
+static bool
+agx_is_unsigned_select_impl(nir_scalar s, unsigned depth)
+{
+   if (nir_scalar_is_const(s)) {
+      /* NIR folds what does not fit differently than the hardware converts */
+      const double value = nir_scalar_as_float(s);
+      return value >= 0 && value <= 4294967040.0;
+   }
+
+   return depth && nir_scalar_is_alu(s) &&
+          nir_scalar_alu_op(s) == nir_op_bcsel &&
+          list_is_singular(&s.def->uses) &&
+          agx_is_unsigned_select_impl(nir_scalar_chase_alu_src(s, 1),
+                                      depth - 1) &&
+          agx_is_unsigned_select_impl(nir_scalar_chase_alu_src(s, 2),
+                                      depth - 1);
+}
+
+/* A constant that converts to a 32-bit unsigned integer, or a tree of selects
+ * among them that nothing else reads.
+ */
+static bool
+agx_is_unsigned_select(UNUSED const nir_search_state *state,
+                       const nir_alu_instr *instr, unsigned src,
+                       unsigned num_components, const uint8_t *swizzle)
+{
+   return num_components == 1 &&
+          agx_is_unsigned_select_impl(
+             nir_get_scalar(instr->src[src].src.ssa, swizzle[0]), 4);
 }
 
 static bool

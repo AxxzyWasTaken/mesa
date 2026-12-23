@@ -11,6 +11,7 @@
 #include "hk_physical_device.h"
 #include "hk_private.h"
 #include "hk_shader.h"
+#include "aurora/lib/agx_device_aurora.h"
 
 /* The driver headers see the same NDEBUG as the linked driver. */
 #undef NDEBUG
@@ -24,10 +25,14 @@
 #define RQ_CODE_ALIAS_VA UINT64_C(0x10010000000)
 #define RQ_CODE_BYTES    11108352u
 #define RQ_CODE_MAPS     630u
+#define RQ_CODE_LABEL    "Gen1 ray query programs"
 
 static unsigned failures;
 static unsigned va_allocs, va_live, bo_creates, bo_live, binds, unbinds;
 static unsigned code_bos, alias_attempts;
+/* GPU-cached mappings, made at BO creation and by binds. */
+static unsigned cached_code_bos, cached_code_binds;
+static unsigned cached_other_bos, cached_other_binds;
 static bool fail_code_alias;
 static uint64_t next_va = UINT64_C(0x2000000000);
 
@@ -85,8 +90,12 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
                      enum agx_bo_flags flags, const char *label)
 {
    __atomic_fetch_add(&bo_creates, 1, __ATOMIC_RELAXED);
-   if (label && !strcmp(label, "Gen1 ray query programs"))
+   const bool code = label && !strcmp(label, RQ_CODE_LABEL);
+   if (code)
       __atomic_fetch_add(&code_bos, 1, __ATOMIC_RELAXED);
+   if (dev->aurora_v2 && agx_aurora_cache_mapping(flags))
+      __atomic_fetch_add(code ? &cached_code_bos : &cached_other_bos, 1,
+                         __ATOMIC_RELAXED);
    struct agx_bo *bo = calloc(1, sizeof(*bo));
    assert(bo);
    bo->size = size;
@@ -125,6 +134,11 @@ __wrap_agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t address,
       __atomic_fetch_add(&unbinds, 1, __ATOMIC_RELAXED);
    else
       __atomic_fetch_add(&binds, 1, __ATOMIC_RELAXED);
+   if (flags & AGX_BIND_CACHED) {
+      const bool code = bo && bo->label && !strcmp(bo->label, RQ_CODE_LABEL);
+      __atomic_fetch_add(code ? &cached_code_binds : &cached_other_binds, 1,
+                         __ATOMIC_RELAXED);
+   }
    return 0;
 }
 
@@ -139,6 +153,8 @@ static void
 reset_counts(void)
 {
    va_allocs = bo_creates = binds = unbinds = code_bos = alias_attempts = 0;
+   cached_code_bos = cached_code_binds = 0;
+   cached_other_bos = cached_other_binds = 0;
 }
 
 static struct hk_device *
@@ -367,6 +383,47 @@ test_device_with_rt(const char *name, const struct vk_features *features)
    free(dev);
 }
 
+/* The intersector programs are GPU-cached through both of their mappings, the
+ * one GEM_CREATE makes and the fixed binds, or through neither. The CPU edits
+ * the acceleration-structure tables while the GPU may read them, so those and
+ * everything else initialization maps stay uncached. */
+static void
+test_code_is_gpu_cached(const struct vk_features *features)
+{
+   static const struct {
+      const char *name;
+      bool aurora;
+   } cases[] = {
+      {"drm/aurora", true},
+      {"drm/asahi", false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      reset_counts();
+      const bool cached = cases[i].aurora;
+      struct agx_aurora_v2_state v2 = {0};
+      struct hk_device *dev = new_device(AGX_CHIP_G17P, rt_kernel, features);
+      dev->dev.aurora_v2 = cases[i].aurora ? &v2 : NULL;
+      const VkResult result = hk_device_init_accel_struct_state(dev);
+      char what[160];
+      snprintf(what, sizeof(what), "%s: init succeeds", cases[i].name);
+      T(what, result == VK_SUCCESS && code_bos == 1 &&
+                 dev->gen1_rq_bound_maps == RQ_CODE_MAPS);
+      snprintf(what, sizeof(what), "%s: code BO mapping", cases[i].name);
+      T(what, cached_code_bos == (cached ? 1 : 0));
+      snprintf(what, sizeof(what), "%s: fixed code binds", cases[i].name);
+      T(what, cached_code_binds == (cached ? RQ_CODE_MAPS : 0));
+      snprintf(what, sizeof(what), "%s: tables and images uncached",
+               cases[i].name);
+      T(what, bo_creates > 1 && binds > RQ_CODE_MAPS &&
+                 cached_other_bos == 0 && cached_other_binds == 0);
+      hk_gen1_rq_finish(dev);
+      snprintf(what, sizeof(what), "%s: finish releases everything",
+               cases[i].name);
+      T(what, rt_resources_released(dev));
+      free(dev);
+   }
+}
+
 static void
 hash(struct hk_physical_device *pdev, const struct vk_features *features,
      VkShaderStageFlags stages, blake3_hash out)
@@ -542,6 +599,8 @@ main(void)
    setenv("ASAHI_G17P_RT_DISABLE", "1", 1);
    test_device_with_rt("ray query ignores the retired environment opt-out", &rq);
    unsetenv("ASAHI_G17P_RT_DISABLE");
+
+   test_code_is_gpu_cached(&rq);
 
    test_concurrent_device_init(&rq);
 

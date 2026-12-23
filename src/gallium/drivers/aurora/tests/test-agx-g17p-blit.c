@@ -68,6 +68,10 @@
 #include "agx_state.h"
 #include "libagx_shaders.h"
 
+/* Keep this test's assert()s in NDEBUG builds. */
+#undef NDEBUG
+#include <assert.h>
+
 static bool
 check_g17p_sampler_bias_record(void)
 {

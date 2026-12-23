@@ -569,7 +569,7 @@ fma_addend_imm_width_mod(enum agx_isa_encoding enc, uint16_t dest,
          return false;
    const struct agx3_field_kv base[] = {
       KV(9,2), KV(10,2), KV(25,2), KV(26,2), KV(42,2), KV(43,2),
-      KV(59,1), KV(60,2), KV(77,2), KV(91,2), KV(102,1),
+      KV(59,1), KV(60,2), KV(77,2), KV(91,2),
       KV(95,3), KV(96,55),
    };
    struct agx3_field_kv ov[32] = {
@@ -582,14 +582,14 @@ fma_addend_imm_width_mod(enum agx_isa_encoding enc, uint16_t dest,
       KV(14,m->saturate),
    };
    unsigned n = 17;
-   /* G17G preserves the operand/modifier fields, but its long endpoint
-    * carries eight dependency slots. Override the G17P template's f102
-    * too, so a specimen's slot-6 wait cannot leak into the instruction. */
+   /* f97 + slot are the dependency waits. The template holds none of them:
+    * Apple's specimens consume a load on slot 6, and carrying their f102
+    * would make every FMA wait for whatever slot 6 has in flight. */
    for (unsigned i = 0; i < (m5 ? 8 : 6); ++i)
-      if (m5 || m->saturate || (runtime->wait_mask & (1u << i)))
-         ov[n++] = (struct agx3_field_kv)KV(97+i, !!(runtime->wait_mask & (1u << i)));
+      if (runtime->wait_mask & (1u << i))
+         ov[n++] = (struct agx3_field_kv)KV(97+i, 1);
    for (unsigned ep = 0; ep <= (m5 ? 7 : 5); ++ep) {
-      if (agx3_bind_compose(enc,AGX3_MN_f32fma,ep,base,m5 ? 13 : 11,ov,n,out,len))
+      if (agx3_bind_compose(enc,AGX3_MN_f32fma,ep,base,m5 ? 12 : 10,ov,n,out,len))
          return true;
    }
    return false;

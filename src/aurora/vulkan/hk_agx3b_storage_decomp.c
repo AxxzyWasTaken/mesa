@@ -2165,12 +2165,79 @@ hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
    }
 }
 
+static struct hk_cs *
+storage_target_cs(const struct hk_cmd_buffer *cmd, unsigned target)
+{
+   return (target & AGX_PREGFX)    ? cmd->current_cs.pre_gfx
+          : (target & AGX_POSTGFX) ? cmd->current_cs.post_gfx
+                                   : cmd->current_cs.cs;
+}
+
+/* The plain strong flush an AGX_BARRIER_ALL launch ends in. */
+static void
+storage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!cs || !hk_cdm_visibility_flush_needed(dev, cs, false))
+      return;
+
+   hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+   hk_cdm_visibility_flush(dev, cs, false);
+}
+
+/* Launch one level. Launches that touch separate levels, layers or images run
+ * side by side (hk_storage_batch.h), and the caller flushes behind the last. */
 static bool
-emit_layout_entry(struct hk_cmd_buffer *cmd, VkImageType image_type,
-                  const struct ail_layout *layout, uint64_t base,
-                  uint32_t base_mip, uint32_t mip_count,
+emit_layout_level(struct hk_cmd_buffer *cmd, struct hk_storage_batch *batch,
+                  VkImageType image_type, const struct ail_layout *layout,
+                  uint64_t base, uint32_t level, uint32_t base_layer,
+                  uint32_t layer_count, bool reset_only, unsigned target)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct hk_storage_batch_op op = {
+      .layout = layout,
+      .base = base,
+      .level = level,
+      .layer = base_layer,
+      .layer_count = layer_count,
+   };
+
+   /* The batch compares addresses, which tells nothing about memory that may
+    * be mapped at a second one. */
+   const bool overlap =
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+      hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER) &&
+      !hk_cmd_alias_scope(cmd);
+   const bool first = batch->count == 0;
+   const bool disjoint = hk_storage_batch_add(batch, &op);
+
+   if (!disjoint || (!overlap && !first))
+      storage_batch_flush(cmd, storage_target_cs(cmd, target));
+
+   /* The first launch keeps the ordering record of whatever precedes it. */
+   const unsigned barrier = !overlap ? AGX_BARRIER_ALL
+                            : first  ? AGX_BARRIER_NONE
+                                     : AGX_BARRIER_OVERLAP;
+   if (!hk_agx3_decompress_layout_level(cmd, image_type, layout, base, level,
+                                        base_layer, layer_count, reset_only,
+                                        barrier | target) ||
+       vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   if (overlap && first) {
+      struct hk_cs *cs = storage_target_cs(cmd, target);
+      if (cs && cs->current == cs->weak_barrier_end)
+         cs->overlap_precomp_end = cs->current;
+   }
+   return true;
+}
+
+static bool
+emit_layout_entry(struct hk_cmd_buffer *cmd, struct hk_storage_batch *batch,
+                  VkImageType image_type, const struct ail_layout *layout,
+                  uint64_t base, uint32_t base_mip, uint32_t mip_count,
                   uint32_t base_layer, uint32_t layer_count,
-                  bool reset_only, unsigned barrier, bool *emitted_out)
+                  bool reset_only, unsigned target, bool *emitted_out)
 {
    if (emitted_out)
       *emitted_out = false;
@@ -2182,10 +2249,8 @@ emit_layout_entry(struct hk_cmd_buffer *cmd, VkImageType image_type,
       const uint32_t level = base_mip + l;
       if (!ail_is_level_logically_compressed(layout, level))
          continue;
-      if (!hk_agx3_decompress_layout_level(cmd, image_type, layout, base,
-                                           level, base_layer, layer_count,
-                                           reset_only, barrier) ||
-          vk_command_buffer_has_error(&cmd->vk)) {
+      if (!emit_layout_level(cmd, batch, image_type, layout, base, level,
+                             base_layer, layer_count, reset_only, target)) {
          if (!vk_command_buffer_has_error(&cmd->vk))
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
          return false;
@@ -2194,10 +2259,7 @@ emit_layout_entry(struct hk_cmd_buffer *cmd, VkImageType image_type,
    }
 
    if (any) {
-      struct hk_cs *cs =
-         (barrier & AGX_PREGFX) ? cmd->current_cs.pre_gfx
-         : (barrier & AGX_POSTGFX) ? cmd->current_cs.post_gfx
-                                   : cmd->current_cs.cs;
+      struct hk_cs *cs = storage_target_cs(cmd, target);
       if (cs && agx_chip_uses_attachment_hints(dev->dev.chip))
          hk_drm_attachment_set_add(&cs->compute_attachments, base,
                                    layout->size_B);
@@ -2212,11 +2274,21 @@ emit_layout_entry(struct hk_cmd_buffer *cmd, VkImageType image_type,
    return true;
 }
 
+void
+hk_g17p_storage_batch_end(struct hk_cmd_buffer *cmd,
+                          struct hk_storage_batch *batch)
+{
+   if (batch->count)
+      storage_batch_flush(cmd, cmd->current_cs.cs);
+   batch->count = 0;
+}
+
 bool
 hk_g17p_storage_emit_image_range(struct hk_cmd_buffer *cmd,
+                                 struct hk_storage_batch *batch,
                                  struct hk_image *image,
                                  const VkImageSubresourceRange *range,
-                                 bool reset_only, unsigned barrier)
+                                 bool reset_only)
 {
    if (!image || !image->g17p_storage_decomp || !image->planes[0].layout.compressed)
       return false;
@@ -2237,9 +2309,9 @@ hk_g17p_storage_emit_image_range(struct hk_cmd_buffer *cmd,
    }
 
    bool emitted = false;
-   if (!emit_layout_entry(cmd, image->vk.image_type, &image->planes[0].layout,
-                          base, base_mip, mip_count, base_layer, layer_count,
-                          reset_only, barrier, &emitted))
+   if (!emit_layout_entry(cmd, batch, image->vk.image_type,
+                          &image->planes[0].layout, base, base_mip, mip_count,
+                          base_layer, layer_count, reset_only, 0, &emitted))
       return false;
 
    if (emitted && !reset_only) {
@@ -2284,6 +2356,7 @@ buf_alias_entry_matches_dep(const struct hk_g17p_storage_dirty_entry *e,
 
 void
 hk_g17p_storage_flush_buf_alias_dirty(struct hk_cmd_buffer *cmd,
+                                      struct hk_storage_batch *batch,
                                       const VkDependencyInfo *info)
 {
    if (!cmd)
@@ -2351,11 +2424,11 @@ hk_g17p_storage_flush_buf_alias_dirty(struct hk_cmd_buffer *cmd,
             continue;
          const uint64_t base = hk_image_base_address(e->image, 0);
          bool entry_emitted = false;
-         if (base && emit_layout_entry(cmd, e->image->vk.image_type,
+         if (base && emit_layout_entry(cmd, batch, e->image->vk.image_type,
                                        &e->image->planes[0].layout, base,
                                        e->base_mip, e->mip_count,
                                        e->base_layer, e->layer_count,
-                                       e->reset_only, AGX_BARRIER_ALL,
+                                       e->reset_only, 0,
                                        &entry_emitted)) {
             if (entry_emitted && !e->reset_only) {
                util_dynarray_append_typed(&cmd->g17p_storage.decompresses,
@@ -2509,6 +2582,7 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
    hk_cmd_buffer_end_compute(cmd);
    hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_COMPUTE);
 
+   struct hk_storage_batch batch = {0};
    bool emitted = false;
    for (unsigned pass = 0; pass < 2; ++pass) {
       const bool want_reset_only = (pass == 1);
@@ -2517,11 +2591,11 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
             continue;
          const uint64_t base = hk_image_base_address(e->image, 0);
          bool entry_emitted = false;
-         if (base && emit_layout_entry(cmd, e->image->vk.image_type,
+         if (base && emit_layout_entry(cmd, &batch, e->image->vk.image_type,
                                        &e->image->planes[0].layout, base,
                                        e->base_mip, e->mip_count,
                                        e->base_layer, e->layer_count,
-                                       e->reset_only, AGX_BARRIER_ALL,
+                                       e->reset_only, 0,
                                        &entry_emitted)) {
             emitted |= entry_emitted;
             if (entry_emitted && !e->reset_only) {
@@ -2584,6 +2658,7 @@ hk_g17p_storage_flush_dirty_gfx(struct hk_cmd_buffer *cmd)
    if (cmd->current_cs.pre_gfx)
       hk_sync_pre_gfx_wait_all(cmd, cmd->current_cs.pre_gfx);
 
+   struct hk_storage_batch batch = {0};
    bool emitted = false;
    for (unsigned pass = 0; pass < 2; ++pass) {
       const bool want_reset_only = (pass == 1);
@@ -2592,12 +2667,11 @@ hk_g17p_storage_flush_dirty_gfx(struct hk_cmd_buffer *cmd)
             continue;
          const uint64_t base = hk_image_base_address(e->image, 0);
          bool entry_emitted = false;
-         if (base && emit_layout_entry(cmd, e->image->vk.image_type,
+         if (base && emit_layout_entry(cmd, &batch, e->image->vk.image_type,
                                        &e->image->planes[0].layout, base,
                                        e->base_mip, e->mip_count,
                                        e->base_layer, e->layer_count,
-                                       e->reset_only,
-                                       AGX_BARRIER_ALL | AGX_PREGFX,
+                                       e->reset_only, AGX_PREGFX,
                                        &entry_emitted)) {
             emitted |= entry_emitted;
             if (entry_emitted && !e->reset_only) {
@@ -3702,6 +3776,7 @@ record_prep_cb(struct hk_device *dev, VkCommandBuffer vk_cb,
    /* Always execute full decompresses (!reset_only) before metadata-only
     * resets (reset_only) so a broader reset can never overwrite live
     * compressed metadata before a narrower decompress decodes it. */
+   struct hk_storage_batch batch = {0};
    for (unsigned pass = 0; pass < 2; ++pass) {
       const bool want_reset_only = (pass == 1);
       for (uint32_t i = 0; i < count; ++i) {
@@ -3711,10 +3786,10 @@ record_prep_cb(struct hk_device *dev, VkCommandBuffer vk_cb,
          if (it->bo)
             hk_cmd_buffer_retain_bo(cmd, it->bo);
          if (!it->base_addr ||
-             !emit_layout_entry(cmd, it->image_type, &it->layout, it->base_addr,
-                                it->base_mip, it->mip_count, it->base_layer,
-                                it->layer_count, it->reset_only,
-                                AGX_BARRIER_ALL, NULL)) {
+             !emit_layout_entry(cmd, &batch, it->image_type, &it->layout,
+                                it->base_addr, it->base_mip, it->mip_count,
+                                it->base_layer, it->layer_count,
+                                it->reset_only, 0, NULL)) {
             if (!vk_command_buffer_has_error(&cmd->vk))
                vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
             VkResult end_res = disp->EndCommandBuffer(vk_cb);
@@ -3919,9 +3994,12 @@ build_intra_cb_slice(struct hk_cmd_buffer *slice, struct hk_cs *cs_buf,
       slice->sync.has_gpu_query_reset = source->sync.has_gpu_query_reset;
       slice->sync.host_flush_kinds = source->sync.host_flush_kinds;
       slice->state.uses_events = source->state.uses_events;
-      /* Borrow read-only view of source->oq_ends for submission tracking;
-       * hk_g17p_storage_submit_retire clears it without freeing. */
+      /* Borrow read-only views of source->oq_ends and event_cmds for
+       * submission tracking; hk_g17p_storage_submit_retire clears them
+       * without freeing. */
       slice->oq_ends = source->oq_ends;
+      slice->event_cmds = source->event_cmds;
+      slice->host_waits = source->host_waits;
    }
    if (is_last) {
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
@@ -4530,6 +4608,7 @@ hk_g17p_storage_submit_retire(struct hk_device *dev, struct hk_queue *queue,
 
    for (uint32_t i = 0; i < ctx->slice_count; ++i) {
       ctx->slices[i].oq_ends = (struct util_dynarray)UTIL_DYNARRAY_INIT;
+      ctx->slices[i].event_cmds = (struct util_dynarray)UTIL_DYNARRAY_INIT;
       util_dynarray_fini(&ctx->slices[i].sync_pass_records);
    }
    free(ctx->slices);

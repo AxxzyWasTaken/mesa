@@ -321,9 +321,13 @@ gate_close(enum gate_mode mode)
    p_atomic_set(&gate_mode, mode);
 }
 
+/* Later submissions skip the gate. Otherwise one that signals first and then
+ * enters the gate could still be on its way when the gate closes again.
+ */
 static void
 gate_release(void)
 {
+   p_atomic_set(&gate_mode, GATE_NONE);
    p_atomic_set(&gate_open, 1);
 }
 
@@ -375,6 +379,10 @@ mock_driver_submit(struct vk_queue *queue, struct vk_queue_submit *submit)
    if (mode == GATE_BEFORE_SIGNAL && submit->signal_count)
       gate_hold();
 
+   /* The signals can wake a thread that reads these. */
+   p_atomic_set(&last_driver_submit_wait_count, (int)submit->wait_count);
+   p_atomic_inc(&driver_submit_calls);
+
    for (uint32_t i = 0; i < submit->signal_count; i++)
       mock_signal(queue->base.device, submit->signals[i].sync,
                   submit->signals[i].signal_value);
@@ -404,8 +412,6 @@ mock_driver_submit(struct vk_queue *queue, struct vk_queue_submit *submit)
    }
 #endif
 
-   p_atomic_set(&last_driver_submit_wait_count, (int)submit->wait_count);
-   p_atomic_inc(&driver_submit_calls);
    return VK_SUCCESS;
 }
 
@@ -799,7 +805,6 @@ test_sibling_teardown(struct vk_device *device, struct vk_queue *worker,
 
    p_atomic_set(&teardown_condition, NULL);
    p_atomic_set(&gate_queue, NULL);
-   gate_close(GATE_NONE);
    destroy_sem(device, published);
    destroy_sem(device, block);
 }
@@ -1502,7 +1507,6 @@ test_multibatch_unready(struct vk_device *device, struct vk_queue *q0,
    queue_wait_idle(q1);
    queue_wait_idle(q0);
    p_atomic_set(&gate_queue, NULL);
-   gate_close(GATE_NONE);
 
    /* A later wait-before-signal on a shareable timeline. */
    struct vk_queue q2;
@@ -2840,7 +2844,6 @@ main(int argc, char **argv)
            "threaded binary wait failed");
    gate_release();
    queue_wait_idle(&q1);
-   gate_close(GATE_NONE);
    require_pending_has_payload(x, "consumed threaded binary signal "
                                   "left an empty payload marked pending");
 
@@ -2862,7 +2865,6 @@ main(int argc, char **argv)
                     "driver_submit");
    thrd_join(releaser, NULL);
    queue_wait_idle(&q1);
-   gate_close(GATE_NONE);
    require_pending_has_payload(x, "reused threaded binary semaphore left "
                                   "an empty payload marked pending");
 
@@ -2883,7 +2885,6 @@ main(int argc, char **argv)
            "cross-queue wait unexpectedly started q0's submit thread");
    gate_release();
    queue_wait_idle(&q1);
-   gate_close(GATE_NONE);
    require(!vk_sync_wait_is_known_pending(&x->permanent, 0),
            "cross-queue consumed binary signal left X marked pending");
    require_pending_has_payload(x, "cross-queue consumed binary signal left "
@@ -2906,7 +2907,6 @@ main(int argc, char **argv)
    thrd_join(signaler, NULL);
    require(sig_args.result == VK_SUCCESS, "immediate binary signal failed");
    queue_wait_idle(&q1);
-   gate_close(GATE_NONE);
    require(!vk_sync_wait_is_known_pending(&x->permanent, 0),
            "immediate binary signal consumed inside driver_submit left X "
            "marked pending");

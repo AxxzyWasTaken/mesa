@@ -1466,8 +1466,8 @@ test_failed_decompress_preserves_dirty_and_sets_error(void)
       .baseArrayLayer = 0,
       .layerCount = 1,
    };
-   assert(!hk_g17p_storage_emit_image_range(&cmd, img, &range, false,
-                                            AGX_BARRIER_ALL));
+   struct hk_storage_batch batch = {0};
+   assert(!hk_g17p_storage_emit_image_range(&cmd, &batch, img, &range, false));
    assert(vk_command_buffer_has_error(&cmd.vk));
    assert(!hk_g17p_storage_cmd_is_clean(&cmd.g17p_storage, img, 0, 1, 0, 1));
    assert(cmd.g17p_storage.dirty.size != 0);

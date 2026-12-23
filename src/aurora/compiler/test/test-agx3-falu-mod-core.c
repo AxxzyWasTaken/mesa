@@ -581,9 +581,9 @@ fma_addend_vectors(void)
          struct agx3_falu_runtime rt;
          uint8_t bytes[8];
       } negative_multiplier[] = {
-         {0, 0, 2, {.discard={1,1}},
+         {0, 0, 2, {.discard={1,1}, .wait_mask=32},
           {0x09,0x03,0x1e,0x01,0x21,0x98,0x02,0xc8}},
-         {0, 2, 4, {.cache={0,0}, .discard={0,0}},
+         {0, 2, 4, {.cache={0,0}, .discard={0,0}, .wait_mask=32},
           {0x09,0x05,0x06,0x03,0x21,0x98,0x02,0xc8}},
       };
       for (unsigned i = 0;
@@ -614,7 +614,9 @@ fma_addend_vectors(void)
       static const uint8_t native[] = {
          0x09,0x01,0x1e,0x03,0x23,0xb0,0x02,0x00,0x00,0x80,0x02,0x00,
       };
-      const struct agx3_falu_runtime rt = {.discard={true,true}};
+      const struct agx3_falu_runtime rt = {
+         .discard = {true, true}, .wait_mask = 32,
+      };
       uint8_t out[16], size = 0;
       if (!agx3_falu_fma_addend_imm_mod(
              AGX_ISA_ENCODING_AGX3B, 0, 2, 0, 48,

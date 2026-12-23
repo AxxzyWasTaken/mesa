@@ -107,7 +107,8 @@ main(void)
    CHECK(strstr(buf, "m5_rt_inline_rq=") == NULL);
    CHECK(strstr(buf, "m5_as_build=") == NULL);
    CHECK(strstr(buf, "m5_as_update=") == NULL);
-   CHECK(strstr(buf, "m5_strong_tails=") == NULL);
+   CHECK(strstr(buf, "strong_tails=") == NULL);
+   CHECK(strstr(buf, "bar_in=") == NULL);
 
    /* 2. M5 native ray-query + TraceRays stream (gen1_native_rq == false):
     * rq=1 and m5_rq=1 must both be set, and TraceRays must not double-count
@@ -167,6 +168,11 @@ main(void)
    a.anatomy_m5_as_build = 2;
    a.anatomy_m5_rt_inline_rq = 1;
    a.anatomy_m5_strong_tails = 1;
+   a.anatomy_strong_tails = 3;
+   a.anatomy_bar_in = 2;
+   a.anatomy_api_barriers = 1;
+   a.anatomy_api_img = 1;
+   a.anatomy_api_src = 0x1;
 
    b.cmd = &cmd;
    b.type = HK_CS_CDM;
@@ -178,6 +184,11 @@ main(void)
    b.anatomy_m5_as_build = 1;
    b.anatomy_m5_as_update = 5;
    b.anatomy_m5_strong_tails = 2;
+   b.anatomy_strong_tails = 4;
+   b.anatomy_bar_in = 5;
+   b.anatomy_api_barriers = 6;
+   b.anatomy_api_mem = 6;
+   b.anatomy_api_src = 0x2;
 
    a.placement_ops = 128;
    a.pack_dispatches = 1;
@@ -191,6 +202,17 @@ main(void)
    CHECK(a.anatomy_m5_as_build == 3);
    CHECK(a.anatomy_m5_as_update == 5);
    CHECK(a.anatomy_m5_strong_tails == 3);
+
+   /* The flushes of a merged stream only compare with its barriers if both
+    * streams' barriers are carried over. */
+   CHECK(a.anatomy_strong_tails == 7);
+   CHECK(a.anatomy_bar_in == 7);
+   CHECK(a.anatomy_api_barriers == 7);
+   CHECK(a.anatomy_api_mem == 6 && a.anatomy_api_img == 1);
+   CHECK(a.anatomy_api_src == 0x3);
+   hk_frame_anatomy_format_compute(buf, sizeof(buf), NULL, 4, 0, 0, &a, false,
+                                   0);
+   CHECK(strstr(buf, " strong_tails=7 bar_in=7") != NULL);
 
    printf("hk frame anatomy m5 rt tagging: ok\n");
    return 0;

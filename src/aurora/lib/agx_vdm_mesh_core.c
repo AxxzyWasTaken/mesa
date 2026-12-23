@@ -108,8 +108,8 @@ agx_vdm_mesh_state_pack(enum agx_chip chip,
    agx_store_le32(staged, AGX_VDM_MESH_STATE_HEADER);
    for (unsigned i = 0; i < 4; i++)
       agx_store_le32(staged + 4 + 4 * i, in.raw_prefix[i]);
-   memcpy(staged + 20, object.bytes, 8);
-   memcpy(staged + 28, mesh.bytes, 8);
+   memcpy(staged + AGX_VDM_MESH_STATE_OBJECT_PAIR_OFFSET, object.bytes, 8);
+   memcpy(staged + AGX_VDM_MESH_STATE_MESH_PAIR_OFFSET, mesh.bytes, 8);
    for (unsigned i = 0; i < 5; i++)
       agx_store_le32(staged + 36 + 4 * i, in.raw_tail[i]);
    memcpy(out, staged, sizeof(staged));

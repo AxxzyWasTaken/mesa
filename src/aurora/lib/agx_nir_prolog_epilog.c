@@ -252,8 +252,9 @@ agx_nir_lower_poly_stipple(nir_shader *s)
 
 /*
  * Insert code into a fragment shader prolog to lower Vulkan stippled Bresenham
- * lines. The pre-fragment stage supplies {start_coord, (s0 << 1) | is_y_major}
- * as a 2-component flat varying in AGX_LINE_STIPPLE_SLOT.
+ * lines. The pre-fragment stage supplies {(start_coord << 1) | is_backward,
+ * (s0 << 1) | is_y_major} as a 2-component flat varying in
+ * AGX_LINE_STIPPLE_SLOT.
  */
 static bool
 agx_nir_lower_line_stipple(nir_shader *s)
@@ -275,7 +276,9 @@ agx_nir_lower_line_stipple(nir_shader *s)
       .io_semantics.num_slots = 1,
       .interp_mode = INTERP_MODE_FLAT);
 
-   nir_def *start_coord = nir_channel(b, cf0, 2);
+   nir_def *start = nir_channel(b, cf0, 2);
+   nir_def *start_coord = nir_ishr_imm(b, start, 1);
+   nir_def *is_backward = nir_ine_imm(b, nir_iand_imm(b, start, 1), 0);
    nir_def *packed = nir_channel(b, cf1, 2);
    nir_def *is_y_major = nir_ine_imm(b, nir_iand_imm(b, packed, 1), 0);
    nir_def *s0 = nir_ushr_imm(b, packed, 1);
@@ -287,7 +290,10 @@ agx_nir_lower_line_stipple(nir_shader *s)
    nir_def *coord = nir_bcsel(b, is_y_major, nir_channel(b, px, 1),
                               nir_channel(b, px, 0));
 
-   nir_def *delta = nir_iabs(b, nir_isub(b, coord, start_coord));
+   /* Negative before the first pixel of the line. The hardware can draw such a
+    * pixel if the line enters the viewport at an edge between two pixels. */
+   nir_def *delta = nir_bcsel(b, is_backward, nir_isub(b, start_coord, coord),
+                              nir_isub(b, coord, start_coord));
    nir_def *counter = nir_iadd(b, s0, delta);
 
    /* Exact unsigned division by lineStippleFactor in [1, 256]:
@@ -298,7 +304,8 @@ agx_nir_lower_line_stipple(nir_shader *s)
    nir_def *bit_idx = nir_iand_imm(b, q, 15);
    nir_def *bit = nir_iand_imm(b, nir_ushr(b, params, bit_idx), 1);
 
-   nir_demote_if(b, nir_ieq_imm(b, bit, 0));
+   nir_demote_if(b,
+                 nir_ior(b, nir_ilt_imm(b, delta, 0), nir_ieq_imm(b, bit, 0)));
    s->info.fs.uses_discard = true;
 
    return nir_progress(true, b->impl, nir_metadata_control_flow);
@@ -1439,10 +1446,15 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     * particularly alpha-to-coverage.
     */
    if (key->link.write_z || key->link.write_s) {
-      nir_def *zs_samples =
-         write_samples && !single_sample_coverage_applied
-            ? nir_iand(b, write_samples, nir_load_active_samples_agx(b))
-            : nir_imm_intN_t(b, 0xFF, 16);
+      nir_def *zs_samples = nir_imm_intN_t(b, 0xFF, 16);
+      if (write_samples && !single_sample_coverage_applied) {
+         /* M5's depth words read the live coverage themselves. Reading it here
+          * as well would tie the write to the sample loop, and split it. */
+         zs_samples = key->m5_coverage
+                         ? write_samples
+                         : nir_iand(b, write_samples,
+                                    nir_load_active_samples_agx(b));
+      }
       if (zs_alpha_coverage)
          zs_samples = nir_iand(b, zs_samples, zs_alpha_coverage);
       nir_def *depth =

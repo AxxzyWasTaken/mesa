@@ -1333,6 +1333,20 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
                               "standalone FS PPP update has invalid/unaligned pointer");
             const uint64_t fs_addr = compact_address((uint32_t)ptr);
             uint8_t fs_bytes[AGX_PPP_HAL200_FS_LENGTH];
+            /* A change of stencil reference, stencil masks or depth bias
+             * enable alone republishes the primary-face record, which has the
+             * same length. */
+            static_assert(
+               AGX_PPP_HAL200_PRIMARY_FACE_LENGTH == AGX_PPP_HAL200_FS_LENGTH,
+               "the two are told apart by their headers");
+            if (read_owned(memory, fs_addr, fs_bytes, sizeof(fs_bytes)) &&
+                load_le32(fs_bytes) == AGX_PPP_HAL200_PRIMARY_FACE_HEADER) {
+               if (!validate_slot(memory, 3, fs_addr,
+                                  AGX_PPP_HAL200_PRIMARY_FACE_LENGTH, &local))
+                  return false;
+               cursor += record.length;
+               break;
+            }
             if (!validate_slot(memory, 1, fs_addr, AGX_PPP_HAL200_FS_LENGTH,
                                &local) ||
                 !read_owned(memory, fs_addr, fs_bytes, sizeof(fs_bytes)))
@@ -1458,7 +1472,7 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
                /* Eliding the bind tail is only legal when a bind tail is
                 * latched in this chunk and every non-pipeline VDM state word
                 * (vertex outputs, template, provoking/primitive flags) matches
-                * the latched vertex state. */
+                * the latched vertex state, of this chunk or an earlier one. */
                if (!have_latched_vs ||
                    record.data.state_update.raw_vertex_shader_word0 !=
                       latched_vs.raw_vertex_shader_word0 ||
@@ -1531,8 +1545,9 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
          cursor = target;
          local.links++;
          restart_held = false;
+         /* The vertex state carries over: a chunk may start with a bind tail
+          * alone and change the vertex program later. */
          bind_tail_latched = false;
-         have_latched_vs = false;
          break;
       }
 

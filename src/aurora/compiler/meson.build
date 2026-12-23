@@ -37,6 +37,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_shifted_index.c',
   'agx_nir_fold_agx3c_offsets.c',
   'agx_nir_opt_popcount_idiom.c',
+  'agx_nir_opt_clamped_words.c',
   'agx_nir_opt_top2_min.c',
   'agx_nir_opt_factor_loop_mac.c',
   'agx_nir_opt_uniform_affine_bcsel.c',
@@ -603,6 +604,21 @@ if with_tests
   )
 
   test(
+    'agx3_resource_ir',
+    executable(
+      'agx3_resource_ir_test',
+      files(
+        'agx3_resource_ir.c',
+        'test/test-agx3-resource-ir.c',
+      ),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_iadd_core',
     executable(
       'agx3_iadd_core_test',
@@ -1074,6 +1090,7 @@ if with_tests
          'test/test-nonneg-idiv.cpp',
          'test/test-narrow-barriers.cpp',
          'test/test-popcount-idiom.cpp',
+         'test/test-clamped-words.cpp',
          'test/test-half-bitfield-extract.cpp',
          'test/test-flatten-loads.cpp',
          'test/test-narrow-subword-loads.cpp',
@@ -1315,18 +1332,6 @@ if with_tests
     executable(
       'agx_nir_reassoc_loop_fma_test',
       files('test/test-reassoc-loop-fma.c'),
-      c_args : [c_msvc_compat_args, no_override_init_args],
-      gnu_symbol_visibility : 'hidden',
-      dependencies : [idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-    ),
-    suite : ['asahi'],
-  )
-  test(
-    'agx_nir_uniform_unit_global_id',
-    executable(
-      'agx_nir_uniform_unit_global_id_test',
-      files('test/test-uniform-unit-global-id.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],

@@ -225,7 +225,8 @@ swtnl_destroy(struct vbuf_render *render)
 
 /* The vertex shader that hands the CPU's output vertices to the fragment
  * shader: attribute 0 is the position, then one vec4 per varying slot, then
- * the point size. */
+ * the point size. The primitive ID is a vec4 of equal words, and one is passed
+ * on. */
 static void *
 agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
 {
@@ -264,21 +265,23 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
 
    for (unsigned attrib = 0; attrib < nr; ++attrib) {
       const gl_varying_slot slot = order[attrib];
-      const bool scalar = slot == VARYING_SLOT_PSIZ;
-      const struct glsl_type *type =
-         scalar ? glsl_float_type() : glsl_vec4_type();
+      const unsigned in_comps = slot == VARYING_SLOT_PSIZ ? 1 : 4;
+      const unsigned out_comps =
+         slot == VARYING_SLOT_PRIMITIVE_ID ? 1 : in_comps;
 
-      nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, type,
-                                             "in");
+      nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
+                                             glsl_vec_type(in_comps), "in");
       in->data.location = VERT_ATTRIB_POS + attrib;
       in->data.driver_location = attrib;
 
       nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
-                                              type, "out");
+                                              glsl_vec_type(out_comps), "out");
       out->data.location = slot;
       out->data.driver_location = attrib;
 
-      nir_store_var(&b, out, nir_load_var(&b, in), scalar ? 0x1 : 0xf);
+      nir_store_var(&b, out,
+                    nir_trim_vector(&b, nir_load_var(&b, in), out_comps),
+                    nir_component_mask(out_comps));
    }
 
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
@@ -2365,12 +2368,20 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    /* What the fragment shader reads, from the last stage's outputs. */
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    agx_shader_wait_ready(fs);
-   const uint64_t slots =
+   uint64_t slots =
       (fs ? fs->info.inputs_read : 0) & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32);
    const bool points =
       agx_swtnl_output_prim(ctx, info->mode) == MESA_PRIM_POINTS;
 
    draw_prepare_shader_outputs(draw);
+   if (fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) && (tes || gs)) {
+      /* The GPU would count the primitives these stages output. A geometry
+       * shader writes the ID itself; after tessellation it is the index of the
+       * patch, which the draw module adds on request. */
+      if (!gs)
+         draw_alloc_extra_vertex_attrib(draw, TGSI_SEMANTIC_PRIMID, 0);
+      slots |= VARYING_BIT_PRIMITIVE_ID;
+   }
    memset(&r->vinfo, 0, sizeof(r->vinfo));
    int pos = draw_find_shader_output(draw, TGSI_SEMANTIC_POSITION, 0);
    draw_emit_vertex_attr(&r->vinfo, EMIT_4F, MAX2(pos, 0));

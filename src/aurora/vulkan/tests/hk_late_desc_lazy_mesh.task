@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+/* A task shader that samples through the set of
+ * test-hk-late-desc-lazy-mesh-twins.c and, if told to, writes memory, which
+ * makes it a kernel on M5. */
+layout(constant_id = 0) const uint writes = 0;
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 0) uniform sampler2D image;
+layout(set = 0, binding = 1) uniform usamplerBuffer texels;
+layout(set = 0, binding = 2, std430) buffer Target { uint target[]; };
+struct Payload { vec4 sum; };
+taskPayloadSharedEXT Payload payload;
+#define SAMPLE(i) textureLod(image, at * (i + 1), at.x + i)
+
+void main()
+{
+   const vec2 at = vec2(gl_GlobalInvocationID.xy) / 64;
+   const vec4 sum = vec4(texelFetch(texels, int(gl_GlobalInvocationID.x))) +
+                    SAMPLE(0) + SAMPLE(1) + SAMPLE(2) + SAMPLE(3) +
+                    SAMPLE(4) + SAMPLE(5) + SAMPLE(6) + SAMPLE(7);
+   if (writes != 0u)
+      atomicAdd(target[gl_GlobalInvocationID.x], 1u);
+   if (gl_LocalInvocationIndex == 0u)
+      payload.sum = sum;
+   EmitMeshTasksEXT(gl_WorkGroupID.x + 1u, 1, 1);
+}

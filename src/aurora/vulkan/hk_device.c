@@ -719,27 +719,19 @@ hk_finish_vm_status_mirror(struct hk_device *dev)
    dev->vm_status_mirror.word = NULL;
 }
 
-static VkResult
+VkResult
 hk_check_status(struct vk_device *device)
 {
    struct hk_device *dev = container_of(device, struct hk_device, vk);
    /* A geometry, tessellation or index pass needed more of the geometry heap
-    * than its slot holds (LIBAGX_IMM_WRITE_HEAP_RESET; the slot's word holds
-    * its size in MiB): the pass dropped draws or ran on unwritten parameters.
-    * The allocator's own message, if it printed one, comes first. Grow the
-    * slots so later recordings fit; if that cannot help, the device is lost
-    * (hk_device_grow_geometry_heap() says why on stderr: vk_device_set_lost()
-    * logs only to debug messengers in release builds). Checked first: running
-    * on unwritten parameters may also have failed the VM, but this is the
-    * cause; a VM that did fail is still reported below. */
+    * than its slot holds (LIBAGX_IMM_WRITE_HEAP_RESET), and left out or cut
+    * the draws without memory. Grow the slots so later recordings fit. This
+    * alone does not lose the device. */
    bool heap_overflow = false;
    for (unsigned s = 0; dev->rodata.heap_overflow && s < HK_HEAP_SLOTS; ++s)
       heap_overflow |= p_atomic_read(&dev->rodata.heap_overflow[s]) != 0;
-   if (heap_overflow) {
-      u_printf_with_ctx(dev->vk.debug_output, &dev->dev.printf);
-      if (!hk_device_grow_geometry_heap(dev))
-         return vk_device_set_lost(&dev->vk, "geometry heap overflow");
-   }
+   if (heap_overflow)
+      hk_device_grow_geometry_heap(dev);
    if (dev->vm_status_mirror.word) {
       /* Acquire: the kernel stored the error before signalling the fence
        * this thread has already observed through its syncobj wait. */

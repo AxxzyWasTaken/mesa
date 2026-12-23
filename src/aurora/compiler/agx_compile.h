@@ -62,18 +62,13 @@ struct agx_cf_binding {
    /* Hardware-generated barycentric coordinate coefficient source (vec2) */
    uint8_t barycentric : 1;
 
-   /* Explicit per-vertex flat binding (VK_KHR_fragment_shader_barycentric) */
-   uint8_t explicit_vertex : 1;
-
-   /* Logical vertex index (0, 1, or 2) when explicit_vertex is set */
-   uint8_t vertex : 2;
-
-   uint8_t pad : 4;
+   uint8_t pad;
 };
 static_assert(sizeof(struct agx_cf_binding) == 4, "packed");
 
 /* Internal flat varying slot carrying per-line Bresenham stipple setup
- * ({start_coord, (s0 << 1) | is_y_major}) from VS/GS/Mesh to the FS prolog. */
+ * ({(start_coord << 1) | is_backward, (s0 << 1) | is_y_major}) from VS/GS/Mesh
+ * to the FS prolog. */
 #define AGX_LINE_STIPPLE_SLOT VARYING_SLOT_BFC0
 
 /* Conservative bound, * 4 due to offsets (TODO: maybe worth eliminating

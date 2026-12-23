@@ -1283,6 +1283,11 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
    /* Strong flushes on top of flushes=. */
    if (cs->anatomy_m5_strong_tails)
       HK_FA_FMT(" m5_strong_tails=%u", cs->anatomy_m5_strong_tails);
+   if (cs->anatomy_strong_tails)
+      HK_FA_FMT(" strong_tails=%u", cs->anatomy_strong_tails);
+   /* apibar= counts the barriers before the stream was created. */
+   if (cs->anatomy_bar_in)
+      HK_FA_FMT(" bar_in=%u", cs->anatomy_bar_in);
    /* Compute programs, as for fragment programs in render records. */
    for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_fs[i].fs; ++i) {
       const struct hk_shader *prog = cs->anatomy_fs[i].fs;

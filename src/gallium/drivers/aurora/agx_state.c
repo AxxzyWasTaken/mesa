@@ -1608,48 +1608,56 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
 
    memcpy(&ctx->viewport[start_slot], vp, sizeof(*vp) * num_viewports);
    ctx->dirty |= AGX_DIRTY_VIEWPORT;
+
+   ctx->viewport_fractional = false;
+   for (unsigned i = 0; i < AGX_MAX_VIEWPORTS; ++i) {
+      for (unsigned c = 0; c < 2; ++c) {
+         const float center = ctx->viewport[i].translate[c];
+         const float extent = fabsf(ctx->viewport[i].scale[c]);
+
+         ctx->viewport_fractional |=
+            agx_viewport_edge_is_fractional(center - extent) ||
+            agx_viewport_edge_is_fractional(center + extent);
+      }
+   }
 }
 
-static float
-agx_snap_viewport_coord(float v)
+/* What the scissors for the coming draw have to be clipped to the viewports for.
+ *
+ * It only makes a difference for viewports with an edge between two pixels. It
+ * is zero for all others, so that draws do not emit the scissors again just
+ * because the primitive changes.
+ */
+static struct agx_pixel_inset
+agx_viewport_pixel_inset(const struct agx_batch *batch)
 {
-   return floorf(v * 256.0f + 0.5f) / 256.0f;
-}
+   const struct agx_context *ctx = batch->ctx;
+   const struct pipe_rasterizer_state *rast = &ctx->rast->base;
 
-static unsigned
-agx_clamp_viewport_coord(float v, unsigned max_val)
-{
-   if (!(v > 0.0f))
-      return 0;
-   if (v >= (float)max_val)
-      return max_val;
-   return (unsigned)v;
+   if (!ctx->viewport_fractional ||
+       batch->reduced_prim != MESA_PRIM_TRIANGLES ||
+       rast->fill_front != PIPE_POLYGON_MODE_FILL ||
+       rast->fill_back != PIPE_POLYGON_MODE_FILL)
+      return (struct agx_pixel_inset){0};
+
+   return agx_pixel_inset_samples(batch->uniforms.ppp_multisamplectl,
+                                  batch->tilebuffer_layout.nr_samples);
 }
 
 static void
 agx_get_scissor_extents(const struct pipe_viewport_state *vp,
                         const struct pipe_scissor_state *ss,
-                        const struct pipe_framebuffer_state *fb, unsigned *minx,
+                        const struct pipe_framebuffer_state *fb,
+                        struct agx_pixel_inset inset, unsigned *minx,
                         unsigned *miny, unsigned *maxx, unsigned *maxy)
 {
    float trans_x = vp->translate[0], trans_y = vp->translate[1];
    float abs_scale_x = fabsf(vp->scale[0]), abs_scale_y = fabsf(vp->scale[1]);
 
-   /* Calculate the pixel extent of the viewport, matching the hardware's 1/256
-    * subpixel rounding (halves up). Round the upper edge up so fractional
-    * viewports (e.g. glViewportIndexedf) do not clip off the last covered row
-    * or column (pixel centers when > 0.5, MSAA samples or 1x points/lines when
-    * > 0; like floor on the lower edge, oversized primitives can reach that
-    * boundary pixel). Clamp in float before converting to unsigned so NaN, Inf,
-    * or out-of-range coordinates cannot trigger float-to-int UB. */
-   *minx = agx_clamp_viewport_coord(
-      agx_snap_viewport_coord(trans_x - abs_scale_x), fb->width);
-   *miny = agx_clamp_viewport_coord(
-      agx_snap_viewport_coord(trans_y - abs_scale_y), fb->height);
-   *maxx = agx_clamp_viewport_coord(
-      ceilf(agx_snap_viewport_coord(trans_x + abs_scale_x)), fb->width);
-   *maxy = agx_clamp_viewport_coord(
-      ceilf(agx_snap_viewport_coord(trans_y + abs_scale_y)), fb->height);
+   agx_viewport_pixel_range(trans_x - abs_scale_x, trans_x + abs_scale_x,
+                            inset.left, inset.right, fb->width, minx, maxx);
+   agx_viewport_pixel_range(trans_y - abs_scale_y, trans_y + abs_scale_y,
+                            inset.top, inset.bottom, fb->height, miny, maxy);
 
    if (ss) {
       *maxx = MIN2(ss->maxx, *maxx);
@@ -1681,8 +1689,9 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
 
    /* Upload each scissor */
    for (unsigned i = 0; i < count; ++i) {
-      agx_get_scissor_extents(&vp[i], ss ? &ss[i] : NULL, &batch->key, &minx[i],
-                              &miny[i], &maxx[i], &maxy[i]);
+      agx_get_scissor_extents(&vp[i], ss ? &ss[i] : NULL, &batch->key,
+                              batch->viewport_inset, &minx[i], &miny[i],
+                              &maxx[i], &maxy[i]);
 
       float minz, maxz;
       util_viewport_zmin_zmax(&vp[i], clip_halfz, &minz, &maxz);
@@ -3707,7 +3716,7 @@ agx_gallium_preprocess_nir(struct agx_device *dev, nir_shader *nir)
  * (agx_draw_patches_split). Each part numbers its patches from its first
  * one, so the API patch ID adds poly_tess_params::first_patch: in the
  * control and evaluation shaders' own reads, and in the patch ID an
- * evaluation shader hands a geometry shader.
+ * evaluation shader hands a geometry or fragment shader.
  */
 static nir_def *
 agx_nir_load_first_patch(nir_builder *b)
@@ -3736,6 +3745,34 @@ agx_nir_offset_patch_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    return false;
+}
+
+/* Turn an evaluation shader into a vertex shader, for the hardware or to run
+ * as compute ahead of a geometry shader. split is set where a draw may be drawn
+ * in parts.
+ *
+ * write_patch_id is set if the fragment shader reads gl_PrimitiveID. That is
+ * the index of the patch in its instance, but the hardware can only count the
+ * primitives the patches were split into, so hand it over with each vertex. A
+ * geometry shader always gets it.
+ */
+void
+agx_nir_lower_tes(nir_shader *nir, bool to_hw_vs, bool split,
+                  bool write_patch_id)
+{
+   if (split)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_nir_offset_patch_id,
+               nir_metadata_control_flow, NULL);
+
+   if (write_patch_id)
+      NIR_PASS(_, nir, poly_nir_write_tes_patch_id);
+
+   NIR_PASS(_, nir, poly_nir_lower_tes, to_hw_vs);
+
+   /* The reads are lowered by now, which leaves the ID just written. */
+   if (split)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_nir_offset_patch_id,
+               nir_metadata_control_flow, NULL);
 }
 
 /* Likewise the API instance ID of a software VS adds
@@ -3924,15 +3961,8 @@ agx_compile_variant(struct agx_device *dev,
       struct asahi_vs_shader_key *key = &key_->vs;
 
       if (nir->info.vs.tes_poly) {
-         const bool split = agx_chip_g17_m5(dev->chip);
-         if (split)
-            NIR_PASS(_, nir, nir_shader_intrinsics_pass,
-                     agx_nir_offset_patch_id, nir_metadata_control_flow, NULL);
-         NIR_PASS(_, nir, poly_nir_lower_tes, key->hw);
-         /* The patch ID stored for a geometry shader */
-         if (split && !key->hw)
-            NIR_PASS(_, nir, nir_shader_intrinsics_pass,
-                     agx_nir_offset_patch_id, nir_metadata_control_flow, NULL);
+         agx_nir_lower_tes(nir, key->hw, agx_chip_g17_m5(dev->chip),
+                           key->write_patch_id);
       } else {
          NIR_PASS(_, nir, agx_nir_gather_vs_inputs, attrib_components_read);
          NIR_PASS(_, nir, agx_nir_lower_vs_input_to_prolog);
@@ -7217,6 +7247,15 @@ agx_populate_velem_coalesce_keys(const struct agx_context *ctx,
 }
 
 static bool
+agx_fs_reads_prim_id(const struct agx_context *ctx)
+{
+   const struct agx_uncompiled_shader *fs =
+      ctx->stage[MESA_SHADER_FRAGMENT].shader;
+
+   return fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID);
+}
+
+static bool
 agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
 {
    struct agx_context *ctx = batch->ctx;
@@ -7265,6 +7304,7 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
                          batch->reduced_prim == MESA_PRIM_LINES;
    key.layer_as_varying = key.hw && agx_chip_is_agx3d(dev->chip) && fs &&
                          (fs->info.inputs_flat_shaded & VARYING_BIT_LAYER);
+   key.write_patch_id = key.hw && ctx->in_tess && agx_fs_reads_prim_id(ctx);
 
    agx_update_shader(ctx, &ctx->vs, MESA_SHADER_VERTEX,
                      (union asahi_shader_key *)&key);
@@ -7991,9 +8031,11 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
    for (unsigned i = 0; i < MESA_PRIM_COUNT; ++i) {
       for (unsigned j = 0; j < 3; ++j) {
          for (unsigned k = 0; k < 2; ++k) {
-            if (so->passthrough_progs[i][j][k])
-               agx_delete_uncompiled_shader(dev,
-                                            so->passthrough_progs[i][j][k]);
+            for (unsigned l = 0; l < 2; ++l) {
+               if (so->passthrough_progs[i][j][k][l])
+                  agx_delete_uncompiled_shader(
+                     dev, so->passthrough_progs[i][j][k][l]);
+            }
          }
       }
    }
@@ -9561,39 +9603,6 @@ agx_update_descriptors(struct agx_batch *batch, struct agx_compiled_shader *cs)
       agx_upload_descriptors(batch, cs);
 }
 
-static bool
-agx_bind_g17p_preamble(const struct agx_shader_info *info, const void *binary,
-                       struct agx_bo *original_bo,
-                       struct agx_ioto_preshader_desc *preamble)
-{
-   *preamble = (struct agx_ioto_preshader_desc){
-      .external_va = AGX_IOTO_PRESHADER_NO_VA,
-   };
-   if (!info->has_preamble)
-      return !info->preamble_size && !info->nr_preamble_gprs &&
-             !info->preamble_scratch_size &&
-             !info->agx3_preamble_staging_known &&
-             !info->agx3_preamble_staging_halfs;
-
-   if (!info->nr_preamble_gprs || !info->agx3_preamble_staging_known ||
-       info->preamble_scratch_size ||
-       !original_bo || !original_bo->va ||
-       info->main_offset > info->binary_size ||
-       info->main_size > info->binary_size - info->main_offset)
-      return false;
-
-   /* The compiler gives preambles uniform inputs, with no incoming GPR ABI.
-    * Do not request Apple's optional entry-register prelude. Reuse the
-    * original binary's upload: linking relocates only the main program. */
-   if (!agx_ioto_preshader_bind_range(
-          binary, info->binary_size, original_bo->va->addr, original_bo->size,
-          info->preamble_offset, info->preamble_size, preamble))
-      return false;
-
-   return info->preamble_offset + info->preamble_size <= info->main_offset ||
-          info->main_offset + info->main_size <= info->preamble_offset;
-}
-
 struct agx_g17p_graphics_template {
    struct agx_g17p_graphics_template *next;
    struct agx3_g17p_graphics_program_desc desc;
@@ -9611,7 +9620,7 @@ static inline bool
 agx_g17p_graphics_desc_supports_plan(
    const struct agx3_g17p_graphics_program_desc *desc)
 {
-   return !desc->preshader && !desc->preloaded_root &&
+   return !desc->preloaded_root &&
           (!desc->constant_program.code_size ||
            desc->constant_program.absolute_branch);
 }
@@ -10409,16 +10418,8 @@ agx_build_agx3_graphics_program(struct agx_batch *batch,
 
    if (!linked || !linked->bo || !linked->bo->va || !linked->size)
       AGX3_PROGRAM_REFUSE("unlinked shader");
-   struct agx_ioto_preshader_desc preamble;
-   const struct agx_ioto_preshader_desc *preshader = NULL;
-   if (agx_chip_native_preamble(dev->chip)) {
-      if (!agx_bind_g17p_preamble(&cs->b.info, cs->b.binary, cs->bo, &preamble))
-         AGX3_PROGRAM_REFUSE("the preamble cannot be bound");
-      if (cs->b.info.has_preamble)
-         preshader = &preamble;
-   } else if (cs->b.info.has_preamble || cs->b.info.preamble_scratch_size) {
+   if (cs->b.info.has_preamble || cs->b.info.preamble_scratch_size)
       AGX3_PROGRAM_REFUSE("preamble");
-   }
 
    /* Indirect records change their vertex parameters, not their fragment
     * inputs. Keep the immutable fragment setup in this batch instead of
@@ -10597,7 +10598,6 @@ agx_build_agx3_graphics_program(struct agx_batch *batch,
       .shader_va = linked->bo->va->addr + linked->entry_offset,
       .uniform_ranges = ranges,
       .uniform_range_count = count,
-      .preshader = preshader,
       .shader_binary_size = linked->size,
       .scratch_size = agx_graphics_tps_frame(dev, linked),
       .nr_gprs = linked->nr_gprs,
@@ -10618,7 +10618,7 @@ agx_build_agx3_graphics_program(struct agx_batch *batch,
     * the shared TA/3D pool from this render's resource suffix, and only
     * inside the envelope that sizing is evidenced for. Without the feature
     * the draw keeps its original refusal. */
-   const bool g18_tps = agx_chip_is_agx3d(dev->chip) && desc.scratch_size;
+   const bool g18_tps = desc.scratch_size != 0;
    if (g18_tps) {
       if (!(dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH))
          AGX3_PROGRAM_REFUSE("Ioto program generation");
@@ -10633,19 +10633,14 @@ agx_build_agx3_graphics_program(struct agx_batch *batch,
 
    /* G18G: from the linked shader's template for this shape */
    struct agx3_g17p_graphics_program program;
-   const bool cached = agx_reencodes_agx3d(dev) &&
-                       agx_m5_graphics_program_cached(dev, linked, &desc,
-                                                      &program);
+   const bool cached =
+      agx_m5_graphics_program_cached(dev, linked, &desc, &program);
    size_t capacity;
    if (cached) {
       capacity = program.length;
    } else {
-      const bool bounded = agx_reencodes_agx3d(dev)
-         ? agx3_g17g_graphics_program_bound(agx_ioto_chip(dev), ranges, count,
-                                            &capacity)
-         : agx3_g17p_graphics_program_bound_with_preshader(
-              dev->chip, ranges, count, preshader, &capacity);
-      if (!bounded)
+      if (!agx3_g17g_graphics_program_bound(agx_ioto_chip(dev), ranges, count,
+                                            &capacity))
          AGX3_PROGRAM_REFUSE("program size bound");
       capacity = agx_ioto_capacity(dev, capacity);
    }
@@ -10663,48 +10658,35 @@ agx_build_agx3_graphics_program(struct agx_batch *batch,
       AGX3_PROGRAM_REFUSE("the shader binary lies outside the USC window");
    desc.program_va = t.gpu;
 
-   size_t program_length;
-   if (agx_chip_native_hal200(dev->chip)) {
-      if (!agx_g17p_graphics_program_cached(dev->chip, linked, &desc, t.cpu,
-                                            capacity,
-                                            &program_length))
-         AGX3_PROGRAM_REFUSE("Ioto program generation");
-   } else {
-      if (cached && (dev->debug & AGX_DBG_VERIFY))
-         agx_g18g_graphics_template_verify(linked, &desc, &program);
-      const bool generated = cached ||
-         (agx_reencodes_agx3d(dev)
-             ? (g18_tps ? agx3_g18g_graphics_program_generate_tps(&desc, &program)
-                        : agx3_g17g_graphics_program_generate(dev->chip, &desc,
-                                                              &program)) &&
-                  agx_g18g_reencode_program(dev, &program, true, linked->nr_gprs)
-             : agx3_g17p_graphics_program_generate(dev->chip, &desc, &program));
-      if (!generated || program.length > capacity) {
-         if (dev->debug & AGX_DBG_FAULTTRACE) {
-            fprintf(stderr,
-                    "M5_PROGRAM_DESC size=%u gprs=%u scratch=%u d=%u,%u "
-                    "fragment=%u coverage=%u partitions=%u ranges=%zu "
-                    "imageblock=%u,%u,%u length=%u capacity=%zu\n",
-                    desc.shader_binary_size, desc.nr_gprs, desc.scratch_size,
-                    desc.compiler_d_valid, desc.compiler_d, desc.fragment,
-                    desc.writes_sample_mask, desc.colour_classes, count,
-                    desc.imageblock.sample_size_B, desc.imageblock.nr_samples,
-                    desc.imageblock.tile_size_px,
-                    generated ? program.length : 0u, capacity);
-         }
-         AGX3_PROGRAM_REFUSE("Ioto program generation");
+   if (cached && (dev->debug & AGX_DBG_VERIFY))
+      agx_g18g_graphics_template_verify(linked, &desc, &program);
+   const bool generated = cached ||
+      ((g18_tps ? agx3_g18g_graphics_program_generate_tps(&desc, &program)
+                : agx3_g17g_graphics_program_generate(dev->chip, &desc,
+                                                      &program)) &&
+       agx_g18g_reencode_program(dev, &program, true, linked->nr_gprs));
+   if (!generated || program.length > capacity) {
+      if (dev->debug & AGX_DBG_FAULTTRACE) {
+         fprintf(stderr,
+                 "M5_PROGRAM_DESC size=%u gprs=%u scratch=%u d=%u,%u "
+                 "fragment=%u coverage=%u partitions=%u ranges=%zu "
+                 "imageblock=%u,%u,%u length=%u capacity=%zu\n",
+                 desc.shader_binary_size, desc.nr_gprs, desc.scratch_size,
+                 desc.compiler_d_valid, desc.compiler_d, desc.fragment,
+                 desc.writes_sample_mask, desc.colour_classes, count,
+                 desc.imageblock.sample_size_B, desc.imageblock.nr_samples,
+                 desc.imageblock.tile_size_px,
+                 generated ? program.length : 0u, capacity);
       }
-      memcpy(t.cpu, program.bytes, program.length);
-      program_length = program.length;
-      if (agx_chip_is_agx3d(dev->chip)) {
-         agx_g18_note_program(batch, desc.fragment, linked->nr_gprs,
-                              desc.scratch_size, desc.compiler_d / 2);
-      }
+      AGX3_PROGRAM_REFUSE("Ioto program generation");
    }
+   memcpy(t.cpu, program.bytes, program.length);
+   agx_g18_note_program(batch, desc.fragment, linked->nr_gprs,
+                        desc.scratch_size, desc.compiler_d / 2);
 
    if (agx_bo_sync_for_device(program_bo,
                                t.gpu - program_bo->va->addr,
-                               program_length))
+                               program.length))
       AGX3_PROGRAM_REFUSE("program upload");
    if (full_va)
       *full_va = t.gpu;
@@ -11526,7 +11508,7 @@ agx_g17p_compute_template_get(struct agx_device *dev,
                               unsigned *generated_count,
                               const struct agx3_g17p_compute_program_desc *desc)
 {
-   if (!head || desc->preshader ||
+   if (!head ||
        desc->uniform_range_count > HK_G17P_PATCH_MAX_RANGES ||
        (desc->constant_program.code_size &&
         (!desc->constant_program.force_external ||
@@ -12265,21 +12247,10 @@ agx_g18_append_compute(struct agx_batch *batch,
                        size_t range_count, unsigned variable_shared_mem)
 {
    struct agx_device *dev = agx_device(batch->ctx->base.screen);
-   const bool g18 = agx_chip_is_agx3d(dev->chip);
    /* Mode 2 reads the whole grid -- three global thread counts then three
     * local sizes -- from six u32 in GPU memory, so the workgroup this call
     * was handed is not the one that launches and must not be validated. */
    const bool indirect_local = grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL;
-   /* The compiler places promoted constants ahead of main and pads main to
-    * 0x80, so a shader with rodata has main_offset >= 0x80 and only rodata
-    * before it.  Those constants are published as a uniform range by the
-    * caller; the code block gets the generated compute constant program, as
-    * the D3D12 native compute path already does. */
-   const bool rodata_prefix =
-      info && info->rodata.size_16 && info->main_offset &&
-      !(info->main_offset % 0x80) &&
-      info->rodata.offset + (uint64_t)info->rodata.size_16 * 2 <=
-         info->main_offset;
    /* The thread-private frame SPECTPR declares: register spills, and the
     * 16-byte word a device atomic returns its old value through. Declaring
     * less than the code uses is not refused by anything; the dispatch just
@@ -12289,27 +12260,19 @@ agx_g18_append_compute(struct agx_batch *batch,
       : linked ? MAX2(linked->scratch_size, linked->agx3_spectpr_scratch_size)
                : MAX2(info->scratch_size, info->agx3_spectpr_scratch_size);
    /* G18G takes both of Apple's indirect records. */
-   const bool g18_indirect = g18 && agx_is_indirect(grid);
-   if ((!agx_chip_native_hal200(dev->chip) && !g18) ||
-       !info || !binary ||
-       (grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL && !g18_indirect) ||
-       (agx_is_indirect(grid) &&
+   const bool g18_indirect = agx_is_indirect(grid);
+   if (!info || !binary ||
+       (g18_indirect &&
         (!grid.ptr || grid.ptr >= (UINT64_C(1) << 48) || (grid.ptr & 3))) ||
        !info->main_size || !info->nr_gprs ||
-       info->preamble_scratch_size ||
-       (g18 && tps_size && !agx_g18_compute_resources(dev)) ||
-       (agx_chip_native_hal200(dev->chip) &&
-        (info->has_preamble || tps_size > AGX3_G17P_MAX_SPILL_B ||
-         (tps_size & 3))) ||
+       info->has_preamble || info->preamble_scratch_size ||
+       (tps_size && !agx_g18_compute_resources(dev)) ||
        !info->agx3_staging_known ||
-       (g18
-           ? (info->rodata.size_16
-                 ? (!constant_bo || info->rodata.offset != 0 ||
-                    info->main_offset !=
-                       ALIGN_POT((uint32_t)info->rodata.size_16 * 2, AGX_CODE_ALIGN))
-                 : (info->main_offset != 0 &&
-                    info->main_offset != AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE))
-           : (info->main_offset != 0 && !rodata_prefix &&
+       (info->rodata.size_16
+           ? (!constant_bo || info->rodata.offset != 0 ||
+              info->main_offset !=
+                 ALIGN_POT((uint32_t)info->rodata.size_16 * 2, AGX_CODE_ALIGN))
+           : (info->main_offset != 0 &&
               info->main_offset != AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE)) ||
        info->main_offset > info->binary_size ||
        info->main_size > info->binary_size - info->main_offset ||
@@ -12317,7 +12280,7 @@ agx_g18_append_compute(struct agx_batch *batch,
        (!indirect_local && (!wg.x || !wg.y || !wg.z)) ||
        (linked && (!linked->bo || !linked->bo->va || !linked->size ||
                    !linked->nr_gprs || !linked->g17p_compiler_d_valid ||
-                   (g18 && (linked->g17p_compiler_d & 1))))) {
+                   (linked->g17p_compiler_d & 1)))) {
       if (info) {
          mesa_loge("aurora: rejected G17P compute metadata: grid=%u "
                    "preamble=%u scratch=%u/%u main=%u+%u/%u "
@@ -12339,10 +12302,6 @@ agx_g18_append_compute(struct agx_batch *batch,
        (!grid.count[0] || !grid.count[1] || !grid.count[2]))
       return true;
 
-   struct agx_ioto_preshader_desc preamble;
-   if (!agx_bind_g17p_preamble(info, binary, constant_bo, &preamble))
-      return false;
-
    uint64_t shader_va;
    uint32_t shader_binary_size, nr_gprs, compiler_d;
    struct agx_bo *shader_bo = NULL;
@@ -12359,8 +12318,7 @@ agx_g18_append_compute(struct agx_batch *batch,
        * agx_bg_eot.c agx_g17p_upload_bg_eot): the 0x640 lead with four agx3d
        * helper tables and an agx3d constant program. The G17P lead and its
        * AGX3B vertex_compute program are not agx3d code. */
-      const size_t lead_size = g18 ? AGX3_G18G_CONTAINER_LEAD_SIZE
-                                   : AGX3_CONTAINER_LEAD_SIZE;
+      const size_t lead_size = AGX3_G18G_CONTAINER_LEAD_SIZE;
       const size_t block_size = agx3_code_block_size(info->main_size);
       if (!block_size || block_size > SIZE_MAX - lead_size)
          return agx_g17p_compute_failed("code block size");
@@ -12370,13 +12328,8 @@ agx_g18_append_compute(struct agx_batch *batch,
       if (!shader.cpu || !shader_bo)
          return agx_g17p_compute_failed("shader allocation");
 
-      if (g18) {
-         if (!agx3_build_g18g_container_lead(shader.cpu, lead_size))
-            return false;
-      } else {
-         agx3_build_container_lead(shader.cpu, dev->chip,
-                                   dev->params.num_cores_per_cluster);
-      }
+      if (!agx3_build_g18g_container_lead(shader.cpu, lead_size))
+         return false;
        const uint8_t *bytes = binary;
        /* Compiler rodata precedes the aligned main program and is bound
         * through the uniform ranges below. It is data, not an executable
@@ -12391,7 +12344,7 @@ agx_g18_append_compute(struct agx_batch *batch,
          return agx_g17p_compute_failed("code block build");
       /* As agx_bg_eot.c: the compiled text is agx3d already; only the
        * synthesized constant program is not. */
-      if (g18 && !constant_program)
+      if (!constant_program)
          agx3_build_container_stop_program_agx3d(
             block + AGX3_CODE_BLOCK_HEADER_SIZE);
       shader_va = shader.gpu + lead_size + AGX3_CODE_BLOCK_ENTRY_OFFSET;
@@ -12420,84 +12373,50 @@ agx_g18_append_compute(struct agx_batch *batch,
       ? MAX2(linked->scratch_size, linked->agx3_spectpr_scratch_size)
       : MAX2(info->scratch_size, info->agx3_spectpr_scratch_size);
    const uint64_t shared = (uint64_t)info->local_size + variable_shared_mem;
-   /* G17P's SPECLM carries a threadgroup-memory size, and so does G18G's:
+   /* G18G's SPECLM carries a threadgroup-memory size, as G17P's does:
     * Apple's G18 reduction kernel publishes f18 = bytes, f24 = 1 (native
-    * kick 18). G17G itself has no such witness, so keep declining it there
-    * rather than running a kernel without its threadgroup memory. */
-   if (shared > UINT32_MAX || (g18 && shared > 32768))
+    * kick 18). */
+   if (shared > 32768)
       return agx_g17p_compute_failed("shared memory size");
-   const struct agx3_g17p_compute_program_desc desc = {
-      .program_va = program.gpu,
-      .shader_va = shader_va,
-      .uniform_ranges = ranges,
-      .uniform_range_count = range_count,
-      .preshader = info->has_preamble ? &preamble : NULL,
-      .shader_binary_size = shader_binary_size,
-      .scratch_size = tps_size,
-      .nr_gprs = nr_gprs,
-      .compiler_d_valid = true,
-      .compiler_d = compiler_d,
-      .threadgroup_memory_size_B =
-         shared ? MAX2(256u, ALIGN_POT((uint32_t)shared, 64u)) : 0,
-      .imageblock_stride_B = info->imageblock_stride,
-      .launch_sources = launch_sources,
-      /* The program announces how it will be launched.  An indirectly
-       * launched one takes its dimensions from the geometry block; a record
-       * that selects indirect mode while its program still announces
-       * DIRECT_ADD3 runs no invocations at all.  hk_cmd_dispatch.c picks the
-       * kind the same way. */
-      .ldshdr_f1 = indirect_local ? AGX3_G17P_INDIRECT_MAIN_LDSHDR_F1
-                                  : AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
-   };
    /* G17G takes the captured M5 direct record: a four-word CDM Launch AGX3
     * header carrying a 48-bit pipeline VA, where agx_cdm_launch()'s AGX2
     * packet has only a two-word header and a 26-bit pipeline field. The
     * program is the graphics generator's non-fragment form, exactly as
     * hk_cmd_dispatch.c drives it. */
-   struct agx3_g17p_compute_program native;
    struct agx3_compute_program g17g_launch;
-   size_t program_length;
-   if (g18) {
-      const struct agx3_g17p_graphics_program_desc g17g_desc = {
-         .usc_clusters = dev->params.num_clusters_total,
-         .program_va = program.gpu,
-         .shader_va = shader_va,
-         .uniform_ranges = ranges,
-         .uniform_range_count = range_count,
-         .shader_binary_size = shader_binary_size,
-         .scratch_size = scratch_bytes,
-         .nr_gprs = nr_gprs,
-         .compiler_d_valid = true,
-         .compiler_d = compiler_d,
-         /* G18 load/store indices now count scalar elements, so SPECLM
-          * needs the actual byte footprint, as in the native reduction. */
-         .threadgroup_memory_size_B =
-            shared ? MAX2(256u, ALIGN_POT((uint32_t)shared, 64u)) : 0,
-      };
-      struct agx3_g17p_graphics_program g17g_program;
-      const struct agx3_g17p_native_compute_program_desc bind_desc = {
-         .program_va = program.gpu,
-         .shader_va = shader_va,
-         .launch_sources = launch_sources,
-      };
-      if (!agx3_g18g_compute_program_generate(&g17g_desc, &g17g_program) ||
-          !agx_g18g_reencode_program(dev, &g17g_program, true, nr_gprs) ||
-          g17g_program.length > AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE ||
-          !agx3_g17g_native_compute_program_bind(&bind_desc, &g17g_launch))
-         return false;
-      memcpy(program.cpu, g17g_program.bytes, g17g_program.length);
-      program_length = g17g_program.length;
-   } else {
-      if (!agx3_g17p_compute_program_generate(dev->chip, &desc, &native))
-         return agx_g17p_compute_failed("Ioto program generation");
-      memcpy(program.cpu, native.bytes, native.length);
-      program_length = native.length;
-   }
+   const struct agx3_g17p_graphics_program_desc g17g_desc = {
+      .usc_clusters = dev->params.num_clusters_total,
+      .program_va = program.gpu,
+      .shader_va = shader_va,
+      .uniform_ranges = ranges,
+      .uniform_range_count = range_count,
+      .shader_binary_size = shader_binary_size,
+      .scratch_size = scratch_bytes,
+      .nr_gprs = nr_gprs,
+      .compiler_d_valid = true,
+      .compiler_d = compiler_d,
+      /* G18 load/store indices now count scalar elements, so SPECLM
+       * needs the actual byte footprint, as in the native reduction. */
+      .threadgroup_memory_size_B =
+         shared ? MAX2(256u, ALIGN_POT((uint32_t)shared, 64u)) : 0,
+   };
+   struct agx3_g17p_graphics_program g17g_program;
+   const struct agx3_g17p_native_compute_program_desc bind_desc = {
+      .program_va = program.gpu,
+      .shader_va = shader_va,
+      .launch_sources = launch_sources,
+   };
+   if (!agx3_g18g_compute_program_generate(&g17g_desc, &g17g_program) ||
+       !agx_g18g_reencode_program(dev, &g17g_program, true, nr_gprs) ||
+       g17g_program.length > AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE ||
+       !agx3_g17g_native_compute_program_bind(&bind_desc, &g17g_launch))
+      return false;
+   memcpy(program.cpu, g17g_program.bytes, g17g_program.length);
 
    if ((shader_bo && agx_bo_sync_for_device(shader_bo, shader_sync_offset,
                                             shader_sync_size)) ||
        agx_bo_sync_for_device(program_bo, program.gpu - program_bo->va->addr,
-                              program_length))
+                              g17g_program.length))
       return agx_g17p_compute_failed("shader/program sync");
 
    /* Every caller allocates the encoder before launching, but a missing one
@@ -12527,12 +12446,6 @@ agx_g18_append_compute(struct agx_batch *batch,
                     &g17g_launch, grid.ptr, local,
                     agx_m5_dispatch_barrier_flags(dev), &sink)))
          return false;
-   } else if (indirect_local) {
-      /* The kernel that writes this grid is already its own dispatch earlier
-       * in the stream, behind a full barrier, so the launch stands alone. */
-      if (!agx3_g17p_native_indirect_compute_launch_append(&native.launch,
-                                                           grid.ptr, 0, &sink))
-         return agx_g17p_compute_failed("indirect launch append");
    } else {
       const struct agx3_compute_direct_grid direct = {
          .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
@@ -12545,19 +12458,16 @@ agx_g18_append_compute(struct agx_batch *batch,
       /* A G18 launch normalizes the template for a 1D grid. The raw native
        * append helper does not apply the semantic packer's bits17..19 mask.
        * Keep bit23 and higher-dimensional launches intact. */
-      if (agx_chip_is_agx3d(dev->chip) &&
-          direct.size[1] < 2 && direct.size[2] < 2)
+      if (direct.size[1] < 2 && direct.size[2] < 2)
          g17g_launch.launch_template.word0 &= UINT32_C(0xfff1ffff);
       /* Apple's G18 threadgroup-memory kernel (native kick 18, reduction)
        * launches with word0 bit 23 set. Without it, the 64-thread reduction
        * summed only 16 lanes on hardware (Mesa165, run164). */
-      if (agx_chip_is_agx3d(dev->chip) && shared)
+      if (shared)
          g17g_launch.launch_template.word0 |= UINT32_C(1) << 23;
 
-      if (!(g18 ? agx3_g17g_native_compute_dispatch_append(
-                      &g17g_launch, &direct, agx_m5_dispatch_barrier_flags(dev),
-                      &sink)
-                  : agx3_g17p_native_compute_dispatch_append(&native.launch, &direct, &sink)))
+      if (!agx3_g17g_native_compute_dispatch_append(
+             &g17g_launch, &direct, agx_m5_dispatch_barrier_flags(dev), &sink))
          return agx_g17p_compute_failed("direct launch append");
    }
    batch->cdm.current += sink.length;
@@ -12566,47 +12476,38 @@ agx_g18_append_compute(struct agx_batch *batch,
     * dispatch here too: the M5 profile covers one dispatch per command, and
     * agx_batch_submit() sends each recorded extent as its own submission. A
     * dispatch left unrecorded is a batch with no submittable compute. */
-   if (g18) {
-      uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
-      if (!agx3_cdm_stream_terminate_pack(dev->chip, terminate) ||
-          (size_t)(batch->cdm.end - batch->cdm.current) < sizeof(terminate))
-         return false;
+   uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
+   if (!agx3_cdm_stream_terminate_pack(dev->chip, terminate) ||
+       (size_t)(batch->cdm.end - batch->cdm.current) < sizeof(terminate))
+      return false;
 
-      memcpy(batch->cdm.current, terminate, sizeof(terminate));
-      batch->cdm.current += sizeof(terminate);
+   memcpy(batch->cdm.current, terminate, sizeof(terminate));
+   batch->cdm.current += sizeof(terminate);
 
-      if (!agx_record_cdm_dispatch(batch, dispatch_start,
-                                   batch->cdm.current - cdm_base_map,
-                                   grid))
-         return false;
-      if (g18) {
-         struct agx_cdm_dispatch *dispatch = util_dynarray_element(
-            &batch->cdm_dispatch, struct agx_cdm_dispatch,
-            util_dynarray_num_elements(&batch->cdm_dispatch, struct agx_cdm_dispatch) - 1);
-         /* Match the effective linked program encoded above. G18 API shared
-          * indices count elements, so v2 reports its actual byte footprint. */
-         dispatch->resources = (struct drm_asahi_g18_compute_resources){
-            .version = 2,
-            .flags = 1u | (info->has_preamble ? 2u : 0u) |
-                     (info->has_preamble && info->agx3_preamble_staging_known
-                         ? 4u : 0u) | (indirect_local ? 8u : 0u),
-            .registers_16 = nr_gprs,
-            .scratch_bytes = linked ? linked->scratch_size : info->scratch_size,
-            .spectpr_scratch_bytes = linked
-               ? linked->agx3_spectpr_scratch_size : info->agx3_spectpr_scratch_size,
-            .staging_16 = compiler_d / 2,
-            .constant_registers_16 = info->has_preamble ? info->nr_preamble_gprs : 0,
-            .constant_scratch_bytes = info->has_preamble ? info->preamble_scratch_size : 0,
-            .constant_staging_16 = info->has_preamble ? info->agx3_preamble_staging_halfs : 0,
-            .local_bytes = info->local_size,
-            .imageblock_stride = info->imageblock_stride,
-            .variable_shared_bytes = variable_shared_mem,
-            .local_size = {indirect_local ? 0 : wg.x,
-                           indirect_local ? 0 : wg.y,
-                           indirect_local ? 0 : wg.z},
-         };
-      }
-   }
+   if (!agx_record_cdm_dispatch(batch, dispatch_start,
+                                batch->cdm.current - cdm_base_map,
+                                grid))
+      return false;
+   struct agx_cdm_dispatch *dispatch = util_dynarray_element(
+      &batch->cdm_dispatch, struct agx_cdm_dispatch,
+      util_dynarray_num_elements(&batch->cdm_dispatch, struct agx_cdm_dispatch) - 1);
+   /* Match the effective linked program encoded above. G18 API shared
+    * indices count elements, so v2 reports its actual byte footprint. */
+   dispatch->resources = (struct drm_asahi_g18_compute_resources){
+      .version = 2,
+      .flags = 1u | (indirect_local ? 8u : 0u),
+      .registers_16 = nr_gprs,
+      .scratch_bytes = linked ? linked->scratch_size : info->scratch_size,
+      .spectpr_scratch_bytes = linked
+         ? linked->agx3_spectpr_scratch_size : info->agx3_spectpr_scratch_size,
+      .staging_16 = compiler_d / 2,
+      .local_bytes = info->local_size,
+      .imageblock_stride = info->imageblock_stride,
+      .variable_shared_bytes = variable_shared_mem,
+      .local_size = {indirect_local ? 0 : wg.x,
+                     indirect_local ? 0 : wg.y,
+                     indirect_local ? 0 : wg.z},
+   };
 
    if (constant_bo)
       agx_batch_add_bo(batch, constant_bo);
@@ -15766,7 +15667,8 @@ agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
    unsigned minx, miny, maxx, maxy;
    const struct pipe_viewport_state *vp = &ctx->viewport[0];
    agx_get_scissor_extents(vp, rast->base.scissor ? &ctx->scissor[0] : NULL,
-                           &batch->key, &minx, &miny, &maxx, &maxy);
+                           &batch->key, batch->viewport_inset, &minx, &miny,
+                           &maxx, &maxy);
    float minz, maxz;
    util_viewport_zmin_zmax(vp, rast->base.clip_halfz, &minz, &maxz);
    const struct agx_ppp_hal300_scissor_record_fields scissor_fields = {
@@ -16530,7 +16432,8 @@ agx_g17p_draw_state(struct agx_batch *batch,
       unsigned minx, miny, maxx, maxy;
       float minz, maxz;
       agx_get_scissor_extents(vp, rast->base.scissor ? &ctx->scissor[i] : NULL,
-                              &batch->key, &minx, &miny, &maxx, &maxy);
+                              &batch->key, batch->viewport_inset, &minx, &miny,
+                              &maxx, &maxy);
       util_viewport_zmin_zmax(vp, halfz, &minz, &maxz);
 
       state->viewports[i] = (struct agx_hal200_viewport){
@@ -16676,7 +16579,8 @@ agx_g17g_viewport_scissor_records(struct agx_batch *batch,
       const struct pipe_viewport_state *vp = &ctx->viewport[i];
       unsigned minx, miny, maxx, maxy;
       agx_get_scissor_extents(vp, rast->base.scissor ? &ctx->scissor[i] : NULL,
-                             &batch->key, &minx, &miny, &maxx, &maxy);
+                              &batch->key, batch->viewport_inset, &minx, &miny,
+                              &maxx, &maxy);
       float minz, maxz;
       util_viewport_zmin_zmax(vp, rast->base.clip_halfz, &minz, &maxz);
       const struct agx_ppp_hal300_scissor_record_fields scissor_fields = {
@@ -17706,6 +17610,16 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
 
    if (draw_state_offset)
       *draw_state_offset = 0;
+
+   /* The scissors also depend on the primitive and the polygon mode if a
+    * viewport has an edge between two pixels.
+    */
+   const struct agx_pixel_inset viewport_inset =
+      agx_viewport_pixel_inset(batch);
+   if (!agx_pixel_inset_equal(viewport_inset, batch->viewport_inset)) {
+      batch->viewport_inset = viewport_inset;
+      ctx->dirty |= AGX_DIRTY_VIEWPORT;
+   }
 
    if (agx_chip_hal300_path(dev->chip)) {
       uint8_t *encoded = agx_chip_g17_m5(dev->chip)
@@ -18887,8 +18801,13 @@ agx_get_passthrough_gs(struct agx_context *ctx,
    unsigned poly_mode =
       edgeflags ? ctx->rast->base.fill_front : PIPE_POLYGON_MODE_FILL;
 
-   if (prev_cso->passthrough_progs[mode][poly_mode][edgeflags])
-      return prev_cso->passthrough_progs[mode][poly_mode][edgeflags];
+   /* The hardware would count the primitives this stage outputs. */
+   const bool prim_id = agx_fs_reads_prim_id(ctx);
+
+   struct agx_uncompiled_shader **cached =
+      &prev_cso->passthrough_progs[mode][poly_mode][edgeflags][prim_id];
+   if (*cached)
+      return *cached;
 
    struct blob_reader reader;
    blob_reader_init(&reader, prev_cso->early_serialized_nir.data,
@@ -18897,7 +18816,18 @@ agx_get_passthrough_gs(struct agx_context *ctx,
 
    nir_shader *gs = nir_create_passthrough_gs(
       &agx_nir_options, prev, mode, rast_prim(mode, poly_mode), edgeflags,
-      false /* force line strip out */, false);
+      false /* force line strip out */, prim_id);
+
+   if (prim_id) {
+      /* gl_PrimitiveIDIn is a system value here, as in glsl_to_nir. */
+      nir_variable *in = nir_find_variable_with_location(
+         gs, nir_var_shader_in, VARYING_SLOT_PRIMITIVE_ID);
+      in->data.mode = nir_var_system_value;
+      in->data.location = SYSTEM_VALUE_PRIMITIVE_ID;
+      NIR_PASS(_, gs, nir_fixup_deref_modes);
+      NIR_PASS(_, gs, nir_lower_system_values);
+      nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
+   }
 
    /* The passthrough program takes the vertex shader's place in front of the
     * fragment shader, so it inherits what linking told the vertex shader
@@ -18920,12 +18850,15 @@ agx_get_passthrough_gs(struct agx_context *ctx,
       .type = PIPE_SHADER_IR_NIR,
       .ir.nir = gs,
    };
-   if (gs->xfb_info) {
+   if (gs->xfb_info || prim_id) {
       /* Compact input and output driver locations (and update num_inputs /
        * num_outputs for compact arrays like gl_ClipDistance[8]) so both
-       * draw_llvm (NIR) and nir_to_tgsi() match register_index. */
+       * draw_llvm (NIR) and nir_to_tgsi() match register_index. The primitive
+       * ID would share one with another output otherwise. */
       nir_assign_io_var_locations(gs, nir_var_shader_in);
       nir_assign_io_var_locations(gs, nir_var_shader_out);
+   }
+   if (gs->xfb_info) {
       const nir_xfb_info *xfb = gs->xfb_info;
       const unsigned count = MIN2(xfb->output_count, PIPE_MAX_SO_OUTPUTS);
       for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; ++i) {
@@ -18964,7 +18897,7 @@ agx_get_passthrough_gs(struct agx_context *ctx,
    struct agx_uncompiled_shader *cso =
       ctx->base.create_gs_state(&ctx->base, &state);
    cso->is_xfb_passthrough = xfb_passthrough;
-   prev_cso->passthrough_progs[mode][poly_mode][edgeflags] = cso;
+   *cached = cso;
    return cso;
 }
 
@@ -19601,7 +19534,9 @@ agx_drop_unread_varying(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
    nir_src *offset = nir_get_io_offset_src(intr);
-   if (sem.location < VARYING_SLOT_VAR0 || !nir_src_is_const(*offset))
+   if ((sem.location < VARYING_SLOT_VAR0 &&
+        sem.location != VARYING_SLOT_PRIMITIVE_ID) ||
+       !nir_src_is_const(*offset))
       return false;
 
    const unsigned slot = sem.location + nir_src_as_uint(*offset);
@@ -22379,8 +22314,9 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
    struct pipe_scissor_state sub_box = {0};
    if (rs->scissor) {
       unsigned minx, miny, maxx, maxy;
-      agx_get_scissor_extents(vp, &ctx->scissor[0], &batch->key, &minx, &miny,
-                              &maxx, &maxy);
+      agx_get_scissor_extents(vp, &ctx->scissor[0], &batch->key,
+                              (struct agx_pixel_inset){0}, &minx, &miny, &maxx,
+                              &maxy);
       if (minx > 0 || miny > 0 || maxx < batch->key.width ||
           maxy < batch->key.height) {
          /* Sub-rect scissor reload elision is safe when the clipped box aligns
@@ -22522,7 +22458,8 @@ agx_check_elided_tile_box(struct agx_context *ctx, struct agx_batch *batch)
 
    unsigned minx, miny, maxx, maxy;
    agx_get_scissor_extents(&ctx->viewport[0], &ctx->scissor[0], &batch->key,
-                           &minx, &miny, &maxx, &maxy);
+                           (struct agx_pixel_inset){0}, &minx, &miny, &maxx,
+                           &maxy);
    const struct pipe_scissor_state *box = &batch->elided_tile_box;
    if (minx >= maxx || miny >= maxy || minx < box->minx || miny < box->miny ||
        maxx > box->maxx || maxy > box->maxy) {

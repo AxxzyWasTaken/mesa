@@ -11,6 +11,7 @@
 
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_chip.h"
+#include "hk_storage_batch.h"
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
 #include "vk_queue.h"
@@ -304,13 +305,22 @@ void hk_g17p_storage_cmd_note_skipped_undef(
 bool hk_g17p_storage_dep_needs_buf_alias_flush(const struct hk_cmd_buffer *cmd,
                                                const VkDependencyInfo *info);
 
+/* Emits into the general compute stream. The launches of a batch may overlap:
+ * end it before other work that depends on them. */
 bool hk_g17p_storage_emit_image_range(struct hk_cmd_buffer *cmd,
+                                      struct hk_storage_batch *batch,
                                       struct hk_image *image,
                                       const VkImageSubresourceRange *range,
-                                      bool reset_only, unsigned barrier);
+                                      bool reset_only);
 
 void hk_g17p_storage_flush_buf_alias_dirty(struct hk_cmd_buffer *cmd,
+                                           struct hk_storage_batch *batch,
                                            const VkDependencyInfo *info);
+
+/* Flushes behind the launches of a batch in the general compute stream. */
+void hk_g17p_storage_batch_end(struct hk_cmd_buffer *cmd,
+                               struct hk_storage_batch *batch);
+
 void hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd);
 void hk_g17p_storage_flush_dirty_gfx(struct hk_cmd_buffer *cmd);
 

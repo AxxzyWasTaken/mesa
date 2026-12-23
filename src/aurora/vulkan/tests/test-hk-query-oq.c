@@ -15,6 +15,10 @@
 #include "aurora/libagx/query.h"
 #include "vk_common_entrypoints.h"
 
+/* Keep this test's assert()s in NDEBUG builds. */
+#undef NDEBUG
+#include <assert.h>
+
 static unsigned tests, failures;
 static void *test_context;
 
@@ -41,6 +45,8 @@ static unsigned cs_allocs;
 static bool rotate_on_fill;
 static unsigned rotate_on_queue_write_call;
 static bool rotate_on_wait;
+static unsigned seal_on_queue_write_call;
+static bool seal_on_count;
 
 static struct hk_cs *add(struct hk_cmd_buffer *c, bool compute);
 
@@ -362,7 +368,11 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
       abort();
    if (rotate_on_queue_write_call && --rotate_on_queue_write_call == 0)
       cmd->current_cs.cs = add(cmd, true);
-   cmd->current_cs.cs->stats.cmds++;
+   struct hk_cs *cs =
+      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.cs, true);
+   cs->stats.cmds++;
+   if (seal_on_queue_write_call && --seal_on_queue_write_call == 0)
+      cs->g18_dispatch_sealed = true;
 }
 
 void
@@ -456,24 +466,42 @@ hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
    (void)cs;
 }
 
+static const struct hk_cs *flushed;
+
 /* Only an event write flushes here, with memory scope: the host polls it. */
 void
 hk_cdm_visibility_flush(struct hk_device *dev, struct hk_cs *cs, bool memory)
 {
    (void)dev;
-   (void)cs;
+   flushed = cs;
    if (!memory)
       abort();
    memory_flushes++;
 }
+
+/* The only dispatch here is the one that counts the reset of an event, behind
+ * what clears its status: where, and after how many commands of the stream. */
+static uint64_t counted_at;
+static unsigned cmds_ahead_of_count, flushes_ahead_of_count;
 
 void
 hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                      enum agx_barrier barrier, enum libagx_program idx,
                      void *data, size_t data_size)
 {
-   (void)cmd; (void)grid; (void)barrier; (void)idx; (void)data; (void)data_size;
-   abort();
+   (void)grid;
+   if (idx != LIBAGX_COUNT_EVENT_RESET || barrier != AGX_BARRIER_ALL ||
+       data_size != sizeof(counted_at) || !cmd->current_cs.cs)
+      abort();
+   memcpy(&counted_at, data, sizeof(counted_at));
+   struct hk_cs *cs =
+      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.cs, true);
+   cmds_ahead_of_count = cs->stats.cmds++;
+   flushes_ahead_of_count = memory_flushes;
+   if (seal_on_count) {
+      seal_on_count = false;
+      cs->g18_dispatch_sealed = true;
+   }
 }
 
 static enum agx_chip test_chip = AGX_CHIP_G17P;
@@ -496,6 +524,8 @@ new_cmd(void)
    rotate_on_fill = false;
    rotate_on_queue_write_call = 0;
    rotate_on_wait = false;
+   seal_on_queue_write_call = 0;
+   seal_on_count = false;
    return c;
 }
 
@@ -1641,10 +1671,15 @@ test_event_retirement_stamping(void)
       struct hk_cs *reset_cs = last_cs(cmd);
       T("M5 ResetEvent writes both 32-bit halves and notes query range",
         reset_cs != r1 && reset_cs->type == HK_CS_CDM &&
-           reset_cs->stats.cmds == 2 &&
+           reset_cs->stats.cmds == 3 &&
            reset_cs->sync.dep[HK_SYNC_VDM].cut == r1 &&
            reset_cs->query_access_ranges.size ==
               sizeof(struct hk_query_access_range));
+      T("M5 ResetEvent counts itself behind both",
+        counted_at == event.addr + sizeof(uint64_t) &&
+           cmds_ahead_of_count == 2);
+      T("M5 ResetEvent flushes the count for the host",
+        flushed == reset_cs && memory_flushes == flushes_ahead_of_count + 1);
    }
 }
 
@@ -2144,7 +2179,7 @@ test_event_stream_rotation_tracking(void)
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
       struct hk_cs *c2 = cmd->current_cs.cs;
       T("native AGX3 event fill rotation notes query tracking on rotated stream",
-        c2 != NULL && c2 != c1 && c2->stats.cmds == 1 &&
+        c2 != NULL && c2 != c1 && c2->stats.cmds == 2 &&
            c2->query_access_untracked &&
            cs_has_query_range(c2, 89, 40, sizeof(uint64_t)) &&
            !c1->query_access_untracked && !c1->query_access_ranges.size);
@@ -2173,7 +2208,7 @@ test_event_stream_rotation_tracking(void)
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
       struct hk_cs *c2 = cmd->current_cs.cs;
       T("two-word event reset rotation notes query tracking on both streams",
-        c2 != NULL && c2 != c1 && c1->stats.cmds == 2 && c2->stats.cmds == 1 &&
+        c2 != NULL && c2 != c1 && c1->stats.cmds == 2 && c2->stats.cmds == 2 &&
            c1->query_access_untracked &&
            cs_has_query_range(c1, 90, 48, sizeof(uint64_t)) &&
            c2->query_access_untracked &&
@@ -2202,8 +2237,66 @@ test_event_stream_rotation_tracking(void)
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
       struct hk_cs *c2 = cmd->current_cs.cs;
       T("unstamped event write rotation marks rotated stream untracked",
-        c2 != NULL && c2 != c1 && c2->stats.cmds == 1 &&
+        c2 != NULL && c2 != c1 && c2->stats.cmds == 2 &&
            c2->query_access_untracked && !c1->query_access_untracked);
+   }
+
+   /* A launch of a reset seals its stream, as the one that fills it does on
+    * G18G. The next stream waits on that one: the upper half of the status is
+    * cleared before the lower half, that before the reset is counted, and the
+    * count is flushed for the host. */
+   static const struct {
+      const char *name;
+      unsigned store;
+      bool count;
+      unsigned cmds[2];
+   } seals[] = {
+      {"two-word event reset waits on the stream its first word sealed",
+       1,
+       false,
+       {2, 2}},
+      {"reset count rotation notes query tracking on both streams",
+       2,
+       false,
+       {3, 1}},
+      {"flush of the reset count waits on the stream the count sealed",
+       0,
+       true,
+       {4, 0}},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(seals); ++i) {
+      test_chip = AGX_CHIP_G18G;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      cmd->current_cs.cs = c1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xb2c00};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 92, 64);
+
+      counted_at = 0;
+      seal_on_queue_write_call = seals[i].store;
+      seal_on_count = seals[i].count;
+      hk_CmdResetEvent2(hk_cmd_buffer_to_handle(cmd),
+                        hk_event_to_handle(&event),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      struct hk_cs *c2 = cmd->current_cs.cs;
+      T(seals[i].name, c2 != NULL && c2 != c1 && nstreams(cmd) == 2 &&
+                          c1->g18_dispatch_sealed && !c2->g18_dispatch_sealed &&
+                          c2->sync.dep[HK_SYNC_CDM].cut == c1 &&
+                          c1->stats.cmds == seals[i].cmds[0] &&
+                          c2->stats.cmds == seals[i].cmds[1] &&
+                          counted_at == event.addr + sizeof(uint64_t) &&
+                          flushed == c2 &&
+                          memory_flushes == flushes_ahead_of_count + 1 &&
+                          c1->query_access_untracked &&
+                          cs_has_query_range(c1, 92, 64, sizeof(uint64_t)) &&
+                          c2->query_access_untracked &&
+                          cs_has_query_range(c2, 92, 64, sizeof(uint64_t)));
    }
 
    /* 4. Polling WaitEvents2 rotating cmd->current_cs.cs inside

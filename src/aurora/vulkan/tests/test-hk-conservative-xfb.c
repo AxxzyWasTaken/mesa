@@ -217,7 +217,7 @@ static struct sim {
    struct hk_cmd_pool pool;
    struct hk_cmd_buffer cmd;
    struct hk_cs cs;
-   struct hk_api_shader *vs, *tes, *app_gs, *fs;
+   struct hk_api_shader *vs, *tes, *app_gs, *mesh, *fs;
    uint8_t *mem;
    struct agx_bo heap;
    struct agx_va heap_va;
@@ -717,6 +717,7 @@ sim_init(enum agx_chip chip)
    sim->vs = sim_shader(MESA_SHADER_VERTEX, HK_VS_VARIANTS);
    sim->tes = sim_shader(MESA_SHADER_TESS_EVAL, HK_VS_VARIANTS);
    sim->app_gs = sim_shader(MESA_SHADER_GEOMETRY, HK_GS_VARIANTS);
+   sim->mesh = sim_shader(MESA_SHADER_MESH, HK_MESH_VARIANTS);
    sim->fs = sim_shader(MESA_SHADER_FRAGMENT, 1);
 }
 
@@ -736,6 +737,7 @@ sim_fini(void)
    free(sim->vs);
    free(sim->tes);
    free(sim->app_gs);
+   free(sim->mesh);
    free(sim->fs);
    free(sim->mem);
    free(sim);
@@ -828,11 +830,7 @@ sim_reset(void)
 static void
 sim_set_reads_primitive_id(bool read)
 {
-   hk_any_variant(sim->fs)->b.info.varyings.fs = (struct agx_varyings_fs){
-      .nr_cf = read,
-      .nr_bindings = read,
-      .bindings[0] = {.slot = VARYING_SLOT_PRIMITIVE_ID, .count = 1},
-   };
+   hk_any_variant(sim->fs)->info.fs.reads_primitive_id = read;
 }
 
 static void
@@ -1570,6 +1568,97 @@ test_per_vertex(void)
    }
 }
 
+/* An input that is not PerVertexKHR can share the location of one that is, in
+ * other components. Whatever stage the driver adds last has to write that
+ * location. It leaves out one that is read per vertex only, unless it is the
+ * stage that captures. */
+static void
+test_shared_location(void)
+{
+   static const struct {
+      bool conservative, xfb, app_gs, mesh;
+   } cases[] = {
+      {.conservative = false},
+      {.conservative = true},
+      {.xfb = true},
+      {.conservative = true, .xfb = true},
+      {.conservative = true, .app_gs = true},
+      {.mesh = true},
+      {.conservative = true, .mesh = true},
+   };
+   struct hk_graphics_state *gfx = &sim->cmd.state.gfx;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      /* Only M5 needs a geometry shader for PerVertexKHR inputs alone. */
+      if (cases[i].mesh && !cases[i].conservative &&
+          !agx_chip_g17_m5(sim->dev.dev.chip))
+         continue;
+
+      const struct sim_stage stage = {
+         .outputs = VARYING_BIT_POS | VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1),
+         .xfb = cases[i].xfb,
+      };
+      sim_reset();
+      struct hk_shader *fs = hk_any_variant(sim->fs);
+      fs->info.fs.per_vertex_inputs = VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1);
+      fs->info.fs.per_vertex_shared = VARYING_BIT_VAR(0);
+      sim_set_stage(&sim->vs->variants[HK_VS_VARIANT_SW], &stage);
+      sim_set_conservative(cases[i].conservative);
+
+      if (cases[i].mesh) {
+         struct hk_shader *mesh_sw = hk_sw_mesh_variant(sim->mesh);
+         sim_set_stage(mesh_sw, &stage);
+         mesh_sw->info.mesh.prim = MESA_PRIM_TRIANGLES;
+         gfx->shaders[MESA_SHADER_VERTEX] = NULL;
+         gfx->shaders[MESA_SHADER_MESH] = sim->mesh;
+         hk_handle_conservative_mesh_gs(&sim->cmd);
+         CHECK(!vk_command_buffer_has_error(&sim->cmd.vk));
+      } else {
+         if (cases[i].app_gs) {
+            sim_set_stage(hk_rast_sw_gs_variant(sim->app_gs), &stage);
+            sim->app_gs->variants[HK_GS_VARIANT_RAST].info.gs.mode =
+               MESA_PRIM_TRIANGLE_STRIP;
+            gfx->shaders[MESA_SHADER_GEOMETRY] = sim->app_gs;
+         }
+         sim_select();
+      }
+
+      const struct hk_api_shader *last =
+         gfx->conservative_gs ?: gfx->shaders[MESA_SHADER_GEOMETRY];
+      CHECK(last && last != sim->app_gs);
+      const uint64_t outputs =
+         last->variants[HK_GS_VARIANT_RAST].b.info.outputs;
+      const bool captures = cases[i].xfb && !cases[i].conservative;
+      if (!(outputs & VARYING_BIT_VAR(0)))
+         fprintf(stderr, "case %u\n", i);
+      CHECK(outputs & VARYING_BIT_VAR(0));
+      CHECK(!!(outputs & VARYING_BIT_VAR(1)) == captures);
+   }
+
+   /* The stage that dilates behind a capture has to count the words of a shared
+    * location. With 30 vec4, a distance and the vertex indices they are 124, so
+    * there is none for gl_PrimitiveID. */
+   const struct sim_stage full = {
+      .outputs = VARYING_BIT_POS | VARYING_BIT_CLIP_DIST0 |
+                 BITFIELD64_RANGE(VARYING_SLOT_VAR0, 30),
+      .clips = 1,
+      .xfb = true,
+   };
+   sim_reset();
+   struct hk_shader *fs = hk_any_variant(sim->fs);
+   fs->info.fs.per_vertex_inputs = VARYING_BIT_VAR(0);
+   fs->info.fs.per_vertex_shared = VARYING_BIT_VAR(0);
+   sim_set_reads_primitive_id(true);
+   sim_set_stage(&sim->vs->variants[HK_VS_VARIANT_SW], &full);
+   sim_set_conservative(true);
+   sim_select();
+   CHECK(gfx->conservative_gs);
+   const uint64_t outputs =
+      gfx->conservative_gs->variants[HK_GS_VARIANT_RAST].b.info.outputs;
+   CHECK(outputs & VARYING_BIT_VAR(0));
+   CHECK(!(outputs & VARYING_BIT_PRIMITIVE_ID));
+}
+
 /* Whether a fragment shader that reads gl_PrimitiveID links to the word that
  * the bound hardware vertex program writes, and the draw is accepted. */
 static bool
@@ -2110,7 +2199,7 @@ main(int argc, char **argv)
    static const struct {
       const char *name;
       enum agx_chip chip;
-      bool full_interface;
+      bool full_interface, shared_location;
    } chips[] = {
       {"g13g", AGX_CHIP_G13G},
       {"g16g", AGX_CHIP_G16G},
@@ -2120,6 +2209,9 @@ main(int argc, char **argv)
       {"full_g17p", AGX_CHIP_G17P, true},
       {"full_g17g", AGX_CHIP_G17G, true},
       {"full_g18g", AGX_CHIP_G18G, true},
+      {"shared_g13g", AGX_CHIP_G13G, .shared_location = true},
+      {"shared_g17p", AGX_CHIP_G17P, .shared_location = true},
+      {"shared_g17g", AGX_CHIP_G17G, .shared_location = true},
    };
 
    glsl_type_singleton_init_or_ref();
@@ -2129,6 +2221,12 @@ main(int argc, char **argv)
          continue;
 
       sim_init(chips[i].chip);
+      if (chips[i].shared_location) {
+         test_shared_location();
+         sim_fini();
+         tested++;
+         continue;
+      }
       if (chips[i].full_interface) {
          test_full_interface_unlinked();
          test_full_interface();

@@ -832,6 +832,12 @@ hk_pack_chain(const struct hk_pack_left *left, uint16_t prior)
    uint16_t kinds = prior;
    u_foreach_bit(k, hk_sync_chain_kinds(prior) & left->any)
       kinds |= left->prior[k];
+   /* Of the renders transfer work waits for, a dependency narrowed to memory
+    * writers takes over those, as the resolver does (chain_writers()). */
+   if ((prior & HK_SYNC_XFER_MEM) &&
+       (left->prior[util_logbase2(HK_SYNC_XFER)] &
+        (HK_SYNC_GFX | HK_SYNC_COMPUTE)))
+      kinds |= HK_SYNC_GFX_MEM;
    return kinds;
 }
 
