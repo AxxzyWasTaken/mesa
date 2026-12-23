@@ -4811,8 +4811,12 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       }
    }
    assert(!a->query_reset_pending && !b->query_reset_pending);
-   assert(!a->robust_index_pending.count && !b->robust_index_pending.count);
-   assert(!a->g17p_mesh_skip_pending.count && !b->g17p_mesh_skip_pending.count);
+   /* a may still hold pending pre-graphics repairs/skips when
+    * hk_tess_batch_flush() merges tess/GS stages into cmd->current_cs.pre_gfx;
+    * they remain on a and launch before the stream ends. b is discarded after
+    * the merge, so pending jobs on b would be lost. */
+   assert(!b->robust_index_pending.count);
+   assert(!b->g17p_mesh_skip_pending.count);
 
    /* Frame anatomy: the merged command runs b's programs too. Without them
     * its whole duration is charged to a's programs alone. */

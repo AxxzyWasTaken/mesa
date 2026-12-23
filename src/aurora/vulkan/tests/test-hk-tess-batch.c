@@ -1278,6 +1278,53 @@ main(void)
 
    for (unsigned i = 0; i < nchunks; ++i)
       free(chunks[i]);
+   /* Merging tessellation stages into an open pre_gfx stream that already
+    * carries pending G17P indirect mesh tail-skip jobs or robust-index jobs
+    * (from a later draw in the same render pass) must succeed and preserve
+    * those pending jobs on the destination stream (mesa#4032). */
+   {
+      struct hk_cmd_buffer *mp_cmd = new_cmd();
+      struct hk_cs *mp_pre = open_pre_gfx(mp_cmd);
+      record_draw(mp_cmd, 0, 0);
+      mp_pre->g17p_mesh_skip_pending.count = 2;
+      /* Direct hk_cs_merge_cdm() call under #undef NDEBUG as well as via
+       * hk_tess_batch_flush(). */
+      struct hk_cs *side = hk_cs_create(mp_cmd, true);
+      put(side, LAUNCH);
+      side->stats.cmds = 1;
+      T("direct hk_cs_merge_cdm keeps a->g17p_mesh_skip_pending",
+        hk_cs_merge_cdm(mp_pre, side) &&
+           mp_pre->g17p_mesh_skip_pending.count == 2);
+      hk_cs_destroy(side);
+      hk_tess_batch_flush(mp_cmd);
+      n = decode(mp_pre, r, MAX_RECORDS, &link_ok);
+      T("pre_gfx with g17p_mesh_skip_pending merges stages and keeps count",
+        link_ok && mp_pre->g17p_mesh_skip_pending.count == 2 &&
+           mp_pre->stats.cmds == 6 && mp_cmd->tess_batch.draws == 0);
+      mp_pre->g17p_mesh_skip_pending.count = 0;
+      hk_tess_batch_reset(mp_cmd);
+   }
+   {
+      struct hk_cmd_buffer *rp_cmd = new_cmd();
+      struct hk_cs *rp_pre = open_pre_gfx(rp_cmd);
+      record_draw(rp_cmd, 0, 0);
+      rp_pre->robust_index_pending.count = 3;
+      struct hk_cs *side = hk_cs_create(rp_cmd, true);
+      put(side, LAUNCH);
+      side->stats.cmds = 1;
+      T("direct hk_cs_merge_cdm keeps a->robust_index_pending",
+        hk_cs_merge_cdm(rp_pre, side) &&
+           rp_pre->robust_index_pending.count == 3);
+      hk_cs_destroy(side);
+      hk_tess_batch_flush(rp_cmd);
+      n = decode(rp_pre, r, MAX_RECORDS, &link_ok);
+      T("pre_gfx with robust_index_pending merges stages and keeps count",
+        link_ok && rp_pre->robust_index_pending.count == 3 &&
+           rp_pre->stats.cmds == 6 && rp_cmd->tess_batch.draws == 0);
+      rp_pre->robust_index_pending.count = 0;
+      hk_tess_batch_reset(rp_cmd);
+   }
+
    printf("%u/%u passed\n", tests - failures, tests);
    return failures ? 1 : 0;
 }

@@ -79,6 +79,7 @@ static VkPhysicalDeviceMemoryProperties mem_props;
 /* The kernels a draw launches. */
 static unsigned stipple_setups;
 static unsigned task_setups;
+static unsigned mesh_skip_patches;
 static bool task_setup_used_heap;
 static enum libagx_program last_program;
 
@@ -104,6 +105,8 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       task_setups++;
       task_setup_used_heap |= cmd->uses_heap;
    }
+   if (idx == LIBAGX_G17P_PATCH_MESH_SKIP)
+      mesh_skip_patches++;
    last_program = idx;
    __real_hk_dispatch_precomp(cmd, grid, barrier, idx, data, data_size);
 }
@@ -530,6 +533,7 @@ main(int argc, char **argv)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
       .pNext = &vk13,
       .features = {.geometryShader = VK_TRUE,
+                   .tessellationShader = VK_TRUE,
                    .vertexPipelineStoresAndAtomics = VK_TRUE},
    };
    const float priority = 1.0f;
@@ -745,6 +749,173 @@ main(int argc, char **argv)
          vk.FreeCommandBuffers(dev, cpool, 1, &cmd);
       }
       vk.DestroyPipeline(dev, pipeline, NULL);
+   }
+
+   /* Regression test for mesa#4032: a direct geometry-shader draw followed by
+    * an indirect mesh draw in the same render pass flushes gs_batch into
+    * pre_gfx while pre_gfx holds pending G17P mesh-skip jobs. Recording must
+    * succeed without asserting and still flush the queued mesh-skip patch. */
+   {
+      const struct test_case gs_plain = {
+         "geometry shader, texture", draw_geom, sizeof(draw_geom),
+         .geometry = true,
+      };
+      VkPipeline gs_pipe = create_pipeline(&gs_plain, layout, false);
+      VkPipeline mesh_pipe = create_pipeline(&cases[0], layout, false);
+      const VkCommandBufferAllocateInfo cbai = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = cpool,
+         .commandBufferCount = 1,
+      };
+      VkCommandBuffer cmd;
+      VK(vk.AllocateCommandBuffers(dev, &cbai, &cmd));
+      const VkCommandBufferBeginInfo begin = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+      };
+      VK(vk.BeginCommandBuffer(cmd, &begin));
+      const uint32_t grid[3] = {1, 1, 1};
+      vk.CmdUpdateBuffer(cmd, buffer, 0, sizeof(grid), grid);
+      barrier(cmd);
+      const VkRenderingAttachmentInfo color = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = images[COLOR].view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rendering = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color,
+      };
+      mesh_skip_patches = 0;
+      vk.CmdBeginRendering(cmd, &rendering);
+      vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
+                               1, &set, 0, NULL);
+      vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gs_pipe);
+      vk.CmdDraw(cmd, 3, 1, 0, 0);
+      vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_pipe);
+      vk.CmdDrawMeshTasksIndirectEXT(cmd, buffer, 0, 1, sizeof(grid));
+      vk.CmdEndRendering(cmd);
+      const VkResult end = vk.EndCommandBuffer(cmd);
+      const bool ok = end == VK_SUCCESS && mesh_skip_patches > 0;
+      printf("%s gs + indirect mesh in one pass (end=%d mesh_skip_patches=%u)\n",
+             ok ? "ok  " : "FAIL", end, mesh_skip_patches);
+      failed += !ok;
+      vk.FreeCommandBuffers(dev, cpool, 1, &cmd);
+
+      /* Also test direct tessellation draw -> indirect mesh draw in one pass. */
+      const struct {
+         VkShaderStageFlagBits stage;
+         const uint32_t *code;
+         size_t size;
+      } tcode[] = {
+         {VK_SHADER_STAGE_VERTEX_BIT, draw_vert, sizeof(draw_vert)},
+         {VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, draw_tesc, sizeof(draw_tesc)},
+         {VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, draw_tese, sizeof(draw_tese)},
+         {VK_SHADER_STAGE_FRAGMENT_BIT, draw_frag, sizeof(draw_frag)},
+      };
+      VkShaderModule tmods[4];
+      VkPipelineShaderStageCreateInfo tstages[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         const VkShaderModuleCreateInfo smci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = tcode[i].size,
+            .pCode = tcode[i].code,
+         };
+         VK(vk.CreateShaderModule(dev, &smci, NULL, &tmods[i]));
+         tstages[i] = (VkPipelineShaderStageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = tcode[i].stage,
+            .module = tmods[i],
+            .pName = "main",
+         };
+      }
+      const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+      const VkPipelineRenderingCreateInfo prend = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+         .colorAttachmentCount = 1,
+         .pColorAttachmentFormats = &fmt,
+      };
+      const VkPipelineVertexInputStateCreateInfo tvi = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      };
+      const VkPipelineInputAssemblyStateCreateInfo tia = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
+      };
+      const VkPipelineTessellationStateCreateInfo ttess = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+         .patchControlPoints = 3,
+      };
+      const VkViewport tvp = {.width = SIZE, .height = SIZE, .maxDepth = 1};
+      const VkRect2D tsc = {.extent = {SIZE, SIZE}};
+      const VkPipelineViewportStateCreateInfo tvps = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1,
+         .pViewports = &tvp,
+         .scissorCount = 1,
+         .pScissors = &tsc,
+      };
+      const VkPipelineRasterizationStateCreateInfo trs = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .lineWidth = 1.0f,
+      };
+      const VkPipelineMultisampleStateCreateInfo tms = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      };
+      const VkPipelineColorBlendAttachmentState tcba = {.colorWriteMask = 0xf};
+      const VkPipelineColorBlendStateCreateInfo tcb = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1,
+         .pAttachments = &tcba,
+      };
+      const VkGraphicsPipelineCreateInfo tgpci = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &prend,
+         .stageCount = 4,
+         .pStages = tstages,
+         .pVertexInputState = &tvi,
+         .pInputAssemblyState = &tia,
+         .pTessellationState = &ttess,
+         .pViewportState = &tvps,
+         .pRasterizationState = &trs,
+         .pMultisampleState = &tms,
+         .pColorBlendState = &tcb,
+         .layout = layout,
+      };
+      VkPipeline tess_pipe;
+      VK(vk.CreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &tgpci, NULL,
+                                    &tess_pipe));
+      for (unsigned i = 0; i < 4; ++i)
+         vk.DestroyShaderModule(dev, tmods[i], NULL);
+
+      VK(vk.AllocateCommandBuffers(dev, &cbai, &cmd));
+      VK(vk.BeginCommandBuffer(cmd, &begin));
+      vk.CmdUpdateBuffer(cmd, buffer, 0, sizeof(grid), grid);
+      barrier(cmd);
+      mesh_skip_patches = 0;
+      vk.CmdBeginRendering(cmd, &rendering);
+      vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
+                               1, &set, 0, NULL);
+      vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tess_pipe);
+      vk.CmdDraw(cmd, 3, 1, 0, 0);
+      vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_pipe);
+      vk.CmdDrawMeshTasksIndirectEXT(cmd, buffer, 0, 1, sizeof(grid));
+      vk.CmdEndRendering(cmd);
+      const VkResult tend = vk.EndCommandBuffer(cmd);
+      const bool tok = tend == VK_SUCCESS && mesh_skip_patches > 0;
+      printf("%s tess + indirect mesh in one pass (end=%d mesh_skip_patches=%u)\n",
+             tok ? "ok  " : "FAIL", tend, mesh_skip_patches);
+      failed += !tok;
+      vk.FreeCommandBuffers(dev, cpool, 1, &cmd);
+      vk.DestroyPipeline(dev, tess_pipe, NULL);
+      vk.DestroyPipeline(dev, mesh_pipe, NULL);
+      vk.DestroyPipeline(dev, gs_pipe, NULL);
    }
 
    free(want);
