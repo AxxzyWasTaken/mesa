@@ -18,7 +18,8 @@ agx3c_key(bool emit_agx3d = false)
 {
    struct agx_shader_key key = {};
    key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = emit_agx3d;
+   if (emit_agx3d)
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 16;
    return key;
 }
@@ -766,22 +767,16 @@ TEST(AGX3SubgroupShuffleXor, FoldsConstantXorShuffle32And16OnAGX3B)
 
    /* Verify full end-to-end compile and binary packing across AGX3B, AGX3C,
     * and G18G targets. */
-   const struct {
-      enum agx_isa_encoding enc;
-      enum agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   const enum agx_chip targets[] = {
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17C,
+      AGX_CHIP_G18G,
    };
    for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
       nir_shader *s = nir_shader_clone(NULL, b.shader);
       struct agx_shader_key key = {};
-      key.dev.encoding = targets[t].enc;
-      key.dev.chip = targets[t].chip;
-      key.dev.emit_agx3d = targets[t].emit_agx3d;
+      agx_device_key_set_target(&key.dev, targets[t]);
       key.reserved_preamble = 24;
       struct agx_shader_part out = {};
       EXPECT_TRUE(agx_compile_shader_nir(s, &key, &out));
@@ -929,16 +924,12 @@ TEST(AGX3SubgroupShuffleXor, ShiftMaskRangesStayInTheirImpl)
  * after nir_opt_uniform_subgroup() so nir_opt_uub() does not fold it early. */
 TEST(AGX3SubgroupShuffle, LateConstantDataCompiles)
 {
-   const struct {
-      enum agx_isa_encoding enc;
-      enum agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   const enum agx_chip targets[] = {
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
    };
    for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
       SCOPED_TRACE(t);
@@ -960,11 +951,9 @@ TEST(AGX3SubgroupShuffle, LateConstantDataCompiles)
          &b, sum, nir_iadd(&b, addr, nir_u2u64(&b, nir_ishl_imm(&b, x, 2))),
          .align_mul = 4);
 
-      agx_preprocess_nir_native(b.shader, targets[t].chip);
+      agx_preprocess_nir_native(b.shader, targets[t]);
       struct agx_shader_key key = {};
-      key.dev.encoding = targets[t].enc;
-      key.dev.chip = targets[t].chip;
-      key.dev.emit_agx3d = targets[t].emit_agx3d;
+      agx_device_key_set_target(&key.dev, targets[t]);
       key.reserved_preamble = 24;
       struct agx_shader_part out = {};
       EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
@@ -1089,7 +1078,6 @@ TEST(AGX3SubgroupShuffle, G18GUniformAtomicsComputeElectsAndFragmentStaysDirect)
 
       agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
       struct agx_shader_key key = agx3c_key(true);
-      key.dev.chip = AGX_CHIP_G18G;
       key.reserved_preamble = 32;
       struct agx_shader_part out = {};
       EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
@@ -1814,7 +1802,6 @@ TEST(Agx3cSubgroupReduce, G18GFloatMinMaxUsesNativeReduce)
 
          agx_preprocess_nir_g18g(b.shader);
          struct agx_shader_key key = agx3c_key(true);
-         key.dev.chip = AGX_CHIP_G18G;
          key.no_preamble = true;
          struct agx_shader_part part = {};
          ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
@@ -1878,7 +1865,6 @@ TEST(Agx3cSubgroupReduce, G18GNativeRelativeShuffles)
 
             agx_preprocess_nir_g18g(b.shader);
             struct agx_shader_key key = agx3c_key(true);
-            key.dev.chip = AGX_CHIP_G18G;
             key.no_preamble = true;
             struct agx_shader_part part = {};
             ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
@@ -1949,7 +1935,6 @@ TEST(Agx3cSubgroupReduce, G18GNativeQuadOps)
 
             agx_preprocess_nir_g18g(b.shader);
             struct agx_shader_key key = agx3c_key(true);
-            key.dev.chip = AGX_CHIP_G18G;
             key.no_preamble = true;
             struct agx_shader_part part = {};
             ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
@@ -1973,7 +1958,6 @@ TEST(Agx3cSubgroupReduce, G18GSharedTreeReduceEliminatesSharedMemory)
       nir_builder e2e = build_tree_reduction(wg, false, false, false, false, false);
       agx_preprocess_nir_g18g(e2e.shader);
       struct agx_shader_key key = agx3c_key(true);
-      key.dev.chip = AGX_CHIP_G18G;
       key.no_preamble = true;
       struct agx_shader_part part = {};
       ASSERT_TRUE(agx_compile_shader_nir(e2e.shader, &key, &part));

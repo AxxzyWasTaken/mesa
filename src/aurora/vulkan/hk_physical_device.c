@@ -1342,10 +1342,8 @@ hk_get_device_properties(const struct agx_device *dev,
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);
 
-   const struct agx_device_key compiler_key = {
-      .chip = dev->chip,
-      .encoding = agx_chip_isa_encoding(dev->chip),
-   };
+   struct agx_device_key compiler_key = {0};
+   agx_device_key_set_target(&compiler_key, dev->chip);
 
    /* The hardware limit is 128. However, we need to set a lower limit to
     * account for duplicated system values: clip/cull and viewport targets.

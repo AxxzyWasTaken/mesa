@@ -104,9 +104,7 @@ expect_mixed_fdot_compiles(enum agx_chip chip, enum agx_isa_encoding encoding,
    EXPECT_EQ(count_alu(b.shader, nir_op_f16dot2_fadd), 0u);
 
    struct agx_shader_key key = {};
-   key.dev.encoding = encoding;
-   key.dev.chip = chip;
-   key.dev.emit_agx3d = emit_agx3d;
+   agx_device_key_set_target(&key.dev, chip);
    key.reserved_preamble = 32;
    struct agx_shader_part part = {};
    ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));

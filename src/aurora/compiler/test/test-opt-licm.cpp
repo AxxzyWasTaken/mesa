@@ -1050,9 +1050,7 @@ TEST(OptLicm, G18GDomCseChecksEnclosing128HalfBank)
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    b->shader->key = &key;
    b->shader->has_spill_pcopy_reserved = true;
 
@@ -1613,9 +1611,7 @@ TEST(OptLicm, IncrementalDomCseMatchesFreshLivenessAndBankTightening)
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
    agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    b->shader->key = &key;
    b->shader->has_spill_pcopy_reserved = true;
 

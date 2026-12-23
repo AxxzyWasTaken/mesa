@@ -25,8 +25,7 @@ enum kind {
 };
 
 static unsigned
-compile(enum kind k, agx_isa_encoding encoding, agx_chip chip, bool emit_agx3d,
-        bool *ok)
+compile(enum kind k, agx_chip chip, bool *ok)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "widen");
@@ -60,9 +59,7 @@ compile(enum kind k, agx_isa_encoding encoding, agx_chip chip, bool emit_agx3d,
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
    agx_shader_key key = {};
-   key.dev.encoding = encoding;
-   key.dev.chip = chip;
-   key.dev.emit_agx3d = emit_agx3d;
+   agx_device_key_set_target(&key.dev, chip);
    key.no_preamble = true;
    key.reserved_preamble = 16;
    agx_preprocess_nir(b.shader);
@@ -78,11 +75,9 @@ compile(enum kind k, agx_isa_encoding encoding, agx_chip chip, bool emit_agx3d,
 TEST(M5HalfWidenOnce, OneConversionPerHalf)
 {
    bool ok;
-   const unsigned halves =
-      compile(FMA_OF_HALF, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, &ok);
+   const unsigned halves = compile(FMA_OF_HALF, AGX_CHIP_G17C, &ok);
    ASSERT_TRUE(ok);
-   const unsigned floats =
-      compile(FMA_OF_FLOAT, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, &ok);
+   const unsigned floats = compile(FMA_OF_FLOAT, AGX_CHIP_G17C, &ok);
    ASSERT_TRUE(ok);
    EXPECT_LE(halves, floats + 4);
 }
@@ -90,21 +85,12 @@ TEST(M5HalfWidenOnce, OneConversionPerHalf)
 /* The other legalizations still compile, on every target. */
 TEST(M5HalfWidenOnce, OtherFormsAndTargetsCompile)
 {
-   const struct {
-      agx_isa_encoding encoding;
-      agx_chip chip;
-      bool agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false},
-   };
-   for (auto t : targets) {
+   for (enum agx_chip chip :
+        {AGX_CHIP_G17C, AGX_CHIP_G18G, AGX_CHIP_G17P, AGX_CHIP_G13G}) {
       for (enum kind k : {FMA_OF_HALF, SAT_ADD, NEG_ABS}) {
          bool ok;
-         compile(k, t.encoding, t.chip, t.agx3d, &ok);
-         EXPECT_TRUE(ok) << "chip " << t.chip << " kind " << k;
+         compile(k, chip, &ok);
+         EXPECT_TRUE(ok) << "chip " << chip << " kind " << k;
       }
    }
 }

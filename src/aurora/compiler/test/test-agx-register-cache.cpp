@@ -322,7 +322,8 @@ TEST(DivergentLastUse, FollowsTheInstructionSet)
 
    for (const auto &c : cases) {
       Shader s(c.encoding);
-      s.key.dev.emit_agx3d = c.emit_agx3d;
+      if (c.emit_agx3d)
+         agx_device_key_set_target(&s.key.dev, AGX_CHIP_G18G);
       agx_builder *b = s.b;
       agx_block *entry = agx_start_block(b->shader);
       agx_block *then_ = agx_test_block(b->shader);

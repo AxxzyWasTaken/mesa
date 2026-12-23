@@ -703,12 +703,10 @@ test_g18g_native_quad_reduce_compile(void)
    };
 
    struct agx_shader_key key = {
-      .dev.chip = AGX_CHIP_G18G,
-      .dev.encoding = AGX_ISA_ENCODING_AGX3C,
-      .dev.emit_agx3d = true,
       .reserved_preamble = 8,
       .no_preamble = true,
    };
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       nir_builder b = nir_builder_init_simple_shader(
@@ -1348,9 +1346,7 @@ test_g18g_inline_blend_protocol(bool blended)
    nir_shader *src = build_test_fs_main(false);
 
    struct agx_shader_key g18_key = {0};
-   g18_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   g18_key.dev.chip = AGX_CHIP_G18G;
-   g18_key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&g18_key.dev, AGX_CHIP_G18G);
    g18_key.no_preamble = true;
    g18_key.fs.nr_samples = 1;
    g18_key.reserved_preamble = 8;

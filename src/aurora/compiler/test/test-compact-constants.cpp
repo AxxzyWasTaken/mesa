@@ -648,11 +648,10 @@ TEST_F(CompactConstants, Agx3WideOnlyEndToEndPack)
    const struct {
       enum agx_chip chip;
       enum agx_isa_encoding enc;
-      bool emit_agx3d;
    } targets[] = {
-      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false},
-      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, false},
-      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C},
    };
 
    for (const auto &t : targets) {
@@ -683,9 +682,7 @@ TEST_F(CompactConstants, Agx3WideOnlyEndToEndPack)
       nir_store_global(&b, res, ptr);
 
       struct agx_shader_key key = {};
-      key.dev.chip = t.chip;
-      key.dev.encoding = t.enc;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, t.chip);
 
       struct agx_shader_part part = {};
       bool ok = agx_compile_shader_nir(b.shader, &key, &part);

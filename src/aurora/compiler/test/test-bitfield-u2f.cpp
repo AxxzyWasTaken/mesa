@@ -275,19 +275,9 @@ TEST(BitfieldU2F, RangesStayInTheirImplementation)
  * nibbles, float((q >> 4 * i) & 15) - 8, compiles on each encoding. */
 TEST(BitfieldU2F, CompilesOnEachTarget)
 {
-   const struct {
-      agx_isa_encoding encoding;
-      agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false},
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16S, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-   };
-   for (const auto &t : targets) {
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G16S, AGX_CHIP_G17P,
+         AGX_CHIP_G17C, AGX_CHIP_G18G}) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      &agx_nir_options, "q4");
       nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
@@ -304,15 +294,13 @@ TEST(BitfieldU2F, CompilesOnEachTarget)
       b.shader->info.workgroup_size[1] = 1;
       b.shader->info.workgroup_size[2] = 1;
       agx_shader_key key = {};
-      key.dev.encoding = t.encoding;
-      key.dev.chip = t.chip;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, chip);
       key.no_preamble = true;
       key.reserved_preamble = 16;
       agx_preprocess_nir(b.shader);
       agx_shader_part part = {};
       EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-         << "chip " << t.chip;
+         << "chip " << chip;
       free(part.binary);
       ralloc_free(b.shader);
    }
@@ -411,18 +399,9 @@ TEST(BitfieldU2F, KeepU8BytesForNativeByteConvert)
    /* End-to-end compile of a packed Q8 4-byte unpack shader with a constant-add
     * consumer on every target. On AGX3C (G17C), bytes 0..3 stay out of the
     * mantissa-bias path and emit native normflt byte-pair conversions. */
-   const struct {
-      agx_isa_encoding encoding;
-      agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-   };
    unsigned g17c_instrs = 0, g17p_instrs = 0;
-   for (const auto &t : targets) {
+   for (enum agx_chip chip :
+        {AGX_CHIP_G14G, AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      &agx_nir_options, "q8");
       nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
@@ -439,18 +418,16 @@ TEST(BitfieldU2F, KeepU8BytesForNativeByteConvert)
       b.shader->info.workgroup_size[1] = 1;
       b.shader->info.workgroup_size[2] = 1;
       agx_shader_key key = {};
-      key.dev.encoding = t.encoding;
-      key.dev.chip = t.chip;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, chip);
       key.no_preamble = true;
       key.reserved_preamble = 16;
       agx_preprocess_nir(b.shader);
       agx_shader_part part = {};
       EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-         << "chip " << t.chip;
-      if (t.chip == AGX_CHIP_G17P)
+         << "chip " << chip;
+      if (chip == AGX_CHIP_G17P)
          g17p_instrs = part.info.stats.instrs;
-      if (t.chip == AGX_CHIP_G17C) {
+      if (chip == AGX_CHIP_G17C) {
          g17c_instrs = part.info.stats.instrs;
          EXPECT_EQ(part.info.stats.ic, 0u);
          const uint8_t *code = static_cast<const uint8_t *>(part.binary);

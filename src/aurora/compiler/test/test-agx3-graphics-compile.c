@@ -11515,12 +11515,10 @@ test_g18g_multisample_a2c_sample_mask(void)
    for (unsigned i = 0; i < ARRAY_SIZE(mask_cases); ++i) {
       nir_shader *nir = build_fs_constant_target_alpha_discard(mask_cases[i].target);
       struct agx_shader_key key = {
-         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
-         .dev.emit_agx3d = true,
-         .dev.chip = AGX_CHIP_G18G,
          .no_preamble = true,
          .fs.nr_samples = mask_cases[i].samples,
       };
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       struct agx_shader_part part = {0};
       const bool compiled = agx_compile_shader_nir(nir, &key, &part);
       ok &= compiled == mask_cases[i].expect_ok;
@@ -11725,9 +11723,7 @@ test_g18g_raw_vbo_packed_loads(void)
       agx_preprocess_nir(b.shader);
 
       struct agx_shader_key key = {0};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.reserved_preamble = 8;
       key.agx3_native_cprog = true;
       key.g17p_native_uniforms = true;

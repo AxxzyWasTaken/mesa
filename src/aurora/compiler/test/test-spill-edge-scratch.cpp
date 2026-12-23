@@ -28,16 +28,15 @@ namespace {
 struct edge_isa {
    enum agx_isa_encoding encoding;
    enum agx_chip chip;
-   bool emit_agx3d;
 };
 
 const edge_isa agx3_isas[] = {
-   {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, false},
-   {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false},
-   {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-   {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
-   {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-   {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S},
+   {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+   {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P},
+   {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C},
+   {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G},
 };
 
 class SpillEdgeScratch : public testing::TestWithParam<edge_isa> {
@@ -52,9 +51,7 @@ class SpillEdgeScratch : public testing::TestWithParam<edge_isa> {
       ralloc_free(mem);
       mem = ralloc_context(NULL);
       b = agx_test_builder(mem);
-      key.dev.encoding = GetParam().encoding;
-      key.dev.chip = GetParam().chip;
-      key.dev.emit_agx3d = GetParam().emit_agx3d;
+      agx_device_key_set_target(&key.dev, GetParam().chip);
       key.has_scratch = true;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
@@ -568,9 +565,7 @@ TEST_P(SpillEdgeScratch, CompileNirRetriesWithReservedPrefixOn16BitEdge)
    agx_preprocess_nir(nb.shader);
 
    agx_shader_key compile_key = {};
-   compile_key.dev.encoding = GetParam().encoding;
-   compile_key.dev.chip = GetParam().chip;
-   compile_key.dev.emit_agx3d = GetParam().emit_agx3d;
+   agx_device_key_set_target(&compile_key.dev, GetParam().chip);
    compile_key.has_scratch = true;
    compile_key.no_preamble = true;
    compile_key.reserved_preamble = 8;
@@ -592,7 +587,7 @@ INSTANTIATE_TEST_SUITE_P(AGX3, SpillEdgeScratch, testing::ValuesIn(agx3_isas));
 /* Ten 32-bit values fit 24 halves, unless eight of them are kept free */
 TEST(SpillReserve, OnlyAGX2KeepsPrefix)
 {
-   const edge_isa agx2 = {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false};
+   const edge_isa agx2 = {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G};
    std::vector<edge_isa> isas(agx3_isas, agx3_isas + ARRAY_SIZE(agx3_isas));
    isas.push_back(agx2);
 
@@ -601,9 +596,7 @@ TEST(SpillReserve, OnlyAGX2KeepsPrefix)
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = isa.encoding;
-      key.dev.chip = isa.chip;
-      key.dev.emit_agx3d = isa.emit_agx3d;
+      agx_device_key_set_target(&key.dev, isa.chip);
       key.has_scratch = true;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;

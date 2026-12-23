@@ -3011,8 +3011,7 @@ TEST_F(SpillRepeatPair, SplitIndexedQuadWithUnusedChannel)
 
 TEST_F(SpillRepeatPair, G18GRepeatsSharedFfmasAndSplitsPaddedLoads)
 {
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    b->shader->stage = MESA_SHADER_FRAGMENT;
    b->shader->any_cf = true;
 
