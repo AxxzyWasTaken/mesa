@@ -27036,26 +27036,6 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
 
-   if (cs)
-      cs->m5_shader_writes_memory |=
-         gfx->shaders_write_memory || gfx->xfb_enabled;
-
-   /* Submit-time render packing continues across an ordered dependency only
-    * into and out of streams whose draws hk_m5_ordered_draw_hazard() would
-    * pass; shader memory writes and transform feedback are tracked above. */
-   assert((((gfx->shaders[MESA_SHADER_TESS_CTRL] != NULL) << MESA_SHADER_TESS_CTRL) |
-           ((gfx->shaders[MESA_SHADER_TESS_EVAL] != NULL) << MESA_SHADER_TESS_EVAL) |
-           ((gfx->shaders[MESA_SHADER_GEOMETRY] != NULL) << MESA_SHADER_GEOMETRY) |
-           ((gfx->shaders[MESA_SHADER_TASK] != NULL) << MESA_SHADER_TASK) |
-           ((gfx->shaders[MESA_SHADER_MESH] != NULL) << MESA_SHADER_MESH)) ==
-          gfx->non_vs_fs_stage_mask);
-   if (cs && !cmd->in_meta &&
-       (cmd->state.conditional.active ||
-        gfx->non_vs_fs_stage_mask != 0 ||
-        mesa_prim_has_adjacency(vk_topology_to_mesa(
-           cmd->vk.dynamic_graphics_state.ia.primitive_topology))))
-      cs->render_pack_unsafe = true;
-
    if (!cs)
       return NULL;
 
@@ -27306,6 +27286,26 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
     * can dereference the heap. Direct adjacency without restart uses no heap. */
    if (needs_heap && !hk_cmd_ensure_geometry_heap(cmd))
       return NULL;
+
+   /* Note what the draw does only now: it lands in this stream, not in one that
+    * a split above ended. Barriers order later work after the streams that
+    * wrote memory. */
+   cs->m5_shader_writes_memory |= gfx->shaders_write_memory || gfx->xfb_enabled;
+
+   /* Submit-time render packing continues across an ordered dependency only
+    * into and out of streams whose draws hk_m5_ordered_draw_hazard() would
+    * pass; shader memory writes and transform feedback are tracked above. */
+   assert((((gfx->shaders[MESA_SHADER_TESS_CTRL] != NULL) << MESA_SHADER_TESS_CTRL) |
+           ((gfx->shaders[MESA_SHADER_TESS_EVAL] != NULL) << MESA_SHADER_TESS_EVAL) |
+           ((gfx->shaders[MESA_SHADER_GEOMETRY] != NULL) << MESA_SHADER_GEOMETRY) |
+           ((gfx->shaders[MESA_SHADER_TASK] != NULL) << MESA_SHADER_TASK) |
+           ((gfx->shaders[MESA_SHADER_MESH] != NULL) << MESA_SHADER_MESH)) ==
+          gfx->non_vs_fs_stage_mask);
+   if (!cmd->in_meta &&
+       (cmd->state.conditional.active || gfx->non_vs_fs_stage_mask != 0 ||
+        mesa_prim_has_adjacency(vk_topology_to_mesa(
+           cmd->vk.dynamic_graphics_state.ia.primitive_topology))))
+      cs->render_pack_unsafe = true;
 
    hk_flush_dynamic_state(cmd, cs, draw_id, *draw,
                           ordinary_draw_path || g17p_transformed_path,
