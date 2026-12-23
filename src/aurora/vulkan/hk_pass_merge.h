@@ -184,10 +184,8 @@ hk_agx3_resumed_render_flags(VkRenderingFlagBits prev_flags,
 }
 
 /* Whether a render pass instance must stay off G17P direct colour resolve. A
- * pass that is suspending or resuming cannot direct-resolve, and a pass
- * reopened in-CB after beginning suspended (resumed_in_cb) lacked begin-time
- * direct-resolve setup (tile_resolve -> process_empty_tiles, fragment attachment tracking, and sync footprint), so
- * end-of-pass BG/EOT rebuilds must keep it on the post-pass resolve path. */
+ * pass that is suspending or resuming cannot direct-resolve. One that was
+ * reopened after it began suspended (resumed_in_cb) isn't set up for it. */
 static inline bool
 hk_render_forbids_direct_resolve(VkRenderingFlags flags, bool resumed_in_cb)
 {
