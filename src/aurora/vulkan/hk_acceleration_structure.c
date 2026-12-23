@@ -4177,8 +4177,8 @@ hk_gen1_rq_finish(struct hk_device *dev)
    dev->gen1_rq_state = NULL;
    agx_bo_unreference(&dev->dev, dev->gen1_rq_compact_state);
    dev->gen1_rq_compact_state = NULL;
-   free(dev->gen1_rq_maps);free(dev->gen1_rq_user_image);
-   dev->gen1_rq_maps=NULL;dev->gen1_rq_user_image=NULL;
+   free(dev->gen1_rq_maps);
+   dev->gen1_rq_maps=NULL;
    dev->gen1_rq_code=NULL;dev->gen1_rq_ift=NULL;
    dev->gen1_rq_code_alias=NULL;dev->gen1_rq_bound_maps=0;
    dev->gen1_native_rq=false;
@@ -4228,12 +4228,8 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    const uint8_t *table;
    size_t body_length, entry_length, table_length;
    dev->gen1_rq_maps = calloc(AGX3_RT_GEN1_RUNTIME_MAP_ROWS, 3 * sizeof(uint64_t));
-   dev->gen1_rq_user_image = malloc(0x60000);
    uint64_t (*rows)[3] = (uint64_t (*)[3])dev->gen1_rq_maps;
-   if (!body || !dev->gen1_rq_maps || !dev->gen1_rq_user_image ||
-       !agx3_rt_gen1_runtime_code_map(rows) ||
-       !agx3_rt_gen1_runtime_user_image(hk_gen1_ray_query_scs_layout(),
-                                        dev->gen1_rq_user_image, 0x60000))
+   if (!body || !dev->gen1_rq_maps || !agx3_rt_gen1_runtime_code_map(rows))
       goto fail;
    agx3_rt_gen1_runtime_uniforms(dev->gen1_rq_uniforms);
    dev->gen1_rq_code_alias = agx_va_alloc(&dev->dev, 0x1a224000, 0x4000,
@@ -4444,9 +4440,10 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
          "Gen1 compact ray query user image",
       };
       for (unsigned p = 0; p < 2; ++p) {
+         const uint64_t packed =
+            hk_gen1_ray_query_scs_layout_for(want_candidates[p]);
          struct agx_scs_layout_gen2 scs;
-         ASSERTED bool valid = agx_scs_layout_gen1_init(
-            hk_gen1_ray_query_scs_layout_for(want_candidates[p]), &scs);
+         ASSERTED bool valid = agx_scs_layout_gen1_init(packed, &scs);
          assert(valid);
          const uint64_t size = MAX2(UINT64_C(0x60000),
                                    ALIGN_POT((uint64_t)scs.end[12], 0x4000));
@@ -4462,10 +4459,10 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
             hk_gen1_rq_finish(dev);
             return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
          }
-         memcpy(state, dev->gen1_rq_user_image, 0x60000);
+         valid = agx3_rt_gen1_runtime_user_image(packed, state, 0x60000);
+         assert(valid);
          if (size > 0x60000)
             memset(state + 0x60000, 0, size - 0x60000);
-         agx_scs_layout_gen1_parameters(&scs, state + 0x4000);
          if (cached)
             util_flush_range(state, size);
       }

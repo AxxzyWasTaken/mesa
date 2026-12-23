@@ -468,7 +468,6 @@ struct hk_device {
    struct agx_bo *gen1_vertex_directory;
    uint64_t *gen1_rq_maps;
    unsigned gen1_rq_bound_maps;
-   uint8_t *gen1_rq_user_image;
    uint8_t gen1_rq_uniforms[320];
    struct {
       simple_mtx_t lock;

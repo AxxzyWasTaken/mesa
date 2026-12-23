@@ -11,7 +11,9 @@
 #include "hk_physical_device.h"
 #include "hk_private.h"
 #include "hk_shader.h"
+#include "aurora/compiler/agx3_rt_gen1_runtime_tables.h"
 #include "aurora/lib/agx_device_aurora.h"
+#include "aurora/lib/agx_scs_layout.h"
 
 /* The driver headers see the same NDEBUG as the linked driver. */
 #undef NDEBUG
@@ -105,6 +107,9 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
    bo->label = label;
    bo->_map = calloc(1, size);
    assert(bo->_map);
+   /* Initialization has to write all of a user image, zeros included. */
+   if (label && strstr(label, "ray query user image"))
+      memset(bo->_map, 0xa5, size);
    bo->va = calloc(1, sizeof(*bo->va));
    assert(bo->va);
    const uint64_t aligned = ALIGN_POT((uint64_t)size, UINT64_C(0x4000));
@@ -187,8 +192,7 @@ rt_resources_released(const struct hk_device *dev)
    return !dev->gen1_native_rq && !dev->gen1_rq_code && !dev->gen1_rq_ift &&
           !dev->gen1_rq_state && !dev->gen1_rq_compact_state &&
           !dev->gen1_rq_code_alias &&
-          !dev->gen1_rq_maps && !dev->gen1_rq_user_image &&
-          !dev->gen1_rq_bound_maps &&
+          !dev->gen1_rq_maps && !dev->gen1_rq_bound_maps &&
           !dev->gen1_vertex_directory && !dev->gen1_as_metadata &&
           !dev->gen1_as_addresses && !dev->gen1_as_lock_ready &&
           !dev->gen1_as_ids &&
@@ -328,6 +332,30 @@ test_each_feature_requests_native_state(void)
    fail_code_alias = false;
 }
 
+/* A user image holds the generated tables, the parameters of its own SCS
+ * layout at 0x4000, and zeros up to the end of the BO. */
+static bool
+user_image_complete(const struct agx_bo *bo, uint64_t packed)
+{
+   const size_t table_bytes = AGX3_RT_GEN1_RUNTIME_USER_IMAGE_BYTES;
+   struct agx_scs_layout_gen2 scs;
+   uint8_t parameters[48];
+   uint8_t *want = malloc(table_bytes);
+   assert(want);
+   assert(agx_scs_layout_gen1_init(packed, &scs));
+   assert(agx3_rt_gen1_runtime_user_image(packed, want, table_bytes));
+   agx_scs_layout_gen1_parameters(&scs, parameters);
+
+   const uint8_t *image = bo->_map;
+   bool ok = bo->size >= table_bytes && bo->size >= scs.end[12] &&
+             !memcmp(image, want, table_bytes) &&
+             !memcmp(image + 0x4000, parameters, sizeof(parameters));
+   for (size_t i = table_bytes; ok && i < bo->size; ++i)
+      ok = image[i] == 0;
+   free(want);
+   return ok;
+}
+
 /* With ray tracing enabled, initialization creates the full native state,
  * exactly as every G17P device with a capable kernel used to. */
 static void
@@ -357,6 +385,12 @@ test_device_with_rt(const char *name, const struct vk_features *features)
               UINT64_C(0x0130000060010070) &&
            hk_gen1_ray_query_scs_layout_for(false) ==
               UINT64_C(0x0058000060010070));
+   snprintf(what, sizeof(what), "%s: user image contents", name);
+   T(what, dev->gen1_rq_state && dev->gen1_rq_compact_state &&
+              user_image_complete(dev->gen1_rq_state,
+                                  UINT64_C(0x0130000060010070)) &&
+              user_image_complete(dev->gen1_rq_compact_state,
+                                  UINT64_C(0x0058000060010070)));
    snprintf(what, sizeof(what), "%s: ray query image and code binds", name);
    T(what, code_bos == 1 && dev->gen1_rq_code &&
               dev->gen1_rq_code->size == RQ_CODE_BYTES &&
