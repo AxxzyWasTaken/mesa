@@ -2907,6 +2907,36 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_geometry_ray_query_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'tesc_query' : ['-S', 'tesc', '-DTESC=1', '-DQUERY=1'],
+    'tese' : ['-S', 'tese', '-DTESE=1'],
+    'tese_query' : ['-S', 'tese', '-DTESE=1', '-DQUERY=1'],
+    'geom_query' : ['-S', 'geom', '-DGEOM=1', '-DQUERY=1'],
+    'geom_tess_query' : ['-S', 'geom', '-DGEOM=1', '-DQUERY=1',
+                         '-DTESSELLATED=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_geometry_ray_query_spv += custom_target(
+      'hk_vulkan_geometry_ray_query_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_geometry_ray_query.glsl',
+      output : 'hk_vulkan_geometry_ray_query_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_geometry_ray_query = executable(
+    'hk-vulkan-geometry-ray-query',
+    files('tests/hk_vulkan_geometry_ray_query.c'),
+    hk_vulkan_geometry_ray_query_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_abs_clamp = executable(
     'hk-vulkan-abs-clamp',
     files('tests/hk_vulkan_abs_clamp.c'),

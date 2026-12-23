@@ -555,6 +555,32 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Ray queries in tessellation and geometry shaders: direct and indirect draws
+  # must record on the chips that run these stages with native queries. An M3
+  # launches a compute kernel with a query only on a kernel that reports the
+  # spill launch, as those that report ray queries do.
+  foreach chip : ['g15s', 'g16g', 'g17p']
+    test(
+      'hk-' + chip + '-geometry-ray-query',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_geometry_ray_query,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G15_TI_SPILL_LAUNCH=1',
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Pipelines whose shaders clamp an absolute value to [0, 1].
   foreach chip : ['g16g', 'g17s', 'g18g']
     test(
