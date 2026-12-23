@@ -160,9 +160,9 @@ check_cache(struct hk_physical_device *pdev, struct hk_device *a,
       pdev->dev.chip, &b->vk.enabled_features, NULL, stages, hints);
    CHECK(fa == fb);
    CHECK(hk_tier1_variant_cache_key(a, build.shader, 0, &rs, NULL, fa, hints,
-                                    stage, 0, 0, false, false, ka, NULL));
+                                    stage, 0, 0, false, 0u, false, ka, NULL));
    CHECK(hk_tier1_variant_cache_key(b, build.shader, 0, &rs, NULL, fb, hints,
-                                    stage, 0, 0, false, false, kb, NULL));
+                                    stage, 0, 0, false, 0u, false, kb, NULL));
    CHECK(!memcmp(ka, kb, sizeof(ka)));
 
    const struct vk_features null = {.nullDescriptor = true};
@@ -173,13 +173,13 @@ check_cache(struct hk_physical_device *pdev, struct hk_device *a,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(features); ++i) {
       CHECK(hk_tier1_variant_cache_key(b, build.shader, 0, &rs, NULL,
-                                       features[i], 0, stage, 0, 0, false,
+                                       features[i], 0, stage, 0, 0, false, 0u,
                                        false, kb, NULL));
       CHECK(memcmp(ka, kb, sizeof(ka)));
    }
    rs.storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
    CHECK(hk_tier1_variant_cache_key(b, build.shader, 0, &rs, NULL, fb, hints,
-                                    stage, 0, 0, false, false, kb, NULL));
+                                    stage, 0, 0, false, 0u, false, kb, NULL));
    CHECK(memcmp(ka, kb, sizeof(ka)));
    ralloc_free(build.shader);
 }

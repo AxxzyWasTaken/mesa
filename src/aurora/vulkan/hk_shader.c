@@ -1339,6 +1339,7 @@ struct hk_fs_sample_source {
    size_t lr_nir_size;
    struct hk_local_read_info lr_info;
    bool has_input_attachments;
+   uint8_t input_attachment_mask;
    bool api_reads_external_memory;
    bool api_reads_ubo;
    union hk_key key;
@@ -19603,6 +19604,8 @@ hk_first_fan_variant_matches(const struct hk_shader *main,
              variant->info.fs.uses_sample_shading &&
           main->info.fs.has_input_attachments ==
              variant->info.fs.has_input_attachments &&
+          main->info.fs.input_attachment_mask ==
+             variant->info.fs.input_attachment_mask &&
           main->info.fs.per_vertex_inputs == variant->info.fs.per_vertex_inputs &&
           memcmp(&main->info.fs.interp, &variant->info.fs.interp,
                  sizeof(main->info.fs.interp)) == 0 &&
@@ -19758,6 +19761,7 @@ hk_first_fan_variant_sync(struct hk_shader *main)
       return;
 
    variant->info.fs.has_input_attachments = main->info.fs.has_input_attachments;
+   variant->info.fs.input_attachment_mask = main->info.fs.input_attachment_mask;
    variant->info.fs.uses_sample_shading = main->info.fs.uses_sample_shading;
    variant->info.reads_external_memory = main->info.reads_external_memory;
    variant->info.reads_ubo = main->info.reads_ubo;
@@ -20212,10 +20216,13 @@ hk_nir_subpass_deref_info(nir_deref_instr *deref, nir_variable **var_out,
 
 static bool
 hk_nir_scan_input_attachments(const nir_shader *nir,
-                              struct hk_local_read_info *out, bool *has_any)
+                              struct hk_local_read_info *out, bool *has_any,
+                              uint8_t *ia_mask_out)
 {
    memset(out, 0, sizeof(*out));
    *has_any = false;
+   if (ia_mask_out)
+      *ia_mask_out = 0;
 
    nir_foreach_variable_with_modes(var, nir, nir_var_uniform | nir_var_image) {
       const struct glsl_type *type = glsl_without_array(var->type);
@@ -20228,6 +20235,8 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
    }
 
    bool eligible = true;
+   bool mask_known = true;
+   uint8_t read_mask = 0;
    unsigned other_samples = 0;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_foreach_block(block, impl) {
@@ -20267,13 +20276,14 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
             continue;
 
          *has_any = true;
-         if (!eligible)
+         if (!eligible && !mask_known)
             continue;
 
          const bool is_ia_load =
             intr->intrinsic == nir_intrinsic_image_deref_input_attachment_load;
          if (!is_ia_load && intr->intrinsic != nir_intrinsic_image_deref_load) {
             eligible = false;
+            mask_known = false;
             continue;
          }
 
@@ -20281,6 +20291,7 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
          unsigned elem = 0;
          if (!hk_nir_subpass_deref_info(deref, &base_var, &elem)) {
             eligible = false;
+            mask_known = false;
             continue;
          }
 
@@ -20288,6 +20299,7 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
          if (is_ia_load) {
             if (!nir_src_is_const(intr->src[3])) {
                eligible = false;
+               mask_known = false;
                continue;
             }
             ia_idx = (unsigned)nir_intrinsic_base(intr) +
@@ -20295,7 +20307,16 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
          } else {
             ia_idx = base_var->data.index + elem;
          }
-         if (ia_idx >= HK_MAX_RTS || base_var->data.descriptor_set >= HK_MAX_SETS ||
+         if (ia_idx >= HK_MAX_RTS) {
+            eligible = false;
+            mask_known = false;
+            continue;
+         }
+         read_mask |= BITFIELD_BIT(ia_idx);
+
+         if (!eligible)
+            continue;
+         if (base_var->data.descriptor_set >= HK_MAX_SETS ||
              base_var->data.binding > UINT16_MAX) {
             eligible = false;
             continue;
@@ -20371,6 +20392,9 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
             other_samples |= BITFIELD_BIT(ia_idx);
       }
    }
+
+   if (ia_mask_out)
+      *ia_mask_out = mask_known ? read_mask : 0;
 
    /* Every access to a multisample input must refer to the current sample. */
    out->ms_mask = out->ia_mask & ~other_samples;
@@ -20685,6 +20709,7 @@ hk_fs_sample_source_init(struct hk_api_shader *obj, const nir_shader *nir,
                          const nir_shader *lr_nir,
                          const struct hk_local_read_info *lr_info,
                          bool has_input_attachments,
+                         uint8_t input_attachment_mask,
                          bool api_reads_external_memory, bool api_reads_ubo,
                          const union hk_key *key,
                          const struct vk_shader_compile_info *info,
@@ -20705,6 +20730,7 @@ hk_fs_sample_source_init(struct hk_api_shader *obj, const nir_shader *nir,
          src->lr_info = *lr_info;
    }
    src->has_input_attachments = has_input_attachments;
+   src->input_attachment_mask = input_attachment_mask;
    src->api_reads_external_memory = api_reads_external_memory;
    src->api_reads_ubo = api_reads_ubo;
 
@@ -20873,6 +20899,8 @@ hk_compile_fs_sample_variant(struct hk_device *dev,
    if (result == VK_SUCCESS) {
       obj->variants[i].info.fs.has_input_attachments |=
          src->has_input_attachments;
+      obj->variants[i].info.fs.input_attachment_mask =
+         src->input_attachment_mask;
       hk_fs_finalize_reads_external(&obj->variants[i],
                                     src->api_reads_external_memory,
                                     src->api_reads_ubo);
@@ -20941,6 +20969,8 @@ hk_fs_sample_variant_cache_key(struct hk_device *dev,
                        sizeof(src->static_set_mask));
    _mesa_blake3_update(&ctx, &src->has_input_attachments,
                        sizeof(src->has_input_attachments));
+   _mesa_blake3_update(&ctx, &src->input_attachment_mask,
+                       sizeof(src->input_attachment_mask));
    _mesa_blake3_update(&ctx, &src->api_reads_external_memory,
                        sizeof(src->api_reads_external_memory));
    _mesa_blake3_update(&ctx, &src->api_reads_ubo,
@@ -21086,6 +21116,7 @@ struct hk_tier1_source {
    uint32_t set_layout_count;
    uint8_t static_set_mask;
    bool has_input_attachments;
+   uint8_t input_attachment_mask;
    bool g17p_collapsed_sample_shading;
    bool api_reads_external_memory;
    bool api_reads_ubo;
@@ -21210,6 +21241,7 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
                                  mesa_shader_stage sw_stage,
                                  unsigned set_layout_count,
                                  uint8_t static_set_mask, bool has_ia,
+                                 uint8_t ia_mask,
                                  bool g17p_collapsed_sample_shading,
                                  bool api_reads_external_memory,
                                  bool api_reads_ubo,
@@ -21240,7 +21272,8 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
       (has_ia ? (1u << 8) : 0u) |
       (g17p_collapsed_sample_shading ? (1u << 9) : 0u) |
       (api_reads_external_memory ? (1u << 10) : 0u) |
-      (api_reads_ubo ? (1u << 11) : 0u);
+      (api_reads_ubo ? (1u << 11) : 0u) |
+      ((uint32_t)ia_mask << 12);
 
    struct mesa_blake3 ctx;
    blake3_hash hash;
@@ -21294,7 +21327,8 @@ hk_tier1_variant_cache_key(struct hk_device *dev, const nir_shader *nir,
                            enum hk_feature_key features, uint32_t hints,
                            mesa_shader_stage sw_stage,
                            unsigned set_layout_count, uint8_t static_set_mask,
-                           bool has_ia, bool g17p_collapsed_sample_shading,
+                           bool has_ia, uint8_t ia_mask,
+                           bool g17p_collapsed_sample_shading,
                            cache_key out, size_t *nir_size_out)
 {
    if (nir_size_out)
@@ -21315,7 +21349,7 @@ hk_tier1_variant_cache_key(struct hk_device *dev, const nir_shader *nir,
 
    const bool ok = hk_tier1_variant_cache_key_bytes(
       dev, nir_blob.data, nir_blob.size, flags, rs, key, features, hints,
-      sw_stage, set_layout_count, static_set_mask, has_ia,
+      sw_stage, set_layout_count, static_set_mask, has_ia, ia_mask,
       g17p_collapsed_sample_shading, false, false, out);
    blob_finish(&nir_blob);
    return ok;
@@ -21342,6 +21376,7 @@ hk_tier1_source_matches(struct hk_device *dev,
                 src->has_key ? &src->key : NULL, src->features,
                 src->hash_hints, stage, src->set_layout_count,
                 src->static_set_mask, src->has_input_attachments,
+                src->input_attachment_mask,
                 src->g17p_collapsed_sample_shading,
                 src->api_reads_external_memory, src->api_reads_ubo, actual) &&
       !memcmp(actual, key, sizeof(actual));
@@ -21542,6 +21577,7 @@ hk_tier1_reopt_compile(struct hk_tier1_reopt *reopt,
       shader->pack_loop_bound = reopt->pack_loop_bound;
    if (reopt->stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs.has_input_attachments |= src->has_input_attachments;
+      shader->info.fs.input_attachment_mask = src->input_attachment_mask;
       if (src->g17p_collapsed_sample_shading)
          shader->info.fs.uses_sample_shading = true;
       hk_fs_finalize_reads_external(shader, src->api_reads_external_memory,
@@ -21789,6 +21825,7 @@ hk_tier1_source_serialize(struct hk_device *dev, struct blob *blob,
    blob_write_uint32(blob, src->hash_hints);
    blob_write_uint32(blob, src->set_layout_count);
    blob_write_uint8(blob, src->static_set_mask);
+   blob_write_uint8(blob, src->input_attachment_mask);
    if (!is_fs2cs)
       blob_write_bytes(blob, src->nir, src->nir_size);
 }
@@ -21830,6 +21867,7 @@ hk_tier1_source_deserialize(struct hk_device *dev, struct blob_reader *blob,
    src->hash_hints = blob_read_uint32(blob);
    src->set_layout_count = blob_read_uint32(blob);
    src->static_set_mask = blob_read_uint8(blob);
+   src->input_attachment_mask = blob_read_uint8(blob);
 
    const struct hk_shader *tier0 = &obj->variants[0];
    const void *nir;
@@ -23655,6 +23693,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   nir_shader *lr_nir,
                   const struct hk_local_read_info *lr_info_in,
                   bool has_ia_in,
+                  uint8_t ia_mask_in,
                   bool deferred_min_lod_in,
                   uint32_t min_lod_candidate_mask_in,
                   uint32_t min_lod_emulated_mask_in,
@@ -23685,6 +23724,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    VkResult result;
    struct hk_local_read_info lr_info = {0};
    bool has_ia = has_ia_in;
+   uint8_t ia_mask = ia_mask_in;
    if (lr_info_in)
       lr_info = *lr_info_in;
    /* We consume the NIR, regardless of success or failure */
@@ -23885,9 +23925,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       }
       if (nir->info.stage == MESA_SHADER_FRAGMENT && !lr_nir) {
          bool scanned_ia = false;
+         uint8_t scanned_ia_mask = 0;
          const bool lr_ok =
-            hk_nir_scan_input_attachments(nir, &lr_info, &scanned_ia);
+            hk_nir_scan_input_attachments(nir, &lr_info, &scanned_ia,
+                                          &scanned_ia_mask);
          has_ia |= scanned_ia;
+         if (scanned_ia)
+            ia_mask = scanned_ia_mask;
          if (lr_ok && hk_local_read_tilebuffer(dev->dev.chip) &&
              !mesh_fs && !nir->info.internal) {
             lr_nir = nir_shader_clone(NULL, nir);
@@ -25938,7 +25982,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          key->fs.m5_position_samples = 0;
 
       result = hk_fs_sample_source_init(obj, nir, lr_nir, &lr_info, has_ia,
-                                        api_reads_external_memory,
+                                        ia_mask, api_reads_external_memory,
                                         api_reads_ubo, key, info, features,
                                         static_set_mask);
       ralloc_free(lr_nir);
@@ -26021,7 +26065,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             has_tier1_key = hk_tier1_variant_cache_key_bytes(
                dev, tier1_blob.data, tier1_blob.size, info->flags,
                info->robustness, key, features, info->hash_hints, sw_stage,
-               info->set_layout_count, static_set_mask, has_ia,
+               info->set_layout_count, static_set_mask, has_ia, ia_mask,
                g17p_collapsed_sample_shading, api_reads_external_memory,
                api_reads_ubo, tier1_key);
             if (has_tier1_key &&
@@ -26101,6 +26145,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                .set_layout_count = info->set_layout_count,
                .static_set_mask = static_set_mask,
                .has_input_attachments = has_ia,
+               .input_attachment_mask = ia_mask,
                .g17p_collapsed_sample_shading = g17p_collapsed_sample_shading,
                .api_reads_external_memory = api_reads_external_memory,
                .api_reads_ubo = api_reads_ubo,
@@ -26244,6 +26289,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       }
       if (sw_stage == MESA_SHADER_FRAGMENT) {
          shader->info.fs.has_input_attachments |= has_ia;
+         shader->info.fs.input_attachment_mask = ia_mask;
          const bool store_tier1 =
             has_tier1_key && !loaded_tier1 && !obj->is_tier0;
          if (store_tier1 && g17p_collapsed_sample_shading)
@@ -26336,7 +26382,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             allocator, NULL, NULL, false, false,
                                             false, NULL, NULL, NULL, false,
                                             false, bs_ptr, s2d_ptr, co_ptr,
-                                            NULL, NULL, false, false, 0u, 0u,
+                                            NULL, NULL, false, 0u, false, 0u, 0u,
                                             false, false, 0u, false, false, false,
                                             false, 0u, false, false, HK_TWIN_BORDER,
                                             false, NULL, false, 0, true, true,
@@ -26627,6 +26673,10 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
    const bool has_ia =
       obj->vk.stage == MESA_SHADER_FRAGMENT &&
       obj->variants[0].info.fs.has_input_attachments;
+   const uint8_t ia_mask =
+      obj->vk.stage == MESA_SHADER_FRAGMENT
+         ? obj->variants[0].info.fs.input_attachment_mask
+         : 0;
    const bool twin_has_vertex_robustness =
       obj->vk.stage == MESA_SHADER_VERTEX &&
       obj->variants[HK_VS_VARIANT_HW].info.vs.has_vertex_robustness;
@@ -26676,7 +26726,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             NULL, NULL, NULL, m5_no_grid_record,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
-                                            twin_deferred_min_lod,
+                                            ia_mask, twin_deferred_min_lod,
                                             twin_min_lod_cand,
                                             twin_min_lod_emu,
                                             twin_deferred_minmax,
@@ -26928,6 +26978,11 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
                        sizeof(effective_min_lod_mask));
    const uint16_t minmax_set_mask = obj->minmax_set_mask;
    _mesa_blake3_update(&ctx, &minmax_set_mask, sizeof(minmax_set_mask));
+   const uint8_t twin_ia_mask =
+      obj->vk.stage == MESA_SHADER_FRAGMENT
+         ? obj->variants[0].info.fs.input_attachment_mask
+         : 0;
+   _mesa_blake3_update(&ctx, &twin_ia_mask, sizeof(twin_ia_mask));
    _mesa_blake3_update(&ctx, &per_vertex_twin, sizeof(per_vertex_twin));
    _mesa_blake3_update(&ctx, &has_sw_vs_source, sizeof(has_sw_vs_source));
    _mesa_blake3_update(&ctx, &per_vertex_slots, sizeof(per_vertex_slots));
@@ -28473,6 +28528,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    nir_shader *mesh_flat_fs_nirs[shader_count];
    struct hk_local_read_info lr_infos[shader_count];
    bool has_ias[shader_count];
+   uint8_t ia_masks[shader_count];
    struct hk_vs_cover_info vs_covers[shader_count];
    bool cover_no_physical[shader_count];
    bool vs_reads_external_memory[shader_count];
@@ -28488,6 +28544,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    memset(mesh_flat_fs_nirs, 0, sizeof(mesh_flat_fs_nirs));
    memset(lr_infos, 0, sizeof(lr_infos));
    memset(has_ias, 0, sizeof(has_ias));
+   memset(ia_masks, 0, sizeof(ia_masks));
    struct hk_pack_loop_bound pack_loop_bounds[shader_count];
    memset(pack_loop_bounds, 0, sizeof(pack_loop_bounds));
    bool deferred_min_lod[shader_count];
@@ -28684,7 +28741,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
       if (nir->info.stage == MESA_SHADER_FRAGMENT) {
          const bool lr_ok =
-            hk_nir_scan_input_attachments(nir, &lr_infos[i], &has_ias[i]);
+            hk_nir_scan_input_attachments(nir, &lr_infos[i], &has_ias[i],
+                                          &ia_masks[i]);
          if (lr_ok && hk_local_read_tilebuffer(dev->dev.chip) &&
              !is_multiview && !has_mesh && !nir->info.internal) {
             lr_nirs[i] = nir_shader_clone(NULL, nir);
@@ -29271,6 +29329,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    s2d_cands[i].tiled_nir ? &s2d_cands[i] : NULL,
                                    co_cands[i].opt_nir ? &co_cands[i] : NULL,
                                    lr_nirs[i], &lr_infos[i], has_ias[i],
+                                   ia_masks[i],
                                    deferred_min_lod[i], min_lod_candidate_mask[i],
                                    min_lod_emulated_mask[i],
                                    deferred_minmax[i], minmax_emulating[i],
@@ -29943,6 +30002,7 @@ hk_fs_sample_source_deserialize(struct hk_api_shader *obj,
          src->ready_mask |= BITFIELD_BIT(shader - obj->variants);
    }
    src->has_input_attachments = obj->variants[0].info.fs.has_input_attachments;
+   src->input_attachment_mask = obj->variants[0].info.fs.input_attachment_mask;
    src->api_reads_external_memory = obj->variants[0].info.reads_external_memory;
    src->api_reads_ubo = obj->variants[0].info.reads_ubo;
    obj->sample_source = src;
@@ -31055,6 +31115,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       }
       memcpy(src->lr_nir, lr_nir, src->lr_nir_size);
       src->has_input_attachments = true;
+      if (!src->input_attachment_mask)
+         src->input_attachment_mask = src->lr_info.ia_mask;
    }
 
    if (has_local_read) {
@@ -32451,7 +32513,7 @@ hk_fs2cs_disk_key(struct hk_device *dev, nir_shader *nir,
    cache_key variant;
    if (!hk_tier1_variant_cache_key(dev, nir, 0, rs, NULL, features, hints,
                                    MESA_SHADER_COMPUTE, set_count, 0,
-                                   false, false, variant, NULL))
+                                   false, 0u, false, variant, NULL))
       return false;
 
    const struct agx_device_key device = agx_gather_device_key(&dev->dev);

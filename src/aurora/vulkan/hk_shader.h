@@ -263,6 +263,10 @@ struct hk_shader_info {
          uint64_t per_vertex_shared;
          /* Fragment shader declares or reads any subpass input attachment. */
          bool has_input_attachments;
+         /* Input attachment indices read by the fragment shader when every
+          * subpass input access resolves to a constant index < HK_MAX_RTS;
+          * 0 if none or unknown (dynamic/out-of-range index or unresolvable). */
+         uint8_t input_attachment_mask;
          /* AGX3: this main folded the coefficient select of a first-provoking
           * triangle fan to C while the pipeline does not rule those draws out,
           * so it has a hk_shader::first_fan_variant. */

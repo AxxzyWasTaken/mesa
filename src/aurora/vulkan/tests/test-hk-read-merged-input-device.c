@@ -819,12 +819,7 @@ check_passes(const struct test *t, const struct setup *s,
    /* A barrier at the end of a suspended pass ends its stream. */
    if (t->suspended && t->before == DRAWS && !t->late_barrier)
       may_join = false;
-   /* Every pass with a draw draws the first color. */
-   const bool may_read_first = t->kind == LOCAL_READ && t->reads == COLOR &&
-                               t->writes_depth && !t->one_input &&
-                               !t->clear_only;
-   const bool old_memory =
-      ((t->before != KEEPS && !cleared_before) || may_read_first) && !tile;
+   const bool old_memory = (t->before != KEEPS && !cleared_before) && !tile;
    /* The next stream can have the memory of one without draws. */
    const bool same =
       cs[0] == first && (!t->clear_only || cs[0]->g17p_pass_begins);
