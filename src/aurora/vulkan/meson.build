@@ -3832,6 +3832,20 @@ if with_tests
     test('hk_tess_primitive_id_' + chip, hk_tess_primitive_id_test,
       args : [chip], timeout : 120, suite : ['asahi'])
   endforeach
+  hk_vertex_output_width_test = executable('hk_vertex_output_width_test',
+    files('tests/test-hk-vertex-output-width.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_compile_shader_nir',
+      '-Wl,--wrap=agx_compile_shader_nir_capture_ex',
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap'])
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g16g', 'g17p', 'g17g', 'g18g']
+    test('hk_vertex_output_width_' + chip, hk_vertex_output_width_test,
+      args : [chip], timeout : 120, suite : ['asahi'])
+  endforeach
   test('hk_tess_adj_direct_overflow', executable('hk_tess_adj_direct_overflow_test',
     files('tests/test-hk-tess-adj-direct-overflow.c'),
     hk_entrypoints[0],
