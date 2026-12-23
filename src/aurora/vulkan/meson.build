@@ -3092,6 +3092,30 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_m5_empty_eot_spv = []
+  foreach name, args : {
+    'vert_layer' : ['-S', 'vert', '-DVERT_LAYER=1'],
+    'vert_multiview' : ['-S', 'vert', '-DVERT_MULTIVIEW=1'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_vulkan_m5_empty_eot_spv += custom_target(
+      'hk_vulkan_m5_empty_eot_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_m5_empty_eot.glsl',
+      output : 'hk_vulkan_m5_empty_eot_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_m5_empty_eot = executable(
+    'hk-vulkan-m5-empty-eot',
+    files('tests/hk_vulkan_m5_empty_eot.c'),
+    hk_vulkan_m5_empty_eot_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_ray_query_twins = executable(
     'hk-vulkan-ray-query-twins',
     files('tests/hk_vulkan_ray_query_twins.c'),
