@@ -95,6 +95,14 @@ main(void)
       }
    }
 
-   for (uint64_t offset = global_id * 16; offset < size; offset += lanes * 16)
-      DEREF(REF(uvec4)(dst + offset)) = DEREF(REF(uvec4)(src + offset));
+   /* An image is whole words, but the parent table of an updateable structure
+    * can end inside of the last 16 bytes. Neither side has to own the rest. */
+   for (uint64_t offset = global_id * 16; offset < size; offset += lanes * 16) {
+      if (offset + 16 <= size) {
+         DEREF(REF(uvec4)(dst + offset)) = DEREF(REF(uvec4)(src + offset));
+      } else {
+         for (uint64_t word = offset; word < size; word += 4)
+            DEREF(REF(uint32_t)(dst + word)) = DEREF(REF(uint32_t)(src + word));
+      }
+   }
 }

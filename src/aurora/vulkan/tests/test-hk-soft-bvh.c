@@ -10,6 +10,9 @@
  * a value that is wrong everywhere, once with zeros, which can pass for a leaf
  * and for the number of its parent.
  *
+ * Copies of every kind must also leave alone what is behind the end of their
+ * source and destination, neither of which has to be a multiple of 16 bytes.
+ *
  * H-PLOC also builds trees over primitives that all have the same box. A ray
  * must reach every one of them with the stack that the traversal has.
  */
@@ -22,6 +25,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "bvh/hk_build_interface.h"
 #include "util/macros.h"
@@ -544,7 +549,7 @@ test_serialization(struct context *ctx, const struct build *b)
    for (args.pass = 0; args.pass < 2; ++args.pass)
       run(ctx, ctx->copy, &args, sizeof(args), b->size / 16);
    for (unsigned i = 0; i < GUARD_BYTES; ++i)
-      assert(ctx->map[BLOB + ALIGN_POT(bytes, 16) + i] == ctx->fill);
+      assert(ctx->map[BLOB + bytes + i] == ctx->fill);
 
    /* The application moves every bottom-level structure and says so. */
    struct vk_accel_struct_serialization_header *blob =
@@ -568,14 +573,15 @@ test_serialization(struct context *ctx, const struct build *b)
    check_structure(ctx, b, ctx->map + COPY, 0.0f, true);
 }
 
-/* Update the structure from the leaves at the first places. */
+/* Update the structure at image from the leaves at the first places. */
 static void
-refit(struct context *ctx, const struct build *b, uint32_t places)
+refit(struct context *ctx, const struct build *b, const uint8_t *image,
+      uint32_t places)
 {
    memset(ctx->map + COUNTERS, 0, b->internal_bound * sizeof(uint32_t));
    const struct hk_soft_refit_ir_args args = {
       .intermediate_bvh = ctx->address + IR,
-      .output_bvh = ctx->address + IMAGE,
+      .output_bvh = ctx->address + (image - ctx->map),
       .counters = ctx->address + COUNTERS,
       .ids = ctx->address + IDS,
       .geometry_type = b->type,
@@ -646,9 +652,107 @@ test_build(struct context *ctx, struct build *b, uint8_t fill)
       const float shift = 0.5f;
       memset(ctx->map + IR, ctx->fill, IMAGE - IR);
       write_leaves(ctx, b, shift);
-      refit(ctx, b, b->leaves);
+      refit(ctx, b, ctx->map + IMAGE, b->leaves);
       if (b->active_count)
          check_structure(ctx, b, ctx->map + IMAGE, shift, false);
+   }
+}
+
+enum { SOURCE_GUARD = 0xa5, COPY_GUARD = 0x5a };
+
+/* Fills a region and returns where to put this many bytes in it: at its start,
+ * or with a page size, right before a page that nothing can access. */
+static uint8_t *
+place_before_guard(struct context *ctx, uint32_t region, uint32_t bytes,
+                   uint8_t guard, size_t page)
+{
+   uint8_t *start = ctx->map + region;
+   memset(start, guard, IMAGE_BYTES);
+   if (!page)
+      return start;
+   uint8_t *end =
+      (uint8_t *)ALIGN_POT((uintptr_t)start + IMAGE_BYTES / 4, page);
+   assert(bytes <= IMAGE_BYTES / 4 && end + page <= start + IMAGE_BYTES);
+   assert(!mprotect(end, page, PROT_NONE));
+   return end - bytes;
+}
+
+static void
+check_guard(uint8_t *end, uint8_t guard, size_t page)
+{
+   if (page)
+      assert(!mprotect(end, page, PROT_READ | PROT_WRITE));
+   for (unsigned i = 0; i < GUARD_BYTES; ++i)
+      assert(end[i] == guard);
+}
+
+/* Copies like the driver, and updates the copy if asked to. What follows the
+ * source differs from what follows the destination, so a copy of it shows.
+ * With a page size, reading it is an error too. Returns the destination. */
+static const uint8_t *
+copy_exactly(struct context *ctx, const struct build *b, uint32_t mode,
+             const uint8_t *data, uint32_t src_bytes, uint32_t dst_bytes,
+             bool update, size_t page)
+{
+   uint8_t *src =
+      place_before_guard(ctx, BLOB, src_bytes, SOURCE_GUARD, page);
+   uint8_t *dst = place_before_guard(ctx, COPY, dst_bytes, COPY_GUARD, page);
+   memcpy(src, data, src_bytes);
+
+   struct hk_soft_copy_args args = {
+      .src = ctx->address + (src - ctx->map),
+      .dst = ctx->address + (dst - ctx->map),
+      .mode = mode,
+   };
+   /* The driver limits the threads too, so that each copies several blocks of
+    * a large structure. One workgroup gets there with less memory. */
+   const uint32_t threads = MIN2(DIV_ROUND_UP(b->size, 16), 64);
+   const uint32_t passes = mode == HK_SOFT_COPY_CLONE ? 1 : 2;
+   for (args.pass = 0; args.pass < passes; ++args.pass)
+      run(ctx, ctx->copy, &args, sizeof(args), threads);
+   if (update)
+      refit(ctx, b, dst, b->leaves);
+
+   check_guard(src + src_bytes, SOURCE_GUARD, page);
+   check_guard(dst + dst_bytes, COPY_GUARD, page);
+   assert(!memcmp(src, data, src_bytes));
+   return dst;
+}
+
+/* An application only has to provide the size it got from the query, and its
+ * own data or the end of the buffer can follow right behind it. */
+static void
+test_exact_copies(struct context *ctx, struct build *b, size_t page)
+{
+   memset(b->active, true, b->leaves);
+   test_build(ctx, b, 0xcd);
+   const uint8_t *image = ctx->map + IMAGE;
+
+   /* A compacting copy is the same as a clone. */
+   const uint8_t *copy = copy_exactly(ctx, b, HK_SOFT_COPY_CLONE, image,
+                                      b->size, b->size, false, page);
+   assert(!memcmp(copy, image, b->size));
+
+   static uint8_t blob[IMAGE_BYTES / 4];
+   const struct hk_bvh_header *header = (const void *)image;
+   const uint32_t bytes = header->serialization_size;
+   assert(bytes <= sizeof(blob));
+   copy = copy_exactly(ctx, b, HK_SOFT_COPY_SERIALIZE, image, b->size, bytes,
+                       false, page);
+   assert(!memcmp(copy + bytes - b->size, image, b->size));
+   memcpy(blob, copy, bytes);
+   copy = copy_exactly(ctx, b, HK_SOFT_COPY_DESERIALIZE, blob, bytes, b->size,
+                       false, page);
+   assert(!memcmp(copy, image, b->size));
+
+   if (b->update) {
+      const float shift = 0.25f;
+      write_leaves(ctx, b, shift);
+      copy = copy_exactly(ctx, b, HK_SOFT_COPY_CLONE, image, b->size, b->size,
+                          true, page);
+      ctx->fill = COPY_GUARD;
+      if (b->leaves && !page)
+         check_structure(ctx, b, copy, shift, false);
    }
 }
 
@@ -679,7 +783,7 @@ test_larger_update(struct context *ctx, VkGeometryTypeKHR type, uint32_t first,
       write_leaf(ctx, &b, place, i,
                  leaf_box(i, place < b.leaves ? 0.5f : far_away));
    }
-   refit(ctx, &b, places);
+   refit(ctx, &b, image, places);
    assert(!memcmp(table, image + b.parent_table_offset, table_bytes));
    for (unsigned i = 0; i < GUARD_BYTES; ++i)
       assert(image[b.size + i] == ctx->fill);
@@ -691,7 +795,7 @@ test_larger_update(struct context *ctx, VkGeometryTypeKHR type, uint32_t first,
          assert(!(nodes[i].bounds[c].max.x >= far_away));
 
    write_leaves(ctx, &b, 0.25f);
-   refit(ctx, &b, b.leaves);
+   refit(ctx, &b, image, b.leaves);
    check_structure(ctx, &b, image, 0.25f, false);
 }
 
@@ -848,7 +952,8 @@ main(void)
       {VK_GEOMETRY_TYPE_AABBS_KHR, true},
       {VK_GEOMETRY_TYPE_INSTANCES_KHR, false},
    };
-   unsigned builds = 0;
+   const size_t page = sysconf(_SC_PAGESIZE);
+   unsigned builds = 0, tails = 0;
    for (unsigned k = 0; k < ARRAY_SIZE(kinds); ++k) {
       struct build b = {.type = kinds[k].type, .update = kinds[k].update};
       /* Every pattern of up to six primitives, then larger builds in which
@@ -870,7 +975,21 @@ main(void)
          test_build(&ctx, &b, 0);
          builds += 2;
       }
+      static const uint32_t copied[] = {0, 1, 2, 3, 4, 5, 6, 59, 60};
+      for (unsigned i = 0; i < ARRAY_SIZE(copied); ++i) {
+         b.leaves = copied[i];
+         test_exact_copies(&ctx, &b, 0);
+         ++builds;
+         /* Larger pages do not fit into the regions. */
+         if (page <= IMAGE_BYTES / 4) {
+            test_exact_copies(&ctx, &b, page);
+            ++builds;
+         }
+         tails |= 1u << (b.size % 16);
+      }
    }
+   /* The copies ended at every word of a block. */
+   assert(tails == (1u << 0 | 1u << 4 | 1u << 8 | 1u << 12));
    static const uint32_t firsts[] = {1, 5}, seconds[] = {1, 2, 10},
                          unused[] = {1, 5, 40};
    for (unsigned i = 0; i < 2 * 3 * 3 * 4; ++i) {
