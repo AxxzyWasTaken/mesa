@@ -188,6 +188,10 @@ struct sim_draw {
    bool primitive_id; /* the fragment shader reads gl_PrimitiveID */
    bool folded_gs;
    unsigned viewport; /* the one of size VIEW. Those before it are tiny. */
+
+   /* A geometry shader of the application. The query of its stream is then the
+    * only one. */
+   struct hk_api_shader *app_gs;
 };
 
 #define VIEW     64
@@ -979,9 +983,11 @@ sim_run_draw(const struct sim_draw *in, struct sim_result *r)
       gfx->xfb_offsets = (uintptr_t)offset;
    }
    gfx->xfb_query[0] = (uintptr_t)query;
-   gfx->prims_generated_query[0] = (uintptr_t)&query[2];
-   desc->root.draw.pipeline_stats = (uintptr_t)stats;
-   desc->root.draw.pipeline_stats_flags = SIM_STATS;
+   if (!in->app_gs) {
+      gfx->prims_generated_query[0] = (uintptr_t)&query[2];
+      desc->root.draw.pipeline_stats = (uintptr_t)stats;
+      desc->root.draw.pipeline_stats_flags = SIM_STATS;
+   }
    desc->root.draw.provoking = in->provoking_last ? 2 : 0;
 
    struct agx_draw draw = {.b = agx_3d(in->count, in->instances, 1)};
@@ -992,14 +998,16 @@ sim_run_draw(const struct sim_draw *in, struct sim_result *r)
                               size_B, AGX_INDEX_SIZE_U16, false);
    }
 
+   if (in->app_gs)
+      hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, in->app_gs);
    gfx->shaders_dirty = ~0;
    sim_select();
    struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
-   CHECK(gs && gs->is_passthrough);
+   CHECK(gs && gs->is_passthrough == !in->app_gs);
 
    /* The parts of hk_flush_shaders() and of the dynamic state flush that a
     * geometry stage without tessellation needs. */
-   desc->root.draw.api_gs = gfx->folded_gs;
+   desc->root.draw.api_gs = !gs->is_passthrough || gfx->folded_gs;
    desc->root.draw.vertex_params = hk_upload_vertex_params(cmd, draw);
    desc->root.draw.geometry_params = hk_upload_geometry_params(cmd, draw);
    if (gfx->conservative_gs) {
@@ -2547,6 +2555,103 @@ test_selection(void)
 #undef GS
 }
 
+/* Geometry shaders as of an application: they emit the triangle that they get
+ * twice, or once if its index is even. */
+static void
+app_gs_twice(nir_builder *b, const void *key)
+{
+   hk_nir_passthrough_gs_native(b, key);
+   nir_end_primitive(b, 0);
+   hk_nir_passthrough_gs_native(b, key);
+   b->shader->info.gs.vertices_out = 6;
+}
+
+static void
+app_gs_uneven(nir_builder *b, const void *key)
+{
+   hk_nir_passthrough_gs_native(b, key);
+   nir_end_primitive(b, 0);
+   nir_def *odd = nir_iand_imm(b, nir_load_primitive_id(b), 1);
+   nir_push_if(b, nir_ine_imm(b, odd, 0));
+   hk_nir_passthrough_gs_native(b, key);
+   nir_end_primitive(b, 0);
+   nir_pop_if(b, NULL);
+   b->shader->info.gs.vertices_out = 6;
+}
+
+static struct hk_api_shader *
+sim_compile_app_gs(hk_internal_builder_t builder, const struct sim_stage *vs)
+{
+   struct hk_shader *last = &sim->vs->variants[HK_VS_VARIANT_SW];
+   sim_set_stage(last, vs);
+   struct poly_passthrough_gs_key gs = {
+      .prim = MESA_PRIM_TRIANGLES,
+      .outputs = vs->outputs,
+      .clip_distance_array_size = vs->clips,
+      .cull_distance_array_size = vs->culls,
+   };
+   hk_added_gs_set_components(&gs, last, gs.outputs, 0, 0);
+
+   const size_t capacity = 1 + poly_passthrough_gs_key_size(0);
+   struct hk_internal_key *key = calloc(1, sizeof(*key) + capacity);
+   CHECK(key);
+   key->builder = builder;
+   key->key_size = hk_meta_gs_pack_key(key->key, HK_META_GS_NATIVE, &gs);
+   CHECK(key->key_size <= capacity);
+
+   VkResult result;
+   struct hk_api_shader *s =
+      hk_build_meta_shader_locked(&sim->dev, key, &gs, &result);
+   CHECK(s && result == VK_SUCCESS);
+   free(key);
+   s->is_passthrough = false;
+   return s;
+}
+
+/* The query of a transform feedback stream counts the primitives that a
+ * geometry shader emits while transform feedback is active. A shader without
+ * a captured output has no transform feedback info, and still has to run the
+ * programs that count, also if no other query needs them. */
+static void
+test_stream_query(void)
+{
+   struct sim_vertex verts[9];
+   circle_vertices(verts, ARRAY_SIZE(verts));
+
+   static const struct {
+      hk_internal_builder_t builder;
+      unsigned words, prims;
+   } cases[] = {
+      {app_gs_twice, 0, 2 * (2 + 2 + 2)},
+      {app_gs_uneven, 1, 2 * (1 + 2 + 1)},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct sim_draw draw = {
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         .verts = verts,
+         .count = ARRAY_SIZE(verts),
+         .instances = 2,
+         .vs = captured_stage,
+      };
+      draw.vs.xfb = false;
+      draw.app_gs = sim_compile_app_gs(cases[i].builder, &draw.vs);
+      const struct poly_gs_info *info =
+         &hk_count_gs_variant(draw.app_gs)->info.gs;
+      CHECK(!info->xfb && !info->prefix_sum);
+      CHECK(info->count_words == cases[i].words);
+
+      for (unsigned capture = 0; capture < 2; ++capture) {
+         struct sim_result *r = &result[0];
+         draw.capture = capture;
+         sim_run_draw(&draw, r);
+         CHECK(r->tris == cases[i].prims);
+         CHECK(r->needed == (capture ? cases[i].prims : 0));
+         CHECK(r->xfb_offset == 0 && r->xfb[0] == XFB_FILL);
+      }
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2571,6 +2676,9 @@ main(int argc, char **argv)
       {"shared_g13g", AGX_CHIP_G13G, test_shared_location},
       {"shared_g17p", AGX_CHIP_G17P, test_shared_location},
       {"shared_g17g", AGX_CHIP_G17G, test_shared_location},
+      {"stream_query_g13g", AGX_CHIP_G13G, test_stream_query},
+      {"stream_query_g17p", AGX_CHIP_G17P, test_stream_query},
+      {"stream_query_g17g", AGX_CHIP_G17G, test_stream_query},
    };
 
    glsl_type_singleton_init_or_ref();

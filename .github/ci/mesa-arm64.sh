@@ -32,6 +32,7 @@ meson compile -C build
 # close to the compile-heavy unit tests' runtime on a loaded shared runner, where
 # several of them time out together and pass on re-run, so give them 3x.
 meson test -C build --suite asahi --suite poly --suite gallivm --suite vulkan \
+  --suite nir --suite glsl \
   --num-processes "$(nproc)" \
   --timeout-multiplier 3 --print-errorlogs
 

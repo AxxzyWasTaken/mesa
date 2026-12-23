@@ -442,6 +442,7 @@ if with_tests and not with_nir_headers_only
           'tests/dce_tests.cpp',
           'tests/format_convert_tests.cpp',
           'tests/fp_class_tests.cpp',
+          'tests/gather_xfb_info_tests.cpp',
           'tests/load_store_vectorizer_tests.cpp',
           'tests/loop_analyze_tests.cpp',
           'tests/loop_unroll_tests.cpp',

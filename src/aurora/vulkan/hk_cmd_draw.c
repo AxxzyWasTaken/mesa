@@ -12236,6 +12236,22 @@ hk_conservative_rast_active(const struct hk_cmd_buffer *cmd)
    return u_reduced_prim(in_prim) == MESA_PRIM_TRIANGLES;
 }
 
+/* Whether a query of a transform feedback stream counts the primitives of a
+ * draw. It counts those of a geometry shader that captures nothing too. */
+static bool
+hk_xfb_queries_active(const struct hk_cmd_buffer *cmd)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (cmd->in_meta || !gfx->xfb_enabled)
+      return false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb_query); ++i) {
+      if (gfx->xfb_query[i])
+         return true;
+   }
+   return false;
+}
+
 static bool
 hk_gs_queries_active(struct hk_cmd_buffer *cmd)
 {
@@ -12247,7 +12263,7 @@ hk_gs_queries_active(struct hk_cmd_buffer *cmd)
 
    return (cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags &
            gs_queries) ||
-          hk_prims_generated_active(cmd);
+          hk_prims_generated_active(cmd) || hk_xfb_queries_active(cmd);
 }
 
 /* Arguments of the kernel that writes the stipple record of every line for

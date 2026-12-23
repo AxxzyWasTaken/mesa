@@ -4355,7 +4355,9 @@ if with_tests
   foreach chip : ['g13g', 'g16g', 'g17p', 'full_g15g', 'full_g16g',
                   'full_g17p', 'full_g17g', 'full_g18g', 'narrow_g15g',
                   'narrow_g16g', 'narrow_g17p', 'narrow_g17g', 'narrow_g18g',
-                  'shared_g13g', 'shared_g17p', 'shared_g17g']
+                  'shared_g13g', 'shared_g17p', 'shared_g17g',
+                  'stream_query_g13g', 'stream_query_g17p',
+                  'stream_query_g17g']
     test('hk_conservative_xfb_' + chip, hk_conservative_xfb_test,
       args : [chip], timeout : 240, suite : ['asahi'])
   endforeach
