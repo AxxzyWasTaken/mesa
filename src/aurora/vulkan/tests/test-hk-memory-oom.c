@@ -1697,7 +1697,7 @@ main(void)
     * isolation, ZERO_INITIALIZE fresh-BO allocation, and CPU-map refusal on
     * drm/aurora. */
    {
-      struct agx_aurora_v2_state v2 = { .private_cached = true };
+      struct agx_aurora_v2_state v2 = {0};
       dev->dev.aurora_v2 = &v2;
       pdev->dev.aurora_v2 = &v2;
       const uint8_t saved_count = pdev->mem_type_count;
@@ -1730,7 +1730,7 @@ main(void)
       assert(hk_device_memory_copy_map(priv) == NULL);
 
       /* hk_BindBufferMemory2 marks non-sparse buffers bound to GPU-cached BOs
-       * on drm/aurora, and leaves uncached/overridden/drm-asahi buffers clear. */
+       * on drm/aurora, and leaves uncached and drm-asahi buffers clear. */
       {
          struct hk_buffer b_cached = {0};
          vk_object_base_init(&dev->vk, &b_cached.vk.base, VK_OBJECT_TYPE_BUFFER);
@@ -1743,21 +1743,6 @@ main(void)
          assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bi_cached) ==
                 VK_SUCCESS);
          assert(b_cached.gpu_cached);
-
-         /* AURORA_GPU_CACHED=0 / AURORA_GPU_UNCACHED=1 disables caching. */
-         v2.private_cached = false;
-         struct hk_buffer b_override = {0};
-         vk_object_base_init(&dev->vk, &b_override.vk.base,
-                             VK_OBJECT_TYPE_BUFFER);
-         b_override.vk.size = MIB;
-         const VkBindBufferMemoryInfo bi_override = {
-            .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
-            .buffer = hk_buffer_to_handle(&b_override),
-            .memory = priv_mem,
-         };
-         assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1,
-                                     &bi_override) == VK_SUCCESS);
-         assert(!b_override.gpu_cached);
 
          /* drm/asahi (aurora_v2 == NULL) never marks buffers GPU-cached. */
          dev->dev.aurora_v2 = NULL;
@@ -1774,7 +1759,6 @@ main(void)
          assert(!b_asahi.gpu_cached);
 
          dev->dev.aurora_v2 = &v2;
-         v2.private_cached = true;
       }
 
       void *mapped = (void *)0x1;
@@ -1867,17 +1851,6 @@ main(void)
          assert(bind_log_addrs[1] == fake_va.addr + dev->dev.sparse_ro_offset);
          assert(bind_log_flags[1] == (DRM_ASAHI_BIND_READ | AGX_BIND_CACHED));
 
-         /* With private_cached disabled (AURORA_GPU_CACHED=0), omit AGX_BIND_CACHED. */
-         v2.private_cached = false;
-         bind_log_count = 0;
-         assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bda_bind) ==
-                VK_SUCCESS);
-         assert(bind_log_count == 2);
-         assert(bind_log_flags[0] ==
-                (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
-         assert(bind_log_flags[1] == DRM_ASAHI_BIND_READ);
-         v2.private_cached = true;
-
          /* Uncached HOST_VISIBLE memory must also omit AGX_BIND_CACHED. */
          assert(alloc_type(dev, MIB, 1, &vis_mem) == VK_SUCCESS);
          const VkBindBufferMemoryInfo vis_bind = {
@@ -1915,7 +1888,6 @@ main(void)
       assert((hk_device_memory_from_handle(exp_mem)->bo->flags &
               AGX_BO_GPU_CACHED) == 0);
       {
-         v2.gpu_cached = true;
          struct hk_buffer b_exp = {0};
          vk_object_base_init(&dev->vk, &b_exp.vk.base, VK_OBJECT_TYPE_BUFFER);
          b_exp.vk.size = MIB;
@@ -1927,7 +1899,6 @@ main(void)
          assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bi_exp) ==
                 VK_SUCCESS);
          assert(!b_exp.gpu_cached);
-         v2.gpu_cached = false;
       }
       hk_FreeMemory(hk_device_to_handle(dev), exp_mem, &allocator);
 

@@ -2882,7 +2882,7 @@ main(void)
       vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
       assert(hk_device_init_meta(dev) == VK_SUCCESS);
 
-      struct agx_aurora_v2_state v2 = { .private_cached = true };
+      struct agx_aurora_v2_state v2 = {0};
       struct agx_va dummy_va = { .addr = 0x50000000ull };
       const uint64_t copy_64m = 64ull << 20;
       const uint64_t copy_16m = 16ull << 20;
