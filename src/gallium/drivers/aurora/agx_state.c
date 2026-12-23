@@ -16198,6 +16198,12 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .disable_tri_merging =
          (fs->fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0,
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
+      /* The same rule as on M3 and M4 and in Borealis. Left at zero, it tells
+       * the hardware that every shader may change its depth. */
+      .fragment_depth_mode = agx_ppp_fragment_depth_mode(
+         agx_translate_depth_layout(ctx->fs->b.info.depth_layout),
+         ctx->fs->b.info.early_fragment_tests,
+         ctx->fs->so && ctx->fs->so->info.writes_memory),
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .general_varyings = general_varyings,
       .varying_counts_32 = counts_32,
