@@ -1680,6 +1680,26 @@ agx_get_scissor_extents(const struct pipe_viewport_state *vp,
    }
 }
 
+/* The VIEWPORT record of a viewport. */
+static struct agx_ppp_viewport_transform_raw
+agx_viewport_words(const struct pipe_viewport_state *vp, bool clip_halfz)
+{
+   const struct agx_viewport_axis x =
+      agx_viewport_transform(vp->translate[0], vp->scale[0]);
+   const struct agx_viewport_axis y =
+      agx_viewport_transform(vp->translate[1], vp->scale[1]);
+   const float translate_z = vp->translate[2], scale_z = vp->scale[2];
+
+   return (struct agx_ppp_viewport_transform_raw){
+      .translate_x = fui(x.translate),
+      .scale_x = fui(x.scale),
+      .translate_y = fui(y.translate),
+      .scale_y = fui(y.scale),
+      .translate_z = fui(clip_halfz ? translate_z : translate_z - scale_z),
+      .scale_z = fui(clip_halfz ? scale_z : scale_z * 2.0f),
+   };
+}
+
 static void
 agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
                             uint8_t **out, const struct pipe_viewport_state *vp,
@@ -1757,24 +1777,11 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
 
    /* Upload viewports */
    for (unsigned i = 0; i < count; ++i) {
-      const struct agx_viewport_axis x =
-         agx_viewport_transform(vp[i].translate[0], vp[i].scale[0]);
-      const struct agx_viewport_axis y =
-         agx_viewport_transform(vp[i].translate[1], vp[i].scale[1]);
+      const struct agx_ppp_viewport_transform_raw words =
+         agx_viewport_words(&vp[i], clip_halfz);
 
-      agx_ppp_push(&ppp, VIEWPORT, cfg) {
-         cfg.translate_x = x.translate;
-         cfg.translate_y = y.translate;
-         cfg.translate_z = vp[i].translate[2];
-         cfg.scale_x = x.scale;
-         cfg.scale_y = y.scale;
-         cfg.scale_z = vp[i].scale[2];
-
-         if (!clip_halfz) {
-            cfg.translate_z -= cfg.scale_z;
-            cfg.scale_z *= 2;
-         }
-      }
+      static_assert(sizeof(words) == AGX_VIEWPORT_LENGTH, "one record");
+      agx_ppp_push_packed(&ppp, &words, VIEWPORT);
    }
 
    bool emitted = agx_gallium_ppp_fini(batch, out, &ppp);
@@ -15781,98 +15788,13 @@ agx_hal300_point_object_type(const struct agx_rasterizer *rast)
 #define MAX_PPP_UPDATES 2
 #define IS_DIRTY(ST)    !!(ctx->dirty & AGX_DIRTY_##ST)
 
-/* HAL300 uses full Ioto program pointers and separate viewport/base/graphics
- * PPP records. Use the same captured codecs as Honeykrisp; the legacy USC and
- * HAL200 bind-tail layouts are not compatible with this command processor.
- */
-static bool
-agx_native_g17g_viewport_scissor_records(struct agx_batch *batch,
-                                 struct agx_vdm_ppp_state_core records[2])
-{
-   struct agx_context *ctx = batch->ctx;
-   struct agx_device *dev = agx_device(ctx->base.screen);
-   const struct agx_rasterizer *rast = ctx->rast;
-   unsigned minx, miny, maxx, maxy;
-   const struct pipe_viewport_state *vp = &ctx->viewport[0];
-   agx_get_scissor_extents(vp, rast->base.scissor ? &ctx->scissor[0] : NULL,
-                           &batch->key, batch->viewport_inset, &minx, &miny,
-                           &maxx, &maxy);
-   float minz, maxz;
-   util_viewport_zmin_zmax(vp, rast->base.clip_halfz, &minz, &maxz);
-   const struct agx_ppp_hal300_scissor_record_fields scissor_fields = {
-      .min_x = minx, .max_x = maxx, .min_y = miny, .max_y = maxy,
-      .min_z_raw = fui(minz), .max_z_raw = fui(maxz),
-   };
-   struct agx_ppp_hal300_scissor_record scissor;
-   if (minx > UINT16_MAX || miny > UINT16_MAX ||
-       maxx > UINT16_MAX || maxy > UINT16_MAX ||
-       !agx_ppp_hal300_scissor_record_pack(dev->chip, &scissor_fields, &scissor))
-      return false;
-   /* As on AGX2: twice the units, the slope scale and the clamp. The
-    * graphics record enables it only for triangles with a bias. */
-   const struct agx_ppp_hal300_depth_bias_record_fields bias_fields = {
-      .depth_bias_raw = fui(rast->depth_bias ? rast->base.offset_units * 2.0f : 0.0f),
-      .slope_scale_raw = fui(rast->depth_bias ? rast->base.offset_scale : 0.0f),
-      .clamp_raw = fui(rast->depth_bias ? rast->base.offset_clamp : 0.0f),
-   };
-   struct agx_ppp_hal300_depth_bias_record bias;
-   if (!agx_ppp_hal300_depth_bias_record_pack(dev->chip, &bias_fields, &bias))
-      return false;
-   const struct agx_ppp_hal300_depth_bias_scissor_bases_fields base_fields = {
-      .scissor_base = agx_pool_upload_aligned(&batch->pool, scissor.bytes,
-                                               scissor.length, 64),
-      .depth_bias_base = agx_pool_upload_aligned(&batch->pool, bias.bytes,
-                                                  bias.length, 64),
-   };
-   struct agx_ppp_hal300_depth_bias_scissor_bases bases;
-   if (!base_fields.scissor_base || !base_fields.depth_bias_base ||
-       !agx_ppp_hal300_depth_bias_scissor_bases_pack(dev->chip, &base_fields, &bases))
-      return false;
-
-   const unsigned max_x = MIN2(DIV_ROUND_UP(MAX2(maxx, 1u), 32u), 512u);
-   const unsigned max_y = MIN2(DIV_ROUND_UP(MAX2(maxy, 1u), 32u), 512u);
-   struct agx_region_clip_packed region_clip;
-   agx_pack(&region_clip, REGION_CLIP, cfg) {
-      cfg.enable = true;
-      cfg.min_x = MIN2(minx / 32u, max_x - 1u);
-      cfg.min_y = MIN2(miny / 32u, max_y - 1u);
-      cfg.max_x = max_x;
-      cfg.max_y = max_y;
-   }
-   const struct agx_viewport_axis x =
-      agx_viewport_transform(vp->translate[0], vp->scale[0]);
-   const struct agx_viewport_axis y =
-      agx_viewport_transform(vp->translate[1], vp->scale[1]);
-   struct agx_ppp_viewport_payload_fields viewport_fields = {
-      .viewport_count = 1,
-      .viewports[0] = {
-         .translate_x = fui(x.translate), .scale_x = fui(x.scale),
-         .translate_y = fui(y.translate), .scale_y = fui(y.scale),
-         .translate_z = fui(rast->base.clip_halfz ? vp->translate[2]
-                                : vp->translate[2] - vp->scale[2]),
-         .scale_z = fui(rast->base.clip_halfz ? vp->scale[2] : vp->scale[2] * 2.0f),
-      },
-   };
-   memcpy(&viewport_fields.region_clip_raw[0], &region_clip, sizeof(region_clip));
-   struct agx_viewport_control_packed control;
-   agx_pack(&control, VIEWPORT_CONTROL, cfg) ;
-   memcpy(&viewport_fields.viewport_control_raw, &control, sizeof(control));
-   struct agx_ppp_viewport_payload_core viewport;
-   if (!agx_ppp_viewport_payload_core_pack(dev->chip, &viewport_fields, &viewport))
-      return false;
-
-   const uint64_t vp_gpu = agx_pool_upload_aligned(&batch->pool, viewport.bytes,
-                                                   viewport.length, 64);
-   const uint64_t bases_gpu = agx_pool_upload_aligned(&batch->pool, bases.bytes,
-                                                      bases.length, 64);
-   return vp_gpu && bases_gpu &&
-          agx_gallium_ppp_record(dev->chip, vp_gpu, viewport.length / 4, &records[0]) &&
-          agx_gallium_ppp_record(dev->chip, bases_gpu, bases.length / 4, &records[1]);
-}
-
-
 static uint32_t
 agx_g17p_stencil_word(const struct pipe_stencil_state *stencil);
+
+static bool
+agx_g17g_viewport_scissor_records(struct agx_batch *batch,
+                                 const struct agx_compiled_shader *vs,
+                                 struct agx_vdm_ppp_state_core records[2]);
 
 /* An input that the rasterizer makes, not the vertex shader: gl_PointCoord, and
  * the texture coordinates that it replaces in point sprites. The linker,
@@ -16445,7 +16367,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
     * for the whole batch; switching batches dirties all state.
     */
    if (ctx->dirty & (AGX_DIRTY_VIEWPORT | AGX_DIRTY_SCISSOR_ZBIAS | AGX_DIRTY_RS)) {
-      if (!agx_native_g17g_viewport_scissor_records(batch, records))
+      if (!agx_g17g_viewport_scissor_records(batch, vs, records))
          return NULL;
       record_count = 2;
    }
@@ -16613,10 +16535,6 @@ agx_g17p_draw_state(struct agx_batch *batch,
                               &batch->key, batch->viewport_inset, &minx, &miny,
                               &maxx, &maxy);
       util_viewport_zmin_zmax(vp, halfz, &minz, &maxz);
-      const struct agx_viewport_axis x =
-         agx_viewport_transform(vp->translate[0], vp->scale[0]);
-      const struct agx_viewport_axis y =
-         agx_viewport_transform(vp->translate[1], vp->scale[1]);
 
       state->viewports[i] = (struct agx_hal200_viewport){
          .min_x = minx,
@@ -16625,15 +16543,7 @@ agx_g17p_draw_state(struct agx_batch *batch,
          .max_y = maxy,
          .min_z_raw = fui(minz),
          .max_z_raw = fui(maxz),
-         .transform = {
-            .translate_x = fui(x.translate),
-            .scale_x = fui(x.scale),
-            .translate_y = fui(y.translate),
-            .scale_y = fui(y.scale),
-            .translate_z = fui(halfz ? vp->translate[2]
-                                     : vp->translate[2] - vp->scale[2]),
-            .scale_z = fui(halfz ? vp->scale[2] : vp->scale[2] * 2.0f),
-         },
+         .transform = agx_viewport_words(vp, halfz),
       };
    }
 }
@@ -16714,29 +16624,23 @@ agx_g17p_emit_bind_state(struct agx_batch *batch, uint8_t *out,
  * HAL200 bind-tail layouts are not compatible with this command processor.
  */
 static bool
-agx_g18_viewports_overlap(const struct pipe_viewport_state *viewports,
-                          unsigned count)
+agx_g18_viewports_overlap(
+   const struct agx_ppp_viewport_transform_raw *viewports, unsigned count)
 {
    /* Native597: control bit 0 is set when any two viewport rectangles overlap.
     * Use double precision for their endpoints, which matches the native
     * results. Negative scales reverse the transform without changing its
-    * bounds. These are the viewports that the hardware gets. */
-   struct agx_viewport_axis x[AGX_MAX_VIEWPORTS], y[AGX_MAX_VIEWPORTS];
-   for (unsigned i = 0; i < count; ++i) {
-      x[i] = agx_viewport_transform(viewports[i].translate[0],
-                                    viewports[i].scale[0]);
-      y[i] = agx_viewport_transform(viewports[i].translate[1],
-                                    viewports[i].scale[1]);
-   }
-
+    * bounds. */
    for (unsigned i = 1; i < count; ++i) {
-      const double ix = x[i].translate, iy = y[i].translate;
-      const double iw = fabs((double)x[i].scale);
-      const double ih = fabs((double)y[i].scale);
+      const double ix = uif(viewports[i].translate_x);
+      const double iy = uif(viewports[i].translate_y);
+      const double iw = fabs((double)uif(viewports[i].scale_x));
+      const double ih = fabs((double)uif(viewports[i].scale_y));
       for (unsigned j = 0; j < i; ++j) {
-         const double jx = x[j].translate, jy = y[j].translate;
-         const double jw = fabs((double)x[j].scale);
-         const double jh = fabs((double)y[j].scale);
+         const double jx = uif(viewports[j].translate_x);
+         const double jy = uif(viewports[j].translate_y);
+         const double jw = fabs((double)uif(viewports[j].scale_x));
+         const double jh = fabs((double)uif(viewports[j].scale_y));
          if (ix + iw > jx - jw && ix - iw < jx + jw &&
              iy + ih > jy - jh && iy - ih < jy + jh)
             return true;
@@ -16795,29 +16699,23 @@ agx_g17g_viewport_scissor_records(struct agx_batch *batch,
          cfg.max_y = max_y;
       }
       memcpy(&viewport_fields.region_clip_raw[i], &region_clip, sizeof(region_clip));
-      const struct agx_viewport_axis x =
-         agx_viewport_transform(vp->translate[0], vp->scale[0]);
-      const struct agx_viewport_axis y =
-         agx_viewport_transform(vp->translate[1], vp->scale[1]);
-      viewport_fields.viewports[i] = (struct agx_ppp_viewport_transform_raw){
-         .translate_x = fui(x.translate), .scale_x = fui(x.scale),
-         .translate_y = fui(y.translate), .scale_y = fui(y.scale),
-         .translate_z = fui(rast->base.clip_halfz ? vp->translate[2]
-                                : vp->translate[2] - vp->scale[2]),
-         .scale_z = fui(rast->base.clip_halfz ? vp->scale[2] : vp->scale[2] * 2.0f),
-      };
+      viewport_fields.viewports[i] =
+         agx_viewport_words(vp, rast->base.clip_halfz);
    }
+   const bool agx3d = agx_chip_is_agx3d(dev->chip);
    viewport_fields.viewport_control_raw =
-      agx_chip_is_agx3d(dev->chip) &&
-      agx_g18_viewports_overlap(ctx->viewport, viewport_count);
+      agx3d &&
+      agx_g18_viewports_overlap(viewport_fields.viewports, viewport_count);
    /* HAL300 binds a complete bias record, not the legacy array index. Keep
     * it current on raster state changes even for a non-triangle draw: a
     * later triangle may reuse it, while its ISP enable is per primitive.
+    * M5 also gets the clamp of a bias without units and slope.
     */
-   const bool bias_active = agx_chip_is_agx3d(dev->chip) && rast->depth_bias &&
-      (rast->base.offset_units != 0.0f || rast->base.offset_scale != 0.0f);
+   const bool bias_active = rast->depth_bias &&
+      (!agx3d || rast->base.offset_units != 0.0f ||
+       rast->base.offset_scale != 0.0f);
    float bias = bias_active ? rast->base.offset_units * 2.0f : 0.0f;
-   if (bias_active && batch->key.zsbuf.texture &&
+   if (agx3d && bias_active && batch->key.zsbuf.texture &&
        agx_resource(batch->key.zsbuf.texture)->layout.format == PIPE_FORMAT_Z16_UNORM) {
       /* Native G18 depth bias pairs integer ISP bias with normalized Z16 depth
        * units. */
