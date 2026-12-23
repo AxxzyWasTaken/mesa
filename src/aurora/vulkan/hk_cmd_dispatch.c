@@ -1042,6 +1042,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->has_unflushed_xfer_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
+         cs->pending_xfer_chain = false;
+         cs->pending_xfer_reaches = 0;
          cs->pending_xfer_one_address = false;
          cs->pending_att_flush = false;
          cs->unflushed_cut = false;
@@ -1087,6 +1089,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->has_unflushed_xfer_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
+         cs->pending_xfer_chain = false;
+         cs->pending_xfer_reaches = 0;
          cs->pending_xfer_one_address = false;
          cs->pending_att_flush = false;
          cs->unflushed_cut = false;
@@ -1115,6 +1119,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->has_unflushed_xfer_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
+      cs->pending_xfer_chain = false;
+      cs->pending_xfer_reaches = 0;
       cs->pending_xfer_one_address = false;
       cs->pending_att_flush = false;
       cs->unflushed_cut = false;
@@ -1274,6 +1280,8 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->pending_robust_index_flush = false;
    cs->pending_indirect_vdm_flush = false;
    cs->pending_xfer_requires_global_store = false;
+   cs->pending_xfer_chain = false;
+   cs->pending_xfer_reaches = 0;
    cs->pending_xfer_one_address = false;
    if (barrier_pending || flush_pending) {
       hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
@@ -2896,7 +2904,7 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_cdm_flush_deferred_att(cmd, cs);
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool pure_ssbo_xfer_can_skip =
-      cs->pending_xfer_requires_global_store &&
+      cs->pending_xfer_requires_global_store && !cs->pending_xfer_chain &&
       !cmd->state.xfer_upload_recording && !cmd->in_meta &&
       !needs_flush && !writes_images &&
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
@@ -2926,6 +2934,8 @@ hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->pending_indirect_arg_flush = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
+      cs->pending_xfer_chain = false;
+      cs->pending_xfer_reaches = 0;
       cs->pending_xfer_one_address = false;
    }
    /* A transfer launch enters prepare() after hk_cmd_buffer_get_cs_general()
@@ -3345,6 +3355,8 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->has_unflushed_xfer_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
+      cs->pending_xfer_chain = false;
+      cs->pending_xfer_reaches = 0;
       cs->pending_xfer_one_address = false;
       if (cs == cmd->current_cs.cs) {
          cmd->state.cs.cdm_stream_has_images = false;

@@ -2856,6 +2856,17 @@ struct hk_cover_draw {
    struct hk_bg_eot bg;
 };
 
+/* How far a dependency chain has got: groups of pipeline stages, the graphics
+ * ones in the order they run. Compute and transfer have the values that
+ * hk_sync_kinds_src() and hk_sync_kinds_dst() give them. */
+enum hk_chain_stages {
+   HK_CHAIN_INPUT = 1 << 0, /* draw indirect; index and vertex input */
+   HK_CHAIN_COMPUTE = HK_SYNC_COMPUTE,
+   HK_CHAIN_XFER = HK_SYNC_XFER,
+   HK_CHAIN_GEOM = 1 << 3, /* shaders before the fragment shader */
+   HK_CHAIN_FRAG = 1 << 4, /* fragment shader, tests, attachments */
+};
+
 /* The images that the full-screen passes run as dispatches of a compute stream
  * (hk_fs2cs.c) may read in their shaders. Only images that can be an attachment
  * count: nothing else is compared with this. */
@@ -2974,6 +2985,17 @@ struct hk_cs {
     * materializing the strong flush; PBE transfers, texture consumers, app
     * compute dispatches, and stream close flush immediately. */
    bool pending_xfer_requires_global_store;
+   /* AGX3 CDM: a dependency chain that starts at the transfers waiting for
+    * pending_xfer_visibility_flush reached a later transfer that no dispatch
+    * could have skipped the flush behind, or let compute work read memory other
+    * than through shader loads (descriptor buffers, MEMORY_READ). No app
+    * compute dispatch may skip the flush, whatever
+    * pending_xfer_requires_global_store allows. */
+   bool pending_xfer_chain;
+   /* AGX3 CDM: the stages those chains have reached (enum hk_chain_stages).
+    * Only a barrier that starts from one of them continues a chain
+    * (hk_dependency_chain_links()). */
+   uint16_t pending_xfer_reaches;
    /* AGX3 CDM: set alongside pending_xfer_requires_global_store when the
     * barrier was recorded while memory may have a second GPU address
     * (hk_cmd_alias_scope()). Its writes are then visible only at the address
@@ -4424,6 +4446,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_xfer_chain = false;
+      a->pending_xfer_reaches = 0;
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
@@ -4451,6 +4475,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_xfer_chain = false;
+      a->pending_xfer_reaches = 0;
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;

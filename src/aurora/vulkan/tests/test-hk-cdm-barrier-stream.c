@@ -615,6 +615,8 @@ agx3_reset_cs_with_weak_barrier(struct fixture *f)
    f->cs.has_unflushed_xfer_write = false;
    f->cs.pending_xfer_visibility_flush = false;
    f->cs.pending_xfer_requires_global_store = false;
+   f->cs.pending_xfer_chain = false;
+   f->cs.pending_xfer_reaches = 0;
    f->cs.pending_xfer_one_address = false;
    f->cs.pending_att_flush = false;
    f->cs.pending_att_read_order = false;
@@ -2567,6 +2569,823 @@ test_agx3_defer_xfer_visibility_flush(void)
       simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
       fixture_fini(&f);
    }
+}
+
+/* Two uploads to one image are ordered by a chain of two barriers even when no
+ * draw runs between them: TRANSFER -> FRAGMENT, then FRAGMENT -> TRANSFER. The
+ * first barrier is deferred so that independent uploads can overlap; the second
+ * must stop the next upload from dropping the ordering record. */
+static void
+test_agx3_xfer_chain_orders_uploads(void)
+{
+   struct hk_image img = {0};
+   img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   img.vk.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+   const VkImageMemoryBarrier2 to_shader = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&img),
+   };
+   VkImageMemoryBarrier2 to_xfer = to_shader;
+   to_xfer.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   to_xfer.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+   to_xfer.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+   to_xfer.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   to_xfer.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   to_xfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   const VkMemoryBarrier2 to_xfer_exec = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+   };
+   const VkDependencyInfo first = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &to_shader,
+   };
+   const VkDependencyInfo second[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &to_xfer,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &to_xfer_exec,
+      },
+   };
+
+   /* What may follow the first link before a compute dispatch that only reads
+    * buffers. The dispatch must not start before the strong flush that the
+    * first link deferred. */
+   const VkMemoryBarrier2 frag_to_all = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+   };
+   const VkMemoryBarrier2 frag_to_copy_desc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT,
+   };
+   const VkMemoryBarrier2 frag_to_desc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT,
+   };
+   const VkMemoryBarrier2 ssbo_to_ssbo = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const struct {
+      const char *name;
+      const VkMemoryBarrier2 *links[2];
+      bool upload_between;
+   } readers[] = {
+      {"FRAGMENT -> ALL_COMMANDS memory read", {&frag_to_all}},
+      {"FRAGMENT -> COPY and COMPUTE descriptor read", {&frag_to_copy_desc}},
+      {"FRAGMENT -> COPY, FRAGMENT -> COMPUTE descriptor read",
+       {&to_xfer_exec, &frag_to_desc}},
+      {"FRAGMENT -> COPY, upload, FRAGMENT -> COMPUTE descriptor read",
+       {&to_xfer_exec, &frag_to_desc}, true},
+      {"FRAGMENT -> COPY, COMPUTE -> COMPUTE storage read",
+       {&to_xfer_exec, &ssbo_to_ssbo}},
+   };
+   /* A transfer read by storage buffer loads alone: may stay weak. */
+   const VkMemoryBarrier2 copy_to_ssbo = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo copy_to_ssbo_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &copy_to_ssbo,
+   };
+   unsigned failures = 0;
+
+   const struct {
+      enum agx_chip chip;
+      unsigned gen;
+   } chips[] = {
+      {AGX_CHIP_G15S, 15}, {AGX_CHIP_G16G, 16}, {AGX_CHIP_G17P, 17},
+      {AGX_CHIP_G17G, 17}, {AGX_CHIP_G17S, 17},
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct fixture f;
+      fixture_init(&f, chips[ci].chip, chips[ci].gen, 0);
+      list_inithead(&f.cmd.control_streams);
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.dev.dev.params.num_clusters_total = 2;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      for (unsigned i = 0; i < ARRAY_SIZE(second); ++i) {
+         /* 1. Raw uploads keep the weak ordering record, with no overlap. */
+         agx3_reset_cs_with_weak_barrier(&f);
+         f.cs.overlap_precomp_end = f.cs.current;
+         f.cmd.state.cs.cdm_stream_has_images = false;
+         hk_sync_note_xfer_write(&f.cmd, &f.cs);
+         hk_CmdPipelineBarrier2(cb, &first);
+         assert(f.cs.pending_xfer_visibility_flush);
+         assert(f.cs.app_dispatch_end == f.cs.current);
+         assert(f.cs.overlap_precomp_end == f.cs.current);
+
+         hk_CmdPipelineBarrier2(cb, &second[i]);
+         assert(f.cs.app_dispatch_end == NULL);
+         assert(f.cs.overlap_precomp_end == NULL);
+         assert(f.cs.weak_barrier_end == f.cs.current);
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.pending_xfer_visibility_flush);
+         assert(f.cs.pending_xfer_requires_global_store);
+
+         f.cmd.state.xfer_upload_recording = true;
+         f.cmd.state.xfer_global_store_recording = true;
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+         f.cmd.state.xfer_global_store_recording = false;
+         assert(f.cs.stats.flushes == 0);
+
+         /* An upload through the image hardware needs the strong flush. */
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, true);
+         f.cmd.state.xfer_upload_recording = false;
+         assert(f.cs.stats.flushes == 1);
+         assert(!f.cs.pending_xfer_visibility_flush);
+
+         /* 2. After an image write the chain flushes at the barrier. */
+         agx3_reset_cs_with_weak_barrier(&f);
+         f.cs.overlap_precomp_end = f.cs.current;
+         f.cmd.state.cs.cdm_stream_has_images = true;
+         hk_sync_note_xfer_write(&f.cmd, &f.cs);
+         hk_CmdPipelineBarrier2(cb, &first);
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.pending_xfer_visibility_flush);
+         hk_CmdPipelineBarrier2(cb, &second[i]);
+         assert(f.cs.stats.flushes == 1);
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert(f.cs.overlap_precomp_end == NULL);
+         assert(!f.cs.pending_xfer_visibility_flush);
+
+         /* 3. With no first link there is no chain: independent uploads still
+          *    overlap. */
+         agx3_reset_cs_with_weak_barrier(&f);
+         f.cs.overlap_precomp_end = f.cs.current;
+         f.cmd.state.cs.cdm_stream_has_images = false;
+         hk_sync_note_xfer_write(&f.cmd, &f.cs);
+         hk_CmdPipelineBarrier2(cb, &second[i]);
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.overlap_precomp_end == f.cs.current);
+         assert(!f.cs.pending_xfer_visibility_flush);
+      }
+
+      /* 4. A compute dispatch behind the chain gets the first link's flush,
+       *    whatever extended the chain to it. */
+      for (unsigned i = 0; i < ARRAY_SIZE(readers); ++i) {
+         agx3_reset_cs_with_weak_barrier(&f);
+         f.cs.overlap_precomp_end = f.cs.current;
+         f.cmd.state.cs.cdm_stream_has_images = false;
+         hk_sync_note_xfer_write(&f.cmd, &f.cs);
+         hk_CmdPipelineBarrier2(cb, &first);
+         for (unsigned l = 0; l < ARRAY_SIZE(readers[i].links); ++l) {
+            if (!readers[i].links[l])
+               continue;
+            const VkDependencyInfo dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = 1,
+               .pMemoryBarriers = readers[i].links[l],
+            };
+            hk_CmdPipelineBarrier2(cb, &dep);
+            if (l == 0 && readers[i].upload_between) {
+               f.cmd.state.xfer_upload_recording = true;
+               f.cmd.state.xfer_global_store_recording = true;
+               hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+               hk_sync_note_xfer_write(&f.cmd, &f.cs);
+               f.cmd.state.xfer_global_store_recording = false;
+               f.cmd.state.xfer_upload_recording = false;
+               assert(f.cs.stats.flushes == 0);
+            }
+         }
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+         if (f.cs.stats.flushes != 1 || f.cs.pending_xfer_visibility_flush) {
+            fprintf(stderr, "chip %u, %s: %u flushes before the dispatch\n",
+                    chips[ci].chip, readers[i].name,
+                    (unsigned)f.cs.stats.flushes);
+            failures++;
+         }
+
+         /* The flush ends the chain. A later transfer that only storage
+          * buffer loads read stays weak again. */
+         f.cs.current = f.stream + 128;
+         f.cs.weak_barrier_end = f.cs.current;
+         f.cs.stats.flushes = 0;
+         f.cmd.state.cs.cdm_stream_has_images = false;
+         hk_sync_note_xfer_write(&f.cmd, &f.cs);
+         hk_CmdPipelineBarrier2(cb, &copy_to_ssbo_dep);
+         assert(f.cs.pending_xfer_requires_global_store);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+         if (f.cs.stats.flushes != 0) {
+            fprintf(stderr, "chip %u, after %s: the chain did not end\n",
+                    chips[ci].chip, readers[i].name);
+            failures++;
+         }
+      }
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+   assert(failures == 0);
+}
+
+static void
+agx3_xfer_fixture_init(struct fixture *f, enum agx_chip chip, unsigned gen,
+                       unsigned dies)
+{
+   fixture_init(f, chip, gen, 0);
+   list_inithead(&f->cmd.control_streams);
+   list_addtail(&f->cs.node, &f->cmd.control_streams);
+   f->cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   f->dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f->cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   f->dev.dev.params.num_clusters_total = 2 * dies;
+   f->dev.dev.params.num_dies = dies;
+}
+
+/* One launch, with the weak ordering record in its tail. */
+static void
+agx3_launch(struct fixture *f)
+{
+   f->cs.current = (uint8_t *)f->cs.current + 32;
+   assert((uint8_t *)f->cs.current < f->stream + sizeof(f->stream));
+   f->cs.weak_barrier_end = f->cs.current;
+   f->cs.app_dispatch_end = f->cs.current;
+}
+
+static void
+agx3_upload(struct fixture *f, bool image_writes)
+{
+   f->cmd.state.xfer_upload_recording = true;
+   f->cmd.state.xfer_global_store_recording = !image_writes;
+   hk_agx3_prepare_cdm_dispatch_ex(&f->cmd, &f->cs, true, image_writes);
+   f->cmd.state.xfer_global_store_recording = false;
+   f->cmd.state.xfer_upload_recording = false;
+   agx3_launch(f);
+   f->cs.overlap_precomp_end = f->cs.current;
+   hk_sync_note_xfer_write(&f->cmd, &f->cs);
+}
+
+static void
+agx3_barrier(struct fixture *f, VkPipelineStageFlags2 src,
+             VkAccessFlags2 src_access, VkPipelineStageFlags2 dst,
+             VkAccessFlags2 dst_access)
+{
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = src,
+      .srcAccessMask = src_access,
+      .dstStageMask = dst,
+      .dstAccessMask = dst_access,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f->cmd), &dep);
+}
+
+/* One call with up to two barriers of no source access, as memory or as buffer
+ * barriers. */
+struct agx3_link {
+   VkPipelineStageFlags2 src, dst;
+   VkAccessFlags2 access;
+};
+
+static void
+agx3_links(struct fixture *f, const struct agx3_link links[2], bool buffers)
+{
+   VkMemoryBarrier2 memory[2];
+   VkBufferMemoryBarrier2 buffer[2];
+   uint32_t count = 0;
+   for (; count < 2 && links[count].dst; ++count) {
+      memory[count] = (VkMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = links[count].src,
+         .dstStageMask = links[count].dst,
+         .dstAccessMask = links[count].access,
+      };
+      buffer[count] = (VkBufferMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = links[count].src,
+         .dstStageMask = links[count].dst,
+         .dstAccessMask = links[count].access,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .size = VK_WHOLE_SIZE,
+      };
+   }
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = buffers ? 0 : count,
+      .pMemoryBarriers = memory,
+      .bufferMemoryBarrierCount = buffers ? count : 0,
+      .pBufferMemoryBarriers = buffer,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f->cmd), &dep);
+}
+
+/* Which barriers end a dependency chain from an upload to a later one, and what
+ * each chain costs. Uploads through the image hardware need the strong flush
+ * between them; raw uploads, and dispatches that only load what a barrier made
+ * visible to storage buffer loads, keep the weak ordering record. */
+static void
+test_agx3_xfer_chain_links(void)
+{
+   const VkPipelineStageFlags2 copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+   const VkPipelineStageFlags2 frag = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 vert = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+   const VkPipelineStageFlags2 index = VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+   const VkPipelineStageFlags2 vs = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+   const VkPipelineStageFlags2 indirect = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkPipelineStageFlags2 gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkAccessFlags2 write = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   const VkAccessFlags2 ssbo = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   const VkAccessFlags2 desc = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+
+   const struct {
+      enum agx_chip chip;
+      unsigned gen;
+   } chips[] = {
+      {AGX_CHIP_G15S, 15}, {AGX_CHIP_G16G, 16}, {AGX_CHIP_G17P, 17},
+      {AGX_CHIP_G17G, 17}, {AGX_CHIP_G17S, 17},
+   };
+   /* The stages the first link reaches, the stages the last one starts from,
+    * and whether Vulkan (with graphics split in front of its first shader and
+    * of the fragment shader) joins them. */
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 first_dst, last_src;
+      bool chain;
+   } links[] = {
+      {"FRAGMENT, FRAGMENT", frag, frag, true},
+      {"FRAGMENT, COMPUTE", frag, comp, false},
+      {"FRAGMENT, FRAGMENT|COMPUTE", frag, frag | comp, true},
+      {"FRAGMENT, ALL_COMMANDS", frag, all, true},
+      {"FRAGMENT, COPY", frag, copy, false},
+      {"COMPUTE, FRAGMENT", comp, frag, false},
+      {"COMPUTE, VERTEX_INPUT", comp, vert, false},
+      {"COMPUTE, COMPUTE", comp, comp, true},
+      {"COMPUTE, FRAGMENT|COMPUTE", comp, frag | comp, true},
+      {"COMPUTE, ALL_COMMANDS", comp, all, true},
+      {"COMPUTE, COPY", comp, copy, false},
+      {"FRAGMENT|COMPUTE, FRAGMENT", frag | comp, frag, true},
+      {"FRAGMENT|COMPUTE, COMPUTE", frag | comp, comp, true},
+      {"FRAGMENT|COMPUTE, FRAGMENT|COMPUTE", frag | comp, frag | comp, true},
+      {"FRAGMENT|COMPUTE, ALL_COMMANDS", frag | comp, all, true},
+      /* Stages before the fragment shader do not wait for what it waits for. */
+      {"FRAGMENT, DRAW_INDIRECT", frag, indirect, false},
+      {"FRAGMENT, VERTEX_INPUT", frag, vert, false},
+      {"FRAGMENT, INDEX_INPUT", frag, index, false},
+      {"FRAGMENT, VERTEX_ATTRIBUTE_INPUT", frag,
+       VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT, false},
+      {"FRAGMENT, VERTEX_SHADER", frag, vs, false},
+      {"FRAGMENT, TESSELLATION_CONTROL", frag,
+       VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT, false},
+      {"FRAGMENT, TESSELLATION_EVALUATION", frag,
+       VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT, false},
+      {"FRAGMENT, GEOMETRY_SHADER", frag,
+       VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT, false},
+      {"FRAGMENT, TASK_SHADER", frag, VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
+       false},
+      {"FRAGMENT, MESH_SHADER", frag, VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
+       false},
+      {"FRAGMENT, PRE_RASTERIZATION", frag,
+       VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT, false},
+      {"FRAGMENT, DRAW_INDIRECT|VERTEX_INPUT|VERTEX_SHADER", frag,
+       indirect | vert | vs, false},
+      {"FRAGMENT, TOP_OF_PIPE", frag, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+       false},
+      {"COLOR_ATTACHMENT_OUTPUT, VERTEX_INPUT",
+       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, vert, false},
+      {"FRAGMENT|COMPUTE, VERTEX_INPUT", frag | comp, vert, false},
+      /* The fragment shader and later stages do, and so do masks that hold
+       * one of them. */
+      {"FRAGMENT, EARLY_FRAGMENT_TESTS", frag,
+       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, true},
+      {"FRAGMENT, LATE_FRAGMENT_TESTS", frag,
+       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, true},
+      {"FRAGMENT, COLOR_ATTACHMENT_OUTPUT", frag,
+       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, true},
+      {"FRAGMENT, VERTEX_INPUT|FRAGMENT", frag, vert | frag, true},
+      {"FRAGMENT, ALL_GRAPHICS", frag, gfx, true},
+      {"FRAGMENT, BOTTOM_OF_PIPE", frag, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+       true},
+      /* Draw indirect and vertex input do not wait for what the shaders wait
+       * for: textures for all shaders, then an index or indirect buffer that
+       * turns into a copy target. */
+      {"VERTEX_SHADER, VERTEX_INPUT", vs, vert, false},
+      {"VERTEX_SHADER|FRAGMENT, VERTEX_INPUT", vs | frag, vert, false},
+      {"VERTEX_SHADER|FRAGMENT, INDEX_INPUT", vs | frag, index, false},
+      {"VERTEX_SHADER|FRAGMENT, VERTEX_ATTRIBUTE_INPUT", vs | frag,
+       VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT, false},
+      {"VERTEX_SHADER|FRAGMENT, DRAW_INDIRECT", vs | frag, indirect, false},
+      {"VERTEX_SHADER|FRAGMENT|COMPUTE, INDEX_INPUT", vs | frag | comp, index,
+       false},
+      {"VERTEX_SHADER|FRAGMENT|COMPUTE, DRAW_INDIRECT", vs | frag | comp,
+       indirect, false},
+      {"PRE_RASTERIZATION, DRAW_INDIRECT|VERTEX_INPUT",
+       VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT, indirect | vert,
+       false},
+      {"SHADING_RATE_ATTACHMENT, VERTEX_SHADER",
+       VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR, vs, false},
+      /* What a stage waits for, it and the later ones continue. */
+      {"VERTEX_INPUT, VERTEX_INPUT", vert, vert, true},
+      {"VERTEX_INPUT, VERTEX_SHADER", vert, vs, true},
+      {"VERTEX_INPUT, FRAGMENT", vert, frag, true},
+      {"INDEX_INPUT, INDEX_INPUT", index, index, true},
+      {"INDEX_INPUT, PRE_RASTERIZATION", index,
+       VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT, true},
+      {"VERTEX_SHADER, VERTEX_SHADER", vs, vs, true},
+      {"VERTEX_SHADER, FRAGMENT", vs, frag, true},
+      {"VERTEX_SHADER|FRAGMENT, VERTEX_SHADER", vs | frag, vs, true},
+      {"VERTEX_SHADER|FRAGMENT, VERTEX_INPUT|VERTEX_SHADER", vs | frag,
+       vert | vs, true},
+      {"VERTEX_SHADER|FRAGMENT, ALL_GRAPHICS", vs | frag, gfx, true},
+      {"VERTEX_INPUT|FRAGMENT, INDEX_INPUT", vert | frag, index, true},
+      {"ALL_GRAPHICS, VERTEX_INPUT", gfx, vert, true},
+      {"ALL_GRAPHICS, FRAGMENT", gfx, frag, true},
+      /* Draw indirect comes before the compute shader of a dispatch, and is
+       * part of ALL_GRAPHICS. The other graphics stages are not. */
+      {"DRAW_INDIRECT, DRAW_INDIRECT", indirect, indirect, true},
+      {"DRAW_INDIRECT, COMPUTE", indirect, comp, true},
+      {"ALL_GRAPHICS, COMPUTE", gfx, comp, true},
+      {"COMPUTE, DRAW_INDIRECT", comp, indirect, false},
+      {"COMPUTE, ALL_GRAPHICS", comp, gfx, false},
+      {"VERTEX_INPUT, COMPUTE", vert, comp, false},
+      {"VERTEX_SHADER|FRAGMENT, COMPUTE", vs | frag, comp, false},
+   };
+   /* The barrier in front of each upload of a loop. The last one orders
+    * everything and names no access. */
+   const struct agx3_link loops[] = {
+      {vert, copy, write}, {comp, copy, write}, {vert | comp, copy, write},
+      {all, copy, write},  {copy, copy, write}, {all, all, 0},
+   };
+   /* A raw upload that storage loads in first_dst read, ALL_COMMANDS ->
+    * ALL_COMMANDS with no access if through_all is set, and a last call. A
+    * dispatch that only loads from buffers takes the flush if one barrier of
+    * the last call both continues the chain and lets compute work read
+    * descriptor buffers or anything. */
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 first_dst;
+      bool through_all;
+      struct agx3_link last[2];
+      bool flush;
+   } fetches[] = {
+      {"COMPUTE, ALL_COMMANDS, FRAGMENT -> COMPUTE descriptor read", comp, true,
+       {{frag, comp, desc}}, true},
+      {"COMPUTE, ALL_COMMANDS, VERTEX_INPUT -> COMPUTE descriptor read", comp,
+       true, {{vert, comp, desc}}, true},
+      {"COMPUTE, ALL_COMMANDS, FRAGMENT -> COMPUTE storage read", comp, true,
+       {{frag, comp, ssbo}}, false},
+      {"FRAGMENT, FRAGMENT -> COMPUTE descriptor read", frag, false,
+       {{frag, comp, desc}}, true},
+      {"FRAGMENT, FRAGMENT -> COMPUTE memory read", frag, false,
+       {{frag, comp, VK_ACCESS_2_MEMORY_READ_BIT}}, true},
+      {"VERTEX_SHADER, VERTEX_SHADER -> COMPUTE descriptor read", vs, false,
+       {{vs, comp, desc}}, true},
+      {"FRAGMENT|COMPUTE, FRAGMENT -> COMPUTE storage read", frag | comp, false,
+       {{frag, comp, ssbo}}, false},
+      {"COMPUTE, FRAGMENT -> COMPUTE descriptor read", comp, false,
+       {{frag, comp, desc}}, false},
+      {"FRAGMENT|COMPUTE, VERTEX_SHADER -> COMPUTE descriptor read",
+       frag | comp, false, {{vs, comp, desc}}, false},
+      {"VERTEX_SHADER|COMPUTE, VERTEX_INPUT -> COMPUTE descriptor read",
+       vs | comp, false, {{vert, comp, desc}}, false},
+      {"VERTEX_INPUT|COMPUTE, VERTEX_SHADER -> COMPUTE descriptor read",
+       vert | comp, false, {{vs, comp, desc}}, true},
+      /* ALL_GRAPHICS waits for the chain, but no dispatch reads there. */
+      {"FRAGMENT|COMPUTE, FRAGMENT -> ALL_GRAPHICS memory read", frag | comp,
+       false, {{frag, gfx, VK_ACCESS_2_MEMORY_READ_BIT}}, false},
+      /* The two barriers of a call do not add up. */
+      {"FRAGMENT|COMPUTE, storage read next to NONE -> COMPUTE descriptor read",
+       frag | comp, false,
+       {{frag, comp, ssbo}, {VK_PIPELINE_STAGE_2_NONE, comp, desc}}, false},
+      {"FRAGMENT|COMPUTE, storage read next to VERTEX_INPUT -> COMPUTE "
+       "descriptor read", frag | comp, false,
+       {{frag, comp, ssbo}, {vert, comp, desc}}, false},
+      {"FRAGMENT|COMPUTE, storage read next to FRAGMENT -> FRAGMENT descriptor "
+       "read", frag | comp, false,
+       {{frag, comp, ssbo}, {frag, frag, desc}}, false},
+      {"FRAGMENT|COMPUTE, storage read next to FRAGMENT -> COMPUTE descriptor "
+       "read", frag | comp, false,
+       {{frag, comp, ssbo}, {frag, comp, desc}}, true},
+   };
+   unsigned failures = 0;
+
+#define CHECK_FLUSHES(want, ...)                                               \
+   do {                                                                        \
+      if (f.cs.stats.flushes != (want)) {                                      \
+         fprintf(stderr, "chip %u, ", f.dev.dev.chip);                         \
+         fprintf(stderr, __VA_ARGS__);                                         \
+         fprintf(stderr, ": %u flushes, not %u\n",                             \
+                 (unsigned)f.cs.stats.flushes, (unsigned)(want));              \
+         failures++;                                                           \
+      }                                                                        \
+   } while (0)
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct fixture f;
+      agx3_xfer_fixture_init(&f, chips[ci].chip, chips[ci].gen, 1);
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      struct hk_image img = {0};
+      img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img.vk.usage =
+         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      VkImageMemoryBarrier2 to_shader = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = copy,
+         .srcAccessMask = write,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&img),
+      };
+      const VkDependencyInfo to_shader_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &to_shader,
+      };
+#define RESET()                                                                \
+   do {                                                                        \
+      agx3_reset_cs_with_weak_barrier(&f);                                     \
+      f.cs.overlap_precomp_end = NULL;                                         \
+      f.cmd.state.cs.cdm_stream_has_images = false;                            \
+   } while (0)
+
+      /* 1. An upload, a barrier to its readers, a barrier back, an upload. */
+      for (unsigned i = 0; i < ARRAY_SIZE(links); ++i) {
+         to_shader.dstStageMask = links[i].first_dst;
+         /* Last links that start in this stream always keep the order. */
+         const bool ordered =
+            links[i].chain || (links[i].last_src & (comp | copy | indirect));
+
+         for (unsigned mode = 0; mode < 4; ++mode) {
+            const bool first_image = mode & 1, last_image = mode & 2;
+            RESET();
+            agx3_upload(&f, first_image);
+            hk_CmdPipelineBarrier2(cb, &to_shader_dep);
+            assert(f.cs.stats.flushes == 0);
+            assert(f.cs.pending_xfer_visibility_flush);
+            assert(f.cs.overlap_precomp_end == f.cs.current);
+            agx3_barrier(&f, links[i].last_src, 0, copy, write);
+            if ((f.cs.app_dispatch_end == NULL) != ordered ||
+                (f.cs.overlap_precomp_end == NULL) != ordered) {
+               fprintf(stderr, "chip %u, %s: the uploads are%s ordered\n",
+                       chips[ci].chip, links[i].name, ordered ? " not" : "");
+               failures++;
+            }
+            agx3_upload(&f, last_image);
+            CHECK_FLUSHES(links[i].chain && (first_image || last_image),
+                          "%s, %s upload then %s upload", links[i].name,
+                          first_image ? "image" : "raw",
+                          last_image ? "image" : "raw");
+         }
+      }
+
+      /* 2. If a dispatch reads the first upload, that takes the flush, and the
+       *    barrier back is an ordinary write after read. */
+      RESET();
+      to_shader.dstStageMask = comp;
+      agx3_upload(&f, true);
+      hk_CmdPipelineBarrier2(cb, &to_shader_dep);
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+      agx3_launch(&f);
+      CHECK_FLUSHES(1, "sampled dispatch");
+      agx3_barrier(&f, comp, 0, copy, write);
+      agx3_upload(&f, true);
+      CHECK_FLUSHES(1, "image upload after a sampled dispatch");
+      assert(f.cs.overlap_precomp_end == f.cs.current);
+
+      /* 3. A link back to a transfer, batched with the first use of another
+       *    image. A dispatch that only loads from buffers, with descriptor
+       *    buffers among them, still gets the flush. */
+      to_shader.dstStageMask = frag;
+      for (unsigned i = 0; i < 2; ++i) {
+         RESET();
+         agx3_upload(&f, false);
+         hk_CmdPipelineBarrier2(cb, &to_shader_dep);
+         VkImageMemoryBarrier2 batch[2] = {to_shader, to_shader};
+         batch[0].srcStageMask = frag;
+         batch[0].srcAccessMask = 0;
+         batch[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+         batch[1].srcStageMask = i ? copy : VK_PIPELINE_STAGE_2_NONE;
+         batch[1].srcAccessMask = 0;
+         batch[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+         for (unsigned b = 0; b < 2; ++b) {
+            batch[b].dstStageMask = copy;
+            batch[b].dstAccessMask = write;
+            batch[b].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+         }
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 2,
+            .pImageMemoryBarriers = batch,
+         };
+         hk_CmdPipelineBarrier2(cb, &dep);
+         agx3_upload(&f, false);
+         CHECK_FLUSHES(0, "raw uploads around batch %u", i);
+         agx3_barrier(&f, frag, 0, comp, desc);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+         CHECK_FLUSHES(1, "descriptor read after batch %u", i);
+      }
+
+      /* 4. Through compute, then graphics: COPY -> COMPUTE, COMPUTE ->
+       *    FRAGMENT, then FRAGMENT -> COPY and COMPUTE. */
+      for (unsigned i = 0; i < 2; ++i) {
+         RESET();
+         agx3_upload(&f, false);
+         agx3_barrier(&f, copy, write, comp, i ? ssbo : desc);
+         agx3_barrier(&f, comp, 0, frag, 0);
+         agx3_barrier(&f, frag, 0, copy | comp, write | desc);
+         assert(f.cs.app_dispatch_end == NULL);
+         assert(f.cs.overlap_precomp_end == NULL);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+         CHECK_FLUSHES(1, "chain %u through COMPUTE and FRAGMENT", i);
+      }
+
+      /* 5. A chain that lets a dispatch fetch descriptors, or not. */
+      for (unsigned i = 0; i < 2 * ARRAY_SIZE(fetches); ++i) {
+         const unsigned c = i / 2;
+         RESET();
+         agx3_upload(&f, false);
+         agx3_barrier(&f, copy, write, fetches[c].first_dst, ssbo);
+         if (fetches[c].through_all)
+            agx3_barrier(&f, all, 0, all, 0);
+         agx3_links(&f, fetches[c].last, i & 1);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+         CHECK_FLUSHES(fetches[c].flush, "%s (%s barriers)", fetches[c].name,
+                       i & 1 ? "buffer" : "memory");
+      }
+
+      /* 6. What storage buffer loads read stays weak: two raw uploads in a
+       *    row, a raw upload next to one for fragment shaders, and a loop of
+       *    uploads, whatever the barrier back to the next upload names. */
+      RESET();
+      agx3_upload(&f, false);
+      agx3_barrier(&f, copy, write, copy, write);
+      agx3_upload(&f, false);
+      agx3_barrier(&f, copy, write, comp, ssbo);
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      CHECK_FLUSHES(0, "two raw uploads");
+
+      RESET();
+      agx3_upload(&f, false);
+      hk_CmdPipelineBarrier2(cb, &to_shader_dep);
+      agx3_upload(&f, false);
+      agx3_barrier(&f, copy, write, comp, ssbo);
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      CHECK_FLUSHES(0, "raw uploads for FRAGMENT and COMPUTE");
+
+      for (unsigned i = 0; i < ARRAY_SIZE(loops); ++i) {
+         RESET();
+         for (unsigned n = 0; n < 16; ++n) {
+            agx3_barrier(&f, loops[i].src, 0, loops[i].dst, loops[i].access);
+            agx3_upload(&f, false);
+            agx3_barrier(&f, copy, write, comp, ssbo);
+            assert(f.cs.app_dispatch_end == NULL);
+            hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+            agx3_launch(&f);
+         }
+         CHECK_FLUSHES(0, "16 raw uploads read as storage buffers, loop %u", i);
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+         CHECK_FLUSHES(1, "end of loop %u", i);
+      }
+
+      /* 7. Textures uploaded one at a time through the image hardware, for
+       *    the stages in dst. Only a barrier that starts from a stage which
+       *    waits for them orders an upload's writes before the next one's. */
+      const struct {
+         VkPipelineStageFlags2 dst, src;
+         unsigned flushes;
+      } textures[] = {
+         {frag, VK_PIPELINE_STAGE_2_NONE, 0},
+         {frag, copy, 0},
+         {frag, comp, 0},
+         {frag, vert, 0},
+         {frag, frag, 15},
+         {frag, all, 15},
+         {vs | frag, vert, 0},
+         {vs | frag, index, 0},
+         {vs | frag, indirect, 0},
+         {vs | frag, vs, 15},
+         {vs | frag | comp, index, 0},
+         {vs | frag | comp, indirect, 0},
+         {vs | frag | comp, comp, 15},
+         {vert, vert, 15},
+         {vert, vs, 15},
+         {gfx, vert, 15},
+         {gfx, comp, 15},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(textures); ++i) {
+         RESET();
+         to_shader.dstStageMask = textures[i].dst;
+         for (unsigned n = 0; n < 16; ++n) {
+            agx3_barrier(&f, textures[i].src, 0, copy, write);
+            agx3_upload(&f, true);
+            hk_CmdPipelineBarrier2(cb, &to_shader_dep);
+         }
+         CHECK_FLUSHES(textures[i].flushes, "16 image uploads, loop %u", i);
+      }
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+
+   /* 8. Two M5 dies: the ordering record has memory scope and stands in for
+    *    the flush behind compute work, but not for the one that the image
+    *    writes of a chain wait for. */
+   for (unsigned i = 0; i < 8; ++i) {
+      const VkPipelineStageFlags2 first_dst[] = {comp, comp | frag, gfx, frag};
+      const bool last_writes = i & 1;
+      const bool chain = i < 6;
+      struct fixture f;
+      agx3_xfer_fixture_init(&f, AGX_CHIP_G17D, 17, 2);
+      assert(agx_cdm_ordering_memory_scope(&f.dev.dev));
+
+      RESET();
+      agx3_upload(&f, true);
+      agx3_barrier(&f, copy, write, first_dst[i / 2],
+                   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+      CHECK_FLUSHES(0, "two dies, case %u, first link", i);
+      agx3_barrier(&f, comp,
+                   last_writes ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : 0, copy,
+                   write);
+      assert(f.cs.app_dispatch_end == NULL);
+      assert(f.cs.overlap_precomp_end == NULL);
+      agx3_upload(&f, true);
+      CHECK_FLUSHES(chain, "two dies, case %u", i);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+
+   /* 9. Two dies again: textures behind VERTEX_INPUT, which continues no chain
+    *    to shaders, and behind FRAGMENT, which does. Then the descriptor fetch
+    *    through ALL_COMMANDS. */
+   for (unsigned i = 0; i < 4; ++i) {
+      struct fixture f;
+      agx3_xfer_fixture_init(&f, AGX_CHIP_G17D, 17, 2);
+
+      RESET();
+      for (unsigned n = 0; i < 3 && n < 16; ++n) {
+         agx3_barrier(&f, i == 2 ? frag : vert, 0, copy, write);
+         agx3_upload(&f, true);
+         agx3_barrier(&f, copy, write, i ? vs | frag : frag,
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+      }
+      if (i == 3) {
+         agx3_upload(&f, false);
+         agx3_barrier(&f, copy, write, comp, ssbo);
+         agx3_barrier(&f, all, 0, all, 0);
+         agx3_barrier(&f, frag, 0, comp, desc);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      }
+      const unsigned want[] = {0, 0, 15, 1};
+      CHECK_FLUSHES(want[i], "two dies, sequence %u", i);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+#undef RESET
+#undef CHECK_FLUSHES
+   assert(failures == 0);
 }
 
 /* Pure GPU query-reset streams touch only driver-internal query pool and
@@ -7151,6 +7970,118 @@ test_agx3_one_address_copy_barrier_scope(void)
    }
 }
 
+/* Copies behind COPY.write -> COPY.read and COPY.read -> COPY.write in turns.
+ * The second barrier makes no write available, but it continues the dependency
+ * chain of the first (hk_dependency_chain_links()), so it is judged as a
+ * dependency from the writes. Copies between one-address buffers stay weak
+ * behind it all the same. */
+static void
+record_copy_turn(struct fixture *f, bool read_to_write)
+{
+   record_memory_barrier(
+      f, VK_PIPELINE_STAGE_2_COPY_BIT,
+      read_to_write ? VK_ACCESS_2_TRANSFER_READ_BIT
+                    : VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_COPY_BIT,
+      read_to_write ? VK_ACCESS_2_TRANSFER_WRITE_BIT
+                    : VK_ACCESS_2_TRANSFER_READ_BIT);
+}
+
+static void
+test_agx3_one_address_copy_chains(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
+      const enum agx_chip chip = alias_copy_chips[c].chip;
+      const unsigned gen = alias_copy_chips[c].gen;
+      const unsigned clusters = alias_copy_chips[c].clusters;
+      struct fixture f;
+
+      /* 1. No flush until the stream ends. Copies that may use a second
+       *    address flush where their writes are made available, and then no
+       *    chain is left to continue. */
+      for (unsigned one_address = 0; one_address < 2; ++one_address) {
+         alias_copy_fixture_init(&f, chip, gen, clusters, 1);
+         const uint32_t flush = memory_flush_record(&f);
+         for (unsigned i = 0; i < 16; ++i) {
+            record_copy(&f, one_address, true);
+            record_copy_turn(&f, i & 1);
+            assert(f.cs.stats.flushes == (one_address ? 0 : i / 2 + 1));
+            assert(f.cs.pending_xfer_visibility_flush == one_address);
+            assert(f.cs.pending_xfer_one_address == one_address);
+         }
+         assert(f.cmd.alias_sites.size == 0);
+         if (one_address) {
+            hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+            assert(f.cs.stats.flushes == 1);
+            assert(f.cs.memory_flush_end == f.cs.current);
+            assert(!f.cs.pending_xfer_one_address);
+            assert(f.cmd.alias_sites.size == 0);
+         }
+         assert(count_records(&f, flush) == f.cs.stats.flushes);
+         alias_copy_fixture_fini(&f);
+      }
+
+      /* 2. Behind the chain, whatever may use another address takes the
+       *    memory-scoped flush first: a copy, or application work. */
+      for (unsigned app = 0; app < 2; ++app) {
+         alias_copy_fixture_init(&f, chip, gen, clusters, 1);
+         const uint32_t flush = memory_flush_record(&f);
+         for (unsigned i = 0; i < 2; ++i) {
+            record_copy(&f, true, true);
+            record_copy_turn(&f, i & 1);
+         }
+         assert(f.cs.stats.flushes == 0);
+         const uint32_t *tail = (uint32_t *)f.cs.current - 1;
+         if (app)
+            record_other_launch(&f, false, false);
+         else
+            record_copy(&f, false, true);
+         assert(f.cs.stats.flushes == 1);
+         assert(*tail == flush);
+         assert(!f.cs.pending_xfer_visibility_flush);
+         assert(!f.cs.pending_xfer_one_address);
+         alias_copy_fixture_fini(&f);
+      }
+
+      /* 3. The second address appears between the two barriers. The first one
+       *    left a patch site, which covers the writes before it, and no mark.
+       *    The second leaves no site but sets the mark, so a copy through the
+       *    other address takes the flush, as it does behind a single
+       *    transfer-to-transfer barrier. */
+      alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+      const uint32_t flush = memory_flush_record(&f);
+      record_copy(&f, true, true);
+      record_copy_turn(&f, false);
+      assert(f.cs.pending_xfer_visibility_flush);
+      assert(!f.cs.pending_xfer_one_address);
+      assert(util_dynarray_num_elements(&f.cmd.alias_sites,
+                                        struct hk_alias_site) == 1);
+      p_atomic_set(&f.dev.alias_live, 1);
+      record_copy(&f, true, true);
+      record_copy_turn(&f, true);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_xfer_one_address);
+      assert(util_dynarray_num_elements(&f.cmd.alias_sites,
+                                        struct hk_alias_site) == 1);
+      const uint32_t *tail = (uint32_t *)f.cs.current - 1;
+      record_copy(&f, false, true);
+      assert(f.cs.stats.flushes == 1);
+      assert(*tail == flush);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* 4. Dual-die M5 flushes at every barrier, as without the chain. */
+   struct fixture f;
+   alias_copy_fixture_init(&f, AGX_CHIP_G17D, 17, 8, 1);
+   for (unsigned i = 0; i < 4; ++i) {
+      record_copy(&f, true, true);
+      record_copy_turn(&f, i & 1);
+      assert(f.cs.stats.flushes == i + 1);
+      assert(f.cs.memory_flush_end == f.cs.current);
+   }
+   alias_copy_fixture_fini(&f);
+}
+
 static void
 test_buffer_has_one_address(void)
 {
@@ -7528,6 +8459,8 @@ main(void)
    test_defer_flush_g13(AGX_CHIP_G14X);
    test_agx3_war_and_layout_barrier_flushes();
    test_agx3_defer_xfer_visibility_flush();
+   test_agx3_xfer_chain_orders_uploads();
+   test_agx3_xfer_chain_links();
    test_g17p_indirect_ssbo_weak_barrier();
    test_cdm_stream_has_images_reset_after_full_flush();
    test_cdm_war_exec_only_narrowing();
@@ -7540,6 +8473,7 @@ main(void)
    test_agx3_one_address_copy_stream_flushes();
    test_agx3_one_address_copy_consumers();
    test_agx3_one_address_copy_barrier_scope();
+   test_agx3_one_address_copy_chains();
    test_agx3_deferred_xfer_flush_across_query_reset();
    test_agx3_deferred_att_flush_across_query_reset();
    test_agx3_deferred_barrier_behind_strong_tail();

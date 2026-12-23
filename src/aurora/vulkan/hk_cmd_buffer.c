@@ -3568,6 +3568,112 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+/* Whether a barrier lets compute work read memory other than through shader
+ * loads. Unlike what waits for a barrier, only the stages it names read. */
+static bool
+hk_barrier_compute_fetch(VkPipelineStageFlags2 dst_stages,
+                         VkAccessFlags2 dst_access)
+{
+   return (hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE) &&
+          (dst_access & (VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+                         VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
+                         VK_ACCESS_2_MEMORY_READ_BIT));
+}
+
+/* The stages (enum hk_chain_stages) that a barrier takes a dependency chain to,
+ * or none if it starts from no stage in from. A first scope takes in the stages
+ * before the ones it names and a second scope the stages after them, so COPY ->
+ * VERTEX_SHADER then VERTEX_INPUT -> COPY form no chain, but COPY ->
+ * VERTEX_INPUT then VERTEX_SHADER -> COPY do. A graphics stage in none of the
+ * three groups below counts as all of them. */
+static uint16_t
+hk_barrier_chain_link(uint16_t from, VkPipelineStageFlags2 src_stages,
+                      VkPipelineStageFlags2 dst_stages)
+{
+   const VkPipelineStageFlags2 indirect = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkPipelineStageFlags2 input =
+      indirect |
+      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+   const VkPipelineStageFlags2 geom =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+   const VkPipelineStageFlags2 frag =
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const uint16_t other = HK_CHAIN_COMPUTE | HK_CHAIN_XFER;
+   const uint16_t gfx = HK_SYNC_GFX | HK_SYNC_GFX_FRAG;
+
+   /* Draw indirect is the first stage of a dispatch too. It does not wait for
+    * the compute shader, so as a first scope it stands for graphics alone. */
+   uint16_t src = hk_sync_kinds_src(src_stages & ~indirect) & other;
+   if (hk_sync_kinds_src(src_stages) & gfx)
+      src |= HK_CHAIN_INPUT;
+   if (hk_sync_kinds_src(src_stages & ~input) & gfx)
+      src |= HK_CHAIN_GEOM;
+   if (hk_sync_kinds_src(src_stages & ~(input | geom)) & gfx)
+      src |= HK_CHAIN_FRAG;
+   if (!(src & from))
+      return 0;
+
+   /* As a second scope it takes in the compute shader, and ALL_GRAPHICS holds
+    * it. */
+   if (dst_stages & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)
+      dst_stages |= indirect;
+   uint16_t dst = hk_sync_kinds_dst(dst_stages) & other;
+   if (hk_sync_kinds_dst(dst_stages) & gfx)
+      dst |= HK_CHAIN_FRAG;
+   if (hk_sync_kinds_dst(dst_stages & ~frag) & gfx)
+      dst |= HK_CHAIN_GEOM;
+   if (hk_sync_kinds_dst(dst_stages & ~(geom | frag)) & gfx)
+      dst |= HK_CHAIN_INPUT;
+   return dst;
+}
+
+/* The same for a whole dependency. Its barriers do not continue each other, so
+ * each one counts by itself. Sets *fetch if one of them also lets compute work
+ * read memory other than through shader loads: descriptor buffers,
+ * preprocessed commands, or anything (MEMORY_READ). An image barrier makes only
+ * its image visible, and shaders that read images never skip a flush. */
+static uint16_t
+hk_dependency_chain_links(const VkDependencyInfo *dep, uint16_t from,
+                          bool *fetch)
+{
+   uint16_t links = 0;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      const uint16_t link =
+         hk_barrier_chain_link(from, b->srcStageMask, b->dstStageMask);
+      *fetch |=
+         link && hk_barrier_compute_fetch(b->dstStageMask, b->dstAccessMask);
+      links |= link;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      const uint16_t link =
+         hk_barrier_chain_link(from, b->srcStageMask, b->dstStageMask);
+      *fetch |=
+         link && hk_barrier_compute_fetch(b->dstStageMask, b->dstAccessMask);
+      links |= link;
+   }
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      links |= hk_barrier_chain_link(from, b->srcStageMask, b->dstStageMask);
+   }
+
+   return links;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
@@ -3852,12 +3958,32 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool fs2cs_stream =
       cs && hk_fs2cs_supported_chip(dev->dev.chip) &&
       (cs->sync.kind & HK_SYNC_GFX);
-   const bool no_cache_flush =
-      !HK_PERF(dev, FULLCDMBARRIER) &&
-      agx_chip_is_agx3_single_die(dev->dev.chip) &&
+   const bool exec_only =
       !(!gfx_open && !fs2cs_stream
            ? hk_dependency_needs_cdm_cache_flush(cmd, pDependencyInfo)
            : hk_dependency_needs_cache_flush(cmd, pDependencyInfo));
+   const bool no_cache_flush = !HK_PERF(dev, FULLCDMBARRIER) &&
+                               agx_chip_is_agx3_single_die(dev->dev.chip) &&
+                               exec_only;
+   /* The last link of a dependency chain from the transfers that wait for the
+    * deferred flush to a later transfer, such as TRANSFER -> FRAGMENT then
+    * FRAGMENT -> TRANSFER with no draw between them. An earlier link made the
+    * writes available, so this one need not name them: taken alone it is
+    * execution-only, or starts at no work of this stream. It has to start
+    * from a stage that an earlier link reached. TRANSFER -> COMPUTE then
+    * VERTEX_INPUT -> TRANSFER form no chain, and neither do TRANSFER ->
+    * FRAGMENT then TRANSFER -> TRANSFER with no source access. */
+   bool chain_fetch = false;
+   const uint16_t chain_links =
+      cs && cs->pending_xfer_visibility_flush
+         ? hk_dependency_chain_links(pDependencyInfo, cs->pending_xfer_reaches,
+                                     &chain_fetch)
+         : 0;
+   const bool xfer_chain =
+      (chain_links & HK_CHAIN_XFER) &&
+      ((exec_only && !hk_sync_dependency_has_host_access(pDependencyInfo)) ||
+       !(src_kinds &
+         (HK_SYNC_COMPUTE | HK_SYNC_XFER | (fs2cs_stream ? HK_SYNC_GFX : 0))));
    const bool disjoint_fs2cs_att_only =
       fs2cs_stream && !no_cache_flush &&
       !(cs->sync.kind & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
@@ -3962,6 +4088,33 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (hk_cdm_visibility_flush_needed(dev, cs, false))
          cs->pending_att_flush = true;
       else
+         hk_cdm_note_alias_site(cmd, cs);
+   } else if (xfer_chain) {
+      /* The deferred first link left the uploads before it free to overlap
+       * the next one, which this link orders after them. Order the chain like
+       * the transfer-to-transfer dependency it adds up to: coherent global
+       * stores keep the weak ordering record, and anything else takes the
+       * strong flush the first link still owes. Where memory may have a
+       * second address, only transfers that use no other address keep the
+       * record, as for a single such dependency below. */
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
+      if (!cmd->state.cs.cdm_stream_has_images &&
+          agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+          (!alias_scope || one_address_xfer) && !init &&
+          cs->current == cs->weak_barrier_end) {
+         /* Dispatches that only load from storage buffers may go on skipping
+          * the flush if they already could, unless this link also makes the
+          * writes visible to other reads. */
+         if (!cs->pending_xfer_requires_global_store || !exec_only)
+            cs->pending_xfer_chain = true;
+         cs->pending_xfer_requires_global_store = true;
+         cs->pending_xfer_one_address |= alias_scope;
+      } else if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, cs, alias_scope);
+      }
+      if (!alias_scope)
          hk_cdm_note_alias_site(cmd, cs);
    } else if (cs &&
        (!fs2cs_stream || no_cache_flush || disjoint_fs2cs_att_only) &&
@@ -4082,6 +4235,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    } else if (cs && agx_cdm_ordering_memory_scope(&dev->dev) &&
               src_kinds == HK_SYNC_COMPUTE && dst_kinds &&
               !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+              !chain_links &&
               pDependencyInfo->imageMemoryBarrierCount == 0 &&
               !hk_sync_xfer_pending(&cmd->sync) &&
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
@@ -4090,8 +4244,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * (agx_cdm_ordering_memory_scope()), a dependency from compute to
        * compute or transfer work with no image barrier keeps the preceding
        * launch's record in place of the strong flush; the next application
-       * dispatch may not drop it. Image barriers, transfer sources and host
-       * access take the memory-scoped strong flush below. */
+       * dispatch may not drop it. Image barriers, transfer sources, chains
+       * from transfers that wait for a flush, and host access take the
+       * memory-scoped strong flush below. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
    } else if (cs &&
@@ -4113,8 +4268,26 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_cdm_note_alias_site(cmd, cs);
    }
 
+   /* A chain starts where a transfer's writes are made available, and goes on
+    * from any stage it reached. Once it lets compute work fetch descriptors,
+    * no dispatch may skip the flush that is still owed. */
+   if (cs && cs->pending_xfer_visibility_flush) {
+      cs->pending_xfer_reaches |= chain_links;
+      if (!exec_only) {
+         cs->pending_xfer_reaches |= hk_dependency_chain_links(
+            pDependencyInfo, HK_CHAIN_XFER, &chain_fetch);
+      }
+      cs->pending_xfer_chain |= chain_fetch;
+   }
+
    hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                  hk_sync_image_class(cmd));
+   /* hk_sync maps ALL_GRAPHICS as render work only, so it misses a chain
+    * through DRAW_INDIRECT. Record what the chain adds up to, a
+    * transfer-to-transfer dependency, or the next upload may start a stream
+    * that does not wait for the ones before. */
+   if (xfer_chain)
+      hk_sync_barrier(cmd, HK_SYNC_XFER, HK_SYNC_XFER);
    hk_sync_note_gfx_chain(cs, pDependencyInfo);
 
    /* The dependency was dealt with in the stream above: it is flushed or
