@@ -2498,8 +2498,12 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_def *hit = nir_ine_imm(b, type, 0);
    nir_store_var(b, state->traversal.hit, hit, 1);
    nir_def *load_hit = hit;
-   if (commit_mode != HK_NATIVE_COMMIT_LOAD_ALL && !compiler->has_chit) {
-      load_hit = nir_imm_false(b);
+   if (commit_mode != HK_NATIVE_COMMIT_LOAD_ALL &&
+       (!compiler->has_chit ||
+        (hk_m5_rt_analyze_flags(nir_get_scalar(flags, 0)).ones &
+         SpvRayFlagsSkipClosestHitShaderKHRMask))) {
+      /* Do not even build the calls: hk_rt_inlining_fits() would count them. */
+      return query;
    } else if (commit_mode != HK_NATIVE_COMMIT_LOAD_ALL) {
       load_hit = nir_iand(b, hit,
          nir_inot(b, nir_test_mask(b, flags,
