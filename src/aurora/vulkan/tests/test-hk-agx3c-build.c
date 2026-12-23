@@ -80,8 +80,22 @@ static const uint32_t leaf_morton_spv[] = {
 static const uint32_t envelope_spv[] = {
 #include "bvh/hk_agx3c_legacy_envelope.spv.h"
 };
+static const uint32_t morton_sort_spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_32.spv.h"
+};
+static const uint32_t hploc_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal.spv.h"
+};
+static const uint32_t hploc_shuffle_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal_shuffle.spv.h"
+};
+static const uint32_t hploc_short_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal_short.spv.h"
+};
 
 enum { ARENA_BYTES = 64 * 1024 * 1024, LEAF_GROUP = 32 };
+/* Morton sort workgroups on M5. */
+enum { SORT_GROUP = 512, SORT_KEYS = 4 };
 enum planner {
    PLAN,
    PLAN_PAIRS,
@@ -125,7 +139,8 @@ struct context {
    uint8_t *map;
    uint64_t address;
    size_t used;
-   bool can_encode, can_sort;
+   uint32_t lanes;
+   bool can_encode, can_sort, can_build;
 };
 
 static uint64_t
@@ -253,6 +268,13 @@ select_device(struct context *ctx, uint32_t *family)
                             limits->maxComputeWorkGroupSize[0] >= 512 &&
                             limits->maxComputeWorkGroupInvocations >= 512 &&
                             limits->maxComputeSharedMemorySize >= 24 * 1024;
+            /* The common builder's sort and H-PLOC. */
+            const VkSubgroupFeatureFlags build =
+               VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+               VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+            ctx->lanes = subgroup.subgroupSize;
+            ctx->can_build = subgroup.subgroupSize >= 8 &&
+                             (subgroup.supportedOperations & build) == build;
             printf("Executing AGX3C build SPIR-V on %s (subgroupSize=%u)\n",
                    props.properties.deviceName, subgroup.subgroupSize);
             break;
@@ -2926,6 +2948,302 @@ check_long_leaves(struct context *ctx)
    assert(!failures);
 }
 
+/* A program of the common builder, specialized as the runtime does. */
+static VkPipeline
+make_runtime_pipeline(struct context *ctx, const uint32_t *spv, size_t bytes,
+                      uint32_t build_flags)
+{
+   enum { CONSTANTS = 7 };
+   const uint32_t values[CONSTANTS] = {ctx->lanes, 0x50, build_flags, 0,
+                                       SORT_GROUP, SORT_KEYS, 1};
+   const uint32_t ids[CONSTANTS] = {
+      SUBGROUP_SIZE_ID, BVH_BOUNDS_OFFSET_ID, BUILD_FLAGS_ID, ROOT_FLAGS_OFFSET_ID,
+      MORTON_SORT_WORKGROUP_SIZE_ID, MORTON_SORT_KVS_PER_THREAD_ID,
+      MORTON_PHASE_DISPATCH_ID,
+   };
+   VkSpecializationMapEntry entries[CONSTANTS];
+   for (unsigned i = 0; i < CONSTANTS; ++i)
+      entries[i] = (VkSpecializationMapEntry){ids[i], i * 4, 4};
+   return make_special_pipeline(
+      ctx, spv, bytes,
+      &(VkSpecializationInfo){CONSTANTS, entries, sizeof(values), values});
+}
+
+static void
+dispatch(struct context *ctx, VkPipeline pipeline, const void *args,
+         size_t bytes, uint32_t groups)
+{
+   begin(ctx, pipeline);
+   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      bytes, args);
+   vkCmdDispatch(ctx->cmd, groups, 1, 1);
+   submit(ctx);
+}
+
+static int32_t
+emulated_float(float f)
+{
+   int32_t bits;
+   memcpy(&bits, &f, sizeof(bits));
+   return bits < 0 ? (int32_t)(0x80000000u - (uint32_t)bits) : bits;
+}
+
+/* Lay the quads of a make_spatial_tree() out along a street: two rows of
+ * facades much longer than high, with small props between them. */
+static void
+make_street_leaves(struct tree *t, uint32_t seed)
+{
+   assert(t->type == TRIANGLES);
+   for (uint32_t i = 0; i < t->leaves; ++i) {
+      const uint32_t q = i / 2, h0 = seed * t->leaves * 5 + q * 5;
+      const bool facade = q % 8 == 0;
+      const float x = 1200.0f * (float)(hash(h0) & 0xffff) / 65536.0f;
+      const float y = facade ? 0.0f : (float)(hash(h0 + 1) % 64) * 0.125f;
+      const float z = facade ? (q & 8 ? 20.0f : -20.0f)
+                             : (float)(hash(h0 + 2) % 256) * 0.125f - 16.0f;
+      const float w = facade ? 24.0f : 0.25f + (float)(hash(h0 + 3) % 8) * 0.125f;
+      const float h = facade ? 30.0f : w, d = facade ? 0.0f : w * 0.5f;
+      const float v[4][3] = {{x, y, z}, {x + w, y, z + d}, {x, y + h, z}, {x + w, y + h, z + d}};
+      const unsigned corners[2][3] = {{0, 1, 2}, {3, 2, 1}};
+      struct vk_ir_triangle_node *ir =
+         (struct vk_ir_triangle_node *)(t->ir_map + node_offset(t, i));
+      struct node *n = &t->nodes[i];
+      for (unsigned a = 0; a < 3; ++a) {
+         n->lo[a] = INFINITY;
+         n->hi[a] = -INFINITY;
+         for (unsigned k = 0; k < 3; ++k) {
+            const float c = v[corners[i & 1][k]][a];
+            ir->coords[k][a] = c;
+            n->lo[a] = fminf(n->lo[a], c);
+            n->hi[a] = fmaxf(n->hi[a], c);
+         }
+      }
+      memcpy(&ir->base.aabb.min, n->lo, sizeof(n->lo));
+      memcpy(&ir->base.aabb.max, n->hi, sizeof(n->hi));
+   }
+}
+
+/* Sort the leaves with the runtime's dispatches. The other buffer is free for
+ * H-PLOC. */
+static void
+sort_leaves(struct context *ctx, const struct tree *t, VkPipeline pipeline,
+            uint64_t *sorted, uint64_t *other)
+{
+   uint64_t gpu[2];
+   struct key32_id_pair *map[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      map[i] = alloc_arena(ctx, t->leaves * sizeof(*map[i]), 64, &gpu[i]);
+      memset(map[i], 0xcc, t->leaves * sizeof(*map[i]));
+   }
+   float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+   for (uint32_t i = 0; i < t->leaves; ++i) {
+      ((uint32_t *)map[0])[i] = i < t->active ? ir_id(t, i) : VK_BVH_INVALID_NODE;
+      for (unsigned a = 0; a < 3 && i < t->active; ++a) {
+         lo[a] = fminf(lo[a], t->nodes[i].lo[a]);
+         hi[a] = fmaxf(hi[a], t->nodes[i].hi[a]);
+      }
+   }
+   for (unsigned a = 0; a < 3; ++a) {
+      t->header_map->min_bounds[a] = emulated_float(lo[a]);
+      t->header_map->max_bounds[a] = emulated_float(hi[a]);
+   }
+   const uint32_t groups = DIV_ROUND_UP(t->leaves, SORT_GROUP * SORT_KEYS);
+   const uint32_t passes = util_logbase2_ceil(groups) + 1;
+   for (uint32_t pass = 0; pass < passes; ++pass) {
+      const struct morton_sort_args args = {
+         .bvh = t->ir, .header = t->header, .ids_even = gpu[0], .ids_odd = gpu[1],
+         .leaf_count = t->leaves, .pass = pass,
+      };
+      dispatch(ctx, pipeline, &args, sizeof(args), groups);
+   }
+   *sorted = gpu[passes & 1];
+   *other = gpu[~passes & 1];
+}
+
+/* Replace the internal nodes of `t` by what H-PLOC builds. The leaves of a
+ * tree of undefined bounds are checked, but not its boxes. */
+static void
+build_hploc(struct context *ctx, struct tree *t, VkPipeline sort, VkPipeline hploc)
+{
+   uint64_t sorted, other, ranges_gpu;
+   sort_leaves(ctx, t, sort, &sorted, &other);
+   uint32_t *ranges = alloc_arena(ctx, t->leaves * 4, 64, &ranges_gpu);
+   memset(ranges, 0xff, t->leaves * 4);
+   t->header_map->active_leaf_count = t->active;
+   t->header_map->ir_internal_node_count = 0;
+   const struct hploc_args args = {
+      .header = t->header, .bvh = t->ir, .ids = sorted, .ranges = ranges_gpu,
+      .cluster_ids = other, .internal_node_base = node_offset(t, t->leaves),
+      .ir_leaf_stride = leaf_stride(t->type), .ir_leaf_type = ir_id(t, 0) & 3u,
+   };
+   dispatch(ctx, hploc, &args, sizeof(args), DIV_ROUND_UP(t->leaves, ctx->lanes));
+
+   t->internals = t->header_map->ir_internal_node_count;
+   assert(t->internals == t->active - 1);
+   bool *seen = calloc(t->leaves + t->internals, sizeof(*seen));
+   assert(seen);
+   for (uint32_t i = t->leaves; i < t->leaves + t->internals; ++i) {
+      const struct vk_ir_box_node *box =
+         (const struct vk_ir_box_node *)(t->ir_map + node_offset(t, i));
+      struct node *n = &t->nodes[i];
+      *n = (struct node){.opacities = 1};
+      for (unsigned c = 0; c < 2; ++c) {
+         const uint32_t offset = box->children[c] & ~3u;
+         const uint32_t root_offset = node_offset(t, t->leaves);
+         const uint32_t child =
+            offset < root_offset ? offset / leaf_stride(t->type)
+                                 : t->leaves + (offset - root_offset) / sizeof(*box);
+         /* Every node has one parent, after itself; the root comes last. */
+         assert(child < i && ir_id(t, child) == box->children[c] && !seen[child]);
+         assert(child >= t->leaves || child < t->active);
+         seen[child] = true;
+         n->child[c] = child;
+         n->records += t->nodes[child].records;
+      }
+      memcpy(n->lo, &box->base.aabb.min, sizeof(n->lo));
+      memcpy(n->hi, &box->base.aabb.max, sizeof(n->hi));
+      const struct node *l = &t->nodes[n->child[0]], *r = &t->nodes[n->child[1]];
+      for (unsigned a = 0; a < 3 && t->bounds != BOUNDS_UNDEFINED; ++a)
+         assert(n->lo[a] == fminf(l->lo[a], r->lo[a]) &&
+                n->hi[a] == fmaxf(l->hi[a], r->hi[a]));
+   }
+   for (uint32_t i = 0; i < t->active; ++i)
+      assert(seen[i]);
+   free(seen);
+   assert(t->nodes[root_id(t)].records == t->active);
+}
+
+/* The summed surface area of the internal nodes over that of the root. */
+static double
+relative_area(const struct tree *t)
+{
+   double sum = 0.0;
+   for (uint32_t i = 0; i < t->internals; ++i)
+      sum += reference_area(t, t->leaves + i);
+   return sum / reference_area(t, root_id(t));
+}
+
+/* The builder's own programs, from leaves to native nodes: the merge credit must
+ * give valid trees of less area, and boxes of zero, infinite or undefined area
+ * must not stop H-PLOC. Less area only promises less work for rays of random
+ * directions, so also trace rays that run down the street. Eight lanes keep
+ * four clusters of a range where the hardware keeps 16, so its trees differ. */
+static void
+check_build_quality(struct context *ctx)
+{
+   static const struct {
+      const uint32_t *spv;
+      size_t bytes;
+   } searches[] = {
+      {hploc_spv, sizeof(hploc_spv)},
+      {hploc_shuffle_spv, sizeof(hploc_shuffle_spv)},
+      {hploc_short_spv, sizeof(hploc_short_spv)},
+   };
+   const VkPipeline sort =
+      make_runtime_pipeline(ctx, morton_sort_spv, sizeof(morton_sort_spv), 0);
+   VkPipeline hploc[2][ARRAY_SIZE(searches)];
+   for (unsigned n = 0; n < 2; ++n)
+      for (unsigned s = 0; s < ARRAY_SIZE(searches); ++s)
+         hploc[n][s] = make_runtime_pipeline(ctx, searches[s].spv, searches[s].bytes,
+                                             n ? VK_BUILD_FLAG_HPLOC_MERGE_CREDIT : 0);
+
+   for (unsigned s = 0; s < ARRAY_SIZE(searches); ++s)
+      for (enum bounds_mode bounds = BOUNDS_NORMAL; bounds <= BOUNDS_UNDEFINED; ++bounds)
+         for (unsigned g = 0; g < 2; ++g) {
+            struct tree t;
+            make_tree_ex(ctx, &t, g ? INSTANCES : TRIANGLES, BALANCED, bounds, OPAQUE, 700, 650);
+            build_hploc(ctx, &t, sort, hploc[1][s]);
+            free_tree(&t);
+         }
+
+   /* One tree more or less says little, so compare the sums over some streets. */
+   enum { COUNT = 3000, STREETS = 6, RAYS = 500 };
+   double area[2] = {0.0, 0.0};
+   uint64_t visits[2][2] = {{0, 0}, {0, 0}};
+   uint32_t hits[2] = {0, 0};
+   for (uint32_t street = 0; street < STREETS; ++street) {
+      struct tree t;
+      make_spatial_tree(ctx, &t, TRIANGLES, COUNT);
+      make_street_leaves(&t, street);
+      uint8_t *image[2];
+      double a[2];
+      uint64_t v[2][2] = {{0, 0}, {0, 0}};
+      for (unsigned n = 0; n < 2; ++n) {
+         /* Both searches of all neighbours find the same tree. */
+         build_hploc(ctx, &t, sort, hploc[n][0]);
+         a[n] = relative_area(&t);
+         area[n] += a[n];
+         build_hploc(ctx, &t, sort, hploc[n][1]);
+         assert(fabs(relative_area(&t) - a[n]) <= 1e-6 * a[n]);
+         if (!ctx->can_encode)
+            continue;
+         uint32_t jobs, end;
+         image[n] = encode_native_image(ctx, &t, PLAN_PAIRS, 0, &jobs, &end);
+         bool *seen = calloc(COUNT, sizeof(*seen));
+         assert(seen);
+         float lo[3], hi[3];
+         validate_native_subtree(&t, image[n], end, 0, seen, lo, hi);
+         for (uint32_t i = 0; i < COUNT; ++i)
+            assert(seen[i]);
+         free(seen);
+      }
+      /* Rays from random points in random directions, then to random leaves,
+       * which mostly runs along the street. */
+      for (uint32_t r = 0; r < 2 * RAYS && ctx->can_encode; ++r) {
+         const bool along = r & 1;
+         const uint32_t h = (street * 2 * RAYS + r) * 17;
+         const struct node *target = &t.nodes[hash(h) % COUNT];
+         const struct node *root = &t.nodes[root_id(&t)];
+         float o[3], d[3], length = 0.0f;
+         for (unsigned x = 0; x < 3; ++x) {
+            const float p = (float)(hash(h + 1 + x) & 0xffffu) / 65535.0f;
+            /* Not at the center of a leaf: that is on the edge that two
+             * triangles share, where each of them may round to a miss. */
+            const float q = (float)(hash(h + 4 + x) & 0xffffu) / 65535.0f;
+            o[x] = root->lo[x] + (root->hi[x] - root->lo[x]) * p;
+            d[x] = along ? target->lo[x] + (target->hi[x] - target->lo[x]) * q - o[x]
+                         : 2.0f * q - 1.0f;
+            if (fabsf(d[x]) < 1e-3f)
+               d[x] = 1e-3f;
+            length += d[x] * d[x];
+         }
+         for (unsigned x = 0; x < 3; ++x)
+            d[x] /= sqrtf(length);
+         const struct ray_hit reference = trace_bruteforce(&t, o, d, 1e9f);
+         hits[along] += reference.prim != NONE;
+         for (unsigned n = 0; n < 2; ++n) {
+            const struct ray_hit hit = trace_native_bvh(&t, image[n], o, d, 1e9f);
+            assert(hit.prim == reference.prim || fabsf(hit.t - reference.t) <= 1e-3f);
+            v[along][n] += hit.visits;
+         }
+      }
+      printf("  common builder, street %u of %u triangles: area %.2f to %.2f",
+             street, COUNT, a[0], a[1]);
+      for (unsigned k = 0; k < 2 && ctx->can_encode; ++k) {
+         printf(", visits of %s rays %.2f to %.2f", k ? "long" : "random",
+                (double)v[k][0] / RAYS, (double)v[k][1] / RAYS);
+         for (unsigned n = 0; n < 2; ++n)
+            visits[k][n] += v[k][n];
+      }
+      printf("\n");
+      free_tree(&t);
+   }
+   printf("  merge credit: area %+.1f%%", 100 * (area[1] / area[0] - 1));
+   for (unsigned k = 0; k < 2 && ctx->can_encode; ++k)
+      printf(", visits of %s rays %+.1f%% (%u hits)", k ? "long" : "random",
+             100 * ((double)visits[k][1] / visits[k][0] - 1), hits[k]);
+   printf("\n");
+   fflush(stdout);
+   assert(area[1] < area[0]);
+   for (unsigned k = 0; k < 2 && ctx->can_encode; ++k)
+      assert(hits[k] > 0 && visits[k][1] <= visits[k][0] + visits[k][0] / 20);
+
+   vkDestroyPipeline(ctx->device, sort, NULL);
+   for (unsigned n = 0; n < 2; ++n)
+      for (unsigned s = 0; s < ARRAY_SIZE(searches); ++s)
+         vkDestroyPipeline(ctx->device, hploc[n][s], NULL);
+}
+
 int
 main(void)
 {
@@ -3016,6 +3334,13 @@ main(void)
    } else {
       printf("Skipping Morton sorting: no workgroups of 512 threads that "
              "alias 24 KiB of shared memory\n");
+   }
+
+   if (ctx.can_build) {
+      check_build_quality(&ctx);
+   } else {
+      printf("Skipping the common builder: no subgroup of eight lanes with "
+             "vote and shuffle operations\n");
    }
 
    printf("hk_agx3c_build: all plans and images match the model\n");

@@ -109,6 +109,9 @@ struct vk_build_config {
    /* Give Morton codes the same cell size on every axis, within the limits of
     * morton_extent(). */
    bool uniform_morton;
+   /* H-PLOC credits a merge with part of the surface area of the two clusters,
+    * for trees of less surface area. */
+   bool hploc_merge_credit;
    bool late_pair_compression;
    uint32_t build_flags;
 };

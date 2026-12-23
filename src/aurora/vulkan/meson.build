@@ -2065,6 +2065,8 @@ if with_tests and ld_args_gc_sections.length() > 0
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader]),
       env : ['LP_NATIVE_VECTOR_WIDTH=256'], suite : ['asahi'], timeout : 120)
+    # Node encoding, the fused leaf shader, and the common builder need eight
+    # lanes, which llvmpipe has on Arm if told.
     test('hk_agx3c_build', executable('hk_agx3c_build_test',
       files('tests/test-hk-agx3c-build.c'), hk_bvh_spv, vk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
@@ -2103,7 +2105,7 @@ if with_tests and ld_args_gc_sections.length() > 0
       env : ['LP_NATIVE_VECTOR_WIDTH=256'], suite : ['asahi'], timeout : 120)
   endif
   test('hk_agx3_as_format', executable('hk_agx3_as_format_test',
-    files('tests/test-hk-agx3-as-format.c'),
+    files('tests/test-hk-agx3-as-format.c'), vk_bvh_spv,
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk],

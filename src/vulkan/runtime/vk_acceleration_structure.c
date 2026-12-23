@@ -278,6 +278,8 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
    }
    if (state->config.uniform_morton)
       state->config.build_flags |= VK_BUILD_FLAG_UNIFORM_MORTON;
+   if (state->config.hploc_merge_credit)
+      state->config.build_flags |= VK_BUILD_FLAG_HPLOC_MERGE_CREDIT;
    if (state->config.late_pair_compression)
       state->config.build_flags |= VK_BUILD_FLAG_HAS_QUADS;
 

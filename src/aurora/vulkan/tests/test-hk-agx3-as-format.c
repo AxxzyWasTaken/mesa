@@ -20,6 +20,7 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/spirv/nir_spirv.h"
+#include "util/hash_table.h"
 #include "bvh/hk_build_interface.h"
 #include "bvh/vk_bvh_defines.h"
 #include <assert.h>
@@ -27,6 +28,16 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+static const uint32_t hploc_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal.spv.h"
+};
+static const uint32_t hploc_shuffle_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal_shuffle.spv.h"
+};
+static const uint32_t hploc_short_spv[] = {
+#include "vulkan/runtime/bvh/hploc_internal_short.spv.h"
+};
 
 /* x of the LocalSize execution mode of a SPIR-V compute module. */
 static unsigned
@@ -515,6 +526,9 @@ check_m5_updateable_hploc_config(void)
                VK_BUILD_FLAG_UNIFORM_MORTON) != 0) ==
              (expect_tlas_build &&
               cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
+      assert(((m5_build_config_probe.build_flags &
+               VK_BUILD_FLAG_HPLOC_MERGE_CREDIT) != 0) ==
+             (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
    }
 
    /* Top-level builds select packed 64-bit keys for <= 65534 leaves (both
@@ -773,6 +787,8 @@ check_agx3b_updateable_hploc_config(void)
       assert(agx3b_build_config_probe.uniform_morton == sorts_tlas);
       assert(((agx3b_build_config_probe.build_flags &
                VK_BUILD_FLAG_UNIFORM_MORTON) != 0) == sorts_tlas);
+      assert(agx3b_build_config_probe.hploc_merge_credit ==
+             (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
       assert(sizes.accelerationStructureSize > 0);
       /* 2048 keys per workgroup, then one pass for each doubling. */
       const uint32_t sort_workgroups = DIV_ROUND_UP(cases[i].leaves, 2048);
@@ -1185,6 +1201,132 @@ m5_lower_root_agx(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+struct compiled {
+   unsigned threads;
+   unsigned scratch_size;
+   unsigned spill_ops;
+   uint32_t hash;
+};
+
+/* Compile a build shader offline. */
+static struct compiled
+compile_spirv(enum agx_chip chip, const char *name, const uint32_t *code,
+                 size_t size_B, struct nir_spirv_specialization *spec)
+{
+   const struct spirv_capabilities caps = {
+      .Shader = true,
+      .Int8 = true,
+      .Int16 = true,
+      .Int64 = true,
+      .Float16 = true,
+      .StorageBuffer8BitAccess = true,
+      .StorageBuffer16BitAccess = true,
+      .PhysicalStorageBufferAddresses = true,
+      .VulkanMemoryModel = true,
+      .VulkanMemoryModelDeviceScope = true,
+      .GroupNonUniform = true,
+      .GroupNonUniformVote = true,
+      .GroupNonUniformArithmetic = true,
+      .GroupNonUniformBallot = true,
+      .GroupNonUniformShuffle = true,
+      .GroupNonUniformShuffleRelative = true,
+      .GroupNonUniformClustered = true,
+      .WorkgroupMemoryExplicitLayoutKHR = true,
+   };
+
+   struct hk_instance instance = {0};
+   struct hk_physical_device pdev = {0};
+   pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev.vk.instance = &instance.vk;
+   pdev.dev.chip = chip;
+   const struct vk_pipeline_robustness_state rs = {
+      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+   };
+   struct spirv_to_nir_options spv_opts =
+      hk_get_spirv_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
+   spv_opts.environment = NIR_SPIRV_VULKAN;
+   spv_opts.capabilities = &caps;
+   spv_opts.push_const_addr_format = nir_address_format_32bit_offset;
+   spv_opts.skip_os_break_in_debug_build = true;
+   const nir_shader_compiler_options *nir_opts =
+      hk_get_nir_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
+
+   nir_shader *nir = spirv_to_nir(code, size_B / 4, spec,
+                                  MESA_SHADER_COMPUTE, "main",
+                                  &spv_opts, nir_opts);
+   assert(nir != NULL);
+   nir->info.internal = true;
+   nir_lower_variable_initializers(nir, nir_var_function_temp);
+   nir_lower_returns(nir);
+   nir_inline_functions(nir);
+   nir_opt_copy_prop(nir);
+   nir_opt_constant_folding(nir);
+   nir_opt_deref(nir);
+   nir_remove_non_entrypoints(nir);
+   nir_lower_variable_initializers(nir, ~nir_var_function_temp);
+   hk_preprocess_nir_internal(&pdev.vk, nir);
+   nir_lower_explicit_io(nir, nir_var_mem_push_const,
+                         nir_address_format_32bit_offset);
+   nir_lower_explicit_io(nir, nir_var_mem_global,
+                         nir_address_format_64bit_global);
+   nir_lower_vars_to_explicit_types(nir, nir_var_mem_shared,
+                                    m5_shared_var_info);
+   nir_lower_explicit_io(nir, nir_var_mem_shared,
+                         nir_address_format_32bit_offset);
+   hk_nir_lower_descriptors(nir, &rs, 0, NULL, false, false, 0, false,
+                            false, false, false, false, false, false);
+   nir_shader_intrinsics_pass(nir, m5_lower_root_agx,
+                              nir_metadata_control_flow, NULL);
+   nir->info.io_lowered = true;
+   if (agx_chip_native_agx3(chip))
+      agx_preprocess_nir_native(nir, chip);
+   else if (agx_chip_g17_m5(chip) || agx_chip_is_agx3d(chip))
+      agx_preprocess_nir_m5_chip(nir, chip);
+   else
+      agx_preprocess_nir_for_encoding(nir, agx_chip_isa_encoding(chip));
+
+   struct agx_shader_key key = {
+      .reserved_preamble = 4,
+      .has_scratch = true,
+      .max_scratch_B = 1u << 16,
+      .promote_constants = true,
+      .promote_textures = true,
+      .agx3_native_cprog = agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip),
+      .no_preamble = chip == AGX_CHIP_G18G,
+   };
+   agx_device_key_set_target(&key.dev, chip);
+   key.dev.soft_fault = chip != AGX_CHIP_G16G;
+   key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+
+   struct agx_shader_part part = {0};
+   const bool ok = agx_compile_shader_nir(nir, &key, &part);
+   assert(ok && part.binary != NULL && part.info.binary_size > 0);
+   const struct agx_occupancy occ =
+      agx_occupancy_for_register_count(part.info.nr_gprs);
+   printf("  %s %-20s: gprs=%3u threads=%4u scratch=%uB spills=%u shared=%uB bin=%uB\n",
+          chip == AGX_CHIP_G17S   ? "G17S (AGX3C)"
+          : chip == AGX_CHIP_G18G ? "G18G (AGX3D)"
+          : chip == AGX_CHIP_G17P ? "G17P (AGX3B)"
+          : chip == AGX_CHIP_G16G ? "G16G (AGX3B)"
+                                  : "G13G (AGX2)",
+          name,
+          part.info.nr_gprs, occ.max_threads, part.info.scratch_size,
+          part.info.ra_spill_ops, nir->info.shared_size,
+          part.info.binary_size);
+   const struct compiled compiled = {
+      .threads = occ.max_threads,
+      .scratch_size = part.info.scratch_size,
+      .spill_ops = part.info.ra_spill_ops,
+      .hash = _mesa_hash_data(part.binary, part.info.binary_size),
+   };
+   free(part.binary);
+   ralloc_free(nir);
+   return compiled;
+}
+
 static void
 check_m5_plan_spirv_and_compile(void)
 {
@@ -1216,107 +1358,80 @@ check_m5_plan_spirv_and_compile(void)
    }
 
    const enum agx_chip chips[] = { AGX_CHIP_G17S, AGX_CHIP_G18G };
-   const char *chip_names[] = { "G17S (AGX3C)", "G18G (AGX3D)" };
    glsl_type_singleton_init_or_ref();
 
-   const struct spirv_capabilities caps = {
-      .Shader = true,
-      .Int8 = true,
-      .Int16 = true,
-      .Int64 = true,
-      .Float16 = true,
-      .StorageBuffer8BitAccess = true,
-      .StorageBuffer16BitAccess = true,
-      .PhysicalStorageBufferAddresses = true,
-      .VulkanMemoryModel = true,
-      .VulkanMemoryModelDeviceScope = true,
-      .GroupNonUniform = true,
-      .GroupNonUniformVote = true,
-      .GroupNonUniformArithmetic = true,
-      .GroupNonUniformBallot = true,
-      .GroupNonUniformShuffle = true,
-      .GroupNonUniformShuffleRelative = true,
-      .GroupNonUniformClustered = true,
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i) {
+         const struct compiled compiled = compile_spirv(
+            chips[c], variants[i].name, codes[i], sizes[i], NULL);
+         assert(compiled.scratch_size == 0 && compiled.spill_ops == 0);
+         assert(compiled.threads >= variants[i].min_threads);
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+/* The merge credit keeps the occupancy of the H-PLOC shaders, and adds no
+ * spills, on the chips of every builder. */
+static void
+check_merge_credit_compile(void)
+{
+   const struct {
+      const char *name;
+      const uint32_t *code;
+      size_t size_B;
+      uint32_t flags;
+   } shaders[] = {
+      {"hploc", hploc_spv, sizeof(hploc_spv), 0},
+      {"hploc_shuffle", hploc_shuffle_spv, sizeof(hploc_shuffle_spv), 0},
+      {"hploc_shuffle_tlas", hploc_shuffle_spv, sizeof(hploc_shuffle_spv),
+       VK_PACKED_64BIT_BUILD_FLAGS},
+      {"hploc_short_tlas", hploc_short_spv, sizeof(hploc_short_spv),
+       VK_PACKED_64BIT_BUILD_FLAGS},
+   };
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17S, AGX_CHIP_G18G, AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G13G,
    };
 
+   glsl_type_singleton_init_or_ref();
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      struct hk_instance instance = {0};
-      struct hk_physical_device pdev = {0};
-      pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
-      pdev.vk.instance = &instance.vk;
-      pdev.dev.chip = chips[c];
-      const struct vk_pipeline_robustness_state rs = {
-         .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-         .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-         .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-         .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
-      };
-      struct spirv_to_nir_options spv_opts =
-         hk_get_spirv_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
-      spv_opts.environment = NIR_SPIRV_VULKAN;
-      spv_opts.capabilities = &caps;
-      spv_opts.push_const_addr_format = nir_address_format_32bit_offset;
-      spv_opts.skip_os_break_in_debug_build = true;
-      const nir_shader_compiler_options *nir_opts =
-         hk_get_nir_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs);
-
-      for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i) {
-         nir_shader *nir = spirv_to_nir(codes[i], sizes[i] / 4, NULL,
-                                        MESA_SHADER_COMPUTE, "main",
-                                        &spv_opts, nir_opts);
-         assert(nir != NULL);
-         nir->info.internal = true;
-         nir_lower_variable_initializers(nir, nir_var_function_temp);
-         nir_lower_returns(nir);
-         nir_inline_functions(nir);
-         nir_opt_copy_prop(nir);
-         nir_opt_constant_folding(nir);
-         nir_opt_deref(nir);
-         nir_remove_non_entrypoints(nir);
-         nir_lower_variable_initializers(nir, ~nir_var_function_temp);
-         hk_preprocess_nir_internal(&pdev.vk, nir);
-         nir_lower_explicit_io(nir, nir_var_mem_push_const,
-                               nir_address_format_32bit_offset);
-         nir_lower_explicit_io(nir, nir_var_mem_global,
-                               nir_address_format_64bit_global);
-         nir_lower_vars_to_explicit_types(nir, nir_var_mem_shared,
-                                          m5_shared_var_info);
-         nir_lower_explicit_io(nir, nir_var_mem_shared,
-                               nir_address_format_32bit_offset);
-         hk_nir_lower_descriptors(nir, &rs, 0, NULL, false, false, 0, false,
-                                  false, false, false, false, false, false);
-         nir_shader_intrinsics_pass(nir, m5_lower_root_agx,
-                                    nir_metadata_control_flow, NULL);
-         nir->info.io_lowered = true;
-         agx_preprocess_nir_m5_chip(nir, chips[c]);
-
-         struct agx_shader_key key = {
-            .reserved_preamble = 4,
-            .has_scratch = true,
-            .max_scratch_B = 1u << 16,
-            .promote_constants = true,
-            .promote_textures = true,
-            .agx3_native_cprog = chips[c] != AGX_CHIP_G18G,
-            .no_preamble = chips[c] == AGX_CHIP_G18G,
-         };
-         agx_device_key_set_target(&key.dev, chips[c]);
-         key.dev.soft_fault = true;
-
-         struct agx_shader_part part = {0};
-         const bool ok = agx_compile_shader_nir(nir, &key, &part);
-         assert(ok && part.binary != NULL && part.info.binary_size > 0);
-         const struct agx_occupancy occ =
-            agx_occupancy_for_register_count(part.info.nr_gprs);
-         printf("  %s %-15s: gprs=%3u threads=%4u scratch=%uB spills=%u shared=%uB bin=%uB\n",
-                chip_names[c], variants[i].name, part.info.nr_gprs,
-                occ.max_threads, part.info.scratch_size,
-                part.info.ra_spill_ops, nir->info.shared_size,
-                part.info.binary_size);
-         assert(part.info.scratch_size == 0);
-         assert(part.info.ra_spill_ops == 0);
-         assert(occ.max_threads >= variants[i].min_threads);
-         free(part.binary);
-         ralloc_free(nir);
+      const bool m5 = chips[c] == AGX_CHIP_G17S || chips[c] == AGX_CHIP_G18G;
+      for (unsigned i = 0; i < ARRAY_SIZE(shaders); ++i) {
+         struct compiled compiled[2];
+         for (unsigned on = 0; on < 2; ++on) {
+            /* As in dev->accel_struct_args. */
+            const uint32_t constants[][2] = {
+               {SUBGROUP_SIZE_ID, 32},
+               {BVH_BOUNDS_OFFSET_ID, 0x50},
+               {BUILD_FLAGS_ID,
+                shaders[i].flags | (on ? VK_BUILD_FLAG_HPLOC_MERGE_CREDIT : 0)},
+               {ROOT_FLAGS_OFFSET_ID, 0},
+               {MORTON_SORT_WORKGROUP_SIZE_ID, 512},
+               {MORTON_SORT_KVS_PER_THREAD_ID, m5 ? 4 : 2},
+               {MORTON_PHASE_DISPATCH_ID, true},
+            };
+            struct nir_spirv_specialization *spec =
+               vtn_alloc_specialization(ARRAY_SIZE(constants));
+            assert(spec);
+            for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k) {
+               const bool added = vtn_add_specialization_entry(
+                  spec, k, constants[k][0], sizeof(uint32_t),
+                  &constants[k][1], false);
+               assert(added);
+            }
+            char name[32];
+            snprintf(name, sizeof(name), "%s%s", shaders[i].name,
+                     on ? "+credit" : "");
+            compiled[on] = compile_spirv(chips[c], name, shaders[i].code,
+                                         shaders[i].size_B, spec);
+            vtn_free_specialization(spec);
+         }
+         /* The flag has to reach the shader. */
+         assert(compiled[1].hash != compiled[0].hash);
+         assert(compiled[1].threads >= compiled[0].threads);
+         assert(compiled[1].scratch_size <= compiled[0].scratch_size);
+         assert(compiled[1].spill_ops <= compiled[0].spill_ops);
+         assert(!m5 || (compiled[1].scratch_size == 0 && compiled[1].spill_ops == 0));
       }
    }
    glsl_type_singleton_decref();
@@ -1464,6 +1579,7 @@ main(void)
    check_m5_plan_opacity_hint();
    check_m5_plan_schedule();
    check_m5_plan_spirv_and_compile();
+   check_merge_credit_compile();
    unsigned m5 = 0, gen1 = 0;
    for (enum agx_chip chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip) {
       const enum hk_agx3_as_format format = hk_agx3_as_format_for_chip(chip);
