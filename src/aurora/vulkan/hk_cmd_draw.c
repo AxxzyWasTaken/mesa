@@ -2933,10 +2933,7 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
          /* The EOT resolve averages the samples of a tile. Only AVERAGE may
           * use it: SAMPLE_ZERO (every integer resolve, Vulkan 1.4 table
           * "resolve modes") averaged produces values that are neither
-          * sample, so it resolves from the stored samples after the pass.
-          * Nor can it store the samples of another attachment. */
-         shader_resolve |= !render->color_att[rt].resolve_iview &&
-                           key->op[rt] == AGX_EOT_STORE;
+          * sample, so it resolves from the stored samples after the pass. */
          shader_resolve |= render->color_att[rt].resolve_iview &&
             (hk_agx3_format_needs_shader_resolve(key->tib.logical_format[rt]) ||
              info->pColorAttachments[rt].storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
