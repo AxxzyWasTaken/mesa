@@ -28782,25 +28782,29 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       if (agx_chip_has_storage_input_output_16(dev->dev.chip)) {
          enum hk_nir_widen_16bit_varyings_mode mode = 0;
 
-         if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-            mode = HK_NIR_WIDEN_16BIT_INPUTS;
-         } else if (nir->info.stage == MESA_SHADER_MESH) {
-            /* Native mesh output reaches the same 32-bit UVS words and
-             * fragment interpolation as a vertex stage. */
+         /* Vertex and evaluation shaders always write 32-bit values. The next
+          * stages do not tell who reads them: a shader object can name a
+          * geometry or tessellation stage and be drawn without it. UVS words
+          * are interpolated as 32-bit values, and geometry shaders that the
+          * driver adds and PerVertexKHR inputs take the words of the vertex
+          * output buffer as they are. So geometry and control shaders narrow
+          * what they read. Only evaluation shaders read the outputs of control
+          * shaders, as raw words. */
+         switch (nir->info.stage) {
+         case MESA_SHADER_VERTEX:
+         case MESA_SHADER_TESS_EVAL:
+         case MESA_SHADER_MESH:
             mode = HK_NIR_WIDEN_16BIT_OUTPUTS;
-         } else if (nir->info.stage == MESA_SHADER_VERTEX ||
-                    nir->info.stage == MESA_SHADER_TESS_EVAL ||
-                    nir->info.stage == MESA_SHADER_GEOMETRY) {
-            const VkShaderStageFlags poly_stages =
-               VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
-               VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
-               VK_SHADER_STAGE_GEOMETRY_BIT;
-
-            /* Poly interfaces are raw words in memory. Only the final
-             * pre-raster interface needs numeric widening for G17P's 32-bit
-             * UVS/interpolation path. */
-            if (!(next_stage_masks[i] & poly_stages))
-               mode = HK_NIR_WIDEN_16BIT_OUTPUTS;
+            break;
+         case MESA_SHADER_GEOMETRY:
+            mode = HK_NIR_WIDEN_16BIT_INPUTS | HK_NIR_WIDEN_16BIT_OUTPUTS;
+            break;
+         case MESA_SHADER_TESS_CTRL:
+         case MESA_SHADER_FRAGMENT:
+            mode = HK_NIR_WIDEN_16BIT_INPUTS;
+            break;
+         default:
+            break;
          }
 
          if (mode)
