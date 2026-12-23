@@ -16,6 +16,7 @@
  */
 #include "hk_buffer.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -115,8 +116,11 @@ check_buffer(VkQueue queue, uint64_t size, VkBufferCreateFlags flags)
       for (uint64_t page = 0; page <= req.size; page += AIL_PAGESIZE) {
          const struct drm_asahi_gem_bind_op *op = last_bind(base + page);
          const bool guard = page == req.size;
-         if (op && (op->handle == dev->zero_bo->uapi_handle) == guard &&
-             !(guard && (op->flags & DRM_ASAHI_BIND_WRITE)))
+         const struct agx_bo *bo =
+            guard ? dev->zero_bo : hk_device_memory_from_handle(memory)->bo;
+         const bool writable = !guard && !alias;
+         if (op && op->handle == bo->uapi_handle &&
+             !!(op->flags & DRM_ASAHI_BIND_WRITE) == writable)
             continue;
          fprintf(stderr,
                  "FAIL: flags 0x%x, size %llu, %s alias: %s at 0x%llx %s\n",

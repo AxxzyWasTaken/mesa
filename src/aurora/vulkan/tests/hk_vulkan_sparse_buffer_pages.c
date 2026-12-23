@@ -183,6 +183,7 @@ main(int argc, char **argv)
 
    /* Else a page without memory may read as anything. */
    const bool strict = props.sparseProperties.residencyNonResidentStrict;
+   printf("strict residency: %s\n", strict ? "yes" : "no, zeros not checked");
 
    const VkQueueFlags wanted = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT;
    VkQueueFamilyProperties families[8];
