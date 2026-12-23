@@ -20,6 +20,7 @@
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "libagx_dgc.h"
+#include "aurora/compiler/agx3_compute_program.h"
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "compiler/glsl_types.h"
@@ -152,6 +153,29 @@ __wrap_hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd,
       .address = UINT64_C(0x5a80000000),
    };
    return true;
+}
+
+bool __real_agx3_g17p_compute_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_compute_program_desc *desc,
+   struct agx3_g17p_compute_program *program);
+bool __wrap_agx3_g17p_compute_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_compute_program_desc *desc,
+   struct agx3_g17p_compute_program *program);
+
+/* What the last generated launch program loads into the uniforms. */
+static struct agx3_ioto_uniform_range loads[HK_G17P_COMPUTE_MAX_RANGES];
+static unsigned load_count;
+
+bool
+__wrap_agx3_g17p_compute_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_compute_program_desc *desc,
+   struct agx3_g17p_compute_program *program)
+{
+   CHECK(desc->uniform_range_count <= ARRAY_SIZE(loads));
+   load_count = desc->uniform_range_count;
+   for (unsigned i = 0; i < load_count; ++i)
+      loads[i] = desc->uniform_ranges[i];
+   return __real_agx3_g17p_compute_program_generate(chip, desc, program);
 }
 
 /* A committed-hit query against the structure at a fixed address. */
@@ -581,6 +605,107 @@ check_launch(void)
    }
 }
 
+/* The address that a uniform half is loaded from, or 0 if nothing loads it. No
+ * two loads may name the same half. */
+static uint64_t
+load_address(unsigned half)
+{
+   uint64_t address = 0;
+   for (unsigned i = 0; i < load_count; ++i) {
+      const unsigned start = loads[i].start_halfs;
+      if (half < start || half >= start + loads[i].size_halfs)
+         continue;
+      CHECK(address == 0);
+      address = loads[i].address + 2 * (half - start);
+   }
+   return address;
+}
+
+/* The software variant of a vertex shader, which runs ahead of a geometry or
+ * tessellation control shader. It finds the texture and sampler heaps in the
+ * first uniform halves, or behind the state of its ray queries. */
+static void
+check_vertex_heaps(void)
+{
+   const uint64_t root = UINT64_C(0x5a89abcde0);
+   const uint64_t heaps = UINT64_C(0x5a70000000);
+
+   for (unsigned i = 0; i < 2 * ARRAY_SIZE(chips); ++i) {
+      const bool query = i & 1;
+      const unsigned heap_half = query ? 168 : 0;
+      struct fake_device *f = fake_device_create(chips[i / 2]);
+      f->dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+
+      struct agx_va va = {.addr = f->dev.dev.shader_base + 0x200000};
+      struct agx_bo bo = {.va = &va};
+      p_atomic_set(&bo.refcnt, 1);
+      f->dev.sampled_images.base_va = UINT64_C(0x5a60000000);
+      f->dev.samplers.table.bo = &bo;
+      f->dev.rodata.indexed_heap_pointers = heaps;
+
+      struct hk_linked_shader linked = {0};
+      linked.b.bo = &bo;
+      linked.b.entry_offset = 0x40;
+      linked.b.size = 256;
+      linked.b.nr_gprs = 24;
+
+      struct hk_shader *s = calloc(1, sizeof(*s));
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      uint8_t *cs_buf = calloc(1, 0x4000);
+      uint8_t *ioto_buf = calloc(1, 0x2000);
+      CHECK(s && cmd && cs_buf && ioto_buf);
+      s->only_linked = &linked;
+      s->info.stage = MESA_SHADER_VERTEX;
+      s->info.agx3_gen1_fragment_rq = query;
+      s->info.agx3_indexed_sampler_valid = true;
+      s->info.agx3_uses_root = true;
+      s->info.set_count = 1;
+      s->b.info.stage = MESA_SHADER_COMPUTE;
+      s->b.info.binary_size = 256;
+      s->b.info.agx3_staging_known = true;
+      s->b.info.agx3_staging_halfs = 12;
+      s->b.info.uses_ray_traversal = query;
+
+      cmd->vk.base.device = &f->dev.vk;
+      cmd->vk.record_result = VK_SUCCESS;
+      util_dynarray_init(&cmd->large_bos, NULL);
+      cmd->ioto.map = ioto_buf;
+      cmd->ioto.base = f->dev.dev.shader_base + 0x300000;
+      cmd->ioto.capacity = 0x2000;
+      cmd->state.gfx.root = root;
+
+      struct hk_cs cs = {
+         .cmd = cmd,
+         .type = HK_CS_CDM,
+         .current = cs_buf,
+         .end = cs_buf + 0x4000,
+      };
+
+      load_count = 0;
+      query_uploads = 0;
+      hk_dispatch_g17p_native(cmd, &cs, s, agx_3d(3, 1, 1),
+                              agx_workgroup(64, 1, 1));
+      CHECK(cmd->vk.record_result == VK_SUCCESS);
+      CHECK((uint8_t *)cs.current > cs_buf);
+      CHECK(query_uploads == query);
+
+      for (unsigned h = 0; h < 8; ++h)
+         CHECK(load_address(heap_half + h) == heaps + 2 * h);
+      for (unsigned h = 0; h < heap_half; ++h)
+         CHECK(load_address(h) == UINT64_C(0x5a80000000) + 2 * h);
+      /* No vertex buffers. */
+      CHECK(load_address(heap_half + 8 + AGX_ABI_VUNI_COUNT_VK(0)) == root);
+
+      hk_g17p_linked_compute_cache_finish(&linked);
+      util_dynarray_fini(&cmd->large_bos);
+      free(ioto_buf);
+      free(cs_buf);
+      free(cmd);
+      free(s);
+      fake_device_destroy(f);
+   }
+}
+
 /* The compute variant names its images the way every kernel of a graphics
  * stage does. The state-0 storage image of a compute dispatch is refused at
  * the launch, and so the command buffer failed. */
@@ -758,6 +883,8 @@ main(int argc, char **argv)
       check_storage_image();
    if (!only || !strcmp(only, "payload"))
       check_payload();
+   if (!only || !strcmp(only, "vertex-heaps"))
+      check_vertex_heaps();
    glsl_type_singleton_decref();
    printf("PASS: test-hk-gen1-mesh-query\n");
    return 0;

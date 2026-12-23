@@ -1788,17 +1788,20 @@ hk_g17p_internal_graphics_uniform_ranges(
 
    if (!!texture_pointers != s->info.agx3_indexed_sampler_valid)
       return false;
+   /* The state of a native ray query owns halves 0..167. The heap pointers
+    * follow it, as in a render (hk_g17p_graphics_uniform_ranges()). */
+   const unsigned texture_uniform_base =
+      s->info.agx3_gen1_fragment_rq ? 168 : 0;
    const unsigned uniform_base = (s->info.agx3_indexed_sampler_valid
-      ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS : 0) +
-      (s->info.agx3_gen1_fragment_rq ? 168 : 0);
+      ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS : 0) + texture_uniform_base;
 
    const unsigned nr_vbos = DIV_ROUND_UP(
       BITSET_LAST_BIT(s->info.vs.attrib_components_read), 4);
    size_t count = 0;
    if (texture_pointers) {
       ranges[count++] = (struct agx3_ioto_uniform_range){
-         .start_halfs = 0,
-         .size_halfs = uniform_base,
+         .start_halfs = texture_uniform_base,
+         .size_halfs = AGX_ABI_G17P_TEXTURE_POINTER_HALFS,
          .address = texture_pointers,
       };
    }
