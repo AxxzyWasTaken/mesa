@@ -276,8 +276,6 @@ enum agx_chip_quirk {
    /* CDM cache VA-tagging behaviour is unverified; keep cache barriers
     * conservative until measured. */
    AGX_QUIRK_CDM_CACHES_PENDING = 1 << 18,
-   /* Kernel submit batching is disabled on this AGX2 part. */
-   AGX_QUIRK_NO_SUBMIT_BATCH = 1 << 19,
    /* Firmware requires periodic compute kicks to prevent starvation. */
    AGX_QUIRK_COMPUTE_KICK_PREEMPT = 1 << 20,
    /* Queue recovers from stalled event-wait polls. */
@@ -1224,12 +1222,6 @@ static inline bool
 agx_chip_cdm_caches_pending(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_CDM_CACHES_PENDING;
-}
-
-static inline bool
-agx_chip_supports_submit_batching(enum agx_chip chip)
-{
-   return !(agx_chip_info(chip)->quirks & AGX_QUIRK_NO_SUBMIT_BATCH);
 }
 
 static inline bool
