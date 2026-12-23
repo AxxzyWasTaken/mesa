@@ -917,7 +917,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
       return false;
    }
-   if ((uint64_t)disp_w * (uint64_t)disp_h > HK_FS2CS_MAX_PIXELS) {
+   if ((uint64_t)disp_w * (uint64_t)disp_h > hk_fs2cs_max_pixels(dev->dev.chip)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
@@ -1464,7 +1464,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       return false;
    }
    const uint64_t disp_px = (uint64_t)disp_w * (uint64_t)disp_h;
-   if (disp_px > HK_FS2CS_MAX_PIXELS) {
+   if (disp_px > hk_fs2cs_max_pixels(dev->dev.chip)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
