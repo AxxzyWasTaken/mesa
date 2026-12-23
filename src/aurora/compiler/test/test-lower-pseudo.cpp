@@ -330,22 +330,22 @@ TEST_F(LowerPseudo, Agx3ImmediateFcmpselHalfMinifloatAndUnorderedFcond)
 
 TEST_F(LowerPseudo, Agx3ConstantFloatAndAgx3dControlFlowCompares)
 {
-   const enum agx_isa_encoding encodings[] = {
-      AGX_ISA_ENCODING_AGX3B,
-      AGX_ISA_ENCODING_AGX3C,
-      AGX_ISA_ENCODING_AGX3D,
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
    };
    agx_index r0l = agx_register(0, AGX_SIZE_16);
 
-   for (auto encoding : encodings) {
-      SCOPED_TRACE(encoding);
+   for (auto chip : chips) {
+      SCOPED_TRACE(agx_chip_name(chip));
       agx_shader_key key = {};
-      key.dev.encoding = encoding;
+      agx_device_key_set_target(&key.dev, chip);
 
       agx_builder *actual = agx_test_builder(mem_ctx);
       actual->shader->key = &key;
       agx_begin_cf(actual);
-      /* Integer CF compare must lower on AGX3D as well as AGX3B/AGX3C. */
+      /* Integer CF compare must lower on G18G as well as G17P and G17G. */
       agx_if_icmp(actual, agx_immediate(1), agx_zero(), 1, AGX_ICOND_UEQ, true,
                   NULL);
       /* Float CF compares of two minifloats lower to the r0l == r0l identity. */
@@ -374,17 +374,17 @@ TEST_F(LowerPseudo, Agx3ConstantFloatAndAgx3dControlFlowCompares)
 
 TEST_F(LowerPseudo, Agx3PreservesCanonicalZeroFloatControlFlowShapes)
 {
-   const enum agx_isa_encoding encodings[] = {
-      AGX_ISA_ENCODING_AGX3B,
-      AGX_ISA_ENCODING_AGX3C,
-      AGX_ISA_ENCODING_AGX3D,
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
    };
    agx_index r0l = agx_register(0, AGX_SIZE_16);
 
-   for (auto encoding : encodings) {
-      SCOPED_TRACE(encoding);
+   for (auto chip : chips) {
+      SCOPED_TRACE(agx_chip_name(chip));
       agx_shader_key key = {};
-      key.dev.encoding = encoding;
+      agx_device_key_set_target(&key.dev, chip);
 
       agx_block target = {};
       agx_builder *actual = agx_test_builder(mem_ctx);
@@ -427,18 +427,18 @@ TEST_F(LowerPseudo, Agx3PreservesCanonicalZeroFloatControlFlowShapes)
 
 TEST_F(LowerPseudo, Agx3ImmediateCmpselPreservesSaturateAndInvertCond)
 {
-   const enum agx_isa_encoding encodings[] = {
-      AGX_ISA_ENCODING_AGX3B,
-      AGX_ISA_ENCODING_AGX3C,
-      AGX_ISA_ENCODING_AGX3D,
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
    };
    agx_index hx = agx_register(0, AGX_SIZE_16);
    agx_index hy = agx_register(1, AGX_SIZE_16);
 
-   for (auto encoding : encodings) {
-      SCOPED_TRACE(encoding);
+   for (auto chip : chips) {
+      SCOPED_TRACE(agx_chip_name(chip));
       agx_shader_key key = {};
-      key.dev.encoding = encoding;
+      agx_device_key_set_target(&key.dev, chip);
 
       agx_builder *actual = agx_test_builder(mem_ctx);
       actual->shader->key = &key;
