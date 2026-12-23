@@ -1900,8 +1900,9 @@ struct agx_instr_demand {
  * instructions keeps it valid; adding or resizing a definition does not. */
 struct agx_demand_info {
    bool remat;
-   uint8_t *widths, *classes;
-   uint8_t stack_widths[1024], stack_classes[1024];
+   /* In 16-bit registers, 0 for a value in memory */
+   uint8_t *widths;
+   uint8_t stack_widths[1024];
    /* Values with a reader, gathered once an instruction asks. */
    BITSET_WORD *read;
    /* If set after agx_demand_info_init(), agx_calc_block_register_demand() also
