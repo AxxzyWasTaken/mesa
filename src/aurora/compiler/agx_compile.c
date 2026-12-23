@@ -19892,12 +19892,10 @@ agx3_sink_vertex_outputs(agx_context *ctx)
 }
 
 static bool
-agx3_vertex_alu_operand(agx_index x, bool allow_uniform, bool allow_immediate)
+agx3_vertex_alu_operand(agx_index x, bool allow_uniform)
 {
    if (agx_channels(x) != 1 || x.abs || x.neg || x.memory)
       return false;
-   if (allow_immediate && x.type == AGX_INDEX_IMMEDIATE)
-      return x.size == AGX_SIZE_16 && x.value < 256;
    if (x.size != AGX_SIZE_32)
       return false;
    /* The staged FFMA names its aligned 32-bit uniform with an 8-bit half index. */
@@ -20027,9 +20025,9 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
             a = b;
             b = t;
          }
-         if (!agx3_vertex_alu_operand(a, fma, false) ||
-             !agx3_vertex_alu_operand(b, false, false) ||
-             (fma && !agx3_vertex_alu_operand(c, false, false)))
+         if (!agx3_vertex_alu_operand(a, fma) ||
+             !agx3_vertex_alu_operand(b, false) ||
+             (fma && !agx3_vertex_alu_operand(c, false)))
             continue;
       }
 

@@ -26689,7 +26689,6 @@ TEST_F(AGX3PackBinary, G18GRotatedFetchBlocksIssueAsyncWithoutBarrier)
                want.coord_kill = true;
                want.final = (s == 1);
                want.array = dim == AGX_DIM_2D_ARRAY;
-               want.staged_array = dim == AGX_DIM_2D_ARRAY;
                want.three_d = dim == AGX_DIM_3D;
                want.register_lod = reg_lod;
 

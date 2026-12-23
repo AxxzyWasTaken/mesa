@@ -957,7 +957,6 @@ typedef struct {
     * backstop for memory values that other paths create; when set, register
     * allocation finishes with real spilling under the full budget. */
    bool remat_fallback_spilled;
-   unsigned spill_pcopy_base;
 
    /* Stats for shader-db */
    unsigned loop_count;

@@ -88,15 +88,6 @@ struct agx3_tex_fetch_desc {
    bool coord_kill;
    bool final;          /* witnessed final texture-op marker */
    bool array;          /* 2D array: layer in the register after the pair */
-   /* j873's G17G literal-layer half (f31). agx3_tex_encode_fetch() does
-    * not read it: the G17G-family encoding (agx3c) stages the layer. */
-   uint16_t layer_half;
-   /*
-    * G18G stages a per-lane layer with PACK_SMPIR in its own block
-    * (agx3_tex_stage_array_layer_g18g) even for an immediate-operand fetch,
-    * so the sample takes the staged form f77 = 2.
-    */
-   bool staged_array;
    bool multisample;    /* 2D MS read; sample/layer may be staged separately */
    bool staged_sample;  /* MS sample and optional array layer in staging half4 */
    bool g18g_ms;        /* G18 X/Y = 4/0, packed sample/layer at 2 */
