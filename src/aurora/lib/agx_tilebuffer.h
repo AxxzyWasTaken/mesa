@@ -378,6 +378,7 @@ bool agx_nir_unroll_g17p_samples_groups(struct nir_shader *shader,
                                         enum agx_isa_encoding encoding);
 
 bool agx_nir_hoist_g17p_zs_writes(struct nir_shader *shader);
+bool agx_nir_hoist_m5_zs_writes(struct nir_shader *shader);
 
 bool agx_nir_lower_sample_intrinsics(struct nir_shader *shader,
                                      bool ignore_sample_mask_without_msaa);

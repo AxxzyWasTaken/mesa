@@ -20674,7 +20674,11 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
             depth_ops = 2;
             break;
          case AGX_OPCODE_SIGNAL_PIX:
-            if (depth_ops != 2 || I->writeout != 1)
+            /* A tail may open with the release of the covered-sample loop
+             * ahead of it (agx_reconverged_mrt_tail). */
+            if (I->writeout != 1 ||
+                !(depth_ops == 2 ||
+                  (tail && depth_ops == 0 && !colour_started)))
                return false;
             depth_ops = 3;
             break;

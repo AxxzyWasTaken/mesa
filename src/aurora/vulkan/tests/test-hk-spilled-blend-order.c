@@ -25,6 +25,9 @@
  *
  * An application's own interlock takes the same path through the compiler, and
  * may begin inside control flow.
+ *
+ * M5 epilogs whose targets all fit in the tile are checked at several samples
+ * too: a depth or stencil write must not change the class pairs they name.
  */
 
 #include <stdio.h>
@@ -85,6 +88,7 @@ struct draw {
    uint8_t written; /* attachments the fragment shader writes */
    uint8_t masked;  /* attachments with an empty write mask */
    bool blend, write_z;
+   bool write_s, sample_shading;
 };
 
 static const struct draw draws[] = {
@@ -181,6 +185,8 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
    key.link.size_32 = 0xff;
    key.link.colour_comps = 0xffffffff;
    key.link.write_z = d->write_z;
+   key.link.write_s = d->write_s;
+   key.link.sample_shading = d->sample_shading;
    key.g18_native_mixed =
       agx_chip_native_mixed_epilog(chip) &&
       (agx_g18g_native_mixed_layered_mask(tib) != 0 ||
@@ -204,7 +210,8 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "spilled epilog");
    const bool g17p = agx_chip_native_agx3(chip) ||
-                     (agx_chip_g17_m5(chip) && key.native_spills);
+                     (agx_chip_g17_m5(chip) &&
+                      (key.native_spills || d->sample_shading));
    if (g17p)
       agx_nir_fs_epilog_g17p(&b, &key);
    else
@@ -729,6 +736,113 @@ test_draws(enum agx_chip chip, const char *name, const struct framebuffer *fb)
    }
 }
 
+/* The class pairs of an M5 multisample epilog that keeps `count` targets in
+ * the tile, or -1 if it fails. */
+static int
+multisample_classes(enum agx_chip chip, const char *chip_name,
+                    const struct draw *d, const struct agx_tilebuffer_layout *tib,
+                    unsigned count)
+{
+   struct agx_shader_part part;
+   if (!compile_epilog(chip, d, tib, &part)) {
+      fail(chip_name, d->name, agx_last_compile_refusal());
+      return -1;
+   }
+
+   unsigned kept = 0;
+   const bool linked = linked_classes(chip, NULL, &part, &kept);
+   if (!linked)
+      fail(chip_name, d->name, "does not link");
+
+   /* An epilog that stores every target holds all of their pairs at once. Only
+    * a lone blended target takes its read class for the loads and its write
+    * class for the stores. */
+   const bool holds_all =
+      d->written == BITFIELD_MASK(count) && !(d->blend && count == 1);
+   unsigned tile_classes = 0;
+   for (unsigned pair = 0; holds_all && pair < MIN2(count, 3); ++pair)
+      tile_classes |= PAIR0 << (2 * pair);
+
+   const struct order o = check_part(chip_name, d->name, chip, &part,
+                                     (struct expect){
+                                        .kept = kept,
+                                        .load_classes = tile_classes,
+                                        .tile_classes = tile_classes,
+                                     });
+   if (o.ok && !o.tile_ops)
+      fail(chip_name, d->name, "does not access its resident targets");
+   free(part.binary);
+   return linked && o.ok ? (int)kept : -1;
+}
+
+/* The driver tells M5 that a draw writes no colour when its program names no
+ * class pair (agx_ppp_hal300_graphics_fields::no_color_writes), and the state
+ * loader releases the pairs that it does not name. A depth or stencil write
+ * must leave them as they are without one. */
+static void
+test_multisample_exports(enum agx_chip chip, const char *chip_name)
+{
+   static const enum pipe_format formats[] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   static const unsigned counts[] = {1, 2, 3, 4, 8};
+   static const char *const exports[] = {"no export", "depth", "stencil",
+                                         "depth and stencil"};
+   enum { OPAQUE, BLEND, PARTIAL, SAMPLE_SHADED, NUM_KINDS };
+   static const char *const kinds[] = {"opaque", "blend", "partial",
+                                       "sample shaded"};
+
+   for (unsigned samples = 2; samples <= 8; samples *= 2) {
+      for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+         for (unsigned c = 0; c < ARRAY_SIZE(counts); ++c) {
+            const unsigned count = counts[c];
+            enum pipe_format rts[8] = {PIPE_FORMAT_NONE};
+            for (unsigned rt = 0; rt < count; ++rt)
+               rts[rt] = formats[f];
+            const struct agx_tilebuffer_layout tib =
+               layout_for(chip, rts, ARRAY_SIZE(rts), samples, false);
+            if (agx_tilebuffer_spills(&tib))
+               continue;
+
+            for (unsigned kind = 0; kind < NUM_KINDS; ++kind) {
+               /* A partial draw leaves target 0 alone. The exports of eight
+                * samples of every target do not fit the register file. */
+               if ((kind == PARTIAL && count < 2) ||
+                   (kind == SAMPLE_SHADED && count * samples > 24))
+                  continue;
+
+               int without = -1;
+               for (unsigned zs = 0; zs < ARRAY_SIZE(exports); ++zs) {
+                  char name[96];
+                  snprintf(name, sizeof(name), "%s, %u of %s at %ux, %s",
+                           kinds[kind], count, f ? "RGBA32F" : "RGBA8",
+                           samples, exports[zs]);
+                  const struct draw d = {
+                     .name = name,
+                     .samples = samples,
+                     .written = BITFIELD_MASK(count) & ~(kind == PARTIAL),
+                     .blend = kind == BLEND,
+                     .write_z = zs & 1,
+                     .write_s = zs & 2,
+                     .sample_shading = kind == SAMPLE_SHADED,
+                  };
+                  const int classes =
+                     multisample_classes(chip, chip_name, &d, &tib, count);
+                  if (classes == 0)
+                     fail(chip_name, name, "names no class pair for its colour");
+                  else if (zs && classes > 0 && without > 0 &&
+                           classes != without)
+                     fail(chip_name, name, "names other class pairs");
+                  if (!zs)
+                     without = classes;
+               }
+            }
+         }
+      }
+   }
+}
+
 /* Where an application's program has its interlock. */
 enum flow {
    FLOW_TOP,       /* outside control flow */
@@ -1028,6 +1142,8 @@ main(void)
          test_draws(chips[i].chip, chips[i].name, &framebuffers[fb]);
       if (agx_chip_agx3_path(chips[i].chip))
          test_application_interlock(chips[i].chip, chips[i].name);
+      if (agx_chip_g17_m5(chips[i].chip))
+         test_multisample_exports(chips[i].chip, chips[i].name);
    }
    glsl_type_singleton_decref();
 

@@ -408,6 +408,41 @@ TEST_F(M5DepthExport, BlendedDepthWritesPrecedeTheBlend)
    }
 }
 
+/* A sample-shaded epilog also finishes every sample's depth word first. */
+TEST_F(M5DepthExport, SampleShadedDepthWritesPrecedeTheColour)
+{
+   for (bool blend : {false, true}) {
+      for (unsigned samples : {2u, 4u, 8u}) {
+         SCOPED_TRACE(::testing::Message() << samples << " samples"
+                      << (blend ? ", blended" : ""));
+         epilog_shape shape = {AGX_CHIP_G17S, samples, true, false, false};
+         shape.blend = blend;
+         shape.sample_shading = true;
+         nir_shader *s = build_epilog(shape);
+         agx_preprocess_nir(s);
+         counts c = count_nir(s);
+         EXPECT_EQ(c.store_zs, samples);
+         EXPECT_EQ(c.covered_sample, 0u);
+
+         agx_shader_part part = {};
+         ASSERT_TRUE(compile_m5(s, samples, &part, true))
+            << agx_last_compile_refusal();
+         EXPECT_NE(part.info.agx3_colour_link.colour_classes, 0u);
+         std::vector<std::string> m = mnemonics(part);
+         EXPECT_EQ(count_of(m, "depthf"), samples);
+         EXPECT_EQ(count_of(m, "lstcol"), samples);
+         int last_depthf = -1;
+         for (unsigned i = 0; i < m.size(); ++i) {
+            if (m[i] == "depthf")
+               last_depthf = i;
+         }
+         EXPECT_LT(last_depthf, index_of(m, blend ? "lldcol" : "lstcol"));
+         free(part.binary);
+         ralloc_free(s);
+      }
+   }
+}
+
 TEST_F(M5DepthExport, UniformBlendPublishesCompletePixelProtocol)
 {
    epilog_shape shape = {AGX_CHIP_G17S, 1, false, false, false};
