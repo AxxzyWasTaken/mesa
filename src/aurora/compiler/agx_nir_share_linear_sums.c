@@ -101,13 +101,17 @@ make_key(nir_scalar a, nir_scalar b, nir_scalar sum)
 static uint32_t
 hash_key(const void *key)
 {
-   return _mesa_hash_data(key, sizeof(struct mac_key));
+   const struct mac_key *k = key;
+   return _mesa_hash_data_with_seed(k->comp, sizeof(k->comp),
+                                    _mesa_hash_data(k->def, sizeof(k->def)));
 }
 
 static bool
 equal_key(const void *a, const void *b)
 {
-   return !memcmp(a, b, sizeof(struct mac_key));
+   const struct mac_key *ka = a, *kb = b;
+   return !memcmp(ka->def, kb->def, sizeof(ka->def)) &&
+          !memcmp(ka->comp, kb->comp, sizeof(ka->comp));
 }
 
 static const struct linear *
