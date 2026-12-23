@@ -149,18 +149,6 @@ bool hk_agx3_g17p_sampled_storage_pointers(
    const struct hk_agx3_g17p_sampled_storage_heap *heap,
    uint64_t pointers[4]);
 
-struct hk_agx3_g17p_indexed_storage_heap {
-   uint64_t texture_heap_va;
-   uint64_t sampler_heap_va;
-   uint64_t pbe_descriptor_set_va;
-   uint64_t write_control_va;
-   uint32_t pbe_offset_B;
-};
-
-bool hk_agx3_g17p_indexed_storage_pointers(
-   const struct hk_agx3_g17p_indexed_storage_heap *heap,
-   uint64_t pointers[4]);
-
 static inline bool
 hk_agx3_g17p_graphics_needs_root(bool shader_uses_root,
                                  bool prolog_uses_root, uint8_t set_count)

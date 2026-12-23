@@ -1701,14 +1701,12 @@ hk_g17p_compute_shader_supported(const struct agx_device *adev,
            ((s->info.agx3_txf_texture_valid ||
              s->info.agx3_storage_image_valid ||
              s->info.agx3_sampled_storage_valid ||
-             s->info.agx3_indexed_storage_valid ||
              s->info.agx3_indexed_sampler_valid) &&
             s->b.info.sampler_state_count == 1)) &&
           !s->b.info.uses_sampler_heap &&
           (!linked->b.uses_txf || s->info.agx3_txf_texture_valid ||
            s->info.agx3_storage_image_valid ||
            s->info.agx3_sampled_storage_valid ||
-           s->info.agx3_indexed_storage_valid ||
            s->info.agx3_indexed_sampler_valid) &&
           s->info.set_count <= HK_AGX3_G17P_MAX_ROOT_SETS;
 }
@@ -1853,7 +1851,6 @@ hk_g17p_compute_uniform_ranges_ex(
        (!!texture_pointers != (s->info.agx3_txf_texture_valid ||
                                s->info.agx3_storage_image_valid ||
                                s->info.agx3_sampled_storage_valid ||
-                               s->info.agx3_indexed_storage_valid ||
                                s->info.agx3_indexed_sampler_valid)))
       return false;
 
@@ -1885,8 +1882,8 @@ hk_g17p_compute_uniform_ranges_ex(
 
    const unsigned root_uniform = s->info.agx3_root_uniform ? s->info.agx3_root_uniform :
       !agx_chip_g17_m5(chip) ? 0 :
-      (s->info.agx3_storage_image_valid || s->info.agx3_sampled_storage_valid ||
-       s->info.agx3_indexed_storage_valid) ? AGX_G17P_STORAGE_ROOT_HALFS :
+      (s->info.agx3_storage_image_valid || s->info.agx3_sampled_storage_valid)
+         ? AGX_G17P_STORAGE_ROOT_HALFS :
       texture_pointers ? AGX_G17P_TXF_ROOT_HALFS : 0;
    if (!hk_agx3_g17p_root_range(root_uniform, s->info.set_count, root_ptr,
                                 hk_shader_root_size(s), &ranges[0]))
@@ -2374,7 +2371,6 @@ hk_g17p_prewarm_linked_compute_program_kind(
       s->info.agx3_txf_texture_valid ||
       s->info.agx3_storage_image_valid ||
       s->info.agx3_sampled_storage_valid ||
-      s->info.agx3_indexed_storage_valid ||
       s->info.agx3_indexed_sampler_valid;
    const uint64_t dummy_texture_pointers =
       uses_texture_pointers ? dummy_root + 0x2000 : 0;
@@ -3708,7 +3704,6 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (s->b.info.uses_ray_traversal && !dev->m5_rt.enabled) ||
        s->info.agx3_txf_texture_valid ||
        s->info.agx3_storage_image_valid || s->info.agx3_sampled_storage_valid ||
-       s->info.agx3_indexed_storage_valid ||
        !local_size.x || !local_size.y || !local_size.z ||
        (uint64_t)local_size.x * local_size.y * local_size.z >
           dev->vk.physical->properties.maxComputeWorkGroupInvocations)
@@ -4198,7 +4193,7 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
         !hk_compute_launch_takes_scratch(&dev->dev)) ||
        s->b.info.uses_ray_traversal || s->b.info.uses_matrix16 ||
        s->info.agx3_txf_texture_valid || s->info.agx3_storage_image_valid ||
-       s->info.agx3_sampled_storage_valid || s->info.agx3_indexed_storage_valid)
+       s->info.agx3_sampled_storage_valid)
       return false;
 
    const uint64_t texture_pointers =
@@ -4656,7 +4651,6 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        s->b.info.uses_ray_traversal || s->b.info.uses_matrix16 ||
        s->info.agx3_txf_texture_valid || s->info.agx3_storage_image_valid ||
        s->info.agx3_sampled_storage_valid ||
-       s->info.agx3_indexed_storage_valid ||
        s->info.agx3_combined_sampler_valid)
       return false;
 
@@ -5096,14 +5090,12 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * still need their own root contracts. */
    if (internal_graphics &&
        (s->info.agx3_txf_texture_valid || s->info.agx3_storage_image_valid ||
-        s->info.agx3_sampled_storage_valid ||
-        s->info.agx3_indexed_storage_valid)) {
+        s->info.agx3_sampled_storage_valid)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
    if (s->info.agx3_txf_texture_valid || s->info.agx3_storage_image_valid ||
        s->info.agx3_sampled_storage_valid ||
-       s->info.agx3_indexed_storage_valid ||
        s->info.agx3_indexed_sampler_valid) {
       const struct hk_descriptor_state *descriptors = internal_graphics
          ? &cmd->state.gfx.descriptors
@@ -5116,56 +5108,16 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                         VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
-         if (!s->info.agx3_indexed_storage_valid &&
-             dev->rodata.indexed_heap_pointers) {
+         if (dev->rodata.indexed_heap_pointers) {
             texture_pointers = dev->rodata.indexed_heap_pointers;
          } else {
-            uint64_t pointers[4] = {
+            uint64_t pointers[2] = {
                dev->sampled_images.base_va,
                dev->samplers.table.bo->va->addr,
             };
-            unsigned pointer_count = 2;
-            if (s->info.agx3_indexed_storage_valid) {
-               const struct agx_g17p_indexed_storage_binding *binding =
-                  &s->info.agx3_indexed_storage;
-               if (binding->pbe_set >= HK_MAX_SETS) {
-                  vk_command_buffer_set_error(&cmd->vk,
-                                              VK_ERROR_FEATURE_NOT_PRESENT);
-                  return;
-               }
-               const uint64_t set_address =
-                  descriptors->root.sets[binding->pbe_set];
-               const uint32_t set_size =
-                  descriptors->set_sizes[binding->pbe_set];
-               if (!set_address || binding->pbe_offset_B > set_size ||
-                   set_size - binding->pbe_offset_B < 32) {
-                  vk_command_buffer_set_error(&cmd->vk,
-                                              VK_ERROR_FEATURE_NOT_PRESENT);
-                  return;
-               }
-               const uint64_t write_control =
-                  hk_g17p_cs_upload_write_control(cmd, true);
-               if (!write_control) {
-                  vk_command_buffer_set_error(&cmd->vk,
-                                              VK_ERROR_OUT_OF_DEVICE_MEMORY);
-                  return;
-               }
-               const struct hk_agx3_g17p_indexed_storage_heap heap = {
-                  .texture_heap_va = pointers[0],
-                  .sampler_heap_va = pointers[1],
-                  .pbe_descriptor_set_va = set_address,
-                  .write_control_va = write_control,
-                  .pbe_offset_B = binding->pbe_offset_B,
-               };
-               if (!hk_agx3_g17p_indexed_storage_pointers(&heap, pointers)) {
-                  vk_command_buffer_set_error(&cmd->vk,
-                                              VK_ERROR_FEATURE_NOT_PRESENT);
-                  return;
-               }
-               pointer_count = 4;
-            }
             texture_pointers =
-               hk_g17p_cs_upload_tex_pointers(cmd, pointers, pointer_count);
+               hk_g17p_cs_upload_tex_pointers(cmd, pointers,
+                                              ARRAY_SIZE(pointers));
             if (!texture_pointers) {
                vk_command_buffer_set_error(&cmd->vk,
                                            VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -5826,7 +5778,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (g18 && s->info.g18_unlowered_image) ||
        s->info.agx3_txf_texture_valid ||
        (s->info.agx3_storage_image_valid && !g18) ||
-       s->info.agx3_sampled_storage_valid || s->info.agx3_indexed_storage_valid ||
+       s->info.agx3_sampled_storage_valid ||
        (grid.mode != AGX_CDM_MODE_INDIRECT_LOCAL &&
         (!local_size.x || !local_size.y || !local_size.z ||
          (uint64_t)local_size.x * local_size.y * local_size.z > 1024))) {
@@ -7086,7 +7038,7 @@ hk_fused_compute_uniform_ranges(
        s->b.info.uses_ray_traversal || s->b.info.uses_global_atomics ||
        s->info.stage != MESA_SHADER_COMPUTE ||
        s->info.agx3_txf_texture_valid || s->info.agx3_storage_image_valid ||
-       s->info.agx3_sampled_storage_valid || s->info.agx3_indexed_storage_valid ||
+       s->info.agx3_sampled_storage_valid ||
        s->info.agx3_indexed_sampler_valid)
       return false;
 
@@ -7982,8 +7934,7 @@ hk_compute_alt_supported(const struct hk_device *dev, struct hk_shader *s)
              s->b.info.local_size <= 32768u &&
              !s->info.g18_unlowered_image &&
              !s->info.agx3_txf_texture_valid &&
-             !s->info.agx3_sampled_storage_valid &&
-             !s->info.agx3_indexed_storage_valid;
+             !s->info.agx3_sampled_storage_valid;
    }
    return agx_chip_agx3bc_path(dev->dev.chip) &&
           hk_g17p_compute_shader_supported(&dev->dev, s, s->only_linked,
@@ -9708,8 +9659,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             !s->info.agx3_combined_sampler_valid &&
             !s->info.agx3_txf_texture_valid &&
             !s->info.agx3_storage_image_valid &&
-            !s->info.agx3_sampled_storage_valid &&
-            !s->info.agx3_indexed_storage_valid;
+            !s->info.agx3_sampled_storage_valid;
          const uint32_t set_mask =
             non_push_desc_safe ? cache->set_range_mask : 0;
          const uint32_t push_mask = cache->push_range_mask;
@@ -11248,8 +11198,7 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
          ? s->info.agx3_root_uniform
          : !m5 ? 0
                : (s->info.agx3_storage_image_valid ||
-                  s->info.agx3_sampled_storage_valid ||
-                  s->info.agx3_indexed_storage_valid)
+                  s->info.agx3_sampled_storage_valid)
                     ? AGX_G17P_STORAGE_ROOT_HALFS
                     : texture_pointers ? AGX_G17P_TXF_ROOT_HALFS : 0;
    const struct agx_rodata *rodata = &s->b.info.rodata;
