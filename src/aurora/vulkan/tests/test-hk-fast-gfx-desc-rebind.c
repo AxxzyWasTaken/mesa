@@ -67,10 +67,10 @@ struct test_fixture {
    struct vk_pipeline_layout pl;
    struct hk_descriptor_set_layout dsl0;
    struct hk_descriptor_set_layout dsl1;
-   struct hk_descriptor_set set0_a;
-   struct hk_descriptor_set set0_b;
-   struct hk_descriptor_set set1_a;
-   struct hk_descriptor_set set1_b;
+   struct hk_descriptor_set *set0_a;
+   struct hk_descriptor_set *set0_b;
+   struct hk_descriptor_set *set1_a;
+   struct hk_descriptor_set *set1_b;
    struct agx_va arena_va;
    struct agx_bo arena_bo;
    struct agx_va shader_va;
@@ -98,12 +98,13 @@ struct test_fixture {
    struct hk_linked_shader linked_fs;
 };
 
-static void
-init_ubo_set(struct hk_device *dev, struct hk_descriptor_set *set,
-             struct hk_descriptor_set_layout *layout, uint64_t set_addr,
-             uint8_t *set_mem, uint64_t ubo_addr, uint32_t ubo_size)
+static struct hk_descriptor_set *
+create_ubo_set(struct hk_device *dev, struct hk_descriptor_set_layout *layout,
+               uint64_t set_addr, uint8_t *set_mem, uint64_t ubo_addr,
+               uint32_t ubo_size)
 {
-   memset(set, 0, sizeof(*set));
+   struct hk_descriptor_set *set = calloc(1, sizeof(*set));
+   CHECK(set);
    vk_object_base_init(&dev->vk, &set->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
    set->layout = layout;
    set->addr = set_addr;
@@ -114,6 +115,7 @@ init_ubo_set(struct hk_device *dev, struct hk_descriptor_set *set,
       .size = ubo_size,
    };
    memcpy(set_mem, &ba, sizeof(ba));
+   return set;
 }
 
 static void
@@ -193,14 +195,14 @@ fixture_init(struct test_fixture *f, bool vs_preamble_descbuf)
    f->dsl0.max_buffer_size = 64;
    f->dsl1.max_buffer_size = 64;
 
-   init_ubo_set(&f->dev, &f->set0_a, &f->dsl0, UINT64_C(0x30001000),
-                f->set0_a_mem, UINT64_C(0x40001000), 64);
-   init_ubo_set(&f->dev, &f->set0_b, &f->dsl0, UINT64_C(0x30002000),
-                f->set0_b_mem, UINT64_C(0x40002000), 64);
-   init_ubo_set(&f->dev, &f->set1_a, &f->dsl1, UINT64_C(0x30011000),
-                f->set1_a_mem, UINT64_C(0x40011000), 64);
-   init_ubo_set(&f->dev, &f->set1_b, &f->dsl1, UINT64_C(0x30012000),
-                f->set1_b_mem, UINT64_C(0x40012000), 64);
+   f->set0_a = create_ubo_set(&f->dev, &f->dsl0, UINT64_C(0x30001000),
+                              f->set0_a_mem, UINT64_C(0x40001000), 64);
+   f->set0_b = create_ubo_set(&f->dev, &f->dsl0, UINT64_C(0x30002000),
+                              f->set0_b_mem, UINT64_C(0x40002000), 64);
+   f->set1_a = create_ubo_set(&f->dev, &f->dsl1, UINT64_C(0x30011000),
+                              f->set1_a_mem, UINT64_C(0x40011000), 64);
+   f->set1_b = create_ubo_set(&f->dev, &f->dsl1, UINT64_C(0x30012000),
+                              f->set1_b_mem, UINT64_C(0x40012000), 64);
 
    f->arena_va =
       (struct agx_va){.addr = shader_base + 0x20000, .size_B = ioto_cap};
@@ -425,6 +427,10 @@ fixture_fini(struct test_fixture *f)
    simple_mtx_destroy(&f->dev.dev.bo_mmap_lock);
    simple_mtx_destroy(&f->dev.dev.bo_map_lock);
    mtx_destroy(&f->inst.vk.debug_utils.callbacks_mutex);
+   free(f->set0_a);
+   free(f->set0_b);
+   free(f->set1_a);
+   free(f->set1_b);
    free(f->vs_api);
    free(f->fs_api);
    free(f->vdm_buf);
@@ -459,8 +465,8 @@ bind_initial_and_arm(struct test_fixture *f, bool use_descbuf)
       hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd), &oi);
    } else {
       VkDescriptorSet sets[2] = {
-         hk_descriptor_set_to_handle(&f->set0_a),
-         hk_descriptor_set_to_handle(&f->set1_a),
+         hk_descriptor_set_to_handle(f->set0_a),
+         hk_descriptor_set_to_handle(f->set1_a),
       };
       hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
                                VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -568,7 +574,7 @@ test_fs_only_sets_rebind_and_zero_root_upload(void)
 
    /* 1. FS-only set 1 rebind: zero full-root upload, VS skipped completely,
     * only 24-byte sets slice + 12B FS PPP + 28B draw emitted. */
-   VkDescriptorSet s1b = hk_descriptor_set_to_handle(&f.set1_b);
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);
    hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
                             VK_PIPELINE_BIND_POINT_GRAPHICS,
                             vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
@@ -592,8 +598,8 @@ test_fs_only_sets_rebind_and_zero_root_upload(void)
    memcpy(uploaded_sets, f.main_map + align(main_before, 8),
           sizeof(uploaded_sets));
    CHECK(uploaded_sets[0] == root0);
-   CHECK(uploaded_sets[1] == f.set0_a.addr);
-   CHECK(uploaded_sets[2] == f.set1_b.addr);
+   CHECK(uploaded_sets[1] == f.set0_a->addr);
+   CHECK(uploaded_sets[2] == f.set1_b->addr);
    CHECK(hk_root_dirty(desc));
    CHECK(desc->root_change.desc_rebind_launched);
    CHECK(!gfx->g17p_bind_tail.valid);
@@ -613,8 +619,8 @@ test_fs_only_sets_rebind_and_zero_root_upload(void)
    /* 3. VS+FS rebind (set0_b + set1_a): still zero full-root upload, updates
     * both VS (set 0 UBO) and FS (24B slice), marks vs_template_stale lazily. */
    VkDescriptorSet pair[2] = {
-      hk_descriptor_set_to_handle(&f.set0_b),
-      hk_descriptor_set_to_handle(&f.set1_a),
+      hk_descriptor_set_to_handle(f.set0_b),
+      hk_descriptor_set_to_handle(f.set1_a),
    };
    hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
                             VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -815,7 +821,7 @@ test_declines_and_guardrails(void)
    gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 0;
 
    /* Pending push descriptors decline desc rebind. */
-   VkDescriptorSet s1b = hk_descriptor_set_to_handle(&f.set1_b);
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);
    hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
                             VK_PIPELINE_BIND_POINT_GRAPHICS,
                             vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
@@ -841,7 +847,7 @@ test_declines_and_guardrails(void)
 
    /* uses_base_param with invalid host draw_params re-uploads cleanly on
     * desc_rebind (e.g. after inline_imm patched draw_params without uploading). */
-   VkDescriptorSet s1a_tmp = hk_descriptor_set_to_handle(&f.set1_a);
+   VkDescriptorSet s1a_tmp = hk_descriptor_set_to_handle(f.set1_a);
    hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
                             VK_PIPELINE_BIND_POINT_GRAPHICS,
                             vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a_tmp,
@@ -1302,7 +1308,7 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
    fast->last_base_instance = 0;
    gfx->g17p_draw_params_host_valid = true;
 
-   VkDescriptorSet s1b = hk_descriptor_set_to_handle(&f.set1_b);
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);
    hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
                             NULL);
@@ -1407,7 +1413,7 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
       fast->vb_slot_count = 0;
       gfx->dirty |= HK_DIRTY_VB;
 
-      VkDescriptorSet s1a = hk_descriptor_set_to_handle(&f.set1_a);
+      VkDescriptorSet s1a = hk_descriptor_set_to_handle(f.set1_a);
       hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a,
                                0, NULL);
@@ -1649,8 +1655,8 @@ test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier(void)
    list_addtail(&f.cs.node, &cmd->control_streams);
    hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.gfx, false);
 
-   f.set1_a.gfx_img_bloom = bloom_a;
-   f.set1_b.gfx_img_bloom = bloom_b;
+   f.set1_a->gfx_img_bloom = bloom_a;
+   f.set1_b->gfx_img_bloom = bloom_b;
 
    bind_initial_and_arm(&f, false);
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
@@ -1665,7 +1671,7 @@ test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier(void)
    /* 3. Draw 2 rebinds set1_b (img_b) on the fast direct-draw path: must
     *    record bloom_b into read_img_bloom, materialize RAW wait on r1, and
     *    restore render-start USC invalidation. */
-   VkDescriptorSet s1b = hk_descriptor_set_to_handle(&f.set1_b);
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);
    hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
                             VK_PIPELINE_BIND_POINT_GRAPHICS,
                             vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
@@ -1798,7 +1804,7 @@ test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier(void)
    hk_sync_stream_created(cmd, &r4, &cmd->current_cs.gfx, false);
 
    /* Re-arm fast draw on r4 with set1_a (TexA). */
-   VkDescriptorSet s1a = hk_descriptor_set_to_handle(&f.set1_a);
+   VkDescriptorSet s1a = hk_descriptor_set_to_handle(f.set1_a);
    hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
                             VK_PIPELINE_BIND_POINT_GRAPHICS,
                             vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a, 0,
