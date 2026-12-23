@@ -18412,36 +18412,31 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          nir_shader *candidate = nir_shader_clone(NULL, nir);
          if (candidate &&
              agx_nir_lower_g17p_indexed_samplers(candidate, native_agx3)) {
-            /* Keep the storage image BINDLESS alongside indexed
-             * samplers.
+            /* Keep the storage image BINDLESS alongside indexed samplers.
              *
-             * agx_nir_lower_g17p_indexed_storage() rewrites the image
-             * store to the immediate-slot form: image_write with a zero
-             * base and a constant resource index, with the PBE
-             * descriptor delivered through the launch's argument slots
-             * by hk_agx3_g17p_indexed_storage_pointers()
-             * (hk_cmd_dispatch.c).  Measured on G17P with the
-             * image_2d_view_3d_image compute sampler cases: in that
-             * combination the store lands nowhere at all -- the
-             * destination reads back byte-identical to its pre-dispatch
-             * clear -- at resource index 1 and at index 2 alike.  The
+             * Do not turn its store into the immediate-slot form: an
+             * image_write with a constant resource index whose PBE
+             * descriptor comes through the launch's argument slots.
+             * Measured on G17P with the image_2d_view_3d_image compute
+             * sampler cases: next to indexed samplers such a store lands
+             * nowhere at all -- the destination reads back
+             * byte-identical to its pre-dispatch clear -- at resource
+             * index 1 and at index 2 alike.  After a texel-buffer fetch,
+             * a normalized store at index 1 wrote zeros instead.  The
              * ordinary bindless image write, which the fragment stage
              * and every non-sampling compute shader already use on this
              * chip, stores correctly: 8 fail -> 0 fail, with 2823
              * neighbouring cases per-case identical.
              *
              * WHY the immediate-slot store fails here is NOT understood.
-             * Only that it does, and that the bindless form does not.
              * The slot layout is a plausible suspect -- slots 0/1 carry
              * the texture and sampler heap bases that the shader
              * dereferences itself -- but that is a hypothesis, not a
-             * measurement, and the driver does build a combined pointer
-             * set for exactly this case rather than ignoring it.
+             * measurement.
              */
             ralloc_free(nir);
             nir = candidate;
             shader->info.agx3_indexed_sampler_valid = true;
-            shader->info.agx3_indexed_storage_valid = false;
             lowered = true;
          } else {
             ralloc_free(candidate);
@@ -18781,8 +18776,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       agx_chip_is_agx3d(dev->dev.chip) && shader->info.agx3_storage_image_valid
          ? AGX_G18G_STORAGE_ROOT_HALFS
       : (shader->info.agx3_storage_image_valid ||
-                    shader->info.agx3_sampled_storage_valid ||
-                    shader->info.agx3_indexed_storage_valid)
+                    shader->info.agx3_sampled_storage_valid)
                       ? AGX_G17P_STORAGE_ROOT_HALFS
                    : (shader->info.agx3_txf_texture_valid ||
                       shader->info.agx3_indexed_sampler_valid)
@@ -19737,8 +19731,6 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.agx3_sampled_storage_valid = meta->agx3_sampled_storage_valid;
    s->info.agx3_sampled_storage = meta->agx3_sampled_storage;
    s->info.agx3_indexed_sampler_valid = meta->agx3_indexed_sampler_valid;
-   s->info.agx3_indexed_storage_valid = meta->agx3_indexed_storage_valid;
-   s->info.agx3_indexed_storage = meta->agx3_indexed_storage;
    return s;
 }
 

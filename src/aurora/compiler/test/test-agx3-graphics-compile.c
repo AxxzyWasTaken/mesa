@@ -6775,166 +6775,13 @@ test_indexed_compute_cube_array_shadow_level(void)
 }
 
 static bool
-test_indexed_compute_storage(void)
+test_buffer_fetch_keeps_bindless_store(void)
 {
+   /* Lower the buffer fetch to the native indexed texture heap and leave the
+    * image store bindless (hk_shader.c says why). */
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
-      "AGX3 indexed compute sample and formatted store");
-   b.shader->info.workgroup_size[0] = 1;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
-
-   nir_def *gid = nir_load_global_invocation_id(&b, 32);
-   nir_def *element = nir_channel(&b, gid, 0);
-   nir_def *offset = nir_imul_imm(&b, element, 72);
-   nir_def *set = nir_load_descriptor_set_agx(&b, 4);
-   nir_def *entry = nir_iadd(&b, set, nir_u2u64(&b, offset));
-   nir_def *sampler_index = nir_load_global_constant(
-      &b, 1, 16, nir_iadd_imm(&b, entry, 40), .align_mul = 2);
-   nir_def *image = nir_bindless_image_agx(&b, offset, .desc_set = 4);
-   nir_def *sampler = nir_bindless_sampler_agx(
-      &b, nir_iadd_imm(&b, offset, 32), sampler_index, .desc_set = 4);
-   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
-   tex->op = nir_texop_txl;
-   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   tex->dest_type = nir_type_float32;
-   tex->coord_components = 2;
-   tex->backend_flags = AGX_TEXTURE_FLAG_NO_CLAMP;
-   tex->src[0] = nir_tex_src_for_ssa(
-      nir_tex_src_coord,
-      nir_vec2(&b, nir_u2f32(&b, element), nir_imm_float(&b, 0.5f)));
-   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
-   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
-   tex->src[3] =
-      nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
-   nir_def_init(&tex->instr, &tex->def, 4, 32);
-   nir_builder_instr_insert(&b, &tex->instr);
-
-   nir_def *zero = nir_imm_int(&b, 0);
-   nir_def *coord = nir_vec4(&b, element, zero, zero, zero);
-   nir_def *pbe = nir_bindless_image_agx(
-      &b, nir_imm_int(&b, 176), .desc_set = 0);
-   nir_def *data = nir_fadd_imm(&b, &tex->def, 0.25f);
-   nir_bindless_image_store(
-      &b, pbe, coord, zero, data, zero, .image_dim = GLSL_SAMPLER_DIM_2D,
-      .image_array = false, .format = PIPE_FORMAT_R10G10B10A2_UNORM,
-      .access = ACCESS_RESTRICT);
-
-   NIR_PASS(_, b.shader, agx_nir_lower_texture_for_generation,
-            AGX_DESCRIPTOR_GENERATION_9);
-   struct agx_g17p_indexed_storage_binding binding = {
-      .pbe_offset_B = UINT32_MAX,
-      .pbe_set = UINT8_MAX,
-   };
-   bool ok = agx_nir_lower_g17p_indexed_samplers(b.shader, true) &&
-             agx_nir_lower_g17p_indexed_storage(b.shader, &binding) &&
-             binding.pbe_set == 0 && binding.pbe_offset_B == 176;
-
-   unsigned bindless_stores = 0, ordinary_stores = 0;
-   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type != nir_instr_type_intrinsic)
-            continue;
-         const nir_intrinsic_op op =
-            nir_instr_as_intrinsic(instr)->intrinsic;
-         bindless_stores += op == nir_intrinsic_bindless_image_store;
-         ordinary_stores += op == nir_intrinsic_image_store;
-      }
-   }
-   ok &= bindless_stores == 0 && ordinary_stores == 1;
-
-   NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
-            lower_test_descriptor_set, nir_metadata_control_flow, NULL);
-   agx_preprocess_nir(b.shader);
-   struct agx_shader_key key = {0};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-   key.no_preamble = true;
-   key.reserved_preamble = 80;
-   struct agx_shader_part part = {0};
-   ok &= agx_compile_shader_nir(b.shader, &key, &part) && part.binary != NULL;
-   free(part.binary);
-   ralloc_free(b.shader);
-   return ok;
-}
-
-static bool
-test_buffer_fetch_r32_store(void)
-{
-   /* CTS buffer_view_memory_test_*_compute uses a textureBuffer followed by
-    * a scalar R32 image store after nir_opt_shrink_stores. Exercise the full
-    * metadata, indexed texture, PBE binding and native integer-state1 path. */
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "G17P buffer fetch to R32 store");
-   b.shader->info.workgroup_size[0] = 1;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
-   nir_def *index = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-   nir_def *zero = nir_imm_int(&b, 0);
-   nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
-   nir_def *value = nir_build_tex(
-      &b, nir_texop_txf, .texture_handle = handle, .coord = index,
-      .lod = zero, .dim = GLSL_SAMPLER_DIM_BUF, .dest_type = nir_type_uint32);
-   nir_def *pbe = nir_bindless_image_agx(
-      &b, nir_imm_int(&b, 128), .desc_set = 0);
-   nir_bindless_image_store(
-      &b, pbe, nir_vec4(&b, index, index, zero, zero), zero,
-      nir_channel(&b, value, 0), zero, .image_dim = GLSL_SAMPLER_DIM_2D,
-      .format = PIPE_FORMAT_R32_UINT, .src_type = nir_type_uint32,
-      .access = ACCESS_NON_READABLE);
-   agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, false, 0, false);
-   struct buffer_metadata_fixture fixture = {.elements = 64};
-   bool progress;
-   do {
-      progress = nir_shader_intrinsics_pass(b.shader,
-         fold_buffer_descriptor, nir_metadata_control_flow, &fixture);
-      progress |= nir_opt_constant_folding(b.shader);
-      progress |= nir_opt_dead_cf(b.shader);
-      progress |= nir_opt_dce(b.shader);
-   } while (progress);
-   agx_preprocess_nir_g17p(b.shader);
-   struct agx_g17p_indexed_storage_binding binding = {0};
-   bool ok = agx_nir_lower_g17p_indexed_samplers(b.shader, true) &&
-             agx_nir_lower_g17p_indexed_storage(b.shader, &binding) &&
-             binding.pbe_offset_B == 128 && binding.pbe_set == 0;
-   NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
-            lower_test_descriptor_set, nir_metadata_control_flow, NULL);
-   agx_preprocess_nir_g17p(b.shader);
-   struct agx_shader_key key = {
-      .dev.encoding = AGX_ISA_ENCODING_AGX3B,
-      .no_preamble = true,
-      .promote_constants = true,
-      .reserved_preamble = 32,
-   };
-   struct agx_shader_part part = {0};
-   ok &= agx_compile_shader_nir(b.shader, &key, &part) && part.binary;
-   const uint8_t native[] = {
-      0xd7, 0x10, 0x54, 0x00, 0x40, 0x40, 0x00, 0x00,
-      0x00, 0x04, 0x00, 0x00, 0x88, 0x1a, 0x09, 0x00,
-   };
-   bool saw_native_store = false;
-   for (size_t i = 0; part.binary && i + sizeof(native) <= part.info.binary_size; ++i)
-      saw_native_store |= memcmp((uint8_t *)part.binary + i,
-                                 native, sizeof(native)) == 0;
-   if (!ok || !saw_native_store)
-      fprintf(stderr, "buffer R32 store: compile/binding=%u native=%u size=%u\n",
-              ok, saw_native_store, part.info.binary_size);
-   ok &= saw_native_store && part.info.agx3_staging_known &&
-         part.info.agx3_staging_halfs == 20;
-   free(part.binary);
-   ralloc_free(b.shader);
-   return ok;
-}
-
-static bool
-test_buffer_fetch_unorm_store_fallback(void)
-{
-   /* The native indexed state-1 write following a lowered buffer fetch
-    * resolves an empty normalized state on G17P.  Preserve the descriptor-
-    * backed bindless write while still lowering the fetch to the native
-    * indexed texture heap. */
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options,
-      "G17P buffer fetch to normalized store fallback");
+      "G17P buffer fetch to bindless store");
    b.shader->info.workgroup_size[0] = 1;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -6965,9 +6812,7 @@ test_buffer_fetch_unorm_store_fallback(void)
    } while (progress);
    agx_preprocess_nir_g17p(b.shader);
 
-   struct agx_g17p_indexed_storage_binding binding = {0};
-   bool ok = agx_nir_lower_g17p_indexed_samplers(b.shader, true) &&
-             !agx_nir_lower_g17p_indexed_storage(b.shader, &binding);
+   bool ok = agx_nir_lower_g17p_indexed_samplers(b.shader, true);
    unsigned bindless_stores = 0, ordinary_stores = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
       nir_foreach_instr(instr, block) {
@@ -12041,12 +11886,6 @@ main(int argc, char **argv)
       printf("storage-image level-zero compilation: %s\n", ok ? "PASS" : "FAIL");
       return ok ? 0 : 1;
    }
-   if (argc == 2 && !strcmp(argv[1], "--indexed-storage-only")) {
-      const bool ok = test_indexed_compute_storage();
-      printf("indexed compute samples plus RGB10 storage: %s\n",
-             ok ? "PASS" : "FAIL");
-      return ok ? 0 : 1;
-   }
    if (argc == 2 && !strcmp(argv[1], "--sampler-root-only")) {
       const bool ok = test_g17g_combined_sampler_scope() &&
                       test_combined_sampler_root() &&
@@ -12113,8 +11952,7 @@ main(int argc, char **argv)
       const bool ok = test_g17p_buffer_metadata() &&
                       test_g17p_buffer_atomic_address() &&
                       test_g17p_buffer_image_metadata() &&
-                      test_buffer_fetch_r32_store() &&
-                      test_buffer_fetch_unorm_store_fallback();
+                      test_buffer_fetch_keeps_bindless_store();
       fprintf(stderr, "G17P buffer metadata lowering: %s\n", ok ? "PASS" : "FAIL");
       return ok ? 0 : 1;
    }
@@ -12299,11 +12137,6 @@ main(int argc, char **argv)
       all_ok = false;
    }
 
-   if (!test_indexed_compute_storage()) {
-      fputs("indexed compute storage lowering mismatch\n", stderr);
-      all_ok = false;
-   }
-
    if (!test_storage_image_lowering()) {
       fputs("bounded storage-image lowering mismatch\n", stderr);
       all_ok = false;
@@ -12320,8 +12153,8 @@ main(int argc, char **argv)
    }
 
    if (!test_g17p_buffer_metadata() || !test_g17p_buffer_atomic_address() ||
-       !test_g17p_buffer_image_metadata() || !test_buffer_fetch_r32_store() ||
-       !test_buffer_fetch_unorm_store_fallback()) {
+       !test_g17p_buffer_image_metadata() ||
+       !test_buffer_fetch_keeps_bindless_store()) {
       fputs("buffer metadata lowering mismatch\n", stderr);
       all_ok = false;
    }
