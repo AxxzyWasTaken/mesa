@@ -3287,6 +3287,16 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args])
 
+  # Runs on a device under the no-op DRM shim (src/aurora/meson.build). As in
+  # hk_agx3c_rt_overlap, -u links the weak entry points for the traces.
+  hk_indirect_barrier_device_test = executable(
+    'hk_indirect_barrier_device_test',
+    files('tests/test-hk-indirect-barrier-device.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, '-Wl,-u,hk_CmdTraceRaysIndirectKHR'])
+
   test('hk_cdm_barrier_stream', executable('hk_cdm_barrier_stream_test',
     files('tests/test-hk-cdm-barrier-stream.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

@@ -1544,6 +1544,10 @@ test_pregfx_and_union_elision(void)
    pre->sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX | HK_SYNC_GFX_MEM;
    T("API compute dispatch before VDM is admitted",
      hk_render_pack_member(c) == vdm);
+   pre->sync.kind |= HK_SYNC_GFX_INDIRECT;
+   T("API indirect dispatch before VDM is admitted",
+     hk_render_pack_member(c) == vdm);
+   pre->sync.kind &= ~HK_SYNC_GFX_INDIRECT;
    pre->render_pack_compute_internal = true;
    T("meta/internal compute dispatch before VDM is refused on later member",
      hk_render_pack_member(c) == NULL);
@@ -1585,6 +1589,16 @@ test_pregfx_and_union_elision(void)
    T("clean API pre_cs hoists when run_post == 0",
      hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
                                    tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_INDIRECT)] = HK_SYNC_GFX;
+   T("a direct dispatch hoists past a render that indirect ones wait for",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
+                                   tail_req, post_tail_req) == NULL);
+   pre->sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT;
+   T("an indirect dispatch does not",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
+                                   tail_req, post_tail_req) != NULL);
+   pre->sync.kind = HK_SYNC_COMPUTE;
+   tail_req[util_logbase2(HK_SYNC_GFX_INDIRECT)] = 0;
    T("API pre_cs refused when earlier member has pure heap post_cs",
      hk_render_pack_pre_cs_refusal(&hoist, pre, 1, slot1_mask, true,
                                    HK_SYNC_GFX, tail_req,

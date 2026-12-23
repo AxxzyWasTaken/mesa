@@ -1853,6 +1853,8 @@ check_cs_coalesceable_guards(void)
    CHECK(hk_fs2cs_cs_coalesceable(&cs));
    cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
    CHECK(hk_fs2cs_cs_coalesceable(&cs));
+   cs.sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT | HK_SYNC_GFX_MEM;
+   CHECK(hk_fs2cs_cs_coalesceable(&cs));
 
    /* Non-CDM or non-GFX/COMPUTE kinds must not coalesce. */
    CHECK(!hk_fs2cs_cs_coalesceable(NULL));

@@ -258,6 +258,25 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A dependency on ALL_GRAPHICS orders indirect and predicated dispatches: they
+  # read their parameters in stages it includes. It orders no other dispatch.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d']
+    test(
+      'hk-' + chip + '-indirect-barrier',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_indirect_barrier_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Shader-object binaries: an exported binary imports and exports again
   # unchanged; one whose root prefix or root metadata was edited and resealed
   # is refused. All tested chips carry the trimmed root prefix.

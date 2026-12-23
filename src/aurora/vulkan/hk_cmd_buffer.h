@@ -8505,7 +8505,7 @@ hk_fs2cs_cs_coalesceable(const struct hk_cs *cs)
       return false;
 
    const uint16_t allowed_kinds =
-      HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE;
+      HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT;
 
    return (cs->sync.kind & (HK_SYNC_GFX | HK_SYNC_COMPUTE)) &&
           !(cs->sync.kind & ~allowed_kinds) &&

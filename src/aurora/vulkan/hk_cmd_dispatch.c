@@ -9147,11 +9147,17 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                    s->b.info.uses_ray_traversal))
          hk_g17p_storage_flush_dirty_compute(cmd);
    }
+   /* A dispatch under a predicate reads it from application memory. */
+   const bool indirect = cmd->sync.indirect;
+   if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                       cmd->conditional_meta))
+      cmd->sync.indirect = true;
    if (app)
       cmd->zclear.shader_depth++;
    dispatch_grid_shader_impl(cmd, s, grid, in_threads);
    if (app)
       cmd->zclear.shader_depth--;
+   cmd->sync.indirect = indirect;
 }
 
 static void
@@ -11079,7 +11085,9 @@ hk_dispatch_indirect(struct hk_cmd_buffer *cmd, uint64_t dispatch_addr,
    assert(dispatch_addr != 0);
    desc->root.cs.group_count_addr = dispatch_addr;
    desc->root.cs.grid_helper_sparse_map_addr = sparse_map_addr;
+   cmd->sync.indirect = true;
    dispatch(cmd, agx_grid_indirect(dispatch_addr));
+   cmd->sync.indirect = false;
 }
 
 /* The indirect dispatch arguments of buffer at offset: their address and the
