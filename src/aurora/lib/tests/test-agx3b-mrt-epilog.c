@@ -1692,6 +1692,11 @@ zs_fault(nir_shader *s, const struct kept_draw *d, unsigned wanted, bool spills)
  * last access to any target with that pair: from then on the fragment behind it
  * may read the tile, also the samples that this one has yet to store.
  *
+ * A class that is never released, or that two fragments wait for in a different
+ * order, can hang the GPU. So depth and coverage are waited for ahead of the
+ * colours, and the last of all is the one final release, which gives up every
+ * class that is still held. M6, which this test leaves out, repeats it.
+ *
  * Lists the finished program's waits, releases, loads and stores in "ops". */
 static const char *
 class_fault(const struct kept_draw *d, const BITSET_WORD *partitions,
@@ -1709,6 +1714,7 @@ class_fault(const struct kept_draw *d, const BITSET_WORD *partitions,
    const bool agx3b = agx_chip_isa_encoding(d->chip) == AGX_ISA_ENCODING_AGX3B;
    const uint8_t *code = (const uint8_t *)part->binary + part->info.main_offset;
    unsigned held = 0, released = 0;
+   bool closed = false;
    const char *fault = NULL;
    size_t used = 0;
    ops[0] = 0;
@@ -1737,16 +1743,24 @@ class_fault(const struct kept_draw *d, const BITSET_WORD *partitions,
          if (used < size)
             used += snprintf(ops + used, size - used, "%s%c%u",
                              used ? " " : "", "WRLS"[kind], value);
+         if (closed)
+            fault = "something behind the final release";
          if (!access) {
             /* 1 is the class of depth and coverage, 512 opens and closes the
              * colours. */
-            const unsigned classes = value & 0xfc;
+            const unsigned classes = value & 0xfd;
             if (kind == 0) {
-               if (classes & (held | released))
+               if (classes & 0xfc & (held | released))
                   fault = "a pixel class waited for again";
+               if ((classes & 1) && ((held & ~released) & 0xfc))
+                  fault = "depth or coverage waited for behind a colour";
+               released &= ~(classes & 1);
                held |= classes;
             } else {
+               if (classes & ~held)
+                  fault = "a pixel class released that is not held";
                released |= classes;
+               closed = value & 512;
             }
          } else {
             unsigned place = 0;
@@ -1762,6 +1776,8 @@ class_fault(const struct kept_draw *d, const BITSET_WORD *partitions,
       }
       at += length;
    }
+   if (!fault && !closed)
+      fault = "no final release";
    return fault;
 }
 
