@@ -2097,7 +2097,7 @@ hk_get_device_properties(const struct agx_device *dev,
     * can always be CPU-mapped; identicalMemoryTypeRequirements only holds when
     * every advertised memory type is HOST_VISIBLE. */
    properties->identicalMemoryTypeRequirements =
-      !(dev->aurora_v2 != NULL ||
+      !(agx_has_gpu_cached_binds(dev) ||
         instance->drirc.misc.device_local_only_memory_type);
 
    hk_layout_identity(dev, properties->optimalTilingLayoutUUID);
@@ -2509,11 +2509,11 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
     * order a plain HOST_VISIBLE request is write-combined, and only a
     * request that names HOST_CACHED gets CPU-cached memory.
     *
-    * On drm/aurora, pure DEVICE_LOCAL (non-HOST_VISIBLE) memory is
-    * GPU-cached private memory (PTE_ATTR_CACHED: full GPU L2 + SLC
-    * write-back), so it is always exposed there. Elsewhere only the
+    * Where the kernel can map memory GPU-cached, pure DEVICE_LOCAL
+    * (non-HOST_VISIBLE) memory is GPU-cached private memory (full GPU L2 +
+    * SLC write-back), so it is always exposed there. Elsewhere only the
     * applications that need such a type get one. */
-   if (pdev->dev.aurora_v2 != NULL ||
+   if (agx_has_gpu_cached_binds(&pdev->dev) ||
        instance->drirc.misc.device_local_only_memory_type) {
       pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,

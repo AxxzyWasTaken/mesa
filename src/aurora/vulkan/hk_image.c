@@ -2277,7 +2277,8 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
     * (GPU-cached) memory types for both. */
    if (((image->vk.usage | image->vk.stencil_usage) &
         VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
-       (pdev->dev.aurora_v2 && image->vk.external_handle_types != 0)) {
+       (agx_has_gpu_cached_binds(&pdev->dev) &&
+        image->vk.external_handle_types != 0)) {
       memory_types = 0;
       for (unsigned i = 0; i < pdev->mem_type_count; i++) {
          if (pdev->mem_types[i].propertyFlags &

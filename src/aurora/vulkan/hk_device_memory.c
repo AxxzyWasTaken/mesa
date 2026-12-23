@@ -329,7 +329,7 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
 
    uint32_t type_bits = 0;
    for (unsigned t = 0; t < pdev->mem_type_count; t++) {
-      if (pdev->dev.aurora_v2 &&
+      if (agx_has_gpu_cached_binds(&pdev->dev) &&
           !(pdev->mem_types[t].propertyFlags &
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
          continue;
@@ -748,10 +748,17 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          flags |= AGX_BO_NO_CACHE;
       if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
          flags |= AGX_BO_WRITEBACK;
-      /* Pure DEVICE_LOCAL (non-HOST_VISIBLE) private allocations on drm/aurora
-       * are never CPU-mapped and use GPU L2 + SLC write-back caching. External
-       * and WSI scanout allocations always stay uncached. */
-      if (dev->dev.aurora_v2 && !handle_types && !wsi_alloc &&
+      const bool capture_replay =
+         mem->vk.alloc_flags &
+         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+
+      /* Pure DEVICE_LOCAL (non-HOST_VISIBLE) private allocations are never
+       * CPU-mapped and use GPU L2 + SLC write-back caching where the kernel
+       * can map them so. External and WSI scanout allocations always stay
+       * uncached, and so does capture/replay memory, which only capture
+       * tools ask for. */
+      if (agx_has_gpu_cached_binds(&dev->dev) && !handle_types && !wsi_alloc &&
+          !capture_replay &&
           (type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
           !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
          flags |= AGX_BO_GPU_CACHED;
@@ -764,16 +771,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * BOs without double-counting or self-import subtraction races. */
       flags |= AGX_BO_UNCOUNTED;
 
-      /* Capture/replay memory is never cached (agx_bo_create_at()). */
-      const bool capture_replay =
-         mem->vk.alloc_flags &
-         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
-
       /* A BO from the cache allocates nothing new. Fetch from the cache once
        * and run hk_system_memory_fits() only on a real miss (including after
        * discarding purged entries), avoiding both a duplicate cache-lock walk
-       * and per-allocation /proc/meminfo reads. Capture/replay memory always
-       * allocates. */
+       * and per-allocation /proc/meminfo reads. Capture/replay memory never
+       * comes from the cache (agx_bo_create_at()) and always allocates. */
       const bool kernel_reclaims = !dev->dev.is_virtio &&
          (dev->dev.params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM);
       bool mem_rejected = false;

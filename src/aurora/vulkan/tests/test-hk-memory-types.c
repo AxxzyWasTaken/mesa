@@ -225,11 +225,11 @@ main(void)
    test_memory_types("Red Dead Redemption 2 Demo", "SGA", false, 0, 0x106b);
    test_memory_types("Red Dead Redemption 2", "SGA", true, 0, 0x106b);
 
-   /* On drm/aurora (aurora_v2 != NULL), pure DEVICE_LOCAL is always exposed at
-    * index 0 in strict-subset order, and external dma-buf/HOST_TRANSFER
-    * queries exclude index 0 so GPU-cached private memory is never shared or
-    * CPU-mapped. */
-   {
+   /* On drm/aurora (aurora_v2 != NULL), and on drm/asahi where the kernel takes
+    * cached binds, pure DEVICE_LOCAL is always exposed at index 0 in
+    * strict-subset order, and external dma-buf/HOST_TRANSFER queries exclude
+    * index 0 so GPU-cached private memory is never shared or CPU-mapped. */
+   for (unsigned asahi = 0; asahi < 2; asahi++) {
       struct hk_instance instance = {0};
       struct hk_physical_device pdev = {0};
       struct hk_device dev = {0};
@@ -237,9 +237,11 @@ main(void)
       pdev.vk.instance = &instance.vk;
       pdev.dev.chip = AGX_CHIP_G17G;
       strcpy(pdev.dev.name, "test");
-      pdev.dev.aurora_v2 = &v2;
+      pdev.dev.aurora_v2 = asahi ? NULL : &v2;
+      pdev.dev.asahi_cached_binds = asahi;
       dev.vk.physical = &pdev.vk;
-      dev.dev.aurora_v2 = &v2;
+      dev.dev.aurora_v2 = pdev.dev.aurora_v2;
+      dev.dev.asahi_cached_binds = asahi;
       vk_object_base_init(&dev.vk, &dev.vk.base, VK_OBJECT_TYPE_DEVICE);
 
       const driConfigFileParseParams params = {

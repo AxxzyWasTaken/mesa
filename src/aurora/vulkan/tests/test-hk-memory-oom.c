@@ -1915,6 +1915,40 @@ main(void)
               AGX_BO_GPU_CACHED) == 0);
       hk_FreeMemory(hk_device_to_handle(dev), wsi_mem, &allocator);
 
+      /* Which allocations of type 0 are GPU-cached: private ones, on
+       * drm/aurora and on drm/asahi where the kernel takes cached binds. */
+      for (unsigned backend = 0; backend < 3; backend++) {
+         dev->dev.aurora_v2 = backend == 0 ? &v2 : NULL;
+         dev->dev.asahi_cached_binds = backend == 1;
+         const bool cached_binds = backend < 2;
+
+         const VkMemoryAllocateInfo plain_ai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = MIB,
+         };
+         const struct {
+            const VkMemoryAllocateInfo *info; /* NULL: capture/replay */
+            bool gpu_cached;
+         } allocs[] = {
+            {&plain_ai, cached_binds}, {&zero_ai, cached_binds},
+            {&exp_ai, false}, {&wsi_ai, false}, {NULL, false},
+         };
+         for (unsigned i = 0; i < ARRAY_SIZE(allocs); i++) {
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            passing = 32;
+            /* A cached BO would need a CPU map to be cleared for zero_ai. */
+            agx_bo_cache_evict_all(&dev->dev);
+            assert((allocs[i].info
+                       ? hk_AllocateMemory(hk_device_to_handle(dev),
+                                           allocs[i].info, &allocator, &mem)
+                       : alloc_capture_replay(dev, MIB, &mem)) == VK_SUCCESS);
+            assert(!!(hk_device_memory_from_handle(mem)->bo->flags &
+                      AGX_BO_GPU_CACHED) == allocs[i].gpu_cached);
+            hk_FreeMemory(hk_device_to_handle(dev), mem, &allocator);
+         }
+      }
+      dev->dev.asahi_cached_binds = false;
+
       agx_bo_cache_evict_all(&dev->dev);
       dev->dev.aurora_v2 = NULL;
       pdev->dev.aurora_v2 = NULL;
