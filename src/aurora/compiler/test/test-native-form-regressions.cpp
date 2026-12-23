@@ -9425,9 +9425,9 @@ TEST(NativeForms, Agx3bMatmad8x8Field74IsWaitSlot5NotCZero)
 }
 
 /* agx_lower_pseudo lowers AGX_OPCODE_NOT to AGX_OPCODE_BITOP with a dummy
- * immediate-zero second source. Ensure the AGX3 selector drops that ignored
- * second source so agx3_emit_alu composes a single wait-carrying AGX3_ALU_BNOT
- * instruction rather than emitting a separate scoreboard retire before NOT. */
+ * immediate-zero second source. Ensure the AGX3 packer drops that ignored
+ * second source and emits a single `inv` that waits for the load alone, rather
+ * than a separate scoreboard retire before NOT or an unrelated slot. */
 TEST(NativeForms, UnaryBitopNotFoldsScoreboardWait)
 {
    void *mem = ralloc_context(NULL);
@@ -9455,8 +9455,9 @@ TEST(NativeForms, UnaryBitopNotFoldsScoreboardWait)
     * = 28 bytes total (no separate scoreboard retire instruction before NOT). */
    uint8_t expected_bnot[AGX3_ALU_MAX_LENGTH] = {};
    uint8_t bnot_len = 0;
-   ASSERT_TRUE(agx3_alu_compose(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BNOT, 0, 4, 0,
-                                0, 0, 1u << 0, expected_bnot, &bnot_len));
+   ASSERT_TRUE(agx3_alu_bit_not(AGX_ISA_ENCODING_AGX3B, 0, 4, true,
+                                AGX3_ALU_HINT_NONE, false, 1u << 0,
+                                expected_bnot, &bnot_len));
    ASSERT_EQ(bnot_len, 10u);
    ASSERT_EQ(bytes.size, 14u + bnot_len + 4u);
    EXPECT_EQ(memcmp((const uint8_t *)bytes.data + 14, expected_bnot, bnot_len),

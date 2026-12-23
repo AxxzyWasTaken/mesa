@@ -9174,8 +9174,7 @@ agx3_retire_slots_noop(struct util_dynarray *emission, enum agx_isa_encoding enc
 /* Carry `mask` on an identity of `reg`, which must be ready once `mask` has
  * retired: every pending producer of it is in the mask. Only touch one half
  * for a half register: its adjacent half may still belong to an independent
- * asynchronous load. Keep the existing slot-6 carrier contract; changing that
- * protocol requires separate hardware qualification. */
+ * asynchronous load. AGX3C keeps the slot-8 wait of the word carrier. */
 static bool
 agx3_retire_wait_on(struct util_dynarray *emission, enum agx_isa_encoding enc,
                     agx_index reg, uint16_t mask)
@@ -9187,7 +9186,7 @@ agx3_retire_wait_on(struct util_dynarray *emission, enum agx_isa_encoding enc,
    const bool ok = half
       ? agx3_alu_bit_imm(enc, AGX3_ALU_BOR, true, reg.value, reg.value, 0,
                           AGX3_ALU_HINT_NONE,
-                          mask | (1u << (enc == AGX_ISA_ENCODING_AGX3C ? 7 : 5)),
+                          mask | (enc == AGX_ISA_ENCODING_AGX3C ? 1u << 7 : 0),
                           bytes, &len)
       : agx3_alu_band_identity_wait(enc, reg.value, mask, bytes, &len);
    agx3_native_stats.wait_carriers += ok;
@@ -17439,8 +17438,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * writer of either half of r0, before this live identity reads
              * r0. The source-less AIR fence has drain semantics in the slot
              * pass; the emission ledger independently covers any residual.
-             * Use the exact native bitop waits, without retire-noop's extra
-             * slot6 wait. No comparison flag, nesting state or value changes.
+             * No comparison flag, nesting state or value changes.
              * Phase masks are the G17P exporter protocol at these source
              * boundaries, not universal UVST producer-slot assignments. */
             if (!agx3_alu_bit_reg_native(enc, AGX3_ALU_BAND, 0, src, hints,
@@ -25862,22 +25860,25 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             }
          }
 
-         /* A narrow NOT is Apple's unary 16-bit `inv`; the bitop's second
-          * source is ignored by the truth table. */
+         /* NOT is Apple's unary `inv`; the bitop's second source is ignored
+          * by the truth table. The selector's own 32-bit form keeps its
+          * specimen's slot-6 wait and cache hint. */
          if (enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_BITOP &&
              (I->truth_table & 0xfu) == AGX3_SEL_TT_NOT &&
              I->nr_dests == 1 && I->nr_srcs >= 1 && !I->saturate &&
-             I->dest[0].size == AGX_SIZE_16 && I->src[0].size == AGX_SIZE_16 &&
+             I->dest[0].size == I->src[0].size &&
+             (I->dest[0].size == AGX_SIZE_16 ||
+              I->dest[0].size == AGX_SIZE_32) &&
              agx_channels(I->dest[0]) == 1 && agx_channels(I->src[0]) == 1 &&
              agx3_src_is_register(I->dest[0]) &&
              agx3_src_is_register(I->src[0]) && !I->src[0].abs &&
              !I->src[0].neg) {
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
             if (I->src[0].kill ||
-                !agx3_alu_bit_not_reg16(enc, I->dest[0].value,
-                                        I->src[0].value,
-                                        agx3_post_ra_hint(I->src[0]),
-                                        I->dest[0].cache, wait, bytes, &len) ||
+                !agx3_alu_bit_not(enc, I->dest[0].value, I->src[0].value,
+                                  I->dest[0].size == AGX_SIZE_32,
+                                  agx3_post_ra_hint(I->src[0]),
+                                  I->dest[0].cache, wait, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
