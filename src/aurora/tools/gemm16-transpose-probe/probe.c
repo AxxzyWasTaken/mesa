@@ -12,8 +12,7 @@
  *   random         small random integers: D against A*B, A*B^T, A^T*B, A^T*B^T
  *
  * For the first two it decodes which input element each result element came
- * from. Run it with and without AGX_MESA_DEBUG=nocmatk; README.md says what
- * each outcome means.
+ * from. README.md says what each outcome means.
  *
  * SPDX-License-Identifier: MIT
  */
