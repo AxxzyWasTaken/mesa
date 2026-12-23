@@ -248,6 +248,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Render passes do not load what a layout transition discarded, and wait for
+  # what they waited for before. The frame anatomy records what each tile
+  # program loads and stores.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-undef-load',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_undef_load_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'HK_FRAME_ANATOMY=/dev/null',
+        'HK_FRAME_ANATOMY_NOTES=0',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
   # Acceleration structure builds share a batch across a barrier unless their
   # memory can have a second address. Both native builders; only the aurora
   # interface of the shim takes host pointers.

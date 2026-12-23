@@ -49,6 +49,7 @@
 #include "hk_sync.h"
 #include "hk_render_pack.h"
 #include "hk_tess_batch.h"
+#include "hk_undef_contents.h"
 
 #include "hk_cmd_pool.h"
 #include "hk_cs_root_size.h"
@@ -1280,6 +1281,10 @@ struct hk_attachment {
 
    bool clear;
    bool feedback_loop;
+   /* The application loads this attachment, but a layout transition discarded
+    * its contents: load_op is VK_ATTACHMENT_LOAD_OP_DONT_CARE instead
+    * (hk_undef_contents.h). */
+   bool undef_load;
    bool g17p_uncompressed_eot;
    bool g17p_uncompressed_resolve_eot;
    uint32_t clear_colour[4];
@@ -1520,6 +1525,15 @@ struct hk_rendering_state {
     * i >= color_att_count. */
    struct hk_attachment color_att[HK_MAX_RTS];
 };
+
+/* Depth/stencil aspects the application loads and this pass does not
+ * (hk_attachment::undef_load). */
+static inline VkImageAspectFlags
+hk_render_undef_zs_loads(const struct hk_rendering_state *render)
+{
+   return (render->depth_att.undef_load ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+          (render->stencil_att.undef_load ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+}
 
 static inline bool
 hk_render_has_active_depth(const struct hk_rendering_state *render)
@@ -3301,8 +3315,10 @@ struct hk_cs {
     * cr.zls_control, so render packing can union z_store/s_store across members. */
    uint8_t render_pack_zls_elided_store;
    /* Depth/stencil aspects whose initial DRAM load was dropped by a proven
-    * fullscreen first-draw overwrite (depth_covered), so render packing can
-    * keep an earlier member's load when packing a later covered member. */
+    * fullscreen first-draw overwrite (depth_covered), or because a layout
+    * transition discarded what it reads (hk_undef_contents.h), so render
+    * packing can keep an earlier member's load when packing a later such
+    * member. */
    uint8_t render_pack_zls_elided_load;
 
    /* Depth/stencil aspects whose plane hk_g17p_zls_elide() dropped from
@@ -5785,6 +5801,9 @@ struct hk_cmd_buffer {
    /* Depth layers that hold one value (struct hk_zclear_state). */
    struct hk_zclear_state zclear;
 
+   /* What layout transitions discarded since the last recorded work. */
+   struct hk_undef_contents undef_contents;
+
    /* Single-kick vkCmdTraceRays* on M5: while set, hk_dispatch_m5_native
     * writes the kernel's launch record (40-byte direct launch + barrier) here
     * instead of into the control stream. */
@@ -7442,6 +7461,10 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                                      : HK_ZCLEAR_STAT_ALL_COMPUTE);
       }
    }
+
+   /* Any recorded work may write an image whose contents were discarded. */
+   if (unlikely(cmd->undef_contents.count))
+      cmd->undef_contents.count = 0;
 
    /* Any recorded work may read an image with a deferred clear, or the
     * depth image of a pending store. */

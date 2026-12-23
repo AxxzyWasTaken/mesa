@@ -4326,6 +4326,21 @@ hk_g17p_zls_elide(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
          cs->render_pack_full_zls_control = cs->cr.zls_control;
          cs->render_pack_full_depth = cs->cr.depth;
          cs->render_pack_full_stencil = cs->cr.stencil;
+
+         /* A packed run restores this word for a later member that uses the
+          * plane, and that member loads it. Memory is as the pass found it, so
+          * say that this one loads it too, as the application does. */
+         const VkImageAspectFlags undef =
+            aspects & hk_render_undef_zs_loads(render);
+         if (undef) {
+            agx_unpack(NULL, &cs->render_pack_full_zls_control, ZLS_CONTROL,
+                       full);
+            full.z_load |= (undef & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+            full.s_load |= (undef & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+            agx_pack(&cs->render_pack_full_zls_control, ZLS_CONTROL, cfg) {
+               cfg = full;
+            }
+         }
       }
       agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, control);
       /* An absent attachment must also have zero layer strides. */
@@ -4383,6 +4398,19 @@ hk_g17p_zls_elide_store(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
    }
 }
 
+/* Whether an attachment that nothing wrote holds undefined values at the end of
+ * the pass, which the application cannot see on the screen. */
+static bool
+hk_attachment_store_undefined(const struct hk_attachment *att)
+{
+   if (att->load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+      return false;
+
+   const struct hk_image *image =
+      container_of(att->iview->vk.image, struct hk_image, vk);
+   return !image->swapchain_memory;
+}
+
 /* The first failed proof is more useful than a subsequent failure to
  * select its background. Keep the note on the recording, never on a shader. */
 #define HK_COVER_REJECT(reason)                                               \
@@ -4400,17 +4428,22 @@ hk_g17p_zls_elide_store(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
 
 /* G17P and M5: a colour attachment that a single-stream pass loads and stores,
  * but that no draw or clear wrote and no fragment shader read, keeps its
- * memory contents as they are. Its end-of-tile stores, partial-render ones
- * included, are dropped, and the main background program clears its tile
- * instead of loading it: the end-of-tile program then carries no operation for
- * it, as for storeOp DONT_CARE, and the background program a load-op clear, as
- * for loadOp CLEAR. The partial-render background program still reloads it,
- * from the memory no store touched. The rebuild preserves clear values on
- * full-area passes and refuses partial-area clears or attachment flags, so
- * other passes keep their programs. On M5 that also
- * excludes resolves; a G17P pass without a direct resolve resolves after the
- * pass, from the memory this store would have left unchanged. A continuation
- * of the pass restores the full programs (hk_m5_pass_merge_begin()).
+ * memory contents as they are. One that it stores without loading holds
+ * undefined values afterwards, and what memory held before is as good as any;
+ * only a presentable image keeps that store, so that one the application
+ * presents without drawing it does not show an older frame.
+ *
+ * Its end-of-tile stores, partial-render ones included, are dropped, and the
+ * main background program clears its tile instead of loading it: the
+ * end-of-tile program then carries no operation for it, as for storeOp
+ * DONT_CARE, and the background program a load-op clear, as for loadOp CLEAR.
+ * The partial-render background program still reloads it, from the memory no
+ * store touched. The rebuild preserves clear values on full-area passes and
+ * refuses partial-area clears or attachment flags, so other passes keep their
+ * programs. On M5 that also excludes resolves; a G17P pass without a direct
+ * resolve resolves after the pass, from the memory this store would have left
+ * unchanged. A continuation of the pass restores the full programs
+ * (hk_m5_pass_merge_begin()).
  *
  * A G17P pass with a direct resolve carries that resolve in its end-of-tile
  * programs, which this rebuild would lose, so such a pass keeps them and its
@@ -4482,9 +4515,12 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       }
       bg_atts[i] = atts[i];
       /* Dropping a store would also drop a direct resolve in the same
-       * end-of-tile program. */
+       * end-of-tile program. A store of undefined contents stays in a pass
+       * whose submission may drop the load of another attachment: that needs
+       * the pass to keep all its stores, and saves more. */
       if (!split && !direct_resolve && att->iview &&
-          att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+          (att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+           (!candidate && hk_attachment_store_undefined(att))) &&
           att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
           !(render->color_written & BITFIELD_BIT(i))) {
          atts[i].imageView = VK_NULL_HANDLE;
@@ -4858,8 +4894,13 @@ hk_g17p_shrink_unused_color_tib(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       const bool load_unused =
          elided || att->load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
          att->load_op == VK_ATTACHMENT_LOAD_OP_NONE;
+      /* A later instance that continues this one brings the programs of an
+       * elided attachment back, but not its tile memory. One that the
+       * application neither loads nor drew yet is likely to be drawn there. */
       const bool store_unused =
-         elided || att->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+         (elided &&
+          (att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD || att->undef_load)) ||
+         att->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE ||
          att->store_op == VK_ATTACHMENT_STORE_OP_NONE;
       if (!load_unused || !store_unused)
          return false;
@@ -6820,7 +6861,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    cs->render_pack_elided = 0;
    cs->render_pack_has_full_programs = false;
    cs->render_pack_zls_elided_store = 0;
-   cs->render_pack_zls_elided_load = 0;
+   cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(prev);
    cs->render_pack_zls_elided_aspects = 0;
    cs->g17p_pass_ends = false;
    cs->m5_continued_pass = true;
@@ -7425,7 +7466,7 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
    cs->render_pack_elided = 0;
    cs->render_pack_has_full_programs = false;
    cs->render_pack_zls_elided_store = 0;
-   cs->render_pack_zls_elided_load = 0;
+   cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(prev);
    cs->render_pack_zls_elided_aspects = 0;
    cs->g17p_pass_ends = false;
    cmd->current_cs.gfx = cs;
@@ -8531,6 +8572,14 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        hk_m5_pass_merge_begin(cmd, pRenderingInfo))
       return;
 
+   /* The pass does not continue an open one: do not load what a layout
+    * transition discarded. What the pass waits for stays that of the
+    * application's load ops (app_info): every wait for earlier renders of an
+    * attachment remains. */
+   const VkRenderingInfo *const app_info = pRenderingInfo;
+   struct hk_undef_rendering undef;
+   pRenderingInfo = hk_undef_contents_begin_rendering(cmd, app_info, &undef);
+
    /* color_att[] sits at the tail of struct hk_rendering_state and active
     * entries [0..color_att_count-1] are immediately overwritten by
     * hk_attachment_init() below. */
@@ -8570,6 +8619,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       hk_attachment_init(att, &pRenderingInfo->pColorAttachments[i]);
       if (!att->iview)
          continue;
+      att->undef_load = (undef.color_mask & BITFIELD_BIT(i)) != 0;
       render->active_color_mask |= BITFIELD_BIT(i);
       if (dev->g17p_storage_decomp.enabled) {
          if (att->iview->vk.image) {
@@ -8613,7 +8663,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       hk_note_render_footprint(cmd, att->iview, VK_IMAGE_ASPECT_COLOR_BIT,
                                att->layout, render->area, footprint_layers,
                                preserve_layers,
-                               att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+                               att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                                  att->undef_load);
       hk_note_render_footprint(cmd, att->resolve_iview,
                                VK_IMAGE_ASPECT_COLOR_BIT,
                                VK_IMAGE_LAYOUT_GENERAL, render->area,
@@ -8622,6 +8673,13 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
    hk_attachment_init(&render->depth_att, pRenderingInfo->pDepthAttachment);
    hk_attachment_init(&render->stencil_att, pRenderingInfo->pStencilAttachment);
+   render->depth_att.undef_load =
+      (undef.zs_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+   render->stencil_att.undef_load =
+      (undef.zs_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+   /* Nor do the tiles start from the value a filled layer holds. */
+   if (render->depth_att.undef_load)
+      cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
    render->active_depth = render->depth_att.iview != NULL;
    render->active_stencil = render->stencil_att.iview != NULL;
 
@@ -8647,11 +8705,13 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    hk_note_render_footprint(cmd, depth->iview, VK_IMAGE_ASPECT_DEPTH_BIT,
                             depth->layout, render->area, footprint_layers,
                             preserve_layers,
-                            depth->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+                            depth->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                               depth->undef_load);
    hk_note_render_footprint(cmd, stencil->iview, VK_IMAGE_ASPECT_STENCIL_BIT,
                             stencil->layout, render->area, footprint_layers,
                             preserve_layers,
-                            stencil->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+                            stencil->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                               stencil->undef_load);
    if (depth->resolve_iview || stencil->resolve_iview)
       hk_sync_pass_footprint_inexact(cmd);
    for (unsigned i = 0; i < render->color_att_count; ++i)
@@ -9129,7 +9189,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          }
       }
    }
-   hk_render_sync_atts(render, pRenderingInfo, layer_count, false);
+   hk_render_sync_atts(render, app_info, layer_count, false);
    render->g17p_zls_elide_mask = 0;
    render->g17p_zls_elide_store_mask = 0;
    const bool resuming = render->flags & VK_RENDERING_RESUMING_BIT;
@@ -9249,6 +9309,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
    cs->cr.bg.main = render->cr.bg.main;
    cs->cr.zls_control = render->cr.zls_control;
+   cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(render);
    cs->g17p_pass_begins = true;
    if (unlikely(cmd->zclear.pending.use)) {
       cs->zclear = cmd->zclear.pending;
@@ -9664,6 +9725,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       hk_zclear_begin_rendering(cmd, pRenderingInfo);
       hk_begin_rendering(commandBuffer, pRenderingInfo);
       cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+      cmd->undef_contents.count = 0;
       return;
    }
 
@@ -9679,6 +9741,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       hk_render_pack_begin(cmd, pRenderingInfo);
       hk_zclear_begin_rendering(cmd, pRenderingInfo);
       cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+      cmd->undef_contents.count = 0;
       return;
    }
 
@@ -9703,6 +9766,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       cmd->state.gfx.render.lazy_clear_pass_next_seq = cmd->sync.next_seq;
    }
    cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+   cmd->undef_contents.count = 0;
 }
 
 static inline bool

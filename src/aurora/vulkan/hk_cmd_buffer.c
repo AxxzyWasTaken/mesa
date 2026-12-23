@@ -2485,6 +2485,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd->has_stamp_redirects = false;
    cmd->submit_flags = 0;
    p_atomic_set(&cmd->pack_gen, 0);
+   cmd->undef_contents.count = 0;
    /* A secondary command buffer is replayed into its primary, which then
     * tracks what it records. One that may be pending twice at once has no
     * single submission to decide its passes for. */
@@ -4055,6 +4056,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
       if (hk_pass_merge_supported(dev->dev.chip))
          hk_render_pack_barrier_done(cmd);
+      hk_undef_contents_note_barrier(cmd, pDependencyInfo);
       return;
    }
 
@@ -4537,6 +4539,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (unlikely(cmd->pass_merge.valid))
       cmd->pass_merge.sync_epoch = cmd->sync.epoch;
    hk_render_pack_barrier_done(cmd);
+   hk_undef_contents_note_barrier(cmd, pDependencyInfo);
 }
 
 __attribute__((hot)) void
@@ -13585,6 +13588,7 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
 
    /* The clear is recorded here, whenever it is emitted. */
    hk_zclear_write_image(cmd, image);
+   hk_undef_contents_note_write(cmd, image);
    cmd->state.pending_msaa_resolve.cs = NULL;
 
    /* The deferred clear overwrites the whole image, whether it becomes a
