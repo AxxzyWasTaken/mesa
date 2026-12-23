@@ -1585,6 +1585,82 @@ test_dmabuf_modifier_external_only(void)
    }
 }
 
+static bool
+pack_scanout_target(enum agx_chip chip, enum agx_layout layout)
+{
+   const unsigned width = 3024, height = 1964;
+   struct AGX_PBE pbe = {AGX_PBE_header};
+   pbe.dimension = AGX_TEXTURE_DIMENSION_2D;
+   pbe.layout = layout;
+   pbe.channels = AGX_CHANNELS_R8G8B8A8;
+   pbe.type = AGX_TEXTURE_TYPE_UNORM;
+   pbe.swizzle_r = AGX_CHANNEL_B;
+   pbe.swizzle_g = AGX_CHANNEL_G;
+   pbe.swizzle_b = AGX_CHANNEL_R;
+   pbe.swizzle_a = AGX_CHANNEL_A;
+   pbe.width = width;
+   pbe.height = height;
+   pbe.buffer = UINT64_C(0x1000080000);
+
+   if (layout == AGX_LAYOUT_INTERCHANGE) {
+      pbe.stride = DIV_ROUND_UP(width, 16) * 16 - 4;
+      pbe.compressed = true;
+      pbe.extended = true;
+      pbe.acceleration_buffer = UINT64_C(0x1001ec0000);
+   } else if (layout == AGX_LAYOUT_LINEAR) {
+      pbe.stride = ALIGN_POT(width * 4, 64) - 4;
+   }
+
+   struct agx_gallium_pbe_descriptor packed;
+   return agx_chip_is_agx3d(chip)
+             ? agx_gallium_pack_g18_native_pbe(&packed, &pbe)
+             : agx_gallium_pack_native_pbe(agx_chip_descriptor_generation(chip),
+                                           &packed, &pbe);
+}
+
+/* A compositor renders into whatever scanout layout the driver offers, so a
+ * chip must be able to store to each of them. */
+static void
+test_scanout_modifiers_are_storable(void)
+{
+   static const struct {
+      uint64_t modifier;
+      enum agx_layout layout;
+   } layouts[] = {
+      {DRM_FORMAT_MOD_APPLE_INTERCHANGE, AGX_LAYOUT_INTERCHANGE},
+      {DRM_FORMAT_MOD_APPLE_GPU_TILED, AGX_LAYOUT_GPU},
+      {DRM_FORMAT_MOD_LINEAR, AGX_LAYOUT_LINEAR},
+   };
+
+   for (unsigned c = 0; c < AGX_CHIP_UNKNOWN; ++c) {
+      const enum agx_chip chip = (enum agx_chip)c;
+      if (!agx_gallium_native_pbe_supported(
+             agx_chip_descriptor_generation(chip)))
+         continue;
+
+      for (unsigned i = 0; i < ARRAY_SIZE(layouts); ++i) {
+         if (!agx_gallium_dmabuf_modifier_supported(
+                chip, false, layouts[i].modifier, PIPE_FORMAT_B8G8R8A8_UNORM))
+            continue;
+
+         if (!pack_scanout_target(chip, layouts[i].layout)) {
+            fprintf(stderr, "%s offers scanout layout %u but cannot store it\n",
+                    agx_chip_name(chip), layouts[i].layout);
+            exit(1);
+         }
+      }
+   }
+
+   /* G18G has no Interchange store in Gallium, M5 and G17P do. */
+   CHECK(!pack_scanout_target(AGX_CHIP_G18G, AGX_LAYOUT_INTERCHANGE));
+   CHECK(!agx_gallium_interchange_supported(AGX_CHIP_G18G,
+                                            PIPE_FORMAT_B8G8R8A8_UNORM));
+   CHECK(agx_gallium_interchange_supported(AGX_CHIP_G17S,
+                                           PIPE_FORMAT_B8G8R8A8_UNORM));
+   CHECK(agx_gallium_interchange_supported(AGX_CHIP_G17P,
+                                           PIPE_FORMAT_B8G8R8A8_UNORM));
+}
+
 static void
 test_gen9_interchange_descriptors(void)
 {
@@ -2076,6 +2152,7 @@ main(int argc, char **argv)
    test_chip_routing();
    test_feature_gates();
    test_dmabuf_modifier_external_only();
+   test_scanout_modifiers_are_storable();
    test_g17p_txf_sampler();
    test_native_sampler_generations();
    test_g17p_sampler_handles();
