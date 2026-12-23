@@ -61,6 +61,9 @@ struct fixture {
    struct hk_cmd_buffer cmd;
    struct hk_cs cs;
    uint8_t stream[0x8000];
+   /* The passes of fs2cs_target() use VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    * not a layout shaders can read. */
+   bool fs2cs_att_layout;
 };
 
 static void
@@ -5241,7 +5244,8 @@ fs2cs_set_images(struct hk_descriptor_set *set,
    set->gfx_att_img_count = MIN2(count, ARRAY_SIZE(set->gfx_att_imgs) + 1);
 }
 
-/* Begin a pass that writes one image. */
+/* Begin a pass that writes one image, in a layout for attachments alone or in
+ * one that shaders can read too. */
 static void
 fs2cs_target(struct fixture *f, const struct hk_image *target)
 {
@@ -5251,8 +5255,8 @@ fs2cs_target(struct fixture *f, const struct hk_image *target)
    hk_sync_pass_footprint_va_layout(
       &f->cmd, &target->vk, 0, 0, 1, 64, 64, (VkRect2D){.extent = {64, 64}},
       false, false, true,
-      (target->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0, false, addr,
-      addr + 0x10000);
+      (target->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0,
+      !f->fs2cs_att_layout, addr, addr + 0x10000);
 }
 
 /* A full-screen pass that writes one image and reads what is bound, if its
@@ -5332,12 +5336,21 @@ test_fs2cs_att_barrier_orders_reads_for_chip(enum agx_chip chip,
       desc->bound_sets_mask = BITFIELD_BIT(0);                                 \
       desc->push_active = 0;                                                   \
       desc->buffer_active = 0;                                                 \
+      f.fs2cs_att_layout = false;                                              \
+      f.cmd.state.gfx.render.color_att_count = 0;                              \
    } while (0)
 #define BARRIER()                                                              \
    do {                                                                        \
       hk_CmdPipelineBarrier2(cb, &att_dep);                                    \
       assert(f.cs.pending_att_flush);                                          \
       render.sync.dep[HK_SYNC_CDM].cut = &f.cs;                                \
+   } while (0)
+/* The next pass begins with the transition of its attachment. */
+#define INITIAL_TRANSITION()                                                   \
+   do {                                                                        \
+      f.fs2cs_att_layout = true;                                               \
+      f.cmd.state.gfx.render.color_att_count = 1;                              \
+      f.cmd.state.gfx.render.color_att[0].initial_transition = true;           \
    } while (0)
 /* Pass C ran behind a strong flush, and the stream forgot what came before. */
 #define ORDERED(target)                                                        \
@@ -5358,6 +5371,21 @@ test_fs2cs_att_barrier_orders_reads_for_chip(enum agx_chip chip,
    RESET();
    assert(fs2cs_pass(&f, &render, z, reads, plain));
    BARRIER();
+   assert(ORDERED(w));
+
+   /*    In a layout no shader can read, W had a transition after pass B, and
+    *    the image barrier for that orders the two. A transition that comes
+    *    with pass C has only this barrier. */
+   RESET();
+   assert(fs2cs_pass(&f, &render, z, NULL, reads));
+   BARRIER();
+   f.fs2cs_att_layout = true;
+   assert(OVERLAPS(w));
+
+   RESET();
+   assert(fs2cs_pass(&f, &render, z, NULL, reads));
+   BARRIER();
+   INITIAL_TRANSITION();
    assert(ORDERED(w));
 
    /* 2. Pass C writes Y instead: it overlaps, and so do any number of further
@@ -5410,9 +5438,17 @@ test_fs2cs_att_barrier_orders_reads_for_chip(enum agx_chip chip,
    /* 6. Reads through descriptors whose images are not known may be of W: a
     *    descriptor buffer, a set that may change after it is bound, one with a
     *    descriptor that could not be tracked, no set where one is due, and the
-    *    driver's own passes. An image no shader can read stays free. */
+    *    driver's own passes. An image that no shader can read, in its layout or
+    *    at all, stays free, unless its transition comes with the pass. */
+   const struct {
+      bool sampled_usage, att_layout, initial_transition, ordered;
+   } targets[] = {
+      {true, false, false, true},   {true, true, false, false},
+      {true, true, true, true},     {false, false, false, false},
+      {false, true, false, false},  {false, true, true, true},
+   };
    for (unsigned i = 0; i < 7; ++i) {
-      for (unsigned written = 0; written < 2; ++written) {
+      for (unsigned j = 0; j < ARRAY_SIZE(targets); ++j) {
          RESET();
          fs2cs_set_images(set, &x, 1);
          if (i == 0)
@@ -5433,13 +5469,16 @@ test_fs2cs_att_barrier_orders_reads_for_chip(enum agx_chip chip,
          f.cmd.in_meta = false;
          assert(f.cs.fs2cs_reads.bloom == UINT64_MAX);
          BARRIER();
-         if (written == 0) {
-            assert(ORDERED(w));
-         } else {
-            struct hk_image target = *w;
+         struct hk_image target = *w;
+         if (!targets[j].sampled_usage)
             target.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+         f.fs2cs_att_layout = targets[j].att_layout;
+         if (targets[j].initial_transition)
+            INITIAL_TRANSITION();
+         if (targets[j].ordered)
+            assert(ORDERED(&target));
+         else
             assert(OVERLAPS(&target));
-         }
       }
    }
 
@@ -5503,13 +5542,16 @@ test_fs2cs_att_barrier_orders_reads_for_chip(enum agx_chip chip,
    }
 
    /* 9. An attachment whose memory is not known exactly may share it with an
-    *    image an earlier pass read. */
-   RESET();
-   assert(fs2cs_pass(&f, &render, z, NULL, reads));
-   BARRIER();
-   fs2cs_target(&f, y);
-   hk_sync_pass_footprint_inexact(&f.cmd);
-   assert(!fs2cs_join(&f, &render, false) && f.cs.stats.flushes == 1);
+    *    image an earlier pass read, whatever its own layout. */
+   for (unsigned i = 0; i < 2; ++i) {
+      RESET();
+      assert(fs2cs_pass(&f, &render, z, NULL, reads));
+      BARRIER();
+      f.fs2cs_att_layout = i == 1;
+      fs2cs_target(&f, y);
+      hk_sync_pass_footprint_inexact(&f.cmd);
+      assert(!fs2cs_join(&f, &render, false) && f.cs.stats.flushes == 1);
+   }
 
    /* 10. The reads of a stream that was appended are not merged. */
    RESET();
@@ -5524,6 +5566,7 @@ test_fs2cs_att_barrier_orders_reads_for_chip(enum agx_chip chip,
 
 #undef OVERLAPS
 #undef ORDERED
+#undef INITIAL_TRANSITION
 #undef BARRIER
 #undef RESET
    free(push);
@@ -5580,10 +5623,19 @@ test_fs2cs_disjoint_att_barrier_orders_reads_agx2(enum agx_chip chip,
       .pImageMemoryBarriers = &ib,
    };
 
+   /* An image that no shader can read. */
+   struct hk_image bare = *w;
+   bare.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
    /* Pass A writes X, pass B samples W and writes Z, then the barrier. Pass C
-    * writes W, or Y, or writes W without the barrier. */
-   for (unsigned i = 0; i < 4; ++i) {
+    * writes W, or Y, or writes W without the barrier. The barrier can be the
+    * transition of W, so an attachment layout tells nothing here (4). If what
+    * pass B reads is not known (5), it can be an image that is bound to the
+    * memory of the target after recording, but not otherwise (6). */
+   for (unsigned i = 0; i < 7; ++i) {
       struct agx_shader_info info = make_compute_shader_info(true);
+      f.fs2cs_att_layout = i >= 4;
+      layout->has_uab_gfx_images = i == 5;
       f.cs.current = f.stream;
       f.cs.strong_flush_end = NULL;
       f.cs.cdm_flush_pending = false;
@@ -5609,9 +5661,9 @@ test_fs2cs_disjoint_att_barrier_orders_reads_agx2(enum agx_chip chip,
          emit_launch(&f, &info);
          assert(f.cs.stats.flushes == flushes);
       }
-      fs2cs_target(&f, i == 1 ? y : w);
+      fs2cs_target(&f, i == 1 ? y : i >= 5 ? &bare : w);
       assert(!hk_fs2cs_order_in_stream(&f.cmd, &render, &f.cs, false));
-      const bool ordered = i == 0 || i == 3;
+      const bool ordered = i == 0 || (i >= 3 && i <= 5);
       assert(f.cs.stats.flushes == flushes + ordered);
       assert(!ordered || (f.cs.current == f.cs.strong_flush_end &&
                           !f.cs.pending_att_read_order &&

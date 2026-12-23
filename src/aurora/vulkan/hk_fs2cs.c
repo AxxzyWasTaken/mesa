@@ -559,26 +559,42 @@ hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
 }
 
 /* Whether the pass being recorded has an attachment that the shaders of an
- * earlier pass of the stream may read. */
+ * earlier pass of the stream may read, with nothing in the stream that orders
+ * the two. unordered_transition tells whether an attachment may have changed
+ * its layout since the read without an ordering record or a flush. */
 static bool
 fs2cs_pass_writes_read_image(const struct hk_sync_state *st,
-                             const struct hk_fs2cs_reads *reads)
+                             const struct hk_fs2cs_reads *reads,
+                             bool unordered_transition)
 {
    if (!reads->bloom)
       return false;
    if (!st->pass_fp_exact)
       return true;
 
+   const bool unknown = reads->bloom == UINT64_MAX;
    for (unsigned i = 0; i < st->pass_fp_count; ++i) {
       const struct hk_sync_footprint *fp = &st->pass_fp[i];
 
-      /* An image without a usage for shader reads is in no descriptor, and
-       * an exact footprint shares its memory with no other image. */
-      if (!fp->war_eligible ||
-          !(hk_sync_image_bloom(fp->va_start) & reads->bloom))
+      if (unordered_transition) {
+         /* An image without a usage for shader reads is in no descriptor, and
+          * an exact footprint shares its memory with no other image. One can
+          * still be bound there after recording, for descriptors that are
+          * written that late. */
+         if (!fp->war_eligible && !unknown)
+            continue;
+      } else if (!fp->war_eligible || !fp->shader_read_layout) {
+         /* No shader reads an image in this layout. An earlier pass read it
+          * before a transition, and that is ordered in the stream. So is the
+          * transition of an image that takes over the memory of another. */
          continue;
-      if (reads->bloom == UINT64_MAX ||
-          reads->count > ARRAY_SIZE(reads->images))
+      }
+
+      if (unknown)
+         return true;
+      if (!(hk_sync_image_bloom(fp->va_start) & reads->bloom))
+         continue;
+      if (reads->count > ARRAY_SIZE(reads->images))
          return true;
       for (unsigned j = 0; j < reads->count; ++j) {
          if (reads->images[j] == fp->image)
@@ -614,9 +630,17 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       (vdm_cs->sync.dep[HK_SYNC_CDM].cut == open_cs ||
        vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut == open_cs) &&
       open_cs->app_dispatch_end == open_cs->current && !att_deferred;
+   /* A transition by an image barrier keeps the ordering record of the last
+    * launch or flushes, except on M1 and M2 (pending_att_read_order). One that
+    * comes with the pass itself has only the dependency before it. */
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   bool unordered_transition = open_cs->pending_att_read_order;
+   for (unsigned i = 0; i < render->color_att_count; ++i)
+      unordered_transition |= render->color_att[i].initial_transition;
    const bool writes_read_image =
       (open_cs->pending_att_flush || open_cs->pending_att_read_order) &&
-      fs2cs_pass_writes_read_image(&cmd->sync, &open_cs->fs2cs_reads);
+      fs2cs_pass_writes_read_image(&cmd->sync, &open_cs->fs2cs_reads,
+                                   unordered_transition);
 
    if (overlaps_open_cs || unbarriered_dep || writes_read_image ||
        (open_cs->pending_att_flush && !att_deferred)) {

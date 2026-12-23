@@ -1368,8 +1368,9 @@ hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
  * later command that can make one is checked or flushes:
  *  - a pass joining this stream compares the exact memory of its attachments
  *    with every earlier pass of the stream, and the images with those that
- *    the shaders of these passes may read (hk_fs2cs_order_in_stream()). The
- *    shaders of such a pass write no memory (hk_fs2cs_fs_eligible());
+ *    the shaders of these passes may read, unless their layout tells that a
+ *    transition came in between (hk_fs2cs_order_in_stream()). The shaders of
+ *    such a pass write no memory (hk_fs2cs_fs_eligible());
  *  - any other launch that can touch an attachment flushes first
  *    (hk_agx3_prepare_cdm_dispatch_ex());
  *  - a render waits for the whole stream, which ends in a strong flush;

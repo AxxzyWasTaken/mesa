@@ -445,6 +445,10 @@ hk_attachment_init(struct hk_attachment *att,
       .load_op = info->loadOp,
       .store_op = info->storeOp,
       .layout = info->imageLayout,
+      .initial_transition =
+         vk_find_struct_const(info->pNext,
+                              RENDERING_ATTACHMENT_INITIAL_LAYOUT_INFO_MESA) !=
+         NULL,
       .feedback_loop = loop && loop->feedbackLoopEnable,
    };
 

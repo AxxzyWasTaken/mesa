@@ -1271,6 +1271,10 @@ struct hk_attachment {
    VkAttachmentLoadOp load_op;
    VkAttachmentStoreOp store_op;
    VkImageLayout layout;
+   /* The pass begins with a transition to this layout that no image barrier
+    * names (VkRenderingAttachmentInitialLayoutInfoMESA). The common render
+    * pass code does that for an attachment it clears. */
+   bool initial_transition;
 
    VkResolveModeFlagBits resolve_mode;
    struct hk_image_view *resolve_iview;
