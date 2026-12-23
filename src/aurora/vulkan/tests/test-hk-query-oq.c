@@ -39,7 +39,6 @@ static unsigned ndispatched;
 static unsigned cs_allocs;
 static bool rotate_on_fill;
 static unsigned rotate_on_queue_write_call;
-static bool rotate_on_wait;
 
 static struct hk_cs *add(struct hk_cmd_buffer *c, bool compute);
 
@@ -356,17 +355,6 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
 }
 
 void
-hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
-                      uint32_t value)
-{
-   if (rotate_on_wait) {
-      rotate_on_wait = false;
-      cmd->current_cs.cs = add(cmd, true);
-   }
-   hk_queue_write(cmd, address, value, false);
-}
-
-void
 hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
                                  const VkDependencyInfo *info)
 {
@@ -482,7 +470,6 @@ new_cmd(void)
    cs_allocs = 0;
    rotate_on_fill = false;
    rotate_on_queue_write_call = 0;
-   rotate_on_wait = false;
    return c;
 }
 

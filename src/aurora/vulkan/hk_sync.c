@@ -3893,18 +3893,6 @@ hk_sync_pass_pipeline_barrier(struct hk_cmd_buffer *cmd,
 }
 
 void
-brl_sync_event_poll(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
-{
-   cmd->sync.brl_event_poll = hk_sync_later(cmd->sync.brl_event_poll, cs);
-}
-
-void
-brl_sync_event_done(struct hk_cmd_buffer *cmd)
-{
-   cmd->sync.brl_event_poll = NULL;
-}
-
-void
 brl_sync_transition_prepare(struct hk_cmd_buffer *cmd, uint16_t src_kinds)
 {
    struct hk_sync_state *st = &cmd->sync;
@@ -3922,10 +3910,6 @@ brl_sync_transition_prepare(struct hk_cmd_buffer *cmd, uint16_t src_kinds)
    st->brl_transition_carry =
       full_kinds(src_kinds) |
       hk_sync_chain_kinds(dep[HK_SYNC_VDM].prior | dep[HK_SYNC_CDM].prior);
-
-   /* An event wait's transition follows the wait itself. */
-   dep[HK_SYNC_CDM].cut =
-      hk_sync_later(dep[HK_SYNC_CDM].cut, st->brl_event_poll);
 
    /* Layout transitions execute in submission order on the queue: after the
     * earlier transitions of this command buffer and, since the tracking
@@ -5923,7 +5907,6 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    dep_forget_stream(st->internal, sq, cs, prev);
    dep_forget_stream(st->brl_transition_dep, sq, cs, prev);
    replace_pointer(&st->brl_transition_last[sq], cs, prev);
-   replace_pointer(&st->brl_event_poll, cs, prev);
    replace_pointer(&st->stamp_copy_after[sq], cs, prev);
    replace_pointer(&st->pass_vdm, cs, NULL);
    replace_pointer(&st->att_barrier_vdm, cs, prev);
@@ -6492,7 +6475,6 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    replace_pointer(&st->internal[sq].cut, from, into);
    replace_pointer(&st->brl_transition_dep[sq].cut, from, into);
    replace_pointer(&st->brl_transition_last[sq], from, into);
-   replace_pointer(&st->brl_event_poll, from, into);
    replace_pointer(&st->stamp_copy_after[sq], from, into);
    replace_pointer(&st->pass_heap_last[sq], from, into);
    if (sq == HK_SYNC_VDM) {

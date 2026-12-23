@@ -3622,10 +3622,7 @@ test_discard_transition(void)
    T("an acquire with USE_ALL_STAGES keeps them",
      src == HK_SYNC_COMPUTE && dst == HK_SYNC_COMPUTE);
 
-   /* Event waits. G17P polls the event: the transition follows the poll,
-    * also when its barriers come in a later dependency (the legacy
-    * vkCmdWaitEvents route) whose first scope names only the host, which
-    * set the event before submitting the wait. */
+   /* Event waits. */
    const VkImageMemoryBarrier2 from_host = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
@@ -3638,23 +3635,7 @@ test_discard_transition(void)
       .imageMemoryBarrierCount = 1,
       .pImageMemoryBarriers = &from_host,
    };
-   cmd = timestamp_cmd(AGX_CHIP_G17P, true);
-   cmd->sync.kind_override = HK_SYNC_ALL;
-   struct hk_cs *poll = add(cmd, true);
-   cmd->sync.kind_override = 0;
-   poll->stats.cmds = 1;
-   hk_sync_after_stream(cmd, poll, 0);
-   brl_sync_event_poll(cmd, poll);
-   clear = transition(cmd, &host_dep, &from_host, false, false);
-   T("event wait: the clear follows the poll",
-     clear->sync.dep[HK_SYNC_CDM].cut == poll);
-   brl_sync_event_done(cmd);
-   T("the event wait ends", !cmd->sync.brl_event_poll);
-   dispatch = add(cmd, true);
-   T("event wait: the second scope follows the clear",
-     dispatch->sync.dep[HK_SYNC_CDM].cut == clear);
-
-   /* Without a poll, a wait on an event the host set before submitting the
+   /* A wait on an event the host set before submitting the
     * command buffer (VUID-vkSetEvent-event-09543) needs no GPU wait for the
     * host: unrelated earlier fragment work does not hold up the clear or the
     * compute work that consumes the image. */

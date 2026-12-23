@@ -5334,10 +5334,6 @@ struct hk_cmd_buffer {
        * observe this recording before its submission completes. */
       bool uses_events;
 
-      /* Recording hk_CmdWaitEvents(): the event waits stay recorded for the
-       * pipeline barrier that carries its barriers. */
-      bool brl_legacy_event_wait;
-
       /* A wait for an event the host may set: its barriers name HOST or no
        * device stage as their source (hk_CmdWaitEvents2()). */
       bool alias_host_wait;
@@ -9599,11 +9595,6 @@ bool hk_ensure_occlusion_query_for_draw(struct hk_cmd_buffer *cmd);
  * stream; the latter preserves query-availability ordering. */
 void hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
                             uint64_t address, uint64_t size, uint32_t value);
-
-/* Poll a naturally aligned 32-bit device address from a native G17P compute
- * stream until it reaches value. */
-void hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
-                            uint32_t value);
 
 void agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
                          uint64_t attribs_read, struct agx_velem_key *keys);

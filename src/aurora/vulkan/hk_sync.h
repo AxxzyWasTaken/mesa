@@ -1125,9 +1125,6 @@ struct hk_sync_state {
    uint32_t brl_transition_seq;
    struct hk_cs *brl_transition_last[HK_SYNC_NUM_SQ];
 
-   /* The event wait being recorded (brl_sync_event_poll()): its latest poll
-    * stream. */
-   struct hk_cs *brl_event_poll;
    /* Per-slot geometry heap tracking (1..HK_HEAP_SLOTS, 0 = none). */
    uint8_t pass_heap_slot;
    struct hk_cs *pass_heap_last[HK_SYNC_NUM_SQ];
@@ -1389,12 +1386,6 @@ void brl_sync_transition_kinds(const VkDependencyInfo *info,
                                const VkImageMemoryBarrier2 *barrier,
                                bool image_class, bool acquire,
                                bool render_pass, uint16_t *src, uint16_t *dst);
-
-/* The event wait being recorded: transitions it performs also follow its poll
- * stream cs (G17P, hk_event_wait_polls()). brl_sync_event_done() ends the
- * wait. */
-void brl_sync_event_poll(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
-void brl_sync_event_done(struct hk_cmd_buffer *cmd);
 
 void brl_sync_transition_prepare(struct hk_cmd_buffer *cmd, uint16_t src_kinds);
 void brl_sync_transition_begin(struct hk_cmd_buffer *cmd);

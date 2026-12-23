@@ -575,18 +575,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       if (init)
          brl_discard_init_record(cmd, &pDependencyInfos[i], init_dst);
    }
-
-   if (!cmd->state.brl_legacy_event_wait)
-      brl_sync_event_done(cmd);
 }
 
-/* The common lowering of vkCmdWaitEvents waits on the events with an
- * execution-only dependency and passes the barriers in a following
- * vkCmdPipelineBarrier, which knows nothing of the events. Keep the polls
- * recorded (brl_sync_event_poll()) until that barrier has been recorded, so a
- * layout transition it performs is still ordered after the events. The
- * barrier's first scope is the wait's source stages, so a wait on host and
- * device events keeps the device stages. */
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
                  const VkEvent *pEvents, VkPipelineStageFlags srcStageMask,
@@ -600,16 +590,8 @@ hk_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
 
-   cmd->state.brl_legacy_event_wait = true;
    vk_common_CmdWaitEvents(commandBuffer, eventCount, pEvents, srcStageMask,
                            dstStageMask, memoryBarrierCount, pMemoryBarriers,
                            bufferMemoryBarrierCount, pBufferMemoryBarriers,
                            imageMemoryBarrierCount, pImageMemoryBarriers);
-   if (cmd->sync.brl_event_poll) {
-      const uint16_t dst_kinds = hk_sync_kinds_dst(dstStageMask);
-      if (dst_kinds)
-         hk_sync_after_stream(cmd, cmd->sync.brl_event_poll, dst_kinds);
-   }
-   cmd->state.brl_legacy_event_wait = false;
-   brl_sync_event_done(cmd);
 }
