@@ -3329,6 +3329,15 @@ if with_tests
       '-Wl,--wrap=__vk_errorf']),
     timeout : 30, suite : ['asahi'])
 
+  test('hk_indirect_ioto_block', executable('hk_indirect_ioto_block_test',
+    files('tests/test-hk-indirect-ioto-block.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=__vk_errorf']),
+    timeout : 30, suite : ['asahi'])
+
   test('hk_cs_pregfx_fuse', executable('hk_cs_pregfx_fuse_test',
     files('tests/test-hk-cs-pregfx-fuse.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

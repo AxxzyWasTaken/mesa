@@ -726,6 +726,27 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Multi-draws with more records than the USC window has room for programs, as
+  # GravityMark records them: nothing may be left for the CPU to expand.
+  test(
+    'hk-g16g-indirect-many',
+    prog_python,
+    args : [
+      files('../gallium/drivers/aurora/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      g17p_vulkan_indirect_multi,
+      '--shim',
+      '--many',
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g16g-usc-inval',
+      'ASAHI_MESA_DEBUG=verify',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_aurora],
+    suite : ['asahi'],
+  )
+
   # Direct multi-draws write their Index Lists on the CPU, so the static stream
   # checks of HAL200 and M5 see every one of them.
   foreach chip : ['g17p', 't6041', 'g17s-kernel']

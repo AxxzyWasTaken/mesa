@@ -1582,6 +1582,12 @@ void hk_sync_after_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * existing pre_gfx stream). */
 void hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx);
 
+/* The pre-graphics stream of the open render overwrites shader programs that
+ * earlier renders of this command buffer run: wait for those renders, and keep
+ * the instruction cache invalidate at the start of the open one. */
+void hk_sync_pre_gfx_overwrites_programs(struct hk_cmd_buffer *cmd,
+                                         struct hk_cs *pre_gfx);
+
 /* Hooks from the control-stream machinery. */
 void hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_cs **slot, bool compute);

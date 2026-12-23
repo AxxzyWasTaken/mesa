@@ -279,6 +279,12 @@ static const struct drm_asahi_params_global params_g16g = SHIM_T8132_PARAMS(0);
 static const struct drm_asahi_params_global params_g16g_mesh =
    SHIM_T8132_PARAMS(DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT);
 
+/* ASAHI_SHIM_CHIP=g16g-usc-inval: T8132 on a kernel that lets the VDM
+ * invalidate the USC instruction cache, as current ones do, so Borealis builds
+ * the vertex programs of indirect multi-draws on the GPU. */
+static const struct drm_asahi_params_global params_g16g_usc_inval =
+   SHIM_T8132_PARAMS(DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE);
+
 /* ASAHI_SHIM_CHIP=g16g-rt: T8132 with the ray-query, bounded AS-build, and
  * mesh-output features G17P's kernel reports. The g16 kernel advertises
  * ray query and bounded AS builds since bd41d2114095 ("drm/asahi: g16: add
@@ -598,6 +604,8 @@ shim_params(void)
       return &params_g16g;
    if (chip && !strcmp(chip, "g16g-mesh"))
       return &params_g16g_mesh;
+   if (chip && !strcmp(chip, "g16g-usc-inval"))
+      return &params_g16g_usc_inval;
    if (chip && !strcmp(chip, "g16g-rt"))
       return &params_g16g_rt;
    if (chip && !strcmp(chip, "g17s"))

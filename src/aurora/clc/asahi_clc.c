@@ -499,6 +499,10 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_increment_ia") ||
           !strcmp(func->name, "libagx_increment_ia_restart") ||
           !strcmp(func->name, "libagx_increment_ia_restart_nonnull") ||
+          /* Its loads are libagx_increment_ia's, its subgroup scan is
+           * libagx_build_indirect_vdm_coalesce's, and its global 32-bit atomic
+           * add is the one the geometry heap allocates with. */
+          !strcmp(func->name, "libagx_increment_ia_multi") ||
           !strcmp(func->name, "libagx_copy_query") ||
           !strcmp(func->name, "libagx_copy_query_gl") ||
           !strcmp(func->name, "libagx_increment_cs_invocations") ||

@@ -2977,6 +2977,10 @@ struct hk_cs {
     * indirect VDM build launch; materialized before any non-indirect-VDM
     * dispatch on pre_gfx or at stream close. */
    bool pending_indirect_vdm_flush;
+   /* Render stream: a draw runs programs from hk_cmd_buffer::state.
+    * indirect_ioto_block. Pre-graphics stream: it waits for the renders whose
+    * programs its builders overwrite there. */
+   bool uses_indirect_ioto_block;
    /* AGX3 CDM: set alongside pending_xfer_visibility_flush when a transfer
     * barrier carried TRANSFER/ALL_COMMANDS/MEMORY_RW accesses (keeping the
     * weak 0x60000160 ordering barrier without overlap). Only coherent
@@ -5506,9 +5510,24 @@ struct hk_cmd_buffer {
        * decompression so the earlier pass's compressed EOT completes first. */
       bool m5_g17p_storage_merged;
 
-      /* Cumulative GPU-built indirect Ioto bytes reserved in this recording,
-       * bounding LOW_VA pressure across repeated indirect-count commands. */
+      /* GPU-built indirect Ioto programs of this recording that have memory of
+       * their own. */
       size_t indirect_vdm_ioto_bytes;
+
+      /* Memory shared by the programs beyond those. The BO is in
+       * hk_cmd_buffer::large_bos. */
+      struct hk_ioto_block indirect_ioto_block;
+
+      /* Why the GPU did not build the last multi-draw it was asked to, and the
+       * multi-draws the CPU expanded; stride and reason are the largest's. */
+      const char *indirect_gpu_refusal;
+      struct {
+         uint64_t records;
+         uint32_t calls;
+         uint32_t max_records;
+         uint32_t stride;
+         const char *reason;
+      } indirect_cpu;
 
       /* Per recording; reported at submission so reused command buffers are
        * counted each time. Reasons overlap, total counts physical splits. */
@@ -6343,10 +6362,12 @@ uint32_t hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
                                      uint64_t buffer, uint32_t stride,
                                      uint32_t start, uint32_t draw_count,
                                      struct hk_robust_index_batch *batch);
-bool hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
-                               uint64_t count_addr, uint32_t max_draw_count,
-                               uint32_t stride, bool indexed,
-                               bool require_coalesce);
+/* Build an indirect multi-draw on the GPU. Returns how many of its first
+ * max_draw_count records are done: zero if the GPU cannot build this draw. */
+uint32_t hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
+                                   uint64_t count_addr, uint32_t max_draw_count,
+                                   uint32_t stride, bool indexed,
+                                   bool require_coalesce);
 size_t hk_agx2_vs_usc_max_size(const struct hk_shader *s);
 size_t hk_agx2_pack_vs_usc_into(uint8_t *dst, size_t dst_size,
                                 const struct hk_shader *s,
