@@ -4,7 +4,7 @@
  * PerVertexKHR inputs that may read the color attachment it writes, and the
  * stages before it. With SHARED, an input that is not PerVertexKHR has the other
  * half of the location. With SAMPLED, only samples other than the first read
- * that one. */
+ * that one, or gl_PrimitiveID if there is none. */
 #ifdef FLAT
 #define INTERPOLATION flat
 #else
@@ -89,10 +89,12 @@ void main()
 #ifdef WEIGHTS
    color = value[0] * gl_BaryCoordEXT.x + value[1] * gl_BaryCoordEXT.y +
            value[2] * gl_BaryCoordEXT.z;
-#elif defined(SAMPLED)
+#elif defined(SHARED) && defined(SAMPLED)
    color = vec4(value[1], gl_SampleID > 0 ? other : vec2(0));
 #elif defined(SHARED)
    color = vec4(value[1], other);
+#elif defined(SAMPLED)
+   color = value[1] + (gl_SampleID > 0 ? gl_PrimitiveID : 0);
 #else
    color = value[1];
 #endif

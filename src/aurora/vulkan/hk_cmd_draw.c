@@ -25326,13 +25326,8 @@ hk_set_conservative_gs(struct hk_graphics_state *gfx,
 static bool
 hk_fs_reads_primitive_id(const struct hk_graphics_state *gfx)
 {
-   const struct agx_varyings_fs *fs =
-      &hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])->b.info.varyings.fs;
-   for (unsigned i = 0; i < fs->nr_bindings; ++i) {
-      if (fs->bindings[i].slot == VARYING_SLOT_PRIMITIVE_ID)
-         return true;
-   }
-   return false;
+   return hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+      ->info.fs.reads_primitive_id;
 }
 
 /* The slots that the fragment shader reads per vertex only. Nothing

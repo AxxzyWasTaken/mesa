@@ -830,11 +830,7 @@ sim_reset(void)
 static void
 sim_set_reads_primitive_id(bool read)
 {
-   hk_any_variant(sim->fs)->b.info.varyings.fs = (struct agx_varyings_fs){
-      .nr_cf = read,
-      .nr_bindings = read,
-      .bindings[0] = {.slot = VARYING_SLOT_PRIMITIVE_ID, .count = 1},
-   };
+   hk_any_variant(sim->fs)->info.fs.reads_primitive_id = read;
 }
 
 static void

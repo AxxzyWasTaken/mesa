@@ -252,6 +252,9 @@ struct hk_shader_info {
          bool a2c_in_main;
          /* Fragment shader reads gl_Layer (VARYING_SLOT_LAYER or LAYER_ID). */
          bool reads_layer;
+         /* Fragment shader reads gl_PrimitiveID (VARYING_SLOT_PRIMITIVE_ID).
+          * The same for every sample count. */
+         bool reads_primitive_id;
          /* Slots of the PerVertexKHR inputs the fragment shader reads. */
          uint64_t per_vertex_inputs;
          /* Those of them where it also reads an input that is not PerVertexKHR,

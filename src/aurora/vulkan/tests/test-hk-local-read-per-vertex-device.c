@@ -96,9 +96,9 @@ static const char *const geometry_names[] = {"plain", "transform feedback",
  * of each.
  * In the SHARED ones, the other half of the location is an input that is not
  * PerVertexKHR, which the draw still has to write. Only `other` is Flat in the
- * MIXED one. The SAMPLED one is drawn with SAMPLES samples. Chips with AGX3
- * shaders compile it once for each sample count if they do not know the count,
- * and the program for one sample does not read `other`. */
+ * MIXED one. The SAMPLED ones are drawn with SAMPLES samples. Chips with AGX3
+ * shaders compile them once for each sample count if they do not know the count,
+ * and the program for one sample does not read `other` or gl_PrimitiveID. */
 enum fragment {
    TEXTURELESS,
    FLAT_TEXTURELESS,
@@ -106,6 +106,7 @@ enum fragment {
    FLAT_ONE_VERTEX,
    WEIGHTS,
    DISCARDS,
+   SAMPLED_PRIMITIVE_ID,
    FLAT_SHARED_TEXTURELESS,
    FLAT_SHARED,
    MIXED_SHARED,
@@ -120,6 +121,7 @@ static const char *const fragment_names[] = {
    "flat, one vertex",
    "barycentric weights",
    "discard",
+   "primitive ID, four samples",
    "flat, shared location, no attachment read",
    "flat, shared location",
    "one flat, shared location",
@@ -149,6 +151,7 @@ static const struct code fragment_code[NUM_FRAGMENTS] = {
    CODE(hk_local_read_per_vertex_frag_flat_read),
    CODE(hk_local_read_per_vertex_frag_weights),
    CODE(hk_local_read_per_vertex_frag_discard),
+   CODE(hk_local_read_per_vertex_frag_sampled),
    CODE(hk_local_read_per_vertex_frag_flat_shared),
    CODE(hk_local_read_per_vertex_frag_flat_shared_read),
    CODE(hk_local_read_per_vertex_frag_mixed_shared_read),
@@ -181,7 +184,8 @@ static bool
 reads_attachment(enum fragment f)
 {
    return f != TEXTURELESS && f != FLAT_TEXTURELESS &&
-          f != FLAT_SHARED_TEXTURELESS && f != SAMPLED_SHARED;
+          f != FLAT_SHARED_TEXTURELESS && f != SAMPLED_PRIMITIVE_ID &&
+          f != SAMPLED_SHARED;
 }
 
 static bool
@@ -193,7 +197,9 @@ shares_location(enum fragment f)
 static VkSampleCountFlagBits
 sample_count(enum fragment f)
 {
-   return f == SAMPLED_SHARED ? SAMPLES : VK_SAMPLE_COUNT_1_BIT;
+   return f == SAMPLED_PRIMITIVE_ID || f == SAMPLED_SHARED
+             ? SAMPLES
+             : VK_SAMPLE_COUNT_1_BIT;
 }
 
 static void
@@ -509,12 +515,15 @@ check_draw(VkCommandBuffer cb, enum fragment fragment)
    report(written, "every varying it reads is written");
    report(indexed, "it reads the vertex indices");
    const struct hk_api_shader *api = gfx->shaders[MESA_SHADER_FRAGMENT];
-   if (fragment == SAMPLED_SHARED && api->g17p_sample_variants) {
+   if (sample_count(fragment) > 1 && api->g17p_sample_variants) {
       /* Else this case shows nothing that the others do not. */
+      const unsigned slot = fragment == SAMPLED_SHARED
+                               ? VARYING_SLOT_VAR0
+                               : VARYING_SLOT_PRIMITIVE_ID;
       const struct agx_varyings_fs *one = &api->variants[0].b.info.varyings.fs;
       bool read = false;
       for (unsigned i = 0; i < one->nr_bindings; ++i)
-         read |= one->bindings[i].slot == VARYING_SLOT_VAR0;
+         read |= one->bindings[i].slot == slot;
       report(fs != &api->variants[0] && !read,
              "the program for one sample reads less");
    }
