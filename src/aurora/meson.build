@@ -570,11 +570,11 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # Ray queries in tessellation and geometry shaders: direct and indirect draws
-  # must record on the chips that run these stages with native queries. An M3
-  # launches a compute kernel with a query only on a kernel that reports the
-  # spill launch, as those that report ray queries do. The second test has
-  # arrays of queries.
+  # Ray queries in tessellation and geometry shaders, and in vertex shaders
+  # ahead of them: direct and indirect draws must record on the chips that run
+  # these stages with native queries. An M3 launches a compute kernel with a
+  # query only on a kernel that reports the spill launch, as those that report
+  # ray queries do. The second test has arrays of queries.
   foreach chip : ['g15s', 'g16g', 'g17p']
     foreach name, options : {
       'geometry-ray-query' : ['--shim'],

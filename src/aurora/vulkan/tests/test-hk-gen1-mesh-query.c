@@ -7,9 +7,10 @@
  * queries draws through its compute variant. Checks the query lowering, what
  * the driver compiles, and the launch of a mesh kernel whose grid the GPU
  * wrote, also when the shader stores to an image or reads a task payload.
- * test-hk-gen1-mesh-query-draw.c records whole draws. Tessellation and geometry
- * kernels get such a grid from an indirect draw; their launch is checked here
- * too.
+ * test-hk-gen1-mesh-query-draw.c records whole draws. Vertex, tessellation and
+ * geometry kernels get such a grid from an indirect draw; their launch is
+ * checked here too, and that of a vertex kernel against the one of a direct
+ * draw.
  */
 
 #include "hk_cmd_buffer.h"
@@ -131,9 +132,11 @@ __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    (void)bo;
 }
 
-/* The query state itself needs device memory; keep the workgroup it is told. */
+/* The query state itself needs device memory; keep the context it is told. The
+ * workgroup is in three words of it. */
+#define QUERY_CONTEXT_LOCAL 9
 static unsigned query_uploads;
-static uint32_t query_local[3];
+static uint32_t query_context[28];
 
 bool
 __wrap_hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd,
@@ -143,10 +146,9 @@ __wrap_hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd,
 {
    (void)cmd;
    (void)profile;
-   CHECK(context_words >= 12 && candidates);
+   CHECK(context_words == ARRAY_SIZE(query_context) && candidates);
    query_uploads++;
-   for (unsigned i = 0; i < 3; ++i)
-      query_local[i] = context[9 + i];
+   memcpy(query_context, context, sizeof(query_context));
    *range = (struct agx3_ioto_uniform_range){
       .start_halfs = 0,
       .size_halfs = 168,
@@ -162,9 +164,12 @@ bool __wrap_agx3_g17p_compute_program_generate(
    enum agx_chip chip, const struct agx3_g17p_compute_program_desc *desc,
    struct agx3_g17p_compute_program *program);
 
-/* What the last generated launch program loads into the uniforms. */
+/* The last generated launch program: what it loads into the uniforms, the rest
+ * of its description, and the launch words that come from it. */
 static struct agx3_ioto_uniform_range loads[HK_G17P_COMPUTE_MAX_RANGES];
 static unsigned load_count;
+static struct agx3_g17p_compute_program_desc program_desc;
+static struct agx3_cdm_direct_template launch_template;
 
 bool
 __wrap_agx3_g17p_compute_program_generate(
@@ -175,7 +180,11 @@ __wrap_agx3_g17p_compute_program_generate(
    load_count = desc->uniform_range_count;
    for (unsigned i = 0; i < load_count; ++i)
       loads[i] = desc->uniform_ranges[i];
-   return __real_agx3_g17p_compute_program_generate(chip, desc, program);
+   program_desc = *desc;
+   if (!__real_agx3_g17p_compute_program_generate(chip, desc, program))
+      return false;
+   launch_template = program->launch.launch_template;
+   return true;
 }
 
 /* A committed-hit query against the structure at a fixed address. */
@@ -487,10 +496,11 @@ check_compile(void)
    }
 }
 
-/* A launch over a grid that the driver wrote on the GPU. */
-static void
-record_launch(struct fake_device *f, struct hk_shader *s,
-              struct agx_workgroup local)
+/* Launch a kernel of a graphics stage that has a ray query. Returns the state
+ * of the command buffer, and whether anything was recorded. */
+static VkResult
+record_grid(struct fake_device *f, struct hk_shader *s, struct agx_grid grid,
+            struct agx_workgroup local, bool *launched)
 {
    struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
    uint8_t *cs_buf = calloc(1, 0x4000);
@@ -513,20 +523,37 @@ record_launch(struct fake_device *f, struct hk_shader *s,
    };
 
    query_uploads = 0;
-   hk_dispatch_g17p_native(cmd, &cs, s,
-                           agx_grid_indirect_local(UINT64_C(0x5a90000000)),
-                           local);
-   CHECK(cmd->vk.record_result == VK_SUCCESS);
-   CHECK((uint8_t *)cs.current > cs_buf);
-   CHECK(query_uploads == 1 && cs.gen1_native_rq);
+   hk_dispatch_g17p_native(cmd, &cs, s, grid, local);
+   const VkResult result = cmd->vk.record_result;
+   *launched = (uint8_t *)cs.current != cs_buf;
+   CHECK(query_uploads == *launched && cs.gen1_native_rq == *launched);
    CHECK(!cs.gen1_native_rq_compact);
-   CHECK(query_local[0] == local.x && query_local[1] == local.y &&
-         query_local[2] == local.z);
 
    util_dynarray_fini(&cmd->large_bos);
    free(ioto_buf);
    free(cs_buf);
    free(cmd);
+   return result;
+}
+
+/* A grid that the driver wrote on the GPU. */
+static struct agx_grid
+gpu_grid(void)
+{
+   return agx_grid_indirect_local(UINT64_C(0x5a90000000));
+}
+
+static void
+record_launch(struct fake_device *f, struct hk_shader *s,
+              struct agx_workgroup local)
+{
+   bool launched;
+   CHECK(record_grid(f, s, gpu_grid(), local, &launched) == VK_SUCCESS);
+   CHECK(launched);
+
+   const uint32_t *query_local = &query_context[QUERY_CONTEXT_LOCAL];
+   CHECK(query_local[0] == local.x && query_local[1] == local.y &&
+         query_local[2] == local.z);
 }
 
 /* A mesh kernel always launches over the grid libagx_mesh_conservative_prep
@@ -549,6 +576,7 @@ record_poly_launches(struct fake_device *f, struct hk_shader *s)
       mesa_shader_stage stage, binary;
       unsigned threads;
    } kernels[] = {
+      {MESA_SHADER_VERTEX, MESA_SHADER_COMPUTE, 64},
       {MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_CTRL, 3},
       {MESA_SHADER_TESS_EVAL, MESA_SHADER_COMPUTE, 64},
       {MESA_SHADER_GEOMETRY, MESA_SHADER_GEOMETRY, 64},
@@ -706,6 +734,105 @@ check_vertex_heaps(void)
    }
 }
 
+/* In an indirect draw the GPU writes the grid of a vertex kernel: vertices by
+ * instances. The launch must be that of the direct draw for the rest: the same
+ * code with the same uniforms, scratch and query context. Only the loader
+ * starts the threads in another way. */
+static void
+check_vertex_indirect(void)
+{
+   const struct agx_grid grids[] = {agx_3d(5, 2, 1), gpu_grid()};
+   const struct agx_workgroup local = agx_workgroup(64, 1, 1);
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct fake_device *f = fake_device_create(chips[c]);
+      f->dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+
+      struct agx_va va = {.addr = f->dev.dev.shader_base + 0x200000};
+      struct agx_bo bo = {.va = &va};
+      p_atomic_set(&bo.refcnt, 1);
+      f->dev.sampled_images.base_va = UINT64_C(0x5a60000000);
+      f->dev.samplers.table.bo = &bo;
+      f->dev.rodata.indexed_heap_pointers = UINT64_C(0x5a70000000);
+
+      struct hk_shader *s = calloc(1, sizeof(*s));
+      CHECK(s);
+      s->info.stage = MESA_SHADER_VERTEX;
+      s->info.agx3_gen1_fragment_rq = true;
+      s->info.agx3_indexed_sampler_valid = true;
+      s->info.agx3_uses_root = true;
+      s->info.set_count = 1;
+      s->b.info.stage = MESA_SHADER_COMPUTE;
+      s->b.info.binary_size = 256;
+      s->b.info.agx3_staging_known = true;
+      s->b.info.agx3_staging_halfs = 12;
+      s->b.info.uses_ray_traversal = true;
+
+      /* The driver keeps the programs it generates with the linked shader. Each
+       * launch has its own, to generate one. */
+      struct hk_linked_shader linked[ARRAY_SIZE(grids)] = {0};
+      struct {
+         struct agx3_g17p_compute_program_desc desc;
+         struct agx3_cdm_direct_template launch;
+         struct agx3_ioto_uniform_range loads[HK_G17P_COMPUTE_MAX_RANGES];
+         unsigned load_count;
+         uint32_t context[ARRAY_SIZE(query_context)];
+      } got[ARRAY_SIZE(grids)];
+      bool launched;
+
+      for (unsigned i = 0; i < ARRAY_SIZE(grids); ++i) {
+         linked[i].b.bo = &bo;
+         linked[i].b.entry_offset = 0x40;
+         linked[i].b.size = 256;
+         linked[i].b.nr_gprs = 24;
+         linked[i].b.scratch_size = 64;
+         linked[i].sw_indexing = true;
+         s->only_linked = &linked[i];
+
+         load_count = 0;
+         CHECK(record_grid(f, s, grids[i], local, &launched) == VK_SUCCESS);
+         CHECK(launched && load_count);
+         got[i].desc = program_desc;
+         got[i].launch = launch_template;
+         memcpy(got[i].loads, loads, sizeof(loads));
+         got[i].load_count = load_count;
+         memcpy(got[i].context, query_context, sizeof(query_context));
+      }
+
+      CHECK(got[0].desc.ldshdr_f1 != got[1].desc.ldshdr_f1);
+      CHECK(got[0].desc.shader_va == got[1].desc.shader_va);
+      CHECK(got[0].desc.shader_binary_size == got[1].desc.shader_binary_size);
+      CHECK(got[0].desc.scratch_size == got[1].desc.scratch_size);
+      CHECK(got[0].desc.nr_gprs == got[1].desc.nr_gprs);
+      CHECK(got[0].desc.compiler_d == got[1].desc.compiler_d);
+      CHECK(got[0].launch.word0 == got[1].launch.word0);
+      CHECK(got[0].launch.word1 == got[1].launch.word1);
+      CHECK(!memcmp(got[0].context, got[1].context, sizeof(got[0].context)));
+      CHECK(got[0].load_count == got[1].load_count);
+      for (unsigned i = 0; i < got[0].load_count; ++i) {
+         const struct agx3_ioto_uniform_range *direct = &got[0].loads[i];
+         const struct agx3_ioto_uniform_range *indirect = &got[1].loads[i];
+         CHECK(direct->start_halfs == indirect->start_halfs);
+         CHECK(direct->size_halfs == indirect->size_halfs);
+         CHECK(direct->address == indirect->address);
+      }
+
+      /* No draw launches it with another workgroup, or with a grid that counts
+       * workgroups. */
+      CHECK(record_grid(f, s, gpu_grid(), agx_workgroup(32, 1, 1), &launched) ==
+            VK_ERROR_FEATURE_NOT_PRESENT);
+      CHECK(!launched);
+      CHECK(record_grid(f, s, agx_grid_indirect(gpu_grid().ptr), local,
+                        &launched) == VK_ERROR_FEATURE_NOT_PRESENT);
+      CHECK(!launched);
+
+      for (unsigned i = 0; i < ARRAY_SIZE(linked); ++i)
+         hk_g17p_linked_compute_cache_finish(&linked[i]);
+      free(s);
+      fake_device_destroy(f);
+   }
+}
+
 /* The compute variant names its images the way every kernel of a graphics
  * stage does. The state-0 storage image of a compute dispatch is refused at
  * the launch, and so the command buffer failed. */
@@ -779,37 +906,9 @@ static bool
 record_direct_launch(struct fake_device *f, struct hk_shader *s,
                      unsigned threads, unsigned local)
 {
-   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
-   uint8_t *cs_buf = calloc(1, 0x4000);
-   uint8_t *ioto_buf = calloc(1, 0x2000);
-   CHECK(cmd && cs_buf && ioto_buf);
-
-   cmd->vk.base.device = &f->dev.vk;
-   cmd->vk.record_result = VK_SUCCESS;
-   util_dynarray_init(&cmd->large_bos, NULL);
-   cmd->ioto.map = ioto_buf;
-   cmd->ioto.base = f->dev.dev.shader_base + 0x300000;
-   cmd->ioto.capacity = 0x2000;
-   cmd->state.gfx.root = UINT64_C(0x5a89abcde0);
-
-   struct hk_cs cs = {
-      .cmd = cmd,
-      .type = HK_CS_CDM,
-      .current = cs_buf,
-      .end = cs_buf + 0x4000,
-   };
-
-   query_uploads = 0;
-   hk_dispatch_g17p_native(cmd, &cs, s, agx_3d(threads, 1, 1),
-                           agx_workgroup(local, 1, 1));
-   CHECK(cmd->vk.record_result == VK_SUCCESS);
-   const bool launched = (uint8_t *)cs.current != cs_buf;
-   CHECK(query_uploads == launched && cs.gen1_native_rq == launched);
-
-   util_dynarray_fini(&cmd->large_bos);
-   free(ioto_buf);
-   free(cs_buf);
-   free(cmd);
+   bool launched;
+   CHECK(record_grid(f, s, agx_3d(threads, 1, 1), agx_workgroup(local, 1, 1),
+                     &launched) == VK_SUCCESS);
    return launched;
 }
 
@@ -885,6 +984,8 @@ main(int argc, char **argv)
       check_payload();
    if (!only || !strcmp(only, "vertex-heaps"))
       check_vertex_heaps();
+   if (!only || !strcmp(only, "vertex-indirect"))
+      check_vertex_indirect();
    glsl_type_singleton_decref();
    printf("PASS: test-hk-gen1-mesh-query\n");
    return 0;
