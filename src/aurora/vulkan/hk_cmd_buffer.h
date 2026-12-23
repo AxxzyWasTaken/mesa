@@ -3511,6 +3511,10 @@ struct hk_cs {
    uint32_t anatomy_m5_as_build;
    uint32_t anatomy_m5_as_update;
 
+   /* Frame anatomy profiler only: M5 launches recorded with a strong flush
+    * in their own tail. stats.flushes does not count these. */
+   uint32_t anatomy_m5_strong_tails;
+
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
     * kernel writes both from the firmware's native pass record.
@@ -4679,6 +4683,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_m5_rt_inline_rq += b->anatomy_m5_rt_inline_rq;
    a->anatomy_m5_as_build += b->anatomy_m5_as_build;
    a->anatomy_m5_as_update += b->anatomy_m5_as_update;
+   a->anatomy_m5_strong_tails += b->anatomy_m5_strong_tails;
    a->pre_gfx_writes_preamble |= b->pre_gfx_writes_preamble;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
    return aliases_ok;
@@ -5087,6 +5092,9 @@ struct hk_as_build_pending {
    VkAccelerationStructureTypeKHR type;
    bool has_type;
    bool has_unbounded_inputs;
+   /* Some of the memory can have a second address (struct hk_alias_range),
+    * so the intervals do not show every overlap. */
+   bool may_alias;
    bool had_kept_barrier;
    VkPipelineStageFlags2 kept_src_stages;
    VkAccessFlags2 kept_src_access;
@@ -5120,6 +5128,7 @@ hk_as_build_pending_init(struct hk_as_build_pending *p)
    p->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
    p->has_type = false;
    p->has_unbounded_inputs = false;
+   p->may_alias = false;
    p->had_kept_barrier = false;
    p->kept_src_stages = 0;
    p->kept_src_access = 0;
@@ -5152,6 +5161,7 @@ hk_as_build_pending_clear(struct hk_as_build_pending *p)
    p->inputs_max_end = 0;
    p->has_type = false;
    p->has_unbounded_inputs = false;
+   p->may_alias = false;
    p->had_kept_barrier = false;
    p->kept_src_stages = 0;
    p->kept_src_access = 0;

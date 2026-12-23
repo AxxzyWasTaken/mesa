@@ -138,6 +138,27 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Acceleration structure builds share a batch across a barrier unless their
+  # memory can have a second address. Both native builders; only the aurora
+  # interface of the shim takes host pointers.
+  foreach chip : ['g15s', 'g16g-rt', 'g17p', 'g17s', 'aurora']
+    test(
+      'hk-' + chip + '-as-batch-memory',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_as_batch_memory_test,
+      ],
+      env : [
+        chip == 'aurora' ? 'ASAHI_SHIM_AURORA=1' : 'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
   # Shaders whose Tier 1 compile was cancelled at exit get it from the next run.
   if with_shader_cache
     foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']

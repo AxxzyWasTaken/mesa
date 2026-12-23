@@ -1246,6 +1246,13 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
+  hk_as_batch_memory_test = executable('hk_as_batch_memory_test',
+    files('tests/test-hk-as-batch-memory.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_bo_import'])
   hk_tier1_recovery_test = executable('hk_tier1_recovery_test',
     files('tests/test-hk-tier1-recovery.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -3123,12 +3130,15 @@ if with_tests
       '-Wl,--wrap=hk_get_free_swap_memory']),
     timeout : 30, suite : ['asahi'])
 
+  # Entry points are declared weak, and a weak reference does not take its
+  # object out of an archive: without -u, hk_CmdTraceRaysKHR is null here.
   test('hk_agx3c_rt_overlap', executable('hk_agx3c_rt_overlap_test',
     files('tests/test-hk-agx3c-rt-overlap.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,-u,hk_CmdTraceRaysKHR',
       '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference']),
     timeout : 30, suite : ['asahi'])
 

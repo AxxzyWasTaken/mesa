@@ -686,6 +686,10 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       }
    }
 
+   if (buffer->va)
+      hk_alias_range_add(dev, &buffer->alias_range, buffer->va->addr,
+                         buffer->vk.size);
+
    if (hk_buffer_in_sparse_list(buffer)) {
       u_rwlock_wrlock(&dev->sparse_buffers.lock);
       list_addtail(&buffer->sparse_link, &dev->sparse_buffers.list);
@@ -730,6 +734,7 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
       return;
 
    hk_device_quiesce_buffer_submissions(dev, _buffer);
+   hk_alias_range_remove(dev, &buffer->alias_range);
 
    if (hk_buffer_in_sparse_list(buffer)) {
       u_rwlock_wrlock(&dev->sparse_buffers.lock);

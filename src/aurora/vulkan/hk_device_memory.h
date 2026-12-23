@@ -99,6 +99,19 @@ hk_va_bind_units(uint64_t lo, uint64_t hi)
    };
 }
 
+/* GPU addresses whose bytes can have another GPU address in this device: a
+ * buffer with an address of its own (hk_buffer::va: sparse, or capture/replay),
+ * or memory that is imported or can be exported. Comparing addresses finds
+ * every overlap only between memory outside these ranges, as
+ * hk_copy_buffer_has_one_address() says of a buffer. For commands that name
+ * memory by address alone. What a sparse buffer is bound to does not matter,
+ * so a bind after recording changes nothing. */
+struct hk_alias_range {
+   struct rb_node node;
+   uint64_t start;
+   uint64_t end; /* 0 while not in hk_device::alias_ranges */
+};
+
 struct hk_device_memory {
    struct vk_device_memory vk;
 
@@ -201,6 +214,8 @@ struct hk_device_memory {
    struct list_head linear_alias_images;
 
    struct hk_memory_shader_reach shader_reach;
+
+   struct hk_alias_range alias_range;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_device_memory, vk.base, VkDeviceMemory,
@@ -226,6 +241,14 @@ hk_device_memory_promote_alias_fd(struct hk_device *dev,
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_FD);
 }
+
+void hk_alias_range_add(struct hk_device *dev, struct hk_alias_range *range,
+                        uint64_t start, uint64_t size);
+void hk_alias_range_remove(struct hk_device *dev, struct hk_alias_range *range);
+/* Whether [start, end) reaches such a range. Call with
+ * hk_device::alias_ranges.lock held. */
+bool hk_alias_ranges_overlap_locked(struct hk_device *dev, uint64_t start,
+                                    uint64_t end);
 
 /* The device address of the start of the memory object */
 static inline uint64_t

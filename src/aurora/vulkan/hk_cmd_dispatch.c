@@ -3344,6 +3344,7 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    if (flags == 5) {
       /* M5's strong launch tail has memory scope. */
+      cs->anatomy_m5_strong_tails++;
       cs->strong_flush_end = cs->current;
       cs->memory_flush_end = cs->current;
       cs->weak_barrier_end = NULL;
@@ -3661,6 +3662,7 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
       return false;
 
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
+   cs->anatomy_m5_strong_tails++;
    cs->strong_flush_end = cs->current;
    cs->memory_flush_end = cs->current;
    cs->weak_barrier_end = NULL;

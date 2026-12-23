@@ -351,6 +351,14 @@ struct hk_device {
       uint64_t map_min_va;
       uint64_t map_max_end;
    } sparse_buffers;
+   /* Memory that can have a second GPU address (struct hk_alias_range), by
+    * address. */
+   struct {
+      struct u_rwlock lock;
+      struct rb_tree tree;
+      /* Entries in tree, read without the lock */
+      uint32_t count;
+   } alias_ranges;
    /* The zeroed page every unbound sparse page maps, read-write (the
     * read-only shadow maps the zero page). It is no write sink of the
     * driver's, unlike the scratch page, so it stays zero for strict

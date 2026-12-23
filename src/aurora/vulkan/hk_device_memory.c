@@ -249,6 +249,63 @@ hk_remove_ext_bo(struct hk_device *dev, struct agx_bo *bo)
    }
 }
 
+struct hk_alias_range_key {
+   uint64_t start, end;
+};
+
+static int
+hk_alias_range_compare(const struct rb_node *node, const void *data)
+{
+   const struct hk_alias_range *range =
+      rb_node_data(struct hk_alias_range, node, node);
+   const struct hk_alias_range_key *key = data;
+   return key->end <= range->start ? -1 : key->start >= range->end;
+}
+
+static int
+hk_alias_range_order(const struct rb_node *a, const struct rb_node *b)
+{
+   const struct hk_alias_range *range =
+      rb_node_data(struct hk_alias_range, b, node);
+   const struct hk_alias_range_key key = {range->start, range->end};
+   return hk_alias_range_compare(a, &key);
+}
+
+/* Two ranges are disjoint, or equal if two imports gave the same BO. */
+void
+hk_alias_range_add(struct hk_device *dev, struct hk_alias_range *range,
+                   uint64_t start, uint64_t size)
+{
+   assert(size && !range->end);
+   range->start = start;
+   range->end = start + size;
+   u_rwlock_wrlock(&dev->alias_ranges.lock);
+   rb_tree_insert(&dev->alias_ranges.tree, &range->node, hk_alias_range_order);
+   p_atomic_inc(&dev->alias_ranges.count);
+   u_rwlock_wrunlock(&dev->alias_ranges.lock);
+}
+
+void
+hk_alias_range_remove(struct hk_device *dev, struct hk_alias_range *range)
+{
+   if (!range->end)
+      return;
+   u_rwlock_wrlock(&dev->alias_ranges.lock);
+   rb_tree_remove(&dev->alias_ranges.tree, &range->node);
+   p_atomic_dec(&dev->alias_ranges.count);
+   u_rwlock_wrunlock(&dev->alias_ranges.lock);
+   range->end = 0;
+}
+
+bool
+hk_alias_ranges_overlap_locked(struct hk_device *dev, uint64_t start,
+                               uint64_t end)
+{
+   const struct hk_alias_range_key key = {start, end};
+   return rb_tree_search(&dev->alias_ranges.tree, &key,
+                         hk_alias_range_compare) != NULL;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_GetMemoryFdPropertiesKHR(VkDevice device,
                             VkExternalMemoryHandleTypeFlagBits handleType,
@@ -834,6 +891,10 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
       hk_add_ext_bo(dev, mem->bo);
 
+   if (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))
+      hk_alias_range_add(dev, &mem->alias_range, hk_device_memory_addr(mem),
+                         mem->bo->size);
+
    if (mem->alias_import)
       p_atomic_inc(&dev->va_alias_resources);
 
@@ -941,6 +1002,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
       hk_remove_ext_bo(dev, mem->bo);
+   hk_alias_range_remove(dev, &mem->alias_range);
 
    if (mem->cover_size) {
       simple_mtx_lock(&dev->image_va_binds_lock);

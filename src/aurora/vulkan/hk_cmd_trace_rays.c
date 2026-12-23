@@ -226,8 +226,8 @@ hk_trace_rays_single_kick_supported(const struct agx_device *dev)
  * It is shaped like Metal's indirect command buffers: the host encodes each
  * kernel's direct launch as a template, one select invocation writes the chosen
  * launch into a slot, and the control stream reaches the slot through a
- * grounded CDM barrier (flags 2 / 0x60000960 on M5, flags 5 / 0x60001560 on
- * HAL200/G16G/G15) and a Stream Link with return, so the CDM sees exactly one
+ * grounded strong CDM barrier (flags 5 / 0x60001560, followed on M5 by flags
+ * 2 / 0x60000960) and a Stream Link with return, so the CDM sees exactly one
  * launch instead of K indirect ones. Returns false (and records nothing) if a
  * kernel could not be templated.
  */
@@ -294,7 +294,15 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    words[0] = 0x60000000; /* the empty barrier slot Metal leads a record with */
    words[12] = 0x80000000; /* Stream Return */
 
-   libagx_trace_rays_select_launch(cmd, agx_1d(1), AGX_BARRIER_ALL,
+   /* The strong tail of an M5 precompiled launch always has memory scope,
+    * which is for the host and for memory reached through a second address.
+    * The select launch writes the slot, the record and the group counts:
+    * driver allocations that only this trace reads, at the address they were
+    * written at. Launch it with a weak tail there and strengthen that below,
+    * with memory scope only where every dependency takes it. */
+   const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+   libagx_trace_rays_select_launch(cmd, agx_1d(1),
+                                   m5 ? AGX_BARRIER_NONE : AGX_BARRIER_ALL,
                                    record_addr, record_dims_addr, groups.gpu,
                                    dims_addr, handles_addr, templates.gpu,
                                    slot.gpu, count);
@@ -303,6 +311,8 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    if (!cs)
       return true;
    hk_ensure_cs_has_space(cmd, cs, 0x40);
+   if (m5)
+      hk_cdm_visibility_flush(dev, cs, hk_cmd_alias_scope(cmd));
    const struct agx3_cdm_stream_link_info link = {
       .chip = dev->dev.chip, .target = slot.gpu, .with_return = true,
    };
@@ -310,15 +320,14 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
     * with an inline flags=5 strong tail (0x60001560, tracked by
     * cs->strong_flush_end == cs->current); avoid emitting two strong barriers
     * back to back before the Stream Link. */
-   const bool need_barrier =
-      agx_chip_g17_m5(dev->dev.chip) || cs->strong_flush_end != cs->current;
+   const bool need_barrier = m5 || cs->strong_flush_end != cs->current;
    uint8_t *out = (uint8_t *)cs->current;
    size_t written = 0;
    if (need_barrier) {
       const struct agx3_cdm_barrier_info barrier = {
          .chip = dev->dev.chip,
          /* 0x60000960 on M5; grounded strong barrier 0x60001560 on HAL200/G16G. */
-         .flags = agx_chip_g17_m5(dev->dev.chip) ? 2 : 5,
+         .flags = m5 ? 2 : 5,
       };
       if (!agx3_cdm_barrier_pack(&barrier, out)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);

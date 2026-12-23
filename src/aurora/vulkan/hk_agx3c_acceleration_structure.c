@@ -3090,6 +3090,26 @@ hk_m5_as_build_va_bounds(const struct hk_as_build_va_interval *iv,
    *max_end_out = max_end;
 }
 
+/* Whether any of the memory can have a second address, at which
+ * hk_as_build_va_intervals_conflict() would not find it. */
+static bool
+hk_as_build_intervals_may_alias(struct hk_device *dev,
+                                const struct hk_as_build_va_interval *iv,
+                                uint32_t count)
+{
+   /* A range is in the tree before the application can name an address in
+    * it. */
+   if (!count || !p_atomic_read(&dev->alias_ranges.count))
+      return false;
+
+   bool may_alias = false;
+   u_rwlock_rdlock(&dev->alias_ranges.lock);
+   for (uint32_t i = 0; i < count && !may_alias; ++i)
+      may_alias = hk_alias_ranges_overlap_locked(dev, iv[i].start, iv[i].end);
+   u_rwlock_rdunlock(&dev->alias_ranges.lock);
+   return may_alias;
+}
+
 static bool
 hk_m5_as_build_intervals_overlap_pending(
    const struct hk_as_build_pending *p,
@@ -3318,13 +3338,34 @@ hk_as_build_barrier_entry_keeps(bool has_qcopies,
                                 VkPipelineStageFlags2 dst_stage,
                                 VkAccessFlags2 dst_access)
 {
-   (void)src_access;
    const VkPipelineStageFlags2 as_stages =
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
    const VkPipelineStageFlags2 copy_stages =
       VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
    const VkPipelineStageFlags2 allowed = as_stages | copy_stages;
+
+   /* A D3D12 UAV barrier between two builds. vkd3d-proton records one on an
+    * acceleration structure as AS_BUILD | RAY_TRACING with AS reads and writes
+    * on both sides, and a global one on a compute queue adds COMPUTE and
+    * shader reads and writes. The later build joins the batch only if none of
+    * its memory conflicts with the pending builds, and only if addresses can
+    * tell (hk_m5_as_build_pending_try_queue()), and the flush records the
+    * dependency on both sides of the batch, so work before and after it stays
+    * ordered. Graphics stages drain: recorded in front of the batch, they
+    * would make its first builds wait for a render they do not depend on. */
+   const VkPipelineStageFlags2 uav_stages =
+      as_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+   const VkAccessFlags2 uav_access =
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   if ((dst_stage & as_stages) && !((src_stage | dst_stage) & ~uav_stages) &&
+       !((src_access | dst_access) & ~uav_access))
+      return true;
 
    if (!dst_stage || ((src_stage | dst_stage) & ~allowed))
       return false;
@@ -3482,6 +3523,7 @@ hk_as_build_pending_try_queue_prop_writes(
       };
    }
    memcpy(dst_iv, iv, count * sizeof(*iv));
+   p->may_alias |= hk_as_build_intervals_may_alias(dev, iv, count);
    for (uint32_t i = 0; i < count; ++i) {
       if (iv[i].start < p->intervals_min_start)
          p->intervals_min_start = iv[i].start;
@@ -3586,6 +3628,7 @@ hk_as_build_pending_try_queue_qcopy(
    if (hk_m5_as_build_intervals_overlap_pending(p, &dst_iv, 1) ||
        hk_m5_as_build_writes_overlap_pending_inputs(p, &dst_iv, 1))
       return false;
+   const bool may_alias = hk_as_build_intervals_may_alias(dev, &dst_iv, 1);
 
    /* Coalesce contiguous query copies targeting the same pool/buffer/stride. */
    const uint32_t pending_qcopies =
@@ -3624,6 +3667,7 @@ hk_as_build_pending_try_queue_qcopy(
             p->writes_max_end = dst_end;
          prev->query_count += queryCount;
          prev->dst_end = dst_end;
+         p->may_alias |= may_alias;
          return true;
       }
    }
@@ -3654,6 +3698,7 @@ hk_as_build_pending_try_queue_qcopy(
       .dst_end = dst_end,
    };
    *slot_iv = dst_iv;
+   p->may_alias |= may_alias;
    if (dst_addr < p->intervals_min_start)
       p->intervals_min_start = dst_addr;
    if (dst_end > p->intervals_max_end)
@@ -3726,6 +3771,14 @@ hk_m5_as_build_pending_try_queue(
       return false;
    }
 
+   /* Two addresses of the same bytes look disjoint below. A barrier between
+    * the builds may be there for exactly those, so nothing joins across one
+    * then. Between builds without a barrier the application says that they do
+    * not conflict. */
+   const bool may_alias =
+      hk_as_build_intervals_may_alias(dev, intervals, interval_count) ||
+      hk_as_build_intervals_may_alias(dev, input_intervals, input_count);
+
    struct hk_as_build_pending *p = &cmd->as_build_pending;
    const uint32_t pending_infos = util_dynarray_num_elements(
       &p->infos, VkAccelerationStructureBuildGeometryInfoKHR);
@@ -3737,7 +3790,8 @@ hk_m5_as_build_pending_try_queue(
         pending_geoms + total_geoms > HK_M5_AS_BATCH_MAX_GEOMS ||
         (p->has_type && p->type != call_type) ||
         (p->had_kept_barrier &&
-         (p->has_unbounded_inputs || incoming_unbounded)) ||
+         (p->has_unbounded_inputs || incoming_unbounded || p->may_alias ||
+          may_alias)) ||
         hk_m5_as_build_intervals_overlap_pending(p, intervals,
                                                  interval_count) ||
         (p->had_kept_barrier &&
@@ -3873,6 +3927,7 @@ hk_m5_as_build_pending_try_queue(
    p->type = call_type;
    p->has_type = true;
    p->has_unbounded_inputs |= incoming_unbounded;
+   p->may_alias |= may_alias;
 
    if (intervals != stack_intervals)
       free(intervals);
