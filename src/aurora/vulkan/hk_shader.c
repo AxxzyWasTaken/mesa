@@ -11021,9 +11021,9 @@ tex_ycbcr_sampler(nir_tex_instr *tex, const void *state)
 }
 
 /* The LOD bias of a sample's immutable sampler, for
- * hk_lower_g17p_sampler_bias(): the value hk_CreateSampler() stored in the
- * sampler descriptor, and its filters, all of which
- * hk_descriptor_set_layout_hash() keys the shader cache on. A dynamically
+ * hk_lower_g17p_sampler_bias() and hk_nir_fold_known_lod_bias(): the value
+ * hk_CreateSampler() stored in the sampler descriptor, and its filters, all of
+ * which hk_descriptor_set_layout_hash() keys the shader cache on. A dynamically
  * indexed, non-immutable or YCbCr sampler is not known. */
 static bool
 hk_immutable_sampler_bias(const nir_tex_instr *tex, const void *_state,
@@ -13174,21 +13174,22 @@ hk_nir_lod_bias_trigger_mask(struct hk_device *dev, const nir_shader *nir,
                              uint32_t set_layout_count,
                              struct vk_descriptor_set_layout *const *set_layouts)
 {
+   const struct lower_ycbcr_state layouts = {
+      .select_border_sampler =
+         agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
+      .set_layout_count = set_layout_count,
+      .set_layouts = set_layouts,
+   };
+   const struct hk_sampler_bias_lookup lookup = {
+      .known = hk_immutable_sampler_bias,
+      .state = &layouts,
+      .immediate_level =
+         agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3B,
+   };
    if (agx_chip_agx3_path(dev->dev.chip) &&
-       agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
-      const struct lower_ycbcr_state layouts = {
-         .select_border_sampler =
-            agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
-         .set_layout_count = set_layout_count,
-         .set_layouts = set_layouts,
-      };
-      const struct hk_sampler_bias_lookup lookup = {
-         .known = hk_immutable_sampler_bias,
-         .state = &layouts,
-      };
+       agx_chip_sampler_has_lod_bias(dev->dev.chip))
       return hk_nir_g17p_lod_bias_trigger_mask(nir, &lookup);
-   }
-   return hk_nir_has_lod_bias_ops(nir) ? HK_LOD_BIAS_EMU_ALL : 0;
+   return hk_nir_gen4_lod_bias_trigger_mask(nir, &lookup);
 }
 
 static bool
@@ -14021,10 +14022,7 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                   agx_chip_descriptor_generation(dev->dev.chip));
       }
    }
-   if (agx_chip_agx3_path(dev->dev.chip) &&
-       agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
-      NIR_PASS(_, nir, hk_nir_clear_combined_bias_flags);
-   }
+   NIR_PASS(_, nir, hk_nir_clear_combined_bias_flags);
    if (min_lod_mask) {
       NIR_PASS(_, nir, hk_nir_lower_image_view_min_lod_post_desc_masked,
                agx_chip_descriptor_generation(dev->dev.chip), min_lod_mask);
@@ -14465,9 +14463,28 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * G17P txb is handled separately below: its two biases must be added
     * before the sampler/instruction's fixed-point quantization.
     */
-   const bool support_lod_bias =
-      !defer_lod_bias &&
+   const bool gen4_sampler =
       agx_chip_sampler_generation(dev->dev.chip) == AGX_SAMPLER_GENERATION_GEN4;
+   const bool support_lod_bias = !defer_lod_bias && gen4_sampler;
+
+   const struct lower_ycbcr_state layouts = {
+      .select_border_sampler =
+         agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
+      .set_layout_count = set_layout_count,
+      .set_layouts = set_layouts,
+   };
+   /* An immutable sampler's bias is known here, so only the other samplers
+    * load theirs, below or in a twin compiled once a biased sampler exists.
+    * hk_nir_lod_bias_trigger_mask() uses the same lookup. */
+   if (gen4_sampler) {
+      const struct hk_sampler_bias_lookup lookup = {
+         .known = hk_immutable_sampler_bias,
+         .state = &layouts,
+         .immediate_level =
+            agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3B,
+      };
+      NIR_PASS(_, nir, hk_nir_fold_known_lod_bias, &lookup);
+   }
 
    /* G17P's texture_load has no witnessed integer-offset form, and a txf
     * offset is defined as plain integer coordinate addition, so fold it into
@@ -14492,12 +14509,6 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_lower_texture_early,
                support_lod_bias);
 
-   const struct lower_ycbcr_state layouts = {
-      .select_border_sampler =
-         agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
-      .set_layout_count = set_layout_count,
-      .set_layouts = set_layouts,
-   };
    if (agx_chip_agx3_path(dev->dev.chip) &&
        agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
       const struct hk_sampler_bias_lookup lookup = {

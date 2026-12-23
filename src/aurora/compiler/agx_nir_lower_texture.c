@@ -3848,6 +3848,7 @@ lower_texture_early(nir_shader *s, bool support_lod_bias,
       .lower_index_to_offset = true,
       .lower_sampler_lod_bias = support_lod_bias,
       .keep_sampler_lod_bias_for_shadow = shadow_keeps_sampler_bias,
+      .sampler_lod_bias_applied_flags = AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED,
 
       /* Unclear if/how mipmapped 1D textures work in the hardware. */
       .lower_1d = true,

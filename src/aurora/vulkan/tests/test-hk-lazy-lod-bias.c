@@ -6,8 +6,9 @@
  * 9-tap shadow PCF instruction-count savings, hk_CreateSampler trigger
  * behavior, commutativity with minLod and custom-border twins, binary
  * serialize/deserialize promotion and rejection, disable_lazy_lod_bias,
- * non-Gen4 chip invariance (G16G, G17P, G17S, G18G), and building the twins
- * of compute shaders ahead of recording.
+ * non-Gen4 chip invariance (G16G, G17P, G17S, G18G), building the twins
+ * of compute shaders ahead of recording, and compile-time LOD bias of Gen4
+ * immutable samplers.
  */
 
 #include <ftw.h>
@@ -493,7 +494,7 @@ test_gen4_chip(enum agx_chip chip, const char *name)
 
    /* 0. tg4-only shader ignores LOD bias and never attaches lod_bias_source. */
    nir_shader *tg4_nir = build_tg4_only_fs();
-   CHECK(!hk_nir_has_lod_bias_ops(tg4_nir));
+   CHECK(hk_nir_gen4_lod_bias_trigger_mask(tg4_nir, NULL) == 0);
    struct hk_api_shader *tg4_s = compile_fragment(dev, tg4_nir, layouts, 1);
    CHECK(!tg4_s->lod_bias_source && !tg4_s->lod_bias_emulating);
    destroy_shader(dev, tg4_s);
@@ -505,7 +506,8 @@ test_gen4_chip(enum agx_chip chip, const char *name)
    p_atomic_set(&pdev->lod_bias_emulation, 0);
 
    nir_shader *pcf_nir = build_9tap_shadow_pcf_fs();
-   CHECK(hk_nir_has_lod_bias_ops(pcf_nir));
+   CHECK(hk_nir_gen4_lod_bias_trigger_mask(pcf_nir, NULL) ==
+         HK_LOD_BIAS_EMU_MASK);
    struct hk_api_shader *pcf_lazy = compile_fragment(dev, pcf_nir, layouts, 1);
    CHECK(pcf_lazy->lod_bias_source != NULL && !pcf_lazy->lod_bias_emulating);
 
@@ -1913,6 +1915,486 @@ test_post_desc_vectorized_clamp0(enum clamp0_address address)
    ralloc_free(b.shader);
 }
 
+/* Reports the bias of the sampler at binding 0. Binding 1 is not known. */
+static bool
+known_binding0_bias(const nir_tex_instr *tex, const void *state,
+                    struct hk_known_sampler_bias *out)
+{
+   const int src = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   CHECK(src >= 0);
+   if (nir_deref_instr_get_variable(nir_src_as_deref(tex->src[src].src))
+          ->data.binding != 0)
+      return false;
+   *out = *(const struct hk_known_sampler_bias *)state;
+   return true;
+}
+
+static nir_tex_instr *
+build_bias_tex(nir_builder *b, nir_texop op, bool shadow, unsigned binding,
+               float level)
+{
+   nir_variable *var = nir_variable_create(
+      b->shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, shadow, false, GLSL_TYPE_FLOAT),
+      "tex");
+   var->data.binding = binding;
+   nir_deref_instr *deref = nir_build_deref_var(b, var);
+
+   const bool has_level = op == nir_texop_txl || op == nir_texop_txb;
+   nir_tex_instr *tex = nir_tex_instr_create(
+      b->shader, 3 + has_level + 2 * (op == nir_texop_txd) + shadow);
+   unsigned n = 0;
+   tex->op = op;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->is_shadow = shadow;
+   tex->is_new_style_shadow = shadow;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->src[n++] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   tex->src[n++] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   tex->src[n++] =
+      nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(b, 0.25f, 0.5f));
+   if (has_level) {
+      tex->src[n++] = nir_tex_src_for_ssa(
+         op == nir_texop_txl ? nir_tex_src_lod : nir_tex_src_bias,
+         nir_imm_float(b, level));
+   }
+   if (op == nir_texop_txd) {
+      tex->src[n++] =
+         nir_tex_src_for_ssa(nir_tex_src_ddx, nir_imm_vec2(b, 1.0f, 2.0f));
+      tex->src[n++] =
+         nir_tex_src_for_ssa(nir_tex_src_ddy, nir_imm_vec2(b, 4.0f, 8.0f));
+   }
+   if (shadow) {
+      tex->src[n++] =
+         nir_tex_src_for_ssa(nir_tex_src_comparator, nir_imm_float(b, 0.5f));
+   }
+   nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return tex;
+}
+
+static unsigned
+count_bias_queries(const nir_shader *nir)
+{
+   unsigned count = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            count += instr->type == nir_instr_type_tex &&
+                     nir_instr_as_tex(instr)->op == nir_texop_lod_bias;
+         }
+      }
+   }
+   return count;
+}
+
+static float
+const_tex_src(const nir_tex_instr *tex, nir_tex_src_type type, unsigned comp)
+{
+   const int src = nir_tex_instr_src_index(tex, type);
+   CHECK(src >= 0 && nir_src_is_const(tex->src[src].src));
+   return nir_src_comp_as_float(tex->src[src].src, comp);
+}
+
+static void
+test_gen4_fold_known_bias_nir(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+   static const nir_texop ops[] = {nir_texop_tex, nir_texop_txb, nir_texop_txl,
+                                   nir_texop_txd, nir_texop_lod};
+   static const float biases[] = {0.0f, -1.0f};
+   glsl_type_singleton_init_or_ref();
+
+   for (unsigned c = 0; c < ARRAY_SIZE(biases); ++c) {
+      const struct hk_known_sampler_bias known = {.bias = biases[c]};
+      const struct hk_sampler_bias_lookup lookup = {
+         .known = known_binding0_bias,
+         .state = &known,
+         .immediate_level = true,
+      };
+      const struct hk_sampler_bias_lookup no_immediate = {
+         .known = known_binding0_bias,
+         .state = &known,
+      };
+      for (unsigned i = 0; i < 2 * ARRAY_SIZE(ops); ++i) {
+         const nir_texop op = ops[i / 2];
+         const bool shadow = i & 1;
+         if (shadow && op == nir_texop_lod)
+            continue;
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &opts, "gen4_fold_known_bias");
+         nir_tex_instr *tex = build_bias_tex(&b, op, shadow, 0, 3.0f);
+         const unsigned num_srcs = tex->num_srcs;
+
+         CHECK(hk_nir_gen4_lod_bias_trigger_mask(b.shader, &lookup) == 0);
+         CHECK(hk_nir_gen4_lod_bias_trigger_mask(b.shader, NULL) ==
+               HK_LOD_BIAS_EMU_MASK);
+
+         /* Without an immediate level, only a zero bias is known. For a cube
+          * comparison on AGX3B, whose level or bias has to be in a register,
+          * constant nonzero txl and constant txb also keep loading a zero bias.
+          */
+         const uint8_t loaded = biases[c] == 0.0f ? 0 : HK_LOD_BIAS_EMU_MASK;
+         const uint8_t cube_shadow_loaded =
+            (loaded || op == nir_texop_txb || op == nir_texop_txl)
+               ? HK_LOD_BIAS_EMU_MASK
+               : 0;
+         CHECK(hk_nir_gen4_lod_bias_trigger_mask(b.shader, &no_immediate) ==
+               loaded);
+         tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+         CHECK(hk_nir_gen4_lod_bias_trigger_mask(b.shader, &lookup) ==
+               (shadow ? cube_shadow_loaded : 0));
+         if (loaded) {
+            CHECK(!hk_nir_fold_known_lod_bias(b.shader, &no_immediate));
+            CHECK(tex->backend_flags == 0);
+         }
+         if (shadow && cube_shadow_loaded) {
+            CHECK(!hk_nir_fold_known_lod_bias(b.shader, &lookup));
+            CHECK(tex->backend_flags == 0);
+         }
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+
+         CHECK(hk_nir_fold_known_lod_bias(b.shader, &lookup));
+         CHECK(!hk_nir_fold_known_lod_bias(b.shader, &lookup));
+         nir_validate_shader(b.shader, "after folding a known bias");
+
+         /* The lowering of the other samplers does not add the bias again. */
+         agx_nir_lower_g17p_texture_early(b.shader, true, false);
+         CHECK(count_bias_queries(b.shader) == 0);
+         nir_opt_constant_folding(b.shader);
+
+         if (biases[c] == 0.0f) {
+            CHECK(tex->op == op && tex->num_srcs == num_srcs);
+         } else if (op == nir_texop_tex) {
+            CHECK(tex->op == nir_texop_txb);
+            CHECK(const_tex_src(tex, nir_tex_src_bias, 0) == -1.0f);
+         } else if (op == nir_texop_txb) {
+            CHECK(const_tex_src(tex, nir_tex_src_bias, 0) == 2.0f);
+         } else if (op == nir_texop_txl) {
+            CHECK(const_tex_src(tex, nir_tex_src_lod, 0) == 2.0f);
+         } else if (op == nir_texop_txd) {
+            CHECK(const_tex_src(tex, nir_tex_src_ddx, 1) == 1.0f);
+            CHECK(const_tex_src(tex, nir_tex_src_ddy, 1) == 4.0f);
+         } else {
+            /* lower_gen4_biased_lod_query() takes the operand from here. */
+            CHECK(const_tex_src(tex, nir_tex_src_bias, 0) == -1.0f);
+         }
+
+         /* Nor does the lowering after descriptors, until the flag is gone. */
+         b.cursor = nir_before_instr(&tex->instr);
+         nir_tex_instr_remove_src(
+            tex, nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref));
+         nir_tex_instr_add_src(
+            tex, nir_tex_src_sampler_handle,
+            nir_bindless_sampler_agx(&b, nir_imm_int(&b, 0),
+                                     nir_imm_intN_t(&b, 0, 16),
+                                     .desc_set = 0));
+         CHECK(!hk_nir_lower_lod_bias_post_desc(b.shader, 9));
+         CHECK(count_global_const_loads(b.shader) == 0);
+         CHECK(tex->backend_flags == AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED);
+         CHECK(hk_nir_clear_combined_bias_flags(b.shader));
+         CHECK(tex->backend_flags == 0);
+         CHECK(hk_nir_lower_lod_bias_post_desc(b.shader, 9));
+         CHECK(count_global_const_loads(b.shader) == 1);
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* hk_d3d_nearest_mip's +1/64 stays except at an explicit level of 0. */
+   const struct hk_known_sampler_bias nearest = {
+      .bias = 1.0f / 64.0f,
+      .nearest_mip_adjustment_only = true,
+   };
+   const struct hk_sampler_bias_lookup nearest_lookup = {
+      .known = known_binding0_bias,
+      .state = &nearest,
+      .immediate_level = true,
+   };
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "gen4_fold_nearest_mip");
+      nir_tex_instr *zero = build_bias_tex(&b, nir_texop_txl, false, 0, 0.0f);
+      nir_tex_instr *half = build_bias_tex(&b, nir_texop_txl, false, 0, 0.5f);
+      CHECK(hk_nir_fold_known_lod_bias(b.shader, &nearest_lookup));
+      nir_opt_constant_folding(b.shader);
+      CHECK(const_tex_src(zero, nir_tex_src_lod, 0) == 0.0f);
+      CHECK(const_tex_src(half, nir_tex_src_lod, 0) == 0.5f + 1.0f / 64.0f);
+      ralloc_free(b.shader);
+   }
+
+   /* Only the sampler the layout does not fix still loads its bias. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "gen4_fold_mixed");
+      nir_tex_instr *fixed = build_bias_tex(&b, nir_texop_txl, false, 0, 0.0f);
+      nir_tex_instr *other = build_bias_tex(&b, nir_texop_txl, false, 1, 0.0f);
+      CHECK(hk_nir_gen4_lod_bias_trigger_mask(b.shader, &nearest_lookup) ==
+            HK_LOD_BIAS_EMU_ALL);
+      CHECK(hk_nir_fold_known_lod_bias(b.shader, &nearest_lookup));
+      CHECK(!(other->backend_flags & AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED));
+      agx_nir_lower_g17p_texture_early(b.shader, true, false);
+      CHECK(count_bias_queries(b.shader) == 1);
+      CHECK(const_tex_src(fixed, nir_tex_src_lod, 0) == 0.0f);
+      const int lod = nir_tex_instr_src_index(other, nir_tex_src_lod);
+      CHECK(lod >= 0 && !nir_src_is_const(other->src[lod].src));
+      ralloc_free(b.shader);
+   }
+   glsl_type_singleton_decref();
+}
+
+static bool
+same_code(struct hk_api_shader *a, struct hk_api_shader *b)
+{
+   const struct hk_shader *av = hk_only_variant(a), *bv = hk_only_variant(b);
+   return av->b.info.binary_size == bv->b.info.binary_size &&
+          memcmp(av->b.binary, bv->b.binary, av->b.info.binary_size) == 0;
+}
+
+/* One sample of binding 0 with implicit LOD, explicit constant level, or
+ * explicit constant bias. */
+static nir_shader *
+build_shape_fs(enum glsl_sampler_dim dim, bool array, bool shadow,
+               nir_texop op, float lod_val)
+{
+   const bool has_lod = (op == nir_texop_txl || op == nir_texop_txb);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "lod_bias_shape_fs");
+   b.shader->info.internal = false;
+   nir_variable *var = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(dim, shadow, array, GLSL_TYPE_FLOAT), "tex");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+
+   nir_variable *in_coord = nir_variable_create(b.shader, nir_var_shader_in,
+                                                glsl_vec4_type(), "coord");
+   in_coord->data.location = VARYING_SLOT_VAR0;
+   nir_variable *in_ref = nir_variable_create(b.shader, nir_var_shader_in,
+                                              glsl_float_type(), "ref");
+   in_ref->data.location = VARYING_SLOT_VAR1;
+   nir_def *coord = nir_load_var(&b, in_coord);
+   nir_def *ref = nir_load_var(&b, in_ref);
+
+   nir_deref_instr *deref = nir_build_deref_var(&b, var);
+   nir_tex_instr *tex =
+      nir_tex_instr_create(b.shader, 3 + (shadow ? 1 : 0) + (has_lod ? 1 : 0));
+   unsigned n = 0;
+   tex->op = op;
+   tex->sampler_dim = dim;
+   tex->is_array = array;
+   tex->is_shadow = shadow;
+   tex->is_new_style_shadow = shadow;
+   tex->coord_components = (dim == GLSL_SAMPLER_DIM_CUBE ? 3 : 2) + array;
+   tex->dest_type = nir_type_float32;
+   tex->src[n++] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   tex->src[n++] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   tex->src[n++] = nir_tex_src_for_ssa(
+      nir_tex_src_coord, nir_trim_vector(&b, coord, tex->coord_components));
+   if (shadow)
+      tex->src[n++] = nir_tex_src_for_ssa(nir_tex_src_comparator, ref);
+   if (has_lod) {
+      tex->src[n++] = nir_tex_src_for_ssa(
+         op == nir_texop_txl ? nir_tex_src_lod : nir_tex_src_bias,
+         nir_imm_float(&b, lod_val));
+   }
+   nir_def_init(&tex->instr, &tex->def, shadow ? 1 : 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, shadow ? nir_replicate(&b, &tex->def, 4) : &tex->def,
+                 0xf);
+   return b.shader;
+}
+
+/* An immutable sampler's bias is known when its shaders compile. A sample to
+ * which it adds nothing never loads it, whichever samplers the device creates.
+ * Any other bias is a constant where the instruction encodes one. */
+static void
+test_gen4_immutable_sampler(enum agx_chip chip)
+{
+   const bool immediate_level =
+      agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B;
+   struct hk_instance *instance = NULL;
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = NULL;
+   init_fake_device(chip, &instance, &pdev, &dev);
+   glsl_type_singleton_init_or_ref();
+   instance->drirc.misc.d3d_nearest_mip = true;
+
+   VkSamplerCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+   };
+   VkSampler unbiased, nearest, biased, nearest_compare;
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL, &unbiased) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&pdev->lod_bias_emulation) == 0);
+
+   info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL, &nearest) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+         HK_LOD_BIAS_EMU_NONZERO_ONLY);
+
+   struct hk_descriptor_set_layout *layout = create_sampled_layout(pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   /* The nearest-mip sampler's +1/64 does nothing at level 0, so an unknown
+    * sampler does not make that shader load a bias yet. */
+   struct hk_api_shader *txl0_unknown =
+      compile_fragment(dev, build_2d_txl_fs(true, false), layouts, 1);
+   CHECK(txl0_unknown->lod_bias_source && !txl0_unknown->lod_bias_emulating);
+   CHECK(txl0_unknown->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
+   struct hk_api_shader *txl_unknown =
+      compile_fragment(dev, build_2d_txl_fs(false, false), layouts, 1);
+   CHECK(txl_unknown->lod_bias_emulating);
+   CHECK(txl_unknown->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_MASK);
+   destroy_shader(dev, txl_unknown);
+
+   info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+   info.mipLodBias = -1.0f;
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL, &biased) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&pdev->lod_bias_emulation) == HK_LOD_BIAS_EMU_MASK);
+   CHECK(hk_api_shader_needs_lod_bias_twin(pdev, txl0_unknown));
+   destroy_shader(dev, txl0_unknown);
+
+   info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+   info.mipLodBias = 0.0f;
+   info.compareEnable = VK_TRUE;
+   info.compareOp = VK_COMPARE_OP_LESS;
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL,
+                          &nearest_compare) == VK_SUCCESS);
+
+   struct hk_api_shader *loaded[2] = {
+      compile_fragment(dev, build_2d_sampled_fs(), layouts, 1),
+      compile_fragment(dev, build_2d_txl_fs(true, false), layouts, 1),
+   };
+   CHECK(loaded[0]->lod_bias_emulating && loaded[1]->lod_bias_emulating);
+
+   /* [implicit level, level 0][unbiased, nearest mip, -1] */
+   const VkSampler samplers[] = {unbiased, nearest, biased};
+   struct hk_api_shader *fixed[2][3];
+   for (unsigned op = 0; op < 2; ++op) {
+      for (unsigned i = 0; i < ARRAY_SIZE(samplers); ++i) {
+         VK_FROM_HANDLE(hk_sampler, sampler, samplers[i]);
+         layout->binding[0].immutable_samplers = &sampler;
+         struct hk_api_shader *shader[2];
+         for (unsigned emu = 0; emu < 2; ++emu) {
+            p_atomic_set(&pdev->lod_bias_emulation,
+                         emu ? HK_LOD_BIAS_EMU_MASK : 0);
+            shader[emu] = compile_fragment(
+               dev, op ? build_2d_txl_fs(true, false) : build_2d_sampled_fs(),
+               layouts, 1);
+         }
+         fixed[op][i] = shader[1];
+         fprintf(stderr, "%s %s, sampler %u: %uB (%u IR), loaded %uB (%u IR)\n",
+                 agx_chip_name(chip), op ? "level 0" : "sample", i,
+                 binary_bytes(shader[1]), instrs(shader[1]),
+                 binary_bytes(loaded[op]), instrs(loaded[op]));
+
+         const bool adds_nothing = i == 0 || (op == 1 && i == 1);
+         if (adds_nothing || immediate_level) {
+            for (unsigned emu = 0; emu < 2; ++emu) {
+               CHECK(!shader[emu]->lod_bias_source &&
+                     !shader[emu]->lod_bias_emulating &&
+                     shader[emu]->lod_bias_trigger_mask == 0);
+            }
+            /* No sampler of the device changes the code. */
+            CHECK(same_code(shader[0], shader[1]));
+            CHECK(binary_bytes(shader[1]) < binary_bytes(loaded[op]));
+         } else {
+            CHECK(shader[0]->lod_bias_source && !shader[0]->lod_bias_emulating);
+            CHECK(shader[1]->lod_bias_emulating);
+            CHECK(shader[1]->lod_bias_trigger_mask ==
+                  (op ? HK_LOD_BIAS_EMU_ALL : HK_LOD_BIAS_EMU_MASK));
+         }
+         destroy_shader(dev, shader[0]);
+      }
+   }
+
+   /* Explicit level 0 drops +1/64 but not a real bias. An implicit level keeps
+    * both. */
+   CHECK(same_code(fixed[1][1], fixed[1][0]));
+   CHECK(!same_code(fixed[1][2], fixed[1][0]));
+   CHECK(!same_code(fixed[0][1], fixed[0][0]));
+   CHECK(!same_code(fixed[0][2], fixed[0][0]));
+
+   /* Every shape compiles with a biased immutable sampler. The +1/64 of a
+    * comparison sampler counts at level 0 too, and a cube comparison takes a
+    * level or bias only in a register, so it still loads it. */
+   const struct {
+      nir_texop op;
+      float lod_val;
+      bool needs_reg_on_cube_shadow;
+   } lod_forms[] = {
+      {nir_texop_tex, 0.0f, false},
+      {nir_texop_txl, 0.0f, false},
+      {nir_texop_txl, 2.0f, true},
+      {nir_texop_txb, 1.0f, true},
+   };
+   for (unsigned shape = 0; shape < 8; ++shape) {
+      const bool cube = shape & 1, array = shape & 2, shadow = shape & 4;
+      for (unsigned f = 0; f < ARRAY_SIZE(lod_forms); ++f) {
+         VK_FROM_HANDLE(hk_sampler, sampler,
+                        shadow ? nearest_compare : biased);
+         layout->binding[0].immutable_samplers = &sampler;
+         struct hk_api_shader *s = compile_fragment(
+            dev,
+            build_shape_fs(cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D,
+                           array, shadow, lod_forms[f].op,
+                           lod_forms[f].lod_val),
+            layouts, 1);
+         CHECK(s->lod_bias_emulating == (!immediate_level || (cube && shadow)));
+         destroy_shader(dev, s);
+      }
+   }
+
+   /* Unbiased immutable comparison sampler: on AGX3B, cube/cube-array shadow
+    * with a constant nonzero level or constant bias still loads the zero bias
+    * so the operand stays in a register; implicit level and level 0 fold. */
+   info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+   info.mipLodBias = 0.0f;
+   info.compareEnable = VK_TRUE;
+   info.compareOp = VK_COMPARE_OP_LESS;
+   VkSampler unbiased_compare;
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL,
+                          &unbiased_compare) == VK_SUCCESS);
+   for (unsigned array = 0; array < 2; ++array) {
+      for (unsigned f = 0; f < ARRAY_SIZE(lod_forms); ++f) {
+         VK_FROM_HANDLE(hk_sampler, sampler, unbiased_compare);
+         layout->binding[0].immutable_samplers = &sampler;
+         struct hk_api_shader *s = compile_fragment(
+            dev,
+            build_shape_fs(GLSL_SAMPLER_DIM_CUBE, array, true, lod_forms[f].op,
+                           lod_forms[f].lod_val),
+            layouts, 1);
+         CHECK(s->lod_bias_emulating ==
+               (immediate_level && lod_forms[f].needs_reg_on_cube_shadow));
+         destroy_shader(dev, s);
+      }
+   }
+   hk_DestroySampler(hk_device_to_handle(dev), unbiased_compare, NULL);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(samplers); ++i) {
+      destroy_shader(dev, fixed[0][i]);
+      destroy_shader(dev, fixed[1][i]);
+      hk_DestroySampler(hk_device_to_handle(dev), samplers[i], NULL);
+   }
+   hk_DestroySampler(hk_device_to_handle(dev), nearest_compare, NULL);
+   destroy_shader(dev, loaded[0]);
+   destroy_shader(dev, loaded[1]);
+   glsl_type_singleton_decref();
+   free(layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
 int
 main(void)
 {
@@ -1925,6 +2407,7 @@ main(void)
    test_post_desc_vectorized_clamp0(CLAMP0_CONSTANT_OFFSET);
    test_post_desc_vectorized_clamp0(CLAMP0_IN_SET);
    test_post_desc_vectorized_clamp0(CLAMP0_IN_ARRAY);
+   test_gen4_fold_known_bias_nir();
 
    /* Verify post-desc AGX3 hw-bias bcsel emits exactly 2 global loads (bias +
     * unbiased sampler index) without speculative untaken-arm loads and clears
@@ -1975,6 +2458,12 @@ main(void)
    test_gen4_per_vertex_gs_twin(AGX_CHIP_G14G);
    test_gen4_per_vertex_gs_twin(AGX_CHIP_G15S);
    test_gen4_lod_bias_and_minmax_interplay(AGX_CHIP_G15S);
+
+   test_gen4_immutable_sampler(AGX_CHIP_G13G);
+   test_gen4_immutable_sampler(AGX_CHIP_G14G);
+   test_gen4_immutable_sampler(AGX_CHIP_G15G);
+   test_gen4_immutable_sampler(AGX_CHIP_G15S);
+   test_gen4_immutable_sampler(AGX_CHIP_G15C);
 
    test_agx3_hw_bias_chip(AGX_CHIP_G16G);
    test_agx3_hw_bias_chip(AGX_CHIP_G17P);

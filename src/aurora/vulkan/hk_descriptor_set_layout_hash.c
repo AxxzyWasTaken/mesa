@@ -49,9 +49,10 @@ hk_descriptor_set_layout_hash(struct hk_descriptor_set_layout *layout)
             const bool has_sampler = sampler != NULL;
             BLAKE3_UPDATE_VALUE(has_sampler);
             /* These shader-visible values were initialized with the sampler.
-             * Explicit and biased samples add an immutable sampler's LOD bias
-             * as a shader constant, or drop hk_d3d_nearest_mip's no-op
-             * adjustment at explicit level 0 (hk_lower_g17p_sampler_bias()). */
+             * Samples add an immutable sampler's LOD bias as a shader
+             * constant, or drop hk_d3d_nearest_mip's no-op adjustment at
+             * explicit level 0 (hk_lower_g17p_sampler_bias(),
+             * hk_nir_fold_known_lod_bias()). */
             if (sampler != NULL) {
                BLAKE3_UPDATE_VALUE(sampler->has_border);
                BLAKE3_UPDATE_VALUE(sampler->minmax_flags);

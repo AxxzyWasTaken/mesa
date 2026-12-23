@@ -6766,6 +6766,13 @@ typedef struct nir_lower_tex_options {
     */
    bool keep_sampler_lod_bias_for_shadow;
 
+   /**
+    * nir_tex_instr::backend_flags of samples whose operands already hold their
+    * sampler's bias. lower_sampler_lod_bias leaves samples with any of them
+    * alone.
+    */
+   uint32_t sampler_lod_bias_applied_flags;
+
    /* Turns nir_op_tex and other ops with an implicit derivative, in stages
     * without implicit derivatives (like the vertex shader) to have an explicit
     * LOD with a value of 0.
