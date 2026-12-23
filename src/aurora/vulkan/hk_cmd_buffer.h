@@ -49,6 +49,7 @@
 #include "hk_sync.h"
 #include "hk_render_pack.h"
 #include "hk_tess_batch.h"
+#include "hk_undef_contents.h"
 
 #include "hk_cmd_pool.h"
 #include "hk_cs_root_size.h"
@@ -1280,6 +1281,10 @@ struct hk_attachment {
 
    bool clear;
    bool feedback_loop;
+   /* The application loads this attachment, but a layout transition discarded
+    * its contents: load_op is VK_ATTACHMENT_LOAD_OP_DONT_CARE instead
+    * (hk_undef_contents.h). */
+   bool undef_load;
    bool g17p_uncompressed_eot;
    bool g17p_uncompressed_resolve_eot;
    uint32_t clear_colour[4];
@@ -1521,6 +1526,15 @@ struct hk_rendering_state {
    struct hk_attachment color_att[HK_MAX_RTS];
 };
 
+/* Depth/stencil aspects the application loads and this pass does not
+ * (hk_attachment::undef_load). */
+static inline VkImageAspectFlags
+hk_render_undef_zs_loads(const struct hk_rendering_state *render)
+{
+   return (render->depth_att.undef_load ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+          (render->stencil_att.undef_load ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+}
+
 static inline bool
 hk_render_has_active_depth(const struct hk_rendering_state *render)
 {
@@ -1682,6 +1696,10 @@ hk_g17p_launch_slot_index(const struct hk_linked_shader *linked,
    return (unsigned)(h >> 58) & (HK_G17P_LAUNCH_SLOTS - 1);
 }
 
+/* The most root bytes worth copying for a fragment shader; with more, a draw
+ * uploads the root. */
+#define HK_FS_ROOT_COPY_MAX_B 512
+
 struct hk_g17p_launch {
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
@@ -1701,7 +1719,8 @@ struct hk_g17p_launch {
    uint8_t flags;
    uint8_t count;
    /* Vertex launch eligible for root-upload bypass (push constants, dynamic
-    * buffer offsets, and/or VB attrib bases/clamps). */
+    * buffer offsets, and/or VB attrib bases/clamps), or fragment launch that
+    * can read those bytes of the root from a copy (fs_root_copy). */
    bool root_bypass_ok;
    /* True when the launch carries an opaque HK_G17P_RANGE_SOURCE_ROOT range
     * (gated by s->info.agx3_root_reads / agx3_dynbuf_reads on bypass). */
@@ -1727,6 +1746,12 @@ struct hk_g17p_launch {
    uint32_t root_src_mask;
    uint16_t push_min_B;
    uint16_t push_size_B;
+   /* What a bypassing fragment launch copies of the root: the bytes its shader
+    * reads through uniform ranges and through root_desc_addr. If it reads any
+    * through the latter, the range that loads the [root_desc_addr, sets[]]
+    * header, fs_root_header_B of it, loads one naming the copy. */
+   struct hk_root_spans fs_root_copy;
+   uint8_t fs_root_header_B;
    /* Immutable combined-sampler upload in offset[], keyed by set 0 and
     * the device sampler heap used to construct the pointer pair. */
    const struct hk_descriptor_set *sampler_set;
@@ -2216,7 +2241,8 @@ struct hk_graphics_state {
    /* Keep these guarded graphics caches contiguous (g17p_ioto through
     * g17p_spilled_rt_descs): hk_reset_cmd_buffer_quiesced() skips zeroing the
     * entire block and clears only the validity/identity tags of populated
-    * entries (vb_format_memo is a pure function of VkFormat and stays warm).
+    * entries (vb_format_memo and uvs_masks_memo depend only on what they are
+    * compared by and stay warm).
     *
     * Exact last VS/mesh, FS, and native mesh object loader identities. These
     * are recording-only selectors; the published programs and every referenced
@@ -2326,6 +2352,16 @@ struct hk_graphics_state {
       bool valid;
    } g17p_vdm_update_memo;
 
+   /* The last masks of agx_uvs_placement_masks() in
+    * hk_fast_link_vs_uvs_stale(), after everything they depend on. The check
+    * compares all of that and all zero is a right entry too, so no bind, meta
+    * operation or command buffer reset has to clear this. */
+   struct {
+      uint64_t written, fs_flat, fs_linear;
+      bool mesh_primitive_page;
+      uint64_t flat, linear;
+   } uvs_masks_memo;
+
    /* Last complete fast-link selection and 4-entry MRU for this command
     * buffer. The shader identity is part of the cache key: identical bytes
     * owned by a different shader may have a different lifetime. Guarded by
@@ -2368,7 +2404,8 @@ struct hk_graphics_state {
 
    /* Narrow root-bypass slices from the last hk_agx3_try_push_only_vs_program()
     * or hk_agx3_try_blend_const_only_fs_program() call, captured by late-desc
-    * lazy-twin patch sites so root bypass stays active on the fast path. */
+    * lazy-twin patch sites so root bypass stays active on the fast path (and
+    * fs_root_slice below). */
    struct {
       const void *vb_base_cpu;
       const void *vb_clamp_cpu;
@@ -2380,6 +2417,22 @@ struct hk_graphics_state {
       bool active;
    } lazy_vs_bypass;
    const void *lazy_fs_blend_cpu;
+
+   /* The last hk_agx3_try_root_bypass_fs_program() upload: spans of the root
+    * laid out as in a root at address root, whose first byte copied is at cpu,
+    * and the header at address header, if the launch has one. bytes is a host
+    * copy to compare with: root.sets[] of the header, then the spans.
+    * launched says the published fragment program reads them, not the ones in
+    * the uploaded root. */
+   struct {
+      const uint8_t *cpu;
+      uint64_t root;
+      uint64_t header;
+      struct hk_root_spans spans;
+      uint8_t header_B;
+      bool launched;
+      uint8_t bytes[HK_MAX_SETS * sizeof(uint64_t) + HK_FS_ROOT_COPY_MAX_B];
+   } fs_root_slice;
    uint64_t lazy_fs_root_gpu;
    const struct hk_root_descriptor_table *lazy_fs_root_cpu;
    uint32_t lazy_fs_root_size;
@@ -2444,6 +2497,20 @@ hk_g17p_launch_slot_valid(const struct hk_graphics_state *gfx, unsigned stage,
    static_assert(HK_G17P_LAUNCH_SLOTS <= 64,
                  "g17p_launch_valid_mask requires <= 64 slots");
    return (gfx->g17p_launch_valid_mask[stage] & BITFIELD64_BIT(slot)) != 0;
+}
+
+/* Whether the recorded launch of the linked fragment program can take a draw
+ * with bypassable root bytes dirty, if it still matches the draw
+ * (hk_agx3_try_root_bypass_fs_program()). */
+static inline bool
+hk_agx3_fs_root_bypass_ok(const struct hk_graphics_state *gfx,
+                          const struct hk_linked_shader *linked,
+                          const struct hk_shader *hw_vs)
+{
+   const unsigned slot = hk_g17p_launch_slot_index(linked, hw_vs);
+   return hk_g17p_launch_slot_valid(gfx, 1, slot) &&
+          gfx->g17p_launch[1][slot].linked == linked &&
+          gfx->g17p_launch[1][slot].root_bypass_ok;
 }
 
 static inline void
@@ -2586,6 +2653,14 @@ hk_gfx_note_lazy_fs_root(struct hk_graphics_state *gfx, bool used_fs_root)
       gfx->lazy_fs_root_cpu = gfx->root_cpu;
       gfx->lazy_fs_root_size = gfx->root_size;
    }
+}
+
+/* The fragment program about to be published reads the root as uploaded. */
+static inline void
+hk_gfx_reset_fs_slices(struct hk_graphics_state *gfx)
+{
+   gfx->lazy_fs_blend_cpu = NULL;
+   gfx->fs_root_slice.launched = false;
 }
 
 static inline void
@@ -3301,8 +3376,10 @@ struct hk_cs {
     * cr.zls_control, so render packing can union z_store/s_store across members. */
    uint8_t render_pack_zls_elided_store;
    /* Depth/stencil aspects whose initial DRAM load was dropped by a proven
-    * fullscreen first-draw overwrite (depth_covered), so render packing can
-    * keep an earlier member's load when packing a later covered member. */
+    * fullscreen first-draw overwrite (depth_covered), or because a layout
+    * transition discarded what it reads (hk_undef_contents.h), so render
+    * packing can keep an earlier member's load when packing a later such
+    * member. */
    uint8_t render_pack_zls_elided_load;
 
    /* Depth/stencil aspects whose plane hk_g17p_zls_elide() dropped from
@@ -5785,6 +5862,9 @@ struct hk_cmd_buffer {
    /* Depth layers that hold one value (struct hk_zclear_state). */
    struct hk_zclear_state zclear;
 
+   /* What layout transitions discarded since the last recorded work. */
+   struct hk_undef_contents undef_contents;
+
    /* Single-kick vkCmdTraceRays* on M5: while set, hk_dispatch_m5_native
     * writes the kernel's launch record (40-byte direct launch + barrier) here
     * instead of into the control stream. */
@@ -6253,6 +6333,9 @@ struct hk_lazy_twin_site {
          struct agx_tilebuffer_layout tilebuffer;
          uint64_t spilled_rt_descs_gpu;
          const void *blend_cpu;
+         const void *push_cpu;
+         uint16_t push_min_B;
+         uint16_t push_size_B;
          struct agx_ppp_hal200_fragment_fields hal200_fields;
          /* The site drew the first-provoking-fan form (gfx->first_fan). */
          bool first_fan;
@@ -7442,6 +7525,10 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                                      : HK_ZCLEAR_STAT_ALL_COMPUTE);
       }
    }
+
+   /* Any recorded work may write an image whose contents were discarded. */
+   if (unlikely(cmd->undef_contents.count))
+      cmd->undef_contents.count = 0;
 
    /* Any recorded work may read an image with a deferred clear, or the
     * depth image of a pending store. */
@@ -9489,6 +9576,10 @@ bool hk_agx2_build_vs_usc_template(struct hk_cmd_buffer *cmd,
 uint64_t hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd,
                                           struct hk_shader *s,
                                           struct hk_linked_shader *linked);
+uint64_t hk_agx3_try_root_bypass_fs_program(struct hk_cmd_buffer *cmd,
+                                            struct hk_shader *s,
+                                            struct hk_linked_shader *linked,
+                                            const struct hk_shader *hw_vs);
 uint64_t hk_agx3_try_blend_const_only_fs_program(
    struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_linked_shader *linked, const struct hk_shader *hw_vs);

@@ -711,6 +711,9 @@ struct test {
    const bool *needs;
    /* The driver adds draws of its own. */
    bool more_draws;
+   /* The images have contents. The driver does not load what a transition from
+    * VK_IMAGE_LAYOUT_UNDEFINED discarded (hk_undef_contents.h). */
+   bool loads;
 };
 
 static const struct test tests[] = {
@@ -748,7 +751,7 @@ static const struct test tests[] = {
    {"occlusion query", occlusion_query, 0, 1},
    {"conditional rendering", predicate, 0, 1, .needs = &conditional_rendering},
    {"load of a compressed target", load_compressed, ANY, 1,
-    .agx2_differs = true, .agx2_dispatches = 0},
+    .agx2_differs = true, .agx2_dispatches = 0, .loads = true},
 };
 
 /* With the nestedCommandBuffer feature. */
@@ -773,6 +776,8 @@ check(const struct test *t)
          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
          .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
          .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .oldLayout =
+            t->loads ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
          .newLayout = VK_IMAGE_LAYOUT_GENERAL,
          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,

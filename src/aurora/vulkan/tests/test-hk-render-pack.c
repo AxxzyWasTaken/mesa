@@ -1545,6 +1545,39 @@ test_pregfx_and_union_elision(void)
    T("later member with depth_covered-elided z_load packs after z_load head",
      hk_render_pack_streams_match(&z_head, &z_tail) == NULL);
 
+   /* A later member that does not load a stencil plane that a layout transition
+    * discarded packs after a head that loads one, and its clear values do not
+    * reach the tiles. */
+   agx_pack(&z_head.cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.s_load = true;
+      cfg.s_store = true;
+      cfg.s_load_tiling = AGX_ZLS_TILING_TWIDDLED;
+      cfg.s_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+   }
+   agx_pack(&z_tail.cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.s_load = false;
+      cfg.s_store = true;
+      cfg.s_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+   }
+   z_head.cr.depth.buffer = z_tail.cr.depth.buffer = 0;
+   z_head.cr.stencil.buffer = z_tail.cr.stencil.buffer = 0x10000;
+   z_tail.render_pack_zls_elided_load = 0;
+   T("later member that clears stencil after s_load head is refused",
+     hk_render_pack_streams_match(&z_head, &z_tail) != NULL);
+   z_tail.render_pack_zls_elided_load = VK_IMAGE_ASPECT_DEPTH_BIT;
+   T("later member with only z_load elided after s_load head is refused",
+     hk_render_pack_streams_match(&z_head, &z_tail) != NULL);
+   z_tail.render_pack_zls_elided_load = VK_IMAGE_ASPECT_STENCIL_BIT;
+   T("later member with elided s_load packs after s_load head",
+     hk_render_pack_streams_match(&z_head, &z_tail) == NULL);
+   z_tail.cr.isp_bgobjvals = z_head.cr.isp_bgobjvals ^ 1;
+   T("clear values of a member with elided s_load do not matter",
+     hk_render_pack_streams_match(&z_head, &z_tail) == NULL);
+   z_head.cr.zls_control = z_tail.cr.zls_control;
+   z_tail.render_pack_zls_elided_load = 0;
+   T("clear values of a member that clears stencil do",
+     hk_render_pack_streams_match(&z_head, &z_tail) != NULL);
+
    pre->stats.calls = 1;
    pre->sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX | HK_SYNC_GFX_MEM;
    T("API compute dispatch before VDM is admitted",

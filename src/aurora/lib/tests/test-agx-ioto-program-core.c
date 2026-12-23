@@ -288,37 +288,9 @@ test_g17p_resource_program(void)
                 sizeof(terminate)) == 0);
    CHECK(output[written] == 0xa5);
 
-   /* Native coverage/resource loaders can copy a completed load before the
-    * final copy suffix. This has been accepted since the coverage loader
-    * integration; only non-straight-line records are invalid here. */
-   CHECK(agx_ioto_g17p_program_compose_with_preshader(
-      UINT64_C(0x10001990240), copies, sizeof(copies), copies, sizeof(copies),
-      &tail, AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE, 0, NULL, output,
-      sizeof(output), &written));
-
    uint8_t before[sizeof(output)];
    memcpy(before, output, sizeof(output));
    written = 41;
-   /* Copy instructions are now valid before the state tail as well as after
-    * the profile prefix: preamble uniform stores use exactly that shape.
-    * Truncate the final instruction instead so this remains a malformed-body
-    * control and continues to verify transactional failure. */
-   CHECK(!agx_ioto_g17p_program_compose_with_preshader(
-      UINT64_C(0x10001990240), copies, sizeof(copies) - 1, copies,
-      sizeof(copies), &tail, AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE, 0, NULL,
-      output, sizeof(output), &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 41);
-   CHECK(!agx_ioto_g17p_program_compose_with_preshader(
-      UINT64_C(0x10001990240), terminate, sizeof(terminate), copies, sizeof(copies),
-      &tail, AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE, 0, NULL, output,
-      sizeof(output), &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 41);
-   static const uint8_t nop[] = {0x06, 0x00};
-   CHECK(!agx_ioto_g17p_program_compose_with_preshader(
-      UINT64_C(0x10001990240), pre_copy, sizeof(pre_copy), nop, sizeof(nop),
-      &tail, AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE, 0, NULL, output,
-      sizeof(output), &written));
-   CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 41);
    CHECK(!agx_ioto_g17p_resource_program_compose_trusted(
       UINT64_C(0x10001990240), pre_copy, sizeof(pre_copy), copies,
       sizeof(copies), &tail, output, GENERIC_RESOURCE_PROGRAM_SIZE - 1,
@@ -416,16 +388,6 @@ test_g17p_fragment_resource_program(void)
          va, pre, pre_size, cp, cp_size, state, output, cap, &written));        \
       CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 41);     \
    } while (0)
-   /* The trusted form skips record validation; malformed bodies are rejected
-    * by the validating composer, which shares the same span checks. */
-#define BODY_REJECT(pre, pre_size, cp, cp_size)                                \
-   do {                                                                       \
-      CHECK(!agx_ioto_g17p_program_compose_with_preshader(                     \
-         UINT64_C(0x10000130640), pre, pre_size, cp, cp_size, &tail,           \
-         AGX_IOTO_G17P_PROGRAM_FRAGMENT, 1, NULL, output, sizeof(expected),    \
-         &written));                                                          \
-      CHECK(memcmp(output, before, sizeof(output)) == 0 && written == 41);     \
-   } while (0)
    BG_REJECT(0, pre_copy, sizeof(pre_copy), copies, sizeof(copies), &tail,
              sizeof(expected));
    BG_REJECT(UINT64_C(0x10000130641), pre_copy, sizeof(pre_copy), copies,
@@ -434,15 +396,8 @@ test_g17p_fragment_resource_program(void)
              sizeof(copies), &tail, sizeof(expected) - 1);
    BG_REJECT(UINT64_C(0x10000130640), pre_copy, sizeof(pre_copy), copies,
              sizeof(copies), NULL, sizeof(expected));
-   BODY_REJECT(copies, sizeof(copies) - 1, copies, sizeof(copies));
-   static const uint8_t bad_pre[] = {0x0e, 0x00, 0x00, 0x00};
-   BODY_REJECT(bad_pre, sizeof(bad_pre), copies, sizeof(copies));
-   static const uint8_t bad_copy[] = {0x06, 0x00};
-   BODY_REJECT(pre_copy, sizeof(pre_copy), bad_copy, sizeof(bad_copy));
    BG_REJECT(UINT64_C(0x10000130640), NULL, sizeof(pre_copy), copies,
              sizeof(copies), &tail, sizeof(expected));
-   BODY_REJECT(pre_copy, sizeof(pre_copy), copies, sizeof(copies) - 1);
-#undef BODY_REJECT
 #undef BG_REJECT
    return 0;
 }
@@ -715,17 +670,15 @@ test_g17p_aliasing_va_bounds_and_copy_offsets(void)
    /* Also verify copies-at-output-start aliasing with empty pre_copy_body. */
    uint8_t expected_no_pre[160];
    size_t expected_no_pre_written = 0;
-   CHECK(agx_ioto_g17p_program_compose_with_preshader(
-      UINT64_C(0x10001990240), NULL, 0, copies, sizeof(copies), &tail,
-      AGX_IOTO_G17P_PROGRAM_FRAGMENT, 1, NULL, expected_no_pre,
-      sizeof(expected_no_pre), &expected_no_pre_written));
+   CHECK(agx_ioto_g17p_fragment_resource_program_compose_trusted(
+      UINT64_C(0x10001990240), NULL, 0, copies, sizeof(copies), &tail, 1,
+      expected_no_pre, sizeof(expected_no_pre), &expected_no_pre_written));
    memset(aliased, 0xcc, sizeof(aliased));
    memcpy(aliased, copies, sizeof(copies));
    aliased_written = 0;
-   CHECK(agx_ioto_g17p_program_compose_with_preshader(
-      UINT64_C(0x10001990240), NULL, 0, aliased, sizeof(copies), &tail,
-      AGX_IOTO_G17P_PROGRAM_FRAGMENT, 1, NULL, aliased, sizeof(aliased),
-      &aliased_written));
+   CHECK(agx_ioto_g17p_fragment_resource_program_compose_trusted(
+      UINT64_C(0x10001990240), NULL, 0, aliased, sizeof(copies), &tail, 1,
+      aliased, sizeof(aliased), &aliased_written));
    CHECK(aliased_written == expected_no_pre_written);
    CHECK(memcmp(aliased, expected_no_pre, expected_no_pre_written) == 0);
 

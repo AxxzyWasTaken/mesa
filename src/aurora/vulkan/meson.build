@@ -18,6 +18,8 @@ hk_files = files(
   'hk_buffer_view.h',
   'hk_bvh.h',
   'hk_cmd_buffer.c',
+  'hk_undef_contents.c',
+  'hk_undef_contents.h',
   'hk_zclear.c',
   'hk_cmd_upload.c',
   'hk_cmd_buffer.h',
@@ -1379,6 +1381,17 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
+  hk_undef_load_device_test = executable('hk_undef_load_device_test',
+    [files('tests/test-hk-undef-load-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
   hk_as_batch_memory_test = executable('hk_as_batch_memory_test',
     files('tests/test-hk-as-batch-memory.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2381,6 +2394,21 @@ if with_tests
   hk_vulkan_per_vertex_twins = executable(
     'hk-vulkan-per-vertex-twins',
     files('tests/hk_vulkan_per_vertex_twins.c'), hk_entrypoints[0],
+    include_directories : [
+      inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm, include_directories('.'),
+    ],
+    dependencies : [hk_deps, cc.find_library('vulkan')],
+    # hk_cmd_buffer.h uses GNU void-pointer arithmetic in inline helpers.
+    c_args : [c_msvc_compat_args, '-Wno-pointer-arith'],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  # What the programs of consecutive draws load from the root, on the cached
+  # draw path and off it. Reads the driver's command buffer state.
+  hk_vulkan_fast_draw_root = executable(
+    'hk-vulkan-fast-draw-root',
+    files('tests/hk_vulkan_fast_draw_root.c'), hk_entrypoints[0],
     include_directories : [
       inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
       inc_virtio_gpu, inc_virtio_vdrm, include_directories('.'),

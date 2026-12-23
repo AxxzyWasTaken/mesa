@@ -11720,6 +11720,7 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
       hk_cmd_note_alias_fd_image(cmd, src);
       hk_cmd_note_alias_fd_image(cmd, dst);
       hk_zclear_write_image(cmd, dst);
+      hk_undef_contents_note_write(cmd, dst);
    }
 
    if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo))

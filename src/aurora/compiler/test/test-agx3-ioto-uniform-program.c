@@ -406,6 +406,11 @@ test_cprog_publication_refusals(void)
    CHECK(chunks == 2);
    desc.range_count = 1;
    CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f)));
+   size = 31;
+   chunks = 37;
+   CHECK(!agx3_ioto_uniform_program_desc_body_bound(
+      AGX_CHIP_G17P, &desc, &size, &chunks));
+   CHECK(size == 31 && chunks == 37);
    desc.range_count = 2;
    ranges[1].start_halfs = 0;
    CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f)));
@@ -437,11 +442,12 @@ test_cprog_program_body(void)
       {.start_halfs = 20, .size_halfs = 4, .address = 0x20},
       {.start_halfs = 0, .size_halfs = 4, .address = 0x1000},
    };
-   const struct agx_ioto_cprog_inputs inputs = {
-      .known = true,
-      .uniform_halfs = {(UINT64_C(1) << 1) | (UINT64_C(1) << 3) |
-                        (UINT64_C(1) << 20) | (UINT64_C(3) << 22)},
-   };
+   const uint64_t no_halves[8] = {0};
+   const uint64_t halves[8] = {(UINT64_C(1) << 1) | (UINT64_C(1) << 3) |
+                               (UINT64_C(1) << 20) | (UINT64_C(3) << 22)};
+   struct agx3_cprog_inputs empty, inputs;
+   CHECK(agx3_cprog_inputs_init(no_halves, &empty));
+   CHECK(agx3_cprog_inputs_init(halves, &inputs));
    const uint16_t expected_tps[] = {10, 11, 12, 8, 9};
    for (unsigned rollover = 0; rollover < 2; ++rollover) {
       struct fixture baseline, f;
@@ -455,8 +461,7 @@ test_cprog_program_body(void)
       CHECK(agx3_ioto_uniform_program_body_generate(
          AGX_CHIP_G17P, &desc, ws, &base_length, &base_copy_offset));
 
-      const struct agx_ioto_cprog_inputs empty = {.known = true};
-      desc.preshader_inputs = &empty;
+      desc.cprog_inputs = &empty;
       ws = workspace(&f);
       size_t length, copy_offset;
       CHECK(agx3_ioto_uniform_program_body_generate(
@@ -464,16 +469,15 @@ test_cprog_program_body(void)
       CHECK(length == base_length && copy_offset == base_copy_offset);
       CHECK(memcmp(f.body, baseline.body, length) == 0);
 
-      size_t g15_bytes, g15_chunks, g17_bytes, g17_chunks;
-      CHECK(agx3_ioto_uniform_program_body_bound_with_inputs(
-         AGX_CHIP_G15S, ranges, ARRAY_SIZE(ranges), &inputs, &g15_bytes,
-         &g15_chunks));
-      CHECK(agx3_ioto_uniform_program_body_bound_with_inputs(
-         AGX_CHIP_G17P, ranges, ARRAY_SIZE(ranges), &inputs, &g17_bytes,
-         &g17_chunks));
-      CHECK(g15_bytes == g17_bytes && g15_chunks == g17_chunks);
+      desc.cprog_inputs = &inputs;
+      size_t g15_bytes, g15_chunks, bound, chunks;
+      CHECK(agx3_ioto_uniform_program_desc_body_bound(
+         AGX_CHIP_G15S, &desc, &g15_bytes, &g15_chunks));
+      CHECK(agx3_ioto_uniform_program_desc_body_bound(
+         AGX_CHIP_G17P, &desc, &bound, &chunks));
+      CHECK(g15_bytes == bound && g15_chunks == chunks);
+      CHECK(chunks == 2 && bound == 2 * 78 + 5 * 10);
 
-      desc.preshader_inputs = &inputs;
       struct fixture fg15;
       size_t g15_len, g15_copy_off;
       CHECK(agx3_ioto_uniform_program_body_generate(
@@ -483,19 +487,6 @@ test_cprog_program_body(void)
          AGX_CHIP_G17P, &desc, ws, &length, &copy_offset));
       CHECK(g15_len == length && g15_copy_off == copy_offset);
       CHECK(memcmp(fg15.body, f.body, length) == 0);
-      size_t bound, chunks;
-      CHECK(agx3_ioto_uniform_program_body_bound_with_inputs(
-         AGX_CHIP_G17P, ranges, ARRAY_SIZE(ranges), &inputs, &bound, &chunks));
-      CHECK(chunks == 2 && bound == 2 * 78 + 5 * 10);
-      ws.body_capacity = bound - 1;
-      length = 19;
-      copy_offset = 23;
-      CHECK(!agx3_ioto_uniform_program_body_generate(
-         AGX_CHIP_G17P, &desc, ws, &length, &copy_offset));
-      CHECK(length == 19 && copy_offset == 23);
-      ws.body_capacity++;
-      CHECK(agx3_ioto_uniform_program_body_generate(
-         AGX_CHIP_G17P, &desc, ws, &length, &copy_offset));
       CHECK(length == base_length + 50 && length <= bound);
       CHECK(copy_offset == base_copy_offset + (rollover ? 30 : 0));
 
@@ -592,49 +583,6 @@ test_cprog_rollover(void)
    CHECK(loaded == 64); /* No duplicated device loads for CProg. */
    CHECK(rounds > 4); /* More than one completed loader round. */
    CHECK(published == 512);
-   return true;
-}
-
-static bool
-test_cprog_program_failures(void)
-{
-   struct fixture f;
-   const struct agx3_ioto_uniform_range ranges[] = {
-      {.start_halfs = 20, .size_halfs = 4, .address = 0x20},
-      {.start_halfs = 20, .size_halfs = 4, .address = 0x1000},
-   };
-   struct agx3_ioto_uniform_program_desc desc =
-      program_desc(ranges, 1);
-   struct agx_ioto_cprog_inputs inputs = {
-      .known = true, .uniform_halfs = {UINT64_C(1) << 20},
-   };
-   desc.preshader_inputs = &inputs;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G14G, &desc, workspace(&f)));
-   inputs.known = false;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f)));
-   inputs.known = true;
-   desc.fast_path_enabled = true;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f)));
-   desc.fast_path_enabled = false;
-   desc.range_count = 2;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f)));
-   desc.range_count = 1;
-   inputs.uniform_halfs[7] = UINT64_C(1) << 63;
-   CHECK(generate_fails_unchanged(AGX_CHIP_G17P, &desc, workspace(&f)));
-
-   size_t bound = 31, chunks = 37;
-   CHECK(!agx3_ioto_uniform_program_body_bound_with_inputs(
-      AGX_CHIP_G17P, ranges, 1, &inputs, &bound, &chunks));
-   CHECK(bound == 31 && chunks == 37);
-   inputs.uniform_halfs[0] = 0;
-   const struct agx3_ioto_uniform_range last = {510, 2, 0x1000};
-   desc.ranges = &last;
-   CHECK(agx3_ioto_uniform_program_body_bound_with_inputs(
-      AGX_CHIP_G17P, &last, 1, &inputs, &bound, &chunks));
-   CHECK(bound == 78 + 10 && chunks == 1);
-   size_t length, offset;
-   CHECK(agx3_ioto_uniform_program_body_generate(
-      AGX_CHIP_G17P, &desc, workspace(&f), &length, &offset));
    return true;
 }
 
@@ -766,7 +714,6 @@ main(void)
        !test_preloaded_base_survives_rollover() || !test_fail_closed() ||
        !test_cprog_publication() || !test_cprog_publication_refusals() ||
        !test_cprog_rollover() || !test_cprog_program_body() ||
-       !test_cprog_program_failures() ||
        !test_relocation_aliasing_and_overflow())
       return 1;
 

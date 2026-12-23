@@ -86,8 +86,6 @@ struct agx3_g17p_graphics_program_desc {
    struct agx_ioto_constant_program constant_program;
    const struct agx3_cprog_inputs *cprog_inputs;
 
-   const struct agx_ioto_preshader_desc *preshader;
-
    /* M5: the cluster count the USC window's code-container lead was built
     * for, the kernel's num_clusters_total (agx3_build_m5_container_lead()).
     * The program's profile loader points at that lead's helper-table group
@@ -309,11 +307,6 @@ bool agx3_g17p_rt0_eot_program_generate(
 bool agx3_g17p_graphics_program_bound(
    enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
    size_t range_count, size_t *size);
-
-bool agx3_g17p_graphics_program_bound_with_preshader(
-   enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
-   size_t range_count, const struct agx_ioto_preshader_desc *preshader,
-   size_t *size);
 
 bool agx3_g17p_graphics_program_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
