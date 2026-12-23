@@ -17089,6 +17089,21 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                   (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
 
+   /* Reassociation has shared the products that several sums use. Not for
+    * positions, which must not differ between the shaders that compute them. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE && !graphics_kernel) {
+      bool factored_sums = false;
+      NIR_PASS(factored_sums, nir, agx_nir_opt_factor_sums);
+      if (factored_sums) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    /* The scale has collected its constant factors now. */
    if (agx3_compute_math) {
       bool centers = false;
