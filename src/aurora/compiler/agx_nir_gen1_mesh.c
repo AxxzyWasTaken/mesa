@@ -641,6 +641,10 @@ agx_nir_mesh_line_stipple_record(nir_builder *b, nir_def *p0, nir_def *p1,
    nir_def *y0 = nir_ffma(b, nir_fmul(b, nir_channel(b, c0, 1), rcp_w0), sy, ty);
    nir_def *x1 = nir_ffma(b, nir_fmul(b, nir_channel(b, c1, 0), rcp_w1), sx, tx);
    nir_def *y1 = nir_ffma(b, nir_fmul(b, nir_channel(b, c1, 1), rcp_w1), sy, ty);
+   x0 = libagx_line_stipple_snap(b, x0);
+   y0 = libagx_line_stipple_snap(b, y0);
+   x1 = libagx_line_stipple_snap(b, x1);
+   y1 = libagx_line_stipple_snap(b, y1);
 
    nir_def *wdx = nir_fsub(b, x1, x0);
    nir_def *wdy = nir_fsub(b, y1, y0);
@@ -654,10 +658,13 @@ agx_nir_mesh_line_stipple_record(nir_builder *b, nir_def *p0, nir_def *p1,
    nir_def *wide = nir_ine_imm(b, nir_iand_imm(b, flags, 4), 0);
    nir_def *dir = nir_bcsel(b, nir_flt(b, u0, u1), nir_imm_int(b, 1),
                             nir_imm_int(b, -1));
-   nir_def *i0 = nir_f2i32(b, nir_ffloor(b, u0));
-   nir_def *exits = libagx_line_stipple_col_exits(b, u0, v0, u1, v1, i0, wide);
+   nir_def *i0 = libagx_line_stipple_col(b, u0, is_y_major);
+   nir_def *exits =
+      libagx_line_stipple_col_exits(b, u0, v0, u1, v1, i0, wide, is_y_major);
 
    nir_def *start_coord = nir_bcsel(b, exits, i0, nir_iadd(b, i0, dir));
+   start_coord = libagx_line_stipple_visible_col(b, start_coord, u0, u1,
+                                                 is_y_major, sy, ty);
    return nir_vec2(b, start_coord, nir_b2i32(b, is_y_major));
 }
 

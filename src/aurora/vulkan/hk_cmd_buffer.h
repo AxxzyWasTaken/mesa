@@ -67,6 +67,7 @@
 
 #include "vk_command_buffer.h"
 
+#include <math.h>
 #include <stdio.h>
 
 /* Largest per-thread scratch frame of a kernel that may overlap the
@@ -9702,4 +9703,26 @@ static inline bool
 hk_line_is_wide(float width)
 {
    return agx_pack_line_width(width) > 15;
+}
+
+/* The rows or columns of a framebuffer that a viewport covers, from *min to
+ * *max - 1. A flipped viewport has a negative @size.
+ *
+ * The hardware rounds window coordinates to 1/256 pixel, and halves up. Do the
+ * same with the edges: a flipped viewport can start at 99.99994 instead of 100,
+ * and the row above must stay hidden, as stippled lines do not count it
+ * (libagx_line_stipple_visible_col()).
+ */
+static inline void
+hk_viewport_pixel_range(float start, float size, uint32_t limit, unsigned *min,
+                        unsigned *max)
+{
+   const float a = floorf(start * 256.0f + 0.5f) / 256.0f;
+   const float b = floorf((start + size) * 256.0f + 0.5f) / 256.0f;
+
+   /* Clamp before the conversion to unsigned, so that negative edges become
+    * zero instead of wrapping to huge coordinates.
+    */
+   *min = CLAMP(MIN2(a, b), 0.0f, (float)limit);
+   *max = CLAMP(MAX2(a, b), 0.0f, (float)limit);
 }

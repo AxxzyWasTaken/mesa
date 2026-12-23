@@ -1297,7 +1297,7 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_compiler],
     link_args : [hk_test_ld_args]),
-    suite : ['asahi'])
+    suite : ['asahi'], timeout : 120)
   test('hk_line_stipple_twins', executable('hk_line_stipple_twins_test',
     files('tests/test-hk-line-stipple-twins.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

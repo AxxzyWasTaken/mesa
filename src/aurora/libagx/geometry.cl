@@ -360,16 +360,44 @@ line_stipple_clip_plane(float a, float b, float *t0, float *t1)
    return *t0 <= *t1;
 }
 
-/* Whether a point is in a diamond of the column with center cu. */
-static inline bool
-line_stipple_in_diamond(float u, float v, float cu)
+/* The hardware rounds window coordinates to 1/256 pixel, and halves up, before
+ * it picks pixels. Do the same, or a point that this moves to a pixel center or
+ * the outline of a diamond seems to be next to it. Also used by
+ * agx_nir_mesh_line_stipple_record().
+ */
+float
+libagx_line_stipple_snap(float x)
 {
-   return fabs(u - cu) + fabs(v - floor(v) - 0.5f) < 0.5f;
+   return floor(x * 256.0f + 0.5f) / 256.0f;
+}
+
+/* The column a point is in. On the edge between two rows it is in the row
+ * above, whose diamonds have their bottom tips there
+ * (line_stipple_in_diamond()). Also used by agx_nir_mesh_line_stipple_record().
+ */
+int
+libagx_line_stipple_col(float u, bool y_major)
+{
+   return (int)(y_major ? ceil(u) - 1.0f : floor(u));
+}
+
+/* Whether the hardware takes a point to be in a diamond of the column with
+ * center cu. The lower half of the outline (larger y) and the bottom tip belong
+ * to the diamond, the upper half and the top tip do not. The side tips do not
+ * matter: a line that starts or ends on one draws the same columns either way.
+ */
+static inline bool
+line_stipple_in_diamond(float u, float v, float cu, bool y_major)
+{
+   float du = u - cu;
+   float dv = y_major ? v - floor(v) - 0.5f : v - ceil(v) + 0.5f;
+   float dist = fabs(du) + fabs(dv);
+   return dist < 0.5f || (dist == 0.5f && (y_major ? du : dv) > 0.0f);
 }
 
 /* Whether a line draws fragments in a column. u is the major coordinate and v
- * the minor one. Also used by the native mesh shader lowering
- * (agx_nir_mesh_line_stipple_record()).
+ * the minor one, in window space: y_major lines have rows as their columns. Also
+ * used by the native mesh shader lowering (agx_nir_mesh_line_stipple_record()).
  *
  * The hardware draws a line wider than 1 pixel in the columns with their center
  * between the ends of the line, including a center at the lower end but not at
@@ -382,21 +410,37 @@ line_stipple_in_diamond(float u, float v, float cu)
  * column if it starts in one or passes the center, and exits it unless it ends
  * in one.
  *
- * Exactly on a pixel edge, a line passes the center where two diamonds touch
- * and is in neither. Vulkan moves such a line by a tiny amount, which puts it
- * in one of them, and the hardware draws the fragment too.
+ * Exactly on a pixel edge, a line passes the center where the tips of two
+ * diamonds touch. The hardware draws the fragment there too.
  */
 bool
 libagx_line_stipple_col_exits(float u0, float v0, float u1, float v1, int col,
-                              bool wide)
+                              bool wide, bool y_major)
 {
    float cu = (float)col + 0.5f;
    if (wide)
       return (u0 <= cu) != (u1 <= cu);
 
    bool passes = u0 < u1 ? (u0 <= cu && cu < u1) : (u0 >= cu && cu > u1);
-   return (passes || line_stipple_in_diamond(u0, v0, cu)) &&
-          !line_stipple_in_diamond(u1, v1, cu);
+   return (passes || line_stipple_in_diamond(u0, v0, cu, y_major)) &&
+          !line_stipple_in_diamond(u1, v1, cu, y_major);
+}
+
+/* The first column of a line that is not above the viewport, where col is the
+ * first one it draws. u0 and u1 are the major coordinates of its ends.
+ *
+ * A line of width 1 that goes down from a bottom tip draws the pixel above it
+ * too. On the top edge of the viewport nobody sees that pixel, so the pattern
+ * must not count it. Lines that cross the edge start there after clipping. The
+ * edge is rounded like the ends, as a fractional height can make it inexact.
+ * Also used by agx_nir_mesh_line_stipple_record().
+ */
+int
+libagx_line_stipple_visible_col(int col, float u0, float u1, bool y_major,
+                                float vp_scale_y, float vp_trans_y)
+{
+   float top = libagx_line_stipple_snap(vp_trans_y - fabs(vp_scale_y));
+   return y_major && u0 < u1 && (float)(col + 1) <= top ? col + 1 : col;
 }
 
 /* Compute {start_coord, (step_count << 1) | is_y_major} for a single clip-space
@@ -438,10 +482,10 @@ libagx_line_stipple_segment_record(float4 p0, float4 p1,
    if (!(c0.w > 0.0f) || !(c1.w > 0.0f))
       return (uint2)(0u, 0u);
 
-   float x0 = (c0.x / c0.w) * vp_scale_x + vp_trans_x;
-   float y0 = (c0.y / c0.w) * vp_scale_y + vp_trans_y;
-   float x1 = (c1.x / c1.w) * vp_scale_x + vp_trans_x;
-   float y1 = (c1.y / c1.w) * vp_scale_y + vp_trans_y;
+   float x0 = libagx_line_stipple_snap((c0.x / c0.w) * vp_scale_x + vp_trans_x);
+   float y0 = libagx_line_stipple_snap((c0.y / c0.w) * vp_scale_y + vp_trans_y);
+   float x1 = libagx_line_stipple_snap((c1.x / c1.w) * vp_scale_x + vp_trans_x);
+   float y1 = libagx_line_stipple_snap((c1.y / c1.w) * vp_scale_y + vp_trans_y);
 
    float dx = x1 - x0;
    float dy = y1 - y0;
@@ -455,21 +499,35 @@ libagx_line_stipple_segment_record(float4 p0, float4 p1,
    float v1 = is_y_major ? x1 : y1;
 
    int dir = (u1 > u0) ? 1 : -1;
-   int i0 = (int)floor(u0);
-   int i1 = (int)floor(u1);
+
+   /* The hardware does not clip lines at the edges of the viewport. A line that
+    * crosses the bottom edge does not end in the last row, even if the clipped
+    * end is on the bottom tip of a diamond there. Move it past the tip.
+    */
+   if (is_y_major && dir > 0 && t1 < 1.0f && u1 == floor(u1) &&
+       u1 >= libagx_line_stipple_snap(vp_trans_y + fabs(vp_scale_y)))
+      u1 += 0.5f;
+
+   int i0 = libagx_line_stipple_col(u0, is_y_major);
+   int i1 = libagx_line_stipple_col(u1, is_y_major);
 
    int start_c;
-   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0, wide))
+   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0, wide, is_y_major))
       start_c = i0;
-   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0 + dir, wide))
+   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0 + dir, wide,
+                                          is_y_major))
       start_c = i0 + dir;
    else
       return (uint2)((uint)i0, is_y_major ? 1u : 0u);
 
+   start_c = libagx_line_stipple_visible_col(start_c, u0, u1, is_y_major,
+                                             vp_scale_y, vp_trans_y);
+
    int end_c;
-   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1, wide))
+   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1, wide, is_y_major))
       end_c = i1;
-   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1 - dir, wide))
+   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1 - dir, wide,
+                                          is_y_major))
       end_c = i1 - dir;
    else
       return (uint2)((uint)start_c, is_y_major ? 1u : 0u);

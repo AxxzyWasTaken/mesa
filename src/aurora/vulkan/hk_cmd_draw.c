@@ -16067,17 +16067,12 @@ hk_compute_vp_scissor_rects(const struct vk_dynamic_graphics_state *dyn,
    const unsigned api_viewports = MIN2(dyn->vp.viewport_count, count);
    const unsigned api_scissors = MIN2(dyn->vp.scissor_count, count);
 
-   /* We implicitly scissor to the viewport. Clamp float coordinates before
-    * converting to unsigned so negative minimums clip to zero instead of
-    * wrapping to huge unsigned coordinates.
-    */
+   /* We implicitly scissor to the viewport. */
    for (uint32_t i = 0; i < api_viewports; i++) {
       const VkViewport *vp = &dyn->vp.viewports[i];
 
-      minx[i] = CLAMP(MIN2(vp->x, vp->x + vp->width), 0.0f, (float)fb_width);
-      miny[i] = CLAMP(MIN2(vp->y, vp->y + vp->height), 0.0f, (float)fb_height);
-      maxx[i] = CLAMP(MAX2(vp->x, vp->x + vp->width), 0.0f, (float)fb_width);
-      maxy[i] = CLAMP(MAX2(vp->y, vp->y + vp->height), 0.0f, (float)fb_height);
+      hk_viewport_pixel_range(vp->x, vp->width, fb_width, &minx[i], &maxx[i]);
+      hk_viewport_pixel_range(vp->y, vp->height, fb_height, &miny[i], &maxy[i]);
    }
 
    /* Additionally clamp to the framebuffer so we don't rasterize
@@ -16964,31 +16959,22 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
       state->depth_bias_clamp_raw = fui(dyn->rs.depth_bias.clamp);
    }
 
+   unsigned minx[HK_MAX_VIEWPORTS] = {0}, miny[HK_MAX_VIEWPORTS] = {0};
+   unsigned maxx[HK_MAX_VIEWPORTS] = {0}, maxy[HK_MAX_VIEWPORTS] = {0};
+
+   hk_compute_vp_scissor_rects(dyn, render->cr.width, render->cr.height,
+                               state->viewport_count, minx, miny, maxx, maxy);
+
    for (unsigned i = 0; i < state->viewport_count; ++i) {
       const VkViewport *v = &dyn->vp.viewports[i];
-      unsigned minx = MIN2(v->x, v->x + v->width);
-      unsigned miny = MIN2(v->y, v->y + v->height);
-      unsigned maxx = MAX2(v->x, v->x + v->width);
-      unsigned maxy = MAX2(v->y, v->y + v->height);
-      minx = MIN2(minx, render->cr.width);
-      miny = MIN2(miny, render->cr.height);
-      maxx = MIN2(maxx, render->cr.width);
-      maxy = MIN2(maxy, render->cr.height);
-      if (i < dyn->vp.scissor_count) {
-         const VkRect2D *s = &dyn->vp.scissors[i];
-         minx = MAX2(minx, s->offset.x);
-         miny = MAX2(miny, s->offset.y);
-         maxx = MIN2(maxx, s->offset.x + s->extent.width);
-         maxy = MIN2(maxy, s->offset.y + s->extent.height);
-      }
 
       float min_z, max_z;
       hk_depth_clamp_bounds(dyn, v, &min_z, &max_z);
       state->viewports[i] = (struct agx_hal200_viewport){
-         .min_x = minx,
-         .min_y = miny,
-         .max_x = maxx,
-         .max_y = maxy,
+         .min_x = minx[i],
+         .min_y = miny[i],
+         .max_x = maxx[i],
+         .max_y = maxy[i],
          .min_z_raw = fui(min_z),
          .max_z_raw = fui(max_z),
          .transform = {
