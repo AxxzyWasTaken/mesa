@@ -693,6 +693,44 @@ main(void)
       CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17G, &g, &g_out));
    }
 
+   /* M5, flat varyings only. With a colour attachment, the single-mode form and
+    * the linker's counts give the same record, so a driver may use either.
+    * Without one, there is no single-mode form, and the linker's counts put
+    * the varyings in the flat byte. */
+   for (unsigned bindings = 1; bindings <= 2; ++bindings) {
+      for (unsigned comps = bindings; comps <= 8; ++comps) {
+         struct agx_ppp_hal300_graphics_fields single = {
+            .fragment_program = UINT64_C(0x10000170700),
+            .varying_table = UINT64_C(0x10000000480),
+            .cf_binding_count = bindings,
+            .cf_register_count = comps,
+            .vertex_varying_components = comps,
+            .fragment_varying_components = comps,
+            .interpolation = AGX_PPP_HAL300_FLAT,
+         };
+         struct agx_ppp_hal300_graphics_fields general = single;
+         general.general_varyings = true;
+         general.fragment_varying_components = 0;
+         general.varying_counts_32 = comps << 8;
+         general.output_select = 0x10000;
+         general.uvs_words = 4 + comps;
+
+         struct agx_ppp_hal300_graphics_core a, b;
+         CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &single, &a));
+         CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &general, &b));
+         CHECK(core_equal(&a, &b));
+
+         single.no_color_attachment = general.no_color_attachment = true;
+         CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &single, &a));
+         CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &general, &b));
+         const uint8_t *counts = b.bytes + b.offsets[0] + 4;
+         CHECK(counts[0] == 0 && counts[1] == comps && counts[2] == 0 &&
+               counts[3] == 0);
+         const uint8_t *last = b.bytes + b.offsets[5] + 16;
+         CHECK(last[0] == 0 && last[1] == 0 && last[2] == 0 && last[3] == 0);
+      }
+   }
+
    puts("M5 native PPP graphics records: PASS");
    return 0;
 }

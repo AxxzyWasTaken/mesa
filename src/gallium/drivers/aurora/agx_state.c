@@ -16099,11 +16099,13 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
        * linear counts live at bits 16..23 and its position-only reads carry no
        * varying components, so those shapes name their counts explicitly rather
        * than falling into the single-mode shift. The single-mode shape also
-       * stops at eight varying components and three coefficient bindings
-       * (agx_ppp_hal300_graphics_core_pack); a colour layout past either limit
-       * takes the linker's counts instead. */
+       * stops at eight varying components and three coefficient bindings, or
+       * two flat ones, and has no flat form for a render without colour
+       * (agx_ppp_hal300_graphics_core_pack). A layout past one of these limits
+       * takes the linker's counts instead. For flat varyings within them, both
+       * ways give the same record. */
       if (color_varying &&
-          (mixed_cf || (!color->perspective && color->smooth) ||
+          (mixed_cf || !color->perspective ||
            vs->uvs.user_size > 8 || cf->nr_bindings > 3 ||
            !single_mode_counts))
          general_varyings = true;
@@ -16256,8 +16258,14 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .rasterizer_discard = rast->base.rasterizer_discard,
    };
    struct agx_ppp_hal300_graphics_core graphics;
-   if (!agx_ppp_hal300_graphics_core_pack(dev->chip, &graphics_fields, &graphics))
+   if (!agx_ppp_hal300_graphics_core_pack(dev->chip, &graphics_fields, &graphics)) {
+      mesa_loge_once("G17G Gallium draw refused: no draw record for %u bindings "
+                     "over %u components (counts %#x, %s form)%s",
+                     graphics_fields.cf_binding_count, vs->uvs.user_size,
+                     counts_32, general_varyings ? "general" : "single-mode",
+                     graphics_fields.no_color_attachment ? ", no colour" : "");
       return NULL;
+   }
 
    struct agx_vdm_ppp_state_core records[2 + AGX_PPP_HAL300_GRAPHICS_RECORDS];
    unsigned record_count = 0;
