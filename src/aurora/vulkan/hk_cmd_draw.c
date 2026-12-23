@@ -11807,7 +11807,6 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       /* Transform feedback and various queries require extra dispatching,
        * determine if we need that here.
        */
-      struct hk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
       const bool xfb = main->info.gs.xfb;
 
       if (gs->is_passthrough && !xfb) {
