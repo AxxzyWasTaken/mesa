@@ -1786,20 +1786,12 @@ agx_chip_native_imageblock(enum agx_chip chip)
 /*
  * Whether colour images are losslessly compressed in the Gen9 form shared by
  * Gen9 descriptor parts (M3, M4, A18 Pro). The image is GPU-tiled, and 8 bytes
- * of metadata per 16x16 tile follow it in the same allocation.
+ * of metadata per 16x16 tile follow it in the same allocation. 2x/4x
+ * attachments, mip chains, layered, cube and 3D images and 16-byte texels are
+ * covered too.
  */
 static inline bool
 agx_chip_gen9_color_compression(enum agx_chip chip)
-{
-   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_9;
-}
-
-/*
- * Whether extended Gen9 compressed shapes (2x/4x attachments, layered/cube/3D,
- * 16-byte texels) are enabled: shared across all Gen9 descriptor parts.
- */
-static inline bool
-agx_chip_gen9_extended_compression(enum agx_chip chip)
 {
    return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_9;
 }
