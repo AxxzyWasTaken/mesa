@@ -23391,7 +23391,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
     * not reject the shader, and before RA lowers PRELOAD away. This does
     * not qualify the AGX3 loader/constant-program entry ABI. G18G only. */
    if (ctx->is_preamble && agx_is_g18g(&ctx->key->dev)) {
-      STATIC_ASSERT(AGX_NUM_UNIFORMS == AGX_IOTO_CPROG_UNIFORM_HALFS);
+      STATIC_ASSERT(AGX_NUM_UNIFORMS == AGX3_CPROG_INPUT_HALVES);
       agx_foreach_instr_global(ctx, I) {
          if (I->op == AGX_OPCODE_PRELOAD) {
             if (agx_should_dump(nir, AGX_DBG_SHADERS))
