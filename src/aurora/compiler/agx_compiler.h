@@ -1883,6 +1883,22 @@ bool agx_ra_find_regs_simple(const BITSET_WORD *used, unsigned count,
                              unsigned align, unsigned minimum, unsigned limit,
                              unsigned *out);
 bool agx3_is_async(const agx_instr *I);
+
+/* What register demand needs to know about each SSA value. Moving or removing
+ * instructions keeps it valid; adding or resizing a definition does not. */
+struct agx_demand_info {
+   bool remat;
+   uint8_t *widths, *classes;
+   uint8_t stack_widths[1024], stack_classes[1024];
+   /* Values with a reader, gathered once an instruction asks. */
+   BITSET_WORD *read;
+};
+
+void agx_demand_info_init(struct agx_demand_info *info, agx_context *ctx,
+                          bool remat);
+void agx_demand_info_fini(struct agx_demand_info *info);
+unsigned agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
+                                        struct agx_demand_info *info);
 unsigned agx_calc_register_demand(agx_context *ctx, bool remat);
 unsigned agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
                                             unsigned *block_demand,
@@ -2144,6 +2160,7 @@ void agx_emit_parallel_copies_temps(agx_builder *b, struct agx_copy *copies,
                                     const struct agx_pcopy_temps *temps);
 
 void agx_compute_liveness(agx_context *ctx);
+void agx_update_block_kills(agx_context *ctx, agx_block *block);
 size_t agx_liveness_tls_slab_bytes(void);
 void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
 

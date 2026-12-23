@@ -296,34 +296,22 @@ agx_values_read(agx_context *ctx)
    return read;
 }
 
-/*
- * Calculate register demand in 16-bit registers, while gathering widths and
- * classes. Becuase we allocate in SSA, this calculation is exact in
- * linear-time. Depends on liveness information.
- */
-unsigned
-agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
-                                   unsigned *block_demand, unsigned nr_blocks)
+/* Gather the widths and classes that register demand depends on. */
+void
+agx_demand_info_init(struct agx_demand_info *info, agx_context *ctx, bool remat)
 {
-   /* Print detailed demand calculation, helpful to debug spilling */
-   bool debug = false;
-
-   if (debug) {
-      agx_print_shader(ctx, stdout);
-   }
-
    static_assert(RA_CLASSES <= UINT8_MAX, "ra_class fits in uint8_t");
-   uint8_t stack_widths[1024];
-   uint8_t stack_classes[1024];
-   uint8_t *widths =
-      ctx->alloc <= 1024 ? stack_widths : calloc(ctx->alloc, sizeof(uint8_t));
-   uint8_t *classes =
-      ctx->alloc <= 1024 ? stack_classes : calloc(ctx->alloc, sizeof(uint8_t));
-   if (ctx->alloc <= 1024) {
-      memset(widths, 0, ctx->alloc * sizeof(uint8_t));
-      memset(classes, 0, ctx->alloc * sizeof(uint8_t));
+   const bool on_stack = ctx->alloc <= ARRAY_SIZE(info->stack_widths);
+   info->remat = remat;
+   info->widths =
+      on_stack ? info->stack_widths : calloc(ctx->alloc, sizeof(uint8_t));
+   info->classes =
+      on_stack ? info->stack_classes : calloc(ctx->alloc, sizeof(uint8_t));
+   info->read = NULL;
+   if (on_stack) {
+      memset(info->widths, 0, ctx->alloc * sizeof(uint8_t));
+      memset(info->classes, 0, ctx->alloc * sizeof(uint8_t));
    }
-   BITSET_WORD *dest_read = NULL;
 
    agx_foreach_instr_global(ctx, I) {
       if (remat && (I->op == AGX_OPCODE_MOV_IMM ||
@@ -332,132 +320,160 @@ agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
 
       agx_foreach_ssa_dest(I, d) {
          unsigned v = I->dest[d].value;
-         assert(widths[v] == 0 && "broken SSA");
+         assert(info->widths[v] == 0 && "broken SSA");
          /* Round up vectors for easier live range splitting */
-         widths[v] = util_next_power_of_two(agx_index_size_16(I->dest[d]));
-         classes[v] = ra_class_for_index(I->dest[d]);
+         info->widths[v] =
+            util_next_power_of_two(agx_index_size_16(I->dest[d]));
+         info->classes[v] = ra_class_for_index(I->dest[d]);
       }
    }
+}
 
-   /* Calculate demand at the start of each block based on live-in, then update
-    * for each instruction processed. Calculate rolling maximum.
+void
+agx_demand_info_fini(struct agx_demand_info *info)
+{
+   free(info->read);
+   if (info->widths != info->stack_widths)
+      free(info->widths);
+   if (info->classes != info->stack_classes)
+      free(info->classes);
+}
+
+/*
+ * Calculate one block's register demand in 16-bit registers, starting from its
+ * live-in set and updating for each instruction processed. Because we allocate
+ * in SSA, this calculation is exact in linear-time. Depends on liveness
+ * information.
+ */
+unsigned
+agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
+                               struct agx_demand_info *info)
+{
+   /* Print detailed demand calculation, helpful to debug spilling */
+   bool debug = false;
+
+   unsigned demand = reserved_size(ctx);
+   unsigned block_max = 0;
+
+   /* Everything live-in */
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
+      if (info->classes[i] == RA_GPR)
+         demand += info->widths[i];
+   }
+
+   block_max = MAX2(demand, block_max);
+
+   /* To handle late-kill sources, this counter tracks the number of
+    * registers to be freed after 1 extra instruction.
     */
-   unsigned max_demand = 0;
+   unsigned late_kill_count = 0;
 
-   agx_foreach_block(ctx, block) {
-      unsigned demand = reserved_size(ctx);
-      unsigned block_max = 0;
+   if (debug) {
+      printf("\n");
+   }
 
-      /* Everything live-in */
-      U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
-         if (classes[i] == RA_GPR)
-            demand += widths[i];
+   agx_foreach_instr_in_block(block, I) {
+      /* Phis happen in parallel and are already accounted for in the live-in
+       * set, just skip them so we don't double count.
+       */
+      if (I->op == AGX_OPCODE_PHI)
+         continue;
+
+      if (info->remat && (I->op == AGX_OPCODE_MOV_IMM ||
+                          agx_can_rematerialize_uniform(ctx, I)))
+         continue;
+
+      if (debug) {
+         printf("%u: ", demand);
+         agx_print_instr(I, stdout);
+      }
+
+      if (I->op == AGX_OPCODE_PRELOAD) {
+         unsigned size = agx_size_align_16(I->src[0].size);
+         block_max = MAX2(block_max, I->src[0].value + size);
+      } else if (I->op == AGX_OPCODE_EXPORT) {
+         unsigned size = agx_size_align_16(I->src[0].size);
+         block_max = MAX2(block_max, I->imm + size);
+      }
+
+      /* Handle late-kill registers from last instruction */
+      demand -= late_kill_count;
+      late_kill_count = 0;
+      const bool split = agx_trial_coalesces_split(ctx, I);
+
+      /* Late-kill sources the first time we see them. This simplifies RA. We
+       * could optimize to early-kill in some situations if we wanted.
+       */
+      agx_foreach_src(I, s) {
+         if (!I->src[s].kill)
+            continue;
+         assert(I->src[s].type == AGX_INDEX_NORMAL);
+         if (ra_class_for_index(I->src[s]) != RA_GPR)
+            continue;
+
+         bool skip = false;
+
+         for (unsigned backwards = 0; backwards < s; ++backwards) {
+            if (agx_is_equiv(I->src[backwards], I->src[s])) {
+               skip = true;
+               break;
+            }
+         }
+
+         if (!skip) {
+            if (split)
+               demand -= info->widths[I->src[s].value];
+            else
+               late_kill_count += info->widths[I->src[s].value];
+         }
+      }
+
+      /* Make destinations live */
+      agx_foreach_ssa_dest(I, d) {
+         if (ra_class_for_index(I->dest[d]) != RA_GPR)
+            continue;
+
+         /* Live range splits allocate at power-of-two granularity. Round up
+          * destination sizes (temporarily) to powers-of-two.
+          */
+         unsigned real_width = info->widths[I->dest[d].value];
+         unsigned pot_width = util_next_power_of_two(real_width);
+
+         demand += pot_width;
+         late_kill_count += (pot_width - real_width);
+
+         /* An unread M5 query-entry result dies right after its write. */
+         if (I->op == AGX_OPCODE_ENTER_QUERY_M5) {
+            if (!info->read)
+               info->read = agx_values_read(ctx);
+            if (!BITSET_TEST(info->read, I->dest[d].value))
+               late_kill_count += real_width;
+         }
       }
 
       block_max = MAX2(demand, block_max);
+   }
 
-      /* To handle late-kill sources, this counter tracks the number of
-       * registers to be freed after 1 extra instruction.
-       */
-      unsigned late_kill_count = 0;
+   return block_max;
+}
 
-      if (debug) {
-         printf("\n");
-      }
+unsigned
+agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
+                                   unsigned *block_demand, unsigned nr_blocks)
+{
+   struct agx_demand_info info;
+   agx_demand_info_init(&info, ctx, remat);
 
-      agx_foreach_instr_in_block(block, I) {
-         /* Phis happen in parallel and are already accounted for in the live-in
-          * set, just skip them so we don't double count.
-          */
-         if (I->op == AGX_OPCODE_PHI)
-            continue;
-
-         if (remat && (I->op == AGX_OPCODE_MOV_IMM ||
-                       agx_can_rematerialize_uniform(ctx, I)))
-            continue;
-
-         if (debug) {
-            printf("%u: ", demand);
-            agx_print_instr(I, stdout);
-         }
-
-         if (I->op == AGX_OPCODE_PRELOAD) {
-            unsigned size = agx_size_align_16(I->src[0].size);
-            block_max = MAX2(block_max, I->src[0].value + size);
-         } else if (I->op == AGX_OPCODE_EXPORT) {
-            unsigned size = agx_size_align_16(I->src[0].size);
-            block_max = MAX2(block_max, I->imm + size);
-         }
-
-         /* Handle late-kill registers from last instruction */
-         demand -= late_kill_count;
-         late_kill_count = 0;
-         const bool split = agx_trial_coalesces_split(ctx, I);
-
-         /* Late-kill sources the first time we see them. This simplifies RA. We
-          * could optimize to early-kill in some situations if we wanted.
-          */
-         agx_foreach_src(I, s) {
-            if (!I->src[s].kill)
-               continue;
-            assert(I->src[s].type == AGX_INDEX_NORMAL);
-            if (ra_class_for_index(I->src[s]) != RA_GPR)
-               continue;
-
-            bool skip = false;
-
-            for (unsigned backwards = 0; backwards < s; ++backwards) {
-               if (agx_is_equiv(I->src[backwards], I->src[s])) {
-                  skip = true;
-                  break;
-               }
-            }
-
-            if (!skip) {
-               if (split)
-                  demand -= widths[I->src[s].value];
-               else
-                  late_kill_count += widths[I->src[s].value];
-            }
-         }
-
-         /* Make destinations live */
-         agx_foreach_ssa_dest(I, d) {
-            if (ra_class_for_index(I->dest[d]) != RA_GPR)
-               continue;
-
-            /* Live range splits allocate at power-of-two granularity. Round up
-             * destination sizes (temporarily) to powers-of-two.
-             */
-            unsigned real_width = widths[I->dest[d].value];
-            unsigned pot_width = util_next_power_of_two(real_width);
-
-            demand += pot_width;
-            late_kill_count += (pot_width - real_width);
-
-            /* An unread M5 query-entry result dies right after its write. */
-            if (I->op == AGX_OPCODE_ENTER_QUERY_M5) {
-               if (!dest_read)
-                  dest_read = agx_values_read(ctx);
-               if (!BITSET_TEST(dest_read, I->dest[d].value))
-                  late_kill_count += real_width;
-            }
-         }
-
-         block_max = MAX2(demand, block_max);
-      }
-
-      demand -= late_kill_count;
+   unsigned max_demand = 0;
+   agx_foreach_block(ctx, block) {
+      const unsigned block_max =
+         agx_calc_block_register_demand(ctx, block, &info);
       if (block_demand && block->index < nr_blocks)
          block_demand[block->index] = block_max;
       max_demand = MAX2(block_max, max_demand);
    }
 
-   free(dest_read);
-   if (widths != stack_widths)
-      free(widths);
-   if (classes != stack_classes)
-      free(classes);
+   agx_demand_info_fini(&info);
    return max_demand;
 }
 

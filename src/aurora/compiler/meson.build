@@ -603,6 +603,21 @@ if with_tests
   )
 
   test(
+    'agx3_resource_ir',
+    executable(
+      'agx3_resource_ir_test',
+      files(
+        'agx3_resource_ir.c',
+        'test/test-agx3-resource-ir.c',
+      ),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_iadd_core',
     executable(
       'agx3_iadd_core_test',

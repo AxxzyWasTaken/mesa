@@ -8,31 +8,51 @@
 
 struct interval {
    uint32_t value, first, last, completion_last;
-   uint16_t base;
+   uint16_t base, halves;
 };
 
-/* The first existing dataflow dependency that must complete this event.
+/* For each event, find the first existing dataflow dependency that must
+ * complete it: a drain, or an access to a token it writes (n if none).
  * This is an allocation preference, not a substitute for scoreboard hazards:
  * slot pressure may complete it sooner, and reusing its range may itself need
  * a wait. Avoid such a wait when another otherwise-dead range is available.
  */
-static unsigned
-completion_before(const struct agx3_slot_instr *base, unsigned n, unsigned event)
+static bool
+find_completions(const struct agx3_slot_instr *base, unsigned n,
+                 uint32_t *completion)
 {
-   for (unsigned i = event + 1; i < n; ++i) {
-      if (base[i].drain)
-         return i;
-      for (unsigned d = 0; d < base[event].nr_dsts; ++d) {
-         const uint16_t token = base[event].dst[d];
-         for (unsigned s = 0; s < base[i].nr_srcs; ++s)
-            if (base[i].src[s] == token)
-               return i;
-         for (unsigned w = 0; w < base[i].nr_dsts; ++w)
-            if (base[i].dst[w] == token)
-               return i;
+   /* Where each token is next accessed. Zero means nowhere: an access that
+    * follows an event is never the first instruction. */
+   uint32_t *next_access = NULL;
+   uint32_t next_drain = n;
+
+   for (unsigned i = 0; i < n && !next_access; ++i) {
+      if (base[i].is_async && base[i].nr_dsts) {
+         next_access = calloc(AGX3_SLOT_NUM_TOKENS, sizeof(*next_access));
+         if (!next_access)
+            return false;
       }
    }
-   return n;
+
+   for (unsigned i = n; i-- > 0;) {
+      completion[i] = next_drain;
+      if (base[i].drain)
+         next_drain = i;
+      if (!next_access)
+         continue;
+      for (unsigned d = 0; d < base[i].nr_dsts; ++d) {
+         const uint32_t next = next_access[base[i].dst[d]];
+         if (next && next < completion[i])
+            completion[i] = next;
+      }
+      for (unsigned d = 0; d < base[i].nr_dsts; ++d)
+         next_access[base[i].dst[d]] = i;
+      for (unsigned s = 0; s < base[i].nr_srcs; ++s)
+         next_access[base[i].src[s]] = i;
+   }
+
+   free(next_access);
+   return true;
 }
 
 static int
@@ -44,19 +64,17 @@ compare_intervals(const void *ap, const void *bp)
    return (a->value > b->value) - (a->value < b->value);
 }
 
-static bool
-intersects(unsigned a, unsigned an, unsigned b, unsigned bn)
+/* Count an occupied range against every aligned candidate base at which
+ * `halves` halves would intersect it. Counts are kept as differences between
+ * adjacent candidates.
+ */
+static void
+count_candidates(uint32_t *delta, unsigned base, unsigned base_halves,
+                 unsigned halves, unsigned align_shift)
 {
-   return a < b + bn && b < a + an;
-}
-
-static bool
-lifetimes_overlap(const struct interval *a, const struct interval *b)
-{
-   /* Inputs must coexist with outputs at one instruction. Completion of
-    * asynchronous inputs is enforced later by the scoreboard.
-    */
-   return a->first <= b->last && b->first <= a->last;
+   const unsigned first = base >= halves ? base - halves + 1 : 0;
+   delta[(first + (1u << align_shift) - 1) >> align_shift]++;
+   delta[((base + base_halves - 1) >> align_shift) + 1]--;
 }
 
 static bool
@@ -100,6 +118,7 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
    struct interval stack_live[STACK_VALS];
    struct interval stack_order[STACK_VALS];
    struct agx3_slot_instr stack_lowered[STACK_INS];
+   uint32_t stack_completion[STACK_INS];
    struct interval *live = val_n <= STACK_VALS
                               ? stack_live
                               : calloc(val_n, sizeof(*live));
@@ -109,8 +128,11 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
    struct agx3_slot_instr *lowered = ins_n <= STACK_INS
                                         ? stack_lowered
                                         : calloc(ins_n, sizeof(*lowered));
+   uint32_t *completion = ins_n <= STACK_INS
+                             ? stack_completion
+                             : malloc(ins_n * sizeof(*completion));
    bool ok = false;
-   if (!live || !order || !lowered)
+   if (!live || !order || !lowered || !completion)
       goto done;
    if (live == stack_live)
       memset(stack_live, 0, val_n * sizeof(*live));
@@ -140,6 +162,10 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
             goto done;
       lowered[i] = base[i];
    }
+   /* Completions only rank reusing one value's range against another's. */
+   const bool rank_reuse = value_count > 1;
+   if (rank_reuse && !find_completions(base, instruction_count, completion))
+      goto done;
 
    for (size_t v = 0; v < value_count; ++v) {
       const struct agx3_resource_value *V = &values[v];
@@ -152,7 +178,7 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
          goto done;
       live[v] = (struct interval){
          .value = v, .first = V->producer, .last = V->producer,
-         .completion_last = V->producer,
+         .completion_last = V->producer, .halves = V->halves,
       };
    }
 
@@ -167,9 +193,8 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
          goto done;
       if (U->instruction > live[U->value].last)
          live[U->value].last = U->instruction;
-      if (U->through_completion) {
-         const unsigned end = completion_before(base, instruction_count,
-                                                 U->instruction) - 1;
+      if (U->through_completion && rank_reuse) {
+         const unsigned end = completion[U->instruction] - 1;
          if (end > live[U->value].completion_last)
             live[U->value].completion_last = end;
       }
@@ -177,48 +202,64 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
 
    memcpy(order, live, value_count * sizeof(*order));
    qsort(order, value_count, sizeof(*order), compare_intervals);
+   /* Intervals are placed in order of their first instruction. The consumed
+    * prefix of order[] keeps the placed ones that can still matter: those live
+    * at, or not known to be complete by, the interval being placed.
+    */
+   size_t nr_active = 0;
    for (size_t i = 0; i < value_count; ++i) {
-      struct interval *L = &live[order[i].value];
-      const struct agx3_resource_value *V = &values[L->value];
-      bool placed = false;
-      size_t best_cost = SIZE_MAX;
-      unsigned first = V->fixed_base == UINT16_MAX ? 0 : V->fixed_base;
-      for (unsigned b = first; b <= capacity - V->halves;
-           b += V->alignment) {
-         bool conflict = false;
-         size_t cost = 0;
-         for (size_t j = 0; j < value_count && !conflict; ++j) {
-            if (j == i)
-               continue;
-            const struct interval *P = &live[order[j].value];
-            const struct agx3_resource_value *PV = &values[P->value];
-            /* Account for future fixed ABI values as well as values already
-             * placed. A movable interval must not occupy their reservation.
-             */
-            if (j > i && PV->fixed_base == UINT16_MAX)
-               continue;
-            unsigned pb = j < i ? P->base : PV->fixed_base;
-            conflict = lifetimes_overlap(L, P) &&
-                       intersects(b, V->halves, pb, PV->halves);
-            if (!conflict && j < i && L->first <= P->completion_last &&
-                intersects(b, V->halves, pb, PV->halves))
-               ++cost;
-         }
-         if (!conflict && cost < best_cost) {
-            L->base = b;
-            placed = true;
-            best_cost = cost;
-            if (!cost)
-               break;
-         }
-         if (V->fixed_base != UINT16_MAX)
-            break;
+      struct interval L = order[i];
+      const struct agx3_resource_value *V = &values[L.value];
+      const unsigned shift = __builtin_ctz(V->alignment);
+      const unsigned nr_candidates = ((capacity - V->halves) >> shift) + 1;
+      uint32_t conflict_delta[AGX3_SLOT_RESOURCE_HALVES + 1] = {0};
+      uint32_t cost_delta[AGX3_SLOT_RESOURCE_HALVES + 1] = {0};
+
+      size_t kept = 0;
+      for (size_t j = 0; j < nr_active; ++j) {
+         const struct interval P = order[j];
+         /* Inputs must coexist with outputs at one instruction. Completion of
+          * asynchronous inputs is enforced later by the scoreboard.
+          */
+         if (L.first <= P.last)
+            count_candidates(conflict_delta, P.base, P.halves, L.halves, shift);
+         else if (L.first <= P.completion_last)
+            count_candidates(cost_delta, P.base, P.halves, L.halves, shift);
+         else
+            continue;
+         order[kept++] = P;
       }
-      if (!placed)
+      nr_active = kept;
+
+      /* Account for future fixed ABI values as well as values already
+       * placed. A movable interval must not occupy their reservation.
+       */
+      for (size_t j = i + 1; j < value_count && order[j].first <= L.last; ++j) {
+         const uint16_t fixed_base = values[order[j].value].fixed_base;
+         if (fixed_base != UINT16_MAX)
+            count_candidates(conflict_delta, fixed_base, order[j].halves,
+                             L.halves, shift);
+      }
+
+      /* Take the lowest free base that needs the fewest waits. */
+      uint32_t conflicts = 0, cost = 0, best_cost = UINT32_MAX;
+      for (unsigned c = 0; c < nr_candidates && best_cost; ++c) {
+         const unsigned b = c << shift;
+         conflicts += conflict_delta[c];
+         cost += cost_delta[c];
+         if (conflicts || cost >= best_cost ||
+             (V->fixed_base != UINT16_MAX && V->fixed_base != b))
+            continue;
+         L.base = b;
+         best_cost = cost;
+      }
+      if (best_cost == UINT32_MAX)
          goto done;
+      live[L.value].base = L.base;
+      order[nr_active++] = L;
       for (unsigned h = 0; h < V->halves; ++h)
          if (!append_token(&lowered[V->producer],
-               AGX3_SLOT_RESOURCE_TOKEN_BASE + L->base + h, true, false))
+               AGX3_SLOT_RESOURCE_TOKEN_BASE + L.base + h, true, false))
             goto done;
    }
 
@@ -253,5 +294,7 @@ done:
       free(order);
    if (lowered != stack_lowered)
       free(lowered);
+   if (completion != stack_completion)
+      free(completion);
    return ok;
 }
