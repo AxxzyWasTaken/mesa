@@ -1987,8 +1987,9 @@ wave6k_loop_fusion_and_guarded_as_hoist(void)
       ralloc_free(b.shader);
    }
 
-   /* 3. Nested ray query inside `while (rq_proceed(q1))` must NOT fuse q1
-    *    (keeps q1's outer + inner loops intact so q2 cannot clobber q1's ctrl). */
+   /* 3. Nested ray query inside `while (rq_proceed(q1))` must NOT fuse q1.
+    *    q2 overwrites q1's traversal, so each q1 proceed runs a traversal of its
+    *    own: the shader's loop, the refill loop and the candidate loop. */
    {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 wave6k nested no-fuse");
@@ -2033,7 +2034,7 @@ wave6k_loop_fusion_and_guarded_as_hoist(void)
       NIR_PASS(_, b.shader, nir_opt_constant_folding);
       NIR_PASS(_, b.shader, nir_opt_dead_cf);
       nir_validate_shader(b.shader, "wave6k nested no-fuse");
-      CHECK(count_nir_loops(&b.impl->body) == 2);
+      CHECK(count_nir_loops(&b.impl->body) == 3);
       ralloc_free(b.shader);
    }
 

@@ -955,6 +955,7 @@ if with_tests
          'test/test-txf-bbox-versioning.cpp',
          'test/test-scalarize-int64.cpp',
          'test/test-lower-divmod64.cpp',
+         'test/test-gen1-rq-overlap.cpp',
          'test/test-spill-fallback.cpp',
          'test/test-spill-repeat-pair.cpp',
          'test/test-spill-far-clean-evict.cpp',

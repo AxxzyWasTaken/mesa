@@ -5,18 +5,21 @@
 #include "compiler/nir/nir_control_flow.h"
 #include "compiler/spirv/spirv.h"
 #include "util/hash_table.h"
+#include "util/bitset.h"
 #include "util/list.h"
 #include "util/u_dynarray.h"
 #include "util/bitscan.h"
 #include "util/u_debug.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 struct gen1_rq_state {
    nir_variable *flags;
    nir_variable *query;
    nir_variable *as, *origin, *direction, *tmin, *tmax, *mask, *active;
    nir_variable *result[4], *candidate[4], *started, *cursor, *refills, *ctrl;
+   nir_variable *reported;
    nir_intrinsic_instr *fused_proceed;
    unsigned hw_fields;
    unsigned cand_fields;
@@ -41,6 +44,10 @@ struct gen1_rq_state {
    bool defer_committed_uv;
    bool defer_committed_node;
    bool defer_committed_dist;
+   bool dynamic_index; /* An element of this query array is not constant. */
+   bool overwritten;   /* Another launch may come between launch and proceed. */
+   bool restart;       /* See gen1_rq_next_in_order(). */
+   unsigned first_slot;
 };
 
 static bool
@@ -1311,6 +1318,151 @@ gen1_candidate_next(nir_builder *b, nir_deref_instr *active,
    nir_pop_loop(b, NULL);
 }
 
+/* Four words that identify a candidate of a ray and sort by distance: the
+ * distance as an ordered integer, the leaf address with the triangle of a pair
+ * in its low bit (leaves are word aligned), and the instance pointer. */
+static nir_def *
+gen1_candidate_key(nir_builder *b, const struct agx_gen1_ray_candidate *c,
+                   nir_def *paired, nir_def *distance, nir_def *node)
+{
+   nir_def *ordered = nir_ixor(b, distance,
+      nir_ior_imm(b, nir_ishr_imm(b, distance, 31), 0x80000000));
+   nir_def *second = nir_iand(b, nir_b2i32(b, paired),
+                              nir_ushr_imm(b, c->flags, 10));
+   nir_def *leaf = c->compressed_address;
+   return nir_vec4(b, ordered,
+      nir_ior(b, nir_unpack_64_2x32_split_x(b, leaf), second),
+      nir_ior(b, nir_unpack_64_2x32_split_y(b, leaf),
+              nir_ishl_imm(b, nir_unpack_64_2x32_split_y(b, node), 16)),
+      nir_unpack_64_2x32_split_x(b, node));
+}
+
+static nir_def *
+gen1_candidate_key_less(nir_builder *b, nir_def *x, nir_def *y)
+{
+   nir_def *less = nir_imm_false(b);
+   for (unsigned i = 4; i-- > 0;) {
+      nir_def *xi = nir_channel(b, x, i), *yi = nir_channel(b, y, i);
+      less = nir_ior(b, nir_ult(b, xi, yi),
+                     nir_iand(b, nir_ieq(b, xi, yi), less));
+   }
+   return less;
+}
+
+/* Finish the traversal a restarted query just launched and return its next
+ * candidate, the one with the lowest key above the last one it returned.
+ *
+ * All queries of a thread traverse in the same SCS storage. The candidate queue
+ * and the control word are only a part of it: a suspended traversal, which is
+ * one with more candidates than the queue holds or with candidates in a second
+ * instance, also has its stack there. So a query whose traversal another launch
+ * may overwrite does not leave anything in the SCS for its next Proceed. It
+ * launches again instead, up to the closest hit so far, and runs to the end.
+ * Hardware may find the candidates in a different order then, because the closest
+ * hit prunes the traversal, but the keys do not depend on that. */
+static void
+gen1_rq_next_in_order(nir_builder *b, const struct gen1_rq_state *state,
+                      nir_deref_instr *active, nir_deref_instr *flags,
+                      nir_deref_instr *minimum, nir_deref_instr *result[4],
+                      nir_deref_instr *candidate[4], nir_deref_instr *refills,
+                      nir_deref_instr *reported, nir_variable *more)
+{
+   nir_def *id = nir_load_scs_thread_index_agx(b);
+   nir_def *query, *lane;
+   gen1_rq_scs_query_lane(b, &query, &lane);
+
+   nir_variable *next =
+      nir_local_variable_create(b->impl, glsl_uvec4_type(), "rq_next");
+   nir_variable *index_var =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "rq_index");
+   nir_store_var(b, next, nir_imm_ivec4(b, ~0, ~0, ~0, ~0), 15);
+   nir_store_deref(b, refills, nir_imm_int(b, 0), 1);
+
+   nir_def *ray_flags = nir_load_deref(b, flags);
+   nir_def *last = nir_load_deref(b, reported);
+
+   nir_push_loop(b);
+   nir_def *control = nir_load_scs_indexed_agx(b, 1, 32, query, lane,
+                                               .base = 1792, .component = 2);
+   nir_def *count = nir_iand_imm(b, nir_ushr_imm(b, control, 21), 15);
+   /* Every candidate of a queue is in the same instance. */
+   nir_def *node = agx_nir_gen1_candidate_instance_pointer(b, query, lane);
+   nir_def *best = nir_channel(b, nir_load_deref(b, result[1]), 2);
+
+   nir_store_var(b, index_var, nir_imm_int(b, 0), 1);
+   nir_push_loop(b);
+   {
+      nir_def *index = nir_load_var(b, index_var);
+      nir_break_if(b, nir_uge(b, index, count));
+      nir_store_var(b, index_var, nir_iadd_imm(b, index, 1), 1);
+
+      /* The same tests as in gen1_emit_candidate_step(). */
+      struct agx_gen1_ray_candidate c =
+         agx_nir_gen1_load_candidate(b, query, lane, index);
+      nir_def *leaf_type = nir_iand_imm(b, nir_ushr_imm(b, c.flags, 11), 7);
+      nir_def *paired = nir_ieq_imm(b, leaf_type, 1);
+      nir_def *aabb = nir_ieq_imm(b, leaf_type, 5);
+      nir_def *distance =
+         nir_bcsel(b, aabb, nir_channel(b, c.barycentrics, 0), c.distance);
+      const uint32_t cull_both =
+         SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask;
+      nir_def *skip = nir_ior(b,
+         nir_ieq_imm(b, nir_iand_imm(b, ray_flags, cull_both), cull_both),
+         nir_bcsel(b, aabb,
+            nir_test_mask(b, ray_flags, SpvRayFlagsSkipAABBsKHRMask),
+            nir_test_mask(b, ray_flags, SpvRayFlagsSkipTrianglesKHRMask)));
+      nir_def *interval = nir_iand(b,
+         nir_ior(b, aabb, nir_fge(b, distance, nir_load_deref(b, minimum))),
+         nir_fge(b, best, distance));
+
+      nir_def *key = gen1_candidate_key(b, &c, paired, distance, node);
+      nir_def *in_order = nir_iand(b,
+         gen1_candidate_key_less(b, last, key),
+         gen1_candidate_key_less(b, key, nir_load_var(b, next)));
+      nir_push_if(b, nir_iand(b, nir_iand(b, interval, nir_inot(b, skip)),
+                              in_order));
+      nir_def *packet[4], *opaque, *instance_flags;
+      gen1_candidate_packet(b, query, lane, &c, paired, aabb, distance,
+                            ray_flags, state->cand_fields, packet, &opaque,
+                            &instance_flags);
+      for (unsigned i = 0; i < 4; i++)
+         nir_store_deref(b, candidate[i], packet[i], 15);
+      nir_store_var(b, next, key, 15);
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_loop(b, NULL);
+
+   nir_def *refill = nir_iadd_imm(b, nir_load_deref(b, refills), 1);
+   nir_store_deref(b, refills, refill, 1);
+   nir_break_if(b, nir_ior(b,
+      nir_ieq_imm(b, nir_iand_imm(b, control, 1), 0),
+      nir_ugt_imm(b, refill, AGX_GEN1_CANDIDATE_REFILL_BOUND)));
+   nir_def *completed =
+      gen1_rq_refill_with_control(b, query, lane, id, best, control);
+   nir_store_deref(b, active, completed, 1);
+   gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
+                           state->hw_fields, false, false,
+                           (state->common_flags &
+                            SpvRayFlagsTerminateOnFirstHitKHRMask) != 0);
+   nir_break_if(b, nir_inot(b, nir_load_deref(b, active)));
+   nir_pop_loop(b, NULL);
+
+   /* A refill may have committed a hit in front of the candidate. The other
+    * candidates are not closer, so the query is finished then. */
+   nir_def *key = nir_load_var(b, next);
+   nir_def *found = nir_iand(b,
+      nir_iand(b, nir_load_deref(b, active),
+               nir_ine_imm(b, nir_channel(b, key, 0), UINT32_MAX)),
+      nir_iand(b,
+         nir_uge(b, nir_imm_int(b, AGX_GEN1_CANDIDATE_REFILL_BOUND),
+                 nir_load_deref(b, refills)),
+         nir_fge(b, nir_channel(b, nir_load_deref(b, result[1]), 2),
+                 nir_channel(b, nir_load_deref(b, candidate[1]), 2))));
+   nir_store_deref(b, active, found, 1);
+   nir_store_deref(b, reported, key, 15);
+   nir_store_var(b, more, found, 1);
+}
+
 static bool
 gen1_cf_list_has_direct_continue(struct exec_list *cf_list)
 {
@@ -2208,6 +2360,112 @@ gen1_rq_find_or_add_query(struct util_dynarray *queries,
    return idx;
 }
 
+/* The element of a query array that `deref` names, or -1 if that is not known.
+ * A query that is not in an array is element 0. */
+static int
+gen1_rq_element(nir_deref_instr *deref)
+{
+   unsigned element = 0, stride = 1;
+   while (deref->deref_type == nir_deref_type_array) {
+      nir_deref_instr *parent = nir_deref_instr_parent(deref);
+      const unsigned length = glsl_get_length(parent->type);
+      if (!nir_src_is_const(deref->arr.index) ||
+          nir_src_as_uint(deref->arr.index) >= length)
+         return -1;
+      element += nir_src_as_uint(deref->arr.index) * stride;
+      stride *= length;
+      deref = parent;
+   }
+   return element;
+}
+
+/* Find the queries that may proceed with a traversal after another query of the
+ * thread launched one, as in a query inside another one's proceed loop or two
+ * that take turns. Queries that run one after the other are not among them, as
+ * rq_initialize starts over.
+ *
+ * Forward dataflow with two bits per query: `launched` since its initialize, and
+ * `lost`, launched but followed by another launch. Elements of an array count as
+ * queries of their own if all indices are constant. Otherwise the array has one
+ * pair of bits, and any two launches may be of different elements. */
+static void
+gen1_rq_find_overwritten(nir_function_impl *impl, struct util_dynarray *queries,
+                         const struct util_dynarray *ops)
+{
+   struct gen1_rq_state *states = queries->data;
+   const struct gen1_rq_op *op = ops->data;
+   const unsigned num_ops = util_dynarray_num_elements(ops, struct gen1_rq_op);
+
+   for (unsigned i = 0; i < num_ops; ++i) {
+      if (gen1_rq_element(nir_src_as_deref(op[i].intr->src[0])) < 0)
+         states[op[i].query_idx].dynamic_index = true;
+   }
+   unsigned num_slots = 0;
+   bool dynamic = false;
+   util_dynarray_foreach(queries, struct gen1_rq_state, state) {
+      state->first_slot = num_slots;
+      num_slots += !state->dynamic_index && glsl_type_is_array(state->query->type)
+         ? glsl_get_aoa_size(state->query->type) : 1;
+      dynamic |= state->dynamic_index;
+   }
+   if (num_slots < 2 && !dynamic)
+      return;
+
+   nir_metadata_require(impl, nir_metadata_block_index);
+   const unsigned words = BITSET_WORDS(num_slots);
+   BITSET_WORD *in =
+      rzalloc_array(NULL, BITSET_WORD, (impl->num_blocks + 1) * 2 * words);
+   BITSET_WORD *launched = in + impl->num_blocks * 2 * words;
+   BITSET_WORD *lost = launched + words;
+   bool changed;
+   do {
+      changed = false;
+      unsigned next_op = 0;
+      nir_foreach_block(block, impl) {
+         memcpy(launched, in + block->index * 2 * words,
+                2 * words * sizeof(BITSET_WORD));
+         /* The operations are in block order. */
+         for (; next_op < num_ops && op[next_op].intr->instr.block == block;
+              ++next_op) {
+            nir_intrinsic_instr *intr = op[next_op].intr;
+            struct gen1_rq_state *state = &states[op[next_op].query_idx];
+            const bool one = !state->dynamic_index;
+            const unsigned slot = state->first_slot +
+               (one ? gen1_rq_element(nir_src_as_deref(intr->src[0])) : 0);
+            const bool init = intr->intrinsic == nir_intrinsic_rq_initialize;
+            const bool proceed = intr->intrinsic == nir_intrinsic_rq_proceed;
+
+            if (proceed && BITSET_TEST(lost, slot))
+               state->overwritten = true;
+            /* A query that is terminated or starts over needs nothing. */
+            if (one && (init || intr->intrinsic == nir_intrinsic_rq_terminate)) {
+               BITSET_CLEAR(launched, slot);
+               BITSET_CLEAR(lost, slot);
+            }
+            if (proceed || (init && state->all_inits_eager)) {
+               const bool was_lost = BITSET_TEST(lost, slot);
+               for (unsigned w = 0; w < words; ++w)
+                  lost[w] |= launched[w];
+               if (one && !was_lost)
+                  BITSET_CLEAR(lost, slot);
+               BITSET_SET(launched, slot);
+            }
+         }
+         for (unsigned s = 0; s < 2; ++s) {
+            nir_block *succ = block->successors[s];
+            if (!succ || succ == impl->end_block)
+               continue;
+            BITSET_WORD *succ_in = in + succ->index * 2 * words;
+            for (unsigned w = 0; w < 2 * words; ++w) {
+               changed |= (launched[w] & ~succ_in[w]) != 0;
+               succ_in[w] |= launched[w];
+            }
+         }
+      }
+   } while (changed);
+   ralloc_free(in);
+}
+
 /* Emit the dispatch/warp-uniform SCS setup (context header 0x6000..0x6068 and
  * constant warp save-area words 256..288) once under a single subgroup leader check.
  * Either hoisted once before all launches sharing a dominating non-zero AS, or
@@ -2437,7 +2695,7 @@ gen1_rq_emit_launch(nir_builder *b,
          !(eager_hw_fields & GEN1_RQ_HW_DISTANCE) &&
          !state->needs_candidates && state->no_candidates;
       gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
-                              eager_hw_fields, skip_distance, true,
+                              eager_hw_fields, skip_distance, !state->restart,
                               (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0);
       if (state->needs_candidates) {
          if (state->eager_launch) {
@@ -2706,6 +2964,9 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       }
    }
 
+   if (layout->candidates)
+      gen1_rq_find_overwritten(impl, &queries, &ops);
+
    /* Prove per-query SCS exclusivity via forward dataflow over basic blocks so
     * candidate instance pointers (SCS 9152) and BVH leaf geometry indices (SCS
     * 1920) can be loaded lazily at rq_load / confirm / generate sites instead
@@ -2828,7 +3089,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       state->needs_candidates = layout->candidates &&
          (state->uses_candidates ||
           (state->proceed_observable && !state->no_candidates));
-      const bool can_defer_cand = state->needs_candidates &&
+      state->restart = state->needs_candidates && state->overwritten;
+      const bool can_defer_cand = state->needs_candidates && !state->restart &&
          state->exclusive_scs && !(state->cand_fields & GEN1_RQ_CAND_OPAQUE);
       state->defer_cand_node = can_defer_cand &&
          (state->cand_fields & GEN1_RQ_CAND_NODE) &&
@@ -2845,7 +3107,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          state->committed_node_loads == 1;
       state->defer_committed_dist = can_defer_committed &&
          state->committed_dist_loads == 1;
-      state->eager_launch = state->num_inits > 0 && state->all_inits_eager;
+      state->eager_launch = state->num_inits > 0 && state->all_inits_eager &&
+         !state->restart;
       state->flags = nir_local_variable_create(impl,
          gen1_rq_field_type(state->query->type, glsl_uint_type()), "rq_flags");
       if (!state->eager_launch) {
@@ -2874,7 +3137,10 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       state->refills = nir_local_variable_create(impl,
          gen1_rq_field_type(state->query->type, glsl_uint_type()), "rq_refills");
       if (state->needs_candidates) {
-         if (!state->eager_launch) {
+         if (state->restart) {
+            state->reported = nir_local_variable_create(impl,
+               gen1_rq_field_type(state->query->type, glsl_uvec4_type()), "rq_reported");
+         } else if (!state->eager_launch) {
             state->started = nir_local_variable_create(impl,
                gen1_rq_field_type(state->query->type, glsl_bool_type()), "rq_started");
          }
@@ -3132,6 +3398,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       nir_deref_instr *ctrl = state->ctrl
          ? gen1_rq_field_deref(&b, query, state->ctrl) : NULL;
       nir_deref_instr *refills = gen1_rq_field_deref(&b, query, state->refills);
+      nir_deref_instr *reported = state->reported
+         ? gen1_rq_field_deref(&b, query, state->reported) : NULL;
       nir_deref_instr *candidate[4] = {NULL};
       if (state->needs_candidates) {
          for (unsigned i = 0; i < 4; i++)
@@ -3144,6 +3412,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          if (state->needs_candidates) {
             if (started)
                nir_store_deref(&b, started, nir_imm_false(&b), 1);
+            if (reported)
+               nir_store_deref(&b, reported, nir_imm_ivec4(&b, 0, 0, 0, 0), 15);
             nir_store_deref(&b, cursor, nir_imm_int(&b, 0), 1);
             if (ctrl)
                nir_store_deref(&b, ctrl, nir_undef(&b, 1, 32), 1);
@@ -3230,17 +3500,25 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                nir_store_deref(&b, candidate[i], nir_undef(&b, 4, 32), 15);
          }
          nir_push_if(&b, nir_load_deref(&b, active));
-         if (state->needs_candidates)
+         if (started)
             nir_push_if(&b, nir_inot(&b, nir_load_deref(&b, started)));
+         /* The committed distance is the ray's tmax until there is a hit. */
          gen1_rq_emit_launch(&b, layout, fragment, warp_init_hoisted,
                              &hoisted_as, state, launched,
                              nir_load_deref(&b, as),
                              nir_load_deref(&b, flags), nir_load_deref(&b, mask),
                              nir_load_deref(&b, origin), nir_load_deref(&b, tmin),
                              nir_load_deref(&b, direction),
-                             nir_load_deref(&b, tmax), flags, active, started,
-                             refills, result, NULL);
-         if (state->needs_candidates) {
+                             state->restart
+                                ? nir_channel(&b, nir_load_deref(&b, result[1]), 2)
+                                : nir_load_deref(&b, tmax),
+                             flags, active, started, refills, result, NULL);
+         if (state->restart) {
+            nir_push_if(&b, nir_load_deref(&b, active));
+            gen1_rq_next_in_order(&b, state, active, flags, tmin, result,
+                                  candidate, refills, reported, more);
+            nir_pop_if(&b, NULL);
+         } else if (state->needs_candidates) {
             nir_pop_if(&b, NULL);
             nir_push_if(&b, nir_load_deref(&b, active));
             gen1_candidate_next(&b, active, cursor, flags, tmin, result,
