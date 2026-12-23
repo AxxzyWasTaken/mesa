@@ -44,24 +44,16 @@ struct hk_event_cmd {
    bool render, earlier;
    /* A render writes the status when it retires, after its maintenance. */
    bool retired;
-   /* The waits for the host ahead of it in the command buffer. */
-   uint32_t host_waits;
 };
 
 /* The same in a submission. */
 struct hk_event_op {
    struct hk_queue *queue;
    /* The points of the queue timeline that complete the submission, and the
-    * renders ahead of a set, 0 if there are none or the host cannot wait for
-    * them (hk_event_note_submit()). */
+    * renders ahead of a set, 0 if there are none. */
    uint64_t point, render;
-   /* The waits for the host ahead of it on the queue. */
-   struct hk_host_waits host_waits;
    uint32_t value;
    bool retired;
-   /* Another queue could wait for the host at the submission. So what is ahead
-    * of the operation there may run behind it. */
-   bool ahead;
    /* vkResetEvent may have come after the operation before this one ran. */
    bool cut;
    /* The submission had completed before the host last read the status. */
@@ -366,30 +358,6 @@ hk_event_query_queues(struct hk_device *dev, const struct hk_event *event)
    }
 }
 
-/* Ask again if a wait for the host may be over by now: once it is, the set
- * behind it is not held back any more. */
-static void
-hk_event_query_host_waits(struct hk_device *dev, const struct hk_event *event)
-{
-   util_dynarray_foreach(&event->ops, const struct hk_event_op, op) {
-      if (!hk_event_reached(op->queue, op->host_waits.point)) {
-         hk_event_query_queues(dev, event);
-         return;
-      }
-   }
-}
-
-/* Whether the GPU may still wait for the host ahead of `op` once `set`, which
- * was submitted earlier, has run. What is ahead of both on a queue is over. */
-static bool
-hk_event_may_wait_for_host(const struct hk_event_op *op,
-                           const struct hk_event_op *set)
-{
-   if (op->queue == set->queue && op->host_waits.count == set->host_waits.count)
-      return false;
-   return !hk_event_reached(op->queue, op->host_waits.point);
-}
-
 /* The latest set to complete, NULL if there is none or if a reset may have come
  * after it, also one of another queue (raced). With one, the event is set,
  * whichever queue wrote the status. */
@@ -429,30 +397,23 @@ hk_event_can_have_run(const struct hk_event *event,
  * Several can write it: a command buffer can be in flight more than once, and
  * timestamps do not tell their sets apart. The count of the resets leaves the
  * sets up to the next reset. On one queue the first of them has run, and any of
- * the others may have. So the event must be final after each of them. One that
- * may still wait for the host does not count: the host may answer only once it
- * has seen the first (hk_event_note_submit()).
+ * the others may have. So the event must be final after each of them.
  *
  * On several queues any of the sets can have run alone, so the first says
  * nothing about the others unless it completed. The set that did run is even
  * gone from the list if the host has seen it (same), and only then a reset of
- * another queue counted itself. So if all that hold the event back may still
- * wait for the host, the status alone has to do: the host may answer only once
- * it has seen that set.
+ * another queue counted itself.
  */
 static bool
 hk_event_is_set_by(const struct hk_event *event, uint32_t value, bool same,
                    bool *found, const struct hk_event_op **by)
 {
    const struct hk_event_op *first = NULL;
-   bool final = true, waits = true, queues = same;
+   bool final = true, queues = same;
    util_dynarray_foreach(&event->ops, const struct hk_event_op, op) {
       if (op->value != value || !hk_event_can_have_run(event, op))
          continue;
-      if (!hk_event_set_is_final(event, op)) {
-         final &= first && hk_event_may_wait_for_host(op, first);
-         waits &= !hk_event_reached(op->queue, op->host_waits.point);
-      }
+      final &= hk_event_set_is_final(event, op);
       if (!first)
          first = op;
       queues |= op->queue != first->queue;
@@ -463,7 +424,7 @@ hk_event_is_set_by(const struct hk_event *event, uint32_t value, bool same,
       return true;
    if (final && (!queues || hk_event_reached(first->queue, first->point)))
       *by = first;
-   return final || (queues && waits);
+   return final;
 }
 
 /* The reset has run, and so has all that its queue ran before. */
@@ -472,7 +433,7 @@ hk_event_note_reset_ran(struct hk_event *event, struct hk_event_op *reset)
 {
    util_dynarray_foreach(&event->ops, struct hk_event_op, op) {
       if (op->queue != reset->queue)
-         op->raced |= op < reset || op->ahead;
+         op->raced |= op < reset;
       else if (op <= reset)
          op->over = true;
    }
@@ -510,7 +471,7 @@ hk_event_find_resets(struct hk_event *event)
 /* Bring what the host knows of the event up to its status, with the lock held.
  * Returns whether the event is set for the host. */
 static bool
-hk_event_update(struct hk_device *dev, struct hk_event *event)
+hk_event_update(struct hk_event *event)
 {
    struct hk_event_op *ops = event->ops.data;
    const unsigned count =
@@ -556,8 +517,6 @@ hk_event_update(struct hk_device *dev, struct hk_event *event)
    if (word > HK_EVENT_SET && !event->set)
       by = hk_event_find_completed_set(event);
    if (word > HK_EVENT_SET && !event->set && !by) {
-      hk_event_query_host_waits(dev, event);
-
       /* A store writes its value to the low half of the status, on G17P and M5
        * to both (hk_event_write()). Anything else is a timestamp, and no two of
        * them are the same: if the host has seen the event set by this one, it
@@ -613,12 +572,12 @@ hk_event_update(struct hk_device *dev, struct hk_event *event)
 static bool
 hk_event_look(struct hk_device *dev, struct hk_event *event)
 {
-   if (hk_event_update(dev, event))
+   if (hk_event_update(event))
       return true;
    if (!p_atomic_read(event->status))
       return false;
    hk_event_query_queues(dev, event);
-   return hk_event_update(dev, event);
+   return hk_event_update(event);
 }
 
 void
@@ -636,13 +595,6 @@ hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
    bool chained = !queue->sync.exact_prior ||
                   queue->sync.tail[compute][HK_SYNC_VDM];
 
-   /* The waits for the host ahead of the command buffer, and the count after
-    * the last. */
-   struct hk_host_waits waits = queue->host_waits;
-   uint64_t last_wait = waits.count;
-   for (unsigned i = 0; i < count; ++i)
-      last_wait += container_of(cmds[i], struct hk_cmd_buffer, vk)->host_waits;
-
    for (unsigned i = 0; i < count; ++i) {
       const struct hk_cmd_buffer *cmd =
          container_of(cmds[i], struct hk_cmd_buffer, vk);
@@ -651,22 +603,13 @@ hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
          struct hk_event_op op = {
             .queue = queue,
             .point = point,
-            .host_waits = waits,
             .value = ec->value,
             .retired = ec->retired,
          };
-         if (ec->host_waits) {
-            op.host_waits.count += ec->host_waits;
-            op.host_waits.point = point;
-         }
          if (ec->value) {
             op.render = ec->render                ? point
                         : ec->earlier || chained ? earlier
                                                  : waited;
-            /* The submission may only complete once the host has seen this
-             * event and set another. So the status alone has to do. */
-            if (op.render == point && op.host_waits.count < last_wait)
-               op.render = 0;
          }
 
          /* A set of this command buffer that completed writes what it is about
@@ -682,12 +625,7 @@ hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
       chained |= req->cut || req->prior;
       if (earlier != point && hk_cmd_has_render(cmd))
          earlier = point;
-      if (cmd->host_waits) {
-         waits.count += cmd->host_waits;
-         waits.point = point;
-      }
    }
-   hk_queue_set_host_waits(queue, waits);
 }
 
 void
@@ -747,7 +685,7 @@ hk_event_host_write(struct hk_device *dev, struct hk_event *event, bool set)
 {
    simple_mtx_lock(&event->lock);
    hk_event_query_queues(dev, event);
-   hk_event_update(dev, event);
+   hk_event_update(event);
    p_atomic_set(event->status, set ? HK_EVENT_SET : 0);
    util_dynarray_foreach(&event->ops, struct hk_event_op, op)
       op->cut = !set;
@@ -827,7 +765,6 @@ hk_event_note_set(struct hk_cmd_buffer *cmd, struct hk_event *event,
    struct hk_event_cmd set = {
       .event = event,
       .earlier = kinds & ~HK_SYNC_COMPUTE,
-      .host_waits = cmd->host_waits,
    };
    u_foreach_bit(k, hk_sync_full_kinds(kinds)) {
       const struct hk_sync_dep *req = &cmd->sync.req[k][HK_SYNC_VDM];
@@ -865,7 +802,6 @@ hk_event_note_reset(struct hk_cmd_buffer *cmd, struct hk_event *event)
 
    const struct hk_event_cmd reset = {
       .event = event,
-      .host_waits = cmd->host_waits,
    };
    util_dynarray_append(&cmd->event_cmds, reset);
 }

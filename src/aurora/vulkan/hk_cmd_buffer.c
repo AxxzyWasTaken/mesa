@@ -1693,7 +1693,6 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
    util_dynarray_clear(&cmd->oq_ends);
    util_dynarray_clear(&cmd->event_cmds);
-   cmd->host_waits = 0;
    cmd->ts_qreset_inline_count = 0;
    cmd->ts_qreset_overflow = false;
    hk_release_oq_segments(cmd);

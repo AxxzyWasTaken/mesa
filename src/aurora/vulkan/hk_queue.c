@@ -7564,7 +7564,6 @@ check_ts_aliases:
       (dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
    const uint64_t undo_timeline_value = queue->drm.timeline_value;
    const uint32_t undo_sib_next = queue->sib.next;
-   const struct hk_host_waits undo_host_waits = queue->host_waits;
 
    const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
       queue->sync.submitted[HK_SYNC_VDM], queue->sync.submitted[HK_SYNC_CDM],
@@ -8958,7 +8957,6 @@ check_ts_aliases:
             hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
             queue->drm.timeline_value = undo_timeline_value;
             queue->sib.next = undo_sib_next;
-            hk_queue_set_host_waits(queue, undo_host_waits);
             for (unsigned i = 0; i < original->command_buffer_count; ++i) {
                hk_query_forget_submit(
                   (struct hk_cmd_buffer *)original->command_buffers[i], queue,
@@ -9183,7 +9181,6 @@ check_ts_aliases:
          hk_sync_queue_undo_rollback(&queue->sync, &queue->sync_undo);
          queue->drm.timeline_value = undo_timeline_value;
          queue->sib.next = undo_sib_next;
-         hk_queue_set_host_waits(queue, undo_host_waits);
          for (unsigned i = 0; i < original->command_buffer_count; ++i) {
             hk_query_forget_submit(
                (struct hk_cmd_buffer *)original->command_buffers[i], queue,

@@ -67,13 +67,6 @@ struct hk_event {
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_event, base, VkEvent, VK_OBJECT_TYPE_EVENT)
 
-/* The waits of a queue for events that the host may set after the submission
- * (hk_cmd_buffer::host_waits): how many there were, and the point of the queue
- * timeline that completes the submission with the last, 0 without any. */
-struct hk_host_waits {
-   uint64_t count, point;
-};
-
 void hk_events_init(struct hk_device *dev);
 void hk_events_finish(struct hk_device *dev);
 
