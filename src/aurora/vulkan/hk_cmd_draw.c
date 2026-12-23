@@ -13437,11 +13437,6 @@ hk_fs_reads_stale_atts(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
    return cs && cs->stale_atts && (cs->stale_atts & hk_fs_input_atts(cmd, fs));
 }
 
-/* Forward declaration; defined below once fast-link helpers are in scope. */
-static bool
-hk_next_draw_may_split_for_input(struct hk_cmd_buffer *cmd,
-                                 const struct hk_cs *cs);
-
 /* A fragment shader whose depth/stencil feedback loop is dynamic draws with
  * its zs_self_dep twin while the loop includes depth or stencil, as a
  * pipeline created with the depth/stencil feedback-loop flag would. */
@@ -26918,33 +26913,74 @@ hk_flush_viewport_twin(struct hk_cmd_buffer *cmd)
  * nothing affecting the fragment fast-link key is dirty. */
 static bool
 hk_local_read_draw_on_chip(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
-                           struct hk_shader *fs, bool *lr_enabled_out)
+                           struct hk_shader *fs)
 {
-   if (lr_enabled_out)
-      *lr_enabled_out = false;
-   if (!fs || !fs->local_read_nir)
+   if (!fs->local_read_nir)
       return false;
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
-   if (hk_fast_link_fs_is_valid(cmd, cs, fs, hw_vs)) {
-      if (lr_enabled_out)
-         *lr_enabled_out = gfx->fast_link_fs.key.local_read.enabled;
+   if (hk_fast_link_fs_is_valid(cmd, cs, fs, hw_vs))
       return gfx->linked[MESA_SHADER_FRAGMENT]->uses_local_read_tile;
-   }
 
    struct hk_fast_link_key_fs lr_key;
    if (!hk_fill_fast_link_key_fs(cmd, fs, hw_vs, &lr_key, false))
       return false;
 
-   if (lr_enabled_out)
-      *lr_enabled_out = lr_key.local_read.enabled;
    if (!hk_link_fs(cmd, cs, fs, &lr_key))
       return false;
 
    if (gfx->linked_dirty & BITFIELD_BIT(MESA_SHADER_FRAGMENT))
       gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_FRAGMENT);
    return gfx->linked[MESA_SHADER_FRAGMENT]->uses_local_read_tile;
+}
+
+/* Whether the pass has to be split before a draw with this fragment shader,
+ * because it reads input attachments through memory while only the tiles hold
+ * what it has to see. May link the shader to find out. */
+static bool
+hk_draw_needs_input_split(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                          struct hk_shader *fs)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   if (fs->local_read_nir &&
+       hk_fast_link_fs_is_valid(cmd, cs, fs, hk_bound_hw_vs(gfx)) &&
+       gfx->linked[MESA_SHADER_FRAGMENT]->uses_local_read_tile)
+      return false;
+
+   const bool reads_stale_atts = hk_fs_reads_stale_atts(cmd, cs, fs);
+   if (!gfx->render.kept_local_read_barrier && !reads_stale_atts)
+      return false;
+
+   return hk_barrier_local_read_draw_needs_split(
+      gfx->render.kept_local_read_barrier, reads_stale_atts, cmd->in_meta,
+      fs->info.fs.has_input_attachments,
+      hk_local_read_draw_on_chip(cmd, cs, fs));
+}
+
+/* Choose the fragment form and prepare the shaders of the draw, if anything
+ * that they depend on changed. */
+static inline void
+hk_flush_dirty_shaders(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+
+   if (unlikely(gfx->shaders_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
+                IS_DIRTY(RS_PROVOKING_VERTEX) ||
+                IS_DIRTY(RS_LINE_STIPPLE_ENABLE) || IS_DIRTY(RS_LINE_MODE)))
+      hk_update_first_fan(cmd);
+
+   if (unlikely(gfx->shaders_dirty ||
+                BITSET_TEST(dyn->dirty,
+                            MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE) ||
+                BITSET_TEST(dyn->dirty,
+                            MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
+                BITSET_TEST(dyn->dirty,
+                            MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)))
+      hk_flush_shaders(cmd);
 }
 
 /* Whether hk_flush_gfx_state() will split the pass before the next draw
@@ -26961,21 +26997,7 @@ hk_next_draw_may_split_for_input(struct hk_cmd_buffer *cmd,
        cmd->in_meta)
       return false;
 
-   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   if (unlikely(gfx->shaders_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
-                IS_DIRTY(RS_PROVOKING_VERTEX) ||
-                IS_DIRTY(RS_LINE_STIPPLE_ENABLE) || IS_DIRTY(RS_LINE_MODE)))
-      hk_update_first_fan(cmd);
-
-   if (unlikely(gfx->shaders_dirty ||
-                BITSET_TEST(dyn->dirty,
-                            MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE) ||
-                BITSET_TEST(dyn->dirty,
-                            MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
-                BITSET_TEST(dyn->dirty,
-                            MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)))
-      hk_flush_shaders(cmd);
-
+   hk_flush_dirty_shaders(cmd);
    if (vk_command_buffer_has_error(&cmd->vk))
       return true;
 
@@ -26984,22 +27006,7 @@ hk_next_draw_may_split_for_input(struct hk_cmd_buffer *cmd,
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
    struct hk_shader *fs = hk_bound_fs(cmd);
-   if (!fs)
-      return false;
-
-   if (fs->local_read_nir &&
-       hk_fast_link_fs_is_valid(cmd, cs, fs, hk_bound_hw_vs(gfx)) &&
-       gfx->linked[MESA_SHADER_FRAGMENT]->uses_local_read_tile)
-      return false;
-
-   const bool reads_stale_atts = hk_fs_reads_stale_atts(cmd, cs, fs);
-   if (!gfx->render.kept_local_read_barrier && !reads_stale_atts)
-      return false;
-
-   const bool on_chip = hk_local_read_draw_on_chip(cmd, cs, fs, NULL);
-   return hk_barrier_local_read_draw_needs_split(
-      gfx->render.kept_local_read_barrier, reads_stale_atts, cmd->in_meta,
-      fs->info.fs.has_input_attachments, on_chip);
+   return fs && hk_draw_needs_input_split(cmd, cs, fs);
 }
 
 static __attribute__((noinline)) struct hk_cs *
@@ -27010,24 +27017,12 @@ hk_flush_local_read_split(struct hk_cmd_buffer *cmd,
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_shader *fs = hk_bound_fs(cmd);
-   if (fs && fs->local_read_nir &&
-       hk_fast_link_fs_is_valid(cmd, cs, fs, hk_bound_hw_vs(gfx)) &&
-       gfx->linked[MESA_SHADER_FRAGMENT]->uses_local_read_tile)
-      return cs;
-
-   const bool reads_stale_atts = fs && hk_fs_reads_stale_atts(cmd, cs, fs);
-   if (!fs || (!gfx->render.kept_local_read_barrier && !reads_stale_atts))
-      return cs;
-
-   bool lr_enabled = false;
-   const bool on_chip = hk_local_read_draw_on_chip(cmd, cs, fs, &lr_enabled);
-   if (!hk_barrier_local_read_draw_needs_split(
-          gfx->render.kept_local_read_barrier, reads_stale_atts, cmd->in_meta,
-          fs->info.fs.has_input_attachments, on_chip))
+   if (!fs || !hk_draw_needs_input_split(cmd, cs, fs))
       return cs;
 
    perf_debug(cmd, "Splitting pass for DRAM input-attachment read (lr_nir=%u lr_en=%u)",
-              fs->local_read_nir != NULL, lr_enabled);
+              fs->local_read_nir != NULL,
+              fs->local_read_nir && gfx->fast_link_fs.key.local_read.enabled);
    hk_end_graphics_for_draw(cmd, batch);
    cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
    if (!cs)
@@ -27288,19 +27283,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
 
-   if (unlikely(gfx->shaders_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
-                IS_DIRTY(RS_PROVOKING_VERTEX) ||
-                IS_DIRTY(RS_LINE_STIPPLE_ENABLE) || IS_DIRTY(RS_LINE_MODE)))
-      hk_update_first_fan(cmd);
-
-   if (unlikely(gfx->shaders_dirty ||
-                BITSET_TEST(dyn->dirty,
-                            MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE) ||
-                BITSET_TEST(dyn->dirty,
-                            MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
-                BITSET_TEST(dyn->dirty,
-                            MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)))
-      hk_flush_shaders(cmd);
+   hk_flush_dirty_shaders(cmd);
 
    if (!cmd->in_meta && dev->g17p_storage_decomp.enabled) {
       if (unlikely(gfx->shaders_write_memory))
