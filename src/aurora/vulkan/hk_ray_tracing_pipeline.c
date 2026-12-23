@@ -1743,10 +1743,11 @@ hk_callable_push(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_store_var(b, state->shader_call_data_offset,
                  nir_iadd_imm(b, payload, -(int)delta), 1);
    nir_store_var(b, state->shader_record_ptr, entry.shader_record_ptr, 1);
-   nir_store_var(b, ctx->pc,
-                 hk_rt_entry_pc(b, compiler, ctx, entry.value,
-                                MESA_SHADER_CALLABLE), 1);
-   nir_store_var(b, ctx->called, nir_imm_true(b), 1);
+   nir_def *pc = hk_rt_entry_pc(b, compiler, ctx, entry.value,
+                                MESA_SHADER_CALLABLE);
+   nir_store_var(b, ctx->pc, pc, 1);
+   /* A record without a shader does nothing: the caller resumes at once. */
+   nir_store_var(b, ctx->called, nir_ine_imm(b, pc, 0), 1);
 }
 
 static void
