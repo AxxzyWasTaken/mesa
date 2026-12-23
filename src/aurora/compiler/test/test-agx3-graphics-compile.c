@@ -2414,9 +2414,12 @@ test_combined_sampler_root(void)
 static bool
 test_combined_sampler_binding_scope(void)
 {
-   /* Positive layout, then a texture in descriptor set 1 and a sampler that
-    * does not follow its texture. */
-   for (unsigned variant = 0; variant < 3; variant++) {
+   /* g17p = false, as the driver calls the pass for the M6. A texture in
+    * descriptor set 1 (variant 1) and a sampler that does not follow its
+    * texture (2) are refused. A float sample at level 0 is accepted, and so
+    * are level 1 (3), an implicit level (4) and an integer result (5). */
+   for (unsigned variant = 0; variant < 6; variant++) {
+      const bool implicit_level = variant == 4;
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "combined sampler binding");
       nir_def *image = nir_bindless_image_agx(
@@ -2424,24 +2427,26 @@ test_combined_sampler_binding_scope(void)
       nir_def *sampler = nir_bindless_sampler_agx(
          &b, nir_imm_int(&b, variant == 2 ? 104 : 96),
          nir_imm_intN_t(&b, 3, 16), .desc_set = 0);
-      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
-      tex->op = nir_texop_txl;
+      nir_tex_instr *tex =
+         nir_tex_instr_create(b.shader, implicit_level ? 3 : 4);
+      tex->op = implicit_level ? nir_texop_tex : nir_texop_txl;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-      tex->dest_type = nir_type_float32;
+      tex->dest_type = variant == 5 ? nir_type_uint32 : nir_type_float32;
       tex->coord_components = 2;
       tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
                                        nir_imm_vec2(&b, 0.5, 0.5));
       tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
       tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
-      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod,
-                                       nir_imm_float(&b, 0.0));
+      if (!implicit_level)
+         tex->src[3] = nir_tex_src_for_ssa(
+            nir_tex_src_lod, nir_imm_float(&b, variant == 3 ? 1.0 : 0.0));
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
       fs_store_colour(&b, &tex->def);
       struct agx_g17p_combined_sampler_binding binding = {0};
       const bool lowered =
          agx_nir_lower_g17p_combined_sampler(b.shader, &binding, false);
-      const bool ok = lowered == (variant == 0) &&
+      const bool ok = lowered == (variant != 1 && variant != 2) &&
          (!lowered || (binding.texture_offset_B == 64 &&
                        binding.sampler_index_offset_B == 104));
       ralloc_free(b.shader);

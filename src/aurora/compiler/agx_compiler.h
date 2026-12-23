@@ -1562,7 +1562,9 @@ bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
 /* Whether a main-program float add, multiply or FMA is a native
- * uniform-operand form on AGX3B or AGX3C (agx3_uniform_float_encode). */
+ * uniform-operand form: at 32 bits on AGX3B and AGX3C
+ * (agx3_uniform_float_encode), at 16 bits on AGX3B only
+ * (agx3_uniform_half_encode). */
 bool agx3_float_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
