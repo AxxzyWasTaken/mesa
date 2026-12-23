@@ -1307,6 +1307,12 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_dispatch_precomp', '-Wl,--wrap=hk_g17p_meta_fill_addr',
       '-Wl,--wrap=hk_pool_upload'])
+  hk_sparse_guard_device_test = executable('hk_sparse_guard_device_test',
+    files('tests/test-hk-sparse-guard-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args])
   hk_upload_chain_device_test = executable('hk_upload_chain_device_test',
     files('tests/test-hk-upload-chain-device.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
