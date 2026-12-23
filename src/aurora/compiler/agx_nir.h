@@ -80,6 +80,7 @@ bool agx_nir_opt_half_bitfield_extract(struct nir_shader *shader);
 bool agx_nir_opt_bypass_packed_byte_extract(struct nir_shader *shader);
 bool agx_nir_opt_narrow_signed_half(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
+bool agx_nir_cleanup_pack(struct nir_shader *shader);
 bool agx_nir_fuse_lea(struct nir_shader *shader);
 bool agx_nir_lower_lea(struct nir_shader *shader);
 bool agx_nir_fuse_selects(struct nir_shader *shader);

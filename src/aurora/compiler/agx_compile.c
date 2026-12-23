@@ -15684,6 +15684,11 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
     * into u2u32(unpack_32_2x16_split_y) (the pass also matches that form). */
    NIR_PASS(late_progress, nir, agx_nir_fold_extract16_bfe);
    NIR_PASS(late_progress, nir, agx_nir_lower_algebraic_late);
+   /* Fragment shaders rarely pack more than their pixel coordinates. That saves
+    * one instruction, but moves the registers of everything after it, and some
+    * large shaders then need more of them. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      NIR_PASS(late_progress, nir, agx_nir_cleanup_pack);
    /* AGX3B and AGX3C other than G18G narrow f32 to f16 toward zero in one
     * instruction (agx_device_key_native_f2f16_rtz()). Everything else steps
     * back from the round-to-nearest-even result. */

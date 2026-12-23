@@ -1025,6 +1025,7 @@ if with_tests
          'test/test-signed-zero-fma.cpp',
          'test/test-negated-minifloat.cpp',
          'test/test-dual-absolute-select.cpp',
+         'test/test-cleanup-pack.cpp',
          'test/test-native-form-regressions.cpp',
          'test/test-inline-mrt.cpp',
          'test/test-mrt-terminal-tail.cpp',

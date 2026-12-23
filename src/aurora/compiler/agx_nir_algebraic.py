@@ -796,6 +796,26 @@ fold_ubyte_to_float = [
      ('u2f32', ('u2u8', ('unpack_32_2x16_split_y', a)))),
 ]
 
+# lower_pack builds words out of halves, often where the shader takes the halves
+# apart again, or merges them itself: D3D's f32tof16(x) | (f32tof16(y) << 16)
+# is two packs with a zero half and an or. Nothing folded these, because
+# nir_opt_algebraic does not run after the late lowering.
+cleanup_pack = [
+    (('unpack_32_2x16_split_x', ('pack_32_2x16_split', 'a@16', 'b@16')), a),
+    (('unpack_32_2x16_split_y', ('pack_32_2x16_split', 'a@16', 'b@16')), b),
+    (('unpack_32_2x16_split_x', ('u2u32', 'a@16')), a),
+    (('unpack_32_2x16_split_y', ('u2u32', 'a@16')), 0),
+
+    (('ior', ('pack_32_2x16_split', 'a@16', 0), ('pack_32_2x16_split', 0, 'b@16')),
+     ('pack_32_2x16_split', a, b)),
+    (('ior', ('u2u32', 'a@16'), ('pack_32_2x16_split', 0, 'b@16')),
+     ('pack_32_2x16_split', a, b)),
+    (('ior', ('iand(is_used_once)', 'a@32', '#c(agx_is_u16)'),
+      ('pack_32_2x16_split', 0, 'b@16')),
+     ('pack_32_2x16_split',
+      ('iand', ('unpack_32_2x16_split_x', a), ('u2u16', c)), b)),
+]
+
 # |a - b| of two unsigned bytes: their 16-bit differences a - b and b - a are
 # opt_selects hoists single-use negations out of select trees so the final
 # negation can fold into a downstream add, but it runs after
@@ -1139,6 +1159,8 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_algebraic_late",
                                       lower_sm5_shift + lower_pack +
                                       lower_selects).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_cleanup_pack",
+                                      cleanup_pack).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_f2f16_rtz",
                                       lower_f2f16_rtz).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_f2bf_rtne",
