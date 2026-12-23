@@ -892,9 +892,9 @@ main(void)
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, false, 16));
    assert(!hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_UNKNOWN, false, 8));
 
-   /* G16G (M4) shares AGX3B ISA + HAL200 CS with G17P, while event-wait GPU
-    * polling stays G17P-only and VDM indirect index bounds cover all AGX3
-    * path chips (including G17D per agx_chip_vdm_indirect_index_bounds). */
+   /* G16G (M4) shares AGX3B ISA + HAL200 CS with G17P, while VDM indirect
+    * index bounds cover all AGX3 path chips (including G17D per
+    * agx_chip_vdm_indirect_index_bounds). */
    assert(agx_chip_isa_encoding(AGX_CHIP_G16G) == AGX_ISA_ENCODING_AGX3B);
    assert(agx_chip_isa_encoding(AGX_CHIP_G17P) == AGX_ISA_ENCODING_AGX3B);
    assert(agx_chip_isa_encoding(AGX_CHIP_G15S) == AGX_ISA_ENCODING_AGX3B);
