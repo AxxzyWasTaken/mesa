@@ -34,8 +34,9 @@ class nir_opt_varyings_test_mesh_loop : public nir_opt_varyings_test {
       create_shaders(MESA_SHADER_MESH, MESA_SHADER_FRAGMENT);
 
       const nir_alu_type type = (nir_alu_type)(nir_type_float | bit_size);
-      nir_def *first = nir_load_push_constant(b1, 1, bit_size,
-                                              nir_imm_int(b1, 0), .range = 160);
+      nir_def *first =
+         nir_load_push_constant(b1, 1, bit_size, nir_imm_int(b1, 0));
+      nir_intrinsic_set_range(nir_def_as_intrinsic(first), 160);
       nir_variable *counter =
          nir_local_variable_create(b1->impl, glsl_uint_type(), "i");
       nir_store_var(b1, counter, nir_imm_int(b1, 0), 0x1);
@@ -45,20 +46,21 @@ class nir_opt_varyings_test_mesh_loop : public nir_opt_varyings_test {
          nir_break_if(b1, nir_uge_imm(b1, i, 40));
 
          nir_def *value = first;
-         if (stored == VERTEX_VALUE)
+         if (stored == VERTEX_VALUE) {
             value = nir_load_push_constant(b1, 1, bit_size,
-                                           nir_imul_imm(b1, i, 4),
-                                           .range = 160);
-         else if (stored == CONSTANT)
+                                           nir_imul_imm(b1, i, 4));
+            nir_intrinsic_set_range(nir_def_as_intrinsic(value), 160);
+         } else if (stored == CONSTANT) {
             value = nir_imm_floatN_t(b1, 3.5, bit_size);
+         }
 
          nir_io_semantics sem = {0};
          sem.location = VARYING_SLOT_VAR0;
          sem.num_slots = 1;
-         nir_store_per_vertex_output(b1, value, i, nir_imm_int(b1, 0),
-                                     .write_mask = 0x1,
-                                     .src_type = type,
-                                     .io_semantics = sem);
+         nir_intrinsic_instr *store =
+            nir_store_per_vertex_output(b1, value, i, nir_imm_int(b1, 0));
+         nir_intrinsic_set_src_type(store, type);
+         nir_intrinsic_set_io_semantics(store, sem);
          nir_store_var(b1, counter, nir_iadd_imm(b1, i, 1), 0x1);
       }
       nir_pop_loop(b1, NULL);
