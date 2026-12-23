@@ -2050,7 +2050,8 @@ hk_query_forget_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
       if (s->queue != queue || s->point != point)
          continue;
       hk_oq_set_latest_submit(s, s->prev_queue, s->prev_point);
-      /* Last, so that whoever sees this count finds the change as well. */
+      /* Last, so that whoever sees this count finds the change as well, but
+       * before the queue uses the point again (hk_oq_latest_signalled()). */
       p_atomic_inc(&s->forgotten);
    }
 }
@@ -2084,6 +2085,29 @@ static bool
 hk_oq_submit_signalled(struct hk_oq_submit s)
 {
    return !s.point || s.point <= p_atomic_read(&s.queue->drm.signalled_value);
+}
+
+/* Look up the latest submission that ended query, and return whether it is
+ * known to be complete. *forgotten is how many were forgotten before that.
+ *
+ * Once a submission is forgotten, its queue uses the point again for other
+ * work. That may complete while the submission before the forgotten one still
+ * runs, so a point that was reached only counts if nothing was forgotten since
+ * the lookup. The count changes before the queue can use the point again:
+ * whoever sees that work complete also sees the new count, if it reads the
+ * count afterwards. */
+static bool
+hk_oq_latest_signalled(struct hk_query_pool *pool, uint32_t query,
+                       struct hk_oq_submit *latest, uint32_t *forgotten)
+{
+   struct hk_oq_submit *s = &pool->oq_submit[query];
+   do {
+      *forgotten = p_atomic_read(&s->forgotten);
+      *latest = hk_oq_latest_submit(pool, query);
+      if (!hk_oq_submit_signalled(*latest))
+         return false;
+   } while (p_atomic_read(&s->forgotten) != *forgotten);
+   return true;
 }
 
 struct hk_pending_query_stamp {
@@ -3428,10 +3452,11 @@ hk_query_stamps_note_untracked_access(struct hk_device *dev,
  *
  * A submission is noted before the kernel gets it, and forgotten again if the
  * kernel does not (hk_query_forget_submit()). Nothing signals its point then,
- * until the queue happens to use it for other work. A wait that finds a
- * submission forgotten looks the latest one up again. It does not do so for one
- * that was only replaced: that one completes, and a query that is submitted
- * over and over could keep the wait going forever.
+ * until the queue happens to use it for other work, and that says nothing about
+ * the query (hk_oq_latest_signalled()). Whether its point was reached or not, a
+ * wait that finds a submission forgotten looks the latest one up again. It does
+ * not do so for one that was only replaced: that one completes, and a query
+ * that is submitted over and over could keep the wait going forever.
  *
  * pending is what a read of several queries found incomplete so far, zero at
  * first: queries of one submission share one syncobj query.
@@ -3445,11 +3470,9 @@ hk_oq_submission_done(struct hk_device *dev, struct hk_query_pool *pool,
    if (!pool->oq_submit)
       return VK_SUCCESS;
 
-   /* The count before the submission: if that is forgotten, the count changes
-    * afterwards. */
-   uint32_t forgotten = p_atomic_read(&pool->oq_submit[query].forgotten);
-   struct hk_oq_submit latest = hk_oq_latest_submit(pool, query);
-   if (hk_oq_submit_signalled(latest))
+   uint32_t forgotten;
+   struct hk_oq_submit latest;
+   if (hk_oq_latest_signalled(pool, query, &latest, &forgotten))
       return VK_SUCCESS;
 
    struct hk_queue *queue = latest.queue;
@@ -3489,28 +3512,23 @@ hk_oq_submission_done(struct hk_device *dev, struct hk_query_pool *pool,
                                        NULL);
       if (ret == 0) {
          hk_queue_note_signalled(queue, point);
-         break;
-      }
-      if (ret != -ETIME) {
+      } else if (ret != -ETIME) {
          result =
             vk_device_set_lost(&dev->vk, "query submission wait: %d", ret);
          break;
-      }
-      if (!wait) {
+      } else if (!wait) {
          *pending = (struct hk_oq_submit){.queue = queue, .point = point};
          *done = false;
          break;
+      } else {
+         result = vk_device_check_status(&dev->vk);
+         if (result != VK_SUCCESS)
+            break;
       }
 
-      result = vk_device_check_status(&dev->vk);
-      if (result != VK_SUCCESS)
-         break;
-
-      const uint32_t now = p_atomic_read(&pool->oq_submit[query].forgotten);
-      if (now != forgotten) {
-         forgotten = now;
-         latest = hk_oq_latest_submit(pool, query);
-         if (hk_oq_submit_signalled(latest))
+      /* Also if the point was reached: other work may have reached it. */
+      if (p_atomic_read(&pool->oq_submit[query].forgotten) != forgotten) {
+         if (hk_oq_latest_signalled(pool, query, &latest, &forgotten))
             break;
 
          /* The eventfd waits for the submission before. */
@@ -3522,6 +3540,8 @@ hk_oq_submission_done(struct hk_device *dev, struct hk_query_pool *pool,
          syncobj = queue->drm.syncobj;
          continue;
       }
+      if (ret == 0)
+         break;
 
       if (!mark) {
          /* The submission ends the sleep when it completes, also if the
@@ -3687,6 +3707,8 @@ hk_oq_spin_until_retired(struct hk_device *dev, struct hk_query_pool *pool,
                          uint32_t query)
 {
    const uint64_t spin_deadline_ns = os_time_get_nano() + 20000ull;
+   struct hk_oq_submit latest;
+   uint32_t forgotten;
 
    for (uint32_t spin = 0; spin < 16384u; spin++) {
       if (pool->avail_shift && hk_query_available_value(pool, query) > 1)
@@ -3694,7 +3716,7 @@ hk_oq_spin_until_retired(struct hk_device *dev, struct hk_query_pool *pool,
 
       /* The mark before the submission, see hk_oq_latest_submit(). */
       if (hk_query_is_available(dev, pool, query) &&
-          hk_oq_submit_signalled(hk_oq_latest_submit(pool, query)))
+          hk_oq_latest_signalled(pool, query, &latest, &forgotten))
          return true;
 
       if ((spin & 15u) == 15u && os_time_get_nano() >= spin_deadline_ns)

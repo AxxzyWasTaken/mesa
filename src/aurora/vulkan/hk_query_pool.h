@@ -50,7 +50,8 @@ struct hk_query_pool {
       uint64_t prev_point;
       /* Odd while queue and point change. */
       uint32_t seq;
-      /* How many submissions were forgotten, for a read that waits for one. */
+      /* How many submissions were forgotten, for a read that looked one up:
+       * its queue uses the point again for other work. */
       uint32_t forgotten;
    } *oq_submit;
 };
