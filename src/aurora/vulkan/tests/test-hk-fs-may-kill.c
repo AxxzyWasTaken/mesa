@@ -3464,7 +3464,7 @@ local_read_msaa_force_early_ssbo_fs(struct hk_device *dev, unsigned samples)
       .rasterization_samples = samples,
       .sample_shading_enable = true,
       .min_sample_shading = 1.0f,
-      .sample_mask = BITFIELD_MASK(samples),
+      .sample_mask = (uint16_t)BITFIELD_MASK(samples),
    };
    struct vk_graphics_pipeline_state state = {.ms = &ms};
    struct vk_descriptor_set_layout *layouts[] = {&set->vk};

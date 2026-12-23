@@ -124,10 +124,9 @@ static void
 check_fresh_shapes(struct pipe_screen *screen, const struct agx_device *dev,
                    bool is_gen9)
 {
-   /* Hold all test resources live until the end of this check: drm-shim
-    * allocates backing storage from a shared mem_fd VMA heap without
-    * re-zeroing freed ranges, so keeping each BO live ensures every shape
-    * sees a fresh zeroed region matching real kernel GEM_CREATE behavior. */
+   /* Hold all test resources live until the end of this check. The BO of a
+    * freed one goes to the BO cache, and the next shape could get it back,
+    * mapped and written, instead of a new one. */
    struct pipe_resource *live[32] = {0};
    unsigned nr_live = 0;
 

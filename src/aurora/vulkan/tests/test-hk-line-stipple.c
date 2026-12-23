@@ -117,6 +117,8 @@ test_fs_prolog_compile(void)
       AGX_CHIP_G16G,
       AGX_CHIP_G17P,
       AGX_CHIP_G17G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
@@ -137,15 +139,12 @@ test_fs_prolog_compile(void)
       assert(b.shader->info.fs.uses_discard);
 
       struct agx_shader_key key = {
-         .dev = {
-            .chip = chips[i],
-            .encoding = agx_chip_isa_encoding(chips[i]),
-         },
          .reserved_preamble = AGX_ABI_FUNI_ROOT + 4,
          .no_preamble = true,
          .fs.cf_base = pkey.cf_base,
          .fs.nr_samples = 1,
       };
+      agx_device_key_set_target(&key.dev, chips[i]);
       struct agx_shader_part part = {0};
       bool ok = agx_compile_shader_nir(b.shader, &key, &part);
       assert(ok);
