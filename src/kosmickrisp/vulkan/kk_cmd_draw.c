@@ -1457,17 +1457,9 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       desc->root_dirty = true;
    }
 
-   if (IS_DIRTY(RS_FRONT_FACE) || IS_DIRTY(TS_DOMAIN_ORIGIN) ||
-       IS_SHADER_DIRTY(TESS_CTRL) || IS_SHADER_DIRTY(TESS_EVAL)) {
-      bool front_face_ccw = dyn->rs.front_face != VK_FRONT_FACE_CLOCKWISE;
-      if (cmd->state.shaders[MESA_SHADER_TESS_EVAL]) {
-         front_face_ccw ^= gfx->tess.info.ccw;
-         front_face_ccw ^=
-            dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
-      }
-      mtl_set_front_face_winding(enc, front_face_ccw
-                                         ? MTL_WINDING_COUNTER_CLOCKWISE
-                                         : MTL_WINDING_CLOCKWISE);
+   if (IS_DIRTY(RS_FRONT_FACE)) {
+      mtl_set_front_face_winding(
+         enc, vk_front_face_to_mtl_winding(dyn->rs.front_face));
    }
 
    if (IS_DIRTY(RS_DEPTH_BIAS_FACTORS) || IS_DIRTY(RS_DEPTH_BIAS_ENABLE)) {

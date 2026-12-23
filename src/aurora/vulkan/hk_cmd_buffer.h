@@ -120,7 +120,6 @@ struct hk_g17p_bind_tail_dyn_state {
    uint8_t front_face;
    uint8_t line_mode;
    uint8_t depth_compare_op;
-   uint8_t domain_origin;
    uint8_t rasterization_samples;
    bool line_stipple_enable;
    bool depth_clip_negative_one_to_one;

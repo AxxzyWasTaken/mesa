@@ -31,24 +31,13 @@ poly_tcs_unrolled_id(constant struct poly_tess_params *p, uint3 wg_id)
  *
  * 1. the index buffer is U32
  * 2. the index is in bounds
+ * 3. the tessellator already wrote triangles with the right winding
  *
  * Therefore we do a simple load. No bounds checking needed.
  */
 uint32_t
 poly_load_tes_index(constant struct poly_tess_params *p, uint32_t index)
 {
-   /* Swap second and third vertices of each triangle to flip winding order
-    * dynamically if needed.
-    */
-   if (p->ccw) {
-      uint id = index % 3;
-
-      if (id == 1)
-         index++;
-      else if (id == 2)
-         index--;
-   }
-
    return p->index_buffer[index];
 }
 
