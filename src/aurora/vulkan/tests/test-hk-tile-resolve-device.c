@@ -69,6 +69,10 @@ static PFN_vkGetDeviceProcAddr gdpa;
 #define WIDE   VK_FORMAT_R16G16B16A16_SFLOAT
 #define UINT   VK_FORMAT_R8G8B8A8_UINT
 
+/* At 4x eight colours of 16 bytes a sample fit in no chip's tile. */
+#define HUGE_COLOR VK_FORMAT_R32G32B32A32_SFLOAT
+#define MAX_COLORS 8
+
 #define Z  VK_IMAGE_ASPECT_DEPTH_BIT
 #define S  VK_IMAGE_ASPECT_STENCIL_BIT
 #define ZS (Z | S)
@@ -205,6 +209,16 @@ static const struct test {
     .zs = Z},
    {"only depth, clear", NARROW, 0, ANY, DROP, false, WHOLE, .zs = Z},
    {"only depth, clear, part", NARROW, 0, ANY, DROP, false, PART, .zs = Z},
+   /* Colours that don't fit in the tile are cleared with a draw, from M3 on. */
+   {"huge, clear, store", HUGE_COLOR, 8, CLEAR, STORE, false, WHOLE},
+   {"huge and depth, clear", HUGE_COLOR, 8, CLEAR, STORE, false, WHOLE,
+    .zs = Z},
+   {"huge and both, clear", HUGE_COLOR, 8, CLEAR, STORE, false, WHOLE,
+    .zs = ZS},
+   {"huge and depth, clear, part", HUGE_COLOR, 8, CLEAR, STORE, false, PART,
+    .zs = Z},
+   {"huge, any; depth, clear", HUGE_COLOR, 8, ANY, STORE, false, WHOLE,
+    .zs = Z},
    /* Who resolves, however the pass ends. */
    {"closed", NARROW, 1, LOAD, DROP, true, WHOLE, CLOSED},
    {"closed, wide", WIDE, 2, LOAD, DROP, true, WHOLE, CLOSED},
@@ -332,8 +346,8 @@ check_pass(VkCommandPool pool, const struct test *t,
    const enum agx_chip chip = dev->dev.chip;
    const unsigned layers = MAX2(t->layers, 1);
    const unsigned resolved = t->colors - t->keep_last;
-   struct target ms[2], one[2], zs[2];
-   VkRenderingAttachmentInfo att[2], zs_att;
+   struct target ms[MAX_COLORS], one[MAX_COLORS], zs[2];
+   VkRenderingAttachmentInfo att[MAX_COLORS], zs_att;
    for (unsigned i = 0; i < t->colors; ++i) {
       const bool keep = t->keep_last && i == t->colors - 1;
       const bool resolve = t->resolve && !keep;
@@ -419,6 +433,9 @@ check_pass(VkCommandPool pool, const struct test *t,
    CHECK(cmd->current_cs.gfx || info.flags);
    const bool empty =
       cmd->current_cs.gfx && cmd->current_cs.gfx->cr.process_empty_tiles;
+   const bool spills =
+      agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer);
+   CHECK(spills || t->format != HUGE_COLOR || samples < 4);
 
    if (t->how == CLOSED)
       hk_cmd_buffer_end_graphics(cmd);
@@ -434,11 +451,13 @@ check_pass(VkCommandPool pool, const struct test *t,
 
    /* AGX2 asks for empty tiles in a pass that clears, also where a smaller
     * render area makes it clear with a draw. The others don't then, nor where
-    * they clear wide colours with one. */
+    * they clear wide colours or colours outside of the tile with one. */
    const bool clears = t->load == CLEAR || (t->zs && !t->zs_mode);
    const bool clear_draw =
-      t->area != WHOLE || (t->format == WIDE && t->load == CLEAR &&
-                           agx_chip_uncovered_tile_ms_defect(chip));
+      t->area != WHOLE ||
+      (t->load == CLEAR &&
+       (spills || ((t->format == WIDE || t->format == HUGE_COLOR) &&
+                   agx_chip_uncovered_tile_ms_defect(chip))));
    const bool want =
       in_tile || (clears && (!clear_draw || !agx_chip_agx3_path(chip)));
    const bool may = t->resolve && t->area == WHOLE && t->format != UINT &&
