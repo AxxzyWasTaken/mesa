@@ -130,12 +130,6 @@ struct agx_bo {
    int64_t cached_ns;
    bool purgeable;
 
-   /* True once the read-only sparse-resident shadow mapping at
-    * agx_rw_addr_to_ro(dev, va->addr) has been bound in the GPU VM. The
-    * mapping lives with the GEM handle and its VA across BO-cache reuse;
-    * cleared when agx_bo_free() zeroes the slot. */
-   bool ro_shadow_bound;
-
    /* True once mmap_offset holds the kernel's immutable GEM mmap offset. */
    bool has_mmap_offset;
 
@@ -221,8 +215,6 @@ struct agx_bo *agx_bo_create(struct agx_device *dev, size_t size,
 struct agx_bo *agx_bo_create_at(struct agx_device *dev, size_t size,
                                 enum agx_bo_flags flags, struct agx_va *va,
                                 const char *label);
-
-int agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo);
 
 void agx_bo_reference(struct agx_bo *bo);
 void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);
