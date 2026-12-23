@@ -3179,6 +3179,31 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_pass_merge_barrier_layout_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag_write2' : ['-S', 'frag', '-DFRAG_WRITE2=1'],
+    'frag_write1' : ['-S', 'frag', '-DFRAG_WRITE1=1'],
+    'frag_sample' : ['-S', 'frag', '-DFRAG_SAMPLE=1'],
+  }
+    hk_vulkan_pass_merge_barrier_layout_spv += custom_target(
+      'hk_vulkan_pass_merge_barrier_layout_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_pass_merge_barrier_layout.glsl',
+      output : 'hk_vulkan_pass_merge_barrier_layout_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_pass_merge_barrier_layout = executable(
+    'hk-vulkan-pass-merge-barrier-layout',
+    files('tests/hk_vulkan_pass_merge_barrier_layout.c'),
+    hk_vulkan_pass_merge_barrier_layout_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_ray_query_twins = executable(
     'hk-vulkan-ray-query-twins',
     files('tests/hk_vulkan_ray_query_twins.c'),

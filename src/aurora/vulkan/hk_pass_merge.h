@@ -659,6 +659,9 @@ struct hk_pass_merge_pass_desc {
    uint8_t samples;
    bool whole_attachments;
    bool zls_precise;
+   /* A barrier between the previous pass and this one moved a resident
+    * attachment (or an aliasing image) to a layout that descriptors may name. */
+   bool descriptor_reachable;
    uint32_t width, height;
    struct hk_pass_merge_att_desc color[HK_PASS_MERGE_MAX_COLOR];
    struct hk_pass_merge_att_desc depth;
@@ -976,7 +979,8 @@ static inline bool
 hk_pass_merge_resident_excludes_descriptors(
    enum agx_chip chip, const struct hk_pass_merge_pass_desc *prev)
 {
-   if (!hk_pass_merge_layout_proof_supported(chip))
+   if (!hk_pass_merge_layout_proof_supported(chip) ||
+       prev->descriptor_reachable)
       return false;
    if (prev->depth.iview &&
        !hk_pass_merge_depth_excludes_descriptors(prev->depth.layout))

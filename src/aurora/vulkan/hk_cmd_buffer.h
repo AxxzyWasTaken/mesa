@@ -3342,6 +3342,9 @@ struct hk_cs {
     * descriptor sets bound for graphics need not end an ordered continuation
     * (hk_m5_attachments_exclude_descriptors()). */
    bool m5_layout_proof;
+   /* M5: a barrier between continued instances moved a resident attachment
+    * (or an aliasing image) to a layout that descriptors may name. */
+   bool m5_att_descriptor_reachable;
    /* Attachment plane-VA bloom (or UINT64_MAX if any resident/added attachment
     * is aliasable or unhashed) checked against non-UAB graphics descriptor sets
     * during an ordered continuation when !m5_layout_proof. */
@@ -5450,6 +5453,10 @@ struct hk_cmd_buffer {
       /* A recorded image barrier between this instance and the next performed
        * a layout transition or queue-family ownership transfer. */
       bool any_image_transition;
+      /* A recorded image barrier between this instance and the next moved a
+       * resident attachment (or an aliasing image) to a layout that
+       * descriptors may name. */
+      bool att_descriptor_reachable;
       /* A recorded barrier between this instance and the next had a first
        * scope covering colour-attachment output (or ALL_GRAPHICS/ALL_COMMANDS/
        * BOTTOM_OF_PIPE). */
@@ -5750,6 +5757,7 @@ struct hk_cmd_buffer {
       struct hk_pass_merge_chain saved_m5_chain;
       struct hk_pass_merge_order saved_m5_order;
       bool saved_m5_layout_proof;
+      bool saved_m5_att_descriptor_reachable;
       uint64_t saved_m5_ordered_att_bloom;
       uint64_t saved_m5_ordered_alias_gen;
       uint8_t saved_m5_ordered_att_img_count;

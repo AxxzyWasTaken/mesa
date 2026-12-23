@@ -509,6 +509,261 @@ test_across_instance(enum agx_chip chip)
    }
 }
 
+/* Moving an inactive resident attachment of Pass 1 to a descriptor-readable
+ * layout across a compute-targeted barrier must drop layout_proof so Pass 2
+ * cannot sample stale DRAM, while unrelated images and non-overlapping mips
+ * keep layout_proof and still merge. */
+static void
+test_barrier_layout_transition(enum agx_chip chip)
+{
+   /* Case 1: Pass 1 renders X + Y (both COLOR_ATTACHMENT_OPTIMAL).
+    * Barrier 1 moves Y -> GENERAL (dst=CS); Barrier 2 chains ALL_COMMANDS -> FS.
+    * Pass 2 renders X only: refused when descriptors may name Y, merged with
+    * m5_layout_proof=false when no descriptor is bound (and later bind splits). */
+   for (unsigned bound = 0; bound <= 1; ++bound) {
+      struct fixture *f = fixture_create(
+         chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+      struct hk_image_view view_y = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .image = &f->other.vk,
+            .view_type = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+            .base_mip_level = 0,
+            .level_count = 1,
+            .base_array_layer = 0,
+            .layer_count = 1,
+         },
+      };
+      f->cmd.pass_merge.render.color_att_count = 2;
+      f->cmd.pass_merge.render.color_att[1] = (struct hk_attachment){
+         .iview = &view_y,
+         .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+
+      const VkImageMemoryBarrier2 img_b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = hk_image_to_handle(&f->other),
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      const VkDependencyInfo dep1 = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &img_b,
+      };
+      hk_m5_pass_merge_barrier(&f->cmd, &dep1);
+      CHECK(f->cmd.pass_merge.valid && f->cmd.pass_merge.att_descriptor_reachable,
+            "chip %u, Y->GENERAL sets att_descriptor_reachable", chip);
+
+      const VkMemoryBarrier2 mem_b = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      };
+      const VkDependencyInfo dep2 = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mem_b,
+      };
+      hk_m5_pass_merge_barrier(&f->cmd, &dep2);
+      f->cmd.state.gfx.descriptors.buffer_active = bound;
+
+      const bool merged = continues(f);
+      CHECK(merged == !bound, "chip %u, Y->GENERAL bound=%u merged=%u",
+            chip, bound, merged);
+      if (merged) {
+         CHECK(!f->cs->m5_layout_proof && f->cs->m5_att_descriptor_reachable,
+               "chip %u, merged without descriptors drops layout_proof", chip);
+         hk_m5_pass_merge_note_set_bind(&f->cmd);
+         CHECK(f->cmd.state.m5_ordered_split,
+               "chip %u, later set bind splits merged stream", chip);
+      }
+      fixture_destroy(f);
+   }
+
+   /* Case 2 (fast-path control): transitioning an unrelated image Z or a
+    * non-overlapping mip level of Y leaves att_descriptor_reachable false and
+    * preserves layout_proof so Pass 2 still merges with descriptors bound. */
+   for (unsigned non_overlap_mip = 0; non_overlap_mip <= 1; ++non_overlap_mip) {
+      struct fixture *f = fixture_create(
+         chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+      struct hk_image unrelated = {0};
+      image_init(f, &unrelated, 0x30000000);
+      struct hk_image_view view_y = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .image = &f->other.vk,
+            .view_type = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+            .base_mip_level = 0,
+            .level_count = 1,
+            .base_array_layer = 0,
+            .layer_count = 1,
+         },
+      };
+      f->cmd.pass_merge.render.color_att_count = 2;
+      f->cmd.pass_merge.render.color_att[1] = (struct hk_attachment){
+         .iview = &view_y,
+         .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+
+      const VkImageMemoryBarrier2 img_b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = hk_image_to_handle(non_overlap_mip ? &f->other : &unrelated),
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,
+                              non_overlap_mip ? 1u : 0u, 1, 0, 1},
+      };
+      const VkDependencyInfo dep1 = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &img_b,
+      };
+      hk_m5_pass_merge_barrier(&f->cmd, &dep1);
+      CHECK(f->cmd.pass_merge.valid && !f->cmd.pass_merge.att_descriptor_reachable,
+            "chip %u, control non_overlap_mip=%u keeps att_descriptor_reachable=false",
+            chip, non_overlap_mip);
+
+      const VkMemoryBarrier2 mem_b = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      };
+      const VkDependencyInfo dep2 = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mem_b,
+      };
+      hk_m5_pass_merge_barrier(&f->cmd, &dep2);
+      f->cmd.state.gfx.descriptors.buffer_active = 1;
+      CHECK(continues(f) && f->cs->m5_layout_proof,
+            "chip %u, control non_overlap_mip=%u keeps merge and layout_proof",
+            chip, non_overlap_mip);
+      fixture_destroy(f);
+   }
+
+   /* Case 3: depth attachment moved to GENERAL sets att_descriptor_reachable,
+    * whereas DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL keeps depth exclusive. */
+   for (unsigned expose = 0; expose <= 1; ++expose) {
+      struct fixture *f = fixture_create(
+         chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+      struct hk_image_view view_d = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .image = &f->other.vk,
+            .view_type = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_D32_SFLOAT,
+            .aspects = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .base_mip_level = 0,
+            .level_count = 1,
+            .base_array_layer = 0,
+            .layer_count = 1,
+         },
+      };
+      f->cmd.pass_merge.render.depth_att = (struct hk_attachment){
+         .iview = &view_d,
+         .vk_format = VK_FORMAT_D32_SFLOAT,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkImageMemoryBarrier2 img_b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .newLayout = expose ? VK_IMAGE_LAYOUT_GENERAL
+                             : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+         .image = hk_image_to_handle(&f->other),
+         .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+      };
+      const VkDependencyInfo dep1 = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &img_b,
+      };
+      hk_m5_pass_merge_barrier(&f->cmd, &dep1);
+      CHECK(f->cmd.pass_merge.att_descriptor_reachable == (expose != 0),
+            "chip %u, depth expose=%u", chip, expose);
+      fixture_destroy(f);
+   }
+
+   /* Case 4: VK_IMAGE_TYPE_3D slice view (base_array_layer=2) must overlap a
+    * 3D image barrier with baseArrayLayer=0, layerCount=1 on the same mip,
+    * while a non-overlapping mip still keeps att_descriptor_reachable=false. */
+   for (unsigned diff_mip = 0; diff_mip <= 1; ++diff_mip) {
+      struct fixture *f = fixture_create(
+         chip, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
+      f->other.vk.image_type = VK_IMAGE_TYPE_3D;
+      struct hk_image_view view_3d = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .image = &f->other.vk,
+            .view_type = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+            .base_mip_level = 0,
+            .level_count = 1,
+            .base_array_layer = 2,
+            .layer_count = 1,
+         },
+      };
+      f->cmd.pass_merge.render.color_att_count = 2;
+      f->cmd.pass_merge.render.color_att[1] = (struct hk_attachment){
+         .iview = &view_3d,
+         .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkImageMemoryBarrier2 img_b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = hk_image_to_handle(&f->other),
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, diff_mip, 1, 0, 1},
+      };
+      const VkDependencyInfo dep1 = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &img_b,
+      };
+      hk_m5_pass_merge_barrier(&f->cmd, &dep1);
+      CHECK(f->cmd.pass_merge.att_descriptor_reachable == !diff_mip,
+            "chip %u, 3D slice view diff_mip=%u", chip, diff_mip);
+      fixture_destroy(f);
+   }
+}
+
 int
 main(void)
 {
@@ -530,6 +785,7 @@ main(void)
       }
       test_attachment_read(chips[c]);
       test_across_instance(chips[c]);
+      test_barrier_layout_transition(chips[c]);
    }
 
    printf("hk_pass_merge_order: %u checks, %u failed\n", checks, failures);

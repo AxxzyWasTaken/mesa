@@ -1024,6 +1024,56 @@ main(void)
       CHECK(!hk_pass_merge_att_pnext_is_noop(&unknown));
    }
 
+   /* A barrier between passes that moved a resident attachment to a
+    * descriptor-readable layout sets prev.descriptor_reachable, which drops
+    * layout_proof and refuses bound descriptor sets/buffers while still
+    * allowing a merge when no descriptor is bound. */
+   {
+      struct hk_pass_merge_pass_desc prev = {
+         .area = {{0, 0}, {64, 64}},
+         .layer_count = 1,
+         .color_count = 2,
+         .samples = 1,
+         .whole_attachments = true,
+         .width = 64,
+         .height = 64,
+      };
+      prev.color[0] = (struct hk_pass_merge_att_desc){
+         .iview = (void *)0x1,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      prev.color[1] = (struct hk_pass_merge_att_desc){
+         .iview = (void *)0x2,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      struct hk_pass_merge_pass_desc next = prev;
+      next.color_count = 1;
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      next.color[1] = (struct hk_pass_merge_att_desc){0};
+
+      bool lp = false;
+      CHECK(hk_pass_merge_resident_excludes_descriptors(AGX_CHIP_G18G, &prev));
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               AGX_CHIP_G18G, &prev, &next, true, true, false, &lp) == NULL);
+      CHECK(lp);
+
+      prev.descriptor_reachable = true;
+      CHECK(!hk_pass_merge_resident_excludes_descriptors(AGX_CHIP_G18G, &prev));
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               AGX_CHIP_G18G, &prev, &next, true, true, false, &lp) != NULL);
+      CHECK(!lp);
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               AGX_CHIP_G18G, &prev, &next, true, false, true, &lp) != NULL);
+      CHECK(!lp);
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               AGX_CHIP_G18G, &prev, &next, true, false, false, &lp) == NULL);
+      CHECK(!lp);
+   }
+
    printf("hk_pass_merge policy: %u checks passed\n", checks);
    return 0;
 }
