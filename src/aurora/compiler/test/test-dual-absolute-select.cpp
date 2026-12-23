@@ -145,3 +145,62 @@ TEST(DualAbsoluteSelect, KeepsInvalidInputsRejected)
          legacy(dest, s, ab, neg, imm, h, 5, true, false, wait).empty());
    }
 }
+
+/* An absolute comparand stays on the select instead of becoming an AND. */
+TEST(DualAbsoluteSelect, LegalizerKeepsAbsoluteComparands)
+{
+   for (unsigned shape = 0; shape < 6; ++shape) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_info info = {};
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir =
+         nir_shader_create(mem, MESA_SHADER_COMPUTE, &agx_nir_options);
+      b->shader->out = &info;
+
+      agx_index r[4];
+      for (unsigned i = 0; i < 4; ++i)
+         r[i] = agx_preload(b, agx_register(2 * i, AGX_SIZE_32));
+      agx_index lhs = r[0], rhs = r[1];
+      lhs.abs = shape != 1;
+      rhs.abs = shape == 1 || shape == 2;
+      rhs.neg = shape == 4;
+      if (shape == 3)
+         rhs = agx_immediate(agx_minifloat_encode(0.5f));
+      if (shape == 5)
+         rhs = agx_uniform(8, AGX_SIZE_32);
+
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sel =
+         agx_fcmpsel_to(b, dst, lhs, rhs, r[2], r[3], AGX_FCOND_GE);
+      agx_unit_test(b, dst);
+      agx_stop(b);
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      unsigned ands = 0;
+      agx_foreach_instr_global(b->shader, I)
+         ands += I->op == AGX_OPCODE_BITOP;
+      /* No negated comparand beside an absolute one is witnessed. */
+      const bool native = shape != 4;
+      EXPECT_EQ(ands, native ? 0u : 1u) << shape;
+      EXPECT_EQ(sel->src[0].abs, native && shape != 1) << shape;
+      EXPECT_EQ(sel->src[1].abs, shape == 1 || shape == 2) << shape;
+
+      agx_dce(b->shader, true);
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed) << shape;
+      agx_lower_pseudo(b->shader);
+      agx_foreach_instr_global_safe(b->shader, I) {
+         if (I->op == AGX_OPCODE_UNIT_TEST)
+            agx_remove_instruction(I);
+      }
+      struct util_dynarray binary;
+      util_dynarray_init(&binary, mem);
+      EXPECT_TRUE(agx3_pack_binary(b->shader, &binary)) << shape;
+      ralloc_free(mem);
+   }
+}
