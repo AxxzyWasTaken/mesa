@@ -16540,6 +16540,27 @@ hk_nir_fold_tests_zs(nir_shader *s, bool tests)
                                      nir_metadata_control_flow, &tests);
 }
 
+static bool
+hk_fold_api_sample_mask(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const unsigned *mask = data;
+   if (intr->intrinsic != nir_intrinsic_load_api_sample_mask_agx)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   nir_imm_intN_t(b, *mask, intr->def.bit_size));
+   return true;
+}
+
+/* Fix the draw's API sample mask in a draw-key-specialized shader part. */
+bool
+hk_nir_fold_api_sample_mask(nir_shader *s, unsigned mask)
+{
+   return nir_shader_intrinsics_pass(s, hk_fold_api_sample_mask,
+                                     nir_metadata_control_flow, &mask);
+}
+
 /* Whether a function writes external memory, by the predicate
  * nir_shader_gather_info uses, following any remaining direct calls. */
 static bool
@@ -20466,9 +20487,9 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.set_count = set_count;
    meta.agx3_root_uniform = root;
 
-   /* The draw key decides which part tests (see
-    * hk_g17p_local_read_inline_epilog_part()). */
-   NIR_PASS(_, nir, hk_lower_uvs_index_keep_tests_zs);
+   /* The draw key decides which part tests and supplies the API sample mask
+    * (see hk_g17p_local_read_inline_epilog_part()). */
+   NIR_PASS(_, nir, hk_lower_uvs_index_local_read);
    meta.agx3_uses_root = hk_nir_uses_root(nir);
    meta.agx3_root_reads =
       hk_nir_root_reads(nir, &meta.agx3_dynbuf_reads,
