@@ -1833,6 +1833,11 @@ asahi_ioctl_vm_bind_unlocked(int fd, unsigned long request, void *arg)
       uint64_t start = op->addr;
       uint64_t end = start + op->range;
 
+      /* DRM_ASAHI_BIND_CACHED: as on a GPU where the kernel cannot take such
+       * a mapping down. Drivers try it to find out, so it is no error. */
+      if (op->flags & (1u << 5))
+         return -EOPNOTSUPP;
+
       if (!op->range) {
          fprintf(stderr, "shim: gem_bind: zero-sized range at %#llx\n",
                  (unsigned long long)start);

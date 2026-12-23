@@ -2165,7 +2165,7 @@ test_aurora_v2_gpu_cached_alias_binds_and_publish(void)
           (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
    agx_bo_unreference(&dev, uncached);
 
-   /* Stock drm/asahi (aurora_v2 == NULL) must never emit AGX_BIND_CACHED. */
+   /* drm/asahi emits AGX_BIND_CACHED only where the kernel takes it. */
    dev.aurora_v2 = NULL;
    struct agx_bo *legacy = agx_bo_create(
       &dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE,
@@ -2178,8 +2178,148 @@ test_aurora_v2_gpu_cached_alias_binds_and_publish(void)
           (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
    agx_bo_unreference(&dev, legacy);
 
+   dev.asahi_cached_binds = true;
+   struct agx_bo *native = agx_bo_create(
+      &dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE,
+      AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE, "native");
+   assert(native && native->va);
+   assert(agx_bo_get_g17p_vdm_alias(&dev, native) != 0);
+   assert(mock.last_binds[0].flags ==
+          (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE | AGX_BIND_CACHED));
+   agx_bo_unreference(&dev, native);
+
    util_vma_heap_finish(&dev.g17p_vdm_alias_heap);
    finish_mock_device(&dev);
+}
+
+/* drm/asahi's ioctls, for the tests that run its backend. */
+extern const agx_device_ops_t agx_device_drm_ops;
+static struct {
+   bool active, takes_cached;
+   int refusal;
+   unsigned creates, maps, unmaps;
+   struct drm_asahi_gem_bind_op last_map;
+} kernel;
+
+int __real_drmIoctl(int fd, unsigned long request, void *arg);
+int __wrap_drmIoctl(int fd, unsigned long request, void *arg);
+int
+__wrap_drmIoctl(int fd, unsigned long request, void *arg)
+{
+   if (!kernel.active)
+      return __real_drmIoctl(fd, request, arg);
+
+   if (request == DRM_IOCTL_ASAHI_GEM_CREATE) {
+      struct drm_asahi_gem_create *create = arg;
+      kernel.creates++;
+      create->handle = ++mock.next_handle;
+      return 0;
+   }
+
+   assert(request == DRM_IOCTL_ASAHI_VM_BIND);
+   const struct drm_asahi_vm_bind *bind = arg;
+   const struct drm_asahi_gem_bind_op *ops = (void *)(uintptr_t)bind->userptr;
+   assert(bind->stride == sizeof(*ops));
+   for (unsigned i = 0; i < bind->num_binds; i++) {
+      if (ops[i].flags & DRM_ASAHI_BIND_UNBIND) {
+         kernel.unmaps++;
+         continue;
+      }
+      if ((ops[i].flags & AGX_BIND_CACHED) && !kernel.takes_cached) {
+         errno = kernel.refusal;
+         return -1;
+      }
+      kernel.maps++;
+      kernel.last_map = ops[i];
+   }
+   return 0;
+}
+
+static void
+init_asahi_device(struct agx_device *dev)
+{
+   init_mock_device(dev);
+   dev->ops.bo_alloc = agx_device_drm_ops.bo_alloc;
+   dev->ops.bo_bind = agx_device_drm_ops.bo_bind;
+   memset(&kernel, 0, sizeof(kernel));
+   kernel.active = true;
+}
+
+static void
+test_asahi_cached_bind_probe(void)
+{
+   static const int refusals[] = {0, EOPNOTSUPP, EINVAL, EIO};
+   for (unsigned i = 0; i < ARRAY_SIZE(refusals); i++) {
+      struct agx_device dev;
+      init_asahi_device(&dev);
+      kernel.refusal = refusals[i];
+      kernel.takes_cached = !refusals[i];
+      struct agx_bo zero = {.uapi_handle = 77};
+      dev.zero_bo = &zero;
+      const uint64_t free_va = dev.main_heap.free_size;
+
+      assert(agx_drm_probe_cached_binds(&dev) == kernel.takes_cached);
+      assert(kernel.creates == 0);
+      assert(kernel.maps == (kernel.takes_cached ? 1 : 0));
+      if (kernel.takes_cached) {
+         /* Never writable: the page stays mapped elsewhere. */
+         assert(kernel.last_map.flags ==
+                (DRM_ASAHI_BIND_READ | AGX_BIND_CACHED));
+         assert(kernel.last_map.handle == 77);
+         assert(kernel.unmaps >= 1);
+      }
+      assert(dev.main_heap.free_size == free_va);
+
+      kernel.active = false;
+      dev.zero_bo = NULL;
+      finish_mock_device(&dev);
+   }
+}
+
+/* What drm/asahi maps GPU-cached: private memory that asks for it, where the
+ * kernel can. Everything the CPU or another device may write stays uncached. */
+static void
+test_asahi_cached_binds(void)
+{
+   const unsigned code = AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP;
+   const struct {
+      unsigned flags;
+      bool cached;
+   } cases[] = {
+      {AGX_BO_GPU_CACHED, true},
+      {AGX_BO_GPU_CACHED | AGX_BO_READONLY, true},
+      {0, false},
+      {AGX_BO_WRITEBACK, false},
+      {AGX_BO_GPU_CACHED | AGX_BO_SHAREABLE, false},
+      {AGX_BO_GPU_CACHED | AGX_BO_SHARED, false},
+      {AGX_BO_GPU_CACHED | AGX_BO_HOST_PTR, false},
+      {code, false},
+   };
+
+   for (unsigned takes = 0; takes < 2; takes++) {
+      struct agx_device dev;
+      init_asahi_device(&dev);
+      util_vma_heap_init(&dev.usc_heap, UINT64_C(0x1100000000),
+                         UINT64_C(1) << 32);
+      kernel.takes_cached = dev.asahi_cached_binds = takes;
+
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+         const unsigned maps = kernel.maps;
+         struct agx_bo *bo =
+            dev.ops.bo_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
+                             cases[i].flags, NULL);
+         assert(bo && kernel.maps == maps + 1);
+         const uint32_t rw = DRM_ASAHI_BIND_READ |
+            (cases[i].flags & AGX_BO_READONLY ? 0 : DRM_ASAHI_BIND_WRITE);
+         assert(kernel.last_map.flags ==
+                (rw | (takes && cases[i].cached ? AGX_BIND_CACHED : 0)));
+         agx_bo_free(&dev, bo);
+      }
+
+      kernel.active = false;
+      util_vma_heap_finish(&dev.usc_heap);
+      finish_mock_device(&dev);
+   }
 }
 
 struct mock_aurora_madvise_ctx {
@@ -2679,6 +2819,8 @@ main(int argc, char **argv)
    test_aurora_v2_bo_free_list_batching_and_fallback();
    test_stock_asahi_bo_free_no_bo_range_unbind();
    test_aurora_v2_gpu_cached_alias_binds_and_publish();
+   test_asahi_cached_bind_probe();
+   test_asahi_cached_binds();
    test_aurora_v2_bo_madvise();
    test_zero_on_reuse_cache_interop();
 

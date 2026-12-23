@@ -16,8 +16,8 @@
 
 #define AGX_AURORA_V2_MAX_QUEUES 128
 
-/* Matches DRM_ASAHI_BIND_CACHED (1 << 5) in kernel UAPI; only emitted on
- * drm/aurora v2 (dev->aurora_v2 != NULL) for AGX_BO_GPU_CACHED BOs. */
+/* DRM_ASAHI_BIND_CACHED of the kernel UAPI. Bind ops of both kernel drivers
+ * carry it: agx_aurora_v2_bo_bind() translates it for drm/aurora. */
 #define AGX_BIND_CACHED (1u << 5)
 
 struct agx_aurora_v2_queue {
@@ -65,7 +65,12 @@ static inline uint32_t
 agx_aurora_bind_cache_flags(const struct agx_device *dev,
                             const struct agx_bo *bo)
 {
-   if (!dev->aurora_v2 || !bo)
+   if (!agx_has_gpu_cached_binds(dev) || !bo)
+      return 0;
+
+   /* The CPU writes shader code heaps while they are bound, which drm/asahi's
+    * UAPI does not allow for a cached mapping. */
+   if (!dev->aurora_v2 && !(bo->flags & AGX_BO_GPU_CACHED))
       return 0;
 
    return agx_aurora_cache_mapping(bo->flags) ? AGX_BIND_CACHED : 0;

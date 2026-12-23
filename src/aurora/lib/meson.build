@@ -220,6 +220,9 @@ if with_tests
       ],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
       c_args : [c_msvc_compat_args, '-UNDEBUG'],
+      # LTO would resolve the calls before the linker applies the wrap.
+      link_args : [cc.get_supported_link_arguments('-fno-lto'),
+                   '-Wl,--wrap=drmIoctl'],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],

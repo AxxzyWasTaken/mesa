@@ -818,6 +818,7 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    if (!(flags & AGX_BO_READONLY)) {
       bind |= DRM_ASAHI_BIND_WRITE;
    }
+   bind |= agx_aurora_bind_cache_flags(dev, bo);
 
    ret = agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
                                 bind);
@@ -1387,6 +1388,36 @@ agx_create_fixed_bo(struct agx_device *dev, size_t size,
    }
 
    return bo;
+}
+
+/* Whether drm/asahi takes DRM_ASAHI_BIND_CACHED in this VM. There is no feature
+ * bit for it: a kernel refuses the flag with EOPNOTSUPP on a GPU where it
+ * cannot take such a mapping down, and with EINVAL if it does not know it. So
+ * map the zero page with it, which is only ever read, and unmap it again. */
+bool
+agx_drm_probe_cached_binds(struct agx_device *dev)
+{
+   struct agx_va *va = agx_va_alloc(dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0);
+   if (!va)
+      return false;
+
+   struct drm_asahi_gem_bind_op op = {
+      .flags = DRM_ASAHI_BIND_READ | AGX_BIND_CACHED,
+      .handle = dev->zero_bo->uapi_handle,
+      .range = AIL_PAGESIZE,
+      .addr = va->addr,
+   };
+   struct drm_asahi_vm_bind bind = {
+      .num_binds = 1,
+      .vm_id = dev->vm_id,
+      .userptr = (uintptr_t)&op,
+      .stride = sizeof(op),
+   };
+
+   /* Not through bo_bind, which reports a refusal as an error. */
+   const bool taken = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_VM_BIND, &bind) == 0;
+   agx_va_free(dev, va, taken);
+   return taken;
 }
 
 /* The caller retains its fd/platform handle when open fails. Track only
@@ -2016,6 +2047,9 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
       dev->zero_bo = bo;
    }
+
+   if (dev->ops.bo_alloc == agx_bo_alloc)
+      dev->asahi_cached_binds = agx_drm_probe_cached_binds(dev);
 
    {
       struct agx_bo *bo = agx_create_fixed_bo(

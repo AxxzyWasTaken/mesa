@@ -148,6 +148,7 @@ typedef struct {
 
 int agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
                 size_t size_B, uint64_t offset_B, uint32_t flags);
+bool agx_drm_probe_cached_binds(struct agx_device *dev);
 int agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
                            struct agx_va *va, uint64_t addr, size_t size_B,
                            uint64_t offset_B, uint32_t flags);
@@ -216,6 +217,9 @@ struct agx_device {
    struct vdrm_device *vdrm;
    /* Pure v2.0 UAPI state (drivers/gpu/drm/aurora, aurora_drm.h) */
    struct agx_aurora_v2_state *aurora_v2;
+   /* drm/asahi: the kernel takes DRM_ASAHI_BIND_CACHED in this VM. Ask
+    * agx_has_gpu_cached_binds(). */
+   bool asahi_cached_binds;
    bool compute_placement;
    /* virtio: the host's count of failed commands (asahi_shmem::async_error),
     * NULL if the host doesn't publish it. */
@@ -410,6 +414,13 @@ agx_fill_bind_flags(const struct agx_device *dev)
           ((dev->params.features & DRM_ASAHI_FEATURE_SPARSE_TILES)
               ? DRM_ASAHI_BIND_SPARSE_TILE
               : 0);
+}
+
+/* Whether private memory can be mapped GPU-cached (AGX_BO_GPU_CACHED). */
+static inline bool
+agx_has_gpu_cached_binds(const struct agx_device *dev)
+{
+   return dev->aurora_v2 != NULL || dev->asahi_cached_binds;
 }
 
 static inline uint64_t

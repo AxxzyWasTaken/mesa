@@ -61,7 +61,8 @@ enum agx_bo_flags {
    AGX_BO_SHADER_HEAP = 1 << 10,
 
    /* GPU-private (non-HOST_VISIBLE) allocation eligible for GPU L2 + SLC
-    * write-back caching (DRM_AURORA_VM_PROT_CACHED) on drm/aurora. Must never
+    * write-back caching (DRM_AURORA_VM_PROT_CACHED) on drm/aurora,
+    * and on drm/asahi where the kernel takes DRM_ASAHI_BIND_CACHED. Must never
     * be CPU-mapped while bound. */
    AGX_BO_GPU_CACHED = 1 << 11,
 };
