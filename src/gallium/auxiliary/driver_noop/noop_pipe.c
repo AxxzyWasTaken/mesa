@@ -136,6 +136,9 @@ noop_resource_create_with_modifiers(struct pipe_screen *screen,
 
    result = oscreen->resource_create_with_modifiers(oscreen, templ,
                                                     modifiers, count);
+   if (!result)
+      return NULL;
+
    noop_resource = noop_resource_create(screen, result);
    pipe_resource_reference(&result, NULL);
    return noop_resource;
@@ -152,6 +155,9 @@ static struct pipe_resource *noop_resource_from_handle(struct pipe_screen *scree
    struct pipe_resource *noop_resource;
 
    result = oscreen->resource_from_handle(oscreen, templ, handle, usage);
+   if (!result)
+      return NULL;
+
    noop_resource = noop_resource_create(screen, result);
    pipe_resource_reference(&result, NULL);
    return noop_resource;
@@ -828,6 +834,8 @@ struct pipe_screen *noop_screen_create(struct pipe_screen *oscreen)
 
    /* copy all caps */
    *(struct pipe_caps *)&screen->caps = oscreen->caps;
+   /* The wrapper has no fence_get_fd or create_fence_fd. */
+   ((struct pipe_caps *)&screen->caps)->native_fence_fd = false;
    *(struct pipe_compute_caps *)&screen->compute_caps = oscreen->compute_caps;
    memcpy((void *)screen->shader_caps, oscreen->shader_caps, sizeof(screen->shader_caps));
    memcpy((void *)screen->nir_options, oscreen->nir_options, sizeof(screen->nir_options));

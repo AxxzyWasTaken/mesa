@@ -114,3 +114,43 @@ TEST_F(noop_screen, callbacks_get_the_driver_screen)
                         7));
 #undef CHECK_CALL
 }
+
+/* The wrapper cannot import or export fence file descriptors. */
+TEST_F(noop_screen, native_fence_fd_is_not_offered)
+{
+   ((struct pipe_caps *)&driver->caps)->native_fence_fd = true;
+   ((struct pipe_caps *)&driver->caps)->npot_textures = true;
+   wrap();
+
+   EXPECT_FALSE(noop->caps.native_fence_fd);
+   EXPECT_TRUE(noop->caps.npot_textures);
+   EXPECT_TRUE(driver->caps.native_fence_fd);
+}
+
+TEST_F(noop_screen, rejected_import_returns_null)
+{
+   driver->resource_from_handle =
+      [](struct pipe_screen *screen, const struct pipe_resource *,
+         struct winsys_handle *, unsigned) -> struct pipe_resource * {
+      called_with = screen;
+      return NULL;
+   };
+   wrap();
+
+   EXPECT_EQ(noop->resource_from_handle(noop, NULL, NULL, 0), nullptr);
+   EXPECT_EQ(called_with, driver);
+}
+
+TEST_F(noop_screen, rejected_modifiers_return_null)
+{
+   driver->resource_create_with_modifiers =
+      [](struct pipe_screen *screen, const struct pipe_resource *,
+         const uint64_t *, int) -> struct pipe_resource * {
+      called_with = screen;
+      return NULL;
+   };
+   wrap();
+
+   EXPECT_EQ(noop->resource_create_with_modifiers(noop, NULL, NULL, 0), nullptr);
+   EXPECT_EQ(called_with, driver);
+}
