@@ -2211,7 +2211,7 @@ check_instance_bounds(struct context *ctx, enum leaf_pass pass)
       struct leaf_args leaf;
       uint32_t first, count;
    };
-   static_assert(sizeof(struct task) == 88, "leaf task ABI");
+   static_assert(sizeof(struct task) == 96, "leaf task ABI");
    const bool gen1 = pass != M5_BATCH, fused = pass == GEN1_FUSED;
    ctx->used = 0;
    uint64_t children_gpu, jobs_gpu, encoded_gpu, images_gpu, status_gpu,

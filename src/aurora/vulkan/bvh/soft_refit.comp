@@ -231,15 +231,15 @@ main()
    propagate_up(args.output_bvh, args.counters, internal_count,
                 parent_table_offset, leaf_index, box, is_active);
 #else
-   /* The structure has max(n, 2) - 1 internal nodes and n leaves at most, and
-    * its parent table, the last thing in it, has a word for each. */
+   /* The structure has max(n, 2) - 1 internal nodes and n leaves, and its
+    * parent table, the last thing in it, has a word for each. */
    uint32_t parent_count =
       (DEREF(header).compacted_size - parent_table_offset) / 4u;
    uint32_t leaf_node_bound = (parent_count + 1u) / 2u;
 
-   /* A primitive beyond the count of an indirect build has no leaf, and other
-    * geometries' leaves can follow it.  With larger maximum counts than the
-    * structure was built with, they can even lie beyond its last place. */
+   /* The leaves have the first places, and the places a primitive count could
+    * have filled but did not come after them.  An update must have as many
+    * leaves as the structure: ignore any more. */
    if (id >= min(args.leaf_node_bound, leaf_node_bound) ||
        DEREF(INDEX(uint32_t, args.ids, id)) == VK_BVH_INVALID_NODE)
       return;

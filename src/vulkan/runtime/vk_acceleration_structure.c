@@ -730,6 +730,9 @@ build_leaves(VkCommandBuffer commandBuffer, struct vk_device *device,
          .bvh = scratch_addr + states[i].scratch.ir_offset,
          .header = scratch_addr + states[i].scratch.header_offset,
          .ids = scratch_addr + states[i].scratch.sort_buffer_offset[0],
+         .leaf_count = device->as_build_ops->dense_indirect_leaves
+                          ? vk_dense_indirect_leaf_count(&states[i]) : 0,
+         .indirect_stride = states[i].indirect_stride,
       };
 
       for (unsigned j = 0; j < build_info->geometryCount; ++j) {

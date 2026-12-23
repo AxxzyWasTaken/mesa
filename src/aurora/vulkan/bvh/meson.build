@@ -7,6 +7,7 @@ hk_bvh_includes = files(
   'agx3_instance_bounds.h',
   'agx3_node.h',
   'agx3c_legacy_scale.h',
+  'agx3c_retained.h',
   'hk_build_interface.h',
   '../hk_bvh.h',
   '../../libagx/agx3c_as_metadata.h',

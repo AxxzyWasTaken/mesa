@@ -902,7 +902,7 @@ refit_gen1(struct context *ctx, struct as *as, const struct vk_aabb *boxes,
    const struct hk_agx3_refit_encode_args encode = {
       .refit = va(ctx, refit), .bounds = va(ctx, bounds),
       .intermediate_bvh = va(ctx, ir), .output_bvh = va(ctx, as->image),
-      .status = va(ctx, status), .leaf_bound = as->leaf_bound,
+      .status = va(ctx, status),
    };
    const struct hk_agx3_refit_top_args top = {
       .refit = va(ctx, refit), .counters = va(ctx, counters),
@@ -977,7 +977,8 @@ create_gen1_refit(struct context *ctx, uint32_t clusters)
    }
    *as.metadata = (struct libagx_gen1_as_metadata){
       .native_base = va(ctx, as.image), .retained_offset = as.retained_offset,
-      .retained_bytes = as.retained_bytes, .version = LIBAGX_GEN1_AS_METADATA_VERSION,
+      .retained_bytes = as.retained_bytes, .leaf_bound = as.leaf_bound,
+      .node_bound = as.jobs, .version = LIBAGX_GEN1_AS_METADATA_VERSION,
    };
    return as;
 }
@@ -1080,6 +1081,7 @@ test_gen1_prepare_writes(struct context *ctx, bool fused)
    const struct hk_agx3_refit_state state = {
       .dispatch = {1, 1, 1}, .job_count = as.jobs,
       .retained = va(ctx, as.image) + as.retained_offset, .end_slot = as.end_slot,
+      .leaf_bound = as.leaf_bound,
    };
    memcpy(expect + HEADER_BYTES + layout.state, &state, sizeof(state));
    if (!fused) {
@@ -1199,7 +1201,8 @@ create_m5_refit(struct context *ctx, uint32_t clusters, struct m5_refit *refit)
       .envelope_status = va(ctx, refit->envelope_status),
       .geometries = va(ctx, geometry), .geometry_count = 1,
       .retained_offset = as.retained_offset, .retained_bytes = as.retained_bytes,
-      .root_offset = root_offset, .leaf_bound = clusters, .node_bound = node_bound,
+      .node_bound = node_bound, .retained_root_offset = root_offset,
+      .root_offset = root_offset,
       .resource_id = ID, .max_groups = 1,
    };
    refit->ranges[0].work_count = clusters | HK_M5_DIRECT_REFIT_LEAF_INDEX_BIT;

@@ -25,6 +25,7 @@
 
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_layout.h"
+#include "libagx/gen1_as_metadata.h"
 #include "vulkan/runtime/bvh/vk_bvh_defines.h"
 #include "util/macros.h"
 #include "util/u_math.h"
@@ -1480,20 +1481,27 @@ run_update(struct context *ctx, const struct retained *saved,
 {
    const struct hk_agx3_retained_state *state = saved->state;
    const uint32_t jobs = state->job_count;
-   uint64_t refit_gpu, counters_gpu, bounds_gpu, status_gpu, grids_gpu;
+   uint64_t refit_gpu, counters_gpu, bounds_gpu, status_gpu, grids_gpu, metadata_gpu;
    struct hk_agx3_refit_state *refit = alloc_arena(ctx, sizeof(*refit), 8, &refit_gpu);
    uint32_t *counters = alloc_arena(ctx, jobs * sizeof(*counters), 4, &counters_gpu);
    struct vk_aabb *bounds = alloc_arena(ctx, jobs * sizeof(*bounds), 8, &bounds_gpu);
    uint32_t *status = alloc_arena(ctx, (jobs + 1) * sizeof(*status), 4, &status_gpu);
    uint32_t (*grids)[HK_AGX3_REFIT_GRID_BYTES / 4] =
       alloc_arena(ctx, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids), 8, &grids_gpu);
+   struct libagx_gen1_as_metadata *metadata =
+      alloc_arena(ctx, sizeof(*metadata), 8, &metadata_gpu);
+   *metadata = (struct libagx_gen1_as_metadata){
+      .native_base = saved->gpu, .leaf_bound = plan->leaf_bound,
+      .node_bound = plan->node_bound,
+   };
    memset(counters, 0xa5, jobs * sizeof(*counters));
    memset(bounds, 0xff, jobs * sizeof(*bounds)); /* NaN */
    memset(status, 0xff, (jobs + 1) * sizeof(*status));
    memset(grids, 0xa5, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids));
 
    struct hk_agx3_refit_args args = {
-      .retained = saved->gpu, .header = plan->header, .refit = refit_gpu,
+      .retained = saved->gpu, .metadata = metadata_gpu,
+      .header = plan->header, .refit = refit_gpu,
       .counters = top ? 0 : counters_gpu, .bounds = bounds_gpu,
       .output_bvh = plan->output_bvh, .root_offset = plan->root_offset,
       .leaf_bound = plan->leaf_bound, .node_bound = plan->node_bound,
@@ -1502,7 +1510,8 @@ run_update(struct context *ctx, const struct retained *saved,
    };
    run_refit(ctx, ctx->refit, &args, sizeof(args), 1);
    const bool deeper = state->deepest_level >= levels;
-   assert(refit->job_count == jobs && refit->retained == saved->gpu);
+   assert(refit->job_count == jobs && refit->retained == saved->gpu &&
+          refit->leaf_bound == plan->leaf_bound);
    assert(refit->dispatch[0] ==
           DIV_ROUND_UP(state->leaf_jobs, HK_AGX3_NODE_JOBS_PER_GROUP));
    /* The launch geometries of every indirect pass: the command processor

@@ -2027,13 +2027,13 @@ if with_tests and ld_args_gc_sections.length() > 0
         '-Wl,--wrap=util_flush_range']), suite : ['asahi'])
   vulkan_loader = cc.find_library('vulkan', required : false)
   if vulkan_loader.found()
+    # Node encoding and the fused leaf shader need eight lanes, which llvmpipe has
+    # on Arm if told.
     test('hk_agx3c_direct_refit', executable('hk_agx3c_direct_refit_test',
       files('tests/test-hk-agx3c-direct-refit.c'), hk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader]),
-      suite : ['asahi'], timeout : 120)
-    # Node encoding and the fused leaf shader need eight lanes, which llvmpipe has
-    # on Arm if told.
+      env : ['LP_NATIVE_VECTOR_WIDTH=256'], suite : ['asahi'], timeout : 120)
     test('hk_agx3c_build', executable('hk_agx3c_build_test',
       files('tests/test-hk-agx3c-build.c'), hk_bvh_spv, vk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
@@ -2055,11 +2055,21 @@ if with_tests and ld_args_gc_sections.length() > 0
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m]),
       env : ['LP_NATIVE_VECTOR_WIDTH=256'], suite : ['asahi'], timeout : 120)
+    # So do the native node encoders.
+    hk_as_update_counts_test = executable('hk_as_update_counts_test',
+      files('tests/test-hk-as-update-counts.c'), hk_bvh_spv, vk_bvh_spv,
+      include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
+      dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader, dep_m])
+    foreach format : ['software', 'GEN1', 'M5']
+      test('hk_as_update_counts_' + format.to_lower(), hk_as_update_counts_test,
+        args : [format], env : ['LP_NATIVE_VECTOR_WIDTH=256'], suite : ['asahi'],
+        timeout : 120)
+    endforeach
     test('hk_gen1_plan_fused', executable('hk_gen1_plan_fused_test',
       files('tests/test-hk-gen1-plan-fused.c'), hk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader]),
-      suite : ['asahi'], timeout : 120)
+      env : ['LP_NATIVE_VECTOR_WIDTH=256'], suite : ['asahi'], timeout : 120)
   endif
   test('hk_agx3_as_format', executable('hk_agx3_as_format_test',
     files('tests/test-hk-agx3-as-format.c'),

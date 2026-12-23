@@ -13,6 +13,9 @@ layout(buffer_reference, buffer_reference_align = 4, scalar) buffer u32_ref {
    uint32_t value;
 };
 
+/* offsetof(struct vk_ir_header, active_leaf_count) */
+#define ACTIVE_LEAF_COUNT_OFFSET 24ul
+
 layout(push_constant) uniform CONSTS {
    uint64_t leaves;
    uint64_t table;
@@ -20,6 +23,8 @@ layout(push_constant) uniform CONSTS {
    uint32_t geometry_count;
    uint32_t vertices_offset;
    uint32_t leaf_stride;
+   /* The vk_ir_header of a build whose leaves have the first places, or 0. */
+   uint64_t header;
 } args;
 
 uint32_t
@@ -39,6 +44,11 @@ main()
 {
    uint i = gl_GlobalInvocationID.x;
    if (i >= args.leaf_count)
+      return;
+   /* Past the last leaf is whatever the scratch memory held before: it can
+    * look like a leaf and would replace the vertices of a real one. */
+   if (args.header != 0ul &&
+       i >= load32(args.header + ACTIVE_LEAF_COUNT_OFFSET))
       return;
    uint64_t node = args.leaves + uint64_t(i) * uint64_t(args.leaf_stride);
    uint32_t primitive = load32(node + 60ul);

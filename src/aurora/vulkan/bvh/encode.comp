@@ -38,6 +38,9 @@ layout(push_constant) uniform CONSTS {
    hk_encode_args args;
 };
 
+/* Where the parent table of an updateable structure goes, or 0. */
+uint32_t parent_table_offset;
+
 uint32_t
 ir_leaf_node_size()
 {
@@ -240,7 +243,7 @@ encode_internal(uint32_t index, uint32_t internal_count,
             uint32_t ir_index = leaf_index;
             /* Serialization lists the bottom-level pointers of the first
              * instance_count leaves, so instances close the gaps.  All others
-             * keep their place, where an update looks for them. */
+             * keep their place. */
             if (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
                leaf_index =
                   atomicAdd(DEREF(args.header).dst_leaf_node_offset, 1);
@@ -249,9 +252,9 @@ encode_internal(uint32_t index, uint32_t internal_count,
          DEREF(dst).children[child] =
             (leaf_nodes_offset + leaf_index * out_size) |
             output_leaf_node_type();
-         if (args.parent_table_offset != 0) {
+         if (parent_table_offset != 0) {
             DEREF(INDEX(uint32_t,
-                        OFFSET(args.output_bvh, args.parent_table_offset),
+                        OFFSET(args.output_bvh, parent_table_offset),
                         internal_count + leaf_index)) = (index << 1) | child;
          }
       } else {
@@ -261,9 +264,9 @@ encode_internal(uint32_t index, uint32_t internal_count,
          DEREF(dst).children[child] =
             (SIZEOF(hk_bvh_header) + dst_index * SIZEOF(hk_bvh_box_node)) |
             hk_bvh_node_internal;
-         if (args.parent_table_offset != 0) {
+         if (parent_table_offset != 0) {
             DEREF(INDEX(uint32_t,
-                        OFFSET(args.output_bvh, args.parent_table_offset),
+                        OFFSET(args.output_bvh, parent_table_offset),
                         dst_index)) = (index << 1) | child;
          }
       }
@@ -289,6 +292,22 @@ main()
     * exactly once.  So with gaps a leaf is encoded along with the node above
     * it.  Without them, the common case, every place is independent. */
    bool gaps = leaf_count < args.leaf_node_bound;
+   uint32_t as_size = args.as_size;
+   parent_table_offset = 0;
+
+   /* All leaves of an updateable structure are active, and they have the first
+    * places (dense_leaf_id() in leaf.h).  Lay it out for the leaves it has, not
+    * for those it could have had: only their number is the same in an update,
+    * whose destination can be smaller than this structure's own. */
+   if (args.parent_table_offset != 0) {
+      gaps = false;
+      uint32_t nodes_size = internal_count * SIZEOF(hk_bvh_box_node) +
+                            leaf_count * output_leaf_node_size();
+      nodes_size += HK_BVH_NODE_PREFETCH_SIZE - 1;
+      nodes_size -= nodes_size % HK_BVH_NODE_PREFETCH_SIZE;
+      parent_table_offset = align(SIZEOF(hk_bvh_header) + nodes_size, 4);
+      as_size = parent_table_offset + (internal_count + leaf_count) * 4;
+   }
 
    if (id == 0) {
       REF(hk_bvh_header) header = REF(hk_bvh_header)(args.output_bvh);
@@ -298,18 +317,18 @@ main()
                    (internal_count - 1) * SIZEOF(vk_ir_box_node)));
 
       DEREF(header).bounds = DEREF(ir_root).base.aabb;
-      DEREF(header).compacted_size = args.as_size;
+      DEREF(header).compacted_size = as_size;
       DEREF(header).instance_count =
          args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? leaf_count : 0;
       DEREF(header).leaf_nodes_offset = leaf_nodes_offset;
-      DEREF(header).parent_table_offset = args.parent_table_offset;
+      DEREF(header).parent_table_offset = parent_table_offset;
       DEREF(header).internal_node_count = internal_count;
       DEREF(header).serialization_size =
          SIZEOF(vk_accel_struct_serialization_header) +
-         8 * DEREF(header).instance_count + args.as_size;
-      if (args.parent_table_offset != 0) {
+         8 * DEREF(header).instance_count + as_size;
+      if (parent_table_offset != 0) {
          DEREF(INDEX(uint32_t,
-                     OFFSET(args.output_bvh, args.parent_table_offset), 0)) =
+                     OFFSET(args.output_bvh, parent_table_offset), 0)) =
             0xFFFFFFFFu;
       }
    }

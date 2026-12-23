@@ -55,6 +55,10 @@ publish_metadata(hk_agx3_envelope_job job, uint64_t image_bytes, uint id)
    metadata.retained_bytes = args.retained_bytes;
    if (uint64_t(args.refits) != 0ul) {
       hk_m5_refit_args refit = DEREF(INDEX(hk_m5_refit_args, args.refits, id));
+      /* An update in place leaves the image size, the trailer behind the image
+       * and what the structure keeps as they are. */
+      if (LIBAGX_M5_AS_IMAGE_ADDRESS(refit.source) == job.output_bvh)
+         return;
       metadata.retained_offset = refit.retained_offset;
       metadata.retained_bytes =
          refit.plan - refit.retained +

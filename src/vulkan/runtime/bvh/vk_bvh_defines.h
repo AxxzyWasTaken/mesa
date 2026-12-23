@@ -480,6 +480,13 @@ struct leaf_args {
    vk_bvh_geometry_data geom_data;
 
    REF(vk_build_range_info) indirect;
+
+   /* Nonzero for an indirect build whose leaves have to be numbered by the
+    * real primitive counts, see dense_leaf_id() in leaf.h: the most leaves
+    * all geometries can have together. */
+   uint32_t leaf_count;
+   /* Bytes from the range of one geometry to that of the next. */
+   uint32_t indirect_stride;
 };
 
 #define LEAF_MORTON_WORKGROUP_SIZE 256

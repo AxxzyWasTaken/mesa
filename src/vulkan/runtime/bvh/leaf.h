@@ -248,6 +248,39 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
 }
 
 #ifndef VK_LEAF_HELPERS_ONLY
+/* The leaf place of a primitive of an indirect build.
+ *
+ * geom_data.first_id adds up the most primitives the geometries before this one
+ * can have. Only the real counts are the same in a build and its updates, so
+ * an updateable structure needs a numbering that depends on nothing else: its
+ * primitives take the first places in order, whatever the counts could have
+ * been. The places left over are at the end, and every invocation past the real
+ * count of its geometry clears one of them.
+ */
+uint32_t
+dense_leaf_id(uint32_t global_id, uint32_t primitive_count)
+{
+   uint32_t geometry_index = args.geom_data.geometry_id & ~VK_GEOMETRY_OPAQUE;
+
+   /* The invocations of a subgroup are all in one geometry: share the sum. */
+   uvec4 lanes = subgroupBallot(true);
+   uint32_t lane_count = subgroupBallotBitCount(lanes);
+   uint32_t first = 0;
+   for (uint32_t i = subgroupBallotExclusiveBitCount(lanes) + 1; i <= geometry_index;
+        i += lane_count) {
+      REF(vk_build_range_info) range = REF(vk_build_range_info)(
+         uint64_t(args.indirect) - uint64_t(i) * uint64_t(args.indirect_stride));
+      first += DEREF(range).primitive_count;
+   }
+   first = min(subgroupAdd(first), args.geom_data.first_id);
+
+   if (global_id < primitive_count)
+      return first + global_id;
+
+   uint32_t unused_before = args.geom_data.first_id - first;
+   return args.leaf_count - 1 - unused_before - (global_id - primitive_count);
+}
+
 void
 main(void)
 {
@@ -259,6 +292,8 @@ main(void)
    if (uint64_t(args.indirect) != 0) {
       vk_build_range_info range = DEREF(args.indirect);
       in_range = global_id < range.primitive_count;
+      if (args.leaf_count != 0)
+         primitive_id = dense_leaf_id(global_id, range.primitive_count);
       if (geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
          geom_data.data = OFFSET(geom_data.data, range.first_vertex * geom_data.stride);
          if (geom_data.index_format == VK_INDEX_TYPE_NONE_KHR)

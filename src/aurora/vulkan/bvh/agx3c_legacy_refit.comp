@@ -20,6 +20,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #include "hk_build_interface.h"
+#include "agx3c_retained.h"
 
 layout(local_size_x = 64) in;
 #ifdef HK_M5_REFIT_BATCHED
@@ -39,33 +40,102 @@ REF(uint32_t) parent_of(uint64_t plan, uint id)
    return INDEX(uint32_t, plan + uint64_t(HK_M5_PLAN_PARENTS), id);
 }
 
+/* Whether the update's destination is its source. */
+bool in_place()
+{
+   return LIBAGX_M5_AS_IMAGE_ADDRESS(args.source) == args.output_bvh;
+}
+
+/* The plan state of the source, and its envelope job with the bounds as a byte
+ * offset into this update's IR. A source that keeps nothing is empty. */
+void load_plan(hk_m5_retained source, uint source_root,
+               out hk_agx3_plan_state state, out hk_agx3_envelope_job envelope)
+{
+   if (source.leaf_bound == 0u) {
+      state = hk_agx3_plan_state(0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u);
+      envelope = hk_agx3_envelope_job(REF(vk_ir_node)(0ul), 0ul, 0u, 0u, 0u, 0u,
+                                      HK_AGX3_PLAN_EMPTY, 0u, 0u, args.leaf_bound);
+      return;
+   }
+   state = DEREF(REF(hk_agx3_plan_state)(source.plan + uint64_t(HK_M5_PLAN_STATE)));
+   envelope = DEREF(
+      REF(hk_agx3_envelope_job)(source.plan + uint64_t(HK_M5_PLAN_ENVELOPE)));
+   envelope.bounds = REF(vk_ir_node)(uint64_t(
+      m5_move_node(uint(uint64_t(envelope.bounds)), source_root, args.root_offset)));
+   /* What follows the nodes of an image has the room its bound gives it, so an
+    * image keeps its bound. */
+   if (!in_place())
+      envelope.leaf_bound = args.leaf_bound;
+}
+
+/* Leave what the source keeps in the destination, for the bound of the update:
+ * a thread per IR node, for its parent and an internal node or a job. */
+void copy_retained(uint id, hk_m5_retained source, uint source_root)
+{
+   if (id == 0u) {
+      for (uint word = 0u; word < SIZEOF(vk_ir_header) / 4; ++word)
+         DEREF(INDEX(uint32_t, args.retained, word)) =
+            word == HK_M5_RETAINED_LEAF_BOUND_WORD ? args.leaf_bound
+            : source.leaf_bound != 0u ? DEREF(INDEX(uint32_t, source.ir, word)) : 0u;
+
+      hk_agx3_plan_state state;
+      hk_agx3_envelope_job envelope;
+      load_plan(source, source_root, state, envelope);
+      DEREF(REF(hk_agx3_plan_state)(args.plan + uint64_t(HK_M5_PLAN_STATE))) = state;
+      DEREF(REF(hk_agx3_envelope_job)(args.plan + uint64_t(HK_M5_PLAN_ENVELOPE))) =
+         envelope;
+   }
+
+   if (id < HK_M5_PLAN_ARRIVAL_WORDS(args.node_bound, args.leaf_bound))
+      DEREF(INDEX(uint32_t, args.plan + uint64_t(HK_M5_PLAN_ARRIVALS(args.node_bound)),
+                  id)) = 0u;
+   if (id >= args.node_bound)
+      return;
+
+   uint source_node = m5_move_node(id, args.leaf_bound, source.leaf_bound);
+   bool found = id < args.leaf_bound ? id < source.leaf_bound
+                                     : source_node < source.node_bound;
+   DEREF(parent_of(args.plan, id)) = found
+      ? m5_move_node(DEREF(parent_of(source.plan, source_node)), source.leaf_bound,
+                     args.leaf_bound) : ~0u;
+
+   if (id < source.node_bound - source.leaf_bound &&
+       id < args.node_bound - args.leaf_bound) {
+      vk_ir_box_node node = DEREF(INDEX(vk_ir_box_node,
+         source.ir + uint64_t(SIZEOF(vk_ir_header)), id));
+      for (uint c = 0u; c < 2u; ++c)
+         node.children[c] =
+            m5_move_node(node.children[c], source_root, args.root_offset);
+      DEREF(INDEX(vk_ir_box_node, args.retained + uint64_t(SIZEOF(vk_ir_header)),
+                  id)) = node;
+   }
+
+   if (id < source.node_bound) {
+      hk_m5_retained_job job =
+         DEREF(m5_retained_job(source.plan, source.node_bound, id));
+      job.ir_offset = m5_move_node(job.ir_offset, source_root, args.root_offset);
+      for (uint c = 0u; c < 8u; ++c)
+         job.triangle_offsets[c] =
+            m5_move_node(job.triangle_offsets[c], source_root, args.root_offset);
+      DEREF(m5_retained_job(args.plan, args.node_bound, id)) = job;
+   }
+}
+
 void refit(uint id)
 {
    uint header_words = SIZEOF(vk_ir_header) / 4;
    uint internal_bound = args.node_bound - args.leaf_bound;
-   if (args.phase == HK_M5_REFIT_SAVE_IR || args.phase == HK_M5_REFIT_PREPARE) {
-      uint64_t retained_base = args.retained;
+   if (args.phase == HK_M5_REFIT_SAVE_IR) {
       /* The M5 retained copy covers the whole internal node capacity. */
       uint words = header_words + internal_bound * (SIZEOF(vk_ir_box_node) / 4);
-      if (args.phase == HK_M5_REFIT_PREPARE && args.plan_copy == 0ul)
-         words = header_words;
       if (id < words) {
          uint64_t addr = id < header_words ? uint64_t(args.header) + uint64_t(id)*4ul
             : args.intermediate_bvh + uint64_t(args.root_offset) + uint64_t(id-header_words)*4ul;
-         REF(uint32_t) retained = REF(uint32_t)(retained_base + uint64_t(id)*4ul);
-         if (args.phase == HK_M5_REFIT_SAVE_IR) DEREF(retained) = DEREF(REF(uint32_t)(addr));
-         else {
-            uint value = DEREF(retained);
-            if (id < 3) value = 0x7fffffffu;
-            else if (id < 6) value = 0x80000000u;
-            else if (id == 6) value = 0;
-            DEREF(REF(uint32_t)(addr)) = value;
-         }
+         DEREF(INDEX(uint32_t, args.retained, id)) =
+            id == HK_M5_RETAINED_LEAF_BOUND_WORD ? args.leaf_bound
+                                                 : DEREF(REF(uint32_t)(addr));
       }
-      /* The out-of-place update's SAVE_IR and COPY_PLAN write disjoint
-       * spans, so only an initial build initializes the plan here. */
-      if (args.phase == HK_M5_REFIT_SAVE_IR && id == 0 &&
-          (args.plan_flags & HK_M5_REFIT_INIT_PLAN) != 0u) {
+      if (id == 0 && (args.plan_flags & HK_M5_REFIT_INIT_PLAN) != 0u) {
          REF(hk_agx3_plan_state) plan_state =
             REF(hk_agx3_plan_state)(args.plan + uint64_t(HK_M5_PLAN_STATE));
          DEREF(plan_state).saved_offsets = 0u;
@@ -73,8 +143,6 @@ void refit(uint id)
             (args.plan_flags & HK_M5_REFIT_INDEX_LEAVES) != 0u
                ? HK_M5_PLAN_LEAF_INDEX_VERSION : 0u;
       }
-      if (args.phase == HK_M5_REFIT_PREPARE && id < internal_bound)
-         DEREF(INDEX(uint32_t, args.parents, id)) = 0;
       return;
    }
 
@@ -152,17 +220,34 @@ void refit(uint id)
       return;
    }
 
-   if (args.phase == HK_M5_REFIT_COPY_PLAN) {
-      if (id < HK_M5_PLAN_BYTES(args.node_bound, args.leaf_bound) / 4u)
-         DEREF(INDEX(uint32_t, args.plan_copy, id)) = DEREF(INDEX(uint32_t, args.plan, id));
+   hk_m5_retained source = m5_find_retained(args.source);
+   uint source_root =
+      source.leaf_bound * (args.root_offset / max(args.leaf_bound, 1u));
+   if (args.phase == HK_M5_REFIT_COPY) {
+      copy_retained(id, source, source_root);
+      return;
+   }
+
+   if (args.phase == HK_M5_REFIT_PREPARE) {
+      if (id < header_words) {
+         uint value = source.leaf_bound != 0u
+            ? DEREF(INDEX(uint32_t, source.ir, id)) : 0u;
+         if (id < 3) value = 0x7fffffffu;
+         else if (id < 6) value = 0x80000000u;
+         else if (id == 6) value = 0;
+         DEREF(INDEX(uint32_t, uint64_t(args.header), id)) = value;
+      }
+      if (id < internal_bound)
+         DEREF(INDEX(uint32_t, args.parents, id)) = 0;
       return;
    }
 
    /* REFIT: restore the plan with this update's addresses. */
-   hk_agx3_plan_state state =
-      DEREF(REF(hk_agx3_plan_state)(args.plan + uint64_t(HK_M5_PLAN_STATE)));
+   hk_agx3_plan_state state;
+   hk_agx3_envelope_job envelope;
+   load_plan(source, source_root, state, envelope);
    if (id < state.job_count) {
-      REF(hk_m5_retained_job) saved = m5_retained_job(args.plan, args.node_bound, id);
+      REF(hk_m5_retained_job) saved = m5_retained_job(source.plan, source.node_bound, id);
       hk_agx3_leaf_job job;
       job.intermediate_bvh = args.intermediate_bvh;
       job.output_bvh = args.output_bvh;
@@ -170,13 +255,13 @@ void refit(uint id)
       job.child_slot = DEREF(saved).child_slot;
       job.child_count = DEREF(saved).child_count;
       job.node_kind = DEREF(saved).node_kind;
-      job.triangle_offsets = DEREF(saved).triangle_offsets;
+      for (uint c = 0u; c < 8u; ++c)
+         job.triangle_offsets[c] = m5_move_node(DEREF(saved).triangle_offsets[c],
+                                                source_root, args.root_offset);
       DEREF(INDEX(hk_agx3_leaf_job, args.plan_jobs, id)) = job;
    }
    if (id == 0) {
       DEREF(REF(hk_agx3_plan_state)(args.plan_state)) = state;
-      hk_agx3_envelope_job envelope = DEREF(
-         REF(hk_agx3_envelope_job)(args.plan + uint64_t(HK_M5_PLAN_ENVELOPE)));
       envelope.bounds = REF(vk_ir_node)(args.intermediate_bvh + uint64_t(envelope.bounds));
       envelope.output_bvh = args.output_bvh;
       envelope.resource_id = args.resource_id;
@@ -185,29 +270,30 @@ void refit(uint id)
 
    /* Then each leaf refits its ancestors; the last child to arrive at a
     * node computes its bounds. */
-   if (id >= args.leaf_bound) return;
-   uint parent = DEREF(parent_of(args.plan, id));
-   for (uint steps = 0; parent != 0xffffffffu && steps < args.node_bound; ++steps) {
-      REF(vk_ir_box_node) node = REF(vk_ir_box_node)(args.intermediate_bvh +
-         uint64_t(args.root_offset) + uint64_t(parent-args.leaf_bound)*uint64_t(SIZEOF(vk_ir_box_node)));
-      REF(vk_ir_box_node) topology = REF(vk_ir_box_node)(args.retained +
-         uint64_t(SIZEOF(vk_ir_header)) + uint64_t(parent-args.leaf_bound)*uint64_t(SIZEOF(vk_ir_box_node)));
+   if (id >= min(args.leaf_bound, source.leaf_bound)) return;
+   uint parent = DEREF(parent_of(source.plan, id));
+   for (uint steps = 0; parent != 0xffffffffu && steps < source.node_bound; ++steps) {
+      uint internal = parent - source.leaf_bound;
+      REF(vk_ir_box_node) node = INDEX(vk_ir_box_node,
+         args.intermediate_bvh + uint64_t(args.root_offset), internal);
+      REF(vk_ir_box_node) topology = INDEX(vk_ir_box_node,
+         source.ir + uint64_t(SIZEOF(vk_ir_header)), internal);
       uvec2 kids = uvec2(DEREF(topology).children[0], DEREF(topology).children[1]);
       uint expected = uint(kids[0] != VK_BVH_INVALID_NODE) + uint(kids[1] != VK_BVH_INVALID_NODE);
-      uint arrived = atomicAdd(DEREF(INDEX(uint32_t, args.parents, parent - args.leaf_bound)),
+      uint arrived = atomicAdd(DEREF(INDEX(uint32_t, args.parents, internal)),
          1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
          gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
       if (arrived + 1 != expected) break;
       vk_aabb bounds; bounds.min = vec3(INFINITY); bounds.max = vec3(-INFINITY);
       for (uint c = 0; c < 2; ++c) {
-         uint child = kids[c];
-         if (child == VK_BVH_INVALID_NODE) continue;
+         if (kids[c] == VK_BVH_INVALID_NODE) continue;
+         uint child = m5_move_node(kids[c], source_root, args.root_offset);
          vk_aabb child_aabb = refit_bounds(args.intermediate_bvh + uint64_t(ir_id_to_offset(child))).value;
          bounds.min = min(bounds.min, child_aabb.min);
          bounds.max = max(bounds.max, child_aabb.max);
       }
       refit_bounds(uint64_t(node)).value = bounds;
-      parent = DEREF(parent_of(args.plan, parent));
+      parent = DEREF(parent_of(source.plan, parent));
    }
 }
 

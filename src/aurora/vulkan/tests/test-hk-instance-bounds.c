@@ -100,7 +100,7 @@ struct leaf_task { /* hk_leaf_task */
    struct leaf_args leaf;
    uint32_t first, count;
 };
-static_assert(sizeof(struct leaf_task) == 88, "leaf task ABI");
+static_assert(sizeof(struct leaf_task) == 96, "leaf task ABI");
 
 struct context {
    VkInstance instance;

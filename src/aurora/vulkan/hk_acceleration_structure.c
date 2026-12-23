@@ -88,7 +88,10 @@ struct hk_vertex_table_layout {
 struct hk_vertex_table_args {
    uint64_t leaves, table;
    uint32_t leaf_count, geometry_count, vertices_offset, leaf_stride;
+   uint64_t header;
 };
+static_assert(offsetof(struct vk_ir_header, active_leaf_count) == 24,
+              "vertex_table.comp reads the active leaf count");
 
 static const uint32_t agx3_node_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf.spv.h"
@@ -1873,6 +1876,9 @@ hk_cmd_refit_soft(VkCommandBuffer commandBuffer, struct vk_device *device,
                      state->build_info->dstAccelerationStructure);
 
       if (src != dst) {
+         /* The structure is laid out for the primitives it has, and this
+          * update has the same: neither the size of the copy nor of the
+          * destination depends on what the build could have had. */
          const VkDeviceSize size = hk_as_size(
             vk_get_as_geometry_type(state->build_info), state->leaf_node_count,
             hk_soft_as_updateable(state));
@@ -2123,8 +2129,20 @@ hk_vertex_table_of(const struct hk_device *dev,
                    const struct vk_acceleration_structure_build_state *state,
                    bool updates, struct hk_vertex_table_layout *table)
 {
-   return (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE) == updates &&
-          hk_vertex_table_layout(dev, state, table);
+   if ((state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE) != updates ||
+       !hk_vertex_table_layout(dev, state, table))
+      return false;
+
+   /* The retained jobs of a structure updated in place are where its build put
+    * them. With smaller counts than those of the build, the table would be on
+    * top of them: put it at the end instead, where the build has its own. */
+   VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                  state->build_info->dstAccelerationStructure);
+   if (updates && state->build_info->srcAccelerationStructure ==
+                     state->build_info->dstAccelerationStructure &&
+       table->offset + table->bytes <= dst->size)
+      table->offset = ROUND_DOWN_TO(dst->size - table->bytes, UINT64_C(16));
+   return true;
 }
 
 /* Fill the vertex tables of every non-indirect state of a batch straight from
@@ -2283,6 +2301,9 @@ hk_vertex_tables_build(VkCommandBuffer commandBuffer,
          .geometry_count = table.geometry_count,
          .vertices_offset = table.vertices_offset,
          .leaf_stride = sizeof(struct vk_ir_triangle_node),
+         .header = vk_dense_indirect_leaf_count(state)
+                      ? state->build_info->scratchData.deviceAddress +
+                           state->scratch.header_offset : 0,
       };
       /* Publishes in between are write dispatches with their own pipeline. */
       vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -3353,7 +3374,6 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                      .triangles = tri_addr,
                      .geometry = vk_fill_geometry_data(info->type, first, j,
                         info->pGeometries ? &info->pGeometries[j] : info->ppGeometries[j], range),
-                     .leaf_bound = state->leaf_node_count,
                      .primitive_count = range->primitiveCount,
                   };
                   cursor += DIV_ROUND_UP(range->primitiveCount, 64u);
@@ -3385,7 +3405,6 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                struct hk_agx3_refit_leaf_args leaf_args = {
                   .metadata = items[i].src_meta,
                   .triangles = scratch + state->scratch.ir_offset,
-                  .leaf_bound = state->leaf_node_count,
                };
                uint32_t first = 0;
                for (uint32_t j = 0; j < info->geometryCount; ++j) {
@@ -3523,7 +3542,6 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             .intermediate_bvh = scratch + state->scratch.ir_offset,
             .output_bvh = hk_as_native_va(dst), .status = encode + layout.node_status,
             .slot_bias = items[i].slot_bias,
-            .leaf_bound = state->leaf_node_count,
             .triangles = items[i].skips_leaves ? scratch + state->scratch.ir_offset : 0,
          };
          cursor += hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count) /
@@ -3603,7 +3621,6 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             .intermediate_bvh = scratch + state->scratch.ir_offset,
             .output_bvh = hk_as_native_va(dst), .status = encode + layout.node_status,
             .slot_bias = items[i].slot_bias,
-            .leaf_bound = state->leaf_node_count,
             .triangles = items[i].skips_leaves ? scratch + state->scratch.ir_offset : 0,
          };
          if (bound_encode != p) {
@@ -3899,8 +3916,8 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
                              uint32_t build_count, uint32_t build_flags)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   static_assert(sizeof(struct hk_gen1_leaf_task) == 88, "leaf task shader ABI");
-   static_assert(offsetof(struct hk_gen1_leaf_task, first) == 80, "leaf task first ABI");
+   static_assert(sizeof(struct hk_gen1_leaf_task) == 96, "leaf task shader ABI");
+   static_assert(offsetof(struct hk_gen1_leaf_task, first) == 88, "leaf task first ABI");
    static_assert(sizeof(struct hk_gen1_leaf_batch_consts) == 16, "leaf batch consts ABI");
    assert(args->subgroup_size == 32);
 
@@ -3965,6 +3982,8 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
          .bvh = scratch + states[i].scratch.ir_offset,
          .header = scratch + states[i].scratch.header_offset,
          .ids = scratch + states[i].scratch.sort_buffer_offset[0],
+         .leaf_count = vk_dense_indirect_leaf_count(&states[i]),
+         .indirect_stride = states[i].indirect_stride,
       };
       for (unsigned j = 0; j < info->geometryCount; ++j) {
          const VkAccelerationStructureBuildRangeInfoKHR *range = &states[i].build_range_infos[j];
@@ -4025,6 +4044,7 @@ static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops =
    .encode = hk_encode,
    .build_leaves = hk_gen1_build_leaves_batched,
    .allow_fused_leaf_morton = true,
+   .dense_indirect_leaves = true,
    .leaf_morton_spirv_override = agx3_gen1_leaf_morton_spv,
    .leaf_morton_spirv_override_size = sizeof(agx3_gen1_leaf_morton_spv),
 };
@@ -4065,6 +4085,7 @@ static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
    .get_update_scratch_size = hk_soft_update_scratch_size,
    .init_update_scratch = hk_soft_init_update_scratch,
    .encode = hk_encode,
+   .dense_indirect_leaves = true,
 };
 
 /* ---------------------------------------------------------------- */
@@ -4817,7 +4838,8 @@ hk_soft_as_dispatch(VkCommandBuffer commandBuffer,
    vk_common_CmdPushConstants(commandBuffer, layout,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*args),
                               args);
-   hk_cmd_dispatch_unaligned(commandBuffer, MAX2(threads, 1), 1, 1);
+   /* The shader strides by the invocations of whole workgroups. */
+   hk_cmd_dispatch_unaligned(commandBuffer, ALIGN_POT(MAX2(threads, 1), 64), 1, 1);
 }
 
 /* One copy in the application's command buffer: its compute state survives. */
