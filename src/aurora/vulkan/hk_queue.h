@@ -9,7 +9,6 @@
 
 #include "hk_gpu_waits.h"
 #include "hk_agx3b_storage_decomp.h"
-#include "hk_event.h"
 #include "hk_pack.h"
 #include "hk_private.h"
 #include "hk_queue_flush.h"
@@ -322,10 +321,6 @@ struct hk_queue {
     * (hk_sync_defer_host_flush()). */
    struct agx_bo *host_flush_bo;
 
-   /* The waits for the host in the submissions up to the latest. Other queues
-    * read the point (hk_event_other_queue_waits()). */
-   struct hk_host_waits host_waits;
-
    /* Kinds of streams this queue has ever run, see hk_sync.h. */
    struct hk_sync_queue sync;
    /* Counts restarts of sync's ordinals (a new kernel queue or sibling use):
@@ -551,14 +546,6 @@ hk_queue_set_sib_used(struct hk_queue *queue, bool used)
    p_atomic_set(&queue->sib.used, used);
    if (queue->host_seq_slot != NULL)
       __atomic_store_n(&queue->host_seq_slot->sib_used, used, __ATOMIC_RELEASE);
-}
-
-/* Other queues read the point meanwhile (hk_event_other_queue_waits()). */
-static inline void
-hk_queue_set_host_waits(struct hk_queue *queue, struct hk_host_waits waits)
-{
-   queue->host_waits.count = waits.count;
-   p_atomic_set(&queue->host_waits.point, waits.point);
 }
 
 static inline void

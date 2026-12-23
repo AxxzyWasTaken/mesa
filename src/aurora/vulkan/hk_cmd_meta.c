@@ -511,8 +511,7 @@ hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
 }
 
 enum hk_meta_object_key_type {
-   HK_META_OBJECT_KEY_EVENT_WAIT = VK_META_OBJECT_KEY_DRIVER_OFFSET,
-   HK_META_OBJECT_KEY_SPARSE_BUFFER_COPY,
+   HK_META_OBJECT_KEY_SPARSE_BUFFER_COPY = VK_META_OBJECT_KEY_DRIVER_OFFSET,
    HK_META_OBJECT_KEY_BLOCK_COPY,
    HK_META_OBJECT_KEY_G17P_MIP,
    HK_META_OBJECT_KEY_G17P_BLOCK_MIP,
@@ -526,12 +525,6 @@ enum hk_meta_object_key_type {
    HK_META_OBJECT_KEY_BUFFER_COPY_BATCH,
    HK_META_OBJECT_KEY_M5_R11_COPY,
    HK_META_OBJECT_KEY_G17P_COMP_SRC_COPY,
-};
-
-struct hk_meta_event_wait_info {
-   uint64_t address;
-   uint32_t value;
-   uint32_t pad;
 };
 
 struct hk_meta_sparse_buffer_copy_key {
@@ -747,135 +740,6 @@ hk_g17p_sparse_buffer_copy(struct hk_cmd_buffer *cmd,
       dst_addr += args.size;
       size -= args.size;
    }
-}
-
-static nir_shader *
-build_event_wait_shader(void)
-{
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, NULL, "hk-meta-event-wait");
-
-   b.shader->info.workgroup_size[0] = 1;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
-
-   nir_def *address = nir_load_push_constant(
-      &b, 1, 64, nir_imm_int(&b, offsetof(struct hk_meta_event_wait_info,
-                                          address)));
-   nir_def *value = nir_load_push_constant(
-      &b, 1, 32, nir_imm_int(&b, offsetof(struct hk_meta_event_wait_info,
-                                          value)));
-   nir_def *zero = nir_load_push_constant(
-      &b, 1, 32,
-      nir_imm_int(&b, offsetof(struct hk_meta_event_wait_info, pad)));
-
-   /* Every recovered AGX3 loop is nested beneath an ordinary conditional:
-    * cndst(push=1), then the loop's unconditional cndst(push=2), cndlt,
-    * backward branch and paired cndend pops.  A bare top-level loop has no
-    * native control-flow witness.  The caller supplies a positive SET value
-    * and the zero pad, making this guard true while retaining the exact
-    * recovered nesting protocol.
-    */
-   nir_if *valid = nir_push_if(&b, nir_ult(&b, zero, value));
-   nir_loop *loop = nir_push_loop(&b);
-   nir_def *status = nir_load_global(
-      &b, 2, 32, address, .align_mul = sizeof(uint64_t),
-      .access = ACCESS_COHERENT | ACCESS_VOLATILE);
-   nir_def *nonzero =
-      nir_ior(&b, nir_channel(&b, status, 0), nir_channel(&b, status, 1));
-   nir_break_if(&b, nir_ine_imm(&b, nonzero, 0));
-   nir_pop_loop(&b, loop);
-   nir_pop_if(&b, valid);
-
-   return b.shader;
-}
-
-static VkResult
-get_native_meta_pipeline(struct hk_device *dev,
-                         enum hk_meta_object_key_type key, unsigned push_size,
-                         nir_shader *(*build_shader)(void),
-                         VkPipelineLayout *layout_out,
-                         VkPipeline *pipeline_out)
-{
-   const VkPushConstantRange push_range = {
-      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .offset = 0,
-      .size = push_size,
-   };
-
-   VkResult result = vk_meta_get_pipeline_layout(
-      &dev->vk, &dev->meta, NULL, push_size ? &push_range : NULL,
-      &key, sizeof(key), layout_out);
-   if (unlikely(result != VK_SUCCESS))
-      return result;
-
-   VkPipeline cached =
-      vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
-   if (cached != VK_NULL_HANDLE) {
-      *pipeline_out = cached;
-      return VK_SUCCESS;
-   }
-
-   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
-      .nir = build_shader(),
-   };
-   const VkComputePipelineCreateInfo info = {
-      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .stage = {
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .pNext = &nir_info,
-         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-         .pName = "main",
-      },
-      .layout = *layout_out,
-   };
-
-   result = vk_meta_create_compute_pipeline(
-      &dev->vk, &dev->meta, &info, &key, sizeof(key), pipeline_out);
-   ralloc_free(nir_info.nir);
-   return result;
-}
-
-void
-hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
-                       uint32_t value)
-{
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_agx3(dev->dev.chip) || !address || (address & 3)) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return;
-   }
-
-   struct hk_meta_save save;
-   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-
-   VkPipelineLayout layout;
-   VkPipeline pipeline;
-   VkResult result = get_native_meta_pipeline(
-      dev, HK_META_OBJECT_KEY_EVENT_WAIT,
-      sizeof(struct hk_meta_event_wait_info), build_event_wait_shader,
-      &layout, &pipeline);
-   if (unlikely(result != VK_SUCCESS)) {
-      vk_command_buffer_set_error(&cmd->vk, result);
-      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-      return;
-   }
-
-   const struct hk_meta_event_wait_info args = {
-      .address = address,
-      .value = value,
-   };
-   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
-   VkCommandBuffer command_buffer = vk_command_buffer_to_handle(&cmd->vk);
-
-   disp->CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                         pipeline);
-   disp->CmdPushConstants(command_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                          0, sizeof(args), &args);
-   disp->CmdDispatch(command_buffer, 1, 1, 1);
-
-   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 }
 
 #define BINDING_OUTPUT 0

@@ -3999,7 +3999,6 @@ build_intra_cb_slice(struct hk_cmd_buffer *slice, struct hk_cs *cs_buf,
        * without freeing. */
       slice->oq_ends = source->oq_ends;
       slice->event_cmds = source->event_cmds;
-      slice->host_waits = source->host_waits;
    }
    if (is_last) {
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {

@@ -572,17 +572,14 @@ check_events(bool alias, bool reaches)
 {
    static const struct dep dep = {MEMORY, FRAG, STORE, COMPUTE, STORE};
 
-   /* The A18 Pro polls the event with a dispatch. */
-   if (!reaches)
-      return;
-
    context = "event";
    VkCommandBuffer cb = begin();
    render(cb, FRAG_STORES, 0);
    const struct hk_cs *first = last_render(cb);
    depend(cb, &dep, SET_EVENT);
    struct hk_cs *cs =
-      check_depend(cb, &dep, WAIT_EVENT, first, alias, "wait for the event");
+      check_depend(cb, &dep, WAIT_EVENT, first, alias && reaches,
+                   "wait for the event");
    check_next(cb, DISPATCH, cs);
    finish(cb);
 }

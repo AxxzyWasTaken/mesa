@@ -904,8 +904,8 @@ wait_for_host(VkCommandBuffer cb, VkEvent answer)
    wait_event(cb, answer, dependency(HOST_WRITE, ALL));
 }
 
-/* A command buffer that waits for an event and then copies. Where the GPU does
- * not poll for events, the wait alone would leave the submission empty. */
+/* A command buffer that waits for an event and then copies. The wait alone
+ * would leave the submission empty. */
 static VkCommandBuffer
 wait_and_copy(VkEvent awaited, VkMemoryBarrier2 b)
 {
@@ -940,14 +940,13 @@ gpu_resets_and_sets(struct gpu_set set)
    gpu_runs(set);
 }
 
-/* On chips whose GPU polls for it, the host may set an event that a submission
- * already waits for, and see to an earlier event of the submission first. So
- * it has to see that one while the submission runs. */
+/* The host sets an event before it submits the wait for it
+ * (VUID-vkSetEvent-event-09543), so no submission depends on what the host does
+ * later. A wait changes nothing about when the host sees another event of the
+ * submission. */
 static void
 host_answers(VkEvent answer)
 {
-   const bool polls = hk_chip_event_wait_polls(dev->dev.chip);
-
    for (unsigned later = 0; later < 2; ++later) {
       begin_case(later ? "wait for the host in the next buffer"
                        : "render, event, wait for the host");
@@ -959,7 +958,7 @@ host_answers(VkEvent answer)
       uint64_t point = submit(2, cb);
       expect("before the GPU sets it", false);
       gpu_sets_event();
-      expect("while the GPU waits for the host", polls || final_when_set());
+      expect("while the submission runs", final_when_set());
       completed = point;
       expect("once it completed", true);
       end_case();
@@ -988,13 +987,11 @@ copy_and_set(VkCommandBuffer cb)
    return last_set();
 }
 
-/* A set behind the wait writes what the one ahead of it wrote. It can only run
- * once the host has seen that one, so it must not hold it back. */
+/* A set behind the wait writes what the one ahead of it wrote. It does not need
+ * the host to run, so the host sees either only once it is final. */
 static void
 host_answers_between(VkEvent answer)
 {
-   const bool polls = hk_chip_event_wait_polls(dev->dev.chip);
-
    for (unsigned apart = 0; apart < 2; ++apart) {
       begin_case(apart ? "same buffer around a waiting submission"
                        : "same buffer around a wait for the host");
@@ -1015,8 +1012,8 @@ host_answers_between(VkEvent answer)
          expect("while the first submission runs", final_after(set));
          completed = first;
       }
-      expect("while the GPU waits for the host",
-             apart || polls || final_after(set));
+      expect(apart ? "once the first completed" : "while the submission runs",
+             apart || final_after(set));
       gpu_resets_event();
       expect("after the reset", false);
       gpu_runs(set);
@@ -1038,7 +1035,7 @@ host_answers_between(VkEvent answer)
    }
    const uint64_t point = end_and_submit(cb);
    gpu_runs(sets[0]);
-   expect("while the GPU waits for the host", polls || final_after(sets[0]));
+   expect("while the submission runs", final_after(sets[0]));
    gpu_resets_event();
    expect("after the reset", false);
    gpu_runs(sets[1]);
@@ -1246,16 +1243,15 @@ set_behind_other_queue(void)
    }
 }
 
-/* Queue 2 resets and sets the event, and the host then answers a wait that has
- * queue 1 do the same. Which queue was submitted to first says nothing about
- * which of them wrote the status. */
+/* Queue 2 resets and sets the event, and then queue 1 does the same behind a
+ * wait. Which queue was submitted to first says nothing about which of them
+ * wrote the status. */
 static void
 host_answers_first_queue(VkEvent answer)
 {
    if (!second_queue)
       return;
 
-   const bool polls = hk_chip_event_wait_polls(dev->dev.chip);
    static const char *const names[2][2] = {
       {"wait on queue 1, then queue 2", "queue 2, then a wait on queue 1"},
       {"waiting submission, then queue 2",
@@ -1296,38 +1292,10 @@ host_answers_first_queue(VkEvent answer)
       expect("once both completed", true);
       end_case();
    }
-
-   /* The set of queue 1 writes what that of queue 2 wrote. Taking it for run
-    * then would leave nothing that says so once it has. Only the wait orders
-    * the queues here, so the GPU has to poll. */
-   if (!polls)
-      return;
-   begin_case("queue 2 between two waits of queue 1");
-   struct gpu_set set;
-   const VkCommandBuffer cb = reset_and_set(true, &set);
-   const VkCommandBuffer waits[2] = {
-      wait_and_copy(answer, dependency(HOST_WRITE, ALL)),
-      wait_and_copy(answer, dependency(HOST_WRITE, ALL)),
-   };
-   submit(3, (const VkCommandBuffer[]){waits[0], cb, waits[1]});
-   const uint64_t point =
-      submit_with(second_queue, cb, VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
-   const uint64_t last = submit(1, &cb);
-   gpu_resets_and_sets(set);
-   expect("while queue 1 waits for the host", polls || final_after(set));
-   second_completed = point;
-   gpu_resets_event();
-   expect("after the reset of queue 1", false);
-   gpu_runs(set);
-   expect("while queue 1 waits again", polls || final_after(set));
-   completed = last;
-   expect("once all completed", true);
-   end_case();
 }
 
 /* An event waited for with source stages on the device is one the GPU sets. The
- * host has nothing to answer, and sees the event once it is final, also where
- * the GPU polls for it. */
+ * host has nothing to answer, and sees the event once it is final. */
 static void
 wait_for_device(void)
 {

@@ -44,7 +44,6 @@ static unsigned memory_flushes;
 static unsigned cs_allocs;
 static bool rotate_on_fill;
 static unsigned rotate_on_queue_write_call;
-static bool rotate_on_wait;
 static unsigned seal_on_queue_write_call;
 static bool seal_on_count;
 
@@ -158,7 +157,8 @@ hk_pool_usc_upload(struct hk_cmd_buffer *cmd, const void *data, uint32_t size,
 /* Mirror src/vulkan/runtime/vk_synchronization.c:vk_common_CmdWaitEvents()
  * so legacy hk_CmdWaitEvents() can be unit-tested without linking
  * libvulkan_runtime: lower each event wait with src->src stages, then record
- * the follow-up src->dst stage barrier. */
+ * the follow-up src->dst stage barrier as hk_CmdPipelineBarrier2() does: in a
+ * render pass it covers only the work of the pass. */
 VKAPI_ATTR void VKAPI_CALL
 vk_common_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
                         const VkEvent *pEvents,
@@ -210,7 +210,10 @@ vk_common_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
       .memoryBarrierCount = 1,
       .pMemoryBarriers = &bar,
    };
-   hk_sync_pipeline_barrier_info(cmd, &bar_info, hk_sync_image_class(cmd));
+   if (cmd->sync.in_pass)
+      hk_sync_pass_pipeline_barrier(cmd, &bar_info, hk_sync_image_class(cmd));
+   else
+      hk_sync_pipeline_barrier_info(cmd, &bar_info, hk_sync_image_class(cmd));
 }
 
 void
@@ -376,17 +379,6 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
 }
 
 void
-hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
-                      uint32_t value)
-{
-   if (rotate_on_wait) {
-      rotate_on_wait = false;
-      cmd->current_cs.cs = add(cmd, true);
-   }
-   hk_queue_write(cmd, address, value, false);
-}
-
-void
 hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
                                  const VkDependencyInfo *info)
 {
@@ -523,7 +515,6 @@ new_cmd(void)
    cs_allocs = 0;
    rotate_on_fill = false;
    rotate_on_queue_write_call = 0;
-   rotate_on_wait = false;
    seal_on_queue_write_call = 0;
    seal_on_count = false;
    return c;
@@ -746,9 +737,9 @@ test_inline_event(bool wait)
       hk_CmdResetEvent2(hk_cmd_buffer_to_handle(cmd), handle, barrier.srcStageMask);
 
    struct hk_cs *post = list_first_entry(&render->node, struct hk_cs, node);
-   struct hk_cs *event_cs = last_cs(cmd);
+   struct hk_cs *event_cs = wait ? add(cmd, true) : last_cs(cmd);
    if (wait) {
-      T("event wait waits for the render, not post-graphics availability",
+      T("work after an event wait waits for the render, not post-graphics availability",
         post != render && post != event_cs && post->oq_avail_deferred &&
            event_cs->sync.dep[HK_SYNC_VDM].cut == render &&
            event_cs->sync.dep[HK_SYNC_CDM].cut == NULL);
@@ -1583,14 +1574,11 @@ test_event_retirement_stamping(void)
            c1->stats.cmds == 1 && c1->timestamp.end.handle == 77 &&
            c1->timestamp.end.offset_B == 24 && !c1->query_access_untracked);
 
-      /* WaitEvents2 on the stamped event waits on c1 and notes its range. */
+      /* WaitEvents2 on the stamped event records no stream of its own. */
       const VkEvent eh = hk_event_to_handle(&event);
       hk_CmdWaitEvents2(hk_cmd_buffer_to_handle(cmd), 1, &eh, &info);
-      struct hk_cs *wait_cs = last_cs(cmd);
-      T("WaitEvents2 on stamped compute waits on c1 and notes query range",
-        wait_cs != c1 && wait_cs->sync.dep[HK_SYNC_CDM].cut == c1 &&
-           wait_cs->query_access_ranges.size ==
-              sizeof(struct hk_query_access_range));
+      T("WaitEvents2 on stamped compute records no stream",
+        nstreams(cmd) == 1 && !c1->query_access_ranges.size);
    }
 
    /* 3. Fallback when all three render retirement slots are already taken. */
@@ -2299,48 +2287,11 @@ test_event_stream_rotation_tracking(void)
                           cs_has_query_range(c2, 92, 64, sizeof(uint64_t)));
    }
 
-   /* 4. Polling WaitEvents2 rotating cmd->current_cs.cs inside
-    *    hk_g17p_meta_wait_addr() notes the event query range on the rotated
-    *    poll stream rather than only the pre-dispatch stream. */
-   {
-      test_chip = AGX_CHIP_G17P;
-      struct hk_cmd_buffer *cmd = new_cmd();
-      hk_cmd_buffer_device(cmd)->dev.params.features |=
-         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
-      struct hk_cs *c1 = add(cmd, true);
-      c1->stats.cmds = 1;
-      cmd->current_cs.cs = c1;
-
-      uint64_t status = 0;
-      struct agx_va va = {.addr = 0xb3000};
-      struct agx_bo bo = {.va = &va};
-      struct hk_event event = test_event(&status, &bo, 91, 56);
-      const VkMemoryBarrier2 bar = {
-         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-      };
-      const VkDependencyInfo info = {
-         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-         .memoryBarrierCount = 1,
-         .pMemoryBarriers = &bar,
-      };
-      const VkEvent eh = hk_event_to_handle(&event);
-
-      rotate_on_wait = true;
-      hk_CmdWaitEvents2(hk_cmd_buffer_to_handle(cmd), 1, &eh, &info);
-      struct hk_cs *c2 = last_cs(cmd);
-      T("polling WaitEvents2 rotation notes query range on rotated poll stream",
-        c2 != NULL && c2 != c1 && c2->stats.cmds == 1 &&
-           cs_has_query_range(c2, 91, 56, sizeof(uint64_t)) &&
-           !c1->query_access_ranges.size);
-   }
-
    test_chip = AGX_CHIP_G17P;
 }
 
 static void
-test_oq_query_range_and_event_poll_guards(void)
+test_oq_query_range_and_event_guards(void)
 {
    /* 1. Under COMPUTE_NO_QUERY_ACCESS, a following compute stream with tracked
     *    query_access_ranges (e.g. a timestamp copy or stamped event stream)
@@ -2421,52 +2372,7 @@ test_oq_query_range_and_event_poll_guards(void)
            !later->imm_writes.size);
    }
 
-   /* 4. Unstamped polling vkCmdWaitEvents2() on G17P spins waiting for an
-    *    external vkSetEvent(): deferred non-stampable OQ availability must
-    *    NEVER fold into the poll stream (which would deadlock a host waiting
-    *    on vkGetQueryPoolResults(WAIT) before vkSetEvent()), and a stampable
-    *    OQ must not be dropped across a waiting poll either, while keeping
-    *    NO_QUERY_ACCESS unaffected (no untracked flag or range added). */
-   {
-      test_chip = AGX_CHIP_G17P;
-      struct hk_cmd_buffer *cmd = new_cmd();
-      hk_cmd_buffer_device(cmd)->dev.params.features |=
-         DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
-      struct hk_cs *r1 = add(cmd, false);
-      struct hk_cs *post = add_post(cmd, r1, 4, false);
-      if (!hk_defer_oq_available(cmd, post))
-         abort();
-
-      uint64_t status = 0;
-      struct agx_va va = {.addr = 0xb4000};
-      struct agx_bo bo = {.va = &va};
-      struct hk_event event = test_event(&status, &bo, 0, 0);
-      const VkMemoryBarrier2 bar = {
-         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-      };
-      const VkDependencyInfo info = {
-         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-         .memoryBarrierCount = 1,
-         .pMemoryBarriers = &bar,
-      };
-      const VkEvent eh = hk_event_to_handle(&event);
-      hk_CmdWaitEvents2(hk_cmd_buffer_to_handle(cmd), 1, &eh, &info);
-      struct hk_cs *poll = last_cs(cmd);
-      T("unstamped poll: waits on render without setting query_access_untracked",
-        poll != post && poll->sync.dep[HK_SYNC_VDM].cut == r1 &&
-           poll->sync.dep[HK_SYNC_CDM].cut == NULL &&
-           !poll->query_access_untracked && !poll->query_access_ranges.size);
-
-      ndispatched = 0;
-      hk_resolve_deferred_oq_available(cmd);
-      T("unstamped poll: non-stampable OQ post_gfx does not fold into event poll",
-        nstreams(cmd) == 3 && ndispatched == 1 && dispatched[0].cs == post &&
-           dispatched[0].writes == 4 && !poll->imm_writes.size);
-   }
-
-   /* 5. Unstamped vkCmdResetEvent2(TOP_OF_PIPE) after a render+barrier marks
+   /* 4. Unstamped vkCmdResetEvent2(TOP_OF_PIPE) after a render+barrier marks
     *    query_access so it does not absorb deferred OQ availability, without
     *    withholding NO_QUERY_ACCESS. */
    {
@@ -2547,10 +2453,92 @@ test_inline_overflow_extra(void)
    util_dynarray_fini(&render->oq_pending_extra);
 }
 
+/* A draw that opens a render stream. */
+static struct hk_cs *
+draw_stream(struct hk_cmd_buffer *cmd)
+{
+   struct hk_cs *cs = calloc(1, sizeof(*cs));
+   if (!cs)
+      abort();
+   cs->type = HK_CS_VDM;
+   list_addtail(&cs->node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, cs, &cmd->current_cs.gfx, false);
+   cmd->current_cs.gfx = cs;
+   cs->stats.cmds = 1;
+   return cs;
+}
+
+/* Dispatch C1, vkCmdSetEvent(COMPUTE), draw V1, vkCmdWaitEvents(COMPUTE ->
+ * dst), draw V2. V2 must wait for C1, which comes before the render pass of
+ * the wait, and for earlier submissions, which may have set the event. As a
+ * control, the same with the wait between two render passes. */
+static void
+test_legacy_wait_events_after_dispatch(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G17P, AGX_CHIP_G17G};
+   for (unsigned i = 0; i < ARRAY_SIZE(chips) * 4; ++i) {
+      const bool in_pass = i & 1, vertex = i & 2;
+      test_chip = chips[i / 4];
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->dev.params.features |=
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+
+      struct hk_cs *c1 = add(cmd, true);
+      c1->stats.cmds = 1;
+      cmd->current_cs.cs = c1;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xc4000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 0, 0);
+      const VkEvent eh = hk_event_to_handle(&event);
+      set_event(cmd, &event, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *v1 = draw_stream(cmd);
+      T("a draw before the wait does not wait for the dispatch",
+        nstreams(cmd) == 2 && !v1->sync.dep[HK_SYNC_CDM].cut);
+      if (!in_pass) {
+         hk_cmd_buffer_end_graphics_ex(cmd, true);
+         hk_sync_end_rendering(cmd, false);
+      }
+
+      hk_CmdWaitEvents(hk_cmd_buffer_to_handle(cmd), 1, &eh,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       vertex ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
+                              : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                       0, NULL, 0, NULL, 0, NULL);
+      T("legacy hk_CmdWaitEvents() closes V1 and records no stream",
+        !cmd->current_cs.gfx && nstreams(cmd) == 2);
+
+      if (!in_pass)
+         hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *v2 = draw_stream(cmd);
+      const struct hk_sync_dep *cdm = &v2->sync.dep[HK_SYNC_CDM];
+      const struct hk_sync_dep *cdm_ta = &v2->sync.dep_ta[HK_SYNC_CDM];
+
+      T(in_pass ? "in-pass hk_CmdWaitEvents() orders V2 after the dispatch"
+                : "hk_CmdWaitEvents() orders V2 after the dispatch",
+        cdm->cut == c1 && (cdm->prior & HK_SYNC_COMPUTE));
+      T("the vertex half waits only if the destination is the vertex stage",
+        vertex ? cdm_ta->cut == c1 && (cdm_ta->prior & HK_SYNC_COMPUTE)
+               : !cdm_ta->cut && !cdm_ta->prior);
+      if (in_pass) {
+         T("both halves of V2 follow V1, whose attachments it continues",
+           v2->sync.dep[HK_SYNC_VDM].cut == v1 &&
+              v2->sync.dep_ta[HK_SYNC_VDM].cut == v1);
+      }
+
+      hk_cmd_buffer_end_graphics_ex(cmd, true);
+      hk_sync_end_rendering(cmd, false);
+   }
+   test_chip = AGX_CHIP_G17P;
+}
+
 /* Calling vkCmdWaitEvents2() inside an active render pass must close the open
- * VDM stream V1 before emitting any CDM polling stream P1 (G17P) or updating
- * sync dependencies (all chips) so later draws open a resumed VDM stream V2
- * ordered after the wait rather than recording into V1 ahead of it. */
+ * VDM stream V1 before updating sync dependencies, so later draws open a
+ * resumed VDM stream V2 ordered after the wait rather than recording into V1
+ * ahead of it. */
 static void
 test_wait_events_in_renderpass(void)
 {
@@ -2558,7 +2546,8 @@ test_wait_events_in_renderpass(void)
 
    /* 1. Valid in-pass dependencies on G17P:
     *    mode 0: COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER
-    *    mode 1: FRAGMENT_SHADER -> VERTEX_SHADER (also orders V2 TA half) */
+    *    mode 1: FRAGMENT_SHADER -> VERTEX_SHADER
+    *    In both, V2 continues V1's attachments, so both halves wait on V1. */
    for (unsigned mode = 0; mode < 2; ++mode) {
       struct hk_cmd_buffer *cmd = new_cmd();
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -2597,46 +2586,23 @@ test_wait_events_in_renderpass(void)
       };
       hk_CmdWaitEvents2(hk_cmd_buffer_to_handle(cmd), 1, &eh, &info);
 
-      T("in-pass WaitEvents2 keeps in_pass active and suspends V1",
+      T("in-pass WaitEvents2 closes V1 and records no stream",
         cmd->sync.in_pass && cmd->current_cs.gfx == NULL &&
-           cmd->current_cs.cs == NULL);
+           cmd->current_cs.cs == NULL && nstreams(cmd) == 1);
 
-      struct hk_cs *p1 = last_cs(cmd);
-      T("in-pass WaitEvents2 emits CDM poll stream P1 after V1",
-        nstreams(cmd) == 2 && p1 != v1 && p1->type == HK_CS_CDM &&
-           p1->sync.seq > v1->sync.seq);
-      T("in-pass WaitEvents2 graphics src orders P1 after V1",
-        p1->sync.dep[HK_SYNC_VDM].cut == v1);
+      /* Draw 2 must not reuse V1, whose work precedes the wait. */
+      struct hk_cs *v2 = calloc(1, sizeof(*v2));
+      if (!v2)
+         abort();
+      v2->type = HK_CS_VDM;
+      list_addtail(&v2->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, v2, &cmd->current_cs.gfx, false);
+      cmd->current_cs.gfx = v2;
+      v2->stats.cmds = 1;
 
-      /* Draw 2: if V1 stayed open, draw 2 would reuse V1 before P1! */
-      struct hk_cs *v2 = cmd->current_cs.gfx;
-      if (!v2) {
-         v2 = calloc(1, sizeof(*v2));
-         if (!v2)
-            abort();
-         v2->type = HK_CS_VDM;
-         list_addtail(&v2->node, &cmd->control_streams);
-         hk_sync_stream_created(cmd, v2, &cmd->current_cs.gfx, false);
-         cmd->current_cs.gfx = v2;
-      }
-      v2->stats.cmds++;
-
-      struct hk_cs *streams[4] = {0};
-      unsigned idx = 0;
-      list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
-         if (idx < ARRAY_SIZE(streams))
-            streams[idx++] = it;
-      }
-      T("in-pass WaitEvents2 produces V1 -> P1 -> V2 order",
-        idx == 3 && streams[0] == v1 && streams[1] == p1 && streams[2] == v2 &&
-           v1->sync.seq < p1->sync.seq && p1->sync.seq < v2->sync.seq);
-      T("in-pass WaitEvents2 makes resumed V2 depend on P1 and V1",
-        v2 != v1 && v2->sync.dep[HK_SYNC_CDM].cut == p1 &&
-           v2->sync.dep[HK_SYNC_VDM].cut == v1);
-      if (mode == 1) {
-         T("in-pass WaitEvents2 vertex dst also orders V2 TA half after P1",
-           v2->sync.dep_ta[HK_SYNC_CDM].cut == p1);
-      }
+      T("in-pass WaitEvents2 orders both halves of resumed V2 after V1",
+        v2->sync.dep[HK_SYNC_VDM].cut == v1 &&
+           v2->sync.dep_ta[HK_SYNC_VDM].cut == v1);
 
       /* EndRendering closes V2 cleanly. */
       hk_cmd_buffer_end_graphics_ex(cmd, true);
@@ -2645,17 +2611,15 @@ test_wait_events_in_renderpass(void)
       struct hk_queue *q = rzalloc_size(test_context, sizeof(*q));
       q->sync.exact_prior = true;
       struct hk_cmd_buffer *cbs[] = {cmd};
-      T("in-pass WaitEvents2 V1 -> P1 -> V2 resolves cleanly on exact-prior queue",
+      T("in-pass WaitEvents2 V1 -> V2 resolves cleanly on exact-prior queue",
         hk_sync_resolve_submit(q, cbs, 1, false, false, 0, NULL) &&
-           p1->sync.resolved.index != DRM_ASAHI_BARRIER_NONE &&
            v1->sync.resolved.index != DRM_ASAHI_BARRIER_NONE &&
-           v2->sync.resolved.barrier[HK_SYNC_CDM] == p1->sync.resolved.index &&
            v2->sync.resolved.barrier[HK_SYNC_VDM] == v1->sync.resolved.index &&
-           (mode == 0 ||
-            v2->sync.resolved.barrier_ta[HK_SYNC_CDM] == p1->sync.resolved.index));
+           v2->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              v1->sync.resolved.index);
    }
 
-   /* 2. Non-polling chip (G18G): pre-pass compute C1 -> BeginRendering ->
+   /* 2. G18G: pre-pass compute C1 -> BeginRendering ->
     *    Draw 1 (V1, independent of C1) -> in-pass WaitEvents2(COMPUTE ->
     *    FRAGMENT) -> Draw 2 (V2). Closing V1 is required so V2 picks up the
     *    CDM dependency on C1 recorded in cmd->sync.req. */
@@ -2696,7 +2660,7 @@ test_wait_events_in_renderpass(void)
       };
       hk_CmdWaitEvents2(hk_cmd_buffer_to_handle(cmd), 1, &eh, &info);
 
-      T("non-polling in-pass WaitEvents2 closes V1 without emitting a poll",
+      T("in-pass WaitEvents2 after compute closes V1 and records no stream",
         cmd->sync.in_pass && cmd->current_cs.gfx == NULL &&
            nstreams(cmd) == 2);
 
@@ -2709,7 +2673,7 @@ test_wait_events_in_renderpass(void)
       cmd->current_cs.gfx = v2;
       v2->stats.cmds = 1;
 
-      T("non-polling in-pass WaitEvents2 orders resumed V2 after C1 and V1",
+      T("in-pass WaitEvents2 orders resumed V2 after C1 and V1",
         v2->sync.dep[HK_SYNC_CDM].cut == c1 &&
            v2->sync.dep[HK_SYNC_VDM].cut == v1);
 
@@ -2717,11 +2681,9 @@ test_wait_events_in_renderpass(void)
       hk_sync_end_rendering(cmd, false);
    }
 
-   /* 3. Legacy out-of-pass hk_CmdWaitEvents() with HOST -> FRAGMENT on G17P:
-    *    vk_common_CmdWaitEvents() lowers the event wait to HOST -> HOST
-    *    (dst_kinds == 0) followed by a HOST -> FRAGMENT pipeline barrier
-    *    (src_kinds == 0), so hk_CmdWaitEvents() must propagate dstStageMask
-    *    onto cmd->sync.brl_event_poll so subsequent graphics work waits on P1. */
+   /* 3. Legacy out-of-pass hk_CmdWaitEvents() with HOST -> FRAGMENT: the host
+    *    set the event before it submitted the wait, so nothing on the GPU has
+    *    to wait. */
    {
       test_chip = AGX_CHIP_G17P;
       struct hk_cmd_buffer *cmd = new_cmd();
@@ -2739,35 +2701,8 @@ test_wait_events_in_renderpass(void)
                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, NULL, 0, NULL,
                        0, NULL);
 
-      struct hk_cs *p1 = last_cs(cmd);
-      T("legacy hk_CmdWaitEvents(HOST->FRAGMENT) emits CDM poll and clears state",
-        nstreams(cmd) == 1 && p1 && p1->type == HK_CS_CDM &&
-           cmd->sync.brl_event_poll == NULL &&
-           !cmd->state.brl_legacy_event_wait);
-
-      hk_sync_begin_rendering(cmd, false);
-      struct hk_cs *v1 = calloc(1, sizeof(*v1));
-      if (!v1)
-         abort();
-      v1->type = HK_CS_VDM;
-      list_addtail(&v1->node, &cmd->control_streams);
-      hk_sync_stream_created(cmd, v1, &cmd->current_cs.gfx, false);
-      cmd->current_cs.gfx = v1;
-      v1->stats.cmds = 1;
-
-      T("legacy hk_CmdWaitEvents(HOST->FRAGMENT) orders later render after P1",
-        v1->sync.dep[HK_SYNC_CDM].cut == p1);
-
-      hk_cmd_buffer_end_graphics_ex(cmd, true);
-      hk_sync_end_rendering(cmd, false);
-
-      struct hk_queue *q = rzalloc_size(test_context, sizeof(*q));
-      q->sync.exact_prior = true;
-      struct hk_cmd_buffer *cbs[] = {cmd};
-      T("legacy hk_CmdWaitEvents(HOST->FRAGMENT) resolves cleanly on exact-prior queue",
-        hk_sync_resolve_submit(q, cbs, 1, false, false, 0, NULL) &&
-           p1->sync.resolved.index != DRM_ASAHI_BARRIER_NONE &&
-           v1->sync.resolved.barrier[HK_SYNC_CDM] == p1->sync.resolved.index);
+      T("legacy hk_CmdWaitEvents(HOST->FRAGMENT) records no stream",
+        nstreams(cmd) == 0);
    }
 }
 
@@ -3190,8 +3125,9 @@ main(void)
    test_event_carrier_keeps_prior_submission();
    test_oq_narrow_sync_and_compute_fold();
    test_event_stream_rotation_tracking();
-   test_oq_query_range_and_event_poll_guards();
+   test_oq_query_range_and_event_guards();
    test_wait_events_in_renderpass();
+   test_legacy_wait_events_after_dispatch();
    test_inline_kept_across_pass_merge_barrier();
    test_undo_merge_rendering_restores_sync();
    test_wait_events_host_flush();
