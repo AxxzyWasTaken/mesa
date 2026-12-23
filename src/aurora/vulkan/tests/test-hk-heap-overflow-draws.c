@@ -48,6 +48,7 @@ static struct {
    uint32_t command[5];
    uint32_t grids[18];
    uint32_t draw[5];
+   uint64_t tcs_patches; /* pipeline statistic */
    uint64_t total;
    uint64_t resolved[5];
    alignas(16) uint8_t indices[INDICES_B];
@@ -477,7 +478,7 @@ setup_tess(uint32_t vertices, uint32_t instances, bool no_abort)
       &b, address(&b, &gpu.tess), address(&b, gpu.grids),
       address(&b, &gpu.vertex), address(&b, gpu.command), nir_imm_int64(&b, 0),
       nir_imm_int(&b, 0), nir_imm_int(&b, 0), nir_imm_int64(&b, 1),
-      nir_imm_int64(&b, 0));
+      address(&b, &gpu.tcs_patches));
    run(&b, 1);
 }
 
@@ -487,6 +488,7 @@ expect_no_patches(void)
 {
    EXPECT(gpu.tess.nr_patches == 0 && gpu.draw[0] == 0);
    EXPECT(gpu.grids[0] == 0 && gpu.grids[6] == 0 && gpu.grids[12] == 0);
+   EXPECT(gpu.tcs_patches == 0);
 }
 
 static void
@@ -499,6 +501,7 @@ test_tess_setup(void)
           (uintptr_t)(gpu.memory + 3 * POLY_HEAP_UNIT_B));
    EXPECT(gpu.grids[0] == 30 && gpu.grids[1] == 2);
    EXPECT(gpu.grids[6] == 30 && gpu.grids[12] == 20);
+   EXPECT(gpu.tcs_patches == 20);
    EXPECT(gpu.draw[0] == UNWRITTEN);
    EXPECT(gpu.heap.bottom == 3 + (30 * 2 * 16 + 20 * 32) / POLY_HEAP_UNIT_B);
    EXPECT(!aborted() && reset_heap() == NOTHING);
@@ -517,7 +520,7 @@ test_tess_setup(void)
       expect_no_patches();
       EXPECT(gpu.heap.bottom == 3 && !aborted());
       setup_tess(3, 1, true);
-      EXPECT(gpu.tess.nr_patches == 1);
+      EXPECT(gpu.tess.nr_patches == 1 && gpu.tcs_patches == 1);
       EXPECT(!aborted() && reset_heap() == ROOM);
    }
 
