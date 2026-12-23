@@ -5575,6 +5575,169 @@ test_batched_indirect(void)
    CHECK(image_writes_ok);
 }
 
+
+static nir_shader *
+build_local_read_late_desc_fragment_shader(bool with_input_attachment)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options,
+      with_input_attachment ? "local read late desc fs" : "ctrl late desc fs");
+   b.shader->info.internal = false;
+
+   nir_def *base = nir_imm_vec4(&b, 0.0f, 0.0f, 1.0f, 1.0f);
+   if (with_input_attachment) {
+      nir_variable *ia = nir_variable_create(
+         b.shader, nir_var_image,
+         glsl_image_type(GLSL_SAMPLER_DIM_SUBPASS, false, GLSL_TYPE_FLOAT),
+         "in_att0");
+      ia->data.descriptor_set = 0;
+      ia->data.binding = 0;
+      ia->data.index = 0;
+      ia->data.access = ACCESS_NON_WRITEABLE;
+      nir_deref_instr *ia_deref = nir_build_deref_var(&b, ia);
+      base = nir_image_deref_input_attachment_load(
+         &b, 4, 32, &ia_deref->def, nir_imm_ivec2(&b, 0, 0),
+         nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_SUBPASS, .dest_type = nir_type_float32,
+         .base = 0, .range = 1);
+   }
+
+   nir_variable *tbuf = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, GLSL_TYPE_UINT),
+      "u_tbuf");
+   tbuf->data.descriptor_set = 0;
+   tbuf->data.binding = 1;
+   nir_deref_instr *tbuf_deref = nir_build_deref_var(&b, tbuf);
+   nir_tex_instr *txf = nir_tex_instr_create(b.shader, 2);
+   txf->op = nir_texop_txf;
+   txf->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   txf->coord_components = 1;
+   txf->dest_type = nir_type_uint32;
+   txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tbuf_deref->def);
+   txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_int(&b, 0));
+   nir_def_init(&txf->instr, &txf->def, 4, 32);
+   nir_builder_instr_insert(&b, &txf->instr);
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "u_tex");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 2;
+   nir_def *fc = nir_load_frag_coord(&b);
+   nir_def *uv = nir_fmul_imm(&b, nir_trim_vector(&b, fc, 2), 0.015625f);
+   nir_deref_instr *tex_deref = nir_build_deref_var(&b, tex);
+   nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+   txl->op = nir_texop_txl;
+   txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txl->coord_components = 2;
+   txl->dest_type = nir_type_float32;
+   txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+   txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &tex_deref->def);
+   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   nir_def_init(&txl->instr, &txl->def, 4, 32);
+   nir_builder_instr_insert(&b, &txl->instr);
+
+   nir_def *tb_f = nir_u2f32(&b, nir_channel(&b, &txf->def, 0));
+   nir_def *col = nir_vec4(&b, nir_channel(&b, base, 0),
+                           nir_channel(&b, base, 1),
+                           nir_channel(&b, &txl->def, 2), tb_f);
+   nir_variable *out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "col");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, col, 0xf);
+   return b.shader;
+}
+
+/* Issue #4129: an on-chip local-read fragment shader must not defer late-bound
+ * descriptors to a late-patchable twin (which cannot emit on-chip tile reads
+ * and would swap in a DRAM-reading twin after recording without splitting the
+ * pass). Non-local-read shaders and static-descriptor local-read shaders keep
+ * their existing fast paths. */
+static void
+test_local_read_fs_disables_late_desc_lazy_twin(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+   const VkDescriptorType types[3] = {
+      VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct patch_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, chips[c]);
+
+      struct hk_descriptor_set_layout *late_layout =
+         create_late_layout_bindings(
+            &f->pdev, types, 3,
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
+      struct hk_descriptor_set_layout *static_layout =
+         create_late_layout_bindings(&f->pdev, types, 3, 0, 0);
+      struct vk_descriptor_set_layout *late_layouts[1] = {&late_layout->vk};
+      struct vk_descriptor_set_layout *static_layouts[1] = {&static_layout->vk};
+
+      p_atomic_set(&f->pdev.border_emulation, 0);
+      p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+      p_atomic_set(&f->pdev.minmax_emulation, 0);
+      p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+      p_atomic_set(&f->pdev.long_texel_buffer, 0);
+
+      /* 1. Local-read FS with UPDATE_AFTER_BIND descriptors: keeps on-chip
+       * local_read_nir, disables late_desc_lazy_twin, compiles emulation in. */
+      struct hk_api_shader *lr_late = compile_stage(
+         &f->dev, MESA_SHADER_FRAGMENT,
+         build_local_read_late_desc_fragment_shader(true), 1, late_layouts);
+      CHECK(lr_late->variants[0].local_read_nir != NULL);
+      CHECK(!lr_late->late_desc_lazy_twin);
+      CHECK(lr_late->border_source == NULL);
+      CHECK(lr_late->min_lod_source == NULL);
+      CHECK(lr_late->minmax_source == NULL);
+      CHECK(lr_late->lod_bias_source == NULL);
+      CHECK(lr_late->long_texel_source == NULL);
+
+      /* 2. Contrasting control: identical shader without input attachment
+       * keeps late_desc_lazy_twin enabled. */
+      struct hk_api_shader *ctrl_late = compile_stage(
+         &f->dev, MESA_SHADER_FRAGMENT,
+         build_local_read_late_desc_fragment_shader(false), 1, late_layouts);
+      CHECK(ctrl_late->variants[0].local_read_nir == NULL);
+      CHECK(ctrl_late->late_desc_lazy_twin);
+      CHECK(ctrl_late->border_source != NULL ||
+            ctrl_late->min_lod_source != NULL ||
+            ctrl_late->long_texel_source != NULL);
+
+      /* 3. Contrasting static-descriptor local-read FS: keeps on-chip
+       * local_read_nir and still defers draw-time twins (split happens at draw
+       * time if a twin is promoted). */
+      struct hk_api_shader *lr_static = compile_stage(
+         &f->dev, MESA_SHADER_FRAGMENT,
+         build_local_read_late_desc_fragment_shader(true), 1, static_layouts);
+      CHECK(lr_static->variants[0].local_read_nir != NULL);
+      CHECK(!lr_static->late_desc_lazy_twin);
+      CHECK(lr_static->border_source != NULL ||
+            lr_static->min_lod_source != NULL ||
+            lr_static->long_texel_source != NULL);
+
+      hk_api_shader_destroy(&f->dev.vk, &lr_late->vk, &f->dev.vk.alloc);
+      hk_api_shader_destroy(&f->dev.vk, &ctrl_late->vk, &f->dev.vk.alloc);
+      hk_api_shader_destroy(&f->dev.vk, &lr_static->vk, &f->dev.vk.alloc);
+      free(late_layout);
+      free(static_layout);
+      fixture_finish(f);
+      free(f);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -5650,6 +5813,7 @@ main(int argc, char **argv)
    test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G17P);
    test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G17S);
    test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G18G);
+   test_local_read_fs_disables_late_desc_lazy_twin();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

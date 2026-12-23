@@ -8142,7 +8142,7 @@ hk_cmd_mark_gfx_used(struct hk_cmd_buffer *cmd)
 }
 
 static inline struct hk_api_shader *
-hk_bound_fs_obj(struct hk_graphics_state *gfx)
+hk_bound_fs_obj(const struct hk_graphics_state *gfx)
 {
    if (gfx->mesh_fs)
       return gfx->mesh_fs;
