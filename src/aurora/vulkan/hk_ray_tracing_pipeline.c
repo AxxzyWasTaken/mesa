@@ -3915,9 +3915,21 @@ hk_rt_cont_traverse(nir_builder *b, struct hk_rt_compiler *compiler,
 }
 
 /*
- * Emit the scheduler loop at the megakernel's entry.  Scratch accesses here
- * are frame-relative: hk_lower_ray_tracing_instr() biases them by the stack
- * pointer like every stage's.
+ * Emit the scheduler loop at the megakernel's entry:
+ *
+ *    loop {
+ *       loop { if (!called) pop(); if (pc is no part) break; part[pc](); }
+ *       if (pc == done) break;
+ *       trace();
+ *    }
+ *
+ * An invocation with a ray to cast waits at the end of the inner loop until
+ * every other one in the subgroup has a ray too or is done.  So a subgroup
+ * traverses only as often as the invocation that casts the most rays, even if
+ * some rays run a hit shader that casts more and others miss.
+ *
+ * Scratch accesses here are frame-relative: hk_lower_ray_tracing_instr() biases
+ * them by the stack pointer like every stage's.
  */
 static void
 hk_rt_cont_build(nir_builder *b, struct hk_rt_compiler *compiler,
@@ -3960,33 +3972,14 @@ hk_rt_cont_build(nir_builder *b, struct hk_rt_compiler *compiler,
    }
    nir_store_var(b, ctx->pc, pc, 0x1);
 
+   nir_store_var(b, ctx->called, nir_imm_true(b), 0x1);
+
+   /* Without a trace site the ray state is never written: emit no traversal on
+    * undefined values. */
+   if (compiler->cont_traces)
+      nir_push_loop(b);
    nir_push_loop(b);
    {
-      nir_def *cur = nir_load_var(b, ctx->pc);
-      nir_break_if(b, nir_ieq_imm(b, cur, HK_RT_CONT_PC_DONE));
-      nir_store_var(b, ctx->called, nir_imm_false(b), 0x1);
-
-      /* Without a trace site the ray state is never written: emit no
-       * traversal on undefined values. */
-      if (compiler->cont_traces) {
-         nir_push_if(b, nir_ieq_imm(b, cur, HK_RT_CONT_PC_TRAVERSE));
-         const struct hk_rt_site_args *args = &compiler->site_args;
-         nir_variable *vars[HK_RT_TRACE_RAY_ARGS];
-         nir_def *src[HK_RT_TRACE_RAY_ARGS];
-         hk_rt_trace_arg_vars(state, vars);
-         for (unsigned i = 0; i < ARRAY_SIZE(src); ++i) {
-            src[i] = args->constant & BITFIELD_BIT(i)
-                        ? nir_imm_int(b, args->values[i] & hk_rt_trace_arg_bits(i))
-                        : nir_load_var(b, vars[i]);
-         }
-         nir_trace_ray(b, src[0], src[1], src[2], src[3], src[4], src[5],
-                       src[6], src[7], src[8], src[9], nir_imm_int(b, 0));
-         nir_push_else(b, NULL);
-      }
-      hk_rt_run_part(b, compiler, ctx, cur);
-      if (compiler->cont_traces)
-         nir_pop_if(b, NULL);
-
       /* The part returned, or the trace had no shader to run. */
       nir_push_if(b, nir_inot(b, nir_load_var(b, ctx->called)));
       {
@@ -4001,8 +3994,31 @@ hk_rt_cont_build(nir_builder *b, struct hk_rt_compiler *compiler,
             nir_store_var(b, state->primitive_addr, primitive, 0x1);
       }
       nir_pop_if(b, NULL);
+
+      nir_def *cur = nir_load_var(b, ctx->pc);
+      nir_break_if(b, nir_ult_imm(b, cur, HK_RT_CONT_PC_FIRST_PART));
+      nir_store_var(b, ctx->called, nir_imm_false(b), 0x1);
+      hk_rt_run_part(b, compiler, ctx, cur);
    }
    nir_pop_loop(b, NULL);
+
+   if (compiler->cont_traces) {
+      nir_break_if(b, nir_ieq_imm(b, nir_load_var(b, ctx->pc),
+                                  HK_RT_CONT_PC_DONE));
+      nir_store_var(b, ctx->called, nir_imm_false(b), 0x1);
+      const struct hk_rt_site_args *args = &compiler->site_args;
+      nir_variable *vars[HK_RT_TRACE_RAY_ARGS];
+      nir_def *src[HK_RT_TRACE_RAY_ARGS];
+      hk_rt_trace_arg_vars(state, vars);
+      for (unsigned i = 0; i < ARRAY_SIZE(src); ++i) {
+         src[i] = args->constant & BITFIELD_BIT(i)
+                     ? nir_imm_int(b, args->values[i] & hk_rt_trace_arg_bits(i))
+                     : nir_load_var(b, vars[i]);
+      }
+      nir_trace_ray(b, src[0], src[1], src[2], src[3], src[4], src[5], src[6],
+                    src[7], src[8], src[9], nir_imm_int(b, 0));
+      nir_pop_loop(b, NULL);
+   }
 }
 
 /* ------------------------------------------------------------------------ */
