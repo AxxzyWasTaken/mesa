@@ -17074,6 +17074,16 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     */
    NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
 
+   /* Before reassociation splits the trees of conditions. */
+   bool finite_checks = false;
+   NIR_PASS(finite_checks, nir, agx_nir_opt_finite_checks);
+   if (finite_checks) {
+      pre_fuse_dirty = true;
+      NIR_PASS(_, nir, nir_opt_algebraic);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    /* Reassociate before forming preambles because it makes preambles more
     * effective. Clean up after. On AGX3, also order the loop-invariant terms of
     * a chain in a loop first, so accumulations of per-iteration constants
