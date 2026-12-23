@@ -952,6 +952,24 @@ hk_cdm_forget_fs2cs_passes(struct hk_cs *cs)
    cs->pending_att_read_order = false;
 }
 
+/* The flush that empties the shader cores' caches of what the host has
+ * overwritten since they were filled, 0 where none is needed. */
+uint32_t
+hk_cdm_host_write_flush_word(const struct hk_device *dev)
+{
+   uint8_t packed[AGX3_CDM_BARRIER_SIZE];
+   switch (agx_chip_host_write_flush(dev->dev.chip)) {
+   case AGX_HOST_WRITE_FLUSH_OTHER_KERNEL_QUEUE:
+      return dev->cdm_barrier_default_mask |
+             (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+   case AGX_HOST_WRITE_FLUSH_ANY_QUEUE:
+      return hk_cdm_pack_visibility_flush(dev, true, packed)
+                ? agx3_cmdstream_load_le32(packed) : 0;
+   default:
+      return 0;
+   }
+}
+
 static void
 hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
                   bool pure_ssbo)

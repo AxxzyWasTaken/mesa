@@ -202,7 +202,7 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
       }
 
       /* A stage the merge linked to instead is part of cs now. */
-      const struct agx_ptr root = {.cpu = stage->start, .gpu = stage->addr};
+      const struct agx_ptr root = stage->chunk;
       const bool reuse =
          !stage->stream_linked && (!cs || root.cpu != cs->chunk.cpu);
       hk_cs_destroy(stage);

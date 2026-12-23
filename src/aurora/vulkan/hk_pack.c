@@ -799,6 +799,7 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->end = start + bytes;
    cs->addr = addr;
    cs->root_size = bytes;
+   hk_cs_put_host_write_flush(dev, cs);
    cs->sync.seq = 1;
    cs->visible_completion = visible_completion;
    hk_drm_attachment_set_init(&cs->compute_attachments);

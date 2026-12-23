@@ -4848,6 +4848,8 @@ init_rpack_pre_cdm(struct hk_cs *cs, struct hk_cmd_buffer *owner,
    cs->current = buf + launch_bytes + 8;
    cs->end = buf + launch_bytes + 8;
    cs->strong_flush_end = buf + launch_bytes + 4;
+   cs->host_write_flush =
+      agx_chip_host_write_flush(chip) != AGX_HOST_WRITE_FLUSH_NONE;
    cs->memory_flush_end =
       (visible_completion && memory_scope) ? cs->strong_flush_end : NULL;
    cs->visible_completion = visible_completion;
@@ -4874,6 +4876,13 @@ test_robust_index_pre_cs_coalesce(void)
       dev.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
    const bool mem_scope = hk_cdm_memory_scope_form(&dev);
    const uint32_t strong_bar = 0xdeadbeefu;
+   /* The flush for the host's writes lies in front of every stream, also in
+    * front of a merged one, where submissions start it. */
+   const bool host_flush = agx_chip_host_write_flush(chip) !=
+                           AGX_HOST_WRITE_FLUSH_NONE;
+   if (host_flush)
+      dev.cdm_host_write_flush = 0x600215feu;
+   const size_t lead = host_flush ? HK_HOST_WRITE_FLUSH_SIZE : 0;
 
    /* 1. Three consecutive inline robust-index pre_cs streams coalesce into 1
     *    CDM stream, eliding the 2 intermediate 4-byte barriers on overlap-
@@ -4928,15 +4937,19 @@ test_robust_index_pre_cs_coalesce(void)
         ng == 1 && groups[0].first == 0 && groups[0].count == 3 &&
         groups[0].bytes == expected_written && plan_B >= expected_written);
 
-      uint8_t out_buf[4096];
-      assert(plan_B <= sizeof(out_buf));
-      memset(out_buf, 0xaa, sizeof(out_buf));
+      uint8_t out[4096], *const out_buf = out + lead;
+      assert(plan_B <= sizeof(out));
+      memset(out, 0xaa, sizeof(out));
       const unsigned new_n = hk_render_pack_pre_cs_coalesce(
-         &dev, pkt, &render, pre, 3, &post, 1, groups, ng, out_buf,
+         &dev, pkt, &render, pre, 3, &post, 1, groups, ng, out,
          UINT64_C(0x50000000), term, sizeof(term));
+      T("the flush for the host's writes lies in front of the merged stream",
+        pre[0].host_write_flush == host_flush && pre[0].start == out_buf &&
+        (!host_flush || agx3_cmdstream_load_le32(out) ==
+                           dev.cdm_host_write_flush));
       T("3 inline pre_cs coalesce to 1 CDM stream", new_n == 1);
       T("coalesced pre_cs updates addr, stats, and merged anatomy_precomp",
-        pre[0].addr == UINT64_C(0x50000000) && pre[0].stats.cmds == 3 &&
+        pre[0].addr == UINT64_C(0x50000000) + lead && pre[0].stats.cmds == 3 &&
         pre[0].visible_completion == vis &&
         pre[0].memory_flush_end ==
            ((vis && mem_scope) ? pre[0].strong_flush_end : NULL) &&
@@ -4999,10 +5012,10 @@ test_robust_index_pre_cs_coalesce(void)
         ng == 1 && groups[0].first == 1 && groups[0].count == 2 &&
         groups[0].bytes == 24 + 28 + 4 && plan_B >= 56);
 
-      uint8_t out_buf[4096];
-      assert(plan_B <= sizeof(out_buf));
+      uint8_t out[4096], *const out_buf = out + lead;
+      assert(plan_B <= sizeof(out));
       const unsigned new_n = hk_render_pack_pre_cs_coalesce(
-         &dev, pkt, &render, pre, 4, NULL, 0, groups, ng, out_buf,
+         &dev, pkt, &render, pre, 4, NULL, 0, groups, ng, out,
          UINT64_C(0x60000000), term, sizeof(term));
       T("mixed array compacts 4 -> 3 with exact cut remapping",
         new_n == 3 &&
@@ -5042,6 +5055,44 @@ test_robust_index_pre_cs_coalesce(void)
       T("patched alias_sites with alias_scope admits pre_cs coalescing",
         hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
                                                 sizeof(term), true));
+   }
+
+   /* 3b. Two groups in one buffer: each has its own flush in front, and the
+    *     second one's does not lie in what the first one uses. */
+   {
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs pre[4];
+      uint8_t b[4][128];
+      for (unsigned i = 0; i < 4; ++i)
+         init_rpack_pre_cdm(&pre[i], pkt, b[i], 16, 0x61 + i, strong_bar, term,
+                            true, vis, mem_scope, 1 + i / 2, 82, 32);
+      pre[2].leading_barrier_end = b[2] + AGX3_CDM_BARRIER_SIZE;
+      struct hk_rpack_pre_group groups[4];
+      unsigned ng = 0;
+      const size_t plan_B = hk_render_pack_pre_cs_plan(
+         &dev, pre, 4, term, sizeof(term), false, 64, groups, &ng);
+      uint8_t out[16384];
+      assert(64 + plan_B <= sizeof(out));
+      memset(out, 0xaa, sizeof(out));
+      const unsigned new_n = hk_render_pack_pre_cs_coalesce(
+         &dev, NULL, NULL, pre, 4, NULL, 0, groups, ng, out,
+         UINT64_C(0x70000000), term, sizeof(term));
+      T("two groups: two streams", ng == 2 && new_n == 2);
+      T("two groups: the second keeps its opening barrier",
+        !pre[0].leading_barrier_end &&
+        pre[1].leading_barrier_end ==
+           (uint8_t *)pre[1].start + AGX3_CDM_BARRIER_SIZE);
+      for (unsigned i = 0; i < new_n; ++i) {
+         const uint8_t *start = pre[i].start;
+         T("two groups: a flush in front of each",
+           pre[i].host_write_flush == host_flush &&
+           pre[i].addr == UINT64_C(0x70000000) + (start - out) &&
+           start[0] == 0x61 + 2 * i && start >= out + 64 + lead &&
+           (!i || start - lead >= (uint8_t *)pre[0].end) &&
+           (uint8_t *)pre[i].end <= out + 64 + plan_B &&
+           (!host_flush || agx3_cmdstream_load_le32(start - lead) ==
+                              dev.cdm_host_write_flush));
+      }
    }
 
    /* 4. G18G: merge g18_compute_resources across coalesced pre_cs streams and

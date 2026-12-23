@@ -392,6 +392,23 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A compute stream starts with a flush for the host's writes while earlier work
+  # may still run, on the chips that need it.
+  foreach chip : ['g13g', 'g13x', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p',
+                  'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-host-write-flush',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_host_write_flush_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+             'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Shaders whose Tier 1 compile was cancelled at exit get it from the next run.
   if with_shader_cache
     foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']

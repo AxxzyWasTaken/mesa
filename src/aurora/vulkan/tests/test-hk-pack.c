@@ -1924,6 +1924,15 @@ test_packet_reuse(bool negctl)
         cs->root_size == 128 && cs->sync.seq == 1 && cs->visible_completion &&
         list_is_singular(&cmd->control_streams) &&
         first_cs(cmd) == cs && cmd->vk.base.device == &dev->vk);
+   T("packet without a flush for host writes",
+     !cs->host_write_flush && *(uint32_t *)buf2 == 0);
+   dev->cdm_host_write_flush = 0x600215fe;
+   hk_pack_init_packet(cmd, cs, dev, buf2, 0x20000, 128, true);
+   T("packet stands behind the flush for host writes",
+     cs->host_write_flush && *(uint32_t *)buf2 == 0x600215fe &&
+        cs->start == buf2 + 4 && cs->current == buf2 + 4 &&
+        cs->addr == 0x20004 && cs->end == buf2 + 128 && cs->root_size == 124);
+   dev->cdm_host_write_flush = 0;
    T("packet reuse clears command sync state",
      cmd->sync.req[0][HK_SYNC_CDM].prior == 0 &&
         cmd->sync.req[0][HK_SYNC_CDM].cut == NULL &&

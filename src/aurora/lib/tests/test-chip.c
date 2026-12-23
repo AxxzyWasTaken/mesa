@@ -129,6 +129,7 @@ static unsigned checks;
    ROW(agx_chip_sparse_strict_driconf_fallback(c), "1111 01110 0100 100000 0 0") \
    ROW(agx_chip_has_va_tagged_caches(c), "0000 01110 0100 101111 1 0")          \
    ROW(agx_chip_cdm_memory_scope_wide_vis(c), "0000 01110 0100 000000 0 0")     \
+   ROW(agx_chip_host_write_flush(c), "1111 02220 0200 200000 0 0")              \
    ROW(agx_chip_view_bounds_robust_images(c), "0000 00000 0000 100000 0 0")     \
    ROW(agx_chip_relocatable_uvs(c), "0000 00000 0000 100000 0 0")               \
    /* Capabilities and quirks. */                                              \

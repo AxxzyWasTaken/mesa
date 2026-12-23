@@ -88,6 +88,7 @@ struct packet {
    uint32_t *words;
    size_t count;
    unsigned launches;
+   bool leading; /* hk_cs::leading_barrier_end is behind the first word */
 };
 static struct packet packets[MAX_PACKETS];
 static unsigned packet_count;
@@ -107,6 +108,8 @@ __wrap_hk_pack_finish_sync(struct hk_cmd_buffer *packet, struct hk_cs *cs)
    memcpy(p->words, cs->start, size);
    p->count = size / sizeof(uint32_t);
    p->launches = cs->stats.cmds;
+   p->leading = cs->leading_barrier_end == (uint32_t *)cs->start + 1;
+   CHECK(p->leading || !cs->leading_barrier_end);
    /* No patch can reach a packet, so it must not count sites. */
    CHECK(cs->alias_sites == 0);
    __real_hk_pack_finish_sync(packet, cs);
@@ -147,17 +150,20 @@ flush_word(bool memory)
 
 /* A shape to record: `cbs` command buffers of `dispatches` dependent dispatches
  * each. The dependency on the previous command buffer is either the barrier at
- * its end or one at the start of the next. */
+ * its end or one at the start of the next. With `opens`, every stream opens with
+ * a flush, as behind graphics. */
 struct shape {
    const char *name;
    unsigned cbs, dispatches;
    bool leading;
+   bool opens;
 };
 
 static const struct shape shapes[] = {
    {"chain242", 242, 1, false},
    {"multi", 36, 7, false},
    {"multi-tail", 48, 3, true},
+   {"multi-open", 48, 3, true, true},
 };
 
 static void
@@ -192,6 +198,11 @@ record(const struct shape *s, VkCommandBuffer *cbs)
       VK(vk.BeginCommandBuffer(cbs[c], &begin));
       if (s->leading && c)
          barrier(cbs[c]);
+      if (s->opens) {
+         VK_FROM_HANDLE(hk_cmd_buffer, cmd, cbs[c]);
+         hk_cdm_visibility_flush(hk, hk_cmd_buffer_get_cs(cmd, true),
+                                 hk_cmd_alias_scope(cmd));
+      }
       vk.CmdBindPipeline(cbs[c], VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
       vk.CmdBindDescriptorSets(cbs[c], VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0,
                                1, &set, 0, NULL);
@@ -315,6 +326,7 @@ check_packet(const struct shape *s, const VkCommandBuffer *cbs,
              const struct packet *got, bool memory)
 {
    CHECK(got->launches == s->cbs * s->dispatches);
+   CHECK(got->leading == s->opens);
    struct packet want = expect_packet(s, cbs, memory);
    if (!same_packet(got, &want)) {
       fprintf(stderr, "%s: %zu words, expected %zu\n", context, got->count,

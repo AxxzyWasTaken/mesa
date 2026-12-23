@@ -741,6 +741,7 @@ struct hk_device;
 struct hk_rpack_pre_group {
    unsigned first;
    unsigned count;
+   /* Of the stream, behind the flush in front of it (hk_cs::host_write_flush). */
    size_t offset;
    size_t bytes;
 };

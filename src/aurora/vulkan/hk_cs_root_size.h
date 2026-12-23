@@ -30,6 +30,9 @@
  * HK_GFX_DRAW_RESERVATION + stream link + HK_CS_SPACE_PADDING. */
 #define HK_AGX2_CS_ROOT_SIZE  16384u
 
+/* The flush in front of a compute stream (hk_cs::host_write_flush). */
+#define HK_HOST_WRITE_FLUSH_SIZE 4u
+
 static inline size_t
 hk_cs_root_size(enum agx_chip chip, bool compute)
 {

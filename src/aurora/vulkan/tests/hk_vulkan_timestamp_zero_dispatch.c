@@ -352,6 +352,8 @@ run(const struct context *vk, const char *ops, bool secondary)
          exit(2);
       }
       fclose(log);
+      /* A stream is a flush longer while earlier work may still run. */
+      CHECK(vkQueueWaitIdle(vk->queue));
       setenv("ASAHI_SHIM_SUBMIT_LOG", vk->log_path, 1);
    }
    const VkSubmitInfo submit = {

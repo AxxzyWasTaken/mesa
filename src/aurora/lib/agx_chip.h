@@ -1330,6 +1330,33 @@ agx_chip_cdm_memory_scope_wide_vis(enum agx_chip chip)
           agx_chip_has_record(chip, AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY);
 }
 
+/* When a compute stream has to start with a cache flush because of what the
+ * host wrote before the submission. A dispatch that still runs may have read
+ * the same cache line; nothing removes that copy when new compute work starts
+ * (the first render of a command buffer does). */
+enum agx_host_write_flush {
+   AGX_HOST_WRITE_FLUSH_NONE,
+   /* Work of another kernel queue may still run: the end of each stream
+    * flushes, and streams of one kernel queue run one after the other. One API
+    * queue may use several kernel queues. */
+   AGX_HOST_WRITE_FLUSH_OTHER_KERNEL_QUEUE,
+   /* Any earlier submission may still run; the flush needs memory scope. */
+   AGX_HOST_WRITE_FLUSH_ANY_QUEUE,
+};
+
+/* Measured on G13G, G16G and G17C (none needed). The rest of AGX2 and native
+ * AGX3 is not, but has no flush in front of compute work either and follows
+ * G13G and G16G. The other HAL300 parts are not measured and stay as they
+ * are. */
+static inline enum agx_host_write_flush
+agx_chip_host_write_flush(enum agx_chip chip)
+{
+   if (agx_chip_is_agx2(chip))
+      return AGX_HOST_WRITE_FLUSH_OTHER_KERNEL_QUEUE;
+   return agx_chip_native_agx3(chip) ? AGX_HOST_WRITE_FLUSH_ANY_QUEUE
+                                     : AGX_HOST_WRITE_FLUSH_NONE;
+}
+
 /* Whether native 2D image accesses outside a Vulkan view can alias another
  * texel in the same image and need NIR view-bounds robustness predicates. */
 static inline bool

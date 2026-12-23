@@ -1326,6 +1326,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_fd;
    }
 
+   dev->cdm_host_write_flush = hk_cdm_host_write_flush_word(dev);
+
    /* The kernel's feature word, read when the device was opened: queues copy
     * this into their submission tracking when they are created. */
    dev->load_hazard_frag = dev->dev.params.features &

@@ -452,6 +452,28 @@ main(void)
    T("alternating: roots reused", nchunks - chunks_before <= 2 &&
                                      cmd->tess_batch.stages[0]->start == roots[0]);
 
+   /* The same where each stream lies behind a flush: a root that is taken
+    * again starts at its chunk and not behind the last flush. */
+   cmd = new_cmd();
+   hk_cmd_buffer_device(cmd)->cdm_host_write_flush = OTHER;
+   open_pre_gfx(cmd);
+   bool behind = true;
+   for (unsigned d = 0; d < 3; ++d) {
+      record_draw(cmd, d, 0);
+      other_work(cmd);
+      for (unsigned i = 0; i < HK_TESS_STAGES; ++i) {
+         const struct hk_cs *stage = cmd->tess_batch.stages[i];
+         behind &= stage->host_write_flush && !stage->stats.cmds &&
+                   stage->start == (uint8_t *)stage->chunk.cpu +
+                                      HK_HOST_WRITE_FLUSH_SIZE &&
+                   stage->addr == stage->chunk.gpu + HK_HOST_WRITE_FLUSH_SIZE;
+         if (!d)
+            roots[i] = stage->start;
+         behind &= stage->start == roots[i];
+      }
+   }
+   T("roots behind a flush stay where they are", behind);
+
    /* 1024 draws: each stage fits its 16 KiB side root unlinked, while all
     * five together outgrow the 16 KiB pre-graphics root so it links to a new
     * chunk and still copies the side streams. */

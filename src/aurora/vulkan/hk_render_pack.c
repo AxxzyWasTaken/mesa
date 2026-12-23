@@ -3141,6 +3141,7 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
    const uint32_t m5_window = hk_m5_rt_window_threads(&dev->m5_rt);
    const bool g18_res = agx_g18_compute_resources(&dev->dev);
    const uint32_t att_limit = hk_compute_attachment_limit(dev);
+   const size_t lead = dev->cdm_host_write_flush ? HK_HOST_WRITE_FLUSH_SIZE : 0;
    size_t total = 0;
    unsigned ng = 0;
 
@@ -3214,12 +3215,13 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
             written += elide_bar ? (body - AGX3_CDM_BARRIER_SIZE) : body;
          }
          written += terminate_size;
-         const size_t span = ALIGN_POT(written + HK_CS_SPACE_PADDING, 64u);
+         const size_t span =
+            ALIGN_POT(lead + written + HK_CS_SPACE_PADDING, 64u);
          if (groups) {
             groups[ng] = (struct hk_rpack_pre_group){
                .first = i,
                .count = count,
-               .offset = base_offset + total,
+               .offset = base_offset + total + lead,
                .bytes = written,
             };
          }
@@ -3304,6 +3306,9 @@ hk_render_pack_pre_cs_coalesce(
          const struct hk_rpack_pre_group *g = &groups[g_idx++];
          uint8_t *dst_buf = buf_cpu + g->offset;
          uint8_t *p = dst_buf;
+         if (dev->cdm_host_write_flush)
+            agx3_cmdstream_store_le32(dst_buf - HK_HOST_WRITE_FLUSH_SIZE,
+                                      dev->cdm_host_write_flush);
          for (unsigned m = 0; m < g->count; ++m) {
             const struct hk_cs *s = &pre_cs[i + m];
             const size_t body =
@@ -3327,6 +3332,7 @@ hk_render_pack_pre_cs_coalesce(
          merged.node = (struct list_head){0};
          merged.addr = buf_gpu + g->offset;
          merged.start = dst_buf;
+         merged.host_write_flush = dev->cdm_host_write_flush != 0;
          merged.current = p;
          merged.end = p + HK_CS_SPACE_PADDING;
          merged.stream_owner = NULL;
@@ -3339,7 +3345,8 @@ hk_render_pack_pre_cs_coalesce(
          merged.overlap_precomp_end = NULL;
          merged.app_dispatch_end = NULL;
          merged.pending_att_flush = false;
-         merged.leading_barrier_end = NULL;
+         merged.leading_barrier_end =
+            merged.leading_barrier_end ? dst_buf + AGX3_CDM_BARRIER_SIZE : NULL;
          merged.alias_sites = 0;
          merged.alias_pin = NULL;
          merged.sparse_sites = 0;

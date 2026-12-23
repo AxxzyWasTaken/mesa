@@ -802,6 +802,9 @@ struct hk_device {
     * this chip (agx2_cdm_barrier_default_word()): the reduced word on the
     * dies it was measured on, the full word elsewhere. */
    uint32_t cdm_barrier_default_mask;
+   /* The flush in front of every compute stream (hk_cs::host_write_flush), or
+    * 0 where the chip needs none (agx_chip_host_write_flush()). */
+   uint32_t cdm_host_write_flush;
 
    struct {
       struct u_rwlock lock;
