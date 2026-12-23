@@ -1498,6 +1498,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    /* XXX: error handling, and should this even go on the device? */
    agx_bg_eot_init(&dev->bg_eot, &dev->dev);
    if (!dev->bg_eot.ht) {
+      /* Its pool may already have a buffer. */
+      agx_bg_eot_cleanup(&dev->bg_eot);
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_rodata;
    }
