@@ -525,12 +525,12 @@ if with_tests
   test('gallium-aux',
     executable(
       'gallium-aux',
-      'util/u_surface_test.cpp',
+      ['driver_noop/noop_screen_test.cpp', 'util/u_surface_test.cpp'],
       include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux],
       link_with: libgallium,
       dependencies : [idep_gtest, idep_mesautil],
     ),
-    suite: 'gallium',
+    suite: ['gallium'] + (with_gallium_aurora ? ['asahi'] : []),
     protocol : 'gtest',
   )
 

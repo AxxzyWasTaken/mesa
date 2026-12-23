@@ -696,6 +696,24 @@ if with_tests and with_tools.contains('drm-shim')
         suite : ['asahi'],
       )
     endforeach
+
+    asahi_noop_gl_test = executable(
+      'asahi-noop-gl',
+      files('tests/test-agx-noop-gl.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_dl],
+    )
+    test(
+      'asahi-noop-gl',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_noop_gl_test],
+      env : [
+        'ASAHI_SHIM_CHIP=g13g',
+        'GALLIUM_NOOP=1',
+        '__EGL_VENDOR_LIBRARY_FILENAMES=' + join_paths(meson.project_build_root(), 'src/egl/devenv_glvnd_egl.json'),
+      ],
+      suite : ['asahi'],
+    )
   endif
 
   asahi_submit_test = executable(
