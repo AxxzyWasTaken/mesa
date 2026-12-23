@@ -12749,8 +12749,7 @@ hk_lower_multiview_stage(mesa_shader_stage stage,
 
 /* Select the query ABI from the stage that will execute the query. */
 struct agx_gen1_ray_query_layout
-hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
-                         VkShaderStageFlags next_stage_mask)
+hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir)
 {
    const bool position_fetch =
       dev->vk.enabled_features.rayTracingPositionFetch &&
@@ -12775,12 +12774,14 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
       .context_uniform = 160,
       .as_table_uniform = 164,
       .fragment_shader = dev->gen1_native_rq,
+      /* For the hardware variant. The next stages do not tell which variants
+       * there are, as the driver adds geometry shaders of its own. Evaluation
+       * shaders are lowered per variant (hk_nir_lower_tes_variant()). A vertex
+       * shader is lowered once, and hk_compile_nir_impl() adapts the software
+       * variant. */
       .graphics_stage = dev->gen1_native_rq &&
-         ((nir->info.stage == MESA_SHADER_VERTEX &&
-           !(next_stage_mask & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
-                                VK_SHADER_STAGE_GEOMETRY_BIT))) ||
-          (nir->info.stage == MESA_SHADER_TESS_EVAL &&
-           !(next_stage_mask & VK_SHADER_STAGE_GEOMETRY_BIT))),
+         (nir->info.stage == MESA_SHADER_VERTEX ||
+          nir->info.stage == MESA_SHADER_TESS_EVAL),
       .compute_kernel = dev->gen1_native_rq,
       .position_fetch = position_fetch,
       .dispatch_group_count_offset = nir->info.stage == MESA_SHADER_COMPUTE
@@ -14760,7 +14761,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
           * a shader that has no query left. */
          if (hk_nir_has_ray_query(nir)) {
             const struct agx_gen1_ray_query_layout layout =
-               hk_gen1_ray_query_layout(dev, nir, next_stage_mask);
+               hk_gen1_ray_query_layout(dev, nir);
             if (!agx_nir_lower_gen1_ray_query(nir, &layout)) {
                mesa_loge(
                   "Gen1 native ray query: unsupported shape or operation");
@@ -18777,7 +18778,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       } else {
          /* This destroys info so it needs to happen after the gather */
          struct agx_gen1_ray_query_layout rq_layout =
-            hk_gen1_ray_query_layout(dev, nir, 0);
+            hk_gen1_ray_query_layout(dev, nir);
          if (!hk_nir_lower_tes_variant(nir, hw,
                                        hk_native_rq_profile(dev) ? &rq_layout
                                                                  : NULL)) {
@@ -18822,6 +18823,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                         hk_root_descriptor_offset(draw.no_attachments));
          outputs = nir->info.outputs_written;
       } else {
+         /* Its queries were lowered for the hardware variant. */
+         if (sw_stage == MESA_SHADER_VERTEX &&
+             shader->info.agx3_gen1_fragment_rq)
+            NIR_PASS(_, nir, agx_nir_gen1_ray_query_for_kernel);
          NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
          nir->info.stage = MESA_SHADER_COMPUTE;
          memset(&nir->info.cs, 0, sizeof(nir->info.cs));
@@ -25439,7 +25444,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          u_reduced_prim(nir->info.gs.output_primitive) == MESA_PRIM_TRIANGLES;
 
       struct agx_gen1_ray_query_layout rq_layout =
-         hk_gen1_ray_query_layout(dev, nir, 0);
+         hk_gen1_ray_query_layout(dev, nir);
       /* The raster replay is always a hardware vertex shader. */
       rq_layout.graphics_stage = dev->gen1_native_rq;
       const enum poly_gs_side_effects side_effects =

@@ -15,6 +15,9 @@ struct agx_gen1_ray_query_layout {
 #define AGX_GEN1_VERTEX_DIRECTORY_BYTES 0x8000u
 nir_def *agx_nir_gen1_vertex_position_address(struct nir_builder *b, nir_def *instance,
                                               nir_def *geometry, nir_def *primitive);
+/* Adapt queries that were lowered with graphics_stage to a compute kernel, for
+ * the software variant of a vertex shader. */
+bool agx_nir_gen1_ray_query_for_kernel(nir_shader *shader);
 /* Fold the type of candidates that the ray flags leave only one type for. Run
  * it before choosing a layout with agx3b_nir_ray_query_can_use_compact_scs().
  * It can remove the last ray query of a shader. */
