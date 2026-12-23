@@ -13,7 +13,7 @@
 
 #define KV(f, v) {(uint16_t)(f), (uint64_t)(v)}
 
-/* Worst-case emitted byte count of load_indirect_uniform_range() for the
+/* Worst-case emitted byte count of an indirect uniform range for the
  * maximum 512-half (256-dword / 64-chunk) uniform range with all halves
  * published as constant-program inputs. */
 #define AGX3_IOTO_INDIRECT_UNIFORM_RANGE_MAX_BYTES                             \
@@ -481,41 +481,6 @@ agx3_ioto_load_packer_ops(struct agx3_ioto_load_packer *packer,
    };
 }
 
-bool
-agx3_ioto_load_finish_round_native(struct agx_ioto_load_core *core,
-                                   bool complete_round,
-                                   struct agx_ioto_load_workspace workspace)
-{
-   if (core == NULL || (core->encoding == AGX_IOTO_LOAD_ENCODING_GPU0 &&
-                        complete_round && !core->gpu0_round_nops))
-      return false;
-
-   struct agx3_ioto_load_packer packer;
-   struct agx_ioto_load_emit_ops ops;
-   if (!agx3_ioto_load_packer_init(&packer, core->chip))
-      return false;
-   agx3_ioto_load_packer_ops(&packer, &ops);
-   return agx_ioto_load_finish_round(core, complete_round, &ops, workspace);
-}
-
-bool
-agx3_ioto_load_absolute_native(struct agx_ioto_load_core *core,
-                               const struct agx_ioto_load_absolute *load,
-                               struct agx_ioto_load_workspace workspace,
-                               struct agx_ioto_load_allocation *allocation)
-{
-   if (core == NULL || (core->encoding == AGX_IOTO_LOAD_ENCODING_GPU0 &&
-                        !core->gpu0_round_nops))
-      return false;
-
-   struct agx3_ioto_load_packer packer;
-   struct agx_ioto_load_emit_ops ops;
-   if (!agx3_ioto_load_packer_init(&packer, core->chip))
-      return false;
-   agx3_ioto_load_packer_ops(&packer, &ops);
-   return agx_ioto_load_absolute(core, load, &ops, workspace, allocation);
-}
-
 static bool
 append_record(uint8_t *output, size_t capacity, size_t *offset,
               const uint8_t *record, size_t length)
@@ -548,8 +513,8 @@ append_g17p_load_drain(uint8_t *output, size_t capacity, size_t *offset)
    return true;
 }
 
-static bool
-load_indirect_uniform_range(
+bool
+agx3_ioto_load_indirect_uniform_range_cprog(
    enum agx_chip chip, uint16_t root_base_half, bool root_base_is_uniform,
    int16_t pointer_offset, uint16_t uniform_half, uint16_t size_halfs,
    const struct agx3_cprog_inputs *inputs, void *output, size_t capacity,
@@ -649,75 +614,4 @@ load_indirect_uniform_range(
    memcpy(output, staged, offset);
    *written = offset;
    return true;
-}
-
-bool
-agx3_ioto_load_indirect_uniform_range_cprog(
-   enum agx_chip chip, uint16_t root_base_half, bool root_is_uniform,
-   int16_t pointer_offset, uint16_t uniform_half, uint16_t size_halfs,
-   const struct agx3_cprog_inputs *inputs, void *output, size_t capacity,
-   size_t *written)
-{
-   return load_indirect_uniform_range(chip, root_base_half, root_is_uniform,
-      pointer_offset, uniform_half, size_halfs, inputs, output, capacity, written);
-}
-
-bool
-agx3_ioto_load_from_scs_native(struct agx_ioto_load_core *core,
-                               const struct agx_ioto_load_from_fixed *load,
-                               struct agx_ioto_load_workspace workspace,
-                               struct agx_ioto_load_allocation *allocation)
-{
-   if (core == NULL || (core->encoding == AGX_IOTO_LOAD_ENCODING_GPU0 &&
-                        !core->gpu0_round_nops))
-      return false;
-
-   struct agx3_ioto_load_packer packer;
-   struct agx_ioto_load_emit_ops ops;
-   if (!agx3_ioto_load_packer_init(&packer, core->chip))
-      return false;
-   agx3_ioto_load_packer_ops(&packer, &ops);
-   return agx_ioto_load_from_scs(core, load, &ops, workspace, allocation);
-}
-
-bool
-agx3_ioto_load_from_abi_buffer_native(
-   struct agx_ioto_load_core *core, enum agx_ioto_abi_buffer_slot source,
-   const struct agx_ioto_load_from_fixed *load,
-   struct agx_ioto_load_workspace workspace,
-   struct agx_ioto_load_allocation *allocation)
-{
-   if (core == NULL || (core->encoding == AGX_IOTO_LOAD_ENCODING_GPU0 &&
-                        !core->gpu0_round_nops))
-      return false;
-
-   struct agx3_ioto_load_packer packer;
-   struct agx_ioto_load_emit_ops ops;
-   if (!agx3_ioto_load_packer_init(&packer, core->chip))
-      return false;
-   agx3_ioto_load_packer_ops(&packer, &ops);
-   return agx_ioto_load_from_abi_buffer(core, source, load, &ops, workspace,
-                                        allocation);
-}
-
-bool
-agx3_ioto_load_indirect_uniform_range(
-   enum agx_chip chip, uint16_t root_base_half, int16_t pointer_offset,
-   uint16_t uniform_half, uint16_t size_halfs, void *output, size_t capacity,
-   size_t *written)
-{
-   return load_indirect_uniform_range(
-      chip, root_base_half, false, pointer_offset, uniform_half, size_halfs,
-      NULL, output, capacity, written);
-}
-
-bool
-agx3_ioto_load_indirect_uniform_range_from_uniform_root(
-   enum agx_chip chip, uint16_t root_base_half, int16_t pointer_offset,
-   uint16_t uniform_half, uint16_t size_halfs, void *output, size_t capacity,
-   size_t *written)
-{
-   return load_indirect_uniform_range(
-      chip, root_base_half, true, pointer_offset, uniform_half, size_halfs,
-      NULL, output, capacity, written);
 }

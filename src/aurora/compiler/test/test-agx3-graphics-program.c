@@ -816,26 +816,26 @@ main(void)
     * than four dwords so the fixed payload window must be retired and reused. */
    uint8_t indirect_body[512];
    size_t indirect_size = 0;
-   CHECK(agx3_ioto_load_indirect_uniform_range(
-      AGX_CHIP_G17P, AGX3_G17P_GRAPHICS_ROOT_BASE_HALF, 24, 40, 18,
-      indirect_body, sizeof(indirect_body), &indirect_size));
+   CHECK(agx3_ioto_load_indirect_uniform_range_cprog(
+      AGX_CHIP_G17P, AGX3_G17P_GRAPHICS_ROOT_BASE_HALF, false, 24, 40, 18,
+      NULL, indirect_body, sizeof(indirect_body), &indirect_size));
    CHECK(indirect_size > 0 && indirect_size < sizeof(indirect_body));
    const size_t valid_indirect_size = indirect_size;
    uint8_t uniform_root_body[512];
    size_t uniform_root_size = 0;
-   CHECK(agx3_ioto_load_indirect_uniform_range_from_uniform_root(
-      AGX_CHIP_G17P, 508u, 24,
-      40, 18, uniform_root_body, sizeof(uniform_root_body),
+   CHECK(agx3_ioto_load_indirect_uniform_range_cprog(
+      AGX_CHIP_G17P, 508u, true, 24,
+      40, 18, NULL, uniform_root_body, sizeof(uniform_root_body),
       &uniform_root_size));
    CHECK(uniform_root_size == valid_indirect_size);
    CHECK(memcmp(uniform_root_body, indirect_body, valid_indirect_size) != 0);
-   CHECK(!agx3_ioto_load_indirect_uniform_range(
-      AGX_CHIP_G17S, AGX3_G17P_GRAPHICS_ROOT_BASE_HALF, 24, 40, 18,
-      indirect_body, sizeof(indirect_body), &indirect_size));
+   CHECK(!agx3_ioto_load_indirect_uniform_range_cprog(
+      AGX_CHIP_G17S, AGX3_G17P_GRAPHICS_ROOT_BASE_HALF, false, 24, 40, 18,
+      NULL, indirect_body, sizeof(indirect_body), &indirect_size));
    CHECK(indirect_size == valid_indirect_size);
-   CHECK(!agx3_ioto_load_indirect_uniform_range(
-      AGX_CHIP_G17P, AGX3_G17P_GRAPHICS_ROOT_BASE_HALF, 24, 40, 17,
-      indirect_body, sizeof(indirect_body), &indirect_size));
+   CHECK(!agx3_ioto_load_indirect_uniform_range_cprog(
+      AGX_CHIP_G17P, AGX3_G17P_GRAPHICS_ROOT_BASE_HALF, false, 24, 40, 17,
+      NULL, indirect_body, sizeof(indirect_body), &indirect_size));
    CHECK(indirect_size == valid_indirect_size);
 
    struct agx3_ioto_uniform_range rooted_ranges[] = {
