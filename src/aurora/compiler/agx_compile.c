@@ -201,7 +201,6 @@ struct coefficient_info {
    BITSET_DECLARE(smooth, VARYING_NUM_COMPONENTS);
    BITSET_DECLARE(flat, VARYING_NUM_COMPONENTS);
    BITSET_DECLARE(noperspective, VARYING_NUM_COMPONENTS);
-   BITSET_DECLARE(explicit_flat[3], VARYING_NUM_COMPONENTS);
 };
 
 static BITSET_WORD *
@@ -242,11 +241,9 @@ gather_cf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    /* Look for input loads and grab the instruction with the interp mode */
    nir_intrinsic_instr *bary;
    unsigned nr = 1;
-   unsigned explicit_flags = 0;
 
    if (intr->intrinsic == nir_intrinsic_load_coefficients_agx) {
       bary = intr;
-      explicit_flags = nir_intrinsic_flags(intr);
       /* Always load a scalar */
    } else if (intr->intrinsic == nir_intrinsic_load_interpolated_input) {
       bary = nir_src_as_intrinsic(intr->src[0]);
@@ -263,14 +260,8 @@ gather_cf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (sem.location == AGX_BARYCENTRIC_PERSP_SLOT)
       BITSET_SET(info->noperspective, VARYING_SLOT_POS + 3);
 
-   BITSET_WORD *set;
-   if (explicit_flags) {
-      assert(explicit_flags <= 3 &&
-             nir_intrinsic_interp_mode(bary) == INTERP_MODE_FLAT);
-      set = info->explicit_flat[explicit_flags - 1];
-   } else {
-      set = bitset_for_interp(data, nir_intrinsic_interp_mode(bary));
-   }
+   BITSET_WORD *set =
+      bitset_for_interp(data, nir_intrinsic_interp_mode(bary));
    nir_src *offset = nir_get_io_offset_src(intr);
 
    /* Mark the exact range for direct loads to minimize CF registers, but mark a
@@ -338,17 +329,14 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
       bool smooth = BITSET_TEST_COUNT(info.smooth, i * 4, 4);
       bool flat = BITSET_TEST_COUNT(info.flat, i * 4, 4);
       bool noperspective = BITSET_TEST_COUNT(info.noperspective, i * 4, 4);
-      bool any_explicit = BITSET_TEST_COUNT(info.explicit_flat[0], i * 4, 4) ||
-                          BITSET_TEST_COUNT(info.explicit_flat[1], i * 4, 4) ||
-                          BITSET_TEST_COUNT(info.explicit_flat[2], i * 4, 4);
 
-      if (!(smooth || flat || noperspective || any_explicit))
+      if (!(smooth || flat || noperspective))
          continue;
 
       if (i == AGX_BARYCENTRIC_PERSP_SLOT || i == AGX_BARYCENTRIC_LINEAR_SLOT) {
          bool persp = (i == AGX_BARYCENTRIC_PERSP_SLOT);
-         assert(persp ? (smooth && !flat && !noperspective && !any_explicit)
-                      : (noperspective && !smooth && !flat && !any_explicit));
+         assert(persp ? (smooth && !flat && !noperspective)
+                      : (noperspective && !smooth && !flat));
 
          var->bindings[var->nr_bindings++] = (struct agx_cf_binding){
             .cf_base = var->nr_cf,
@@ -378,8 +366,7 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
        * gl_CullDistance can share a slot with a qualifier each. A binding has
        * one, so give each qualifier in the slot its own.
        */
-      assert(((smooth + (flat || any_explicit) + noperspective) == 1 ||
-              is_distance_slot(i)) &&
+      assert(((smooth + flat + noperspective) == 1 || is_distance_slot(i)) &&
              "slots must have consistent interpolation");
 
       const struct {
@@ -425,44 +412,11 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
          var->nr_cf += count;
       }
    }
-
-   for (unsigned v = 0; v < 3; ++v) {
-      for (unsigned i = VARYING_SLOT_POS + 1; i < VARYING_SLOT_MAX; ++i) {
-         if (!BITSET_TEST_COUNT(info.explicit_flat[v], i * 4, 4))
-            continue;
-
-         unsigned offset = 0;
-         for (offset = 0;
-              offset < 4 && !BITSET_TEST(info.explicit_flat[v], (i * 4) + offset);
-              ++offset)
-            ;
-
-         unsigned count = 0;
-         for (unsigned c = offset; c < 4; ++c) {
-            if (BITSET_TEST(info.explicit_flat[v], (i * 4) + c))
-               count = c - offset + 1;
-         }
-         assert(count >= 1 && (count + offset) <= 4);
-
-         var->bindings[var->nr_bindings++] = (struct agx_cf_binding){
-            .cf_base = var->nr_cf,
-            .slot = i,
-            .offset = offset,
-            .count = count,
-            .smooth = false,
-            .perspective = false,
-            .explicit_vertex = 1,
-            .vertex = v,
-         };
-
-         var->nr_cf += count;
-      }
-   }
 }
 
 static agx_index
 agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
-              enum glsl_interp_mode mode, bool explicit_vertex, unsigned vertex)
+              enum glsl_interp_mode mode)
 {
    const bool smooth = mode != INTERP_MODE_FLAT;
    const bool perspective = smooth && mode != INTERP_MODE_NOPERSPECTIVE;
@@ -471,8 +425,6 @@ agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
    /* We already have an appropriate binding, find it */
    for (unsigned b = 0; b < varyings->nr_bindings; ++b) {
       if (varyings->bindings[b].slot == slot &&
-          (bool)varyings->bindings[b].explicit_vertex == explicit_vertex &&
-          (!explicit_vertex || varyings->bindings[b].vertex == vertex) &&
           (slot == VARYING_SLOT_POS
               ? offset == varyings->bindings[b].offset
               : (varyings->bindings[b].smooth == smooth &&
@@ -492,7 +444,7 @@ static agx_index
 agx_get_cf(agx_context *ctx, gl_varying_slot slot, unsigned offset)
 {
    assert(slot == VARYING_SLOT_POS && "the others depend on the qualifier");
-   return agx_get_cf_ex(ctx, slot, offset, INTERP_MODE_NOPERSPECTIVE, false, 0);
+   return agx_get_cf_ex(ctx, slot, offset, INTERP_MODE_NOPERSPECTIVE);
 }
 
 /* Builds a 64-bit hash table key for an index */
@@ -773,17 +725,6 @@ cf_for_intrinsic(agx_builder *b, nir_intrinsic_instr *intr)
       location += nir_src_as_uint(*offset);
    }
 
-   bool explicit_vertex = false;
-   unsigned vertex = 0;
-   if (intr->intrinsic == nir_intrinsic_load_coefficients_agx) {
-      unsigned flags = nir_intrinsic_flags(intr);
-      if (flags) {
-         assert(flags <= 3);
-         explicit_vertex = true;
-         vertex = flags - 1;
-      }
-   }
-
    nir_intrinsic_instr *bary =
       intr->intrinsic == nir_intrinsic_load_interpolated_input
          ? nir_src_as_intrinsic(intr->src[0])
@@ -791,7 +732,7 @@ cf_for_intrinsic(agx_builder *b, nir_intrinsic_instr *intr)
 
    agx_index I =
       agx_get_cf_ex(b->shader, location, nir_intrinsic_component(intr),
-                    nir_intrinsic_interp_mode(bary), explicit_vertex, vertex);
+                    nir_intrinsic_interp_mode(bary));
 
    /* If we have a non-constant offset, we add it to the CF. Offsets are in
     * vec4 slots (unless we're compact) but the CF is in components, so we need
@@ -13063,6 +13004,159 @@ agx_first_quadrant(nir_scalar x)
           nir_scalar_alu_op(root) == nir_op_fsqrt;
 }
 
+/* Match a - b, before or after fsub is split into fadd and fneg. */
+static bool
+agx_match_fsub(nir_scalar s, nir_scalar *a, nir_scalar *b)
+{
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   if (nir_scalar_alu_op(s) == nir_op_fsub) {
+      *a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      *b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      return true;
+   }
+
+   if (nir_scalar_alu_op(s) != nir_op_fadd)
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar neg = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
+      if (nir_scalar_is_alu(neg) && nir_scalar_alu_op(neg) == nir_op_fneg) {
+         *a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
+         *b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(neg, 0));
+         return true;
+      }
+   }
+
+   return false;
+}
+
+/* Whether whole is x rounded to an integer by one of the modes in ops. */
+static bool
+agx_is_rounded(nir_scalar whole, nir_scalar x, const nir_op *ops, unsigned n)
+{
+   if (!nir_scalar_is_alu(whole))
+      return false;
+
+   for (unsigned i = 0; i < n; ++i) {
+      if (nir_scalar_alu_op(whole) == ops[i]) {
+         return nir_scalar_equal(
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(whole, 0)), x);
+      }
+   }
+
+   return false;
+}
+
+/* Upper bound on |x| over every x that is not NaN, INFINITY or NaN when there
+ * is none. Rounding is monotonic, so evaluating the bound in binary32 bounds
+ * the binary32 value.
+ */
+static float
+agx_trig_magnitude(nir_scalar x, unsigned depth)
+{
+   static const nir_op nearest[] = {nir_op_fround_even};
+   static const nir_op any[] = {nir_op_ftrunc, nir_op_ffloor, nir_op_fceil};
+   nir_scalar a, whole;
+
+   x = nir_scalar_chase_movs(x);
+   if (x.def->bit_size != 32 || depth == 0)
+      return INFINITY;
+   if (nir_scalar_is_const(x))
+      return fabsf((float)nir_scalar_as_float(x));
+   if (!nir_scalar_is_alu(x))
+      return INFINITY;
+
+   /* An infinite a leaves inf - inf, which is NaN. */
+   if (agx_match_fsub(x, &a, &whole)) {
+      if (agx_is_rounded(whole, a, nearest, ARRAY_SIZE(nearest)))
+         return 0.5f;
+      if (agx_is_rounded(whole, a, any, ARRAY_SIZE(any)))
+         return 1.0f;
+      return INFINITY;
+   }
+
+   switch (nir_scalar_alu_op(x)) {
+   case nir_op_fsat:
+   case nir_op_ffract:
+      return 1.0f;
+   case nir_op_fneg:
+   case nir_op_fabs:
+      return agx_trig_magnitude(nir_scalar_chase_alu_src(x, 0), depth - 1);
+   case nir_op_fmul:
+      return agx_trig_magnitude(nir_scalar_chase_alu_src(x, 0), depth - 1) *
+             agx_trig_magnitude(nir_scalar_chase_alu_src(x, 1), depth - 1);
+   default:
+      return INFINITY;
+   }
+}
+
+/* Shader frontends reduce an angle in turns to the nearest whole turn before
+ * scaling it to radians. A fraction the application took first is then
+ * redundant: with y = z - trunc(z), 2pi * (y - rne(y)) and 2pi * (z - rne(z))
+ * are the same angle modulo a whole turn. They can differ in sign at exactly
+ * half a turn, which neither function resolves, so only sine and cosine may
+ * look through it. Leave exact fractions alone.
+ */
+static nir_def *
+agx_trig_skip_fraction(nir_builder *b, nir_def *x)
+{
+   static const nir_op nearest[] = {nir_op_fround_even};
+   static const nir_op any[] = {nir_op_ftrunc, nir_op_ffloor, nir_op_fceil,
+                                nir_op_fround_even};
+   nir_scalar s = nir_scalar_resolved(x, 0);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul)
+      return x;
+
+   unsigned c = nir_scalar_is_const(nir_scalar_chase_alu_src(s, 0)) ? 0 : 1;
+   nir_scalar scale = nir_scalar_chase_alu_src(s, c);
+   if (!nir_scalar_is_const(scale) ||
+       fabs(nir_scalar_as_float(scale)) != 0x1.921fb6p+2)
+      return x;
+
+   nir_scalar turns = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - c));
+   nir_scalar y, z, whole;
+   if (!agx_match_fsub(turns, &y, &whole) ||
+       !agx_is_rounded(whole, y, nearest, ARRAY_SIZE(nearest)) ||
+       !nir_scalar_is_alu(y) || nir_alu_instr_is_exact(nir_def_as_alu(y.def)))
+      return x;
+
+   if (nir_scalar_alu_op(y) == nir_op_ffract) {
+      z = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 0));
+   } else if (nir_scalar_alu_op(y) == nir_op_ffma) {
+      /* ffma(p, q, -trunc(p * q)) */
+      whole = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 2));
+      if (!nir_scalar_is_alu(whole) || nir_scalar_alu_op(whole) != nir_op_fneg)
+         return x;
+
+      whole = nir_scalar_chase_movs(nir_scalar_chase_alu_src(whole, 0));
+      if (!nir_scalar_is_alu(whole) ||
+          nir_op_infos[nir_scalar_alu_op(whole)].num_inputs != 1)
+         return x;
+
+      z = nir_scalar_chase_movs(nir_scalar_chase_alu_src(whole, 0));
+      if (!agx_is_rounded(whole, z, any, ARRAY_SIZE(any)) ||
+          !nir_scalar_is_alu(z) || nir_scalar_alu_op(z) != nir_op_fmul)
+         return x;
+
+      nir_scalar p = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 0));
+      nir_scalar q = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 1));
+      nir_scalar m = nir_scalar_chase_movs(nir_scalar_chase_alu_src(z, 0));
+      nir_scalar n = nir_scalar_chase_movs(nir_scalar_chase_alu_src(z, 1));
+      if (!(nir_scalar_equal(p, m) && nir_scalar_equal(q, n)) &&
+          !(nir_scalar_equal(p, n) && nir_scalar_equal(q, m)))
+         return x;
+   } else if (!agx_match_fsub(y, &z, &whole) ||
+              !agx_is_rounded(whole, z, any, ARRAY_SIZE(any))) {
+      return x;
+   }
+
+   nir_def *whole_turns = nir_mov_scalar(b, z);
+   return nir_fmul(b, nir_fsub(b, whole_turns, nir_fround_even(b, whole_turns)),
+                   nir_mov_scalar(b, scale));
+}
+
 /* Sine and cosine are implemented via the sin_pt_1 and sin_pt_2 opcodes for
  * heavy lifting. sin_pt_2 implements sinc in the first quadrant, expressed in
  * turns (sin (tau x) / x), while sin_pt_1 implements a piecewise sign/offset
@@ -13088,10 +13182,15 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
       const uint32_t saved_ctrl = b->fp_math_ctrl;
       b->fp_math_ctrl = nir_fp_no_fast_math;
       x = nir_f2f32(b, x);
+      if (bits == 32)
+         x = agx_trig_skip_fraction(b, x);
+
+      const bool cosine = alu->op == nir_op_fcos;
+      const float bound = agx_trig_magnitude(nir_scalar_resolved(x, 0), 4);
+      const bool half_turn = bound <= 0x1.921fb6p+1f;
       nir_def *hi = nir_imm_float(b, uif(0x3f22f983));
       if (opts->try_first_quadrant && bits == 32 &&
           agx_first_quadrant(nir_scalar_resolved(x, 0))) {
-         const bool cosine = alu->op == nir_op_fcos;
          nir_def *r;
          if (cosine) {
             /* Form 1 - x * (2/pi) without first rounding the product.
@@ -13113,14 +13212,46 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
          return result;
       }
 
+      if (half_turn && cosine) {
+         /* Within half a turn cos x = sin(pi/2 (1 - |x| 2/pi)), and the
+          * argument is already the signed quadrant sinc takes. Round the high
+          * piece of 2/pi up: the sum then ends at -1 for the largest input,
+          * where the other split steps outside [-1, 1]. A quadrant this close
+          * to one has a cosine that rounds to one.
+          */
+         nir_def *minus = nir_fneg(b, nir_fabs(b, x));
+         nir_def *r = nir_ffma(b, minus, nir_imm_float(b, uif(0x3f22f984)),
+                               nir_imm_float(b, 1));
+         r = nir_ffma(b, minus, nir_imm_float(b, uif(0xb311b1bc)), r);
+         nir_def *result = nir_fmul(b, nir_fsinc_agx3(b, r), r);
+         result = nir_bcsel(b, nir_flt(b, nir_imm_float(b, 1 - 0x1p-13f), r),
+                            nir_imm_float(b, 1), result);
+         if (bits != 32)
+            result = nir_f2fN(b, result, bits);
+         b->fp_math_ctrl = saved_ctrl;
+         return result;
+      }
+
       nir_def *magic = nir_imm_float(b, uif(0x4b400000));
+      /* Within half a turn, round to the nearest half turn instead: one unit in
+       * the last place of 3 * 2^23 is two quadrants. The remainder spans
+       * [-1, 1], which sinc covers without the complement, the parity of the
+       * half turn is its sign and the last piece of 2/pi is too small to
+       * matter. Larger inputs need the slack quarter turns leave: there the
+       * low piece can carry the remainder past one.
+       */
+      if (half_turn)
+         magic = nir_imm_float(b, 0x1.8p+24f);
       nir_def *quadrant = nir_ffma(b, x, hi, magic);
       nir_def *r = nir_ffma(b, x, hi, nir_fsub(b, magic, quadrant));
       r = nir_ffma(b, x, nir_imm_float(b, uif(0x32dc9c88)), r);
-      r = nir_ffma(b, x, nir_imm_float(b, uif(0x25a94fe1)), r);
-      nir_def *complement = nir_fsub(b, nir_imm_float(b, 1), nir_fabs(b, r));
-      const bool cosine = alu->op == nir_op_fcos;
-      if (opts->native == 2) {
+      if (!half_turn)
+         r = nir_ffma(b, x, nir_imm_float(b, uif(0x25a94fe1)), r);
+      nir_def *complement =
+         half_turn ? NULL : nir_fsub(b, nir_imm_float(b, 1), nir_fabs(b, r));
+      if (half_turn) {
+         r = nir_ixor(b, r, nir_ishl_imm(b, quadrant, 31));
+      } else if (opts->native == 2) {
          nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, quadrant, 1), 0);
          nir_def *negative = nir_ine_imm(b, nir_iand_imm(b, quadrant, 2), 0);
          r = nir_bcsel(b, odd, cosine ? nir_fneg(b, r) : complement,
@@ -13170,13 +13301,16 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
        * range test fold them together.  A NaN argument never reaches this
        * select -- the comparison is false for it and the reduction above
        * already propagates it. */
-      nir_def *magnitude = nir_fabs(b, x);
-      nir_def *out_of_range =
-         nir_flt(b, nir_imm_float(b, uif(0x4ac90fdb)), magnitude);
-      nir_def *out_of_range_value =
-         nir_bcsel(b, nir_feq(b, magnitude, nir_imm_float(b, uif(0x7f800000))),
-                   nir_imm_float(b, uif(0x7fc00000)), nir_imm_float(b, 0));
-      result = nir_bcsel(b, out_of_range, out_of_range_value, result);
+      if (!(bound <= 0x1.921fb6p+22f)) {
+         nir_def *magnitude = nir_fabs(b, x);
+         nir_def *out_of_range =
+            nir_flt(b, nir_imm_float(b, uif(0x4ac90fdb)), magnitude);
+         nir_def *is_inf =
+            nir_feq(b, magnitude, nir_imm_float(b, uif(0x7f800000)));
+         nir_def *out_of_range_value = nir_bcsel(
+            b, is_inf, nir_imm_float(b, uif(0x7fc00000)), nir_imm_float(b, 0));
+         result = nir_bcsel(b, out_of_range, out_of_range_value, result);
+      }
       if (bits != 32)
          result = nir_f2fN(b, result, bits);
       b->fp_math_ctrl = saved_ctrl;
@@ -13621,7 +13755,9 @@ agx_optimize_loop_nir_ex(nir_shader *nir, bool fold_d3d,
    if (!fold_d3d)
       active &= ~(1u << OPT_FOLD_D3D);
    if (!has_loops || fast_compile)
-      active &= ~((1u << OPT_LOOP_UNROLL) | (1u << OPT_SELECT_TO_PHI));
+      active &= ~(1u << OPT_LOOP_UNROLL);
+   if (single_block || fast_compile)
+      active &= ~(1u << OPT_SELECT_TO_PHI);
    if (fast_compile)
       active &= ~((1u << OPT_CSE) | (1u << OPT_PHI_PRECISION));
    if (single_block)
@@ -25795,7 +25931,6 @@ lower_indirect_fs_input(nir_builder *b, nir_intrinsic_instr *intr,
             b, nir_imm_int(b, 0),
             .component = nir_intrinsic_component(intr),
             .interp_mode = nir_intrinsic_interp_mode(intr),
-            .flags = nir_intrinsic_flags(intr),
             .io_semantics = one_sem);
       } else {
          one = nir_load_input(
@@ -33371,9 +33506,17 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (agx3_compute_opt && nir->info.stage == MESA_SHADER_COMPUTE) {
-      bool folded = false;
-      NIR_PASS(folded, nir, agx_nir_fold_u16_layer);
+      bool folded = false, progress;
+      do {
+         /* Each round moves the conversion down one select */
+         progress = false;
+         NIR_PASS(progress, nir, agx_nir_fold_u16_layer);
+         folded |= progress;
+      } while (progress);
+
       if (folded) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }

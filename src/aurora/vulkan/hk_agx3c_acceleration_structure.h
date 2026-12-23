@@ -109,17 +109,6 @@ struct hk_m5_plan_schedule {
    uint8_t phase[6];
 };
 
-/* Choose native wide nodes by surface area unless the build prefers fast
- * build. Matches HK_AGX3_PLAN_BY_AREA(). */
-static inline bool
-hk_m5_plan_by_area(VkGeometryTypeKHR geometry_type,
-                   VkBuildAccelerationStructureFlagsKHR build_flags)
-{
-   (void)geometry_type;
-   return (build_flags &
-           VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) == 0;
-}
-
 /* Pair adjacent triangles in static BLASes. Fast builds skip pairing to
  * minimize build latency, and updatable builds keep one record per triangle
  * because shared coordinates at build time can diverge on refit. */

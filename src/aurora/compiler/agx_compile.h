@@ -62,13 +62,7 @@ struct agx_cf_binding {
    /* Hardware-generated barycentric coordinate coefficient source (vec2) */
    uint8_t barycentric : 1;
 
-   /* Explicit per-vertex flat binding (VK_KHR_fragment_shader_barycentric) */
-   uint8_t explicit_vertex : 1;
-
-   /* Logical vertex index (0, 1, or 2) when explicit_vertex is set */
-   uint8_t vertex : 2;
-
-   uint8_t pad : 4;
+   uint8_t pad;
 };
 static_assert(sizeof(struct agx_cf_binding) == 4, "packed");
 

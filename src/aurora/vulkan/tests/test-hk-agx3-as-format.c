@@ -1053,23 +1053,19 @@ check_m5_plan_schedule(void)
    for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
       const bool triangles = all_types[t] == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
       for (unsigned f = 0; f < ARRAY_SIZE(policies); ++f) {
-         assert(hk_m5_plan_by_area(all_types[t], policies[f].flags) ==
-                policies[f].by_area);
+         assert(HK_AGX3_PLAN_BY_AREA(policies[f].flags) == policies[f].by_area);
          assert(hk_m5_plan_use_pairs(all_types[t], policies[f].flags) ==
                 (triangles && policies[f].pairs));
       }
    }
 
-   /* Verify the shared GLSL/C macro matches hk_m5_plan_by_area(), while AGX3B
-    * keeps its separate TLAS area-plan policy. */
+   /* AGX3B keeps its separate TLAS area-plan policy. */
    for (unsigned t = 0; t < ARRAY_SIZE(all_types); ++t) {
       const bool tlas = all_types[t] == VK_GEOMETRY_TYPE_INSTANCES_KHR;
       const VkBuildAccelerationStructureFlagsKHR all_flags[] = {
          0, fast_trace, fast_build, compact, upd, upd | fast_build, upd | fast_trace
       };
       for (unsigned f = 0; f < ARRAY_SIZE(all_flags); ++f) {
-         assert(HK_AGX3_PLAN_BY_AREA(all_flags[f], all_types[t]) ==
-                hk_m5_plan_by_area(all_types[t], all_flags[f]));
          assert(HK_AGX3B_PLAN_BY_AREA(all_flags[f], all_types[t]) ==
                 (tlas || !(all_flags[f] & fast_build)));
       }

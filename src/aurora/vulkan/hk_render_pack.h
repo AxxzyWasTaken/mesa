@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "aurora/lib/agx_chip.h"
+#include "util/bitscan.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 #include "hk_pass_merge.h"
@@ -131,6 +132,44 @@ struct hk_render_pack_pass {
    bool layout_proof;
 };
 
+/* What a sequence of barriers orders. FRAGMENT -> COMPUTE and a later
+ * COMPUTE -> FRAGMENT order graphics work after graphics work, though neither
+ * does alone. Indexed by, and masks of, HK_SYNC_GFX, HK_SYNC_COMPUTE and
+ * HK_SYNC_XFER. */
+struct hk_render_pack_order {
+   /* The work that comes after each kind of work before the sequence. */
+   uint8_t to[3];
+   /* The kinds before the sequence that graphics work comes after beyond
+    * attachment operations (HK_M5_MERGE_DEP_ORDERED), and those it comes after
+    * at all, but for attachment stages (hk_m5_pass_merge_non_local_src()). */
+   uint8_t ordered, non_local_src;
+};
+
+/* The work that comes after work of the kinds `from`, itself included. */
+static inline uint8_t
+hk_render_pack_order_after(const struct hk_render_pack_order *o, uint8_t from)
+{
+   uint8_t after = from;
+   u_foreach_bit(k, from)
+      after |= o->to[k];
+   return after;
+}
+
+/* Appends the sequence `next` to `o`. */
+static inline void
+hk_render_pack_order_append(struct hk_render_pack_order *o,
+                            const struct hk_render_pack_order *next)
+{
+   for (unsigned k = 0; k < ARRAY_SIZE(o->to); ++k) {
+      const uint8_t via = BITFIELD_BIT(k) | o->to[k];
+      if (via & next->ordered)
+         o->ordered |= BITFIELD_BIT(k);
+      if (via & next->non_local_src)
+         o->non_local_src |= BITFIELD_BIT(k);
+      o->to[k] = hk_render_pack_order_after(next, via);
+   }
+}
+
 /* Per command buffer (hk_cmd_buffer::render_pack). */
 struct hk_render_pack_edges {
    /* Head, while recording: nothing but pipeline barriers since
@@ -190,6 +229,11 @@ struct hk_render_pack_edges {
    /* The last instance ended the only stream with nothing but those
     * barriers after it: tail_pass is how it ended. */
    bool tail;
+
+   /* What the barriers before the last instance in the head's stream order, and
+    * those after the first one in the tail's, also together with the barriers
+    * of other members of a run. */
+   struct hk_render_pack_order head_order, tail_order;
 
    /* Empty suspend/resume fixup command buffer: no control streams, barriers,
     * events, timestamps, or queries, holding only an empty RESUMING (closing)
@@ -316,6 +360,19 @@ hk_render_pack_reset(struct hk_render_pack_edges *e)
    hk_pass_merge_chain_reset(&e->tail_chain);
 }
 
+/* A render pass instance ended in the stream of the one before it
+ * (`continues`), which may be the command buffer's first (`head`), or in a
+ * stream of its own. */
+static inline void
+hk_render_pack_order_instance(struct hk_render_pack_edges *e, bool continues,
+                              bool head)
+{
+   if (!continues)
+      e->tail_order = (struct hk_render_pack_order){0};
+   else if (head)
+      hk_render_pack_order_append(&e->head_order, &e->tail_order);
+}
+
 static inline void
 hk_render_pack_head_chain_add(struct hk_render_pack_edges *e,
                               VkPipelineStageFlags2 src,
@@ -394,6 +451,9 @@ struct hk_render_pack_run_state {
    /* An ordered dependency in the run makes attachment writes visible to
     * later shaders (requires attachment-only layouts and non-aliasable images). */
    bool att_visible;
+   /* The work that comes after graphics work of the run (HK_SYNC_GFX,
+    * HK_SYNC_COMPUTE, HK_SYNC_XFER; struct hk_render_pack_order). */
+   uint8_t after;
    /* A member's shaders write memory other than its attachments. */
    bool writes_memory;
    /* A member draws with a stage that runs ahead of the tile pass

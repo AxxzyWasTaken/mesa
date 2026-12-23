@@ -150,7 +150,7 @@ int agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
                 size_t size_B, uint64_t offset_B, uint32_t flags);
 int agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
                            struct agx_va *va, uint64_t addr, size_t size_B,
-                           uint64_t offset_B, uint32_t flags, bool is_ro);
+                           uint64_t offset_B, uint32_t flags);
 int agx_va_bind_zero_guard(struct agx_device *dev, struct agx_va *va,
                            bool with_ro);
 

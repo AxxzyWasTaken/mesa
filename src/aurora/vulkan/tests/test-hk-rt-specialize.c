@@ -865,10 +865,11 @@ check_pipeline(void)
       .generalShader = general, .closestHitShader = chit, .anyHitShader = ahit, \
       .intersectionShader = isec})
    const uint32_t raygen = STAGE(RAYGEN, "0");
-   const uint32_t misses[] = {STAGE(MISS, "0"), STAGE(MISS, "1")};
+   const uint32_t miss_0 = STAGE(MISS, "0");
+   const uint32_t miss_1 = STAGE(MISS, "1");
    GROUP(GENERAL, raygen, none, none, none);
-   GROUP(GENERAL, misses[0], none, none, none);
-   GROUP(GENERAL, misses[1], none, none, none);
+   GROUP(GENERAL, miss_0, none, none, none);
+   GROUP(GENERAL, miss_1, none, none, none);
    const unsigned first_hit_stage = stage_count, first_hit_group = group_count;
 
    uint32_t chits[] = {none, none}, ahit = none;

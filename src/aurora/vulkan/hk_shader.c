@@ -13488,6 +13488,10 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
          /* Reads of one descriptor share its base and size only after CSE. */
          NIR_PASS(_, nir, nir_opt_cse);
       }
+      if (nir->info.stage == MESA_SHADER_COMPUTE &&
+          (merge_words || !soft_fault)) {
+         NIR_PASS(_, nir, agx_nir_opt_clamped_words);
+      }
       if (merge_words) {
          bool versioned = false;
          NIR_PASS(versioned, nir, g16_version_aligned_robust_loops,
@@ -15294,9 +15298,9 @@ hk_fs_folds_first_fan(const struct hk_device *dev, const union hk_key *key)
 }
 
 /* Lower load_is_first_fan_agx, which agx_nir_lower_interpolation() emits for
- * flat inputs, explicit-vertex inputs and barycentric coordinates: to false
- * when fold is set, otherwise to the draw-root selector (here on native AGX3,
- * in hk_lower_uvs_index() elsewhere). Returns whether it folded a select. */
+ * flat inputs and barycentric coordinates: to false when fold is set, otherwise
+ * to the draw-root selector (here on native AGX3, in hk_lower_uvs_index()
+ * elsewhere). Returns whether it folded a select. */
 static bool
 hk_fs_lower_first_fan(const struct hk_device *dev, nir_shader *nir, bool fold)
 {

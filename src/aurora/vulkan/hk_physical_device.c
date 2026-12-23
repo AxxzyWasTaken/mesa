@@ -125,7 +125,7 @@ hk_cache_identity(const uint8_t compiler_id[32], const struct agx_device *dev,
    blake3_hasher blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);
 
-   static_assert(BLAKE3_KEY_LEN == 32);
+   STATIC_ASSERT(BLAKE3_KEY_LEN == 32);
    _mesa_blake3_update(&blake3_ctx, compiler_id, BLAKE3_KEY_LEN);
    hk_hash_device_generation_contract(&blake3_ctx, dev);
    _mesa_blake3_update(&blake3_ctx, &compiler_flags, sizeof(compiler_flags));
@@ -161,7 +161,7 @@ hk_cache_identity(const uint8_t compiler_id[32], const struct agx_device *dev,
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
-   static_assert(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
+   STATIC_ASSERT(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
    memcpy(uuid, blake3, VK_UUID_SIZE);
 
    /* The disk cache follows the same identity as pipelineCacheUUID: the
@@ -2044,7 +2044,7 @@ hk_get_device_properties(const struct agx_device *dev,
             instance->drirc.debug.force_vk_devicename : dev->name);
 
    /* VK_EXT_shader_module_identifier */
-   static_assert(sizeof(vk_shaderModuleIdentifierAlgorithmUUID) ==
+   STATIC_ASSERT(sizeof(vk_shaderModuleIdentifierAlgorithmUUID) ==
                  sizeof(properties->shaderModuleIdentifierAlgorithmUUID));
    memcpy(properties->shaderModuleIdentifierAlgorithmUUID,
           vk_shaderModuleIdentifierAlgorithmUUID,
@@ -2052,9 +2052,9 @@ hk_get_device_properties(const struct agx_device *dev,
 
    uint8_t dev_uuid[VK_UUID_SIZE];
    agx_get_device_uuid(dev, &dev_uuid);
-   static_assert(sizeof(dev_uuid) == VK_UUID_SIZE);
+   STATIC_ASSERT(sizeof(dev_uuid) == VK_UUID_SIZE);
    memcpy(properties->deviceUUID, &dev_uuid, VK_UUID_SIZE);
-   static_assert(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
+   STATIC_ASSERT(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
    memcpy(properties->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
 
    strncpy(properties->driverName, HK_DRIVER_NAME, VK_MAX_DRIVER_NAME_SIZE);

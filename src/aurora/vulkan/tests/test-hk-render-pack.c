@@ -1095,6 +1095,7 @@ test_cdm_tail_cuts(void)
    const unsigned gfx = util_logbase2(HK_SYNC_GFX);
    const unsigned gfx_frag = util_logbase2(HK_SYNC_GFX_FRAG);
    const unsigned gfx_img = util_logbase2(HK_SYNC_GFX_IMG);
+   const unsigned vtx_mem = util_logbase2(HK_SYNC_GFX_VTX_MEM);
    struct hk_cmd_buffer *a = split(2), *b = split(3);
    struct hk_cs *a_render = first_cs(a), *b_render = first_cs(b);
    struct hk_cs *a_pre = add_stream(a, true), *a_post = add_stream(a, true);
@@ -1110,6 +1111,7 @@ test_cdm_tail_cuts(void)
    b->sync.req[gfx][HK_SYNC_CDM].prior = HK_SYNC_GFX;
    b->sync.req[xfer][HK_SYNC_CDM].cut = b_pre;
    b->sync.req[gfx_img][HK_SYNC_CDM].prior = HK_SYNC_XFER;
+   b->sync.req[vtx_mem][HK_SYNC_CDM].prior = HK_SYNC_STAMP;
 
    struct hk_cmd_buffer *members[] = {a, b};
    struct hk_cmd_buffer *packet = new_cmd();
@@ -1147,9 +1149,12 @@ test_cdm_tail_cuts(void)
      packet->sync.req[xfer][HK_SYNC_CDM].cut == post0);
    T("a prior kind names the earlier matching post without including the current post",
      packet->sync.req[gfx][HK_SYNC_CDM].cut == post0);
-   T("a prior kind with no packed producer is left for the submit resolver",
-     !packet->sync.req[gfx_img][HK_SYNC_CDM].cut &&
-     packet->sync.req[gfx_img][HK_SYNC_CDM].prior == HK_SYNC_XFER);
+   T("a prior kind with no packed producer chains to what it waits for",
+     packet->sync.req[gfx_img][HK_SYNC_CDM].cut == post0 &&
+        packet->sync.req[gfx_img][HK_SYNC_CDM].prior == HK_SYNC_XFER);
+   T("one that starts no chain is left for the submit resolver",
+     !packet->sync.req[vtx_mem][HK_SYNC_CDM].cut &&
+        packet->sync.req[vtx_mem][HK_SYNC_CDM].prior == HK_SYNC_STAMP);
 
    struct hk_cs *later_pre = test_alloc(sizeof(*later_pre));
    later_pre->sync.kind = HK_SYNC_COMPUTE;

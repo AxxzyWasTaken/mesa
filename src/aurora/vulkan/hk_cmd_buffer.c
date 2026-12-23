@@ -3968,7 +3968,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (unlikely(cmd->pass_merge.valid))
          hk_m5_pass_merge_barrier(cmd, pDependencyInfo);
       if (hk_pass_merge_supported(dev->dev.chip) &&
-          (cmd->render_pack.head_open || cmd->render_pack.tail_open))
+          (cmd->render_pack.head_open || cmd->render_pack.tail_open ||
+           cmd->pass_merge.valid))
          hk_render_pack_note_barrier(cmd, pDependencyInfo);
 
       if (cmd->state.deferred_clear_count) {
@@ -4063,7 +4064,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_m5_pass_merge_barrier(cmd, pDependencyInfo);
    /* Likewise across command buffers, at submission (hk_render_pack.h): a
     * barrier before the first instance or after the last. */
-   if (cmd->render_pack.head_open || cmd->render_pack.tail_open)
+   if (cmd->render_pack.head_open || cmd->render_pack.tail_open ||
+       cmd->pass_merge.valid)
       hk_render_pack_note_barrier(cmd, pDependencyInfo);
 
    /* Host availability, non-attachment alias visibility, and overlapping alias
@@ -5804,11 +5806,8 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
          const bool fan = gfx->topology == AGX_PRIMITIVE_TRIANGLE_FAN &&
                           (gfx->provoking == 1 || gfx->provoking == 2);
          if (b->perspective || b->barycentric ||
-             (b->explicit_vertex && b->vertex > 2) ||
              (!point && !line && !triangle && !fan))
             return false;
-      } else if (b->explicit_vertex) {
-         return false;
       }
       if (b->slot == VARYING_SLOT_POS) {
          /* System coefficients precede user coefficients: optional W,
@@ -5886,7 +5885,7 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
           * into VK_ERROR_FEATURE_NOT_PRESENT for no conformance gain. */
          if (b->barycentric) {
             if (b->offset != 0 || b->count != 2 || !b->smooth ||
-                b->explicit_vertex || (b->perspective && !has_rhw))
+                (b->perspective && !has_rhw))
                return false;
             ++user_bindings;
             next_cf += b->count;

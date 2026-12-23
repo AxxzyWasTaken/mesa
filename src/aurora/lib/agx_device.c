@@ -145,16 +145,12 @@ agx_bo_collect_unbind_ops(struct agx_device *dev, const struct agx_bo *bo,
          };
       }
 
-      if (bo->ro_shadow_bound || bo->va->ro_guard_bound) {
-         const uint64_t ro_range =
-            bo->va->ro_guard_bound ? bo->va->size_B : bo->size;
-         if (ro_range > 0) {
-            ops[count++] = (struct drm_asahi_gem_bind_op){
-               .flags = DRM_ASAHI_BIND_UNBIND,
-               .range = ro_range,
-               .addr = agx_rw_addr_to_ro(dev, bo->va->addr),
-            };
-         }
+      if (bo->va->ro_guard_bound) {
+         ops[count++] = (struct drm_asahi_gem_bind_op){
+            .flags = DRM_ASAHI_BIND_UNBIND,
+            .range = bo->va->size_B,
+            .addr = agx_rw_addr_to_ro(dev, bo->va->addr),
+         };
       }
    }
 
@@ -236,8 +232,8 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
     *
     * Under drm/aurora (dev->aurora_v2), GEM_CLOSE intentionally retains the BO
     * reference in the GPU VM mapping tree until an explicit VM_BIND(UNMAP) or
-    * VM_DESTROY. Unbind main VA (plus any zero guard), optional RO shadow
-    * (plus any RO zero guard), and optional compact G17P VDM alias in one
+    * VM_DESTROY. Unbind main VA (plus any zero guard), the read-only range if
+    * its zero guard is bound, and optional compact G17P VDM alias in one
     * VM_BIND batch before closing the handle. Quarantine any VA/alias whose
     * unbind fails so a still-mapped range is never recycled.
     */
@@ -592,7 +588,7 @@ agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
 int
 agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
                        struct agx_va *va, uint64_t addr, size_t size_B,
-                       uint64_t offset_B, uint32_t flags, bool is_ro)
+                       uint64_t offset_B, uint32_t flags)
 {
    if (!agx_va_needs_zero_guard(dev, va) ||
        va->size_B - dev->guard_size != size_B)
@@ -629,12 +625,8 @@ agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
    };
 
    int ret = dev->ops.bo_bind(dev, ops, ARRAY_SIZE(ops));
-   if (!ret) {
-      if (is_ro)
-         va->ro_guard_bound = true;
-      else
-         va->guard_bound = true;
-   }
+   if (!ret)
+      va->guard_bound = true;
    return ret;
 }
 
@@ -828,7 +820,7 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    }
 
    ret = agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
-                                bind, false);
+                                bind);
    if (ret) {
       int32_t vm_error = 0;
 
@@ -951,8 +943,8 @@ agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
    if (!(flags & AGX_BO_READONLY))
       bind |= DRM_ASAHI_BIND_WRITE;
 
-   if (agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0, bind,
-                              false)) {
+   if (agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
+                              bind)) {
       int err = errno;
       agx_bo_free(dev, bo);
       errno = err;
@@ -1088,8 +1080,7 @@ agx_bo_import(struct agx_device *dev, int fd)
       }
 
       ret = agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
-                                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
-                                   false);
+                                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
       if (ret) {
          fprintf(stderr, "import failed: Could not bind BO at 0x%llx\n",
                  (long long)bo->va->addr);
@@ -1886,12 +1877,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
       goto fail;
    }
 
-   /* Every vkAllocateMemory() binds a read-only shadow of the allocation at
-    * +sparse_ro_offset, unconditionally, "in case this is used for a sparse
-    * resident buffer" (hk_device_memory.c).  So the ALIAS window
-    * [user_start + user_size, user_start + 2 * user_size) is live for every
-    * app allocation, not just sparse ones, and the kernel rejects a bind that
-    * leaves the user range or touches the kernel range (file.rs gem_bind:
+   /* Sparse and capture/replay resources bind a read-only alias at
+    * +sparse_ro_offset, in the ALIAS window [user_start + user_size,
+    * user_start + 2 * user_size).  The kernel rejects a bind that leaves the
+    * user range or touches the kernel range (file.rs gem_bind:
     * "not contained in user range" / "intrudes in kernel range", both EINVAL).
     *
     * agx_va_split_user_window() only sizes the window against its own start;
@@ -1901,8 +1890,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * the USC window to 2^40 and the split yields a 1TiB user heap at
     * 0x20000000000 whose alias reaches 0x40000000000 -- past the top of the
     * user range and straight through the kernel's 32GiB reservation -- and
-    * the FIRST app allocation fails with VK_ERROR_UNKNOWN before anything is
-    * ever submitted.
+    * the first such bind fails before anything is ever submitted.
     *
     * Halve until the alias fits.  This is a no-op for the default layout
     * (0x2000000000 + 2 * 0x1000000000 = 0x4000000000, far below a kernel

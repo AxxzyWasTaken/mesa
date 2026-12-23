@@ -4000,6 +4000,15 @@ hk_layout_allows_shader_read(VkImageLayout layout, VkImageAspectFlags aspects)
    }
 }
 
+/* An attachment whose layout the pass itself changes, with no image barrier. */
+static inline void
+hk_note_initial_transition(struct hk_cmd_buffer *cmd,
+                           const struct hk_attachment *att)
+{
+   if (att->initial_transition && att->iview)
+      hk_sync_pass_transition(cmd, att->iview->vk.image);
+}
+
 static inline void
 hk_note_render_footprint(struct hk_cmd_buffer *cmd,
                          const struct hk_image_view *view,
@@ -6627,17 +6636,39 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
             hk_frame_anatomy_note(dev, "pass-merge end: color-add aliases prev");
             return false;
          }
+         /* No shader of the added instance reads an image in an
+          * attachment-only layout. */
          const bool att_only_layout =
             hk_pass_merge_layout_excludes_descriptors(att->imageLayout);
-         if (!att_only_layout) {
+         if (!att_only_layout)
             layout_proof = false;
+         /* The bloom leaves out buffers and images that cannot be attachments,
+          * but those can share the memory of this one. The driver does not
+          * track that for external and swapchain images. */
+         const struct hk_image *hk_img =
+            container_of(image, struct hk_image, vk);
+         const bool shares_memory =
+            hk_img->va_bind_tracked &&
+            __atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) != 0;
+         /* A shader of the reopened stream may have read the image, or what
+          * shares its memory, before a transition to that layout. That of an
+          * image barrier ends the merge above (any_image_transition), but that
+          * of the attachment itself does not. An image read through a
+          * descriptor buffer made the bloom UINT64_MAX. M1 and M2 keep no
+          * bloom, but add no attachment after a draw (the tile layout below). */
+         const bool read_before_transition =
+            (cs->m5_read_img_view_bloom != 0 || shares_memory) &&
+            vk_find_struct_const(att->pNext,
+                                 RENDERING_ATTACHMENT_INITIAL_LAYOUT_INFO_MESA);
+         if (!att_only_layout || read_before_transition) {
             const uint64_t added_bloom = hk_m5_non_aliased_att_bloom(cmd, image);
             if (!hk_sync_image_class(cmd) ||
                 hk_m5_attachment_image_aliasable(iview) ||
                 added_bloom == UINT64_MAX ||
                 cs->m5_read_img_view_bloom == UINT64_MAX ||
                 (cs->m5_read_img_view_bloom & added_bloom) != 0 ||
-                cmd->state.gfx.descriptors.buffer_active != 0) {
+                (!att_only_layout &&
+                 cmd->state.gfx.descriptors.buffer_active != 0)) {
                hk_frame_anatomy_note(dev, "pass-merge end: color-add layout");
                return false;
             }
@@ -7853,13 +7884,52 @@ hk_render_pack_leading_ts_only(const struct hk_cmd_buffer *cmd)
    return true;
 }
 
+/* What the barriers of one dependency order. They do not chain with each
+ * other. A layout transition is no work and only orders accesses. */
+static struct hk_render_pack_order
+hk_render_pack_dependency_order(const VkDependencyInfo *info)
+{
+   struct hk_render_pack_order o = {0};
+#define NOTE(b, buffer)                                                        \
+   do {                                                                        \
+      const VkPipelineStageFlags2 gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;  \
+      const uint8_t from = hk_sync_kinds_src((b)->srcStageMask) & HK_SYNC_ALL; \
+      const uint16_t kinds = hk_sync_kinds_dst((b)->dstStageMask);             \
+      const uint8_t to =                                                       \
+         (kinds & HK_SYNC_ALL) | (kinds & HK_SYNC_GFX_FRAG ? HK_SYNC_GFX : 0); \
+      u_foreach_bit(k, from)                                                   \
+         o.to[k] |= to;                                                        \
+      if (hk_m5_pass_merge_dependency(gfx, (b)->dstStageMask,                  \
+                                      (b)->dstAccessMask, buffer,              \
+                                      false) != HK_M5_MERGE_DEP_LOCAL)         \
+         o.ordered |= from;                                                    \
+      if (hk_m5_pass_merge_non_local_src(gfx, (b)->dstStageMask))              \
+         o.non_local_src |= from & ~HK_SYNC_GFX;                               \
+      if (hk_m5_pass_merge_non_local_src((b)->srcStageMask,                    \
+                                         (b)->dstStageMask))                   \
+         o.non_local_src |= from & HK_SYNC_GFX;                                \
+   } while (0)
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i)
+      NOTE(&info->pMemoryBarriers[i], false);
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i)
+      NOTE(&info->pBufferMemoryBarriers[i], true);
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i)
+      NOTE(&info->pImageMemoryBarriers[i], false);
+#undef NOTE
+   return o;
+}
+
 /* A pipeline barrier beside the command buffer's first (head) or last (tail)
- * render pass instance. */
+ * render pass instance, or between two that may share a stream. */
 void
 hk_render_pack_note_barrier(struct hk_cmd_buffer *cmd,
                             const VkDependencyInfo *info)
 {
    struct hk_render_pack_edges *e = &cmd->render_pack;
+   const struct hk_render_pack_order order =
+      hk_render_pack_dependency_order(info);
+   hk_render_pack_order_append(e->head_open ? &e->head_order : &e->tail_order,
+                               &order);
    if (e->head_open) {
       if (!list_is_empty(&cmd->control_streams) &&
           !hk_render_pack_leading_buf_compute(cmd) &&
@@ -8112,6 +8182,8 @@ hk_render_pack_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    e->tail_why = refusal;
    e->tail_open = !refusal;
    e->tail_has_g17p_storage_dirty = false;
+   hk_render_pack_order_instance(e, cs && cs->m5_continued_pass,
+                                 e->head_stream == cs);
    if (refusal)
       return;
 
@@ -8582,6 +8654,10 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                             stencil->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
    if (depth->resolve_iview || stencil->resolve_iview)
       hk_sync_pass_footprint_inexact(cmd);
+   for (unsigned i = 0; i < render->color_att_count; ++i)
+      hk_note_initial_transition(cmd, &render->color_att[i]);
+   hk_note_initial_transition(cmd, depth);
+   hk_note_initial_transition(cmd, stencil);
    hk_sync_pass_footprints_done(cmd);
 
    /* Infer for attachmentless. samples is inferred at draw-time. */
