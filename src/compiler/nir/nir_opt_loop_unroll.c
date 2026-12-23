@@ -930,6 +930,41 @@ check_unrolling_restrictions(nir_shader *shader, nir_loop *loop)
    return false;
 }
 
+/*
+ * Whether the body of a loop runs exactly once. Such a loop does nothing, and
+ * replacing it with its body adds no code, so neither a request not to unroll it
+ * nor the size of the body is a reason to keep it.
+ */
+static bool
+body_runs_once(const nir_loop *loop)
+{
+   const nir_loop_info *info = loop->info;
+   const nir_loop_terminator *exit = info->limiting_terminator;
+
+   if (!exit || !info->exact_trip_count_known || info->max_trip_count > 1)
+      return false;
+
+   /* The first iteration leaves at the exit, so nothing runs twice. */
+   if (info->max_trip_count == 0)
+      return true;
+
+   /* The second iteration leaves at the exit. All that it may run until then
+    * is the test itself, which is constant.
+    */
+   nir_block *header = nir_loop_first_block((nir_loop *)loop);
+   if (nir_cf_node_next(&header->cf_node) != &exit->nif->cf_node)
+      return false;
+
+   nir_foreach_instr(instr, header) {
+      if (instr->type != nir_instr_type_phi &&
+          instr->type != nir_instr_type_load_const &&
+          instr->type != nir_instr_type_undef &&
+          nir_instr_def(instr) != exit->nif->condition.ssa)
+         return false;
+   }
+   return true;
+}
+
 static bool
 process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_loop_out,
               bool *unrolled_this_block);
@@ -1036,7 +1071,9 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
                              loop->info->max_trip_count <= shader->options->max_unroll_iterations_nested &&
                              loop->info->exact_trip_count_known && loop->info->limiting_terminator &&
                              list_is_singular(&loop->info->loop_terminator_list);
-   if (!progress && (unroll_outer || loop->control != nir_loop_control_dont_unroll)) {
+   const bool runs_once = !progress && body_runs_once(loop);
+   if (!progress && (unroll_outer || runs_once ||
+                     loop->control != nir_loop_control_dont_unroll)) {
 
       /* Remove the conditional break statements associated with all terminators
        * that are associated with a fixed iteration count, except for the one
@@ -1128,7 +1165,8 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
           (!breaks_after_first_iteration && has_nested_loop && !unroll_outer))
          goto exit;
 
-      if (!unroll_outer && !check_unrolling_restrictions(impl->function->shader, loop))
+      if (!unroll_outer && !runs_once &&
+          !check_unrolling_restrictions(impl->function->shader, loop))
          goto exit;
 
       if (loop->info->exact_trip_count_known) {
