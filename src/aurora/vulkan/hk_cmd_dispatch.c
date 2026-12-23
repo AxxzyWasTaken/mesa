@@ -893,6 +893,20 @@ hk_cdm_flush_has_memory_scope(const struct hk_device *dev, bool memory)
    return memory && hk_cdm_memory_scope_form(dev);
 }
 
+/* Whether a strong flush of `cs` needs memory scope that its caller did not
+ * ask for. Any strong flush also takes the place of the one that an earlier
+ * dependency left to a later launch (pending_xfer_visibility_flush,
+ * pending_att_flush) and clears that state, so it needs the scope which that
+ * launch would have given it (hk_agx3_prepare_cdm_launch()). A dependency
+ * between one-address transfers knows its scope since it was recorded. */
+static bool
+hk_cdm_deferred_memory_scope(const struct hk_cs *cs)
+{
+   return cs->pending_xfer_one_address ||
+          ((cs->pending_xfer_visibility_flush || cs->pending_att_flush) &&
+           hk_cmd_alias_scope(cs->cmd));
+}
+
 bool
 hk_cdm_visibility_flush_needed(const struct hk_device *dev,
                                const struct hk_cs *cs, bool memory)
@@ -902,7 +916,7 @@ hk_cdm_visibility_flush_needed(const struct hk_device *dev,
    if (cs->current != cs->strong_flush_end)
       return true;
    return hk_cdm_flush_has_memory_scope(
-             dev, memory || cs->pending_xfer_one_address) &&
+             dev, memory || hk_cdm_deferred_memory_scope(cs)) &&
           cs->current != cs->memory_flush_end;
 }
 
@@ -996,10 +1010,9 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
    case AGX_CS_GENERATION_G15:
    case AGX_CS_GENERATION_HAL200:
    case AGX_CS_GENERATION_HAL300: {
-      /* A plain flush clears the deferred one-address transfer state below,
-       * so give it memory scope whenever a one-address barrier was waiting
-       * for one (e.g. vkCmdResetQueryPool between copies on G16/G17P). */
-      memory |= cs->pending_xfer_one_address;
+      /* For example the driver's own flush in vkCmdResetQueryPool(), which is
+       * plain on G16G and G17P, behind a copy-to-shader barrier. */
+      memory |= hk_cdm_deferred_memory_scope(cs);
       const bool memory_scope = hk_cdm_flush_has_memory_scope(dev, memory);
 
       /* A strong flush already ends the stream: every launch has one in its
@@ -1126,7 +1139,15 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
 static void
 hk_cdm_flush(struct hk_device *dev, struct hk_cs *cs, bool memory)
 {
+   const bool deferred =
+      cs->pending_xfer_visibility_flush || cs->pending_att_flush;
+
    hk_cdm_flush_impl(dev, cs, memory, false);
+
+   /* The dependencies it took over recorded no patch site of their own. This
+    * is none if the flush has memory scope. */
+   if (deferred)
+      hk_cdm_note_alias_site(cs->cmd, cs);
 }
 
 void

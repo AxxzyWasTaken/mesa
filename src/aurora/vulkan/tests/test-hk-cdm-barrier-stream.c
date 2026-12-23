@@ -6675,6 +6675,340 @@ test_buffer_has_one_address(void)
    assert(!hk_buffer_has_one_address(&buffer));
 }
 
+/* A launch's packet and the record that ends it: the weak ordering record, or
+ * on G18G a strong flush of its own. */
+static void
+emit_native_launch(struct fixture *f)
+{
+   if (!agx_chip_is_agx3d(f->dev.dev.chip)) {
+      emit_weak_launch(f);
+   } else {
+      const bool memory = hk_cmd_alias_scope(&f->cmd);
+      uint8_t packed[AGX3_CDM_BARRIER_SIZE];
+      assert(hk_cdm_pack_visibility_flush(&f->dev, memory, packed));
+      uint32_t *launch = f->cs.current;
+      launch[0] = 0;
+      memcpy(&launch[1], packed, sizeof(packed));
+      f->cs.current = launch + 2;
+      f->cs.strong_flush_end = f->cs.current;
+      f->cs.memory_flush_end = memory ? f->cs.current : NULL;
+      f->cs.weak_barrier_end = NULL;
+      f->cs.app_dispatch_end = NULL;
+      f->cs.overlap_precomp_end = NULL;
+   }
+   f->cs.stats.cmds++;
+}
+
+/* Any launch but a copy or a query reset, which waits for earlier resets
+ * (hk_cmd_buffer_get_cs_general()). */
+static void
+record_app_launch(struct fixture *f, bool images)
+{
+   hk_flush_query_resets(&f->cmd, &f->cs);
+   if (!agx_chip_is_agx3d(f->dev.dev.chip))
+      hk_agx3_prepare_cdm_dispatch_ex(&f->cmd, &f->cs, images, images);
+   emit_native_launch(f);
+}
+
+/* A copy that may use a second address of its memory. */
+static void
+record_aliased_copy(struct fixture *f, bool global_store)
+{
+   if (!agx_chip_is_agx3d(f->dev.dev.chip)) {
+      record_copy(f, false, global_store);
+   } else {
+      f->cs.has_unflushed_xfer_write = true;
+      emit_native_launch(f);
+   }
+}
+
+/* vkCmdResetQueryPool() in an open stream: the driver's own flush, then the
+ * launch (emit_zero_queries_g17p()). The next launch flushes behind it. */
+static void
+record_query_reset(struct fixture *f)
+{
+   hk_cdm_cache_flush(&f->dev, &f->cs);
+   if (!agx_chip_is_agx3d(f->dev.dev.chip))
+      hk_agx3_prepare_cdm_dispatch_ex(&f->cmd, &f->cs, true, true);
+   emit_native_launch(f);
+   f->cs.query_reset_pending = true;
+}
+
+/* vkCmdCopyQueryPoolResults(): the driver's own flush, then the launch. */
+static void
+record_query_results_copy(struct fixture *f)
+{
+   hk_cdm_cache_flush(&f->dev, &f->cs);
+   if (!agx_chip_is_agx3d(f->dev.dev.chip))
+      hk_agx3_prepare_cdm_dispatch_ex(&f->cmd, &f->cs, true, true);
+   emit_native_launch(f);
+}
+
+/* Memory gets a second address once the commands are recorded. Returns whether
+ * a flush with memory scope then stands in [from, to). */
+static bool
+memory_flushed_between(struct fixture *f, const uint32_t *from,
+                       const uint32_t *to)
+{
+   const uint32_t flush = memory_flush_record(f);
+   p_atomic_set(&f->dev.alias_live, 1);
+   hk_cmd_buffer_patch_alias_sites(&f->cmd);
+   for (const uint32_t *w = from; w < to; ++w) {
+      if (*w == flush)
+         return true;
+   }
+   return false;
+}
+
+static const struct {
+   enum agx_chip chip;
+   unsigned gen, clusters;
+} query_reset_chips[] = {
+   {AGX_CHIP_G15S, 15, 2},
+   {AGX_CHIP_G16G, 16, 1},
+   {AGX_CHIP_G17P, 17, 1},
+   {AGX_CHIP_G17S, 17, 2},
+   {AGX_CHIP_G17D, 17, 8},
+   {AGX_CHIP_G18G, 18, 1},
+};
+
+/* A copy-to-shader barrier leaves its flush to the shader's launch. A flush of
+ * the driver's own in between takes its place, and is plain in
+ * vkCmdResetQueryPool() on G16G, G17P and G18G: it needs memory scope if
+ * memory has a second address by then, and must be a patch site if memory can
+ * still get one. It must not cost a flush more either way. */
+static void
+test_agx3_deferred_xfer_flush_across_query_reset(void)
+{
+   enum { ALWAYS, AFTER_BARRIER, UNTIL_BARRIER, AFTER_RECORDING, NUM_ALIASED };
+   static const char *const aliased_names[] = {
+      [ALWAYS] = "always",
+      [AFTER_BARRIER] = "after the barrier",
+      [UNTIL_BARRIER] = "until the barrier",
+      [AFTER_RECORDING] = "after recording",
+   };
+   enum { NOTHING, RESET_FIRST, RESET, CHAIN, COPY_RESULTS, NUM_BETWEEN };
+   static const char *const between_names[] = {
+      [NOTHING] = "barrier",
+      [RESET_FIRST] = "query reset, barrier",
+      [RESET] = "barrier, query reset",
+      [CHAIN] = "barrier to fragment, query reset, barrier from fragment",
+      [COPY_RESULTS] = "barrier, query results copy",
+   };
+   unsigned failures = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(query_reset_chips) * NUM_ALIASED *
+                               NUM_BETWEEN * 2; ++i) {
+      const bool global_store = i & 1;
+      const unsigned between = (i / 2) % NUM_BETWEEN;
+      const unsigned aliased = (i / 2 / NUM_BETWEEN) % NUM_ALIASED;
+      const unsigned c = i / 2 / NUM_BETWEEN / NUM_ALIASED;
+      const enum agx_chip chip = query_reset_chips[c].chip;
+      const bool g18 = agx_chip_is_agx3d(chip);
+
+      /* Any barrier behind a reset ends the stream on G18G. */
+      if (g18 && (between == RESET_FIRST || between == CHAIN))
+         continue;
+
+      struct fixture f;
+      alias_copy_fixture_init(&f, chip, query_reset_chips[c].gen,
+                              query_reset_chips[c].clusters,
+                              aliased == ALWAYS || aliased == UNTIL_BARRIER);
+      const uint32_t flush = memory_flush_record(&f);
+      f.dev.host_alias.flush_word = flush;
+
+      record_aliased_copy(&f, global_store);
+      const uint32_t *copy_tail = (uint32_t *)f.cs.current - 1;
+      if (between == RESET_FIRST)
+         record_query_reset(&f);
+      record_memory_barrier(
+         &f, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         between == CHAIN ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                          : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+      if (aliased == AFTER_BARRIER)
+         p_atomic_set(&f.dev.alias_live, 1);
+      else if (aliased == UNTIL_BARRIER)
+         p_atomic_set(&f.dev.alias_live, 0);
+      if (between == RESET || between == CHAIN)
+         record_query_reset(&f);
+      else if (between == COPY_RESULTS)
+         record_query_results_copy(&f);
+      if (between == CHAIN) {
+         record_memory_barrier(
+            &f, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_MEMORY_READ_BIT);
+      }
+      record_app_launch(&f, false);
+      const uint32_t *shader = (uint32_t *)f.cs.current - 2;
+
+      assert(!f.cs.pending_xfer_visibility_flush || between == NOTHING);
+
+      /* One flush in front of a reset and one behind it, one in front of a
+       * copy of query results or the shader, and none where the shader reads
+       * the copy's stores under weak ordering. G18G has them in its
+       * launches. */
+      const unsigned flushes =
+         g18 ? 0
+         : between == RESET || between == RESET_FIRST || between == CHAIN ? 2
+         : between == NOTHING && aliased == AFTER_RECORDING && global_store &&
+               agx_chip_cdm_pure_ssbo_weak(chip)
+            ? 0
+            : 1;
+      assert(f.cs.stats.flushes == flushes);
+
+      /* While memory has one address, nothing asks for memory scope but the
+       * driver's own flushes on G15 and M5, and one patch site is enough. */
+      if (aliased == AFTER_RECORDING) {
+         if (chip == AGX_CHIP_G16G || chip == AGX_CHIP_G17P || g18)
+            assert(count_records(&f, flush) == 0);
+         assert(f.cs.alias_sites <= 1);
+      }
+
+      const uint32_t recorded = *copy_tail;
+      if (!memory_flushed_between(&f, copy_tail, shader)) {
+         fprintf(stderr,
+                 "%s: %s copy, %s, shader; second address %s: 0x%08x behind "
+                 "the copy, want 0x%08x\n",
+                 agx_chip_name(chip), global_store ? "global store" : "PBE",
+                 between_names[between], aliased_names[aliased], recorded,
+                 flush);
+         failures++;
+      }
+      alias_copy_fixture_fini(&f);
+   }
+   assert(failures == 0);
+}
+
+/* Likewise for a color attachment dependency between full-screen passes of the
+ * stream (hk_cdm_defer_att_barrier()), which is only deferred while memory has
+ * one address. */
+static void
+test_agx3_deferred_att_flush_across_query_reset(void)
+{
+   unsigned failures = 0;
+
+   for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
+      for (unsigned during = 0; during < 2; ++during) {
+         const enum agx_chip chip = alias_copy_chips[c].chip;
+         struct fixture f;
+         alias_copy_fixture_init(&f, chip, alias_copy_chips[c].gen,
+                                 alias_copy_chips[c].clusters, 0);
+         const uint32_t flush = memory_flush_record(&f);
+         f.dev.host_alias.flush_word = flush;
+         f.cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE;
+
+         record_app_launch(&f, true);
+         const uint32_t *pass_tail = (uint32_t *)f.cs.current - 1;
+         record_memory_barrier(
+            &f, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+         assert(f.cs.pending_att_flush && f.cs.stats.flushes == 0);
+         if (during)
+            p_atomic_set(&f.dev.alias_live, 1);
+         record_query_reset(&f);
+         assert(!f.cs.pending_att_flush);
+         record_app_launch(&f, true);
+         const uint32_t *next_pass = (uint32_t *)f.cs.current - 2;
+         assert(f.cs.stats.flushes == 2);
+
+         const uint32_t recorded = *pass_tail;
+         if (!memory_flushed_between(&f, pass_tail, next_pass)) {
+            fprintf(stderr,
+                    "%s: pass, attachment barrier, query reset, pass; second "
+                    "address after %s: 0x%08x behind the pass, want 0x%08x\n",
+                    agx_chip_name(chip), during ? "the barrier" : "recording",
+                    recorded, flush);
+            failures++;
+         }
+         alias_copy_fixture_fini(&f);
+      }
+   }
+   assert(failures == 0);
+}
+
+/* A launch may end in a plain strong flush of its own on G16G and G17P
+ * (hk_cdm_note_g17p_inline_strong_tail()), as in vkCmdResolveImage2(). A
+ * barrier behind it has nothing to defer while memory has one address, but
+ * that flush must be a patch site then. */
+static void
+test_agx3_deferred_barrier_behind_strong_tail(void)
+{
+   struct hk_image image = {0};
+   image.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   image.vk.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   const VkImageMemoryBarrier2 to_shader = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_RESOLVE_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&image),
+   };
+   const VkDependencyInfo to_shader_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &to_shader,
+   };
+   static const enum agx_chip chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17P};
+   unsigned failures = 0;
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned pass = 0; pass < 2; ++pass) {
+         struct fixture f;
+         alias_copy_fixture_init(&f, chips[c], c ? 17 : 16, 1, 0);
+         const uint32_t flush = memory_flush_record(&f);
+         f.dev.host_alias.flush_word = flush;
+
+         if (pass) {
+            f.cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE;
+            record_app_launch(&f, true);
+         } else {
+            record_copy(&f, false, false);
+         }
+         uint32_t *tail = (uint32_t *)f.cs.current - 1;
+         uint8_t packed[AGX3_CDM_BARRIER_SIZE];
+         assert(hk_cdm_pack_visibility_flush(&f.dev, false, packed));
+         memcpy(tail, packed, sizeof(packed));
+         hk_cdm_note_g17p_inline_strong_tail(&f.cmd, &f.cs);
+
+         if (pass) {
+            record_memory_barrier(
+               &f, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+         } else {
+            hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd),
+                                   &to_shader_dep);
+         }
+         record_app_launch(&f, true);
+         assert(f.cs.stats.flushes == 0);
+         assert(count_records(&f, flush) == 0);
+
+         const uint32_t recorded = *tail;
+         if (!memory_flushed_between(&f, tail, (uint32_t *)f.cs.current - 2)) {
+            fprintf(stderr,
+                    "%s: %s: 0x%08x behind the strong tail, want 0x%08x\n",
+                    agx_chip_name(chips[c]),
+                    pass ? "attachment barrier" : "resolve-to-shader barrier",
+                    recorded, flush);
+            failures++;
+         }
+         alias_copy_fixture_fini(&f);
+      }
+   }
+   assert(failures == 0);
+}
+
 int
 main(void)
 {
@@ -6715,6 +7049,9 @@ main(void)
    test_agx3_one_address_copy_stream_flushes();
    test_agx3_one_address_copy_consumers();
    test_agx3_one_address_copy_barrier_scope();
+   test_agx3_deferred_xfer_flush_across_query_reset();
+   test_agx3_deferred_att_flush_across_query_reset();
+   test_agx3_deferred_barrier_behind_strong_tail();
    test_agx3_tiled_upload_pending_barrier_keep();
    test_as_build_pure_ssbo_weak_barrier();
    test_fs2cs_stream_war_and_disjoint_att_barriers();

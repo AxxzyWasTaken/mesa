@@ -2738,7 +2738,13 @@ if with_tests
 
   hk_vulkan_queued_buffer_copies = executable(
     'hk-vulkan-queued-buffer-copies',
-    files('tests/hk_vulkan_queued_buffer_copies.c'),
+    [files('tests/hk_vulkan_queued_buffer_copies.c'),
+     custom_target(
+       'hk_vulkan_queued_buffer_copies.spv.h',
+       input : 'tests/hk_vulkan_queued_buffer_copies.comp',
+       output : 'hk_vulkan_queued_buffer_copies.spv.h',
+       command : [prog_glslang, '-V', '--vn', 'copy_words_spv',
+                  '-o', '@OUTPUT@', '@INPUT@'] + glslang_quiet)],
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],

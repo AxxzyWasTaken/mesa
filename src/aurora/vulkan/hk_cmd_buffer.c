@@ -3961,6 +3961,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * pass, launch or dependency decides (hk_cdm_defer_att_barrier()). */
       if (hk_cdm_visibility_flush_needed(dev, cs, false))
          cs->pending_att_flush = true;
+      else
+         hk_cdm_note_alias_site(cmd, cs);
    } else if (cs &&
        (!fs2cs_stream || no_cache_flush || disjoint_fs2cs_att_only) &&
        weak_only && weak_alias_ok && weak_scope_ok &&
@@ -4043,6 +4045,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * deferred under weak 0x60000160 ordering (without overlap). */
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope))
          cs->pending_xfer_visibility_flush = true;
+      else if (!alias_scope)
+         hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && cs->has_unflushed_xfer_write &&
               !cmd->state.cs.cdm_stream_has_images &&
               agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
