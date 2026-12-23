@@ -1087,7 +1087,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     * not write takes its turn in rt_order, as with its write off. Behind the
     * others its loads break the order that the compiler needs in each sample.
     */
-   uint8_t preserve_rt = key->preserve_rt;
+   uint8_t unwritten_rt = 0;
    const bool stores_every_target =
       preserve_zero_mask && key->native_spills && key->nr_samples > 1 &&
       agx_tilebuffer_spills(&tib);
@@ -1099,9 +1099,11 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
               !(key->link.loc_written & BITFIELD_BIT(location))) &&
              agx_fs_epilog_clear_fill_for_rt(key, rt) ==
                 AGX_EPILOG_CLEAR_FILL_NONE)
-            preserve_rt |= BITFIELD_BIT(rt);
+            unwritten_rt |= BITFIELD_BIT(rt);
       }
+      unwritten_rt &= ~key->preserve_rt;
    }
+   const uint8_t preserve_rt = key->preserve_rt | unwritten_rt;
 
    /* First, construct a passthrough shader reading each colour and outputting
     * the value.
@@ -1122,14 +1124,18 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
        * the tile is read right before that store, behind the coverage updates
        * and the depth/stencil write, and alpha-to-coverage still sees the
        * shader's alpha. A colour that the shader does not write is undefined;
-       * take an opaque one. */
+       * take an opaque one, or for an unwritten_rt one without an alpha, which
+       * alpha-to-coverage leaves out as it does without an output. */
       if ((preserve_rt & BITFIELD_BIT(rt)) &&
           key->rt_formats[rt] != PIPE_FORMAT_NONE) {
          if (preserve_zero_mask && written) {
             copy_colour(b, key, rt, location, false);
             continue;
          } else if (preserve_zero_mask) {
-            nir_store_output(b, nir_imm_vec4(b, 0, 0, 0, 1), nir_imm_int(b, 0),
+            nir_def *colour = unwritten_rt & BITFIELD_BIT(rt)
+                                 ? nir_imm_zero(b, 3, 32)
+                                 : nir_imm_vec4(b, 0, 0, 0, 1);
+            nir_store_output(b, colour, nir_imm_int(b, 0),
                              .io_semantics.location = FRAG_RESULT_DATA0 + rt,
                              .src_type = nir_type_float32);
             continue;
@@ -1274,7 +1280,9 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          };
       }
 
-      if (no_op_as_mask)
+      /* Blending would only read an unwritten target once more, and split the
+       * depth/stencil write into one for each sample. */
+      if (no_op_as_mask || (unwritten_rt & BITFIELD_BIT(i)))
          disable_blend(&opts.rt[i]);
    }
 

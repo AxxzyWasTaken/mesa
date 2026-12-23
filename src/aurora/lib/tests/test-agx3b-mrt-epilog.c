@@ -1290,6 +1290,8 @@ struct kept_draw {
    /* The colours that the shader does not write. */
    uint8_t no_output;
    bool a2c;
+   /* Blending is on also for the targets with a write mask of 0. */
+   bool blend_kept;
    /* The logic op NO_OP. */
    bool no_op;
    /* A pass whose wide targets go to memory (hk's g17p_wide_ms_to_memory). */
@@ -1368,7 +1370,8 @@ kept_draw_key(const struct kept_draw *d)
       key.remap[rt] = rt;
       key.rt_formats[rt] = d->formats[rt];
       key.preserve_rt |= d->use[rt] == WRITE_OFF ? BITFIELD_BIT(rt) : 0;
-      key.blend.rt[rt].mode = blend_mode(d->use[rt] == BLENDED);
+      key.blend.rt[rt].mode = blend_mode(
+         d->use[rt] == BLENDED || (d->blend_kept && d->use[rt] == MASK_NONE));
       key.blend.rt[rt].colormask = d->use[rt] == MASK_NONE ? 0 : 0xf;
       if (!(d->no_output & BITFIELD_BIT(rt))) {
          key.link.loc_written |= BITFIELD_BIT(rt);
@@ -2032,7 +2035,9 @@ same_built(const struct kept_draw *a, const struct kept_draw *b)
 /* With targets in memory, a target that a draw leaves alone costs nothing but
  * its loads and stores, whatever the draw's other state:
  *
- * - The logic op NO_OP gives the epilog of empty write masks. */
+ * - The logic op NO_OP gives the epilog of empty write masks.
+ * - Blending has no effect on a target without an output.
+ * - Neither has alpha to coverage on the draw, if that is target 0. */
 static bool
 test_kept_beside_memory(void)
 {
@@ -2095,6 +2100,23 @@ test_kept_beside_memory(void)
                if (!same_built(&no_op, &masked) && wrong++ < 10) {
                   print_kept_draw(&no_op);
                   fprintf(stderr, ": not the epilog of empty write masks\n");
+               }
+               if (!d.no_output)
+                  continue;
+
+               struct kept_draw blended = d;
+               blended.blend_kept = true;
+               total++;
+               if (!same_built(&blended, &d) && wrong++ < 10) {
+                  print_kept_draw(&d);
+                  fprintf(stderr, ": another epilog if blending is left on\n");
+               }
+               struct kept_draw a2c = d;
+               a2c.a2c = true;
+               total += d.no_output & 1;
+               if ((d.no_output & 1) && !same_built(&a2c, &d) && wrong++ < 10) {
+                  print_kept_draw(&a2c);
+                  fprintf(stderr, ": another epilog than without it\n");
                }
             }
          }
