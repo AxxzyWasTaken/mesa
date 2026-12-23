@@ -669,6 +669,39 @@ libagx_draw_without_adj(global VkDrawIndirectCommand *out,
 }
 
 /*
+ * Reserve geometry heap space for a copy of `count` indices. Returns its offset,
+ * or UINT32_MAX without room, which the heap reset then reports to the driver.
+ */
+static uint
+libagx_alloc_index_copy(global struct poly_heap *heap, uint count,
+                        enum agx_index_size index_size)
+{
+   uint size_B = 0, alloc_B = 0;
+   if (!agx_robust_index_shadow_sizes(count, index_size, &size_B, &alloc_B) ||
+       alloc_B > AGX_ROBUST_INDEX_MAX_COPY_B) {
+      poly_heap_refuse(heap, POLY_HEAP_REFUSED_SIZE);
+      return UINT32_MAX;
+   }
+
+   /* Reserve only while the whole span fits: a failed reservation leaves bottom
+    * unchanged, so parallel draws can neither wrap it nor reuse the storage of
+    * a successful one. */
+   volatile global atomic_uint *bottom =
+      (volatile global atomic_uint *)(&heap->bottom);
+   uint offset = atomic_load(bottom);
+   uint units = alloc_B / POLY_HEAP_UNIT_B;
+   uint capacity = heap->size / POLY_HEAP_UNIT_B;
+   while (poly_heap_large_admission_open(heap) &&
+          poly_heap_allocation_fits(offset, units, capacity)) {
+      if (atomic_compare_exchange_weak(bottom, &offset, offset + units))
+         return offset * POLY_HEAP_UNIT_B;
+   }
+
+   poly_heap_refuse(heap, POLY_HEAP_REFUSED_ROOM);
+   return UINT32_MAX;
+}
+
+/*
  * AGX does not implement robustBufferAccess2 semantics for
  * index buffers, where out-of-bounds indices read as zero. When we
  * dynamically detect index buffer overread (this if-statement), we need
@@ -732,43 +765,34 @@ libagx_resolve_robust_index(
 
          agx_robust_index_copy(padded, in_buf, in_size_B, out_size_B, tid);
       } else {
-         /* Reserve only a representable span. Failed reservations leave bottom
-          * unchanged, so parallel draws cannot reuse a successful allocation. */
          uint padded_offs = 0xffffffffu;
-         if (first && size_valid && heap) {
-            /* Failed parallel allocations must not wrap bottom and reuse a
-             * successful draw's storage. Reserve only while the whole span fits. */
-            volatile global atomic_uint *bottom =
-               (volatile global atomic_uint *)(&heap->bottom);
-            uint offset = atomic_load(bottom);
-            uint units = alloc_size_B / POLY_HEAP_UNIT_B;
-            uint capacity = heap->size / POLY_HEAP_UNIT_B;
-            while (poly_heap_large_admission_open(heap) &&
-                   poly_heap_allocation_fits(offset, units, capacity)) {
-               if (atomic_compare_exchange_weak(bottom, &offset, offset + units)) {
-                  padded_offs = offset * POLY_HEAP_UNIT_B;
-                  break;
-               }
-            }
+         if (first && heap) {
+            padded_offs = libagx_alloc_index_copy(heap, out_size_el, index_size);
 
-            /* Other users of the heap were in the way: ask for a larger one. Do
-             * not grow it for a copy that an empty heap cannot hold. A single
-             * workgroup writes the copy, so that may take too long. */
-            if (padded_offs == 0xffffffffu && units <= capacity)
-               atomic_store((volatile global atomic_uint *)&heap->refused, 1);
+            /* No room for all zeros of a point list. They all draw vertex 0, so
+             * a few of them do for plain opaque points. */
+            if (padded_offs == 0xffffffffu &&
+                topology == AGX_PRIMITIVE_POINTS) {
+               out_size_el = agx_robust_index_clamped_count(
+                  out_size_el, in_size_el, AGX_PRIMITIVE_TRIANGLES);
+               padded_offs =
+                  libagx_alloc_index_copy(heap, out_size_el, index_size);
+            }
          }
 
          padded_offs = sub_group_broadcast(padded_offs, 0);
+         out_size_el = sub_group_broadcast(out_size_el, 0);
          /* The winning reservation already proved that the full byte range
           * fits. A unit-aligned offset cannot equal the failure sentinel. */
          if (padded_offs == 0xffffffffu) {
-            /* No room for a copy. Draw the indices that the buffer holds from
-             * the buffer itself, and leave out the zeros after them.
-             */
+            /* No room for a copy at all. Draw the indices that the buffer holds
+             * from the buffer itself, and leave out the zeros after them. */
             draw.b.count[0] = in_size_el;
          } else {
             uint in_size_B = agx_indices_to_B(in_size_el, index_size);
             global uchar *padded = heap->base + padded_offs;
+            out_size_B = agx_indices_to_B(out_size_el, index_size);
+            draw.b.count[0] = out_size_el;
             draw.index_buffer = (uintptr_t)padded;
             draw.index_buffer_range_B = out_size_B;
             draw.start = 0;

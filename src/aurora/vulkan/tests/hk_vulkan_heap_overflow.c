@@ -28,9 +28,9 @@
  * --index draws points with more 16-bit indices than the index buffer holds.
  * The driver makes a copy with zeros at the end in the heap
  * (libagx_resolve_robust_index()). The copy for 1024 points fits; those for 100M
- * and 4G points do not. Their draws keep the indices in the buffer, so all must
- * render. The binding is not aligned to 4 bytes, so that no chip relies on its
- * own index bounds.
+ * and 4G points are larger than a copy may be. Their draws get a copy with a few
+ * zeros, so all must render. The binding is not aligned to 4 bytes, so that no
+ * chip relies on its own index bounds.
  *
  * --resubmit records overflowing draw [1] (geometry shader) once and submits
  * it again and again: the recording keeps its slot, so the draw stays out every

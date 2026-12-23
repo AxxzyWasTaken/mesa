@@ -25,20 +25,25 @@ each. This change does not coalesce separate API calls across barriers.
 ## Shadow allocation failure
 
 A partial index-buffer overread needs a shadow allocation from the geometry
-heap. If there is no room for it, the repair kernel cuts the draw to the indices
-that the buffer holds and reads them from the buffer itself. Only what the zero
-indices after them would draw from vertex 0 is missing. The device is not lost.
-Empty-instance draws require no shadow.
+heap. Points need every zero index in it. Without room for that, they get at most
+32 zeros, like the other topologies: all of them draw vertex 0, so for plain
+opaque points this does not show. If that does not fit either, the repair kernel
+cuts the draw to the indices that the buffer holds and reads them from the buffer
+itself. The device is not lost. Empty-instance draws require no shadow.
 
-If the shadow would fit an empty heap slot, the kernel also raises
-`poly_heap::refused`. The heap reset at the end of the pass then reports the
-slot, and the driver uses larger slots for command buffers recorded from then
-on (`hk_device_grow_geometry_heap()`). A shadow larger than a whole slot does
-not grow the slots: a single workgroup writes it, which may take too long.
+A single workgroup writes the shadow, so it is never larger than
+`AGX_ROBUST_INDEX_MAX_COPY_B`, however large the heap has grown. The smallest
+slot holds a shadow of that size.
+
+Each failed allocation sets a bit in `poly_heap::refused`, which the heap reset at
+the end of the pass reports. If a larger heap may help, the driver uses larger
+slots for command buffers recorded from then on. For a shadow over the limit it
+only logs a message (`hk_device_grow_geometry_heap()`).
 
 `tests/test-hk-heap-overflow-draws.c` runs the kernel's NIR on the CPU for all
-index widths, with and without room, and checks that the other draws of the pass
-keep their memory. It does not prove GPU execution.
+index widths, with and without room and with another draw that takes its memory at
+the same time. It runs the code that the single, batch and jobs entrypoints
+share, not the entrypoints themselves, and does not prove GPU execution.
 
 ## Host checks
 

@@ -4,8 +4,8 @@
  *
  * A draw that needs more of the geometry heap than there is must not lose the
  * device: abort() in a kernel does that for good. The draw is left out, or cut
- * to what needs no memory, the other draws keep their memory, and the heap reset
- * tells the driver to use larger slots from now on.
+ * to what needs less memory, the other draws keep their memory, and the heap
+ * reset tells the driver, which then uses larger slots if they may help.
  *
  * This runs the NIR of the kernels on memory whose GPU address is its CPU
  * address, with a heap of 4 KiB.
@@ -13,6 +13,7 @@
 
 #include <stdalign.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,9 @@ static struct {
    alignas(16) uint8_t indices[INDICES_B];
    alignas(16) uint8_t memory[HEAP_B];
 } gpu;
+
+/* Units of the heap that another draw takes just before the next reservation */
+static uint32_t rival;
 
 static uint8_t scratch[4096];
 static uint64_t broadcast[MAX_DEFS];
@@ -153,7 +157,19 @@ eval_intrinsic(struct hk_eval_env *env, nir_intrinsic_instr *intr)
       case nir_atomic_op_umax:
          *dst = MAX2(old, data);
          break;
+      case nir_atomic_op_ior:
+         *dst = old | data;
+         break;
       case nir_atomic_op_cmpxchg:
+         if (rival) {
+            HK_EVAL_CHECK((uint8_t *)dst ==
+                          (uint8_t *)&gpu.heap +
+                             offsetof(struct poly_heap, bottom));
+            *dst += rival;
+            rival = 0;
+            def[0] = *dst;
+            return true;
+         }
          if (old == data)
             *dst = hk_eval_read_ssa(env, intr->src[2].ssa, 0);
          break;
@@ -257,8 +273,14 @@ aborted(void)
    return gpu.printf_buffer[1] != 0;
 }
 
-/* The end of the pass. Returns whether it asked for a larger heap. */
-static bool
+/* What the driver is told at the end of a pass */
+enum report {
+   NOTHING,
+   SIZE, /* a draw needs too much for any heap */
+   ROOM, /* a larger heap may help */
+};
+
+static enum report
 reset_heap(void)
 {
    gpu.status = 0;
@@ -272,9 +294,12 @@ reset_heap(void)
    run(&b, 1);
 
    HK_EVAL_CHECK(gpu.heap.bottom == 0 && gpu.heap.large_demand == 0);
-   HK_EVAL_CHECK(gpu.heap.base == (uintptr_t)gpu.memory &&
-                 gpu.heap.size == HEAP_B);
-   const bool larger = gpu.status != 0;
+   HK_EVAL_CHECK(gpu.heap.base == (uintptr_t)gpu.memory);
+   const enum report report = gpu.status == 0                         ? NOTHING
+                              : gpu.status == LIBAGX_HEAP_REPORT_SIZE ? SIZE
+                                                                      : ROOM;
+   if (report == ROOM)
+      EXPECT(gpu.status == MAX2(gpu.heap.size >> 20, 2));
 
    /* The next pass starts with no report of this one. */
    gpu.status = 0;
@@ -282,7 +307,7 @@ reset_heap(void)
    hk_test_imm_write(&again, address(&again, &gpu.reset));
    run(&again, 1);
    EXPECT(gpu.status == 0);
-   return larger;
+   return report;
 }
 
 static void
@@ -340,7 +365,15 @@ test_indices_that_fit(void)
          init(7);
          resolve(count, first, true, index_size);
          expect_copy(7, count, first, index_size);
-         EXPECT(!reset_heap());
+         EXPECT(reset_heap() == NOTHING);
+
+         /* Another draw takes its memory at the same time. */
+         init(7);
+         rival = 5;
+         resolve(count, first, true, index_size);
+         EXPECT(rival == 0);
+         expect_copy(7 + 5, count, first, index_size);
+         EXPECT(reset_heap() == NOTHING);
       }
    }
 
@@ -348,13 +381,61 @@ test_indices_that_fit(void)
    init(0);
    resolve(HEAP_B / 4, 0, true, INDEX_U32);
    expect_copy(0, HEAP_B / 4, 0, INDEX_U32);
-   EXPECT(!reset_heap());
+   EXPECT(reset_heap() == NOTHING);
 
    /* Triangles need 32 zeros at most. */
    init(0);
    resolve(UINT32_MAX, 0, false, INDEX_U32);
    expect_copy(0, INDICES_B / 4 + 32, 0, INDEX_U32);
-   EXPECT(!reset_heap());
+   EXPECT(reset_heap() == NOTHING);
+}
+
+/* Points with room for a few zeros only: 32 of them. */
+static void
+test_indices_with_little_room(void)
+{
+   for (unsigned index_size = INDEX_U8; index_size <= INDEX_U32; ++index_size) {
+      const uint32_t limit = (128u << 20) >> index_size;
+      for (uint32_t first = 0; first <= 3; first += 3) {
+         const uint32_t some = (INDICES_B >> index_size) - first + 32;
+
+         /* Others use the heap: a larger one helps the next time. */
+         init(HEAP_UNITS - 16);
+         resolve(INDICES_B + 500, first, true, index_size);
+         expect_copy(HEAP_UNITS - 16, some, first, index_size);
+         EXPECT(reset_heap() == ROOM);
+
+         /* Another draw is faster. */
+         init(0);
+         rival = HEAP_UNITS - 16;
+         resolve(INDICES_B + 500, first, true, index_size);
+         EXPECT(rival == 0);
+         expect_copy(HEAP_UNITS - 16, some, first, index_size);
+         EXPECT(reset_heap() == ROOM);
+
+         /* The largest copy a workgroup may write */
+         init(0);
+         resolve(limit, first, true, index_size);
+         expect_copy(0, some, first, index_size);
+         EXPECT(reset_heap() == ROOM);
+
+         /* Larger, and the same in a heap that has grown */
+         const uint32_t counts[] = {limit + 1, 0x10000000, UINT32_MAX};
+         for (unsigned i = 0; i < 2 * ARRAY_SIZE(counts); ++i) {
+            init(0);
+            if (i >= ARRAY_SIZE(counts))
+               gpu.heap.size = 2048u << 20;
+            resolve(counts[i % ARRAY_SIZE(counts)], first, true, index_size);
+            expect_copy(0, some, first, index_size);
+
+            /* The next draw of the pass still gets its memory. */
+            const unsigned used = gpu.heap.bottom;
+            resolve(100, first, true, index_size);
+            expect_copy(used, 100, first, index_size);
+            EXPECT(reset_heap() == SIZE);
+         }
+      }
+   }
 }
 
 static void
@@ -362,28 +443,15 @@ test_indices_without_room(void)
 {
    for (unsigned index_size = INDEX_U8; index_size <= INDEX_U32; ++index_size) {
       for (uint32_t first = 0; first <= 3; first += 3) {
-         /* Others use the heap: a larger one helps the next time. */
-         for (unsigned points = 0; points < 2; ++points) {
-            init(HEAP_UNITS - 1);
-            resolve(INDICES_B + 500, first, points, index_size);
-            expect_cut(first, index_size);
-            EXPECT(gpu.heap.bottom == HEAP_UNITS - 1);
-            EXPECT(reset_heap());
-         }
-
-         /* The copy alone is too large. */
-         const uint32_t counts[] = {(HEAP_B >> index_size) + 1, 0x10000000,
-                                    UINT32_MAX};
+         const uint32_t counts[] = {INDICES_B + 500, UINT32_MAX};
          for (unsigned i = 0; i < ARRAY_SIZE(counts); ++i) {
-            init(0);
-            resolve(counts[i], first, true, index_size);
-            expect_cut(first, index_size);
-            EXPECT(gpu.heap.bottom == 0);
-
-            /* The next draw of the pass still gets its memory. */
-            resolve(100, first, true, index_size);
-            expect_copy(0, 100, first, index_size);
-            EXPECT(!reset_heap());
+            for (unsigned points = 0; points < 2; ++points) {
+               init(HEAP_UNITS - 1);
+               resolve(counts[i], first, points, index_size);
+               expect_cut(first, index_size);
+               EXPECT(gpu.heap.bottom == HEAP_UNITS - 1);
+               EXPECT(reset_heap() == ROOM);
+            }
          }
       }
    }
@@ -433,13 +501,13 @@ test_tess_setup(void)
    EXPECT(gpu.grids[6] == 30 && gpu.grids[12] == 20);
    EXPECT(gpu.draw[0] == UNWRITTEN);
    EXPECT(gpu.heap.bottom == 3 + (30 * 2 * 16 + 20 * 32) / POLY_HEAP_UNIT_B);
-   EXPECT(!aborted() && !reset_heap());
+   EXPECT(!aborted() && reset_heap() == NOTHING);
 
    /* Others use the heap. */
    init(HEAP_UNITS - 1);
    setup_tess(30, 2, true);
    expect_no_patches();
-   EXPECT(!aborted() && reset_heap());
+   EXPECT(!aborted() && reset_heap() == ROOM);
 
    /* The draw alone is too large. The others keep their memory. */
    const uint32_t draws[][2] = {{3000, 1}, {3, 1000}, {UINT32_MAX, UINT32_MAX}};
@@ -450,7 +518,7 @@ test_tess_setup(void)
       EXPECT(gpu.heap.bottom == 3 && !aborted());
       setup_tess(3, 1, true);
       EXPECT(gpu.tess.nr_patches == 1);
-      EXPECT(!aborted() && reset_heap());
+      EXPECT(!aborted() && reset_heap() == ROOM);
    }
 
    /* A driver that does not read the report still gets the abort. */
@@ -484,13 +552,13 @@ test_tess_indices(void)
    EXPECT(gpu.draw[0] == 300 && gpu.draw[1] == 1);
    EXPECT(gpu.draw[2] == 3 * POLY_HEAP_UNIT_B / 4);
    EXPECT(gpu.heap.bottom == 3 + 300 * 4 / POLY_HEAP_UNIT_B);
-   EXPECT(!aborted() && !reset_heap());
+   EXPECT(!aborted() && reset_heap() == NOTHING);
 
    /* Others use the heap. */
    init(HEAP_UNITS - 1);
    write_tess_draw(300, true);
    EXPECT(gpu.total == 0 && gpu.tess.nr_patches == 0 && gpu.draw[0] == 0);
-   EXPECT(!aborted() && reset_heap());
+   EXPECT(!aborted() && reset_heap() == ROOM);
 
    /* The draw alone is too large. The others keep their memory. */
    const uint64_t totals[] = {HEAP_B / 4 + 1, UINT32_MAX, UINT64_C(1) << 40};
@@ -501,7 +569,7 @@ test_tess_indices(void)
       EXPECT(gpu.heap.bottom == 3 && !aborted());
       write_tess_draw(300, true);
       EXPECT(gpu.draw[0] == 300);
-      EXPECT(!aborted() && reset_heap());
+      EXPECT(!aborted() && reset_heap() == ROOM);
    }
 
    /* A driver that does not read the report still gets the abort. */
@@ -515,6 +583,7 @@ main(void)
 {
    glsl_type_singleton_init_or_ref();
    test_indices_that_fit();
+   test_indices_with_little_room();
    test_indices_without_room();
    test_tess_setup();
    test_tess_indices();

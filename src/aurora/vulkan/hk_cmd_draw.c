@@ -10593,6 +10593,9 @@ hk_geometry_heap_max_size_B(uint64_t heap_B)
    return CLAMP(max_B, HK_GEOMETRY_HEAP_SIZE_B, HK_GEOMETRY_HEAP_MAX_SIZE_B);
 }
 
+static_assert(AGX_ROBUST_INDEX_MAX_COPY_B <= HK_GEOMETRY_HEAP_SIZE_B,
+              "every heap slot must hold the largest index copy");
+
 /*
  * Handle the overflow reports of the slots (one word per slot, raised by
  * LIBAGX_IMM_WRITE_HEAP_RESET to the slot's size in MiB). The pass left out the
