@@ -16532,6 +16532,19 @@ hk_update_fast_linked(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
    return true;
 }
 
+/* With polygonModePointSize = false, VK_POLYGON_MODE_POINT triangle corners
+ * must be 1 pixel wide, not lineWidth (which AGX2/AGX3 reuses as corner size). */
+static inline uint8_t
+hk_effective_line_width(const struct hk_graphics_state *gfx,
+                        const struct vk_dynamic_graphics_state *dyn)
+{
+   if (gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE &&
+       dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT)
+      return agx_pack_line_width(1.0f);
+
+   return agx_pack_line_width(dyn->rs.line.width);
+}
+
 static enum agx_polygon_mode
 translate_polygon_mode(VkPolygonMode vk_mode)
 {
@@ -17734,7 +17747,7 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
       };
    }
 
-   state->line_width = agx_pack_line_width(dyn->rs.line.width);
+   state->line_width = hk_effective_line_width(gfx, dyn);
    state->polygon_mode = dyn->rs.polygon_mode;
    state->object_type = gfx->object_type;
    state->cull_mode = dyn->rs.cull_mode;
@@ -19968,7 +19981,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       fields.primitive_msaa = hk_primitive_msaa_enable(
          gfx->object_type, hk_line_uses_bresenham(dyn),
          hk_conservative_rast_active(cmd));
-      fields.line_width = agx_pack_line_width(dyn->rs.line.width);
+      fields.line_width = hk_effective_line_width(gfx, dyn);
       fields.rasterizer_discard = discard;
       fields.cull_mode = dyn->rs.cull_mode;
       fields.front_face_ccw = hk_front_face_ccw(cmd);
@@ -20059,7 +20072,11 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    bool face_dirty =
       IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
       IS_DIRTY(DS_DEPTH_COMPARE_OP) || IS_DIRTY(DS_STENCIL_REFERENCE) ||
-      IS_DIRTY(RS_LINE_WIDTH) || IS_DIRTY(RS_POLYGON_MODE) || fs_dirty;
+      IS_DIRTY(RS_LINE_WIDTH) || IS_DIRTY(RS_POLYGON_MODE) ||
+      (dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT &&
+       (IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_SHADER_DIRTY(TESS_EVAL) ||
+        IS_SHADER_DIRTY(GEOMETRY))) ||
+      fs_dirty;
 
    bool stencil_face_dirty =
       IS_DIRTY(DS_STENCIL_OP) || IS_DIRTY(DS_STENCIL_COMPARE_MASK) ||
@@ -20169,7 +20186,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       bool z_test = has_z && dyn->ds.depth.test_enable;
 
       agx_pack(&fragment_face, FRAGMENT_FACE, cfg) {
-         cfg.line_width = agx_pack_line_width(dyn->rs.line.width);
+         cfg.line_width = hk_effective_line_width(gfx, dyn);
          cfg.polygon_mode = translate_polygon_mode(dyn->rs.polygon_mode);
          cfg.disable_depth_write = !(z_test && dyn->ds.depth.write_enable);
 

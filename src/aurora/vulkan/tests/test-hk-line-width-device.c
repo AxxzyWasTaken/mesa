@@ -55,6 +55,7 @@ proc(const char *name)
 #define LINES     VK_PRIMITIVE_TOPOLOGY_LINE_LIST
 #define FILL      VK_POLYGON_MODE_FILL
 #define EDGES     VK_POLYGON_MODE_LINE
+#define CORNERS   VK_POLYGON_MODE_POINT
 
 static const struct draw {
    const char *name;
@@ -74,6 +75,10 @@ static const struct draw {
    {"lines, 5 wide", LINES, FILL, 5},
    {"edges, 5 wide", TRIANGLES, EDGES, 5},
    {"edges, 2.5 wide", TRIANGLES, EDGES, 2.5},
+   {"corners, 5 wide", TRIANGLES, CORNERS, 5},
+   {"lines after corners, 5 wide", LINES, CORNERS, 5},
+   {"corners after lines, 5 wide", TRIANGLES, CORNERS, 5},
+   {"corners, 16 wide", TRIANGLES, CORNERS, 16},
 };
 
 /* The words for the front and the back in the record hold the line width in bits
@@ -90,19 +95,23 @@ check_draw(const struct hk_cs *cs, unsigned samples, bool dynamic,
    CHECK(core->lengths[FACE_RECORD] >= sizeof(record));
    memcpy(record, core->bytes + core->offsets[FACE_RECORD], sizeof(record));
 
-   const unsigned want_mode = d->mode == EDGES;
-   const unsigned want_width = agx_pack_line_width(d->width);
+   const unsigned want_mode =
+      d->mode == EDGES ? 1 : (d->mode == CORNERS ? 2 : 0);
+   const float expected_w =
+      (d->topology == TRIANGLES && d->mode == CORNERS) ? 1.0f : d->width;
+   const unsigned want_width = agx_pack_line_width(expected_w);
    for (unsigned back = 0; back < 2; ++back) {
       const unsigned width = (record[2 + back] >> 8) & 0xff;
       const unsigned mode = (record[2 + back] >> 18) & 3;
       /* Nothing reads the width of filled triangles. */
-      const bool has_width = d->topology == LINES || d->mode == EDGES;
+      const bool has_width =
+         d->topology == LINES || d->mode == EDGES || d->mode == CORNERS;
       if (mode == want_mode && (!has_width || width == want_width))
          continue;
       printf("FAIL %ux%s, %s, %s: mode %u and width %g, expected %u and %g\n",
              samples, dynamic ? " dynamic" : "", d->name,
              back ? "back" : "front", mode, (width + 1) / 16.0, want_mode,
-             d->width);
+             expected_w);
       failed = true;
    }
 }
