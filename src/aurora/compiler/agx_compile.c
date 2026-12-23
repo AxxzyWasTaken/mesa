@@ -16361,10 +16361,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * Pro). Lowerings that depend on the instruction set, rather than on one
     * part's measured tuning, key on it instead of on the G17P part. */
    const bool agx3b = byte_indices;
-   /* Reassociation for the FP32 pipe of M5. Not for positions, which must not
-    * differ between the shaders that compute them. */
-   const bool m5_compute_math = m5 && !g18_scans && !graphics_kernel &&
-                                nir->info.stage == MESA_SHADER_COMPUTE;
+   /* Reassociation for the FP32 pipe of AGX3B and M5. Not for positions, which
+    * must not differ between the shaders that compute them. */
+   const bool agx3_compute_math = (agx3b || m5) && !g18_scans &&
+                                  !graphics_kernel &&
+                                  nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool m5_compute_math = m5 && agx3_compute_math;
    const bool agx2_compute =
       !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
       !nir->info.ray_queries;
@@ -16775,7 +16777,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          NIR_PASS(_, nir, nir_opt_dce);
    }
 
-   if (m5 && !agx3b && !fast_compile) {
+   if ((agx3b || m5) && !fast_compile) {
       bool folded = false;
       NIR_PASS(folded, nir, agx_nir_opt_shared_tile_bounds);
       if (folded) {
@@ -16972,7 +16974,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       pre_fuse_dirty = false;
 
    /* The scale has collected its constant factors now. */
-   if (m5_compute_math) {
+   if (agx3_compute_math) {
       bool centers = false;
       NIR_PASS(centers, nir, agx_nir_fold_pixel_center);
       if (centers) {
@@ -17364,7 +17366,7 @@ pre_preamble:
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
       NIR_PASS(late_progress, nir, agx_nir_clamp_unorm16_unit_z);
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
-   if (m5_compute_math && !nir->info.internal) {
+   if (agx3_compute_math && !nir->info.internal) {
       bool fused = false;
       NIR_PASS(fused, nir, agx_nir_fuse_sum_addend);
       NIR_PASS(fused, nir, agx_nir_share_linear_sums);
@@ -23491,7 +23493,8 @@ after_schedule:
    }
 
    if (ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
        !agx_is_g18g(&ctx->key->dev)) {
       unsigned folded = agx3_fold_bounded_stride(ctx);
       if (attempt)
@@ -33330,31 +33333,29 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       agx_opt_profile_nir(nir);
 
    if (stage == MESA_SHADER_COMPUTE && !key->fast_compile && !key->is_helper &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
-       agx_nir_join_volume_writes(nir)) {
+       agx3_native_compute && agx_nir_join_volume_writes(nir)) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
 
    if (stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
-       !key->is_helper && agx_nir_unswitch_wrapped_coords(nir)) {
+       agx3_native_compute && !key->is_helper &&
+       agx_nir_unswitch_wrapped_coords(nir)) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
 
    if (stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
-       !key->is_helper && agx_nir_pipeline_link_reads(nir)) {
+       agx3_native_compute && !key->is_helper &&
+       agx_nir_pipeline_link_reads(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
 
    if (stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
-       !key->is_helper && agx_nir_fold_coord_mode(nir)) {
+       agx3_native_compute && !key->is_helper && agx_nir_fold_coord_mode(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
