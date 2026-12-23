@@ -23,8 +23,9 @@
  *
  * What the tile doesn't resolve has to be resolved by streams that the end of
  * the pass adds, once, also if the pass was suspended or its stream is closed
- * already. If the pass began in an earlier command buffer, those streams have
- * to wait for it: nothing else does if nothing is drawn after it resumes.
+ * already. In the last case the pass needs another stream to resolve in the
+ * tile as well. If the pass began in an earlier command buffer, the streams
+ * have to wait for it: nothing else does if nothing is drawn after it resumes.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -200,6 +201,8 @@ static const struct test {
    {"only depth, clear", NARROW, 0, ANY, DROP, false, WHOLE, .zs = Z},
    {"only depth, clear, part", NARROW, 0, ANY, DROP, false, PART, .zs = Z},
    /* Who resolves, however the pass ends. */
+   {"closed", NARROW, 1, LOAD, DROP, true, WHOLE, CLOSED},
+   {"closed, wide", WIDE, 2, LOAD, DROP, true, WHOLE, CLOSED},
    {"closed, part", NARROW, 1, ANY, DROP, true, PART, CLOSED},
    {"closed, wide, part", WIDE, 2, ANY, DROP, true, PART, CLOSED},
    {"resumed", NARROW, 1, ANY, DROP, true, WHOLE, RESUMED},
@@ -277,11 +280,14 @@ end_rendering(VkCommandBuffer cb, unsigned *waiting)
    return added;
 }
 
-/* Whether a stream that was open before the pass ended processes empty tiles.
- * The end of the pass may have dropped it. */
+/* Whether the stream that resolves in the tile processes empty tiles: the one
+ * that was open before the pass ended, or if there was none, the one that the
+ * end opened. The end of the pass may have dropped the former. */
 static bool
 processes_empty_tiles(const struct hk_cmd_buffer *cmd, const struct hk_cs *open)
 {
+   if (!open && !list_is_empty(&cmd->control_streams))
+      open = list_last_entry(&cmd->control_streams, struct hk_cs, node);
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
       if (cs == open)
          return cs->cr.process_empty_tiles;
@@ -443,7 +449,8 @@ check_pass(VkCommandPool pool, const struct test *t,
                              : t->zs == ZS && agx_chip_is_agx2(chip) ? 2
                                                                      : 1;
    const unsigned later = (t->resolve && !in_tile ? resolved * views : 0) +
-                          zs_later + image_clear;
+                          zs_later + image_clear +
+                          (in_tile && t->how == CLOSED);
    const bool waits = !first || waiting == resolves;
    const bool ok = (may || !in_tile) && once && resolves == later && waits &&
                    (empty == want || info.flags) &&
