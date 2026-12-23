@@ -152,4 +152,15 @@ TEST_F(FiniteChecks, UnrelatedTests)
    check(nir_ior(&b, any, nir_feq_imm(&b, x[1], 2.0)), false, 4);
 }
 
+/* SPIR-V without float controls: only isnan() keeps NaN. A comparison that takes
+ * over the test has to keep it, too.
+ */
+TEST_F(FiniteChecks, PlainComparison)
+{
+   nir_def *number = nir_inot(&b, is_nan(x[0]));
+   b.fp_math_ctrl = nir_fp_fast_math;
+   nir_def *near = nir_flt(&b, nir_fabs(&b, x[0]), x[1]);
+   check(nir_inot(&b, nir_iand(&b, number, near)), true, 1);
+}
+
 } // namespace
