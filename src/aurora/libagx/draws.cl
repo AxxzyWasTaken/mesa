@@ -7,6 +7,7 @@
 #include "poly/geometry.h"
 #include "agx_pack.h"
 #include "libagx_dgc.h"
+#include "trace_rays.h"
 
 /*
  * To implement drawIndirectCount generically, we dispatch a kernel to
@@ -938,23 +939,6 @@ libagx_draw_robust_index_jobs(constant struct libagx_robust_index_job *jobs,
  * be copied to for the kernels to read, or zero when the record already holds
  * them.  `handles` lists each kernel's raygen handle index.
  */
-/* Same non-wrapping round-up as hk_rt_launch_group_count: 8x4 tiles for
- * 2D/3D launches (height > 1) and flat 32-lane strips for 1D launches. */
-static inline uint2
-libagx_trace_rays_group_count(uint32_t width, uint32_t height)
-{
-   if (height > 1u) {
-      return (uint2)(
-         (width >> 3u) + ((width & 7u) ? 1u : 0u),
-         (height >> 2u) + ((height & 3u) ? 1u : 0u)
-      );
-   }
-   return (uint2)(
-      (width >> 5u) + ((width & 31u) ? 1u : 0u),
-      height
-   );
-}
-
 KERNEL(1)
 libagx_trace_rays_select_setup(constant uint64_t *record,
                                global uint32_t *out_record_dims,
@@ -979,14 +963,8 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
    const uint32_t selected =
       (groups_xy.x && groups_xy.y && depth && record[0]) ? *raygen_handle : 0u;
 
-   for (uint32_t k = 0; k < kernel_count; ++k) {
-      const bool run = handles[k] == selected;
-      out_groups[k] = (VkDispatchIndirectCommand){
-         .x = run ? groups_xy.x : 0u,
-         .y = run ? groups_xy.y : 0u,
-         .z = run ? depth : 0u,
-      };
-   }
+   libagx_trace_rays_write_groups(out_groups, handles, kernel_count, selected,
+                                  groups_xy, depth);
 }
 
 /*
@@ -1053,21 +1031,8 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
       return;
    }
 
-   constant uint32_t *t = templates + 11u * chosen;
-   uint32_t word0 = t[0];
-   if (groups_y < 2u && depth < 2u)
-      word0 &= 0xfff1ffffu;
-   slot[1] = word0;
-   slot[2] = t[1];
-   slot[3] = t[2];
-   slot[4] = t[3];
-   slot[5] = groups_x << 5u;
-   slot[6] = groups_y;
-   slot[7] = depth;
-   slot[8] = t[7];
-   slot[9] = t[8];
-   slot[10] = t[9];
-   slot[11] = t[10];
+   libagx_trace_rays_write_launch(slot, templates + 11u * chosen, groups_x,
+                                  groups_y, depth);
 }
 
 /* `out_geometry`, if not null, receives the same launch as the six words an
@@ -1103,8 +1068,7 @@ libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
     * Count is 2^30, so a conforming application cannot reach it -- but the
     * width comes out of a device buffer nothing validates, and a wrap here is
     * a whole trace that quietly does not happen.  The host side computes the
-    * same thing the same way (hk_rt_launch_group_count).  The copy of this
-    * code in test-hk-ray-tracing-core has to change with it. */
+    * same thing the same way (hk_rt_launch_group_count). */
    const uint2 groups_xy = libagx_trace_rays_group_count(width, height);
    *out_groups = (VkDispatchIndirectCommand){
       .x = groups_xy.x,
@@ -1112,14 +1076,8 @@ libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
       .z = depth,
    };
 
-   if (out_geometry) {
-      out_geometry[0] = groups_xy.x << 5u;
-      out_geometry[1] = groups_xy.y;
-      out_geometry[2] = depth;
-      out_geometry[3] = 32u;
-      out_geometry[4] = 1u;
-      out_geometry[5] = 1u;
-   }
+   if (out_geometry)
+      libagx_trace_rays_write_geometry(out_geometry, groups_xy, depth);
 }
 
 /* Minimal 1-thread no-op helper used as the zero-grid fallback launch on G18G
