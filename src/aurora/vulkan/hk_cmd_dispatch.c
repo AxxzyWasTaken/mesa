@@ -10511,7 +10511,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    if (unlikely(!fast->valid || (baseGroupX | baseGroupY | baseGroupZ) != 0 ||
                 cmd->in_meta || cmd->copy_pending.batch.count ||
                 (fast->uses_storage_images &&
-                 (cmd->g17p_storage.dirty.size != 0 ||
+                 (hk_g17p_storage_cmd_needs_flush(&cmd->g17p_storage) ||
                   cmd->g17p_storage.dormant_untracked ||
                   (cmd->g17p_storage.dormant_dirty.size != 0 &&
                    __atomic_load_n(&hk_cmd_buffer_device(cmd)
