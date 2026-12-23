@@ -611,6 +611,98 @@ check_payload(void)
    }
 }
 
+/* Launch a kernel of a graphics stage on that many threads, known at recording.
+ * Returns whether it recorded anything. */
+static bool
+record_direct_launch(struct fake_device *f, struct hk_shader *s,
+                     unsigned threads, unsigned local)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   uint8_t *cs_buf = calloc(1, 0x4000);
+   uint8_t *ioto_buf = calloc(1, 0x2000);
+   CHECK(cmd && cs_buf && ioto_buf);
+
+   cmd->vk.base.device = &f->dev.vk;
+   cmd->vk.record_result = VK_SUCCESS;
+   util_dynarray_init(&cmd->large_bos, NULL);
+   cmd->ioto.map = ioto_buf;
+   cmd->ioto.base = f->dev.dev.shader_base + 0x300000;
+   cmd->ioto.capacity = 0x2000;
+   cmd->state.gfx.root = UINT64_C(0x5a89abcde0);
+
+   struct hk_cs cs = {
+      .cmd = cmd,
+      .type = HK_CS_CDM,
+      .current = cs_buf,
+      .end = cs_buf + 0x4000,
+   };
+
+   query_uploads = 0;
+   hk_dispatch_g17p_native(cmd, &cs, s, agx_3d(threads, 1, 1),
+                           agx_workgroup(local, 1, 1));
+   CHECK(cmd->vk.record_result == VK_SUCCESS);
+   const bool launched = (uint8_t *)cs.current != cs_buf;
+   CHECK(query_uploads == launched && cs.gen1_native_rq == launched);
+
+   util_dynarray_fini(&cmd->large_bos);
+   free(ioto_buf);
+   free(cs_buf);
+   free(cmd);
+   return launched;
+}
+
+/* A direct draw without a whole primitive or patch leaves these kernels an
+ * empty grid. The command buffer failed if the shader had a query. */
+static void
+check_empty_launch(void)
+{
+   static const struct {
+      mesa_shader_stage stage;
+      unsigned local;
+   } kernels[] = {
+      {MESA_SHADER_TESS_CTRL, 3},
+      {MESA_SHADER_GEOMETRY, 64},
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct fake_device *f = fake_device_create(chips[c]);
+      f->dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+
+      struct agx_va va = {.addr = f->dev.dev.shader_base + 0x200000};
+      struct agx_bo bo = {.va = &va};
+      p_atomic_set(&bo.refcnt, 1);
+      struct hk_linked_shader linked = {0};
+      linked.b.bo = &bo;
+      linked.b.entry_offset = 0x40;
+      linked.b.size = 256;
+      linked.b.nr_gprs = 24;
+
+      struct hk_shader *s = calloc(1, sizeof(*s));
+      CHECK(s);
+      s->only_linked = &linked;
+      s->info.agx3_gen1_fragment_rq = true;
+      s->info.agx3_uses_root = true;
+      s->info.agx3_root_uniform = 168;
+      s->info.set_count = 1;
+      s->b.info.binary_size = 256;
+      s->b.info.agx3_staging_known = true;
+      s->b.info.agx3_staging_halfs = 12;
+      s->b.info.uses_ray_traversal = true;
+
+      for (unsigned k = 0; k < ARRAY_SIZE(kernels); ++k) {
+         const unsigned local = kernels[k].local;
+         s->info.stage = kernels[k].stage;
+         s->b.info.stage = kernels[k].stage;
+         CHECK(!record_direct_launch(f, s, 0, local));
+         CHECK(record_direct_launch(f, s, local, local));
+      }
+
+      hk_g17p_linked_compute_cache_finish(&linked);
+      free(s);
+      fake_device_destroy(f);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -623,6 +715,8 @@ main(int argc, char **argv)
       check_compile();
    if (!only || !strcmp(only, "launch"))
       check_launch();
+   if (!only || !strcmp(only, "empty-launch"))
+      check_empty_launch();
    if (!only || !strcmp(only, "storage-image"))
       check_storage_image();
    if (!only || !strcmp(only, "payload"))
