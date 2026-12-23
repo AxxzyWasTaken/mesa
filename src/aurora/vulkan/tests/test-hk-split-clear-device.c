@@ -65,8 +65,11 @@ static const struct test {
    /* Load and store operation NONE: no draw writes it, and what is in memory
     * has to stay. */
    VkImageAspectFlags kept;
-   /* RGBA32F: at 4x some chips clear it with a draw if the pass stores it. */
+   /* RGBA32F: with several samples some chips clear it with a draw if the pass
+    * stores it. */
    bool wide;
+   /* 0 for one */
+   unsigned layers;
    /* Follows a pass that only has the depth image. From G15 on the driver
     * merges the two: the clear of the color goes into its stream. */
    bool follows;
@@ -111,6 +114,13 @@ static const struct test {
    {"nothing stored, marker", C | ZS, C | ZS, 0, .marker = true},
    {"depth not stored, timestamp", C | Z, Z, C, .timestamp = true},
    {"nothing stored, timestamp", C | ZS, C | ZS, 0, .timestamp = true},
+   {"depth not stored, layers", C | Z, Z, C, .layers = 3},
+   {"color stored, depth not, layers", C | Z, C | Z, C, .layers = 3},
+   {"nothing stored, layers", C | ZS, C | ZS, 0, .layers = 3},
+   {"loaded and stored, layers", C | ZS, 0, C | ZS, .layers = 3},
+   {"depth not stored, part, layers", C | Z, Z, C, .part = true, .layers = 3},
+   {"wide color loaded, layers", C | Z, Z, C, .wide = true, .layers = 3},
+   {"wide color stored, layers", C | ZS, C | ZS, C, .wide = true, .layers = 3},
    {"nothing stored, resumed", C | ZS, C | ZS, 0, .resumes = SAME_BUFFER},
    {"nothing stored, next buffer", C | ZS, C | ZS, 0, .resumes = NEXT_BUFFER},
 };
@@ -122,7 +132,7 @@ struct target {
 };
 
 static struct target
-create_target(VkFormat format, VkSampleCountFlagBits samples)
+create_target(VkFormat format, VkSampleCountFlagBits samples, unsigned layers)
 {
    struct target t;
    const VkImageAspectFlags aspects = vk_format_aspects(format);
@@ -132,7 +142,7 @@ create_target(VkFormat format, VkSampleCountFlagBits samples)
       .format = format,
       .extent = {SIZE, SIZE, 1},
       .mipLevels = 1,
-      .arrayLayers = 1,
+      .arrayLayers = layers,
       .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
       .usage = aspects & ZS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
@@ -151,9 +161,10 @@ create_target(VkFormat format, VkSampleCountFlagBits samples)
    const VkImageViewCreateInfo view = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = t.image,
-      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .viewType =
+         layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
       .format = format,
-      .subresourceRange = {aspects, 0, 1, 0, 1},
+      .subresourceRange = {aspects, 0, 1, 0, layers},
    };
    CHECK(PROC(CreateImageView)(device, &view, NULL, &t.view) == VK_SUCCESS);
    return t;
@@ -260,10 +271,12 @@ check_pass(VkCommandPool pool, const struct test *t,
            VkSampleCountFlagBits samples, unsigned streams, bool closed)
 {
    const enum agx_chip chip = dev->dev.chip;
+   const unsigned layers = MAX2(t->layers, 1);
    struct target color =
       create_target(t->wide ? VK_FORMAT_R32G32B32A32_SFLOAT
-                            : VK_FORMAT_R8G8B8A8_UNORM, samples);
-   struct target zs = create_target(VK_FORMAT_D32_SFLOAT_S8_UINT, samples);
+                            : VK_FORMAT_R8G8B8A8_UNORM, samples, layers);
+   struct target zs =
+      create_target(VK_FORMAT_D32_SFLOAT_S8_UINT, samples, layers);
    const VkRenderingAttachmentInfo color_att = attachment(t, color.view, C);
    const VkRenderingAttachmentInfo z_att = attachment(t, zs.view, Z);
    const VkRenderingAttachmentInfo s_att = attachment(t, zs.view, S);
@@ -271,7 +284,7 @@ check_pass(VkCommandPool pool, const struct test *t,
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .renderArea = t->part ? (VkRect2D){{40, 24}, {SIZE / 2, SIZE / 2}}
                             : (VkRect2D){{0, 0}, {SIZE, SIZE}},
-      .layerCount = 1,
+      .layerCount = layers,
       .colorAttachmentCount = !!(t->attached & C),
       .pColorAttachments = &color_att,
       .pDepthAttachment = t->attached & Z ? &z_att : NULL,
@@ -308,11 +321,15 @@ check_pass(VkCommandPool pool, const struct test *t,
    CHECK(!cmd->current_cs.gfx == (t->resumes == NEXT_BUFFER));
    struct hk_cs *first = hk_cmd_buffer_get_cs(cmd, false), *last = first;
    CHECK(first);
-   /* If tiles without geometry can't load a wide color, it stays in memory. */
-   if (t->wide && !(t->cleared & C) && samples > 1 &&
-       agx_chip_uncovered_tile_ms_reload_defect(
-          chip, dev->dev.params.chip_id, samples))
-      CHECK(agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer));
+   /* If tiles without geometry can't load a wide color, it stays in memory. At
+    * 2x that depends on the chip. */
+   if (t->wide && !(t->cleared & C) && samples > 1) {
+      CHECK(agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) ==
+            agx_chip_uncovered_tile_ms_reload_defect(
+               chip, dev->dev.params.chip_id, samples));
+   }
+   /* With several layers the submission asks for both flags. */
+   CHECK(first->cr.layers == layers);
    const bool merged = first == before;
    CHECK(merged || !t->follows || samples > 1 || !agx_chip_agx3_path(chip));
    CHECK(!t->resumes || merged == (t->resumes == SAME_BUFFER));
@@ -356,9 +373,9 @@ check_pass(VkCommandPool pool, const struct test *t,
       CHECK(!(used & S) || (stored.s_store && loaded.s_load));
    }
 
-   /* If the hardware splits a stream, it stores every plane that the stream has,
-    * so a plane that has to survive the pass is loaded. One that no draw uses
-    * isn't there at all. */
+   /* If the hardware splits a stream, it stores every plane that the stream
+    * has, so a plane that has to survive the pass is loaded. One that no draw
+    * uses isn't there at all. */
    agx_unpack(NULL, &first->cr.zls_control, ZLS_CONTROL, zls);
    const VkImageAspectFlags loads = (zls.z_load ? Z : 0) | (zls.s_load ? S : 0);
    const VkImageAspectFlags has = (first->cr.depth.buffer ? Z : 0) |
@@ -421,8 +438,8 @@ check_dropped_store(VkCommandPool pool, VkSampleCountFlagBits samples,
                                    .stored = C | ZS};
    const struct test second_pass = {.attached = C | ZS, .cleared = again,
                                     .stored = C | ZS};
-   struct target color = create_target(VK_FORMAT_R8G8B8A8_UNORM, samples);
-   struct target zs = create_target(VK_FORMAT_D32_SFLOAT_S8_UINT, samples);
+   struct target color = create_target(VK_FORMAT_R8G8B8A8_UNORM, samples, 1);
+   struct target zs = create_target(VK_FORMAT_D32_SFLOAT_S8_UINT, samples, 1);
    VkCommandBuffer cb = begin_command_buffer(pool);
    struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
 
@@ -539,7 +556,7 @@ main(void)
    CHECK(PROC(CreateQueryPool)(device, &query_info, NULL, &query_pool) ==
          VK_SUCCESS);
 
-   for (unsigned samples = 1; samples <= 4; samples *= 4) {
+   for (unsigned samples = 1; samples <= 4; samples *= 2) {
       for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
          context = tests[i].name;
          for (unsigned streams = 1; streams <= 3; ++streams) {

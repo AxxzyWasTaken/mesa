@@ -1,0 +1,77 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+/* Compares every sample of an image with what the pass has to leave in it.
+ * Built three times: for images with one sample, with several (MULTISAMPLE),
+ * and for the stencil of the latter (STENCIL). */
+#if defined(STENCIL)
+#define IMAGE utexture2DMSArray
+#elif defined(MULTISAMPLE)
+#define IMAGE texture2DMSArray
+#else
+#define IMAGE texture2DArray
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+/* Where a pixel is. hk_vulkan_hardware_split.c has the names. */
+#define DRAWN      0
+#define DRAWN_LATE 1
+#define NOT_DRAWN  2
+#define OUTSIDE    3
+
+layout(push_constant) uniform Push {
+   vec4 want[4];
+   uvec2 size;
+   uvec2 area; /* of the pass, from (0, 0) */
+   float per_layer;
+   float scale;
+   uint samples;
+   uint components;
+   uint check;
+} p;
+
+layout(set = 0, binding = 0) uniform IMAGE image;
+
+struct Result {
+   uint wrong[4];
+   uint checked;
+   uint first;
+   uint pad[2];
+   vec4 got;
+};
+layout(set = 0, binding = 1, std430) buffer Results { Result r[]; };
+
+void
+main()
+{
+   const uvec3 at = gl_GlobalInvocationID;
+   const uint band = at.y / (p.size.y / 4);
+   const uint where = any(greaterThanEqual(at.xy, p.area)) ? OUTSIDE
+                      : at.x < p.size.x / 2                ? DRAWN
+                      : band == 1                          ? DRAWN_LATE
+                                                           : NOT_DRAWN;
+   /* The small triangles are in these corners. */
+   const bool speck = where == NOT_DRAWN && band == 2 &&
+                      all(lessThan(at.xy % 16, uvec2(8)));
+
+   vec4 want = p.want[where];
+   if (where == DRAWN || where == DRAWN_LATE)
+      want += p.per_layer * float(at.z);
+
+   for (uint s = 0; s < p.samples; ++s) {
+      vec4 got = vec4(texelFetch(image, ivec3(at), int(s)));
+      got = mix(vec4(0), got, lessThan(uvec4(0, 1, 2, 3), uvec4(p.components)));
+      /* Colors with 8 bits a channel */
+      if (p.scale != 1.0)
+         got = round(got * p.scale);
+      if (got == want || speck)
+         continue;
+
+      atomicAdd(r[p.check].wrong[where], 1);
+      const uint index =
+         ((at.z * p.size.y + at.y) * p.size.x + at.x) * p.samples + s;
+      if (atomicMin(r[p.check].first, index) > index)
+         r[p.check].got = got;
+   }
+   atomicAdd(r[p.check].checked, p.samples);
+}
