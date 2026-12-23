@@ -3361,6 +3361,11 @@ struct hk_cs {
     * this render pass (excludes VkBufferView texel buffers). */
    uint64_t m5_read_img_view_bloom;
    uint32_t m5_read_img_view_desc_gen;
+   /* Whether any graphics shader recorded into this depth-only / lazy-clear
+    * render pass may read external memory (buffers or images). Used when a
+    * later pass adds an untracked non-swapchain image (linear/external) whose
+    * memory aliasing with buffers or non-attachment images is unknown. */
+   bool m5_shader_reads_external;
 
    /* Whether descriptor set/buffer binds or attachment push descriptors while
     * this ordered continuation is open must split the stream (true when
@@ -9387,6 +9392,17 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          if (likely(!desc->push_dirty))
             cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
       }
+   }
+   if (cmd->state.gfx.render.color_att_count == 0 ||
+       cmd->state.gfx.render.lazy_clears.count > 0) {
+      if (!cs->m5_shader_reads_external &&
+          (pre_raster_complex ||
+           (hw_vs && (hw_vs->info.reads_external_memory ||
+                      hw_vs->info.reads_ubo || hw_vs->info.reads_images ||
+                      hw_vs->info.reads_texel_buffers)) ||
+           (fs && (fs->info.reads_external_memory || fs->info.reads_ubo ||
+                   fs->info.reads_images || fs->info.reads_texel_buffers))))
+         cs->m5_shader_reads_external = true;
    }
    if ((cmd->state.gfx.render.color_att_count == 0 ||
         cmd->state.gfx.render.lazy_clears.count > 0) &&

@@ -28,7 +28,10 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include <ftw.h>
+#include <unistd.h>
 #include "util/blob.h"
+#include "util/disk_cache.h"
 
 #define CHECK(x)                                                               \
    do {                                                                        \
@@ -60,14 +63,15 @@ free_fake_bos(void)
 static struct agx_bo *
 alloc_fake_bo(struct agx_device *dev, size_t size)
 {
-   CHECK(fake_code_next < ARRAY_SIZE(fake_code_storage));
+   const unsigned idx = p_atomic_fetch_add(&fake_code_next, 1);
+   CHECK(idx < ARRAY_SIZE(fake_code_storage));
    const size_t alloc_size = size ? ALIGN_POT(size, 4096) : 4096;
-   struct fake_code_bo *slot = &fake_code_storage[fake_code_next++];
+   struct fake_code_bo *slot = &fake_code_storage[idx];
    memset(slot, 0, sizeof(*slot));
    slot->data = calloc(1, alloc_size);
    CHECK(slot->data);
    slot->va.addr =
-      dev->shader_base + 0x100000 + (uint64_t)fake_code_next * 0x100000;
+      dev->shader_base + 0x100000 + (uint64_t)(idx + 1) * 0x100000;
    slot->va.size_B = alloc_size;
    slot->bo.dev = dev;
    slot->bo.va = &slot->va;
@@ -108,7 +112,15 @@ struct fixture {
    struct hk_instance *instance;
    struct hk_physical_device *pdev;
    struct hk_device *dev;
+   char *cache_dir;
 };
+
+static int
+remove_cache_entry(const char *path, const struct stat *st, int type,
+                   struct FTW *ftw)
+{
+   return remove(path);
+}
 
 static void
 fixture_init(struct fixture *f, enum agx_chip chip)
@@ -155,11 +167,49 @@ fixture_init(struct fixture *f, enum agx_chip chip)
    dev->gen1_native_rq = agx_chip_native_agx3(chip);
    dev->m5_native_as = agx_chip_g17_m5(chip);
    CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+
+   char tmpl[] = "/tmp/hk-reads-ext-XXXXXX";
+   CHECK(mkdtemp(tmpl) != NULL);
+   f->cache_dir = strdup(tmpl);
+   CHECK(f->cache_dir != NULL);
+   setenv("MESA_SHADER_CACHE_DIR", f->cache_dir, 1);
+   unsetenv("MESA_SHADER_CACHE_DISABLE");
+   pdev->vk.disk_cache =
+      disk_cache_create("hk_reads_ext", agx_chip_name(chip), 0);
+   CHECK(pdev->vk.disk_cache != NULL);
+
+   CHECK(util_queue_init(&dev->reopt.queue, "hk:reopt", 64, 1, 0, NULL));
+   CHECK(util_queue_init(&dev->reopt.recover_queue, "hk:recover", 64, 1, 0,
+                         NULL));
+   mtx_init(&dev->reopt.pause_mtx, mtx_plain);
+   cnd_init(&dev->reopt.pause_cnd);
+   dev->reopt.initialized = true;
+   dev->reopt.enabled = true;
 }
 
 static void
 fixture_fini(struct fixture *f)
 {
+   struct hk_device *dev = f->dev;
+   if (dev->reopt.initialized) {
+      mtx_lock(&dev->reopt.pause_mtx);
+      __atomic_store_n(&dev->reopt.stopping, 1, __ATOMIC_RELEASE);
+      cnd_broadcast(&dev->reopt.pause_cnd);
+      mtx_unlock(&dev->reopt.pause_mtx);
+      dev->reopt.enabled = false;
+      util_queue_finish(&dev->reopt.queue);
+      util_queue_finish(&dev->reopt.recover_queue);
+      util_queue_destroy(&dev->reopt.queue);
+      util_queue_destroy(&dev->reopt.recover_queue);
+      cnd_destroy(&dev->reopt.pause_cnd);
+      mtx_destroy(&dev->reopt.pause_mtx);
+      dev->reopt.initialized = false;
+   }
+   disk_cache_destroy(f->pdev->vk.disk_cache);
+   if (f->cache_dir) {
+      nftw(f->cache_dir, remove_cache_entry, 16, FTW_DEPTH | FTW_PHYS);
+      free(f->cache_dir);
+   }
    hk_destroy_internal_shaders(f->dev, &f->dev->prolog_epilog, true);
    free(f->dev);
    free(f->pdev);
@@ -523,6 +573,94 @@ build_simple_fs(void)
    return b.shader;
 }
 
+static nir_shader *
+build_big_fs(struct fixture *f, bool read_ssbo, bool read_ubo, uint32_t salt)
+{
+   const enum agx_chip chip = f->pdev->dev.chip;
+   const nir_shader_compiler_options *opts =
+      hk_device_shader_ops.get_nir_options(&f->pdev->vk, MESA_SHADER_FRAGMENT,
+                                           &vk_robustness_disabled);
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts, "big fs");
+   b.shader->info.internal = false;
+
+   nir_def *pc = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, 0),
+                                        .base = 0, .range = 8);
+   nir_def *acc = nir_ixor(&b, nir_channel(&b, pc, 0), nir_imm_int(&b, salt));
+
+   if (read_ssbo) {
+      const nir_address_format ssbo_fmt = hk_buffer_addr_format(
+         vk_robustness_disabled.storage_buffers, false,
+         hk_ssbo_addr_has_map(chip), false);
+      const unsigned comps = nir_address_format_num_components(ssbo_fmt);
+      const unsigned bits = nir_address_format_bit_size(ssbo_fmt);
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, comps, bits, idx, .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *deref = nir_build_deref_cast_with_alignment(
+         &b, desc, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+      acc = nir_iadd(&b, acc, nir_load_deref(&b, deref));
+   }
+   if (read_ubo) {
+      const nir_address_format ubo_fmt =
+         hk_ubo_addr_format(vk_robustness_disabled.uniform_buffers);
+      const unsigned comps = nir_address_format_num_components(ubo_fmt);
+      const unsigned bits = nir_address_format_bit_size(ubo_fmt);
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, comps, bits, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_deref_instr *deref = nir_build_deref_cast(
+         &b, desc, nir_var_mem_ubo, glsl_uint_type(), 4);
+      acc = nir_iadd(&b, acc, nir_load_deref(&b, deref));
+   }
+
+   /* Emit >256 non-collapsible ALU instructions to enter Tier-0 + Tier-1. */
+   nir_def *y = nir_channel(&b, pc, 1);
+   for (unsigned i = 0; i < 90; ++i) {
+      acc = nir_ixor(&b, acc, nir_ushr_imm(&b, acc, 13));
+      acc = nir_imul(&b, acc, nir_ior(&b, y, nir_imm_int(&b, (i * 2u) | 1u)));
+      y = nir_iadd(&b, y, acc);
+   }
+
+   nir_def *cf = nir_u2f32(&b, acc);
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color0");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, nir_vec4(&b, cf, cf, cf, nir_imm_float(&b, 1.0f)),
+                 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static struct hk_api_shader *
+compile_fs_via_ops(struct fixture *f, nir_shader *nir,
+                   struct hk_descriptor_set_layout *layout)
+{
+   hk_device_shader_ops.preprocess_nir(&f->pdev->vk, nir,
+                                       &vk_robustness_disabled);
+   CHECK(nir->info.io_lowered);
+   struct vk_descriptor_set_layout *layouts[1] = {
+      layout ? &layout->vk : NULL,
+   };
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = nir,
+      .robustness = &vk_robustness_disabled,
+      .set_layout_count = layout ? 1 : 0,
+      .set_layouts = layout ? layouts : NULL,
+   };
+   struct vk_shader *vk_shader = NULL;
+   VkResult res = hk_device_shader_ops.compile(
+      &f->dev->vk, 1, &info, NULL, &f->dev->vk.enabled_features,
+      &f->dev->vk.alloc, &vk_shader);
+   CHECK(res == VK_SUCCESS && vk_shader != NULL);
+   return container_of(vk_shader, struct hk_api_shader, vk);
+}
+
 static struct hk_api_shader *
 compile_vs_via_ops(struct fixture *f, nir_shader *nir,
                    struct hk_descriptor_set_layout *layout)
@@ -658,7 +796,8 @@ check_chip(enum agx_chip chip)
          container_of(vk_shaders[1], struct hk_api_shader, vk);
       CHECK(!pipe_vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
       CHECK(pipe_vs->variants[HK_VS_VARIANT_HW].info.reads_ubo);
-      CHECK(hk_only_variant(pipe_fs)->info.reads_external_memory);
+      CHECK(!hk_only_variant(pipe_fs)->info.reads_external_memory);
+      CHECK(!hk_only_variant(pipe_fs)->info.reads_ubo);
       hk_api_shader_destroy(&f.dev->vk, &pipe_vs->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &pipe_fs->vk, &f.dev->vk.alloc);
       free(ubo_layout);
@@ -779,6 +918,83 @@ check_chip(enum agx_chip chip)
          compile_vs_via_ops(&f, build_ray_query_vs(), NULL);
       CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
+   }
+
+   /* 12. Tier-1 background reopt, serialized recovery, and disk-cache reload
+    *     preserve reads_external_memory and reads_ubo on fragment shaders. */
+   {
+      const struct {
+         bool read_ssbo;
+         bool read_ubo;
+         VkDescriptorType desc_type;
+         uint32_t salt;
+      } cases[] = {
+         {true, false, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0x1111u},
+         {false, true, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0x2222u},
+         {false, false, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0x3333u},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         struct hk_descriptor_set_layout *layout =
+            (cases[i].read_ssbo || cases[i].read_ubo)
+               ? make_layout(&f, 1, &cases[i].desc_type)
+               : NULL;
+
+         /* Pause background workers so round_trip() serializes tier1_source
+          * before the live Tier-1 twin is published. */
+         mtx_lock(&f.dev->reopt.pause_mtx);
+         f.dev->reopt.pause_count = 1;
+         mtx_unlock(&f.dev->reopt.pause_mtx);
+
+         struct hk_api_shader *fs = compile_fs_via_ops(
+            &f, build_big_fs(&f, cases[i].read_ssbo, cases[i].read_ubo, cases[i].salt),
+            layout);
+         CHECK(fs->is_tier0);
+         CHECK(fs->variants[0].info.reads_external_memory == cases[i].read_ssbo);
+         CHECK(fs->variants[0].info.reads_ubo == cases[i].read_ubo);
+
+         struct hk_api_shader *recovered = round_trip(&f, fs);
+         CHECK(recovered->is_tier0);
+         CHECK(recovered->variants[0].info.reads_external_memory ==
+               cases[i].read_ssbo);
+         CHECK(recovered->variants[0].info.reads_ubo == cases[i].read_ubo);
+
+         mtx_lock(&f.dev->reopt.pause_mtx);
+         f.dev->reopt.pause_count = 0;
+         cnd_broadcast(&f.dev->reopt.pause_cnd);
+         mtx_unlock(&f.dev->reopt.pause_mtx);
+
+         util_queue_finish(&f.dev->reopt.queue);
+         util_queue_finish(&f.dev->reopt.recover_queue);
+
+         struct hk_api_shader *twin =
+            __atomic_load_n(&fs->tier1_twin, __ATOMIC_ACQUIRE);
+         CHECK(twin != NULL);
+         CHECK(twin->variants[0].info.reads_external_memory ==
+               cases[i].read_ssbo);
+         CHECK(twin->variants[0].info.reads_ubo == cases[i].read_ubo);
+
+         struct hk_api_shader *rec_twin =
+            __atomic_load_n(&recovered->tier1_twin, __ATOMIC_ACQUIRE);
+         CHECK(rec_twin != NULL);
+         CHECK(rec_twin->variants[0].info.reads_external_memory ==
+               cases[i].read_ssbo);
+         CHECK(rec_twin->variants[0].info.reads_ubo == cases[i].read_ubo);
+
+         /* Recompiling the same NIR must hit the Tier-1 disk cache and keep
+          * both flags intact. */
+         struct hk_api_shader *cached = compile_fs_via_ops(
+            &f, build_big_fs(&f, cases[i].read_ssbo, cases[i].read_ubo, cases[i].salt),
+            layout);
+         CHECK(!cached->is_tier0);
+         CHECK(cached->variants[0].info.reads_external_memory ==
+               cases[i].read_ssbo);
+         CHECK(cached->variants[0].info.reads_ubo == cases[i].read_ubo);
+
+         hk_api_shader_destroy(&f.dev->vk, &cached->vk, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &recovered->vk, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &fs->vk, &f.dev->vk.alloc);
+         free(layout);
+      }
    }
 
    fixture_fini(&f);

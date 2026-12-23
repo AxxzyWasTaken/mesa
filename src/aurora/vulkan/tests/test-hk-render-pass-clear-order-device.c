@@ -171,6 +171,10 @@ enum cleared {
    CLEAR_EXTERNAL,
    CLEAR_SHARED_WITH_IMAGE,
    CLEAR_SHARED_WITH_BUFFER,
+   CLEAR_LINEAR_SHARED_WITH_BUFFER,
+   CLEAR_LINEAR_SHARED_WITH_IMAGE,
+   CLEAR_EXTERNAL_SHARED_WITH_BUFFER,
+   CLEAR_SWAPCHAIN,
    NUM_CLEARED,
 };
 static struct {
@@ -187,6 +191,9 @@ enum added_by {
    /* From the fragment shader and tests to attachment accesses alone. */
    FROM_GENERAL,
    FROM_UNDEFINED,
+   /* Already in COLOR_ATTACHMENT_OPTIMAL (no initial-layout transition info,
+    * as in dynamic rendering or a same-layout VkRenderPass). */
+   FROM_COLOR_ATT,
    /* From the depth writes to the fragment shader as well: one that the driver
     * has to keep if it continues the depth-only render. */
    AFTER_DEPTH,
@@ -283,8 +290,9 @@ static const struct test tests[] = {
     UNKNOWN, NO_TRANSITION, false, false, LOAD_WITH_MORE},
 };
 
-/* CLEARED is the image the render pass clears, or what shares its memory. */
-enum sampled { NOTHING, SOURCE, CLEARED };
+/* CLEARED is the image the render pass clears, or what shares its memory.
+ * OTHER_BUFFER reads a storage buffer in unrelated memory. */
+enum sampled { NOTHING, SOURCE, OTHER_BUFFER, CLEARED };
 
 struct added_color_test {
    const char *name;
@@ -316,6 +324,16 @@ static const struct added_color_test added_color_tests[] = {
     CLEAR_SHARED_WITH_IMAGE, FROM_UNDEFINED, KNOWN, false},
    {"reads a buffer, clear an image in its memory", CLEARED, KNOWN,
     CLEAR_SHARED_WITH_BUFFER, FROM_UNDEFINED, KNOWN, false},
+   {"reads a buffer, clear a linear image in its memory", CLEARED, KNOWN,
+    CLEAR_LINEAR_SHARED_WITH_BUFFER, FROM_UNDEFINED, KNOWN, false},
+   {"reads a buffer, clear an external image in its memory", CLEARED, KNOWN,
+    CLEAR_EXTERNAL_SHARED_WITH_BUFFER, FROM_UNDEFINED, KNOWN, false},
+   {"samples a non-att image, clear a linear image in its memory", CLEARED,
+    KNOWN, CLEAR_LINEAR_SHARED_WITH_IMAGE, FROM_UNDEFINED, KNOWN, false},
+   {"reads a buffer, clear a linear image in COLOR_ATTACHMENT_OPTIMAL", CLEARED,
+    KNOWN, CLEAR_LINEAR_SHARED_WITH_BUFFER, FROM_COLOR_ATT, KNOWN, false},
+   {"reads a buffer, clear a shared optimal image in COLOR_ATTACHMENT_OPTIMAL",
+    CLEARED, KNOWN, CLEAR_SHARED_WITH_BUFFER, FROM_COLOR_ATT, KNOWN, false},
 
    /* It did not. */
    {"samples another image, clear W", SOURCE, KNOWN, CLEAR_W, FROM_GENERAL,
@@ -324,6 +342,14 @@ static const struct added_color_test added_color_tests[] = {
     FROM_UNDEFINED, KNOWN, true},
    {"samples none, clear an external image", NOTHING, KNOWN, CLEAR_EXTERNAL,
     FROM_UNDEFINED, KNOWN, true},
+   {"samples none, clear a linear image", NOTHING, KNOWN,
+    CLEAR_LINEAR_SHARED_WITH_BUFFER, FROM_UNDEFINED, KNOWN, true},
+   {"reads a buffer, clear an unaliased optimal image", OTHER_BUFFER, KNOWN,
+    CLEAR_W, FROM_UNDEFINED, KNOWN, true},
+   {"reads a buffer, clear a swapchain image", OTHER_BUFFER, KNOWN,
+    CLEAR_SWAPCHAIN, FROM_UNDEFINED, KNOWN, true},
+   {"reads a buffer, clear an unaliased optimal image in COLOR_ATTACHMENT_OPTIMAL",
+    OTHER_BUFFER, KNOWN, CLEAR_W, FROM_COLOR_ATT, KNOWN, true},
    {"samples none, buffer bound, clear W", NOTHING, BUFFER, CLEAR_W,
     FROM_UNDEFINED, KNOWN, true},
 
@@ -624,8 +650,11 @@ check_added_color(VkCommandPool pool, const struct added_color_test *t)
       return;
    }
 
-   const bool shares_image = t->cleared == CLEAR_SHARED_WITH_IMAGE;
-   const bool shares_buffer = t->cleared == CLEAR_SHARED_WITH_BUFFER;
+   const bool shares_image = t->cleared == CLEAR_SHARED_WITH_IMAGE ||
+                             t->cleared == CLEAR_LINEAR_SHARED_WITH_IMAGE;
+   const bool shares_buffer = t->cleared == CLEAR_SHARED_WITH_BUFFER ||
+                              t->cleared == CLEAR_LINEAR_SHARED_WITH_BUFFER ||
+                              t->cleared == CLEAR_EXTERNAL_SHARED_WITH_BUFFER;
    const struct target *depth = &objects[COLOR].more;
    VkCommandBuffer cb = begin_command_buffer(pool);
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
@@ -649,7 +678,10 @@ check_added_color(VkCommandPool pool, const struct added_color_test *t)
 
    VkPipeline pipeline = depth_only_pipelines[t->reads][t->sampled != NOTHING];
    VkDescriptorSet set = source_sets[t->reads];
-   if (t->sampled == CLEARED) {
+   if (t->sampled == OTHER_BUFFER) {
+      pipeline = depth_only_buffer_pipeline;
+      set = cleared[CLEAR_SHARED_WITH_BUFFER].set;
+   } else if (t->sampled == CLEARED) {
       set = cleared[t->cleared].set;
       if (shares_buffer)
          pipeline = depth_only_buffer_pipeline;
@@ -664,7 +696,7 @@ check_added_color(VkCommandPool pool, const struct added_color_test *t)
     * if the driver found the read to be dead. M1 and M2 keep no record. */
    const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
    const uint64_t read = b->m5_read_img_view_bloom;
-   if (t->sampled == NOTHING ||
+   if (t->sampled == NOTHING || t->sampled == OTHER_BUFFER ||
        (t->sampled == CLEARED && (shares_image || shares_buffer)))
       CHECK(read == 0);
    else if (t->reads != KNOWN ||
@@ -701,8 +733,9 @@ check_added_color(VkCommandPool pool, const struct added_color_test *t)
 }
 
 static VkImage
-create_image(enum kind kind, VkSampleCountFlagBits samples,
-             VkImageUsageFlags usage, VkExternalMemoryHandleTypeFlags handles)
+create_image_ex(enum kind kind, VkSampleCountFlagBits samples,
+                VkImageUsageFlags usage, VkImageTiling tiling,
+                VkExternalMemoryHandleTypeFlags handles)
 {
    const VkExternalMemoryImageCreateInfo external_info = {
       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
@@ -717,12 +750,20 @@ create_image(enum kind kind, VkSampleCountFlagBits samples,
       .mipLevels = 1,
       .arrayLayers = 1,
       .samples = samples,
-      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .tiling = tiling,
       .usage = usage,
    };
    VkImage image;
    CHECK(PROC(CreateImage)(device, &info, NULL, &image) == VK_SUCCESS);
    return image;
+}
+
+static VkImage
+create_image(enum kind kind, VkSampleCountFlagBits samples,
+             VkImageUsageFlags usage, VkExternalMemoryHandleTypeFlags handles)
+{
+   return create_image_ex(kind, samples, usage, VK_IMAGE_TILING_OPTIMAL,
+                          handles);
 }
 
 static VkDeviceMemory
@@ -1310,19 +1351,33 @@ static void
 create_shared(enum cleared i, VkSampler sampler)
 {
    struct target *t = &cleared[i].target, *image = &cleared[i].shared_image;
-   t->image = create_image(
+   const bool linear = i == CLEAR_LINEAR_SHARED_WITH_BUFFER ||
+                       i == CLEAR_LINEAR_SHARED_WITH_IMAGE;
+   const bool with_image = i == CLEAR_SHARED_WITH_IMAGE ||
+                           i == CLEAR_LINEAR_SHARED_WITH_IMAGE;
+   const VkExternalMemoryHandleTypeFlags handles =
+      i == CLEAR_EXTERNAL_SHARED_WITH_BUFFER
+         ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+         : 0;
+   t->image = create_image_ex(
       COLOR, VK_SAMPLE_COUNT_1_BIT,
-      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0);
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL, handles);
    VkMemoryRequirements req, shared_req;
    PROC(GetImageMemoryRequirements)(device, t->image, &req);
-   if (i == CLEAR_SHARED_WITH_IMAGE) {
+   if (with_image) {
       image->image = create_image(
          COLOR, VK_SAMPLE_COUNT_1_BIT,
          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, 0);
       PROC(GetImageMemoryRequirements)(device, image->image, &shared_req);
    } else {
+      const VkExternalMemoryBufferCreateInfo ext_buf = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+         .handleTypes = handles,
+      };
       const VkBufferCreateInfo info = {
          .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .pNext = handles ? &ext_buf : NULL,
          .size = SIZE * SIZE * sizeof(uint32_t),
          .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
       };
@@ -1333,9 +1388,10 @@ create_shared(enum cleared i, VkSampler sampler)
    }
 
    t->memory = allocate(MAX2(req.size, shared_req.size),
-                        req.memoryTypeBits & shared_req.memoryTypeBits, 0);
+                        req.memoryTypeBits & shared_req.memoryTypeBits,
+                        handles);
    t->view = bind_and_view(COLOR, t->image, t->memory);
-   if (i == CLEAR_SHARED_WITH_IMAGE) {
+   if (with_image) {
       image->view = bind_and_view(COLOR, image->image, t->memory);
       cleared[i].set = create_set(KNOWN, sampler, image);
    } else {
@@ -1359,6 +1415,22 @@ create_added_color_objects(VkSampler sampler, VkShaderModule vs,
       create_set(KNOWN, sampler, &cleared[CLEAR_EXTERNAL].target);
    create_shared(CLEAR_SHARED_WITH_IMAGE, sampler);
    create_shared(CLEAR_SHARED_WITH_BUFFER, sampler);
+   create_shared(CLEAR_LINEAR_SHARED_WITH_BUFFER, sampler);
+   create_shared(CLEAR_LINEAR_SHARED_WITH_IMAGE, sampler);
+   create_shared(CLEAR_EXTERNAL_SHARED_WITH_BUFFER, sampler);
+   {
+      struct target *sc = &cleared[CLEAR_SWAPCHAIN].target;
+      sc->image = create_image(
+         COLOR, VK_SAMPLE_COUNT_1_BIT,
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0);
+      hk_image_from_handle(sc->image)->swapchain_memory = true;
+      VkMemoryRequirements sc_req;
+      PROC(GetImageMemoryRequirements)(device, sc->image, &sc_req);
+      sc->memory = allocate(sc_req.size, sc_req.memoryTypeBits, 0);
+      sc->view = bind_and_view(COLOR, sc->image, sc->memory);
+   }
+   cleared[CLEAR_SWAPCHAIN].set =
+      create_set(KNOWN, sampler, &cleared[CLEAR_SWAPCHAIN].target);
    for (enum cleared i = 0; i < NUM_CLEARED; ++i) {
       cleared[i].framebuffer =
          create_framebuffer(objects[COLOR].load_with_more, &cleared[i].target,
@@ -1394,8 +1466,9 @@ create_added_color_objects(VkSampler sampler, VkShaderModule vs,
    for (enum added_by i = 0; i < NUM_ADDED_BY; ++i) {
       add_color_passes[i] = create_render_pass(
          COLOR, VK_ATTACHMENT_LOAD_OP_CLEAR,
-         i == FROM_GENERAL ? VK_IMAGE_LAYOUT_GENERAL
-                           : VK_IMAGE_LAYOUT_UNDEFINED,
+         i == FROM_GENERAL     ? VK_IMAGE_LAYOUT_GENERAL
+         : i == FROM_COLOR_ATT ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                               : VK_IMAGE_LAYOUT_UNDEFINED,
          true, VK_ATTACHMENT_LOAD_OP_LOAD,
          i == AFTER_DEPTH ? late_tests
                           : fragment_shader | early_tests | late_tests,
