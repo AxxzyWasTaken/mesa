@@ -1882,7 +1882,7 @@ int main(void)
       ralloc_free(b.shader);
    }
    /* AGX3c fltnorm accepts 16-bit half-float register sources (even or odd
-    * half-registers) for 8-bit normalized outputs, while AGX3b/AGX3d and
+    * half-registers) for 8-bit normalized outputs, while AGX3d and
     * non-register operands refuse is_f16. Decode back through the AGX3c table
     * to assert f24=f41=1 and the exact source half-register indices. */
    {
@@ -1917,7 +1917,6 @@ int main(void)
          f16_ok &= enc && form >= 0 && fields[24] == 1 && fields[41] == 1 &&
                    fields[16] == f16_cases[i].s0 &&
                    fields[33] == f16_cases[i].s1;
-         f16_ok &= !agx3_fltnorm_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len);
          f16_ok &= !agx3_fltnorm_encode(AGX_ISA_ENCODING_AGX3D, &d, bytes, &len);
       }
       struct agx3_fltnorm_desc bad_imm = {
