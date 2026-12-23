@@ -78,7 +78,8 @@ TEST_F(LowerPseudo, Agx3MaterializesImmediateFloatAdd)
       SCOPED_TRACE(e.encoding * 2 + e.emit_agx3d);
       agx_shader_key key = {};
       key.dev.encoding = e.encoding;
-      key.dev.emit_agx3d = e.emit_agx3d;
+      if (e.emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
 
       /* +0 + -0 = +0, -0 + -0 = -0, 1 + -0 = 1, 1 + 1 = 2 */
       const uint8_t constants[] = {0x00, 0x80, 0x30, 0x30};
@@ -330,22 +331,22 @@ TEST_F(LowerPseudo, Agx3ImmediateFcmpselHalfMinifloatAndUnorderedFcond)
 
 TEST_F(LowerPseudo, Agx3ConstantFloatAndAgx3dControlFlowCompares)
 {
-   const enum agx_isa_encoding encodings[] = {
-      AGX_ISA_ENCODING_AGX3B,
-      AGX_ISA_ENCODING_AGX3C,
-      AGX_ISA_ENCODING_AGX3D,
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
    };
    agx_index r0l = agx_register(0, AGX_SIZE_16);
 
-   for (auto encoding : encodings) {
-      SCOPED_TRACE(encoding);
+   for (auto chip : chips) {
+      SCOPED_TRACE(agx_chip_name(chip));
       agx_shader_key key = {};
-      key.dev.encoding = encoding;
+      agx_device_key_set_target(&key.dev, chip);
 
       agx_builder *actual = agx_test_builder(mem_ctx);
       actual->shader->key = &key;
       agx_begin_cf(actual);
-      /* Integer CF compare must lower on AGX3D as well as AGX3B/AGX3C. */
+      /* Integer CF compare must lower on G18G as well as G17P and G17G. */
       agx_if_icmp(actual, agx_immediate(1), agx_zero(), 1, AGX_ICOND_UEQ, true,
                   NULL);
       /* Float CF compares of two minifloats lower to the r0l == r0l identity. */
@@ -374,17 +375,17 @@ TEST_F(LowerPseudo, Agx3ConstantFloatAndAgx3dControlFlowCompares)
 
 TEST_F(LowerPseudo, Agx3PreservesCanonicalZeroFloatControlFlowShapes)
 {
-   const enum agx_isa_encoding encodings[] = {
-      AGX_ISA_ENCODING_AGX3B,
-      AGX_ISA_ENCODING_AGX3C,
-      AGX_ISA_ENCODING_AGX3D,
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
    };
    agx_index r0l = agx_register(0, AGX_SIZE_16);
 
-   for (auto encoding : encodings) {
-      SCOPED_TRACE(encoding);
+   for (auto chip : chips) {
+      SCOPED_TRACE(agx_chip_name(chip));
       agx_shader_key key = {};
-      key.dev.encoding = encoding;
+      agx_device_key_set_target(&key.dev, chip);
 
       agx_block target = {};
       agx_builder *actual = agx_test_builder(mem_ctx);
@@ -427,18 +428,18 @@ TEST_F(LowerPseudo, Agx3PreservesCanonicalZeroFloatControlFlowShapes)
 
 TEST_F(LowerPseudo, Agx3ImmediateCmpselPreservesSaturateAndInvertCond)
 {
-   const enum agx_isa_encoding encodings[] = {
-      AGX_ISA_ENCODING_AGX3B,
-      AGX_ISA_ENCODING_AGX3C,
-      AGX_ISA_ENCODING_AGX3D,
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
    };
    agx_index hx = agx_register(0, AGX_SIZE_16);
    agx_index hy = agx_register(1, AGX_SIZE_16);
 
-   for (auto encoding : encodings) {
-      SCOPED_TRACE(encoding);
+   for (auto chip : chips) {
+      SCOPED_TRACE(agx_chip_name(chip));
       agx_shader_key key = {};
-      key.dev.encoding = encoding;
+      agx_device_key_set_target(&key.dev, chip);
 
       agx_builder *actual = agx_test_builder(mem_ctx);
       actual->shader->key = &key;
@@ -540,24 +541,13 @@ TEST_F(LowerPseudo, Agx3ImmediateCmpselLoweredFormsPackCleanly)
 {
    /* Verify that the lowered saturated f32/f16 register moves and inverted
     * two-immediate select actually pack cleanly on AGX3B, AGX3C, and G18G. */
-   const struct {
-      enum agx_chip chip;
-      enum agx_isa_encoding enc;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false},
-      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, false},
-      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true},
-   };
    agx_index hx = agx_register(0, AGX_SIZE_16);
    agx_index hy = agx_register(1, AGX_SIZE_16);
 
-   for (const auto &t : targets) {
-      SCOPED_TRACE(t.chip);
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
       agx_shader_key key = {};
-      key.dev.chip = t.chip;
-      key.dev.encoding = t.enc;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, chip);
 
       struct agx_shader_info info = {};
       agx_builder *b = agx_test_builder(mem_ctx);
@@ -586,7 +576,7 @@ TEST_F(LowerPseudo, Agx3ImmediateCmpselLoweredFormsPackCleanly)
 
       struct util_dynarray bin;
       util_dynarray_init(&bin, mem_ctx);
-      EXPECT_TRUE(agx3_pack_binary(b->shader, &bin)) << "chip=" << t.chip;
+      EXPECT_TRUE(agx3_pack_binary(b->shader, &bin)) << "chip=" << chip;
       EXPECT_GT(bin.size, 0u);
    }
 }

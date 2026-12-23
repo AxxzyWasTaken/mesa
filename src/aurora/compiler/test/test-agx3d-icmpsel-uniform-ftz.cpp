@@ -29,8 +29,7 @@ TEST(G18GIcmpsel, SignedHalfUniformComparandSignExtends)
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       struct agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       /* r60 (32-bit) compared with u90 (16-bit), selecting r62 or r63. */
@@ -76,8 +75,7 @@ TEST(G18GIcmpsel, WordUniformFirstPreservesImmediateSelect)
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
    struct agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    b->shader->key = &key;
 
    agx_index uniform = agx_uniform(90, AGX_SIZE_32);
@@ -619,9 +617,7 @@ TEST(G18GFtz, ContrastingNonFtzShaderUnchanged)
    nir_store_global(&b, r, nir_iadd_imm(&b, p, 4), .align_mul = 4);
 
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_preamble = true;
    key.reserved_preamble = 32;
    agx_preprocess_nir_g18g(b.shader);

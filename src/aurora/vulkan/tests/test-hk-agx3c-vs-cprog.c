@@ -613,8 +613,7 @@ compile_production_layout(enum agx_chip chip, uint64_t features,
 destroy_shader:
    /* Zero fake BO pointers before hk_api_shader_destroy so it does not try to
     * unreference static test storage. */
-   const unsigned nvariants = hk_num_variants(sw_stage);
-   for (unsigned i = 0; i < nvariants; ++i) {
+   for (unsigned i = 0; i < hk_num_variants(sw_stage); ++i) {
       struct hk_shader *v = &api_shader->variants[i];
       v->bo = NULL;
       if (v->only_linked) {

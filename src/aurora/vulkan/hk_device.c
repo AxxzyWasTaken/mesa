@@ -1245,9 +1245,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       const struct agx3_cdm_barrier_info info = {
          .chip = pdev->dev.chip,
          .flags = 0x5,
-         .wide_visibility =
-            agx_chip_cdm_wide_visibility(pdev->dev.chip) ||
-            agx_chip_cdm_memory_scope_wide_vis(pdev->dev.chip),
+         .wide_visibility = agx_chip_cdm_memory_scope_wide_vis(pdev->dev.chip),
          .flush_memory = agx_chip_has_record(
             pdev->dev.chip, AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
       };
@@ -1594,10 +1592,14 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
    simple_mtx_init(&dev->heap_lock, mtx_plain);
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
+      simple_mtx_init(&dev->heap_slot_users[s].lock, mtx_plain);
    u_rwlock_init(&dev->sparse_buffers.lock);
    list_inithead(&dev->sparse_buffers.list);
    dev->sparse_buffers.map_min_va = UINT64_MAX;
    dev->sparse_buffers.map_max_end = 0;
+   u_rwlock_init(&dev->alias_ranges.lock);
+   rb_tree_init(&dev->alias_ranges.tree);
    u_rwlock_init(&dev->shader_binary_cache.lock);
    dev->shader_binary_cache.count = 0;
    dev->shader_binary_cache.clock_hand = 0;
@@ -1916,6 +1918,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_scratch_fini(&dev->scratch.cs);
    simple_mtx_destroy(&dev->scratch.lock);
    u_rwlock_destroy(&dev->sparse_buffers.lock);
+   u_rwlock_destroy(&dev->alias_ranges.lock);
 
    if (dev->null_fs) {
       hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);
@@ -1934,6 +1937,8 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
       agx_bo_unreference(&dev->dev, dev->heap_slots[s]);
    simple_mtx_destroy(&dev->heap_lock);
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
+      simple_mtx_destroy(&dev->heap_slot_users[s].lock);
    hk_fs2cs_cache_finish(dev);
    hk_g17p_bg_eot_dev_cache_finish(dev);
    agx_bg_eot_cleanup(&dev->bg_eot);

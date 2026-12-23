@@ -87,6 +87,12 @@ struct hk_mesh_info {
     * together always agree. */
    bool m5_no_grid_record;
 
+   /* M5: HK_TASK_VARIANT_MAIN does not hold the API task shader, which writes
+    * memory and so must run exactly once per workgroup. It launches the
+    * children and hands on the payload that HK_TASK_VARIANT_SW recorded
+    * (hk_build_m5_task_replay()). */
+   bool m5_task_replay;
+
    /* G17P: the shader has ray queries, which only its compute variant
     * (HK_MESH_VARIANT_SW) runs. The hardware variant holds the interface with
     * the fragment shader and must not be drawn with. */

@@ -9,6 +9,8 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
+#include "hk_ray_tracing_pipeline.h"
+#include "libagx_shaders.h"
 #include "vk_alloc.h"
 
 static struct {
@@ -186,9 +188,136 @@ dispatch_delta_B(struct fixture *f, bool is_rt, uint32_t scratch_size,
                                 trace_rays_addr);
 }
 
+static unsigned
+count_words(const uint32_t *start, const uint32_t *end, uint32_t word)
+{
+   unsigned count = 0;
+   for (const uint32_t *w = start; w < end; ++w)
+      count += *w == word;
+   return count;
+}
+
+/* A trace of a pipeline with several ray generation shaders: the select
+ * launch, one strong flush, the record in front of a link, and the link. */
+static void
+test_trace_rays_select_flush(void)
+{
+   struct fixture f = {0};
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = f.cmd;
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   f.cs.sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
+   list_addtail(&f.cs.node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.cs, true);
+
+   struct agx_precompiled_shader select = {
+      .b.workgroup = {1, 1, 1},
+      .bo = f.linked.b.bo,
+      .ptr = f.linked.b.bo->va->addr,
+      .info = {.main_size = 256, .nr_gprs = 16, .agx3_staging_known = true},
+   };
+   f.dev.bg_eot.precomp[LIBAGX_TRACE_RAYS_SELECT_LAUNCH] = &select;
+
+   f.shader.b.info.uses_ray_traversal = true;
+   f.shader.b.info.ray_traversal_depth_nonzero = true;
+   f.shader.b.info.workgroup_size[0] = 8;
+   f.shader.b.info.workgroup_size[1] = 4;
+   f.shader.b.info.workgroup_size[2] = 1;
+   struct hk_rt_kernel kernels[2];
+   for (unsigned k = 0; k < ARRAY_SIZE(kernels); ++k) {
+      struct hk_api_shader *api =
+         calloc(1, hk_api_shader_size(MESA_SHADER_COMPUTE, 0));
+      assert(api);
+      api->vk.stage = MESA_SHADER_COMPUTE;
+      api->variants[0] = f.shader;
+      kernels[k] = (struct hk_rt_kernel){.shader = api, .raygen_handle_index = k + 1};
+   }
+   struct hk_ray_tracing_pipeline pipeline = {
+      .kernel_count = ARRAY_SIZE(kernels), .kernels = kernels,
+   };
+   cmd->rt.pipeline = &pipeline;
+
+   const VkStridedDeviceAddressRegionKHR sbt = {
+      .deviceAddress = 0x4000, .stride = 64, .size = 64,
+   };
+   const uint32_t weak = 0x60000160, strong = 0x60001560,
+                  strong_memory = 0x6000157c, before_link = 0x60000960;
+
+   /* No memory scope: nothing outside this trace reads what the select launch
+    * wrote. The flush replaces the launch's weak tail. */
+   uint32_t *start = f.cs.current;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   uint32_t *end = f.cs.current;
+   assert((size_t)(end - start) * 4 ==
+          AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE + AGX3_CDM_BARRIER_SIZE +
+             AGX3_CDM_STREAM_LINK_SIZE);
+   assert(end[-3] == before_link && end[-4] == strong);
+   assert(count_words(start, end, strong) == 1);
+   assert(count_words(start, end, strong_memory) == 0);
+   assert(count_words(start, end, weak) == 0);
+   assert(f.cs.stats.flushes == 1 && f.cs.anatomy_m5_strong_tails == 0);
+   assert(!cmd->state.cs.cdm_stream_has_images);
+   /* The linked launch follows the flush. */
+   assert(f.cs.strong_flush_end != f.cs.current);
+   assert(f.cs.calls_stream);
+
+   /* A dependency between two traces still flushes in front of the second
+    * select launch, which reads the shader binding table. */
+   const VkMemoryBarrier2 rtas_uav = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+      .srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                       VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+      .dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                       VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &rtas_uav,
+   };
+   start = f.cs.current;
+   hk_CmdPipelineBarrier2(cb, &dep);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   end = f.cs.current;
+   assert(start[0] == strong);
+   assert(end[-3] == before_link && end[-4] == strong);
+   assert(count_words(start, end, strong) == 2);
+   assert(count_words(start, end, strong_memory) == 0);
+   assert(f.cs.stats.flushes == 3);
+
+   /* Ray generation shaders that write images leave the stream marked. */
+   kernels[1].shader->variants[0].info.writes_images = true;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(cmd->state.cs.cdm_stream_has_images);
+
+   /* Where every dependency takes memory scope, so does this flush. */
+   f.dev.may_alias_memory = true;
+   start = f.cs.current;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   end = f.cs.current;
+   assert(end[-3] == before_link && end[-4] == strong_memory);
+   assert(count_words(start, end, strong) == 0);
+
+   cmd->rt.pipeline = NULL;
+   for (unsigned k = 0; k < ARRAY_SIZE(kernels); ++k)
+      free(kernels[k].shader);
+   hk_sync_forget_stream(cmd, &f.cs);
+   list_del(&f.cs.node);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
+   test_trace_rays_select_flush();
+
    struct fixture f = {0};
    fixture_init(&f);
 

@@ -11226,8 +11226,10 @@ agx3_g17p_sample_store_protocol(agx_context *ctx, bool colour)
          depth = 2;
          continue;
       }
+      /* A tail may only release the class: its loop is ahead of the tail
+       * (agx_reconverged_mrt_tail). */
       if (colour && I->op == AGX_OPCODE_SIGNAL_PIX && I->writeout == 1 &&
-          depth == 2) {
+          (depth == 2 || (tail && depth == 0 && !waited))) {
          depth = 3;
          continue;
       }
@@ -11409,7 +11411,7 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
       uint8_t coverage;
    } halves[192] = {0};
    const unsigned samples = ctx->key->fs.nr_samples;
-   const uint8_t full_cov = BITFIELD_MASK(samples);
+   const unsigned full_cov = BITFIELD_MASK(samples);
    bool stopped = false;
 
    agx_foreach_instr_global(ctx, I) {
@@ -11477,7 +11479,7 @@ agx3_g18_ms_mrt_background_protocol(agx_context *ctx)
          value = I->imm;
       } else if (scalar && I->op == AGX_OPCODE_GET_SR_COVERAGE &&
                  I->sr == AGX_SR_INPUT_SAMPLE_MASK) {
-         coverage = BITFIELD_MASK(samples);
+         coverage = full_cov;
       } else if (scalar && I->op == AGX_OPCODE_BITOP &&
                  I->nr_srcs == 2 && !I->saturate) {
          bool known[2] = {false};
@@ -12072,8 +12074,12 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
    bool depth_written = false, tile_ops = false, tile_loads = false;
    bool partial_stores = false;
    agx_foreach_block(ctx, block) {
-      if (tail && block != tail)
+      if (tail && block != tail) {
+         /* The tail releases class 1 for the depth loop ahead of it. */
+         agx_foreach_instr_in_block(block, I)
+            depth_written |= I->op == AGX_OPCODE_ZS_EMIT_AGX3;
          continue;
+      }
       agx_foreach_instr_in_block(block, I) {
          /* A depth export may finish its own class-1 transaction first. */
          if (I->op == AGX_OPCODE_ZS_EMIT_AGX3 && !tile_ops)

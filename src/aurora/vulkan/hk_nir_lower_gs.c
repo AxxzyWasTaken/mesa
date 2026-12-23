@@ -86,6 +86,7 @@ hk_nir_lower_gs_ex(nir_shader *gs, nir_shader **count, nir_shader **rast,
          continue;
 
       nir_opt_ray_queries(nir);
+      agx_nir_opt_gen1_candidate_type(nir);
       nir_remove_dead_variables(nir, nir_var_function_temp | nir_var_shader_temp,
                                  NULL);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));

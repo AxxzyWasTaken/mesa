@@ -355,8 +355,7 @@ TEST(Packing, LinkVaryingsBarycentric)
    }
 }
 
-/* Without agx_chip_clipped_barycentrics(): the rasterizer's barycentric
- * planes and explicit-vertex flat bindings. */
+/* The rasterizer's barycentric planes and explicit-vertex flat bindings. */
 TEST(Packing, LinkVaryingsBarycentricAndExplicitVertex)
 {
    struct agx_varyings_vs vs = {};

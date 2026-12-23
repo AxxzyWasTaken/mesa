@@ -462,9 +462,7 @@ TEST(U8x4Hsum, Pack324x8SharedZeroCopy)
 TEST(U8x4Hsum, Pack324x8G18GZeroCopyAndFallbackCompile)
 {
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_preamble = true;
 
    /* Shared-memory pack_32_4x8 and swizzled fallback compile cleanly on G18G. */

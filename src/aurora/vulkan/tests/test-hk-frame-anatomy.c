@@ -107,6 +107,7 @@ main(void)
    CHECK(strstr(buf, "m5_rt_inline_rq=") == NULL);
    CHECK(strstr(buf, "m5_as_build=") == NULL);
    CHECK(strstr(buf, "m5_as_update=") == NULL);
+   CHECK(strstr(buf, "m5_strong_tails=") == NULL);
 
    /* 2. M5 native ray-query + TraceRays stream (gen1_native_rq == false):
     * rq=1 and m5_rq=1 must both be set, and TraceRays must not double-count
@@ -115,6 +116,8 @@ main(void)
    m5_tr.m5_native_rq = true;
    m5_tr.stats.cmds = 3;
    m5_tr.stats.calls = 3;
+   m5_tr.stats.flushes = 1;
+   m5_tr.anatomy_m5_strong_tails = 2;
    hk_frame_anatomy_note_m5_rt(&m5_tr, true, true, 0);
    hk_frame_anatomy_note_m5_rt(&m5_tr, true, false, 0);
    hk_frame_anatomy_note_m5_rt(&m5_tr, false, true, 0);
@@ -127,6 +130,8 @@ main(void)
                                    false, 0);
    CHECK(strstr(buf, " rq=1 m5_rq=1 ") != NULL);
    CHECK(strstr(buf, " m5_rt_trace_rays=2") != NULL);
+   CHECK(strstr(buf, " flushes=1 ") != NULL);
+   CHECK(strstr(buf, " m5_strong_tails=2") != NULL);
    CHECK(strstr(buf, " m5_rt_inline_rq=1") != NULL);
    CHECK(strstr(buf, "m5_as_build=") == NULL);
    CHECK(strstr(buf, "m5_as_update=") == NULL);
@@ -161,6 +166,7 @@ main(void)
    a.end = a_bytes + sizeof(a_bytes);
    a.anatomy_m5_as_build = 2;
    a.anatomy_m5_rt_inline_rq = 1;
+   a.anatomy_m5_strong_tails = 1;
 
    b.cmd = &cmd;
    b.type = HK_CS_CDM;
@@ -171,6 +177,7 @@ main(void)
    b.anatomy_m5_rt_inline_rq = 4;
    b.anatomy_m5_as_build = 1;
    b.anatomy_m5_as_update = 5;
+   b.anatomy_m5_strong_tails = 2;
 
    a.placement_ops = 128;
    a.pack_dispatches = 1;
@@ -183,6 +190,7 @@ main(void)
    CHECK(a.anatomy_m5_rt_inline_rq == 5);
    CHECK(a.anatomy_m5_as_build == 3);
    CHECK(a.anatomy_m5_as_update == 5);
+   CHECK(a.anatomy_m5_strong_tails == 3);
 
    printf("hk frame anatomy m5 rt tagging: ok\n");
    return 0;

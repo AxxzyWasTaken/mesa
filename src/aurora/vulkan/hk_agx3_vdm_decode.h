@@ -71,9 +71,10 @@ extern "C" {
  * 76 / 62 / 57 add a per-binding firstInstance stride.
  * 77 / 63 / 58 store per-shader minmax_set_mask for descriptor-scoped
  * sampler min/max emulation. 79 / 65 / 60 store what Tier 1 compiles from with
- * a Tier 0 shader. */
-#define HK_AGX3_SHADER_BINARY_VERSION 79u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 65u
+ * a Tier 0 shader. 80 / 66 / 61 say whether an M5 object program replays a task
+ * kernel (hk_mesh_info::m5_task_replay). */
+#define HK_AGX3_SHADER_BINARY_VERSION 80u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 66u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
@@ -81,8 +82,8 @@ extern "C" {
  * geometry shader markers, reads_ubo, reads_storage_images,
  * fs.per_vertex_inputs, Gen4 lazy LOD-bias twin state, variant_flags5
  * lazy sampler minmax state and minmax_set_mask, the first-provoking-fan
- * record, and what Tier 1 compiles from. */
-#define HK_AGX2_SHADER_BINARY_VERSION 60u
+ * record, what Tier 1 compiles from, and m5_task_replay. */
+#define HK_AGX2_SHADER_BINARY_VERSION 61u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)
@@ -102,6 +103,12 @@ hk_shader_binary_version(enum agx_chip chip)
 #define HK_AGX3_G17P_MAX_UVS_WORDS 139u
 #define HK_AGX3_G17P_MAX_USER_WORDS 125u
 #define HK_AGX3_G17P_MAX_COEFFICIENTS 127u
+
+/* The words of a vertex that the hardware interpolates, 31 vec4. M4 and M5 Pro
+ * lose the device with 125 (#1558, #3763). A vertex program can still write
+ * HK_AGX3_G17P_MAX_USER_WORDS if the fragment shader reads none of them.
+ */
+#define HK_MAX_INTERPOLATED_WORDS 124u
 
 bool hk_agx3_vdm_program_cache_serialize(
    struct blob *blob, const struct agx_vdm_state_update_program_info *info);

@@ -25,6 +25,7 @@
 
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_layout.h"
+#include "libagx/gen1_as_metadata.h"
 #include "vulkan/runtime/bvh/vk_bvh_defines.h"
 #include "util/macros.h"
 #include "util/u_math.h"
@@ -70,6 +71,15 @@ static const uint32_t plan_collapse_spv[] = {
 static const uint32_t plan_collapse_batched_spv[] = {
 #include "bvh/hk_agx3_gen1_plan_collapse_batched.spv.h"
 };
+static const uint32_t m5_plan_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan.spv.h"
+};
+static const uint32_t m5_plan_pairs_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_pairs.spv.h"
+};
+static const uint32_t m5_plan_collapse_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_collapse.spv.h"
+};
 static const uint32_t refit_spv[] = {
 #include "bvh/hk_agx3_refit.spv.h"
 };
@@ -104,6 +114,7 @@ struct context {
    VkPipeline plan_batched, plan_pairs_batched;
    VkPipeline plan_fused_area, plan_fused_pairs_area;
    VkPipeline plan_collapse, plan_collapse_batched;
+   VkPipeline m5_plan, m5_plan_pairs, m5_plan_collapse;
    VkPipeline envelope;
    VkPipeline refit, refit_propagate, refit_inner, refit_top;
    uint32_t subgroup_size;
@@ -361,6 +372,11 @@ init(struct context *ctx)
       make_pipeline(ctx, plan_collapse_spv, sizeof(plan_collapse_spv));
    ctx->plan_collapse_batched = make_pipeline(
       ctx, plan_collapse_batched_spv, sizeof(plan_collapse_batched_spv));
+   ctx->m5_plan = make_pipeline(ctx, m5_plan_spv, sizeof(m5_plan_spv));
+   ctx->m5_plan_pairs =
+      make_pipeline(ctx, m5_plan_pairs_spv, sizeof(m5_plan_pairs_spv));
+   ctx->m5_plan_collapse =
+      make_pipeline(ctx, m5_plan_collapse_spv, sizeof(m5_plan_collapse_spv));
    ctx->plan_batched =
       make_pipeline(ctx, plan_batched_spv, sizeof(plan_batched_spv));
    ctx->plan_pairs_batched =
@@ -385,6 +401,9 @@ fini(struct context *ctx)
    vkDestroyPipeline(ctx->device, ctx->plan_fused_pairs_area, NULL);
    vkDestroyPipeline(ctx->device, ctx->plan_collapse, NULL);
    vkDestroyPipeline(ctx->device, ctx->plan_collapse_batched, NULL);
+   vkDestroyPipeline(ctx->device, ctx->m5_plan, NULL);
+   vkDestroyPipeline(ctx->device, ctx->m5_plan_pairs, NULL);
+   vkDestroyPipeline(ctx->device, ctx->m5_plan_collapse, NULL);
    vkDestroyPipeline(ctx->device, ctx->plan_batched, NULL);
    vkDestroyPipeline(ctx->device, ctx->plan_pairs_batched, NULL);
    vkDestroyPipeline(ctx->device, ctx->envelope, NULL);
@@ -564,8 +583,7 @@ phase_threads(const struct hk_agx3_plan_args *args, uint32_t phase)
 }
 
 static void
-run_plan(struct context *ctx, bool fused, bool pairs,
-         const struct hk_agx3_plan_args *base_args)
+begin_commands(struct context *ctx)
 {
    VK_OK(vkResetCommandBuffer(ctx->cmd, 0));
    const VkCommandBufferBeginInfo binfo = {
@@ -573,12 +591,55 @@ run_plan(struct context *ctx, bool fused, bool pairs,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
    };
    VK_OK(vkBeginCommandBuffer(ctx->cmd, &binfo));
+}
+
+static void
+submit_commands(struct context *ctx)
+{
+   VK_OK(vkEndCommandBuffer(ctx->cmd));
+   const VkSubmitInfo sinfo = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &ctx->cmd,
+   };
+   VK_OK(vkQueueSubmit(ctx->queue, 1, &sinfo, VK_NULL_HANDLE));
+   VK_OK(vkQueueWaitIdle(ctx->queue));
+}
+
+/* Record the first `count` phases of a multi-phase plan. */
+static void
+cmd_plan_phases(struct context *ctx, VkPipeline plan, VkPipeline collapse,
+                const struct hk_agx3_plan_args *args, unsigned count)
+{
    const VkMemoryBarrier bar = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
       .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
    };
+   for (unsigned p = 0; p < count; ++p) {
+      const uint32_t phase = plan_phases[p];
+      if (!phase_threads(args, phase))
+         continue;
+      vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        phase == HK_AGX3_PLAN_COLLAPSE ? collapse : plan);
+      struct hk_agx3_plan_args push = *args;
+      push.phase = phase;
+      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                         sizeof(push), &push);
+      vkCmdDispatch(ctx->cmd, (phase_threads(args, phase) + 63u) / 64u, 1, 1);
+      if (phase != 4) {
+         vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar,
+                              0, NULL, 0, NULL);
+      }
+   }
+}
 
+static void
+run_plan(struct context *ctx, bool fused, bool pairs,
+         const struct hk_agx3_plan_args *base_args)
+{
+   begin_commands(ctx);
    if (fused) {
       VkPipeline pipe =
          HK_AGX3B_PLAN_BY_AREA(base_args->build_flags, base_args->geometry_type)
@@ -591,35 +652,10 @@ run_plan(struct context *ctx, bool fused, bool pairs,
                          sizeof(push), &push);
       vkCmdDispatch(ctx->cmd, 1, 1, 1);
    } else {
-      for (unsigned p = 0; p < ARRAY_SIZE(plan_phases); ++p) {
-         const uint32_t phase = plan_phases[p];
-         if (!phase_threads(base_args, phase))
-            continue;
-         vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                           phase == HK_AGX3_PLAN_COLLAPSE ? ctx->plan_collapse
-                           : pairs ? ctx->plan_pairs : ctx->plan);
-         struct hk_agx3_plan_args push = *base_args;
-         push.phase = phase;
-         vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                            0, sizeof(push), &push);
-         vkCmdDispatch(ctx->cmd,
-                       (phase_threads(base_args, phase) + 63u) / 64u, 1, 1);
-         if (phase != 4) {
-            vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                                 &bar, 0, NULL, 0, NULL);
-         }
-      }
+      cmd_plan_phases(ctx, pairs ? ctx->plan_pairs : ctx->plan,
+                      ctx->plan_collapse, base_args, ARRAY_SIZE(plan_phases));
    }
-
-   VK_OK(vkEndCommandBuffer(ctx->cmd));
-   const VkSubmitInfo sinfo = {
-      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-      .commandBufferCount = 1,
-      .pCommandBuffers = &ctx->cmd,
-   };
-   VK_OK(vkQueueSubmit(ctx->queue, 1, &sinfo, VK_NULL_HANDLE));
-   VK_OK(vkQueueWaitIdle(ctx->queue));
+   submit_commands(ctx);
 }
 
 static uint32_t
@@ -870,6 +906,10 @@ enum tree_bounds {
    BOUNDS_POINT,
    /* Some areas are infinite or undefined: any valid plan will do. */
    BOUNDS_UNDEFINED,
+   /* Small whole numbers: exact sums of areas, and many of them equal. */
+   BOUNDS_GRID,
+   /* The same with some areas infinite or undefined. */
+   BOUNDS_GRID_UNDEFINED,
 };
 
 struct tree_case {
@@ -964,6 +1004,17 @@ make_leaf_bounds(struct tree *tree)
       struct vk_aabb *box = (struct vk_aabb *)node_bounds(tree, i);
       float size[3];
       const float scale = i % 11 == 5 ? 40.0f : 2.0f;
+      if (tree->info.bounds >= BOUNDS_GRID) {
+         for (unsigned a = 0; a < 3; ++a) {
+            at[a] = random_u32(&tree->seed) % 16;
+            size[a] = random_u32(&tree->seed) % 4;
+         }
+         if (tree->info.bounds == BOUNDS_GRID_UNDEFINED && i % 37 == 11)
+            size[i % 3] = INFINITY;
+         box->min = (vec3){at[0], at[1], at[2]};
+         box->max = (vec3){at[0] + size[0], at[1] + size[1], at[2] + size[2]};
+         continue;
+      }
       for (unsigned a = 0; a < 3; ++a) {
          at[a] += (random_float(&tree->seed) - 0.5f) * 8.0f;
          size[a] = tree->info.bounds == BOUNDS_POINT
@@ -1480,20 +1531,27 @@ run_update(struct context *ctx, const struct retained *saved,
 {
    const struct hk_agx3_retained_state *state = saved->state;
    const uint32_t jobs = state->job_count;
-   uint64_t refit_gpu, counters_gpu, bounds_gpu, status_gpu, grids_gpu;
+   uint64_t refit_gpu, counters_gpu, bounds_gpu, status_gpu, grids_gpu, metadata_gpu;
    struct hk_agx3_refit_state *refit = alloc_arena(ctx, sizeof(*refit), 8, &refit_gpu);
    uint32_t *counters = alloc_arena(ctx, jobs * sizeof(*counters), 4, &counters_gpu);
    struct vk_aabb *bounds = alloc_arena(ctx, jobs * sizeof(*bounds), 8, &bounds_gpu);
    uint32_t *status = alloc_arena(ctx, (jobs + 1) * sizeof(*status), 4, &status_gpu);
    uint32_t (*grids)[HK_AGX3_REFIT_GRID_BYTES / 4] =
       alloc_arena(ctx, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids), 8, &grids_gpu);
+   struct libagx_gen1_as_metadata *metadata =
+      alloc_arena(ctx, sizeof(*metadata), 8, &metadata_gpu);
+   *metadata = (struct libagx_gen1_as_metadata){
+      .native_base = saved->gpu, .leaf_bound = plan->leaf_bound,
+      .node_bound = plan->node_bound,
+   };
    memset(counters, 0xa5, jobs * sizeof(*counters));
    memset(bounds, 0xff, jobs * sizeof(*bounds)); /* NaN */
    memset(status, 0xff, (jobs + 1) * sizeof(*status));
    memset(grids, 0xa5, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids));
 
    struct hk_agx3_refit_args args = {
-      .retained = saved->gpu, .header = plan->header, .refit = refit_gpu,
+      .retained = saved->gpu, .metadata = metadata_gpu,
+      .header = plan->header, .refit = refit_gpu,
       .counters = top ? 0 : counters_gpu, .bounds = bounds_gpu,
       .output_bvh = plan->output_bvh, .root_offset = plan->root_offset,
       .leaf_bound = plan->leaf_bound, .node_bound = plan->node_bound,
@@ -1502,7 +1560,8 @@ run_update(struct context *ctx, const struct retained *saved,
    };
    run_refit(ctx, ctx->refit, &args, sizeof(args), 1);
    const bool deeper = state->deepest_level >= levels;
-   assert(refit->job_count == jobs && refit->retained == saved->gpu);
+   assert(refit->job_count == jobs && refit->retained == saved->gpu &&
+          refit->leaf_bound == plan->leaf_bound);
    assert(refit->dispatch[0] ==
           DIV_ROUND_UP(state->leaf_jobs, HK_AGX3_NODE_JOBS_PER_GROUP));
    /* The launch geometries of every indirect pass: the command processor
@@ -1777,6 +1836,165 @@ test_reference(struct context *ctx)
          }
       }
    }
+}
+
+/* The terms and their order are those of the planners' half_area(): an infinite
+ * extent times none is undefined. */
+static float
+half_area(const struct tree *tree, uint32_t index)
+{
+   const struct vk_aabb *box = node_bounds(tree, index);
+   const float x = box->max.x - box->min.x, y = box->max.y - box->min.y,
+               z = box->max.z - box->min.z;
+   return x * (y + z) + y * z;
+}
+
+static bool
+same_cost(float a, float b)
+{
+   return a == b || (isnan(a) && isnan(b));
+}
+
+struct budget_coverage {
+   uint32_t solved;
+   uint32_t even;      /* the even split, although others cost the same */
+   uint32_t uneven;    /* the first of several others that cost the same */
+   uint32_t undefined; /* the even split at an undefined cost */
+};
+
+/* The records of the solved nodes hold for each budget the cost, the levels and
+ * the budgets of the children, exactly: of splits that cost the same, the even
+ * one, else the one with the least for the child of the greater index. */
+static void
+check_forests(const struct tree *tree, const struct plan_output *out,
+              struct budget_coverage *coverage)
+{
+   const uint32_t leaves = tree->info.leaves, nodes = leaves + tree->internal_count;
+   const bool split = tree->info.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   const struct hk_agx3_plan_forest *records =
+      (const struct hk_agx3_plan_forest *)out->jobs;
+   float (*cost)[9] = calloc(nodes, sizeof(*cost)); /* by budget */
+   uint32_t (*levels)[9] = calloc(nodes, sizeof(*levels));
+   assert(cost && levels);
+   for (uint32_t n = 0; n < nodes; ++n) {
+      uint32_t list[8], count;
+      const bool cluster = reference_cluster(tree, n, list, &count);
+      const float area = half_area(tree, n);
+      if (n < leaves || (cluster && !split)) {
+         for (unsigned i = 1; i <= 8; ++i) {
+            cost[n][i] = area;
+            levels[n][i] = 1;
+         }
+         continue;
+      }
+      const uint32_t *child = tree->child[n - leaves];
+      const uint32_t a = MAX2(child[0], child[1]), b = MIN2(child[0], child[1]);
+      float best[9];
+      uint32_t share[9], height[9];
+      for (unsigned i = 2; i <= 8; ++i) {
+         const uint32_t even = i / 2;
+         uint32_t equal = 0;
+         share[i] = even;
+         best[i] = cost[a][even] + cost[b][i - even];
+         for (unsigned j = 1; j < i; ++j) {
+            const float c = cost[a][j] + cost[b][i - j];
+            if (c < best[i]) {
+               best[i] = c;
+               share[i] = j;
+            }
+         }
+         for (unsigned j = 1; j < i; ++j)
+            equal += cost[a][j] + cost[b][i - j] == best[i];
+         height[i] = MAX2(levels[a][share[i]], levels[b][i - share[i]]);
+         coverage->undefined += isnan(best[i]);
+         coverage->even += share[i] == even && equal > 1;
+         coverage->uneven += share[i] != even && equal > 1;
+      }
+
+      uint32_t first = cluster ? 0 : share[8], second = cluster ? 0 : 8 - share[8];
+      uint32_t first_budgets = first, second_budgets = second;
+      bool native = true;
+      cost[n][1] = area + (cluster ? 0.0f : best[8]);
+      levels[n][1] = cluster ? 1 : height[8] + 1;
+      for (unsigned i = 2; i <= 8; ++i) {
+         cost[n][i] = cost[n][i - 1];
+         levels[n][i] = levels[n][i - 1];
+         if (cluster ? best[i] < cost[n][i] : best[i] <= cost[n][i]) {
+            cost[n][i] = best[i];
+            levels[n][i] = height[i];
+            first = share[i];
+            second = i - share[i];
+            native = false;
+         }
+         first_budgets |= first << (4 * i - 4);
+         second_budgets |= second << (4 * i - 4);
+      }
+
+      /* The flags are the planners' own: a cluster, native at a budget of 8. */
+      const struct hk_agx3_plan_forest *got = &records[n];
+      const uint32_t parent = MIN2(tree->parent[n], 0x3ffffffu);
+      assert(got->first == (a | (cluster ? 1u << 31 : 0)));
+      assert(got->parent == (parent | (native ? 1u << 31 : 0)));
+      assert(got->first_budgets == first_budgets);
+      assert(got->second_budgets == second_budgets);
+      for (unsigned i = 1; i <= 8; ++i) {
+         assert(same_cost(got->cost[i - 1], cost[n][i]));
+         assert(((got->height[(i - 1) / 2] >> ((i - 1) % 2 * 16)) & 0xffff) ==
+                levels[n][i]);
+      }
+      coverage->solved++;
+      if (n == nodes - 1)
+         assert(out->state->depth == levels[n][1]);
+   }
+   free(cost);
+   free(levels);
+}
+
+/* Both families solve the budgets of every node alike, in any order of arrival,
+ * ties and undefined costs included. */
+static void
+test_forests(struct context *ctx)
+{
+   static const VkGeometryTypeKHR types[] = {
+      VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      VK_GEOMETRY_TYPE_INSTANCES_KHR,
+      VK_GEOMETRY_TYPE_AABBS_KHR,
+   };
+   static const uint32_t sizes[] = {2, 9, 47, 300, 700};
+   struct budget_coverage coverage = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes) * 3 * 3 * 2 * 2; ++i) {
+      const unsigned type = i / 4 % 3;
+      const struct tree_case info = {
+         .leaves = sizes[i / 36],
+         .shape = i / 12 % 3,
+         .geometry_type = types[type],
+         .bounds = i & 1 ? BOUNDS_GRID_UNDEFINED : BOUNDS_GRID,
+         .pairs = type == 0 && (i & 2),
+         .mixed_opacity = type == 0 && (i & 1),
+      };
+      for (unsigned family = 0; family < 2; ++family) {
+         struct tree tree;
+         struct plan_output out;
+         struct hk_agx3_plan_args args;
+         ctx->used = 0;
+         make_tree(ctx, &tree, &info, &out, &args);
+         begin_commands(ctx);
+         if (family) {
+            cmd_plan_phases(ctx, info.pairs ? ctx->m5_plan_pairs : ctx->m5_plan,
+                            ctx->m5_plan_collapse, &args, 3);
+         } else {
+            cmd_plan_phases(ctx, info.pairs ? ctx->plan_pairs : ctx->plan,
+                            ctx->plan_collapse, &args, 3);
+         }
+         submit_commands(ctx);
+         check_forests(&tree, &out, &coverage);
+         free_tree(&tree);
+      }
+   }
+   assert(coverage.even && coverage.uneven && coverage.undefined);
+   printf("Checked the budgets of %u nodes: %u even and %u other splits of equal "
+          "cost, %u of undefined cost\n", coverage.solved, coverage.even,
+          coverage.uneven, coverage.undefined);
 }
 
 /* Above 384 instances the multi-phase planner clears the pointer table in its
@@ -2173,6 +2391,7 @@ main(void)
    test_case(&ctx, 384, VK_GEOMETRY_TYPE_INSTANCES_KHR, false, true, false,
              false);
    test_reference(&ctx);
+   test_forests(&ctx);
    test_unfused_instance_pointers(&ctx);
    test_negative_controls(&ctx);
    test_envelope(&ctx, VK_GEOMETRY_TYPE_TRIANGLES_KHR);

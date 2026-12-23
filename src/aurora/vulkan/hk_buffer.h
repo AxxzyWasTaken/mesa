@@ -54,6 +54,9 @@ struct hk_buffer {
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
 
+   /* The buffer's range of va, if it has one. */
+   struct hk_alias_range alias_range;
+
    /** Capture/replay address the application asked for, 0 for none. */
    uint64_t opaque_capture_address;
 

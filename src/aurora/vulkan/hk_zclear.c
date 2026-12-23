@@ -43,9 +43,8 @@ hk_zclear_init_stats_once(void)
    call_once(&hk_zclear_env_once, hk_zclear_env_init);
 }
 
-/* Depth layers that hold one value (struct hk_zclear_state). Gated by
- * AGX_CAP_ZCLEAR_DEPTH_LOAD so only hardware-verified chips with the
- * render-resource draw-write invalidation hook opt in. */
+/* Depth layers that hold one value (struct hk_zclear_state). Only for chips
+ * whose draws run the invalidation hook in hk_m5_note_render_resources(). */
 bool
 hk_zclear_device_enabled(const struct hk_device *dev)
 {

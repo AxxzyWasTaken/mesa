@@ -411,9 +411,9 @@ main(void)
    f.fragment_varying_components = 3;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
 
-   /* G18G carries AGX_CAP_VARYING_OUTPUT_128 (max 125 user words, 139 UVS
-    * words) when the fragment stage consumes no varyings (e.g. transform
-    * feedback or rasterizer discard). */
+   /* G18G takes 125 user words (agx_chip_max_uvs_user_words()) and 139 UVS
+    * words (agx_chip_max_uvs_words()) when the fragment stage consumes no
+    * varyings (e.g. transform feedback or rasterizer discard). */
    {
       struct agx_ppp_hal300_graphics_fields tf = {
          .fragment_program = UINT64_C(0x10000170700),
@@ -681,8 +681,6 @@ main(void)
          .varying_table = UINT64_C(0x10000000480),
       };
       struct agx_ppp_hal300_graphics_core g_out;
-      CHECK(agx_chip_clipped_barycentrics(AGX_CHIP_G18G));
-      CHECK(agx_chip_clipped_barycentrics(AGX_CHIP_G17G));
       CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &g_out));
       CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17G, &g, &g_out));
       const uint8_t *r3 = g_out.bytes + g_out.offsets[3];

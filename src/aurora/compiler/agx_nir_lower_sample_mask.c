@@ -1461,16 +1461,144 @@ struct g17p_tile_sample_state {
    unsigned samples;
    nir_def *coverage;
    nir_block *block;
-   /* G18G also intersects dynamic non-coverage masks with live SR39. */
-   bool g18;
 };
 
 static bool
-g18_mask_uses_active_samples(nir_def *def)
+mask_uses_sample_groups_rec(nir_def *def, const nir_phi_instr **seen_phis,
+                            unsigned num_seen, unsigned depth)
+{
+   if (depth > 24)
+      return false;
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      return nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_load_sample_groups_agx;
+   }
+
+   if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      for (unsigned i = 0; i < num_seen; ++i) {
+         if (seen_phis[i] == phi)
+            return true;
+      }
+      if (num_seen >= 8 || exec_list_is_empty(&phi->srcs))
+         return false;
+      seen_phis[num_seen] = phi;
+      nir_foreach_phi_src(src, phi) {
+         if (!mask_uses_sample_groups_rec(src->src.ssa, seen_phis,
+                                          num_seen + 1, depth + 1))
+            return false;
+      }
+      return true;
+   }
+
+   nir_alu_instr *alu = nir_def_as_alu_or_null(def);
+   if (!alu)
+      return false;
+
+   switch (alu->op) {
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+   case nir_op_mov:
+      return mask_uses_sample_groups_rec(alu->src[0].src.ssa, seen_phis,
+                                         num_seen, depth + 1);
+   case nir_op_ushr:
+      /* load_sample_groups_agx packs up to four 4-bit coverage subsets into
+       * 4-bit nibbles; shifting right by a multiple of 4 selects the next
+       * group, which remains a subset of live hardware coverage. */
+      if (!nir_src_is_const(alu->src[1].src) ||
+          (nir_src_as_uint(alu->src[1].src) & 3u) != 0)
+         return false;
+      return mask_uses_sample_groups_rec(alu->src[0].src.ssa, seen_phis,
+                                         num_seen, depth + 1);
+   default:
+      return false;
+   }
+}
+
+static bool
+mask_uses_active_samples_rec(nir_def *def, const nir_phi_instr **seen_phis,
+                             unsigned num_seen, unsigned depth)
+{
+   if (depth > 24)
+      return false;
+
+   if (mask_uses_sample_groups_rec(def, seen_phis, num_seen, depth))
+      return true;
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const)
+      return def->num_components == 1 &&
+             nir_src_as_uint(nir_src_for_ssa(def)) == 0;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+      return op == nir_intrinsic_load_active_samples_agx ||
+             op == nir_intrinsic_load_sample_mask ||
+             op == nir_intrinsic_load_sample_groups_agx;
+   }
+
+   if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      for (unsigned i = 0; i < num_seen; ++i) {
+         if (seen_phis[i] == phi)
+            return true;
+      }
+      if (num_seen >= 8 || exec_list_is_empty(&phi->srcs))
+         return false;
+      seen_phis[num_seen] = phi;
+      nir_foreach_phi_src(src, phi) {
+         if (!mask_uses_active_samples_rec(src->src.ssa, seen_phis,
+                                           num_seen + 1, depth + 1))
+            return false;
+      }
+      return true;
+   }
+
+   nir_alu_instr *alu = nir_def_as_alu_or_null(def);
+   if (!alu)
+      return false;
+
+   switch (alu->op) {
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+   case nir_op_mov:
+      return mask_uses_active_samples_rec(alu->src[0].src.ssa, seen_phis,
+                                          num_seen, depth + 1);
+   case nir_op_iand:
+      return mask_uses_active_samples_rec(alu->src[0].src.ssa, seen_phis,
+                                          num_seen, depth + 1) ||
+             mask_uses_active_samples_rec(alu->src[1].src.ssa, seen_phis,
+                                          num_seen, depth + 1);
+   case nir_op_ior:
+   case nir_op_ixor:
+      return mask_uses_active_samples_rec(alu->src[0].src.ssa, seen_phis,
+                                          num_seen, depth + 1) &&
+             mask_uses_active_samples_rec(alu->src[1].src.ssa, seen_phis,
+                                          num_seen, depth + 1);
+   case nir_op_bcsel:
+      return mask_uses_active_samples_rec(alu->src[1].src.ssa, seen_phis,
+                                          num_seen, depth + 1) &&
+             mask_uses_active_samples_rec(alu->src[2].src.ssa, seen_phis,
+                                          num_seen, depth + 1);
+   default:
+      return false;
+   }
+}
+
+static bool
+mask_uses_active_samples(nir_def *def)
+{
+   const nir_phi_instr *seen_phis[8];
+   return mask_uses_active_samples_rec(def, seen_phis, 0, 0);
+}
+
+static bool
+mask_uses_local_deref(nir_def *def)
 {
    nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(def);
-   if (intr && (intr->intrinsic == nir_intrinsic_load_active_samples_agx ||
-                intr->intrinsic == nir_intrinsic_load_sample_mask))
+   if (intr && intr->intrinsic == nir_intrinsic_load_deref)
       return true;
 
    nir_alu_instr *alu = nir_def_as_alu_or_null(def);
@@ -1478,11 +1606,11 @@ g18_mask_uses_active_samples(nir_def *def)
       return false;
 
    if (alu->op == nir_op_u2u16)
-      return g18_mask_uses_active_samples(alu->src[0].src.ssa);
+      return mask_uses_local_deref(alu->src[0].src.ssa);
 
    if (alu->op == nir_op_iand)
-      return g18_mask_uses_active_samples(alu->src[0].src.ssa) ||
-             g18_mask_uses_active_samples(alu->src[1].src.ssa);
+      return mask_uses_local_deref(alu->src[0].src.ssa) ||
+             mask_uses_local_deref(alu->src[1].src.ssa);
 
    return false;
 }
@@ -1523,14 +1651,16 @@ lower_g17p_tile_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
    }
 
-   /* Already a live expression: per-sample lowerings have ANDed the mask
-    * with an active-sample register, which is the register form. On G18G, a
-    * dynamic mask that was not derived from live hardware coverage (such as an
-    * exported gl_SampleMask in an alpha-to-coverage epilog) must still be
-    * intersected with SR39 so tile ops do not write samples killed by
+   /* Already a live expression: if it is already derived from live hardware
+    * coverage (SR39), leave it alone. If it still depends on an un-lowered
+    * per-sample loop variable (load_deref), wait for loop unrolling so all
+    * unrolled iterations share a single SR39 read. Otherwise (such as an
+    * exported gl_SampleMask or folded alpha-to-coverage mask), intersect it
+    * with live SR39 so tile ops never write samples killed by early depth or
     * coverage updates. */
    if (!nir_src_is_const(intr->src[src])) {
-      if (!state->g18 || g18_mask_uses_active_samples(intr->src[src].ssa))
+      if (mask_uses_active_samples(intr->src[src].ssa) ||
+          mask_uses_local_deref(intr->src[src].ssa))
          return false;
 
       b->cursor = nir_before_instr(&intr->instr);
@@ -1599,7 +1729,7 @@ agx_nir_lower_g18_tile_samples(nir_shader *s, unsigned nr_samples)
    if (nr_samples != 2 && nr_samples != 4)
       return false;
 
-   struct g17p_tile_sample_state state = {.samples = nr_samples, .g18 = true};
+   struct g17p_tile_sample_state state = {.samples = nr_samples};
    return nir_shader_intrinsics_pass(s, lower_g17p_tile_sample,
                                      nir_metadata_control_flow, &state);
 }

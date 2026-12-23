@@ -696,6 +696,24 @@ if with_tests and with_tools.contains('drm-shim')
         suite : ['asahi'],
       )
     endforeach
+
+    asahi_noop_gl_test = executable(
+      'asahi-noop-gl',
+      files('tests/test-agx-noop-gl.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_dl],
+    )
+    test(
+      'asahi-noop-gl',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_noop_gl_test],
+      env : [
+        'ASAHI_SHIM_CHIP=g13g',
+        'GALLIUM_NOOP=1',
+        '__EGL_VENDOR_LIBRARY_FILENAMES=' + join_paths(meson.project_build_root(), 'src/egl/devenv_glvnd_egl.json'),
+      ],
+      suite : ['asahi'],
+    )
   endif
 
   asahi_submit_test = executable(
@@ -931,6 +949,24 @@ if with_tests and with_tools.contains('drm-shim')
         'ASAHI_SHIM_CHIP=' + chip,
         'AGX_TEST_INTERCHANGE_SHARED_BO=1',
       ],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Only the M5 build of libagx has the AX12 and AX03 decode programs.
+  foreach chip : ['g13g', 'g17p', 'g17s']
+    test(
+      'asahi-' + chip + '-gallium-video-interchange-export',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        asahi_g17p_blit_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'AGX_TEST_VIDEO_INTERCHANGE_EXPORT=1',
+      ] + (chip == 'g17s' ? ['AGX_TEST_VIDEO_INTERCHANGE_IMPORTS=1'] : []),
       suite : ['asahi'],
     )
   endforeach

@@ -1309,18 +1309,18 @@ hk_cmd_pending_begin(struct hk_device *dev, unsigned chunks,
    }
 
    if (!p) {
-      const size_t bos_bytes =
-         extra_bo_count > HK_CMD_PENDING_INLINE_BOS
-            ? (size_t)extra_bo_count * sizeof(struct agx_bo *)
-            : 0;
       const size_t per_chunk = 2 * sizeof(uint32_t) + sizeof(bool);
-      if (extra_bo_count > (SIZE_MAX - sizeof(*p)) / sizeof(struct agx_bo *) ||
+      size_t bos_bytes = 0, sync_bytes = 0, size;
+      if ((extra_bo_count > HK_CMD_PENDING_INLINE_BOS &&
+           __builtin_mul_overflow(extra_bo_count, sizeof(struct agx_bo *),
+                                  &bos_bytes)) ||
           (chunks > 1 &&
-           (size_t)chunks > (SIZE_MAX - sizeof(*p) - bos_bytes) / per_chunk))
+           __builtin_mul_overflow(chunks, per_chunk, &sync_bytes)) ||
+          __builtin_add_overflow(sizeof(*p), bos_bytes, &size) ||
+          __builtin_add_overflow(size, sync_bytes, &size))
          return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-      const size_t sync_bytes = chunks > 1 ? (size_t)chunks * per_chunk : 0;
-      p = vk_zalloc(&dev->vk.alloc, sizeof(*p) + bos_bytes + sync_bytes, 8,
+      p = vk_zalloc(&dev->vk.alloc, size, 8,
                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
       if (!p)
          return VK_ERROR_OUT_OF_HOST_MEMORY;

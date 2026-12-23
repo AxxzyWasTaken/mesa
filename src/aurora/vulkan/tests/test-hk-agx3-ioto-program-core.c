@@ -1692,7 +1692,8 @@ test_coverage_initial_pixel_dependencies(void)
       desc.uniform_range_count = resources;
       for (unsigned partitions = 1; partitions <= 3; ++partitions) {
          struct hk_agx3_g17p_graphics_program opaque, coverage;
-         desc.colour_classes = BITFIELD_MASK(partitions);
+         const unsigned classes = BITFIELD_MASK(partitions);
+         desc.colour_classes = classes;
          desc.writes_sample_mask = false;
          CHECK(hk_agx3_g17p_basic_graphics_program_generate(
             AGX_CHIP_G17P, &desc, &opaque));

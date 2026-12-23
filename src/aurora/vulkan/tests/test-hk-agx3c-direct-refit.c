@@ -287,14 +287,20 @@ finish(struct context *ctx)
 }
 
 static void *
-reserve(struct context *ctx, size_t bytes)
+reserve_aligned(struct context *ctx, size_t bytes, size_t align)
 {
-   ctx->used = ALIGN_POT(ctx->used, 64);
+   ctx->used = ALIGN_POT(ctx->used, align);
    assert(ctx->used + bytes <= ARENA_BYTES);
    void *ptr = ctx->map + ctx->used;
    ctx->used += bytes;
    memset(ptr, 0, bytes);
    return ptr;
+}
+
+static void *
+reserve(struct context *ctx, size_t bytes)
+{
+   return reserve_aligned(ctx, bytes, 64);
 }
 
 static uint64_t
@@ -347,7 +353,11 @@ bind(struct context *ctx, VkPipeline pipeline, const void *push, size_t size)
 }
 
 struct as {
-   uint64_t *image;
+   uint8_t *structure; /* what the application has the address of */
+   uint64_t *image;    /* at the next multiple of the image alignment */
+   /* What the structure keeps, laid out for `bound` leaves. */
+   uint32_t bound, nodes;
+   size_t retained_offset, plan_offset, bytes;
    uint8_t *plan;
    uint8_t *bounds;
    uint32_t *status;
@@ -385,12 +395,106 @@ write_vertices(void *data, bool half, uint32_t triangles, uint32_t phase,
    }
 }
 
+static struct as
+create_as(struct context *ctx, uint32_t bound, uint32_t address_offset)
+{
+   struct hk_agx3_as_layout layout;
+   assert(hk_agx3_as_layout_init(bound, &layout));
+   struct as as = {.bound = bound, .nodes = layout.node_bound};
+   as.retained_offset = ALIGN_POT(layout.as_bytes, 8);
+   as.plan_offset = ALIGN_POT(as.retained_offset + sizeof(struct vk_ir_header) +
+                                 (as.nodes - bound) * sizeof(struct vk_ir_box_node), 8);
+   as.bytes = as.plan_offset + HK_M5_PLAN_BYTES(as.nodes, bound);
+   as.structure = (uint8_t *)reserve_aligned(ctx, address_offset + as.bytes,
+                                             LIBAGX_M5_AS_IMAGE_ALIGN) + address_offset;
+   as.image = (uint64_t *)(as.structure - address_offset +
+                           (address_offset ? LIBAGX_M5_AS_IMAGE_ALIGN : 0));
+   assert(va(ctx, as.image) == LIBAGX_M5_AS_IMAGE_ADDRESS(va(ctx, as.structure)));
+   as.plan = as.structure + as.plan_offset;
+   return as;
+}
+
+/* The envelope pass of a build or a copy leaves this behind the image. */
+static struct libagx_m5_as_metadata *
+trailer(const struct as *as)
+{
+   const uint64_t image_bytes = as->image[9] ? as->image[9]
+                                             : LIBAGX_M5_AS_EMPTY_IMAGE_BYTES;
+   uint8_t *metadata = (uint8_t *)as->image + image_bytes;
+   assert(metadata + LIBAGX_M5_AS_METADATA_BYTES <= as->structure + as->retained_offset);
+   return (struct libagx_m5_as_metadata *)metadata;
+}
+
+static struct libagx_m5_as_metadata
+retained_span(const struct as *as)
+{
+   return (struct libagx_m5_as_metadata){
+      .retained_offset = as->retained_offset,
+      .retained_bytes = as->bytes - as->retained_offset,
+   };
+}
+
+static uint32_t
+move(uint32_t node, uint32_t from, uint32_t to)
+{
+   return node < from || node == UINT32_MAX ? node : node - from + to;
+}
+
+/* A copy keeps what its source keeps, laid out for its own bound. */
+static void
+check_copy(const struct as *copy, const struct as *source, uint32_t active,
+           uint32_t jobs)
+{
+   const uint32_t stride = sizeof(struct vk_ir_triangle_node);
+   const uint32_t from = source->bound * stride, to = copy->bound * stride;
+   uint32_t want[sizeof(struct vk_ir_header) / 4];
+   memcpy(want, source->structure + source->retained_offset, sizeof(want));
+   assert(want[HK_M5_RETAINED_LEAF_BOUND_WORD] == source->bound);
+   want[HK_M5_RETAINED_LEAF_BOUND_WORD] = copy->bound;
+   assert(!memcmp(copy->structure + copy->retained_offset, want, sizeof(want)));
+
+   assert(!memcmp(copy->plan + HK_M5_PLAN_STATE, source->plan + HK_M5_PLAN_STATE,
+                  sizeof(struct hk_agx3_plan_state)));
+   struct hk_agx3_envelope_job envelope =
+      *(struct hk_agx3_envelope_job *)(source->plan + HK_M5_PLAN_ENVELOPE);
+   envelope.bounds = move(envelope.bounds, from, to);
+   envelope.leaf_bound = copy->bound;
+   assert(!memcmp(copy->plan + HK_M5_PLAN_ENVELOPE, &envelope, sizeof(envelope)));
+
+   const uint32_t *parents = (void *)(source->plan + HK_M5_PLAN_PARENTS);
+   const uint32_t *copied = (void *)(copy->plan + HK_M5_PLAN_PARENTS);
+   for (uint32_t n = 0; n < active; ++n)
+      assert(copied[n] == move(parents[n], source->bound, copy->bound));
+   for (uint32_t n = 0; n < jobs; ++n)
+      assert(copied[copy->bound + n] ==
+             move(parents[source->bound + n], source->bound, copy->bound));
+
+   const struct hk_m5_retained_job *from_jobs =
+      (void *)(source->plan + HK_M5_PLAN_JOBS(source->nodes));
+   const struct hk_m5_retained_job *to_jobs =
+      (void *)(copy->plan + HK_M5_PLAN_JOBS(copy->nodes));
+   for (uint32_t j = 0; j < jobs; ++j) {
+      struct hk_m5_retained_job job = from_jobs[j];
+      job.ir_offset = move(job.ir_offset, from, to);
+      for (unsigned c = 0; c < 8; ++c)
+         job.triangle_offsets[c] = move(job.triangle_offsets[c], from, to);
+      assert(!memcmp(&to_jobs[j], &job, sizeof(job)));
+   }
+   if (copy->bound == source->bound)
+      assert(!memcmp(copy->structure + copy->retained_offset,
+                     source->structure + source->retained_offset,
+                     source->bytes - source->retained_offset));
+}
+
+/* Updates in place of a structure built for `capacity` leaves and of its copy,
+ * which an update for `bound` leaves made. The updates are for `bound` too. */
 static void
 run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
-         uint32_t capacity, bool multiple, bool skewed, float scale)
+         uint32_t capacity, uint32_t bound, bool multiple, bool skewed, float scale)
 {
-   enum { DENSE, SCAN, COPY_PLAN, NUM_AS };
+   enum { DENSE, SCAN, COPY, NUM_AS };
    ctx->used = 0;
+   assert(active <= MIN2(capacity, bound));
 
    struct hk_agx3_as_layout layout;
    assert(hk_agx3_as_layout_init(capacity, &layout));
@@ -399,10 +503,11 @@ run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
    const uint32_t jobs = clusters ? clusters * 2 - 1 : 0;
    const uint32_t root_offset = capacity * sizeof(struct vk_ir_triangle_node);
    const uint32_t box_bytes = (nodes - capacity) * sizeof(struct vk_ir_box_node);
-   const size_t retained_offset = ALIGN_POT(layout.as_bytes, 8);
-   const size_t plan_offset = ALIGN_POT(retained_offset + sizeof(struct vk_ir_header) + box_bytes, 8);
-   const size_t plan_bytes = HK_M5_PLAN_BYTES(nodes, capacity);
-   const size_t as_bytes = plan_offset + plan_bytes;
+   /* The IR in the scratch memory of the updates has another layout. */
+   const uint32_t update_root_offset = bound * sizeof(struct vk_ir_triangle_node);
+   const uint32_t update_ir_bytes =
+      update_root_offset + (MAX2(bound, 2) - 1) * sizeof(struct vk_ir_box_node);
+   uint8_t *build_ir = reserve(ctx, root_offset + box_bytes);
    struct vk_ir_header *src_header = reserve(ctx, sizeof(*src_header));
    struct hk_agx3_plan_node *plan_nodes = reserve(ctx, nodes * sizeof(*plan_nodes));
    struct hk_agx3_leaf_job *plan_jobs = reserve(ctx, nodes * sizeof(*plan_jobs));
@@ -410,7 +515,7 @@ run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
    struct hk_agx3_plan_state *state = reserve(ctx, sizeof(*state));
    struct hk_m5_direct_refit_task *tasks = reserve(ctx, NUM_AS * sizeof(*tasks));
    struct hk_m5_direct_refit_range *ranges = reserve(ctx, (NUM_AS + 1) * sizeof(*ranges));
-   uint32_t *grids = reserve(ctx, (NUM_AS * capacity + 1) *
+   uint32_t *grids = reserve(ctx, (NUM_AS * bound + 1) *
                                 HK_M5_DIRECT_REFIT_GRID_STRIDE * sizeof(*grids));
    struct vk_bvh_geometry_data *geoms = reserve(ctx, 2 * sizeof(*geoms));
    float *transform = reserve(ctx, 12 * sizeof(*transform));
@@ -446,21 +551,20 @@ run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
 
    struct as as[NUM_AS];
    for (unsigned i = 0; i < NUM_AS; ++i) {
-      as[i].image = reserve(ctx, as_bytes);
-      as[i].plan = (uint8_t *)as[i].image + plan_offset;
-      as[i].bounds = reserve(ctx, root_offset + box_bytes);
+      /* A Vulkan address can be off the image alignment. */
+      as[i] = create_as(ctx, i == COPY ? bound : capacity, i == SCAN ? 256 : 0);
+      as[i].bounds = reserve(ctx, update_ir_bytes);
       as[i].status = reserve(ctx, nodes * sizeof(uint32_t));
       as[i].envelope_status = reserve(ctx, sizeof(uint32_t));
       tasks[i] = (struct hk_m5_direct_refit_task){
-         .plan = va(ctx, as[i].plan),
+         .structure = va(ctx, as[i].structure),
          .intermediate_bvh = va(ctx, as[i].bounds), .output_bvh = va(ctx, as[i].image),
-         .arrivals = va(ctx, as[i].plan + HK_M5_PLAN_ARRIVALS(nodes)),
          .node_status = va(ctx, as[i].status), .envelope_status = va(ctx, as[i].envelope_status),
          .geometries = va(ctx, geoms), .geometry_count = multiple ? 2 : 1,
-         .retained_offset = retained_offset, .retained_bytes = as_bytes - retained_offset,
-         .root_offset = root_offset, .leaf_bound = capacity, .node_bound = nodes,
-         .resource_id = 1, .max_groups = DIV_ROUND_UP(capacity, 16),
+         .root_offset = update_root_offset,
+         .resource_id = 1, .max_groups = DIV_ROUND_UP(bound, 16),
       };
+      *trailer(&as[i]) = retained_span(&as[i]);
    }
    assert(jobs <= nodes - capacity);
    memset(plan_nodes, 0xff, nodes * sizeof(*plan_nodes));
@@ -500,7 +604,7 @@ run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
       .next_slot = next_slot, .depth = MAX2(jobs, 1),
    };
    *env = (struct hk_agx3_envelope_job){
-      .bounds = va(ctx, as[DENSE].bounds) + root_offset +
+      .bounds = va(ctx, build_ir) + root_offset +
                 (jobs ? jobs - 1 : 0) * sizeof(struct vk_ir_box_node),
       .end_slot = next_slot, .primitive_count = active, .node_count = jobs,
       .depth = state->depth, .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
@@ -509,12 +613,12 @@ run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
    src_header->active_leaf_count = active;
 
    struct hk_m5_refit_args save = {
-      .retained = va(ctx, (uint8_t *)as[DENSE].image + retained_offset),
-      .intermediate_bvh = va(ctx, as[DENSE].bounds), .header = va(ctx, src_header),
+      .retained = va(ctx, as[DENSE].structure + as[DENSE].retained_offset),
+      .intermediate_bvh = va(ctx, build_ir), .header = va(ctx, src_header),
       .root_offset = root_offset, .leaf_bound = capacity, .node_bound = nodes,
       .plan_nodes = va(ctx, plan_nodes), .plan_jobs = va(ctx, plan_jobs),
       .plan_state = va(ctx, state), .plan_envelope = va(ctx, env),
-      .plan = tasks[DENSE].plan,
+      .plan = va(ctx, as[DENSE].plan),
       .plan_flags = HK_M5_REFIT_INIT_PLAN | HK_M5_REFIT_INDEX_LEAVES,
    };
    begin(ctx);
@@ -542,7 +646,9 @@ run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
       seen[indexed] = true;
    }
    free(seen);
-   memcpy(as[SCAN].plan, as[DENSE].plan, plan_bytes);
+   memcpy(as[SCAN].structure + as[SCAN].retained_offset,
+          as[DENSE].structure + as[DENSE].retained_offset,
+          as[DENSE].bytes - as[DENSE].retained_offset);
    struct hk_agx3_plan_state *legacy = (void *)as[SCAN].plan;
    legacy->saved_positions = legacy->saved_offsets = 0;
    struct hk_m5_retained_job *legacy_jobs =
@@ -590,7 +696,8 @@ run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
          if (*as[i].envelope_status != HK_AGX3_LEAF_SUCCESS) {
             fprintf(stderr, "mode=%u active=%u capacity=%u phase=%u task=%u envelope=0x%x\n",
                     mode, active, capacity, phase, i, *as[i].envelope_status);
-            const uint32_t *arrival = (void *)(as[i].plan + HK_M5_PLAN_ARRIVALS(nodes));
+            const uint32_t *arrival =
+               (void *)(as[i].plan + HK_M5_PLAN_ARRIVALS(as[i].nodes));
             for (uint32_t j = 0; j < jobs; j++) {
                if (as[i].status[j] != HK_AGX3_LEAF_SUCCESS || arrival[j])
                   fprintf(stderr, "job %u status=0x%x arrival[%u]=%u\n",
@@ -601,22 +708,19 @@ run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
          assert((as[i].image[9] == 0) == (jobs == 0));
          for (uint32_t j = 0; j < jobs; ++j)
             assert(as[i].status[j] == HK_AGX3_LEAF_SUCCESS);
-         const uint32_t *arrivals = (void *)(as[i].plan + HK_M5_PLAN_ARRIVALS(nodes));
-         for (uint32_t j = 0; j < HK_M5_PLAN_ARRIVAL_WORDS(nodes, capacity); ++j)
+         const uint32_t *arrivals =
+            (void *)(as[i].plan + HK_M5_PLAN_ARRIVALS(as[i].nodes));
+         for (uint32_t j = 0; j < HK_M5_PLAN_ARRIVAL_WORDS(as[i].nodes, as[i].bound); ++j)
             assert(arrivals[j] == 0);
          const uint64_t image_bytes = jobs ? as[DENSE].image[9]
                                            : LIBAGX_M5_AS_EMPTY_IMAGE_BYTES;
-         assert(image_bytes + LIBAGX_M5_AS_METADATA_BYTES <= retained_offset);
-         const struct libagx_m5_as_metadata *metadata =
-            (const void *)((const uint8_t *)as[i].image + image_bytes);
-         assert(metadata->retained_offset == retained_offset);
-         assert(metadata->retained_bytes == as_bytes - retained_offset);
-         const uint64_t bytes = image_bytes + LIBAGX_M5_AS_METADATA_BYTES;
+         const struct libagx_m5_as_metadata span = retained_span(&as[i]);
+         assert(!memcmp(trailer(&as[i]), &span, sizeof(span)));
          /* Word 18 is the one absolute address in a triangle envelope. */
          assert(memcmp(as[i].image, as[DENSE].image, 18 * sizeof(uint64_t)) == 0);
          assert(memcmp(as[i].image + 19, as[DENSE].image + 19,
-                       bytes - 19 * sizeof(uint64_t)) == 0);
-         assert(memcmp(as[i].bounds, as[DENSE].bounds, root_offset + box_bytes) == 0);
+                       image_bytes - 19 * sizeof(uint64_t)) == 0);
+         assert(memcmp(as[i].bounds, as[DENSE].bounds, update_ir_bytes) == 0);
       }
       assert(ranges[count].first_group == groups);
       for (uint32_t i = 0; i < grid_count; ++i) {
@@ -624,34 +728,25 @@ run_case(struct context *ctx, enum refit_mode mode, uint32_t active,
          assert(grids[i * HK_M5_DIRECT_REFIT_GRID_STRIDE] == MIN2(remaining, REFIT_GROUP_LIMIT));
       }
       if (phase == 0) {
-         /* An out-of-place update must keep SAVE_IR off the plan's
-          * header so that a separate COPY_PLAN can write it. */
-         struct hk_m5_refit_args update = save;
-         update.retained = va(ctx, (uint8_t *)as[COPY_PLAN].image + retained_offset);
-         update.plan = tasks[COPY_PLAN].plan;
-         update.plan_flags = 0;
-         update.phase = HK_M5_REFIT_SAVE_IR;
-         memset(as[COPY_PLAN].plan, 0xa5, sizeof(struct hk_agx3_plan_state));
+         /* What an update of DENSE into another structure leaves there. */
+         const struct hk_m5_refit_args copy = {
+            .retained = va(ctx, as[COPY].structure + as[COPY].retained_offset),
+            .retained_offset = as[COPY].retained_offset,
+            .root_offset = update_root_offset, .leaf_bound = bound,
+            .node_bound = as[COPY].nodes, .phase = HK_M5_REFIT_COPY,
+            .plan = va(ctx, as[COPY].plan), .source = va(ctx, as[DENSE].structure),
+            .output_bvh = va(ctx, as[COPY].image),
+         };
+         memset(as[COPY].plan, 0xa5, sizeof(struct hk_agx3_plan_state));
          begin(ctx);
-         bind(ctx, ctx->save, &update, sizeof(update));
-         vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(sizeof(*src_header) + box_bytes, 256), 1, 1);
+         bind(ctx, ctx->save, &copy, sizeof(copy));
+         vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(copy.node_bound, 64), 1, 1);
          submit(ctx);
-         const struct hk_agx3_plan_state *dst_state = (void *)as[COPY_PLAN].plan;
-         assert(dst_state->saved_positions == 0xa5a5a5a5u &&
-                dst_state->saved_offsets == 0xa5a5a5a5u);
-
-         begin(ctx);
-         save.phase = HK_M5_REFIT_COPY_PLAN;
-         save.plan_copy = tasks[COPY_PLAN].plan;
-         bind(ctx, ctx->save, &save, sizeof(save));
-         vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(plan_bytes, 256), 1, 1);
-         submit(ctx);
-         assert(memcmp(as[COPY_PLAN].plan, as[DENSE].plan, plan_bytes) == 0);
-
+         check_copy(&as[COPY], &as[DENSE], active, jobs);
       }
    }
-   printf("mode=%u active=%u capacity=%u geometries=%u skewed=%u jobs=%u leaves=%u\n",
-          mode, active, capacity, multiple ? 2 : 1, skewed, jobs, clusters);
+   printf("mode=%u active=%u capacity=%u bound=%u geometries=%u skewed=%u jobs=%u leaves=%u\n",
+          mode, active, capacity, bound, multiple ? 2 : 1, skewed, jobs, clusters);
 }
 
 int
@@ -664,16 +759,23 @@ main(void)
    }
 
    for (enum refit_mode mode = GENERIC; mode <= F32; ++mode) {
-      run_case(&ctx, mode, 0, 32, false, false, 1.0f);
-      run_case(&ctx, mode, 1, 1, false, false, 1.0f);
-      run_case(&ctx, mode, 4, 13, true, false, 1.0f);
-      run_case(&ctx, mode, 257, 511, true, true, 1.0f);
-      run_case(&ctx, mode, 8191, 8191, true, false, 1.0f);
+      run_case(&ctx, mode, 0, 32, 32, false, false, 1.0f);
+      run_case(&ctx, mode, 1, 1, 1, false, false, 1.0f);
+      run_case(&ctx, mode, 4, 13, 13, true, false, 1.0f);
+      run_case(&ctx, mode, 257, 511, 511, true, true, 1.0f);
+      run_case(&ctx, mode, 8191, 8191, 8191, true, false, 1.0f);
+      /* Updates with other maximum primitive counts than the build. */
+      run_case(&ctx, mode, 0, 32, 7, false, false, 1.0f);
+      run_case(&ctx, mode, 1, 9, 1, false, false, 1.0f);
+      run_case(&ctx, mode, 4, 13, 4, true, false, 1.0f);
+      run_case(&ctx, mode, 4, 13, 40, true, false, 1.0f);
+      run_case(&ctx, mode, 257, 511, 257, true, true, 1.0f);
+      run_case(&ctx, mode, 257, 300, 511, true, false, 1.0f);
    }
 
    /* Bounds whose surface area is above the float32 range. */
-   run_case(&ctx, GENERIC, 64, 64, false, false, 1e19f);
-   run_case(&ctx, F32, 64, 64, false, false, 1e19f);
+   run_case(&ctx, GENERIC, 64, 64, 64, false, false, 1e19f);
+   run_case(&ctx, F32, 64, 64, 64, false, false, 1e19f);
 
    finish(&ctx);
    return 0;

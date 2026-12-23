@@ -19,10 +19,15 @@
  *    fragment,
  *  - no class is waited for after it was released, by the program itself or by
  *    the state loader before the program starts,
- *  - the final release, which gives up every class, ends the program.
+ *  - the final release, which gives up every class, ends the program,
+ *  - at one sample, a depth write is over before any colour class is waited
+ *    for, whether or not a target is spilled.
  *
  * An application's own interlock takes the same path through the compiler, and
  * may begin inside control flow.
+ *
+ * M5 epilogs whose targets all fit in the tile are checked at several samples
+ * too: a depth or stencil write must not change the class pairs they name.
  */
 
 #include <stdio.h>
@@ -44,6 +49,7 @@
 #include "compiler/nir/nir_builder.h"
 
 #define PAIR0         12u
+#define READ_CLASSES  0xa8u /* the read class of each pair */
 #define FINAL_RELEASE 0x200u
 #define ENTRY_GATE    0x200u
 
@@ -58,13 +64,31 @@ static const struct {
    {AGX_CHIP_G18G, "G18G"},
 };
 
-/* A draw to eight RGBA32F attachments. */
+/* Eight attachments. */
+struct framebuffer {
+   const char *name;
+   enum pipe_format even, odd;
+   bool layered;
+};
+
+static const struct framebuffer framebuffers[] = {
+   {"RGBA32F", PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+    false},
+   {"layered RGBA32F", PIPE_FORMAT_R32G32B32A32_FLOAT,
+    PIPE_FORMAT_R32G32B32A32_FLOAT, true},
+   {"RGBA8", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, false},
+   {"RGBA8 and RGBA16F", PIPE_FORMAT_R8G8B8A8_UNORM,
+    PIPE_FORMAT_R16G16B16A16_FLOAT, false},
+};
+
+/* A draw to them. */
 struct draw {
    const char *name;
    unsigned samples;
    uint8_t written; /* attachments the fragment shader writes */
    uint8_t masked;  /* attachments with an empty write mask */
    bool blend, write_z;
+   bool write_s, sample_shading;
 };
 
 static const struct draw draws[] = {
@@ -73,11 +97,18 @@ static const struct draw draws[] = {
    {"blend", 1, 0xff, 0x00, true, false},
    {"blend with depth", 1, 0xff, 0x00, true, true},
    {"opaque", 1, 0xff, 0x00, false, false},
+   {"opaque with depth", 1, 0xff, 0x00, false, true},
    {"blend, targets 0..6 masked", 1, 0xff, 0x7f, true, false},
    {"blend of targets 0 and 7", 1, 0x81, 0x00, true, false},
+   {"blend of targets 0 and 7 with depth", 1, 0x81, 0x00, true, true},
+   {"blend of targets 0 and 1", 1, 0x03, 0x00, true, false},
+   {"blend of targets 0 and 1 with depth", 1, 0x03, 0x00, true, true},
+   {"blend of target 7", 1, 0x80, 0x00, true, false},
+   {"blend of target 7 with depth", 1, 0x80, 0x00, true, true},
    {"blend of targets 1 and 7", 1, 0x82, 0x00, true, false},
    {"blend of targets 2 and 7", 1, 0x84, 0x00, true, false},
    {"opaque targets 0 and 7", 1, 0x81, 0x00, false, false},
+   {"opaque targets 0 and 7 with depth", 1, 0x81, 0x00, false, true},
    {"opaque targets 1 and 7", 1, 0x82, 0x00, false, false},
    {"opaque targets 2 and 7", 1, 0x84, 0x00, false, false},
    {"blend of targets 6 and 7", 1, 0xc0, 0x00, true, false},
@@ -103,6 +134,17 @@ layout_for(enum agx_chip chip, const enum pipe_format *formats, unsigned count,
       return agx_build_tilebuffer_layout_with_limits_resident(
          formats, count, samples, layered, 128, 32768, 2048, 0);
    } else if (agx_chip_is_agx3d(chip)) {
+      bool raw32 = samples == 1 && !layered;
+      for (unsigned rt = 0; rt < count; ++rt)
+         raw32 &= formats[rt] == PIPE_FORMAT_R32G32B32A32_FLOAT;
+      if (raw32) {
+         return agx_build_tilebuffer_layout_resident(
+            formats, count, samples, layered, 128, 131072, 1024, 0);
+      } else if (agx_g18g_native_mixed_layered_tile_bytes(
+                    formats, count, samples, layered, false)) {
+         return agx_build_tilebuffer_layout_g18_mixed_layered(formats, count,
+                                                              layered);
+      }
       return samples > 1 ? agx_build_tilebuffer_layout_resident(
                               formats, count, samples, layered, 48, 98304,
                               2048, 0)
@@ -143,6 +185,15 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
    key.link.size_32 = 0xff;
    key.link.colour_comps = 0xffffffff;
    key.link.write_z = d->write_z;
+   key.link.write_s = d->write_s;
+   key.link.sample_shading = d->sample_shading;
+   key.g18_native_mixed =
+      agx_chip_native_mixed_epilog(chip) &&
+      (agx_g18g_native_mixed_layered_mask(tib) != 0 ||
+       (d->masked &&
+        (agx_g18g_word_mrt_mask(tib) != 0 ||
+         agx_g18g_raw32_mrt_mask(tib) != 0) &&
+        agx_g18g_native_mixed_layered_epilog_mask(tib) != 0));
 
    const unsigned src =
       d->blend ? PIPE_BLENDFACTOR_CONST_COLOR : PIPE_BLENDFACTOR_ONE;
@@ -159,7 +210,8 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "spilled epilog");
    const bool g17p = agx_chip_native_agx3(chip) ||
-                     (agx_chip_g17_m5(chip) && key.native_spills);
+                     (agx_chip_g17_m5(chip) &&
+                      (key.native_spills || d->sample_shading));
    if (g17p)
       agx_nir_fs_epilog_g17p(&b, &key);
    else
@@ -175,6 +227,7 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
       .fs.nr_samples = agx3 ? d->samples : 0,
       .fs.generated_blend = g17p,
       .g17p_emrt = g17p && key.native_spills,
+      .g18_native_mixed = key.g18_native_mixed,
    };
    agx_device_key_set_target(&shader_key.dev, chip);
    if (agx3) {
@@ -257,6 +310,7 @@ enum event {
    EVENT_WRITE,
    EVENT_BUFFER,
    EVENT_FENCE,
+   EVENT_DEPTH,
    EVENT_TILE_LOAD,
    EVENT_TILE_STORE,
    EVENT_IF,
@@ -315,6 +369,8 @@ decode(enum agx_isa_encoding enc, bool agx3d, const uint8_t *code, size_t left,
       *event = EVENT_BUFFER;
    } else if (strstr(name, "barrier") || prefix(name, "flush_memory")) {
       *event = EVENT_FENCE;
+   } else if (prefix(name, "depthf") || prefix(name, "zs_emit")) {
+      *event = EVENT_DEPTH;
    } else if (prefix(name, "lldcol") || prefix(name, "ld_tile")) {
       *event = EVENT_TILE_LOAD;
    } else if (prefix(name, "lstcol") || prefix(name, "st_tile")) {
@@ -388,14 +444,16 @@ join(struct path a, struct path b)
 
 struct expect {
    unsigned kept;         /* colour class pairs that the state loader keeps */
-   unsigned tile_classes; /* classes that every tile access needs */
+   unsigned load_classes; /* classes that every tile load needs */
+   unsigned tile_classes; /* classes that every tile store needs */
+   bool depth_first;      /* writes depth ahead of its colour classes */
    bool application;      /* accesses buffers only inside its interlock */
    bool final_release;    /* needs one even without a tile access */
 };
 
 struct order {
    bool ok;
-   unsigned reads, writes, buffer, tile_ops, branches;
+   unsigned reads, writes, buffer, tile_ops, branches, depths;
    unsigned first_wait;
    bool sample_loop;
 };
@@ -445,6 +503,9 @@ check_order(const char *chip_name, const char *name, enum agx_chip chip,
          }
          if (classes & path.released)
             error = "waits for a class that it no longer holds back";
+         /* AGX2 keeps class 1 to the end. */
+         if (!agx2 && expect.depth_first && (classes & ~1u) && (path.held & 1))
+            error = "waits for a colour class before its depth write is over";
          if (!o.first_wait && (classes & ~1u))
             o.first_wait = classes;
          path.held |= classes;
@@ -482,13 +543,22 @@ check_order(const char *chip_name, const char *name, enum agx_chip chip,
             error = "fences a store after releasing the interlock";
          path.missing_fences -= MIN2(path.missing_fences, 1);
          break;
+      case EVENT_DEPTH:
+         o.depths++;
+         if (!(path.held & 1))
+            error = "writes depth without its class";
+         else if (expect.depth_first && o.first_wait)
+            error = "writes depth behind a colour class";
+         break;
       case EVENT_TILE_LOAD:
-      case EVENT_TILE_STORE:
+      case EVENT_TILE_STORE: {
+         const unsigned needed = event == EVENT_TILE_LOAD ? expect.load_classes
+                                                          : expect.tile_classes;
          o.tile_ops++;
-         if (!(path.held & ~1u) ||
-             (path.held & expect.tile_classes) != expect.tile_classes)
+         if (!(path.held & ~1u) || (path.held & needed) != needed)
             error = "accesses the tile without its classes";
          break;
+      }
       case EVENT_IF:
          o.branches++;
          if (o.sample_loop)
@@ -579,29 +649,36 @@ fail(const char *chip_name, const char *name, const char *what)
 }
 
 static void
-test_draws(enum agx_chip chip, const char *chip_name)
+test_draws(enum agx_chip chip, const char *name, const struct framebuffer *fb)
 {
-   /* G18G holds eight RGBA32F targets at one sample unless they are layered.
-    */
-   const bool layered = agx_chip_is_agx3d(chip);
+   char chip_name[64];
+   snprintf(chip_name, sizeof(chip_name), "%s, %s", name, fb->name);
    enum pipe_format formats[8];
    for (unsigned rt = 0; rt < ARRAY_SIZE(formats); ++rt)
-      formats[rt] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      formats[rt] = rt & 1 ? fb->odd : fb->even;
 
    for (unsigned i = 0; i < ARRAY_SIZE(draws); ++i) {
       const struct draw *d = &draws[i];
-      struct agx_tilebuffer_layout tib =
-         layout_for(chip, formats, ARRAY_SIZE(formats), d->samples, layered);
+      struct agx_tilebuffer_layout tib = layout_for(
+         chip, formats, ARRAY_SIZE(formats), d->samples, fb->layered);
 
       uint8_t spilled = 0;
       for (unsigned rt = 0; rt < ARRAY_SIZE(formats); ++rt)
          spilled |= tib.spilled[rt] ? BITFIELD_BIT(rt) : 0;
+      /* The 2x and 4x draws are here for the interlock of a spilled target.
+       * Without one, the driver also moves the depth writes of all samples
+       * ahead of the first tile access, which this test does not. */
+      if (d->samples > 1 && !spilled)
+         continue;
       const uint8_t resident = d->written & ~spilled;
       const uint8_t stored = d->written & spilled & ~d->masked;
 
-      /* No one-sample G18G epilog with a spilled target and two resident
-       * ones compiles, with or without an ordering between them. */
-      if (layered && d->samples == 1 && util_bitcount(resident) > 1)
+      /* No one-sample G18G epilog that stores a spilled target and two
+       * resident ones compiles, with or without depth: the store is
+       * conditional, and the tile accesses are ordered in one block only.
+       * Only a layered framebuffer spills there. */
+      if (agx_chip_is_agx3d(chip) && d->samples == 1 && stored &&
+          util_bitcount(resident) > 1)
          continue;
 
       struct agx_shader_part part;
@@ -615,7 +692,8 @@ test_draws(enum agx_chip chip, const char *chip_name)
           !linked_classes(chip, NULL, &part, &kept))
          fail(chip_name, d->name, "does not link");
 
-      /* A lone resident target is accessed under its own class pair. */
+      /* A lone resident target is accessed under its own class pair. Without
+       * an interlock, a load needs only the read class. */
       unsigned tile_classes = 0;
       if (agx_chip_agx3_path(chip) && util_bitcount(resident) == 1) {
          const unsigned rt = ffs(resident) - 1;
@@ -628,7 +706,9 @@ test_draws(enum agx_chip chip, const char *chip_name)
          chip_name, d->name, chip, &part,
          (struct expect){
             .kept = kept,
+            .load_classes = stored ? tile_classes : tile_classes & READ_CLASSES,
             .tile_classes = tile_classes,
+            .depth_first = d->write_z && d->samples == 1,
             .final_release =
                agx_chip_is_agx3d(chip) && (d->write_z || d->samples > 1),
          });
@@ -636,6 +716,9 @@ test_draws(enum agx_chip chip, const char *chip_name)
       if (o.ok && (o.writes != util_bitcount(stored) * samples ||
                    o.reads != (d->blend ? o.writes : 0)))
          fail(chip_name, d->name, "does not access each spilled target once");
+      if (o.ok &&
+          (d->samples == 1 ? o.depths != d->write_z : !o.depths != !d->write_z))
+         fail(chip_name, d->name, "does not write its depth");
       /* At 2x and 4x, an epilog may store back the targets it leaves alone. */
       if (o.ok && ((resident & ~d->masked)
                       ? !o.tile_ops
@@ -645,9 +728,118 @@ test_draws(enum agx_chip chip, const char *chip_name)
       /* An epilog with nothing to interlock keeps bracketing each partition
        * around its own accesses, read class first. */
       if (o.ok && agx_chip_agx3_path(chip) && !stored && d->blend &&
-          d->samples == 1 && o.first_wait != 8)
+          d->samples == 1 &&
+          !(util_is_power_of_two_nonzero(o.first_wait) &&
+            (o.first_wait & READ_CLASSES)))
          fail(chip_name, d->name, "acquires more than its first read class");
       free(part.binary);
+   }
+}
+
+/* The class pairs of an M5 multisample epilog that keeps `count` targets in
+ * the tile, or -1 if it fails. */
+static int
+multisample_classes(enum agx_chip chip, const char *chip_name,
+                    const struct draw *d, const struct agx_tilebuffer_layout *tib,
+                    unsigned count)
+{
+   struct agx_shader_part part;
+   if (!compile_epilog(chip, d, tib, &part)) {
+      fail(chip_name, d->name, agx_last_compile_refusal());
+      return -1;
+   }
+
+   unsigned kept = 0;
+   const bool linked = linked_classes(chip, NULL, &part, &kept);
+   if (!linked)
+      fail(chip_name, d->name, "does not link");
+
+   /* An epilog that stores every target holds all of their pairs at once. Only
+    * a lone blended target takes its read class for the loads and its write
+    * class for the stores. */
+   const bool holds_all =
+      d->written == BITFIELD_MASK(count) && !(d->blend && count == 1);
+   unsigned tile_classes = 0;
+   for (unsigned pair = 0; holds_all && pair < MIN2(count, 3); ++pair)
+      tile_classes |= PAIR0 << (2 * pair);
+
+   const struct order o = check_part(chip_name, d->name, chip, &part,
+                                     (struct expect){
+                                        .kept = kept,
+                                        .load_classes = tile_classes,
+                                        .tile_classes = tile_classes,
+                                     });
+   if (o.ok && !o.tile_ops)
+      fail(chip_name, d->name, "does not access its resident targets");
+   free(part.binary);
+   return linked && o.ok ? (int)kept : -1;
+}
+
+/* The driver tells M5 that a draw writes no colour when its program names no
+ * class pair (agx_ppp_hal300_graphics_fields::no_color_writes), and the state
+ * loader releases the pairs that it does not name. A depth or stencil write
+ * must leave them as they are without one. */
+static void
+test_multisample_exports(enum agx_chip chip, const char *chip_name)
+{
+   static const enum pipe_format formats[] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   static const unsigned counts[] = {1, 2, 3, 4, 8};
+   static const char *const exports[] = {"no export", "depth", "stencil",
+                                         "depth and stencil"};
+   enum { OPAQUE, BLEND, PARTIAL, SAMPLE_SHADED, NUM_KINDS };
+   static const char *const kinds[] = {"opaque", "blend", "partial",
+                                       "sample shaded"};
+
+   for (unsigned samples = 2; samples <= 8; samples *= 2) {
+      for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+         for (unsigned c = 0; c < ARRAY_SIZE(counts); ++c) {
+            const unsigned count = counts[c];
+            enum pipe_format rts[8] = {PIPE_FORMAT_NONE};
+            for (unsigned rt = 0; rt < count; ++rt)
+               rts[rt] = formats[f];
+            const struct agx_tilebuffer_layout tib =
+               layout_for(chip, rts, ARRAY_SIZE(rts), samples, false);
+            if (agx_tilebuffer_spills(&tib))
+               continue;
+
+            for (unsigned kind = 0; kind < NUM_KINDS; ++kind) {
+               /* A partial draw leaves target 0 alone. The exports of eight
+                * samples of every target do not fit the register file. */
+               if ((kind == PARTIAL && count < 2) ||
+                   (kind == SAMPLE_SHADED && count * samples > 24))
+                  continue;
+
+               int without = -1;
+               for (unsigned zs = 0; zs < ARRAY_SIZE(exports); ++zs) {
+                  char name[96];
+                  snprintf(name, sizeof(name), "%s, %u of %s at %ux, %s",
+                           kinds[kind], count, f ? "RGBA32F" : "RGBA8",
+                           samples, exports[zs]);
+                  const struct draw d = {
+                     .name = name,
+                     .samples = samples,
+                     .written = BITFIELD_MASK(count) & ~(kind == PARTIAL),
+                     .blend = kind == BLEND,
+                     .write_z = zs & 1,
+                     .write_s = zs & 2,
+                     .sample_shading = kind == SAMPLE_SHADED,
+                  };
+                  const int classes =
+                     multisample_classes(chip, chip_name, &d, &tib, count);
+                  if (classes == 0)
+                     fail(chip_name, name, "names no class pair for its colour");
+                  else if (zs && classes > 0 && without > 0 &&
+                           classes != without)
+                     fail(chip_name, name, "names other class pairs");
+                  if (!zs)
+                     without = classes;
+               }
+            }
+         }
+      }
    }
 }
 
@@ -891,6 +1083,7 @@ test_application_interlock(enum agx_chip chip, const char *chip_name)
          fail(chip_name, p->name, "does not link");
       if (util_bitcount(p->stores) == 1 && p->read != TILE_READ_LOCAL)
          expect.tile_classes = PAIR0 << (2 * (ffs(p->stores) - 1));
+      expect.load_classes = expect.tile_classes;
       const struct order o =
          check_part(chip_name, p->name, chip, &part, expect);
       if (o.ok && (!expected_accesses(p, true, &o) ||
@@ -945,9 +1138,12 @@ main(void)
    glsl_type_singleton_init_or_ref();
    check_decoder();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
-      test_draws(chips[i].chip, chips[i].name);
+      for (unsigned fb = 0; fb < ARRAY_SIZE(framebuffers); ++fb)
+         test_draws(chips[i].chip, chips[i].name, &framebuffers[fb]);
       if (agx_chip_agx3_path(chips[i].chip))
          test_application_interlock(chips[i].chip, chips[i].name);
+      if (agx_chip_g17_m5(chips[i].chip))
+         test_multisample_exports(chips[i].chip, chips[i].name);
    }
    glsl_type_singleton_decref();
 

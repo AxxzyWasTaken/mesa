@@ -7,7 +7,6 @@
 
 #include "aurora/lib/agx_abi.h"
 #include "agx_nir.h"
-#include "agx_debug.h"
 #include "agx3_matrix_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/hash_table.h"
@@ -1099,8 +1098,7 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
       return false;
    bool b_bt = false;
    tiled16 = !gemm16;
-   cmatk.active = gemm16 && !(agx_get_compiler_debug() & AGX_DBG_NOCMATK) &&
-                  k_relabel_legal(nir, &b_bt);
+   cmatk.active = gemm16 && k_relabel_legal(nir, &b_bt);
    cmatk.b_transposed = cmatk.active && b_bt;
    struct hash_table *types = _mesa_pointer_hash_table_create(NULL);
    nir_foreach_variable_with_modes(var, nir, nir_var_shader_temp)

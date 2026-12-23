@@ -171,7 +171,7 @@ TEST(ShaderProfile, RayUnrollHeadroom)
    EXPECT_FALSE(agx_ray_unroll_fits(&dev));
    dev.encoding = AGX_ISA_ENCODING_AGX3C;
    EXPECT_TRUE(agx_ray_unroll_fits(&dev));
-   dev.emit_agx3d = true;
+   agx_device_key_set_target(&dev, AGX_CHIP_G18G);
    EXPECT_TRUE(agx_ray_unroll_fits(&dev));
 }
 

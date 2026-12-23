@@ -65,9 +65,7 @@ static agx_builder *
 make_agx3c_builder(void *mem, agx_shader_key *key, const agx3c_target &t)
 {
    memset(key, 0, sizeof(*key));
-   key->dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key->dev.chip = t.chip;
-   key->dev.emit_agx3d = t.emit_agx3d;
+   agx_device_key_set_target(&key->dev, t.chip);
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = key;
    b->shader->stage = MESA_SHADER_COMPUTE;
@@ -672,9 +670,7 @@ TEST(AGX3CFirstPassLegalize, EndToEndNirCompile)
       b.shader->info.workgroup_size[2] = 1;
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = t.chip;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, t.chip);
       key.no_preamble = true;
       key.reserved_preamble = 16;
 

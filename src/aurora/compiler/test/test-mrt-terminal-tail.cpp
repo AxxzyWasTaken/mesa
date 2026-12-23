@@ -416,6 +416,109 @@ TEST(MRTTerminalTail, MultisampleEpilogCoverageReconvergesBeforeColour)
    }
 }
 
+/* M5 writes depth or stencil alone in a loop over the covered samples: class 1
+ * is taken in the entry block and given up at the start of the tail. */
+struct CoveredLoopFixture : TailFixture {
+   agx_block *loop = agx_test_block(ctx);
+   agx_instr *wait, *emit, *signal;
+   CoveredLoopFixture(unsigned samples)
+   {
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17G;
+      key.secondary = true;
+      key.fs.nr_samples = samples;
+      /* The entry block, the loop, then the tail. */
+      list_del(&loop->link);
+      list_add(&loop->link, &prefix->link);
+      prefix->successors[0] = loop;
+      loop->successors[0] = tail;
+      loop->successors[1] = loop;
+      wait = op(prefix, AGX_OPCODE_WAIT_PIX);
+      wait->writeout = 1;
+      emit = op(loop, AGX_OPCODE_ZS_EMIT_AGX3);
+      emit->zs = 1 | AGX_ZS_COVERED_SAMPLE;
+      signal = tail_start(AGX_OPCODE_SIGNAL_PIX);
+      signal->writeout = 1;
+   }
+};
+
+TEST(MRTTerminalTail, CoveredSampleDepthLoopRetainsTheColourTail)
+{
+   for (unsigned samples : {2u, 4u, 8u}) {
+      SCOPED_TRACE(samples);
+      for (unsigned zs : {1u, 2u}) {
+         CoveredLoopFixture f(samples);
+         f.emit->zs = zs | AGX_ZS_COVERED_SAMPLE;
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), f.tail);
+      }
+      {
+         /* A kill ahead of the transaction takes no class. */
+         CoveredLoopFixture f(samples);
+         f.b->cursor = agx_before_block(f.prefix);
+         agx_instr *kill =
+            agx_alloc_instr(f.b, AGX_OPCODE_SAMPLE_MASK_AGX3, 0, 0);
+         agx_builder_insert(&f.b->cursor, kill);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), f.tail);
+      }
+      {
+         CoveredLoopFixture f(samples);
+         agx_remove_instruction(f.signal);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+      }
+      {
+         CoveredLoopFixture f(samples);
+         agx_remove_instruction(f.emit);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+      }
+      {
+         CoveredLoopFixture f(samples);
+         agx_remove_instruction(f.wait);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+      }
+      {
+         /* Taken once per iteration. */
+         CoveredLoopFixture f(samples);
+         agx_remove_instruction(f.wait);
+         f.b->cursor = agx_before_block(f.loop);
+         agx_instr *wait = agx_alloc_instr(f.b, AGX_OPCODE_WAIT_PIX, 0, 0);
+         wait->writeout = 1;
+         agx_builder_insert(&f.b->cursor, wait);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+      }
+      {
+         /* Not a covered-sample write. */
+         CoveredLoopFixture f(samples);
+         f.emit->zs = 1;
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+      }
+      {
+         /* Colour starts ahead of the release. */
+         CoveredLoopFixture f(samples);
+         f.tail_start(AGX_OPCODE_WAIT_PIX)->writeout = 12;
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+      }
+      for (enum agx_opcode op :
+           {AGX_OPCODE_ST_TILE, AGX_OPCODE_LD_TILE, AGX_OPCODE_SIGNAL_PIX,
+            AGX_OPCODE_SAMPLE_MASK_AGX3, AGX_OPCODE_IMAGE_WRITE}) {
+         SCOPED_TRACE(op);
+         CoveredLoopFixture f(samples);
+         f.op(f.loop, op);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+      }
+      {
+         /* Neither AGX3B nor G18G has the loop. */
+         CoveredLoopFixture f(samples);
+         f.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+      }
+      {
+         CoveredLoopFixture f(samples);
+         f.key.dev.emit_agx3d = true;
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx), nullptr);
+      }
+   }
+}
+
 static void
 compile_multisample_preserved_targets(bool distinct_masks)
 {

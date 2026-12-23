@@ -1797,10 +1797,8 @@ check_large_host_qcopy(struct hk_device *dev, const struct hk_host_qcopy_op *op)
 static void
 check_host_qcopy(void)
 {
-   /* 1. Device/env eligibility: works on native AGX3 (G15/G16/G17P) and M5
-    * (G17G/S/C/D) regardless of COMPUTE_MULTI_CHANNEL; respects
-    * HK_HOST_QCOPY=0, AGX_DBG_SYNC, is_virtio, and excludes AGX2 (G13/G14)
-    * and HAL300 (G18G). */
+   /* 1. Device eligibility: works on every admitted chip regardless of
+    * COMPUTE_MULTI_CHANNEL, but not with AGX_DBG_SYNC or is_virtio. */
    struct agx_device adev = {
       .chip = AGX_CHIP_G17P,
       .params.features = UINT64_C(0x3597a6809dc07),
@@ -2418,8 +2416,8 @@ check_host_qcopy_worker_lifecycle_and_nonblocking(void)
 {
    reset_mock_syncobj();
 
-   /* Disabled device (non-native-AGX3 or HK_HOST_QCOPY=0) creates no timeline
-    * syncobj or worker mutexes. */
+   /* A device with host_qcopy_enabled off creates no timeline syncobj or
+    * worker mutexes. */
    struct query_test_env env_off;
    query_test_env_init(&env_off, AGX_CHIP_G13G);
    env_off.dev.host_qcopy_enabled = false;
@@ -3754,7 +3752,7 @@ check_host_qreset_stream_and_index(void)
    }
 
    /* 3. SIMULTANEOUS_USE CB re-submitted twice without mutating recorded CB
-    *    + HK_HOST_QRESET=0 escape hatch + >16 resets per CB (no overflow!). */
+    *    + host_qreset_enabled off + >16 resets per CB (no overflow!). */
    {
       struct hk_cmd_buffer *cb = calloc(1, sizeof(*cb));
       T("alloc simultaneous cb", cb != NULL);
@@ -3796,7 +3794,7 @@ check_host_qreset_stream_and_index(void)
          .command_buffers = cbs,
       };
 
-      /* HK_HOST_QRESET=0 escape hatch retains GPU reset stream. */
+      /* With host_qreset_enabled off the GPU reset stream stays. */
       ts_slots[0] = 0xaaaa;
       ts_slots[39] = 0xbbbb;
       env.dev.host_qreset_enabled = false;
@@ -3804,7 +3802,7 @@ check_host_qreset_stream_and_index(void)
       bool untouched = true;
       VkResult vr = hk_queue_try_host_reset_submit(&env.dev, &q1, &submit,
                                                    &elided, &untouched);
-      T("HK_HOST_QRESET=0 retains GPU reset",
+      T("host_qreset off retains GPU reset",
         vr == VK_SUCCESS && elided == 0 && ts_slots[0] == 0xaaaa &&
            ts_slots[39] == 0xbbbb);
 
@@ -3854,9 +3852,9 @@ check_host_qreset_stream_and_index(void)
       free(oq_cb);
 
       /* 5. Wait-only ext_wait_syncobj:
-       *    (a) HK_HOST_QRESET=0 must NOT transfer onto ext_wait_syncobj and
+       *    (a) host_qreset off must NOT transfer onto ext_wait_syncobj and
        *        must still set external_wait_point cleanly.
-       *    (b) HK_HOST_QRESET=1 transfers materialized waits onto
+       *    (b) host_qreset on transfers materialized waits onto
        *        ext_wait_syncobj, sets BOTH external_wait_point (preserving
        *        upstream hk_queue_has_pending_external_wait() /
        *        HK_GPU_WAITS_PURE_GPU_INTERNAL semantics) and
@@ -3881,20 +3879,20 @@ check_host_qreset_stream_and_index(void)
          .waits = &ext_wait,
       };
 
-      /* (a) HK_HOST_QRESET=0: no drmSyncobjTransfer, external_wait_point set. */
+      /* (a) host_qreset off: no drmSyncobjTransfer, external_wait_point set. */
       env.dev.host_qreset_enabled = false;
       mock_transfer_count = 0;
       uint64_t ext_pt = 99;
       bool tracked =
          hk_queue_track_external_waits(&env.dev, &q1, &ext_submit, &ext_pt);
-      T("HK_HOST_QRESET=0 skips ext_wait transfer",
+      T("host_qreset off skips ext_wait transfer",
         !tracked && ext_pt == 0 && mock_transfer_count == 0);
       hk_queue_note_external_wait_submit(&q1, tracked, ext_pt);
-      T("HK_HOST_QRESET=0 still sets external_wait_point cleanly",
+      T("host_qreset off still sets external_wait_point cleanly",
         q1.drm.external_wait_point == q1.drm.timeline_value &&
            q1.drm.ext_wait_pending_point == 0 &&
            q1.drm.ext_wait_covered_point == 0);
-      T("HK_HOST_QRESET=0 blocks both external_wait helpers until GPU retires",
+      T("host_qreset off blocks both external_wait helpers until GPU retires",
         hk_queue_has_pending_external_wait(&env.dev, &q1) &&
            hk_queue_has_pending_external_wait_for_qreset(&env.dev, &q1));
       /* Retire point 15 and advance timeline for next submit. */
@@ -3903,7 +3901,7 @@ check_host_qreset_stream_and_index(void)
         !hk_queue_has_pending_external_wait(&env.dev, &q1) &&
            q1.drm.external_wait_point == 0);
 
-      /* (b) HK_HOST_QRESET=1: tracks materialized wait while preserving
+      /* (b) host_qreset on: tracks materialized wait while preserving
        *     external_wait_point for hk_queue_has_pending_external_wait(). */
       env.dev.host_qreset_enabled = true;
       q1.drm.timeline_value = 16;
@@ -3913,7 +3911,7 @@ check_host_qreset_stream_and_index(void)
       ext_pt = 0;
       tracked =
          hk_queue_track_external_waits(&env.dev, &q1, &ext_submit, &ext_pt);
-      T("HK_HOST_QRESET=1 transfers materialized external wait",
+      T("host_qreset on transfers materialized external wait",
         tracked && ext_pt == 1 && mock_transfer_count == 1 &&
            mock_transfers[0].dst_handle == q1.drm.ext_wait_syncobj &&
            mock_transfers[0].dst_point == 1 &&

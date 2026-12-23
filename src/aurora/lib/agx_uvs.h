@@ -76,8 +76,13 @@ struct agx_unlinked_uvs_layout {
 };
 static_assert(sizeof(struct agx_unlinked_uvs_layout) == 88, "packed");
 
-/* The slots of gl_ClipDistance, followed by gl_CullDistance. */
-#define AGX_DISTANCE_SLOTS (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)
+/* The slots of gl_ClipDistance and gl_CullDistance. The latter follow the
+ * former in the CLIP_DIST slots, unless agx_nir_separate_cull_distances() moved
+ * them to the CULL_DIST slots.
+ */
+#define AGX_DISTANCE_SLOTS                                                     \
+   (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 | VARYING_BIT_CULL_DIST0 | \
+    VARYING_BIT_CULL_DIST1)
 
 /* A flat input is one in neither interpolation mask of the shader info, and so
  * is one that the fragment shader does not read. The linker removes the outputs
@@ -87,6 +92,13 @@ static_assert(sizeof(struct agx_unlinked_uvs_layout) == 88, "packed");
  */
 void agx_nir_link_unread_distances(struct nir_shader *s,
                                    uint64_t fs_inputs_read);
+
+/* Give the stage before a fragment shader the qualifiers with which that reads
+ * the distances. nir_opt_varyings() did so for the slots that they had before
+ * agx_nir_separate_cull_distances().
+ */
+void agx_nir_link_distances(struct nir_shader *producer,
+                            const struct nir_shader *fs);
 
 unsigned agx_nir_user_words(struct nir_shader *s);
 

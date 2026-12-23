@@ -140,6 +140,8 @@ struct sim_vertex {
    float psiz;
    uint32_t prim;     /* VARYING_SLOT_PRIMITIVE_ID */
    uint32_t index[3]; /* POLY_VERTEX_INDEX_SLOT */
+   uint32_t layer;
+   float more[30][4]; /* VARYING_SLOT_VAR1 to VARYING_SLOT_VAR30 */
 };
 
 /* The interface of the last vertex stage. */
@@ -169,6 +171,7 @@ struct sim_draw {
    bool capture; /* transform feedback is active */
    unsigned xfb_size;
    uint64_t flat, per_vertex;
+   bool primitive_id; /* the fragment shader reads gl_PrimitiveID */
    bool folded_gs;
 };
 
@@ -349,6 +352,10 @@ sim_slot(struct sim_vertex *v, unsigned slot)
       return v->dist;
    case VARYING_SLOT_CLIP_DIST1:
       return v->dist + 4;
+   case VARYING_SLOT_CULL_DIST0:
+      return v->dist + sim->draw->vs.clips;
+   case VARYING_SLOT_CULL_DIST1:
+      return v->dist + sim->draw->vs.clips + 4;
    case VARYING_SLOT_VAR0:
       return v->var;
    case VARYING_SLOT_PSIZ:
@@ -357,7 +364,11 @@ sim_slot(struct sim_vertex *v, unsigned slot)
       return (float *)&v->prim;
    case POLY_VERTEX_INDEX_SLOT:
       return (float *)v->index;
+   case VARYING_SLOT_LAYER:
+      return (float *)&v->layer;
    default:
+      if (slot >= VARYING_SLOT_VAR1 && slot <= VARYING_SLOT_VAR30)
+         return v->more[slot - VARYING_SLOT_VAR1];
       return NULL;
    }
 }
@@ -503,8 +514,9 @@ sim_vertex_stage(const struct hk_root_descriptor_table *root,
       v.var[3] += 100.0f * (i / draw->count);
       unsigned el = i * slots;
       u_foreach_bit64(slot, vp->outputs) {
-         const bool scalar =
-            slot == VARYING_SLOT_PSIZ || slot == VARYING_SLOT_PRIMITIVE_ID;
+         const bool scalar = slot == VARYING_SLOT_PSIZ ||
+                             slot == VARYING_SLOT_PRIMITIVE_ID ||
+                             slot == VARYING_SLOT_LAYER;
          memcpy(sim_ptr(vp->output_buffer + 16 * el++, 16, true),
                 sim_slot(&v, slot), scalar ? 4 : 16);
       }
@@ -814,6 +826,16 @@ sim_reset(void)
 }
 
 static void
+sim_set_reads_primitive_id(bool read)
+{
+   hk_any_variant(sim->fs)->b.info.varyings.fs = (struct agx_varyings_fs){
+      .nr_cf = read,
+      .nr_bindings = read,
+      .bindings[0] = {.slot = VARYING_SLOT_PRIMITIVE_ID, .count = 1},
+   };
+}
+
+static void
 sim_set_conservative(bool enable)
 {
    sim->cmd.vk.dynamic_graphics_state.rs.conservative_mode =
@@ -904,6 +926,7 @@ sim_run_draw(const struct sim_draw *in, struct sim_result *r)
    sim_set_stage(&sim->vs->variants[HK_VS_VARIANT_SW], &in->vs);
    hk_any_variant(sim->fs)->info.fs.interp.flat = in->flat;
    hk_any_variant(sim->fs)->info.fs.per_vertex_inputs = in->per_vertex;
+   sim_set_reads_primitive_id(in->primitive_id);
    dyn->ia.primitive_topology = in->topology;
    sim_set_conservative(in->conservative);
    gfx->folded_gs = in->folded_gs;
@@ -960,6 +983,8 @@ sim_run_draw(const struct sim_draw *in, struct sim_result *r)
    }
    gfx->root = sim_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
 
+   /* hk_refresh_pre_gfx_cs() gets the stream from here again. */
+   cmd->current_cs.pre_gfx = &sim->cs;
    draw = gfx->conservative_gs
              ? hk_launch_gs_conservative(cmd, &sim->cs, draw)
              : hk_launch_gs_prerast(cmd, &sim->cs, draw, false);
@@ -1185,7 +1210,9 @@ test_cull_distance(void)
                },
             .conservative = true,
             .capture = xfb == 2,
-            .flat = read ? ~dist_slots : ~UINT64_C(0),
+            .flat = read ? ~(dist_slots | VARYING_BIT_CULL_DIST0 |
+                             VARYING_BIT_CULL_DIST1)
+                         : ~UINT64_C(0),
          };
          struct sim_result *r = &result[0];
          sim_run_draw(&draw, r);
@@ -1611,6 +1638,7 @@ test_primitive_id(void)
          .conservative = conservative,
          .capture = xfb == 2,
          .flat = ~UINT64_C(0),
+         .primitive_id = true,
       };
       struct sim_result *r = &result[0];
       sim_run_draw(&draw, r);
@@ -1630,6 +1658,329 @@ test_primitive_id(void)
       if (!linked)
          fprintf(stderr, "conservative %u xfb %u\n", conservative, xfb);
       CHECK(linked);
+   }
+}
+
+/* Issue #3676: without tessellation, every triangle that is emitted for one of
+ * the draw has the index of that triangle in its instance. That also holds if
+ * the added geometry shader only captures. */
+static void
+test_primitive_id_of_draw(void)
+{
+   struct sim_vertex verts[18];
+   circle_vertices(verts, ARRAY_SIZE(verts));
+
+   static const struct {
+      VkPrimitiveTopology topology;
+      unsigned count, instances, prims;
+   } cases[] = {
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 9, 1, 3},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 9, 2, 3},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 6, 2, 4},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, 5, 1, 3},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, 18, 2, 3},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      for (unsigned test = 0; test < 3 * 2; ++test) {
+         const bool xfb = test % 3 != 0, read = test / 3;
+         const bool conservative = test % 3 != 2;
+         struct sim_draw draw = {
+            .topology = cases[i].topology,
+            .verts = verts,
+            .count = cases[i].count,
+            .instances = cases[i].instances,
+            .vs = captured_stage,
+            .conservative = conservative,
+            .capture = xfb,
+            .flat = ~UINT64_C(0),
+            .primitive_id = read,
+         };
+         draw.vs.xfb = xfb;
+         struct sim_result *r = &result[0];
+         sim_run_draw(&draw, r);
+
+         /* It takes a word of every vertex, so write it only if it is read. */
+         const struct hk_shader *hw = hk_bound_hw_vs(&sim->cmd.state.gfx);
+         CHECK(!!(hw->b.info.outputs & VARYING_BIT_PRIMITIVE_ID) == read);
+         CHECK(sim_links_primitive_id() == read);
+
+         /* Neighbouring triangles have different provoking vertices. */
+         unsigned prims = 0;
+         for (unsigned t = 0; t < r->tris; ++t) {
+            const float *var = r->tri[t][0].var;
+            if (!t || memcmp(r->tri[t - 1][0].var, var, sizeof(verts[0].var)))
+               prims++;
+            for (unsigned v = 0; read && v < 3; ++v)
+               CHECK(r->tri[t][v].prim == (prims - 1) % cases[i].prims);
+         }
+         CHECK(prims == cases[i].prims * cases[i].instances);
+         CHECK(conservative ? r->tris > prims : r->tris == prims);
+      }
+   }
+}
+
+/* Whether a draw is accepted whose fragment shader reads `vec4s` flat vec4
+ * inputs, and those that are asked for. `generated` tells whether the hardware
+ * numbers the triangles for it. */
+static bool
+sim_links_interface(unsigned vec4s, bool primitive_id, bool layer,
+                    bool *generated)
+{
+   struct hk_cmd_buffer *cmd = &sim->cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct agx_unlinked_uvs_layout *uvs = &hk_bound_hw_vs(gfx)->info.uvs;
+   static struct hk_linked_shader fs;
+   struct agx_varyings_fs *cf = &fs.b.cf;
+   memset(cf, 0, sizeof(*cf));
+   const uint64_t read = BITFIELD64_RANGE(VARYING_SLOT_VAR0, vec4s) |
+                         (primitive_id ? VARYING_BIT_PRIMITIVE_ID : 0) |
+                         (layer ? VARYING_BIT_LAYER : 0);
+   u_foreach_bit64(slot, read) {
+      struct agx_cf_binding *b = &cf->bindings[cf->nr_bindings++];
+      b->slot = slot;
+      b->count = slot >= VARYING_SLOT_VAR0 ? 4 : 1;
+      b->cf_base = cf->nr_cf;
+      cf->nr_cf += b->count;
+   }
+
+   gfx->topology = translate_hw_primitive_topology(hk_rast_prim(cmd));
+   gfx->provoking =
+      hk_provoking_selector(&cmd->vk.dynamic_graphics_state, gfx->topology);
+   agx_assign_uvs(&gfx->linked_varyings, uvs, read, 0);
+
+   uint32_t cf_words[(AGX_CF_BINDING_HEADER_LENGTH +
+                      ARRAY_SIZE(cf->bindings) * AGX_CF_BINDING_LENGTH) /
+                     4];
+   *generated = false;
+   if (cf->nr_bindings) {
+      agx_link_varyings_vs_fs(cf_words, &gfx->linked_varyings, uvs->user_size,
+                              cf, gfx->provoking, 0, generated);
+   }
+   return hk_g17p_smooth_varyings_supported(cmd, &fs);
+}
+
+/* gl_Position and 31 vec4 outputs are the 128 components that the API allows,
+ * and 124 words the most that the hardware interpolates: M4 and M5 Pro lose the
+ * device with 125 (#1558, #3763). So there is no word for what the driver adds,
+ * which is Layer, gl_PrimitiveID and the patch index of tessellation. With 30
+ * vec4 outputs there is. */
+static void
+test_full_interface(void)
+{
+   /* Dilate the triangles, or capture them, or both. A shader that dilates this
+    * many outputs takes long to compile, so this uses only two of them. */
+   enum { DILATE = 1, CAPTURE = 2, BOTH = 4, ALL = 7 };
+   static const struct {
+      unsigned vec4s, tests, words;
+      bool read, patch, view;
+   } cases[] = {
+      {31, ALL, 124},
+      {31, ALL, 124, .read = true},
+      {31, ALL, 124, .patch = true},
+      {31, ALL, 124, .read = true, .patch = true},
+      {31, CAPTURE, 124, .read = true, .view = true},
+      /* The outputs and Layer, and the ID if it is read. */
+      {30, DILATE | CAPTURE, 122, .read = true},
+      {30, CAPTURE, 122, .read = true, .patch = true},
+      {30, CAPTURE, 121, .patch = true},
+   };
+
+   struct sim_vertex verts[6];
+   circle_vertices(verts, ARRAY_SIZE(verts));
+   for (unsigned v = 0; v < ARRAY_SIZE(verts); ++v) {
+      for (unsigned i = 0; i < ARRAY_SIZE(verts[v].more); ++i) {
+         for (unsigned c = 0; c < 4; ++c)
+            verts[v].more[i][c] = 1000.0f * v + 4.0f * i + c;
+      }
+      verts[v].prim = 5;
+      verts[v].layer = 3;
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const unsigned vec4s = cases[i].vec4s;
+      const bool read = cases[i].read, view = cases[i].view;
+      const bool passed = read && vec4s < 31;
+      u_foreach_bit(test, cases[i].tests) {
+         const bool xfb = test != 0, conservative = test != 1;
+         const struct sim_draw draw = {
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            .verts = verts,
+            .count = ARRAY_SIZE(verts),
+            .instances = 2,
+            .vs =
+               {
+                  .outputs = VARYING_BIT_POS |
+                             BITFIELD64_RANGE(VARYING_SLOT_VAR0, vec4s) |
+                             (cases[i].patch ? VARYING_BIT_PRIMITIVE_ID : 0) |
+                             (view ? VARYING_BIT_LAYER : 0),
+                  .xfb = xfb,
+               },
+            .conservative = conservative,
+            .capture = xfb,
+            .flat = ~UINT64_C(0),
+            .primitive_id = read,
+         };
+         struct sim_result *r = &result[0];
+         sim_run_draw(&draw, r);
+
+         struct hk_shader *hw = hk_bound_hw_vs(&sim->cmd.state.gfx);
+         struct agx_unlinked_uvs_layout *uvs = &hw->info.uvs;
+         if (uvs->user_size != cases[i].words)
+            fprintf(stderr, "case %u test %u: %u\n", i, test, uvs->user_size);
+         CHECK(uvs->user_size == cases[i].words);
+         CHECK(hw->agx3_vdm_state_update.source_layout ==
+               AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT);
+         CHECK(!!(uvs->written & VARYING_BIT_LAYER) == (vec4s < 31));
+         CHECK(!!(uvs->written & VARYING_BIT_PRIMITIVE_ID) == passed);
+
+         /* The rasterizer has a word of its own for a layer that is written. */
+         CHECK(uvs->group_offs[UVS_CLIP_DIST] -
+                  uvs->group_offs[UVS_LAYER_VIEWPORT] ==
+               (view || vec4s < 31));
+
+         /* A default Layer reads as zero. The view must not be taken for one. */
+         bool generated;
+         CHECK(sim_links_interface(vec4s, read, false, &generated));
+         CHECK(generated == (read && !passed));
+         CHECK(sim_links_interface(vec4s, read, true, &generated) == !view);
+
+         /* One word more is refused, unless nothing is interpolated. */
+         if (vec4s == 31) {
+            uvs->user_size++;
+            CHECK(!sim_links_interface(vec4s, read, false, &generated));
+            CHECK(sim_links_interface(0, false, false, &generated));
+            uvs->user_size--;
+         }
+
+         CHECK(conservative ? r->tris > 4 : r->tris == 4);
+         for (unsigned t = 0; t < r->tris; ++t) {
+            const unsigned prim = r->tri[t][0].var[0] / 30.0f;
+            CHECK(prim < 2);
+            for (unsigned v = 0; v < 3; ++v) {
+               const struct sim_vertex *out = &r->tri[t][v];
+               const struct sim_vertex *in =
+                  &verts[3 * prim + (conservative ? 0 : v)];
+               CHECK(!memcmp(out->more, in->more,
+                             (vec4s - 1) * sizeof(in->more[0])));
+               CHECK(!passed ||
+                     out->prim == (cases[i].patch ? in->prim : prim));
+               CHECK(!view || out->layer == in->layer);
+            }
+         }
+      }
+   }
+}
+
+/* A vertex or evaluation shader that is compiled without its fragment shader,
+ * as in a pipeline library. It writes gl_Position, 30 vec4, and a vector of
+ * `more` components and `builtin` if there are any. */
+static struct hk_api_shader *
+compile_unlinked_stage(mesa_shader_stage stage, unsigned more,
+                       gl_varying_slot builtin)
+{
+   nir_builder b = nir_builder_init_simple_shader(stage, &agx_nir_options,
+                                                  "unlinked stage");
+   b.shader->info.internal = false;
+   nir_def *id;
+   if (stage == MESA_SHADER_TESS_EVAL) {
+      b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+      b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+      b.shader->info.tess.tcs_vertices_out = 3;
+      id = nir_load_primitive_id(&b);
+   } else {
+      id = nir_load_vertex_id(&b);
+   }
+
+   nir_def *value = nir_replicate(&b, nir_u2f32(&b, id), 4);
+   for (unsigned i = 0; i < 32; ++i) {
+      const unsigned comps = i < 31 ? 4 : more;
+      if (!comps)
+         continue;
+      nir_variable *var = nir_variable_create(
+         b.shader, nir_var_shader_out, glsl_vector_type(GLSL_TYPE_FLOAT, comps),
+         NULL);
+      var->data.location = i ? VARYING_SLOT_VAR0 + i - 1 : VARYING_SLOT_POS;
+      nir_store_var(&b, var, nir_trim_vector(&b, value, comps),
+                    nir_component_mask(comps));
+   }
+   if (builtin) {
+      nir_variable *var = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_uint_type(), NULL);
+      var->data.location = builtin;
+      nir_store_var(&b, var, id, 0x1);
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct hk_device *dev = &sim->dev;
+   struct vk_shader_compile_info info = {
+      .stage = stage,
+      .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct vk_shader *shader = NULL;
+   CHECK(hk_device_shader_ops.compile(&dev->vk, 1, &info, NULL,
+                                      &dev->vk.enabled_features, &dev->vk.alloc,
+                                      &shader) == VK_SUCCESS);
+   return container_of(shader, struct hk_api_shader, vk);
+}
+
+/* Such a shader gets a default Layer, and an evaluation shader the patch index,
+ * as the fragment shader may read them. Neither may be the 125th word that the
+ * hardware interpolates (#3763). The index comes first. */
+static void
+test_full_interface_unlinked(void)
+{
+   static const struct {
+      unsigned more, words[2];
+      gl_varying_slot builtin;
+      bool layer[2], patch;
+   } cases[] = {
+      {0, {121, 122}, .layer = {true, true}, .patch = true},
+      {2, {123, 124}, .layer = {true, true}, .patch = true},
+      {3, {124, 124}, .layer = {true, false}, .patch = true},
+      {4, {124, 124}},
+      /* Those that the application writes are among its 128 components. */
+      {3, {124, 124}, .builtin = VARYING_SLOT_LAYER, .layer = {true, true}},
+      {3, {124, 124}, .builtin = VARYING_SLOT_VIEWPORT},
+   };
+   static const mesa_shader_stage stages[] = {MESA_SHADER_VERTEX,
+                                              MESA_SHADER_TESS_EVAL};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases) * ARRAY_SIZE(stages); ++i) {
+      const unsigned c = i / ARRAY_SIZE(stages);
+      const unsigned s = i % ARRAY_SIZE(stages);
+      const mesa_shader_stage stage = stages[s];
+      struct hk_api_shader *shader =
+         compile_unlinked_stage(stage, cases[c].more, cases[c].builtin);
+
+      sim_reset();
+      struct hk_graphics_state *gfx = &sim->cmd.state.gfx;
+      gfx->shaders[stage] = shader;
+      if (stage == MESA_SHADER_TESS_EVAL) {
+         gfx->tess.prim = MESA_PRIM_TRIANGLES;
+         sim->cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+            VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+      }
+
+      const struct hk_shader *hw = hk_bound_hw_vs(gfx);
+      const struct agx_unlinked_uvs_layout *uvs = &hw->info.uvs;
+      CHECK(hw == &shader->variants[HK_VS_VARIANT_HW]);
+      if (uvs->user_size != cases[c].words[s])
+         fprintf(stderr, "case %u stage %u: %u\n", c, stage, uvs->user_size);
+      CHECK(uvs->user_size == cases[c].words[s]);
+      CHECK(!!(uvs->written & VARYING_BIT_LAYER) == cases[c].layer[s]);
+      CHECK(!!(uvs->written & VARYING_BIT_PRIMITIVE_ID) ==
+            (cases[c].patch && stage == MESA_SHADER_TESS_EVAL));
+
+      /* The draw is accepted, also if the fragment shader reads gl_Layer. */
+      const unsigned vec4s = cases[c].more == 4 ? 31 : 30;
+      bool generated;
+      CHECK(sim_links_interface(vec4s, false, false, &generated));
+      CHECK(sim_links_interface(vec4s, false, true, &generated));
+
+      hk_api_shader_destroy(&sim->dev.vk, &shader->vk, &sim->dev.vk.alloc);
    }
 }
 
@@ -1654,6 +2005,7 @@ test_selection(void)
 
    sim_reset();
    hk_any_variant(sim->fs)->info.fs.per_vertex_inputs = 0;
+   sim_set_reads_primitive_id(false);
    struct hk_shader *vs = &sim->vs->variants[HK_VS_VARIANT_SW];
    sim_set_stage(vs, &captured_stage);
 
@@ -1741,6 +2093,10 @@ test_selection(void)
    CHECK(GS == sim->app_gs && gfx->conservative_gs == chained);
    SELECT((void)0);
    CHECK(gfx->conservative_gs == chained && !(gfx->shaders_dirty & gs_dirty));
+   /* Only that shader can give the fragment shader a gl_PrimitiveID. */
+   SELECT(sim_set_reads_primitive_id(true));
+   CHECK(GS == sim->app_gs && gfx->conservative_gs == chained);
+   sim_set_reads_primitive_id(false);
    SELECT(sim_set_conservative(false));
    CHECK(GS == sim->app_gs && !gfx->conservative_gs);
    CHECK(gfx->shaders_dirty & gs_dirty);
@@ -1754,10 +2110,16 @@ main(int argc, char **argv)
    static const struct {
       const char *name;
       enum agx_chip chip;
+      bool full_interface;
    } chips[] = {
       {"g13g", AGX_CHIP_G13G},
       {"g16g", AGX_CHIP_G16G},
       {"g17p", AGX_CHIP_G17P},
+      {"full_g15g", AGX_CHIP_G15G, true},
+      {"full_g16g", AGX_CHIP_G16G, true},
+      {"full_g17p", AGX_CHIP_G17P, true},
+      {"full_g17g", AGX_CHIP_G17G, true},
+      {"full_g18g", AGX_CHIP_G18G, true},
    };
 
    glsl_type_singleton_init_or_ref();
@@ -1767,6 +2129,13 @@ main(int argc, char **argv)
          continue;
 
       sim_init(chips[i].chip);
+      if (chips[i].full_interface) {
+         test_full_interface_unlinked();
+         test_full_interface();
+         sim_fini();
+         tested++;
+         continue;
+      }
       test_selection();
       test_capture();
       test_cull_distance();
@@ -1774,6 +2143,7 @@ main(int argc, char **argv)
       test_provoking_vertex();
       test_per_vertex();
       test_primitive_id();
+      test_primitive_id_of_draw();
       sim_fini();
       tested++;
    }

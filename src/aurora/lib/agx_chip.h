@@ -166,7 +166,6 @@ enum agx_chip_record {
    AGX_RECORD_CDM_STREAM_LINK = 1 << 12,
    AGX_RECORD_CDM_LINK_PADDING = 1 << 13,
    AGX_RECORD_CDM_BARRIER = 1 << 14,
-   /* G16G has it too, unlike agx_chip_cdm_wide_visibility(). */
    AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY = 1 << 15,
    AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY = 1 << 16,
    AGX_RECORD_CDM_SUBSTREAM_BARRIER = 1 << 17,
@@ -189,11 +188,11 @@ enum agx_chip_record {
     * timestamp carrier of stamp_carrier_launch_cs(), and queue->ts_carrier_bo,
     * which carries unordered start stamps and the render packer's overflow
     * stamps. Hardware results on G17P (J616C, mesa#2119), the M5 parts, and
-    * G18G (J873g). On G15S that command never completes: the compute pipe
-    * makes no completion-stamp progress and the kernel fail-stops the GPU
-    * (mesa#2233). The other native chips have no result with it, so their
-    * carriers keep a launch and the render packer gives them no overflow
-    * stamps. */
+    * G18G (J873g). On G15S (mesa#2233) and G16G (J773g, mesa#2239) that
+    * command never completes: the compute pipe makes no completion-stamp
+    * progress and the kernel fail-stops the GPU. G15G and G15C have no result
+    * and are treated like G15S. On these chips the carriers keep a launch and
+    * the render packer writes no overflow stamps. */
    AGX_RECORD_CDM_BARRIER_ONLY_COMMAND = 1 << 26,
 };
 
@@ -273,15 +272,15 @@ enum agx_chip_quirk {
    /* Unlinked vertex shaders write varyings at constant indices relocated at
     * link time so concurrent contexts do not collide on runtime UVS loads. */
    AGX_QUIRK_RELOCATABLE_UVS = 1 << 17,
-   /* CDM cache VA-tagging behaviour is unverified; keep cache barriers
-    * conservative until measured. */
-   AGX_QUIRK_CDM_CACHES_PENDING = 1 << 18,
-   /* Kernel submit batching is disabled on this AGX2 part. */
-   AGX_QUIRK_NO_SUBMIT_BATCH = 1 << 19,
+   /* The memory-scoped CDM flush of a later compute command also writes back
+    * what the shaders of a render stored. */
+   AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES = 1 << 18,
    /* Firmware requires periodic compute kicks to prevent starvation. */
    AGX_QUIRK_COMPUTE_KICK_PREEMPT = 1 << 20,
    /* GEN1 ray-tracing and mesh paths are enabled without separate classic
-    * kernel feature gating. */
+    * kernel feature gating. Only for G17P: on 27.2 firmware the A18 Pro takes
+    * the M5 command set, for which the kernel does not report
+    * DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT, although mesh shaders work. */
    AGX_QUIRK_GEN1_IMPLICIT_RT_MESH = 1 << 22,
    /* Multi-die packaging (excluded from single-die AGX3C gates). */
    AGX_QUIRK_MULTI_DIE = 1 << 23,
@@ -297,7 +296,9 @@ enum agx_chip_quirk {
    AGX_QUIRK_RA_PREFER_HIGH_BANK = 1u << 30,
 };
 
-#define AGX_QUIRKS_AGX2 AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK
+#define AGX_QUIRKS_AGX2                                                        \
+   (AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK |                                 \
+    AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES)
 
 /* What the five native AGX3 chips share. */
 #define AGX_QUIRKS_NATIVE (AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT)
@@ -305,7 +306,8 @@ enum agx_chip_quirk {
 /* The native chips that are not G17P: G15G, G15S, G15C and G16G. */
 #define AGX_QUIRKS_NATIVE_PRE_G17                                              \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS |               \
-    AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RELOAD_2X_CLEAN)
+    AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RELOAD_2X_CLEAN |              \
+    AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES)
 
 #define AGX_QUIRKS_G17P                                                        \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_NATIVE_RENDER_CONTEXT |                      \
@@ -416,8 +418,8 @@ enum agx_chip_quirk {
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY |               \
         AGX_RECORD_CDM_BARRIER_ONLY_COMMAND,                                   \
      AGX_QUIRKS_G17P, __VA_ARGS__)                                             \
-   X(G17A, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, NONE, UNKNOWN, NONE, 0,        \
-     AGX_QUIRK_CDM_CACHES_PENDING, __VA_ARGS__)                                                              \
+   X(G17A, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, NONE, UNKNOWN, NONE, 0, 0,     \
+     __VA_ARGS__)                                                              \
    X(G17G, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
      AGX_RECORDS_M5 | AGX_RECORD_HAL300_NATIVE_CAPTURE,                        \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_PATHS, __VA_ARGS__)                          \
@@ -1105,35 +1107,6 @@ agx_chip_indirect_geometry_flush(enum agx_chip chip)
 }
 
 /*
- * Whether a CDM cache flush must use the wide-visibility barrier (0x600215fe
- * = 0x60000160 | flags=5 [0x1400] | AGX3_CDM_BARRIER_WIDE_VISIBILITY
- * [0x0002009e]) instead of the ordinary flags-5 word (0x60001560) that
- * suffices on HAL200 when no VA alias is live.
- *
- * Compared to the weak ordering record (0x60000160), 0x600215fe flushes the
- * texture/PBE/USC caches (flags=5), writes VA-tagged GPU caches back to memory
- * (bits 4:2 = 0x1c, needed for VA-aliased buffers/heaps and host visibility),
- * and sets G15's wide-visibility bits (17, 7, 1, needed for CDM front-end
- * indirect geometry fetch and cross-unit visibility).  Apple's G15 encoder
- * emits 0x600215fe as its single general-purpose in-stream barrier; the
- * kernel's end-of-command flush does not cover dependencies inside a stream.
- *
- * Whether every strong CDM barrier unconditionally forces the wide-visibility
- * encoding (0x600215fe) even for non-memory-scope barriers.
- *
- * Native G15 (M3 family) and HAL200 G16G (M4) both use the standard strong
- * flush (0x60001560) for non-alias barriers and reserve 0x600215fe for
- * memory-scoped/VA-alias flushes via agx_chip_cdm_memory_scope_wide_vis()
- * and G15 intra-stream indirect geometry flushes.
- */
-static inline bool
-agx_chip_cdm_wide_visibility(enum agx_chip chip)
-{
-   (void)chip;
-   return false;
-}
-
-/*
  * Whether the Gallium driver takes its M5 paths on this chip: draw admission,
  * native descriptors, the VDM/PPP streams and the M5 kernel contract. Both
  * drivers ask it for the G17G-form compute dispatch, and the Vulkan driver
@@ -1215,19 +1188,6 @@ agx_chip_agx3bc_path(enum agx_chip chip)
 {
    return agx_chip_agx3_path(chip) &&
           agx_isa_is_agx3(agx_chip_isa_encoding(chip));
-}
-
-/* Whether CDM cache VA-tagging behaviour is still unverified on this part. */
-static inline bool
-agx_chip_cdm_caches_pending(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_CDM_CACHES_PENDING;
-}
-
-static inline bool
-agx_chip_supports_submit_batching(enum agx_chip chip)
-{
-   return !(agx_chip_info(chip)->quirks & AGX_QUIRK_NO_SUBMIT_BATCH);
 }
 
 static inline bool
@@ -1323,8 +1283,48 @@ agx_chip_has_va_tagged_caches(enum agx_chip chip)
    return agx_chip_info(chip)->quirks & AGX_QUIRK_VA_TAGGED_CACHES;
 }
 
-/* Whether a native G15 or HAL200 chip implements memory-scoped CDM flushes
- * via the wide-visibility barrier record (0x600215fe). */
+/*
+ * Whether a memory-scoped CDM flush in a compute command after a render writes
+ * back what the render's shaders stored, so that memory with a second GPU
+ * address can be used through that one next (hk_flush_render_stores()).
+ *
+ * Measured with a render that stores through one address, a barrier, a small
+ * dispatch, a barrier, and a dispatch that writes through the other:
+ *   - M1 (G13G) and M4 (G16G): the later write stays, in every round. M2 and
+ *     M3 have the same caches and flush records and are not measured.
+ *   - A18 Pro (G17P) and M5 Max (G17C): the render's stores land on top of the
+ *     later write, in every round, though the flush is recorded. On the A18 Pro
+ *     a compute command, a render or a submission in between does not help
+ *     either. A read of all the bytes through the first address does, and so
+ *     did a long dispatch in between, but a driver can use neither: it does not
+ *     know the bytes, nor how long is enough.
+ * The M4 Pro and M4 Max are G17P. The M6 is not measured.
+ */
+static inline bool
+agx_chip_cdm_flush_reaches_render_stores(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks &
+          AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES;
+}
+
+/*
+ * Whether a native G15 or HAL200 chip implements memory-scoped CDM flushes
+ * via the wide-visibility barrier record: 0x600215fe = 0x60000160 | flags=5
+ * [0x1400] | AGX3_CDM_BARRIER_WIDE_VISIBILITY [0x0002009e].
+ *
+ * Compared to the weak ordering record (0x60000160), 0x600215fe flushes the
+ * texture/PBE/USC caches (flags=5), writes VA-tagged GPU caches back to memory
+ * (bits 4:2 = 0x1c, needed for VA-aliased buffers/heaps and host visibility),
+ * and sets G15's wide-visibility bits (17, 7, 1, needed for CDM front-end
+ * indirect geometry fetch and cross-unit visibility).  Apple's G15 encoder
+ * emits 0x600215fe as its single general-purpose in-stream barrier; the
+ * kernel's end-of-command flush does not cover dependencies inside a stream.
+ *
+ * Native G15 (M3 family) and HAL200 G16G (M4) both use the standard strong
+ * flush (0x60001560) for non-alias barriers and reserve 0x600215fe for
+ * memory-scoped/VA-alias flushes and G15 intra-stream indirect geometry
+ * flushes (agx_chip_indirect_geometry_flush()).
+ */
 static inline bool
 agx_chip_cdm_memory_scope_wide_vis(enum agx_chip chip)
 {
@@ -1349,7 +1349,12 @@ agx_chip_relocatable_uvs(enum agx_chip chip)
 }
 
 /* Whether this chip is admitted by any driver command path (AGX2, native AGX3,
- * or HAL300). */
+ * or HAL300).
+ *
+ * Several Vulkan features below were first enabled chip by chip and are on for
+ * every admitted chip now. "Vulkan features on AGX2" in
+ * docs/drivers/asahi-capability-gates.rst lists which of them have run on
+ * which M1 and M2 parts. */
 static inline bool
 agx_chip_is_admitted(enum agx_chip chip)
 {
@@ -1424,9 +1429,7 @@ agx_chip_has_depth_clip_control(enum agx_chip chip)
 /* Whether Borealis enables shader-reconstructed single-plane packed 4:2:2
  * YCbCr formats (8/10/12/16-bit views backed by plain RGBA word textures and
  * reconstructed in NIR) and 10/12-bit YCbCr plane UNORM range restoration.
- * Shared across native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), AGX3D
- * (G18G), and hardware-verified G13G (M1); other AGX2 parts stay off until
- * qualified on their hardware. */
+ * Enabled on every admitted chip. */
 static inline bool
 agx_chip_has_packed_ycbcr(enum agx_chip chip)
 {
@@ -1437,9 +1440,7 @@ agx_chip_has_packed_ycbcr(enum agx_chip chip)
  * 2-plane 4:4:4 8/10/12/16-bit YCbCr formats and 10/12-bit plane UNORM range
  * restoration). Multi-plane 2-plane 4:4:4 views use the standard multi-plane
  * YCbCr descriptor path and do not depend on single-plane packed 4:2:2 YCbCr.
- * Enabled on native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), AGX3D
- * (G18G), and hardware-verified G13G (M1); other AGX2 parts stay off until
- * qualified on their hardware. */
+ * Enabled on every admitted chip. */
 static inline bool
 agx_chip_has_ycbcr_2plane_444(enum agx_chip chip)
 {
@@ -1448,10 +1449,8 @@ agx_chip_has_ycbcr_2plane_444(enum agx_chip chip)
 
 /* Whether Borealis exposes VK_EXT_ycbcr_image_arrays. Multi-plane YCbCr
  * image arrays use the standard multi-plane YCbCr sampler/view path and do not
- * depend on single-plane packed 4:2:2 YCbCr. Enabled on native AGX3
- * (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), AGX3D (G18G), and
- * hardware-verified G13G; other AGX2 parts stay off until qualified on their
- * hardware. */
+ * depend on single-plane packed 4:2:2 YCbCr. Enabled on every admitted
+ * chip. */
 static inline bool
 agx_chip_has_ycbcr_image_arrays(enum agx_chip chip)
 {
@@ -1461,11 +1460,9 @@ agx_chip_has_ycbcr_image_arrays(enum agx_chip chip)
 /* Whether Borealis exposes VK_KHR_maintenance7
  * separateDepthStencilAttachmentAccess. Combined depth/stencil formats
  * (D16_UNORM_S8_UINT, D32_SFLOAT_S8_UINT) are always split into independent
- * depth and stencil planes (hk_split_depth_stencil()), and native AGX3
- * (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), AGX3D (G18G), and hardware-verified
- * G13G (M1) elide ZLS stores on untouched and read-only aspects independently
- * across all streams of a pass; other AGX2 parts stay off until verified on
- * hardware. */
+ * depth and stencil planes (hk_split_depth_stencil()), and ZLS stores on
+ * untouched and read-only aspects are elided independently across all streams
+ * of a pass. Enabled on every admitted chip. */
 static inline bool
 agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 {
@@ -1473,13 +1470,11 @@ agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 }
 
 /* Whether Borealis exposes VK_EXT_border_color_swizzle's
- * borderColorSwizzleFromImage. AGX3 path chips (native AGX3 Gen9, M5 Gen10,
- * and G18G Gen10) and G13G ignore
- * VkSamplerBorderColorComponentMappingCreateInfoEXT and derive border-color
+ * borderColorSwizzleFromImage. Every admitted chip ignores
+ * VkSamplerBorderColorComponentMappingCreateInfoEXT and derives border-color
  * swizzling directly from the VkImageView (hardware texture descriptor swizzle
  * for built-in borders, hk_border_swizzle_word() at descriptor-write time for
- * combined image samplers and in NIR for separate sampled images). Other AGX2
- * chips still swizzle custom borders at sampler creation and keep this false. */
+ * combined image samplers and in NIR for separate sampled images). */
 static inline bool
 agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
 {
@@ -1490,9 +1485,8 @@ agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
  * storageImageSampleCounts. Multisampled storage views read via the native
  * multisampled texture descriptor and write via a linear 2D buffer PBE paired
  * with the AGX2 PBE words 4/5 or Gen9/Gen10 software tile-geometry sideband
- * (atomic_sw + aligned width and sample layer stride). Qualified on AGX3 path
- * chips (native AGX3, M5, and G18G) and G13G (M1); other AGX2 chips stay off
- * until qualified on their hardware. */
+ * (atomic_sw + aligned width and sample layer stride). Enabled on every
+ * admitted chip. */
 static inline bool
 agx_chip_has_storage_image_multisample(enum agx_chip chip)
 {
@@ -1501,9 +1495,7 @@ agx_chip_has_storage_image_multisample(enum agx_chip chip)
 
 /* Whether Borealis exposes VK_EXT_conditional_rendering (predicated graphics
  * and compute commands via the libagx indirect-argument patching path).
- * Enabled on native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), AGX3D
- * (G18G), and hardware-verified G13G; other AGX2 parts stay off until
- * qualified on their hardware. */
+ * Enabled on every admitted chip. */
 static inline bool
 agx_chip_has_conditional_rendering(enum agx_chip chip)
 {
@@ -1513,18 +1505,16 @@ agx_chip_has_conditional_rendering(enum agx_chip chip)
 /* Whether Borealis exposes Vulkan 1.0 variableMultisampleRate. Attachmentless
  * render passes bind the rasterization sample count per render control stream
  * and split the control stream in hk_flush_gfx_state() whenever a subsequent
- * draw switches rasterizationSamples. Exposed on AGX3 path chips (native AGX3,
- * M5, and G18G) and G13G; other AGX2 parts stay gated off until
- * hardware-verified on their boards. */
+ * draw switches rasterizationSamples. Enabled on every admitted chip. */
 static inline bool
 agx_chip_has_variable_multisample_rate(enum agx_chip chip)
 {
    return agx_chip_is_admitted(chip);
 }
 
-/* Whether Borealis exposes VK_EXT_sample_locations::variableSampleLocations.
- * Qualified on native AGX3, M5, and G13G (AGX2); other AGX2 parts stay off
- * until hardware-qualified and G18G does not expose VK_EXT_sample_locations. */
+/* Whether Borealis exposes VK_EXT_sample_locations::variableSampleLocations
+ * without asking the kernel. AGX3D (G18G) needs a kernel feature for it, see
+ * hk_dev_has_variable_sample_locations(). */
 static inline bool
 agx_chip_has_variable_sample_locations(enum agx_chip chip)
 {
@@ -1533,11 +1523,9 @@ agx_chip_has_variable_sample_locations(enum agx_chip chip)
 }
 
 /* Whether Borealis exposes VK_KHR_cooperative_matrix
- * cooperativeMatrixRobustBufferAccess. Exposed on AGX3 path chips (native
- * AGX3, M5, and G18G) and G13G (M1), where both full-subgroup
- * agx_nir_lower_cmat() and partial-subgroup agx_nir_lower_cmat_sw() share the
- * same encoding-keyed lowering; other AGX2 (M1/M2) parts stay gated off until
- * verified on their hardware. */
+ * cooperativeMatrixRobustBufferAccess. Enabled on every admitted chip: both
+ * full-subgroup agx_nir_lower_cmat() and partial-subgroup
+ * agx_nir_lower_cmat_sw() share the same encoding-keyed lowering. */
 static inline bool
 agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
 {
@@ -1546,9 +1534,7 @@ agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
 
 /* Whether Borealis exposes VK_EXT_primitive_topology_list_restart's
  * primitiveTopologyPatchListRestart via libagx_unroll_restart_patches before
- * software tessellation. Qualified on AGX3 path chips (native AGX3, M5, and
- * G18G) and G13G; other AGX2 parts stay off until qualified on their
- * hardware. */
+ * software tessellation. Enabled on every admitted chip. */
 static inline bool
 agx_chip_has_patch_list_restart(enum agx_chip chip)
 {
@@ -1573,8 +1559,7 @@ agx_chip_has_astc_hdr(enum agx_chip chip)
  * AGX3_BARRIER_SCOPE_TEXTURE_FENCE[_WAIT] fences (plus
  * AGX3_BARRIER_SCOPE_THREADGROUP_FENCE for shared memory) so availability and
  * visibility operations compose transitively across invocations and scopes.
- * Qualified on AGX3 path chips (native AGX3, M5, and G18G) and G13G (M1);
- * other AGX2 parts stay off until qualified on their hardware.
+ * Enabled on every admitted chip.
  */
 static inline bool
 agx_chip_has_vmm_avail_vis_chains(enum agx_chip chip)
@@ -1588,8 +1573,7 @@ agx_chip_has_vmm_avail_vis_chains(enum agx_chip chip)
  * shaderSharedFloat16Atomics/AtomicAdd/AtomicMinMax). 16-bit atomic exchange,
  * add, min, and max lower in agx_nir_lower_atomics() to 32-bit aligned
  * compare-exchange loops, while 16-bit atomic load/store use native 16-bit
- * accesses. Qualified on AGX3 path chips (native AGX3, M5, and G18G) and G13G;
- * other AGX2 parts stay off until qualified on their hardware.
+ * accesses. Enabled on every admitted chip.
  */
 static inline bool
 agx_chip_has_shader_atomic_float16(enum agx_chip chip)
@@ -1598,9 +1582,8 @@ agx_chip_has_shader_atomic_float16(enum agx_chip chip)
 }
 
 /* Whether Borealis exposes VK_EXT_shader_atomic_float / float2 sparse R32_SFLOAT
- * image atomics (sparseImageFloat32Atomics, Add, MinMax). Qualified on native
- * AGX3, M5, G13G (M1), and G18G (M6); other AGX2 chips stay off until verified
- * on hardware. */
+ * image atomics (sparseImageFloat32Atomics, Add, MinMax). Enabled on every
+ * admitted chip. */
 static inline bool
 agx_chip_has_sparse_image_float32_atomics(enum agx_chip chip)
 {
@@ -1882,27 +1865,19 @@ agx_chip_has_shader_quad_control(enum agx_chip chip)
 
 /* Whether an image load misses a store made earlier in the same invocation,
  * so Honeykrisp forwards the stored value to the load. A18 Pro's loads
- * behave this way; G15 loads observe the invocation's own stores. */
+ * behave this way. G15S, G16G and G17S loads observe the invocation's own
+ * stores: dEQP-VK.image.*, with image.store_load_consistency, passes there
+ * without the forwarding (mesa#2223, mesa#2247). */
 static inline bool
 agx_chip_image_load_misses_own_store(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE;
 }
 
-/* Whether native FP32 FFMA meets the exact rounding contract required by
- * VK_KHR_shader_fma. */
-static inline bool
-agx_chip_exact_fma32(enum agx_chip chip)
-{
-   (void)chip;
-   return true;
-}
-
 /* Whether agx_nir_lower_denorm_preserve() guarantees FP32 DenormPreserve
- * across every advertised shader stage and encoding: native AGX3 (AGX3B),
- * M5 (AGX3C), G13G (AGX2), and G18G (AGX3D), where agx_compile_shader_nir()
- * runs the exact integer lowering unconditionally. Other AGX2 parts stay off
- * until qualified on their hardware. */
+ * across every advertised shader stage and encoding: agx_compile_shader_nir()
+ * runs the exact integer lowering unconditionally. Enabled on every admitted
+ * chip. */
 static inline bool
 agx_chip_has_fp32_denorm_preserve(enum agx_chip chip)
 {
@@ -2034,29 +2009,17 @@ agx_chip_cooperative_matrix_supported(enum agx_chip chip)
 }
 
 /* Whether Borealis exposes VK_EXT_memory_budget (sysinfo-based heap usage and
- * budget reporting). Qualified on native AGX3 (G15/G16/G17P), M5
- * (G17G/G17S/G17C/G17D), G18G (M6), and G13G (M1); other AGX2 parts stay off
- * until verified on their hardware. */
+ * budget reporting). Enabled on every admitted chip. */
 static inline bool
 agx_chip_has_memory_budget(enum agx_chip chip)
 {
    return agx_chip_is_admitted(chip);
 }
 
-/* Hardware ray-query opcodes (intersect_ray, continue_ray, inc_stk) share one
- * instruction encoding per AGX3B / AGX3C ISA family; AGX3D (G18G) and AGX2
- * parts do not use these packers. */
-static inline bool
-agx_chip_has_agx3_ray_opcodes(enum agx_chip chip)
-{
-   return agx_isa_is_agx3(agx_chip_isa_encoding(chip));
-}
-
 /* Whether Borealis exposes VK_KHR_unified_image_layouts (unifiedImageLayouts).
  * Borealis does not act on VkImageLayout transitions and treats
- * VK_IMAGE_LAYOUT_GENERAL as equivalent to every other layout. Qualified on
- * native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), G18G (M6), and G13G
- * (M1); other AGX2 chips stay off until verified on their hardware. */
+ * VK_IMAGE_LAYOUT_GENERAL as equivalent to every other layout. Enabled on
+ * every admitted chip. */
 static inline bool
 agx_chip_has_unified_image_layouts(enum agx_chip chip)
 {
@@ -2086,8 +2049,7 @@ agx_chip_local_read_tilebuffer(enum agx_chip chip)
  * hk_local_read_descriptors_match() requires a color attachment view), and
  * hk_barrier_classify_ex() splits the pass on any depth/stencil BY_REGION
  * barrier so DRAM holds the rendered values before the consumer draw.
- * Qualified on AGX3 path chips (native AGX3, M5, and G18G) and G13G (M1);
- * other AGX2 chips stay off until qualified on their hardware.
+ * Enabled on every admitted chip.
  */
 static inline bool
 agx_chip_has_local_read_depth_stencil(enum agx_chip chip)
@@ -2117,8 +2079,7 @@ agx_chip_uses_shade_model_5(enum agx_chip chip)
 
 /* Whether Borealis exposes stippledBresenhamLines and
  * extendedDynamicState3LineStippleEnable (software line-stipple lowering via
- * hk_line_stipple_mode()). Qualified on native AGX3 (G15/G16/G17P), M5
- * (G17G/G17S/G17C/G17D), and G18G (M6); AGX2 stays off until verified. */
+ * hk_line_stipple_mode()). Enabled on every admitted chip. */
 static inline bool
 agx_chip_has_line_stipple(enum agx_chip chip)
 {
@@ -2271,20 +2232,6 @@ static inline bool
 agx_chip_zclear_depth_load(enum agx_chip chip)
 {
    return agx_chip_agx3_path(chip);
-}
-
-/*
- * Whether OUTPUT_SELECT bit 22 makes the clipper interpolate the barycentric
- * words like a varying (measured on G17P, G15G, G17G, and G18G), and fragment
- * shaders read PerVertexKHR inputs from what the stage before stored. Enabled
- * across all chips (including M5 G17G/S/C/D, where mesh shaders with
- * PerVertexKHR inputs route through HK_MESH_VARIANT_SW + passthrough GS).
- */
-static inline bool
-agx_chip_clipped_barycentrics(enum agx_chip chip)
-{
-   (void)chip;
-   return true;
 }
 
 /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate

@@ -297,7 +297,6 @@ unsigned
 util_idalloc_sparse_alloc(struct util_idalloc_sparse *buf)
 {
    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
-   unsigned max_elements = UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf);
 
    /* The last word may have filled since the free index was recorded. */
    for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++) {

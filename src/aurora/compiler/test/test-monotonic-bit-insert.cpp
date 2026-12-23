@@ -41,22 +41,6 @@ make_desc_base(nir_builder *b, int preamble_base)
 }
 
 static inline unsigned
-count_intrinsics(nir_shader *shader, nir_intrinsic_op op)
-{
-   unsigned n = 0;
-   nir_foreach_function_impl(impl, shader) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic == op)
-               n++;
-         }
-      }
-   }
-   return n;
-}
-
-static inline unsigned
 count_alu_op(nir_shader *shader, nir_op op)
 {
    unsigned n = 0;

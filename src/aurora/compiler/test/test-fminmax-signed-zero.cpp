@@ -664,13 +664,12 @@ TEST(FminmaxSignedZero, ComputeDefersAndPreservesSignedZero)
    struct cfg {
       enum agx_chip chip;
       enum agx_isa_encoding enc;
-      bool emit_agx3d;
    };
    const cfg cfgs[] = {
-      {AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2, false},
-      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false},
-      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, false},
-      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2},
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C},
    };
 
    for (const cfg &c : cfgs) {
@@ -698,9 +697,7 @@ TEST(FminmaxSignedZero, ComputeDefersAndPreservesSignedZero)
             agx_preprocess_nir(b.shader);
 
          struct agx_shader_key key = {};
-         key.dev.encoding = c.enc;
-         key.dev.chip = c.chip;
-         key.dev.emit_agx3d = c.emit_agx3d;
+         agx_device_key_set_target(&key.dev, c.chip);
          key.no_preamble = true;
          key.reserved_preamble = 8;
          struct agx_shader_part out = {};
@@ -747,9 +744,7 @@ TEST(FminmaxSignedZero, ComputeDefersAndPreservesSignedZero)
             agx_preprocess_nir(b.shader);
 
          struct agx_shader_key key = {};
-         key.dev.encoding = c.enc;
-         key.dev.chip = c.chip;
-         key.dev.emit_agx3d = c.emit_agx3d;
+         agx_device_key_set_target(&key.dev, c.chip);
          key.no_preamble = true;
          key.reserved_preamble = 8;
          struct agx_shader_part out = {};
@@ -785,9 +780,7 @@ TEST(FminmaxSignedZero, ComputeDefersAndPreservesSignedZero)
             agx_preprocess_nir(b.shader);
 
          struct agx_shader_key key = {};
-         key.dev.encoding = c.enc;
-         key.dev.chip = c.chip;
-         key.dev.emit_agx3d = c.emit_agx3d;
+         agx_device_key_set_target(&key.dev, c.chip);
          key.no_preamble = true;
          key.reserved_preamble = 8;
          struct agx_shader_part out = {};

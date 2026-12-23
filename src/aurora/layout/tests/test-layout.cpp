@@ -289,7 +289,7 @@ TEST(Linear, Packed422Rows)
 
 /*
  * Compressed Interchange (DRM_FORMAT_MOD_APPLE_INTERCHANGE; gated per chip by
- * AGX_CAP_GEN9_2D_COMPRESSION).  The macroblock row pitch, data size
+ * agx_chip_gen9_interchange()).  The macroblock row pitch, data size
  * and header offset are the contract with appledrm, which lays out
  * pitch == ceil(w/16)*1024, header offset == data size and a buffer
  * of at least data + (8 << (log2ceil(tiles_x) + log2ceil(tiles_y))) bytes.

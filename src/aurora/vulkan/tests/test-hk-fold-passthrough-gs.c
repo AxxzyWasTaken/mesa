@@ -1514,6 +1514,10 @@ test_generated_gs_keys(void)
    CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
    CHECK(memcmp(first, next, n));
    gs->prim = MESA_PRIM_TRIANGLES;
+   gs->primitive_id = true;
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(memcmp(first, next, n));
+   gs->primitive_id = false;
    out->offset = 4;
    CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
    CHECK(memcmp(first, next, n));

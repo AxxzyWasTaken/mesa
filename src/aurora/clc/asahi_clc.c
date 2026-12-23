@@ -499,12 +499,18 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_increment_ia") ||
           !strcmp(func->name, "libagx_increment_ia_restart") ||
           !strcmp(func->name, "libagx_increment_ia_restart_nonnull") ||
+          /* Its loads are libagx_increment_ia's, its subgroup scan is
+           * libagx_build_indirect_vdm_coalesce's, and its global 32-bit atomic
+           * add is the one the geometry heap allocates with. */
+          !strcmp(func->name, "libagx_increment_ia_multi") ||
           !strcmp(func->name, "libagx_copy_query") ||
           !strcmp(func->name, "libagx_copy_query_gl") ||
           !strcmp(func->name, "libagx_increment_cs_invocations") ||
           !strcmp(func->name, "libagx_setup_indirect_dispatch") ||
           !strcmp(func->name, "libagx_copy_timestamps") ||
           !strcmp(func->name, "libagx_increment_statistic") ||
+          /* One global atomic add, as libagx_write_u32s has a global maximum. */
+          !strcmp(func->name, "libagx_count_event_reset") ||
           /* One invocation of uniform loads, global loads and stores. */
           !strcmp(func->name, "libagx_merge_occlusion") ||
           /* Software tessellation */

@@ -714,7 +714,6 @@ lower_driver_sysvals(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
       nir_def_replace(&intr->def, nir_imm_intN_t(b, 0xFF, 16));
       return true;
    case nir_intrinsic_load_is_first_fan_agx:
-   case nir_intrinsic_load_is_point_agx:
       nir_def_replace(&intr->def, nir_imm_false(b));
       return true;
    case nir_intrinsic_load_provoking_last:
@@ -730,7 +729,7 @@ fs_lower(nir_shader *s)
 {
    NIR_PASS(_, s, agx_nir_lower_discard_zs_emit);
    NIR_PASS(_, s, agx_nir_lower_sample_mask);
-   NIR_PASS(_, s, agx_nir_lower_interpolation, false, true);
+   NIR_PASS(_, s, agx_nir_lower_interpolation, false);
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_driver_sysvals,
             nir_metadata_control_flow, NULL);
 }
@@ -10732,7 +10731,7 @@ test_agx3_native_interpolate_at_offset_pixel_coord(void)
                                    nir_imm_float(&b, 0.0f),
                                    nir_imm_float(&b, 1.0f)));
 
-      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true, true);
+      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true);
 
       bool saw_pixel_coord = false;
       bool saw_frag_coord = false;
@@ -10800,7 +10799,7 @@ test_agx2_interpolate_at_offset_uses_cf_constant_marker(void)
       .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
    fs_store_colour(&b, nir_vec4(&b, val, val, val, nir_imm_float(&b, 1.0f)));
 
-   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false, true);
+   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false);
 
    bool saw_fisnormal = false;
    bool saw_exp_mask = false;
@@ -10848,6 +10847,116 @@ compile_agx3b_fs_part(nir_shader *s, struct agx_shader_part *part)
 
    memset(part, 0, sizeof(*part));
    return agx_compile_shader_nir(s, &key, part);
+}
+
+/* gl_ClipDistance and gl_CullDistance share slots, but each has its own
+ * interpolation qualifier (issue #3740). A binding has one, so there must be
+ * one for each qualifier in a slot, and each word must be in the one with its
+ * qualifier. That holds for the packed slots as for the separated ones. */
+static bool
+check_distance_bindings(enum agx_isa_encoding encoding, unsigned clips,
+                        unsigned culls, enum glsl_interp_mode clip,
+                        enum glsl_interp_mode cull, bool separate)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-mixed-distances");
+   nir_def *zero = nir_imm_int(&b, 0), *sum = nir_imm_float(&b, 0);
+   for (unsigned i = 0; i < clips + culls; ++i) {
+      const enum glsl_interp_mode mode = i < clips ? clip : cull;
+      const nir_io_semantics sem = {
+         .location = VARYING_SLOT_CLIP_DIST0 + i / 4,
+         .num_slots = 1,
+      };
+      nir_def *value;
+      if (mode == INTERP_MODE_FLAT) {
+         value =
+            nir_load_input(&b, 1, 32, zero, .component = i % 4,
+                           .dest_type = nir_type_float32, .io_semantics = sem);
+      } else {
+         value = nir_load_interpolated_input(
+            &b, 1, 32, nir_load_barycentric_pixel(&b, 32, .interp_mode = mode),
+            zero, .component = i % 4, .dest_type = nir_type_float32,
+            .io_semantics = sem);
+      }
+      sum = nir_fadd(&b, nir_fmul_imm(&b, sum, 0.5f), value);
+   }
+   fs_store_colour(&b, nir_replicate(&b, sum, 4));
+   b.shader->info.clip_distance_array_size = clips;
+   b.shader->info.cull_distance_array_size = culls;
+   if (separate)
+      agx_nir_separate_cull_distances(b.shader);
+   nir_shader *s = fs_finish(&b);
+
+   struct agx_shader_key key = {0};
+   key.dev.encoding = encoding;
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.fs.nr_samples = 1;
+
+   struct agx_shader_part part = {0};
+   bool ok = agx_compile_shader_nir(s, &key, &part) && part.info.binary_size;
+   ralloc_free(s);
+
+   const struct agx_varyings_fs *cf = &part.info.varyings.fs;
+   unsigned nr_cf = 0;
+   for (unsigned j = 0; j < cf->nr_bindings; ++j) {
+      const struct agx_cf_binding *binding = &cf->bindings[j];
+      ok &= binding->smooth || !binding->perspective;
+      ok &= binding->cf_base == nr_cf;
+      nr_cf += binding->count;
+   }
+   ok &= cf->nr_cf == nr_cf;
+
+   for (unsigned i = 0; i < clips + culls; ++i) {
+      const enum glsl_interp_mode mode = i < clips ? clip : cull;
+      const unsigned word = 4 * VARYING_SLOT_CLIP_DIST0 +
+                            (separate && i >= clips ? 8 + i - clips : i);
+      unsigned found = 0;
+      for (unsigned j = 0; j < cf->nr_bindings; ++j) {
+         const struct agx_cf_binding *binding = &cf->bindings[j];
+         const unsigned start = 4 * binding->slot + binding->offset;
+         found += word >= start && word < start + binding->count &&
+                  binding->smooth == (mode != INTERP_MODE_FLAT) &&
+                  binding->perspective == (mode == INTERP_MODE_SMOOTH);
+      }
+      ok &= found == 1;
+   }
+
+   if (!ok) {
+      fprintf(stderr,
+              "encoding %u: %u clip distances, mode %u, and %u cull distances, "
+              "mode %u, separate %u: %u bindings\n",
+              encoding, clips, clip, culls, cull, separate, cf->nr_bindings);
+   }
+   free(part.binary);
+   return ok;
+}
+
+static bool
+test_mixed_distance_bindings(void)
+{
+   static const enum agx_isa_encoding encodings[] = {
+      AGX_ISA_ENCODING_AGX2,
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+   };
+   static const uint8_t sizes[][2] = {{1, 1}, {3, 2}, {2, 3}};
+   static const enum glsl_interp_mode modes[] = {
+      INTERP_MODE_SMOOTH,
+      INTERP_MODE_FLAT,
+      INTERP_MODE_NOPERSPECTIVE,
+   };
+   bool ok = true;
+   for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {
+      for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+         for (unsigned m = 0; m < 2 * 3 * 3; ++m) {
+            ok &=
+               check_distance_bindings(encodings[e], sizes[i][0], sizes[i][1],
+                                       modes[m / 2 % 3], modes[m / 6], m % 2);
+         }
+      }
+   }
+   return ok;
 }
 
 /* agx_nir_per_vertex_inputs() decides whether a fragment shader's draws store
@@ -11015,7 +11124,7 @@ test_g17p_barycentric_coords(void)
       agx_preprocess_nir(b.shader);
       NIR_PASS(_, b.shader, agx_nir_lower_discard_zs_emit);
       NIR_PASS(_, b.shader, agx_nir_lower_sample_mask);
-      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true, true);
+      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true);
       NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_driver_sysvals,
                nir_metadata_control_flow, NULL);
 
@@ -11047,8 +11156,7 @@ test_g17p_barycentric_coords(void)
    return true;
 }
 
-/* Where agx_chip_clipped_barycentrics() is false (the HAL300 path),
- * PerVertexKHR inputs reach the compiler and read explicit-vertex flat
+/* PerVertexKHR inputs that reach the compiler read explicit-vertex flat
  * bindings. */
 static bool
 test_explicit_vertex_inputs(void)
@@ -11164,17 +11272,17 @@ test_explicit_vertex_inputs(void)
       free(part.binary);
    }
 
-   /* 4. Unclipped (HAL300) barycentric coords still rotate for first-provoking
-    * triangle fans via load_is_first_fan_agx. */
+   /* 4. Barycentric coords rotate for first-provoking triangle fans via
+    * load_is_first_fan_agx. */
    for (unsigned persp = 0; persp < 2; ++persp) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-hal300-bary-fan");
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-bary-fan");
       nir_def *bc = nir_load_barycentric_coord_pixel(
          &b, 32,
          .interp_mode = persp ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE);
       fs_store_colour(&b, nir_pad_vec4(&b, bc));
       nir_shader *s = b.shader;
-      NIR_PASS(_, s, agx_nir_lower_interpolation, true, false);
+      NIR_PASS(_, s, agx_nir_lower_interpolation, true);
 
       bool saw_first_fan = false;
       nir_foreach_block(blk, nir_shader_get_entrypoint(s)) {
@@ -11187,15 +11295,14 @@ test_explicit_vertex_inputs(void)
       }
       ralloc_free(s);
       if (!saw_first_fan) {
-         fprintf(stderr, "hal300 bary persp=%u missing load_is_first_fan_agx\n",
+         fprintf(stderr, "bary persp=%u missing load_is_first_fan_agx\n",
                  persp);
          return false;
       }
    }
 
-   /* 5. Explicit-vertex PerVertexKHR lowering does not rotate on
-    * load_provoking_last, and selects coefficient A via load_is_point_agx for
-    * vertex 1 on point primitives. */
+   /* 5. Explicit-vertex PerVertexKHR lowering rotates vertices 0 and 1 on
+    * load_is_first_fan_agx and none on load_provoking_last. */
    for (unsigned vtx = 0; vtx < 3; ++vtx) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-explicit-vtx-sysvals");
@@ -11205,9 +11312,9 @@ test_explicit_vertex_inputs(void)
          .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
       fs_store_colour(&b, nir_pad_vec4(&b, v));
       nir_shader *s = b.shader;
-      NIR_PASS(_, s, agx_nir_lower_interpolation, true, false);
+      NIR_PASS(_, s, agx_nir_lower_interpolation, true);
 
-      bool saw_fan = false, saw_point = false, saw_last = false;
+      bool saw_fan = false, saw_last = false;
       nir_foreach_block(blk, nir_shader_get_entrypoint(s)) {
          nir_foreach_instr(instr, blk) {
             if (instr->type != nir_instr_type_intrinsic)
@@ -11215,9 +11322,6 @@ test_explicit_vertex_inputs(void)
             switch (nir_instr_as_intrinsic(instr)->intrinsic) {
             case nir_intrinsic_load_is_first_fan_agx:
                saw_fan = true;
-               break;
-            case nir_intrinsic_load_is_point_agx:
-               saw_point = true;
                break;
             case nir_intrinsic_load_provoking_last:
                saw_last = true;
@@ -11229,11 +11333,9 @@ test_explicit_vertex_inputs(void)
       }
       ralloc_free(s);
       const bool expect_fan = (vtx == 0 || vtx == 1);
-      const bool expect_point = (vtx == 1);
-      if (saw_fan != expect_fan || saw_point != expect_point || saw_last) {
-         fprintf(stderr,
-                 "explicit vtx=%u sysvals mismatch: fan=%d point=%d last=%d\n",
-                 vtx, saw_fan, saw_point, saw_last);
+      if (saw_fan != expect_fan || saw_last) {
+         fprintf(stderr, "explicit vtx=%u sysvals mismatch: fan=%d last=%d\n",
+                 vtx, saw_fan, saw_last);
          return false;
       }
    }
@@ -11413,12 +11515,10 @@ test_g18g_multisample_a2c_sample_mask(void)
    for (unsigned i = 0; i < ARRAY_SIZE(mask_cases); ++i) {
       nir_shader *nir = build_fs_constant_target_alpha_discard(mask_cases[i].target);
       struct agx_shader_key key = {
-         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
-         .dev.emit_agx3d = true,
-         .dev.chip = AGX_CHIP_G18G,
          .no_preamble = true,
          .fs.nr_samples = mask_cases[i].samples,
       };
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       struct agx_shader_part part = {0};
       const bool compiled = agx_compile_shader_nir(nir, &key, &part);
       ok &= compiled == mask_cases[i].expect_ok;
@@ -11623,9 +11723,7 @@ test_g18g_raw_vbo_packed_loads(void)
       agx_preprocess_nir(b.shader);
 
       struct agx_shader_key key = {0};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.reserved_preamble = 8;
       key.agx3_native_cprog = true;
       key.g17p_native_uniforms = true;
@@ -12341,6 +12439,7 @@ main(int argc, char **argv)
    RUN(test_g18g_storage_images_entry_limit);
    RUN(test_g18g_raw_vbo_packed_loads);
    RUN(test_g17p_barycentric_coords);
+   RUN(test_mixed_distance_bindings);
    RUN(test_per_vertex_inputs_slots);
    RUN(test_explicit_vertex_inputs);
    RUN(test_agx_16bit_tex_src_legalize);

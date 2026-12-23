@@ -95,9 +95,10 @@ struct poly_tess_params {
    uint32_t points_mode;
    uint32_t isolines;
 
-   /* When fed into a geometry shader, triangles should be counter-clockwise.
-    * The tessellator always produces clockwise triangles, but we can swap
-    * dynamically in the TES.
+   /* Whether the tessellator writes counter-clockwise triangles to the index
+    * buffer. The hardware and geometry stages both read that buffer as is, so
+    * drivers must not flip the front face for tessellation. Zero for points and
+    * isolines.
     */
    uint32_t ccw;
 

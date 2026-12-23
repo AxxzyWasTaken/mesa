@@ -26,6 +26,7 @@
 #include "hk_sync.h"
 #include "util/format/u_format.h"
 #include "util/os_misc.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 #include "vk_format.h"
 
@@ -558,10 +559,58 @@ hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
    return hk_fs2cs_resolve_bound_shaders(cmd, NULL, NULL, vs_out, fs_out);
 }
 
+/* Whether the pass being recorded has an attachment that the shaders of an
+ * earlier pass of the stream may read, with nothing in the stream that orders
+ * the two. unordered_transition tells whether an attachment may have changed
+ * its layout since the read without an ordering record or a flush. */
+static bool
+fs2cs_pass_writes_read_image(const struct hk_sync_state *st,
+                             const struct hk_fs2cs_reads *reads,
+                             bool unordered_transition)
+{
+   if (!reads->bloom)
+      return false;
+   if (!st->pass_fp_exact)
+      return true;
+
+   const bool unknown = reads->bloom == UINT64_MAX;
+   for (unsigned i = 0; i < st->pass_fp_count; ++i) {
+      const struct hk_sync_footprint *fp = &st->pass_fp[i];
+
+      if (unordered_transition) {
+         /* An image without a usage for shader reads is in no descriptor, and
+          * an exact footprint shares its memory with no other image. One can
+          * still be bound there after recording, for descriptors that are
+          * written that late. */
+         if (!fp->war_eligible && !unknown)
+            continue;
+      } else if (!fp->war_eligible || !fp->shader_read_layout) {
+         /* No shader reads an image in this layout. An earlier pass read it
+          * before a transition, and that is ordered in the stream. So is the
+          * transition of an image that takes over the memory of another. */
+         continue;
+      }
+
+      if (unknown)
+         return true;
+      if (!(hk_sync_image_bloom(fp->va_start) & reads->bloom))
+         continue;
+      if (reads->count > ARRAY_SIZE(reads->images))
+         return true;
+      for (unsigned j = 0; j < reads->count; ++j) {
+         if (reads->images[j] == fp->image)
+            return true;
+      }
+   }
+   return false;
+}
+
 /* Order a pass that joins the open compute stream after the stream's earlier
  * work: flush where the pass writes attachment memory an earlier pass of the
- * stream wrote, or waits for the stream through a dependency that came
- * without a flush. Returns whether the stream holds a deferred attachment
+ * stream wrote, where an attachment dependency that emitted no record orders
+ * its writes after an earlier pass's shader reads of the same image, or where
+ * it waits for the stream through another dependency that came without a
+ * flush. Returns whether the stream holds a deferred attachment
  * dependency (hk_cdm_defer_att_barrier()) that this pass does not depend on;
  * the caller then sets pending_att_flush again after the launch, unless the
  * launch flushed the stream. */
@@ -574,15 +623,27 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
                      AGX_CS_GENERATION_AGX2;
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    /* The cut a deferred attachment dependency left names the whole stream,
-    * but orders only passes that share attachment memory. */
+    * but orders only passes that share attachment memory or write what an
+    * earlier one reads. */
    const bool att_deferred = open_cs->pending_att_flush &&
                              !open_cs->unflushed_cut && !alias_scope;
    const bool unbarriered_dep =
       (vdm_cs->sync.dep[HK_SYNC_CDM].cut == open_cs ||
        vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut == open_cs) &&
       open_cs->app_dispatch_end == open_cs->current && !att_deferred;
+   /* A transition by an image barrier keeps the ordering record of the last
+    * launch or flushes, except on M1 and M2 (pending_att_read_order). One that
+    * comes with the pass itself has only the dependency before it. */
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   bool unordered_transition = open_cs->pending_att_read_order;
+   for (unsigned i = 0; i < render->color_att_count; ++i)
+      unordered_transition |= render->color_att[i].initial_transition;
+   const bool writes_read_image =
+      (open_cs->pending_att_flush || open_cs->pending_att_read_order) &&
+      fs2cs_pass_writes_read_image(&cmd->sync, &open_cs->fs2cs_reads,
+                                   unordered_transition);
 
-   if (overlaps_open_cs || unbarriered_dep ||
+   if (overlaps_open_cs || unbarriered_dep || writes_read_image ||
        (open_cs->pending_att_flush && !att_deferred)) {
       if (unlikely(open_cs->pending_indirect.size))
          hk_flush_pending_indirect(cmd, open_cs);
@@ -645,10 +706,12 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       return false;
    }
 
+   /* Secondaries replay into the primary, so a draw from one is a draw like
+    * any other here. hk_CmdExecuteCommands() decides whether it may stay
+    * deferred after the replay. */
    const struct hk_rendering_state *render = &gfx->render;
-   if ((render->flags & (VK_RENDERING_SUSPENDING_BIT |
-                         VK_RENDERING_RESUMING_BIT |
-                         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
+   if ((render->flags &
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
        render->view_mask != 0 || render->layer_count != 1 ||
        render->no_attachments || render->tilebuffer.nr_samples != 1) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PASS_SHAPE);
@@ -854,7 +917,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
       return false;
    }
-   if ((uint64_t)disp_w * (uint64_t)disp_h > HK_FS2CS_MAX_PIXELS) {
+   if ((uint64_t)disp_w * (uint64_t)disp_h > hk_fs2cs_max_pixels(dev->dev.chip)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
@@ -877,6 +940,19 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
 
    return true;
+}
+
+/* The deferred draw is recorded: do the invalidation that
+ * hk_CmdExecuteCommands() left for later. */
+static void
+fs2cs_release_secondary_state(struct hk_cmd_buffer *cmd)
+{
+   assert(!cmd->state.fs2cs.pending);
+   if (likely(!cmd->state.fs2cs.holds_secondary_state))
+      return;
+
+   cmd->state.fs2cs.holds_secondary_state = false;
+   hk_cmd_invalidate_graphics_state(cmd);
 }
 
 void
@@ -931,6 +1007,8 @@ hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
       vk_dynamic_graphics_state_dirty_all(dyn);
       dyn->generation++;
    }
+
+   fs2cs_release_secondary_state(cmd);
 }
 
 static bool
@@ -1097,6 +1175,71 @@ hk_fs2cs_read_img_scope(const struct hk_cmd_buffer *cmd,
       }
    }
    *read_bloom_out = gfx_bloom;
+}
+
+static void
+fs2cs_reads_add(struct hk_fs2cs_reads *reads, uint64_t bloom,
+                const struct vk_image *const *images, uint8_t count,
+                uint8_t max_count)
+{
+   reads->bloom |= bloom;
+   if (count > max_count)
+      reads->count = ARRAY_SIZE(reads->images) + 1;
+
+   for (uint8_t i = 0;
+        i < count && reads->count <= ARRAY_SIZE(reads->images); ++i) {
+      bool found = false;
+      for (uint8_t j = 0; j < reads->count && !found; ++j)
+         found = reads->images[j] == images[i];
+      if (found)
+         continue;
+      if (reads->count < ARRAY_SIZE(reads->images))
+         reads->images[reads->count] = images[i];
+      reads->count++;
+   }
+}
+
+void
+hk_fs2cs_note_reads(const struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                    const struct hk_shader *vs, const struct hk_shader *fs)
+{
+   /* A texel buffer or other buffer that shares memory with an attachment
+    * makes the footprint of that attachment inexact (hk_image::has_va_alias),
+    * and the pass that writes it flushes for that. */
+   if (!(vs && vs->info.reads_images) && !(fs && fs->info.reads_images))
+      return;
+
+   struct hk_fs2cs_reads *reads = &cs->fs2cs_reads;
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   if (unlikely(cmd->in_meta || desc->buffer_active)) {
+      reads->bloom = UINT64_MAX;
+      return;
+   }
+
+   u_foreach_bit(s, desc->bound_sets_mask | desc->push_active) {
+      if (desc->push_active & BITFIELD_BIT(s)) {
+         const struct hk_push_descriptor_set *push = desc->push[s];
+         if (!push || push->gfx_img_view_unsafe) {
+            reads->bloom = UINT64_MAX;
+            return;
+         }
+         fs2cs_reads_add(reads, push->gfx_img_view_bloom, push->gfx_att_imgs,
+                         push->gfx_att_img_count,
+                         ARRAY_SIZE(push->gfx_att_imgs));
+      } else {
+         const struct hk_descriptor_set *set = desc->sets[s];
+         if (!set || !set->layout || set->layout->has_uab_gfx_images ||
+             __atomic_load_n(&set->gfx_img_view_unsafe, __ATOMIC_RELAXED)) {
+            reads->bloom = UINT64_MAX;
+            return;
+         }
+         const uint8_t count =
+            __atomic_load_n(&set->gfx_att_img_count, __ATOMIC_ACQUIRE);
+         fs2cs_reads_add(
+            reads, __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_RELAXED),
+            set->gfx_att_imgs, count, ARRAY_SIZE(set->gfx_att_imgs));
+      }
+   }
 }
 
 bool
@@ -1321,7 +1464,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       return false;
    }
    const uint64_t disp_px = (uint64_t)disp_w * (uint64_t)disp_h;
-   if (disp_px > HK_FS2CS_MAX_PIXELS) {
+   if (disp_px > hk_fs2cs_max_pixels(dev->dev.chip)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
@@ -1656,6 +1799,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          open_cs->fs2cs_dirty_att_bloom |=
             hk_image_att_bloom_cmd(cmd, iv->vk.image);
       }
+      hk_fs2cs_note_reads(cmd, open_cs, vs, fs);
       hk_sync_replace_render_into_cs_ex(cmd, vdm_cs, open_cs, stream_kinds,
                                         read_bloom, cdm_ro_stages);
       if (unlikely(hk_fs2cs_stats_enabled()))
@@ -1708,6 +1852,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          cdm_cs->fs2cs_dirty_att_bloom |=
             hk_image_att_bloom_cmd(cmd, iv->vk.image);
       }
+      hk_fs2cs_note_reads(cmd, cdm_cs, vs, fs);
       hk_sync_replace_render_ex(cmd, vdm_cs, before_fills, read_bloom,
                                 cdm_ro_stages);
    }
@@ -1776,6 +1921,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    hk_cs_recycle_for_cmd(cmd, vdm_cs);
    cmd->current_cs.gfx = NULL;
    cmd->state.fs2cs.pending = false;
+   fs2cs_release_secondary_state(cmd);
 
    if (unlikely(hk_fs2cs_stats_enabled())) {
       p_atomic_inc(&dev->fs2cs.stats.hits);

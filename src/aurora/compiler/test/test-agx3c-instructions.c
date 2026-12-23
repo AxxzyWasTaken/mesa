@@ -1761,14 +1761,12 @@ int main(void)
             .image_array = false, .explicit_coord = true);
          agx_preprocess_nir(b.shader);
          struct agx_shader_key key = {
-            .dev.chip = AGX_CHIP_G18G,
-            .dev.encoding = AGX_ISA_ENCODING_AGX3C,
-            .dev.emit_agx3d = true,
             .no_preamble = true,
             .g17g_rt0_eot = true,
             .g17p_rt0_eot_multisample = true,
             .m5_rt0_eot_store_and_resolve = pair != 0,
          };
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
          agx_g17p_configure_rt0_eot_key(PIPE_FORMAT_R8G8B8A8_UNORM, &key);
          struct agx_shader_part *out = pair ? &paired : &single;
          const bool compiled = agx_compile_shader_nir(b.shader, &key, out);

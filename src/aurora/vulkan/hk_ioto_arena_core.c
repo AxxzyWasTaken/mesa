@@ -53,3 +53,31 @@ hk_ioto_arena_place(uint32_t cursor, uint32_t capacity, size_t program_size,
    };
    return true;
 }
+
+enum hk_ioto_block_result
+hk_ioto_block_place(const struct hk_ioto_block *block, size_t size,
+                    uint32_t align, bool render_uses_block,
+                    struct hk_ioto_arena_span *span)
+{
+   if (hk_ioto_arena_place(block->cursor, block->capacity, size, align, span))
+      return HK_IOTO_BLOCK_PLACED;
+
+   struct hk_ioto_arena_span first;
+   if (!hk_ioto_arena_place(0, block->capacity, size, align, &first))
+      return HK_IOTO_BLOCK_TOO_LARGE;
+
+   if (render_uses_block)
+      return HK_IOTO_BLOCK_END_RENDER;
+
+   *span = first;
+   return HK_IOTO_BLOCK_PLACED;
+}
+
+void
+hk_ioto_block_commit(struct hk_ioto_block *block,
+                     const struct hk_ioto_arena_span *span)
+{
+   if (span->offset < block->cursor)
+      block->recycled = true;
+   block->cursor = span->next_offset;
+}

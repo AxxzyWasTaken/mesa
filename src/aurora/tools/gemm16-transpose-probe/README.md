@@ -30,7 +30,6 @@ or for none (`k_relabel_legal()`), and only where they are reached by nothing
 but `coopMatLoad`, products, construction, copies and elementwise operations:
 no store, element access, conversion, transpose, bitcast, tensor access or
 call. B takes the `transpose_b` layout where all its loads are column-major.
-`AGX_MESA_DEBUG=nocmatk` keeps K in order and B in the usual layout.
 
 ## Build
 
@@ -45,17 +44,16 @@ so the build needs no shader compiler.
 
 ## Run
 
-Disable the shader cache, so each setting recompiles:
+Disable the shader cache, so the shaders are compiled by the driver under test:
 
 ```sh
 export VK_ICD_FILENAMES=<build>/src/aurora/vulkan/aurora_devenv_icd.aarch64.json
 export MESA_SHADER_CACHE_DISABLE=true
-./probe > probe-default.txt 2>&1; echo "default exit $?"
-AGX_MESA_DEBUG=nocmatk ./probe > probe-nocmatk.txt 2>&1; echo "nocmatk exit $?"
-grep -E '^(RESULT|SUMMARY|FAIL)' probe-default.txt probe-nocmatk.txt
+./probe > probe.txt 2>&1; echo "exit $?"
+grep -E '^(RESULT|SUMMARY|FAIL)' probe.txt
 ```
 
-Each run prints, for six shader variants and three inputs, the 16x16 result
+The probe prints, for seven shader variants and three inputs, the 16x16 result
 and one `RESULT` line. The variants:
 
 - `b_row_global`, `b_col_global`, `b_row_shared`, `b_col_shared`: B row- or
@@ -63,10 +61,18 @@ and one `RESULT` line. The variants:
 - `ab_shared_padded`: A row-major and B column-major, both in shared memory
   with a row stride of 24 elements, as a padded matrix multiplication tile
   keeps them;
-- `a_col_global`: A column-major.
+- `a_col_global`: A column-major;
+- `a_stored_global`: A and B row-major from the storage buffer, and the shader
+  also stores A. A second `RESULT` line, marked `stored-a`, says whether the
+  stored A is the A that was loaded.
 
 With K relabelled, `b_row_*` and `a_col_global` take `layout_16_bk` for B,
-`b_col_*` and `ab_shared_padded` take `layout_16_btk` with `transpose_b`.
+`b_col_*` and `ab_shared_padded` take `layout_16_btk` with `transpose_b`. The
+store in `a_stored_global` rules the relabelling out, so only this variant
+loads A and B in their usual arrangement, as computed by `matrix_row()` and
+`matrix_col()`. Loads and stores do not take it from the tables `layout_16_a`
+and `layout_16`, which other operations use, so the probe does not catch a wrong
+entry there.
 
 The inputs:
 
@@ -81,15 +87,18 @@ The inputs:
 
 ## Reading the results
 
-Both settings must give `same` / `same` / `A*B` in all six variants.
+The run must give `same` / `same` / `A*B` in all seven variants, and `same` in
+every `stored-a` line.
 
 | result | meaning |
 | --- | --- |
 | `ident_x_index` not `same` (`index_x_ident` `same`) | B loaded to the wrong places: `layout_16_btk` or `layout_16_bk` disagrees with where the GEMM reads B |
 | `index_x_ident` not `same` (`ident_x_index` `same`) | A loaded to the wrong places: `layout_16_ak` |
 | both `other-permutation` with the same K mixed | A and B relabelled differently: the GEMM pairs the wrong K |
+| only `a_stored_global` wrong | the usual arrangement of A and B, as computed by `matrix_row()` and `matrix_col()` |
+| `stored-a` `different` | the store of A writes elements to other places than the load read them from |
 
-`AGX_MESA_DEBUG=shaders` shows the loads: by default `ab_shared_padded` has
+`AGX_MESA_DEBUG=shaders` shows the loads: `ab_shared_padded` has
 four `local_load ... xyzw` of 16-bit elements in all (two for A, two for B)
 and no `icmpsel` or `mov1` feeding the `matmad16`, whose last operand has bit
 0x800 (`transpose_b`) set.

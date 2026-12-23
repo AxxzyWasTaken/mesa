@@ -120,7 +120,6 @@ struct hk_g17p_bind_tail_dyn_state {
    uint8_t front_face;
    uint8_t line_mode;
    uint8_t depth_compare_op;
-   uint8_t domain_origin;
    uint8_t rasterization_samples;
    bool line_stipple_enable;
    bool depth_clip_negative_one_to_one;
@@ -1271,6 +1270,10 @@ struct hk_attachment {
    VkAttachmentLoadOp load_op;
    VkAttachmentStoreOp store_op;
    VkImageLayout layout;
+   /* The pass begins with a transition to this layout that no image barrier
+    * names (VkRenderingAttachmentInitialLayoutInfoMESA). The common render
+    * pass code does that for an attachment it clears. */
+   bool initial_transition;
 
    VkResolveModeFlagBits resolve_mode;
    struct hk_image_view *resolve_iview;
@@ -2852,6 +2855,30 @@ struct hk_cover_draw {
    struct hk_bg_eot bg;
 };
 
+/* How far a dependency chain has got: groups of pipeline stages, the graphics
+ * ones in the order they run. Compute and transfer have the values that
+ * hk_sync_kinds_src() and hk_sync_kinds_dst() give them. */
+enum hk_chain_stages {
+   HK_CHAIN_INPUT = 1 << 0, /* draw indirect; index and vertex input */
+   HK_CHAIN_COMPUTE = HK_SYNC_COMPUTE,
+   HK_CHAIN_XFER = HK_SYNC_XFER,
+   HK_CHAIN_GEOM = 1 << 3, /* shaders before the fragment shader */
+   HK_CHAIN_FRAG = 1 << 4, /* fragment shader, tests, attachments */
+};
+
+/* The images that the full-screen passes run as dispatches of a compute stream
+ * (hk_fs2cs.c) may read in their shaders. Only images that can be an attachment
+ * count: nothing else is compared with this. */
+struct hk_fs2cs_reads {
+   /* hk_sync_image_bloom() of their planes, or UINT64_MAX if a pass reads
+    * through descriptors whose images are not known. */
+   uint64_t bloom;
+   /* The images themselves, compared and never dereferenced. More than fit
+    * leave count above the size of the array, and only the bloom holds. */
+   const struct vk_image *images[16];
+   uint8_t count;
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -2890,7 +2917,7 @@ struct hk_cs {
     * flush requested with nothing recorded since it can be elided. */
    void *strong_flush_end;
 
-   /* AGX2 CDM (AGX_CAP_CDM_DEFER_FLUSH): post-launch flush deferred. */
+   /* AGX2 CDM: post-launch flush deferred. */
    bool cdm_flush_pending;
 
    /* Likewise for the weak ordering barrier attached to a native launch. A
@@ -2950,6 +2977,10 @@ struct hk_cs {
     * indirect VDM build launch; materialized before any non-indirect-VDM
     * dispatch on pre_gfx or at stream close. */
    bool pending_indirect_vdm_flush;
+   /* Render stream: a draw runs programs from hk_cmd_buffer::state.
+    * indirect_ioto_block. Pre-graphics stream: it waits for the renders whose
+    * programs its builders overwrite there. */
+   bool uses_indirect_ioto_block;
    /* AGX3 CDM: set alongside pending_xfer_visibility_flush when a transfer
     * barrier carried TRANSFER/ALL_COMMANDS/MEMORY_RW accesses (keeping the
     * weak 0x60000160 ordering barrier without overlap). Only coherent
@@ -2957,6 +2988,17 @@ struct hk_cs {
     * materializing the strong flush; PBE transfers, texture consumers, app
     * compute dispatches, and stream close flush immediately. */
    bool pending_xfer_requires_global_store;
+   /* AGX3 CDM: a dependency chain that starts at the transfers waiting for
+    * pending_xfer_visibility_flush reached a later transfer that no dispatch
+    * could have skipped the flush behind, or let compute work read memory other
+    * than through shader loads (descriptor buffers, MEMORY_READ). No app
+    * compute dispatch may skip the flush, whatever
+    * pending_xfer_requires_global_store allows. */
+   bool pending_xfer_chain;
+   /* AGX3 CDM: the stages those chains have reached (enum hk_chain_stages).
+    * Only a barrier that starts from one of them continues a chain
+    * (hk_dependency_chain_links()). */
+   uint16_t pending_xfer_reaches;
    /* AGX3 CDM: set alongside pending_xfer_requires_global_store when the
     * barrier was recorded while memory may have a second GPU address
     * (hk_cmd_alias_scope()). Its writes are then visible only at the address
@@ -2965,12 +3007,18 @@ struct hk_cs {
    bool pending_xfer_one_address;
    /* AGX3 CDM: a dependency from color attachment output to color attachment
     * output was recorded after work of this stream and emitted no record
-    * (hk_cdm_defer_att_barrier()). Only a later write of the same attachment
-    * memory can depend on it: a pass that joins the stream compares its
-    * attachments with those of the earlier ones (hk_fs2cs_order_in_stream()).
+    * (hk_cdm_defer_att_barrier()). Only a later write of attachment memory
+    * that an earlier pass wrote, or read in its shaders, can depend on it: a
+    * pass that joins the stream compares its attachments with those of the
+    * earlier ones and with fs2cs_reads (hk_fs2cs_order_in_stream()).
     * Anything else in the stream, the next dependency of another kind and the
     * end of the stream take the strong flush. Cleared on any strong flush. */
    bool pending_att_flush;
+   /* AGX2 CDM: an attachment dependency on images no pass of this stream wrote
+    * was recorded after passes that read images, and emitted no record
+    * (hk_cdm_record_pipeline_barrier()). A later pass that writes one of the
+    * images in fs2cs_reads depends on it. Cleared on any strong flush. */
+   bool pending_att_read_order;
    /* AGX3 CDM: later work waits for this stream through a dependency that did
     * not come with a flush of the stream: the driver's own, or one recorded
     * where no flush could be decided. Cleared on any strong flush. */
@@ -3045,6 +3093,8 @@ struct hk_cs {
    /* Bloom of color attachments written by FS2CS dispatches in this CDM stream
     * since the last strong visibility flush (cleared on strong flush). */
    uint64_t fs2cs_dirty_att_bloom;
+   /* What those dispatches read since then. */
+   struct hk_fs2cs_reads fs2cs_reads;
 
    /* Active-context selector consumed by AGX3 VertexProgramVariant. */
    bool agx3_active_context_selector_valid;
@@ -3464,6 +3514,10 @@ struct hk_cs {
    uint32_t anatomy_m5_as_build;
    uint32_t anatomy_m5_as_update;
 
+   /* Frame anatomy profiler only: M5 launches recorded with a strong flush
+    * in their own tail. stats.flushes does not count these. */
+   uint32_t anatomy_m5_strong_tails;
+
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
     * kernel writes both from the firmware's native pass record.
@@ -3585,6 +3639,10 @@ struct hk_cs {
    /* M5: ordered execution-chaining and visibility-promoting barrier edges
     * recorded between passes merged into this render stream. */
    struct hk_pass_merge_chain m5_chain;
+
+   /* What the barriers between passes merged into this render stream order
+    * after its work: a later one can continue a chain across a pass. */
+   struct hk_pass_merge_order m5_order;
 
    /* ---- Section 3: guarded tail payloads, never bulk-zeroed on create ---- */
    /* Fields of the M5 HAL300 graphics core this stream last emitted, and the
@@ -3935,6 +3993,12 @@ struct hk_g17p_pending_indirect {
    struct agx3_compute_program launch;
    uint64_t geometry_va;
    bool can_overlap;
+   /* The shader writes images. No flush recorded before the batch is emitted
+    * covers those writes. */
+   bool writes_images;
+   /* What hk_cmd_buffer_add_lazy_twin_site() returned for this launch, or 0.
+    * hk_flush_pending_indirect() gives that site its record. */
+   uint32_t lazy_twin_site;
 };
 
 static inline unsigned
@@ -4399,6 +4463,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_xfer_chain = false;
+      a->pending_xfer_reaches = 0;
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
@@ -4426,10 +4492,15 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
+      a->pending_xfer_chain = false;
+      a->pending_xfer_reaches = 0;
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
    }
+
+   /* What b's passes read is not merged. */
+   a->fs2cs_reads.bloom = UINT64_MAX;
 
    a->alias_sites += b->alias_sites;
    a->sparse_sites += b->sparse_sites;
@@ -4625,6 +4696,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_m5_rt_inline_rq += b->anatomy_m5_rt_inline_rq;
    a->anatomy_m5_as_build += b->anatomy_m5_as_build;
    a->anatomy_m5_as_update += b->anatomy_m5_as_update;
+   a->anatomy_m5_strong_tails += b->anatomy_m5_strong_tails;
    a->pre_gfx_writes_preamble |= b->pre_gfx_writes_preamble;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
    return aliases_ok;
@@ -4860,12 +4932,32 @@ struct hk_copy_region {
 };
 
 /* The batch's regions and workgroups, and the bounds of the bytes they read
- * and write for the conflict check. */
+ * and write for the conflict check. overlap is set if the regions are those of
+ * buffer copies the application recorded (hk_xfer_overlap_begin()). */
 struct hk_copy_batch {
+   bool overlap;
    uint32_t count;
    uint32_t groups;
    uint64_t src_lo, src_hi;
    uint64_t dst_lo, dst_hi;
+};
+
+/* The bytes a buffer copy, fill or update reads and writes. A range whose ends
+ * are equal is empty. */
+struct hk_xfer_range {
+   uint64_t src_lo, src_hi;
+   uint64_t dst_lo, dst_hi;
+};
+
+/* The buffer copies, fills and updates of compute stream cs that may still run
+ * when its next launch starts (hk_xfer_overlap_begin()). The next one after
+ * HK_XFER_OVERLAP_MAX waits for them, which bounds the search for a conflict. */
+#define HK_XFER_OVERLAP_MAX 16u
+
+struct hk_xfer_overlap {
+   const struct hk_cs *cs;
+   uint32_t count;
+   struct hk_xfer_range ranges[HK_XFER_OVERLAP_MAX];
 };
 
 #define HK_COPY_PENDING_QCOPY_WRITES_MAX 16u
@@ -5033,6 +5125,9 @@ struct hk_as_build_pending {
    VkAccelerationStructureTypeKHR type;
    bool has_type;
    bool has_unbounded_inputs;
+   /* Some of the memory can have a second address (struct hk_alias_range),
+    * so the intervals do not show every overlap. */
+   bool may_alias;
    bool had_kept_barrier;
    VkPipelineStageFlags2 kept_src_stages;
    VkAccessFlags2 kept_src_access;
@@ -5066,6 +5161,7 @@ hk_as_build_pending_init(struct hk_as_build_pending *p)
    p->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
    p->has_type = false;
    p->has_unbounded_inputs = false;
+   p->may_alias = false;
    p->had_kept_barrier = false;
    p->kept_src_stages = 0;
    p->kept_src_access = 0;
@@ -5098,6 +5194,7 @@ hk_as_build_pending_clear(struct hk_as_build_pending *p)
    p->inputs_max_end = 0;
    p->has_type = false;
    p->has_unbounded_inputs = false;
+   p->may_alias = false;
    p->had_kept_barrier = false;
    p->kept_src_stages = 0;
    p->kept_src_access = 0;
@@ -5233,6 +5330,9 @@ struct hk_cmd_buffer {
       VkPipelineStageFlags2 att_local_avail_stages;
       /* Ordered execution/visibility chain edges recorded since this pass ended. */
       struct hk_pass_merge_chain chain;
+      /* What the recorded barriers, and those between the passes already
+       * merged into the stream, order after its graphics work. */
+      struct hk_pass_merge_order order;
       /* The render state the instance ended with. */
       struct hk_rendering_state render;
    } pass_merge, suspended_pass;
@@ -5308,6 +5408,10 @@ struct hk_cmd_buffer {
       uint64_t descriptor_buffers[HK_MAX_DESCRIPTOR_BUFFERS];
       struct hk_conditional_render_state conditional;
 
+      /* How the subpass being recorded gets its commands. The runtime begins
+       * it with vkCmdBeginRendering() and leaves this out of the flags. */
+      VkSubpassContents subpass_contents;
+
       uint8_t deferred_clear_count;
       bool deferred_clear_flushing;
       /* Flushing deferred clears at vkEndCommandBuffer(), where no subsequent
@@ -5349,8 +5453,9 @@ struct hk_cmd_buffer {
        * build/update recording (zero when HK_FRAME_ANATOMY is unset). */
       uint8_t anatomy_as_mode;
 
-      /* Scoped around independent transfer meta dispatches (e.g. tiled uploads)
-       * whose consecutive launches may overlap on AGX3 CDM. */
+      /* Scoped around independent transfer meta dispatches (tiled uploads,
+       * buffer copies, fills and updates) whose consecutive launches may
+       * overlap on AGX3 CDM. */
       bool meta_overlap;
 
       /* Scoped around pure Buffer->Image transfer uploads so consecutive
@@ -5361,6 +5466,15 @@ struct hk_cmd_buffer {
       /* Scoped around a buffer copy or fill when each of its buffers has one
        * GPU address only (hk_buffer_has_one_address()). */
       bool xfer_one_address_recording;
+
+      /* Stores of earlier renders' shaders that a use of the same memory
+       * through another address does not see yet (enum hk_render_stores).
+       * Only where a flush can make them visible
+       * (hk_flush_render_stores()). */
+      uint8_t render_stores;
+      /* The last render pass instance was suspended: only the one that resumes
+       * it may follow, if need be in the next command buffer. */
+      bool render_suspended;
 
       /* Render stream holding unstamped inline occlusion availability records
        * (cs->oq_pending). Cleared by hk_flush_oq_pending() or
@@ -5392,9 +5506,24 @@ struct hk_cmd_buffer {
        * decompression so the earlier pass's compressed EOT completes first. */
       bool m5_g17p_storage_merged;
 
-      /* Cumulative GPU-built indirect Ioto bytes reserved in this recording,
-       * bounding LOW_VA pressure across repeated indirect-count commands. */
+      /* GPU-built indirect Ioto programs of this recording that have memory of
+       * their own. */
       size_t indirect_vdm_ioto_bytes;
+
+      /* Memory shared by the programs beyond those. The BO is in
+       * hk_cmd_buffer::large_bos. */
+      struct hk_ioto_block indirect_ioto_block;
+
+      /* Why the GPU did not build the last multi-draw it was asked to, and the
+       * multi-draws the CPU expanded; stride and reason are the largest's. */
+      const char *indirect_gpu_refusal;
+      struct {
+         uint64_t records;
+         uint32_t calls;
+         uint32_t max_records;
+         uint32_t stride;
+         const char *reason;
+      } indirect_cpu;
 
       /* Per recording; reported at submission so reused command buffers are
        * counted each time. Reasons overlap, total counts physical splits. */
@@ -5490,6 +5619,7 @@ struct hk_cmd_buffer {
       bool saved_m5_att_available;
       VkPipelineStageFlags2 saved_m5_att_local_avail_stages;
       struct hk_pass_merge_chain saved_m5_chain;
+      struct hk_pass_merge_order saved_m5_order;
       bool saved_m5_layout_proof;
       uint64_t saved_m5_ordered_att_bloom;
       uint64_t saved_m5_ordered_alias_gen;
@@ -5566,6 +5696,13 @@ struct hk_cmd_buffer {
    /* struct hk_oq_end for every query this command buffer ends whose pool
     * tracks submissions (hk_query_pool::oq_submit). */
    struct util_dynarray oq_ends;
+
+   /* struct hk_event_cmd for the events it sets and resets (hk_event.c). */
+   struct util_dynarray event_cmds;
+
+   /* How often the GPU waits in it for an event that the host may set after the
+    * submission. */
+   uint32_t host_waits;
 
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
     * spec-strict host-side elision when a submission holds only pure timestamp
@@ -5651,6 +5788,7 @@ struct hk_cmd_buffer {
    struct hk_copy_pending copy_pending;
    /* HK_COPY_BATCH_REGIONS entries, allocated on the first batched copy. */
    struct hk_copy_region *copy_regions;
+   struct hk_xfer_overlap xfer_overlap;
 
    /* Tiled CopyBufferToImage regions queued across consecutive calls or
     * multi-region uploads (hk_cmd_meta.c). */
@@ -5738,6 +5876,8 @@ struct hk_cmd_buffer {
       bool has_head_vdm_edge;
       bool has_tail_vdm_edge;
       bool has_single_stream;
+      /* Geometry heap slots the streams use (hk_sync_heap_slots()). */
+      uint8_t heap_slots;
    } submit_summary;
 
    /* AGX2 reduced-word CDM barrier records emitted while no sparse resource
@@ -5844,6 +5984,21 @@ hk_cmd_note_alias_fd(struct hk_cmd_buffer *cmd)
 void hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *dep);
 
+/* The shaders of a render may store to memory. Kept where a flush can make the
+ * stores visible at every address of the memory. */
+static inline void
+hk_note_render_stores(struct hk_cmd_buffer *cmd)
+{
+   if (agx_chip_cdm_flush_reaches_render_stores(
+          hk_cmd_buffer_device(cmd)->dev.chip))
+      cmd->state.render_stores |= HK_RENDER_STORES_PENDING;
+}
+
+/* Flush such stores before a dependency that lets later work use their memory,
+ * while memory may have a second address. */
+void hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
+                              const VkDependencyInfo *info);
+
 /* Whether an application dependency recorded now needs memory scope: as
  * hk_cdm_alias_scope(), and also, with host_alias.dynamic, in a command
  * buffer that waits for an event the host may set. Such a wait is the one way
@@ -5934,10 +6089,12 @@ bool hk_g17p_append_indirect_helper(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                     const struct agx3_compute_program *helper);
 
 /* Queue an indirect launch whose geometry is, or by the end of the batch's
- * helpers will be, at geometry_va. Emits nothing. */
-void hk_g17p_queue_indirect(struct hk_cs *cs,
-                            const struct agx3_compute_program *launch,
-                            uint64_t geometry_va, bool can_overlap);
+ * helpers will be, at geometry_va. Emits nothing. The returned entry is valid
+ * until the next launch is queued or the batch is flushed. */
+struct hk_g17p_pending_indirect *
+hk_g17p_queue_indirect(struct hk_cs *cs,
+                       const struct agx3_compute_program *launch,
+                       uint64_t geometry_va, bool can_overlap);
 
 /* Writes the command buffer's patch sites, once. Callers ensure no reset
  * runs concurrently; two writers write the same words. */
@@ -5962,6 +6119,10 @@ enum hk_lazy_twin_site_kind {
    HK_LAZY_TWIN_SITE_FS2CS,
    HK_LAZY_TWIN_SITE_AGX3_VDM_VS,
    HK_LAZY_TWIN_SITE_AGX2_VDM_VS,
+   /* The mesh program and, on M5, the task (object) program of a native mesh
+    * state record. The two are patched apart. */
+   HK_LAZY_TWIN_SITE_AGX3_VDM_MESH,
+   HK_LAZY_TWIN_SITE_AGX3_VDM_TASK,
    HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
    HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
    HK_LAZY_TWIN_SITE_LEGACY_PPP_FS,
@@ -5980,6 +6141,8 @@ struct hk_lazy_twin_site {
    enum hk_lazy_twin_site_kind kind;
    struct hk_lazy_twin_ref *ref;
    struct hk_cs *cs;
+   /* The launch or state record to patch. NULL while an indirect launch waits
+    * in hk_cs::pending_indirect. */
    void *record;
 
    bool needs_border;
@@ -6014,12 +6177,16 @@ struct hk_lazy_twin_site {
          bool split_local;
          bool in_threads;
          bool g15_hal200_launch;
+         /* The variant launched: not 0 for some kernels of a mesh or task
+          * shader, which run ahead of the render with the graphics root. */
+         uint8_t variant;
       } comp;
       struct {
+         /* gfx->mesh.launch of the record. */
+         uint32_t launch;
+      } mesh;
+      struct {
          struct hk_fast_link_key_vs link_key;
-         bool use_only_linked;
-         uint32_t uvs_flat;
-         uint32_t uvs_linear;
          uint64_t draw_params;
          uint64_t draw_id_ptr;
          const void *vb_base_cpu;
@@ -6097,6 +6264,8 @@ struct hk_lazy_twin_staged_patch {
    bool m5_vertex_tps;
    uint32_t m5_render_primary_B;
    uint32_t m5_render_secondary_B;
+   bool has_m5_mesh_program;
+   struct drm_asahi_render_program_v2 m5_mesh_program;
    bool has_g18_compute_res;
    struct drm_asahi_g18_compute_resources g18_compute_res;
    bool has_g18_render_res;
@@ -6118,6 +6287,11 @@ void hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
                                        struct hk_lazy_twin_site *site,
                                        const struct hk_descriptor_state *desc,
                                        uint16_t minmax_set_mask);
+/* Add a patch site if a lazy twin may still replace its shader. Returns one
+ * more than the site's index in cmd->lazy_twin_sites, or 0 if none was added. */
+uint32_t hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
+                                          const struct hk_lazy_twin_site *site);
+/* As above, for a record that is already in the stream. */
 void hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                        const struct hk_lazy_twin_site *site);
 
@@ -6187,6 +6361,15 @@ void hk_m5_note_render_stage_resource(const struct hk_device *dev,
                                       struct hk_cs *cs, bool fragment,
                                       uint32_t primary_B,
                                       uint32_t secondary_B);
+void hk_m5_note_render_program(const struct hk_device *dev, struct hk_cs *cs,
+                               const struct drm_asahi_render_program_v2 *prog);
+void hk_cmd_note_mesh_lazy_twin_sites(struct hk_cmd_buffer *cmd,
+                                      struct hk_cs *cs, void *record,
+                                      bool task);
+void hk_cmd_note_mesh_kernel_lazy_twin_site(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, const struct hk_shader *s,
+   void *record, struct agx_grid grid, struct agx_workgroup local_size,
+   uint64_t texture_pointers, const struct agx3_ioto_uniform_range *rq_range);
 void hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                    enum hk_lazy_twin_site_kind kind,
                                    void *record,
@@ -6201,10 +6384,12 @@ uint32_t hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
                                      uint64_t buffer, uint32_t stride,
                                      uint32_t start, uint32_t draw_count,
                                      struct hk_robust_index_batch *batch);
-bool hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
-                               uint64_t count_addr, uint32_t max_draw_count,
-                               uint32_t stride, bool indexed,
-                               bool require_coalesce);
+/* Build an indirect multi-draw on the GPU. Returns how many of its first
+ * max_draw_count records are done: zero if the GPU cannot build this draw. */
+uint32_t hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
+                                   uint64_t count_addr, uint32_t max_draw_count,
+                                   uint32_t stride, bool indexed,
+                                   bool require_coalesce);
 size_t hk_agx2_vs_usc_max_size(const struct hk_shader *s);
 size_t hk_agx2_pack_vs_usc_into(uint8_t *dst, size_t dst_size,
                                 const struct hk_shader *s,
@@ -8363,7 +8548,7 @@ hk_fs2cs_cs_coalesceable(const struct hk_cs *cs)
       return false;
 
    const uint16_t allowed_kinds =
-      HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE;
+      HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT;
 
    return (cs->sync.kind & (HK_SYNC_GFX | HK_SYNC_COMPUTE)) &&
           !(cs->sync.kind & ~allowed_kinds) &&
@@ -9703,6 +9888,12 @@ hk_line_is_wide(float width)
  * same with the edges: a flipped viewport can start at 99.99994 instead of 100,
  * and the row above must stay hidden, as stippled lines do not count it
  * (libagx_line_stipple_visible_col()).
+ *
+ * Round the upper edge up to a whole pixel so a fractional end does not clip
+ * off the last covered row or column (pixel centers when > 0.5, and MSAA
+ * samples or 1x points/lines when > 0). Like floor on the lower edge (and
+ * matching RADV/Turnip), this also permits oversized geometry past the viewport
+ * to reach that boundary pixel when the hardware relies on scissor clipping.
  */
 static inline void
 hk_viewport_pixel_range(float start, float size, uint32_t limit, unsigned *min,
@@ -9710,10 +9901,12 @@ hk_viewport_pixel_range(float start, float size, uint32_t limit, unsigned *min,
 {
    const float a = floorf(start * 256.0f + 0.5f) / 256.0f;
    const float b = floorf((start + size) * 256.0f + 0.5f) / 256.0f;
+   const float lo = MIN2(a, b);
+   const float hi = ceilf(MAX2(a, b));
 
    /* Clamp before the conversion to unsigned, so that negative edges become
     * zero instead of wrapping to huge coordinates.
     */
-   *min = CLAMP(MIN2(a, b), 0.0f, (float)limit);
-   *max = CLAMP(MAX2(a, b), 0.0f, (float)limit);
+   *min = CLAMP(lo, 0.0f, (float)limit);
+   *max = CLAMP(hi, 0.0f, (float)limit);
 }

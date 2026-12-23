@@ -38,6 +38,10 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
       key->outputs & ~(VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1);
 
    s->info.outputs_written = s->info.inputs_read = outputs;
+   if (key->primitive_id) {
+      assert(!(outputs & VARYING_BIT_PRIMITIVE_ID));
+      s->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
+   }
    if (key->vertex_indices)
       s->info.outputs_written |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
    const unsigned weight_slots[2] = {POLY_BARYCENTRIC_SLOT,
@@ -66,6 +70,7 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
 
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *one = nir_imm_int(b, 1);
+   nir_def *primitive_id = key->primitive_id ? nir_load_primitive_id(b) : NULL;
 
    /* The same for every vertex of the primitive. */
    nir_def *indices = NULL;
@@ -125,6 +130,12 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
                              .src_type = type,
                              .component = c);
          }
+      }
+
+      if (primitive_id) {
+         nir_store_output(b, primitive_id, zero, .src_type = nir_type_uint32,
+                          .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+                          .io_semantics.num_slots = 1);
       }
 
       if (indices) {

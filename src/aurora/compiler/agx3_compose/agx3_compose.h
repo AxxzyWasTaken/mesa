@@ -109,6 +109,16 @@ typedef struct {
    const uint64_t *slices;
 } agx3_table;
 
+/* The first form of mnemonic in t, t->num_forms if it has none. */
+static inline uint32_t
+agx3_first_form(const agx3_table *t, enum agx3_mnemonic mnemonic)
+{
+   if (!t || !t->mnemonic_forms || (unsigned)mnemonic >= AGX3_MN_COUNT ||
+       !t->mnemonic_forms[mnemonic])
+      return t ? t->num_forms : 0;
+   return t->mnemonic_forms[mnemonic] - 1u;
+}
+
 /* The preds row that a predref with field >= AGX3_MAX_FIELDS names. */
 static inline const agx3_pred *
 agx3_wide_pred(const agx3_table *t, agx3_predref r)

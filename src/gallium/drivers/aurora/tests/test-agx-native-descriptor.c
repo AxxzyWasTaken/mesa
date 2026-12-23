@@ -1366,11 +1366,10 @@ test_reconciled_gallium_edges(void)
       .swizzle_g = AGX_CHANNEL_G,
       .swizzle_b = AGX_CHANNEL_B,
       .swizzle_a = AGX_CHANNEL_A,
-      .width = 64,
-      .height = 64,
-      .depth = 1,
       .address = UINT64_C(0x10000080000),
    };
+   base.width = 64;
+   base.height = 64;
    struct agx_gallium_texture_descriptor out, out2;
 
    /* Gen9 stride/depth overflow guard & AGX_LAYOUT_INTERCHANGE support. */

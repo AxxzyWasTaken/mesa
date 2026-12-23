@@ -29,6 +29,8 @@ pass(agx_context *ctx)
       },                                                                       \
       pass)
 
+#define NEGCASE(instr) INSTRUCTION_CASE(instr, instr, pass)
+
 class RepairSSA : public testing::Test {
  protected:
    RepairSSA()
@@ -152,7 +154,7 @@ TEST_F(RepairSSA, RemovesTrivialJoinPhi)
                                                  : AGX_ISA_ENCODING_AGX2;
       key.dev.chip = chip;
 
-      CASE({
+      NEGCASE({
          b->shader->key = &key;
          agx_block *A = agx_start_block(b->shader);
          agx_block *B = agx_test_block(b->shader);

@@ -4114,10 +4114,17 @@ wsi_wl_image_init(struct wsi_wl_swapchain *chain,
    return VK_SUCCESS;
 
 fail_image:
+   /* Clear what is destroyed here. The caller frees the swapchain's images next,
+    * and must find no timeline or buffer in this one.
+    */
    for (uint32_t i = 0; i < WSI_ES_COUNT; i++) {
-      if (image->wl_syncobj_timeline[i])
+      if (image->wl_syncobj_timeline[i]) {
          wp_linux_drm_syncobj_timeline_v1_destroy(image->wl_syncobj_timeline[i]);
+         image->wl_syncobj_timeline[i] = NULL;
+      }
    }
+   if (image->wayland_buffer.buffer)
+      loader_wayland_buffer_destroy(&image->wayland_buffer);
    wsi_destroy_image(&chain->base, &image->base);
 
    return VK_ERROR_OUT_OF_HOST_MEMORY;

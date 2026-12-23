@@ -1280,6 +1280,9 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
       HK_FA_FMT(" m5_as_build=%u", cs->anatomy_m5_as_build);
    if (cs->anatomy_m5_as_update)
       HK_FA_FMT(" m5_as_update=%u", cs->anatomy_m5_as_update);
+   /* Strong flushes on top of flushes=. */
+   if (cs->anatomy_m5_strong_tails)
+      HK_FA_FMT(" m5_strong_tails=%u", cs->anatomy_m5_strong_tails);
    /* Compute programs, as for fragment programs in render records. */
    for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_fs[i].fs; ++i) {
       const struct hk_shader *prog = cs->anatomy_fs[i].fs;

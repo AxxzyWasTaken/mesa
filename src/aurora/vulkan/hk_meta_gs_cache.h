@@ -39,6 +39,7 @@ hk_meta_gs_pack_key(uint8_t *dst, enum hk_meta_gs_kind kind,
    APPEND(gs->cull_distance_array_size);
    APPEND(gs->vertex_indices);
    APPEND(gs->barycentrics);
+   APPEND(gs->primitive_id);
    APPEND(gs->xfb_stride);
 
    const nir_xfb_info *xfb = &gs->xfb_info;

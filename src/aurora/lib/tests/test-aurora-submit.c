@@ -2687,6 +2687,30 @@ test_bo_zero_guard(void)
    assert(bo && gem.binds == 0);
    agx_bo_free(&dev, bo);
 
+   /* The mapping made with the BO is cached for the same BOs as a later bind
+    * (test_bind_cached()). */
+   const uint32_t rw = DRM_AURORA_VM_PROT_READ | DRM_AURORA_VM_PROT_WRITE;
+   const unsigned exec = AGX_BO_EXEC | AGX_BO_LOW_VA;
+   const struct {
+      unsigned flags;
+      uint32_t prot;
+   } maps[] = {
+      {0, rw},
+      {AGX_BO_READONLY, DRM_AURORA_VM_PROT_READ},
+      {AGX_BO_GPU_CACHED, rw | DRM_AURORA_VM_PROT_CACHED},
+      {AGX_BO_GPU_CACHED | AGX_BO_SHARED, rw},
+      {exec, rw},
+      {exec | AGX_BO_SHADER_HEAP, rw | DRM_AURORA_VM_PROT_CACHED},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(maps); i++) {
+      gem = (struct mock_gem){0};
+      bo = dev.ops.bo_alloc(&dev, size, AIL_PAGESIZE, maps[i].flags, NULL);
+      assert(bo && gem.creates == 1);
+      assert(gem.create.flags & DRM_AURORA_GEM_BIND_ON_CREATE);
+      assert(gem.create.bind_prot == maps[i].prot);
+      agx_bo_free(&dev, bo);
+   }
+
    dev.zero_bo = NULL;
    util_vma_heap_finish(&dev.usc_heap);
    util_vma_heap_finish(&dev.main_heap);

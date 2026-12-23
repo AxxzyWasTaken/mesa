@@ -136,8 +136,11 @@ struct cons_run {
 static uint64_t flat_mask = UINT64_MAX;
 static bool provoking_last;
 
-/* flat_mask of a fragment shader that reads gl_ClipDistance. */
-#define CLIP_READ (~(VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1))
+#define CLIP_SLOTS (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)
+#define CULL_SLOTS (VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1)
+
+/* flat_mask of a fragment shader that reads both kinds of distances. */
+#define CLIP_READ (~(CLIP_SLOTS | CULL_SLOTS))
 
 static float *
 cons_slot(struct cons_vertex *v, unsigned location)
@@ -149,6 +152,10 @@ cons_slot(struct cons_vertex *v, unsigned location)
       return v->dist;
    case VARYING_SLOT_CLIP_DIST1:
       return v->dist + 4;
+   case VARYING_SLOT_CULL_DIST0:
+      return v->dist + DIST_CLIP;
+   case VARYING_SLOT_CULL_DIST1:
+      return v->dist + DIST_CLIP + 4;
    case VARYING_SLOT_VAR0:
       return v->var;
    default:
@@ -513,8 +520,8 @@ test_conservative_flat_distance_read(void)
       const struct cons_pixels pixels = conservative_pixels(s, &smooth);
 
       for (unsigned slots = 0; slots < 4; ++slots) {
-         flat_mask = (slots & 1 ? VARYING_BIT_CLIP_DIST0 : 0) |
-                     (slots & 2 ? VARYING_BIT_CLIP_DIST1 : 0);
+         flat_mask =
+            (slots & 1 ? CLIP_SLOTS : 0) | (slots & 2 ? CULL_SLOTS : 0);
          conservative_run(s, &run);
          CHECK(run.count == smooth.count);
          for (unsigned v = 0; v < run.count; ++v) {
@@ -524,7 +531,7 @@ test_conservative_flat_distance_read(void)
             for (unsigned c = 0; c < DIST_ALL; ++c) {
                if (shape == TRI_UNCHANGED)
                   CHECK(out->dist[c] == run.in[v].dist[c]);
-               else if (slots & BITFIELD_BIT(c / 4))
+               else if (slots & BITFIELD_BIT(c >= DIST_CLIP))
                   CHECK(out->dist[c] == run.in[0].dist[c]);
                else
                   CHECK(fabsf(out->dist[c] - (x + c)) <= tolerance);

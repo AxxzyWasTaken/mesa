@@ -2238,28 +2238,6 @@ agx_g17p_block_mip_compute_shader(struct pipe_context *pctx)
    return pipe_shader_from_nir(pctx, b->shader);
 }
 
-/* Private 2D UNORM8x4 mip chains that the compute path below generates. Like
- * Borealis on images that are not attachments, keep chains whose top level
- * is below the size where a compressed level pays for its render-pass upload
- * plain (hk_mip_level_through_pbe()); GL cannot tell which textures will be
- * rendered to. */
-bool
-agx_g17p_compressed_mip_chain_allowed(const struct agx_device *dev,
-                                      const struct pipe_resource *templ)
-{
-   if (!dev || !templ)
-      return false;
-
-   return agx_chip_gen9_color_compression(dev->chip) &&
-          templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
-          templ->array_size <= 1 && templ->nr_samples <= 1 &&
-          templ->last_level > 0 &&
-          agx_agx3_mipmap_format_supported(templ->format) &&
-          templ->width0 <= UINT16_MAX + 1u &&
-          templ->height0 <= UINT16_MAX + 1u &&
-          hk_mip_level_through_pbe(dev->chip, templ->width0, templ->height0);
-}
-
 struct agx_g17p_mip_level_plan {
    struct agx_g17p_mip_params params;
    unsigned key;

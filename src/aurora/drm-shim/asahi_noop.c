@@ -196,6 +196,7 @@ static const struct drm_asahi_params_global params_g16s_as = {
  * shader and command-stream paths can be exercised without hardware.
  * ASAHI_SHIM_RENDER_RAY_QUERY=1 adds the render ray query feature of kernels
  * that admit them, which G17P ray tracing pipelines need (shim_features()).
+ * ASAHI_SHIM_INDEPENDENT_QUEUES=1 adds the independent queues of current ones.
  */
 static const struct drm_asahi_params_global params_g17p = {
    .features = DRM_ASAHI_FEATURE_SOFT_FAULTS |
@@ -278,6 +279,12 @@ static const struct drm_asahi_params_global params_g16g = SHIM_T8132_PARAMS(0);
  * bit so Borealis exposes G16G native mesh shaders without hardware. */
 static const struct drm_asahi_params_global params_g16g_mesh =
    SHIM_T8132_PARAMS(DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT);
+
+/* ASAHI_SHIM_CHIP=g16g-usc-inval: T8132 on a kernel that lets the VDM
+ * invalidate the USC instruction cache, as current ones do, so Borealis builds
+ * the vertex programs of indirect multi-draws on the GPU. */
+static const struct drm_asahi_params_global params_g16g_usc_inval =
+   SHIM_T8132_PARAMS(DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE);
 
 /* ASAHI_SHIM_CHIP=g16g-rt: T8132 with the ray-query, bounded AS-build, and
  * mesh-output features G17P's kernel reports. The g16 kernel advertises
@@ -598,6 +605,8 @@ shim_params(void)
       return &params_g16g;
    if (chip && !strcmp(chip, "g16g-mesh"))
       return &params_g16g_mesh;
+   if (chip && !strcmp(chip, "g16g-usc-inval"))
+      return &params_g16g_usc_inval;
    if (chip && !strcmp(chip, "g16g-rt"))
       return &params_g16g_rt;
    if (chip && !strcmp(chip, "g17s"))
@@ -1622,6 +1631,9 @@ shim_features(void)
     * pipelines need; the shim executes nothing either way. */
    if (shim_env_on("ASAHI_SHIM_RENDER_RAY_QUERY"))
       features |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
+   if (shim_params() == &params_g17p &&
+       shim_env_on("ASAHI_SHIM_INDEPENDENT_QUEUES"))
+      features |= DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES;
    /* An M5 kernel without the compressed multisample ZLS opt-in, as the
     * M5 Max (J775c) kernel reports its features: its render validation, and
     * so the M5 submission gate, then refuses a single-layer multisample
@@ -1723,7 +1735,8 @@ asahi_ioctl_get_param(int fd, unsigned long request, void *arg)
          gp->size = sizeof(limits);
          return 0;
       }
-      if (shim_g17_runtime() && shim_params() != &params_g17p) {
+      if (shim_g17_runtime() &&
+          (shim_features() & DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES)) {
          if (gp->size < sizeof(queue_limits_g17)) {
             errno = EINVAL;
             return -1;

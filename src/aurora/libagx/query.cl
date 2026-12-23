@@ -151,6 +151,13 @@ libagx_increment_statistic(global uint32_t *statistic, uint32_t delta)
    *statistic += delta;
 }
 
+/* Tell the host that a reset of an event has run (hk_event_count_reset()). */
+KERNEL(1)
+libagx_count_event_reset(global uint32_t *resets)
+{
+   atomic_add(resets, 1);
+}
+
 KERNEL(1)
 libagx_increment_cs_invocations(global uint *grid, global uint32_t *statistic,
                                 uint32_t local_size_threads)

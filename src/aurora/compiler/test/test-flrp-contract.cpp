@@ -23,12 +23,6 @@ make_compute_shader(const char *name)
 }
 
 static inline nir_def *
-make_buffer_addr(nir_builder *b, nir_def *base_u64, nir_def *byte_offset)
-{
-   return nir_iadd(b, base_u64, nir_u2u64(b, byte_offset));
-}
-
-static inline nir_def *
 make_desc_base(nir_builder *b, int preamble_base)
 {
    nir_def *set = nir_load_preamble(b, 1, 64, .base = preamble_base);
@@ -41,22 +35,6 @@ make_desc_base(nir_builder *b, int preamble_base)
 }
 
 static inline unsigned
-count_intrinsics(nir_shader *shader, nir_intrinsic_op op)
-{
-   unsigned n = 0;
-   nir_foreach_function_impl(impl, shader) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic == op)
-               n++;
-         }
-      }
-   }
-   return n;
-}
-
-static inline unsigned
 count_alu_op(nir_shader *shader, nir_op op)
 {
    unsigned n = 0;
@@ -65,22 +43,6 @@ count_alu_op(nir_shader *shader, nir_op op)
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_alu &&
                 nir_instr_as_alu(instr)->op == op)
-               n++;
-         }
-      }
-   }
-   return n;
-}
-
-static inline unsigned
-count_ifs(nir_shader *shader)
-{
-   unsigned n = 0;
-   nir_foreach_function_impl(impl, shader) {
-      nir_foreach_block(block, impl) {
-         if (block->cf_node.parent->type == nir_cf_node_if) {
-            nir_if *nif = nir_cf_node_as_if(block->cf_node.parent);
-            if (block == nir_if_first_then_block(nif))
                n++;
          }
       }
