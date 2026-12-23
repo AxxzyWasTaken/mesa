@@ -18173,13 +18173,15 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       shader->info.fs.reads_layer =
          (nir->info.inputs_read & VARYING_BIT_LAYER) ||
          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_LAYER_ID);
+      /* Look before dead code is removed. A draw goes by the program for one
+       * sample, where gl_SampleID is 0, but can bind one that reads more. */
+      const uint64_t varyings = hk_fs_varying_slots(nir);
+      shader->info.fs.reads_primitive_id = varyings & VARYING_BIT_PRIMITIVE_ID;
       /* A mesh shader's fragment twin read them already. */
       shader->info.fs.per_vertex_inputs = agx_nir_per_vertex_inputs(nir);
       if (shader->info.fs.per_vertex_inputs) {
-         /* Look before dead code is removed. A draw goes by the program for one
-          * sample, where gl_SampleID is 0, but can bind one that reads more. */
          shader->info.fs.per_vertex_shared =
-            shader->info.fs.per_vertex_inputs & hk_fs_varying_slots(nir);
+            shader->info.fs.per_vertex_inputs & varyings;
          /* And the weight varyings (hk_lower_fs_barycentric_weights()). */
          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
          shader->info.fs.per_vertex_inputs |=
