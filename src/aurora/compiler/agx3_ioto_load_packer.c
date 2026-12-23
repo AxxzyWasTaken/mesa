@@ -7,7 +7,6 @@
 
 #include "agx3_binder.h"
 #include "agx3_cprog_input.h"
-#include "agx3_static_spill_core.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -32,53 +31,6 @@ spans_overlap(const void *a, size_t a_size, const void *b, size_t b_size)
    const uintptr_t b_start = (uintptr_t)b;
    return a_start < b_start ? (b_start - a_start) < a_size
                             : (a_start - b_start) < b_size;
-}
-
-bool
-agx3_ioto_pack_cprog_copy(enum agx_chip chip,
-                         const struct agx3_ioto_cprog_copy_desc *desc,
-                         struct agx3_ioto_cprog_copy_output *output)
-{
-   if (!agx_chip_supports_cprog(chip) || desc == NULL || output == NULL ||
-       spans_overlap(desc, sizeof(*desc), output, sizeof(*output)) ||
-       (desc->destination_bytes & 1) || desc->source_half >= 256 ||
-       (desc->source_half & 1) || desc->lane_mask < 1 || desc->lane_mask > 3 ||
-       desc->source_wait_slot < -1 || desc->source_wait_slot >= 6)
-      return false;
-
-   struct agx3_ioto_cprog_copy_output staged = {0};
-   uint32_t destination = 8u + desc->destination_bytes / 2u;
-   uint16_t source = desc->source_half + (desc->lane_mask == 2);
-   unsigned remaining = desc->lane_mask == 3 ? 2 : 1;
-   staged.written_bytes = 2 * remaining;
-
-   while (remaining) {
-      const unsigned halves = remaining == 2 && !(destination & 1) ? 2 : 1;
-      const struct agx3_static_spill_store_desc store = {
-         .tps_half = destination,
-         .src = source,
-         .width = halves == 2 ? AGX3_MEM_W32 : AGX3_MEM_W16,
-         .src_kill = true,
-         .slot = 6,
-         .wait_mask = desc->source_wait_slot < 0
-                         ? 0
-                         : (uint16_t)(1u << desc->source_wait_slot),
-      };
-      uint8_t encoded[AGX3_STATIC_SPILL_MAX_LENGTH], length;
-      if (!agx3_static_spill_encode_store(AGX_ISA_ENCODING_AGX3B, &store,
-                                         encoded, &length) ||
-          length > sizeof(staged.bytes) - staged.length)
-         return false;
-
-      memcpy(staged.bytes + staged.length, encoded, length);
-      staged.length += length;
-      destination += halves;
-      source += halves;
-      remaining -= halves;
-   }
-
-   *output = staged;
-   return true;
 }
 
 static enum agx_ioto_load_raw_kind
@@ -403,35 +355,6 @@ pack_copy_fields(enum agx_isa_encoding enc, uint16_t destination_half,
 }
 
 static bool
-cprog_lanes(const struct agx3_ioto_load_packer *packer,
-             const struct agx_ioto_inflight_load *load, uint8_t dword,
-             uint8_t *mask, uint16_t *offset)
-{
-   *mask = 0;
-   *offset = 0;
-   if (packer == NULL || !direct_load_registers_ok(load) ||
-       dword >= load->count_dwords)
-      return false;
-   if (packer->cprog_inputs == NULL)
-      return true;
-   if (!agx_chip_supports_cprog(packer->chip) || !packer->cprog_inputs->known)
-      return false;
-
-   const unsigned uniform = load->native_slot_half + 2u * dword;
-   if (uniform >= AGX_IOTO_CPROG_UNIFORM_HALFS - 1)
-      return false;
-   for (unsigned h = 0; h < 2; ++h) {
-      unsigned half = uniform + h;
-      if (packer->cprog_inputs->uniform_halfs[half / 64] &
-          (UINT64_C(1) << (half % 64)))
-         *mask |= 1u << h;
-   }
-   return *mask == 0 ||
-          agx_ioto_cprog_input_offset(packer->chip, packer->cprog_inputs,
-                                      uniform + (*mask == 2), offset);
-}
-
-static bool
 pack_absolute_copy(void *context, enum agx_chip chip,
                    const struct agx_ioto_inflight_load *load, uint8_t dword,
                    uint8_t lane_code, struct agx_ioto_load_raw_record *record)
@@ -442,12 +365,7 @@ pack_absolute_copy(void *context, enum agx_chip chip,
        lane_code == 0 || lane_code > 3 ||
        spans_overlap(record, sizeof(*record), load, sizeof(*load)) ||
        spans_overlap(record, sizeof(*record), packer, sizeof(*packer)) ||
-       spans_overlap(packer, sizeof(*packer), load, sizeof(*load)) ||
-       (packer->cprog_inputs != NULL &&
-        (spans_overlap(record, sizeof(*record), packer->cprog_inputs,
-                       sizeof(*packer->cprog_inputs)) ||
-         spans_overlap(packer, sizeof(*packer), packer->cprog_inputs,
-                       sizeof(*packer->cprog_inputs)))))
+       spans_overlap(packer, sizeof(*packer), load, sizeof(*load)))
       return false;
 
    uint16_t destination_half, source_half;
@@ -473,13 +391,8 @@ pack_absolute_copy(void *context, enum agx_chip chip,
       return false;
    }
 
-   uint8_t cprog_mask;
-   uint16_t cprog_offset;
-   if (!cprog_lanes(packer, load, dword, &cprog_mask, &cprog_offset))
-      return false;
-
    struct agx_ioto_load_raw_record staged = {0};
-   const bool source_kill = !((load->cprog_input_mask >> (2 * dword)) & 3) && cprog_mask == 0;
+   const bool source_kill = !((load->cprog_input_mask >> (2 * dword)) & 3);
    if (!pack_copy_fields(enc, destination_half, source_half, wait_slot,
                          source_kill, &staged))
       return false;
@@ -535,102 +448,6 @@ pack_cprog_copy(void *context, enum agx_chip chip,
    return true;
 }
 
-static bool
-cprog_copy_bound(void *context, enum agx_chip chip,
-                  const struct agx_ioto_inflight_load *load, size_t *bytes)
-{
-   const struct agx3_ioto_load_packer *packer = context;
-   if (packer == NULL || packer->chip != chip || bytes == NULL ||
-       !direct_load_registers_ok(load) ||
-       spans_overlap(bytes, sizeof(*bytes), load, sizeof(*load)) ||
-       spans_overlap(bytes, sizeof(*bytes), packer, sizeof(*packer)) ||
-       (packer->cprog_inputs != NULL &&
-        spans_overlap(bytes, sizeof(*bytes), packer->cprog_inputs,
-                      sizeof(*packer->cprog_inputs))))
-      return false;
-
-   /* Keep ordinary uniform uploads independent of the preamble input mask. */
-   const unsigned full_mask = (1u << (2u * load->count_dwords)) - 1;
-   if ((load->lane_mask & full_mask) != full_mask)
-      return false;
-
-   size_t total = 0;
-   for (unsigned dword = 0; dword < load->count_dwords; ++dword) {
-      uint8_t mask;
-      uint16_t offset;
-      if (!cprog_lanes(packer, load, dword, &mask, &offset))
-         return false;
-      total += ((mask & 1) != 0) * AGX_IOTO_LOAD_GPU0_COPY_MAX_SIZE;
-      total += ((mask & 2) != 0) * AGX_IOTO_LOAD_GPU0_COPY_MAX_SIZE;
-   }
-   *bytes = total;
-   return true;
-}
-
-static bool
-pack_cprog_copies(void *context, enum agx_chip chip,
-                   const struct agx_ioto_inflight_load *load, uint8_t dword,
-                   struct agx_ioto_load_raw_record records[2], uint8_t *count)
-{
-   const struct agx3_ioto_load_packer *packer = context;
-   uint8_t mask;
-   uint16_t offset, source;
-   if (packer == NULL || packer->chip != chip || records == NULL ||
-       count == NULL || !cprog_lanes(packer, load, dword, &mask, &offset) ||
-       spans_overlap(records, 2u * sizeof(*records), count, sizeof(*count)) ||
-       spans_overlap(records, 2u * sizeof(*records), load, sizeof(*load)) ||
-       spans_overlap(records, 2u * sizeof(*records), packer, sizeof(*packer)) ||
-       spans_overlap(count, sizeof(*count), load, sizeof(*load)) ||
-       spans_overlap(count, sizeof(*count), packer, sizeof(*packer)) ||
-       (packer->cprog_inputs != NULL &&
-        (spans_overlap(records, 2u * sizeof(*records), packer->cprog_inputs,
-                       sizeof(*packer->cprog_inputs)) ||
-         spans_overlap(count, sizeof(*count), packer->cprog_inputs,
-                       sizeof(*packer->cprog_inputs)))) ||
-       !add_half(load->data.half, 2u * dword, &source))
-      return false;
-   if (mask == 0) {
-      *count = 0;
-      return true;
-   }
-
-   const struct agx3_ioto_cprog_copy_desc desc = {
-      .destination_bytes = offset,
-      .source_half = source,
-      .lane_mask = mask,
-      /* The existing first round NOP retires the loaded registers. */
-      .source_wait_slot = -1,
-   };
-   struct agx3_ioto_cprog_copy_output output;
-   if (!agx3_ioto_pack_cprog_copy(chip, &desc, &output))
-      return false;
-
-   struct agx_ioto_load_raw_record staged[2] = {0};
-   uint8_t staged_count = 0;
-   size_t cursor = 0;
-   while (cursor < output.length) {
-      struct agx_ioto_record decoded;
-      size_t consumed;
-      if (staged_count >= 2 ||
-          !agx_ioto_validate_kind(chip, AGX_IOTO_KIND_COPY_EP1,
-                                  output.bytes + cursor, output.length - cursor,
-                                  &decoded, &consumed) ||
-          consumed != AGX_IOTO_LOAD_GPU0_COPY_MAX_SIZE)
-         return false;
-      staged[staged_count] = (struct agx_ioto_load_raw_record){
-         .kind = AGX_IOTO_LOAD_RAW_COPY_EP1,
-         .length = (uint8_t)consumed,
-      };
-      memcpy(staged[staged_count].bytes, output.bytes + cursor, consumed);
-      ++staged_count;
-      cursor += consumed;
-   }
-   if (staged_count)
-      memcpy(records, staged, staged_count * sizeof(*records));
-   *count = staged_count;
-   return true;
-}
-
 bool
 agx3_ioto_load_packer_init(struct agx3_ioto_load_packer *packer,
                            enum agx_chip chip)
@@ -658,10 +475,6 @@ agx3_ioto_load_packer_ops(struct agx3_ioto_load_packer *packer,
    *ops = (struct agx_ioto_load_emit_ops){
       .pack_load = pack_absolute_load,
       .pack_copy = pack_absolute_copy,
-      .extra_copy_bound = packer != NULL && packer->cprog_inputs != NULL
-                             ? cprog_copy_bound : NULL,
-      .pack_extra_copies = packer != NULL && packer->cprog_inputs != NULL
-                             ? pack_cprog_copies : NULL,
       .context = packer,
       .trusted_records = true,
       .pack_cprog_copy = pack_cprog_copy,

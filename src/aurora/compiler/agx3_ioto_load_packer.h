@@ -24,38 +24,7 @@ struct agx3_ioto_load_packer {
    enum agx_chip chip;
    enum agx_ioto_load_encoding encoding;
    bool copy_wait_emitted;
-   /* Optional known input set, borrowed for the complete load transaction.
-    * Qualified for G17P with the default allocator and round NOPs only. */
-   const struct agx_ioto_cprog_inputs *cprog_inputs;
 };
-
-/* Native G17P copyGprToCprog with encoder +0x100 clear. The destination is
- * a packed byte offset, not a uniform index. Mask bits select 16-bit halves
- * of one aligned source dword. This is the last use of each selected half;
- * the emitted TPS stores kill their sources and signal scoreboard slot 6.
- * source_wait_slot is a zero-based slot (0..5), or -1 when already ready.
- * Storage allocation, entry reloads, and prelude policy belong to the caller.
- */
-struct agx3_ioto_cprog_copy_desc {
-   uint16_t destination_bytes;
-   uint16_t source_half;
-   uint8_t lane_mask;
-   int8_t source_wait_slot;
-};
-
-#define AGX3_IOTO_CPROG_COPY_MAX_SIZE 20u
-
-struct agx3_ioto_cprog_copy_output {
-   uint8_t bytes[AGX3_IOTO_CPROG_COPY_MAX_SIZE];
-   uint8_t length;
-   uint8_t written_bytes;
-};
-
-/* Output is unchanged on failure. This encodes the native TPS subset only;
- * it does not enable preambles or qualify their implicit execution state. */
-bool agx3_ioto_pack_cprog_copy(
-   enum agx_chip chip, const struct agx3_ioto_cprog_copy_desc *desc,
-   struct agx3_ioto_cprog_copy_output *output);
 
 bool agx3_ioto_load_packer_init(struct agx3_ioto_load_packer *packer,
                                 enum agx_chip chip);
