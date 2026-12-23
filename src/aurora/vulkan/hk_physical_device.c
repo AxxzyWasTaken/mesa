@@ -2332,6 +2332,8 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    /* The application is known to create a biased sampler, but only after its
     * pipelines. Compile them biased the first time. */
    const struct hk_instance *instance = hk_physical_device_instance(pdev);
+   if (instance->drirc.performance.assume_border_emulation)
+      p_atomic_set(&pdev->border_emulation, 1);
    if (instance->drirc.performance.assume_lod_bias)
       __atomic_fetch_or(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL,
                         __ATOMIC_RELEASE);

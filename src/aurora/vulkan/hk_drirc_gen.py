@@ -114,6 +114,11 @@ def declare_options():
           "Compile shaders for samplers with a LOD bias from the start "
           "instead of after the application creates the first one",
           c_name="assume_lod_bias"),
+        B("hk_assume_border_emulation", False,
+          "Compile shaders with custom border colour emulation from the start "
+          "instead of after the application creates the first sampler that "
+          "needs it",
+          c_name="assume_border_emulation"),
     ]
 
     drirc_gen.add_common_vk_options(debug_options, features_options, misc_options,
