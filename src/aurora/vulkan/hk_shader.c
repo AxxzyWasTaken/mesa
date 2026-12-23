@@ -14742,6 +14742,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
           * queries that went with dead control flow are still here. */
          NIR_PASS(_, nir, nir_remove_dead_variables,
                   nir_var_function_temp | nir_var_shader_temp, NULL);
+         NIR_PASS(_, nir, agx_nir_opt_gen1_candidate_type);
 
          /* info.ray_queries was counted before all that. The lowering refuses
           * a shader that has no query left. */

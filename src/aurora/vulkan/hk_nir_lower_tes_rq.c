@@ -40,6 +40,7 @@ hk_nir_lower_tes_variant(nir_shader *tes, bool hardware,
       return true;
 
    nir_opt_ray_queries(tes);
+   agx_nir_opt_gen1_candidate_type(tes);
    nir_remove_dead_variables(tes, nir_var_function_temp | nir_var_shader_temp,
                              NULL);
    nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
