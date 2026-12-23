@@ -25,9 +25,11 @@
  *
  * Usage: hk-vulkan-vertex-output16 [--shim] [--only=TEXT]
  * Prints the GPU and the driver build, a line for each case, then "pass" or
- * "FAIL". A case is skipped if the driver lacks a feature that it needs.
+ * "FAIL". A case is skipped if the driver lacks a feature that it needs. With
+ * --shim that is a failure.
  * Exit status 0 = pass, 1 = fail, wrong arguments, no case ran or no Vulkan
- * driver at all, 77 = no Apple GPU, or no 16-bit inputs and outputs.
+ * driver at all, 77 = no Apple GPU, or no 16-bit inputs and outputs (1 with
+ * --shim).
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -846,7 +848,7 @@ main(int argc, char **argv)
    pdev = find_apple_gpu(instance);
    if (!pdev) {
       printf("no Apple GPU\n");
-      return 77;
+      return shim ? 1 : 77;
    }
    VkPhysicalDeviceDriverProperties driver = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
@@ -859,7 +861,7 @@ main(int argc, char **argv)
    printf("%s, %s\n", props.properties.deviceName, driver.driverInfo);
    if (!create_device()) {
       printf("no 16-bit inputs and outputs\n");
-      return 77;
+      return shim ? 1 : 77;
    }
 
    VkQueue queue;
@@ -936,11 +938,13 @@ main(int argc, char **argv)
 
    if (!run)
       printf("no case ran\n");
-   if (failed || !run)
+   /* The simulated chips have every feature that the cases need. */
+   const bool bad = failed || !run || (shim && skipped);
+   if (bad)
       printf("FAIL\n");
    else if (skipped)
       printf("pass, %u skipped\n", skipped);
    else
       printf("pass\n");
-   return failed || !run;
+   return bad;
 }
