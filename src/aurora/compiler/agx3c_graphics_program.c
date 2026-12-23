@@ -221,7 +221,6 @@ g17g_program_body_generate(
    struct agx_ioto_load_cache_entry cache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    body->relocation_count = 0;
    const struct agx3_ioto_uniform_program_desc load_desc = {
-      .program_va = desc->program_va,
       .ranges = desc->uniform_ranges,
       .range_count = desc->uniform_range_count,
       .patchable = desc->patchable,

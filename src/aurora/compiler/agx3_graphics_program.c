@@ -285,7 +285,6 @@ graphics_program_write_unpublished(
       struct agx_ioto_inflight_load sort[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
       struct agx_ioto_load_cache_entry cache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
       const struct agx3_ioto_uniform_program_desc load_desc = {
-         .program_va = desc->program_va,
          .ranges = desc->uniform_ranges,
          .range_count = desc->uniform_range_count,
          .cprog_inputs = desc->cprog_inputs,
@@ -946,7 +945,6 @@ g18g_graphics_program_generate(
    struct agx_ioto_load_relocation relocations[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    size_t relocation_count = 0;
    const struct agx3_ioto_uniform_program_desc load_desc = {
-      .program_va = desc->program_va,
       .ranges = desc->uniform_ranges,
       .range_count = desc->uniform_range_count,
       .patchable = desc->patchable,
@@ -1296,7 +1294,6 @@ agx3_g17p_rt0_bg_program_generate(
    struct agx_ioto_inflight_load sort[64];
    struct agx_ioto_load_cache_entry cache[64];
    const struct agx3_ioto_uniform_program_desc load_desc = {
-      .program_va = desc->program_va,
       .ranges = ranges,
       .range_count = range_count,
    };

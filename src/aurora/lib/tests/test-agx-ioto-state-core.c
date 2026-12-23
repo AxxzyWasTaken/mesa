@@ -514,6 +514,27 @@ test_g17p_compiler_spectpr_differential(void)
    return 0;
 }
 
+/* On this encoding an LDSHDR record always has f23 set. A state without it is
+ * refused, and the output is left untouched. */
+static int
+test_g17p_ldshdr_needs_f23(void)
+{
+   struct agx_ioto_state state = {0};
+   state.f[0] = UINT64_C(0x123456789ac0);
+
+   uint8_t out[AGX_IOTO_LDSHDR_SIZE];
+   memset(out, 0xa5, sizeof(out));
+   CHECK(!agx_ioto_state_pack_ldshdr(AGX_CHIP_G17P, &state, out, sizeof(out)));
+   for (size_t b = 0; b < sizeof(out); ++b)
+      CHECK(out[b] == 0xa5);
+   ++buffer_preserving_rejections;
+
+   state.f[23] = 1;
+   CHECK(agx_ioto_state_pack_ldshdr(AGX_CHIP_G17P, &state, out, sizeof(out)));
+   ++valid_encodes;
+   return 0;
+}
+
 /* The fragment SPECLM imageblock record. 32x16 tiles of 24-byte samples at 4x
  * are 48 KiB; our J773g (G16G) trace of a deferred 4x pass programs exactly
  * this record on its fragment, background and end-of-tile programs. Larger
@@ -560,6 +581,7 @@ main(void)
 {
    CHECK(test_g17p_compiler_ldshdr_differential() == 0);
    CHECK(test_g17p_compiler_spectpr_differential() == 0);
+   CHECK(test_g17p_ldshdr_needs_f23() == 0);
    CHECK(test_g17p_fragment_speclm() == 0);
    printf("agx_ioto_state_core: %llu valid_encodes, "
           "%llu buffer_preserving_rejections, %llu null_rejections, "
