@@ -174,15 +174,13 @@ static bool
 rt_state_absent(const struct hk_device *dev)
 {
    return !dev->g17p_native_as && !dev->gen1_native_rq &&
-          !dev->gen1_rq_instances && !dev->gen1_rq_candidates &&
-          !dev->gen1_native_fragment_rq && !dev->gen1_native_graphics_rq &&
           !dev->gen1_rq_code && !dev->gen1_rq_ift && !dev->gen1_rq_state &&
           !dev->gen1_rq_compact_state &&
           !dev->gen1_vertex_directory &&
           !dev->gen1_as_lock_ready;
 }
 
-/* What hk_gen1_rq_finish() releases; the profile flags stay as they were. */
+/* What hk_gen1_rq_finish() releases. */
 static bool
 rt_resources_released(const struct hk_device *dev)
 {
@@ -289,7 +287,7 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
    snprintf(what, sizeof(what), "%s: no VA, BO or bind", name);
    T(what, va_allocs == 0 && bo_creates == 0 && binds == 0);
    snprintf(what, sizeof(what), "%s: queue reserves no render SCS", name);
-   T(what, !dev->gen1_native_graphics_rq && !dev->gen1_native_fragment_rq);
+   T(what, !dev->gen1_native_rq);
    /* The software layout, with the Morton sort one dispatch per pass as on
     * every device (hk_acceleration_structure.c). */
    snprintf(what, sizeof(what), "%s: software AS layout", name);
@@ -342,9 +340,7 @@ test_device_with_rt(const char *name, const struct vk_features *features)
    snprintf(what, sizeof(what), "%s: init succeeds", name);
    T(what, result == VK_SUCCESS);
    snprintf(what, sizeof(what), "%s: native profile selected", name);
-   T(what, dev->g17p_native_as && dev->gen1_native_rq &&
-              dev->gen1_rq_instances && dev->gen1_rq_candidates &&
-              dev->gen1_native_fragment_rq && dev->gen1_native_graphics_rq);
+   T(what, dev->g17p_native_as && dev->gen1_native_rq);
    snprintf(what, sizeof(what), "%s: native AS build arguments", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset == 0x50 &&
               dev->accel_struct_args.hploc_shuffle_max_leaves == 4096 &&

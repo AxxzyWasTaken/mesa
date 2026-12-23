@@ -445,9 +445,7 @@ struct hk_device {
     * (G15, hk_agx3_gen1_records_first()). */
    bool gen1_records_first;
    bool gen1_native_rq;
-   bool gen1_native_fragment_rq;
-   bool gen1_native_graphics_rq;
-   bool gen1_rq_instances, gen1_rq_candidates, gen1_as_lock_ready;
+   bool gen1_as_lock_ready;
    simple_mtx_t gen1_as_lock;
    struct util_dynarray gen1_ases; /* struct hk_gen1_as_slot */
    uint32_t gen1_as_free_head;

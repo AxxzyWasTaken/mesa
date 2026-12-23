@@ -4200,7 +4200,6 @@ hk_gen1_rq_finish(struct hk_device *dev)
    }
    dev->gen1_as_metadata = NULL;
    dev->gen1_as_addresses = NULL;
-   dev->gen1_rq_instances=false;
 }
 
 static bool
@@ -4413,7 +4412,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
 
    /* The native state below is large and lives as long as the device: the
     * ray query program image with its fixed binds, the AS tables, and, through
-    * gen1_native_graphics_rq/fragment_rq, a render SCS reservation in every
+    * gen1_native_rq, a render SCS reservation in every
     * queue's kernel context that sizes that context's render free list. A
     * device enabling no ray-tracing feature cannot reach any of it, so it
     * keeps the state every device without native ray tracing has. Shader
@@ -4428,10 +4427,6 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
                          hk_rt_features_enabled(&dev->vk.enabled_features);
    if (native_rq && !hk_gen1_rq_init_generated(dev))
       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
-   dev->gen1_rq_instances = dev->gen1_native_rq;
-   dev->gen1_rq_candidates = dev->gen1_rq_instances;
-   dev->gen1_native_fragment_rq = dev->gen1_rq_candidates;
-   dev->gen1_native_graphics_rq = dev->gen1_native_fragment_rq;
    if (dev->gen1_native_rq) {
       /* Finalize immutable user images for both the candidate (304 B/thread)
        * and compact (88 B/thread) profiles. Neither the generated intersectors
@@ -4441,7 +4436,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
       struct agx_bo **targets[2] = {
          &dev->gen1_rq_state,
-         dev->gen1_rq_instances ? &dev->gen1_rq_compact_state : NULL,
+         &dev->gen1_rq_compact_state,
       };
       const bool want_candidates[2] = { true, false };
       const char *labels[2] = {
@@ -4449,8 +4444,6 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
          "Gen1 compact ray query user image",
       };
       for (unsigned p = 0; p < 2; ++p) {
-         if (!targets[p])
-            continue;
          struct agx_scs_layout_gen2 scs;
          ASSERTED bool valid = agx_scs_layout_gen1_init(
             hk_gen1_ray_query_scs_layout_for(dev, want_candidates[p]), &scs);
@@ -5610,14 +5603,14 @@ hk_WriteAccelerationStructuresPropertiesKHR(
 uint64_t
 hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates)
 {
-   if (candidates && dev->gen1_rq_candidates)
+   if (candidates && dev->gen1_native_rq)
       return UINT64_C(0x0130000060010070);
-   return dev->gen1_rq_instances ? UINT64_C(0x0058000060010070) :
-                                  UINT64_C(0x0028000060000070);
+   return dev->gen1_native_rq ? UINT64_C(0x0058000060010070) :
+                                UINT64_C(0x0028000060000070);
 }
 
 uint64_t
 hk_gen1_ray_query_scs_layout(const struct hk_device *dev)
 {
-   return hk_gen1_ray_query_scs_layout_for(dev, dev->gen1_rq_candidates);
+   return hk_gen1_ray_query_scs_layout_for(dev, dev->gen1_native_rq);
 }

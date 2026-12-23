@@ -35,7 +35,7 @@ hk_gen1_query_state(struct hk_cmd_buffer *cmd,
    if (!dev)
       return 0;
 
-   const bool compact = scs && dev->gen1_rq_instances &&
+   const bool compact = scs && dev->gen1_native_rq &&
       scs->packed == UINT64_C(0x0058000060010070);
    struct agx_bo *cached =
       compact ? dev->gen1_rq_compact_state : dev->gen1_rq_state;
@@ -63,7 +63,7 @@ hk_gen1_query_state(struct hk_cmd_buffer *cmd,
    if (size > HK_GEN1_RQ_USER_IMAGE_SIZE)
       memset((uint8_t *)state.cpu + HK_GEN1_RQ_USER_IMAGE_SIZE, 0,
              size - HK_GEN1_RQ_USER_IMAGE_SIZE);
-   if (dev->gen1_rq_instances)
+   if (dev->gen1_native_rq)
       agx_scs_layout_gen1_parameters(scs, (uint8_t *)state.cpu + 0x4000);
    return state.gpu;
 }
@@ -88,7 +88,7 @@ hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
       return false;
 
    unsigned min_context_words = 14u;
-   if (dev->gen1_rq_instances)
+   if (dev->gen1_native_rq)
       min_context_words = MAX2(min_context_words, 21u);
    if (profile)
       min_context_words = MAX2(min_context_words, 28u);
@@ -96,7 +96,7 @@ hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
        context_words > HK_GEN1_RQ_MAX_CONTEXT_WORDS)
       return false;
 
-   const bool use_candidates = candidates && dev->gen1_rq_candidates;
+   const bool use_candidates = candidates && dev->gen1_native_rq;
    const uint64_t packed = hk_gen1_ray_query_scs_layout_for(dev, use_candidates);
    struct agx_scs_layout_gen2 scs;
    if (!agx_scs_layout_gen1_init(packed, &scs)) {
@@ -106,7 +106,7 @@ hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
    const uint64_t state = hk_gen1_query_state(cmd, &scs);
    if (!state)
       return false;
-   if (!dev->gen1_rq_instances && state > UINT64_MAX - HK_GEN1_RQ_TABLE_OFFSET)
+   if (!dev->gen1_native_rq && state > UINT64_MAX - HK_GEN1_RQ_TABLE_OFFSET)
       return false;
    for (unsigned i = 0; i < 74; i += 2) {
       uint64_t value;
@@ -123,8 +123,8 @@ hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
    if (!u.cpu || !u.gpu || u.gpu > UINT64_MAX - HK_GEN1_RQ_CONTEXT_OFFSET)
       return false;
 
-   uint64_t table = dev->gen1_rq_instances ? hk_gen1_upload_as_table(cmd)
-                                           : state + HK_GEN1_RQ_TABLE_OFFSET;
+   uint64_t table = dev->gen1_native_rq ? hk_gen1_upload_as_table(cmd)
+                                        : state + HK_GEN1_RQ_TABLE_OFFSET;
    if (!table)
       return false;
 
@@ -147,7 +147,7 @@ hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
       }
    }
    uint64_t ctx = u.gpu + HK_GEN1_RQ_CONTEXT_OFFSET;
-   if (dev->gen1_rq_instances) {
+   if (dev->gen1_native_rq) {
       const uint32_t constants[] = {
          0x3f7ffffe, 0x3f800001, 0x6000,    0x8000,     0xfe00001,
          0x1000,     0x100,      0x10002,   0x1ffff,    0x20000,
@@ -205,7 +205,7 @@ hk_gen1_upload_rq_uniforms(struct hk_cmd_buffer *cmd, uint32_t *context,
 {
    struct hk_device *dev = cmd ? hk_cmd_buffer_device(cmd) : NULL;
    return hk_gen1_upload_rq_uniforms_ex(cmd, context, context_words, profile,
-                                        dev && dev->gen1_rq_candidates, range);
+                                        dev && dev->gen1_native_rq, range);
 }
 
 bool
@@ -219,8 +219,7 @@ hk_gen1_upload_fragment_query_state(struct hk_cmd_buffer *cmd, bool vertex_stage
    if (!dev)
       return false;
 
-   if (!dev->gen1_native_rq || !dev->gen1_native_fragment_rq ||
-       (vertex_stage && !dev->gen1_native_graphics_rq) ||
+   if (!dev->gen1_native_rq ||
        cmd->state.gfx.render.tilebuffer.nr_samples > 1) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;

@@ -8537,9 +8537,8 @@ hk_cmd_buffer_agx3b_rq_profile_cs(struct hk_cmd_buffer *cmd,
                                   bool shader_rq_compact)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool rq_compact = shader_rq_compact && dev->gen1_rq_instances;
    if (!uses_ray_traversal || !dev->gen1_native_rq || !cs->gen1_native_rq ||
-       cs->gen1_native_rq_compact == rq_compact)
+       cs->gen1_native_rq_compact == shader_rq_compact)
       return cs;
 
    hk_cmd_buffer_end_compute_internal(cmd, ptr);

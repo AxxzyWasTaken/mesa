@@ -162,8 +162,7 @@ hk_rt_single_kernel(const struct hk_ray_tracing_pipeline *pipeline)
 }
 
 enum hk_rt_rq_profile
-hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
-                                bool gen1_rq_instances)
+hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline)
 {
    bool saw_compact = false;
    bool saw_candidate = false;
@@ -176,7 +175,7 @@ hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
          const struct hk_shader *s = &api->variants[v];
          if (!s->b.info.uses_ray_traversal)
             continue;
-         if (s->info.agx3b_gen1_rq_compact && gen1_rq_instances)
+         if (s->info.agx3b_gen1_rq_compact)
             saw_compact = true;
          else
             saw_candidate = true;
@@ -246,8 +245,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
 
    enum hk_rt_rq_profile rq_profile = HK_RT_RQ_PROFILE_NONE;
    if (dev->gen1_native_rq) {
-      rq_profile =
-         hk_rt_pipeline_agx3b_rq_profile(pipeline, dev->gen1_rq_instances);
+      rq_profile = hk_rt_pipeline_agx3b_rq_profile(pipeline);
       if (rq_profile == HK_RT_RQ_PROFILE_MIXED)
          return false;
    }

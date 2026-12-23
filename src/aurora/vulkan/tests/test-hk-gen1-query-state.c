@@ -76,7 +76,7 @@ uint64_t
 hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates)
 {
    if (!candidates && packed == UINT64_C(0x0130000060010070) &&
-       dev->gen1_rq_instances)
+       dev->gen1_native_rq)
       return UINT64_C(0x0058000060010070);
    return packed;
 }
@@ -84,7 +84,7 @@ hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates)
 uint64_t
 hk_gen1_ray_query_scs_layout(const struct hk_device *dev)
 {
-   return hk_gen1_ray_query_scs_layout_for(dev, dev->gen1_rq_candidates);
+   return hk_gen1_ray_query_scs_layout_for(dev, dev->gen1_native_rq);
 }
 
 uint64_t
@@ -138,8 +138,7 @@ check_null_guards(void)
    assert(dev && cmd && cs);
    cmd->vk.base.device = &dev->vk;
    cmd->current_cs.gfx = cs;
-   dev->gen1_native_rq = dev->gen1_native_fragment_rq = true;
-   dev->gen1_native_graphics_rq = true;
+   dev->gen1_native_rq = true;
 
    struct agx_scs_layout_gen2 scs;
    assert(agx_scs_layout_gen1_init(packed, &scs));
@@ -246,7 +245,7 @@ check_context_overflow(void)
    dev->gen1_rq_state = &bo;
    dev->gen1_rq_code = &code;
    dev->gen1_rq_ift = &ift;
-   dev->gen1_rq_instances = true;
+   dev->gen1_native_rq = true;
 
    uint32_t big_ctx[44];
    for (unsigned i = 0; i < ARRAY_SIZE(big_ctx); ++i)
@@ -300,7 +299,7 @@ check_context_underflow(void)
    uint32_t buf[32];
    for (unsigned i = 0; i < ARRAY_SIZE(buf); ++i)
       buf[i] = guard;
-   dev->gen1_rq_instances = false;
+   dev->gen1_native_rq = false;
    reset_allocations();
    if (hk_gen1_upload_rq_uniforms(cmd, buf, 10, false, &range) ||
        buf[12] != guard || buf[13] != guard || allocation_count != 0 ||
@@ -315,7 +314,7 @@ check_context_underflow(void)
    /* Case 2: instances path writes context[20], needs >= 21 words. */
    for (unsigned i = 0; i < ARRAY_SIZE(buf); ++i)
       buf[i] = guard;
-   dev->gen1_rq_instances = true;
+   dev->gen1_native_rq = true;
    reset_allocations();
    if (hk_gen1_upload_rq_uniforms(cmd, buf, 16, false, &range) ||
        buf[20] != guard || allocation_count != 0 || retained_count != 0) {
@@ -354,9 +353,7 @@ check_late_gfx_and_state_fail(void)
    assert(dev && cmd);
    cmd->vk.base.device = &dev->vk;
    cmd->current_cs.gfx = NULL;
-   dev->gen1_native_rq = dev->gen1_native_fragment_rq = true;
-   dev->gen1_native_graphics_rq = true;
-   dev->gen1_rq_instances = true;
+   dev->gen1_native_rq = true;
 
    struct agx_va va = {.addr = UINT64_C(0x4567000000)};
    struct agx_bo bo = {.va = &va}, code = {0}, ift = {0};
@@ -433,8 +430,8 @@ check_va_wraparound(void)
       .start_halfs = 1, .size_halfs = 2, .address = UINT64_C(0x7777),
    };
 
-   /* Case 1: state + 0x50000 wraps when !gen1_rq_instances. */
-   dev->gen1_rq_instances = false;
+   /* Case 1: state + 0x50000 wraps when !gen1_native_rq. */
+   dev->gen1_native_rq = false;
    reset_allocations();
    if (hk_gen1_upload_rq_uniforms(cmd, context, ARRAY_SIZE(context), false, &range) ||
        range.address != UINT64_C(0x7777)) {
@@ -446,7 +443,7 @@ check_va_wraparound(void)
    }
 
    /* Case 2: rebased uniform pointer state + (old - 0x20d0000000) wraps. */
-   dev->gen1_rq_instances = true;
+   dev->gen1_native_rq = true;
    va.addr = UINT64_MAX - UINT64_C(0x1000);
    const uint64_t old = UINT64_C(0x20d0004000);
    memcpy(dev->gen1_rq_uniforms + 144, &old, sizeof(old));
@@ -506,9 +503,7 @@ main(int argc, char **argv)
    assert(dev && cmd && cs);
    cmd->vk.base.device = &dev->vk;
    cmd->current_cs.gfx = cs;
-   dev->gen1_native_rq = dev->gen1_native_fragment_rq = true;
-   dev->gen1_native_graphics_rq = true;
-   dev->gen1_rq_instances = dev->gen1_rq_candidates = true;
+   dev->gen1_native_rq = true;
    dev->gen1_rq_user_image = malloc(0x60000);
    assert(dev->gen1_rq_user_image);
    for (unsigned i = 0; i < 0x60000; ++i)
@@ -622,7 +617,7 @@ main(int argc, char **argv)
    assert(!hk_gen1_upload_fragment_query_state(cmd, false, &range));
    assert(allocation_count == 0);
    fail_alloc = false;
-   dev->gen1_native_fragment_rq = false;
+   dev->gen1_native_rq = false;
    assert(!hk_gen1_upload_fragment_query_state(cmd, false, &range));
    assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
    assert(allocation_count == 0);
