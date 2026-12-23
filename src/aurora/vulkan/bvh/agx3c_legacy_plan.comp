@@ -244,7 +244,7 @@ plan_by_area()
 #if defined(HK_M5_PLAN_FUSED) && !defined(HK_M5_PLAN_FUSED_AREA)
    return false;
 #else
-   return HK_AGX3_PLAN_BY_AREA(args.build_flags, args.geometry_type);
+   return HK_AGX3_PLAN_BY_AREA(args.build_flags);
 #endif
 }
 

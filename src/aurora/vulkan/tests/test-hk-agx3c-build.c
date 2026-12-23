@@ -879,10 +879,9 @@ struct plan {
 };
 
 static bool
-plan_by_area(enum planner planner, VkGeometryTypeKHR type, uint32_t flags)
+plan_by_area(enum planner planner, uint32_t flags)
 {
-   (void)type;
-   return planner != PLAN_FUSED && HK_AGX3_PLAN_BY_AREA(flags, type);
+   return planner != PLAN_FUSED && HK_AGX3_PLAN_BY_AREA(flags);
 }
 
 static bool
@@ -893,10 +892,9 @@ has_pairs(enum planner planner)
 
 /* The planner of a small build without pairs. */
 static enum planner
-fused_planner(VkGeometryTypeKHR type, uint32_t flags)
+fused_planner(uint32_t flags)
 {
-   return plan_by_area(PLAN_FUSED_AREA, type, flags) ? PLAN_FUSED_AREA
-                                                     : PLAN_FUSED;
+   return plan_by_area(PLAN_FUSED_AREA, flags) ? PLAN_FUSED_AREA : PLAN_FUSED;
 }
 
 static void
@@ -927,8 +925,7 @@ submit(struct context *ctx)
 static void
 run(struct context *ctx, struct plan *p)
 {
-   const bool by_area =
-      plan_by_area(p->planner, p->args.geometry_type, p->flags);
+   const bool by_area = plan_by_area(p->planner, p->flags);
 
    if (p->planner >= PLAN_FUSED) {
       begin(ctx, ctx->plan[p->planner]);
@@ -1038,7 +1035,7 @@ check_job(const struct tree *t, struct plan *p, uint32_t id, uint32_t j)
    const struct hk_agx3_leaf_job *job = &p->jobs[j];
    assert(job->child_count >= 1 && job->child_count <= 8);
    const bool leaf = is_cluster(t, id);
-   const bool by_area = plan_by_area(p->planner, t->type, p->flags);
+   const bool by_area = plan_by_area(p->planner, p->flags);
    uint32_t child[8], count = 0;
    if (leaf) {
       count = model_records(t, id, child, 0);
@@ -1125,7 +1122,7 @@ check_plan(struct context *ctx, const struct tree *t, enum planner planner,
    assert(e->resource_id == 7 && e->geometry_type == t->type);
    assert(e->leaf_bound == t->leaves);
 
-   if (plan_by_area(planner, t->type, flags) && t->bounds != BOUNDS_UNDEFINED) {
+   if (plan_by_area(planner, flags) && t->bounds != BOUNDS_UNDEFINED) {
       const double best = reference_cost(t);
       assert(fabs(p.cost - best) <= best * 1e-5 + 1e-6);
       if (t->bounds == BOUNDS_POINT) {
@@ -1167,7 +1164,7 @@ check_tree_ex(struct context *ctx, VkGeometryTypeKHR type, enum shape shape,
    for (unsigned f = 0; f < 4; ++f) {
       check_plan(ctx, &t, PLAN, flags[f]);
       if (small)
-         check_plan(ctx, &t, fused_planner(type, flags[f]), flags[f]);
+         check_plan(ctx, &t, fused_planner(flags[f]), flags[f]);
    }
    /* Pairs compare the triangles' own flags. */
    if (type == TRIANGLES && opacity != HINT_WINS) {
@@ -2150,7 +2147,7 @@ check_end_to_end_native(struct context *ctx, const char *label,
 {
    struct tree t;
    make_spatial_tree(ctx, &t, type, count);
-   assert(plan_by_area(planner, type, flags));
+   assert(plan_by_area(planner, flags));
 
    const size_t mark = ctx->used;
    uint32_t sah_jobs = 0, sah_end = 0, bin_jobs = 0, bin_end = 0;
@@ -3335,8 +3332,7 @@ main(void)
       const VkGeometryTypeKHR type = g ? INSTANCES : TRIANGLES;
       for (unsigned f = 0; f < ARRAY_SIZE(fail_flags); ++f) {
          check_failures(&ctx, type, PLAN, fail_flags[f]);
-         check_failures(&ctx, type, fused_planner(type, fail_flags[f]),
-                        fail_flags[f]);
+         check_failures(&ctx, type, fused_planner(fail_flags[f]), fail_flags[f]);
       }
    }
 

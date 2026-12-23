@@ -819,8 +819,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                                !items[i].retained_bytes));
       const bool fused = hk_m5_plan_is_fused(items[i].plan.node_bound,
                                              HK_AGX3_PLAN_FUSED_MAX_NODES);
-      const bool by_area = hk_m5_plan_by_area(
-         items[i].plan.geometry_type, items[i].plan.build_flags);
+      const bool by_area = HK_AGX3_PLAN_BY_AREA(items[i].plan.build_flags);
       const unsigned node_stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
       assert(!items[i].save ||
              (items[i].plan.build_flags &
@@ -871,8 +870,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          const unsigned phase = schedule->phase[p];
          const struct hk_agx3_plan_args *args = &items[i].plan;
          const bool fused = schedule->count == 1;
-         const bool by_area = hk_m5_plan_by_area(args->geometry_type,
-                                                 args->build_flags);
+         const bool by_area = HK_AGX3_PLAN_BY_AREA(args->build_flags);
          const unsigned stage =
             fused ? (items[i].pairs ? STAGE_PLAN_FUSED_PAIRS
                      : by_area      ? STAGE_PLAN_FUSED_AREA
