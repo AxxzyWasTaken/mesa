@@ -3801,6 +3801,22 @@ unsupported:
    return false;
 }
 
+bool
+agx_nir_lower_gen1_ray_query_late(nir_shader *shader,
+                                  const struct agx_gen1_ray_query_layout *layout)
+{
+   if (!agx_nir_lower_gen1_ray_query(shader, layout))
+      return false;
+
+   /* These queries exist on AGX3B only, so scratch takes whole words. */
+   if (agx_nir_lower_indexed_temps(shader, true)) {
+      NIR_PASS(_, shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, shader, nir_opt_dce);
+      NIR_PASS(_, shader, nir_remove_dead_variables, nir_var_function_temp,
+               NULL);
+   }
+   return true;
+}
 
 struct agx_gen1_ray_candidate
 agx_nir_gen1_load_candidate(nir_builder *b, nir_def *query,
