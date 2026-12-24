@@ -4172,7 +4172,8 @@ check_app_shader_internal_and_slow_loop_unroll(void)
    };
    nir_shader *cs1 = hk_nir_build_fs2cs(vs, fs, &key1, vbo_rs, NULL);
    CHECK(cs1 != NULL);
-   CHECK(!cs1->info.internal);
+   CHECK(cs1->info.internal);
+   CHECK(cs1->info.app_math_agx);
 
    nir_function_impl *impl1 = nir_shader_get_entrypoint(cs1);
    unsigned fast_loops = 0, slow_loops = 0;
@@ -4197,13 +4198,45 @@ check_app_shader_internal_and_slow_loop_unroll(void)
    CHECK(fast_loops == 1 && slow_loops == 1);
    ralloc_free(cs1);
 
-   /* 2-triangle strip block-store draw: !info.internal, both loops unrollable. */
+   /* 1-triangle block-store draw without compute CProg preamble (G15):
+    * both loops stay unrollable so setup stays under MAX_CS_GPRS. */
+   struct hk_fs2cs_key key1_nocprog = key1;
+   key1_nocprog.no_compute_cprog = 1;
+   nir_shader *cs1_nc = hk_nir_build_fs2cs(vs, fs, &key1_nocprog, vbo_rs, NULL);
+   CHECK(cs1_nc != NULL);
+   CHECK(cs1_nc->info.internal);
+   CHECK(cs1_nc->info.app_math_agx);
+   nir_function_impl *impl1_nc = nir_shader_get_entrypoint(cs1_nc);
+   fast_loops = 0;
+   slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl1_nc->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control == nir_loop_control_none);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs1_nc);
+
+   /* 2-triangle strip block-store draw: info.internal + app_math_agx, both loops unrollable. */
    struct hk_fs2cs_key key2 = key1;
    key2.num_verts = 4;
    key2.topology = HK_FS2CS_TOPO_TRI_STRIP;
    nir_shader *cs2 = hk_nir_build_fs2cs(vs, fs, &key2, vbo_rs, NULL);
    CHECK(cs2 != NULL);
-   CHECK(!cs2->info.internal);
+   CHECK(cs2->info.internal);
+   CHECK(cs2->info.app_math_agx);
 
    nir_function_impl *impl2 = nir_shader_get_entrypoint(cs2);
    fast_loops = 0;
@@ -4262,7 +4295,8 @@ check_app_shader_internal_and_slow_loop_unroll(void)
 
    nir_shader *cs_txf = hk_nir_build_fs2cs(vs, fb.shader, &key1, vbo_rs, NULL);
    CHECK(cs_txf != NULL);
-   CHECK(!cs_txf->info.internal);
+   CHECK(cs_txf->info.internal);
+   CHECK(cs_txf->info.app_math_agx);
    CHECK(cs_txf->info.cs.image_block_size_per_thread_agx != 0);
    CHECK(cs_txf->info.shared_size == 0);
    CHECK(!agx_nir_opt_workgroup_tex_tile(cs_txf));
