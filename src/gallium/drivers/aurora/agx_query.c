@@ -1237,9 +1237,14 @@ agx_render_condition_check_inner(struct agx_context *ctx)
     * Unlike an explicit availability request, it need not force progress. */
    struct pipe_query *pq = (struct pipe_query *)ctx->cond_query;
 
-   if (agx_get_query_result_inner(&ctx->base, pq, wait, false, &res))
-      return (res.u64 != 0) != ctx->cond_cond;
+   if (agx_get_query_result_inner(&ctx->base, pq, wait, false, &res) &&
+       (res.u64 != 0) == ctx->cond_cond)
+      return false;
 
+   /* Render, and keep to that until the next render_condition(). One clear,
+    * draw or blit looks here for each of its parts, and a query that the app
+    * doesn't wait for can finish in between. */
+   ctx->cond_query = NULL;
    return true;
 }
 

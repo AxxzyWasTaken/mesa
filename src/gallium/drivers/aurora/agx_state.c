@@ -20227,10 +20227,6 @@ agx_draw_patches_split(struct agx_context *ctx,
    struct pipe_draw_info part = *info;
    struct pipe_draw_start_count_bias part_draw = *draw;
 
-   /* The render condition holds for the whole draw, checked once. */
-   struct pipe_query *cond_query = ctx->cond_query;
-   ctx->cond_query = NULL;
-
    for (unsigned i = 0; i < info->instance_count;) {
       part.instance_count = MIN2(instance_step, info->instance_count - i);
 
@@ -20252,7 +20248,6 @@ agx_draw_patches_split(struct agx_context *ctx,
 
    ctx->tess_split.first_patch = 0;
    ctx->tess_split.first_instance = 0;
-   ctx->cond_query = cond_query;
 }
 
 /* Multi-draws (glMultiDrawElements*, Sodium's terrain) arrive as one
@@ -22531,8 +22526,8 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
    if (!tri3 && !strip4 && !fan4 && !quad6)
       return;
 
-   if (ctx->gs || ctx->in_tess || ctx->cond_query || ctx->zs_merge ||
-       ctx->g17g_mrt_split || !ctx->rast || !ctx->blend || !ctx->zs)
+   if (ctx->gs || ctx->in_tess || ctx->zs_merge || ctx->g17g_mrt_split ||
+       !ctx->rast || !ctx->blend || !ctx->zs)
       return;
 
    if (util_framebuffer_get_num_layers(&batch->key) != 1 ||
@@ -22796,9 +22791,9 @@ agx_draw_repeat_record(struct agx_context *ctx, struct agx_batch *batch,
        ctx->stage[MESA_SHADER_GEOMETRY].shader ||
        ctx->stage[MESA_SHADER_TESS_EVAL].shader ||
        ctx->streamout.num_targets || agx_draw_queries_bound(ctx) ||
-       ctx->cond_query || ctx->swtnl_inner ||
-       ctx->active_draw_without_restart || info->has_user_indices ||
-       info->mode == MESA_PRIM_PATCHES || ctx->vs->b.info.uses_draw_id ||
+       ctx->swtnl_inner || ctx->active_draw_without_restart ||
+       info->has_user_indices || info->mode == MESA_PRIM_PATCHES ||
+       ctx->vs->b.info.uses_draw_id ||
        ctx->linked.vs->uses_base_param ||
        (ctx->vs->so && ctx->vs->so->info.writes_memory) ||
        !batch->g17p_bind_tail_latched || !batch->g17p_have_latched_vs ||
@@ -22860,7 +22855,7 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
     * dirties AGX_DIRTY_QUERY. */
    if (ctx->vs != r->vs || ctx->linked.vs != r->linked_vs ||
        ctx->fs != r->fs || ctx->linked.fs != r->linked_fs ||
-       ctx->cond_query || ctx->streamout.num_targets)
+       ctx->streamout.num_targets)
       return false;
 
    /* As agx_ensure_cmdbuf_has_space(), without linking a new chunk: that
@@ -23302,7 +23297,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    batch->repeat.valid = false;
    batch->g17g_small_budget |= g17g_budget && g17g_small;
 
-   if (indirect || ctx->cond_query || info->mode == MESA_PRIM_PATCHES ||
+   if (indirect || info->mode == MESA_PRIM_PATCHES ||
        ctx->stage[MESA_SHADER_GEOMETRY].shader ||
        ctx->stage[MESA_SHADER_TESS_EVAL].shader || ctx->in_tess ||
        ctx->streamout.num_targets ||
@@ -23475,7 +23470,6 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
 
    if (ctx->gs || ctx->in_tess || ctx->streamout.num_targets ||
-       ctx->cond_query ||
        (ctx->vs && ctx->vs->so && ctx->vs->so->info.writes_memory))
       agx_batch_require_vtx_barriers(batch);
 

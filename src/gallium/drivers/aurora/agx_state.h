@@ -1434,6 +1434,7 @@ struct agx_context {
 
    uint32_t poly_stipple[32];
 
+   /* The render condition, until a look at it says to render */
    struct pipe_query *cond_query;
    bool cond_cond;
    enum pipe_render_cond_flag cond_mode;

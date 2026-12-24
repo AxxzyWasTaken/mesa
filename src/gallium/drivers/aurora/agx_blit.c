@@ -1005,8 +1005,7 @@ agx_late_resolve_batch(struct agx_context *ctx,
 static bool
 agx_defer_resolve(struct agx_context *ctx, const struct pipe_blit_info *info)
 {
-   if ((info->render_condition_enable && ctx->cond_query) ||
-       !agx_late_resolve_batch(ctx, info))
+   if (!agx_late_resolve_batch(ctx, info))
       return false;
 
    struct pipe_blit_info *late = &ctx->late_resolve;
@@ -1233,7 +1232,6 @@ agx_blit_elide_reload(struct agx_context *ctx,
 
    if (info->scissor_enable || info->alpha_blend ||
        info->num_window_rectangles || info->window_rectangle_include ||
-       (info->render_condition_enable && ctx->cond_query) ||
        info->sample0_only || info->dst_sample || info->swizzle_enable ||
        dst->nr_samples > 1 || info->src.resource->nr_samples > 1 ||
        agx_blit_aliases_bo(info))
