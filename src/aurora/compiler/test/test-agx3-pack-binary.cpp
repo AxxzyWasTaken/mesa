@@ -16167,6 +16167,93 @@ TEST_F(AGX3PackBinary, M5RightShiftTakesEitherCountWidth)
    }
 }
 
+/* `1 << count` reads its one from the instruction. AGX3C writes a word or a
+ * half this way: the word is Apple's own encoding. AGX3B is only known to
+ * write a half, so a word there still needs the one in a register. */
+TEST_F(AGX3PackBinary, ShiftedOneNeedsNoRegisterForTheOne)
+{
+   struct agx3_encoded_end end;
+   ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3C, &end));
+
+   for (bool g18g : {false, true}) {
+      if (g18g)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      agx_index count = agx_register(0, AGX_SIZE_32);
+      count.discard = true;
+      agx_bfi_to(b, agx_register(0, AGX_SIZE_32), agx_immediate(0),
+                 agx_immediate(1), count, 0);
+      agx_stop(b);
+
+      const uint8_t native[] = {
+         0x27, 0x01, 0x20, 0x1a, 0x26, 0x00, 0xa0,
+         0x02, 0x00, 0x80, 0x20, 0x34, 0x00, 0x00,
+      };
+      std::vector<uint8_t> want(std::begin(native), std::end(native));
+      append(want, end.bytes, end.length);
+      EXPECT_EQ(pack(b), want) << "g18g=" << g18g;
+   }
+
+   /* The count can stay live, in the register or in the cache. */
+   for (bool cache : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      agx_index count = agx_register(6, AGX_SIZE_32);
+      agx_index dest = agx_register(8, AGX_SIZE_32);
+      count.cache = cache;
+      dest.cache = cache;
+      agx_bfi_to(b, dest, agx_immediate(0), agx_immediate(1), count, 0);
+      agx_stop(b);
+
+      uint8_t bytes[AGX3_ALU_MAX_LENGTH], length;
+      ASSERT_TRUE(agx3_alu_sll_one_m5(8, false, 6, AGX3_ALU_HINT_NONE, cache,
+                                      0, bytes, &length));
+      std::vector<uint8_t> want;
+      append(want, bytes, length);
+      append(want, end.bytes, end.length);
+      EXPECT_EQ(pack(b), want) << "cache=" << cache;
+   }
+
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   agx_bfi_to(b, agx_register(0, AGX_SIZE_32), agx_immediate(0),
+              agx_immediate(1), agx_register(2, AGX_SIZE_32), 0);
+   agx_stop(b);
+   EXPECT_TRUE(pack(b, false).empty());
+}
+
+/* Constant materialization keeps the one inline wherever the packer has a form
+ * for it, and still moves every other shifted constant to a register. */
+TEST_F(AGX3PackBinary, OnlyAnEncodableShiftedOneStaysInline)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (enum agx_size size : {AGX_SIZE_16, AGX_SIZE_32}) {
+         for (unsigned value : {1u, 2u}) {
+            agx_builder *b = builder(enc);
+            agx_bfi_to(b, agx_temp(b->shader, size), agx_immediate(0),
+                       agx_immediate(value), agx_temp(b->shader, AGX_SIZE_32),
+                       0);
+            agx_materialize_agx3_alu_constants(b->shader);
+
+            unsigned constants = 0;
+            agx_foreach_instr_global(b->shader, I) {
+               if (I->op == AGX_OPCODE_MOV_IMM) {
+                  ++constants;
+                  EXPECT_EQ(I->imm, value);
+                  EXPECT_EQ(I->dest[0].size, size);
+               }
+            }
+
+            const bool inline_one =
+               value == 1 &&
+               (size == AGX_SIZE_16 || enc == AGX_ISA_ENCODING_AGX3C);
+            EXPECT_EQ(constants, inline_one ? 0u : 1u)
+               << "encoding " << enc << " size " << size << " value " << value;
+         }
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, HalfBfeilRetainsCachedDynamicShift)
 {
    auto build = [this](bool cache_shift) {

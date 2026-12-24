@@ -26852,18 +26852,20 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             continue;
          }
 
-         /* A scalar-half `1 << count` needs no register holding the one: the
-          * native `sll` takes an immediate value. Apple reads a half count
-          * here; NIR's uint count register supplies its low half. A cached
-          * count keeps its register through the clear last-use bit. */
+         /* `1 << count` needs no register holding the one: the native `sll`
+          * takes an immediate value. AGX3C reads the uint count whole and
+          * writes a word or a half. Apple's AGX3B form reads a half count and
+          * writes a half; NIR's uint count register supplies its low half. A
+          * cached count keeps its register through the clear last-use bit. */
          if ((enc == AGX_ISA_ENCODING_AGX3B ||
               enc == AGX_ISA_ENCODING_AGX3C) && I->op == AGX_OPCODE_BFI &&
              I->nr_dests == 1 && I->nr_srcs == 3 && I->bfi_mask == 0 &&
              agx3_src_is_zero_imm(I->src[0]) &&
              I->src[1].type == AGX_INDEX_IMMEDIATE &&
              I->src[1].value == 1 && agx3_src_is_register(I->src[2]) &&
-             I->dest[0].size == AGX_SIZE_16 &&
-             I->src[1].size == AGX_SIZE_16 &&
+             (I->dest[0].size == AGX_SIZE_16 ||
+              (enc == AGX_ISA_ENCODING_AGX3C &&
+               I->dest[0].size == AGX_SIZE_32)) &&
              I->src[2].size == AGX_SIZE_32) {
             const agx_index dest = I->dest[0];
             const agx_index one = I->src[1];
@@ -26883,9 +26885,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                shift.cache ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(shift);
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], length = 0;
             if (!(enc == AGX_ISA_ENCODING_AGX3C
-                     ? agx3_alu_sll_one_m5(dest.value, true, shift.value,
-                                           shift_hint, dest.cache, wait,
-                                           bytes, &length)
+                     ? agx3_alu_sll_one_m5(dest.value,
+                                           dest.size == AGX_SIZE_16,
+                                           shift.value, shift_hint, dest.cache,
+                                           wait, bytes, &length)
                      : agx3_alu_sll_one_reg32(enc, dest.value, shift.value,
                                               shift_hint, dest.cache, wait,
                                               bytes, &length)) ||
