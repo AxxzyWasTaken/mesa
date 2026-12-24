@@ -1936,13 +1936,12 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       cmd->used_draw_id_cache = false;
    }
    if (cmd->used_ppp_record_cache) {
-      for (unsigned i = 0; i < ARRAY_SIZE(cmd->ppp_record_cache); ++i)
-         cmd->ppp_record_cache[i].valid = 0;
+      cmd->ppp_record_cache_valid_mask[0] = 0;
+      cmd->ppp_record_cache_valid_mask[1] = 0;
       cmd->used_ppp_record_cache = false;
    }
    if (cmd->used_varying_table_cache) {
-      for (unsigned i = 0; i < ARRAY_SIZE(cmd->varying_table_cache); ++i)
-         cmd->varying_table_cache[i].length = 0;
+      cmd->varying_table_cache_valid_mask = 0;
       cmd->used_varying_table_cache = false;
    }
    cmd->pass_merge.valid = false;
@@ -6294,10 +6293,17 @@ hk_g17p_smooth_varyings_supported(struct hk_cmd_buffer *cmd,
    const bool mesh = gfx->shaders[MESA_SHADER_MESH] != NULL;
    unsigned slot = 0;
    if (likely(use_memo)) {
-      slot = ((((uintptr_t)linked >> 6) ^ ((uintptr_t)vs >> 6) ^
-               ((uintptr_t)linked >> 12)) &
-              (HK_G17P_SMOOTH_MEMO_SLOTS - 1u));
-      if (gfx->g17p_smooth_memo_valid_mask & BITFIELD_BIT(slot)) {
+      static_assert(HK_G17P_SMOOTH_MEMO_SLOTS == 64u,
+                    "smooth memo slot hash assumes 64 slots");
+      uint64_t mix = (uintptr_t)linked ^
+                     ((uintptr_t)vs * UINT64_C(0x9e3779b97f4a7c15));
+      mix ^= mix >> 30;
+      mix *= UINT64_C(0xbf58476d1ce4e5b9);
+      mix ^= mix >> 27;
+      mix *= UINT64_C(0x94d049bb133111eb);
+      mix ^= mix >> 31;
+      slot = (unsigned)(mix & (HK_G17P_SMOOTH_MEMO_SLOTS - 1u));
+      if (gfx->g17p_smooth_memo_valid_mask & BITFIELD64_BIT(slot)) {
          const __typeof__(gfx->g17p_smooth_memo[0]) *memo =
             &gfx->g17p_smooth_memo[slot];
          if (memo->linked == linked && memo->vs == vs &&
@@ -6321,7 +6327,7 @@ hk_g17p_smooth_varyings_supported(struct hk_cmd_buffer *cmd,
          .mesh = mesh,
          .result = result,
       };
-      gfx->g17p_smooth_memo_valid_mask |= BITFIELD_BIT(slot);
+      gfx->g17p_smooth_memo_valid_mask |= BITFIELD64_BIT(slot);
       cmd->g17p_gfx_caches_used = true;
    }
    return result;

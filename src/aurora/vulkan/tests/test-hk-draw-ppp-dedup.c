@@ -65,7 +65,7 @@ struct test_fixture {
    uint8_t stream[0x2000];
    uint8_t main_pool[0x10000];
    uint8_t root_pool[0x10000];
-   uint8_t usc_pool[0x4000];
+   uint8_t usc_pool[0x8000];
 };
 
 static void
@@ -487,8 +487,15 @@ test_varying_table_sharing(void)
       cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
       hk_reset_cmd_buffer_quiesced(cmd, 0, true);
       CHECK(!cmd->used_varying_table_cache);
-      for (unsigned i = 0; i < HK_VARYING_TABLE_CACHE_SIZE; ++i)
-         CHECK(cmd->varying_table_cache[i].length == 0);
+      CHECK(cmd->varying_table_cache_valid_mask == 0);
+      f->cmd.uploader.usc.map = f->usc_pool;
+      f->cmd.uploader.usc.base = UINT64_C(0x30000000);
+      f->cmd.uploader.usc.capacity = sizeof(f->usc_pool);
+      f->cmd.uploader.usc.offset = 0;
+      const uint64_t post_reset_va =
+         hk_cmd_upload_varying_table(cmd, a, a_B, align_B);
+      CHECK(post_reset_va == UINT64_C(0x30000000));
+      CHECK(cmd->used_varying_table_cache);
 
       fixture_fini(f);
       free(f);

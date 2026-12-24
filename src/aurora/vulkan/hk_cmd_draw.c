@@ -19811,8 +19811,10 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   struct agx_ppp_hal300_graphics_core state;
-   if (!hk_m5_ppp_pack_memo_get_or_pack(cmd, dev->dev.chip, fields, &state)) {
+   struct agx_ppp_hal300_graphics_core scratch;
+   const struct agx_ppp_hal300_graphics_core *state =
+      hk_m5_ppp_pack_memo_get_or_pack_ptr(cmd, dev->dev.chip, fields, &scratch);
+   if (!state) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
    }
@@ -19820,8 +19822,8 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    unsigned changed = 0;
    for (unsigned i = 0; i < AGX_PPP_HAL300_GRAPHICS_RECORDS; ++i) {
       if (!cs->m5_ppp_emitted_valid ||
-          memcmp(cs->m5_ppp_emitted_state.bytes + state.offsets[i],
-                 state.bytes + state.offsets[i], state.lengths[i]))
+          memcmp(cs->m5_ppp_emitted_state.bytes + state->offsets[i],
+                 state->bytes + state->offsets[i], state->lengths[i]))
          changed |= BITFIELD_BIT(i);
    }
 
@@ -19836,11 +19838,11 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             fs_late_lazy && i == AGX_PPP_HAL300_PROGRAM_RECORD;
          cache_slots[i] = HK_PPP_RECORD_CACHE_SIZE;
          if (skip_cache ||
-             !hk_ppp_record_cache_lookup_slot(cmd, state.bytes + state.offsets[i],
-                                              state.lengths[i], &cache_slots[i],
+             !hk_ppp_record_cache_lookup_slot(cmd, state->bytes + state->offsets[i],
+                                              state->lengths[i], &cache_slots[i],
                                               &record_gpu[i])) {
             missed |= BITFIELD_BIT(i);
-            total_miss += state.lengths[i];
+            total_miss += state->lengths[i];
          }
       }
 
@@ -19850,8 +19852,8 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             return false;
          uint32_t off = 0;
          u_foreach_bit(i, missed) {
-            const uint8_t *src = state.bytes + state.offsets[i];
-            const uint8_t len = state.lengths[i];
+            const uint8_t *src = state->bytes + state->offsets[i];
+            const uint8_t len = state->lengths[i];
             memcpy((uint8_t *)upload.cpu + off, src, len);
             record_gpu[i] = upload.gpu + off;
             if (unlikely(fs_late_lazy && i == AGX_PPP_HAL300_PROGRAM_RECORD)) {
@@ -19869,7 +19871,7 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       uint8_t *start = *out;
       u_foreach_bit(i, changed) {
          if (!hk_ppp_emit_state(dev->dev.chip, out, record_gpu[i],
-                                state.lengths[i])) {
+                                state->lengths[i])) {
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_FEATURE_NOT_PRESENT);
             return false;
@@ -19880,7 +19882,8 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    cs->m5_ppp_emitted = *fields;
-   cs->m5_ppp_emitted_state = state;
+   if (!cs->m5_ppp_emitted_valid || changed)
+      cs->m5_ppp_emitted_state = *state;
    cs->m5_ppp_emitted_valid = true;
    return true;
 }
@@ -20148,17 +20151,20 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
             ? &cf->bindings[cf->nr_bindings - 1] : NULL;
       /* Native HAL300 uses the same 4-byte VIT rows and interpolation-count
        * groups as Neo. Precomputed on linked->m5_cf_general_varyings_ok. */
-      const bool general_varyings = vertex_layout && linked &&
-         linked->m5_cf_general_varyings_ok &&
-         gfx->varyings && hk_g17p_smooth_varyings_supported(cmd, linked) &&
+      const bool varyings_base = vertex_layout && linked && gfx->varyings &&
          gfx->linked_varyings.counts_16.opaque[0] == 0;
-      bool color_varying = !general_varyings && vertex_layout &&
-         components <= 8 && components && color &&
-         color->slot != VARYING_SLOT_POS && gfx->varyings &&
-         hk_g17p_smooth_varyings_supported(cmd, linked) &&
-         gfx->linked_varyings.counts_16.opaque[0] == 0 &&
+      const bool general_varyings_cand =
+         varyings_base && linked->m5_cf_general_varyings_ok;
+      const bool color_varying_cand =
+         !general_varyings_cand && varyings_base && components <= 8 &&
+         components && color && color->slot != VARYING_SLOT_POS &&
          gfx->linked_varyings.counts_32.opaque[0] ==
             (components << (!color->smooth ? 8 : color->perspective ? 0 : 16));
+      const bool smooth_ok =
+         (general_varyings_cand || color_varying_cand) &&
+         hk_g17p_smooth_varyings_supported(cmd, linked);
+      const bool general_varyings = general_varyings_cand && smooth_ok;
+      bool color_varying = color_varying_cand && smooth_ok;
       unsigned coefficient_count = 0;
       if (unlikely(color_varying)) {
          for (unsigned i = 0; i < cf->nr_bindings; ++i) {
