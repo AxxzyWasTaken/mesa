@@ -5152,6 +5152,54 @@ struct hk_copy_pending {
    bool qcopy_dst_untracked;
 };
 
+/* Frame anatomy profiler only: API pipeline barriers */
+struct hk_anatomy_bar {
+   uint32_t count;
+   uint16_t mem, buf, img;
+   uint64_t src, dst, src_access, dst_access;
+};
+
+static inline void
+hk_anatomy_bar_add(struct hk_anatomy_bar *a, const struct hk_anatomy_bar *b)
+{
+   a->count += b->count;
+   a->mem += b->mem;
+   a->buf += b->buf;
+   a->img += b->img;
+   a->src |= b->src;
+   a->dst |= b->dst;
+   a->src_access |= b->src_access;
+   a->dst_access |= b->dst_access;
+}
+
+/* Buffer markers recorded outside a render pass and not written yet, so that
+ * they neither end a render that the next pass could continue nor flush a
+ * clear that the next pass could take (hk_marker_pending_flush()). */
+#define HK_MARKER_PENDING_MAX 32u
+
+struct hk_marker_write {
+   struct hk_buffer *buffer;
+   uint64_t offset;
+   uint32_t value;
+};
+
+struct hk_marker_pending {
+   uint32_t count;
+   /* A marker waits for a clear that was deferred before it. */
+   bool after_clear;
+   /* The pass that begins writes them if it starts a render of its own. */
+   bool before_render;
+   /* What the markers wait for. */
+   VkPipelineStageFlags2 src_stages;
+   /* What waits for the markers: the second scopes of the later barriers with
+    * a transfer stage in the first one. */
+   VkPipelineStageFlags2 dst_stages;
+   VkAccessFlags2 dst_access;
+   /* hk_cmd_buffer::anatomy_bar when the first of them was recorded */
+   struct hk_anatomy_bar anatomy_bar;
+   struct hk_marker_write writes[HK_MARKER_PENDING_MAX];
+};
+
 struct hk_qcopy_dst_capture {
    bool active;
    const struct hk_cs *cdm, *vdm;
@@ -5417,11 +5465,9 @@ struct hk_cmd_buffer {
 
    /* Frame anatomy profiler only: API pipeline barriers recorded since the
     * last stream was created (see hk_cs::anatomy_api_barriers). */
-   struct {
-      uint32_t count;
-      uint16_t mem, buf, img;
-      uint64_t src, dst, src_access, dst_access;
-   } anatomy_bar;
+   struct hk_anatomy_bar anatomy_bar;
+   /* The driver records a barrier that the application did not. */
+   bool driver_barrier;
 
    /* frg-codegen v4: the per-recording BG/EOT cache (13.5 KiB) lives outside
     * `state` so the full-state memset of every reset no longer clears it;
@@ -5964,6 +6010,7 @@ struct hk_cmd_buffer {
    /* Buffer copy regions recorded but not yet dispatched, so consecutive
     * vkCmdCopyBuffer2 calls share one copy dispatch (hk_cmd_meta.c). */
    struct hk_copy_pending copy_pending;
+   struct hk_marker_pending marker_pending;
    /* HK_COPY_BATCH_REGIONS entries, allocated on the first batched copy. */
    struct hk_copy_region *copy_regions;
    struct hk_xfer_overlap xfer_overlap;
@@ -7301,9 +7348,29 @@ bool hk_as_build_pending_try_queue_qcopy(
    uint32_t queryCount, struct hk_buffer *dst_buffer, VkDeviceSize dstOffset,
    VkDeviceSize stride, VkQueryResultFlags flags);
 
+/* Write the buffer markers that vkCmdWriteBufferMarker2AMD left pending
+ * (hk_cmd_meta.c). hk_copy_pending_drain() does it for every command but those
+ * that cannot tell when a marker is written: render passes and image clears.
+ * Inside a pass, and within the work of another command, they stay pending. */
+void hk_marker_pending_flush(struct hk_cmd_buffer *cmd);
+void hk_marker_pending_drain_slow(struct hk_cmd_buffer *cmd);
+void hk_marker_pending_barrier(struct hk_cmd_buffer *cmd,
+                               const VkDependencyInfo *dep);
+void hk_marker_pending_before_pass(struct hk_cmd_buffer *cmd,
+                                   const VkRenderingInfo *info);
+void hk_marker_pending_new_render(struct hk_cmd_buffer *cmd);
+
+static inline void
+hk_marker_pending_drain(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->marker_pending.count))
+      hk_marker_pending_drain_slow(cmd);
+}
+
 static inline void
 hk_copy_pending_drain_buffers(struct hk_cmd_buffer *cmd)
 {
+   hk_marker_pending_drain(cmd);
    if (unlikely(cmd->copy_pending.batch.count))
       hk_copy_pending_flush(cmd);
 }
@@ -7322,8 +7389,9 @@ hk_as_build_pending_drain(struct hk_cmd_buffer *cmd)
       hk_m5_as_build_pending_flush(cmd);
 }
 
+/* As hk_copy_pending_drain(), but buffer markers stay pending. */
 static inline void
-hk_copy_pending_drain(struct hk_cmd_buffer *cmd)
+hk_copy_pending_drain_keep_markers(struct hk_cmd_buffer *cmd)
 {
    if (unlikely(cmd->copy_pending.batch.count))
       hk_copy_pending_flush(cmd);
@@ -7331,6 +7399,13 @@ hk_copy_pending_drain(struct hk_cmd_buffer *cmd)
       hk_tiled_upload_pending_flush(cmd);
    if (unlikely(cmd->as_build_pending.infos.size))
       hk_m5_as_build_pending_flush(cmd);
+}
+
+static inline void
+hk_copy_pending_drain(struct hk_cmd_buffer *cmd)
+{
+   hk_marker_pending_drain(cmd);
+   hk_copy_pending_drain_keep_markers(cmd);
 }
 
 /* A dependency that only orders transfer commands among themselves keeps

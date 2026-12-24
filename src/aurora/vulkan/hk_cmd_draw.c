@@ -6593,6 +6593,8 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
 
    const struct vk_color_attachment_location_state saved_cal =
       cmd->vk.dynamic_graphics_state.cal;
+   /* This is still the pass that kept them pending. */
+   cmd->marker_pending.before_render = false;
    hk_begin_rendering(hk_cmd_buffer_to_handle(cmd), begin_info);
    cmd->vk.dynamic_graphics_state.cal = saved_cal;
    gfx->linked_dirty |= BITFIELD_BIT(MESA_SHADER_FRAGMENT);
@@ -8962,11 +8964,15 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        hk_agx3_resume_suspended_pass(cmd, pRenderingInfo))
       return;
 
+   if (unlikely(cmd->marker_pending.count) && !cmd->pass_merge.valid)
+      hk_marker_pending_new_render(cmd);
    hk_render_pack_begin(cmd, pRenderingInfo);
 
    if (unlikely(cmd->pass_merge.valid) &&
        hk_m5_pass_merge_begin(cmd, pRenderingInfo))
       return;
+   if (unlikely(cmd->marker_pending.count))
+      hk_marker_pending_new_render(cmd);
 
    /* The pass does not continue an open one: do not load what a layout
     * transition discarded. What the pass waits for stays that of the
@@ -10136,7 +10142,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_copy_pending_drain(cmd);
+   hk_copy_pending_drain_keep_markers(cmd);
+   if (unlikely(cmd->marker_pending.count))
+      hk_marker_pending_before_pass(cmd, pRenderingInfo);
 
    hk_cmd_mark_gfx_used(cmd);
    for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {

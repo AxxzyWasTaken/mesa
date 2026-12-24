@@ -1678,6 +1678,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       hk_as_build_pending_fini(&cmd->as_build_pending);
    }
    memset(&cmd->copy_pending, 0, sizeof(cmd->copy_pending));
+   memset(&cmd->marker_pending, 0, sizeof(cmd->marker_pending));
    memset(&cmd->xfer_overlap, 0, sizeof(cmd->xfer_overlap));
    memset(&cmd->tiled_upload_pending, 0, sizeof(cmd->tiled_upload_pending));
 
@@ -3103,6 +3104,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           "must end rendering before ending the command buffer");
 
    perf_debug(cmd, "End command buffer");
+   if (unlikely(cmd->marker_pending.count))
+      hk_marker_pending_flush(cmd);
    cmd->state.deferred_clear_flushing_at_end = true;
    hk_flush_deferred_clears(cmd);
    cmd->state.deferred_clear_flushing_at_end = false;
@@ -3961,6 +3964,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (!hk_tiled_upload_pending_barrier_keeps(cmd, pDependencyInfo))
          hk_tiled_upload_pending_flush(cmd);
    }
+   if (unlikely(cmd->marker_pending.count))
+      hk_marker_pending_barrier(cmd, pDependencyInfo);
 
    if (HK_PERF(dev, NOBARRIER))
       return;
@@ -3976,7 +3981,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       }
    }
 
-   if (unlikely(dev->frame_anatomy)) {
+   if (unlikely(dev->frame_anatomy) && !cmd->driver_barrier) {
       const VkDependencyInfo *dep = pDependencyInfo;
       for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
          cmd->anatomy_bar.src |= dep->pMemoryBarriers[i].srcStageMask;
@@ -14939,6 +14944,9 @@ hk_take_deferred_clears_ex(struct hk_cmd_buffer *cmd,
    cmd->state.deferred_clear_count = kept;
    for (unsigned i = 0; i < dropped_vdm_count; ++i)
       hk_drop_deferred_clear_vdm(cmd, dropped_vdm[i]);
+   /* The pass does the clear now, so what waits for it comes after the pass. */
+   if (kept != count && cmd->marker_pending.after_clear)
+      cmd->marker_pending.before_render = false;
    return copy;
 }
 

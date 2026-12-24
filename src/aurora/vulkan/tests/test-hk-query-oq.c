@@ -85,6 +85,14 @@ hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
    (void)info;
 }
 
+/* No buffer markers are pending here. */
+void
+hk_marker_pending_drain_slow(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* No tiled uploads are queued here. */
 void
 hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)

@@ -359,7 +359,7 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
                       const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_copy_pending_drain(cmd);
+   hk_copy_pending_drain_keep_markers(cmd);
    VK_FROM_HANDLE(hk_image, image, _image);
    hk_cmd_note_alias_fd_image(cmd, image);
 
@@ -396,7 +396,7 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
                              const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_copy_pending_drain(cmd);
+   hk_copy_pending_drain_keep_markers(cmd);
    VK_FROM_HANDLE(hk_image, image, _image);
    hk_cmd_note_alias_fd_image(cmd, image);
 

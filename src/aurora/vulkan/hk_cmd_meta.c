@@ -11985,6 +11985,7 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
       hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
    }
 
+   hk_marker_pending_drain(cmd);
    hk_tiled_upload_pending_drain(cmd);
    hk_as_build_pending_drain(cmd);
    if (hk_copy_buffer_queue(cmd, info))
@@ -12234,6 +12235,335 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    cmd->state.deferred_clear_hold = false;
 }
 
+/* Pending buffer markers (hk_marker_pending).
+ *
+ * Applications and vkd3d-proton write buffer markers around their passes, to
+ * find out later which one hung the GPU. Outside a render pass each marker is
+ * compute work, which has a cost beyond its own launch: two passes with a
+ * marker between them cannot share a render, and an image clear before the
+ * marker has to be a fill instead of the load operation of the next pass.
+ *
+ * Nothing in Vulkan says that a marker is written at once, only what it waits
+ * for and, through later barriers, what waits for it. If no draw or dispatch
+ * can read the marker (hk_buffer_transfer_only()), only transfers, the host and
+ * other markers can tell when it is written. So such markers are kept until
+ *
+ *  - a command that is neither a barrier, an image clear nor a render pass,
+ *  - a barrier for the host or one that gives a buffer to another queue family,
+ *  - a pass that starts a render of its own, unless a marker waits for a clear
+ *    that the pass takes as a load operation: then they are written after it,
+ *  - the end of the command buffer,
+ *
+ * and are then written in the order they were recorded.
+ *
+ * A dependency chain can lead through a marker: from what it waits for to what
+ * a later barrier makes wait for transfers. hk_marker_pending_barrier() links
+ * the two directly. When the markers are written, they get the barriers that
+ * were recorded in the meantime (hk_marker_pending_write()). */
+
+/* Whether only transfers and the host can access a range of a buffer: its usage
+ * allows nothing else, and no other buffer or image shares the memory. */
+static bool
+hk_buffer_transfer_only(struct hk_device *dev, const struct hk_buffer *buffer,
+                        uint64_t offset, uint64_t size)
+{
+   const VkBufferUsageFlags2 transfer =
+      VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT;
+
+   /* hk_sync_note_buffer_va_bind() doesn't track sparse buffers, imported or
+    * exportable memory. */
+   if (!buffer || !buffer->va_bind_tracked || !buffer->va_bind_mem ||
+       buffer->vk.create_flags || (buffer->vk.usage & ~transfer) ||
+       offset > buffer->vk.size || size > buffer->vk.size - offset)
+      return false;
+
+   struct hk_device_memory *mem = buffer->va_bind_mem;
+   const uint64_t lo = buffer->va_bind_lo + offset;
+   const uint64_t hi = lo + size;
+   const struct uinterval units = hk_va_bind_units(lo, hi);
+
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   bool shared = mem->image_va_binds_all_aliased;
+   if (!shared) {
+      uinterval_tree_foreach(struct hk_buffer, other, units,
+                             &mem->buffer_va_binds, va_bind_node) {
+         shared |=
+            other != buffer && other->va_bind_lo < hi && lo < other->va_bind_hi;
+      }
+      uinterval_tree_foreach(struct hk_image, other, units,
+                             &mem->image_va_binds, va_bind_node) {
+         shared |= other->va_bind_lo < hi && lo < other->va_bind_hi;
+      }
+   }
+   simple_mtx_unlock(&dev->image_va_binds_lock);
+   return !shared;
+}
+
+static void
+hk_append_marker(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                 const struct hk_buffer *buffer, uint64_t offset,
+                 uint32_t value)
+{
+   const uint64_t addr = hk_buffer_address_rw(buffer, offset);
+
+   hk_append_imm_write_dedup(cs, addr, value, true);
+   if (hk_cmd_buffer_device(cmd)->host_qcopy_enabled &&
+       hk_buffer_may_alias_qcopy_dst(buffer))
+      hk_cs_note_qcopy_dst_write(cs, addr, sizeof(uint32_t));
+}
+
+/* Outside a render pass */
+static void
+hk_write_marker(struct hk_cmd_buffer *cmd, struct hk_buffer *buffer,
+                uint64_t offset, uint32_t value, uint16_t src_kinds)
+{
+   hk_xfer_begin_buffer(cmd, hk_buffer_to_handle(buffer), offset,
+                        offset + sizeof(uint32_t));
+   const bool saved_imm = cmd->state.imm_write_recording;
+   cmd->state.imm_write_recording = true;
+   struct hk_cs *cs = hk_sync_get_marker_cs(cmd, src_kinds);
+   cmd->state.imm_write_recording = saved_imm;
+   if (cs)
+      hk_append_marker(cmd, cs, buffer, offset, value);
+   hk_sync_xfer_end(cmd);
+}
+
+/* Inside an active render pass: coalesce into post_gfx without splitting
+ * the render pass or blocking suspend/resume. Record transfer history
+ * and any requested non-render source dependencies on post_gfx.
+ *
+ * If post_gfx already exists from before a lazily-created render stream
+ * (for example, a marker before the first draw of a resumed pass or
+ * after a mid-pass split) and this marker's source scope reaches a
+ * stream newer than post_gfx, close the earlier post_gfx first so the
+ * new marker stream follows both the newer source and the earlier
+ * marker batch in list order without creating a forward dependency. */
+static void
+hk_write_marker_in_pass(struct hk_cmd_buffer *cmd, struct hk_buffer *buffer,
+                        uint64_t offset, uint32_t value, uint16_t src_kinds)
+{
+   if (cmd->current_cs.post_gfx &&
+       hk_sync_post_gfx_precedes_src(cmd, cmd->current_cs.post_gfx,
+                                     src_kinds | HK_SYNC_XFER))
+      hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+   hk_xfer_begin_buffer(cmd, hk_buffer_to_handle(buffer), offset,
+                        offset + sizeof(uint32_t));
+   struct hk_cs *cs =
+      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+   if (cs) {
+      hk_sync_note_marker_stream(cmd, cs, src_kinds);
+      cmd->sync.in_pass_marker_cs = cs;
+      hk_append_marker(cmd, cs, buffer, offset, value);
+   }
+   hk_sync_xfer_end(cmd);
+}
+
+/* A dependency that the application did not record itself */
+static void
+hk_marker_barrier(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src_stages,
+                  VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stages,
+                  VkAccessFlags2 dst_access)
+{
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = src_stages,
+      .srcAccessMask = src_access,
+      .dstStageMask = dst_stages,
+      .dstAccessMask = dst_access,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   const bool was_driver_barrier = cmd->driver_barrier;
+   cmd->driver_barrier = true;
+   hk_CmdPipelineBarrier2(vk_command_buffer_to_handle(&cmd->vk), &dep);
+   cmd->driver_barrier = was_driver_barrier;
+}
+
+/* Take the pending markers, and what they wait for. The stream that holds them
+ * is the one that follows the barriers before the first marker. The barriers
+ * after it belong to the next stream: add m->anatomy_bar when they are written.
+ */
+static uint16_t
+hk_marker_pending_take(struct hk_cmd_buffer *cmd, struct hk_marker_pending *m)
+{
+   *m = cmd->marker_pending;
+   memset(&cmd->marker_pending, 0, sizeof(cmd->marker_pending));
+   SWAP(cmd->anatomy_bar, m->anatomy_bar);
+
+   /* A pass may have taken the clear, so that is graphics work now. */
+   return hk_sync_kinds_src(m->src_stages) |
+          (m->after_clear ? HK_SYNC_GFX | HK_SYNC_XFER : 0);
+}
+
+static void
+hk_marker_pending_write(struct hk_cmd_buffer *cmd, bool before_render)
+{
+   if (!cmd->marker_pending.count)
+      return;
+
+   struct hk_marker_pending m;
+   const uint16_t src_kinds = hk_marker_pending_take(cmd, &m);
+
+   perf_debug(cmd, "Buffer markers: %u together", m.count);
+   if (m.count > 1) {
+      hk_frame_anatomy_note(hk_cmd_buffer_device(cmd),
+                            "buffer markers: %u together", m.count);
+   }
+
+   if (m.after_clear && cmd->state.deferred_clear_count)
+      hk_flush_deferred_clears(cmd);
+
+   /* Markers write no image, so what layout transitions discarded since they
+    * were recorded stays discarded. */
+   const uint32_t undef_count = cmd->undef_contents.count;
+
+   for (uint32_t i = 0; i < m.count; ++i) {
+      const struct hk_marker_write *w = &m.writes[i];
+      /* Clears after the markers can stay deferred. */
+      if (cmd->state.deferred_clear_count) {
+         hk_deferred_clears_hold_buffer(
+            cmd, hk_buffer_address_rw(w->buffer, w->offset), sizeof(uint32_t));
+      }
+      hk_write_marker(cmd, w->buffer, w->offset, w->value, src_kinds);
+      cmd->state.deferred_clear_hold = false;
+   }
+   /* End their stream. If it stayed open, a barrier after the render would add
+    * the queued writes to it, and the next pass could not continue the render
+    * (hk_m5_pass_merge_begin_ex()). */
+   if (before_render)
+      hk_cmd_buffer_end_compute(cmd);
+   hk_anatomy_bar_add(&cmd->anatomy_bar, &m.anatomy_bar);
+
+   /* The barriers that were recorded before the markers were written. The next
+    * render doesn't have to wait for markers that it can't read, only for what
+    * they wait for, and hk_marker_pending_barrier() took care of that. */
+   if (!before_render && m.dst_stages) {
+      hk_marker_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT, m.dst_stages,
+                        m.dst_access);
+   } else if (hk_sync_kinds_dst(m.dst_stages) & HK_SYNC_XFER) {
+      hk_marker_barrier(
+         cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+         VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+         VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+   }
+   cmd->undef_contents.count = undef_count;
+}
+
+void
+hk_marker_pending_flush(struct hk_cmd_buffer *cmd)
+{
+   hk_marker_pending_write(cmd, false);
+}
+
+/* Whether compute work can be recorded between the application's commands. */
+static bool
+hk_marker_pending_can_write(const struct hk_cmd_buffer *cmd)
+{
+   return !cmd->sync.in_pass && !cmd->current_cs.gfx && !cmd->in_meta &&
+          !cmd->sync.xfer_depth && !cmd->sync.kind_override &&
+          !cmd->state.deferred_clear_flushing;
+}
+
+void
+hk_marker_pending_drain_slow(struct hk_cmd_buffer *cmd)
+{
+   if (hk_marker_pending_can_write(cmd))
+      hk_marker_pending_write(cmd, false);
+}
+
+static void
+hk_marker_pending_note_barrier(struct hk_marker_pending *m,
+                               VkPipelineStageFlags2 src_stages,
+                               VkPipelineStageFlags2 dst_stages,
+                               VkAccessFlags2 dst_access,
+                               VkPipelineStageFlags2 *chain)
+{
+   const uint16_t src_kinds = hk_sync_kinds_src(src_stages);
+   if (!(src_kinds & HK_SYNC_XFER))
+      return;
+
+   m->dst_stages |= dst_stages;
+   m->dst_access |= dst_access;
+   if (src_kinds != HK_SYNC_ALL && (m->src_stages & ~src_stages))
+      *chain |= dst_stages;
+}
+
+/* A barrier while markers are pending, before it is recorded. */
+void
+hk_marker_pending_barrier(struct hk_cmd_buffer *cmd,
+                          const VkDependencyInfo *dep)
+{
+   struct hk_marker_pending *m = &cmd->marker_pending;
+
+   bool write = dep->pNext || hk_sync_dependency_has_host_access(dep);
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      write |= dep->pBufferMemoryBarriers[i].srcQueueFamilyIndex !=
+               dep->pBufferMemoryBarriers[i].dstQueueFamilyIndex;
+   }
+   if (write)
+      hk_marker_pending_drain(cmd);
+   if (!m->count)
+      return;
+
+   VkPipelineStageFlags2 chain = 0;
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      hk_marker_pending_note_barrier(m, b->srcStageMask, b->dstStageMask,
+                                     b->dstAccessMask, &chain);
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      hk_marker_pending_note_barrier(m, b->srcStageMask, b->dstStageMask,
+                                     b->dstAccessMask, &chain);
+   }
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      hk_marker_pending_note_barrier(m, b->srcStageMask, b->dstStageMask,
+                                     b->dstAccessMask, &chain);
+   }
+
+   /* Its first scope holds all the stages the markers wait for, so this ends
+    * here when it comes back for the new barrier. */
+   if (chain)
+      hk_marker_barrier(cmd, m->src_stages, 0, chain, 0);
+}
+
+/* A render pass begins. */
+void
+hk_marker_pending_before_pass(struct hk_cmd_buffer *cmd,
+                              const VkRenderingInfo *info)
+{
+   struct hk_marker_pending *m = &cmd->marker_pending;
+
+   m->before_render = false;
+   if (!hk_marker_pending_can_write(cmd))
+      return;
+
+   /* No work may come between a suspended pass and the one that resumes it. */
+   if (info->flags &
+       (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) {
+      hk_marker_pending_write(cmd, false);
+      return;
+   }
+
+   /* The pass may continue the last render, or take the clear that a marker
+    * waits for (hk_take_deferred_clears_ex()). If it does neither, the markers
+    * are written before it (hk_marker_pending_new_render()). */
+   m->before_render = true;
+}
+
+/* The render pass starts a render of its own. */
+void
+hk_marker_pending_new_render(struct hk_cmd_buffer *cmd)
+{
+   if (cmd->marker_pending.before_render && hk_marker_pending_can_write(cmd))
+      hk_marker_pending_write(cmd, true);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
                             VkPipelineStageFlags2 stage, VkBuffer dstBuffer,
@@ -12241,7 +12571,7 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
-   hk_copy_pending_drain(cmd);
+   hk_copy_pending_drain_keep_markers(cmd);
    if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
       cmd->g17p_storage.writes_buffer_mem = true;
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
@@ -12250,59 +12580,60 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
 
    const uint16_t src_kinds = hk_sync_kinds_src(stage);
-   uint64_t addr = hk_buffer_address_rw(buffer, dstOffset);
+   const bool after_clear = cmd->state.deferred_clear_count &&
+                            (src_kinds & (HK_SYNC_GFX | HK_SYNC_XFER));
+
+   if (hk_marker_pending_can_write(cmd)) {
+      struct hk_marker_pending *m = &cmd->marker_pending;
+      if (hk_buffer_transfer_only(hk_cmd_buffer_device(cmd), buffer, dstOffset,
+                                  sizeof(uint32_t))) {
+         if (m->count == HK_MARKER_PENDING_MAX)
+            hk_marker_pending_flush(cmd);
+         if (!m->count)
+            SWAP(cmd->anatomy_bar, m->anatomy_bar);
+         m->after_clear |= after_clear && cmd->state.deferred_clear_count != 0;
+         /* As a first scope, TOP_OF_PIPE is NONE. */
+         m->src_stages |= stage & ~VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+         m->writes[m->count++] = (struct hk_marker_write){
+            .buffer = buffer,
+            .offset = dstOffset,
+            .value = marker,
+         };
+         return;
+      }
+
+      /* Markers are written in the order they were recorded. */
+      hk_marker_pending_drain(cmd);
+   }
+
    if (cmd->state.deferred_clear_count) {
       if (src_kinds & (HK_SYNC_GFX | HK_SYNC_XFER))
          hk_flush_deferred_clears(cmd);
       else
-         hk_deferred_clears_hold_buffer(cmd, addr, sizeof(uint32_t));
+         hk_deferred_clears_hold_buffer(
+            cmd, hk_buffer_address_rw(buffer, dstOffset), sizeof(uint32_t));
    }
 
    if (cmd->sync.in_pass || cmd->current_cs.gfx) {
       if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask))
          hk_m5_materialize_deferred_colors(cmd, NULL);
-      /* Inside an active render pass: coalesce into post_gfx without splitting
-       * the render pass or blocking suspend/resume. Record transfer history
-       * and any requested non-render source dependencies on post_gfx.
-       *
-       * If post_gfx already exists from before a lazily-created render stream
-       * (for example, a marker before the first draw of a resumed pass or
-       * after a mid-pass split) and this marker's source scope reaches a
-       * stream newer than post_gfx, close the earlier post_gfx first so the
-       * new marker stream follows both the newer source and the earlier
-       * marker batch in list order without creating a forward dependency. */
-      if (cmd->current_cs.post_gfx &&
-          hk_sync_post_gfx_precedes_src(cmd, cmd->current_cs.post_gfx,
-                                        src_kinds | HK_SYNC_XFER))
-         hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
-      hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + sizeof(uint32_t));
-      struct hk_cs *cs =
-         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
-      if (cs) {
-         hk_sync_note_marker_stream(cmd, cs, src_kinds);
-         cmd->sync.in_pass_marker_cs = cs;
-         hk_append_imm_write_dedup(cs, addr, marker, true);
-         if (hk_cmd_buffer_device(cmd)->host_qcopy_enabled &&
-             hk_buffer_may_alias_qcopy_dst(buffer))
-            hk_cs_note_qcopy_dst_write(cs, addr, sizeof(uint32_t));
-      }
-      hk_sync_xfer_end(cmd);
-      cmd->state.deferred_clear_hold = false;
-      return;
-   }
 
-   hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + sizeof(uint32_t));
-   const bool saved_imm = cmd->state.imm_write_recording;
-   cmd->state.imm_write_recording = true;
-   struct hk_cs *cs = hk_sync_get_marker_cs(cmd, src_kinds);
-   cmd->state.imm_write_recording = saved_imm;
-   if (cs) {
-      hk_append_imm_write_dedup(cs, addr, marker, true);
-      if (hk_cmd_buffer_device(cmd)->host_qcopy_enabled &&
-          hk_buffer_may_alias_qcopy_dst(buffer))
-         hk_cs_note_qcopy_dst_write(cs, addr, sizeof(uint32_t));
+      if (unlikely(cmd->marker_pending.count)) {
+         struct hk_marker_pending m;
+         const uint16_t pending_kinds = hk_marker_pending_take(cmd, &m);
+         for (uint32_t i = 0; i < m.count; ++i) {
+            hk_write_marker_in_pass(cmd, m.writes[i].buffer, m.writes[i].offset,
+                                    m.writes[i].value, pending_kinds);
+         }
+         hk_anatomy_bar_add(&cmd->anatomy_bar, &m.anatomy_bar);
+         /* No barrier can be recorded here. Only transfers can tell. */
+         if (m.dst_stages && cmd->current_cs.post_gfx)
+            hk_sync_after_stream(cmd, cmd->current_cs.post_gfx, HK_SYNC_XFER);
+      }
+      hk_write_marker_in_pass(cmd, buffer, dstOffset, marker, src_kinds);
+   } else {
+      hk_write_marker(cmd, buffer, dstOffset, marker, src_kinds);
    }
-   hk_sync_xfer_end(cmd);
    cmd->state.deferred_clear_hold = false;
 }
 
