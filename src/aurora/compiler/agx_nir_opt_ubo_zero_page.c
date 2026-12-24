@@ -695,6 +695,7 @@ struct zp_imp_ctx {
    bool progress;
    struct zp_fact facts[ZP_MAX_FACTS];
    unsigned num_facts;
+   unsigned frame_base;
 };
 
 struct zp_eval_val {
@@ -721,8 +722,10 @@ zp_push_fact(struct zp_imp_ctx *ctx, struct zp_fact f)
                  (f.is_const || zp_scalars_equal(&ctx->pre, e->idx, f.idx))) {
          if (e->c >= f.c)
             return;
-         e->c = f.c;
-         return;
+         if (i >= ctx->frame_base) {
+            e->c = f.c;
+            return;
+         }
       }
    }
 
@@ -1748,14 +1751,18 @@ zp_imp_walk_cf_list(struct exec_list *cf_list, struct zp_imp_ctx *ctx)
          nir_if *nif = nir_cf_node_as_if(node);
          const nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
          const unsigned saved = ctx->num_facts;
+         const unsigned saved_base = ctx->frame_base;
 
+         ctx->frame_base = saved;
          zp_imp_collect_branch_facts(ctx, cond, true);
          zp_imp_walk_cf_list(&nif->then_list, ctx);
          ctx->num_facts = saved;
 
+         ctx->frame_base = saved;
          zp_imp_collect_branch_facts(ctx, cond, false);
          zp_imp_walk_cf_list(&nif->else_list, ctx);
          ctx->num_facts = saved;
+         ctx->frame_base = saved_base;
          break;
       }
       case nir_cf_node_loop: {
@@ -2863,11 +2870,15 @@ zp_collapse_one_cluster_in_block(nir_shader *shader, nir_block *block,
 static bool
 zp_collapse_clusters_in_cf_list(nir_shader *shader, struct exec_list *cf_list)
 {
+   if (exec_list_is_empty(cf_list))
+      return false;
+
    bool progress = false;
 
    for (nir_cf_node *node = exec_node_data(nir_cf_node,
-                                           exec_list_get_head(cf_list), node);
-        !exec_node_is_tail_sentinel(&node->node);) {
+                                           exec_list_get_head_raw(cf_list),
+                                           node);
+        node && !exec_node_is_tail_sentinel(&node->node);) {
       if (node->type == nir_cf_node_block) {
          nir_block *cur = nir_cf_node_as_block(node);
          nir_block *before = NULL;
@@ -2888,8 +2899,10 @@ zp_collapse_clusters_in_cf_list(nir_shader *shader, struct exec_list *cf_list)
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
          progress |= zp_collapse_clusters_in_cf_list(shader, &loop->body);
-         progress |=
-            zp_collapse_clusters_in_cf_list(shader, &loop->continue_list);
+         if (nir_loop_has_continue_construct(loop)) {
+            progress |=
+               zp_collapse_clusters_in_cf_list(shader, &loop->continue_list);
+         }
          node = nir_cf_node_next(node);
          if (!node)
             break;

@@ -996,8 +996,9 @@ TEST_F(UboZeroPageAndPostdomHoist,
    nir_foreach_instr(instr, nir_if_first_then_block(nif)) {
       if (instr->type == nir_instr_type_intrinsic) {
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic == nir_intrinsic_load_constant_agx)
+         if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
             EXPECT_EQ(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE, 0u);
+         }
       }
    }
 
@@ -1283,6 +1284,102 @@ TEST_F(UboZeroPageAndPostdomHoist, EndToEndPostdomHoistThenClusterCollapse)
    EXPECT_EQ(count_alu_op_in_cf_list(&cluster_if->then_list, nir_op_bcsel), 0u);
    EXPECT_EQ(count_loads_in_cf_list(&cluster_if->else_list), 6u);
    EXPECT_EQ(count_alu_op_in_cf_list(&cluster_if->else_list, nir_op_ult), 4u);
+
+   ralloc_free(b.shader);
+}
+
+TEST_F(UboZeroPageAndPostdomHoist, ClusterCollapseLoopWithEmptyContinueList)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cluster_loop_empty_continue");
+
+   nir_def *base_lo = agx_test_load_preamble(&b, 1, 32, 0);
+   nir_def *base_hi = agx_test_load_preamble(&b, 1, 32, 2);
+   nir_def *limit = agx_test_load_preamble(&b, 1, 32, 4);
+   nir_def *x = nir_load_local_invocation_index(&b);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *sum = emit_six_vec3_cluster(&b, base_lo, base_hi, limit, x,
+                                           nir_imm_float(&b, 1.0f), false);
+      emit_out_store(&b, sum, x);
+      nir_jump(&b, nir_jump_break);
+   }
+   nir_pop_loop(&b, loop);
+
+   EXPECT_FALSE(nir_loop_has_continue_construct(loop));
+   EXPECT_TRUE(exec_list_is_empty(&loop->continue_list));
+
+   nir_validate_shader(b.shader, "before loop cluster collapse");
+   EXPECT_TRUE(agx_nir_opt_ubo_zero_page_clusters(b.shader));
+   nir_validate_shader(b.shader, "after loop cluster collapse");
+
+   /* Second pass must be idempotent and still handle empty continue_list. */
+   EXPECT_FALSE(agx_nir_opt_ubo_zero_page_clusters(b.shader));
+
+   ralloc_free(b.shader);
+}
+
+TEST_F(UboZeroPageAndPostdomHoist, ImplicationFactStrengtheningDoesNotLeak)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "imp_fact_no_leak");
+
+   nir_def *base_lo = agx_test_load_preamble(&b, 1, 32, 0);
+   nir_def *base_hi = agx_test_load_preamble(&b, 1, 32, 2);
+   nir_def *limit = agx_test_load_preamble(&b, 1, 32, 4);
+   nir_def *x = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+   const unsigned access =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE;
+
+   /* Outer branch establishes ult(1, limit). */
+   nir_def *v_outer = nir_ult(&b, nir_imm_int(&b, 1u), limit);
+   nir_push_if(&b, v_outer);
+   {
+      /* Inner then strengthens to ult(4, limit); must stay scoped to then. */
+      nir_def *v_inner = nir_ult(&b, nir_imm_int(&b, 4u), limit);
+      nir_push_if(&b, v_inner);
+      {
+         nir_def *v_then = nir_ult(&b, nir_imm_int(&b, 3u), limit);
+         nir_def *p_then = emit_zp_mux_split(&b, v_then, base_lo, base_hi);
+         nir_def *ld =
+            emit_load_const_vec(&b, 1, p_then, nir_imm_int(&b, 0u), access,
+                                NULL);
+         emit_out_store(&b, ld, x);
+      }
+      nir_push_else(&b, NULL);
+      {
+         /* Must NOT be folded true by inner then's strengthened ult(4, limit). */
+         nir_def *v_else = nir_ult(&b, nir_imm_int(&b, 3u), limit);
+         nir_def *p_else = emit_zp_mux_split(&b, v_else, base_lo, base_hi);
+         nir_def *ld =
+            emit_load_const_vec(&b, 1, p_else, nir_imm_int(&b, 0u), access,
+                                NULL);
+         emit_out_store(&b, ld, nir_iadd_imm(&b, x, 1));
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before nested imp");
+   EXPECT_TRUE(agx_nir_opt_ubo_zero_page_implication(b.shader, true));
+   nir_opt_constant_folding(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after nested imp");
+
+   nir_if *outer_if = find_first_if(b.impl);
+   ASSERT_NE(outer_if, nullptr);
+   nir_if *inner_if = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &outer_if->then_list) {
+      if (n->type == nir_cf_node_if) {
+         inner_if = nir_cf_node_as_if(n);
+         break;
+      }
+   }
+   ASSERT_NE(inner_if, nullptr);
+   EXPECT_EQ(count_alu_op_in_cf_list(&inner_if->then_list, nir_op_ult), 0u);
+   EXPECT_EQ(count_alu_op_in_cf_list(&inner_if->else_list, nir_op_ult), 1u);
 
    ralloc_free(b.shader);
 }
