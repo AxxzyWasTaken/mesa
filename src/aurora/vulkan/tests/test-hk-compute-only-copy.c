@@ -3653,10 +3653,15 @@ test_explicit_barriers_r11_compressed_copies(void)
       hk_tiled_upload_pending_drain(cmd);
       assert(cmd->vk.record_result == VK_SUCCESS);
       assert(stub_pipeline_barrier_calls == 0);
+      const bool sampled_reset = agx_chip_raw_metadata_writes_stale(chip);
       unsigned reset_seen = 0;
       for (unsigned i = 0; i < precomp_launch_count; ++i) {
-         if (precomp_launches[i].idx == LIBAGX_RESET_COMPRESSION_METADATA(0) ||
-             precomp_launches[i].idx == LIBAGX_RESET_COMPRESSION_METADATA(1)) {
+         const bool is_reset = sampled_reset
+            ? precomp_launches[i].idx ==
+                 LIBAGX_AGX3_RESET_COMPRESSION_METADATA(0, 0)
+            : (precomp_launches[i].idx == LIBAGX_RESET_COMPRESSION_METADATA(0) ||
+               precomp_launches[i].idx == LIBAGX_RESET_COMPRESSION_METADATA(1));
+         if (is_reset) {
             assert(precomp_launches[i].barrier == AGX_BARRIER_OVERLAP);
             reset_seen++;
          }
@@ -3768,8 +3773,13 @@ test_explicit_barriers_r11_compressed_copies(void)
       assert(last_dispatch_meta_overlap);
       assert(precomp_launch_count == 2);
       for (unsigned i = 0; i < 2; ++i) {
-         assert(precomp_launches[i].idx == LIBAGX_RESET_COMPRESSION_METADATA(0) ||
-                precomp_launches[i].idx == LIBAGX_RESET_COMPRESSION_METADATA(1));
+         if (sampled_reset) {
+            assert(precomp_launches[i].idx ==
+                   LIBAGX_AGX3_RESET_COMPRESSION_METADATA(0, 0));
+         } else {
+            assert(precomp_launches[i].idx == LIBAGX_RESET_COMPRESSION_METADATA(0) ||
+                   precomp_launches[i].idx == LIBAGX_RESET_COMPRESSION_METADATA(1));
+         }
          assert(precomp_launches[i].barrier == AGX_BARRIER_OVERLAP);
       }
       vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
