@@ -319,14 +319,14 @@ bool agx_nir_lower_texture(struct nir_shader *s);
  * never creates such a view. */
 #define AGX_NIR_TEXTURE_NO_LONG_BUFFER (1u << 12)
 bool agx_nir_lower_texture_for_generation(struct nir_shader *s, unsigned generation);
-/* robust_formatless_images: formatless image loads have not been lowered for
- * view-bounds robustness and require it. */
+/* robust_texel_fetch: texel fetches must be bounded to the view, in software
+ * unless AGX_NIR_TEXTURE_HW_TXF_BOUNDS says the hardware does it. */
 /* sparse_buffer_residency: ordinary texel-buffer reads must consult the
  * software sparse residency map, because the descriptor names the primary
  * mapping rather than the read-only shadow (hk_buffer_view.c). */
 bool agx_nir_lower_texture_with_buffer_metadata(struct nir_shader *s,
                                                unsigned generation,
-                                               bool robust_formatless_images,
+                                               bool robust_texel_fetch,
                                                uint64_t sparse_ro_offset,
                                                bool sparse_buffer_residency);
 struct nir_builder;
