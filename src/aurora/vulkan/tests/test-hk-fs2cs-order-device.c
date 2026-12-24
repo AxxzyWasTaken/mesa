@@ -246,11 +246,15 @@ check(VkCommandPool pool, const struct test *t)
                        : VK_IMAGE_LAYOUT_GENERAL);
    }
 
+   /* The driver ends a pass when it knows what follows. Do not wait for that
+    * where this looks at the stream. */
    pass(cb, X, VK_IMAGE_LAYOUT_GENERAL, SOURCE, t->reads);
+   hk_fs2cs_release_end(cmd);
    const struct hk_cs *cs = cmd->current_cs.cs;
    bool joined = cs && (cs->sync.kind & HK_SYNC_GFX) && cs->stats.cmds;
    uint32_t cmds = joined ? cs->stats.cmds : 0;
    pass(cb, Z, VK_IMAGE_LAYOUT_GENERAL, W, t->reads);
+   hk_fs2cs_release_end(cmd);
    joined = joined && cmd->current_cs.cs == cs && cs->stats.cmds > cmds &&
             (t->reads == UNKNOWN) == (cs->fs2cs_reads.bloom == UINT64_MAX);
 
@@ -278,6 +282,7 @@ check(VkCommandPool pool, const struct test *t)
                                   : VK_IMAGE_LAYOUT_GENERAL,
            SOURCE, KNOWN);
    }
+   hk_fs2cs_release_end(cmd);
    joined = joined && cmd->current_cs.cs == cs &&
             cs->stats.cmds > cmds + t->between;
 

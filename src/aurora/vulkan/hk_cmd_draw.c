@@ -6481,6 +6481,78 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
    return NULL;
 }
 
+/* Whether `next` is expected to continue the tile pass of the open pass, once
+ * that has ended as a render with its only draw. `between` holds the commands
+ * recorded since the application ended it.
+ *
+ * This asks what hk_end_rendering(), hk_m5_pass_merge_barrier() and
+ * hk_m5_pass_merge_begin_ex() are about to decide on. It may be wrong: the sets
+ * bound in between can change the answer for an ordered continuation. Then the
+ * passes are two renders, or a dispatch and a render, which is as correct. */
+bool
+hk_pass_merge_expected(struct hk_cmd_buffer *cmd,
+                       const struct vk_cmd_queue *between,
+                       const VkRenderingInfo *next)
+{
+   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const struct hk_cs *cs = cmd->current_cs.gfx;
+   if (!hk_pass_merge_supported(chip) || !cs || cmd->uses_heap ||
+       agx_tilebuffer_spills(&render->tilebuffer))
+      return false;
+
+   struct hk_pass_merge_pass_desc prev_desc, next_desc;
+   struct hk_pass_merge_subset_result subset;
+   hk_m5_pass_desc_from_render(&prev_desc, render);
+   prev_desc.descriptor_reachable = cs->m5_att_descriptor_reachable;
+   hk_m5_pass_desc_from_info(&next_desc, next);
+   if (hk_pass_merge_eval_subset(chip, &prev_desc, &next_desc, &subset))
+      return false;
+
+   /* No candidate is in use while a pass is open. Let the barriers change one
+    * as they are about to. */
+   struct hk_pass_merge_candidate *m = &cmd->pass_merge;
+   m->cs = cmd->current_cs.gfx;
+   m->ordered = false;
+   m->non_local_src = false;
+   m->att_available = false;
+   m->any_image_transition = false;
+   m->att_descriptor_reachable = false;
+   m->color_att_src = false;
+   m->att_local_avail_stages = cs->m5_att_local_avail_stages;
+   hk_pass_merge_chain_reset(&m->chain);
+   m->order = cs->m5_order;
+   m->render = *render;
+   m->valid = true;
+   list_for_each_entry(struct vk_cmd_queue_entry, entry, &between->cmds,
+                       cmd_link) {
+      if (entry->type == VK_CMD_PIPELINE_BARRIER2)
+         hk_m5_pass_merge_barrier(
+            cmd, entry->u.pipeline_barrier2.dependency_info);
+   }
+   const bool open = m->valid;
+   m->valid = false;
+   if (!open)
+      return false;
+
+   if (subset.any_resolve)
+      return !m->ordered && !m->non_local_src;
+   if (!m->ordered)
+      return true;
+
+   prev_desc.descriptor_reachable |= m->att_descriptor_reachable;
+   uint64_t alias_gen;
+   const struct vk_image *imgs[HK_MAX_RTS + 2] = {0};
+   uint8_t img_count = 0;
+   const uint64_t bloom = hk_m5_ordered_att_bloom(
+      cmd, render, next, subset.color_added, &alias_gen, imgs, &img_count);
+   bool layout_proof =
+      hk_pass_merge_resident_excludes_descriptors(chip, &prev_desc);
+   return !hk_m5_ordered_refusal(cmd, &prev_desc, &next_desc, render,
+                                 m->att_available, imgs, img_count, bloom,
+                                 &layout_proof);
+}
+
 static void hk_begin_rendering(VkCommandBuffer commandBuffer,
                                const VkRenderingInfo *pRenderingInfo);
 static void hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
@@ -8991,6 +9063,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+   assert(!cmd->state.fs2cs.end_held);
    cmd->state.fs2cs.pending = false;
    cmd->state.fs2cs.holds_secondary_state = false;
 
@@ -10176,6 +10249,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (unlikely(cmd->state.fs2cs.end_held))
+      hk_fs2cs_release_end_slow(cmd, pRenderingInfo, false);
    hk_copy_pending_drain_keep_markers(cmd);
    if (unlikely(cmd->marker_pending.count))
       hk_marker_pending_before_pass(cmd, pRenderingInfo);
@@ -10303,6 +10378,15 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                        const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (unlikely(cmd->state.fs2cs.pending) && hk_fs2cs_hold_end(cmd))
+      return;
+
+   hk_end_rendering(cmd);
+}
+
+void
+hk_end_rendering(struct hk_cmd_buffer *cmd)
+{
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    render->deferred_color_mask = 0;
 

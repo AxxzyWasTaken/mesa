@@ -53,8 +53,7 @@ enum hk_fs2cs_topology {
  * earlier, so keep the tighter 600k cap there. */
 /* On M6 (G18G / AGX3D), hardware 3D tile kicks are much cheaper than earlier
  * generations, so a standalone full-screen compute pass loses above ~160x160
- * (32k px) and breaks hardware pass merging on larger same-target sequences,
- * while passes that coalesce into an open compute stream stay faster through
+ * (32k px), while passes that coalesce into a compute stream stay faster through
  * 512x512 (262k px) without splitting chains into extra VDM/CDM handoffs. */
 #define HK_FS2CS_MAX_PIXELS_AGX3D_STANDALONE 32768u
 #define HK_FS2CS_MAX_PIXELS_AGX3D_COALESCED  262144u
@@ -235,6 +234,7 @@ enum hk_fs2cs_refusal {
    HK_FS2CS_REFUSE_TXD,
    HK_FS2CS_REFUSE_DISPATCH,
    HK_FS2CS_REFUSE_FLUSHED_MIDPASS,
+   HK_FS2CS_REFUSE_MERGED,
    HK_FS2CS_REFUSE_COUNT,
 };
 
@@ -260,6 +260,21 @@ struct hk_fs2cs_pending {
     * vkCmdExecuteCommands(). The graphics state is what the secondary left
     * bound, and is invalidated as soon as the draw is recorded. */
    bool holds_secondary_state;
+   /* The application ended the pass, but the driver did not yet: whether the
+    * draw should run as a dispatch depends on what follows the pass
+    * (hk_fs2cs_hold_end()). */
+   bool end_held;
+   /* What followed: a pass that continues the tile pass of this one, or work
+    * that shares a compute stream with the dispatch. */
+   bool merge_follows;
+   bool stream_follows;
+   /* The subpass that ended, if it was one of a render pass object. */
+   struct vk_render_pass *held_render_pass;
+   uint32_t held_subpass_idx;
+   /* The barriers in vk.cmd_queue, and which of them the runtime recorded for a
+    * render pass object (vk_command_buffer::runtime_rp_barrier). */
+   uint32_t held_barriers;
+   uint32_t held_rp_barriers;
    bool indexed;
    uint32_t count;
    uint32_t first;
@@ -269,10 +284,6 @@ struct hk_fs2cs_pending {
    struct vk_dynamic_graphics_state saved_dyn;
    struct vk_vertex_input_state saved_vi;
    bool has_saved_vi;
-   /* Set on AGX3D when a standalone pass was refused only by the standalone
-    * pixel budget (<= coalesced budget), so an immediately following eligible
-    * distinct-target pass can open a coalesced FS2CS compute stream. */
-   bool prev_refused_standalone;
 };
 
 /* Chips supported by HK_FS2CS: AGX2 (M1/M2), AGX3B (Gen9), and HAL300 (M5/G18G). */
@@ -401,6 +412,15 @@ bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t first_instance);
 void hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd);
+
+/* The end of a pass with a deferred draw waits for the next command that does
+ * more than set state. See hk_fs2cs_hold_end(). */
+bool hk_fs2cs_hold_end(struct hk_cmd_buffer *cmd);
+bool hk_fs2cs_hold_barrier(struct hk_cmd_buffer *cmd,
+                           const VkDependencyInfo *info);
+void hk_fs2cs_release_end_slow(struct hk_cmd_buffer *cmd,
+                               const VkRenderingInfo *next,
+                               bool compute_follows);
 bool hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd,
                               const struct hk_cs *vdm_cs,
                               struct hk_cs *open_cs, bool overlaps_open_cs);

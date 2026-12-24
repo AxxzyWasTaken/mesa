@@ -8837,7 +8837,6 @@ hk_cmd_reserve_compute_attachment(struct hk_cmd_buffer *cmd,
 static void
 hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 {
-   cmd->state.fs2cs.prev_refused_standalone = false;
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.cs);
 }
 
@@ -8935,6 +8934,10 @@ const char *hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd);
 bool hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *info,
                                bool allow_owned_deferred_clear);
+bool hk_pass_merge_expected(struct hk_cmd_buffer *cmd,
+                            const struct vk_cmd_queue *between,
+                            const VkRenderingInfo *next);
+void hk_end_rendering(struct hk_cmd_buffer *cmd);
 bool hk_m5_g17p_storage_split_before_draw(struct hk_cmd_buffer *cmd);
 
 /* Return whether a physical render was finalized (empty renders can vanish). */
@@ -8943,6 +8946,14 @@ hk_fs2cs_flush_pending(struct hk_cmd_buffer *cmd)
 {
    if (unlikely(cmd->state.fs2cs.pending))
       hk_fs2cs_flush_pending_slow(cmd);
+}
+
+/* Ends the pass whose end is held, if any, and records the commands after it. */
+static inline void
+hk_fs2cs_release_end(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->state.fs2cs.end_held))
+      hk_fs2cs_release_end_slow(cmd, NULL, false);
 }
 
 /* Whether an open CDM control stream may coalesce a following FS2CS render
