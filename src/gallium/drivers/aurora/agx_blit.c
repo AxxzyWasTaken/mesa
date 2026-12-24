@@ -922,9 +922,12 @@ agx_g17p_stencil_plane_blit_shape(const struct pipe_blit_info *info)
    const struct util_format_description *dst =
       util_format_description(info->dst.format);
 
+   /* glCopyImageSubData() asks for depth and stencil even if the images only
+    * have stencil. As in u_blitter, depth only counts if the destination has it.
+    */
    return util_format_has_stencil(src) && util_format_has_stencil(dst) &&
-          (!(info->mask & PIPE_MASK_Z) ||
-           (util_format_has_depth(src) && util_format_has_depth(dst)));
+          (!(info->mask & PIPE_MASK_Z) || !util_format_has_depth(dst) ||
+           util_format_has_depth(src));
 }
 
 /* AGX2 can average a 4x colour tile while storing it: the end-of-tile program
@@ -1099,7 +1102,7 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
          util_format_description(info->dst.format));
       if ((!src_has_depth || src->separate_stencil) &&
           (!dst_has_depth || dst->separate_stencil)) {
-         if (info->mask & PIPE_MASK_Z) {
+         if ((info->mask & PIPE_MASK_Z) && dst_has_depth) {
             struct pipe_blit_info depth = *info;
             depth.src.format = src->layout.format;
             depth.dst.format = dst->layout.format;

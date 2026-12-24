@@ -3169,9 +3169,15 @@ check_stencil_blit_shapes(void)
       fprintf(stderr, "mixed colour/stencil blit was accepted\n");
       return false;
    }
+   /* The depth bit means nothing if the destination has no depth. */
    info.mask = PIPE_MASK_ZS;
+   if (!agx_g17p_stencil_plane_blit_shape(&info)) {
+      fprintf(stderr, "stencil-only blit with a depth bit was rejected\n");
+      return false;
+   }
+   info.dst.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
    if (agx_g17p_stencil_plane_blit_shape(&info)) {
-      fprintf(stderr, "depth blit without depth planes was accepted\n");
+      fprintf(stderr, "depth blit without a source plane was accepted\n");
       return false;
    }
    info.src.resource = NULL;
