@@ -79,8 +79,13 @@ check_r11_packed_subtiles(void)
       {0x7f7f7f7f7f7f7f27ull,
        {AGX3_R11_SUBTILE_NO_RAW, 40, 168, 296, 424, 552, 680, 808}},
       {0x7f7f27037f7f0300ull,
-       {AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 5, 133,
-        AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 305, 433}},
+       {AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 4, 132,
+        AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 304, 432}},
+      /* The last rows of an image, as M5 stores them. */
+      {0x00000000007f007aull,
+       {AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 123,
+        AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW,
+        AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW}},
    };
 
    for (unsigned y = 0; y < 16; ++y) {
