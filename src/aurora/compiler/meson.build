@@ -122,6 +122,9 @@ libasahi_agx_files = files(
   'agx_nir_opt_preamble.c',
   'agx_nir_opt_bcsel_guard.c',
   'agx_nir_clamp_unorm16_unit_z.c',
+  'agx_nir_opt_log_sqrt.c',
+  'agx_nir_opt_sink_varyings.c',
+  'agx_nir_opt_sqrt_threshold_guards.c',
   'agx_lower_64bit.c',
   'agx_lower_divergent_shuffle.c',
   'agx_lower_parallel_copy.c',
@@ -1136,6 +1139,7 @@ if with_tests
       'test/test-workgroup-origin.cpp',
          'test/test-hoist-loads.cpp',
       'test/test-insert-waits.cpp',
+         'test/test-opt-log-sqrt-sink-varyings.cpp',
          # agx_chip_isa_encoding() (test-native-form-regressions.cpp) lives
          # in libasahi_lib, which this test does not link.
          '../lib/agx_chip.c',

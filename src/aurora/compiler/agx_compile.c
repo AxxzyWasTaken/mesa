@@ -17272,6 +17272,22 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (agx3b)
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_drop_operand_flushes);
 
+   /* Reduce fast-math fmul(fmin, fmax) and flog2(fsqrt/frsq/frcp/fexp2/fmul)
+    * chains before preamble formation so uniform log terms hoist to preamble
+    * and serial SFU chains collapse into parallel log2 evaluations. */
+   {
+      bool log_sqrt = false;
+      NIR_PASS(log_sqrt, nir, agx_nir_opt_log_sqrt);
+      if (log_sqrt) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    if (pre_preamble_blob)
       nir_serialize(pre_preamble_blob, nir, false);
 
@@ -34051,6 +34067,45 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(batched_tex, nir, agx_nir_opt_batch_raymarch_tex, 4);
          if (batched_tex) {
             NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
+
+      /* Rewrite fast-math clamped sqrt/max(sqrt, sqrt) endpoint guards to
+       * compare squared metrics against precomputed squared thresholds,
+       * sinking frsq into the low-endpoint arm and guarding sqrt/smoothstep/
+       * blend inside the high-endpoint arm. */
+      {
+         const bool allow_sq_pre =
+            info->agx3_uniform_dma_count == 0 && !key->no_preamble &&
+            !key->secondary;
+         unsigned max_sq_pre =
+            !is_agx3 ? 256u
+            : (nir->info.stage == MESA_SHADER_FRAGMENT
+                  ? AGX3B_FRAGMENT_PREAMBLE_LIMIT
+                  : 512u);
+         if (key->max_preamble_uniforms)
+            max_sq_pre = MIN2(max_sq_pre, key->max_preamble_uniforms);
+         bool sq_guarded = false;
+         NIR_PASS(sq_guarded, nir, agx_nir_opt_sqrt_threshold_guards,
+                  allow_sq_pre, max_sq_pre, &info->push_count);
+         if (sq_guarded) {
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
+
+      /* Selectively scalarize, sink (including past sample_mask_agx), and
+       * uniform-guard fragment varyings that do not feed derivatives or
+       * cross-lane ops. */
+      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+         bool sunk_vary = false;
+         NIR_PASS(sunk_vary, nir, agx_nir_opt_sink_varyings, is_agx3);
+         if (sunk_vary) {
             NIR_PASS(_, nir, nir_opt_dce);
             nir_divergence_analysis(nir);
          }
