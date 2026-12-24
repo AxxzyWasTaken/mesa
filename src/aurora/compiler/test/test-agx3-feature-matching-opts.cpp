@@ -3499,6 +3499,147 @@ TEST(AGX3FeatureMatchingOpts, UniformDmaPushIndexedDescriptorLimits)
       });
 }
 
+/* Indexed uniform DMA spans must stay within a single stride-aligned element
+ * (and a single 16 KiB page when stride > 16 KiB): adjacent loads at
+ * stride - 4 and stride must not merge across the stride boundary (which could
+ * straddle a 16 KiB-aligned set_end and zero the valid prefix in
+ * hk_g17p_dma_indexed_address()), while loads within the same element still
+ * merge, and a single load straddling a stride boundary is rejected. */
+TEST(AGX3FeatureMatchingOpts, UniformDmaIndexedDoesNotStraddleStrideBoundary)
+{
+   const struct agx_shader_key key = push_indexed_key(AGX_CHIP_G17S);
+
+   auto load_indexed = [](nir_builder *b, unsigned comps, nir_def *offset_B) {
+      return nir_load_constant_agx(
+         b, comps, 32, load_preamble_base(b, 1, 64, 8), offset_B,
+         .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                         ACCESS_CAN_REORDER |
+                                         ACCESS_NON_WRITEABLE),
+         .base = AGX_NIR_MEMORY_INDEX_BYTES,
+         .format = PIPE_FORMAT_R32_UINT);
+   };
+
+   /* 1. Two adjacent 4-byte candidates at stride - 4 (60) and stride (64)
+    *    with shift = 6 (stride = 64) must stay in two separate spans. */
+   with_vertex_shader(
+      key,
+      [&](nir_builder *b, nir_def *) {
+         nir_def *base = nir_ishl_imm(
+            b, nir_umin_imm(b, load_root_dword(b, TEST_PUSH_B), 99), 6);
+         nir_def *a = load_indexed(b, 1, nir_iadd_imm(b, base, 60));
+         nir_def *c = load_indexed(b, 1, nir_iadd_imm(b, base, 64));
+         return nir_iadd(b, a, nir_imul_imm(b, c, 3));
+      },
+      [](const struct agx_shader_info *info) {
+         EXPECT_EQ(info->device_loads, 0u);
+         ASSERT_EQ(count_indexed(info), 2u);
+         bool saw_tail = false, saw_next = false;
+         for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i) {
+            const struct agx3_uniform_dma_span *sp =
+               &info->agx3_uniform_dma[i];
+            if (sp->source != AGX3_UNIFORM_DMA_INDEXED)
+               continue;
+            EXPECT_EQ(sp->index.shift, 6u);
+            EXPECT_EQ(sp->offset_B >> 6,
+                      (sp->offset_B + 2u * sp->halfs - 1u) >> 6);
+            if (sp->offset_B == 60u && sp->halfs == 2u)
+               saw_tail = true;
+            if (sp->offset_B == 64u && sp->halfs == 2u)
+               saw_next = true;
+         }
+         EXPECT_TRUE(saw_tail);
+         EXPECT_TRUE(saw_next);
+      });
+
+   /* 2. Two candidates within the same element (48 and 60, gap 8 < 16) still
+    *    merge into one span [48, 64), while the adjacent candidate across the
+    *    stride boundary (64) stays in its own span [64, 68). */
+   with_vertex_shader(
+      key,
+      [&](nir_builder *b, nir_def *) {
+         nir_def *base = nir_ishl_imm(
+            b, nir_umin_imm(b, load_root_dword(b, TEST_PUSH_B), 99), 6);
+         nir_def *v0 = load_indexed(b, 1, nir_iadd_imm(b, base, 48));
+         nir_def *v1 = load_indexed(b, 1, nir_iadd_imm(b, base, 60));
+         nir_def *v2 = load_indexed(b, 1, nir_iadd_imm(b, base, 64));
+         return nir_iadd(b, nir_iadd(b, v0, nir_imul_imm(b, v1, 3)),
+                         nir_imul_imm(b, v2, 5));
+      },
+      [](const struct agx_shader_info *info) {
+         EXPECT_EQ(info->device_loads, 0u);
+         ASSERT_EQ(count_indexed(info), 2u);
+         bool saw_merged = false, saw_next = false;
+         for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i) {
+            const struct agx3_uniform_dma_span *sp =
+               &info->agx3_uniform_dma[i];
+            if (sp->source != AGX3_UNIFORM_DMA_INDEXED)
+               continue;
+            EXPECT_EQ(sp->index.shift, 6u);
+            EXPECT_EQ(sp->offset_B >> 6,
+                      (sp->offset_B + 2u * sp->halfs - 1u) >> 6);
+            if (sp->offset_B == 48u && sp->halfs == 8u)
+               saw_merged = true;
+            if (sp->offset_B == 64u && sp->halfs == 2u)
+               saw_next = true;
+         }
+         EXPECT_TRUE(saw_merged);
+         EXPECT_TRUE(saw_next);
+      });
+
+   /* 3. A single candidate straddling a stride boundary ([60, 68) with
+    *    stride = 64) is rejected from indexed uniform DMA, while a valid
+    *    in-element load sharing the same index still lowers. */
+   with_vertex_shader(
+      key,
+      [&](nir_builder *b, nir_def *) {
+         nir_def *base = nir_ishl_imm(
+            b, nir_umin_imm(b, load_root_dword(b, TEST_PUSH_B), 99), 6);
+         nir_def *ok = load_indexed(b, 1, base);
+         nir_def *straddle = load_indexed(b, 2, nir_iadd_imm(b, base, 60));
+         return nir_iadd(b, ok, add_channels(b, nir_imm_int(b, 0), straddle));
+      },
+      [](const struct agx_shader_info *info) {
+         const struct agx3_uniform_dma_span *sp = NULL;
+         ASSERT_EQ(count_indexed(info, &sp), 1u);
+         EXPECT_EQ(sp->offset_B, 0u);
+         EXPECT_EQ(sp->halfs, 2u);
+         EXPECT_EQ(sp->index.shift, 6u);
+         EXPECT_EQ(info->device_loads, 1u);
+      });
+
+   /* 4. With stride > 16 KiB (shift = 15, stride = 32 KiB), adjacent loads
+    *    straddling a 16 KiB page boundary (16380 and 16384) must not merge. */
+   with_vertex_shader(
+      key,
+      [&](nir_builder *b, nir_def *) {
+         nir_def *base = nir_ishl_imm(
+            b, nir_umin_imm(b, load_root_dword(b, TEST_PUSH_B), 10), 15);
+         nir_def *a = load_indexed(b, 1, nir_iadd_imm(b, base, 16380));
+         nir_def *c = load_indexed(b, 1, nir_iadd_imm(b, base, 16384));
+         return nir_iadd(b, a, nir_imul_imm(b, c, 3));
+      },
+      [](const struct agx_shader_info *info) {
+         EXPECT_EQ(info->device_loads, 0u);
+         ASSERT_EQ(count_indexed(info), 2u);
+         bool saw_lo = false, saw_hi = false;
+         for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i) {
+            const struct agx3_uniform_dma_span *sp =
+               &info->agx3_uniform_dma[i];
+            if (sp->source != AGX3_UNIFORM_DMA_INDEXED)
+               continue;
+            EXPECT_EQ(sp->index.shift, 15u);
+            EXPECT_EQ(sp->offset_B >> 14,
+                      (sp->offset_B + 2u * sp->halfs - 1u) >> 14);
+            if (sp->offset_B == 16380u && sp->halfs == 2u)
+               saw_lo = true;
+            if (sp->offset_B == 16384u && sp->halfs == 2u)
+               saw_hi = true;
+         }
+         EXPECT_TRUE(saw_lo);
+         EXPECT_TRUE(saw_hi);
+      });
+}
+
 /* The spans of one program never need more ranges than the driver has, and
  * copies that need a single range make use of what is left. */
 TEST(AGX3FeatureMatchingOpts, UniformDmaKeepsToTheRangeBudget)

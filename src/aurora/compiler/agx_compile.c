@@ -26996,9 +26996,14 @@ agx3_uniform_dma_indexed(const struct agx_shader_key *key,
       s = nir_scalar_resolved(x.def, x.comp);
    }
 
-   /* Elements of whole dwords keep the address of a copy aligned. */
+   /* Elements of whole dwords keep the address of a copy aligned. Each
+    * candidate must stay inside a single stride-aligned element (and a single
+    * 16 KiB page when stride > 16 KiB) so a span cannot straddle a 16 KiB-
+    * aligned set_end and get zeroed by hk_g17p_dma_indexed_address(). */
    const unsigned size_B = intr->def.num_components << format_shift;
-   if (!clamped || !max || shift < 2 || size_B > (1u << shift) ||
+   const unsigned align_shift = MIN2(shift, 14u);
+   if (!clamped || !max || shift < 2 || !size_B || size_B > (1u << shift) ||
+       ((offset_B + size_B - 1) >> align_shift) != (offset_B >> align_shift) ||
        (offset_B & ((1u << format_shift) - 1)) != 0 ||
        ((uint64_t)max << shift) + offset_B > INT32_MAX)
       return false;
@@ -27134,20 +27139,24 @@ agx3_uniform_dma_in_window(const struct agx3_uniform_dma_candidate *c,
  * whose aligned byte range already falls inside [start, end) at zero extra
  * Ioto cost.
  *
- * A window of a set's elements holds a single element: the driver reads zeros
- * for all of one that is past the end of the set, and the elements of two
- * bindings at the same index need not both be. The loads of one element lie
- * within the element size. Those of two bindings are further apart, as the
- * lower one has at least max + 1 >= 2 elements. */
+ * A window of a set's elements holds a single stride-aligned element (and
+ * stays within one 16 KiB page when stride > 16 KiB): the driver reads zeros
+ * for an entire span that ends past the set's last mapped 16 KiB page, so
+ * merging an in-bounds tail load at stride - 4 with a guarded next-element
+ * load at stride would straddle a 16 KiB-aligned set_end and zero the valid
+ * load. */
 static struct agx3_uniform_dma_window
 agx3_uniform_dma_best_window_ex(const struct agx3_uniform_dma_candidate *c,
                                 const bool *taken, unsigned first, unsigned end,
                                 bool uncond_only)
 {
    struct agx3_uniform_dma_window best = {0};
+   const bool indexed = c[first].source == AGX3_UNIFORM_DMA_INDEXED;
+   const unsigned shift = indexed ? c[first].index.shift : 0;
+   const unsigned align_shift = MIN2(shift, 14u);
    const uint32_t max_B =
-      c[first].source == AGX3_UNIFORM_DMA_INDEXED
-         ? MIN2(2 * AGX3_UNIFORM_DMA_MAX_HALFS, 1u << c[first].index.shift)
+      indexed && shift < 32
+         ? MIN2(2 * AGX3_UNIFORM_DMA_MAX_HALFS, 1u << shift)
          : 2 * AGX3_UNIFORM_DMA_MAX_HALFS;
    for (unsigned i = first; i < end; ++i) {
       if (taken[i] || (uncond_only && c[i].if_depth > 0))
@@ -27158,6 +27167,10 @@ agx3_uniform_dma_best_window_ex(const struct agx3_uniform_dma_candidate *c,
          .start = c[i].offset_B & ~3u,
          .end = c[i].offset_B & ~3u,
       };
+      const uint64_t stride_end =
+         indexed && shift < 32
+            ? (((uint64_t)(w.start >> align_shift) + 1u) << align_shift)
+            : UINT64_MAX;
       for (unsigned j = i; j < end; ++j) {
          if (taken[j] || (uncond_only && c[j].if_depth > 0))
             continue;
@@ -27165,7 +27178,7 @@ agx3_uniform_dma_best_window_ex(const struct agx3_uniform_dma_candidate *c,
             break;
          const uint32_t e = ALIGN_POT(c[j].offset_B + c[j].size_B, 4);
          const uint32_t new_end = MAX2(w.end, e);
-         if (new_end - w.start > max_B)
+         if (new_end - w.start > max_B || (uint64_t)new_end > stride_end)
             break;
          w.end = new_end;
          w.last = j;
@@ -27173,6 +27186,8 @@ agx3_uniform_dma_best_window_ex(const struct agx3_uniform_dma_candidate *c,
          if (c[j].if_depth == 0)
             w.uncond_count++;
       }
+      if (!w.count)
+         continue;
       if (uncond_only && w.uncond_count > 0) {
          for (unsigned j = first; j < end; ++j) {
             if (taken[j] || c[j].if_depth == 0)

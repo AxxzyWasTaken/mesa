@@ -6017,6 +6017,95 @@ test_local_read_fs_disables_late_desc_lazy_twin(void)
    }
 }
 
+static void
+test_g17p_dma_indexed_address_and_valid(void)
+{
+   const uint16_t push_B = hk_root_descriptor_offset(push);
+   uint8_t push[HK_MAX_PUSH_SIZE] = {0};
+
+   /* 1. Validation rejects zero/odd halfs and spans straddling a stride
+    *    boundary or a 16 KiB page boundary (when stride > 16 KiB). */
+   struct agx3_uniform_dma_span span = {
+      .source = AGX3_UNIFORM_DMA_INDEXED,
+      .pointer = 8,
+      .descriptor_B = push_B,
+      .dest = 16,
+      .halfs = 2,
+      .offset_B = 60,
+      .index = {.add = 0, .max = 255, .shift = 6},
+   };
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+
+   span.offset_B = 0;
+   span.halfs = 32;
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+
+   span.offset_B = 60;
+   span.halfs = 4; /* [60, 68) straddles 64-byte stride boundary */
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+
+   span.offset_B = 60;
+   span.halfs = 0;
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+   span.halfs = 3;
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+
+   span.index.shift = 15;
+   span.offset_B = 16380;
+   span.halfs = 2; /* [16380, 16384) stays within 16 KiB page */
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+   span.halfs = 4; /* [16380, 16388) straddles 16 KiB page */
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+
+   /* 2. Address resolution at a 16 KiB-aligned set_end preserves the valid
+    *    tail span [set_end - 4, set_end) and redirects OOB next element to
+    *    AGX_ZERO_PAGE_ADDRESS. */
+   const uint64_t set_addr = UINT64_C(0x100000);
+   const uint32_t idx_last = 255;
+   memcpy(push, &idx_last, sizeof(idx_last));
+
+   span.index = (struct agx3_uniform_dma_index){.add = 0, .max = 255, .shift = 6};
+   span.offset_B = 60;
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 16384u, push) ==
+         set_addr + 16380u);
+
+   span.offset_B = 64;
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 16384u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+
+   /* 3. Non-stride-multiple set_B still resolves in-bounds elements within
+    *    the set's mapped 16 KiB page and zeros past set_end. */
+   const uint32_t idx_one = 1;
+   memcpy(push, &idx_one, sizeof(idx_one));
+   span.offset_B = 0;
+   span.halfs = 32;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 100u, push) ==
+         set_addr + 64u);
+
+   const uint32_t idx_two = 2;
+   memcpy(push, &idx_two, sizeof(idx_two));
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 100u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+
+   /* 4. Zero base/size and address-arithmetic wraparound resolve safely to
+    *    AGX_ZERO_PAGE_ADDRESS. */
+   const uint32_t idx_zero = 0;
+   memcpy(push, &idx_zero, sizeof(idx_zero));
+   span.offset_B = 0;
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, 0, 16384u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 0u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+   CHECK(hk_g17p_dma_indexed_address(&span, UINT64_MAX - 63u, 64u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+   CHECK(hk_g17p_dma_indexed_address(&span, UINT64_MAX - 16383u, 64u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6097,6 +6186,7 @@ main(int argc, char **argv)
    test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G17S);
    test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G18G);
    test_local_read_fs_disables_late_desc_lazy_twin();
+   test_g17p_dma_indexed_address_and_valid();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

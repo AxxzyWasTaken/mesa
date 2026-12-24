@@ -9956,9 +9956,10 @@ hk_g17p_dma_set_base_from_index(const struct hk_cmd_buffer *cmd, int8_t set_idx)
  * constants select in the set of set_B bytes at set_addr. An application may
  * leave a push constant that a draw does not use undefined, so the element can
  * lie past the end of the set, where nothing may be mapped: read the zero page
- * there. A span that starts in the set can only end past it if the shader added
- * a constant to an index it clamped itself, and uses no more than the start.
- * Read that too, up to the end of the set's last page, which is mapped. */
+ * there. Each span stays within one stride-aligned element (and one 16 KiB
+ * page when stride > 16 KiB), so when it starts in the set it cannot straddle
+ * a 16 KiB-aligned set_end to zero an in-bounds prefix, and any trailing bytes
+ * past a non-page-aligned set_end stay within the set's last mapped page. */
 static inline uint64_t
 hk_g17p_dma_indexed_address(const struct agx3_uniform_dma_span *span,
                             uint64_t set_addr, uint32_t set_B,
@@ -9969,25 +9970,40 @@ hk_g17p_dma_indexed_address(const struct agx3_uniform_dma_span *span,
    memcpy(&value,
           push + (span->descriptor_B - hk_root_descriptor_offset(push)),
           sizeof(value));
-   const uint64_t address =
-      set_addr + agx3_uniform_dma_index_B(&span->index, value) + span->offset_B;
+   const uint64_t offset =
+      agx3_uniform_dma_index_B(&span->index, value) + span->offset_B;
+   if (!set_addr || offset >= set_B || set_addr > UINT64_MAX - set_B)
+      return AGX_ZERO_PAGE_ADDRESS;
    const uint64_t set_end = set_addr + set_B;
-   return set_addr && address < set_end &&
-                address + 2u * span->halfs <= ALIGN_POT(set_end, 16384)
+   if (set_end > UINT64_MAX - UINT64_C(16383))
+      return AGX_ZERO_PAGE_ADDRESS;
+   const uint64_t address = set_addr + offset;
+   const uint64_t page_end = ALIGN_POT(set_end, UINT64_C(16384));
+   return 2u * (uint64_t)span->halfs <= page_end - address
              ? address
              : AGX_ZERO_PAGE_ADDRESS;
 }
 
 /* Whether the push constant and the uniforms an AGX3_UNIFORM_DMA_INDEXED span
- * names exist. */
+ * names exist, and the span stays within one stride-aligned element (and one
+ * 16 KiB page when stride > 16 KiB). */
 static inline bool
 hk_g17p_dma_indexed_valid(const struct agx3_uniform_dma_span *span)
 {
    const unsigned push_B = hk_root_descriptor_offset(push);
-   return span->descriptor_B >= push_B &&
-          span->descriptor_B + 4u <= push_B + HK_MAX_PUSH_SIZE &&
-          !(span->descriptor_B & 3) && !(span->offset_B & 3) &&
-          span->index.shift >= 2 && span->index.shift < 32;
+   if (span->descriptor_B < push_B ||
+       span->descriptor_B + 4u > push_B + HK_MAX_PUSH_SIZE ||
+       (span->descriptor_B & 3) || (span->offset_B & 3) ||
+       !span->halfs || (span->halfs & 1) ||
+       span->index.shift < 2 || span->index.shift >= 32)
+      return false;
+
+   const unsigned align_shift = MIN2((unsigned)span->index.shift, 14u);
+   const uint64_t end_B =
+      (uint64_t)span->offset_B + 2u * (uint64_t)span->halfs;
+   const uint64_t stride_end =
+      ((uint64_t)(span->offset_B >> align_shift) + 1u) << align_shift;
+   return end_B <= stride_end;
 }
 
 struct agx3_ioto_uniform_range;
