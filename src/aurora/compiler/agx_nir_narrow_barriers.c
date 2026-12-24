@@ -66,8 +66,9 @@ is_split_control_barrier(const nir_intrinsic_instr *intr)
 static bool
 access_is_mutable(const nir_intrinsic_instr *intr)
 {
-   if (!nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr) ||
-       !nir_intrinsic_has_access(intr))
+   if (!nir_intrinsic_has_access(intr))
+      return !nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr);
+   if (!nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr))
       return true;
    const enum gl_access_qualifier access = nir_intrinsic_access(intr);
    /* Like agx_compile.c, ACCESS_CAN_REORDER alone only proves the binding
