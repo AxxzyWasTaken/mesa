@@ -109,6 +109,8 @@ main(void)
    CHECK(strstr(buf, "m5_as_update=") == NULL);
    CHECK(strstr(buf, "strong_tails=") == NULL);
    CHECK(strstr(buf, "bar_in=") == NULL);
+   CHECK(strstr(buf, "bar_ro=") == NULL);
+   CHECK(strstr(buf, "bar_flush=") == NULL);
 
    /* 2. M5 native ray-query + TraceRays stream (gen1_native_rq == false):
     * rq=1 and m5_rq=1 must both be set, and TraceRays must not double-count
@@ -170,6 +172,8 @@ main(void)
    a.anatomy_m5_strong_tails = 1;
    a.anatomy_strong_tails = 3;
    a.anatomy_bar_in = 2;
+   a.anatomy_bar_reads_only = 1;
+   a.anatomy_bar_flush_alias = 1;
    a.anatomy_api_barriers = 1;
    a.anatomy_api_img = 1;
    a.anatomy_api_src = 0x1;
@@ -186,6 +190,9 @@ main(void)
    b.anatomy_m5_strong_tails = 2;
    b.anatomy_strong_tails = 4;
    b.anatomy_bar_in = 5;
+   b.anatomy_bar_reads_only = 2;
+   b.anatomy_bar_flush_images = 2;
+   b.anatomy_bar_flush_other = 1;
    b.anatomy_api_barriers = 6;
    b.anatomy_api_mem = 6;
    b.anatomy_api_src = 0x2;
@@ -212,7 +219,8 @@ main(void)
    CHECK(a.anatomy_api_src == 0x3);
    hk_frame_anatomy_format_compute(buf, sizeof(buf), NULL, 4, 0, 0, &a, false,
                                    0);
-   CHECK(strstr(buf, " strong_tails=7 bar_in=7") != NULL);
+   CHECK(strstr(buf, " strong_tails=7 bar_in=7 bar_ro=3 "
+                     "bar_flush=alias:1,images:2,other:1") != NULL);
 
    printf("hk frame anatomy m5 rt tagging: ok\n");
    return 0;

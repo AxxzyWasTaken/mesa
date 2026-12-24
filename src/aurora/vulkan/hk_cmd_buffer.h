@@ -3149,6 +3149,14 @@ struct hk_cs {
     * not come with a flush of the stream: the driver's own, or one recorded
     * where no flush could be decided. Cleared on any strong flush. */
    bool unflushed_cut;
+   /* AGX3 CDM: such a dependency may have made writes of this stream
+    * available with neither a flush nor a pending flag: an event, or one of
+    * the driver's own. Unlike unflushed_cut, a pipeline barrier that keeps the
+    * ordering record does not set it, since it flushed, left a pending flag or
+    * had no writes to make available. A dependency that only reads may extend
+    * the scope of what this stands for, so it flushes then
+    * (hk_dependency_reads_only()). Cleared on any strong flush. */
+   bool unflushed_avail;
    /* AGX3 CDM: set alongside pending_ssbo_image_flush when a deferred
     * pure_ssbo_weak barrier covers indirect argument reads (DRAW_INDIRECT /
     * ALL_GRAPHICS / ALL_COMMANDS with INDIRECT_COMMAND_READ / MEMORY_READ, or
@@ -3675,6 +3683,15 @@ struct hk_cs {
     * barriers recorded while this was the open compute stream. */
    uint32_t anatomy_strong_tails;
    uint32_t anatomy_bar_in;
+
+   /* Frame anatomy profiler only: what came of these barriers. Those that kept
+    * the ordering record because their first scope only reads
+    * (hk_dependency_reads_only()), and those that flushed: while memory may
+    * have a second address, else behind image writes, else for the rest. */
+   uint32_t anatomy_bar_reads_only;
+   uint32_t anatomy_bar_flush_alias;
+   uint32_t anatomy_bar_flush_images;
+   uint32_t anatomy_bar_flush_other;
 
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
@@ -4631,6 +4648,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
+      a->unflushed_avail = true;
    } else {
       void *link_end =
          hk_cmd_buffer_emit_cs_jump(a->cmd, a->current, b->addr, false);
@@ -4661,6 +4679,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_xfer_one_address = false;
       a->pending_att_flush = false;
       a->unflushed_cut = true;
+      a->unflushed_avail = true;
    }
 
    /* What b's passes read is not merged. */
@@ -4867,6 +4886,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_m5_strong_tails += b->anatomy_m5_strong_tails;
    a->anatomy_strong_tails += b->anatomy_strong_tails;
    a->anatomy_bar_in += b->anatomy_bar_in;
+   a->anatomy_bar_reads_only += b->anatomy_bar_reads_only;
+   a->anatomy_bar_flush_alias += b->anatomy_bar_flush_alias;
+   a->anatomy_bar_flush_images += b->anatomy_bar_flush_images;
+   a->anatomy_bar_flush_other += b->anatomy_bar_flush_other;
    a->anatomy_api_barriers += b->anatomy_api_barriers;
    a->anatomy_api_mem += b->anatomy_api_mem;
    a->anatomy_api_buf += b->anatomy_api_buf;

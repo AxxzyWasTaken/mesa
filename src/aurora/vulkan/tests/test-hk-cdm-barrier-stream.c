@@ -623,6 +623,7 @@ agx3_reset_cs_with_weak_barrier(struct fixture *f)
    f->cs.pending_att_read_order = false;
    memset(&f->cs.fs2cs_reads, 0, sizeof(f->cs.fs2cs_reads));
    f->cs.unflushed_cut = false;
+   f->cs.unflushed_avail = false;
    f->cs.app_dispatch_end = f->cs.current;
    f->cs.stats.cmds = 1;
    f->cs.one_address_cmds = 0;
@@ -8960,6 +8961,310 @@ test_agx3_deferred_barrier_behind_strong_tail(void)
    assert(failures == 0);
 }
 
+static void
+record_dependency(struct fixture *f, const VkImageMemoryBarrier2 *images,
+                  unsigned count)
+{
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = count,
+      .pImageMemoryBarriers = images,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f->cmd), &dep);
+}
+
+/* A launch that writes images, in a stream that a first scope with compute
+ * work names. */
+static void
+read_only_fixture_init(struct fixture *f, enum agx_chip chip, unsigned gen,
+                       unsigned clusters, bool aliased)
+{
+   alias_copy_fixture_init(f, chip, gen, clusters, aliased);
+   f->cs.sync.kind = HK_SYNC_COMPUTE;
+   f->cs.sync.seq = 1;
+   f->cmd.sync.next_seq = 1;
+   f->cmd.sync.last[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM] = &f->cs;
+   record_app_launch(f, true);
+   assert(f->cmd.state.cs.cdm_stream_has_images);
+   assert(f->cs.stats.flushes == 0);
+}
+
+/* A dependency whose first scope only reads keeps the ordering record of the
+ * last launch, also behind image writes and while memory has a second address
+ * (hk_dependency_reads_only()). Any write that compute or transfer work can
+ * make, and any dependency that may stand for one, still flushes. */
+static void
+test_agx3_read_only_first_scope(void)
+{
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 color =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkPipelineStageFlags2 zs =
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+   /* As vkd3d-proton names a resource that every shader may read. */
+   const VkPipelineStageFlags2 shaders =
+      comp | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+   const VkAccessFlags2 read = VK_ACCESS_2_SHADER_READ_BIT;
+   const VkAccessFlags2 write = VK_ACCESS_2_SHADER_WRITE_BIT;
+   const VkAccessFlags2 color_rw = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 src_stage;
+      VkAccessFlags2 src_access;
+      VkPipelineStageFlags2 dst_stage;
+      VkAccessFlags2 dst_access;
+      bool weak;
+   } cases[] = {
+      {"shader resource to UAV", comp, read, comp, read | write, true},
+      {"shader resource to shader resource", shaders, read, shaders, read,
+       true},
+      {"constant buffer to copy destination or shader resource",
+       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_UNIFORM_READ_BIT,
+       shaders | VK_PIPELINE_STAGE_2_COPY_BIT,
+       read | VK_ACCESS_2_TRANSFER_WRITE_BIT, true},
+      {"indirect arguments to UAV",
+       comp | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, comp, read | write, true},
+      {"render target and shader resource to UAV", shaders | color,
+       read | color_rw, shaders, read | write, true},
+      {"depth target and shader resource to shader resource",
+       shaders | color | zs,
+       read | color_rw | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+       shaders, read, true},
+
+      {"UAV to shader resource", comp, write, comp, read, false},
+      {"UAV to UAV", comp, read | write, comp, read | write, false},
+      {"UAV write only to UAV write only", comp, write, comp, write, false},
+      {"storage write", comp, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, comp, read,
+       false},
+      {"render target and UAV to shader resource", shaders | color,
+       read | write | color_rw, shaders, read, false},
+      {"ray tracing UAV to shader resource",
+       VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, read | write, shaders,
+       read, false},
+      {"any write", VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+       VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, comp, read,
+       false},
+      {"copy destination to shader resource", VK_PIPELINE_STAGE_2_COPY_BIT,
+       VK_ACCESS_2_TRANSFER_WRITE_BIT, comp, read, false},
+      {"acceleration structure build",
+       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+       VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+          VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+       comp, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR, false},
+      {"visibility alone", comp, VK_ACCESS_2_NONE, comp, read, false},
+      {"shader resource to indirect arguments", comp, read,
+       VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, false},
+      {"shader resource to any read", comp, read,
+       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT,
+       false},
+      {"shader resource to descriptors", comp, read, comp,
+       VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT, false},
+      {"host and shader resource to shader resource",
+       comp | VK_PIPELINE_STAGE_2_HOST_BIT, read | VK_ACCESS_2_HOST_READ_BIT,
+       comp, read, false},
+   };
+   unsigned failures = 0;
+
+   /* 1. What each pair of scopes needs. */
+   for (unsigned i = 0;
+        i < ARRAY_SIZE(alias_copy_chips) * 2 * ARRAY_SIZE(cases); ++i) {
+      const unsigned n = i % ARRAY_SIZE(cases);
+      const bool aliased = (i / ARRAY_SIZE(cases)) & 1;
+      const unsigned c = i / ARRAY_SIZE(cases) / 2;
+      const enum agx_chip chip = alias_copy_chips[c].chip;
+      struct fixture f;
+      read_only_fixture_init(&f, chip, alias_copy_chips[c].gen,
+                             alias_copy_chips[c].clusters, aliased);
+      const uint32_t *tail = (uint32_t *)f.cs.current - 1;
+      f.cs.app_dispatch_end = f.cs.current;
+
+      record_memory_barrier(&f, cases[n].src_stage, cases[n].src_access,
+                            cases[n].dst_stage, cases[n].dst_access);
+
+      /* The next launch may not overlap the last one either way, and no
+       * second record follows the first with no launch between them. */
+      const bool weak = f.cs.stats.flushes == 0;
+      assert(!f.cs.app_dispatch_end);
+      assert(tail == (uint32_t *)f.cs.current - 1);
+      assert(weak == (*tail == WEAK_RECORD));
+      assert(weak == f.cmd.state.cs.cdm_stream_has_images);
+      assert(!f.cs.unflushed_avail);
+      if (weak != cases[n].weak) {
+         fprintf(stderr, "%s: %s%s: %s\n", agx_chip_name(chip), cases[n].name,
+                 aliased ? ", second address" : "",
+                 weak ? "no flush" : "needless flush");
+         failures++;
+      }
+
+      /* The writes are still flushed once a dependency names them. */
+      if (weak) {
+         assert(f.cs.unflushed_cut);
+         assert(!f.cs.alias_sites);
+         record_app_launch(&f, false);
+         record_memory_barrier(&f, cases[n].src_stage, cases[n].src_access,
+                               cases[n].dst_stage, cases[n].dst_access);
+         assert(f.cs.stats.flushes == 0);
+         record_memory_barrier(&f, comp, write, comp, read);
+         assert(f.cs.stats.flushes == 1);
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+      }
+      alias_copy_fixture_fini(&f);
+   }
+   assert(failures == 0);
+
+   for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
+      const enum agx_chip chip = alias_copy_chips[c].chip;
+      const unsigned gen = alias_copy_chips[c].gen;
+      const unsigned clusters = alias_copy_chips[c].clusters;
+      struct fixture f;
+
+      /* 2. A dependency that came without a flush, as an event does, may have
+       *    made the writes available. The one flush covers it. */
+      read_only_fixture_init(&f, chip, gen, clusters, false);
+      hk_sync_after_stream(&f.cmd, &f.cs, HK_SYNC_ALL);
+      assert(f.cs.unflushed_avail);
+      record_memory_barrier(&f, comp, read, comp, read | write);
+      assert(f.cs.stats.flushes == 1 && !f.cs.unflushed_avail);
+      record_app_launch(&f, true);
+      record_memory_barrier(&f, comp, read, comp, read | write);
+      assert(f.cs.stats.flushes == 1);
+      alias_copy_fixture_fini(&f);
+
+      /* 3. So may the flush of a transfer that is still owed. */
+      read_only_fixture_init(&f, chip, gen, clusters, false);
+      f.cs.has_unflushed_xfer_write = true;
+      record_memory_barrier(&f, comp, read, comp, read | write);
+      assert(f.cs.stats.flushes == 1);
+      alias_copy_fixture_fini(&f);
+
+      /* 4. Full-screen passes and clears recorded as dispatches write
+       *    attachments in the stream. Reads alone still need no flush. */
+      read_only_fixture_init(&f, chip, gen, clusters, false);
+      f.cs.sync.kind |= HK_SYNC_GFX;
+      record_memory_barrier(&f, comp, read, comp, read | write);
+      assert(f.cs.stats.flushes == 0);
+      record_memory_barrier(&f, shaders | color, read | color_rw, shaders,
+                            read | write);
+      assert(f.cs.stats.flushes == 1);
+      alias_copy_fixture_fini(&f);
+
+      /* 5. fullcdmbarrier flushes at every dependency. */
+      read_only_fixture_init(&f, chip, gen, clusters, false);
+      f.dev.perftest |= HK_PERF_FULLCDMBARRIER;
+      record_memory_barrier(&f, comp, read, comp, read | write);
+      assert(f.cs.stats.flushes == 1);
+      alias_copy_fixture_fini(&f);
+
+      /* 6. A flush that an earlier storage buffer dependency deferred is still
+       *    owed to a launch that uses images and to the end of the stream. */
+      for (unsigned end = 0; end < 2; ++end) {
+         alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+         record_app_launch(&f, false);
+         record_memory_barrier(&f, comp, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                               comp, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+         assert(f.cs.pending_ssbo_image_flush);
+         record_app_launch(&f, false);
+         record_memory_barrier(&f, comp, read, comp, read | write);
+         assert(f.cs.pending_ssbo_image_flush && f.cs.stats.flushes == 0);
+         if (end)
+            hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+         else
+            record_app_launch(&f, true);
+         assert(f.cs.stats.flushes == 1);
+         alias_copy_fixture_fini(&f);
+      }
+   }
+
+   /* 7. Image barriers. A render's transition batched with one that only reads
+    *    costs no more than either alone; a write or a discard still flushes. */
+   struct hk_image images[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(images); ++i) {
+      images[i] = (struct hk_image){
+         .vk = {
+            .base = {.type = VK_OBJECT_TYPE_IMAGE},
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+         },
+         .plane_count = 1,
+         .planes = {{.addr = 0x1000000 * (i + 1)}},
+      };
+   }
+   const VkImageMemoryBarrier2 target_to_shaders = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = color,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = comp | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = read,
+      .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .image = hk_image_to_handle(&images[0]),
+   };
+   const VkImageMemoryBarrier2 resource_to_uav = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = comp,
+      .srcAccessMask = read,
+      .dstStageMask = comp,
+      .dstAccessMask = read | write,
+      .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .image = hk_image_to_handle(&images[1]),
+   };
+   VkImageMemoryBarrier2 uav_to_resource = resource_to_uav;
+   uav_to_resource.srcAccessMask = read | write;
+   uav_to_resource.dstAccessMask = read;
+   uav_to_resource.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+   uav_to_resource.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   VkImageMemoryBarrier2 discard = resource_to_uav;
+   discard.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   const struct {
+      VkImageMemoryBarrier2 bars[2];
+      unsigned count;
+      bool weak;
+   } batches[] = {
+      {{resource_to_uav}, 1, true},
+      {{target_to_shaders, resource_to_uav}, 2, true},
+      {{uav_to_resource}, 1, false},
+      {{target_to_shaders, uav_to_resource}, 2, false},
+      {{resource_to_uav, uav_to_resource}, 2, false},
+      {{discard}, 1, false},
+   };
+   static const struct {
+      enum agx_chip chip;
+      unsigned gen, clusters;
+   } image_chips[] = {
+      {AGX_CHIP_G17P, 17, 1},
+      {AGX_CHIP_G17S, 17, 2},
+   };
+   for (unsigned i = 0;
+        i < ARRAY_SIZE(image_chips) * 2 * ARRAY_SIZE(batches); ++i) {
+      const unsigned n = i % ARRAY_SIZE(batches);
+      const bool aliased = (i / ARRAY_SIZE(batches)) & 1;
+      const unsigned c = i / ARRAY_SIZE(batches) / 2;
+      struct fixture f;
+      read_only_fixture_init(&f, image_chips[c].chip, image_chips[c].gen,
+                             image_chips[c].clusters, aliased);
+      record_dependency(&f, batches[n].bars, batches[n].count);
+      assert(f.cs.stats.flushes == !batches[n].weak);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* 8. Two dies share no such rule. */
+   struct fixture f;
+   read_only_fixture_init(&f, AGX_CHIP_G17D, 17, 8, false);
+   record_memory_barrier(&f, shaders | color, read | color_rw, shaders,
+                         read | write);
+   assert(f.cs.stats.flushes == 1);
+   alias_copy_fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -9016,6 +9321,7 @@ main(void)
    test_agx3_indirect_vdm_deferred_flush();
    test_agx3_linear_image_buffer_alias_tracking();
    test_agx3_optimal_image_and_buffer_only_barriers();
+   test_agx3_read_only_first_scope();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

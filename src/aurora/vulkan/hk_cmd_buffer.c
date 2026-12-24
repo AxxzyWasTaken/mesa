@@ -3330,28 +3330,155 @@ hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
  * compute CDM stream (current_cs.cs when !gfx_open). Excludes DRAW_INDIRECT,
  * CONDITIONAL_RENDERING, ALL_COMMANDS, HOST, TOP/BOTTOM_OF_PIPE, and any
  * unknown stages so all CDM-capable stages remain fail-closed. */
+#define HK_VDM_ONLY_STAGES                                                     \
+   (VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |                                     \
+    VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |                                      \
+    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |                           \
+    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |                                    \
+    VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |                      \
+    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |                   \
+    VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |                        \
+    VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |                                  \
+    VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |                                  \
+    VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |                           \
+    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |                             \
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |                              \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |                          \
+    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)
+
 bool
 hk_dependency_needs_cdm_cache_flush(const struct hk_cmd_buffer *cmd,
                                     const VkDependencyInfo *info)
 {
-   const VkPipelineStageFlags2 vdm_only_stages =
-      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
-      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
-      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
-      VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
-      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
-   return hk_dependency_needs_cache_flush_impl(cmd, info, vdm_only_stages);
+   return hk_dependency_needs_cache_flush_impl(cmd, info, HK_VDM_ONLY_STAGES);
+}
+
+/* hk_dependency_reads_only() for the scopes of one memory barrier. */
+static bool
+barrier_scopes_read_only(VkPipelineStageFlags2 src_stage,
+                         VkAccessFlags2 src_access,
+                         VkPipelineStageFlags2 dst_stage,
+                         VkAccessFlags2 dst_access, bool gfx_work)
+{
+   /* What compute and transfer commands read. */
+   const VkAccessFlags2 cdm_reads =
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
+      VK_ACCESS_2_TRANSFER_READ_BIT |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+   /* Indirect arguments, descriptor buffers and MEMORY_READ are not here:
+    * they need more than the flags of an earlier deferred flush tell
+    * (hk_cs::pending_indirect_arg_flush). */
+   const VkAccessFlags2 dst_allowed =
+      cdm_reads | VK_ACCESS_2_INDEX_READ_BIT |
+      VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+
+   /* A dependency to the host records no flush in the stream, and one from
+    * the host may extend it. */
+   if ((src_stage | dst_stage) & VK_PIPELINE_STAGE_2_HOST_BIT)
+      return false;
+
+   /* Its source work is in no compute stream. Recorded alone it would not
+    * flush the open one, either. */
+   if (!(hk_sync_kinds_src(src_stage) &
+         (HK_SYNC_COMPUTE | HK_SYNC_XFER | (gfx_work ? HK_SYNC_GFX : 0))))
+      return true;
+
+   const VkPipelineStageFlags2 strip = gfx_work ? 0 : HK_VDM_ONLY_STAGES;
+   const VkPipelineStageFlags2 src_stages =
+      vk_expand_src_stage_flags2(src_stage) & ~strip;
+   if (vk_filter_src_access_flags2(src_stages, src_access))
+      return false;
+
+   const VkPipelineStageFlags2 dst_stages =
+      vk_expand_dst_stage_flags2(dst_stage) & ~strip;
+   if (!vk_filter_dst_access_flags2(dst_stages, dst_access))
+      return true;
+
+   /* A first scope with no accesses at all is the second half of a split
+    * dependency. Keep its flush. */
+   return (src_access & (cdm_reads | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT)) &&
+          !(dst_access & ~dst_allowed);
+}
+
+/* Whether the commands of the open compute stream only read in the first scope
+ * of a dependency, as in a D3D12 transition from a shader resource to an
+ * unordered access view. Its second scope may read: it has nothing to make
+ * visible that an earlier flush did not. The writes of the stream were made
+ * available
+ *  - by a dependency that named them, which flushed or left a pending flag
+ *    that the next launch to need it, or the end of the stream, takes;
+ *  - or by one that did neither, and hk_cs::unflushed_avail is set; the caller
+ *    checks it;
+ *  - or not yet, and then this dependency does not name them.
+ * So the ordering record of the last launch is enough, whatever the stream
+ * wrote and however many addresses that memory has.
+ *
+ * An application often adds the source access of a render to that of a dispatch
+ * in one barrier, for all stages that may read a render target. No compute or
+ * transfer command writes an attachment, so such an access does not count
+ * unless gfx_work says that the stream may hold graphics work: full-screen
+ * passes and clears recorded as dispatches.
+ *
+ * Transitions that discard an image, initialize its metadata or change its
+ * queue family are left out. */
+static bool
+hk_dependency_reads_only(const struct hk_cmd_buffer *cmd,
+                         const VkDependencyInfo *info, bool gfx_work)
+{
+   if (info->pNext != NULL ||
+       (info->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
+      return false;
+
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          !barrier_scopes_read_only(b->srcStageMask, b->srcAccessMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    gfx_work))
+         return false;
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          !barrier_scopes_read_only(b->srcStageMask, b->srcAccessMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    gfx_work))
+         return false;
+   }
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      bool acquire = false;
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+          b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          brl_barrier_needs_metadata_init(cmd, b, &acquire) ||
+          !barrier_scopes_read_only(b->srcStageMask, b->srcAccessMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    gfx_work))
+         return false;
+   }
+
+   return true;
 }
 
 /* Images are compared as whole resources. Subresource-disjoint barriers may
@@ -4166,9 +4293,20 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       !(!gfx_open && !fs2cs_stream
            ? hk_dependency_needs_cdm_cache_flush(cmd, pDependencyInfo)
            : hk_dependency_needs_cache_flush(cmd, pDependencyInfo));
+   /* Nor does a dependency that only reads in its first scope have anything
+    * to flush for. Work that is queued or deferred may write what the queue
+    * itself knows of, and with memory-scoped ordering records a dependency may
+    * rely on the record alone: leave those to the branches below. */
+   const bool reads_only =
+      cs && !exec_only && !init && !chains_fetch && !cs->unflushed_avail &&
+      !cs->has_unflushed_xfer_write && !cs->pending_xfer_visibility_flush &&
+      !cs->imm_writes.size && !cmd->copy_pending.batch.count &&
+      !cmd->tiled_upload_pending.count && !cmd->state.as_build_recording &&
+      !agx_cdm_ordering_memory_scope(&dev->dev) &&
+      hk_dependency_reads_only(cmd, pDependencyInfo, gfx_open || fs2cs_stream);
    const bool no_cache_flush = !HK_PERF(dev, FULLCDMBARRIER) &&
                                agx_chip_is_agx3_single_die(dev->dev.chip) &&
-                               exec_only;
+                               (exec_only || reads_only);
    /* The last link of a dependency chain from the transfers that wait for the
     * deferred flush to a later transfer, such as TRANSFER -> FRAGMENT then
     * FRAGMENT -> TRANSFER with no draw between them. An earlier link made the
@@ -4297,6 +4435,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool one_address_xfer =
       cs && cs->one_address_cmds == cs->stats.cmds &&
       hk_copy_pending_barrier_keeps(pDependencyInfo);
+   bool keeps_record = false;
    if (defer_att) {
       /* No record and no change to what the next launch may overlap: the next
        * pass, launch or dependency decides (hk_cdm_defer_att_barrier()). */
@@ -4342,12 +4481,16 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       /* Keep the preceding launch's weak ordering record in place (do not let
        * the next application dispatch elide it; that of a single-kick trace is
        * in its launch slot, link_weak_end) and skip the flags-5 cache flush
-       * when the barrier is execution-only/WAR, a pure compute-stream SSBO
+       * when the barrier is execution-only/WAR, only reads in its first scope
+       * (hk_dependency_reads_only()), or is a pure compute-stream SSBO
        * barrier (agx_chip_cdm_pure_ssbo_weak() chips, no prior image
        * accesses or buffer-only barrier with no live linear shader images, and
-       * no VA aliasing). Pure execution/WAR barriers have no write availability
-       * or read visibility accesses even under VA aliasing, so they need
-       * neither memory scope now nor a later alias patch site. */
+       * no VA aliasing). The first two make no writes available even under VA
+       * aliasing, so they need neither memory scope now nor a later alias
+       * patch site. */
+      keeps_record = true;
+      if (unlikely(dev->frame_anatomy) && reads_only)
+         cs->anatomy_bar_reads_only++;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (pure_ssbo_weak && !no_cache_flush &&
@@ -4483,6 +4626,14 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+         if (unlikely(dev->frame_anatomy)) {
+            if (alias_scope)
+               cs->anatomy_bar_flush_alias++;
+            else if (cmd->state.cs.cdm_stream_has_images)
+               cs->anatomy_bar_flush_images++;
+            else
+               cs->anatomy_bar_flush_other++;
+         }
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, alias_scope);
       } else if (cs->current == cs->strong_flush_end &&
@@ -4506,15 +4657,22 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->pending_xfer_chain |= chain_fetch;
    }
 
+   const bool unflushed_avail = cs && cs->unflushed_avail;
    hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
                                  hk_sync_image_class(cmd));
    hk_sync_note_gfx_chain(cs, pDependencyInfo);
 
    /* The dependency was dealt with in the stream above: it is flushed or
-    * pending_att_flush stands for it. */
-   if (cs && cs == cmd->current_cs.cs &&
-       (defer_att || cs->current == cs->strong_flush_end))
-      cs->unflushed_cut = false;
+    * pending_att_flush stands for it. One that kept the ordering record adds
+    * nothing to what was available without a flush. */
+   if (cs && cs == cmd->current_cs.cs) {
+      if (defer_att || cs->current == cs->strong_flush_end) {
+         cs->unflushed_cut = false;
+         cs->unflushed_avail = false;
+      } else if (keeps_record) {
+         cs->unflushed_avail = unflushed_avail;
+      }
+   }
 
    if (init)
       brl_discard_init_record(cmd, pDependencyInfo, init_dst);

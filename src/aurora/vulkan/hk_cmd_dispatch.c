@@ -1064,6 +1064,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->pending_xfer_one_address = false;
          cs->pending_att_flush = false;
          cs->unflushed_cut = false;
+         cs->unflushed_avail = false;
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
@@ -1111,6 +1112,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->pending_xfer_one_address = false;
          cs->pending_att_flush = false;
          cs->unflushed_cut = false;
+         cs->unflushed_avail = false;
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
          hk_cdm_forget_fs2cs_passes(cs);
@@ -1141,6 +1143,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->pending_xfer_one_address = false;
       cs->pending_att_flush = false;
       cs->unflushed_cut = false;
+      cs->unflushed_avail = false;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       hk_cdm_forget_fs2cs_passes(cs);
