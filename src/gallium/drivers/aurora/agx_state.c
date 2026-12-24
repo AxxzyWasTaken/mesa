@@ -3076,6 +3076,7 @@ DERIVE_HASH_TABLE(asahi_fs_shader_key);
 DERIVE_HASH_TABLE(asahi_cs_shader_key);
 DERIVE_HASH_TABLE(asahi_gs_shader_key);
 DERIVE_HASH_TABLE(agx_fast_link_key);
+DERIVE_HASH_TABLE(agx_corner_key);
 
 /* Outputs the rasterizer consumes itself, whatever the fragment shader
  * reads: position, point size, clip/cull distances, layer and viewport, and
@@ -6045,6 +6046,11 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
        * a distance flat or not at all, and GLSL has no flat ones. Both sides
        * count them as smooth (agx_forget_shade_model_qualifiers()). */
       so->info.inputs_flat_shaded &= ~AGX_DISTANCE_SLOTS;
+      so->info.reads_front_face =
+         (nir->info.inputs_read & VARYING_BIT_FACE) ||
+         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE) ||
+         BITSET_TEST(nir->info.system_values_read,
+                     SYSTEM_VALUE_FRONT_FACE_FSIGN);
    } else if (nir->info.stage == MESA_SHADER_VERTEX ||
               nir->info.stage == MESA_SHADER_TESS_EVAL) {
       so->info.has_edgeflags = nir->info.outputs_written & VARYING_BIT_EDGE;
@@ -6056,8 +6062,12 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
           (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
            VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1)) != 0 ||
          nir->info.clip_distance_array_size > 0;
+      so->info.writes_point_size =
+         nir->info.outputs_written & VARYING_BIT_PSIZ;
       so->info.cull_distance_size = nir->info.cull_distance_array_size;
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
+      so->info.writes_point_size =
+         nir->info.outputs_written & VARYING_BIT_PSIZ;
       so->info.writes_viewport =
          nir->info.outputs_written & VARYING_BIT_VIEWPORT;
       so->info.cull_distance_size = nir->info.cull_distance_array_size;
@@ -6395,6 +6405,7 @@ agx_create_shader_state(struct pipe_context *pctx,
          so->tess.output_stride = poly_tcs_output_stride(nir);
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
       so->gs_mode = nir->info.gs.output_primitive;
+      so->gs_vertices_out = nir->info.gs.vertices_out;
    }
 
    if (agx_chip_g17_m5(dev->chip))
@@ -6678,7 +6689,8 @@ agx_has_line_width(const struct agx_batch *batch)
 
 /* The corners of triangles are as big as the line width in the draw's state. The
  * point size of the vertices doesn't count. An M3 Pro has shown this. The other
- * chips have the same field, so they get the size there as well.
+ * chips have the same field, so they get the size there as well. If the shader
+ * sets the size, the corners are drawn as points instead (agx_draw_corners()).
  */
 static unsigned
 agx_line_width(const struct agx_batch *batch)
@@ -8256,6 +8268,14 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
          agx_delete_uncompiled_shader(dev, so->passthrough_tcs[i]);
    }
 
+   if (so->corner_progs) {
+      hash_table_foreach(so->corner_progs, ent) {
+         agx_delete_uncompiled_shader(dev, ent->data);
+      }
+
+      _mesa_hash_table_destroy(so->corner_progs, NULL);
+   }
+
    ralloc_free(so);
 }
 
@@ -8281,6 +8301,13 @@ agx_delete_shader_state(struct pipe_context *ctx, void *cso)
    }
    agx_xfb_cpu_delete_vs(agx, cso);
    agx_swtnl_delete_shader(agx, cso);
+
+   struct agx_uncompiled_shader *so = cso;
+   if (so->corner_progs) {
+      hash_table_foreach(so->corner_progs, ent) {
+         agx_swtnl_delete_shader(agx, ent->data);
+      }
+   }
    agx_delete_uncompiled_shader(dev, cso);
 }
 
@@ -19000,12 +19027,16 @@ agx_tess_output_prim(struct agx_uncompiled_shader *tcs,
    }
 }
 
+/* With corners, the program outputs the corners of the triangles as points. The
+ * caller keeps it then. */
 static struct agx_uncompiled_shader *
 agx_get_passthrough_gs(struct agx_context *ctx,
                        struct agx_uncompiled_shader *prev_cso,
-                       enum mesa_prim mode, bool xfb_passthrough)
+                       enum mesa_prim mode, bool xfb_passthrough,
+                       const struct agx_corner_key *corners)
 {
-   bool edgeflags = has_edgeflags(ctx, mode);
+   /* agx_nir_lower_corners() does them itself. */
+   bool edgeflags = !corners && has_edgeflags(ctx, mode);
 
    if (mode == MESA_PRIM_PATCHES) {
       mode = agx_tess_output_prim(ctx->stage[MESA_SHADER_TESS_CTRL].shader,
@@ -19026,7 +19057,7 @@ agx_get_passthrough_gs(struct agx_context *ctx,
 
    struct agx_uncompiled_shader **cached =
       &prev_cso->passthrough_progs[mode][poly_mode][edgeflags][prim_id];
-   if (*cached)
+   if (*cached && !corners)
       return *cached;
 
    struct blob_reader reader;
@@ -19065,6 +19096,9 @@ agx_get_passthrough_gs(struct agx_context *ctx,
       gs->info.perspective_varyings = prev->info.perspective_varyings;
    }
    ralloc_free(prev);
+
+   if (corners)
+      NIR_PASS(_, gs, agx_nir_lower_corners, corners);
 
    struct pipe_shader_state state = {
       .type = PIPE_SHADER_IR_NIR,
@@ -19118,7 +19152,8 @@ agx_get_passthrough_gs(struct agx_context *ctx,
       ctx->base.create_gs_state(&ctx->base, &state);
    cso->is_xfb_passthrough = xfb_passthrough;
    cso->is_passthrough_gs = true;
-   *cached = cso;
+   if (!corners)
+      *cached = cso;
    return cso;
 }
 
@@ -19140,10 +19175,196 @@ agx_apply_passthrough_gs(struct agx_context *ctx,
    /* Draw with passthrough */
    ctx->base.bind_gs_state(
       &ctx->base,
-      agx_get_passthrough_gs(ctx, prev_cso, info->mode, xfb_passthrough));
+      agx_get_passthrough_gs(ctx, prev_cso, info->mode, xfb_passthrough,
+                             NULL));
    ctx->base.draw_vbo(&ctx->base, info, drawid_offset, indirect, draws,
                       num_draws);
    ctx->base.bind_gs_state(&ctx->base, NULL);
+}
+
+/* The last stage before the rasterizer */
+static struct agx_uncompiled_shader *
+agx_last_api_vgt(const struct agx_context *ctx)
+{
+   return ctx->stage[MESA_SHADER_GEOMETRY].shader
+             ?: ctx->stage[MESA_SHADER_TESS_EVAL].shader
+             ?: ctx->stage[MESA_SHADER_VERTEX].shader;
+}
+
+/* Whether an active query counts what the geometry stage gets or outputs. */
+static bool
+agx_queries_count_geometry(const struct agx_context *ctx)
+{
+   return ctx->active_queries &&
+          (ctx->prims_generated[0] ||
+           ctx->pipeline_statistics[PIPE_STAT_QUERY_GS_INVOCATIONS] ||
+           ctx->pipeline_statistics[PIPE_STAT_QUERY_GS_PRIMITIVES] ||
+           ctx->pipeline_statistics[PIPE_STAT_QUERY_C_INVOCATIONS] ||
+           ctx->pipeline_statistics[PIPE_STAT_QUERY_C_PRIMITIVES]);
+}
+
+/* Whether to draw the corners of triangles (glPolygonMode(GL_POINT)) as points,
+ * because the shader gives each of them its own size. The hardware has only one
+ * size for the corners of a draw, see agx_line_width().
+ *
+ * A geometry shader outputs the points. Where it would lose something else, the
+ * corners stay corners and all have the size of glPointSize.
+ */
+static bool
+agx_corners_as_points(struct agx_context *ctx,
+                      const struct pipe_draw_info *info)
+{
+   const struct pipe_rasterizer_state *rs = &ctx->rast->base;
+   if (likely(rs->fill_front != PIPE_POLYGON_MODE_POINT) ||
+       !rs->point_size_per_vertex || rs->rasterizer_discard ||
+       rs->cull_face == PIPE_FACE_FRONT_AND_BACK || ctx->in_tess ||
+       ctx->swtnl_inner)
+      return false;
+
+   const struct agx_uncompiled_shader *vs =
+      ctx->stage[MESA_SHADER_VERTEX].shader;
+   struct agx_uncompiled_shader *tcs = ctx->stage[MESA_SHADER_TESS_CTRL].shader;
+   struct agx_uncompiled_shader *tes = ctx->stage[MESA_SHADER_TESS_EVAL].shader;
+   const struct agx_uncompiled_shader *gs =
+      ctx->stage[MESA_SHADER_GEOMETRY].shader;
+   const struct agx_uncompiled_shader *fs =
+      ctx->stage[MESA_SHADER_FRAGMENT].shader;
+   if (!vs || !fs)
+      return false;
+
+   const struct agx_uncompiled_shader *last = agx_last_api_vgt(ctx);
+   if (!last->info.writes_point_size)
+      return false;
+
+   const enum mesa_prim mode = gs    ? gs->gs_mode
+                               : tes ? agx_tess_output_prim(tcs, tes)
+                                     : info->mode;
+   if (u_reduced_prim(mode) != MESA_PRIM_TRIANGLES)
+      return false;
+
+   /* A geometry shader may output 256 vertices. One that outputs fewer than three
+    * has no triangle, and nothing to draw. */
+   if (gs && (gs->gs_vertices_out < 3 ||
+              agx_corner_points(gs->gs_vertices_out) > 256))
+      return false;
+
+   /* Triangles are captured and counted, not points. */
+   if ((last->has_xfb_info && ctx->streamout.num_targets) ||
+       agx_queries_count_geometry(ctx))
+      return false;
+
+   /* The driver's own geometry shader does not get the layer. */
+   if (!gs && last->info.writes_layer)
+      return false;
+
+   /* These need the whole triangle: cull distances, and the front face, which a
+    * point always is. The shader that culls knows only the first viewport. */
+   if (last->info.cull_distance_size ||
+       (fs->info.reads_front_face && rs->cull_face != PIPE_FACE_BACK) ||
+       (last->info.writes_viewport && rs->cull_face != PIPE_FACE_NONE))
+      return false;
+
+   /* The hardware offsets the depth of triangles only. */
+   if (rs->offset_point && (rs->offset_units || rs->offset_scale))
+      return false;
+
+   /* M5 has no geometry stage that this driver can use. The CPU runs these
+    * shaders (agx_swtnl.c), but not all of them. */
+   if (agx_chip_g17_m5(agx_device(ctx->base.screen)->chip)) {
+      if (!gs &&
+          (last->info.writes_viewport || last->info.writes_clip_distance))
+         return false;
+
+      if (tes && agx_m5_gpu_tess(ctx))
+         return false;
+
+      for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
+         if (ctx->stage[s].shader &&
+             ctx->stage[s].shader->info.nr_bindful_images)
+            return false;
+      }
+   }
+
+   return true;
+}
+
+static struct agx_uncompiled_shader *
+agx_get_corners_gs(struct agx_context *ctx, enum mesa_prim mode)
+{
+   const struct pipe_rasterizer_state *rs = &ctx->rast->base;
+   struct agx_uncompiled_shader *last = agx_last_api_vgt(ctx);
+   const bool user_gs = last->type == MESA_SHADER_GEOMETRY;
+
+   struct agx_corner_key key = {
+      .flat = ctx->stage[MESA_SHADER_FRAGMENT].shader->info.inputs_flat_shaded,
+      .cull_face = rs->cull_face,
+      .flatshade_first = rs->flatshade_first,
+   };
+
+   if (rs->cull_face != PIPE_FACE_NONE) {
+      /* The faces are defined in window coordinates. The viewport may flip
+       * them. */
+      const float *scale = ctx->viewport[0].scale;
+      key.front_ccw = (scale[0] * scale[1] < 0) == rs->front_ccw;
+   }
+
+   if (!user_gs) {
+      key.prim = mode;
+      key.edge_flags = has_edgeflags(ctx, mode);
+      key.prim_id = agx_fs_reads_prim_id(ctx);
+   }
+
+   if (!last->corner_progs)
+      last->corner_progs = agx_corner_key_table_create(last);
+
+   struct hash_entry *ent = _mesa_hash_table_search(last->corner_progs, &key);
+   if (ent)
+      return ent->data;
+
+   struct agx_uncompiled_shader *cso;
+   if (user_gs) {
+      struct blob_reader reader;
+      blob_reader_init(&reader, last->early_serialized_nir.data,
+                       last->early_serialized_nir.size);
+      nir_shader *gs = nir_deserialize(NULL, &agx_nir_options, &reader);
+      NIR_PASS(_, gs, agx_nir_lower_corners, &key);
+
+      const struct pipe_shader_state state = {
+         .type = PIPE_SHADER_IR_NIR,
+         .ir.nir = gs,
+      };
+      cso = ctx->base.create_gs_state(&ctx->base, &state);
+   } else {
+      cso = agx_get_passthrough_gs(ctx, last, mode, false, &key);
+   }
+
+   _mesa_hash_table_insert(last->corner_progs,
+                           ralloc_memdup(last->corner_progs, &key, sizeof(key)),
+                           cso);
+   return cso;
+}
+
+static void
+agx_draw_corners(struct agx_context *ctx, const struct pipe_draw_info *info,
+                 unsigned drawid_offset,
+                 const struct pipe_draw_indirect_info *indirect,
+                 const struct pipe_draw_start_count_bias *draws,
+                 unsigned num_draws)
+{
+   /* The CPU has to know the draw to run its geometry shader. */
+   if (indirect && agx_chip_g17_m5(agx_device(ctx->base.screen)->chip)) {
+      perf_debug_ctx(ctx, "indirect draw of corners");
+      util_draw_indirect(&ctx->base, info, drawid_offset, indirect);
+      return;
+   }
+
+   perf_debug_ctx(ctx, "Using a GS due to the point size of corners");
+
+   struct agx_uncompiled_shader *gs = ctx->stage[MESA_SHADER_GEOMETRY].shader;
+   ctx->base.bind_gs_state(&ctx->base, agx_get_corners_gs(ctx, info->mode));
+   ctx->base.draw_vbo(&ctx->base, info, drawid_offset, indirect, draws,
+                      num_draws);
+   ctx->base.bind_gs_state(&ctx->base, gs);
 }
 
 static void
@@ -20303,7 +20524,8 @@ agx_multidraw_can_skip_common(struct agx_context *ctx,
    }
 
    bool xfb_passthrough = false;
-   return !agx_needs_passthrough_gs(ctx, info, NULL, &xfb_passthrough, false);
+   return !agx_corners_as_points(ctx, info) &&
+          !agx_needs_passthrough_gs(ctx, info, NULL, &xfb_passthrough, false);
 }
 
 static inline void
@@ -23152,6 +23374,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
        util_framebuffer_get_num_layers(&ctx->framebuffer) > 1) {
       agx_g17g_layered_draw(ctx, info, drawid_offset, indirect, draws,
                             num_draws);
+      return;
+   }
+
+   if (unlikely(agx_corners_as_points(ctx, info))) {
+      agx_draw_corners(ctx, info, drawid_offset, indirect, draws, num_draws);
       return;
    }
 
