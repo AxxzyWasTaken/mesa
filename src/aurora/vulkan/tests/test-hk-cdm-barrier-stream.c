@@ -615,6 +615,7 @@ agx3_reset_cs_with_weak_barrier(struct fixture *f)
    f->cs.pending_ssbo_image_flush = false;
    f->cs.pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
    f->cs.pending_indirect_arg_flush = false;
+   f->cs.pending_indirect_geom_flush = false;
    f->cs.has_unflushed_xfer_write = false;
    f->cs.pending_xfer_visibility_flush = false;
    f->cs.pending_xfer_requires_global_store = false;
@@ -3570,12 +3571,114 @@ test_g17p_indirect_ssbo_weak_barrier(void)
    assert(!hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_GLOBAL));
    assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_LOCAL));
    assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0x10000, AGX_CDM_MODE_INDIRECT_GLOBAL));
+   /* With COMPUTE_TI_SPILL_LAUNCH, G15 uses native Mode-1 GROUPS_MODE, which
+    * feeds grid.ptr directly to CDM and therefore requires the G15 indirect
+    * geometry flush. */
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_GLOBAL));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_LOCAL));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0x10000, AGX_CDM_MODE_INDIRECT_GLOBAL));
    fixture_fini(&f);
 
    fixture_init(&f, AGX_CHIP_G17D, 17, 0);
    assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_GLOBAL));
    assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_LOCAL));
    fixture_fini(&f);
+}
+
+/* On G15 with COMPUTE_TI_SPILL_LAUNCH, Mode-1 indirect group counts need the
+ * wide-visibility flush (0x600215fe). An intervening plain strong flush
+ * (0x60001560) must not drop pending_indirect_geom_flush; only a wide
+ * visibility flush or G15 inline strong tail clears it. */
+static void
+test_agx3b_native_indirect_groups_g15_barrier(void)
+{
+   static const enum agx_chip g15_chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G15C,
+   };
+   const VkMemoryBarrier2 cs_ind_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   const VkDependencyInfo cs_ind_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_ind_bar,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(g15_chips); ++i) {
+      struct fixture f;
+      fixture_init(&f, g15_chips[i], 15, 0);
+      f.dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+      list_inithead(&f.cmd.control_streams);
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      agx3_reset_cs_with_weak_barrier(&f);
+      *(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) =
+         0x60000160u;
+
+      /* Weak SSBO/indirect barrier marks pending_indirect_geom_flush. */
+      hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
+      assert(f.cs.pending_indirect_geom_flush);
+      assert(f.cs.stats.flushes == 0);
+
+      /* Plain strong flush (0x60001560) clears strong/SSBO state but MUST
+       * preserve pending_indirect_geom_flush on G15. */
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.memory_flush_end != f.cs.current);
+      assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
+             0x60001560u);
+      assert(f.cs.pending_indirect_geom_flush);
+
+      /* Wide-visibility flush (0x600215fe) upgrades in place and clears
+       * pending_indirect_geom_flush. */
+      hk_cdm_visibility_flush(&f.dev, &f.cs, true);
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
+             0x600215feu);
+      assert(!f.cs.pending_indirect_geom_flush);
+
+      /* Inline strong tail on G15 packs 0x600215fe, advancing memory_flush_end
+       * and clearing pending_indirect_geom_flush. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cs.pending_indirect_geom_flush = true;
+      hk_cdm_note_g17p_inline_strong_tail(&f.cmd, &f.cs);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(!f.cs.pending_indirect_geom_flush);
+
+      /* Stream close with pending_indirect_geom_flush upgrades even a plain
+       * strong tail (0x60001560) to wide-visibility 0x600215fe so a merged or
+       * coalesced successor stream opening with Mode-1 GROUPS_MODE sees the
+       * counts. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      *(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) =
+         0x60000160u;
+      hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
+      assert(f.cs.pending_indirect_geom_flush);
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
+             0x60001560u);
+      assert(f.cs.pending_indirect_geom_flush);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
+             0x600215feu);
+      assert(!f.cs.pending_indirect_geom_flush);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
 }
 
 /* Full CDM visibility flushes (including inline strong-tail flushes and AGX2
@@ -9492,6 +9595,7 @@ main(void)
    test_agx3_xfer_chain_orders_uploads();
    test_agx3_xfer_chain_links();
    test_g17p_indirect_ssbo_weak_barrier();
+   test_agx3b_native_indirect_groups_g15_barrier();
    test_cdm_stream_has_images_reset_after_full_flush();
    test_cdm_war_exec_only_narrowing();
    test_wave7_cdm_flush_narrowing();

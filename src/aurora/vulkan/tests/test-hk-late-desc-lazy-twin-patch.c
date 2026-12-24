@@ -4796,21 +4796,25 @@ build_sampled_2d_image_write_compute_shader(void)
 }
 
 static struct patch_fixture *
-batch_fixture_create(enum agx_chip chip)
+batch_fixture_create(enum agx_chip chip, uint64_t features)
 {
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
    fixture_init(f, chip);
+   f->dev.dev.params.features |= features;
    f->dev.rodata.bo = alloc_fake_bo(&f->dev.dev, 4096, AGX_BO_LOW_VA);
-   f->dev.g17p_grid_helper = compile_grid_helper(&f->dev);
+   if (!agx_dev_native_indirect_groups(&f->dev.dev))
+      f->dev.g17p_grid_helper = compile_grid_helper(&f->dev);
    return f;
 }
 
 static void
 batch_fixture_destroy(struct patch_fixture *f)
 {
-   hk_api_shader_destroy(&f->dev.vk, &f->dev.g17p_grid_helper->vk,
-                         &f->dev.vk.alloc);
+   if (f->dev.g17p_grid_helper) {
+      hk_api_shader_destroy(&f->dev.vk, &f->dev.g17p_grid_helper->vk,
+                            &f->dev.vk.alloc);
+   }
    fixture_finish(f);
    free(f);
 }
@@ -4919,8 +4923,9 @@ check_batched(enum agx_chip chip, const struct hk_cs *cs, unsigned count,
    }
 }
 
-/* The records of a native AGX3 compute stream: D for a direct launch, I for an
- * indirect one, B for a barrier. */
+/* The records of a native AGX3 compute stream: D for a direct launch, G for a
+ * Mode-1 indirect-groups launch, I for a Mode-2 compact indirect launch, B for
+ * a barrier. */
 struct cdm_records {
    char kinds[40];
    const uint8_t *at[40];
@@ -4941,12 +4946,16 @@ parse_cdm_records(const void *start, const void *end)
       if (type == 2)
          break;
       CHECK(type == 0 || type == 3);
-      const bool indirect = word0 & AGX3_G17P_NATIVE_INDIRECT_MODE;
-      const size_t size = type == 3  ? AGX3_CDM_BARRIER_SIZE
-                          : indirect ? AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE
-                                     : AGX3_CDM_DIRECT_LAUNCH_SIZE;
+      const uint32_t mode = (word0 >> 27) & 3;
+      CHECK(type == 3 || mode <= 2);
+      const size_t size =
+         type == 3   ? AGX3_CDM_BARRIER_SIZE
+         : mode == 2 ? AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE
+         : mode == 1 ? AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE
+                     : AGX3_CDM_DIRECT_LAUNCH_SIZE;
       CHECK(size <= left);
-      r.kinds[r.count] = type == 3 ? 'B' : indirect ? 'I' : 'D';
+      r.kinds[r.count] =
+         type == 3 ? 'B' : mode == 2 ? 'I' : mode == 1 ? 'G' : 'D';
       r.at[r.count++] = p;
       p += size;
    }
@@ -5059,11 +5068,18 @@ submit_and_check_twins(struct patch_fixture *f, struct hk_api_shader *twin,
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
                                     struct hk_lazy_twin_site) == count);
-   uint8_t before[8][AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE];
+   uint8_t before[8][AGX3_CDM_DIRECT_LAUNCH_SIZE];
+   size_t record_sizes[8];
    CHECK(count <= ARRAY_SIZE(before) &&
          count <= ARRAY_SIZE(captured_compute.programs));
-   for (unsigned i = 0; i < count; ++i)
-      memcpy(before[i], sites[i].record, sizeof(before[i]));
+   for (unsigned i = 0; i < count; ++i) {
+      const uint32_t mode = (agx3_cmdstream_load_le32(sites[i].record) >> 27) & 3;
+      record_sizes[i] =
+         mode == 2   ? AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE
+         : mode == 1 ? AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE
+                     : AGX3_CDM_DIRECT_LAUNCH_SIZE;
+      memcpy(before[i], sites[i].record, record_sizes[i]);
+   }
 
    captured_compute.program_count = 0;
    const uint32_t pack_gen = p_atomic_read(&f->cmd.pack_gen);
@@ -5097,34 +5113,37 @@ submit_and_check_twins(struct patch_fixture *f, struct hk_api_shader *twin,
       CHECK(((agx3_cmdstream_load_le32(record) ^
               agx3_cmdstream_load_le32(before[i])) &
              ~UINT32_C(0x07ffffff)) == 0);
-      CHECK(memcmp(record + 16, before[i] + 16, sizeof(before[i]) - 16) == 0);
+      CHECK(memcmp(record + 16, before[i] + 16, record_sizes[i] - 16) == 0);
    }
 }
 
-/* Indirect dispatches of a shader that can still get a twin batch like any
- * others: all grid helpers, one barrier, then all launches. The twin replaces
- * the shader of each launch at submit, and nothing else. */
+/* Indirect dispatches of a shader that can still get a twin batch on legacy
+ * G15 (helpers, barrier, Mode-2 launches) and emit inline Mode-1 GROUPS_MODE
+ * launches on HAL200 and TI-spill G15. The twin replaces the shader of each
+ * launch at submit, and nothing else. */
 static void
-test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
-                                bool force_full)
+test_batched_indirect_lazy_twin(enum agx_chip chip, uint64_t features,
+                                enum lazy_source source, bool force_full)
 {
    enum { BATCH = 4 };
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api = bind_lazy_compute_shader(f, source, &layout);
 
    for (unsigned i = 0; i < BATCH; ++i) {
       record_indirect(f, i);
-      check_batched(chip, &f->cs, i + 1, lazy_source_names[source]);
+      check_batched(chip, &f->cs, native_groups ? 0 : i + 1,
+                    lazy_source_names[source]);
    }
    struct cdm_records r = parse_cdm_records(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDDDB");
+   check_kinds(&r, native_groups ? "GGGGB" : "DDDDB");
 
    hk_flush_pending_indirect(&f->cmd, &f->cs);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
    check_batched(chip, &f->cs, 0, "after the flush");
    r = parse_cdm_records(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDDDBIIIIB");
+   check_kinds(&r, native_groups ? "GGGGB" : "DDDDBIIIIB");
 
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
@@ -5133,7 +5152,7 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
    for (unsigned i = 0; i < BATCH; ++i) {
       CHECK(sites[i].kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT);
       CHECK(sites[i].cs == &f->cs);
-      CHECK(sites[i].record == r.at[BATCH + 1 + i]);
+      CHECK(sites[i].record == r.at[native_groups ? i : BATCH + 1 + i]);
       CHECK(sites[i].needs_border == (source == LAZY_BORDER));
       CHECK(sites[i].needs_minmax == (source == LAZY_MINMAX));
       CHECK((sites[i].long_texel_trigger_mask != 0) ==
@@ -5184,14 +5203,19 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
    record_indirect(f, BATCH);
    CHECK(f->cmd.state.cs.shader == twin);
    hk_flush_pending_indirect(&f->cmd, &f->cs);
-   r = parse_cdm_records(end, f->cs.current);
-   check_kinds(&r, "DBIB");
+   /* Inline Mode-1 overlaps the prior dispatch by dropping its trailing weak
+    * barrier, so the new launch starts at end - AGX3_CDM_BARRIER_SIZE. */
+   const void *tail_start =
+      native_groups ? (const uint8_t *)end - AGX3_CDM_BARRIER_SIZE : end;
+   r = parse_cdm_records(tail_start, f->cs.current);
+   check_kinds(&r, native_groups ? "GB" : "DBIB");
+   const uint8_t *fresh = r.at[native_groups ? 0 : 2];
    for (unsigned i = 0; i < BATCH; ++i) {
       const uint8_t *record = sites[i].record;
       CHECK(agx3_cmdstream_load_le32(record) ==
-            agx3_cmdstream_load_le32(r.at[2]));
+            agx3_cmdstream_load_le32(fresh));
       CHECK(((agx3_cmdstream_load_le32(record + 4) ^
-              agx3_cmdstream_load_le32(r.at[2] + 4)) &
+              agx3_cmdstream_load_le32(fresh + 4)) &
              UINT32_C(0x003fffff)) == 0);
    }
 
@@ -5202,12 +5226,13 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
    batch_fixture_destroy(f);
 }
 
-/* A batch can hold launches that have no patch site, and a direct dispatch
- * ends it. Each site still names its own launch. */
+/* Indirect launches mixed with a shader without a twin and a direct dispatch:
+ * each site still names its own launch. */
 static void
-test_batched_indirect_mixed(enum agx_chip chip)
+test_batched_indirect_mixed(enum agx_chip chip, uint64_t features)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api =
       bind_lazy_compute_shader(f, LAZY_BORDER, &layout);
@@ -5220,7 +5245,8 @@ test_batched_indirect_mixed(enum agx_chip chip)
    record_indirect(f, 1);
    f->cmd.state.cs.shader = api;
    record_indirect(f, 2);
-   check_batched(chip, &f->cs, 3, "around a shader without a twin");
+   check_batched(chip, &f->cs, native_groups ? 0 : 3,
+                 "around a shader without a twin");
 
    push_for_launch(f, 3);
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
@@ -5228,15 +5254,23 @@ test_batched_indirect_mixed(enum agx_chip chip)
 
    record_indirect(f, 4);
    record_indirect(f, 5);
-   check_batched(chip, &f->cs, 2, "after a direct dispatch");
+   check_batched(chip, &f->cs, native_groups ? 0 : 2,
+                 "after a direct dispatch");
    hk_flush_pending_indirect(&f->cmd, &f->cs);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 
+   if (native_groups) {
+      const struct cdm_records all =
+         parse_cdm_records(f->cs.start, f->cs.current);
+      check_kinds(&all, "GGGDGGB");
+   }
    const struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDDIIIDDDII");
+   check_kinds(&r, native_groups ? "GGGDGG" : "DDDIIIDDDII");
    static const struct {
-      unsigned launch, record;
-   } expected[] = {{0, 3}, {2, 5}, {3, 6}, {4, 9}, {5, 10}};
+      unsigned launch, batched_record, native_record;
+   } expected[] = {
+      {0, 3, 0}, {2, 5, 2}, {3, 6, 3}, {4, 9, 4}, {5, 10, 5},
+   };
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
                                     struct hk_lazy_twin_site) ==
@@ -5244,7 +5278,9 @@ test_batched_indirect_mixed(enum agx_chip chip)
    unsigned launches[ARRAY_SIZE(expected)];
    for (unsigned i = 0; i < ARRAY_SIZE(expected); ++i) {
       launches[i] = expected[i].launch;
-      CHECK(sites[i].record == r.at[expected[i].record]);
+      const unsigned idx = native_groups ? expected[i].native_record
+                                         : expected[i].batched_record;
+      CHECK(sites[i].record == r.at[idx]);
    }
 
    uint8_t *before = snapshot(f->cs.start, f->cs.current);
@@ -5264,9 +5300,11 @@ test_batched_indirect_mixed(enum agx_chip chip)
 }
 
 /* While an acceleration-structure build is recorded, launches whose grid is
- * already in threads join the batch without a helper. */
+ * already in threads join the batch without a helper. On native Mode-1 chips,
+ * INDIRECT_GLOBAL flushes any open INDIRECT_LOCAL batch and emits inline. */
 static void
-test_batched_indirect_local(enum agx_chip chip, bool force_full)
+test_batched_indirect_local(enum agx_chip chip, uint64_t features,
+                            bool force_full)
 {
    static const enum agx_cdm_mode modes[] = {
       AGX_CDM_MODE_INDIRECT_LOCAL,
@@ -5274,7 +5312,8 @@ test_batched_indirect_local(enum agx_chip chip, bool force_full)
       AGX_CDM_MODE_INDIRECT_LOCAL,
       AGX_CDM_MODE_INDIRECT_GLOBAL,
    };
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api =
       bind_lazy_compute_shader(f, LAZY_LONG_TEXEL, &layout);
@@ -5292,26 +5331,29 @@ test_batched_indirect_local(enum agx_chip chip, bool force_full)
       };
       hk_dispatch_g17p_native(&f->cmd, &f->cs, s, grid, wg);
       CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
-      check_batched(chip, &f->cs, i + 1, "both indirect modes");
+      const unsigned expect_pending =
+         native_groups ? (modes[i] == AGX_CDM_MODE_INDIRECT_LOCAL ? 1 : 0)
+                       : i + 1;
+      check_batched(chip, &f->cs, expect_pending, "both indirect modes");
    }
    hk_flush_pending_indirect(&f->cmd, &f->cs);
    f->cmd.state.as_build_recording = false;
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 
    const struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDIIII");
+   check_kinds(&r, native_groups ? "IGIG" : "DDIIII");
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
                                     struct hk_lazy_twin_site) ==
          ARRAY_SIZE(modes));
    for (unsigned i = 0; i < ARRAY_SIZE(modes); ++i) {
       const uint8_t *record = sites[i].record;
-      CHECK(record == r.at[2 + i]);
+      CHECK(record == r.at[native_groups ? i : 2 + i]);
       const uint64_t grid_va =
          ((uint64_t)agx3_cmdstream_load_le32(record + 16) << 32) |
          agx3_cmdstream_load_le32(record + 20);
       CHECK((grid_va == UINT64_C(0x76000000) + i * 64) ==
-            (modes[i] == AGX_CDM_MODE_INDIRECT_LOCAL));
+            (native_groups || modes[i] == AGX_CDM_MODE_INDIRECT_LOCAL));
    }
 
    uint8_t *before = snapshot(f->cs.start, f->cs.current);
@@ -5331,16 +5373,33 @@ test_batched_indirect_local(enum agx_chip chip, bool force_full)
    batch_fixture_destroy(f);
 }
 
+static void
+record_indirect_local(struct patch_fixture *f, unsigned i)
+{
+   push_for_launch(f, i);
+   struct hk_shader *s = hk_only_variant(f->cmd.state.cs.shader);
+   const struct agx_workgroup wg =
+      agx_workgroup(s->b.info.workgroup_size[0], s->b.info.workgroup_size[1],
+                    s->b.info.workgroup_size[2]);
+   const struct agx_grid grid = {
+      .mode = AGX_CDM_MODE_INDIRECT_LOCAL,
+      .ptr = UINT64_C(0x76000000) + i * 64,
+   };
+   hk_dispatch_g17p_native(&f->cmd, &f->cs, s, grid, wg);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+}
+
 /* A batch that reaches its limit is flushed by the next dispatch, into a new
  * chunk of the stream. */
 static void
-test_batched_indirect_full_batch(enum agx_chip chip)
+test_batched_indirect_full_batch(enum agx_chip chip, uint64_t features)
 {
    /* HK_G17P_MAX_PENDING_INDIRECT */
    const unsigned limit =
       (HK_CS_CHUNK_SIZE - AGX_CDM_STREAM_LINK_LENGTH - HK_CS_SPACE_PADDING) /
       AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE;
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct agx_bo *streams =
       alloc_fake_bo(&f->dev.dev, 2 * HK_CS_CHUNK_SIZE, AGX_BO_LOW_VA);
    f->cmd.uploader.streams = (struct hk_uploader){
@@ -5356,10 +5415,25 @@ test_batched_indirect_full_batch(enum agx_chip chip)
    struct hk_api_shader *plain = compile_stage(
       &f->dev, MESA_SHADER_COMPUTE, build_plain_compute_shader(), 0, NULL);
 
-   record_indirect(f, 0);
-   f->cmd.state.cs.shader = plain;
-   record_indirect(f, 1);
-   f->cmd.state.cs.shader = api;
+   if (native_groups) {
+      /* Use INDIRECT_LOCAL under as_build_recording to exercise the Mode-2
+       * batch limit on chips whose INDIRECT_GLOBAL path is inline Mode-1;
+       * start with one direct launch so the full batch spills into a fresh
+       * chunk. */
+      f->cmd.state.cs.shader = plain;
+      hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 1, 1, 1);
+      f->cmd.state.cs.shader = api;
+      f->cmd.state.as_build_recording = true;
+      record_indirect_local(f, 0);
+      f->cmd.state.cs.shader = plain;
+      record_indirect_local(f, 1);
+      f->cmd.state.cs.shader = api;
+   } else {
+      record_indirect(f, 0);
+      f->cmd.state.cs.shader = plain;
+      record_indirect(f, 1);
+      f->cmd.state.cs.shader = api;
+   }
    check_batched(chip, &f->cs, 2, "before the limit");
 
    /* Repeat the plain launch rather than fill the fixture's upload buffers. */
@@ -5367,13 +5441,20 @@ test_batched_indirect_full_batch(enum agx_chip chip)
       &f->cs.pending_indirect, struct hk_g17p_pending_indirect, 1);
    for (unsigned i = 2; i < limit - 1; ++i)
       util_dynarray_append(&f->cs.pending_indirect, filler);
-   record_indirect(f, 2);
+   if (native_groups)
+      record_indirect_local(f, 2);
+   else
+      record_indirect(f, 2);
    check_batched(chip, &f->cs, limit, "at the limit");
    CHECK(f->cs.chunk.cpu == f->cdm_bo->_map);
 
-   record_indirect(f, 3);
+   if (native_groups)
+      record_indirect_local(f, 3);
+   else
+      record_indirect(f, 3);
    check_batched(chip, &f->cs, 1, "past the limit");
    hk_flush_pending_indirect(&f->cmd, &f->cs);
+   f->cmd.state.as_build_recording = false;
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 
    const uint8_t *chunk = streams->_map;
@@ -5404,17 +5485,18 @@ test_batched_indirect_full_batch(enum agx_chip chip)
    batch_fixture_destroy(f);
 }
 
-/* Merging streams copies batched launches, and the copies get patched. */
+/* Merging streams copies indirect launches, and the copies get patched. */
 static void
-test_batched_indirect_merge(enum agx_chip chip)
+test_batched_indirect_merge(enum agx_chip chip, uint64_t features)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api =
       bind_lazy_compute_shader(f, LAZY_LONG_TEXEL, &layout);
 
    record_indirect(f, 0);
-   check_batched(chip, &f->cs, 1, "in the first stream");
+   check_batched(chip, &f->cs, native_groups ? 0 : 1, "in the first stream");
    hk_flush_pending_indirect(&f->cmd, &f->cs);
 
    struct agx_bo *bo = alloc_fake_bo(&f->dev.dev, 64 * 1024, AGX_BO_LOW_VA);
@@ -5431,7 +5513,7 @@ test_batched_indirect_merge(enum agx_chip chip)
    f->cmd.current_cs.cs = &second;
    record_indirect(f, 1);
    record_indirect(f, 2);
-   check_batched(chip, &second, 2, "in the second stream");
+   check_batched(chip, &second, native_groups ? 0 : 2, "in the second stream");
    hk_flush_pending_indirect(&f->cmd, &second);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
    CHECK(second.lazy_twin_sites == 2);
@@ -5440,13 +5522,14 @@ test_batched_indirect_merge(enum agx_chip chip)
    f->cmd.current_cs.cs = &f->cs;
    CHECK(f->cs.lazy_twin_sites == 3);
    const struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DIDDII");
-   static const unsigned records[] = {1, 4, 5};
+   check_kinds(&r, native_groups ? "GGG" : "DIDDII");
+   static const unsigned batched_records[] = {1, 4, 5};
+   static const unsigned native_records[] = {0, 1, 2};
+   const unsigned *records = native_groups ? native_records : batched_records;
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) ==
-         ARRAY_SIZE(records));
-   for (unsigned i = 0; i < ARRAY_SIZE(records); ++i) {
+                                    struct hk_lazy_twin_site) == 3);
+   for (unsigned i = 0; i < 3; ++i) {
       CHECK(sites[i].cs == &f->cs);
       CHECK(sites[i].record == r.at[records[i]]);
    }
@@ -5469,12 +5552,13 @@ test_batched_indirect_merge(enum agx_chip chip)
    batch_fixture_destroy(f);
 }
 
-/* vkEndCommandBuffer() emits an open batch before it patches in the full twin
+/* vkEndCommandBuffer() emits any open batch before it patches in the full twin
  * of a command buffer that can be pending more than once. */
 static void
-test_batched_indirect_simultaneous_use(enum agx_chip chip)
+test_batched_indirect_simultaneous_use(enum agx_chip chip, uint64_t features)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api =
       bind_lazy_compute_shader(f, LAZY_LONG_TEXEL, &layout);
@@ -5484,7 +5568,8 @@ test_batched_indirect_simultaneous_use(enum agx_chip chip)
 
    record_indirect(f, 0);
    record_indirect(f, 1);
-   check_batched(chip, &f->cs, 2, "before vkEndCommandBuffer()");
+   check_batched(chip, &f->cs, native_groups ? 0 : 2,
+                 "before vkEndCommandBuffer()");
 
    struct hk_api_shader *twin =
       hk_resolve_emulation_twin_ex(&f->dev, api, true, false);
@@ -5494,7 +5579,7 @@ test_batched_indirect_simultaneous_use(enum agx_chip chip)
    check_batched(chip, &f->cs, 0, "after vkEndCommandBuffer()");
 
    const struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDII");
+   check_kinds(&r, native_groups ? "GG" : "DDII");
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
                                     struct hk_lazy_twin_site) == 2);
@@ -5503,7 +5588,7 @@ test_batched_indirect_simultaneous_use(enum agx_chip chip)
    CHECK(captured_compute.program_count == 2);
    const struct hk_linked_shader *linked = hk_only_variant(twin)->only_linked;
    for (unsigned i = 0; i < 2; ++i) {
-      CHECK(sites[i].record == r.at[2 + i]);
+      CHECK(sites[i].record == r.at[native_groups ? i : 2 + i]);
       CHECK(captured_compute.shader_vas[i] ==
             linked->b.bo->va->addr + linked->b.entry_offset);
       CHECK(loaded_push(&captured_compute.programs[i]) == launch_push(i));
@@ -5526,26 +5611,34 @@ test_batched_indirect_simultaneous_use(enum agx_chip chip)
 /* A recording that failed never emits its batch. Its sites have no launch, and
  * patching skips them. */
 static void
-test_batched_indirect_failed_recording(enum agx_chip chip)
+test_batched_indirect_failed_recording(enum agx_chip chip, uint64_t features)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api =
       bind_lazy_compute_shader(f, LAZY_LONG_TEXEL, &layout);
 
-   record_indirect(f, 0);
-   record_indirect(f, 1);
+   if (native_groups) {
+      f->cmd.state.as_build_recording = true;
+      record_indirect_local(f, 0);
+      record_indirect_local(f, 1);
+   } else {
+      record_indirect(f, 0);
+      record_indirect(f, 1);
+   }
    check_batched(chip, &f->cs, 2, "before the failure");
    f->cmd.vk.record_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
    hk_flush_pending_indirect(&f->cmd, &f->cs);
+   f->cmd.state.as_build_recording = false;
    check_batched(chip, &f->cs, 0, "after the failure");
    struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DD");
+   check_kinds(&r, native_groups ? "" : "DD");
 
    CHECK(hk_cmd_buffer_patch_lazy_twin_sites(&f->cmd, true) == VK_SUCCESS);
    CHECK(f->cmd.lazy_twin_bos.size == 0);
    r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DD");
+   check_kinds(&r, native_groups ? "" : "DD");
 
    hk_api_shader_destroy(&f->dev.vk, &api->vk, &f->dev.vk.alloc);
    free(layout);
@@ -5579,15 +5672,22 @@ record_compute_barrier(struct patch_fixture *f)
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 }
 
-/* Launch A waits in a batch while launch B, which joins it, records a strong
- * flush that an earlier barrier deferred. That flush precedes A in the stream.
- * If A writes an image, the barrier before dispatch C, which samples it, still
- * has to record a strong flush. If A writes only buffers, the barrier keeps
- * the weak ordering record. Returns whether the barrier did as expected. */
+/* On legacy G15, launch A waits in a batch while launch B, which joins it,
+ * records a strong flush that precedes A in the stream: if A writes an image,
+ * the barrier before C still records a strong flush.
+ * On HAL200 (inline Mode-1), A runs before B's flush, so B's strong flush
+ * already covers A's image write and the barrier after read-only B stays weak.
+ * On TI-spill G15 (inline Mode-1 + indirect geometry flush), A upgrades the
+ * preceding barrier to 0x600215fe, overlaps read-only B, and the barrier
+ * before C flushes iff A wrote an image. */
 static bool
-test_batched_indirect_image_write(enum agx_chip chip, bool writes_image)
+test_batched_indirect_image_write(enum agx_chip chip, uint64_t features,
+                                  bool writes_image)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
+   const bool g15_geom_flush =
+      native_groups && agx_chip_indirect_geometry_flush(chip);
    static const VkDescriptorType image_types[] = {
       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -5639,14 +5739,15 @@ test_batched_indirect_image_write(enum agx_chip chip, bool writes_image)
    /* A */
    f->cmd.state.cs.shader = writes_image ? image_write : plain;
    record_indirect(f, 1);
-   check_batched(chip, &f->cs, 1, "with a flush deferred");
-   CHECK(f->cs.pending_ssbo_image_flush);
+   check_batched(chip, &f->cs, native_groups ? 0 : 1, "with a flush deferred");
+   CHECK(f->cs.pending_ssbo_image_flush == !g15_geom_flush);
    CHECK(f->cmd.state.cs.cdm_stream_has_images == writes_image);
 
    /* B */
    f->cmd.state.cs.shader = texel_read;
    record_indirect(f, 2);
-   check_batched(chip, &f->cs, 2, "behind the deferred flush");
+   check_batched(chip, &f->cs, native_groups ? 0 : 2,
+                 "behind the deferred flush");
    CHECK(!f->cs.pending_ssbo_image_flush);
 
    record_compute_barrier(f);
@@ -5657,20 +5758,38 @@ test_batched_indirect_image_write(enum agx_chip chip, bool writes_image)
    record_direct(f, 3);
    CHECK(f->cmd.current_cs.cs == &f->cs);
 
-   /* The earlier dispatch, the helpers of A and B, A and B, and C. */
    const struct cdm_records r = parse_cdm_records(f->cs.start, f->cs.current);
-   check_kinds(&r, "DBDBDBIIBDB");
    uint8_t strong[AGX3_CDM_BARRIER_SIZE];
    CHECK(hk_cdm_pack_visibility_flush(&f->dev, false, strong));
-   CHECK(memcmp(r.at[1], strong, sizeof(strong)) != 0);
-   CHECK(memcmp(r.at[3], strong, sizeof(strong)) == 0);
-   const bool flushed = memcmp(r.at[8], strong, sizeof(strong)) == 0;
-   if (flushed != writes_image) {
+   bool ok = false;
+   if (g15_geom_flush) {
+      uint8_t wide[AGX3_CDM_BARRIER_SIZE];
+      CHECK(hk_cdm_pack_visibility_flush(&f->dev, true, wide));
+      check_kinds(&r, "DBGGBDB");
+      CHECK(memcmp(r.at[1], wide, sizeof(wide)) == 0);
+      const bool flushed = memcmp(r.at[4], strong, sizeof(strong)) == 0;
+      ok = flushed == writes_image;
+   } else if (native_groups) {
+      check_kinds(&r, "DBGBGBDB");
+      CHECK(memcmp(r.at[1], strong, sizeof(strong)) != 0);
+      CHECK(memcmp(r.at[3], strong, sizeof(strong)) == 0);
+      /* B's flush already followed A, so the barrier after read-only B stays
+       * weak regardless of whether A wrote an image. */
+      ok = memcmp(r.at[5], strong, sizeof(strong)) != 0;
+   } else {
+      /* The earlier dispatch, the helpers of A and B, A and B, and C. */
+      check_kinds(&r, "DBDBDBIIBDB");
+      CHECK(memcmp(r.at[1], strong, sizeof(strong)) != 0);
+      CHECK(memcmp(r.at[3], strong, sizeof(strong)) == 0);
+      const bool flushed = memcmp(r.at[8], strong, sizeof(strong)) == 0;
+      ok = flushed == writes_image;
+   }
+   if (!ok) {
       fprintf(stderr,
-              "FAIL: chip %u: %s flush between a batched launch that writes "
-              "%s and the dispatch behind the barrier\n",
-              chip, flushed ? "a needless" : "no",
-              writes_image ? "an image" : "buffers");
+              "FAIL: chip %u (features=%#llx): unexpected barrier state for "
+              "indirect launch writing %s (records=%s)\n",
+              chip, (unsigned long long)features,
+              writes_image ? "an image" : "buffers", r.kinds);
    }
 
    hk_api_shader_destroy(&f->dev.vk, &image_read->vk, &f->dev.vk.alloc);
@@ -5680,17 +5799,18 @@ test_batched_indirect_image_write(enum agx_chip chip, bool writes_image)
    free(texel_layout);
    free(image_layout);
    batch_fixture_destroy(f);
-   return flushed == writes_image;
+   return ok;
 }
 
 /* Indirect dispatches of a shader that only reads its late-bound texel buffer
- * as floats batch without sites to patch. Once there is a long view, the next
+ * as floats run without sites to patch. Once there is a long view, the next
  * dispatch uses the twin, and the recorded ones keep their program. */
 static void
-test_batched_indirect_late_float(enum agx_chip chip)
+test_batched_indirect_late_float(enum agx_chip chip, uint64_t features)
 {
    enum { BATCH = 4 };
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout = create_late_layout(
       &f->pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
       VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
@@ -5705,14 +5825,15 @@ test_batched_indirect_late_float(enum agx_chip chip)
 
    for (unsigned i = 0; i < BATCH; ++i) {
       record_indirect(f, i);
-      check_batched(chip, &f->cs, i + 1, "late float texel buffer");
+      check_batched(chip, &f->cs, native_groups ? 0 : i + 1,
+                    "late float texel buffer");
    }
    struct cdm_records r = parse_cdm_records(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDDDB");
+   check_kinds(&r, native_groups ? "GGGGB" : "DDDDB");
    hk_flush_pending_indirect(&f->cmd, &f->cs);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
    r = parse_cdm_records(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDDDBIIIIB");
+   check_kinds(&r, native_groups ? "GGGGB" : "DDDDBIIIIB");
    CHECK(f->cmd.lazy_twin_sites.size == 0 && f->cs.lazy_twin_sites == 0);
 
    need_emulation(f, LAZY_LONG_TEXEL);
@@ -5726,14 +5847,17 @@ test_batched_indirect_late_float(enum agx_chip chip)
 
    for (unsigned i = 0; i < BATCH; ++i) {
       record_indirect(f, BATCH + i);
-      check_batched(chip, &f->cs, i + 1, "late float texel buffer twin");
+      check_batched(chip, &f->cs, native_groups ? 0 : i + 1,
+                    "late float texel buffer twin");
    }
    const struct hk_api_shader *twin = f->cmd.state.cs.shader;
    CHECK(twin != api && twin->long_texel_lowered && !twin->long_texel_source);
    hk_flush_pending_indirect(&f->cmd, &f->cs);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
-   r = parse_cdm_records(end, f->cs.current);
-   check_kinds(&r, "DDDDBIIIIB");
+   const void *tail_start =
+      native_groups ? (const uint8_t *)end - AGX3_CDM_BARRIER_SIZE : end;
+   r = parse_cdm_records(tail_start, f->cs.current);
+   check_kinds(&r, native_groups ? "GGGGB" : "DDDDBIIIIB");
    CHECK(f->cmd.lazy_twin_sites.size == 0 && f->cs.lazy_twin_sites == 0);
 
    free(before);
@@ -5745,9 +5869,10 @@ test_batched_indirect_late_float(enum agx_chip chip)
 /* A direct dispatch of a shader that never reads the group count does not store
  * it, unless the command buffer may be patched to a twin that does. */
 static void
-test_direct_late_texel_group_count(enum agx_chip chip, bool integer)
+test_direct_late_texel_group_count(enum agx_chip chip, uint64_t features,
+                                   bool integer)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
    struct hk_descriptor_set_layout *layout = create_late_layout(
       &f->pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
       VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
@@ -5787,36 +5912,45 @@ test_direct_late_texel_group_count(enum agx_chip chip, bool integer)
 static void
 test_batched_indirect(void)
 {
-   /* One chip for each command stream and GPR file of the native path. */
-   static const enum agx_chip chips[] = {
-      AGX_CHIP_G15G,
-      AGX_CHIP_G16G,
-      AGX_CHIP_G17P,
+   /* Cover legacy batched Mode-2 (G15G without TI spill) as well as native
+    * Mode-1 GROUPS_MODE across G15G TI-spill, G16G, and G17P. */
+   static const struct {
+      enum agx_chip chip;
+      uint64_t features;
+   } targets[] = {
+      {AGX_CHIP_G15G, 0},
+      {AGX_CHIP_G15G, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH},
+      {AGX_CHIP_G16G, 0},
+      {AGX_CHIP_G17P, 0},
    };
-   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      const enum agx_chip chip = chips[c];
+   for (unsigned c = 0; c < ARRAY_SIZE(targets); ++c) {
+      const enum agx_chip chip = targets[c].chip;
+      const uint64_t features = targets[c].features;
       for (unsigned source = 0; source < LAZY_SOURCE_COUNT; ++source) {
-         test_batched_indirect_lazy_twin(chip, source, false);
-         test_batched_indirect_lazy_twin(chip, source, true);
+         test_batched_indirect_lazy_twin(chip, features, source, false);
+         test_batched_indirect_lazy_twin(chip, features, source, true);
       }
-      test_batched_indirect_late_float(chip);
-      test_direct_late_texel_group_count(chip, false);
-      test_direct_late_texel_group_count(chip, true);
-      test_batched_indirect_mixed(chip);
-      test_batched_indirect_local(chip, false);
-      test_batched_indirect_local(chip, true);
-      test_batched_indirect_full_batch(chip);
-      test_batched_indirect_merge(chip);
-      test_batched_indirect_simultaneous_use(chip);
-      test_batched_indirect_failed_recording(chip);
-      fprintf(stderr, "chip %u batched indirect lazy twins OK\n", chip);
+      test_batched_indirect_late_float(chip, features);
+      test_direct_late_texel_group_count(chip, features, false);
+      test_direct_late_texel_group_count(chip, features, true);
+      test_batched_indirect_mixed(chip, features);
+      test_batched_indirect_local(chip, features, false);
+      test_batched_indirect_local(chip, features, true);
+      test_batched_indirect_full_batch(chip, features);
+      test_batched_indirect_merge(chip, features);
+      test_batched_indirect_simultaneous_use(chip, features);
+      test_batched_indirect_failed_recording(chip, features);
+      fprintf(stderr, "chip %u (features=%#llx) indirect lazy twins OK\n",
+              chip, (unsigned long long)features);
    }
 
    /* Report every chip before failing. */
    bool image_writes_ok = true;
-   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      image_writes_ok &= test_batched_indirect_image_write(chips[c], false);
-      image_writes_ok &= test_batched_indirect_image_write(chips[c], true);
+   for (unsigned c = 0; c < ARRAY_SIZE(targets); ++c) {
+      image_writes_ok &= test_batched_indirect_image_write(
+         targets[c].chip, targets[c].features, false);
+      image_writes_ok &= test_batched_indirect_image_write(
+         targets[c].chip, targets[c].features, true);
    }
    CHECK(image_writes_ok);
 }

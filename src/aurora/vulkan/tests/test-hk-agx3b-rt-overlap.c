@@ -161,9 +161,11 @@ fixture_init(struct fixture *f, enum agx_chip chip, uint64_t features)
    };
 
    /* The grid helper of an indirect launch: any kernel without resources of
-    * its own does, only its launch record is looked at. */
+    * its own does, only its launch record is looked at. Chips with native
+    * Mode-1 indirect groups need no non-sparse helper at all. */
    f->grid_helper = create_api_shader(&f->shader);
-   dev->g17p_grid_helper = f->grid_helper;
+   dev->g17p_grid_helper =
+      agx_dev_native_indirect_groups(&dev->dev) ? NULL : f->grid_helper;
 
    create_upload(f, &f->cmd->uploader.main);
    create_upload(f, &f->cmd->uploader.root);
@@ -311,15 +313,15 @@ test_direct(enum agx_chip chip, uint64_t features)
  * traces: the second launch always has a barrier, the first one only if the
  * two may not overlap. */
 static size_t
-indirect_pair_B(struct fixture *f, uint32_t scratch_size,
+indirect_pair_B(struct fixture *f, bool is_rt, uint32_t scratch_size,
                 uint64_t trace_rays_addr)
 {
    const size_t helper = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE;
 
    app_barrier(f);
-   assert(dispatch_grid_delta_B(f, agx_grid_indirect(0x2000), true,
+   assert(dispatch_grid_delta_B(f, agx_grid_indirect(0x2000), is_rt,
                                 scratch_size, trace_rays_addr) == helper);
-   assert(dispatch_grid_delta_B(f, agx_grid_indirect(0x2010), true,
+   assert(dispatch_grid_delta_B(f, agx_grid_indirect(0x2010), is_rt,
                                 scratch_size, trace_rays_addr) ==
           helper - AGX3_CDM_BARRIER_SIZE);
    assert(util_dynarray_num_elements(&f->cs.pending_indirect,
@@ -339,23 +341,77 @@ test_batched_indirect(enum agx_chip chip, uint64_t features)
    static struct fixture f;
    fixture_init(&f, chip, features);
 
-   const size_t full = 2 * AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE;
-   const size_t elided = full - AGX3_CDM_BARRIER_SIZE;
-
    assert(dispatch_delta_B(&f, false, 0, 0) ==
           AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE);
 
-   assert(indirect_pair_B(&f, 0, 0) == elided);
-   assert(indirect_pair_B(&f, 0, 0x1000) == elided);
+   if (agx_dev_native_indirect_groups(&f.dev.dev)) {
+      const size_t full = AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE;
+      const size_t elided = full - AGX3_CDM_BARRIER_SIZE;
+      const size_t direct_elided =
+         AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE - AGX3_CDM_BARRIER_SIZE;
+      assert(full == 40 && elided == 36);
+
+      /* Barrier keeps the ordering record (wide-visibility 0x600215fe on G15,
+       * weak 0x60000160 on HAL200); the second Mode-1 launch overlaps. */
+      app_barrier(&f);
+      const uint32_t *bar_before = (const uint32_t *)f.cs.current - 1;
+      assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2000), true, 0, 0) ==
+             full);
+      assert(!f.cs.pending_indirect.size);
+      assert(*bar_before ==
+             (agx_chip_indirect_geometry_flush(chip) ? 0x600215feu
+                                                     : 0x60000160u));
+      assert(f.cs.app_dispatch_end == f.cs.current);
+      assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2010), true, 0,
+                                   0x1000) == elided);
+      assert(f.cs.app_dispatch_end == f.cs.current);
+
+      /* Direct and Mode-1 indirect launches overlap in either order. */
+      assert(dispatch_delta_B(&f, false, 0, 0) == direct_elided);
+      assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2020), true, 0,
+                                   0x1000) == elided);
+      assert(f.cs.app_dispatch_end == f.cs.current);
+
+      /* Global-stack RT traces stay isolated; plain indirect launches still
+       * overlap with each other. */
+      f.cs.rt_global_stack_bo = (struct agx_bo *)1;
+      assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2030), true, 0,
+                                   0x1000) == full);
+      assert(!f.cs.app_dispatch_end);
+      assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2040), true, 0, 0) ==
+             full);
+      assert(f.cs.app_dispatch_end == f.cs.current);
+      assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2050), true, 0, 0) ==
+             elided);
+      f.cs.rt_global_stack_bo = NULL;
+
+      assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2060), true,
+                                   HK_M5_OVERLAP_MAX_SCRATCH_B * 2,
+                                   0x1000) == full);
+      assert(!f.cs.app_dispatch_end);
+      assert(!f.cs.pending_indirect.size);
+
+      fixture_fini(&f);
+      return;
+   }
+
+   const size_t full = 2 * AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE;
+   const size_t elided = full - AGX3_CDM_BARRIER_SIZE;
+   const bool is_rt =
+      agx_chip_native_hal200(chip) || agx_dev_g15_spill_launch(&f.dev.dev);
+
+   assert(indirect_pair_B(&f, is_rt, 0, 0) == elided);
+   assert(indirect_pair_B(&f, is_rt, 0, 0x1000) == elided);
    assert(f.cs.app_dispatch_end == f.cs.current);
 
    f.cs.rt_global_stack_bo = (struct agx_bo *)1;
-   assert(indirect_pair_B(&f, 0, 0x1000) == full);
+   assert(indirect_pair_B(&f, is_rt, 0, 0x1000) == full);
    assert(!f.cs.app_dispatch_end);
-   assert(indirect_pair_B(&f, 0, 0) == elided);
+   assert(indirect_pair_B(&f, is_rt, 0, 0) == elided);
    f.cs.rt_global_stack_bo = NULL;
 
-   assert(indirect_pair_B(&f, HK_M5_OVERLAP_MAX_SCRATCH_B * 2, 0x1000) == full);
+   assert(indirect_pair_B(&f, is_rt, HK_M5_OVERLAP_MAX_SCRATCH_B * 2, 0x1000) ==
+          full);
    assert(!f.cs.app_dispatch_end);
 
    fixture_fini(&f);
@@ -583,7 +639,9 @@ test_multi_dispatch(enum agx_chip chip, uint64_t features)
       .size = 64,
    };
    const VkCommandBuffer cb = hk_cmd_buffer_to_handle(f.cmd);
-   const unsigned per_trace = 1 + 2 * ARRAY_SIZE(kernels);
+   const bool native_groups = agx_dev_native_indirect_groups(&f.dev.dev);
+   const unsigned per_trace =
+      native_groups ? (1 + ARRAY_SIZE(kernels)) : (1 + 2 * ARRAY_SIZE(kernels));
 
    for (unsigned form = 0; form < 3; ++form) {
       if (form == 0)
@@ -592,6 +650,8 @@ test_multi_dispatch(enum agx_chip chip, uint64_t features)
          hk_CmdTraceRaysIndirectKHR(cb, &sbt, &sbt, &sbt, &sbt, 0x123456000ull);
       else
          hk_CmdTraceRaysIndirect2KHR(cb, 0x234567000ull);
+      if (native_groups)
+         assert(!f.cs.pending_indirect.size);
       hk_flush_pending_indirect(f.cmd, &f.cs);
       assert(!vk_command_buffer_has_error(&f.cmd->vk));
 
@@ -767,6 +827,10 @@ main(void)
       if (agx_chip_native_hal200(devices[i].chip))
          test_indirect_trace(devices[i].chip, devices[i].features, true);
    }
+
+   /* Legacy G15 without COMPUTE_TI_SPILL_LAUNCH keeps the batched grid-helper
+    * + Mode-2 path. */
+   test_batched_indirect(AGX_CHIP_G15S, 0);
 
    printf("hk_agx3b_rt_overlap: all checks passed\n");
    return 0;

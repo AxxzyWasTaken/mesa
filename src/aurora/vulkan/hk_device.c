@@ -1084,8 +1084,15 @@ hk_init_g17p_grid_helper(struct hk_device *dev,
    if (!agx_chip_native_indirect_compute(dev->dev.chip))
       return VK_SUCCESS;
 
-   VkResult result = hk_build_g17p_grid_helper(dev, pAllocator, false,
-                                               &dev->g17p_grid_helper);
+   /* HAL200 (G16G/G17P) and G15 with the HAL200-layout spill-carrying launch
+    * emit Mode-1 GROUPS_MODE (0x08000000) directly for non-sparse indirect
+    * dispatches and only need the sparse residency grid helper. Legacy G15
+    * keeps the non-sparse grid helper for Mode-2 launches. */
+   VkResult result = VK_SUCCESS;
+   if (!agx_dev_native_indirect_groups(&dev->dev)) {
+      result = hk_build_g17p_grid_helper(dev, pAllocator, false,
+                                         &dev->g17p_grid_helper);
+   }
 
    /* Only a sparse residency buffer can carry a residency bitmap, so only a
     * device that enabled the feature can ever select this helper; skip

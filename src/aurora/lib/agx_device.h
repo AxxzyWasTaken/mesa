@@ -898,6 +898,20 @@ agx_dev_query_ti_spill(const struct agx_device *dev)
    return agx_chip_query_ti_spill(dev->chip) || agx_dev_g15_spill_launch(dev);
 }
 
+/* Whether this native AGX3B device admits the 9-word (36-byte) Mode-1
+ * GROUPS_MODE (0x08000000) hardware indirect compute launch, which reads three
+ * threadgroup counts directly from memory and carries the local workgroup size
+ * inline. Grounded on HAL200 (G16G, G17P) and G15 with the HAL200-layout
+ * spill-carrying compute launch (agx_dev_g15_spill_launch()); legacy G15
+ * firmware keeps the grid-helper + Mode-2 path. */
+static inline bool
+agx_dev_native_indirect_groups(const struct agx_device *dev)
+{
+   return (agx_chip_native_hal200(dev->chip) ||
+           agx_dev_g15_spill_launch(dev)) &&
+          agx_chip_has_record(dev->chip, AGX_RECORD_CDM_INDIRECT_LAUNCH_36);
+}
+
 struct agx_va *agx_va_alloc(struct agx_device *dev, uint64_t size_B,
                             uint64_t align_B, enum agx_va_flags flags,
                             uint64_t fixed_va);

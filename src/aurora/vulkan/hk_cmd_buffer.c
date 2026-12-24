@@ -4831,6 +4831,21 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_cdm_note_alias_site(cmd, cs);
    }
 
+   /* On G15 with native Mode-1 GROUPS_MODE (agx_dev_native_indirect_groups()),
+    * CDM fetch of indirect group counts needs the wide-visibility flush
+    * (0x600215fe). Record whenever a dependency makes prior stream writes
+    * available without already ending in that flush, so an intervening plain
+    * strong flush (0x60001560) cannot clear the need. */
+   if (cs && cs->stats.cmds > 0 &&
+       agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+       agx_dev_native_indirect_groups(&dev->dev) &&
+       !no_cache_flush && cs->current != cs->memory_flush_end &&
+       ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
+                      (fs2cs_stream ? HK_SYNC_GFX : 0))) ||
+        chains_fetch)) {
+      cs->pending_indirect_geom_flush = true;
+   }
+
    /* A chain starts where a transfer's writes are made available, and goes on
     * from any stage it reached. Once it lets compute work fetch descriptors,
     * no dispatch may skip the flush that is still owed. */

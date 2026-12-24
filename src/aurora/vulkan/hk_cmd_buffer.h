@@ -3261,6 +3261,12 @@ struct hk_cs {
     * ALL_GRAPHICS / ALL_COMMANDS with INDIRECT_COMMAND_READ / MEMORY_READ, or
     * explicit INDIRECT_COMMAND_READ_BIT). Cleared on any strong CDM flush. */
    bool pending_indirect_arg_flush;
+   /* G15 CDM (agx_chip_indirect_geometry_flush()): a barrier or plain strong
+    * flush (0x60001560) made prior writes available without emitting the
+    * wide-visibility flush (0x600215fe) that CDM's direct indirect-argument
+    * fetch (Mode-1 GROUPS_MODE) requires on G15. Cleared only on a
+    * memory-scoped / wide-visibility flush or at stream close. */
+   bool pending_indirect_geom_flush;
 
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
@@ -4760,6 +4766,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_image_flush = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
+      a->pending_indirect_geom_flush =
+         a->current != a->memory_flush_end &&
+         (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
@@ -4791,6 +4800,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_image_flush = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
+      a->pending_indirect_geom_flush =
+         a->current != a->memory_flush_end &&
+         (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
@@ -10392,7 +10404,9 @@ hk_compute_launch_takes_scratch(const struct agx_device *dev)
 
 /* Record a G17P inline flags=5 strong tail: clears cdm_stream_has_images for
  * the open compute stream without advancing memory_flush_end or dropping
- * pending memory-scoped/transfer visibility flushes. */
+ * pending memory-scoped/transfer visibility flushes. On G15, the inline
+ * flags=5 tail packs wide_visibility (0x600215fe), which also satisfies
+ * memory_flush_end and pending_indirect_geom_flush. */
 static inline void
 hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs)
@@ -10400,6 +10414,11 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    cs->anatomy_strong_tails++;
    cs->strong_flush_end = cs->current;
    cs->weak_barrier_end = NULL;
+   if (cmd->vk.base.device &&
+       agx_chip_indirect_geometry_flush(hk_cmd_buffer_device(cmd)->dev.chip)) {
+      cs->memory_flush_end = cs->current;
+      cs->pending_indirect_geom_flush = false;
+   }
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
       cmd->state.cs.cdm_stream_has_as_build = false;
