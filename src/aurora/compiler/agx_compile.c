@@ -33124,7 +33124,8 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       !key->fast_compile && !post_opt_skip && !key->secondary &&
       !key->no_preamble && is_agx3_early &&
       (nir->info.stage == MESA_SHADER_COMPUTE ||
-       nir->info.stage == MESA_SHADER_VERTEX) &&
+       nir->info.stage == MESA_SHADER_VERTEX ||
+       nir->info.stage == MESA_SHADER_FRAGMENT) &&
       (key->max_preamble_uniforms == 0 || key->max_preamble_uniforms > 480u);
    nir_shader *pre_preamble_480_clone =
       maybe_preamble_480_rollback ? nir_shader_clone(NULL, nir) : NULL;
@@ -33523,7 +33524,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
           (!key->dev.emit_agx3d || nir->info.stage == MESA_SHADER_COMPUTE));
       const unsigned max_preamble_allocated =
-         (is_agx3b && nir->info.stage == MESA_SHADER_FRAGMENT)
+         (is_agx3 && nir->info.stage == MESA_SHADER_FRAGMENT)
             ? AGX3B_FRAGMENT_PREAMBLE_LIMIT
             : 512u;
       NIR_PASS(post_opt_progress, nir, agx_nir_place_preamble_handles_low,

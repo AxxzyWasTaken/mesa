@@ -1512,12 +1512,12 @@ pass(agx_context *ctx, bool late_m5_float)
    struct constant_info *stack_flat[CONST_TABLE_INLINE_CAP];
    struct constant_info **flat = stack_flat;
 
-   /* AGX3B image writes can address a four-half-aligned PBE heap across
+   /* AGX3 image writes can address a four-half-aligned PBE heap across
     * the full file. Reserve its pointer and eight blend halves for a
     * spilling epilog, independently of the low uniform DMA limit.
     */
    const unsigned max_uniforms =
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      agx_isa_is_agx3(ctx->key->dev.encoding) &&
             ctx->stage == MESA_SHADER_FRAGMENT
          ? AGX_NUM_UNIFORMS - 4 - 8
          : AGX_NUM_UNIFORMS;

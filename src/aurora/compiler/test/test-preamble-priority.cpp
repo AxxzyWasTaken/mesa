@@ -1054,3 +1054,128 @@ TEST_F(PreamblePriority, PartialStoreKeepsItsVectorWidth)
    EXPECT_EQ(sizes[0], 2u);
    ralloc_free(b.shader);
 }
+
+/* On AGX3C, fragment preambles expand past 480 halves up to
+ * AGX3B_FRAGMENT_PREAMBLE_LIMIT (500) while reserving the trailing 12 halves
+ * below 512 and preserving explicit caller caps (such as 480-half rollback). */
+TEST_F(PreamblePriority, Agx3cFragmentExpandsTo500AndRespectsCap)
+{
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3c_fs500");
+      for (unsigned i = 0; i < 252; ++i)
+         consume(&b, ubo_load(&b, 1, 4 * i));
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, &flatten));
+      EXPECT_GT(main_loads(b.shader, 1), 0u);
+      EXPECT_GT(sizes[0], 480u);
+      EXPECT_LE(sizes[0], AGX3B_FRAGMENT_PREAMBLE_LIMIT);
+      EXPECT_LE(ALIGN_POT(sizes[0], 4u), AGX3B_FRAGMENT_PREAMBLE_LIMIT);
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3c_fs480");
+      for (unsigned i = 0; i < 252; ++i)
+         consume(&b, ubo_load(&b, 1, 4 * i));
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble_capped(b.shader, sizes, true, true,
+                                              false, false, 480u, &flatten));
+      EXPECT_GT(sizes[0], 0u);
+      EXPECT_LE(sizes[0], 480u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* On AGX3C, a small setup branch (such as `if (local_invocation_index == 0)`)
+ * preceding a dominant top-level bounds guard wrapping > 80% of main's blocks
+ * must not cause the dominant guard to incur the /8 cold-branch penalty. */
+TEST_F(PreamblePriority, Agx3cTopLevelComputeGuardToleratesSetupIf)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c_compute_guard");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *dims = ubo_load(&b, 1, 0);
+
+   /* Small setup branch before the dominant bounds guard. */
+   nir_push_if(&b, nir_ieq_imm(&b, lid, 0));
+   consume(&b, nir_imm_int(&b, 1));
+   nir_pop_if(&b, NULL);
+
+   /* 140 entry-block vec2 loads (560 halves > 504 limit, benefit/half = 2.5).
+    * If the dominant compute guard were penalized /8, these entry-block loads
+    * would outbid the guard body's multi-use cross-block vec4 loads
+    * (benefit/half = 25 / 8 = 3.125 unpenalized vs 0.39 penalized). */
+   for (unsigned i = 0; i < 140; ++i)
+      consume(&b, ubo_load(&b, 2, 4096 + 8 * i));
+
+   /* Dominant bounds guard wrapping > 80% of main's blocks. */
+   nir_push_if(&b, nir_ult(&b, gid, dims));
+   nir_def *hot_vecs[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      hot_vecs[i] = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                                 nir_imm_int(&b, 16 * (i + 1)),
+                                 .access = ACCESS_CAN_SPECULATE,
+                                 .align_mul = 4, .range = 1 << 16);
+   }
+
+   for (unsigned k = 0; k < 8; ++k) {
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, gid, 1u << k), 0));
+      for (unsigned i = 0; i < 4; ++i)
+         consume(&b, nir_channel(&b, hot_vecs[i], k & 3));
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   unsigned sizes[] = {0, 1000, 1000};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, &flatten));
+   EXPECT_EQ(main_loads(b.shader, 4), 0u);
+   EXPECT_GT(main_loads(b.shader, 2), 0u);
+   ralloc_free(b.shader);
+}
+
+/* Under a saturated AGX3C preamble, pre-loop loads consumed inside a loop and
+ * 64-bit buffer address packs feeding device loads must outbid top-level
+ * single-use scalar loads. */
+TEST_F(PreamblePriority, Agx3cSaturatedPreambleFavorsLoopUsedLoadAndAddrPack)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c_loop_and_pack");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+   /* 260 single-use top-level scalar loads (520 halves > 504 limit). */
+   for (unsigned i = 0; i < 260; ++i)
+      consume(&b, ubo_load(&b, 1, 4096 + 4 * i));
+
+   /* 64-bit address pack feeding a device load across blocks. */
+   nir_def *lo = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *hi = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *addr = nir_pack_64_2x32_split(&b, lo, hi);
+   nir_def *pre_vec = nir_load_constant_agx(
+      &b, 4, 32, addr, nir_imm_int(&b, 0),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT);
+
+   /* Also use the packed address for a divergent load inside the loop so the
+    * pack itself is exported to main. */
+   nir_push_loop(&b);
+   nir_def *dyn = nir_load_agx(
+      &b, 1, 32, addr, gid, .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   consume(&b, nir_iadd(&b, dyn, nir_channel(&b, pre_vec, 0)));
+   consume(&b, pre_vec);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, NULL);
+
+   unsigned sizes[] = {8, 1000, 1000};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, &flatten));
+   EXPECT_EQ(main_const_agx_loads(b.shader, 4), 0u);
+   EXPECT_EQ(main_alu_op_count(b.shader, nir_op_pack_64_2x32_split), 0u);
+   EXPECT_GT(main_loads(b.shader, 1), 0u);
+   ralloc_free(b.shader);
+}
