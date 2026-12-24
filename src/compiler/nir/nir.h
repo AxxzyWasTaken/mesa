@@ -7651,6 +7651,13 @@ typedef struct nir_opt_preamble_options {
     */
    bool share_equal_values;
 
+   /* Store only the components of a vector that the main shader still reads,
+    * and use the room for more candidates. This applies to general storage of
+    * 32-bit and wider vectors, whose def_size must be proportional to their
+    * number of components.
+    */
+   bool trim_unused_components;
+
    const void *cb_data;
 } nir_opt_preamble_options;
 

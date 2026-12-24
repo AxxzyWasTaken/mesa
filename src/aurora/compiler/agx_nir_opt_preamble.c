@@ -1288,6 +1288,12 @@ static const nir_opt_preamble_options preamble_options = {
     */
    .share_equal_values = true,
 
+   /* Vectorized constant buffer loads have components that nothing reads, or
+    * only what moves to the preamble with them. Large material shaders fill
+    * the storage, so each such component keeps another load in the main shader.
+    */
+   .trim_unused_components = true,
+
    /* hardware size is 512, but it's polite to leave some wiggle room to push
     * hot constants so we don't end up rematerializing all over the place.
     * 480 seems to be a sweetspot, based on a few minutes of shader-db.

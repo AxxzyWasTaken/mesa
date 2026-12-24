@@ -807,3 +807,159 @@ TEST_F(PreamblePriority, RepeatedDeepLoadWinsInAGX3BRayKernels)
       ralloc_free(s);
    }
 }
+
+/* Components that the constant program exports, and that main reads. */
+struct trim_result {
+   unsigned stored_comps, loaded_comps;
+};
+
+static trim_result
+count_exports(nir_shader *s)
+{
+   trim_result r = {};
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_preamble)
+               r.stored_comps += intr->src[0].ssa->num_components;
+            else if (intr->intrinsic == nir_intrinsic_load_preamble)
+               r.loaded_comps += intr->def.num_components;
+         }
+      }
+   }
+   return r;
+}
+
+/* Read channels in the ALU instructions that use them, not through moves. */
+static void
+fold_channels(nir_shader *s)
+{
+   nir_opt_copy_prop(s);
+   nir_opt_dce(s);
+   nir_validate_shader(s, "before preamble");
+}
+
+TEST_F(PreamblePriority, UnreadComponentsTakeNoStorage)
+{
+   for (bool agx3 : {false, true}) {
+      SCOPED_TRACE(agx3 ? "AGX3C" : "AGX2");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "unread components");
+      nir_def *sum = nir_u2f32(&b, nir_load_sample_id(&b));
+      /* 880 halves as whole vectors, 440 with the two components in use. */
+      for (unsigned i = 0; i < 110; ++i) {
+         nir_def *v = ubo_load(&b, 4, 16 * i);
+         sum = nir_fadd(&b, sum, nir_channel(&b, v, 0));
+         sum = nir_fmul(&b, sum, nir_channel(&b, v, 3));
+      }
+      consume(&b, sum);
+      fold_channels(b.shader);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, agx3, agx3, &flatten));
+      nir_validate_shader(b.shader, "after preamble");
+      EXPECT_EQ(main_loads(b.shader, 4), 0u);
+      EXPECT_EQ(sizes[0], 440u);
+
+      /* The second stored component is the fourth of the load. */
+      nir_foreach_block(block, nir_shader_get_preamble(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic !=
+                   nir_intrinsic_store_preamble)
+               continue;
+            nir_def *value = nir_instr_as_intrinsic(instr)->src[0].ssa;
+            ASSERT_EQ(value->num_components, 2u);
+            EXPECT_EQ(nir_scalar_resolved(value, 0).comp, 0u);
+            EXPECT_EQ(nir_scalar_resolved(value, 1).comp, 3u);
+         }
+      }
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_fadd && alu->op != nir_op_fmul)
+               continue;
+            EXPECT_EQ(alu->src[1].src.ssa->num_components, 2u);
+            EXPECT_EQ(alu->src[1].swizzle[0], alu->op == nir_op_fmul ? 1u : 0u);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(PreamblePriority, ComponentsOnlyThePreambleReadsTakeNoStorage)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "hoisted components");
+   nir_def *v = ubo_load(&b, 4, 0);
+   nir_def *sum = nir_u2f32(&b, nir_load_sample_id(&b));
+   sum = nir_fadd(&b, sum, nir_channel(&b, v, 2));
+   /* Its operand leaves the main shader with it. */
+   sum = nir_fmul(&b, sum, nir_fsqrt(&b, nir_channel(&b, v, 1)));
+   consume(&b, sum);
+   fold_channels(b.shader);
+
+   unsigned sizes[] = {0, 1000, 1000};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, &flatten));
+   nir_validate_shader(b.shader, "after preamble");
+   const trim_result r = count_exports(b.shader);
+   EXPECT_EQ(main_loads(b.shader, 4), 0u);
+   EXPECT_EQ(r.stored_comps, 2u);
+   EXPECT_EQ(r.loaded_comps, 2u);
+   EXPECT_EQ(sizes[0], 4u);
+   ralloc_free(b.shader);
+}
+
+/* One slot, read as different components on two paths, has both. */
+TEST_F(PreamblePriority, SharedStorageKeepsWhatEachUserReads)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "shared components");
+   nir_def *x = nir_u2f32(&b, nir_load_sample_id(&b));
+   nir_def *arms[2];
+   nir_push_if(&b, nir_ine_imm(&b, ubo_load(&b, 1, 4096), 0));
+   arms[0] = nir_fadd(&b, x, nir_channel(&b, ubo_load(&b, 4, 16), 0));
+   nir_push_else(&b, NULL);
+   arms[1] = nir_fadd(&b, x, nir_channel(&b, ubo_load(&b, 4, 16), 3));
+   nir_pop_if(&b, NULL);
+   consume(&b, nir_if_phi(&b, arms[0], arms[1]));
+   fold_channels(b.shader);
+
+   unsigned sizes[] = {0, 1000, 1000};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, &flatten));
+   nir_validate_shader(b.shader, "after preamble");
+   EXPECT_EQ(main_loads(b.shader, 4), 0u);
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_fadd) {
+            EXPECT_EQ(
+               nir_instr_as_alu(instr)->src[1].src.ssa->num_components, 2u);
+         }
+      }
+   }
+   ralloc_free(b.shader);
+}
+
+TEST_F(PreamblePriority, PartialStoreKeepsItsVectorWidth)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "partial store");
+   nir_store_global(&b, ubo_load(&b, 4, 0), nir_imm_int64(&b, 0x1000),
+                    .write_mask = 0x2);
+   nir_validate_shader(b.shader, "before preamble");
+
+   unsigned sizes[] = {0, 1000, 1000};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, &flatten));
+   nir_validate_shader(b.shader, "after preamble");
+   const trim_result r = count_exports(b.shader);
+   EXPECT_EQ(main_loads(b.shader, 4), 0u);
+   EXPECT_EQ(r.stored_comps, 1u);
+   EXPECT_EQ(sizes[0], 2u);
+   ralloc_free(b.shader);
+}
