@@ -1109,6 +1109,8 @@ check_many(void)
       PROC(DestroyIndirectCommandsLayoutEXT)(device, commands, NULL);
       PROC(DestroyPipeline)(device, pipeline, NULL);
    }
+   keep_uploads = true;
+   upload_count = 0;
 }
 
 /* Multiple consecutive counted push-only graphics DGC calls in one render pass
@@ -1136,6 +1138,7 @@ check_batched_gfx(void)
 
       const uint32_t warm_seed = 41 + 2 * c;
       const uint32_t seed = 42 + 2 * c;
+      upload_count = 0;
       VkCommandBuffer cb = begin(t, warm_seed);
       VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
       action(t, cb, 0);
