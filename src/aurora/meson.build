@@ -403,24 +403,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   endforeach
 
   # Records the passes of the program that checks on a Mac what survives if the
-  # hardware splits a pass. The shim's G18G takes no submissions.
+  # hardware or the driver splits a pass. The shim's G18G takes no submissions.
   foreach chip : ['g13g', 'g15s', 'g16g', 'g16s', 'g17p', 'g17s']
-    test(
-      'hk-' + chip + '-hardware-split',
-      prog_python,
-      args : [
-        files('../gallium/drivers/aurora/tests/run-shim.py'),
-        libasahi_noop_drm_shim, hk_vulkan_hardware_split, '--shim',
-      ],
-      env : [
-        'ASAHI_SHIM_CHIP=' + chip,
-        'MESA_SHADER_CACHE_DISABLE=true',
-        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
-      ],
-      depends : [_dev_icd, libvulkan_aurora],
-      suite : ['asahi'],
-      timeout : 120,
-    )
+    foreach split, split_args : {'hardware-split' : [],
+                                 'driver-split' : ['--driver-split']}
+      test(
+        'hk-' + chip + '-' + split,
+        prog_python,
+        args : [
+          files('../gallium/drivers/aurora/tests/run-shim.py'),
+          libasahi_noop_drm_shim, hk_vulkan_hardware_split, '--shim',
+          split_args,
+        ],
+        env : [
+          'ASAHI_SHIM_CHIP=' + chip,
+          'MESA_SHADER_CACHE_DISABLE=true',
+          'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+        ],
+        depends : [_dev_icd, libvulkan_aurora],
+        suite : ['asahi'],
+        timeout : 120,
+      )
+    endforeach
   endforeach
 
   # What a render pass clears but doesn't store survives a split of the pass.

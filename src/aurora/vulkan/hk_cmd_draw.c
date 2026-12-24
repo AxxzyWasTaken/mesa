@@ -4737,13 +4737,12 @@ hk_attachment_store_undefined(const struct hk_attachment *att)
  *
  * On chips with agx_chip_uncovered_tile_ms_defect(), such a tile can lose what a
  * multisample colour has beyond byte 8. That damages nothing that has to survive
- * the pass. A stored clear of such a colour is a draw. One that is loaded, or
- * neither loaded nor stored, is in memory then, except where
- * agx_chip_uncovered_tile_ms_reload_defect() says that a reload keeps the whole
- * sample: at 2x on some of these chips. It stays in the tile there. That was
- * measured with every empty tile processed, but not with a pass that the
- * hardware splits. What can still be wrong is a clear that isn't stored, as it
- * is without this. */
+ * a split. A clear of such a colour is a draw, whether the pass stores it or
+ * not. One that is loaded, or neither loaded nor stored, is in memory then,
+ * except where agx_chip_uncovered_tile_ms_reload_defect() says that a reload
+ * keeps the whole sample: at 2x on some of these chips. It stays in the tile
+ * there. That was measured with every empty tile processed, but not with a pass
+ * that the hardware splits. */
 static void
 hk_split_pass_keeps_clears(struct hk_cmd_buffer *cmd, const struct hk_cs *last,
                            VkImageAspectFlags dropped)
@@ -9287,13 +9286,14 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        render->tilebuffer.nr_samples > 1 && !suspending_or_resuming &&
        render->tilebuffer.sample_size_B >
           AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE) {
+      /* If all cleared colours fit into the bytes that every tile keeps, put
+       * them there. Then the pass needs no clear draw. */
       uint8_t clear_mask = 0;
       for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
          const VkRenderingAttachmentInfo *att =
             &pRenderingInfo->pColorAttachments[i];
          if (att->imageView != VK_NULL_HANDLE &&
-             att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-             is_attachment_stored(att))
+             att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
             clear_mask |= BITFIELD_BIT(i);
       }
       if (clear_mask) {
@@ -10061,7 +10061,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
              sizeof(att_info->clearValue));
 
       const bool stored = suspending || is_attachment_stored(att_info);
-      if (!render->tilebuffer.spilled[i] && stored) {
+      if (!render->tilebuffer.spilled[i]) {
          const uint32_t end_B =
             agx_tilebuffer_offset_B(&render->tilebuffer, i) +
             agx_tilebuffer_format_size_B(render->tilebuffer.logical_format[i]);
@@ -10127,6 +10127,14 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
     * every tile, so the background program only ever runs on a tile the
     * hardware also rasterizes, which keeps the whole sample. The target stays
     * in the tilebuffer.
+    *
+    * That includes a target that the pass doesn't store. If the pass is split,
+    * its first part stores the target in every tile, and the next one loads it:
+    * a later draw that blends with it or reads it would find the upper bytes
+    * lost. The driver may split the pass at any draw, and the hardware does it
+    * if the tiler heap runs out, so it can't be known here. Keeping the target
+    * in memory instead would cost more: a spilled target is cleared with the
+    * same draw, and then every access to it goes to memory.
     *
     * A spilling multisample tilebuffer takes the same full clear on every
     * chip: a draw that clears only the spilled targets makes its epilog

@@ -15,6 +15,12 @@
  * The hardware can split a stream as well, if the tiler heap runs out. So every
  * pass that clears anything this way asks for empty tiles in that case, whether
  * it stores the clear or not.
+ *
+ * On some chips a tile without geometry only takes the first 8 bytes of a
+ * multisample color that the background program clears. That counts over all
+ * colors of the pass. If the cleared ones don't fit, a draw has to clear them,
+ * whether the pass stores them or not. If they do, the pass must not pay for
+ * a draw.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -65,8 +71,7 @@ static const struct test {
    /* Load and store operation NONE: no draw writes it, and what is in memory
     * has to stay. */
    VkImageAspectFlags kept;
-   /* RGBA32F: with several samples some chips clear it with a draw if the pass
-    * stores it. */
+   /* RGBA32F: with several samples some chips clear it with a draw. */
    bool wide;
    /* 0 for one */
    unsigned layers;
@@ -102,6 +107,9 @@ static const struct test {
    {"nothing stored, part", C | ZS, C | ZS, 0, .part = true},
    {"wide color stored, depth not", C | ZS, C | ZS, C, .wide = true},
    {"wide color stored, depth loaded", C | Z, C, C | Z, .wide = true},
+   {"wide color not stored", C | Z, C, Z, .wide = true},
+   {"wide color, nothing stored", C | ZS, C | ZS, 0, .wide = true},
+   {"wide color not stored, part", C | Z, C, Z, .part = true, .wide = true},
    {"wide color loaded, nothing stored", C | Z, Z, 0, .wide = true},
    {"wide color kept, nothing stored", C | Z, Z, 0, .wide = true, .kept = C},
    /* Draws only test what is kept. */
@@ -121,8 +129,64 @@ static const struct test {
    {"depth not stored, part, layers", C | Z, Z, C, .part = true, .layers = 3},
    {"wide color loaded, layers", C | Z, Z, C, .wide = true, .layers = 3},
    {"wide color stored, layers", C | ZS, C | ZS, C, .wide = true, .layers = 3},
+   {"wide color not stored, layers", C | Z, C, Z, .wide = true, .layers = 3},
    {"nothing stored, resumed", C | ZS, C | ZS, 0, .resumes = SAME_BUFFER},
    {"nothing stored, next buffer", C | ZS, C | ZS, 0, .resumes = NEXT_BUFFER},
+};
+
+#define RGBA8 VK_FORMAT_R8G8B8A8_UNORM
+#define HALF  VK_FORMAT_R16G16B16A16_SFLOAT
+#define FULL  VK_FORMAT_R32G32B32A32_SFLOAT
+
+#define LOAD  VK_ATTACHMENT_LOAD_OP_LOAD
+#define CLEAR VK_ATTACHMENT_LOAD_OP_CLEAR
+#define ANY   VK_ATTACHMENT_LOAD_OP_DONT_CARE
+#define STORE VK_ATTACHMENT_STORE_OP_STORE
+#define DROP  VK_ATTACHMENT_STORE_OP_DONT_CARE
+
+#define MAX_COLORS 3
+
+/* Passes with several colors and no depth. Each clears at least one color. */
+static const struct colors_test {
+   const char *name;
+   struct {
+      VkFormat format;
+      VkAttachmentLoadOp load;
+      VkAttachmentStoreOp store;
+   } color[MAX_COLORS];
+   /* The cleared colors have more than 8 bytes a sample. */
+   bool wide;
+} colors_tests[] = {
+   /* The pass of #3995: a later draw reads the second color. */
+   {"narrow stored, wide not", {{RGBA8, CLEAR, STORE}, {FULL, CLEAR, DROP}},
+    true},
+   {"wide not stored", {{FULL, CLEAR, DROP}}, true},
+   {"two halves, none stored", {{HALF, CLEAR, DROP}, {HALF, CLEAR, DROP}},
+    true},
+   {"two halves, one stored", {{HALF, CLEAR, STORE}, {HALF, CLEAR, DROP}},
+    true},
+   {"half and narrow, none stored", {{HALF, CLEAR, DROP}, {RGBA8, CLEAR, DROP}},
+    true},
+   {"three narrow, one not stored",
+    {{RGBA8, CLEAR, STORE}, {RGBA8, CLEAR, STORE}, {RGBA8, CLEAR, DROP}},
+    true},
+   {"narrow loaded, wide not stored",
+    {{RGBA8, LOAD, STORE}, {FULL, CLEAR, DROP}}, true},
+   {"narrow undefined, wide not stored",
+    {{RGBA8, ANY, STORE}, {FULL, CLEAR, DROP}}, true},
+   {"all stored", {{RGBA8, CLEAR, STORE}, {FULL, CLEAR, STORE}}, true},
+   /* Every tile can take these. */
+   {"narrow not stored", {{RGBA8, CLEAR, DROP}}},
+   {"half not stored", {{HALF, CLEAR, DROP}}},
+   {"two narrow, one stored", {{RGBA8, CLEAR, STORE}, {RGBA8, CLEAR, DROP}}},
+   {"two narrow, none stored", {{RGBA8, CLEAR, DROP}, {RGBA8, CLEAR, DROP}}},
+   /* And these, if the cleared colors come first in the tile. */
+   {"wide undefined, narrow not stored",
+    {{FULL, ANY, STORE}, {RGBA8, CLEAR, DROP}}},
+   {"wide undefined, two narrow, one stored",
+    {{FULL, ANY, STORE}, {RGBA8, CLEAR, STORE}, {RGBA8, CLEAR, DROP}}},
+   {"half undefined, half not stored",
+    {{HALF, ANY, STORE}, {HALF, CLEAR, DROP}}},
 };
 
 struct target {
@@ -426,6 +490,98 @@ check_pass(VkCommandPool pool, const struct test *t,
    destroy_target(&zs);
 }
 
+/* A pass with several colors in one stream or two. A draw has to clear them
+ * where a tile without geometry would lose a part of the clear, and only there.
+ */
+static void
+check_colors(VkCommandPool pool, const struct colors_test *t,
+             VkSampleCountFlagBits samples, bool split)
+{
+   const enum agx_chip chip = dev->dev.chip;
+   const struct test draws_first = {.attached = C};
+   struct target targets[MAX_COLORS];
+   VkRenderingAttachmentInfo atts[MAX_COLORS];
+   bool stores_clear = false, drops_clear = false;
+   unsigned count = 0;
+   for (; count < MAX_COLORS && t->color[count].format; ++count) {
+      const bool clear = t->color[count].load == CLEAR;
+      stores_clear |= clear && t->color[count].store == STORE;
+      drops_clear |= clear && t->color[count].store == DROP;
+      targets[count] = create_target(t->color[count].format, samples, 1);
+      atts[count] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = targets[count].view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = t->color[count].load,
+         .storeOp = t->color[count].store,
+         .clearValue.color.float32 = {0.25f, 0.5f, 0.75f, 1.0f},
+      };
+   }
+   const VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {SIZE, SIZE}},
+      .layerCount = 1,
+      .colorAttachmentCount = count,
+      .pColorAttachments = atts,
+   };
+
+   VkCommandBuffer cb = begin_command_buffer(pool);
+   struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+   PROC(CmdBeginRendering)(cb, &info);
+   struct hk_cs *const first = cmd->current_cs.gfx, *last = first;
+   CHECK(first);
+   const bool drawn = first->stats.cmds != 0;
+   const struct agx_tilebuffer_layout tib = cmd->state.gfx.render.tilebuffer;
+   const bool spills = agx_tilebuffer_spills(&tib);
+   bool fits = true;
+   for (unsigned i = 0; i < count; ++i) {
+      if (t->color[i].load == CLEAR && !tib.spilled[i]) {
+         fits &= agx_tilebuffer_offset_B(&tib, i) +
+                    agx_tilebuffer_format_size_B(tib.logical_format[i]) <=
+                 AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE;
+      }
+   }
+
+   CHECK(draw(cmd, &draws_first) == first);
+   if (split) {
+      hk_cmd_buffer_end_graphics(cmd);
+      CHECK(recorded(cmd, first));
+      last = draw(cmd, &draws_first);
+      CHECK(last != first);
+   }
+   PROC(CmdEndRendering)(cb);
+   const bool records = !vk_command_buffer_has_error(&cmd->vk);
+
+   /* From M3 on, a draw also clears if a color isn't in the tile. */
+   const bool loses = samples > 1 && agx_chip_uncovered_tile_ms_defect(chip);
+   const bool wants_draw =
+      (loses && t->wide) ||
+      (samples > 1 && spills && agx_chip_agx3_path(chip));
+   const bool empty = first->cr.process_empty_tiles;
+   const bool if_split = first->cr.split_empty_tiles;
+   const bool ok =
+      records && drawn == wants_draw && (drawn || !loses || fits) &&
+      empty == (!drawn && (stores_clear || (split && drops_clear))) &&
+      if_split == !drawn &&
+      (last == first ||
+       !(last->cr.process_empty_tiles || last->cr.split_empty_tiles));
+   printf("%s %ux %-38s %u streams, %u bytes a sample%s: %s, first one: empty "
+          "tiles %s%s%s%s\n",
+          agx_chip_name(chip), samples, t->name, split ? 2 : 1,
+          tib.sample_size_B, spills ? ", spills" : "",
+          drawn ? "a draw clears" : "the tile clears",
+          empty ? "processed" : "skipped",
+          if_split ? ", hardware split keeps clears" : "",
+          records ? "" : ", doesn't record", ok ? "" : "   WRONG");
+   failures += !ok;
+
+   if (records)
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   for (unsigned i = 0; i < count; ++i)
+      destroy_target(&targets[i]);
+}
+
 /* A pass that clears and stores depth and stencil, and a second one that clears
  * the given aspects again. Where the driver sees that nobody can read what the
  * first one stored, it drops those stores, and with them the empty tiles. The
@@ -563,6 +719,12 @@ main(void)
             check_pass(pool, &tests[i], samples, streams, false);
             check_pass(pool, &tests[i], samples, streams, true);
          }
+      }
+
+      for (unsigned i = 0; i < ARRAY_SIZE(colors_tests); ++i) {
+         context = colors_tests[i].name;
+         check_colors(pool, &colors_tests[i], samples, false);
+         check_colors(pool, &colors_tests[i], samples, true);
       }
 
       context = "dropped store";
