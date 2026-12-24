@@ -11763,6 +11763,8 @@ agx3_g18_store_payload_read_later(const agx_context *ctx, const agx_instr *S)
    const agx_index value = S->src[0];
    if (!agx3_src_is_register(value))
       return true;
+   if (list_length(&ctx->blocks) > 1 && !(value.kill || value.discard))
+      return true;
    const unsigned lo = value.value, hi = lo + agx_index_size_16(value);
    bool after = false;
    agx_foreach_instr_global(ctx, I) {
@@ -12115,9 +12117,13 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
                     ctx->key->dev.emit_agx3d &&
                     (ctx->key->fs.nr_samples <= 1 || g18_ms);
    /* Generic G18 image spills retain conditional memory accesses between
-    * the fixed, unrolled resident sample groups. They do not use the G17P
-    * native-spill descriptor ABI. */
-   const bool multi_block = ctx->key->g17p_emrt || g18_ms;
+    * the fixed, unrolled resident sample groups (2x/4x) or around the
+    * resident one-sample MRT accesses under an interlock. They do not use
+    * the G17P native-spill descriptor ABI. */
+   const bool g18_1x_interlock =
+      g18 && !g18_ms && ctx->key->secondary && ctx->any_interlock &&
+      !ctx->key->fs.ignore_tib_dependencies;
+   const bool multi_block = ctx->key->g17p_emrt || g18_ms || g18_1x_interlock;
    /* Native1130 (run 1139): a fragment of a G18 single-sample mixed-format
     * tile whose every tile operation is a native1130 form. */
    const bool g18_native_mixed =
