@@ -30102,13 +30102,37 @@ agx3b_should_retry_texture_cliffs(const struct agx_shader_info *best,
           base_threads;
 }
 
+/* Above the 104-half (1,024-thread) occupancy cliff, AGX3B occupancy steps are
+ * nearly flat while breaking multi-tap sample batches into serialized fetches
+ * regresses L2 and DRAM texture throughput. Refuse to trade away non-loop
+ * sample overlap on any tier step that stays above 104 halves. */
+bool
+agx3b_compute_occ_preserves_sample_overlap(const struct agx_shader_info *base,
+                                           const struct agx_shader_info *cand)
+{
+   if (!base || !cand || !base->has_dense_sample_block ||
+       base->stats.texture_operations < 8u)
+      return true;
+
+   if (cand->nr_gprs > 104u &&
+       cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps)
+      return false;
+
+   return true;
+}
+
 /* A loop body repeats the cost of the lost overlap on every iteration. Keep the
- * lower tier there, so that the unroll choice still sees the better loop. */
+ * lower tier there, so that the unroll choice still sees the better loop.
+ * Outside loops, also keep non-loop overlap on steps that stay above 104
+ * halves, where AGX3B occupancy gains are flat compared to sample batching. */
 bool
 agx3b_texture_cliff_retry_better(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand)
 {
-   return cand->loop_sample_overlaps >= base->loop_sample_overlaps;
+   if (cand->loop_sample_overlaps < base->loop_sample_overlaps)
+      return false;
+
+   return agx3b_compute_occ_preserves_sample_overlap(base, cand);
 }
 
 bool
@@ -32013,7 +32037,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              info.stats.native <=
                 out->stats.native + MAX2(8u, out->stats.native * 3u / 100u));
 
+         const bool agx3b_sample_overlap_ok =
+            !(agx3b_main && m5_compute && target != 0 && !spilling &&
+              !out->uses_ray_traversal && !has_loop &&
+              out->has_dense_sample_block &&
+              (trials[i].pressure_first || trials[i].unhoist)) ||
+            agx3b_compute_occ_preserves_sample_overlap(out, &info);
+
          if (ok && fits && ssbo_loads_ok && vertex_remat_ok &&
+             agx3b_sample_overlap_ok &&
              (!trials[i].cliff_rescue ||
               agx3b_cliff_unhoist_better(out, &info)) &&
              (!trials[i].gfx_split_remat ||

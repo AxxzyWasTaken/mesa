@@ -1793,6 +1793,8 @@ bool agx3b_should_retry_texture_cliffs(const struct agx_shader_info *best,
                                        bool skipped_texture_cliff);
 bool agx3b_texture_cliff_retry_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand);
+bool agx3b_compute_occ_preserves_sample_overlap(
+   const struct agx_shader_info *base, const struct agx_shader_info *cand);
 bool agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base);
 bool agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
