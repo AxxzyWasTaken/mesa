@@ -538,6 +538,7 @@ bool agx_nir_lower_monolithic_msaa_agx2(struct nir_shader *shader, uint8_t nr_sa
 bool agx_nir_lower_denorm_preserve(struct nir_shader *shader);
 bool agx_nir_lower_fma_rte(struct nir_shader *shader, enum agx_chip chip);
 bool agx_nir_lower_ffma_weak(struct nir_shader *shader);
+bool agx_nir_contract_invariant(struct nir_shader *nir);
 /* Which byte-aligned 8-bit fields agx_nir_lower_bitfield_u2f() leaves alone */
 enum agx_keep_u8 {
    AGX_KEEP_U8_NONE,

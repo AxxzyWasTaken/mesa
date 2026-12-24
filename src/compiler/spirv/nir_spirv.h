@@ -79,6 +79,12 @@ struct spirv_to_nir_options {
    /* Optional transform for driver-owned Vulkan shaders before inlining. */
    bool (*nir_pre_inline)(struct nir_shader *nir);
 
+   /* Optional transform of the entrypoint before Invariant decorations make
+    * the math of their outputs exact. It has to turn equal expressions into
+    * equal expressions, whatever else is in the shader.
+    */
+   bool (*nir_pre_invariant)(struct nir_shader *nir);
+
    const struct spirv_capabilities *capabilities;
 
    /* Address format for various kinds of pointers. */
