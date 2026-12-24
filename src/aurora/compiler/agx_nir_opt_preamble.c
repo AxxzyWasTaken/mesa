@@ -312,6 +312,13 @@ instr_cost(nir_instr *instr, const void *data)
  * (capped at 64) so uniform loads executed or used inside loops outbid
  * top-level single-use loads when the uniform file fills up.
  *
+ * In fragment shaders, the second if only divides the weight by three more, and
+ * deeper ones do not count. Large material shaders nest the ifs of their
+ * features. With the full discount for every level, even a long chain of
+ * descriptor and constant loads in there was worth less than one instruction at
+ * the top level. Now three loads in a row are worth more than that. Raising the
+ * weight further makes more shaders spill.
+ *
  * Ray tracing kernels inline their hit shaders many ifs deep and repeat one
  * descriptor table load at dozens of sites. Depth says little about how often
  * those run, so never discount below the weight of two ifs there: what the
@@ -319,7 +326,8 @@ instr_cost(nir_instr *instr, const void *data)
 struct preamble_weight_ctx {
    const struct set *branches;
    const nir_cf_node *top_level_guard;
-   bool traces_rays;
+   /* No code is worth less than this, however many ifs it is in. */
+   float min_weight;
    /* Divides the weight for each branch inside the innermost loop. Below 1
     * it raises the weight: 0.25 makes such a value four times as important.
     */
@@ -433,7 +441,7 @@ execution_weight(nir_block *block, const void *data)
       }
    }
    weight = MIN2(weight, 64.0f);
-   return wctx->traces_rays ? MAX2(weight, 1.0f / 64.0f) : weight;
+   return MAX2(weight, wctx->min_weight);
 }
 
 static void
@@ -892,6 +900,15 @@ traces_rays(nir_shader *nir)
       }
    }
    return false;
+}
+
+static float
+min_execution_weight(nir_shader *nir)
+{
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      return 1.0f / 24.0f;
+
+   return traces_rays(nir) ? 1.0f / 64.0f : 0.0f;
 }
 
 static float
@@ -2246,7 +2263,7 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       branches = surviving_branches(nir, &options, sizes, flatten);
       weight_ctx.branches = branches;
       weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
-      weight_ctx.traces_rays = traces_rays(nir);
+      weight_ctx.min_weight = min_execution_weight(nir);
       options.cb_data = &weight_ctx;
    } else if (agx3c) {
       /* Match AGX3B compute/vertex general uniform capacity (504 halves) while
@@ -2275,7 +2292,7 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       if (agx3c_non_g18g) {
          branches = surviving_branches(nir, &options, sizes, flatten);
          weight_ctx.branches = branches;
-         weight_ctx.traces_rays = traces_rays(nir);
+         weight_ctx.min_weight = min_execution_weight(nir);
 
          /* Prefer the uniforms feeding the inner fog walk, where a
           * dependent load can drain the loop. In the composite pass,

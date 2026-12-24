@@ -84,6 +84,46 @@ TEST_F(PreamblePriority, EveryFragmentBeatsAColdBranch)
    }
 }
 
+/* Ifs inside ifs are not much colder than the outermost one: a chain of three
+ * loads there (table, descriptor, constant) still outbids single instructions
+ * that every fragment runs. */
+TEST_F(PreamblePriority, LoadsInNestedIfsBeatTopLevelArithmetic)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "nested");
+      nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_def *u = nir_channel(&b, ubo_load(&b, 2, 0), 0);
+      nir_def *conds = ubo_load(&b, 3, 16);
+
+      /* These alone overflow the 480 halves. Each saves one instruction. */
+      for (unsigned i = 0; i < 300; ++i)
+         x = nir_fadd(&b, x, nir_fmul_imm(&b, u, 1.5 + i));
+      consume(&b, x);
+
+      for (unsigned depth = 0; depth < 3; ++depth) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_channel(&b, conds, depth), 0));
+         consume(&b, nir_imm_int(&b, depth));
+      }
+      for (unsigned i = 0; i < 40; ++i) {
+         nir_def *value = ubo_load(&b, 1, 4096 + 4 * i);
+         for (unsigned j = 0; j < 2; ++j) {
+            value = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 1), value,
+                                 .align_mul = 4, .range = 1 << 16);
+         }
+         consume(&b, value);
+      }
+      for (unsigned depth = 0; depth < 3; ++depth)
+         nir_pop_if(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+      EXPECT_EQ(main_loads(b.shader, 1), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
 /* Older AGX2 encoding keeps the plain unweighted order. */
 TEST_F(PreamblePriority, UnweightedOnAGX2)
 {
@@ -493,7 +533,7 @@ TEST_F(PreamblePriority, TopLevelComputeGuardNotPenalizedOnAGX3B)
  *  1. Divergent-ALU-limit cold branches (exceeding flatten.limit),
  *  2. Nested collapsible ifs (nir_opt_collapse_if collapses outer into inner
  *     so the collapsible pair keeps /8 weight and beats a non-collapsible
- *     2-level nested branch at /64 weight). */
+ *     2-level nested branch at /24 weight). */
 TEST_F(PreamblePriority, SurvivingBranchFastPathMatchesExactFlattenSemantics)
 {
    /* 1. Single-block if with > flatten.limit (64) divergent ALU ops stays cold. */
@@ -522,19 +562,20 @@ TEST_F(PreamblePriority, SurvivingBranchFastPathMatchesExactFlattenSemantics)
 
    /* 2. Collapsible nested if (`if (c1) { if (c2) { ... } }`, /8 after collapse)
     *    beats non-collapsible 2-level nested if (`if (c1) { store; if (c2) ... }`,
-    *    /64) under saturated AGX3B preamble. */
+    *    /24) under saturated AGX3B preamble. Per half of storage, the vec3 loads
+    *    are worth twice the vec2 loads, and only 2/3 without the collapse. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                      &agx_nir_options, "collapse");
       nir_def *c1 = nir_ine_imm(&b, ubo_load(&b, 1, 0), 0);
       nir_def *c2 = nir_ine_imm(&b, ubo_load(&b, 1, 4), 0);
 
-      /* Non-collapsible 2-level branch (store in outer then block): /64 weight. */
+      /* Non-collapsible 2-level branch (store in outer then block): /24 weight. */
       nir_push_if(&b, c1);
       consume(&b, nir_imm_int(&b, 1));
       nir_push_if(&b, c2);
-      for (unsigned i = 0; i < 260; ++i)
-         consume(&b, ubo_load(&b, 1, 4096 + 4 * i));
+      for (unsigned i = 0; i < 130; ++i)
+         consume(&b, ubo_load(&b, 2, 4096 + 8 * i));
       nir_pop_if(&b, NULL);
       nir_pop_if(&b, NULL);
 
@@ -542,14 +583,14 @@ TEST_F(PreamblePriority, SurvivingBranchFastPathMatchesExactFlattenSemantics)
       nir_push_if(&b, c1);
       nir_push_if(&b, c2);
       for (unsigned i = 0; i < 8; ++i)
-         consume(&b, ubo_load(&b, 4, 16 * (i + 1)));
+         consume(&b, ubo_load(&b, 3, 16 * (i + 1)));
       nir_pop_if(&b, NULL);
       nir_pop_if(&b, NULL);
 
       unsigned sizes[] = {0, 1000, 1000};
       ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
-      EXPECT_EQ(main_loads(b.shader, 4), 0u);
-      EXPECT_GT(main_loads(b.shader, 1), 0u);
+      EXPECT_EQ(main_loads(b.shader, 3), 0u);
+      EXPECT_GT(main_loads(b.shader, 2), 0u);
       ralloc_free(b.shader);
    }
 }
