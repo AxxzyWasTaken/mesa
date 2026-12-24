@@ -20961,13 +20961,14 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
     * above requires its wait/export/signal to finish before colour starts,
     * so the loads of blended targets follow it as their stores do. It
     * refuses a load ahead of depth, which native programs may have and which
-    * needs a different ordering proof. Sample masks and backgrounds likewise
-    * remain separate protocols. */
+    * needs a different ordering proof. Leading sample-mask updates ahead of
+    * the first colour wait (e.g. 1x alpha-to-coverage) close class 1 before
+    * colour begins and follow the same ordering; backgrounds remain separate. */
    /* Backgrounds use the separately validated transaction-free protocol;
     * this optional fragment ordering pass must not transform them. */
    if (g18 && ctx->key->fs.ignore_tib_dependencies)
       return false;
-   if (g18 && (!store_count || store_count > AGX_MAX_RTS || sample_masks))
+   if (g18 && (!store_count || store_count > AGX_MAX_RTS))
       AGX3_ORDER_REFUSE();
 
    /* Native raw32 BG clear/reload keeps ascending stores and has no
