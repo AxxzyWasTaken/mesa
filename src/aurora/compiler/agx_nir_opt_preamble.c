@@ -299,6 +299,9 @@ instr_cost(nir_instr *instr, const void *data)
    }
 }
 
+#define BRANCH_COST             8.0f
+#define BRANCH_AROUND_LOOP_COST 2.0f
+
 /* Uniform slots run out in big shaders. Code under an if may never run, so
  * divide its claim on them per level: otherwise the many small loads of a
  * cold branch outbid the vectors every fragment reads, and the shader spills
@@ -318,6 +321,12 @@ instr_cost(nir_instr *instr, const void *data)
  * descriptor and constant loads in there was worth less than one instruction at
  * the top level. Now three loads in a row are worth more than that. Raising the
  * weight further makes more shaders spill.
+ *
+ * The ifs around a loop only halve the weight of what is in the loop. Most of
+ * them check that the loop has anything to do, or are feature switches. Once
+ * they let the loop run, every iteration repeats its loads and may wait for
+ * them. With the full discount, a load in a loop under three such ifs was worth
+ * less than a single instruction at the top level.
  *
  * Ray tracing kernels inline their hit shaders many ifs deep and repeat one
  * descriptor table load at dozens of sites. Depth says little about how often
@@ -437,7 +446,10 @@ execution_weight(nir_block *block, const void *data)
          weight *= 8.0f;
          past_loop = true;
       } else if (is_branch(wctx->branches, node)) {
-         weight /= (in_loop && !past_loop) ? wctx->loop_branch_cost : 8.0f;
+         if (past_loop)
+            weight /= BRANCH_AROUND_LOOP_COST;
+         else
+            weight /= in_loop ? wctx->loop_branch_cost : BRANCH_COST;
       }
    }
    weight = MIN2(weight, 64.0f);

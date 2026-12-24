@@ -785,6 +785,56 @@ TEST_F(PreamblePriority, SurvivingBranchInsideLoopBeatsOuterColdAndPreLoop)
    }
 }
 
+/* A loop in nested ifs repeats its loads once it runs, so those outbid loads
+ * that run once at the top level. The same loads in the same ifs without the
+ * loop do not. */
+TEST_F(PreamblePriority, LoopInNestedIfsBeatsTopLevel)
+{
+   for (auto stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
+      for (bool agx3c : {false, true}) {
+         for (bool loop : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "stage " << stage << " agx3c "
+                                            << agx3c << " loop " << loop);
+            nir_builder b = nir_builder_init_simple_shader(
+               stage, &agx_nir_options, "loop_in_ifs");
+            nir_def *conds = ubo_load(&b, 4, 0);
+
+            /* These alone overflow the uniform file. */
+            for (unsigned i = 0; i < 260; ++i)
+               consume(&b, ubo_load(&b, 2, 4096 + 8 * i));
+
+            /* The stores keep the ifs from collapsing into one. */
+            for (unsigned depth = 0; depth < 2; ++depth) {
+               nir_push_if(&b,
+                           nir_ine_imm(&b, nir_channel(&b, conds, depth), 0));
+               consume(&b, nir_imm_int(&b, depth));
+            }
+            if (loop)
+               nir_push_loop(&b);
+            for (unsigned i = 0; i < 8; ++i) {
+               consume(&b, nir_load_ubo(&b, 3, 32, nir_imm_int(&b, 0),
+                                        nir_imm_int(&b, 16 * (i + 1)),
+                                        .access = ACCESS_CAN_SPECULATE,
+                                        .align_mul = 4, .range = 1 << 16));
+            }
+            if (loop) {
+               nir_jump(&b, nir_jump_break);
+               nir_pop_loop(&b, NULL);
+            }
+            for (unsigned depth = 0; depth < 2; ++depth)
+               nir_pop_if(&b, NULL);
+
+            unsigned sizes[] = {0, 1000, 1000};
+            ASSERT_TRUE(
+               agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+            EXPECT_EQ(main_loads(b.shader, 3), loop ? 0u : 8u);
+            EXPECT_GT(main_loads(b.shader, 2), 0u);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 /* A ray kernel that repeats one load at many sites four ifs deep saves more
  * than one top-level load does, so that load wins the last uniforms. */
 enum traversal { NO_TRAVERSAL, TRAVERSAL_AGX3C, TRAVERSAL_GEN1 };
