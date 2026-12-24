@@ -1774,6 +1774,12 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
                container_of(view->vk.buffer, struct hk_buffer, vk),
                view->vk.offset, view->vk.range, HK_COVER_WRITE_STORAGE);
          hk_descriptor_set_note_alias_fd_buffer_view(set, view);
+         if (unlikely(view->buffer_metadata.rgb32 >=
+                      AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8))
+            hk_note_long_texel_descriptor(
+               hk_device_physical(container_of(view->vk.base.device,
+                                               struct hk_device, vk)),
+               storage);
       }
    }
 

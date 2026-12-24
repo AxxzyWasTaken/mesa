@@ -186,14 +186,21 @@ struct hk_physical_device {
 #define HK_LOD_BIAS_EMU_MASK    (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY)
    uint32_t lod_bias_emulation;
 
-   /* Set once a device of this GPU creates a texel buffer view past 2^28
-    * elements (hk_CreateBufferView or hk_texel_buffer_descriptor when
-    * raw_kind != 0). AGX3 shaders compiled before then omit the raw-memory
-    * fallback for integer texel buffers and switch to a long-texel twin when
-    * bound or drawn/dispatched (hk_long_texel_twin);
-    * hk_deserialize_api_shader_impl() eagerly promotes deferred-twin entries
-    * (reusing promoted twins from disk_cache) and refuses demotions while
-    * shaders without integer texel-buffer ops stay cached. */
+   /* Bitmask of the descriptor types a device of this GPU has written for a
+    * texel buffer view past 2^28 elements (hk_note_long_texel_descriptor).
+    * AGX3 shaders compiled before then omit the raw-memory fallback for texel
+    * buffers and switch to a long-texel twin when bound or drawn/dispatched
+    * (hk_long_texel_twin), but only once a bit for an access they make is set:
+    * a long storage view leaves shaders that just fetch from uniform texel
+    * buffers alone. hk_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and refuses
+    * demotions while shaders without such accesses stay cached. */
+#define HK_LONG_TEXEL_SAMPLED (1u << 0)
+#define HK_LONG_TEXEL_STORAGE (1u << 1)
+#define HK_LONG_TEXEL_MASK    (HK_LONG_TEXEL_SAMPLED | HK_LONG_TEXEL_STORAGE)
+/* Never set here, only in hk_api_shader::long_texel_trigger_mask: one of the
+ * shader's accesses is an integer one. */
+#define HK_LONG_TEXEL_INTEGER (1u << 2)
    uint32_t long_texel_buffer;
 
    /* Which of border_emulation, min_lod_emulation_mask, sparse_bda_residency,

@@ -77,9 +77,10 @@ extern "C" {
  * store the components that a software vertex stage writes of each output.
  * 84 / 70 / 65 store fs.input_attachment_mask for every fragment shader.
  * 85 / 71 / 66 add variant_flags6 and what the twin for a viewport that the
- * hardware cannot take compiles from. */
-#define HK_AGX3_SHADER_BINARY_VERSION 85u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 71u
+ * hardware cannot take compiles from. 86 / 72 store long_texel_trigger_mask,
+ * and formatless 32-bit float texel buffer accesses reach long views. */
+#define HK_AGX3_SHADER_BINARY_VERSION 86u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 72u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod

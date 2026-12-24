@@ -875,6 +875,21 @@ agx_texel_buffer_long_kind(enum pipe_format format)
    }
 }
 
+/* Views past 2^28 texels have unsigned integer formats only. An integer access
+ * reads one in its own type. A 32-bit float access that declares no format can
+ * be bound to one as well: D3D12 translation layers load and store raw 32-bit
+ * words as float. It then moves the channel's bits, as the texture unit does
+ * for an integer format. */
+bool
+agx_texel_buffer_access_may_be_long(nir_alu_type type, unsigned bit_size,
+                                    enum pipe_format format)
+{
+   if (nir_alu_type_get_base_type(type) == nir_type_float)
+      return bit_size == 32 && format == PIPE_FORMAT_NONE;
+
+   return format == PIPE_FORMAT_NONE || agx_texel_buffer_long_kind(format) != 0;
+}
+
 /*
  * Buffer textures are lowered to 2D (1024xN) textures in the driver to access
  * more storage. When lowering, we need to fix up the coordinate accordingly.
@@ -940,8 +955,10 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
     * format requires. If we are out-of-bounds, we use the hardware path so we
     * get a zero texel.
     */
-   /* Long views have unsigned integer formats only. */
-   const bool may_be_long = !is_float && !(options && options->no_long_buffer);
+   const bool may_be_long =
+      !(options && options->no_long_buffer) &&
+      agx_texel_buffer_access_may_be_long(tex->dest_type, tex->def.bit_size,
+                                          PIPE_FORMAT_NONE);
    if (fixed_format == AGX_BUFFER_NOT_RGB32 && !may_be_long)
       fixed_format = 0;
 
@@ -2732,21 +2749,21 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *raw_word = NULL, *raw_kind = NULL, *raw_base = NULL;
    nir_def *raw_valid = NULL;
 
-   /* A view past 2^28 texels has no usable 2D descriptor and is plain memory,
-    * for unsigned integer formats only. A declared format names the one kind
-    * the view can have. */
+   /* A view past 2^28 texels has no usable 2D descriptor and is plain memory.
+    * A declared format names the one kind the view can have. */
    const bool store = intr->intrinsic == nir_intrinsic_bindless_image_store;
    const bool rw = store ||
       intr->intrinsic == nir_intrinsic_bindless_image_load ||
       intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
    const nir_alu_type data_type = !rw ? nir_type_invalid
       : store ? nir_intrinsic_src_type(intr) : nir_intrinsic_dest_type(intr);
+   const unsigned data_bits = !rw ? 0
+      : store ? nir_src_bit_size(intr->src[3]) : intr->def.bit_size;
    const enum pipe_format format = nir_intrinsic_format(intr);
    const uint32_t format_kind =
       format == PIPE_FORMAT_NONE ? 0 : agx_texel_buffer_long_kind(format);
    if (buffer_metadata && rw && !(options && options->no_long_buffer) &&
-       nir_alu_type_get_base_type(data_type) != nir_type_float &&
-       (format == PIPE_FORMAT_NONE || format_kind)) {
+       agx_texel_buffer_access_may_be_long(data_type, data_bits, format)) {
       nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
       /* A store's handle addresses the PBE, as below. */
       if (intr->intrinsic == nir_intrinsic_bindless_image_store)

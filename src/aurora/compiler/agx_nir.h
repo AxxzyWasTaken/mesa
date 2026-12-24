@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "aurora/lib/agx_chip.h"
+#include "compiler/nir/nir_defines.h"
 #include "util/format/u_formats.h"
 
 struct nir_function_impl;
@@ -261,6 +262,11 @@ bool agx_nir_lower_g17p_helper_samples(struct nir_shader *s);
 /* The AGX_G17P_BUFFER_TEXTURE_RAW_LONG_* kind of a texel buffer view of
  * `format` past 2^28 texels, or 0 if the format cannot be read as memory. */
 uint32_t agx_texel_buffer_long_kind(enum pipe_format format);
+/* Whether a texel buffer access of this data type can address a view past 2^28
+ * texels. `format` is the one a storage access declares, or PIPE_FORMAT_NONE
+ * for a formatless access or a texel fetch. */
+bool agx_texel_buffer_access_may_be_long(nir_alu_type type, unsigned bit_size,
+                                         enum pipe_format format);
 bool agx_nir_lower_g17p_texture_early(struct nir_shader *s,
                                      bool support_lod_bias,
                                      bool sampler_has_lod_bias);
@@ -298,8 +304,9 @@ bool agx_nir_lower_texture(struct nir_shader *s);
  * (AGX_GEN10_IMAGE_EXTENT_OFFSET, agx_chip_texture_descriptor_spare_word). */
 #define AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT (1u << 11)
 /* No texel buffer view past 2^28 elements exists on this device yet: omit the
- * raw-memory fallback switch for long integer texel buffers (libagx_buffer_raw_*)
- * and let Borealis switch to a long-texel twin if one is created later. */
+ * raw-memory fallback switch for long texel buffers (libagx_buffer_raw_*) and
+ * let Borealis switch to a long-texel twin if one is described later. Gallium
+ * never creates such a view. */
 #define AGX_NIR_TEXTURE_NO_LONG_BUFFER (1u << 12)
 bool agx_nir_lower_texture_for_generation(struct nir_shader *s, unsigned generation);
 /* robust_formatless_images: formatless image loads have not been lowered for

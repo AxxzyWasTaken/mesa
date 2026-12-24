@@ -150,6 +150,19 @@ hk_texel_view_fits(uint64_t elements, bool raw, uint32_t offset_el)
           (raw ? UINT32_MAX : AGX_TEXTURE_BUFFER_MAX_SIZE - offset_el);
 }
 
+void
+hk_note_long_texel_descriptor(struct hk_physical_device *pdev, bool storage)
+{
+   const uint32_t bit = storage ? HK_LONG_TEXEL_STORAGE : HK_LONG_TEXEL_SAMPLED;
+   if (p_atomic_read(&pdev->long_texel_buffer) & bit)
+      return;
+
+   const uint32_t old =
+      __atomic_fetch_or(&pdev->long_texel_buffer, bit, __ATOMIC_ACQ_REL);
+   if (!(old & bit))
+      hk_long_texel_buffer_remember(pdev);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator,
@@ -250,12 +263,6 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    if (!hk_texel_view_fits(view->vk.elements, raw_kind != 0, tail_offset_el)) {
       vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
       return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
-   }
-   if (raw_kind) {
-      struct hk_physical_device *pdev = hk_device_physical(device);
-      if (!p_atomic_read(&pdev->long_texel_buffer) &&
-          p_atomic_cmpxchg(&pdev->long_texel_buffer, 0, 1) == 0)
-         hk_long_texel_buffer_remember(pdev);
    }
    /* A raw view's texture only stands in for the hardware descriptor. */
    const uint32_t height =
@@ -941,12 +948,8 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
       return;
    }
 
-   if (raw_kind) {
-      struct hk_physical_device *pdev = hk_device_physical(dev);
-      if (!p_atomic_read(&pdev->long_texel_buffer) &&
-          p_atomic_cmpxchg(&pdev->long_texel_buffer, 0, 1) == 0)
-         hk_long_texel_buffer_remember(pdev);
-   }
+   if (raw_kind)
+      hk_note_long_texel_descriptor(hk_device_physical(dev), storage);
 
    if (storage && !hk_texel_rgb32(format)) {
       /* A raw view stores as memory; its PBE only has to be valid. */

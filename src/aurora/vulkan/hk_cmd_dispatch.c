@@ -780,7 +780,7 @@ hk_cmd_resolve_compute_emulation_slow(struct hk_cmd_buffer *cmd,
       }
    }
 
-   if (shader->long_texel_source && p_atomic_read(&phys->long_texel_buffer)) {
+   if (hk_api_shader_needs_long_texel_twin(phys, shader)) {
       struct hk_api_shader *twin = hk_long_texel_twin(dev, shader);
       if (twin) {
          cmd->state.cs.shader = twin;
@@ -860,7 +860,7 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
              (shader->lod_bias_source &&
               hk_api_shader_needs_lod_bias_twin_relaxed(phys, shader)) ||
              (shader->long_texel_source &&
-              p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
+              hk_api_shader_needs_long_texel_twin_relaxed(phys, shader)) ||
              (shader->min_lod_source &&
               hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)) ||
              hk_cs_needs_minmax_twin_relaxed(phys, &cmd->state.cs, shader) ||
@@ -3963,7 +3963,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_border = api->border_source != NULL,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-            .needs_long_texel = api->long_texel_source != NULL,
+            .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
             .min_lod_unemulated_mask =
                api->min_lod_source
                   ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -4063,7 +4063,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .needs_border = api->border_source != NULL,
          .needs_minmax = api->minmax_source != NULL,
          .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-         .needs_long_texel = api->long_texel_source != NULL,
+         .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = root,
@@ -4958,7 +4958,8 @@ hk_g17p_indirect_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .needs_minmax = api->minmax_source != NULL,
       .lod_bias_trigger_mask =
          api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-      .needs_long_texel = api->long_texel_source != NULL,
+      .long_texel_trigger_mask =
+         api->long_texel_source ? api->long_texel_trigger_mask : 0,
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -5584,7 +5585,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_border = api->border_source != NULL,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-            .needs_long_texel = api->long_texel_source != NULL,
+            .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
             .min_lod_unemulated_mask =
                api->min_lod_source
                   ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -5715,7 +5716,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .needs_border = api->border_source != NULL,
          .needs_minmax = api->minmax_source != NULL,
          .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-         .needs_long_texel = api->long_texel_source != NULL,
+         .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = root_ptr,
@@ -6554,7 +6555,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_border = api->border_source != NULL,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-            .needs_long_texel = api->long_texel_source != NULL,
+            .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
             .min_lod_unemulated_mask =
                api->min_lod_source
                   ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -6752,7 +6753,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .needs_border = api->border_source != NULL,
             .needs_minmax = api->minmax_source != NULL,
             .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-            .needs_long_texel = api->long_texel_source != NULL,
+            .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
             .min_lod_unemulated_mask =
                api->min_lod_source
                   ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -9469,7 +9470,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          .needs_border = api->border_source != NULL,
          .needs_minmax = api->minmax_source != NULL,
          .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-         .needs_long_texel = api->long_texel_source != NULL,
+         .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = desc->uploaded_root.gpu,
@@ -10590,7 +10591,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
           (api->lod_bias_source &&
            hk_api_shader_needs_lod_bias_twin_relaxed(pdev, api)) ||
           (api->long_texel_source &&
-           p_atomic_read_relaxed(&pdev->long_texel_buffer)) ||
+           hk_api_shader_needs_long_texel_twin_relaxed(pdev, api)) ||
           hk_api_shader_needs_min_lod_twin_relaxed(pdev, api) ||
           hk_cs_needs_minmax_twin_relaxed(pdev, &cmd->state.cs, api) ||
           (api->border_source &&
@@ -10775,7 +10776,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          .needs_border = api->border_source != NULL,
          .needs_minmax = api->minmax_source != NULL,
          .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-         .needs_long_texel = api->long_texel_source != NULL,
+         .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = fast->last_root_ptr,
@@ -10954,7 +10955,8 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    /* Resolve any needed emulation/guard twin before checking skip_group_count
     * so a compute shader whose minLod candidate classes do not match the
     * active mask (or whose resolved twin already covers it) keeps the
-    * group_count_addr skip optimization. */
+    * group_count_addr skip optimization. A long-texel twin only reads this root
+    * if the command buffer is patched to it. */
    hk_cmd_resolve_compute_border(cmd);
    struct hk_physical_device *pdev =
       hk_device_physical(hk_cmd_buffer_device(cmd));
@@ -10964,7 +10966,7 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
       (baseGroupX | baseGroupY | baseGroupZ) == 0 && s != NULL &&
       (s->info.agx3_root_reads & HK_ROOT_PROVEN_CS_NO_GROUP_COUNT) != 0 &&
       !api->sparse_bda_source && !api->lod_bias_source &&
-      !api->long_texel_source &&
+      !(api->long_texel_source && api->late_desc_lazy_twin) &&
       !hk_api_shader_needs_min_lod_twin(pdev, api) &&
       !api->border_source &&
       !api->minmax_source &&

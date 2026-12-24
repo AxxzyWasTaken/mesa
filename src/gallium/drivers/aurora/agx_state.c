@@ -6067,8 +6067,8 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
        * (GL 4.6, 8.6) and the hardware fetch is memory-safe. Shader packs'
        * full-screen passes spent 5-7 instructions on every fetch. */
       NIR_PASS(_, nir, agx_nir_lower_texture_with_buffer_metadata_cb,
-               descriptor_generation, agx_buffer_texture_metadata,
-               robust);
+               descriptor_generation | AGX_NIR_TEXTURE_NO_LONG_BUFFER,
+               agx_buffer_texture_metadata, robust);
    }
    else
       NIR_PASS(_, nir, agx_nir_lower_texture_for_generation,

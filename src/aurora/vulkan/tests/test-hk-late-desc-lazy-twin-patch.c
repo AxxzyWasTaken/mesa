@@ -38,6 +38,9 @@
  *     images they write are flushed before a later dispatch reads them. This
  *     is a test of its own, hk_batch_indirect_late_lazy, which runs this
  *     program with the argument "batched_indirect".
+ * 10. A shader that only reads its late-bound texel buffers as floats records
+ *     no patch sites. Its indirect dispatches batch, its indirect multi-draws
+ *     take the fast loop, and it switches to the twin at the next dispatch.
  */
 
 #undef NDEBUG
@@ -459,6 +462,49 @@ build_sampled_2d_fragment_shader(void)
    return b.shader;
 }
 
+/* Fetch from the uniform texel buffer at binding 0. */
+static nir_def *
+fetch_texel_buffer(nir_builder *b, enum glsl_base_type base_type,
+                   nir_def *coord)
+{
+   nir_variable *var = nir_variable_create(
+      b->shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, base_type),
+      "texel_buffer");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+
+   nir_deref_instr *deref = nir_build_deref_var(b, var);
+   nir_tex_instr *txf = nir_tex_instr_create(b->shader, 2);
+   txf->op = nir_texop_txf;
+   txf->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   txf->coord_components = 1;
+   txf->dest_type =
+      base_type == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_uint32;
+   txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   nir_def_init(&txf->instr, &txf->def, 4, 32);
+   nir_builder_instr_insert(b, &txf->instr);
+   return &txf->def;
+}
+
+static nir_shader *
+build_texel_buffer_vertex_shader(enum glsl_base_type base_type)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "late desc texel buffer vs");
+   b.shader->info.internal = false;
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+
+   nir_def *texel = fetch_texel_buffer(&b, base_type, nir_load_vertex_id(&b));
+   nir_store_var(&b, pos,
+                 base_type == GLSL_TYPE_FLOAT ? texel : nir_u2f32(&b, texel),
+                 0xf);
+   return b.shader;
+}
+
 static struct hk_api_shader *
 compile_stage(struct hk_device *dev, mesa_shader_stage stage, nir_shader *nir,
               uint32_t set_layout_count,
@@ -782,7 +828,7 @@ test_compute_end_to_end(enum agx_chip chip)
          .needs_border = cs_api->border_source != NULL,
          .needs_minmax = cs_api->minmax_source != NULL,
          .lod_bias_trigger_mask = cs_api->lod_bias_source ? cs_api->lod_bias_trigger_mask : 0,
-         .needs_long_texel = cs_api->long_texel_source != NULL,
+         .long_texel_trigger_mask = cs_api->long_texel_source ? cs_api->long_texel_trigger_mask : 0,
          .min_lod_unemulated_mask =
             cs_api->min_lod_source
                ? (cs_api->min_lod_candidate_mask &
@@ -3154,6 +3200,78 @@ test_agx3_indirect_multi_declines_late_lazy_vs(enum agx_chip chip)
    free(f);
 }
 
+/* A vertex shader that only reads its late-bound texel buffer as floats leaves
+ * nothing to patch, so indirect multi-draws keep the fast loop that the integer
+ * one has to leave. */
+static void
+test_agx3_indirect_multi_late_texel_buffer_vs(enum agx_chip chip, bool integer)
+{
+   enum { START = 1, DRAWS = 4 };
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+
+   struct hk_descriptor_set_layout *layout = create_late_layout(
+      &f->pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+   p_atomic_set(&f->pdev.long_texel_buffer, 0);
+   struct hk_api_shader *vs =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    build_texel_buffer_vertex_shader(integer ? GLSL_TYPE_UINT
+                                                             : GLSL_TYPE_FLOAT),
+                    1, layouts);
+   CHECK(vs->long_texel_source && !vs->long_texel_lowered);
+   CHECK(vs->late_desc_lazy_twin == integer);
+
+   struct hk_shader *hw_vs = &vs->variants[HK_VS_VARIANT_HW];
+   struct hk_fast_link_key_vs vs_key = {.prolog = {.hw = true}};
+   struct hk_linked_shader *linked_vs =
+      hk_get_fast_linked(&f->dev, hw_vs, &vs_key);
+   CHECK(linked_vs);
+   linked_vs->b.uses_base_param = false;
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   gfx->shaders[MESA_SHADER_VERTEX] = vs;
+   gfx->linked[MESA_SHADER_VERTEX] = linked_vs;
+   gfx->fast_link_vs.key = vs_key;
+   gfx->fast_link_vs.valid = true;
+   gfx->topology = AGX_PRIMITIVE_TRIANGLES;
+   f->cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   /* An earlier draw left nothing to emit but the draws themselves. */
+   f->gfx_cs.g17p_bind_tail.valid = true;
+
+   /* The record of the vertex program */
+   uint8_t vs_rec[AGX_VDM_STATE_UPDATE_LENGTH] = {0};
+   const struct hk_g17p_vdm_update_key vdm_key = {
+      .draw_path = AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_NONINDEXED,
+      .rasterization_enabled = true,
+      .ordinary = true,
+      .selector_valid = true,
+   };
+   hk_cmd_note_vs_lazy_twin_site(
+      &f->cmd, &f->gfx_cs, HK_LAZY_TWIN_SITE_AGX3_VDM_VS, vs_rec, &vdm_key);
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == integer);
+
+   const uint64_t buffer = UINT64_C(0x78000000);
+   const uint32_t stride = sizeof(VkDrawIndirectCommand);
+   const struct agx_draw draw = agx_draw_indirect(buffer);
+   const uint8_t *before = f->gfx_cs.current;
+   const uint32_t next = hk_agx3_emit_indirect_multi(
+      &f->cmd, &draw, buffer, stride, START, START + DRAWS, NULL);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(next == (integer ? START : START + DRAWS));
+   CHECK(f->gfx_cs.stats.cmds == (integer ? 0 : DRAWS));
+   CHECK(((const uint8_t *)f->gfx_cs.current == before) == integer);
+
+   hk_api_shader_destroy(&f->dev.vk, &vs->vk, &f->dev.vk.alloc);
+   free(layout);
+   fixture_finish(f);
+   free(f);
+}
+
 static void
 test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(enum agx_chip chip)
 {
@@ -3710,7 +3828,7 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
       .needs_border = fs_api->border_source != NULL,
       .needs_minmax = fs_api->minmax_source != NULL,
       .lod_bias_trigger_mask = fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
-      .needs_long_texel = fs_api->long_texel_source != NULL,
+      .long_texel_trigger_mask = fs_api->long_texel_source ? fs_api->long_texel_trigger_mask : 0,
       .min_lod_unemulated_mask = min_lod_mask,
       .root_gpu = root_alloc.gpu,
       .root_cpu = root_alloc.cpu,
@@ -3723,13 +3841,16 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
          .local_size = {wg_sz, wg_sz, 1u},
          .fs_lod_bias_trigger_mask =
             fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
+         .fs_long_texel_trigger_mask =
+            fs_api->long_texel_source ? fs_api->long_texel_trigger_mask : 0,
       },
    };
    hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
                                     struct hk_lazy_twin_site) == 1);
    CHECK(f->cs.lazy_twin_sites == 1);
-   CHECK(f->cmd.lazy_twin_needs_border && f->cmd.lazy_twin_needs_long_texel);
+   CHECK(f->cmd.lazy_twin_needs_border);
+   CHECK(f->cmd.lazy_twin_long_texel_mask == HK_LONG_TEXEL_SAMPLED);
    CHECK((f->cmd.lazy_twin_min_lod_mask & min_lod_mask) == min_lod_mask);
 
    uint8_t before[AGX3_CDM_DIRECT_LAUNCH_SIZE];
@@ -3746,12 +3867,19 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
    CHECK(f->cmd.lazy_twin_bos.size == 0);
    CHECK(memcmp(before, record, sizeof(before)) == 0);
 
-   /* 2. Flip long_texel_buffer AFTER vkEndCommandBuffer(): patches FS2CS CDM
-    * dispatch to the long-texel promoted twin cleanly. */
-   p_atomic_set(&f->pdev.long_texel_buffer, 1);
+   /* 2. A long storage view AFTER vkEndCommandBuffer() does not concern the
+    * fragment shader's fetch. A long sampled one patches the FS2CS CDM dispatch
+    * to the long-texel promoted twin cleanly. */
+   p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_STORAGE);
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
-   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel) == 1);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
+   CHECK(memcmp(before, record, sizeof(before)) == 0);
+   p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_MASK);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel_mask) ==
+         HK_LONG_TEXEL_SAMPLED);
    CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 0);
    CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
    CHECK(f->cmd.lazy_twin_bos.size > 0);
@@ -4559,7 +4687,7 @@ need_emulation(struct patch_fixture *f, enum lazy_source source)
       p_atomic_inc(&f->pdev.minmax_desc_update_gen);
       break;
    case LAZY_LONG_TEXEL:
-      p_atomic_set(&f->pdev.long_texel_buffer, 1);
+      p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_SAMPLED);
       break;
    default:
       CHECK(!"a lazy source");
@@ -4599,7 +4727,7 @@ store_to_push_address(nir_builder *b, nir_def *tid, nir_def *value)
 }
 
 static nir_shader *
-build_texel_buffer_compute_shader(void)
+build_texel_buffer_compute_shader(enum glsl_base_type base_type)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "late desc texel buffer cs");
@@ -4608,26 +4736,9 @@ build_texel_buffer_compute_shader(void)
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
 
-   nir_variable *var = nir_variable_create(
-      b.shader, nir_var_uniform,
-      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, GLSL_TYPE_UINT),
-      "texel_buffer");
-   var->data.descriptor_set = 0;
-   var->data.binding = 0;
-
    nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-   nir_deref_instr *deref = nir_build_deref_var(&b, var);
-   nir_tex_instr *txf = nir_tex_instr_create(b.shader, 2);
-   txf->op = nir_texop_txf;
-   txf->sampler_dim = GLSL_SAMPLER_DIM_BUF;
-   txf->coord_components = 1;
-   txf->dest_type = nir_type_uint32;
-   txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
-   txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, tid);
-   nir_def_init(&txf->instr, &txf->def, 4, 32);
-   nir_builder_instr_insert(&b, &txf->instr);
-
-   store_to_push_address(&b, tid, nir_channel(&b, &txf->def, 0));
+   nir_def *texel = fetch_texel_buffer(&b, base_type, tid);
+   store_to_push_address(&b, tid, nir_channel(&b, texel, 0));
    return b.shader;
 }
 
@@ -4728,11 +4839,11 @@ bind_lazy_compute_shader(struct patch_fixture *f, enum lazy_source source,
          need_emulation(f, other);
    }
 
-   struct hk_api_shader *api =
-      compile_stage(&f->dev, MESA_SHADER_COMPUTE,
-                    texel_buffer ? build_texel_buffer_compute_shader()
-                                 : build_sampled_2d_compute_shader(),
-                    1, layouts);
+   struct hk_api_shader *api = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      texel_buffer ? build_texel_buffer_compute_shader(GLSL_TYPE_UINT)
+                   : build_sampled_2d_compute_shader(),
+      1, layouts);
    CHECK(api->late_desc_lazy_twin && api->lazy_twin_ref);
    CHECK((api->border_source != NULL) == (source == LAZY_BORDER));
    CHECK((api->min_lod_source != NULL) == (source == LAZY_MIN_LOD));
@@ -5004,7 +5115,8 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
       CHECK(sites[i].record == r.at[BATCH + 1 + i]);
       CHECK(sites[i].needs_border == (source == LAZY_BORDER));
       CHECK(sites[i].needs_minmax == (source == LAZY_MINMAX));
-      CHECK(sites[i].needs_long_texel == (source == LAZY_LONG_TEXEL));
+      CHECK((sites[i].long_texel_trigger_mask != 0) ==
+            (source == LAZY_LONG_TEXEL));
       CHECK((sites[i].lod_bias_trigger_mask != 0) == (source == LAZY_LOD_BIAS));
       CHECK((sites[i].min_lod_unemulated_mask != 0) ==
             (source == LAZY_MIN_LOD));
@@ -5357,7 +5469,8 @@ test_batched_indirect_simultaneous_use(enum agx_chip chip)
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
                                     struct hk_lazy_twin_site) == 2);
-   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel) == 1);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel_mask) ==
+         HK_LONG_TEXEL_SAMPLED);
    CHECK(captured_compute.program_count == 2);
    const struct hk_linked_shader *linked = hk_only_variant(twin)->only_linked;
    for (unsigned i = 0; i < 2; ++i) {
@@ -5464,9 +5577,9 @@ test_batched_indirect_image_write(enum agx_chip chip, bool writes_image)
    struct hk_api_shader *image_write = compile_stage(
       &f->dev, MESA_SHADER_COMPUTE,
       build_sampled_2d_image_write_compute_shader(), 1, image_layouts);
-   struct hk_api_shader *texel_read =
-      compile_stage(&f->dev, MESA_SHADER_COMPUTE,
-                    build_texel_buffer_compute_shader(), 1, texel_layouts);
+   struct hk_api_shader *texel_read = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_texel_buffer_compute_shader(GLSL_TYPE_UINT), 1, texel_layouts);
    struct hk_api_shader *image_read =
       compile_stage(&f->dev, MESA_SHADER_COMPUTE,
                     build_sampled_2d_compute_shader(), 1, image_layouts);
@@ -5541,6 +5654,107 @@ test_batched_indirect_image_write(enum agx_chip chip, bool writes_image)
    return flushed == writes_image;
 }
 
+/* Indirect dispatches of a shader that only reads its late-bound texel buffer
+ * as floats batch without sites to patch. Once there is a long view, the next
+ * dispatch uses the twin, and the recorded ones keep their program. */
+static void
+test_batched_indirect_late_float(enum agx_chip chip)
+{
+   enum { BATCH = 4 };
+   struct patch_fixture *f = batch_fixture_create(chip);
+   struct hk_descriptor_set_layout *layout = create_late_layout(
+      &f->pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+   struct hk_api_shader *api = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_texel_buffer_compute_shader(GLSL_TYPE_FLOAT), 1, layouts);
+   CHECK(api->long_texel_source && !api->long_texel_lowered);
+   CHECK(!api->late_desc_lazy_twin && !api->lazy_twin_ref);
+   f->cmd.state.cs.shader = api;
+   bind_late_set(f, true);
+
+   for (unsigned i = 0; i < BATCH; ++i) {
+      record_indirect(f, i);
+      check_batched(chip, &f->cs, i + 1, "late float texel buffer");
+   }
+   struct cdm_records r = parse_cdm_records(f->cs.start, f->cs.current);
+   check_kinds(&r, "DDDDB");
+   hk_flush_pending_indirect(&f->cmd, &f->cs);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   r = parse_cdm_records(f->cs.start, f->cs.current);
+   check_kinds(&r, "DDDDBIIIIB");
+   CHECK(f->cmd.lazy_twin_sites.size == 0 && f->cs.lazy_twin_sites == 0);
+
+   need_emulation(f, LAZY_LONG_TEXEL);
+   const void *end = f->cs.current;
+   const size_t size = (const uint8_t *)end - (const uint8_t *)f->cs.start;
+   uint8_t *before = snapshot(f->cs.start, end);
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(memcmp(before, f->cs.start, size) == 0);
+
+   for (unsigned i = 0; i < BATCH; ++i) {
+      record_indirect(f, BATCH + i);
+      check_batched(chip, &f->cs, i + 1, "late float texel buffer twin");
+   }
+   const struct hk_api_shader *twin = f->cmd.state.cs.shader;
+   CHECK(twin != api && twin->long_texel_lowered && !twin->long_texel_source);
+   hk_flush_pending_indirect(&f->cmd, &f->cs);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   r = parse_cdm_records(end, f->cs.current);
+   check_kinds(&r, "DDDDBIIIIB");
+   CHECK(f->cmd.lazy_twin_sites.size == 0 && f->cs.lazy_twin_sites == 0);
+
+   free(before);
+   hk_api_shader_destroy(&f->dev.vk, &api->vk, &f->dev.vk.alloc);
+   free(layout);
+   batch_fixture_destroy(f);
+}
+
+/* A direct dispatch of a shader that never reads the group count does not store
+ * it, unless the command buffer may be patched to a twin that does. */
+static void
+test_direct_late_texel_group_count(enum agx_chip chip, bool integer)
+{
+   struct patch_fixture *f = batch_fixture_create(chip);
+   struct hk_descriptor_set_layout *layout = create_late_layout(
+      &f->pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+   struct hk_api_shader *api = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_texel_buffer_compute_shader(integer ? GLSL_TYPE_UINT
+                                                : GLSL_TYPE_FLOAT),
+      1, layouts);
+   CHECK(api->long_texel_source && api->late_desc_lazy_twin == integer);
+   CHECK(hk_only_variant(api)->info.agx3_root_reads &
+         HK_ROOT_PROVEN_CS_NO_GROUP_COUNT);
+   f->cmd.state.cs.shader = api;
+   bind_late_set(f, true);
+
+   const struct hk_root_descriptor_table *root =
+      &f->cmd.state.cs.descriptors.root;
+   CHECK(root->cs.group_count_addr == 0);
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK((root->cs.group_count_addr != 0) == integer);
+
+   if (!integer) {
+      need_emulation(f, LAZY_LONG_TEXEL);
+      hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+      CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+      CHECK(f->cmd.state.cs.shader != api &&
+            f->cmd.state.cs.shader->long_texel_lowered);
+      CHECK(root->cs.group_count_addr == 0);
+   }
+
+   hk_api_shader_destroy(&f->dev.vk, &api->vk, &f->dev.vk.alloc);
+   free(layout);
+   batch_fixture_destroy(f);
+}
+
 static void
 test_batched_indirect(void)
 {
@@ -5556,6 +5770,9 @@ test_batched_indirect(void)
          test_batched_indirect_lazy_twin(chip, source, false);
          test_batched_indirect_lazy_twin(chip, source, true);
       }
+      test_batched_indirect_late_float(chip);
+      test_direct_late_texel_group_count(chip, false);
+      test_direct_late_texel_group_count(chip, true);
       test_batched_indirect_mixed(chip);
       test_batched_indirect_local(chip, false);
       test_batched_indirect_local(chip, true);
@@ -5577,7 +5794,8 @@ test_batched_indirect(void)
 
 
 static nir_shader *
-build_local_read_late_desc_fragment_shader(bool with_input_attachment)
+build_local_read_late_desc_fragment_shader(bool with_input_attachment,
+                                           enum glsl_base_type tbuf_type)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options,
@@ -5604,7 +5822,7 @@ build_local_read_late_desc_fragment_shader(bool with_input_attachment)
 
    nir_variable *tbuf = nir_variable_create(
       b.shader, nir_var_uniform,
-      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, GLSL_TYPE_UINT),
+      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, tbuf_type),
       "u_tbuf");
    tbuf->data.descriptor_set = 0;
    tbuf->data.binding = 1;
@@ -5613,7 +5831,7 @@ build_local_read_late_desc_fragment_shader(bool with_input_attachment)
    txf->op = nir_texop_txf;
    txf->sampler_dim = GLSL_SAMPLER_DIM_BUF;
    txf->coord_components = 1;
-   txf->dest_type = nir_type_uint32;
+   txf->dest_type = nir_get_nir_type_for_glsl_base_type(tbuf_type);
    txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tbuf_deref->def);
    txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_int(&b, 0));
    nir_def_init(&txf->instr, &txf->def, 4, 32);
@@ -5640,7 +5858,9 @@ build_local_read_late_desc_fragment_shader(bool with_input_attachment)
    nir_def_init(&txl->instr, &txl->def, 4, 32);
    nir_builder_instr_insert(&b, &txl->instr);
 
-   nir_def *tb_f = nir_u2f32(&b, nir_channel(&b, &txf->def, 0));
+   nir_def *tb_f = nir_channel(&b, &txf->def, 0);
+   if (tbuf_type != GLSL_TYPE_FLOAT)
+      tb_f = nir_u2f32(&b, tb_f);
    nir_def *col = nir_vec4(&b, nir_channel(&b, base, 0),
                            nir_channel(&b, base, 1),
                            nir_channel(&b, &txl->def, 2), tb_f);
@@ -5696,7 +5916,8 @@ test_local_read_fs_disables_late_desc_lazy_twin(void)
        * local_read_nir, disables late_desc_lazy_twin, compiles emulation in. */
       struct hk_api_shader *lr_late = compile_stage(
          &f->dev, MESA_SHADER_FRAGMENT,
-         build_local_read_late_desc_fragment_shader(true), 1, late_layouts);
+         build_local_read_late_desc_fragment_shader(true, GLSL_TYPE_UINT), 1,
+         late_layouts);
       CHECK(lr_late->variants[0].local_read_nir != NULL);
       CHECK(!lr_late->late_desc_lazy_twin);
       CHECK(lr_late->border_source == NULL);
@@ -5709,7 +5930,8 @@ test_local_read_fs_disables_late_desc_lazy_twin(void)
        * keeps late_desc_lazy_twin enabled. */
       struct hk_api_shader *ctrl_late = compile_stage(
          &f->dev, MESA_SHADER_FRAGMENT,
-         build_local_read_late_desc_fragment_shader(false), 1, late_layouts);
+         build_local_read_late_desc_fragment_shader(false, GLSL_TYPE_UINT), 1,
+         late_layouts);
       CHECK(ctrl_late->variants[0].local_read_nir == NULL);
       CHECK(ctrl_late->late_desc_lazy_twin);
       CHECK(ctrl_late->border_source != NULL ||
@@ -5721,13 +5943,41 @@ test_local_read_fs_disables_late_desc_lazy_twin(void)
        * time if a twin is promoted). */
       struct hk_api_shader *lr_static = compile_stage(
          &f->dev, MESA_SHADER_FRAGMENT,
-         build_local_read_late_desc_fragment_shader(true), 1, static_layouts);
+         build_local_read_late_desc_fragment_shader(true, GLSL_TYPE_UINT), 1,
+         static_layouts);
       CHECK(lr_static->variants[0].local_read_nir != NULL);
       CHECK(!lr_static->late_desc_lazy_twin);
       CHECK(lr_static->border_source != NULL ||
             lr_static->min_lod_source != NULL ||
             lr_static->long_texel_source != NULL);
 
+      /* 4. Local-read FS that reads its late texel buffer as floats: nothing
+       * is patched after recording, but a draw may still switch to the
+       * long-texel twin. The twin has the emulation compiled in as well. */
+      struct hk_api_shader *lr_float = compile_stage(
+         &f->dev, MESA_SHADER_FRAGMENT,
+         build_local_read_late_desc_fragment_shader(true, GLSL_TYPE_FLOAT), 1,
+         late_layouts);
+      CHECK(lr_float->variants[0].local_read_nir != NULL);
+      CHECK(!lr_float->late_desc_lazy_twin && !lr_float->lazy_twin_ref);
+      CHECK(!lr_float->border_source && !lr_float->min_lod_source);
+      CHECK(!lr_float->minmax_source && !lr_float->lod_bias_source);
+      CHECK((lr_float->long_texel_source != NULL) ==
+            agx_chip_agx3_path(chips[c]));
+      if (lr_float->long_texel_source) {
+         CHECK(lr_float->long_texel_trigger_mask == HK_LONG_TEXEL_SAMPLED);
+         p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_SAMPLED);
+         const struct hk_api_shader *twin =
+            hk_long_texel_twin(&f->dev, lr_float);
+         CHECK(twin && twin != lr_float && twin->long_texel_lowered);
+         CHECK(twin->variants[0].local_read_nir == NULL);
+         CHECK(!twin->late_desc_lazy_twin && !twin->long_texel_source);
+         CHECK(!twin->border_source && !twin->min_lod_source);
+         CHECK(!twin->minmax_source && !twin->lod_bias_source);
+         p_atomic_set(&f->pdev.long_texel_buffer, 0);
+      }
+
+      hk_api_shader_destroy(&f->dev.vk, &lr_float->vk, &f->dev.vk.alloc);
       hk_api_shader_destroy(&f->dev.vk, &lr_late->vk, &f->dev.vk.alloc);
       hk_api_shader_destroy(&f->dev.vk, &ctrl_late->vk, &f->dev.vk.alloc);
       hk_api_shader_destroy(&f->dev.vk, &lr_static->vk, &f->dev.vk.alloc);
@@ -5792,6 +6042,10 @@ main(int argc, char **argv)
    test_agx3_fs_lazy_twin_site_fresh_root_after_rebind(AGX_CHIP_G17S, true);
    test_agx3_indirect_multi_declines_late_lazy_vs(AGX_CHIP_G17P);
    test_agx3_indirect_multi_declines_late_lazy_vs(AGX_CHIP_G17S);
+   test_agx3_indirect_multi_late_texel_buffer_vs(AGX_CHIP_G17P, false);
+   test_agx3_indirect_multi_late_texel_buffer_vs(AGX_CHIP_G17P, true);
+   test_agx3_indirect_multi_late_texel_buffer_vs(AGX_CHIP_G17S, false);
+   test_agx3_indirect_multi_late_texel_buffer_vs(AGX_CHIP_G17S, true);
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17P);
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17S);
    test_agx3_root_bypass_fs_with_late_lazy(AGX_CHIP_G17P);

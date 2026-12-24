@@ -13017,9 +13017,9 @@ hk_bind_graphics_shader_promote_late_emulation_slow(
    }
 
    /* An AGX3 shader compiled without long-texel-buffer lowering is replaced
-    * by its long-texel twin once the device creates a > 2^28-element texel
-    * buffer view. */
-   if (shader->long_texel_source && p_atomic_read(&phys->long_texel_buffer)) {
+    * by its long-texel twin once the device describes a > 2^28-element texel
+    * buffer view that it can access. */
+   if (hk_api_shader_needs_long_texel_twin(phys, shader)) {
       struct hk_api_shader *twin = hk_long_texel_twin(dev, shader);
       if (twin)
          shader = twin;
@@ -13108,7 +13108,7 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
                 (shader->lod_bias_source &&
                  hk_api_shader_needs_lod_bias_twin_relaxed(phys, shader)) ||
                 (shader->long_texel_source &&
-                 p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
+                 hk_api_shader_needs_long_texel_twin_relaxed(phys, shader)) ||
                 (shader->min_lod_source &&
                  hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)) ||
                 (shader->border_source &&
@@ -13260,6 +13260,15 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       }
    }
    cmd->state.gfx.lod_bias_trigger_mask = lod_bias_trigger;
+   uint8_t long_texel_trigger = 0;
+   if (unlikely(cmd->state.gfx.long_texel_free_stages)) {
+      u_foreach_bit(s, cmd->state.gfx.long_texel_free_stages) {
+         struct hk_api_shader *api = cmd->state.gfx.shaders[s];
+         if (api && api->long_texel_source)
+            long_texel_trigger |= api->long_texel_trigger_mask;
+      }
+   }
+   cmd->state.gfx.long_texel_trigger_mask = long_texel_trigger;
    cmd->state.gfx.shaders_dirty |= stage_bit;
    hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
    cmd->state.gfx.direct_draw_fast.unsupported_linked_vs = NULL;
@@ -17922,7 +17931,7 @@ hk_cmd_note_fs_lazy_twin_site(
       .needs_border = api->border_source != NULL,
       .needs_minmax = api->minmax_source != NULL,
       .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-      .needs_long_texel = api->long_texel_source != NULL,
+      .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -21852,7 +21861,7 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .needs_border = api->border_source != NULL,
       .needs_minmax = api->minmax_source != NULL,
       .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-      .needs_long_texel = api->long_texel_source != NULL,
+      .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -21907,7 +21916,8 @@ hk_gfx_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .needs_minmax = api->minmax_source != NULL,
       .lod_bias_trigger_mask =
          api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-      .needs_long_texel = api->long_texel_source != NULL,
+      .long_texel_trigger_mask =
+         api->long_texel_source ? api->long_texel_trigger_mask : 0,
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -26763,7 +26773,8 @@ hk_gfx_needs_late_emulation_upgrade(const struct hk_physical_device *phys,
        (hk_physical_device_lod_bias_mask_relaxed(phys) &
         gfx->lod_bias_trigger_mask)) ||
       (gfx->long_texel_free_stages &&
-       p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
+       (hk_physical_device_long_texel_mask_relaxed(phys) &
+        gfx->long_texel_trigger_mask)) ||
       (gfx->min_lod_free_stages &&
        (hk_physical_device_min_lod_mask_relaxed(phys) &
         gfx->min_lod_unemulated_mask)) ||
@@ -26792,9 +26803,15 @@ hk_flush_gfx_late_emulation_slow(struct hk_cmd_buffer *cmd)
             hk_cmd_bind_graphics_shader(cmd, stage, s);
       }
    }
-   if (gfx->long_texel_free_stages && p_atomic_read(&phys->long_texel_buffer)) {
-      u_foreach_bit(stage, gfx->long_texel_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   if (gfx->long_texel_free_stages &&
+       (hk_physical_device_long_texel_mask(phys) &
+        gfx->long_texel_trigger_mask)) {
+      const uint32_t free_stages = gfx->long_texel_free_stages;
+      u_foreach_bit(stage, free_stages) {
+         struct hk_api_shader *s = gfx->shaders[stage];
+         if (s && hk_api_shader_needs_long_texel_twin(phys, s))
+            hk_cmd_bind_graphics_shader(cmd, stage, s);
+      }
    }
    if (gfx->min_lod_free_stages &&
        (hk_physical_device_min_lod_mask(phys) & gfx->min_lod_unemulated_mask)) {
@@ -28727,6 +28744,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->lod_bias_free_stages = gfx->lod_bias_free_stages;
    fast->lod_bias_trigger_mask = gfx->lod_bias_trigger_mask;
    fast->long_texel_free_stages = gfx->long_texel_free_stages;
+   fast->long_texel_trigger_mask = gfx->long_texel_trigger_mask;
    fast->bind_tail_compact =
       is_native_agx3 ? cs->g17p_bind_tail.state_compact : 0;
    fast->draw_header_word = draw_header_word;
@@ -29670,7 +29688,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
            (hk_physical_device_lod_bias_mask_relaxed(phys) &
             fast->lod_bias_trigger_mask)) ||
           (fast->long_texel_free_stages &&
-           p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
+           (hk_physical_device_long_texel_mask_relaxed(phys) &
+            fast->long_texel_trigger_mask)) ||
           (fast->min_lod_free_stages &&
            (hk_physical_device_min_lod_mask_relaxed(phys) &
             fast->min_lod_unemulated_mask)) ||

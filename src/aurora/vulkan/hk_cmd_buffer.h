@@ -1919,6 +1919,7 @@ struct hk_agx3_direct_draw_fast {
    uint32_t lod_bias_free_stages;
    uint8_t lod_bias_trigger_mask;
    uint32_t long_texel_free_stages;
+   uint8_t long_texel_trigger_mask;
    uint32_t bind_tail_compact;
    const struct hk_g17p_gfx_loader *loader;
    const struct hk_g17p_gfx_loader *arm_loader;
@@ -2156,8 +2157,10 @@ struct hk_graphics_state {
 
    /* Stages bound to an AGX3 shader compiled without long-texel-buffer
     * lowering that has a long-texel twin to switch to once a > 2^28-element
-    * texel buffer view exists. */
+    * texel buffer view of a type it accesses is described, and the union of
+    * those trigger bits across bound stages. */
    uint32_t long_texel_free_stages;
+   uint8_t long_texel_trigger_mask;
 
    /* The hardware cannot take one of the viewports (hk_viewports_fit()). */
    bool viewport_misfit;
@@ -6075,13 +6078,13 @@ struct hk_cmd_buffer {
    bool lazy_twin_needs_border;
    bool lazy_twin_needs_minmax;
    uint8_t lazy_twin_lod_bias_mask;
-   bool lazy_twin_needs_long_texel;
+   uint8_t lazy_twin_long_texel_mask;
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
    uint32_t lazy_twin_patched_minmax;
    uint32_t lazy_twin_minmax_checked_gen;
    uint32_t lazy_twin_patched_lod_bias_mask;
-   uint32_t lazy_twin_patched_long_texel;
+   uint32_t lazy_twin_patched_long_texel_mask;
    uint32_t lazy_twin_patched_min_lod_mask;
 };
 
@@ -6323,7 +6326,7 @@ struct hk_lazy_twin_site {
    bool needs_border;
    bool needs_minmax;
    uint8_t lod_bias_trigger_mask;
-   bool needs_long_texel;
+   uint8_t long_texel_trigger_mask;
    bool minmax_scoped;
    bool minmax_desc_buf;
    bool patched_minmax;
@@ -6403,6 +6406,8 @@ struct hk_lazy_twin_site {
          uint16_t local_size[3];
          uint8_t vs_lod_bias_trigger_mask;
          uint8_t fs_lod_bias_trigger_mask;
+         uint8_t vs_long_texel_trigger_mask;
+         uint8_t fs_long_texel_trigger_mask;
       } fs2cs;
    };
 };

@@ -546,7 +546,8 @@ check_agx3_g17p_unchanged(void)
 
    /* G17P hk_CreateBufferView: a raw (long) view holds up to the 32-bit
     * metadata element count; one texel more is rejected, not truncated.
-    * Only an accepted > 2^28-element view sets pdev->long_texel_buffer. */
+    * pdev->long_texel_buffer waits for a descriptor, which says whether the
+    * view is a uniform or a storage texel buffer. */
    {
       assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
       struct hk_buffer big;
@@ -568,7 +569,7 @@ check_agx3_g17p_unchanged(void)
             continue;
          }
          assert(res == VK_SUCCESS);
-         assert(p_atomic_read(&f.pdev.long_texel_buffer) == 1);
+         assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
          VK_FROM_HANDLE(hk_buffer_view, view, bv_handle);
          assert(view->buffer_metadata.elements == UINT32_MAX);
          assert(view->buffer_metadata.rgb32 ==
@@ -729,9 +730,9 @@ check_agx3_descriptor_buffer_edge_cases(enum agx_chip chip)
       assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
    }
 
-   /* 5. A valid > 2^28-element descriptor-buffer texel view flips
-    * pdev->long_texel_buffer to 1. */
-   {
+   /* 5. A valid > 2^28-element descriptor-buffer texel view sets the
+    * pdev->long_texel_buffer bit of its descriptor type. */
+   for (unsigned storage = 0; storage < 2; ++storage) {
       uint8_t packed[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
       const VkDescriptorAddressInfoEXT long_info = {
          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
@@ -739,9 +740,11 @@ check_agx3_descriptor_buffer_edge_cases(enum agx_chip chip)
          .range = (uint64_t)AGX_TEXTURE_BUFFER_MAX_SIZE + 64,
          .format = VK_FORMAT_R8_UINT,
       };
-      hk_texel_buffer_descriptor(&f.dev, &long_info, false, packed);
+      p_atomic_set(&f.pdev.long_texel_buffer, 0);
+      hk_texel_buffer_descriptor(&f.dev, &long_info, storage, packed);
       assert(memcmp(packed, expected_null, sizeof(expected_null)) != 0);
-      assert(p_atomic_read(&f.pdev.long_texel_buffer) == 1);
+      assert(p_atomic_read(&f.pdev.long_texel_buffer) ==
+             (storage ? HK_LONG_TEXEL_STORAGE : HK_LONG_TEXEL_SAMPLED));
    }
 
    fixture_finish(&f);

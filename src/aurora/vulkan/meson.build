@@ -2223,14 +2223,18 @@ if with_tests
       '-Wl,--wrap=hk_device_ensure_geometry_heap',
       '-Wl,--wrap=hk_sampler_heap_add',
       '-Wl,--wrap=hk_sampler_heap_remove']), suite : ['asahi'])
-  test('hk_lazy_long_texel', executable('hk_lazy_long_texel_test',
+  hk_lazy_long_texel_test = executable('hk_lazy_long_texel_test',
     files('tests/test-hk-lazy-long-texel.c'), hk_bvh_spv,
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
-      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+      '-Wl,--wrap=hk_device_ensure_geometry_heap',
+      '-Wl,--wrap=disk_cache_put'])
+  test('hk_lazy_long_texel', hk_lazy_long_texel_test, suite : ['asahi'])
+  test('hk_long_texel_descriptors', hk_lazy_long_texel_test,
+    args : ['descriptors'], suite : ['asahi'])
   test('hk_queue_family_transfer', executable('hk_queue_family_transfer_test',
     files('tests/test-hk-queue-family-transfer.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

@@ -1043,16 +1043,23 @@ struct hk_api_shader {
    bool sparse_bda_deferred_lod_bias;
 
    /* Non-NULL for an AGX3 shader compiled without the > 2^28-element raw-memory
-    * texel-buffer fallback because no long texel buffer view existed yet:
-    * what its long-texel twin compiles from, and the twin once built
-    * (hk_long_texel_twin). */
+    * texel-buffer fallback because no long texel buffer view that it can
+    * access was described yet: what its long-texel twin compiles from, and the
+    * twin once built (hk_long_texel_twin). */
    struct hk_border_source *long_texel_source;
 
-   /* Compiled with the > 2^28-element integer texel-buffer raw-memory fallback
-    * that an AGX3 device without any long texel buffer view would have left
-    * out (serialized; refused there so a cache never hands out a long-texel
-    * binary unneeded). */
+   /* Compiled with the > 2^28-element texel-buffer raw-memory fallback that an
+    * AGX3 device without a matching long texel buffer view would have left out
+    * (serialized; refused there so a cache never hands out a long-texel binary
+    * unneeded). */
    bool long_texel_lowered;
+
+   /* Bitmask of HK_LONG_TEXEL_* bits that trigger lazy promotion for this
+    * shader (non-zero whenever long_texel_source != NULL or
+    * long_texel_lowered). Its twin has the fallback for every access.
+    * HK_LONG_TEXEL_INTEGER triggers nothing. Without it, long_texel_source
+    * alone does not set late_desc_lazy_twin. */
+   uint8_t long_texel_trigger_mask;
 
    /* In-memory only: set on a long-texel twin cloned from a shader whose
     * sparse_bda_source was captured before long-texel lowering, so a later
@@ -1290,6 +1297,28 @@ hk_api_shader_needs_lod_bias_twin_for_mask(const struct hk_api_shader *obj,
    hk_api_shader_needs_lod_bias_twin_for_mask(               \
       (obj), hk_physical_device_lod_bias_mask_relaxed(pdev))
 
+static inline bool
+hk_api_shader_needs_long_texel_twin_for_mask(const struct hk_api_shader *obj,
+                                             uint8_t dev_long_texel_mask)
+{
+   return obj && obj->long_texel_source != NULL &&
+          (dev_long_texel_mask & obj->long_texel_trigger_mask) != 0;
+}
+
+#define hk_physical_device_long_texel_mask(pdev) \
+   ((uint8_t)p_atomic_read(&(pdev)->long_texel_buffer))
+
+#define hk_physical_device_long_texel_mask_relaxed(pdev) \
+   ((uint8_t)p_atomic_read_relaxed(&(pdev)->long_texel_buffer))
+
+#define hk_api_shader_needs_long_texel_twin(pdev, obj) \
+   hk_api_shader_needs_long_texel_twin_for_mask(       \
+      (obj), hk_physical_device_long_texel_mask(pdev))
+
+#define hk_api_shader_needs_long_texel_twin_relaxed(pdev, obj) \
+   hk_api_shader_needs_long_texel_twin_for_mask(               \
+      (obj), hk_physical_device_long_texel_mask_relaxed(pdev))
+
 /* The image-view-minLod-emulating twin of a shader with a min_lod source,
  * built on first use (and refreshed if new active classes appear).
  * Thread-safe; NULL if it cannot be built. */
@@ -1342,7 +1371,8 @@ void hk_twin_prebuild_finish(struct hk_device *dev);
 void hk_twin_prebuild_start(struct hk_device *dev);
 
 /* The long-texel-buffer twin of an AGX3 shader with a long_texel source,
- * built on first use once a > 2^28-element texel buffer view exists.
+ * built on first use once a > 2^28-element texel buffer view that the shader
+ * can access is described.
  * Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_long_texel_twin(struct hk_device *dev,
                                          struct hk_api_shader *obj);

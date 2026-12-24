@@ -2244,7 +2244,8 @@ static const char hk_border_hint[] = "border";
 static const char hk_min_lod_hint[] = "min_lod";
 static const char hk_sparse_bda_hint[] = "sparse_bda";
 static const char hk_lod_bias_hint[] = "lod_bias";
-static const char hk_long_texel_hint[] = "long_texel";
+/* Was "long_texel", whose bit 0 stood for a long view of any type. */
+static const char hk_long_texel_hint[] = "long_texel_types";
 
 void
 hk_border_emulation_recall(struct hk_physical_device *pdev)
@@ -2308,14 +2309,18 @@ hk_lod_bias_emulation_remember(struct hk_physical_device *pdev)
 void
 hk_long_texel_buffer_recall(struct hk_physical_device *pdev)
 {
-   if (hk_hint_recall(pdev, hk_long_texel_hint, 1))
-      p_atomic_set(&pdev->long_texel_buffer, 1);
+   const uint32_t mask =
+      hk_hint_recall(pdev, hk_long_texel_hint, HK_LONG_TEXEL_MASK);
+   if (mask)
+      __atomic_fetch_or(&pdev->long_texel_buffer, mask, __ATOMIC_RELEASE);
 }
 
 void
 hk_long_texel_buffer_remember(struct hk_physical_device *pdev)
 {
-   hk_hint_remember(pdev, hk_long_texel_hint, 1);
+   hk_hint_remember(pdev, hk_long_texel_hint,
+                    p_atomic_read(&pdev->long_texel_buffer) &
+                       HK_LONG_TEXEL_MASK);
 }
 
 static void

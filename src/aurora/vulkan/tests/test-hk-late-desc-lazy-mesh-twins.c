@@ -715,7 +715,7 @@ site_needs(const struct hk_lazy_twin_site *site, enum need need)
    case MINMAX: return site->needs_minmax;
    case MIN_LOD: return site->min_lod_unemulated_mask != 0;
    case LOD_BIAS: return site->lod_bias_trigger_mask != 0;
-   case LONG_TEXEL: return site->needs_long_texel;
+   case LONG_TEXEL: return site->long_texel_trigger_mask != 0;
    default: return true;
    }
 }

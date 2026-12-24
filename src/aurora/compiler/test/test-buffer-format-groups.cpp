@@ -340,15 +340,15 @@ count_long_reads(struct exec_list *list)
  */
 TEST(BufferFormatGroups, ReadsLongViewsOnEitherSideOfTheChoice)
 {
-   for (unsigned bit_size : {32u, 16u}) {
-      SCOPED_TRACE(::testing::Message() << bit_size << "-bit");
+   /* A 32-bit float fetch can be bound to a long R32_UINT view. */
+   for (nir_alu_type type : {nir_type_uint32, nir_type_uint16, nir_type_float32}) {
+      const unsigned bit_size = nir_alu_type_get_type_size(type);
+      SCOPED_TRACE(::testing::Message() << bit_size << "-bit type " << type);
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "long buffer views");
       nir_def *input = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
       nir_def *handle = nir_imm_int(&b, 7);
       nir_def *lod = nir_imm_int(&b, 0);
-      const nir_alu_type type =
-         nir_alu_type(nir_type_uint | bit_size);
       std::vector<nir_def *> reads;
       for (unsigned i = 0; i < 4; ++i)
          reads.push_back(&buffer_fetch(&b, handle, nir_iadd_imm(&b, input, i),

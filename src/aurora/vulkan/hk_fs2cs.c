@@ -482,7 +482,10 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
        (hk_api_shader_needs_lod_bias_twin_relaxed(pdev, vs_api) ||
         hk_api_shader_needs_lod_bias_twin_relaxed(pdev, fs_api))) ||
       (unlikely(gfx->long_texel_free_stages & vs_fs_mask) &&
-       p_atomic_read_relaxed(&pdev->long_texel_buffer)) ||
+       (hk_physical_device_long_texel_mask_relaxed(pdev) &
+        gfx->long_texel_trigger_mask) &&
+       (hk_api_shader_needs_long_texel_twin_relaxed(pdev, vs_api) ||
+        hk_api_shader_needs_long_texel_twin_relaxed(pdev, fs_api))) ||
       vs_need_minmax || fs_need_minmax ||
       (unlikely(gfx->border_free_stages & vs_fs_mask) &&
        p_atomic_read_relaxed(&pdev->border_emulation));
@@ -1869,6 +1872,14 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          (fs_api->late_desc_lazy_twin && fs_api->lod_bias_source)
             ? fs_api->lod_bias_trigger_mask
             : 0;
+      const uint8_t vs_long_texel =
+         (vs_api->late_desc_lazy_twin && vs_api->long_texel_source)
+            ? vs_api->long_texel_trigger_mask
+            : 0;
+      const uint8_t fs_long_texel =
+         (fs_api->late_desc_lazy_twin && fs_api->long_texel_source)
+            ? fs_api->long_texel_trigger_mask
+            : 0;
       struct hk_lazy_twin_site site = {
          .kind = HK_LAZY_TWIN_SITE_FS2CS,
          .cs = target_cs,
@@ -1880,9 +1891,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             (vs_api->late_desc_lazy_twin && vs_api->minmax_source != NULL) ||
             (fs_api->late_desc_lazy_twin && fs_api->minmax_source != NULL),
          .lod_bias_trigger_mask = vs_lod_bias | fs_lod_bias,
-         .needs_long_texel =
-            (vs_api->late_desc_lazy_twin && vs_api->long_texel_source != NULL) ||
-            (fs_api->late_desc_lazy_twin && fs_api->long_texel_source != NULL),
+         .long_texel_trigger_mask = vs_long_texel | fs_long_texel,
          .min_lod_unemulated_mask = vs_min_lod | fs_min_lod,
          .root_gpu = root_alloc.gpu,
          .root_cpu = root_alloc.cpu,
@@ -1895,6 +1904,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             .local_size = {(uint16_t)wg_sz, (uint16_t)wg_sz, 1u},
             .vs_lod_bias_trigger_mask = vs_lod_bias,
             .fs_lod_bias_trigger_mask = fs_lod_bias,
+            .vs_long_texel_trigger_mask = vs_long_texel,
+            .fs_long_texel_trigger_mask = fs_long_texel,
          },
       };
       const uint16_t fs2cs_minmax_mask =

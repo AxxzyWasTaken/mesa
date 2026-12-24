@@ -6,7 +6,11 @@
  * creating a physical device does, print the emulation that earlier runs turned
  * on, turn on some more and close the caches.
  *
- *    hk_hints_cache_test <build> <gpu> [--no-name] [<hint>=<bits>]...
+ *    hk_hints_cache_test <build> <gpu> [--no-name] [--old-long-texel]
+ *                        [<hint>=<bits>]...
+ *
+ * --old-long-texel also stores the hint of the drivers that had a single bit for
+ * long texel buffers of any type.
  */
 #undef NDEBUG
 #include "../hk_physical_device.c"
@@ -136,6 +140,11 @@ main(int argc, char **argv)
    printf("build %s\n", build);
    for (unsigned i = 0; i < ARRAY_SIZE(hints); ++i)
       printf("%s %u\n", hints[i].name, *hint_state(pdev, i));
+
+   if (arg < argc && !strcmp(argv[arg], "--old-long-texel")) {
+      hk_hint_remember(pdev, "long_texel", 1);
+      ++arg;
+   }
 
    /* As the first object that needs the emulation does. */
    for (; arg < argc; ++arg) {
