@@ -3412,17 +3412,29 @@ test_agx3_txs_level_zero_extent_generalized(void)
          }
 
          ralloc_free(b.shader);
-         if (if_count != 0)
+         if (if_count != 0) {
+            fprintf(stderr, "txs case gen=%u %s: if_count=%u\n",
+                    gens[g], cases[i].name, if_count);
             return false;
+         }
          if (cases[i].expect_fast) {
-            if (extent_loads != 1 || other_const_loads != 0)
+            if (extent_loads != 1 || other_const_loads != 0) {
+               fprintf(stderr, "txs fast gen=%u %s: extent=%u other=%u\n",
+                       gens[g], cases[i].name, extent_loads, other_const_loads);
                return false;
+            }
             if (cases[i].expect_minify_alu &&
-                (bcsel_count == 0 || ushr_count == 0 || umax_count == 0))
+                (bcsel_count == 0 || ushr_count == 0 || umax_count == 0)) {
+               fprintf(stderr, "txs minify gen=%u %s: bcsel=%u ushr=%u umax=%u\n",
+                       gens[g], cases[i].name, bcsel_count, ushr_count, umax_count);
                return false;
+            }
          } else {
-            if (extent_loads != 0 || other_const_loads == 0)
+            if (extent_loads != 0 || other_const_loads == 0) {
+               fprintf(stderr, "txs fallback gen=%u %s: extent=%u other=%u\n",
+                       gens[g], cases[i].name, extent_loads, other_const_loads);
                return false;
+            }
          }
       }
    }
@@ -3489,8 +3501,11 @@ test_agx3_txs_level_zero_extent_generalized(void)
          }
       }
       ralloc_free(b.shader);
-      if (if_count != 0 || extent_loads != 1)
+      if (if_count != 0 || extent_loads != 1) {
+         fprintf(stderr, "txf_ms gen9 robust: if_count=%u extent_loads=%u\n",
+                 if_count, extent_loads);
          return false;
+      }
    }
 
    return true;
