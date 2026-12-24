@@ -871,10 +871,7 @@ test_large_image_clears_and_host_copies(enum agx_chip chip,
       .layerCount = 1,
    };
 
-   assert(expected_clear_barrier ==
-          (agx_chip_elide_app_dispatch_barrier(dev->dev.chip)
-              ? AGX_BARRIER_OVERLAP
-              : AGX_BARRIER_ALL));
+   assert(expected_clear_barrier == AGX_BARRIER_OVERLAP);
 
    reset_counters();
    hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
@@ -3002,7 +2999,8 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
       test_chip(chips[i]);
 
-   test_large_image_clears_and_host_copies(AGX_CHIP_G14G, AGX_BARRIER_ALL, false);
+   test_large_image_clears_and_host_copies(AGX_CHIP_G14G, AGX_BARRIER_OVERLAP,
+                                           false);
    test_large_image_clears_and_host_copies(AGX_CHIP_G17P, AGX_BARRIER_OVERLAP,
                                            true);
    test_large_image_clears_and_host_copies(AGX_CHIP_G17S, AGX_BARRIER_OVERLAP,

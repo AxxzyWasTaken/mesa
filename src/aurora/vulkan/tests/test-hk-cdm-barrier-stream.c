@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "agx_nir.h"
+#include "aurora/libagx/query.h"
 #include "hk_agx3c_acceleration_structure.h"
 #include "hk_barrier.h"
 #include "hk_buffer.h"
@@ -25,6 +26,7 @@
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_pack.h"
+#include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "nir_builder.h"
 
@@ -9750,6 +9752,245 @@ test_agx3_preprocess_reads_are_indirect(void)
    assert(failures == 0);
 }
 
+/* Explicit precompiled-helper barriers across AGX2 and M5:
+ *  - AGX2 hk_dispatch_precomp() honors AGX_BARRIER_OVERLAP deferral and keeps
+ *    pure-buffer helpers (xfer_global_store_recording) from poisoning
+ *    cdm_stream_has_images.
+ *  - M5 hk_dispatch_imm_writes() (non-query), hk_queue_write(), and
+ *    hk_flush_oq_merges() avoid eager AGX_BARRIER_ALL strong tails, emit at
+ *    most one publish flush per batch, and coalesce OQ availability stores. */
+static void
+test_explicit_query_and_agx2_overlap_barriers(void)
+{
+   /* 1. AGX2 hk_dispatch_precomp() overlap and image-poisoning isolation. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G14G, 14, 0);
+      f.dev.dev.shader_base = UINT64_C(0x10000000);
+      static uint8_t main_buf[4096];
+      static uint8_t usc_buf[4096];
+      memset(main_buf, 0, sizeof(main_buf));
+      memset(usc_buf, 0, sizeof(usc_buf));
+      f.cmd.uploader.main.map = main_buf;
+      f.cmd.uploader.main.capacity = sizeof(main_buf);
+      f.cmd.uploader.main.base = UINT64_C(0x20000000);
+      f.cmd.uploader.usc.map = usc_buf;
+      f.cmd.uploader.usc.capacity = sizeof(usc_buf);
+      f.cmd.uploader.usc.base = UINT64_C(0x10001000);
+
+      struct agx_precompiled_shader prog = {0};
+      prog.b.workgroup = (struct agx_workgroup){32, 1, 1};
+      f.dev.bg_eot.precomp[LIBAGX_WRITE_U32] = &prog;
+
+      uint64_t dummy[2] = {UINT64_C(0x30000000), 1};
+      f.cmd.state.xfer_global_store_recording = true;
+      hk_dispatch_precomp(&f.cmd, agx_1d(1), AGX_BARRIER_OVERLAP,
+                          LIBAGX_WRITE_U32, dummy, sizeof(dummy));
+      hk_dispatch_precomp(&f.cmd, agx_1d(1), AGX_BARRIER_OVERLAP,
+                          LIBAGX_WRITE_U32, dummy, sizeof(dummy));
+      f.cmd.state.xfer_global_store_recording = false;
+      assert(!vk_command_buffer_has_error(&f.cmd.vk));
+      assert(f.cs.stats.cmds == 2);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.cdm_flush_pending);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+      /* A non-overlapping helper flushes the pending overlapped batch before
+       * launching and flushes after itself. */
+      f.cmd.state.xfer_global_store_recording = true;
+      hk_dispatch_precomp(&f.cmd, agx_1d(1), AGX_BARRIER_NONE,
+                          LIBAGX_WRITE_U32, dummy, sizeof(dummy));
+      f.cmd.state.xfer_global_store_recording = false;
+      assert(f.cs.stats.cmds == 3);
+      assert(f.cs.stats.flushes == 2);
+      assert(!f.cs.cdm_flush_pending);
+      assert(f.cs.current == f.cs.strong_flush_end);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+      /* Image-writing helpers (like hk_clear_image_planes()) still defer when
+       * AGX_BARRIER_OVERLAP is requested and mark cdm_stream_has_images. */
+      hk_dispatch_precomp(&f.cmd, agx_1d(1), AGX_BARRIER_OVERLAP,
+                          LIBAGX_WRITE_U32, dummy, sizeof(dummy));
+      assert(f.cs.stats.cmds == 4);
+      assert(f.cs.stats.flushes == 2);
+      assert(f.cs.cdm_flush_pending);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(f.cs.stats.flushes == 3);
+      assert(*((uint32_t *)f.cs.current - 1) == barrier_record(0x1ffu));
+      fixture_fini(&f);
+   }
+
+   /* 2-4. M5 pure-buffer query helpers: weak tails, coalesced OQ publish,
+    * zero strong-tail inflation, and zero cdm_stream_has_images poisoning. */
+   {
+      struct hk_physical_device pdev = {0};
+      pdev.vk.properties.maxComputeSharedMemorySize = 32768;
+      pdev.vk.properties.maxComputeWorkGroupInvocations = 1024;
+
+      struct agx_bo prog_bo = {0};
+      struct agx_precompiled_shader prog = {0};
+      prog.bo = &prog_bo;
+      prog.ptr = UINT64_C(0x100000003c0);
+      prog.info.main_size = 64;
+      prog.info.nr_gprs = 8;
+      prog.info.agx3_staging_known = true;
+      prog.b.workgroup = (struct agx_workgroup){32, 1, 1};
+
+      static uint8_t main_buf[4096];
+      static uint8_t ioto_buf[4096];
+      static uint8_t streams_buf[4 * HK_M5_CDM_ROOT_SIZE];
+      struct agx_va ioto_va = {
+         .addr = UINT64_C(0x10000090000),
+         .size_B = sizeof(ioto_buf),
+      };
+      struct agx_bo ioto_bo = {0};
+      ioto_bo.va = &ioto_va;
+      ioto_bo.size = sizeof(ioto_buf);
+      ioto_bo.flags = AGX_BO_HOST_PTR;
+      ioto_bo._map = ioto_buf;
+
+      /* 2. M5 hk_dispatch_imm_writes() for non-query writes (4B buffer update /
+       *    buffer marker): keeps weak tail with zero eager flush. */
+      struct fixture f;
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 2, 0);
+      f.dev.host_alias.dynamic = false;
+      f.dev.vk.physical = &pdev.vk;
+      prog_bo.dev = &f.dev.dev;
+      ioto_bo.dev = &f.dev.dev;
+      p_atomic_set(&prog_bo.refcnt, 64);
+      f.dev.bg_eot.precomp[LIBAGX_WRITE_U32] = &prog;
+      f.dev.bg_eot.precomp[LIBAGX_WRITE_U32S] = &prog;
+      f.dev.bg_eot.precomp[LIBAGX_MERGE_OCCLUSION] = &prog;
+      memset(main_buf, 0, sizeof(main_buf));
+      memset(ioto_buf, 0, sizeof(ioto_buf));
+      f.cmd.large_bos = UTIL_DYNARRAY_INIT;
+      f.cmd.uploader.main.map = main_buf;
+      f.cmd.uploader.main.capacity = sizeof(main_buf);
+      f.cmd.uploader.main.base = UINT64_C(0x30000000);
+      f.cmd.ioto.bo = &ioto_bo;
+      f.cmd.ioto.map = ioto_buf;
+      f.cmd.ioto.base = ioto_va.addr;
+      f.cmd.ioto.capacity = sizeof(ioto_buf);
+
+      const struct libagx_imm_write w0 = {
+         .address = UINT64_C(0x40000000),
+         .value = 0x12345678u,
+         .kind = LIBAGX_IMM_WRITE_STORE,
+      };
+      f.cs.imm_writes = UTIL_DYNARRAY_INIT;
+      util_dynarray_append(&f.cs.imm_writes, w0);
+      f.cs.imm_writes_need_flush = false;
+      hk_dispatch_imm_writes(&f.cmd, &f.cs);
+      assert(!vk_command_buffer_has_error(&f.cmd.vk));
+      assert(f.cs.stats.cmds == 1);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.anatomy_m5_strong_tails == 0);
+      assert(f.cs.current == f.cs.weak_barrier_end);
+      assert(*((uint32_t *)f.cs.current - 1) == WEAK_RECORD);
+      assert(f.cs.has_unflushed_xfer_write);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(f.cs.stats.flushes == 1);
+      util_dynarray_fini(&f.cmd.large_bos);
+      alias_copy_fixture_fini(&f);
+
+      /* 3. M5 hk_queue_write(): 1 publish flush before the store, weak tail
+       *    after it (no second flush, no strong tail, no image poisoning). */
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 2, 0);
+      f.dev.host_alias.dynamic = false;
+      f.dev.vk.physical = &pdev.vk;
+      prog_bo.dev = &f.dev.dev;
+      ioto_bo.dev = &f.dev.dev;
+      p_atomic_set(&prog_bo.refcnt, 64);
+      f.dev.bg_eot.precomp[LIBAGX_WRITE_U32] = &prog;
+      memset(main_buf, 0, sizeof(main_buf));
+      memset(ioto_buf, 0, sizeof(ioto_buf));
+      f.cmd.large_bos = UTIL_DYNARRAY_INIT;
+      f.cmd.uploader.main.map = main_buf;
+      f.cmd.uploader.main.capacity = sizeof(main_buf);
+      f.cmd.uploader.main.base = UINT64_C(0x30000000);
+      f.cmd.ioto.bo = &ioto_bo;
+      f.cmd.ioto.map = ioto_buf;
+      f.cmd.ioto.base = ioto_va.addr;
+      f.cmd.ioto.capacity = sizeof(ioto_buf);
+
+      record_app_launch(&f, false);
+      hk_queue_write(&f.cmd, UINT64_C(0x40000000), 1, false);
+      assert(!vk_command_buffer_has_error(&f.cmd.vk));
+      assert(f.cs.stats.cmds == 2);
+      assert(f.cs.stats.flushes == 1);
+      assert(f.cs.anatomy_m5_strong_tails == 0);
+      assert(f.cs.current == f.cs.weak_barrier_end);
+      assert(*((uint32_t *)f.cs.current - 1) == WEAK_RECORD);
+      assert(f.cs.has_unflushed_xfer_write);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+      util_dynarray_fini(&f.cmd.large_bos);
+      alias_copy_fixture_fini(&f);
+
+      /* 4. M5 hk_flush_oq_merges() with 4 availability writes: 1 merge launch,
+       *    1 publish flush, 1 coalesced libagx_write_u32s launch (not 5 strong
+       *    launches + 4 per-query publish flushes). */
+      alias_copy_fixture_init(&f, AGX_CHIP_G17S, 17, 2, 0);
+      f.dev.host_alias.dynamic = false;
+      f.dev.vk.physical = &pdev.vk;
+      list_inithead(&f.cmd.control_streams);
+      f.cmd.current_cs.cs = NULL;
+      prog_bo.dev = &f.dev.dev;
+      ioto_bo.dev = &f.dev.dev;
+      p_atomic_set(&prog_bo.refcnt, 64);
+      f.dev.bg_eot.precomp[LIBAGX_WRITE_U32] = &prog;
+      f.dev.bg_eot.precomp[LIBAGX_WRITE_U32S] = &prog;
+      f.dev.bg_eot.precomp[LIBAGX_MERGE_OCCLUSION] = &prog;
+      struct agx_va oq_va = {.addr = UINT64_C(0x41000000), .size_B = 4096};
+      struct agx_bo oq_bo = {.va = &oq_va};
+      f.dev.occlusion_queries.bo = &oq_bo;
+      memset(main_buf, 0, sizeof(main_buf));
+      memset(ioto_buf, 0, sizeof(ioto_buf));
+      memset(streams_buf, 0, sizeof(streams_buf));
+      f.cmd.large_bos = UTIL_DYNARRAY_INIT;
+      f.cmd.oq_merges = UTIL_DYNARRAY_INIT;
+      f.cmd.oq_merged_available = UTIL_DYNARRAY_INIT;
+      f.cmd.uploader.main.map = main_buf;
+      f.cmd.uploader.main.capacity = sizeof(main_buf);
+      f.cmd.uploader.main.base = UINT64_C(0x30000000);
+      f.cmd.uploader.streams.map = streams_buf;
+      f.cmd.uploader.streams.capacity = sizeof(streams_buf);
+      f.cmd.uploader.streams.base = UINT64_C(0x20000000);
+      f.cmd.ioto.bo = &ioto_bo;
+      f.cmd.ioto.map = ioto_buf;
+      f.cmd.ioto.base = ioto_va.addr;
+      f.cmd.ioto.capacity = sizeof(ioto_buf);
+
+      const uint32_t m0 = 0x00010000u, m1 = 0x00020001u;
+      util_dynarray_append(&f.cmd.oq_merges, m0);
+      util_dynarray_append(&f.cmd.oq_merges, m1);
+      for (uint64_t q = 0; q < 4; ++q) {
+         uint64_t addr = UINT64_C(0x42000000) + q * 4;
+         util_dynarray_append(&f.cmd.oq_merged_available, addr);
+      }
+
+      hk_flush_oq_merges(&f.cmd);
+      assert(!vk_command_buffer_has_error(&f.cmd.vk));
+      struct hk_cs *oq_cs = f.cmd.current_cs.cs;
+      assert(oq_cs != NULL);
+      assert(oq_cs->stats.cmds == 2);
+      assert(oq_cs->stats.flushes == 1);
+      assert(oq_cs->anatomy_m5_strong_tails == 0);
+      assert(oq_cs->current == oq_cs->weak_barrier_end);
+      assert(*((uint32_t *)oq_cs->current - 1) == WEAK_RECORD);
+      assert(oq_cs->has_unflushed_xfer_write);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+      destroy_all_control_streams(&f.cmd);
+      util_dynarray_fini(&f.cmd.oq_merges);
+      util_dynarray_fini(&f.cmd.oq_merged_available);
+      util_dynarray_fini(&f.cmd.large_bos);
+      alias_copy_fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -9811,6 +10052,7 @@ main(void)
    test_agx3_optimal_image_and_buffer_only_barriers();
    test_agx3_read_only_first_scope();
    test_agx3_preprocess_reads_are_indirect();
+   test_explicit_query_and_agx2_overlap_barriers();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

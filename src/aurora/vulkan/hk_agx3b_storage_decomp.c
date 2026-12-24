@@ -2282,24 +2282,24 @@ emit_layout_level(struct hk_cmd_buffer *cmd, struct hk_storage_batch *batch,
    const bool first = batch->count == 0;
    const bool disjoint = hk_storage_batch_add(batch, &op);
 
+   struct hk_cs *target_cs = storage_target_cs(cmd, target);
    if (!disjoint || (!overlap && !first))
-      storage_batch_flush(cmd, storage_target_cs(cmd, target));
+      storage_batch_flush(cmd, target_cs);
 
-   /* The first launch keeps the ordering record of whatever precedes it. */
-   const unsigned barrier = !overlap ? AGX_BARRIER_ALL
-                            : first  ? AGX_BARRIER_NONE
-                                     : AGX_BARRIER_OVERLAP;
+   /* The first launch keeps the ordering record of whatever precedes it: clear
+    * overlap_precomp_end before launch 0 so it cannot rewind an unrelated prior
+    * launch, while passing AGX_BARRIER_OVERLAP on every launch so AGX3D (G18)
+    * also sets overlap_precomp_end on launch 0 and overlaps the batch. */
+   if (overlap && (first || !disjoint) && target_cs)
+      target_cs->overlap_precomp_end = NULL;
+
+   const unsigned barrier = overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL;
    if (!hk_agx3_decompress_layout_level(cmd, image_type, layout, base, level,
                                         base_layer, layer_count, reset_only,
                                         barrier | target) ||
        vk_command_buffer_has_error(&cmd->vk))
       return false;
 
-   if (overlap && first) {
-      struct hk_cs *cs = storage_target_cs(cmd, target);
-      if (cs && cs->current == cs->weak_barrier_end)
-         cs->overlap_precomp_end = cs->current;
-   }
    return true;
 }
 

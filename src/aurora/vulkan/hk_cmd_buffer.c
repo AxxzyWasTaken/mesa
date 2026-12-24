@@ -3116,7 +3116,15 @@ hk_flush_render_stores(struct hk_cmd_buffer *cmd, uint16_t dst_kinds)
          hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, scratch.gpu,
                                 sizeof(uint32_t), 0);
       } else if (scratch.gpu) {
-         libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL, scratch.gpu, 0);
+         const bool was_global_store = cmd->state.xfer_global_store_recording;
+         cmd->state.xfer_global_store_recording = true;
+         libagx_write_u32(
+            cmd, agx_1d(1),
+            hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER)
+               ? AGX_BARRIER_NONE
+               : AGX_BARRIER_ALL,
+            scratch.gpu, 0);
+         cmd->state.xfer_global_store_recording = was_global_store;
       }
       cs = cmd->current_cs.cs;
    }
@@ -3919,6 +3927,92 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static bool
+brl_discard_init_can_overlap_clear(struct hk_cmd_buffer *cmd,
+                                   struct hk_storage_batch *batch,
+                                   const struct hk_image *image,
+                                   const VkImageSubresourceRange *range,
+                                   bool compressed_only)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool overlap =
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+      hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER) &&
+      !hk_cmd_alias_scope(cmd);
+   if (!overlap) {
+      hk_g17p_storage_batch_end(cmd, batch);
+      return false;
+   }
+
+   const uint32_t level_count =
+      vk_image_subresource_level_count(&image->vk, range);
+   const bool z = (range->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+   const bool s = (range->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+   unsigned first_plane = (s && !z) ? 1 : 0;
+   unsigned last_plane = s ? 1 : 0;
+   if (image->plane_count == 1) {
+      first_plane = 0;
+      last_plane = 0;
+   }
+
+   struct hk_storage_batch_op ops[HK_STORAGE_BATCH_MAX_OPS];
+   uint32_t op_count = 0;
+   bool fits = true;
+   for (unsigned plane = first_plane; plane <= last_plane && fits; ++plane) {
+      const struct ail_layout *layout = &image->planes[plane].layout;
+      if (compressed_only && !layout->compressed)
+         continue;
+      const uint64_t base = image->planes[plane].addr;
+      for (uint32_t l = 0; l < level_count; ++l) {
+         const uint32_t level = range->baseMipLevel + l;
+         if (compressed_only &&
+             !ail_is_level_logically_compressed(layout, level))
+            continue;
+         const VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
+         const uint32_t base_layer =
+            image->vk.image_type == VK_IMAGE_TYPE_3D ? 0
+                                                     : range->baseArrayLayer;
+         const uint32_t layer_count =
+            image->vk.image_type == VK_IMAGE_TYPE_3D
+               ? extent.depth
+               : vk_image_subresource_layer_count(&image->vk, range);
+         if (!layer_count || !ail_get_level_size_B(layout, level))
+            continue;
+         if (op_count == HK_STORAGE_BATCH_MAX_OPS) {
+            fits = false;
+            break;
+         }
+         ops[op_count++] = (struct hk_storage_batch_op){
+            .layout = layout,
+            .base = base,
+            .level = level,
+            .layer = base_layer,
+            .layer_count = layer_count,
+         };
+      }
+   }
+
+   if (!fits) {
+      hk_g17p_storage_batch_end(cmd, batch);
+      return false;
+   }
+
+   bool disjoint = batch->count + op_count <= HK_STORAGE_BATCH_MAX_OPS;
+   for (uint32_t j = 0; disjoint && j < op_count; ++j) {
+      for (uint32_t k = 0; disjoint && k < batch->count; ++k)
+         disjoint = hk_storage_batch_ops_disjoint(&batch->ops[k], &ops[j]);
+   }
+   if (!disjoint)
+      hk_g17p_storage_batch_end(cmd, batch);
+
+   if (batch->count == 0 && cmd->current_cs.cs)
+      cmd->current_cs.cs->overlap_precomp_end = NULL;
+
+   for (uint32_t j = 0; j < op_count; ++j)
+      batch->ops[batch->count++] = ops[j];
+   return true;
+}
+
 void
 brl_discard_init_record(struct hk_cmd_buffer *cmd,
                         const VkDependencyInfo *info, uint16_t dst_kinds)
@@ -3965,30 +4059,51 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
       if (!brl_barrier_needs_metadata_init(cmd, bar, &acquire))
          continue;
 
-      hk_g17p_storage_batch_end(cmd, &batch);
-      if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
+      const bool zero_init =
+         bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT;
+      const bool tracked = brl_discard_init_can_overlap_clear(
+         cmd, &batch, image, &bar->subresourceRange, zero_init);
+      if (zero_init) {
          hk_init_zero_compressed_image(cmd, image, &bar->subresourceRange);
       } else {
          const uint32_t zero[4] = {0};
          hk_clear_image(cmd, image, PIPE_FORMAT_NONE, zero,
                         &bar->subresourceRange, true);
       }
+      if (!tracked && cmd->current_cs.cs) {
+         /* An untracked clear (> HK_STORAGE_BATCH_MAX_OPS or non-overlapping)
+          * cannot be checked for VA overlap by later storage ops in the same
+          * barrier: flush before anything else overlaps with it. */
+         struct hk_cs *cur = cmd->current_cs.cs;
+         if ((i + 1 < info->imageMemoryBarrierCount ||
+              cmd->g17p_storage.barrier_buf_alias_flush) &&
+             hk_cdm_visibility_flush_needed(dev, cur, false)) {
+            hk_ensure_cs_has_space(cmd, cur, AGX3_CDM_BARRIER_SIZE);
+            hk_cdm_visibility_flush(dev, cur, false);
+         }
+         cur->overlap_precomp_end = NULL;
+      }
    }
 
    if (cmd->g17p_storage.barrier_buf_alias_flush)
       hk_g17p_storage_flush_buf_alias_dirty(cmd, &batch, info);
-   hk_g17p_storage_batch_end(cmd, &batch);
+   const bool had_batch = batch.count != 0;
+   batch.count = 0;
    util_dynarray_clear(&cmd->g17p_storage.barrier_ops);
    cmd->g17p_storage.barrier_buf_alias_flush = false;
 
-   /* The clears are device writes that the second scope reads, as an
-    * application transfer-to-shader dependency would order them. */
+   /* The decompresses and clears are device writes that the second scope
+    * reads, as an application transfer-to-shader dependency would order them.
+    * Coalesce the trailing storage-batch flush and transition visibility flush
+    * into one flush for the entire transition stream. */
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    struct hk_cs *cs = cmd->current_cs.cs;
-   if (cs && (dst_kinds || ax03_decoded) &&
-       hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-      hk_cdm_visibility_flush(dev, cs, alias_scope);
+   if (cs && (had_batch || dst_kinds || ax03_decoded)) {
+      const bool need_mem = (dst_kinds || ax03_decoded) && alias_scope;
+      if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
+         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, cs, need_mem);
+      }
    }
    hk_cmd_buffer_end_compute(cmd);
    brl_sync_transition_end(cmd, dst_kinds);
@@ -13270,11 +13385,15 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_barrier_full_needed = true;
       cmd->state.cs.cdm_barrier_war_only = false;
-      cmd->state.cs.cdm_stream_has_images = true;
+      if (!cmd->state.xfer_global_store_recording)
+         cmd->state.cs.cdm_stream_has_images = true;
    }
+   const bool allow_defer =
+      (barrier & AGX_BARRIER_OVERLAP) && !(barrier & AGX_BARRIER_ALL) &&
+      !agx_is_indirect(grid);
    hk_dispatch_with_usc_launch(dev, cs, prog->b.launch,
                                agx_usc_addr(&dev->dev, t.gpu), grid,
-                               prog->b.workgroup, false);
+                               prog->b.workgroup, allow_defer);
 }
 
 uint64_t
