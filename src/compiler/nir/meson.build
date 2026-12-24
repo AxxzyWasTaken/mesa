@@ -448,6 +448,7 @@ if with_tests and not with_nir_headers_only
           'tests/loop_unroll_tests.cpp',
           'tests/lower_alu_width_tests.cpp',
           'tests/lower_blend_tests.cpp',
+          'tests/lower_clip_disable_tests.cpp',
           'tests/lower_discard_if_tests.cpp',
           'tests/lower_explicit_io_tests.cpp',
           'tests/lower_subgroups_partitioned_tests.cpp',
