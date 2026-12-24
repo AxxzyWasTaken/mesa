@@ -28712,37 +28712,69 @@ hk_create_folded_passthrough_gs(struct hk_device *dev,
    return VK_SUCCESS;
 }
 
-/* PhysicalStorageBuffer pointers are global derefs in Vulkan NIR. Treat
- * even reads through them as unknown, and reject already explicit global
- * stores and atomics. Inspect every function before descriptor lowering. */
+/* PhysicalStorageBuffer pointers are global derefs in Vulkan NIR. A load
+ * through one leaves memory as it was, and so does copying from it or storing
+ * the pointer itself. Take any other use for a write: not every intrinsic that
+ * writes through a deref is known to nir_intrinsic_writes_external_memory(),
+ * for example copy_deref and memcpy_deref are not. */
 static bool
-hk_cover_no_physical(nir_shader *nir)
+hk_cover_writes_physical(const nir_intrinsic_instr *intr)
+{
+   const nir_intrinsic_op op = intr->intrinsic;
+   for (unsigned i = 0; i < nir_intrinsic_infos[op].num_srcs; ++i) {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[i]);
+      if (!deref || !nir_deref_mode_may_be(deref, nir_var_mem_global))
+         continue;
+      const bool reads =
+         op == nir_intrinsic_load_deref ||
+         (i == 1 && (op == nir_intrinsic_store_deref ||
+                     op == nir_intrinsic_copy_deref ||
+                     op == nir_intrinsic_memcpy_deref));
+      if (!reads)
+         return true;
+   }
+
+   if (!nir_intrinsic_writes_external_memory(intr))
+      return false;
+
+   /* These write through a descriptor, which was noted when it was made.
+    * Explicit global stores and atomics are not in the list. */
+   switch (op) {
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return false;
+   default:
+      return true;
+   }
+}
+
+/* Whether no pointer in the shader can write memory. Inspect every function
+ * before descriptor lowering. */
+static bool
+hk_cover_no_physical_writes(nir_shader *nir)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_deref &&
-                nir_deref_mode_may_be(nir_instr_as_deref(instr),
-                                      nir_var_mem_global))
-               return false;
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (!nir_intrinsic_writes_external_memory(intr))
-               continue;
-            switch (intr->intrinsic) {
-            case nir_intrinsic_store_deref:
-            case nir_intrinsic_deref_atomic:
-            case nir_intrinsic_deref_atomic_swap:
-            case nir_intrinsic_store_ssbo:
-            case nir_intrinsic_ssbo_atomic:
-            case nir_intrinsic_ssbo_atomic_swap:
-            case nir_intrinsic_image_deref_store:
-            case nir_intrinsic_image_deref_atomic:
-            case nir_intrinsic_image_deref_atomic_swap:
-               break;
-            default:
-               return false;
+            if (instr->type == nir_instr_type_intrinsic) {
+               if (hk_cover_writes_physical(nir_instr_as_intrinsic(instr)))
+                  return false;
+            } else if (instr->type == nir_instr_type_call) {
+               /* The callee may write through a pointer it is given. */
+               const nir_call_instr *call = nir_instr_as_call(instr);
+               for (unsigned i = 0; i < call->num_params; ++i) {
+                  const nir_deref_instr *deref =
+                     nir_src_as_deref(call->params[i]);
+                  if (deref && nir_deref_mode_may_be(deref, nir_var_mem_global))
+                     return false;
+               }
             }
          }
       }
@@ -28800,7 +28832,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    bool has_ias[shader_count];
    uint8_t ia_masks[shader_count];
    struct hk_vs_cover_info vs_covers[shader_count];
-   bool cover_no_physical[shader_count];
+   bool cover_no_physical_writes[shader_count];
    bool vs_reads_external_memory[shader_count];
    bool vs_reads_ubo[shader_count];
    struct hk_byte_stencil_candidate bs_cands[shader_count];
@@ -28850,7 +28882,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    for (uint32_t i = 0; i < shader_count; i++) {
       hk_warn_pixel_interlock_msaa(infos[i].nir, state);
       vs_covers[i] = (struct hk_vs_cover_info){0};
-      cover_no_physical[i] = hk_cover_no_physical(infos[i].nir);
+      cover_no_physical_writes[i] = hk_cover_no_physical_writes(infos[i].nir);
       vs_reads_external_memory[i] = true;
       vs_reads_ubo[i] = true;
    }
@@ -29698,7 +29730,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
       struct hk_api_shader *api =
          container_of(shaders_out[i], struct hk_api_shader, vk);
-      api->cover_no_physical = cover_no_physical[i];
+      api->cover_no_physical_writes = cover_no_physical_writes[i];
    }
 
    if (identity_copy4) {
@@ -31491,7 +31523,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
             p_atomic_inc_return(&dev->fs2cs.next_shader_id);
       }
    }
-   obj->cover_no_physical = blob_read_uint8(blob) == 1;
+   obj->cover_no_physical_writes = blob_read_uint8(blob) == 1;
    cache_key tier1_key;
    struct hk_tier1_source tier1_inputs;
    if (has_tier1_cache_key) {
@@ -31894,7 +31926,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
 
    obj->is_passthrough = src_obj->is_passthrough;
    obj->folded_passthrough_gs = src_obj->folded_passthrough_gs;
-   obj->cover_no_physical = src_obj->cover_no_physical;
+   obj->cover_no_physical_writes = src_obj->cover_no_physical_writes;
    obj->g17p_sample_variants = src_obj->g17p_sample_variants;
    obj->any_variant_combined_sampler =
       p_atomic_read_relaxed(&src_obj->any_variant_combined_sampler);
@@ -32638,7 +32670,7 @@ hk_api_shader_serialize_tier(struct vk_device *vk_dev,
       }
    }
 
-   blob_write_uint8(blob, obj->cover_no_physical);
+   blob_write_uint8(blob, obj->cover_no_physical_writes);
    if (has_tier1_key) {
       blob_write_bytes(blob, obj->tier1_cache_key,
                        sizeof(obj->tier1_cache_key));

@@ -920,9 +920,10 @@ struct hk_api_shader {
     * uses CPU-decoded combined samplers (agx3_combined_sampler_valid). */
    bool any_variant_combined_sampler;
 
-   /* Proven from original API NIR, before lowering descriptors to global
-    * addresses. Missing evidence (including native imports) is unsafe. */
-   bool cover_no_physical;
+   /* Nothing in the shader writes through a physical pointer. Proven from
+    * original API NIR, before lowering descriptors to global addresses.
+    * Missing evidence (including native imports) is unsafe. */
+   bool cover_no_physical_writes;
 
    /* Cached summary across all compiled variants of this API shader, set once
     * creation/deserialization finishes and updated monotonically if a late

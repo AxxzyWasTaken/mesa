@@ -926,6 +926,7 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
       VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
       VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
       VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR |
       VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
       VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
@@ -935,7 +936,10 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
    else if (!usage || (usage & ~allowed))
       hk_cover_note_range(mem, offset, buffer->vk.size, HK_COVER_WRITE_USAGE);
-   if (usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)
+   /* All commands that write an acceleration structure set
+    * cover_physical_writes, which only counts for memory with cover_bda. */
+   if (usage & (VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
+                VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR))
       p_atomic_set(&mem->cover_bda, true);
 
    simple_mtx_lock(&dev->image_va_binds_lock);

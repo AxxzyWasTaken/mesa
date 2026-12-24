@@ -2238,6 +2238,25 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    CHECK(hk_cover_background(&cs, true, &miss) == &cs.cr.bg.main);
    CHECK(!mem.cover_gpu_written);
 
+   /* Acceleration structures may be anywhere in a pooled buffer. That alone
+    * doesn't write it, but a build or a copy of one must veto the memory, even
+    * if the buffer has no device address. */
+   mem.cover_bda = false;
+   alias.vk.device_address = 0;
+   alias.vk.size = 64;
+   alias.vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+   output_bind.memoryOffset = 640;
+   CHECK(hk_BindBufferMemory2(device, 1, &output_bind) == VK_SUCCESS);
+   CHECK(!hk_cover_range_miss(&mem, 640, 64));
+   CHECK(mem.cover_bda);
+   input = (struct hk_cover_input){&mem, 640, 64};
+   CHECK(!hk_cover_input_miss(input));
+   dev->cover_physical_writes = true;
+   CHECK(!strcmp(hk_cover_input_miss(input), "bda"));
+   dev->cover_physical_writes = false;
+   hk_sync_note_buffer_destroy(dev, &alias);
+
    /* A high usage bit must survive the 64-bit mask check. */
    alias.vk.device_address = 0;
    alias.vk.size = 64;

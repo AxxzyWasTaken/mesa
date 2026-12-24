@@ -307,8 +307,11 @@ static void check_copy(VkAccelerationStructureKHR src,
       .src = src, .dst = dst, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
    };
    launch_count = 0;
+   dev.cover_physical_writes = false;
    hk_CmdCopyAccelerationStructureKHR(hk_cmd_buffer_to_handle(cmd), &info);
    assert(!vk_command_buffer_has_error(&cmd->vk));
+   /* The copy may write a buffer that a coverage proof reads. */
+   assert(dev.cover_physical_writes);
    assert(launch_count == 3);
    assert(launches[0].idx == LIBAGX_GEN1_AS_COPY && launches[0].barrier == chain);
    assert(launches[1].idx == LIBAGX_GEN1_AS_REBASE && launches[1].barrier == chain);
@@ -326,6 +329,16 @@ static void check_copy(VkAccelerationStructureKHR src,
    assert(launch_count == 1);
    assert(launches[0].idx == LIBAGX_GEN1_AS_COPY &&
           launches[0].barrier == AGX_BARRIER_ALL);
+   /* So may a deserialization. Its mode is wrong here, to record nothing. */
+   const VkCopyMemoryToAccelerationStructureInfoKHR load = {
+      .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR,
+      .dst = dst, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
+   };
+   dev.cover_physical_writes = false;
+   hk_CmdCopyMemoryToAccelerationStructureKHR(hk_cmd_buffer_to_handle(cmd),
+                                              &load);
+   assert(dev.cover_physical_writes);
+   assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
    vk_object_base_finish(&cmd->vk.base);
    free(cmd);
 }
