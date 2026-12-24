@@ -1648,6 +1648,23 @@ agx3_standalone_layer(const agx_instr *I)
             I->src[1].type == AGX_INDEX_IMMEDIATE));
 }
 
+/* An AGX3C 2D or 3D sample that reads its level or bias as an unpacked half.
+ * This form discards that source (agx3_pack_binary.c), so the value must die at
+ * the sample: do not merge or hoist what defines it, unless the value is packed
+ * first. M5's packer refuses a sample that keeps the value, M6's does not.
+ */
+static inline bool
+agx3c_unpacked_scalar_lod(const agx_context *ctx, const agx_instr *I)
+{
+   return ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->memory_is_packed &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
+          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+          I->src[1].type == AGX_INDEX_NORMAL &&
+          I->src[1].size == AGX_SIZE_16;
+}
+
 static inline bool
 agx3_tex_zero_layer(const agx_instr *I)
 {
