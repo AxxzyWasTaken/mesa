@@ -1101,6 +1101,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    }
 
    if (!bo) {
+      const int saved_errno = errno;
       /* Three unrelated failures reach here -- GEM_CREATE, the userspace VA
        * heap, and a kernel VM_BIND rejection -- and every caller turns all
        * three into one VK_ERROR_OUT_OF_DEVICE_MEMORY. Print what is left in
@@ -1129,6 +1130,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       }
 
       fputc('\n', stderr);
+      errno = saved_errno;
       return NULL;
    }
 

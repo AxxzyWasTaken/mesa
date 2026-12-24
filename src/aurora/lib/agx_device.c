@@ -811,6 +811,7 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    if (!bo->va) {
       fprintf(stderr, "Failed to allocate BO VMA\n");
       agx_bo_free(dev, bo);
+      errno = ENOSPC;
       return NULL;
    }
 

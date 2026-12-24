@@ -404,6 +404,7 @@ agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       va = agx_va_alloc(dev, size, align, va_flags, 0);
    if (!va) {
       fprintf(stderr, "aurora v2: failed to allocate BO VMA\n");
+      errno = ENOSPC;
       return NULL;
    }
 

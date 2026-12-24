@@ -780,7 +780,10 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          (dev->dev.params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM);
       bool mem_rejected = false;
       /* D3D12 promises 64 KiB alignment for heap addresses, and this costs
-       * only virtual address space. */
+       * only virtual address space. Align large allocations to 2 MiB so UAT
+       * can emit ARM64 PTE_CONT descriptors. */
+      const uint32_t va_align =
+         aligned_size >= (2u << 20) ? (2u << 20) : 64 * 1024;
       if (capture_replay) {
          /* Not from the cache, but as in agx_bo_create_checked(), idle cached
           * BOs must not be why it fails: evict them and ask once more. */
@@ -789,28 +792,45 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             mem_rejected = !hk_system_memory_fits(aligned_size);
          }
       } else {
+         errno = 0;
          mem->bo = agx_bo_create_checked(
-            &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+            &dev->dev, aligned_size, va_align, flags, "App memory",
             kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+         if (!mem->bo && !mem_rejected && va_align > 64 * 1024 &&
+             errno == ENOSPC) {
+            mem->bo = agx_bo_create_checked(
+               &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+               kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+         }
       }
 
       if (capture_replay && !mem_rejected) {
          /* Capture/replay memory has one address, in the capture/replay
           * region and the captured one on replay. Buffers and images bound
-          * to it take it plus their offset, so they replay with it. */
+          * to it take it plus their offset, so they replay with it. Keep
+          * 64 KiB alignment for fixed replay addresses (which only promise
+          * 64 KiB) and for replay_heap (only 16 GiB, where 2 MiB guard
+          * padding would fragment/exhaust it). */
          const uint64_t fixed_addr =
             capture_info ? capture_info->opaqueCaptureAddress : 0;
          enum agx_va_flags va_flags = fixed_addr ? AGX_VA_FIXED : 0;
          if (dev->dev.replay_heap_initialized)
             va_flags |= AGX_VA_CAPTURE_REPLAY;
+         const uint32_t cr_va_align =
+            (fixed_addr || (va_flags & AGX_VA_CAPTURE_REPLAY))
+               ? 64 * 1024
+               : va_align;
          /* As in agx_bo_create_checked(), a kernel refusal evicts the idle
           * cached BOs and tries once more; with bit 49 this is the only
           * eviction. A failed agx_bo_create_at() frees its address. */
          for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
             if (attempt)
                agx_bo_cache_evict_all(&dev->dev);
-            struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size, 64 * 1024,
-                                             va_flags, fixed_addr);
+            struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size,
+                                             cr_va_align, va_flags, fixed_addr);
+            if (!va && !fixed_addr && cr_va_align > 64 * 1024)
+               va = agx_va_alloc(&dev->dev, aligned_size, 64 * 1024, va_flags,
+                                 0);
             if (!va) {
                /* A replay address that is already taken is the application's
                 * error to handle, not an out-of-memory condition. */
