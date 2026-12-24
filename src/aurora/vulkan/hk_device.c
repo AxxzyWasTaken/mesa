@@ -317,6 +317,7 @@ hk_init_sampler_heap(struct hk_device *dev, struct hk_sampler_heap *h)
    h->ht = agx_sampler_packed_table_create(NULL);
    if (!h->ht)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   memset(h->copy_1to1_safe, 0, sizeof(h->copy_1to1_safe));
 
    VkResult result =
       hk_descriptor_table_init(dev, &h->table, sampler_size, 1024,
@@ -504,6 +505,8 @@ hk_sampler_heap_remove_locked(struct hk_device *dev, struct hk_sampler_heap *h,
    rc->refcount--;
 
    if (rc->refcount == 0) {
+      if (rc->index < HK_SAMPLER_HEAP_MAX_SLOTS)
+         BITSET_CLEAR(h->copy_1to1_safe, rc->index);
       if (rc->replay)
          hk_descriptor_table_remove_replay(dev, &h->table, rc->index);
       else
@@ -524,6 +527,47 @@ hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc)
    simple_mtx_lock(&h->lock);
    hk_sampler_heap_remove_locked(dev, h, rc);
    simple_mtx_unlock(&h->lock);
+}
+
+void
+hk_sampler_heap_note_copy_1to1_safe(struct hk_device *dev,
+                                    struct hk_rc_sampler *rc, bool safe,
+                                    int delta)
+{
+   struct hk_sampler_heap *h = &dev->samplers;
+   if (!rc || !h->ht || rc->index >= HK_SAMPLER_HEAP_MAX_SLOTS)
+      return;
+
+   simple_mtx_lock(&h->lock);
+   if (safe) {
+      if (delta > 0)
+         rc->copy_1to1_safe_refs++;
+      else if (rc->copy_1to1_safe_refs > 0)
+         rc->copy_1to1_safe_refs--;
+   } else {
+      if (delta > 0)
+         rc->copy_1to1_unsafe_refs++;
+      else if (rc->copy_1to1_unsafe_refs > 0)
+         rc->copy_1to1_unsafe_refs--;
+   }
+   if (rc->copy_1to1_safe_refs > 0 && rc->copy_1to1_unsafe_refs == 0)
+      BITSET_SET(h->copy_1to1_safe, rc->index);
+   else
+      BITSET_CLEAR(h->copy_1to1_safe, rc->index);
+   simple_mtx_unlock(&h->lock);
+}
+
+bool
+hk_sampler_heap_is_copy_1to1_safe(struct hk_device *dev, uint16_t raw_index)
+{
+   struct hk_sampler_heap *h = &dev->samplers;
+   if (!h->ht || raw_index >= HK_SAMPLER_HEAP_MAX_SLOTS)
+      return false;
+
+   simple_mtx_lock(&h->lock);
+   const bool safe = BITSET_TEST(h->copy_1to1_safe, raw_index);
+   simple_mtx_unlock(&h->lock);
+   return safe;
 }
 
 /* Register the kernel-maintained VM status mirror so the per-wait

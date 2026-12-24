@@ -81,6 +81,9 @@ struct agx_bg_eot_key {
     * Kept separate from the G17P store_and_resolve path above; the two
     * selectors drive different EOT programs. */
    bool m5_store_and_resolve;
+   /* Store single-sample non-layered RT0 (at tilebuffer offset 0) to two
+    * independent PBE destinations (PBE0 and PBE1) in one end-of-tile pass. */
+   bool dual_store_rt0;
    /* The framebuffer is an AGX_G17P_MRT_MIXED layout. The tile layout keeps
     * only the targets this program touches, at their framebuffer offsets. */
    bool mixed_mrt;

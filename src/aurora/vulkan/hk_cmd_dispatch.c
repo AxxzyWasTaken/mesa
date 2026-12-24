@@ -10566,6 +10566,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                 cmd->state.pending_z_store.cs != NULL ||
                 cmd->undef_contents.count != 0 ||
                 cmd->state.pending_msaa_resolve.cs != NULL ||
+                cmd->state.pending_dual_store.cs != NULL ||
                 cmd->state.oq_pending_render != NULL ||
                 cmd->sync.cs_check_pending != 0 ||
                 cmd->sync.kind_override != 0 ||

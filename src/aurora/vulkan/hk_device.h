@@ -89,10 +89,17 @@ struct hk_rc_sampler {
    /* Index of this hardware sampler in the hardware sampler heap */
    uint16_t index;
 
+   /* Reference counts of live VkSamplers using this slot that are / are not
+    * provably 1:1 pixel-copy safe (protected by the heap mutex). */
+   uint16_t copy_1to1_safe_refs;
+   uint16_t copy_1to1_unsafe_refs;
+
    /* A VK_EXT_descriptor_buffer capture/replay sampler uses it: the index
     * goes back to the replay pool (hk_descriptor_table_remove_replay()). */
    bool replay;
 };
+
+#define HK_SAMPLER_HEAP_MAX_SLOTS 4096u
 
 struct hk_sampler_heap {
    simple_mtx_t lock;
@@ -101,6 +108,10 @@ struct hk_sampler_heap {
 
    /* Map of agx_sampler_packed to hk_rc_sampler */
    struct hash_table *ht;
+
+   /* Bit i is set iff slot i is live and every VkSampler referencing it is
+    * provably safe for 1:1 fullscreen copy fusion. */
+   BITSET_DECLARE(copy_1to1_safe, HK_SAMPLER_HEAP_MAX_SLOTS);
 };
 
 /* Executable memory for shader binaries and launch setups, bump-allocated
@@ -1127,6 +1138,11 @@ VkResult hk_sampler_heap_add_at(struct hk_device *dev,
                                 const struct hk_native_sampler_descriptor *desc,
                                 uint32_t index, struct hk_rc_sampler **out);
 void hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc);
+void hk_sampler_heap_note_copy_1to1_safe(struct hk_device *dev,
+                                         struct hk_rc_sampler *rc, bool safe,
+                                         int delta);
+bool hk_sampler_heap_is_copy_1to1_safe(struct hk_device *dev,
+                                       uint16_t raw_index);
 
 static inline struct agx_scratch *
 hk_device_scratch_locked(struct hk_device *dev, mesa_shader_stage stage)

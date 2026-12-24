@@ -43,6 +43,7 @@
 #include "hk_conditional_render_core.h"
 #include "hk_early_reject.h"
 #include "hk_fs2cs.h"
+#include "hk_fs_pixel_copy.h"
 #include "hk_fragment_main_tests.h"
 #include "hk_agx3b_storage_decomp.h"
 #include "hk_shader.h"
@@ -1395,6 +1396,27 @@ enum PACKED hk_layout_support {
    HK_LAYOUT_UNSUPPORTED,
 };
 
+struct hk_cover_input {
+   struct hk_device_memory *mem;
+   uint64_t offset;
+   uint32_t size;
+};
+
+/* Record-time 1:1 fullscreen pixel-copy draw summary for producer-EOT
+ * dual-store copy fusion (validated on the first draw of a candidate copy
+ * pass and invalidated on any subsequent draw or clear). */
+struct hk_render_copy_1to1 {
+   bool valid;
+   bool has_cover_draw;
+   bool has_affine_ubo;
+   uint8_t pixel_origin_int;
+   uint32_t ubo_min_offset;
+   uint32_t ubo_copy_count;
+   struct hk_fs_copy_scalar scale[2];
+   struct hk_fs_copy_scalar bias[2];
+   struct hk_cover_input ubo_input;
+};
+
 struct hk_rendering_state {
    VkRenderingFlagBits flags;
 
@@ -1554,6 +1576,8 @@ struct hk_rendering_state {
       VkImageAspectFlags zls_store_aspects;
       bool any_store;
    } lazy_clears;
+
+   struct hk_render_copy_1to1 copy_1to1;
 
    /* Keep color_att last so hk_CmdBeginRendering() can zero only the prefix
     * before color_att and initialize color_att[0..color_att_count-1] via
@@ -3009,12 +3033,6 @@ struct hk_dbias_scissor_site {
    uint16_t depth_bias;
 };
 
-struct hk_cover_input {
-   struct hk_device_memory *mem;
-   uint64_t offset;
-   uint32_t size;
-};
-
 struct hk_cover_draw {
    struct hk_position_program program;
    struct hk_cover_input vertex, index, ubos[HK_POS_UBOS];
@@ -3026,6 +3044,28 @@ struct hk_cover_draw {
    uint8_t mask;
    bool depth;
    struct hk_bg_eot bg;
+};
+
+/* Producer-EOT dual-store copy fusion metadata attached to the producing
+ * VDM stream (cs_prod) when an immediately following single-draw fullscreen
+ * copy pass (copy_cs) is provably equivalent to storing RT0 to both RT_A
+ * and RT_B in cs_prod's end-of-tile shader. Kept out-of-line so copy_cs
+ * stays intact as a fallback for repeated or unproven submits. */
+struct hk_fused_copy {
+   struct hk_cs *copy_cs;
+   struct hk_bg_eot eot;
+   struct drm_asahi_attachment dst_attachment;
+   uint64_t alias_gen;
+   uint32_t width;
+   uint32_t height;
+   bool has_cover_draw;
+   bool has_affine_ubo;
+   uint8_t pixel_origin_int;
+   uint32_t ubo_min_offset;
+   uint32_t ubo_copy_count;
+   struct hk_fs_copy_scalar scale[2];
+   struct hk_fs_copy_scalar bias[2];
+   struct hk_cover_input ubo_input;
 };
 
 /* The images that the full-screen passes run as dispatches of a compute stream
@@ -3322,6 +3362,9 @@ struct hk_cs {
    /* Simultaneous-use G18G oversized RT launch replay metadata, materialized
     * with a fresh submission-owned stack BO on every vkQueueSubmit(). */
    struct hk_rt_stack_replay *rt_stack_replay;
+   /* Producer-EOT dual-store copy fusion metadata when a trailing fullscreen
+    * 1:1 copy pass can be fused into this VDM stream's EOT at submit time. */
+   struct hk_fused_copy *fused_copy;
 
    /* Whether the sampler heap is required. Although we always must maintain the
     * heap for correctness, it's often not necessary since we can push lots of
@@ -3384,6 +3427,9 @@ struct hk_cs {
    /* A fragment shader recorded in this stream reads textures, images, input
     * attachments, or external memory. */
    bool fs_reads_images;
+   /* AGX2 WAR guard: any graphics shader stage recorded in this stream reads
+    * textures, images, texel buffers, input attachments, or writes memory. */
+   bool gfx_reads_images;
 
    /* M5: the continued instance was ordered after this stream's earlier work
     * by a dependency that is not framebuffer-local (hk_m5_pass_merge_begin()).
@@ -5890,6 +5936,7 @@ struct hk_cmd_buffer {
       /* Guarded tail of `state`, skipped by the bulk reset memset:
        * - deferred_clear[]: guarded by deferred_clear_count above
        * - pending_msaa_resolve: guarded by .cs (cleared explicitly on reset)
+       * - pending_dual_store: guarded by .cs (cleared explicitly on reset)
        * - cs: guarded by cmd->used_cs (cleared on reset only when used; the
        *   3 cdm_barrier/stream bools are cleared explicitly otherwise)
        * - gfx: guarded by cmd->used_gfx (cleared on reset only when used). */
@@ -5933,6 +5980,27 @@ struct hk_cmd_buffer {
          uint32_t next_seq;
          bool fs_barrier_seen;
       } pending_msaa_resolve;
+
+      /* The last ended single-stream single-sample render pass stored one
+       * active colour attachment. An immediately following full-image
+       * vkCmdCopyImage2 or single-draw fullscreen 1:1 copy pass of that
+       * attachment can fuse into cs's end-of-tile program via dual_store_rt0. */
+      struct hk_pending_dual_store {
+         struct hk_cs *cs;
+         const struct hk_image *src_image;
+         const struct hk_image *z_image;
+         const struct hk_image *s_image;
+         struct hk_native_pbe_descriptor src_eot_pbe;
+         struct agx_tilebuffer_layout tib;
+         VkFormat src_format;
+         VkAttachmentLoadOp src_load_op;
+         uint32_t src_mip_level;
+         uint32_t src_base_layer;
+         uint32_t next_seq;
+         uint64_t alias_gen;
+         bool fs_barrier_seen;
+         bool copy_pass_active;
+      } pending_dual_store;
 
       struct hk_fs2cs_pending fs2cs;
       struct hk_compute_state cs;
@@ -6209,6 +6277,9 @@ struct hk_cmd_buffer {
     * or sparse patch sites are rewritten, and cleared on begin/reset/destroy. */
    uint64_t pack_gen;
 
+   /* True if any VDM stream in control_streams carries fused_copy metadata. */
+   bool has_fused_copy;
+
    /* Summary of submit-time slow-path features (enum hk_cmd_submit_flag),
     * finalized once in hk_EndCommandBuffer() and cleared on begin/reset. */
    uint32_t submit_flags;
@@ -6232,6 +6303,7 @@ struct hk_cmd_buffer {
       bool has_head_vdm_edge;
       bool has_tail_vdm_edge;
       bool has_single_stream;
+      bool has_fused_copy;
       /* Geometry heap slots the streams use (hk_sync_heap_slots()). */
       uint8_t heap_slots;
    } submit_summary;
@@ -7869,6 +7941,12 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       cmd->state.pending_z_store.cs = NULL;
    if (unlikely(cmd->state.pending_msaa_resolve.cs))
       cmd->state.pending_msaa_resolve.cs = NULL;
+   if (unlikely(cmd->state.pending_dual_store.cs) &&
+       (compute || !cmd->state.pending_dual_store.copy_pass_active ||
+        ptr != &cmd->current_cs.gfx)) {
+      cmd->state.pending_dual_store.cs = NULL;
+      cmd->state.pending_dual_store.copy_pass_active = false;
+   }
    if (unlikely(cmd->state.oq_pending_render) &&
        (ptr == &cmd->current_cs.post_gfx ||
         cmd->current_cs.gfx != cmd->state.oq_pending_render))
@@ -8732,6 +8810,8 @@ hk_cs_destroy(struct hk_cs *cs)
    free(cs->rt_stack_replay);
    cs->rt_stack_replay = NULL;
    cs->rt_global_stack_bo = NULL;
+   free(cs->fused_copy);
+   cs->fused_copy = NULL;
 
    free(cs);
 }
@@ -8785,6 +8865,8 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    free(cs->rt_stack_replay);
    cs->rt_stack_replay = NULL;
    cs->rt_global_stack_bo = NULL;
+   free(cs->fused_copy);
+   cs->fused_copy = NULL;
    list_add(&cs->node, &pool->free_cs);
    pool->num_free_cs++;
 }
@@ -9287,6 +9369,8 @@ void hk_render_pack_barrier_done(struct hk_cmd_buffer *cmd);
 void hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd);
 bool hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
                               const VkResolveImageInfo2 *info);
+bool hk_try_fold_image_copy(struct hk_cmd_buffer *cmd,
+                            const VkCopyImageInfo2 *info);
 
 /* An ordered continuation (hk_cs::m5_ordered) ends at a command that may
  * break its memory equivalence (reason names the command). */
@@ -9565,6 +9649,14 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
         s->info.fs.has_input_attachments || s->info.fs.writes_memory ||
         s->info.writes_external_memory))
       cs->fs_reads_images = true;
+   if (s->info.stage != MESA_SHADER_COMPUTE &&
+       (s->b.info.uses_txf || s->b.info.uses_sampler_heap ||
+        s->b.info.texture_state_count || s->b.info.sampler_state_count ||
+        s->info.reads_images || s->info.reads_texel_buffers ||
+        s->info.writes_external_memory ||
+        (s->info.stage == MESA_SHADER_FRAGMENT &&
+         (s->info.fs.has_input_attachments || s->info.fs.writes_memory))))
+      cs->gfx_reads_images = true;
 
    /* G17P, M5, and G18G publish a shader's spill frame as thread-private
     * storage in their SPECTPR. There is no helper-program stack, and the
@@ -9855,8 +9947,16 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       non_vs_pre_raster;
 
    if (!hk_sync_image_class(cmd)) {
-      hk_note_gfx_read_image_views(cmd, cs, hw_vs, hk_bound_fs(cmd),
-                                   pre_raster_complex);
+      const struct hk_shader *fs = hk_bound_fs(cmd);
+      hk_note_gfx_read_image_views(cmd, cs, hw_vs, fs, pre_raster_complex);
+      if (!cs->gfx_reads_images &&
+          (pre_raster_complex || hw_vs->info.reads_images ||
+           hw_vs->info.reads_texel_buffers ||
+           (fs && (fs->info.reads_images || fs->info.reads_texel_buffers ||
+                   fs->info.fs.has_input_attachments ||
+                   fs->info.fs.writes_memory ||
+                   fs->info.writes_external_memory))))
+         cs->gfx_reads_images = true;
       return;
    }
 
