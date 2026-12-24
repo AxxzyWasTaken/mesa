@@ -16654,6 +16654,23 @@ hk_stencil_test_enabled(struct hk_cmd_buffer *cmd)
    return dyn->ds.stencil.test_enable && hk_render_has_active_stencil(render);
 }
 
+/* The VIEWPORT record of a viewport. */
+static struct agx_ppp_viewport_transform_raw
+hk_viewport_words(const struct hk_cmd_buffer *cmd, const VkViewport *vp)
+{
+   const struct agx_viewport_axis x = hk_viewport_axis(cmd, vp->x, vp->width);
+   const struct agx_viewport_axis y = hk_viewport_axis(cmd, vp->y, vp->height);
+
+   return (struct agx_ppp_viewport_transform_raw){
+      .translate_x = fui(x.translate),
+      .scale_x = fui(x.scale),
+      .translate_y = fui(y.translate),
+      .scale_y = fui(y.scale),
+      .translate_z = fui(vp->minDepth),
+      .scale_z = fui(vp->maxDepth - vp->minDepth),
+   };
+}
+
 static bool
 hk_emit_hal300_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         enum agx_chip chip, unsigned viewport_count,
@@ -16717,20 +16734,7 @@ hk_emit_hal300_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       memcpy(&viewport_fields.region_clip_raw[i], region_clip,
              sizeof(region_clip));
 
-      const VkViewport *vp = &viewports[i];
-      const struct agx_viewport_axis x =
-         hk_viewport_axis(cmd, vp->x, vp->width);
-      const struct agx_viewport_axis y =
-         hk_viewport_axis(cmd, vp->y, vp->height);
-      viewport_fields.viewports[i] =
-         (struct agx_ppp_viewport_transform_raw){
-            .translate_x = fui(x.translate),
-            .scale_x = fui(x.scale),
-            .translate_y = fui(y.translate),
-            .scale_y = fui(y.scale),
-            .translate_z = fui(vp->minDepth),
-            .scale_z = fui(vp->maxDepth - vp->minDepth),
-         };
+      viewport_fields.viewports[i] = hk_viewport_words(cmd, &viewports[i]);
    }
 
    uint8_t viewport_control[AGX_VIEWPORT_CONTROL_LENGTH];
@@ -17101,21 +17105,11 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 
    /* Upload viewports */
    for (unsigned i = 0; i < count; ++i) {
-      const VkViewport *vp = &dyn->vp.viewports[i];
-      const struct agx_viewport_axis x =
-         hk_viewport_axis(cmd, vp->x, vp->width);
-      const struct agx_viewport_axis y =
-         hk_viewport_axis(cmd, vp->y, vp->height);
+      const struct agx_ppp_viewport_transform_raw words =
+         hk_viewport_words(cmd, &dyn->vp.viewports[i]);
 
-      agx_ppp_push(&ppp, VIEWPORT, cfg) {
-         cfg.translate_x = x.translate;
-         cfg.translate_y = y.translate;
-         cfg.translate_z = vp->minDepth;
-
-         cfg.scale_x = x.scale;
-         cfg.scale_y = y.scale;
-         cfg.scale_z = vp->maxDepth - vp->minDepth;
-      }
+      static_assert(sizeof(words) == AGX_VIEWPORT_LENGTH, "one record");
+      agx_ppp_push_packed(&ppp, &words, VIEWPORT);
    }
 
    const bool ppp_ok = agx_ppp_legacy_payload_supported(dev->dev.chip) &&
@@ -17842,10 +17836,6 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
 
    for (unsigned i = 0; i < state->viewport_count; ++i) {
       const VkViewport *v = &dyn->vp.viewports[i];
-      const struct agx_viewport_axis x =
-         hk_viewport_axis(cmd, v->x, v->width);
-      const struct agx_viewport_axis y =
-         hk_viewport_axis(cmd, v->y, v->height);
 
       float min_z, max_z;
       hk_depth_clamp_bounds(dyn, v, &min_z, &max_z);
@@ -17856,14 +17846,7 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
          .max_y = maxy[i],
          .min_z_raw = fui(min_z),
          .max_z_raw = fui(max_z),
-         .transform = {
-            .translate_x = fui(x.translate),
-            .scale_x = fui(x.scale),
-            .translate_y = fui(y.translate),
-            .scale_y = fui(y.scale),
-            .translate_z = fui(v->minDepth),
-            .scale_z = fui(v->maxDepth - v->minDepth),
-         },
+         .transform = hk_viewport_words(cmd, v),
       };
    }
 }

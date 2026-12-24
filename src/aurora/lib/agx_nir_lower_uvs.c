@@ -628,11 +628,7 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
              * like any varying. */
             cfg.source = AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD;
             cfg.base_slot = fs->reads_barycentrics ? bary_base : 0;
-         } else if (b.slot == VARYING_SLOT_PNTC ||
-             (b.slot >= VARYING_SLOT_TEX0 && b.slot <= VARYING_SLOT_TEX7 &&
-              (sprite_coord_enable &
-               BITFIELD_BIT(b.slot - VARYING_SLOT_TEX0)))) {
-
+         } else if (agx_slot_is_point_coord(b.slot, sprite_coord_enable)) {
             assert(b.offset == 0);
             cfg.source = AGX_COEFFICIENT_SOURCE_POINT_COORD;
          } else if (b.slot == VARYING_SLOT_PRIMITIVE_ID &&
