@@ -827,6 +827,101 @@ two_stage_position(bool separate, unsigned extra, struct hk_vs_position_note *no
    return p;
 }
 
+enum position_flow {
+   FLOW_BRANCH, FLOW_EARLY_STORE, FLOW_LOOP,
+   FLOW_SELECTED, FLOW_CONDITIONAL_STORE, FLOW_LOOP_STORE, FLOW_RETURN, FLOW_HALT,
+};
+
+/* A position straight from a vertex buffer beside control flow that computes
+ * another output, as fullscreen passes with an exposure lookup have. Only the
+ * first three forms store it for every invocation and with one value. */
+static nir_shader *
+flow_position_vs(enum position_flow flow)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "position beside control flow");
+   nir_def *v = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                               .io_semantics = {.location = VERT_ATTRIB_GENERIC0,
+                                                .num_slots = 1},
+                               .dest_type = nir_type_float32);
+   nir_def *id = nir_load_vertex_id(&b);
+   nir_def *odd = nir_ine_imm(&b, nir_iand_imm(&b, id, 1), 0);
+   nir_def *position = v, *user;
+   const nir_io_semantics pos_io = {.location = VARYING_SLOT_POS, .num_slots = 1};
+
+   if (flow == FLOW_EARLY_STORE)
+      nir_store_output(&b, v, nir_imm_int(&b, 0), .write_mask = 0xf,
+                       .io_semantics = pos_io, .src_type = nir_type_float32);
+   if (flow == FLOW_LOOP || flow == FLOW_LOOP_STORE) {
+      nir_push_loop(&b);
+      if (flow == FLOW_LOOP_STORE)
+         nir_store_output(&b, v, nir_imm_int(&b, 0), .write_mask = 0xf,
+                          .io_semantics = pos_io, .src_type = nir_type_float32);
+      nir_push_if(&b, odd);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+      user = nir_channel(&b, v, 0);
+   } else {
+      nir_if *nif = nir_push_if(&b, odd);
+      nir_def *then_user = nir_fexp2(&b, nir_channel(&b, v, 0));
+      nir_def *then_pos = nir_fneg(&b, v);
+      if (flow == FLOW_CONDITIONAL_STORE)
+         nir_store_output(&b, v, nir_imm_int(&b, 0), .write_mask = 0xf,
+                          .io_semantics = pos_io, .src_type = nir_type_float32);
+      if (flow == FLOW_RETURN || flow == FLOW_HALT) {
+         nir_jump(&b, flow == FLOW_RETURN ? nir_jump_return : nir_jump_halt);
+         nir_pop_if(&b, nif);
+         user = nir_channel(&b, v, 1);
+      } else {
+         nir_push_else(&b, nif);
+         nir_def *else_user = nir_channel(&b, v, 1);
+         nir_pop_if(&b, nif);
+         user = nir_if_phi(&b, then_user, else_user);
+         if (flow == FLOW_SELECTED)
+            position = nir_if_phi(&b, then_pos, v);
+      }
+   }
+   nir_store_output(&b, user, nir_imm_int(&b, 0), .write_mask = 1,
+                    .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
+                    .src_type = nir_type_float32);
+   if (flow != FLOW_EARLY_STORE && flow != FLOW_CONDITIONAL_STORE &&
+       flow != FLOW_LOOP_STORE)
+      nir_store_output(&b, position, nir_imm_int(&b, 0), .write_mask = 0xf,
+                       .io_semantics = pos_io, .src_type = nir_type_float32);
+   return b.shader;
+}
+
+static void
+check_position_control_flow(void)
+{
+   static const struct {
+      enum position_flow flow;
+      enum hk_vs_position_miss miss;
+   } cases[] = {
+      {FLOW_BRANCH}, {FLOW_EARLY_STORE}, {FLOW_LOOP},
+      {FLOW_SELECTED, HK_POS_TERMS},
+      {FLOW_CONDITIONAL_STORE, HK_POS_CONTROL_FLOW},
+      {FLOW_LOOP_STORE, HK_POS_CONTROL_FLOW},
+      {FLOW_RETURN, HK_POS_CONTROL_FLOW},
+      {FLOW_HALT, HK_POS_CONTROL_FLOW},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_shader *s = flow_position_vs(cases[i].flow);
+      struct hk_vs_position_note note = {0};
+      struct hk_vs_position p = hk_vs_match_position_ex(s, &note);
+      ralloc_free(s);
+      if (cases[i].miss) {
+         CHECK(!p.components && note.vs_miss_reason == cases[i].miss);
+         continue;
+      }
+      CHECK(p.components == 4 && p.attrib == 0 && !p.program.count);
+      for (unsigned c = 0; c < 4; ++c)
+         CHECK(p.program.output[c] == c);
+   }
+}
+
 static void
 check_rg16_depth_load(struct hk_cmd_buffer *cmd, struct agx_draw strip)
 {
@@ -3588,6 +3683,7 @@ main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_abs_product();
+   check_position_control_flow();
    check_agx2_early_reject(AGX_CHIP_G13G);
    check_agx2_early_reject(AGX_CHIP_G14G);
    check_agx2_early_reject(AGX_CHIP_G16G);

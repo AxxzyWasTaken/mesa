@@ -17645,31 +17645,45 @@ hk_position_miss(struct hk_vs_position_note *note, enum hk_vs_position_miss why,
    return (struct hk_vs_position){0};
 }
 
-/* The caller owns a scratch clone. Only accept a single straight-line
- * position store (possibly split into components). */
+/* The caller owns a scratch clone. Only accept a single position store
+ * (possibly split into components) that every invocation reaches: at the top
+ * level of structured control flow, in a shader no jump leaves early. Its
+ * sources then dominate it, so an unrelated branch cannot change them. A
+ * position that a branch does select is a phi, which hk_position_emit()
+ * rejects. */
 struct hk_vs_position
 hk_vs_match_position_ex(nir_shader *s, struct hk_vs_position_note *note)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(s);
    nir_scalar pos[4] = {0};
-   if (nir_start_block(impl) != nir_impl_last_block(impl))
+   if (!impl->structured)
       return hk_position_miss(note, HK_POS_CONTROL_FLOW, pos);
 
-   nir_foreach_instr(instr, nir_start_block(impl)) {
-      if (instr->type != nir_instr_type_intrinsic)
-         continue;
-      nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
-      if (store->intrinsic != nir_intrinsic_store_output ||
-          nir_intrinsic_io_semantics(store).location != VARYING_SLOT_POS)
-         continue;
-      if (!nir_src_is_const(store->src[1]) || nir_src_as_uint(store->src[1]) ||
-          store->src[0].ssa->bit_size != 32)
-         return hk_position_miss(note, HK_POS_STORE, pos);
-      u_foreach_bit(i, nir_intrinsic_write_mask(store)) {
-         unsigned c = i + nir_intrinsic_component(store);
-         if (c >= 4 || pos[c].def)
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_jump) {
+            const nir_jump_type jump = nir_instr_as_jump(instr)->type;
+            if (jump != nir_jump_break && jump != nir_jump_continue)
+               return hk_position_miss(note, HK_POS_CONTROL_FLOW, pos);
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_output ||
+             nir_intrinsic_io_semantics(store).location != VARYING_SLOT_POS)
+            continue;
+         if (block->cf_node.parent != &impl->cf_node)
+            return hk_position_miss(note, HK_POS_CONTROL_FLOW, pos);
+         if (!nir_src_is_const(store->src[1]) || nir_src_as_uint(store->src[1]) ||
+             store->src[0].ssa->bit_size != 32)
             return hk_position_miss(note, HK_POS_STORE, pos);
-         pos[c] = nir_scalar_resolved(store->src[0].ssa, i);
+         u_foreach_bit(i, nir_intrinsic_write_mask(store)) {
+            unsigned c = i + nir_intrinsic_component(store);
+            if (c >= 4 || pos[c].def)
+               return hk_position_miss(note, HK_POS_STORE, pos);
+            pos[c] = nir_scalar_resolved(store->src[0].ssa, i);
+         }
       }
    }
    for (unsigned c = 0; c < 4; ++c) {
