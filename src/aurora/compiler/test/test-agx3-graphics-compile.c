@@ -3829,6 +3829,7 @@ test_g17p_buffer_image_bounds(void)
          progress |= nir_opt_copy_prop(b.shader);
          progress |= nir_opt_constant_folding(b.shader);
          progress |= nir_opt_algebraic(b.shader);
+         progress |= nir_opt_dead_cf(b.shader);
          progress |= nir_opt_dce(b.shader);
       } while (progress);
 

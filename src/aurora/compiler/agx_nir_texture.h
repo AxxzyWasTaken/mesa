@@ -34,6 +34,9 @@
  * HK (hk_nir_sampler_bias.h). */
 #define AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED (1 << 8)
 
+/* A texel-buffer fetch whose unbound pages already read zero */
+#define AGX_TEXTURE_FLAG_BUFFER_RESIDENT (1 << 9)
+
 /* Texel buffers lowered to (at most) 16384x16384 2D textures */
 #define AGX_TEXTURE_BUFFER_WIDTH      16384
 #define AGX_TEXTURE_BUFFER_MAX_HEIGHT 16384
