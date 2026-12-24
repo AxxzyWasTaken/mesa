@@ -4137,7 +4137,30 @@ hk_barrier_compute_fetch(VkPipelineStageFlags2 dst_stages,
    return (hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE) &&
           (dst_access & (VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
                          VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
+                         VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
                          VK_ACCESS_2_MEMORY_READ_BIT));
+}
+
+/* Whether a deferred pure-SSBO or coherent-transfer dependency names
+ * VK_ACCESS_2_MEMORY_READ_BIT in a compute-capable destination scope, which
+ * covers descriptor-buffer and ray-tracing SBT fetches in addition to shader,
+ * indirect, and image reads. Image barriers cover only their image. */
+static bool
+hk_dependency_covers_compute_memory_read(const VkDependencyInfo *dep)
+{
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if ((b->dstAccessMask & VK_ACCESS_2_MEMORY_READ_BIT) &&
+          (hk_sync_kinds_dst(b->dstStageMask) & HK_SYNC_COMPUTE))
+         return true;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if ((b->dstAccessMask & VK_ACCESS_2_MEMORY_READ_BIT) &&
+          (hk_sync_kinds_dst(b->dstStageMask) & HK_SYNC_COMPUTE))
+         return true;
+   }
+   return false;
 }
 
 /* The stages (hk_sync_chain_dst()) that a barrier takes a dependency chain to,
@@ -4581,6 +4604,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
       (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0) |
       (!init && !fs2cs_stream ? HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES : 0) |
+      (!cmd->state.cs.cdm_stream_has_images
+          ? HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ
+          : 0) |
       (agx_chip_cdm_indirect_arg_weak(dev->dev.chip)
           ? HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST
           : 0);
@@ -4669,6 +4695,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs && cs->one_address_cmds == cs->stats.cmds &&
       hk_copy_pending_barrier_keeps(pDependencyInfo);
    bool keeps_record = false;
+   bool coherent_xfer_deferred = false;
    if (defer_att) {
       /* No record and no change to what the next launch may overlap: the next
        * pass, launch or dependency decides (hk_cdm_defer_att_barrier()). */
@@ -4762,6 +4789,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          }
          if (covers_indirect)
             cs->pending_indirect_arg_flush = true;
+         if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
+            cs->pending_memory_read_flush = true;
       }
       if (pure_ssbo_weak && buffer_only_with_images && !no_cache_flush &&
           dev->host_alias.dynamic)
@@ -4819,19 +4848,28 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                cs->current == cs->strong_flush_end) &&
               hk_dependency_is_coherent_xfer_barrier_ex(
                  pDependencyInfo,
-                 !alias_scope ? (HK_COHERENT_XFER_ALLOW_ATT_WRITE |
-                                 HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC)
-                              : 0)) {
+                 !alias_scope
+                    ? (HK_COHERENT_XFER_ALLOW_ATT_WRITE |
+                       HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
+                       (!cs->has_unflushed_tiled_upload
+                           ? HK_COHERENT_XFER_ALLOW_MEMORY_READ
+                           : 0))
+                    : 0)) {
       /* All prior writes in this CDM stream are coherent global-store
        * transfers (!cdm_stream_has_images) with no VA aliasing. Keep the weak
        * 0x60000160 ordering barrier in place (disallowing overlap) so later
        * coherent global-store transfers and pure-SSBO compute consumers see
        * ordered, coherent memory while arming pending_xfer_requires_global_store
        * so PBE, image, texel, RT, indirect-arg, or stream-end consumers
-       * materialize the strong cache flush. Where memory may have a second
-       * address, only transfers that use no other address stay deferred
-       * (pending_xfer_one_address): everything else, and the end of the
-       * stream, takes the memory-scoped flush. The record is then no patch
+       * materialize the strong cache flush. When MEMORY_READ_BIT covers a
+       * compute-capable destination scope after buffer transfers (not tiled
+       * image uploads), arm pending_memory_read_flush so descriptor-buffer and
+       * ray-tracing SBT launches materialize the flush too; non-transfer
+       * MEMORY_READ barriers after tiled image uploads flush immediately,
+       * matching hk_tiled_upload_pending_barrier_keeps(). Where memory may
+       * have a second address, only transfers that use no other address stay
+       * deferred (pending_xfer_one_address): everything else, and the end of
+       * the stream, takes the memory-scoped flush. The record is then no patch
        * site, which would turn it into that flush at submission. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
@@ -4839,6 +4877,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs->pending_xfer_visibility_flush = true;
          cs->pending_xfer_requires_global_store = true;
          cs->pending_xfer_one_address |= alias_scope;
+         if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
+            cs->pending_memory_read_flush = true;
+         coherent_xfer_deferred = true;
       }
       if (!alias_scope)
          hk_cdm_note_alias_site(cmd, cs);
@@ -4908,14 +4949,21 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    /* A chain starts where a transfer's writes are made available, and goes on
     * from any stage it reached. Once it lets compute work fetch descriptors,
-    * no dispatch may skip the flush that is still owed. */
+    * no dispatch may skip the flush that is still owed. Direct coherent
+    * global-store transfer barriers that deferred MEMORY_READ_BIT track
+    * descriptor-buffer and RT-SBT launches via pending_memory_read_flush
+    * instead of unconditionally blocking pure-SSBO dispatches. */
    if (cs && cs->pending_xfer_visibility_flush) {
       cs->pending_xfer_reaches |= chain_links;
       if (!exec_only) {
+         bool direct_fetch = false;
          cs->pending_xfer_reaches |= hk_dependency_chain_links(
-            pDependencyInfo, HK_SYNC_XFER, &chain_fetch);
+            pDependencyInfo, HK_SYNC_XFER, &direct_fetch);
+         if (!coherent_xfer_deferred)
+            chain_fetch |= direct_fetch;
       }
-      cs->pending_xfer_chain |= chain_fetch;
+      if (!coherent_xfer_deferred)
+         cs->pending_xfer_chain |= chain_fetch;
    }
 
    const bool unflushed_avail = cs && cs->unflushed_avail;
