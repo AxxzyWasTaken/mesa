@@ -555,7 +555,8 @@ hk_frame_anatomy_init(struct hk_device *dev)
            "hardware command index in the submit.\n"
            "# rtN=<format>:<bg><eot>:<api load><api store>:<c|u>[/spill]  bg: "
            "-none C clear L load; eot: -none S store; api load: L C D N; api "
-           "store: S D N; c compressed u uncompressed; '?' unknown\n"
+           "store: S D N; c compressed u uncompressed; '?' unknown; a stream "
+           "without pass=.E stores for the next one, whatever the api store\n"
            "# z/s=<fmt>:<L|-><S|->:<c|u>  (ZLS control as submitted)  "
            "pass=<B|.><E|.> B: stream begins the API pass, E: ends it; '..' "
            "is a continuation; xcb=<n>: n command buffers packed into this "
@@ -765,6 +766,30 @@ hk_fa_hw_char(unsigned op)
 }
 
 void
+hk_frame_anatomy_format_rt_ops(char buf[HK_FA_RT_OPS_SIZE], uint8_t bg,
+                               uint8_t eot)
+{
+   static const char load_c[4] = {'L', 'C', 'D', 'N'};
+   static const char store_c[4] = {'S', 'D', 'N', '?'};
+   if (!(bg & HK_FA_OP_PRESENT)) {
+      memcpy(buf, "??:??", HK_FA_RT_OPS_SIZE);
+      return;
+   }
+
+   /* If a render continues in another pass instance, its background program is
+    * that of the first instance and its end-of-tile program that of the last
+    * one. An attachment whose store the driver left out has no end-of-tile
+    * summary. */
+   const uint8_t store = eot & HK_FA_OP_PRESENT ? eot : bg;
+   buf[0] = hk_fa_hw_char(HK_FA_OP_HW(bg));
+   buf[1] = hk_fa_hw_char(HK_FA_OP_HW(eot));
+   buf[2] = ':';
+   buf[3] = load_c[HK_FA_OP_LOAD(bg)];
+   buf[4] = store_c[HK_FA_OP_STORE(store)];
+   buf[5] = '\0';
+}
+
+void
 hk_frame_anatomy_dump_nir(struct hk_device *dev, const struct hk_shader *shader,
                           struct nir_shader *nir, unsigned stage)
 {
@@ -935,19 +960,13 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       if (fmt == PIPE_FORMAT_NONE && !(bg & HK_FA_OP_PRESENT))
          continue;
 
-      static const char load_c[4] = {'L', 'C', 'D', 'N'};
-      static const char store_c[4] = {'S', 'D', 'N', '?'};
-      HK_FA_APPEND(" rt%u=%s:", rt,
-                   fmt == PIPE_FORMAT_NONE ? "none" : util_format_short_name(fmt));
-      if (bg & HK_FA_OP_PRESENT) {
-         load_store |= HK_FA_OP_HW(bg) == 2 && HK_FA_OP_HW(eot) == 3;
-         HK_FA_APPEND("%c%c:%c%c", hk_fa_hw_char(HK_FA_OP_HW(bg)),
-                      hk_fa_hw_char(HK_FA_OP_HW(eot)),
-                      load_c[HK_FA_OP_LOAD(bg)], store_c[HK_FA_OP_STORE(bg)]);
-      } else {
-         HK_FA_APPEND("??:??");
-      }
-      HK_FA_APPEND(":%c%s",
+      char ops[HK_FA_RT_OPS_SIZE];
+      hk_frame_anatomy_format_rt_ops(ops, bg, eot);
+      load_store |= (bg & HK_FA_OP_PRESENT) && HK_FA_OP_HW(bg) == 2 &&
+                    HK_FA_OP_HW(eot) == 3;
+      HK_FA_APPEND(" rt%u=%s:%s:%c%s", rt,
+                   fmt == PIPE_FORMAT_NONE ? "none" : util_format_short_name(fmt),
+                   ops,
                    (cs->cr.color_compressed_mask & BITFIELD_BIT(rt)) ? 'c' : 'u',
                    cs->tib.spilled[rt] ? "/spill" : "");
    }

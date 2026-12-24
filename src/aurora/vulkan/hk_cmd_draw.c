@@ -4015,6 +4015,22 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    return program;
 }
 
+/* A background program that the driver built with load and store ops of its own
+ * for the colours in mask: let the profiler show those of the application. */
+static void
+hk_bg_note_api_ops(struct hk_cmd_buffer *cmd, struct hk_bg_eot *bg,
+                   const VkRenderingAttachmentInfo *atts, uint32_t mask)
+{
+   if (likely(!hk_cmd_buffer_device(cmd)->frame_anatomy))
+      return;
+
+   u_foreach_bit(i, mask) {
+      bg->anatomy_ops[i] =
+         hk_frame_anatomy_encode_op(true, HK_FA_OP_HW(bg->anatomy_ops[i]),
+                                    atts[i].loadOp, atts[i].storeOp);
+   }
+}
+
 static void
 hk_merge_render_iview(struct hk_rendering_state *render,
                       struct hk_image_view *iview, bool zls)
@@ -4845,8 +4861,9 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    };
    VkRenderingInfo bg_info = info;
    bg_info.pColorAttachments = bg_atts;
-   const struct hk_bg_eot bg_main = hk_build_bg_eot(
+   struct hk_bg_eot bg_main = hk_build_bg_eot(
       cmd, &bg_info, false, false, incomplete_render_area, NULL);
+   hk_bg_note_api_ops(cmd, &bg_main, atts, elide | covered);
    if (candidate) {
       if (!vk_command_buffer_has_error(&cmd->vk) && bg_main.usc) {
          cs->cover_draw.mask = covered;
@@ -7400,6 +7417,8 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
             hk_g17p_bg_eot_cache_get(cmd, &bg_main_info, false);
          render->cr.bg.main = hk_build_bg_eot(cmd, &bg_main_info, false, false,
                                               false, bg_main_cache);
+         hk_bg_note_api_ops(cmd, &render->cr.bg.main, info->pColorAttachments,
+                            added_color_clear_mask);
       }
       struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
          !vk_command_buffer_has_error(&cmd->vk)

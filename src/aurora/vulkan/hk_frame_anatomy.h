@@ -56,6 +56,12 @@ uint8_t hk_frame_anatomy_encode_op(bool present, unsigned hw_op,
                                    VkAttachmentLoadOp load,
                                    VkAttachmentStoreOp store);
 
+/* What a log line shows for a render target: "<bg><eot>:<api load><api store>",
+ * from the summaries of the stream's background and end-of-tile programs. */
+#define HK_FA_RT_OPS_SIZE 6
+void hk_frame_anatomy_format_rt_ops(char buf[HK_FA_RT_OPS_SIZE], uint8_t bg,
+                                    uint8_t eot);
+
 void hk_frame_anatomy_init(struct hk_device *dev);
 void hk_frame_anatomy_finish(struct hk_device *dev);
 

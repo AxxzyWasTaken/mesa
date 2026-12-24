@@ -247,6 +247,9 @@ struct pass {
    unsigned mask;
    unsigned level, layer;
    VkAttachmentLoadOp load;
+   /* The colours that the pass clears instead. */
+   unsigned clear;
+   VkAttachmentStoreOp color_store;
    /* Leaves out the last column of pixels. */
    bool partial;
    /* The attachments that nothing draws. */
@@ -273,8 +276,8 @@ pass(VkCommandBuffer cb, const struct pass *p)
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
          .imageView = images[i].views[p->level][p->layer],
          .imageLayout = attachment_layout(i),
-         .loadOp = p->load,
-         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .loadOp = p->clear & BITFIELD_BIT(i) ? CLEAR : p->load,
+         .storeOp = i == DEPTH ? VK_ATTACHMENT_STORE_OP_STORE : p->color_store,
       };
       if (i == DEPTH) {
          clears[clear_count] = (VkClearAttachment){
@@ -1357,7 +1360,10 @@ create_draw_pipeline(const struct draw *d)
    VkFormat formats[NUM_IMAGES];
    VkPipelineColorBlendAttachmentState blend[NUM_IMAGES] = {0};
    unsigned count = 0;
-   u_foreach_bit(i, d->mask) {
+   const VkFormat depth_format = d->mask & BITFIELD_BIT(DEPTH)
+                                    ? image_info[DEPTH].format
+                                    : VK_FORMAT_UNDEFINED;
+   u_foreach_bit(i, d->mask & ~BITFIELD_BIT(DEPTH)) {
       formats[count] = image_info[i].format;
       blend[count].colorWriteMask = count < targets_written(d) ? 0xf : 0;
       count++;
@@ -1408,6 +1414,12 @@ create_draw_pipeline(const struct draw *d)
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
       .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
    };
+   const VkPipelineDepthStencilStateCreateInfo ds = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = VK_TRUE,
+      .depthWriteEnable = VK_TRUE,
+      .depthCompareOp = VK_COMPARE_OP_ALWAYS,
+   };
    const VkPipelineColorBlendStateCreateInfo cb = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
       .attachmentCount = count,
@@ -1424,6 +1436,8 @@ create_draw_pipeline(const struct draw *d)
       .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
       .colorAttachmentCount = count,
       .pColorAttachmentFormats = formats,
+      .depthAttachmentFormat = depth_format,
+      .stencilAttachmentFormat = depth_format,
    };
    const VkGraphicsPipelineCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -1435,6 +1449,7 @@ create_draw_pipeline(const struct draw *d)
       .pViewportState = &vp,
       .pRasterizationState = &rs,
       .pMultisampleState = &ms,
+      .pDepthStencilState = depth_format ? &ds : NULL,
       .pColorBlendState = &cb,
       .pDynamicState = &dynamic,
       .layout = layout,
@@ -1559,6 +1574,102 @@ check_draw(const struct draw *d)
    PROC(FreeCommandBuffers)(device, pool, 1, &without.cb);
    PROC(FreeCommandBuffers)(device, pool, 1, &with.cb);
    PROC(DestroyPipeline)(device, p, NULL);
+}
+
+/* What the profiler shows for a colour of the last render. */
+static void
+check_shown(VkCommandBuffer cb, unsigned rt, const char *expected)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   const struct hk_cs *last = NULL;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
+      last = cs->type == HK_CS_VDM ? cs : last;
+   CHECK(last);
+   char shown[HK_FA_RT_OPS_SIZE];
+   hk_frame_anatomy_format_rt_ops(shown, last->cr.bg.main.anatomy_ops[rt],
+                                  last->cr.eot.main.anatomy_ops[rt]);
+   if (strcmp(shown, expected))
+      fprintf(stderr, "%s: shows %s, not %s\n", context, shown, expected);
+   CHECK(!strcmp(shown, expected));
+}
+
+/* The profiler shows the load and store ops of the application, also where the
+ * driver built the background program with others. The store in the tile
+ * programs follows the store op. */
+static void
+check_shown_ops(void)
+{
+   struct recording r;
+   tracking = true;
+
+   /* A depth prepass without colours, then a pass that clears one. If a chip
+    * continues the prepass, a draw clears the colour, because the draws before
+    * it may have skipped the background program. */
+   static const struct {
+      const char *name;
+      VkAttachmentStoreOp store;
+      const char *continued, *alone;
+   } cases[] = {
+      {"clear after a prepass, stored", VK_ATTACHMENT_STORE_OP_STORE, "-S:CS",
+       "CS:CS"},
+      {"clear after a prepass, not needed", VK_ATTACHMENT_STORE_OP_DONT_CARE,
+       "--:CD", "C-:CD"},
+      {"clear after a prepass, store op none", VK_ATTACHMENT_STORE_OP_NONE,
+       "--:CN", "C-:CN"},
+   };
+   VkPipeline prepass = create_draw_pipeline(&(struct draw){
+      .mask = BITFIELD_BIT(DEPTH), .shader = ONE_TARGET_DISCARD});
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      context = cases[i].name;
+      VkCommandBuffer cb = begin_commands();
+      PASS(cb, .mask = BITFIELD_BIT(DEPTH), .load = CLEAR, .draw = prepass);
+      const VkMemoryBarrier2 depth = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      };
+      PROC(CmdPipelineBarrier2)(cb,
+                                &(VkDependencyInfo){
+                                   .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                   .memoryBarrierCount = 1,
+                                   .pMemoryBarriers = &depth,
+                                });
+      PASS(cb, .mask = BITFIELD_BIT(ALBEDO) | BITFIELD_BIT(DEPTH),
+           .load = LOAD, .clear = BITFIELD_BIT(ALBEDO),
+           .color_store = cases[i].store, .untouched = BITFIELD_BIT(DEPTH));
+      finish(&r, cb);
+      printf("ok   %-40s %u renders, stores %u\n", context, r.renders,
+             r.stores);
+      if (dev->dev.chip == AGX_CHIP_G17P)
+         CHECK(r.renders == 1);
+      check_shown(cb, 0, r.renders == 1 ? cases[i].continued : cases[i].alone);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+   PROC(DestroyPipeline)(device, prepass, NULL);
+
+   /* The first draw covers the target, so the driver leaves out the load. */
+   context = "load under a full-screen draw";
+   VkPipeline full = create_draw_pipeline(
+      &(struct draw){.mask = LARGE_1, .shader = ONE_TARGET});
+   VkCommandBuffer cb = begin_commands();
+   PASS(cb, .mask = LARGE_1, .load = LOAD, .draw = full);
+   finish(&r, cb);
+   check_shown(cb, 0, "-S:LS");
+   printf("ok   %s\n", context);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyPipeline)(device, full, NULL);
+
+   /* It leaves out both for a colour that nothing touches. */
+   context = "load and store of an untouched colour";
+   record(&r, &(struct scene){.record = untouched_load}, true);
+   check_shown(r.cb, 0, "LS:LS");
+   check_shown(r.cb, 1, "--:LS");
+   printf("ok   %s\n", context);
+   PROC(FreeCommandBuffers)(device, pool, 1, &r.cb);
 }
 
 /* The list itself. */
@@ -1892,6 +2003,8 @@ main(void)
          check_alias_clear();
       for (unsigned j = 0; j < ARRAY_SIZE(draws); ++j)
          check_draw(&draws[j]);
+      if (!flags[i])
+         check_shown_ops();
       destroy_images();
    }
 

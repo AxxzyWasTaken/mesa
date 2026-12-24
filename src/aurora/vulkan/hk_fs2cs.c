@@ -112,8 +112,11 @@ hk_fs2cs_stats_enabled(void)
 static inline void
 fs2cs_stat_refuse(struct hk_device *dev, enum hk_fs2cs_refusal r)
 {
-   if (unlikely(hk_fs2cs_stats_enabled()))
+   if (unlikely(hk_fs2cs_stats_enabled())) {
       p_atomic_inc(&dev->fs2cs.stats.refusals[r]);
+      /* A program with refusals only has to show them too, before it ends. */
+      fs2cs_maybe_periodic_dump(dev);
+   }
 }
 
 struct hk_fs2cs_entry {

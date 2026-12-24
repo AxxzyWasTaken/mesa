@@ -6,6 +6,8 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 #include "aurora/compiler/agx3_ioto_uniform_program.h"
 #include "aurora/compiler/agx_compile.h"
@@ -4105,9 +4107,51 @@ check_agx3b_block_store_rmw_draw_shape(void)
    ralloc_free(vb.shader);
 }
 
+/* A program whose draws are all refused writes its statistics while it runs, as
+ * one with hits does. */
+static void
+check_stats_of_refusals(const char *path)
+{
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(pdev && dev && cmd);
+   dev->dev.chip = AGX_CHIP_G17P;
+   dev->vk.physical = &pdev->vk;
+   cmd->vk.base.device = &dev->vk;
+   CHECK(hk_fs2cs_stats_enabled());
+   CHECK(truncate(path, 0) == 0);
+
+   /* No render pass is open. */
+   for (unsigned i = 0; i < 16384; ++i)
+      CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(dev->fs2cs.stats.hits == 0);
+
+   char line[512] = "";
+   FILE *file = fopen(path, "r");
+   CHECK(file);
+   CHECK(fgets(line, sizeof(line), file));
+   CHECK(strstr(line, "[HK_FS2CS periodic] hits=0 "));
+   CHECK(strstr(line, " not_first_draw="));
+   CHECK(!fgets(line, sizeof(line), file));
+   fclose(file);
+
+   free(cmd);
+   free(dev);
+   free(pdev);
+}
+
 int
 main(void)
 {
+   /* The driver reads these once. */
+   char stats_path[] = "/tmp/hk-fs2cs-stats-XXXXXX";
+   const int stats_fd = mkstemp(stats_path);
+   CHECK(stats_fd >= 0);
+   close(stats_fd);
+   setenv("HK_FS2CS_STATS", "true", 1);
+   setenv("HK_FS2CS_STATS_FILE", stats_path, 1);
+
    glsl_type_singleton_init_or_ref();
 
    check_vs_eligibility();
@@ -4140,7 +4184,9 @@ main(void)
    check_fs2cs_read_img_scope();
    check_fs2cs_buffer_active_cdm_ro_paired();
    check_agx3b_block_store_rmw_draw_shape();
+   check_stats_of_refusals(stats_path);
 
+   unlink(stats_path);
    glsl_type_singleton_decref();
    return 0;
 }
