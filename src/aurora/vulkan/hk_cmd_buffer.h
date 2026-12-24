@@ -5960,8 +5960,11 @@ struct hk_cmd_buffer {
       struct hk_uploader main, usc, root, vdm, streams;
    } uploader;
 
-   /* Command-pool slab spans leased by this command buffer's VDM uploader. */
+   /* Command-pool slab spans leased by this command buffer's VDM uploader and
+    * its GPU-built multi-draws. */
    struct list_head vdm_allocations;
+   /* The chunk in use of each GPU-written slab class, in vdm_allocations. */
+   struct hk_cmd_gpu_chunk gpu_chunks[HK_CMD_SLAB_GPU_COUNT];
    /* 4-entry MRU of recently addressed VDM spans (slot 0 stays in
     * g17p_vdm_last_allocation). Recording and submission often alternate
     * between a few active VDM chunks and stream/main BOs. */
