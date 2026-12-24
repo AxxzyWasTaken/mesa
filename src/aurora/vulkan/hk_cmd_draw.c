@@ -19740,8 +19740,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          !render->stencil_att.iview && !gfx->occlusion.mode;
       const bool discard = hk_rast_discard(cmd) || vertex_only;
       const struct agx_unlinked_uvs_layout *uvs = hw_vs ? &hw_vs->info.uvs : NULL;
-      const bool psiz = uvs && uvs->group_offs[UVS_LAYER_VIEWPORT] ==
-                                 uvs->group_offs[UVS_PSIZ] + 1;
+      const bool psiz = uvs && agx_uvs_has_point_size(uvs);
       const unsigned clip_words = uvs && uvs->size >= uvs->group_offs[UVS_CLIP_DIST]
          ? uvs->size - uvs->group_offs[UVS_CLIP_DIST] : 0;
       const unsigned components = uvs ? uvs->user_size : 0;
@@ -26917,8 +26916,28 @@ hk_flush_gfx_late_emulation_slow(struct hk_cmd_buffer *cmd)
    }
 }
 
-/* Draw with a last vertex stage that can move its positions. False if there is
- * none. */
+/* Whether a draw needs the twin of its last vertex stage for the size of its
+ * points: the hardware takes it from the vertices, and a shader that was not
+ * compiled for points does without the default one. */
+static inline bool
+hk_draws_points_with_twin(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   if (likely(hk_gs_in_prim(cmd) != MESA_PRIM_POINTS) ||
+       gfx->conservative_gs || gfx->shaders[MESA_SHADER_GEOMETRY] ||
+       gfx->shaders[MESA_SHADER_MESH])
+      return false;
+
+   const struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL]
+                                         ?: gfx->shaders[MESA_SHADER_VERTEX];
+
+   return last && last->viewport_source &&
+          !agx_uvs_has_point_size(&last->variants[HK_VS_VARIANT_HW].info.uvs);
+}
+
+/* Draw with a last vertex stage that can move its positions, and that writes a
+ * point size. False if there is none. */
 static ATTRIBUTE_NOINLINE bool
 hk_bind_viewport_twin(struct hk_cmd_buffer *cmd)
 {
@@ -26946,10 +26965,11 @@ hk_bind_viewport_twin(struct hk_cmd_buffer *cmd)
    return true;
 }
 
-/* Choose the viewports for the hardware, once the stages of the draw are known
- * but before they are linked. A stage that cannot move its positions draws with
- * those of the application. That is wrong only for corners that get out of the
- * range of the hardware, while the others would be wrong for all. */
+/* Choose the last vertex stage and the viewports for the hardware, once the
+ * stages of the draw are known but before they are linked. A stage that cannot
+ * move its positions draws with the viewports of the application. That is wrong
+ * only for corners that get out of the range of the hardware, while the others
+ * would be wrong for all. */
 static inline void
 hk_flush_viewport_twin(struct hk_cmd_buffer *cmd)
 {
@@ -26959,8 +26979,11 @@ hk_flush_viewport_twin(struct hk_cmd_buffer *cmd)
    if (IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT))
       gfx->viewport_misfit = !hk_viewports_fit(&dyn->vp);
 
-   const bool remap =
-      unlikely(gfx->viewport_misfit) && hk_bind_viewport_twin(cmd);
+   /* The twin does not move anything if there is no table for it. */
+   const bool points = unlikely(hk_draws_points_with_twin(cmd));
+   const bool twin = unlikely(gfx->viewport_misfit || points) &&
+                     hk_bind_viewport_twin(cmd);
+   const bool remap = gfx->viewport_misfit && twin;
 
    /* The same viewports, but the hardware gets others. */
    if (unlikely(gfx->viewport_remap != remap)) {

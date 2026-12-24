@@ -228,11 +228,20 @@ struct hk_shader_binary_cache_entry {
 
 static_assert(sizeof(struct hk_fs_key) == 8, "packed");
 
+/* What a pipeline tells about drawing points with its vertex shader. */
+enum hk_vs_points {
+   HK_VS_POINTS_UNKNOWN,
+   HK_VS_POINTS_NEVER,
+
+   /* Made for points, although a dynamic topology can also be another one. */
+   HK_VS_POINTS_EXPECTED,
+};
+
 struct hk_vs_key {
    struct agx_velem_key attribs[32];
    bool skip_prolog;
    bool static_strides;
-   bool kill_psiz;
+   uint8_t points; /* enum hk_vs_points */
 
    /* Layer is unused or the independent fragment shader supplies zero. */
    bool no_default_layer;
@@ -967,10 +976,12 @@ hk_populate_vs_key(struct hk_vs_key *key,
 {
    memset(key, 0, sizeof(*key));
 
-   if (state && state->ia &&
-       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY)) {
-
-      key->kill_psiz = state->ia->primitive_topology != MESA_PRIM_POINTS;
+   if (state && state->ia) {
+      if (state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST)
+         key->points = HK_VS_POINTS_EXPECTED;
+      else if (!BITSET_TEST(state->dynamic,
+                            MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY))
+         key->points = HK_VS_POINTS_NEVER;
    }
 
    if (state && state->vi && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI) &&
@@ -1343,6 +1354,11 @@ enum hk_feature_key {
    /* The last pre-rasterization stage moves its positions as the root table says
     * (agx_nir_lower_viewport_remap()). */
    HK_FEAT_VIEWPORT_REMAP = BITFIELD_BIT(16),
+
+   /* Only for hk_compile_nir(), never saved: a vertex or evaluation shader that
+    * writes no point size gets no default one, because hk_viewport_twin() has
+    * it and draws the points. */
+   HK_FEAT_POINT_TWIN = BITFIELD_BIT(17),
 };
 
 /* What a dynamic-sample-count G17P fragment shader needs to compile its
@@ -18695,7 +18711,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    if (sw_stage == MESA_SHADER_VERTEX) {
       nr_vbos = DIV_ROUND_UP(
          BITSET_LAST_BIT(shader->info.vs.attrib_components_read), 4);
-      kill_psiz = key->vs.kill_psiz;
+      kill_psiz = key->vs.points == HK_VS_POINTS_NEVER;
       default_layer = !key->vs.no_default_layer;
    } else if (sw_stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs.writes_memory = nir->info.writes_memory;
@@ -18952,10 +18968,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
 
    /* Normally, vertex shaders need to write a default point size. However, if
     * we have a geometry/tessellation shader, the hardware vertex (software
-    * GS/TES) will handle this itself instead.
+    * GS/TES) will handle this itself instead. Nor is there one if points are
+    * drawn with the twin.
     */
    if ((sw_stage == MESA_SHADER_VERTEX || sw_stage == MESA_SHADER_TESS_EVAL) &&
-       hw && !kill_psiz) {
+       hw && !kill_psiz && !(features & HK_FEAT_POINT_TWIN)) {
       /* An evaluation shader is the hardware vertex shader too, and with
        * shader objects point mode may come from the control shader alone;
        * HLSL domain shaders write no point size
@@ -24808,7 +24825,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    }
 
    /* Likewise a stage that the hardware can rasterize, for the draws with a
-    * viewport that the hardware cannot take. The NIR is the one of sw_vs_nir.
+    * viewport that the hardware cannot take, and for points if the topology is
+    * not known either (point_twin). The NIR is the one of sw_vs_nir.
     * With transform feedback, a geometry shader draws instead, but only if
     * something is captured (hk_needs_passthrough_gs()). */
    const bool viewport_lazy =
@@ -24818,6 +24836,16 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       !(nir->xfb_info && nir->xfb_info->output_count) &&
       (info->next_stage_mask == 0 ||
        (info->next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT));
+
+   /* The size of a point takes a word of every vertex, which only points use.
+    * Few shaders that write none draw any, so leave the default size to the
+    * twin (hk_draws_points_with_twin()). With shader objects, the point mode of
+    * an evaluation shader can come from the control shader. */
+   const bool point_twin =
+      viewport_lazy &&
+      (info->stage == MESA_SHADER_VERTEX
+          ? key_tmp.vs.points == HK_VS_POINTS_UNKNOWN
+          : !nir->info.tess.point_mode);
    void *viewport_nir = NULL;
    size_t viewport_nir_size = 0;
    if (viewport_lazy && !sw_vs_nir) {
@@ -26079,9 +26107,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          /* hk_compile_nir takes ownership of the clone */
          result =
             hk_compile_nir(dev, pAllocator, clone, info->flags,
-                           info->robustness, key, features, shader, sw_stage,
-                           hw, nir->xfb_info, info->set_layout_count,
-                           static_set_mask);
+                           info->robustness, key,
+                           features | (point_twin ? HK_FEAT_POINT_TWIN : 0),
+                           shader, sw_stage, hw, nir->xfb_info,
+                           info->set_layout_count, static_set_mask);
          if (result != VK_SUCCESS) {
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
             if (!last)

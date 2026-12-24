@@ -1104,8 +1104,9 @@ struct hk_api_shader {
 
    /* Non-NULL for a vertex/TES shader that can meet a viewport which the
     * hardware cannot take: what the twin that moves the positions for it
-    * compiles from (hk_viewport_twin()). It has no NIR of its own if
-    * sw_vs_source has the same. */
+    * compiles from (hk_viewport_twin()). The twin also draws points if this
+    * shader writes no size for them. It has no NIR of its own if sw_vs_source
+    * has the same. */
    struct hk_border_source *viewport_source;
 
    /* Non-NULL for a compute shader matched as a separable 1D byte-image
@@ -2358,7 +2359,7 @@ hk_can_remap_viewport(const struct hk_api_shader *last)
 }
 
 /* The twin of a vertex/TES shader with a viewport_source that draws right with
- * every viewport. NULL if there is no memory for it. */
+ * every viewport and topology. NULL if there is no memory for it. */
 struct hk_api_shader *hk_viewport_twin(struct hk_device *dev,
                                        struct hk_api_shader *obj);
 
