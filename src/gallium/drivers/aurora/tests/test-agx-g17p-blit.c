@@ -1521,17 +1521,21 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
             ok = false;
          }
 
-         /* Gen7/Gen8 (AGX2) and Gen10 must never match the Gen9 shared guard. */
-         if (!gen9_shared_comp && agx_resource_is_gen9_shared_compressed(sh_rsrc)) {
+         /* Every shared image that got compressed here is decompressed in
+          * place. */
+         const bool in_place = agx_resource_decompresses_in_place(sh_rsrc);
+         if (in_place != sh_rsrc->layout.compressed) {
             fprintf(stderr,
-                    "agx_resource_is_gen9_shared_compressed unexpectedly true on %s\n",
+                    "agx_resource_decompresses_in_place=%d compressed=%d on %s\n",
+                    in_place, sh_rsrc->layout.compressed,
                     agx_chip_name(dev->chip));
             ok = false;
          }
 
          /* AGX2 (G13/G14) feedback-loop reload and spilled-RT descriptors must
-          * remain 100% bit-identical to normal compressed reloads (strictly
-          * untouched by Gen9 shared-compressed no_compress gating). */
+          * remain 100% bit-identical to normal compressed reloads: the
+          * metadata marks decompressed tiles, so a view compatible with the
+          * compression needs no uncompressed descriptor. */
          if (agx_gallium_descriptor_generation_is_agx2(desc_gen) &&
              sh_rsrc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
             nir_builder agx2_fb_fs_b = nir_builder_init_simple_shader(

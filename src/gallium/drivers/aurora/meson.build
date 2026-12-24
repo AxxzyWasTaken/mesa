@@ -1612,6 +1612,35 @@ if with_tests and with_tools.contains('drm-shim')
     suite : ['asahi'],
   )
 
+  asahi_shared_image_bind_test = executable(
+    'asahi-shared-image-bind',
+    files('tests/test-agx-shared-image-bind.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  foreach chip : ['g13g', 'g14g', 'g15g']
+    foreach bind : ['image-load', 'image-load-r32ui', 'image-store',
+                    'texture-r32ui', 'render-r32ui', 'blit-r32ui']
+      test(
+        'asahi-' + chip + '-shared-' + bind,
+        prog_python,
+        args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_shared_image_bind_test, bind],
+        env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+        suite : ['asahi'],
+      )
+    endforeach
+  endforeach
+
   asahi_renderer_name_test = executable(
     'asahi-renderer-name',
     files('tests/test-agx-renderer-name.c'),

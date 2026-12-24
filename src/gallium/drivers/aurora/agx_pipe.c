@@ -2573,7 +2573,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    }
    assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) &&
           !agx_resource_is_shared_interchange(rsrc) &&
-          !agx_resource_is_gen9_shared_compressed(rsrc) &&
+          !agx_resource_decompresses_in_place(rsrc) &&
           "cannot swap BOs if shared");
 
    int level;
@@ -2615,14 +2615,14 @@ void
 agx_decompress(struct agx_context *ctx, struct agx_resource *rsrc,
                const char *reason)
 {
-   /* A shared compressed Interchange or Gen9 GPU-tiled resource cannot be
+   /* A shared compressed Interchange or GPU-tiled resource cannot be
     * reallocated to a new BO: swapping rsrc->bo would detach it from the
-    * display or peer holding the dma-buf. Gen9 GPU-tiled callers decompress in
-    * place via libagx_agx3_decompress, while Interchange fails closed. Kept
-    * strictly scoped so AGX2 (G13/G14) and Gen10 keep parent behavior.
+    * display or peer holding the dma-buf. GPU-tiled images are decompressed in
+    * place by the batch that uses them, while Interchange fails closed. Gen10
+    * has neither path for a GPU-tiled import and still reallocates it.
     */
    if (agx_resource_is_shared_interchange(rsrc) ||
-       agx_resource_is_gen9_shared_compressed(rsrc)) {
+       agx_resource_decompresses_in_place(rsrc)) {
       perf_debug_ctx(
          ctx, "Refusing to reallocate shared compressed resource due to %s",
          reason);
