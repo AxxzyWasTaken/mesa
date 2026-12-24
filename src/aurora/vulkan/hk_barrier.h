@@ -183,6 +183,14 @@ bool hk_dependency_is_deferrable_xfer_visibility(const VkDependencyInfo *dep);
  * non-global-store consumer or stream close. */
 bool hk_dependency_is_coherent_xfer_barrier(const VkDependencyInfo *dep);
 
+/* Whether a dependency orders only transfers among themselves: every stage it
+ * names is a transfer stage, and it transfers no ownership. Queued transfers
+ * may stay open across one that is recorded in place: that orders the work
+ * before the queue, and a transfer that depends on a queued one touches the
+ * same bytes, which starts a new batch. An image barrier must not need work
+ * for its transition; the caller checks what depends on the image. */
+bool hk_dependency_is_xfer_only(const VkDependencyInfo *dep);
+
 /* What a command buffer knows of the stores its renders' shaders made since
  * the last flush that reached them (hk_cmd_buffer::state.render_stores). */
 enum hk_render_stores {

@@ -3865,26 +3865,33 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
          return true;
    }
 
-   /* Keep queued single-VA tiled uploads open across deferrable transfer
-    * visibility and coherent transfer barriers when no graphics, image, or
-    * app-compute work is open. Overlapping follow-up uploads flush the batch
-    * and emit the accumulated synthetic visibility barrier before queueing. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_tiled_upload_pending *p = &cmd->tiled_upload_pending;
    struct hk_cs *cs = cmd->current_cs.cs;
-   if (!p->single_address_ok || !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
-       HK_PERF(dev, FULLCDMBARRIER) ||
+   if (!p->single_address_ok || HK_PERF(dev, FULLCDMBARRIER) ||
        !hk_cdm_flush_recorded(dev) || cmd->sync.in_pass ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx || cmd->state.as_build_recording ||
-       cmd->state.cs.cdm_stream_has_images || hk_cmd_alias_scope(cmd) ||
        hk_sync_dependency_has_host_access(dep) ||
-       (cs && (!cs->has_unflushed_xfer_write || cs->as_build ||
-               cs->imm_writes.size)))
+       (cs && (cs->as_build || cs->imm_writes.size)))
       return false;
 
-   if (!hk_dependency_is_deferrable_xfer_visibility(dep) &&
-       !hk_dependency_is_coherent_xfer_barrier(dep))
+   /* As for queued buffer copies, a dependency between transfers leaves the
+    * queue open whatever else the stream holds, and even while other memory
+    * has a second address: each upload in the queue reaches its memory through
+    * the only one, so an upload that depends on it overlaps it and flushes the
+    * batch. Any other transfer drains the queue, and the synthetic barrier
+    * behind the batch has memory scope if the device needs it.
+    *
+    * Across deferrable transfer visibility and coherent transfer barriers, the
+    * queue stays open only when no image or app-compute work is open and no
+    * memory has a second address. */
+   if (!hk_dependency_is_xfer_only(dep) &&
+       (!agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
+        cmd->state.cs.cdm_stream_has_images || hk_cmd_alias_scope(cmd) ||
+        (cs && !cs->has_unflushed_xfer_write) ||
+        (!hk_dependency_is_deferrable_xfer_visibility(dep) &&
+         !hk_dependency_is_coherent_xfer_barrier(dep))))
       return false;
 
    /* brl_discard_init_prepare() can turn a buffer or memory barrier

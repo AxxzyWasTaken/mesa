@@ -895,6 +895,34 @@ hk_dependency_is_coherent_xfer_barrier(const VkDependencyInfo *dep)
    return has_xfer_src;
 }
 
+bool
+hk_dependency_is_xfer_only(const VkDependencyInfo *dep)
+{
+   if (dep->pNext)
+      return false;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if (b->pNext || ((b->srcStageMask | b->dstStageMask) & ~xfer_stages))
+         return false;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if (b->pNext || ((b->srcStageMask | b->dstStageMask) & ~xfer_stages) ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
+         return false;
+   }
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      if (b->pNext || ((b->srcStageMask | b->dstStageMask) & ~xfer_stages) ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          b->newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+         return false;
+   }
+   return true;
+}
+
 static bool
 makes_render_stores_available(VkPipelineStageFlags2 src,
                               VkAccessFlags2 src_access)

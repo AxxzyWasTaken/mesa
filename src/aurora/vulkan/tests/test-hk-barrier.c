@@ -8,6 +8,7 @@
 #include <string.h>
 #include "hk_barrier.h"
 
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define BIT(r) (1u << HK_BARRIER_SPLIT_##r)
 #define FRAG   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
 #define COLOR  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
@@ -1659,6 +1660,152 @@ test_deferrable_xfer_visibility(void)
          hk_dependency_is_coherent_xfer_barrier(&batched_dep), 0);
 }
 
+/* Dependencies that order only transfers (hk_dependency_is_xfer_only()), which
+ * queued copies and uploads stay open across. */
+static void
+test_xfer_only(void)
+{
+   const VkPipelineStageFlags2 copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+   const VkPipelineStageFlags2 clear = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+   const VkPipelineStageFlags2 blit = VK_PIPELINE_STAGE_2_BLIT_BIT;
+   const VkPipelineStageFlags2 resolve = VK_PIPELINE_STAGE_2_RESOLVE_BIT;
+   const VkPipelineStageFlags2 xfer = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkPipelineStageFlags2 host = VK_PIPELINE_STAGE_2_HOST_BIT;
+   const VkPipelineStageFlags2 compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const uint32_t ignored = VK_QUEUE_FAMILY_IGNORED;
+#define L(x) VK_IMAGE_LAYOUT_##x
+
+   /* Memory, buffer and image barriers follow the same rule for stages. */
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 src, dst;
+      bool xfer_only;
+   } stages[] = {
+      {"copy to copy", copy, copy, true},
+      {"any transfer to any transfer", xfer, clear | blit | resolve, true},
+      {"no source", 0, copy, true},
+      {"no destination", copy, 0, true},
+      {"copy to all commands", copy, all, false},
+      {"all commands to copy", all, copy, false},
+      {"copy to host", copy, host, false},
+      {"host to copy", host, copy, false},
+      {"copy to copy and compute", copy, copy | compute, false},
+      {"compute and copy to copy", compute | copy, copy, false},
+      {"fragment shader to copy", FRAG, copy, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = stages[i].src,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = stages[i].dst,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      };
+      const VkBufferMemoryBarrier2 bb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = stages[i].src,
+         .dstStageMask = stages[i].dst,
+         .srcQueueFamilyIndex = ignored,
+         .dstQueueFamilyIndex = ignored,
+      };
+      const VkImageMemoryBarrier2 ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = stages[i].src,
+         .dstStageMask = stages[i].dst,
+         .oldLayout = L(SHADER_READ_ONLY_OPTIMAL),
+         .newLayout = L(TRANSFER_DST_OPTIMAL),
+         .srcQueueFamilyIndex = ignored,
+         .dstQueueFamilyIndex = ignored,
+      };
+      const VkDependencyInfo deps[] = {
+         {.memoryBarrierCount = 1, .pMemoryBarriers = &mb},
+         {.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &bb},
+         {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib},
+      };
+      for (unsigned d = 0; d < ARRAY_SIZE(deps); ++d)
+         check(stages[i].name, hk_dependency_is_xfer_only(&deps[d]),
+               stages[i].xfer_only);
+   }
+
+   /* The transitions of an upload do no work and transfer no ownership. */
+   const struct {
+      const char *name;
+      VkImageLayout old, new;
+      uint32_t src_family, dst_family;
+      bool xfer_only;
+   } transitions[] = {
+      {"discard", L(UNDEFINED), L(TRANSFER_DST_OPTIMAL), ignored, ignored,
+       true},
+      {"discard to GENERAL", L(UNDEFINED), L(GENERAL), ignored, ignored, true},
+      {"to the copy layout", L(SHADER_READ_ONLY_OPTIMAL),
+       L(TRANSFER_DST_OPTIMAL), ignored, ignored, true},
+      {"from the copy layout", L(TRANSFER_DST_OPTIMAL),
+       L(SHADER_READ_ONLY_OPTIMAL), ignored, ignored, true},
+      {"no transition", L(GENERAL), L(GENERAL), 0, 0, true},
+      {"zero-initialized memory", L(ZERO_INITIALIZED_EXT), L(GENERAL), ignored,
+       ignored, false},
+      {"to be a copy source", L(TRANSFER_DST_OPTIMAL), L(TRANSFER_SRC_OPTIMAL),
+       ignored, ignored, false},
+      {"ownership transfer", L(TRANSFER_DST_OPTIMAL),
+       L(SHADER_READ_ONLY_OPTIMAL), 0, 1, false},
+      {"ownership from outside", L(GENERAL), L(GENERAL),
+       VK_QUEUE_FAMILY_EXTERNAL, 0, false},
+   };
+   VkImageMemoryBarrier2 batch[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(transitions); ++i) {
+      batch[1] = (VkImageMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = copy,
+         .dstStageMask = copy,
+         .oldLayout = transitions[i].old,
+         .newLayout = transitions[i].new,
+         .srcQueueFamilyIndex = transitions[i].src_family,
+         .dstQueueFamilyIndex = transitions[i].dst_family,
+      };
+      if (i == 0)
+         batch[0] = batch[1];
+      const VkDependencyInfo alone = {
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &batch[1],
+      };
+      const VkDependencyInfo both = {
+         .imageMemoryBarrierCount = 2,
+         .pImageMemoryBarriers = batch,
+      };
+      check(transitions[i].name, hk_dependency_is_xfer_only(&alone),
+            transitions[i].xfer_only);
+      check(transitions[i].name, hk_dependency_is_xfer_only(&both),
+            transitions[i].xfer_only);
+   }
+
+   const VkBufferMemoryBarrier2 acquire = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = copy,
+      .dstStageMask = copy,
+      .srcQueueFamilyIndex = 0,
+      .dstQueueFamilyIndex = 1,
+   };
+   check("ownership transfer of a buffer",
+         hk_dependency_is_xfer_only(
+            &(VkDependencyInfo){.bufferMemoryBarrierCount = 1,
+                                .pBufferMemoryBarriers = &acquire}),
+         false);
+
+   /* A chained structure may add anything. */
+   const VkBaseInStructure chained = {0};
+   batch[0].pNext = &chained;
+   check("extended barrier",
+         hk_dependency_is_xfer_only(
+            &(VkDependencyInfo){.imageMemoryBarrierCount = 1,
+                                .pImageMemoryBarriers = batch}),
+         false);
+   check("extended dependency",
+         hk_dependency_is_xfer_only(&(VkDependencyInfo){.pNext = &chained}),
+         false);
+#undef L
+}
+
 /* When a dependency lets later work use what the shaders of a render stored
  * (hk_dependency_exposes_render_stores()), one or two dependencies long. */
 static void
@@ -1826,6 +1973,7 @@ main(int argc, char **argv)
    test_pure_compute_ssbo();
    test_compute_stream_ssbo();
    test_deferrable_xfer_visibility();
+   test_xfer_only();
    test_render_stores();
    check_reason_name_oob();
    check_external_access();
