@@ -22817,13 +22817,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          /* Full/half comparisons select between full-register alternatives.
           * WBOIT uses EQ against half +inf; update_lightmap uses ordered LT
           * against a half threshold. The condition selector is orthogonal to
-          * the native mixed-width routing and is byte-grounded for both. */
+          * the native mixed-width routing and is byte-grounded for both.
+          * This form is for plain comparands. The general compare-select below
+          * has abs and neg fields beside the widths, for either comparand. */
          if (enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_FCMPSEL &&
              I->nr_dests == 1 && I->nr_srcs == 4 &&
              agx3_fcond_witnessed_select(I->fcond) && !I->saturate &&
              agx3_vary_reg32(I->dest[0]) && agx_channels(I->dest[0]) == 1 &&
              agx3_vary_reg32(I->src[2]) && agx3_vary_reg32(I->src[3]) &&
              agx_channels(I->src[2]) == 1 && agx_channels(I->src[3]) == 1 &&
+             !I->src[0].abs && !I->src[0].neg &&
+             !I->src[1].abs && !I->src[1].neg &&
              ((agx3_vary_reg32(I->src[0]) && agx3_half_reg(I->src[1])) ||
               (agx3_vary_reg32(I->src[1]) && agx3_half_reg(I->src[0])))) {
             /* The half may be on either side. Exchanging the compared
@@ -22840,7 +22844,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             bool invalid = agx_channels(I->src[0]) != 1 ||
                            agx_channels(I->src[1]) != 1;
             for (unsigned i = 0; i < 4; ++i) {
-               invalid |= I->src[i].abs || I->src[i].neg || I->src[i].kill ||
+               invalid |= I->src[i].kill ||
                           (I->src[i].cache && I->src[i].discard);
                src[i] = I->src[order[i]].value;
                hints[i] = agx3_post_ra_hint(I->src[order[i]]);

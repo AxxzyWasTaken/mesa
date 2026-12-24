@@ -13816,6 +13816,228 @@ TEST(NativeForms, Agx3bFcmpselAndFcmpIsaEncodingParity)
    }
 }
 
+/* AGX3B's compare-select takes a word and a half as comparands, and either one
+ * may carry abs, neg or both. Read every packed select back and compare what
+ * it computes with the source, on zeros, denormals, infinities and NaN. The
+ * legalizer prepares some of them, so it is left out here. */
+TEST(NativeForms, Agx3bMixedWidthSelectKeepsComparandSigns)
+{
+   static const uint32_t words[] = {
+      0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x3f801000, 0xbf801000,
+      0x33800000, 0xb3800000, 0x00000001, 0x477fe000, 0x7f800000, 0xff800000,
+      0x7fc00000,
+   };
+   static const uint16_t halves[] = {
+      0x0000, 0x8000, 0x3c00, 0xbc00, 0x3e00, 0xbe00, 0x0001,
+      0x8001, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7e00,
+   };
+   static const enum agx_fcond conds[] = {
+      AGX_FCOND_EQ, AGX_FCOND_LT,  AGX_FCOND_GT,  AGX_FCOND_GE,
+      AGX_FCOND_LE, AGX_FCOND_LTN, AGX_FCOND_GTN,
+   };
+   static const char *const signs[] = {"", "-", "abs ", "-abs "};
+   enum { WORD = 0, TRUE_VALUE = 4, FALSE_VALUE = 6, HALF = 8, ADDRESS = 16 };
+
+   auto apply = [](float v, bool abs, bool neg) {
+      v = abs ? fabsf(v) : v;
+      return neg ? -v : v;
+   };
+   auto holds = [](unsigned cond, float a, float b) {
+      switch (cond) {
+      case AGX_FCOND_EQ:  return a == b;
+      case AGX_FCOND_LT:  return a < b;
+      case AGX_FCOND_GT:  return a > b;
+      case AGX_FCOND_GE:  return a >= b;
+      case AGX_FCOND_LE:  return a <= b;
+      case AGX_FCOND_LTN: return !(a >= b);
+      case AGX_FCOND_GTN: return !(a <= b);
+      default:            return false;
+      }
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      /* Bits: the half comes first, invert, two of the word, two of the half */
+      for (unsigned i = 0; i < 64 * ARRAY_SIZE(conds); ++i) {
+         const bool half_first = i & 1, invert = i & 2;
+         const unsigned word_sign = (i >> 2) & 3, half_sign = (i >> 4) & 3;
+         const enum agx_fcond cond = conds[i / 64];
+         SCOPED_TRACE(testing::Message()
+                      << agx_chip_name(chip) << " " << signs[word_sign]
+                      << "word, " << signs[half_sign] << "half, condition "
+                      << cond << (invert ? " inverted" : "")
+                      << (half_first ? ", half first" : ""));
+
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.chip = chip;
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+         agx_index word = agx_preload(b, agx_register(WORD, AGX_SIZE_32));
+         agx_index t = agx_preload(b, agx_register(TRUE_VALUE, AGX_SIZE_32));
+         agx_index f = agx_preload(b, agx_register(FALSE_VALUE, AGX_SIZE_32));
+         agx_index half = agx_preload(b, agx_register(HALF, AGX_SIZE_16));
+         agx_index addr = agx_preload(b, agx_register(ADDRESS, AGX_SIZE_64));
+         word.neg = word_sign & 1;
+         word.abs = word_sign & 2;
+         half.neg = half_sign & 1;
+         half.abs = half_sign & 2;
+
+         /* As from NIR: signs and the widening are moves, to be folded. */
+         agx_index cmp[] = {agx_temp(b->shader, AGX_SIZE_32),
+                            agx_temp(b->shader, AGX_SIZE_32)};
+         agx_fmov_to(b, cmp[half_first], word);
+         agx_fmov_to(b, cmp[!half_first], half);
+         agx_index result = agx_temp(b->shader, AGX_SIZE_32);
+         agx_fcmpsel_to(b, result, cmp[0], cmp[1], t, f, cond)->invert_cond =
+            invert;
+         agx_device_store(b, result, addr, agx_zero(), AGX_FORMAT_I32, 0x1, 0,
+                          false);
+         agx_stop(b);
+
+         agx_optimizer_forward(b->shader);
+         agx_dce(b->shader, true);
+         agx_ra(b->shader);
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         const bool packed =
+            !b->shader->ra_failed && agx3_pack_binary(b->shader, &bin);
+         EXPECT_TRUE(packed) << agx3_last_pack_refusal();
+
+         const uint8_t *code = (const uint8_t *)bin.data;
+         unsigned selects = 0, moves = 0;
+         for (unsigned off = 0, len; packed && off < bin.size; off += len) {
+            const int n = agx3b_instr_length(code + off, bin.size - off, NULL);
+            if (n <= 0) {
+               ADD_FAILURE() << "no instruction at " << off;
+               break;
+            }
+            len = n;
+            uint64_t d[AGX3_MAX_FIELDS] = {};
+            moves += agx3_decode(&agx3b_table, code + off, len,
+                                 AGX3_MN_f32add, d) >= 0;
+            memset(d, 0, sizeof(d));
+            if (agx3_decode(&agx3b_table, code + off, len, AGX3_MN_fsel, d) < 0)
+               continue;
+            ++selects;
+
+            /* Four registers, the selected ones and the result in full width */
+            for (unsigned kind : {42, 59, 76, 93})
+               EXPECT_EQ(d[kind], 2u) << "field " << kind;
+            for (unsigned width : {11, 77, 94})
+               EXPECT_EQ(d[width], 2u) << "field " << width;
+
+            const bool word_first = d[35] == WORD;
+            EXPECT_EQ(d[35], word_first ? WORD : HALF);
+            EXPECT_EQ(d[43], word_first ? 2u : 1u);
+            EXPECT_EQ(d[52], word_first ? HALF : WORD);
+            EXPECT_EQ(d[60], word_first ? 1u : 2u);
+
+            /* The first pair of values that selects the wrong register */
+            std::string wrong;
+            for (uint32_t w : words) {
+               for (uint16_t h : halves) {
+                  const float wf = uif(w), hf = _mesa_half_to_float(h);
+                  const float x = apply(wf, word.abs, word.neg);
+                  const float y = apply(hf, half.abs, half.neg);
+                  const bool want =
+                     holds(cond, half_first ? y : x, half_first ? x : y);
+
+                  const bool got =
+                     holds(d[110], apply(word_first ? wf : hf, d[47], false),
+                           apply(word_first ? hf : wf, d[64], d[65]));
+                  if ((got ? d[69] : d[86]) !=
+                         (want != invert ? TRUE_VALUE : FALSE_VALUE) &&
+                      wrong.empty())
+                     wrong = std::to_string(x) + " and " + std::to_string(y);
+               }
+            }
+            EXPECT_EQ(wrong, "");
+         }
+         EXPECT_EQ(selects, packed ? 1u : 0u);
+         EXPECT_EQ(moves, 0u);
+         util_dynarray_fini(&bin);
+         ralloc_free(mem);
+      }
+   }
+}
+
+/* The same from NIR: a float32 chosen by comparing with a widened float16.
+ * LIMIT is the range check that sin and cos put behind their result. */
+TEST(NativeForms, Agx3SelectOnWidenedHalfCompiles)
+{
+   static const char *const signs[] = {"h", "-h", "|h|", "-|h|"};
+   enum { LT, GT, GE, LE, EQ, NEU, LIMIT, NUM_FORMS };
+   static const char *const forms[] = {"x <",  "x >",  "x >=",       "x <=",
+                                       "x ==", "x !=", "6588397.5 <"};
+
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      agx_shader_key target = {};
+      agx_device_key_set_target(&target.dev, chip);
+
+      for (unsigned i = 0; i < NUM_FORMS * ARRAY_SIZE(signs); ++i) {
+         const unsigned form = i / ARRAY_SIZE(signs);
+         const unsigned sign = i % ARRAY_SIZE(signs);
+         SCOPED_TRACE(testing::Message() << agx_chip_name(chip) << " "
+                                         << forms[form] << " " << signs[sign]);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "agx3 half select");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *buf = agx_test_load_preamble(&b, 1, 64, 0);
+         nir_def *tid = nir_load_local_invocation_index(&b);
+         nir_def *addr =
+            nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, tid, 4)));
+         nir_def *v =
+            _nir_build_load_global(&b, 3, 32, addr, {.align_mul = 16});
+         nir_def *h = _nir_build_load_global(
+            &b, 1, 16, nir_iadd_imm(&b, addr, 12), {.align_mul = 4});
+         if (sign & 2)
+            h = nir_fabs(&b, h);
+         if (sign & 1)
+            h = nir_fneg(&b, h);
+         h = nir_f2f32(&b, h);
+
+         nir_def *x = form == LIMIT ? nir_imm_float(&b, 6588397.5f)
+                                    : nir_channel(&b, v, 0);
+         nir_def *c = form == GT   ? nir_flt(&b, h, x)
+                      : form == GE ? nir_fge(&b, x, h)
+                      : form == LE ? nir_fge(&b, h, x)
+                      : form == EQ ? nir_feq(&b, x, h)
+                      : form == NEU ? nir_fneu(&b, x, h)
+                                    : nir_flt(&b, x, h);
+         nir_def *res =
+            nir_bcsel(&b, c, nir_channel(&b, v, 1), nir_channel(&b, v, 2));
+         _nir_build_store_global(&b, res, nir_iadd_imm(&b, addr, 8192),
+                                 {.align_mul = 4});
+
+         if (target.dev.encoding == AGX_ISA_ENCODING_AGX3B)
+            agx_preprocess_nir_native(b.shader, chip);
+         else
+            agx_preprocess_nir_m5_chip(b.shader, chip);
+
+         agx_shader_key key = target;
+         key.no_preamble = true;
+         key.reserved_preamble = 16;
+
+         agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx_last_compile_refusal();
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 TEST(NativeForms, Agx3SrsqrtLegalizationAndG17GComputeCompile)
 {
    enum srsqrt_case {
