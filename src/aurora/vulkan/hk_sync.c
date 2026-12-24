@@ -4826,6 +4826,11 @@ static void
 sync_vertex_gate(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint16_t mask,
                  bool *flag, uint32_t *epoch)
 {
+   /* Deferred attachment and attachment->image-read barriers only target
+    * HK_SYNC_GFX_FRAG / HK_SYNC_GFX_IMG; vertex buffer, UBO, and SSBO gates
+    * only consult their own req[] classes (matching hk_sync_fold_att_barrier()). */
+   assert(!(mask & (HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG)));
+
    /* Requirements only grow when the epoch advances. */
    if (*flag && *epoch == cmd->sync.epoch)
       return;
@@ -4835,11 +4840,6 @@ sync_vertex_gate(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint16_t mask,
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, mask, dep);
-   struct hk_cs *def_cut =
-      (mask & HK_SYNC_GFX_FRAG) ? cmd->sync.att_barrier_vdm
-                                : cmd->sync.frag_img_barrier_vtx_max_vdm;
-   if (def_cut)
-      dep[HK_SYNC_VDM].cut = hk_sync_later(dep[HK_SYNC_VDM].cut, def_cut);
    clamp_dep_before(cmd, cs, dep, true);
    if (dep[HK_SYNC_VDM].cut || dep[HK_SYNC_VDM].prior ||
        dep[HK_SYNC_CDM].cut || dep[HK_SYNC_CDM].prior)

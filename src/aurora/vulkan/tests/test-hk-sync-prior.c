@@ -8655,6 +8655,20 @@ test_color_att_only_barrier_narrowing(void)
       hk_sync_vertex_images(cmd, r_vtx_unsafe);
       hk_sync_end_rendering(cmd, false);
 
+      /* Vertex shader reading only buffers (VB/UBO/SSBO, no images) must NOT
+       * pull deferred frag_img_barrier_vtx_max_vdm via sync_vertex_gate(). */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img2_obj, 0, 1, 2, 256, 128, area_full, false, false, true, true,
+         false, 0x61000000ull, 0x61200000ull, 0x61100000ull, 0x61200000ull, 0,
+         0);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r_vtx_buf = add(cmd, false);
+      hk_sync_vertex_vb(cmd, r_vtx_buf);
+      hk_sync_vertex_ubo(cmd, r_vtx_buf);
+      hk_sync_vertex_mem(cmd, r_vtx_buf);
+      hk_sync_end_rendering(cmd, false);
+
       /* Compute reader still waits on face 4 via normal HK_SYNC_COMPUTE. */
       struct hk_cs *c_sky = add(cmd, true);
 
@@ -8687,6 +8701,9 @@ test_color_att_only_barrier_narrowing(void)
            faces[4]->sync.resolved.index &&
         r_vtx_unsafe->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
            faces[4]->sync.resolved.index);
+      T("vertex VB/UBO/SSBO reader without images has no VDM barrier",
+        r_vtx_buf->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r_vtx_buf->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
       T("compute consumer still waits on face 4",
         c_sky->sync.resolved.barrier[HK_SYNC_VDM] ==
            faces[4]->sync.resolved.index);
