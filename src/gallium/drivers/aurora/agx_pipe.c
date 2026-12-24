@@ -996,11 +996,9 @@ agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
    const bool agx3d = agx_chip_is_agx3d(dev->chip);
 
    if (templ->nr_samples <= 1) {
-      /* On G18G, keep S8_UINT plain until G18G 1x compressed PBE descriptors
-       * are supported (stencil blits write S8_UINT through a 2D PBE target). */
       const bool format_ok = templ->format == PIPE_FORMAT_Z32_FLOAT ||
                              templ->format == PIPE_FORMAT_Z16_UNORM ||
-                             (!agx3d && templ->format == PIPE_FORMAT_S8_UINT);
+                             templ->format == PIPE_FORMAT_S8_UINT;
       if (!format_ok)
          return false;
 

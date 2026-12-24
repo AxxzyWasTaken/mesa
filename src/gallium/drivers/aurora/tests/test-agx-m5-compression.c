@@ -222,8 +222,8 @@ main(void)
    pipe->set_viewport_states(pipe, 0, 1, &viewport);
 
    if (is_g18g) {
-      /* On G18G, 1x Z32_FLOAT and Z16_UNORM compress (2D, 2D arrays, cubemaps,
-       * cube arrays), while S8_UINT, multisample depth, and colour stay plain. */
+      /* On G18G, 1x Z32_FLOAT, Z16_UNORM (2D), and S8_UINT compress, while
+       * multi-layer Z16_UNORM and multisample depth/stencil stay plain. */
       struct pipe_resource *colour =
          create(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 1, PIPE_BIND_RENDER_TARGET);
       struct pipe_resource *z32 =
@@ -234,12 +234,28 @@ main(void)
          create(screen, PIPE_FORMAT_S8_UINT, 1, PIPE_BIND_DEPTH_STENCIL);
       struct pipe_resource *z32_ms =
          create(screen, PIPE_FORMAT_Z32_FLOAT, 4, PIPE_BIND_DEPTH_STENCIL);
+      struct pipe_resource *s8_ms =
+         create(screen, PIPE_FORMAT_S8_UINT, 4, PIPE_BIND_DEPTH_STENCIL);
       CHECK(compressed(z32));
       CHECK(compressed(z16));
-      CHECK(!compressed(s8));
+      CHECK(compressed(s8));
       CHECK(!compressed(z32_ms));
+      CHECK(!compressed(s8_ms));
       render(screen, pipe, colour, z32);
       render(screen, pipe, colour, z16);
+      render(screen, pipe, colour, s8);
+
+      /* Upload + readback through G18G 1x compressed S8_UINT (PBE write). */
+      struct pipe_box sbox;
+      u_box_2d(0, 0, SIZE, SIZE, &sbox);
+      struct pipe_transfer *sxfer = NULL;
+      void *smap = pipe->texture_map(pipe, s8, 0, PIPE_MAP_WRITE, &sbox, &sxfer);
+      CHECK(smap);
+      memset(smap, 0x5a, sxfer->stride * SIZE);
+      pipe->texture_unmap(pipe, sxfer);
+      flush_and_wait(screen, pipe);
+      CHECK(compressed(s8));
+      pipe_resource_reference(&s8_ms, NULL);
 
       struct pipe_resource arr_t = {
          .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_Z32_FLOAT,
@@ -299,7 +315,7 @@ main(void)
       flush_and_wait(screen, pipe);
       pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){0});
 
-      printf("%s: 1x Z32F/Z16(2D) compressed, multi-layer Z16/S8/4x plain\n", chip);
+      printf("%s: 1x Z32F/Z16(2D)/S8 compressed, multi-layer Z16/4x plain\n", chip);
 
       pipe_resource_reference(&ca_z32, NULL);
       pipe_resource_reference(&ca_z16, NULL);
