@@ -1547,3 +1547,382 @@ TEST(NirIntegerLICM, SinksWholeIfPastLoop)
       ralloc_free(b.shader);
    }
 }
+
+enum sink_if_prod_case {
+   SINK_IF_PROD_MOVES,
+   SINK_IF_PROD_BLOCKED_BY_STORE,
+   SINK_IF_PROD_USED_IN_LOOP,
+   NUM_SINK_IF_PROD_CASES,
+};
+
+TEST(NirIntegerLICM, SinksWholeIfWithSoleUseProducers)
+{
+   for (unsigned c = 0; c < NUM_SINK_IF_PROD_CASES; ++c) {
+      SCOPED_TRACE(c);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sink-if-producers");
+      b.shader->info.io_lowered = true;
+      b.shader->info.num_textures = 1;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *samp = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *px = nir_load_pixel_coord(&b);
+      nir_def *px0 = nir_u2u32(&b, nir_channel(&b, px, 0));
+      nir_def *coord = nir_vec3(&b, px0,
+                                nir_u2u32(&b, nir_channel(&b, px, 1)),
+                                nir_imm_int(&b, 0));
+
+      nir_def *cf = nir_load_coefficients_agx(
+         &b, nir_imm_int(&b, 0), .component = 0,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
+         .interp_mode = INTERP_MODE_SMOOTH);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, ptr);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_def *fetched = &tex->def;
+      nir_block *entry_blk = nir_def_block(fetched);
+
+      if (c == SINK_IF_PROD_BLOCKED_BY_STORE) {
+         nir_store_global(&b, nir_imm_int(&b, 1),
+                          nir_iadd_imm(&b, ptr, 1024), .align_mul = 4);
+      }
+
+      nir_def *cond = nir_fgt_imm(&b, nir_channel(&b, fetched, 3), 0.0f);
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *tval = nir_fmul(
+         &b, nir_trim_vector(&b, fetched, 3), cf);
+      nir_push_else(&b, NULL);
+      nir_def *eval = nir_imm_zero(&b, 3, 32);
+      nir_pop_if(&b, NULL);
+      nir_def *res = nir_if_phi(&b, tval, eval);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, px0, 50);
+      if (c == SINK_IF_PROD_USED_IN_LOOP)
+         hot = nir_fadd(&b, hot, nir_channel(&b, fetched, 0));
+      nir_break_if(&b, nir_flt_imm(&b, hot, 0.0f));
+      nir_pop_loop(&b, loop);
+
+      nir_def *out = nir_fadd(&b, res, nir_replicate(&b, hot, 3));
+      nir_store_global(&b, out, ptr, .align_mul = 16);
+      nir_validate_shader(b.shader, "before");
+
+      auto after_loop = [&](nir_cf_node *node) {
+         for (nir_cf_node *n = node; n; n = nir_cf_node_prev(n)) {
+            if (n->type == nir_cf_node_loop)
+               return true;
+         }
+         return false;
+      };
+
+      agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3B, false);
+      EXPECT_FALSE(after_loop(&nif->cf_node));
+
+      agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3B, true);
+      nir_validate_shader(b.shader, "after");
+
+      if (c == SINK_IF_PROD_MOVES) {
+         EXPECT_TRUE(after_loop(&nif->cf_node));
+         /* Both sole-use producers (txf + load_coefficients_agx) were pulled
+          * past the loop and placed before the moved if. */
+         EXPECT_NE(nir_def_block(fetched), entry_blk);
+         EXPECT_NE(nir_def_block(cf), entry_blk);
+         EXPECT_TRUE(after_loop(&nir_def_block(fetched)->cf_node));
+         EXPECT_TRUE(after_loop(&nir_def_block(cf)->cf_node));
+      } else if (c == SINK_IF_PROD_BLOCKED_BY_STORE) {
+         /* The store between txf and nif prevents pulling txf past the store. */
+         EXPECT_EQ(nir_def_block(fetched), entry_blk);
+      } else {
+         /* txf is read in the loop, so it must stay before the loop. */
+         EXPECT_EQ(nir_def_block(fetched), entry_blk);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(NirIntegerLICM, SinksWholeIfIgnoresZeroRematAndUnreadVectorChannels)
+{
+   for (bool reads_two_channels : {false, true}) {
+      SCOPED_TRACE(reads_two_channels);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sink-if-remat-comp-mask");
+      b.shader->info.io_lowered = true;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *px = nir_load_pixel_coord(&b);
+      nir_def *px0 = nir_u2u32(&b, nir_channel(&b, px, 0));
+      nir_def *zero_remat =
+         nir_vec3(&b, px0,
+                  nir_u2u32(&b, nir_channel(&b, px, 1)), nir_imm_int(&b, 0));
+      /* Load vec4 (8 halves) that is NOT live after the loop; the if reads
+       * either 1 component (2 halves) or 2 components (4 halves) while
+       * producing a vec2 (4 halves). */
+      nir_def *v4 = nir_load_global(&b, 4, 32, ptr, .align_mul = 16);
+      nir_def *cond = nir_ine_imm(&b, nir_channel(&b, zero_remat, 0), 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *c1 = nir_channel(&b, v4, 1);
+      nir_def *c_other = reads_two_channels ? nir_channel(&b, v4, 2)
+                                            : nir_u2f32(&b, nir_channel(&b, zero_remat, 1));
+      nir_def *tval = nir_vec2(&b, c1, c_other);
+      nir_push_else(&b, NULL);
+      nir_def *eval = nir_imm_zero(&b, 2, 32);
+      nir_pop_if(&b, NULL);
+      nir_def *res = nir_if_phi(&b, tval, eval);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *hot = emit_readonly_pressure_chain(&b, ptr, px0, 50);
+      nir_break_if(&b, nir_flt_imm(&b, hot, 0.0f));
+      nir_pop_loop(&b, loop);
+
+      nir_def *out = nir_fadd(&b, res, nir_replicate(&b, hot, 2));
+      nir_store_global(&b, out, ptr, .align_mul = 8);
+      nir_validate_shader(b.shader, "before");
+
+      auto after_loop = [&]() {
+         for (nir_cf_node *n = &nif->cf_node; n; n = nir_cf_node_prev(n)) {
+            if (n->type == nir_cf_node_loop)
+               return true;
+         }
+         return false;
+      };
+
+      agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3B, true);
+      nir_validate_shader(b.shader, "after");
+      /* With 1 read channel + zero-reg-remat input: saved(4) > added(2) -> sinks.
+       * With 2 read channels: saved(4) == added(4) -> stays. */
+      EXPECT_EQ(after_loop(), !reads_two_channels);
+      ralloc_free(b.shader);
+   }
+}
+
+static nir_def *
+emit_high_vec4_pressure_chain(nir_builder *b, nir_def *base_ptr, nir_def *idx,
+                              unsigned count)
+{
+   nir_def *vals[32];
+   CHECK(count <= ARRAY_SIZE(vals));
+   for (unsigned i = 0; i < count; ++i) {
+      nir_def *off = nir_iadd_imm(b, idx, i * 16);
+      vals[i] = nir_load_agx(b, 4, 32, base_ptr, off,
+                             .access = (enum gl_access_qualifier)(
+                                ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                             .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_def *acc = nir_channel(b, vals[0], 0);
+   for (unsigned i = 0; i < count; ++i) {
+      for (unsigned c = 0; c < 4; ++c)
+         acc = nir_fadd(b, acc, nir_channel(b, vals[i], c));
+   }
+   return acc;
+}
+
+TEST(NirIntegerLICM, SinksLowerPressureIfPastHighPressureIf)
+{
+   for (bool equal_pressure : {false, true}) {
+      SCOPED_TRACE(equal_pressure);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sink-if-past-high-if");
+      b.shader->info.io_lowered = true;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *in = nir_load_global(&b, 4, 32, ptr, .align_mul = 16);
+      nir_def *x = nir_channel(&b, in, 0);
+      nir_def *px0 = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+
+      /* An earlier loop so agx_nir_opt_sink_past_loops_ex is active. */
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *lval = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, ptr, 64),
+                                      .align_mul = 4);
+      nir_break_if(&b, nir_flt_imm(&b, lval, 0.0f));
+      nir_pop_loop(&b, loop);
+
+      /* First loop-free if: produces a vec4 only read after high_if. */
+      nir_if *first_if = nir_push_if(&b, nir_flt_imm(&b, x, 1.0f));
+      nir_def *f_then = nir_fmul(&b, in, nir_replicate(&b, x, 4));
+      if (equal_pressure) {
+         nir_def *f_hot = emit_high_vec4_pressure_chain(&b, ptr, px0, 22);
+         f_then = nir_fadd(&b, f_then, nir_replicate(&b, f_hot, 4));
+      }
+      nir_push_else(&b, NULL);
+      nir_def *f_else = nir_imm_zero(&b, 4, 32);
+      nir_pop_if(&b, NULL);
+      nir_def *f_res = nir_if_phi(&b, f_then, f_else);
+
+      /* Second loop-free high-pressure if (>= 144 halves peak). */
+      nir_if *high_if = nir_push_if(&b, nir_fgt_imm(&b, lval, 0.5f));
+      nir_def *h_then = emit_high_vec4_pressure_chain(&b, ptr, px0, 22);
+      nir_push_else(&b, NULL);
+      nir_def *h_else = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, NULL);
+      nir_def *h_res = nir_if_phi(&b, h_then, h_else);
+
+      nir_def *out =
+         nir_fmul(&b, nir_fadd(&b, f_res, nir_replicate(&b, h_res, 4)), in);
+      nir_store_global(&b, out, ptr, .align_mul = 16);
+      nir_validate_shader(b.shader, "before");
+
+      auto first_after_high = [&]() {
+         for (nir_cf_node *n = &first_if->cf_node; n; n = nir_cf_node_prev(n)) {
+            if (n == &high_if->cf_node)
+               return true;
+         }
+         return false;
+      };
+
+      agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3B, true);
+      nir_validate_shader(b.shader, "after");
+      EXPECT_EQ(first_after_high(), !equal_pressure);
+
+      /* Must be idempotent (no oscillation on repeated calls). */
+      bool moved_again = first_after_high();
+      agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3B, true);
+      EXPECT_EQ(first_after_high(), moved_again);
+      nir_validate_shader(b.shader, "after-second");
+      ralloc_free(b.shader);
+   }
+}
+
+enum sink_lca_coeff_case {
+   SINK_LCA_COEFF_TOP_LEVEL,
+   SINK_LCA_COEFF_NESTED_SOLE,
+   SINK_LCA_COEFF_NESTED_PIXEL_COORD_ONLY,
+   SINK_LCA_COEFF_NESTED_WITH_SECOND_COEFF,
+   NUM_SINK_LCA_COEFF_CASES,
+};
+
+TEST(NirIntegerLICM, SinkToLcaSinksLoadCoefficients)
+{
+   for (unsigned c = 0; c < NUM_SINK_LCA_COEFF_CASES; ++c) {
+      SCOPED_TRACE(c);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sink-lca-load-coeff");
+      b.shader->info.io_lowered = true;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      /* load_pixel_coord does not set AGX3's fragment_input_started marker, so
+       * it must not satisfy the block-0 entry-input guard on its own. */
+      nir_def *idx =
+         c == SINK_LCA_COEFF_NESTED_SOLE
+            ? nir_load_preamble(&b, 1, 32, .base = 6)
+            : nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+
+      nir_def *cf = nir_load_coefficients_agx(
+         &b, nir_imm_int(&b, 0), .component = 0,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
+         .interp_mode = INTERP_MODE_SMOOTH);
+      nir_block *entry_blk = nir_def_block(cf);
+
+      nir_def *cf2 = NULL;
+      if (c == SINK_LCA_COEFF_NESTED_WITH_SECOND_COEFF) {
+         cf2 = nir_load_coefficients_agx(
+            &b, nir_imm_int(&b, 0), .component = 1,
+            .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
+            .interp_mode = INTERP_MODE_FLAT);
+      }
+
+      nir_block *target_blk = NULL;
+      if (c != SINK_LCA_COEFF_TOP_LEVEL) {
+         /* High-pressure entry block so sink_to_lca considers moving cf into
+          * the conditional branch. */
+         nir_def *hot = emit_readonly_pressure_chain(&b, ptr, idx, 50);
+         if (cf2)
+            hot = nir_fadd(&b, hot, nir_channel(&b, cf2, 2));
+         nir_push_if(&b, cond);
+         nir_def *res = nir_fadd(&b, cf, nir_replicate(&b, hot, 3));
+         target_blk = nir_def_block(res);
+         nir_store_global(&b, res, ptr, .align_mul = 16);
+         nir_pop_if(&b, NULL);
+         if (cf2) {
+            nir_store_global(&b, hot, nir_iadd_imm(&b, ptr, 64),
+                             .align_mul = 4);
+         }
+      } else {
+         /* Intervening high-pressure conditional diamond between entry_blk and
+          * the unconditional consumer block after the diamond. */
+         nir_push_if(&b, cond);
+         nir_def *hot = emit_readonly_pressure_chain(&b, ptr, idx, 50);
+         nir_push_else(&b, NULL);
+         nir_def *cold = nir_imm_float(&b, 0.0f);
+         nir_pop_if(&b, NULL);
+         nir_def *merged = nir_if_phi(&b, hot, cold);
+
+         nir_def *res = nir_fadd(&b, cf, nir_replicate(&b, merged, 3));
+         target_blk = nir_def_block(res);
+         nir_store_global(&b, res, ptr, .align_mul = 16);
+      }
+
+      nir_validate_shader(b.shader, "before");
+      agx_nir_opt_sink_to_lca_for_encoding(b.shader, AGX_ISA_ENCODING_AGX3B);
+      if (c == SINK_LCA_COEFF_NESTED_SOLE ||
+          c == SINK_LCA_COEFF_NESTED_PIXEL_COORD_ONLY) {
+         EXPECT_EQ(nir_def_block(cf), entry_blk);
+         EXPECT_NE(nir_def_block(cf), target_blk);
+      } else {
+         EXPECT_EQ(nir_def_block(cf), target_blk);
+         EXPECT_NE(nir_def_block(cf), entry_blk);
+         if (cf2) {
+            EXPECT_EQ(nir_def_block(cf2), entry_blk);
+         }
+      }
+      nir_validate_shader(b.shader, "after");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(NirIntegerLICM, SinkPastLoopsPreservesSoleLoadCoefficientsInStart)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "sink-past-loops-sole-coeff");
+   b.shader->info.io_lowered = true;
+
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+   nir_def *px0 = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+
+   /* Sole AGX3 fragment-input entry op in block 0 (load_pixel_coord does not
+    * set fragment_input_started). Its use is nested inside an if after a loop
+    * inside that if, so neither Pass A, Pass B, nor Pass C may move or
+    * clone+DCE it out of block 0. */
+   nir_def *cf = nir_load_coefficients_agx(
+      &b, nir_imm_int(&b, 0), .component = 0,
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
+      .interp_mode = INTERP_MODE_FLAT);
+   nir_def *derived = nir_fadd_imm(&b, nir_channel(&b, cf, 2), 1.0f);
+   nir_block *entry_blk = nir_def_block(cf);
+
+   nir_push_if(&b, cond);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *hot = emit_readonly_pressure_chain(&b, ptr, px0, 50);
+   nir_break_if(&b, nir_flt_imm(&b, hot, 0.0f));
+   nir_pop_loop(&b, loop);
+   nir_def *out = nir_fadd(&b, derived, hot);
+   nir_store_global(&b, out, ptr, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before");
+   agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3B, true);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after");
+
+   bool entry_has_coeff = false;
+   nir_foreach_instr(instr, entry_blk) {
+      if (instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_load_coefficients_agx)
+         entry_has_coeff = true;
+   }
+   EXPECT_TRUE(entry_has_coeff);
+   ralloc_free(b.shader);
+}
