@@ -166,6 +166,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Uploads to different images share a launch across the layout transitions
+  # that streaming records between them, on the chips that queue uploads.
+  foreach chip : ['g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d']
+    test(
+      'hk-' + chip + '-streaming-upload',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_streaming_upload_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Without soft faults, a zero guard page follows the memory of a sparse buffer.
   foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
     test(

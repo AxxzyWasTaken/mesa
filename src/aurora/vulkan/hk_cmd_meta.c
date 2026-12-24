@@ -11668,31 +11668,10 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
  * as the application's barrier required. */
 #define HK_COPY_QUEUE_MAX_SIZE (1u << 20)
 
-#define HK_COPY_QUEUE_STAGES                                                   \
-   (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |      \
-    VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |           \
-    VK_PIPELINE_STAGE_2_CLEAR_BIT)
-
 bool
 hk_copy_pending_barrier_keeps(const VkDependencyInfo *dep)
 {
-   if (dep->pNext || dep->imageMemoryBarrierCount)
-      return false;
-
-   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
-      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
-      if (b->pNext || ((b->srcStageMask | b->dstStageMask) &
-                       ~(VkPipelineStageFlags2)HK_COPY_QUEUE_STAGES))
-         return false;
-   }
-   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
-      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
-      if (b->pNext || ((b->srcStageMask | b->dstStageMask) &
-                       ~(VkPipelineStageFlags2)HK_COPY_QUEUE_STAGES) ||
-          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
-         return false;
-   }
-   return true;
+   return !dep->imageMemoryBarrierCount && hk_dependency_is_xfer_only(dep);
 }
 
 struct hk_qcopy_dst_capture
