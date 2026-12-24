@@ -34672,6 +34672,14 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          }
       }
 
+      bool batched_guarded_txf = false;
+      NIR_PASS(batched_guarded_txf, nir, agx_nir_opt_batch_guarded_txf);
+      if (batched_guarded_txf) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+
       /* Rewrite fast-math clamped sqrt/max(sqrt, sqrt) endpoint guards to
        * compare squared metrics against precomputed squared thresholds,
        * sinking frsq into the low-endpoint arm and guarding sqrt/smoothstep/
