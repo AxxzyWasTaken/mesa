@@ -991,6 +991,7 @@ agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
                bool count_live)
 {
    bo->label = label;
+   p_atomic_set(&bo->user, 0);
    p_atomic_set(&bo->refcnt, 1);
 
    if (count_live && dev->live_bo_size_counter) {
