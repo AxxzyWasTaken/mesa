@@ -3137,6 +3137,152 @@ hk_g17p_ensure_indirect_groups_flush(struct hk_cmd_buffer *cmd,
    cs->pending_indirect_geom_flush = false;
 }
 
+/* Fail-closed whitelist of precompiled libagx kernels that only access raw
+ * global memory (buffers, queries, counters, indirect/VDM/AS/RT setup tables)
+ * and never issue PBE image stores, texture fetches, or image-metadata writes.
+ * Keeping these off cdm_stream_has_images and deferred SSBO flushes stops
+ * queries, conditional rendering, and internal setup helpers from forcing full
+ * CDM cache flushes across unrelated compute dispatches on single-die AGX3/M5.
+ */
+static bool
+hk_precomp_is_pure_global_mem(enum libagx_program idx,
+                              const struct agx_precompiled_shader *prog)
+{
+   if (!prog || prog->info.uses_txf)
+      return false;
+
+   switch (idx) {
+   case LIBAGX_FILL:
+   case LIBAGX_COPY_UINT:
+   case LIBAGX_COPY_UCHAR:
+   case LIBAGX_AGX3_AS_COPY_INDIRECT_SETUP:
+   case LIBAGX_AGX3_AS_SERIALIZE_INDIRECT_SETUP:
+   case LIBAGX_AGX3_AS_DESERIALIZE_INDIRECT_SETUP:
+   case LIBAGX_AGX3_AS_COPY:
+   case LIBAGX_AGX3_AS_SERIALIZE:
+   case LIBAGX_AGX3_AS_DESERIALIZE:
+   case LIBAGX_AGX3_AS_RELINK:
+   case LIBAGX_AGX3_AS_PROPERTY:
+   case LIBAGX_GEN1_AS_PROPERTY:
+   case LIBAGX_GEN1_AS_SERIALIZE:
+   case LIBAGX_GEN1_AS_DESERIALIZE:
+   case LIBAGX_GEN1_AS_DESERIALIZE_REFERENCES:
+   case LIBAGX_GEN1_AS_COPY:
+   case LIBAGX_GEN1_AS_REBASE:
+   case LIBAGX_GEN1_AS_RESTORE_RECORDS:
+   case LIBAGX_GEN1_AS_EMPTY:
+   case LIBAGX_PREDICATE_INDIRECT_0:
+   case LIBAGX_PREDICATE_INDIRECT_1:
+   case LIBAGX_BUILD_INDIRECT_VDM:
+   case LIBAGX_BUILD_INDIRECT_VDM_COALESCE:
+   case LIBAGX_PATCH_VDM_INDIRECT_COUNT:
+   case LIBAGX_G17P_PATCH_MESH_SKIP:
+   case LIBAGX_DRAW_INDIRECT_BYTE_COUNT:
+   case LIBAGX_M5_TASK_DISPATCH:
+   case LIBAGX_M5_COUNT_TASK_INVOCATIONS:
+   case LIBAGX_TASK_SETUP:
+   case LIBAGX_CONDITIONAL_RENDER:
+   case LIBAGX_WRITE_ADJ_INDICES:
+   case LIBAGX_WRITE_ADJ_INDICES_INDIRECT:
+   case LIBAGX_DRAW_WITHOUT_ADJ:
+   case LIBAGX_DRAW_ROBUST_INDEX_0:
+   case LIBAGX_DRAW_ROBUST_INDEX_1:
+   case LIBAGX_DRAW_ROBUST_INDEX_2:
+   case LIBAGX_DRAW_ROBUST_INDEX_BATCH_0:
+   case LIBAGX_DRAW_ROBUST_INDEX_BATCH_1:
+   case LIBAGX_DRAW_ROBUST_INDEX_BATCH_2:
+   case LIBAGX_DRAW_ROBUST_INDEX_JOBS_0:
+   case LIBAGX_DRAW_ROBUST_INDEX_JOBS_1:
+   case LIBAGX_DRAW_ROBUST_INDEX_JOBS_2:
+   case LIBAGX_TRACE_RAYS_SELECT_SETUP:
+   case LIBAGX_TRACE_RAYS_SELECT_LAUNCH:
+   case LIBAGX_TRACE_RAYS_INDIRECT_SETUP:
+   case LIBAGX_G18_NOOP:
+   case LIBAGX_G18_INDIRECT_LAUNCH:
+   case LIBAGX_INCREMENT_IA:
+   case LIBAGX_INCREMENT_IA_RESTART:
+   case LIBAGX_INCREMENT_IA_RESTART_NONNULL:
+   case LIBAGX_UNROLL_RESTART_0:
+   case LIBAGX_UNROLL_RESTART_1:
+   case LIBAGX_UNROLL_RESTART_2:
+   case LIBAGX_UNROLL_RESTART_3:
+   case LIBAGX_UNROLL_RESTART_4:
+   case LIBAGX_UNROLL_RESTART_5:
+   case LIBAGX_UNROLL_RESTART_6:
+   case LIBAGX_UNROLL_RESTART_7:
+   case LIBAGX_UNROLL_RESTART_8:
+   case LIBAGX_UNROLL_RESTART_9:
+   case LIBAGX_UNROLL_RESTART_10:
+   case LIBAGX_UNROLL_RESTART_PATCHES:
+   case LIBAGX_GS_SETUP_INDIRECT:
+   case LIBAGX_GS_SETUP_INDIRECT_BATCH:
+   case LIBAGX_PREFIX_SUM_GEOM:
+   case LIBAGX_PREFIX_SUM_TESS_0:
+   case LIBAGX_PREFIX_SUM_TESS_1:
+   case LIBAGX_LINE_STIPPLE_SETUP:
+   case LIBAGX_COPY_QUERY_0:
+   case LIBAGX_COPY_QUERY_1:
+   case LIBAGX_COPY_QUERY_2:
+   case LIBAGX_COPY_QUERY_3:
+   case LIBAGX_COPY_QUERY_4:
+   case LIBAGX_COPY_QUERY_G17P_0:
+   case LIBAGX_COPY_QUERY_G17P_1:
+   case LIBAGX_COPY_QUERY_G17P_2:
+   case LIBAGX_COPY_QUERY_G17P_3:
+   case LIBAGX_COPY_QUERY_G17P_4:
+   case LIBAGX_RESET_QUERY_0:
+   case LIBAGX_RESET_QUERY_1:
+   case LIBAGX_RESET_QUERY_2:
+   case LIBAGX_RESET_QUERY_3:
+   case LIBAGX_RESET_QUERY_4:
+   case LIBAGX_COPY_QUERY_GL:
+   case LIBAGX_COPY_XFB_COUNTERS:
+   case LIBAGX_MERGE_OCCLUSION:
+   case LIBAGX_INCREMENT_STATISTIC:
+   case LIBAGX_INCREMENT_CS_INVOCATIONS:
+   case LIBAGX_SETUP_INDIRECT_DISPATCH:
+   case LIBAGX_WRITE_U32S:
+   case LIBAGX_WRITE_U32S_ORDERED:
+   case LIBAGX_COPY_TIMESTAMPS:
+   case LIBAGX_WRITE_U32:
+   case LIBAGX_TESS_SETUP_INDIRECT:
+   case LIBAGX_TESS_ISOLINE_0:
+   case LIBAGX_TESS_ISOLINE_1:
+   case LIBAGX_TESS_TRI_0:
+   case LIBAGX_TESS_TRI_1:
+   case LIBAGX_TESS_QUAD_0:
+   case LIBAGX_TESS_QUAD_1:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+hk_precomp_needs_ssbo_flush(struct hk_cmd_buffer *cmd,
+                            const struct hk_device *dev, const struct hk_cs *cs,
+                            const struct agx_precompiled_shader *prog,
+                            enum libagx_program idx, struct agx_grid grid,
+                            bool g17p)
+{
+   if (cs != cmd->current_cs.cs || !hk_precomp_is_pure_global_mem(idx, prog) ||
+       cmd->state.cs.cdm_stream_has_images ||
+       !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
+       hk_cmd_alias_scope(cmd) || HK_PERF(dev, FULLCDMBARRIER))
+      return true;
+
+   if (agx_is_indirect(grid)) {
+      if (cs->pending_xfer_visibility_flush)
+         return true;
+      if (g17p)
+         return hk_g17p_indirect_needs_ssbo_flush(dev, cs, 0, grid.mode);
+      return cs->pending_indirect_arg_flush &&
+             !agx_chip_cdm_indirect_arg_weak(dev->dev.chip);
+   }
+
+   return false;
+}
+
 void
 hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                          enum agx_barrier barrier, enum libagx_program idx,
@@ -3207,6 +3353,10 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                               local_size.x * local_size.y * local_size.z);
    }
 
+   const bool pure_global = hk_precomp_is_pure_global_mem(idx, prog);
+   const bool writes_images =
+      !pure_global && !cmd->state.xfer_global_store_recording;
+
    if (indirect) {
       const bool native_groups =
          grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
@@ -3216,7 +3366,9 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          if (vk_command_buffer_has_error(&cmd->vk))
             return;
       }
-      hk_agx3_prepare_cdm_dispatch(cmd, cs, true);
+      const bool needs_flush = hk_precomp_needs_ssbo_flush(
+         cmd, dev, cs, prog, idx, grid, true);
+      hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, needs_flush, writes_images);
       hk_ensure_cs_has_space(cmd, cs, 0x2000);
       struct agx3_compute_dispatch_sink sink = {
          .data = (uint8_t *)cs->current,
@@ -3273,8 +3425,9 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                     : grid.count[1] != 1 || prog->b.workgroup.y != 1 ? 2 : 1,
    };
 
-   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, true,
-                                   !cmd->state.xfer_global_store_recording);
+   const bool needs_flush =
+      hk_precomp_needs_ssbo_flush(cmd, dev, cs, prog, idx, grid, true);
+   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, needs_flush, writes_images);
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
       .data = (uint8_t *)cs->current,
@@ -3456,8 +3609,12 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (!hk_cmd_publish_ioto_program(cmd, &reservation, program.length))
       return;
    hk_cmd_buffer_retain_bo(cmd, prog->bo);
-   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, true,
-                                   !cmd->state.xfer_global_store_recording);
+   const bool pure_global = hk_precomp_is_pure_global_mem(idx, prog);
+   const bool needs_flush =
+      hk_precomp_needs_ssbo_flush(cmd, dev, cs, prog, idx, grid, false);
+   const bool writes_images =
+      !pure_global && !cmd->state.xfer_global_store_recording;
+   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, needs_flush, writes_images);
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
       .data = (uint8_t *)cs->current,
@@ -9332,8 +9489,22 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
                                         cmd->conditional_meta)) {
+      const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      /* libagx_conditional_render writes three u32 group counts to a freshly
+       * allocated pool address via global stores, immediately consumed in this
+       * compute stream by indirect dispatch and same-VA group_count_addr loads.
+       * Single-die HAL200/M5 chips keep both coherent under weak 0x60000160
+       * ordering when no VA alias is active; AGX2, G15, dual-die G17D, and
+       * G18G keep AGX_BARRIER_ALL. */
+      const enum agx_barrier cond_barrier =
+         (agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+          agx_chip_cdm_indirect_arg_weak(dev->dev.chip) &&
+          !agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+          !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER))
+            ? AGX_BARRIER_NONE
+            : AGX_BARRIER_ALL;
       const uint64_t patched = hk_apply_conditional_rendering(
-         cmd, desc->root.cs.group_count_addr, 3, AGX_BARRIER_ALL);
+         cmd, desc->root.cs.group_count_addr, 3, cond_barrier);
       if (!patched)
          return;
 
@@ -9392,8 +9563,20 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          invocation_stat = true;
          perf_debug(cmd, "CS invocation statistic");
          uint64_t grid = cmd->state.cs.descriptors.root.cs.group_count_addr;
+         const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+         /* libagx_increment_cs_invocations updates query-pool memory via global
+          * load/store disjoint from the application compute shader that
+          * follows. Consecutive increments serialize via weak 0x60000160
+          * ordering on single-die AGX3/M5, while query availability and copy
+          * consumers emit explicit publish/visibility flushes. AGX2, dual-die
+          * G17D, G18G, alias scope, and FULLCDMBARRIER keep AGX_BARRIER_ALL. */
+         const enum agx_barrier stat_barrier =
+            (agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+             !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER))
+               ? AGX_BARRIER_NONE
+               : AGX_BARRIER_ALL;
 
-         libagx_increment_cs_invocations(cmd, agx_1d(1), AGX_BARRIER_ALL, grid,
+         libagx_increment_cs_invocations(cmd, agx_1d(1), stat_barrier, grid,
                                          stat, agx_workgroup_threads(local_size));
       }
    }
