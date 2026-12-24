@@ -58,6 +58,7 @@
 #include "hk_image_view.h"
 #include "hk_instance.h"
 #include "hk_inline_blend_layout.h"
+#include "hk_nir_single_instance.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_agx3b_ppp_indices.h"
 #include "hk_agx3b_full_frame_scissor.h"
@@ -16297,7 +16298,7 @@ static bool
 hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
                       const struct agx_fs_epilog_key *ekey,
                       const BITSET_WORD *partitions, bool uniform_blend,
-                      cache_key out)
+                      uint64_t zero_flat, cache_key out)
 {
    struct disk_cache *cache = dev->vk.physical->disk_cache;
    if (!cache)
@@ -16308,7 +16309,7 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
       memcpy(parts, partitions, sizeof(parts));
 
    /* Host-uniform metadata follows a cached shader part. */
-   const char magic[8] = "hkmonoD";
+   const char magic[8] = "hkmonoE";
    const uint8_t preopt_flag =
       (shader->g17p_mono_preoptimized ? 1 : 0) |
       (agx_dev_native_graphics_preamble(&dev->dev) ? 4 : 0) |
@@ -16317,7 +16318,7 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
       shader->b.binary ? shader->b.info.rodata.size_16 * 2 : 0;
    const size_t size = sizeof(magic) + sizeof(preopt_flag) +
                        sizeof(shader->g17p_mono_key) + sizeof(*ekey) +
-                       sizeof(parts) + rodata_size +
+                       sizeof(parts) + sizeof(zero_flat) + rodata_size +
                        shader->g17p_mono_nir_size;
    uint8_t *buf = malloc(size);
    if (!buf)
@@ -16334,6 +16335,8 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
    p += sizeof(*ekey);
    memcpy(p, parts, sizeof(parts));
    p += sizeof(parts);
+   memcpy(p, &zero_flat, sizeof(zero_flat));
+   p += sizeof(zero_flat);
    if (rodata_size)
       memcpy(p, (const uint8_t *)shader->b.binary + shader->b.info.rodata.offset,
              rodata_size);
@@ -16665,7 +16668,7 @@ static struct agx_shader_part *
 hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                            const struct agx_fs_epilog_key *ekey,
                            const BITSET_WORD *partitions, bool uniform_blend,
-                           struct hk_g16_host_prog *host,
+                           uint64_t zero_flat, struct hk_g16_host_prog *host,
                            bool *defer_compile)
 {
    /* A refusal of these inputs is final: remember it with the programs. */
@@ -16719,7 +16722,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    const bool host_eval = !inline_samples && !uniform_blend &&
                           hk_g16_host_eval_allowed(dev, ekey);
    disk = hk_g17p_mono_disk_key(dev, shader, ekey, partitions, uniform_blend,
-                                disk_key);
+                                zero_flat, disk_key);
    if (disk) {
       size_t size = 0;
       uint8_t *data =
@@ -16824,8 +16827,10 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       }
    }
 
+   /* Folded inputs make loads uniform, which only the NIR from before the
+    * constant program was formed can still move there. */
    bool use_postopt = simple_epilog && shader->g17p_mono_key.no_preamble &&
-                      shader->g17p_mono_postopt_nir != NULL;
+                      !zero_flat && shader->g17p_mono_postopt_nir != NULL;
    if (use_postopt) {
       nir = nir_shader_clone(mem, shader->g17p_mono_postopt_nir);
    } else {
@@ -16843,6 +16848,20 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
              nir_instr_as_intrinsic(instr)->intrinsic ==
                 nir_intrinsic_load_exported_agx)
             HK_MONO_REFUSE("main reads a prolog export");
+      }
+   }
+
+   /* A flat input that the draw's only instance makes zero mostly indexes the
+    * constants of the instance. With the index known, their loads are the same
+    * for every pixel and run once in the constant program. */
+   bool folded = false;
+   if (zero_flat) {
+      NIR_PASS(folded, nir, hk_nir_fold_zero_flat_inputs, zero_flat);
+      if (folded) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
       }
    }
 
@@ -17064,12 +17083,16 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    if (partitions)
       memcpy(key.g17p_tile_partitions, partitions,
              sizeof(key.g17p_tile_partitions));
+   if (folded)
+      key.fs_varyings_hint = &shader->b.info.varyings.fs;
 
-   /* With uniform exports, first try the program with its own constant
-    * program; if the backend or the native protocol refuses it, build the
-    * program exactly as without. */
+   /* With uniform exports or folded inputs, first try the program with its own
+    * constant program; if the backend or the native protocol refuses it, build
+    * the program exactly as without. */
    nir_shader *without = NULL;
-   if (uniform_exports) {
+   if (uniform_exports ||
+       (folded && key.no_preamble &&
+        agx_dev_native_graphics_preamble(&dev->dev))) {
       without = nir_shader_clone(mem, nir);
       if (!without)
          HK_MONO_FAIL("oom");
@@ -17099,7 +17122,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
          ? agx_compile_shader_nir_postopt(nir, &key, part)
          : preopt
             ? agx_compile_shader_nir_preoptimized(nir, &key, part,
-                                                  epilog_has_alu,
+                                                  epilog_has_alu || folded,
                                                   preamble_newly_enabled)
             : agx_compile_shader_nir(nir, &key, part);
       compile_ns += os_time_get_nano() - compile_start;
@@ -17623,6 +17646,25 @@ hk_fs_prolog_uses_root(const struct agx_fs_prolog_key *key)
    return key->statistics || key->line_stipple || key->discard_rects;
 }
 
+/* The inline-blend program for the key. If the one with the key's zero inputs
+ * folded is refused, the one that reads them is just as right. */
+static struct agx_shader_part *
+hk_fs_mono_part(struct hk_device *dev, struct hk_shader *shader,
+                const struct hk_fast_link_key_fs *key,
+                const BITSET_WORD *partitions, bool uniform_blend,
+                struct hk_g16_host_prog *host, bool *defer_compile)
+{
+   const uint64_t zero_flat = hk_fast_link_key_zero_flat(key);
+   struct agx_shader_part *part = hk_g17p_inline_epilog_part(
+      dev, shader, &key->epilog, partitions, uniform_blend, zero_flat, host,
+      defer_compile);
+   if (part || !zero_flat || (defer_compile && *defer_compile))
+      return part;
+
+   return hk_g17p_inline_epilog_part(dev, shader, &key->epilog, partitions,
+                                     uniform_blend, 0, host, defer_compile);
+}
+
 /* Link an inline-blend program (consumed) for the key. Not published. */
 static struct hk_linked_shader *
 hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
@@ -17708,8 +17750,8 @@ hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
     * runs without the shader's lock; draws of the shader keep linking. A
     * refusal keeps the split variant (and is cached as before). */
    struct hk_g16_host_prog host;
-   struct agx_shader_part *mono = hk_g17p_inline_epilog_part(
-      dev, shader, &key->epilog, partitions, job->uniform_blend, &host, NULL);
+   struct agx_shader_part *mono = hk_fs_mono_part(
+      dev, shader, key, partitions, job->uniform_blend, &host, NULL);
    if (!mono)
       return;
 
@@ -17788,6 +17830,14 @@ hk_fs_mono_drain(struct hk_device *dev, struct hk_shader *shader)
    util_dynarray_fini(&jobs);
 }
 
+static inline bool
+hk_fs_key_needs_prolog(const struct hk_fast_link_key_fs *key)
+{
+   return key->prolog.statistics || key->prolog.run_zs_tests ||
+          key->prolog.cull_distance_size || key->prolog.line_stipple ||
+          key->prolog.discard_rects || key->prolog.api_sample_mask != 0xff;
+}
+
 static struct hk_linked_shader *
 hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                              struct hk_fast_link_key_fs *key,
@@ -17838,10 +17888,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    }
 
    /* TODO: prolog without fs needs to work too... */
-   bool needs_prolog = key->prolog.statistics || key->prolog.run_zs_tests ||
-                       key->prolog.cull_distance_size ||
-                       key->prolog.line_stipple || key->prolog.discard_rects ||
-                       key->prolog.api_sample_mask != 0xff;
+   const bool needs_prolog = hk_fs_key_needs_prolog(key);
 
    struct agx_shader_part *prolog = NULL;
    if (needs_prolog) {
@@ -17920,9 +17967,9 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                          dev->fs_mono_queue_ok &&
                          !shader->info.fs.m5_inline_sample_shading;
       struct hk_g16_host_prog host;
-      struct agx_shader_part *mono = hk_g17p_inline_epilog_part(
-         dev, shader, &key->epilog, g17p_tile_partitions, uniform_blend, &host,
-         defer ? &defer_mono : NULL);
+      struct agx_shader_part *mono =
+         hk_fs_mono_part(dev, shader, key, g17p_tile_partitions, uniform_blend,
+                         &host, defer ? &defer_mono : NULL);
       struct hk_linked_shader *mono_linked =
          mono ? hk_fs_mono_link(dev, shader, key, mono, uniform_blend, &host)
               : NULL;
@@ -22120,7 +22167,25 @@ struct hk_fs_link_inputs {
    bool stencil_attachment;
    bool occlusion;
    bool generated_push;
+   /* The flat inputs of the fragment shader that are zero in the draw. */
+   uint64_t zero_flat;
 };
+
+/* The flat inputs of a fragment shader that are zero in a draw of one instance
+ * with this hardware vertex shader. Only an inline-blend program compiled from
+ * optimized NIR can make use of them, and only if it can move the loads that
+ * depend on them to a constant program. */
+static inline uint64_t
+hk_fs_single_instance_zero_flat(const struct hk_device *dev,
+                                const struct hk_shader *fs,
+                                const struct hk_shader *hw_vs)
+{
+   if (!fs || !hw_vs || !fs->g17p_mono_nir || !fs->g17p_mono_preoptimized ||
+       !agx_dev_native_graphics_preamble(&dev->dev))
+      return 0;
+
+   return fs->info.fs.flat_inputs & hw_vs->info.single_instance_zero;
+}
 
 static inline bool
 hk_g17p_fs_may_read_only_early_reject(const struct hk_device *dev,
@@ -22239,6 +22304,18 @@ hk_fs_stats_enabled(struct hk_cmd_buffer *cmd)
 
    struct hk_api_shader *fs_obj = hk_bound_fs_obj(&cmd->state.gfx);
    return fs_obj != NULL && fs_obj != hk_cmd_buffer_device(cmd)->null_fs;
+}
+
+/* The flat inputs that are zero in the draw being recorded. */
+static inline uint64_t
+hk_cmd_zero_flat_inputs(const struct hk_cmd_buffer *cmd,
+                        const struct hk_shader *fs,
+                        const struct hk_shader *hw_vs)
+{
+   return cmd->state.gfx.single_instance
+             ? hk_fs_single_instance_zero_flat(hk_cmd_buffer_device(cmd), fs,
+                                               hw_vs)
+             : 0;
 }
 
 static struct hk_fs_link_inputs
@@ -23153,6 +23230,12 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    } else {
       key->generated_push = in->generated_push &&
                             hk_g16_host_eval_allowed(dev, &key->epilog);
+      if (in->zero_flat && !key->generated_push && !key->local_read.enabled &&
+          !key->nr_samples_shaded && !hk_fs_key_needs_prolog(key)) {
+         /* Any other key has no inline-blend program to fold them in. */
+         key->zero_flat[0] = (uint32_t)in->zero_flat;
+         key->zero_flat[1] = (uint32_t)(in->zero_flat >> 32);
+      }
    }
 
    return true;
@@ -23187,7 +23270,8 @@ hk_fill_fast_link_key_fs(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
                          struct hk_shader *hw_vs,
                          struct hk_fast_link_key_fs *key, bool report_errors)
 {
-   const struct hk_fs_link_inputs in = hk_cmd_fs_link_inputs(cmd, hw_vs);
+   struct hk_fs_link_inputs in = hk_cmd_fs_link_inputs(cmd, hw_vs);
+   in.zero_flat = hk_cmd_zero_flat_inputs(cmd, fs, hw_vs);
    return hk_fs_link_key_build(hk_cmd_buffer_device(cmd), fs, &in, key,
                                report_errors);
 }
@@ -23236,6 +23320,8 @@ hk_prelink_fragment(struct hk_device *dev, struct hk_api_shader *fs_api,
       .discard_rects = hk_discard_rect_count(dyn),
       .depth_attachment = depth,
       .stencil_attachment = stencil,
+      /* Most draws have one instance. */
+      .zero_flat = hk_fs_single_instance_zero_flat(dev, fs, hw_vs),
    };
    struct hk_fast_link_key_fs key;
    if (hk_fs_link_key_build(dev, fs, &in, &key, false))
@@ -23437,6 +23523,21 @@ hk_fs_clear_fill_stale(const struct hk_cmd_buffer *cmd,
    return (cs->user_color_written_mask & cf_mask) != 0;
 }
 
+/* Whether the linked fragment program is for another number of instances than
+ * the draw being recorded has. No state is dirty then. */
+static inline bool
+hk_fs_instances_stale(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (!gfx->fast_link_fs.valid)
+      return false;
+   if (!gfx->single_instance)
+      return gfx->fast_link_fs.zero_flat != 0;
+   return gfx->fast_link_fs.zero_flat !=
+          hk_cmd_zero_flat_inputs(cmd, gfx->fast_link_fs.shader,
+                                  hk_bound_hw_vs(gfx));
+}
+
 static bool
 hk_gfx_republishes_render_state(struct hk_cmd_buffer *cmd)
 {
@@ -23447,6 +23548,7 @@ hk_gfx_republishes_render_state(struct hk_cmd_buffer *cmd)
    return vk_dynamic_graphics_state_any_dirty(dyn) || gfx->dirty ||
           hk_root_dirty(&gfx->descriptors) || gfx->shaders_dirty ||
           hk_fs_clear_fill_stale(cmd, cmd->current_cs.gfx) ||
+          hk_fs_instances_stale(cmd) ||
           sw_vs->b.info.uses_draw_id || sw_vs->b.info.uses_base_param ||
           (gfx->linked[MESA_SHADER_VERTEX] &&
            gfx->linked[MESA_SHADER_VERTEX]->b.uses_base_param);
@@ -24263,6 +24365,9 @@ hk_fast_link_fs_is_valid(struct hk_cmd_buffer *cmd,
                    gfx->fast_link_fs.key.prolog.cull_distance_size)
       return false;
 
+   if (gfx->fast_link_fs.zero_flat != hk_cmd_zero_flat_inputs(cmd, fs, hw_vs))
+      return false;
+
    if (fs && fs->local_read_nir &&
        gfx->fast_link_fs.desc_gen != desc->generation)
       return false;
@@ -24330,6 +24435,8 @@ hk_link_fs(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
       hk_linked_shader_source(fs, linked)->b.info.reads_tib ||
       linked->uses_local_read_tile;
    gfx->fast_link_fs.desc_gen = gfx->descriptors.generation;
+   gfx->fast_link_fs.zero_flat =
+      hk_cmd_zero_flat_inputs(cmd, fs, hk_bound_hw_vs(gfx));
    return true;
 }
 
@@ -25691,9 +25798,46 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_agx3_try_push_only_vs_program(cmd, hw_vs, linked_vs);
    const bool root_bypass = pipeline_program != 0;
 
+   const unsigned fs_launch_slot = hk_g17p_launch_slot_index(linked_fs, hw_vs);
+   const bool fs_no_root =
+      !fs->info.agx3_uses_root ||
+      (hk_g17p_launch_slot_valid(gfx, 1, fs_launch_slot) &&
+       gfx->g17p_launch[1][fs_launch_slot].linked == linked_fs &&
+       !gfx->g17p_launch[1][fs_launch_slot].root_dirty_deps &&
+       !gfx->g17p_launch[1][fs_launch_slot].root_sets_only);
+   const bool dgc_fs_keeps_tail =
+      !root_bypass && !vb_dirty && !root_needs_growth && !check_vp_rect &&
+      cull_matches_prepared && primary_face_matches_prepared &&
+      !gfx->fs_root_slice.launched && !fs->info.agx3_gen1_fragment_rq &&
+      hk_cmd_generates_roots(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) &&
+      hk_fs_ignores_generated_tokens(cmd, fs) &&
+      hk_root_reads_ignore_dirty(fs->info.agx3_root_reads,
+                                 fs->info.agx3_dynbuf_reads,
+                                 fs->info.agx3_push_read_dwords, desc) &&
+      (gfx->fs_root != 0 || fs_no_root) && prepared->valid &&
+      prepared->fragment_shader == fs &&
+      prepared->root == gfx->root &&
+      prepared->descriptor_generation == desc->generation &&
+      prepared->vertex_buffer_generation == gfx->vertex_buffer_generation &&
+      prepared->fragment_dma_set_base ==
+         hk_g17p_dma_set_base_from_index(cmd, prepared->fragment_dma_set_index);
+
    if (!root_bypass && hk_root_dirty(desc)) {
       gfx->root =
          hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      if (dgc_fs_keeps_tail && gfx->root && (gfx->fs_root || fs_no_root)) {
+         /* This sequence uploaded a fresh root solely for GPU-patched tokens
+          * that the fragment shader cannot observe. The fragment program stays
+          * on gfx->fs_root (or reads no root at all), so the prepared HAL200
+          * bind tail remains exact. */
+         prepared->valid = true;
+         prepared->root = gfx->root;
+         prepared->descriptor_generation = desc->generation;
+         prepared->non_push_descriptor_generation = desc->non_push_generation;
+         prepared->non_dynbuf_descriptor_generation =
+            desc->non_dynbuf_generation;
+         prepared->vertex_buffer_generation = gfx->vertex_buffer_generation;
+      }
    }
 
    assert(cs->current + 0x1000 < cs->end && "already ensured space");
@@ -25827,12 +25971,15 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                        bool ordinary_draw_path,
                        bool *g17p_native_bind_tail_emitted_out)
 {
-   if (hk_agx2_flush_root(cmd, cs, ordinary_draw_path, draw_id, draw)) {
+   const bool instances_stale = hk_fs_instances_stale(cmd);
+   if (likely(!instances_stale) &&
+       hk_agx2_flush_root(cmd, cs, ordinary_draw_path, draw_id, draw)) {
       *g17p_native_bind_tail_emitted_out = false;
       return;
    }
 
-   if (hk_g17p_flush_dynamic_state_fast(cmd, cs, draw_id, draw,
+   if (likely(!instances_stale) &&
+       hk_g17p_flush_dynamic_state_fast(cmd, cs, draw_id, draw,
                                         ordinary_draw_path,
                                         g17p_native_bind_tail_emitted_out))
       return;
@@ -25849,7 +25996,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (likely(hk_root_only_flush_supported(dev->dev.chip, cs) &&
               ordinary_draw_path && !dev->frame_anatomy &&
-              m5_dyn_ok &&
+              m5_dyn_ok && !instances_stale &&
               !(gfx->dirty & ~HK_DIRTY_VB) &&
               !gfx->shaders_dirty && !gfx->linked_dirty &&
               !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
@@ -30200,6 +30347,96 @@ hk_queue_g17p_mesh_skip(struct hk_cmd_buffer *cmd,
       [pre->g17p_mesh_skip_pending.count++] = *job;
 }
 
+/* Records of one allocation for hk_cs::vdm_truncate_pending. */
+#define HK_VDM_TRUNCATE_PENDING_JOBS 512
+
+static_assert(HK_VDM_TRUNCATE_PENDING_JOBS *
+                    sizeof(struct libagx_vdm_truncate_job) <=
+                 HK_CMD_BO_SIZE,
+              "VDM truncate job batch fits in one upload buffer");
+
+void
+hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   const uint32_t count = cs->vdm_truncate_pending.count;
+   if (!count)
+      return;
+
+   const uint64_t jobs = cs->vdm_truncate_pending.jobs.gpu;
+   const size_t used_B =
+      (size_t)count * sizeof(struct libagx_vdm_truncate_job);
+   cs->vdm_truncate_pending.jobs.cpu =
+      (uint8_t *)cs->vdm_truncate_pending.jobs.cpu + used_B;
+   cs->vdm_truncate_pending.jobs.gpu += used_B;
+   cs->vdm_truncate_pending.capacity -= count;
+   cs->vdm_truncate_pending.count = 0;
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   if (cmd->current_cs.pre_gfx != cs) {
+      assert(!"VDM truncate jobs pending outside the pre-graphics slot");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool overlap = agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+                        hk_cdm_flush_recorded(dev) &&
+                        !HK_PERF(dev, FULLCDMBARRIER);
+   const enum agx_barrier barrier =
+      (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
+   const bool prev_recording = cmd->state.vdm_truncate_recording;
+   const bool saved_dgc_prep = cmd->state.dgc_prep_recording;
+   cmd->state.vdm_truncate_recording = true;
+   cmd->state.dgc_prep_recording = true;
+   hk_zclear_internal_begin(cmd);
+   libagx_patch_vdm_indirect_count_batch(cmd, agx_1d(count), barrier, jobs,
+                                         count);
+   hk_zclear_internal_end(cmd);
+   cmd->state.dgc_prep_recording = saved_dgc_prep;
+   cmd->state.vdm_truncate_recording = prev_recording;
+   if (overlap && !vk_command_buffer_has_error(&cmd->vk) &&
+       cmd->current_cs.pre_gfx)
+      cmd->current_cs.pre_gfx->pending_dgc_prep_flush = true;
+}
+
+static void
+hk_queue_vdm_truncate(struct hk_cmd_buffer *cmd,
+                      const struct libagx_vdm_truncate_job *job)
+{
+   struct hk_cs *pre;
+   for (;;) {
+      cmd->state.vdm_truncate_recording = true;
+      hk_zclear_internal_begin(cmd);
+      pre = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      hk_zclear_internal_end(cmd);
+      cmd->state.vdm_truncate_recording = false;
+      if (!pre)
+         return;
+
+      if (!pre->vdm_truncate_pending.count ||
+          pre->vdm_truncate_pending.count < pre->vdm_truncate_pending.capacity)
+         break;
+
+      hk_flush_vdm_truncate_pending(cmd, pre);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+
+   if (!pre->vdm_truncate_pending.capacity) {
+      pre->vdm_truncate_pending.jobs = hk_pool_alloc(
+         cmd, HK_VDM_TRUNCATE_PENDING_JOBS * sizeof(*job), 8);
+      if (!pre->vdm_truncate_pending.jobs.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      pre->vdm_truncate_pending.capacity = HK_VDM_TRUNCATE_PENDING_JOBS;
+   }
+
+   ((struct libagx_vdm_truncate_job *)pre->vdm_truncate_pending.jobs.cpu)
+      [pre->vdm_truncate_pending.count++] = *job;
+}
+
 static void
 hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      struct agx_draw draw, enum agx_primitive topology,
@@ -30523,6 +30760,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->hw_vs = hw_vs;
    fast->linked_vs = linked_vs;
    fast->fs = fs_src;
+   fast->single_instance = gfx->fast_link_fs.zero_flat != 0;
    fast->linked_fs = linked_fs;
    fast->last_vs_program = gfx->g17p_ioto[0].loader_program;
    fast->desc_rebind_ready =
@@ -32222,6 +32460,9 @@ hk_agx3_try_fast_direct_draw(struct hk_cmd_buffer *cmd, uint32_t vertexCount,
       return true;
 
    struct hk_agx3_direct_draw_fast *fast = &cmd->state.gfx.direct_draw_fast;
+   if (unlikely(fast->single_instance && instanceCount != 1))
+      return false;
+
    uint8_t *out;
    if (!hk_agx3_fast_direct_draw_begin(cmd, false, firstVertex, firstInstance,
                                        HK_AGX3_FAST_DRAW_MAX_B, &out))
@@ -32251,6 +32492,7 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
    const enum agx_index_size new_index_size = gfx->index.size;
    if (unlikely(!fast->valid || !fast->indexed ||
+                (fast->single_instance && instanceCount != 1) ||
                 new_index_size > AGX_INDEX_SIZE_U32))
       return false;
 
@@ -33014,7 +33256,13 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw)
 {
    hk_fs2cs_flush_pending(cmd);
    hk_fs2cs_end_deferred_cdm(cmd);
+
+   /* The driver's own draws can nest in an application's. */
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const bool outer = gfx->single_instance;
+   gfx->single_instance = !agx_is_indirect(draw.b) && draw.b.count[1] == 1;
    hk_draw_impl(cmd, draw_id, draw, NULL);
+   gfx->single_instance = outer;
 }
 
 /* Populate the chip-specific G17P mesh VDM state template for hw_vs. */
@@ -34497,7 +34745,8 @@ hk_g17p_indirect_state_eligible(struct hk_cmd_buffer *cmd,
        hk_root_dirty(desc) || desc->push_dirty ||
        vk_dynamic_graphics_state_any_dirty(dyn) ||
        !gfx->fast_link_vs.valid || !gfx->fast_link_fs.valid ||
-       hk_fs_clear_fill_stale(cmd, cmd->current_cs.gfx))
+       hk_fs_clear_fill_stale(cmd, cmd->current_cs.gfx) ||
+       hk_fs_instances_stale(cmd))
       return false;
 
    struct hk_api_shader *fs_obj = gfx->shaders[MESA_SHADER_FRAGMENT];
@@ -34831,16 +35080,6 @@ hk_agx3_vdm_chunk_compact_base(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    *compact_base = c0;
    return true;
 }
-
-/* Where the records of one indirect-count draw start in the VDM stream, as
- * runs of evenly spaced addresses. Starts in the caller's stack array and
- * moves to the heap when that is full. */
-struct hk_vdm_span_list {
-   struct libagx_vdm_draw_span *spans;
-   struct libagx_vdm_draw_span *stack_spans;
-   uint32_t cap;
-   uint32_t count;
-};
 
 static bool
 hk_vdm_span_list_grow(struct hk_cmd_buffer *cmd, struct hk_vdm_span_list *list)
@@ -36905,21 +37144,27 @@ hk_agx2_emit_indirect_multi(struct hk_cmd_buffer *cmd, uint64_t base,
  * Returns true if this path handled the command (including on command-buffer
  * error), or false to fall back to the generic libagx_predicate_indirect path.
  */
+/*
+ * Shared eligibility checks for runtime VDM stream-link truncation
+ * (DrawIndirectCount and counted graphics vkCmdExecuteGeneratedCommandsEXT).
+ * Ensures every recorded indirect-command address is in-bounds and rules out
+ * per-draw pre-graphics compute work, multiview, transform feedback, or
+ * mid-command graphics stream splits.
+ */
 static bool
-hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
-                                    uint64_t in_size_B, uint64_t count_addr,
-                                    uint32_t maxDrawCount, uint32_t stride,
-                                    bool indexed)
+hk_vdm_truncate_common_eligible(struct hk_cmd_buffer *cmd, uint64_t in,
+                                uint64_t in_size_B, uint32_t max_count,
+                                uint32_t stride, size_t out_stride,
+                                bool indexed)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   const size_t out_stride = sizeof(uint32_t) * (indexed ? 5 : 4);
 
    /* Reusable command buffers patch the VDM stream in place across serial
     * submissions (saving/restoring the previously patched 8 bytes). Concurrent
     * submissions of the same command buffer would race on that state. */
-   if (maxDrawCount <= 1 || !agx_chip_vdm_stream_link_supported(dev->dev.chip) ||
+   if (!max_count || !agx_chip_vdm_stream_link_supported(dev->dev.chip) ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
        stride < out_stride || !in)
       return false;
@@ -36927,7 +37172,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
    /* Require every recorded indirect-command address to lie within the bound
     * buffer (in_size_B bytes from in) so no VDM record references
     * out-of-range GPU addresses. */
-   if ((uint64_t)stride * (maxDrawCount - 1) + out_stride > in_size_B)
+   if ((uint64_t)stride * (max_count - 1) + out_stride > in_size_B)
       return false;
 
    /* The flush of draw 0 would swap these shaders after the checks below. */
@@ -36938,7 +37183,8 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
     * graphics control stream, use multiview, or emit transform feedback. The
     * link skips only what is in the control stream: the compute work of the
     * draws behind the count would still run. */
-   if (gfx->shaders[MESA_SHADER_GEOMETRY] ||
+   if (gfx->shaders[MESA_SHADER_MESH] ||
+       gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] || hk_needs_passthrough_gs(cmd) ||
        mesa_prim_has_adjacency(
@@ -36997,6 +37243,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
       const unsigned ppp_margin =
          2 * (AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS + 1);
       if (existing->m5_continued_pass ||
+          hk_m5_g17p_storage_split_before_draw(cmd) ||
           (agx_chip_native_agx3(dev->dev.chip) &&
            (existing->scissor.size / AGX_SCISSOR_LENGTH + ppp_margin >
                UINT16_MAX ||
@@ -37005,6 +37252,25 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
          return false;
    }
    if (hk_next_draw_may_split_for_input(cmd, existing))
+      return false;
+
+   return true;
+}
+
+static bool
+hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
+                                    uint64_t in_size_B, uint64_t count_addr,
+                                    uint32_t maxDrawCount, uint32_t stride,
+                                    bool indexed)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const size_t out_stride = sizeof(uint32_t) * (indexed ? 5 : 4);
+
+   if (maxDrawCount <= 1 ||
+       !hk_vdm_truncate_common_eligible(cmd, in, in_size_B, maxDrawCount,
+                                        stride, out_stride, indexed))
       return false;
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
@@ -37305,22 +37571,21 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
       hk_cmd_buffer_mark_stream_linked_gpu(cmd, spans.spans[0].base_addr);
    cs->stream_linked = true;
 
-   struct agx_ptr state =
-      hk_pool_alloc(cmd, sizeof(struct libagx_vdm_truncate_state), 8);
-   if (!state.cpu)
-      goto out;
-   memset(state.cpu, 0, sizeof(struct libagx_vdm_truncate_state));
-
    uint64_t spans_gpu =
       hk_pool_upload(cmd, spans.spans,
                      (size_t)spans.count * sizeof(*spans.spans), 8);
    if (!spans_gpu)
       goto out;
 
-   libagx_patch_vdm_indirect_count(cmd, agx_1d(1),
-                                   AGX_BARRIER_ALL | AGX_PREGFX, state.gpu,
-                                   spans_gpu, count_addr, spans.count,
-                                   maxDrawCount, link_words[0], link_words[1]);
+   const struct libagx_vdm_truncate_job job = {
+      .spans = spans_gpu,
+      .draw_count = count_addr,
+      .num_spans = spans.count,
+      .max_draw_count = maxDrawCount,
+      .link_w0 = link_words[0],
+      .link_w1 = link_words[1],
+   };
+   hk_queue_vdm_truncate(cmd, &job);
 
    /* When *countBuffer == 0, VDM jumps straight over draw 0 and any graphics
     * state draw 0 flushed. Invalidate all cached VDM state so any subsequent
@@ -37478,6 +37743,136 @@ hk_cmd_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args, bool indexed)
    hk_draw(cmd, 0,
            indexed ? agx_draw_indexed_indirect(args, ib.addr, ib.range, 0, 0)
                    : agx_draw_indirect(args));
+}
+
+bool
+hk_cmd_dgc_vdm_truncate_begin(struct hk_cmd_buffer *cmd,
+                              struct hk_dgc_vdm_truncate *trunc, uint64_t args,
+                              uint64_t args_size_B, uint64_t total_size_B,
+                              uint32_t stride_B, uint32_t action_words,
+                              uint32_t max_count, bool indexed)
+{
+   trunc->active = false;
+   trunc->cs = NULL;
+   trunc->spans = (struct hk_vdm_span_list){0};
+
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (!gfx->shaders[MESA_SHADER_VERTEX] || (args & 3u) != 0 ||
+       (stride_B & 3u) != 0 || args + args_size_B < args ||
+       args + args_size_B > (UINT64_C(1) << 48))
+      return false;
+
+   if (!hk_vdm_truncate_common_eligible(cmd, args, total_size_B, max_count,
+                                        stride_B, (size_t)action_words * 4,
+                                        indexed))
+      return false;
+
+   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+   if (!cs)
+      return false;
+
+   trunc->cs = cs;
+   trunc->spans = (struct hk_vdm_span_list){
+      .spans = trunc->stack_spans,
+      .stack_spans = trunc->stack_spans,
+      .cap = ARRAY_SIZE(trunc->stack_spans),
+   };
+   trunc->active = true;
+   return true;
+}
+
+bool
+hk_cmd_dgc_vdm_truncate_record(struct hk_cmd_buffer *cmd,
+                               struct hk_dgc_vdm_truncate *trunc, uint32_t seq,
+                               uint64_t args, bool indexed)
+{
+   struct hk_cs *cs = trunc->cs;
+   hk_ensure_cs_has_space(cmd, cs, HK_GFX_DRAW_RESERVATION);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   const uint64_t draw_addr = hk_cs_current_addr(cs);
+   const uint64_t chunk_before = cs->chunk.gpu;
+   const uint8_t *cur_before = cs->current;
+
+   hk_cmd_draw_generated(cmd, args, indexed);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   if (unlikely(!libagx_vdm_draw_site_valid(cs, cmd->current_cs.gfx,
+                                            chunk_before, cs->chunk.gpu,
+                                            cur_before, cs->current))) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+
+   return hk_vdm_span_list_append(cmd, &trunc->spans, seq, draw_addr);
+}
+
+void
+hk_cmd_dgc_vdm_truncate_end(struct hk_cmd_buffer *cmd,
+                            struct hk_dgc_vdm_truncate *trunc,
+                            uint64_t count_addr, uint32_t max_count, bool ok)
+{
+   if (!trunc->active)
+      return;
+
+   trunc->active = false;
+   struct hk_cs *cs = trunc->cs;
+   if (!ok || !trunc->spans.count || vk_command_buffer_has_error(&cmd->vk))
+      goto out;
+
+   hk_ensure_cs_has_space(cmd, cs, HK_GFX_DRAW_RESERVATION);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      goto out;
+
+   const uint64_t end_vdm_addr = hk_cs_current_addr(cs);
+   uint32_t link_words[2] = {0, 0};
+   static_assert(sizeof(link_words) == AGX_VDM_STREAM_LINK_LENGTH,
+                 "VDM stream link must be 8 bytes");
+   void *link_end =
+      hk_cmd_buffer_emit_cs_jump(cmd, link_words, end_vdm_addr, true);
+   if ((uint8_t *)link_end != (uint8_t *)link_words + sizeof(link_words) ||
+       vk_command_buffer_has_error(&cmd->vk))
+      goto out;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (hk_g17p_cached_cmd_memory(&dev->dev))
+      hk_cmd_buffer_mark_stream_linked_gpu(cmd,
+                                           trunc->spans.spans[0].base_addr);
+   cs->stream_linked = true;
+
+   const uint64_t spans_gpu = hk_pool_upload(
+      cmd, trunc->spans.spans,
+      (size_t)trunc->spans.count * sizeof(*trunc->spans.spans), 8);
+   if (!spans_gpu)
+      goto out;
+
+   const struct libagx_vdm_truncate_job job = {
+      .spans = spans_gpu,
+      .draw_count = count_addr,
+      .num_spans = trunc->spans.count,
+      .max_draw_count = max_count,
+      .link_w0 = link_words[0],
+      .link_w1 = link_words[1],
+   };
+   hk_queue_vdm_truncate(cmd, &job);
+
+   /* When *sequenceCount == 0, VDM jumps straight over sequence 0 and any
+    * state it emitted. Re-emit stream-latched state at end_vdm_addr; native
+    * AGX3 republishes its complete bind tail once cs->g17p_bind_tail.valid is
+    * cleared without wiping linked shaders or dynamic-state memos. */
+   if (!agx_chip_native_agx3(dev->dev.chip))
+      hk_cmd_buffer_dirty_all(cmd);
+   cs->restart_index_set = false;
+   cs->g17p_bind_tail.valid = false;
+   cs->m5_ppp_emitted_valid = false;
+   hk_cs_invalidate_vdm_vertex_state(cs);
+
+out:
+   if (trunc->spans.spans != trunc->stack_spans)
+      free(trunc->spans.spans);
+   trunc->spans.spans = NULL;
 }
 
 void

@@ -21052,6 +21052,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 * visibility for same-core and post-barrier consumers. */
                d.coherent = true;
             }
+            if (is_store && ctx->stage == MESA_SHADER_FRAGMENT &&
+                enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+                ctx->key->dev.needs_g13x_coherency == U_TRISTATE_YES) {
+               /* On a multi-die AGX3C GPU (M5 Ultra), a plain fragment-shader
+                * device store can be lost to a following compute pass after a
+                * full memory barrier, consistent with the store remaining
+                * cached past the end of the render with no flush known to
+                * reach it. Hardware vertex stores were measured and did not
+                * fail, so promote fragment stores only. */
+               d.coherent = true;
+            }
             if (g17p_vertex_load_policy && !is_store) {
                const bool first = vertex_loads_seen++ == 0;
                const bool last = --device_loads_left == 0;

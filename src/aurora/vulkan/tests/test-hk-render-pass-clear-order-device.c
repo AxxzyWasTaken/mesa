@@ -1776,7 +1776,14 @@ check_lazy_general_clear_and_carried_zs(VkCommandPool pool, VkSampler sampler,
       PROC(CmdBeginRendering)(cb, &rp);
       draw(cb, dyn_color_z, KNOWN, z_set);
       PROC(CmdEndRendering)(cb);
-      CHECK(count_streams_of_type(cmd, HK_CS_CDM) >= 1);
+      const bool z_render_clear =
+         agx_chip_raw_metadata_writes_stale(dev->dev.chip) &&
+         ail_is_level_logically_compressed(
+            &hk_image_from_handle(z_rt.image)->planes[0].layout, 0);
+      if (z_render_clear)
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) >= 2);
+      else
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) >= 1);
       CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
       PROC(FreeCommandBuffers)(device, pool, 1, &cb);
       printf("ok   lazy GENERAL vkCmdClearDepthStencilImage kept when sampled\n");
@@ -1865,10 +1872,20 @@ check_lazy_general_clear_and_carried_zs(VkCommandPool pool, VkSampler sampler,
       draw(cb, dyn_color_only, KNOWN, sampled ? c_set : safe_set);
       PROC(CmdEndRendering)(cb);
       if (!agx2) {
-         if (sampled)
-            CHECK(count_streams_of_type(cmd, HK_CS_CDM) >= 1);
-         else
+         const bool c_render_clear =
+            agx_chip_raw_metadata_writes_stale(dev->dev.chip) &&
+            ail_is_level_logically_compressed(
+               &hk_image_from_handle(c_rt.image)->planes[0].layout, 0);
+         if (sampled) {
+            if (c_render_clear)
+               CHECK(count_streams_of_type(cmd, HK_CS_VDM) >= 2);
+            else
+               CHECK(count_streams_of_type(cmd, HK_CS_CDM) >= 1);
+         } else {
             CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+            if (c_render_clear)
+               CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 1);
+         }
       }
       CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
       PROC(FreeCommandBuffers)(device, pool, 1, &cb);

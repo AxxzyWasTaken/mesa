@@ -2108,6 +2108,8 @@ struct hk_agx3_direct_draw_fast {
    bool draw_params_inline_imm;
    bool draw_params_ready;
    bool uses_base_param;
+   /* The fragment program is only right for draws of one instance. */
+   bool single_instance;
    bool dynbuf_bypass_ready;
    bool vb_has_base_source;
    bool vb_has_clamp_source;
@@ -2340,6 +2342,10 @@ struct hk_graphics_state {
     * shaders are flushed, from the topology that later sets provoking. */
    bool first_fan;
 
+   /* hk_draw() is recording a direct draw of one instance. Every other way to
+    * record a draw leaves this false. */
+   bool single_instance;
+
    struct {
       enum agx_visibility_mode mode;
 
@@ -2553,6 +2559,8 @@ struct hk_graphics_state {
       uint8_t app_color_written;
       uint16_t bg_clear_fill_rt;
       bool reads_tib;
+      /* hk_cmd_zero_flat_inputs() of the draw that `key` was built for. */
+      uint64_t zero_flat;
    } fast_link_fs;
 
    /* Saved VkRenderingInfo for a pass-merge continuation with speculative
@@ -3224,6 +3232,13 @@ struct hk_cs {
     * on this stream. Keeps earlier retired or other-stream transfers from
     * poisoning subsequent pure-SSBO compute barriers. */
    bool has_unflushed_xfer_write;
+   /* AGX3 CDM: set alongside has_unflushed_xfer_write when a tiled image
+    * upload (hk_tiled_upload_pending_flush(), hk_g17p_tiled_upload(), or
+    * hk_dispatch_raw_image_copy() with dest_tiled) wrote tiled image memory
+    * via global stores without setting cdm_stream_has_images. Prevents
+    * catch-all non-transfer MEMORY_READ barriers from deferring the strong
+    * visibility flush for those image uploads. Cleared on any strong flush. */
+   bool has_unflushed_tiled_upload;
 
    /* Per-stream flag set alongside has_unflushed_xfer_write whenever a
     * transfer write in this CDM stream may target an image (or sparse /
@@ -3319,6 +3334,14 @@ struct hk_cs {
     * ALL_GRAPHICS / ALL_COMMANDS with INDIRECT_COMMAND_READ / MEMORY_READ, or
     * explicit INDIRECT_COMMAND_READ_BIT). Cleared on any strong CDM flush. */
    bool pending_indirect_arg_flush;
+   /* AGX3 CDM: set alongside pending_ssbo_image_flush or
+    * pending_xfer_visibility_flush when a deferred barrier carried
+    * VK_ACCESS_2_MEMORY_READ_BIT in a compute-capable destination scope.
+    * Materializes a strong visibility flush before any non-meta compute or
+    * ray-tracing dispatch with a bound descriptor buffer (buffer_active != 0)
+    * or shader binding table (trace_rays_addr != 0), or at stream close.
+    * Cleared on any strong CDM flush. */
+   bool pending_memory_read_flush;
    /* G15 CDM (agx_chip_indirect_geometry_flush()): a barrier or plain strong
     * flush (0x60001560) made prior writes available without emitting the
     * wide-visibility flush (0x600215fe) that CDM's direct indirect-argument
@@ -3739,6 +3762,30 @@ struct hk_cs {
       uint32_t count;
       uint32_t capacity;
    } g17p_mesh_skip_pending;
+
+   /* Pre-graphics stream: generated-command root descriptor tables queued
+    * across consecutive graphics vkCmdExecuteGeneratedCommandsEXT() calls.
+    * One libagx_dgc_patch_roots_batch launch patches them all before other
+    * pre-graphics work or stream end. */
+   struct {
+      struct agx_ptr roots;
+      struct agx_ptr desc_indices;
+      struct agx_ptr descs;
+      uint32_t count;
+      uint32_t capacity;
+      uint32_t desc_count;
+      uint32_t desc_capacity;
+   } dgc_patch_pending;
+
+   /* Pre-graphics stream: runtime VDM stream-link truncation jobs queued
+    * across consecutive DrawIndirectCount and counted graphics DGC calls.
+    * One libagx_patch_vdm_indirect_count_batch launch patches them all before
+    * other pre-graphics work or stream end. */
+   struct {
+      struct agx_ptr jobs;
+      uint32_t count;
+      uint32_t capacity;
+   } vdm_truncate_pending;
 
    /* A query copy or reset was recorded into this stream. */
    bool query_access;
@@ -4825,10 +4872,12 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_image_flush = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
+      a->pending_memory_read_flush = false;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
       a->has_unflushed_xfer_write = false;
+      a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
@@ -4860,10 +4909,12 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_image_flush = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
+      a->pending_memory_read_flush = false;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
       a->has_unflushed_xfer_write = false;
+      a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
@@ -5032,6 +5083,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
     * the merge, so pending jobs on b would be lost. */
    assert(!b->robust_index_pending.count);
    assert(!b->g17p_mesh_skip_pending.count);
+   assert(!b->dgc_patch_pending.count);
+   assert(!b->vdm_truncate_pending.count);
 
    /* Frame anatomy: the merged command runs b's programs too. Without them
     * its whole duration is charged to a's programs alone. */
@@ -5698,6 +5751,11 @@ struct hk_generated_commands_state {
    struct libagx_dgc_root *roots;
    uint32_t root_count;
    uint32_t root_capacity;
+
+   /* Pre-graphics stream currently batching this command's root patches, and
+    * the slot of `desc` inside `batch_cs->dgc_patch_pending.descs`. */
+   struct hk_cs *batch_cs;
+   uint16_t batch_desc_idx;
 };
 
 struct hk_cmd_buffer {
@@ -5925,6 +5983,9 @@ struct hk_cmd_buffer {
       bool dgc_prep_recording;
       /* Adding to the pre-graphics stream's pending G17P mesh skip jobs. */
       bool g17p_mesh_skip_recording;
+      /* Adding to or flushing pre_gfx::dgc_patch_pending / vdm_truncate_pending. */
+      bool dgc_patch_recording;
+      bool vdm_truncate_recording;
       /* Adding to the pre-graphics stream's lazy Gen9 storage decompression. */
       bool g17p_storage_decomp_recording;
       /* Acquiring the compute stream for a G17P indirect dispatch batch. */
@@ -7889,6 +7950,8 @@ void hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd,
                                    struct hk_cs *cs);
 void hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs);
+void hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 /* Record the first command-buffer recording failure and its site without
  * pulling __vk_errorf from libvulkan_runtime into standalone unit tests. */
@@ -8150,6 +8213,18 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
    }
+   if (compute && *ptr && unlikely((*ptr)->dgc_patch_pending.count) &&
+       !cmd->state.dgc_patch_recording && !cmd->state.vdm_truncate_recording) {
+      hk_flush_dgc_patch_pending(cmd, *ptr);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
+   if (compute && *ptr && unlikely((*ptr)->vdm_truncate_pending.count) &&
+       !cmd->state.vdm_truncate_recording && !cmd->state.dgc_patch_recording) {
+      hk_flush_vdm_truncate_pending(cmd, *ptr);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
 
    if (compute && *ptr && unlikely((*ptr)->pending_indirect.size) &&
        !cmd->state.pending_indirect_recording) {
@@ -8159,9 +8234,14 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    }
 
    if (*ptr && (*ptr)->g18_dispatch_sealed) {
-      if ((*ptr)->imm_writes.size)
+      if (unlikely((*ptr)->dgc_patch_pending.count))
+         hk_flush_dgc_patch_pending(cmd, *ptr);
+      if (*ptr && unlikely((*ptr)->vdm_truncate_pending.count))
+         hk_flush_vdm_truncate_pending(cmd, *ptr);
+      if (*ptr && (*ptr)->imm_writes.size)
          hk_dispatch_imm_writes(cmd, *ptr);
-      *ptr = NULL;
+      if (*ptr && (*ptr)->g18_dispatch_sealed)
+         *ptr = NULL;
    }
 
    /* A recorded dependency may have ordered the open general compute stream
@@ -8176,9 +8256,12 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
    /* Work for the pre-graphics stream follows batched tessellation, geometry,
     * or conservative-mesh stages of the draws recorded before it. Queueing a
-    * G17P mesh-skip job only appends CPU metadata without emitting CDM work. */
+    * G17P mesh-skip, DGC root-patch, or VDM-truncate job only appends CPU
+    * metadata without emitting CDM work. */
    if (ptr == &cmd->current_cs.pre_gfx &&
        !cmd->state.g17p_mesh_skip_recording &&
+       !cmd->state.dgc_patch_recording &&
+       !cmd->state.vdm_truncate_recording &&
        ((cmd->tess_batch.draws && !cmd->tess_batch.recording) ||
         (cmd->gs_batch.draws && !cmd->gs_batch.recording) ||
         (cmd->mesh_cons_batch.draws && !cmd->mesh_cons_batch.recording)))
@@ -8770,6 +8853,36 @@ hk_cmd_generates_indices(const struct hk_cmd_buffer *cmd)
           cmd->state.generated.index_token;
 }
 
+/* Whether an AGX3+ fragment shader cannot observe any root bytes modified by
+ * generated push-constant tokens (`push_dwords`). On AGX2, agx3_root_reads is
+ * not populated, so conservatively return false. */
+static inline bool
+hk_fs_ignores_generated_push(const struct hk_cmd_buffer *cmd,
+                             const struct hk_shader *fs, uint64_t push_dwords)
+{
+   if (!fs || !agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip))
+      return false;
+   if (fs->info.agx3_root_reads &
+       (HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT))
+      return false;
+   if (push_dwords && (fs->info.agx3_root_reads & HK_ROOT_READS_PUSH) &&
+       (!fs->info.agx3_push_read_dwords ||
+        (fs->info.agx3_push_read_dwords & push_dwords)))
+      return false;
+   return true;
+}
+
+/* Whether an AGX3+ fragment shader cannot observe any root bytes modified by
+ * the currently active graphics generated commands. */
+static inline bool
+hk_fs_ignores_generated_tokens(const struct hk_cmd_buffer *cmd,
+                               const struct hk_shader *fs)
+{
+   const struct hk_generated_commands_state *gen = &cmd->state.generated;
+   return !gen->vertex_bindings &&
+          hk_fs_ignores_generated_push(cmd, fs, gen->push_dwords);
+}
+
 /* Have the tokens of the current sequence written to a root table. False, with
  * the command buffer in error, if that is not possible. */
 bool hk_cmd_note_generated_root(struct hk_cmd_buffer *cmd, uint64_t address,
@@ -9181,6 +9294,20 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
             return;
          }
       }
+      if (unlikely(cs->dgc_patch_pending.count)) {
+         hk_flush_dgc_patch_pending(cmd, cs);
+         if (*ptr != cs) {
+            hk_cmd_buffer_end_compute_internal(cmd, ptr);
+            return;
+         }
+      }
+      if (unlikely(cs->vdm_truncate_pending.count)) {
+         hk_flush_vdm_truncate_pending(cmd, cs);
+         if (*ptr != cs) {
+            hk_cmd_buffer_end_compute_internal(cmd, ptr);
+            return;
+         }
+      }
       if (unlikely(cs->pending_indirect.size))
          hk_flush_pending_indirect(cmd, cs);
       if (unlikely(cs->query_reset_pending))
@@ -9472,6 +9599,12 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
    if (cmd->current_cs.pre_gfx &&
        unlikely(cmd->current_cs.pre_gfx->g17p_mesh_skip_pending.count))
       hk_flush_g17p_mesh_skip_pending(cmd, cmd->current_cs.pre_gfx);
+   if (cmd->current_cs.pre_gfx &&
+       unlikely(cmd->current_cs.pre_gfx->dgc_patch_pending.count))
+      hk_flush_dgc_patch_pending(cmd, cmd->current_cs.pre_gfx);
+   if (cmd->current_cs.pre_gfx &&
+       unlikely(cmd->current_cs.pre_gfx->vdm_truncate_pending.count))
+      hk_flush_vdm_truncate_pending(cmd, cmd->current_cs.pre_gfx);
 
    assert(final_end || !cmd->used_gfx ||
           cmd->state.gfx.render.deferred_color_mask == 0);
@@ -10612,12 +10745,44 @@ void hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
 void hk_cmd_dispatch_indirect_addr(VkCommandBuffer command_buffer,
                                    VkDeviceAddress address);
 
+/* Where the records of one indirect-count or counted generated draw start in
+ * the VDM stream, as runs of evenly spaced addresses. Starts in the caller's
+ * stack array and moves to the heap when that is full. */
+struct hk_vdm_span_list {
+   struct libagx_vdm_draw_span *spans;
+   struct libagx_vdm_draw_span *stack_spans;
+   uint32_t cap;
+   uint32_t count;
+};
+
+/* Runtime VDM stream-link truncation state for a counted graphics
+ * vkCmdExecuteGeneratedCommandsEXT() call. */
+struct hk_dgc_vdm_truncate {
+   struct hk_cs *cs;
+   struct hk_vdm_span_list spans;
+   struct libagx_vdm_draw_span stack_spans[64];
+   bool active;
+};
+
 /* The draws and dispatches of vkCmdExecuteGeneratedCommandsEXT(). args are the
  * indirect arguments of a sequence, args_size_B covers those of all. */
 void hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd, uint64_t args,
                                   uint64_t args_size_B, uint64_t count);
 void hk_cmd_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
                            bool indexed);
+bool hk_cmd_dgc_vdm_truncate_begin(struct hk_cmd_buffer *cmd,
+                                   struct hk_dgc_vdm_truncate *trunc,
+                                   uint64_t args, uint64_t args_size_B,
+                                   uint64_t total_size_B, uint32_t stride_B,
+                                   uint32_t action_words, uint32_t max_count,
+                                   bool indexed);
+bool hk_cmd_dgc_vdm_truncate_record(struct hk_cmd_buffer *cmd,
+                                    struct hk_dgc_vdm_truncate *trunc,
+                                    uint32_t seq, uint64_t args, bool indexed);
+void hk_cmd_dgc_vdm_truncate_end(struct hk_cmd_buffer *cmd,
+                                 struct hk_dgc_vdm_truncate *trunc,
+                                 uint64_t count_addr, uint32_t max_count,
+                                 bool ok);
 void hk_cmd_draw_mesh_generated(struct hk_cmd_buffer *cmd, uint64_t grid);
 bool hk_cmd_multi_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
                                  uint64_t args_size_B, uint32_t stride_B,

@@ -23,6 +23,7 @@
 #include "hk_nir_fold_passthrough_gs.h"
 #include "hk_nir_vertex_preamble.h"
 #include "hk_nir_root_size.h"
+#include "hk_nir_single_instance.h"
 #include "hk_nir_lower_tes_rq.h"
 #include "hk_native_write_class.h"
 #include "aurora/compiler/agx3_compute_program.h"
@@ -19151,6 +19152,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          hk_fs_lower_first_fan(dev, nir, hk_fs_folds_first_fan(dev, key));
       shader->info.fs.needs_first_fan_variant =
          folded_first_fan && !key->fs.static_non_first_fan;
+      shader->info.fs.flat_inputs = hk_nir_flat_inputs(nir);
    } else if (sw_stage == MESA_SHADER_TESS_EVAL ||
               sw_stage == MESA_SHADER_TESS_CTRL) {
 
@@ -19210,6 +19212,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          if (sw_stage == MESA_SHADER_VERTEX &&
              agx_chip_agx3_path(dev->dev.chip))
             NIR_PASS(_, nir, agx_nir_preserve_position_order);
+         if (sw_stage == MESA_SHADER_VERTEX)
+            shader->info.single_instance_zero =
+               hk_nir_single_instance_zero_outputs(nir);
          hk_lower_hw_vs(dev, nir, shader, kill_psiz,
                         agx_chip_agx3_path(dev->dev.chip),
                         default_layer, hk_clip_m1_1(dev, features),

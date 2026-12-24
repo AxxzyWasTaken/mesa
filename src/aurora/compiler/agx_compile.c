@@ -34249,8 +34249,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      info->varyings.fs.nr_cf = key->fs.cf_base;
-      assign_coefficient_regs(nir, &info->varyings.fs);
+      if (key->fs_varyings_hint) {
+         info->varyings.fs = *key->fs_varyings_hint;
+      } else {
+         info->varyings.fs.nr_cf = key->fs.cf_base;
+         assign_coefficient_regs(nir, &info->varyings.fs);
+      }
       post_opt_progress = true;
    }
 
