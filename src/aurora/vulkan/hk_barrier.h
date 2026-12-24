@@ -153,6 +153,44 @@ void hk_dependency_lower_preprocess(const VkDependencyInfo *in,
                                     VkBufferMemoryBarrier2 *buffers,
                                     VkImageMemoryBarrier2 *images);
 
+/* Whether a sync2 dependency makes memory visible to indirect command reads
+ * (DRAW_INDIRECT / COMMAND_PREPROCESS_EXT / ALL_GRAPHICS / ALL_COMMANDS with
+ * INDIRECT_COMMAND_READ / COMMAND_PREPROCESS_READ_EXT / MEMORY_READ, or
+ * explicit INDIRECT_COMMAND_READ / COMMAND_PREPROCESS_READ_EXT access). */
+static inline bool
+hk_dependency_covers_indirect_read(const VkDependencyInfo *dep)
+{
+   if (!dep)
+      return false;
+
+   const VkPipelineStageFlags2 indirect_dst_stages =
+      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkAccessFlags2 explicit_indirect_access =
+      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+      VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+   const VkAccessFlags2 indirect_dst_access =
+      explicit_indirect_access | VK_ACCESS_2_MEMORY_READ_BIT;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if ((b->dstAccessMask & explicit_indirect_access) ||
+          ((b->dstStageMask & indirect_dst_stages) &&
+           (b->dstAccessMask & indirect_dst_access)))
+         return true;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if ((b->dstAccessMask & explicit_indirect_access) ||
+          ((b->dstStageMask & indirect_dst_stages) &&
+           (b->dstAccessMask & indirect_dst_access)))
+         return true;
+   }
+   return false;
+}
+
 /* Whether a sync2 dependency declares only local compute-to-compute storage
  * buffer ordering (no image barriers, no queue-family ownership transfer, no
  * non-compute stages, no non-storage accesses, no unknown pNext extensions).

@@ -3135,6 +3135,7 @@ hk_render_pack_pre_cs_coalesce_eligible(const struct hk_device *dev,
        cs->query_access_untracked || cs->query_access_ranges.size ||
        cs->imm_writes.size || cs->imm_write_query_untracked ||
        cs->imm_write_query_ranges.size || cs->pending_indirect.size ||
+       (agx_chip_indirect_geometry_flush(dev->dev.chip) && cs->has_indirect_groups) ||
        cs->query_reset_pending || cs->timestamp.start.handle ||
        cs->timestamp.end.handle || cs->g17p_timestamp_query ||
        cs->g18_dispatch_sealed || cs->cdm_barrier_split ||

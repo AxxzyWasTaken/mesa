@@ -618,6 +618,7 @@ agx3_reset_cs_with_weak_barrier(struct fixture *f)
    f->cs.pending_indirect_arg_flush = false;
    f->cs.pending_memory_read_flush = false;
    f->cs.pending_indirect_geom_flush = false;
+   f->cs.has_indirect_groups = false;
    f->cs.has_unflushed_xfer_write = false;
    f->cs.has_unflushed_tiled_upload = false;
    f->cs.has_unflushed_xfer_image_write = false;
@@ -3627,9 +3628,13 @@ test_g17p_indirect_ssbo_weak_barrier(void)
 }
 
 /* On G15 with COMPUTE_TI_SPILL_LAUNCH, Mode-1 indirect group counts need the
- * wide-visibility flush (0x600215fe). An intervening plain strong flush
- * (0x60001560) must not drop pending_indirect_geom_flush; only a wide
- * visibility flush or G15 inline strong tail clears it. */
+ * wide-visibility flush (0x600215fe). Only dependencies covering indirect
+ * command reads arm pending_indirect_geom_flush (plain compute and FS2CS
+ * attachment barriers do not, preserving attachment deferral and avoiding
+ * spurious DRAM writebacks at stream close); an intervening plain strong flush
+ * (0x60001560) preserves it until a wide flush or G15 inline strong tail; and
+ * merging a predecessor CDM stream ahead of an indirect-groups successor
+ * upgrades the boundary barrier to 0x600215fe. */
 static void
 test_agx3b_native_indirect_groups_g15_barrier(void)
 {
@@ -3637,6 +3642,31 @@ test_agx3b_native_indirect_groups_g15_barrier(void)
       AGX_CHIP_G15G,
       AGX_CHIP_G15S,
       AGX_CHIP_G15C,
+   };
+   const VkMemoryBarrier2 cs_cs_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo cs_cs_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_cs_bar,
+   };
+   const VkMemoryBarrier2 att_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+   };
+   const VkDependencyInfo att_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &att_bar,
    };
    const VkMemoryBarrier2 cs_ind_bar = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -3650,6 +3680,18 @@ test_agx3b_native_indirect_groups_g15_barrier(void)
       .memoryBarrierCount = 1,
       .pMemoryBarriers = &cs_ind_bar,
    };
+   const VkMemoryBarrier2 chain_ind_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   const VkDependencyInfo chain_ind_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &chain_ind_bar,
+   };
 
    for (unsigned i = 0; i < ARRAY_SIZE(g15_chips); ++i) {
       struct fixture f;
@@ -3662,11 +3704,33 @@ test_agx3b_native_indirect_groups_g15_barrier(void)
       f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
       VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
 
+      /* Pure compute-to-compute SSBO barrier MUST NOT arm
+       * pending_indirect_geom_flush. */
       agx3_reset_cs_with_weak_barrier(&f);
       *(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) =
          0x60000160u;
+      hk_CmdPipelineBarrier2(cb, &cs_cs_dep);
+      assert(f.cs.pending_ssbo_image_flush);
+      assert(!f.cs.pending_indirect_geom_flush);
+      assert(f.cs.stats.flushes == 0);
+
+      /* FS2CS color-attachment barrier MUST NOT arm
+       * pending_indirect_geom_flush or break hk_cdm_defer_att_barrier(). */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cs.sync.kind = HK_SYNC_GFX;
+      *(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) =
+         0x60000160u;
+      assert(hk_cdm_defer_att_barrier(&f.cmd, &f.cs, &att_dep));
+      hk_CmdPipelineBarrier2(cb, &att_dep);
+      assert(f.cs.pending_att_flush);
+      assert(!f.cs.pending_indirect_geom_flush);
+      assert(hk_cdm_defer_att_barrier(&f.cmd, &f.cs, &att_dep));
+      f.cs.sync.kind = 0;
 
       /* Weak SSBO/indirect barrier marks pending_indirect_geom_flush. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      *(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) =
+         0x60000160u;
       hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
       assert(f.cs.pending_indirect_geom_flush);
       assert(f.cs.stats.flushes == 0);
@@ -3688,6 +3752,19 @@ test_agx3b_native_indirect_groups_g15_barrier(void)
              0x600215feu);
       assert(!f.cs.pending_indirect_geom_flush);
 
+      /* Chained visibility-only barrier (srcAccessMask == 0 -> DRAW_INDIRECT)
+       * after a plain strong flush (0x60001560) MUST still arm
+       * pending_indirect_geom_flush on G15. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      *(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) =
+         0x60000160u;
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
+             0x60001560u);
+      assert(!f.cs.pending_indirect_geom_flush);
+      hk_CmdPipelineBarrier2(cb, &chain_ind_dep);
+      assert(f.cs.pending_indirect_geom_flush);
+
       /* Inline strong tail on G15 packs 0x600215fe, advancing memory_flush_end
        * and clearing pending_indirect_geom_flush. */
       agx3_reset_cs_with_weak_barrier(&f);
@@ -3697,10 +3774,9 @@ test_agx3b_native_indirect_groups_g15_barrier(void)
       assert(f.cs.memory_flush_end == f.cs.current);
       assert(!f.cs.pending_indirect_geom_flush);
 
-      /* Stream close with pending_indirect_geom_flush upgrades even a plain
-       * strong tail (0x60001560) to wide-visibility 0x600215fe so a merged or
-       * coalesced successor stream opening with Mode-1 GROUPS_MODE sees the
-       * counts. */
+      /* Stream close MUST NOT force DRAM-writeback 0x600215fe on a plain
+       * strong tail (0x60001560) when no Mode-1 successor is merged behind
+       * it; it simply clears pending_indirect_geom_flush and keeps 0x60001560. */
       agx3_reset_cs_with_weak_barrier(&f);
       *(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) =
          0x60000160u;
@@ -3711,10 +3787,74 @@ test_agx3b_native_indirect_groups_g15_barrier(void)
              0x60001560u);
       assert(f.cs.pending_indirect_geom_flush);
       hk_cdm_end_stream_flush(&f.cmd, &f.cs);
-      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(f.cs.memory_flush_end == NULL);
       assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
-             0x600215feu);
+             0x60001560u);
       assert(!f.cs.pending_indirect_geom_flush);
+
+      /* Merging a non-indirect successor behind a plain strong tail keeps
+       * 0x60001560 at the boundary. */
+      {
+         memset(&f.cmd.sync, 0, sizeof(f.cmd.sync));
+         memset(&f.cs.sync, 0, sizeof(f.cs.sync));
+         uint8_t s2_buf[128];
+         memset(s2_buf, 0xaa, sizeof(s2_buf));
+         *(uint32_t *)(s2_buf + 64 - AGX3_CDM_BARRIER_SIZE) = 0x60000160u;
+         struct hk_cs *cs2 = calloc(1, sizeof(*cs2));
+         assert(cs2);
+         cs2->cmd = &f.cmd;
+         cs2->type = HK_CS_CDM;
+         cs2->start = s2_buf;
+         cs2->current = s2_buf + 64;
+         cs2->end = s2_buf + sizeof(s2_buf);
+         cs2->weak_barrier_end = cs2->current;
+         cs2->stats.cmds = 1;
+         cs2->sync.dep[HK_SYNC_CDM].cut = &f.cs;
+         list_addtail(&cs2->node, &f.cmd.control_streams);
+
+         uint32_t *boundary =
+            (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+         hk_cmd_buffer_merge_control_streams(&f.cmd);
+         assert(list_length(&f.cmd.control_streams) == 1);
+         assert(*boundary == 0x60001560u);
+         assert(!f.cs.has_indirect_groups);
+      }
+
+      /* Merging a successor with has_indirect_groups upgrades the
+       * predecessor's trailing barrier (even plain strong 0x60001560) in place
+       * to wide-visibility 0x600215fe and propagates has_indirect_groups. */
+      {
+         memset(&f.cmd.sync, 0, sizeof(f.cmd.sync));
+         memset(&f.cs.sync, 0, sizeof(f.cs.sync));
+         agx3_reset_cs_with_weak_barrier(&f);
+         *(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) =
+            0x60000160u;
+         hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+         assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
+                0x60001560u);
+
+         uint8_t s2_buf[128];
+         memset(s2_buf, 0xbb, sizeof(s2_buf));
+         *(uint32_t *)(s2_buf + 64 - AGX3_CDM_BARRIER_SIZE) = 0x60000160u;
+         struct hk_cs *cs2 = calloc(1, sizeof(*cs2));
+         assert(cs2);
+         cs2->cmd = &f.cmd;
+         cs2->type = HK_CS_CDM;
+         cs2->start = s2_buf;
+         cs2->current = s2_buf + 64;
+         cs2->end = s2_buf + sizeof(s2_buf);
+         cs2->weak_barrier_end = cs2->current;
+         cs2->stats.cmds = 1;
+         cs2->has_indirect_groups = true;
+         list_addtail(&cs2->node, &f.cmd.control_streams);
+
+         uint32_t *boundary =
+            (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+         hk_cmd_buffer_merge_control_streams(&f.cmd);
+         assert(list_length(&f.cmd.control_streams) == 1);
+         assert(*boundary == 0x600215feu);
+         assert(f.cs.has_indirect_groups);
+      }
 
       util_dynarray_fini(&f.cmd.alias_sites);
       fixture_fini(&f);

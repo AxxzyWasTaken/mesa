@@ -2706,14 +2706,21 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
           * inter-stream kernel CDM barrier. Ensure an in-stream strong CDM
           * visibility barrier separates `last` and `cs` so writes in `last`
           * are visible to reads in `cs` across all agx3b/agx3c/agx3d chips
-          * (agx3d launches already end in an inline flags=5 strong flush). */
+          * (agx3d launches already end in an inline flags=5 strong flush).
+          * On G15 (agx_chip_indirect_geometry_flush()), a successor containing
+          * a direct-CDM indirect launch (Mode-1 GROUPS_MODE or Mode-2
+          * INDIRECT_LOCAL) requires wide-visibility 0x600215fe ahead of it. */
          const bool dep_on_last =
             cs->sync.dep[HK_SYNC_CDM].cut == last ||
             cs->sync.dep_ta[HK_SYNC_CDM].cut == last;
-         if (!g18 && dep_on_last && last->stats.cmds > 0 &&
-             cs->stats.cmds > 0) {
+         const bool indirect_geom_merge =
+            agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+            cs->has_indirect_groups;
+         if (!g18 && (dep_on_last || indirect_geom_merge) &&
+             last->stats.cmds > 0 && cs->stats.cmds > 0) {
             const bool alias_scope = hk_cmd_alias_scope(cmd);
-            if (hk_cdm_visibility_flush_needed(dev, last, alias_scope)) {
+            const bool flush_mem = alias_scope || indirect_geom_merge;
+            if (hk_cdm_visibility_flush_needed(dev, last, flush_mem)) {
                const size_t barrier_len =
                   agx_chip_command_stream_generation(dev->dev.chip) ==
                      AGX_CS_GENERATION_AGX2
@@ -2723,8 +2730,8 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
                    AGX_CDM_BARRIER_LENGTH)
                   hk_ensure_cs_has_space(cmd, last, barrier_len);
                if (!vk_command_buffer_has_error(&cmd->vk)) {
-                  hk_cdm_visibility_flush(dev, last, alias_scope);
-                  if (!alias_scope)
+                  hk_cdm_visibility_flush(dev, last, flush_mem);
+                  if (!flush_mem)
                      hk_cdm_note_alias_site(cmd, last);
                }
             }
@@ -4758,36 +4765,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
            cs->current == cs->link_weak_end)) {
          cs->pending_ssbo_barrier_end = cs->current;
          cs->pending_ssbo_image_flush = true;
-         const VkPipelineStageFlags2 indirect_dst_stages =
-            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
-            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
-            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-         const VkAccessFlags2 indirect_dst_access =
-            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
-            VK_ACCESS_2_MEMORY_READ_BIT;
-         bool covers_indirect = false;
-         for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; ++i) {
-            const VkMemoryBarrier2 *b = &pDependencyInfo->pMemoryBarriers[i];
-            if ((b->dstAccessMask & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) ||
-                ((b->dstStageMask & indirect_dst_stages) &&
-                 (b->dstAccessMask & indirect_dst_access))) {
-               covers_indirect = true;
-               break;
-            }
-         }
-         for (uint32_t i = 0;
-              !covers_indirect && i < pDependencyInfo->bufferMemoryBarrierCount;
-              ++i) {
-            const VkBufferMemoryBarrier2 *b =
-               &pDependencyInfo->pBufferMemoryBarriers[i];
-            if ((b->dstAccessMask & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) ||
-                ((b->dstStageMask & indirect_dst_stages) &&
-                 (b->dstAccessMask & indirect_dst_access))) {
-               covers_indirect = true;
-               break;
-            }
-         }
-         if (covers_indirect)
+         if (hk_dependency_covers_indirect_read(pDependencyInfo))
             cs->pending_indirect_arg_flush = true;
          if (hk_dependency_covers_compute_memory_read(pDependencyInfo))
             cs->pending_memory_read_flush = true;
@@ -4934,16 +4912,17 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    /* On G15 with native Mode-1 GROUPS_MODE (agx_dev_native_indirect_groups()),
     * CDM fetch of indirect group counts needs the wide-visibility flush
-    * (0x600215fe). Record whenever a dependency makes prior stream writes
-    * available without already ending in that flush, so an intervening plain
-    * strong flush (0x60001560) cannot clear the need. */
+    * (0x600215fe). Record whenever a dependency covers indirect command reads
+    * (including visibility-only links chained off an earlier availability
+    * barrier) while prior stream writes are not already behind that flush, so
+    * an intervening plain strong flush (0x60001560) cannot clear the need.
+    * Non-indirect compute/attachment barriers leave this clear so FS2CS
+    * attachment deferral and non-indirect streams are unaffected. */
    if (cs && cs->stats.cmds > 0 &&
        agx_chip_indirect_geometry_flush(dev->dev.chip) &&
        agx_dev_native_indirect_groups(&dev->dev) &&
-       !no_cache_flush && cs->current != cs->memory_flush_end &&
-       ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
-                      (fs2cs_stream ? HK_SYNC_GFX : 0))) ||
-        chains_fetch)) {
+       cs->current != cs->memory_flush_end &&
+       hk_dependency_covers_indirect_read(pDependencyInfo)) {
       cs->pending_indirect_geom_flush = true;
    }
 

@@ -1326,10 +1326,9 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          barrier_pending = true;
       }
    }
-   const bool indirect_geom_flush = cs->pending_indirect_geom_flush;
    const bool ssbo_image_flush =
       cs->pending_ssbo_image_flush || cs->pending_indirect_arg_flush ||
-      cs->pending_memory_read_flush || indirect_geom_flush ||
+      cs->pending_memory_read_flush ||
       cs->has_unflushed_xfer_write || cs->pending_xfer_visibility_flush ||
       cs->pending_robust_index_flush || cs->pending_indirect_vdm_flush ||
       cs->pending_dgc_prep_flush || cs->pending_att_flush;
@@ -1398,7 +1397,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool flush_mem_scope =
-      alias_scope || indirect_geom_flush ||
+      alias_scope ||
       ((indirect_vdm_flush_pending || dgc_prep_flush_pending) &&
        hk_cdm_visible_completion(dev));
    if ((alias_scope || cs->pre_gfx_writes_preamble || ssbo_image_flush ||
@@ -2744,6 +2743,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       else
          cs->weak_barrier_end = NULL;
    }
+   cs->has_indirect_groups = true;
    cs->app_dispatch_end = entries[count - 1].can_overlap ? cs->current : NULL;
    cs->overlap_precomp_end = NULL;
    /* hk_agx3_prepare_cdm_launch() set these when it queued the launch, but a
@@ -3257,6 +3257,7 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
+         cs->has_indirect_groups = true;
       } else if (native_groups) {
          const uint32_t local[3] = {local_size.x, local_size.y, local_size.z};
          if (!hk_agx3_g17p_native_indirect_groups_compute_launch_append(
@@ -3265,6 +3266,7 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
+         cs->has_indirect_groups = true;
       } else if (!hk_g17p_append_indirect_launch(cmd, cs, grid, local_size, 0,
                                                  &program, &sink)) {
          return;
@@ -5658,6 +5660,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
+         cs->has_indirect_groups = true;
       } else if (!hk_g17p_append_indirect_launch(cmd, cs, grid, local_size,
                                                  sparse_map_addr, &program,
                                                  &sink)) {
@@ -5909,6 +5912,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
+   if (inline_indirect_groups)
+      cs->has_indirect_groups = true;
    if (barrier_flags == 0x5) {
       hk_cdm_note_g17p_inline_strong_tail(cmd, cs);
    } else {

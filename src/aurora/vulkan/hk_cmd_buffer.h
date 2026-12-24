@@ -3342,12 +3342,18 @@ struct hk_cs {
     * or shader binding table (trace_rays_addr != 0), or at stream close.
     * Cleared on any strong CDM flush. */
    bool pending_memory_read_flush;
-   /* G15 CDM (agx_chip_indirect_geometry_flush()): a barrier or plain strong
-    * flush (0x60001560) made prior writes available without emitting the
-    * wide-visibility flush (0x600215fe) that CDM's direct indirect-argument
-    * fetch (Mode-1 GROUPS_MODE) requires on G15. Cleared only on a
-    * memory-scoped / wide-visibility flush or at stream close. */
+   /* G15 CDM (agx_chip_indirect_geometry_flush()): a dependency covering
+    * indirect command reads (hk_dependency_covers_indirect_read()) ran while
+    * prior stream writes were not yet behind a wide-visibility flush
+    * (0x600215fe). Plain strong flushes (0x60001560) preserve it so a later
+    * Mode-1 GROUPS_MODE launch upgrades the trailing barrier to 0x600215fe.
+    * Cleared on a wide-visibility flush or at stream close (stream merges
+    * into an indirect-groups successor upgrade via has_indirect_groups). */
    bool pending_indirect_geom_flush;
+   /* AGX3 CDM: this stream emits a direct-CDM indirect launch (Mode-1
+    * GROUPS_MODE or Mode-2 INDIRECT_LOCAL). On G15, merging a predecessor CDM
+    * stream ahead of it must separate them with wide-visibility 0x600215fe. */
+   bool has_indirect_groups;
 
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
@@ -4948,6 +4954,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
                                   &b->g18_compute_resources);
    a->as_build |= b->as_build;
    a->uses_global_atomics |= b->uses_global_atomics;
+   a->has_indirect_groups |= b->has_indirect_groups;
    a->pack_loops |= b->pack_loops;
    a->calls_stream |= b->calls_stream;
    /* Indirect launches can leave pack_dispatches unchanged. A merged
