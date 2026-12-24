@@ -26369,15 +26369,22 @@ has_unlowered_printf_address(const nir_shader *nir)
  *  - loads through the root table or one descriptor set pointer: push data
  *    and descriptors still in use.
  *
- * Each source gets the window of at most AGX3_UNIFORM_DMA_MAX_HALFS covering
- * most of its loads; up to AGX3_UNIFORM_DMA_MAX_SPANS windows are placed in the
- * uniforms left after every reserved one and every constant-program result,
- * and each covered load becomes a uniform read. With a constant program, this
+ * A window is a run of loads from one source, of at most
+ * AGX3_UNIFORM_DMA_MAX_HALFS, without a gap the launch could skip
+ * (AGX3_UNIFORM_DMA_GAP_B). Up to AGX3_UNIFORM_DMA_MAX_SPANS windows, those
+ * covering the most loads first, are placed in the uniforms left after every
+ * reserved one and every constant-program result, and each covered load
+ * becomes a uniform read. With a constant program, this
  * runs once it is formed: it then computes on the copies, and keeps the loads
  * for which no uniforms are left. Only raw 8/16/32-bit formats with a
  * constant, non-negative element index qualify.
  */
 #define AGX3_UNIFORM_DMA_MAX_HALFS 128u
+
+/* The launch copies 16 bytes per load. Bytes between two loads that no load
+ * reads are left out from this size on: copying them would take a launch load
+ * and eight uniform halves, which every vertex batch pays for. */
+#define AGX3_UNIFORM_DMA_GAP_B 16u
 
 struct agx3_uniform_dma_candidate {
    nir_intrinsic_instr *load;
@@ -26535,14 +26542,18 @@ agx3_uniform_dma_is_usub_sat_size(nir_scalar s,
  *     ult(load_offset_B, size)
  *     ine(size, 0)                                   (when load_offset_B == 0)
  *     uge(size, load_offset_B + 1)
+ *   granule forms, for `ubo_granule` loads within the 64 bytes at G, which may
+ *   see the buffer up to G + 64 (agx_nir_opt_ubo_granule_zero_page()):
+ *     ult(G, size)
+ *     ine(size, 0)                                   (when G == 0)
  * The driver's AGX3_UNIFORM_DMA_BUFFER span copies dwords below the buffer's
- * size and fills the rest from AGX_ZERO_PAGE_ADDRESS, matching both forms up
- * to the 4-byte robust buffer access size alignment. */
+ * size and fills the rest from AGX_ZERO_PAGE_ADDRESS, matching each form up to
+ * its robust buffer access size alignment: 4 bytes, or 64 for `ubo_granule`. */
 static bool
 agx3_uniform_dma_is_bounded_check(nir_scalar valid,
                                   const nir_intrinsic_instr *desc,
                                   unsigned size_comp, uint64_t load_offset_B,
-                                  unsigned load_size_B,
+                                  unsigned load_size_B, bool ubo_granule,
                                   nir_instr **usub_out)
 {
    if (load_size_B < 4 || (load_offset_B & 3) || (load_size_B & 3) ||
@@ -26552,6 +26563,10 @@ agx3_uniform_dma_is_bounded_check(nir_scalar valid,
    valid = nir_scalar_resolved(valid.def, valid.comp);
    if (!nir_scalar_is_alu(valid))
       return false;
+
+   const uint64_t granule_B = ROUND_DOWN_TO(load_offset_B, 64);
+   if (load_offset_B + load_size_B > granule_B + 64)
+      ubo_granule = false;
 
    const nir_op op = nir_scalar_alu_op(valid);
    if (usub_out)
@@ -26567,18 +26582,19 @@ agx3_uniform_dma_is_bounded_check(nir_scalar valid,
           agx3_uniform_dma_is_usub_sat_size(s1, desc, size_comp,
                                             load_size_B - 1, usub_out))
          return true;
-      if ((lhs == load_offset_B + load_size_B - 1 || lhs == load_offset_B) &&
+      if ((lhs == load_offset_B + load_size_B - 1 || lhs == load_offset_B ||
+           (ubo_granule && lhs == granule_B)) &&
           agx3_uniform_dma_scalar_is_desc_comp(s1, desc, size_comp))
          return true;
-   } else if (op == nir_op_ine && load_offset_B == 0) {
-      if ((nir_scalar_is_zero(s1) &&
-           (agx3_uniform_dma_is_usub_sat_size(s0, desc, size_comp,
-                                              load_size_B - 1, usub_out) ||
-            agx3_uniform_dma_scalar_is_desc_comp(s0, desc, size_comp))) ||
-          (nir_scalar_is_zero(s0) &&
-           (agx3_uniform_dma_is_usub_sat_size(s1, desc, size_comp,
-                                              load_size_B - 1, usub_out) ||
-            agx3_uniform_dma_scalar_is_desc_comp(s1, desc, size_comp))))
+   } else if (op == nir_op_ine &&
+              (load_offset_B == 0 || (ubo_granule && granule_B == 0))) {
+      if (!nir_scalar_is_zero(s0) && !nir_scalar_is_zero(s1))
+         return false;
+      const nir_scalar nonzero = nir_scalar_is_zero(s1) ? s0 : s1;
+      if (agx3_uniform_dma_scalar_is_desc_comp(nonzero, desc, size_comp) ||
+          (load_offset_B == 0 &&
+           agx3_uniform_dma_is_usub_sat_size(nonzero, desc, size_comp,
+                                             load_size_B - 1, usub_out)))
          return true;
    } else if (op == nir_op_uge &&
               agx3_uniform_dma_scalar_is_desc_comp(s0, desc, size_comp) &&
@@ -26729,8 +26745,11 @@ agx3_uniform_dma_buffer(const struct agx_shader_key *key, nir_def *ptr,
          return false;
 
       nir_instr *usub = NULL;
+      const bool ubo_granule =
+         nir_intrinsic_access(c->load) & ACCESS_UBO_GRANULE_64_AGX;
       if (!agx3_uniform_dma_is_bounded_check(lo_cond, desc, comp + 2,
-                                             load_offset_B, load_size_B, &usub))
+                                             load_offset_B, load_size_B,
+                                             ubo_granule, &usub))
          return false;
 
       bounded_instrs[bounded_count++] = &pack->instr;
@@ -26779,9 +26798,12 @@ agx3_uniform_dma_buffer(const struct agx_shader_key *key, nir_def *ptr,
    return true;
 }
 
+/* Append the loads of one kind of source. Without `sets`, leave out those
+ * through set pointers, and buffer descriptors in the root table: they go
+ * away if every load through the descriptor is copied. */
 static void
 agx3_uniform_dma_collect(nir_shader *nir, const struct agx_shader_key *key,
-                         enum agx3_uniform_dma_source source,
+                         enum agx3_uniform_dma_source source, bool sets,
                          struct util_dynarray *cands)
 {
    nir_foreach_function_impl(impl, nir) {
@@ -26808,7 +26830,12 @@ agx3_uniform_dma_collect(nir_shader *nir, const struct agx_shader_key *key,
             if (source == AGX3_UNIFORM_DMA_POINTER) {
                const int pointer = agx3_uniform_dma_pointer(
                   key, intr->src[0].ssa, key->g17p_dma_set_mask);
-               if (pointer < 0)
+               if (pointer < 0 ||
+                   (!sets &&
+                    (pointer != key->g17p_dma_root ||
+                     (nir_intrinsic_access(intr) &
+                      (ACCESS_BUFFER_DESCRIPTOR_AGX |
+                       ACCESS_BUFFER_BINDING_AGX)))))
                   continue;
                c.pointer = pointer;
             } else if (!agx3_uniform_dma_buffer(key, intr->src[0].ssa,
@@ -26833,8 +26860,9 @@ struct agx3_uniform_dma_window {
    uint32_t start, end;
 };
 
-/* The window of at most AGX3_UNIFORM_DMA_MAX_HALFS covering the most of the
- * sorted candidates [first, end) of one source not yet taken. */
+/* The window of at most AGX3_UNIFORM_DMA_MAX_HALFS, without a gap of
+ * AGX3_UNIFORM_DMA_GAP_B, covering the most of the sorted candidates
+ * [first, end) of one source not yet taken. */
 static struct agx3_uniform_dma_window
 agx3_uniform_dma_best_window(const struct agx3_uniform_dma_candidate *c,
                              const bool *taken, unsigned first, unsigned end)
@@ -26852,6 +26880,8 @@ agx3_uniform_dma_best_window(const struct agx3_uniform_dma_candidate *c,
       for (unsigned j = i; j < end; ++j) {
          if (taken[j])
             continue;
+         if ((c[j].offset_B & ~3u) >= w.end + AGX3_UNIFORM_DMA_GAP_B)
+            break;
          const uint32_t e = ALIGN_POT(c[j].offset_B + c[j].size_B, 4);
          const uint32_t new_end = MAX2(w.end, e);
          if ((new_end - w.start) / 2 > AGX3_UNIFORM_DMA_MAX_HALFS)
@@ -27359,7 +27389,7 @@ static void
 agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
                       struct agx_shader_info *info,
                       struct util_dynarray *cands, unsigned limit,
-                      unsigned exports_end, unsigned *vdest, int *set_pointer)
+                      unsigned exports_end, unsigned *vdest)
 {
    const unsigned n =
       util_dynarray_num_elements(cands, struct agx3_uniform_dma_candidate);
@@ -27380,6 +27410,19 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
       groups[group_count].first = g;
       groups[group_count++].end = end;
       g = end;
+   }
+
+   /* The driver keys a published launch on at most one descriptor set pointer
+    * value: use the set with the most loads. */
+   unsigned set_pointer = key->g17p_dma_root, set_loads = 0;
+   for (unsigned g = 0; g < group_count; ++g) {
+      const struct agx3_uniform_dma_candidate *head = &c[groups[g].first];
+      const unsigned loads = groups[g].end - groups[g].first;
+      if (head->source == AGX3_UNIFORM_DMA_POINTER &&
+          head->pointer != key->g17p_dma_root && loads > set_loads) {
+         set_pointer = head->pointer;
+         set_loads = loads;
+      }
    }
 
    struct agx3_uniform_dma_layout l;
@@ -27408,15 +27451,14 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
    struct hash_table *copied_ht = NULL;
 
    while (info->agx3_uniform_dma_count < AGX3_UNIFORM_DMA_MAX_SPANS) {
-      /* Windows of the sources, most loads first. The driver keys a
-       * published launch on at most one descriptor set pointer value. */
+      /* Windows of the sources, most loads first. */
       struct agx3_uniform_dma_window windows[ARRAY_SIZE(groups)];
       unsigned window_count = 0;
       for (unsigned g = 0; g < group_count; ++g) {
          const struct agx3_uniform_dma_candidate *head = &c[groups[g].first];
          if (head->source == AGX3_UNIFORM_DMA_POINTER &&
-             head->pointer != key->g17p_dma_root && *set_pointer >= 0 &&
-             head->pointer != *set_pointer)
+             head->pointer != key->g17p_dma_root &&
+             head->pointer != set_pointer)
             continue;
          struct agx3_uniform_dma_window w = agx3_uniform_dma_best_window(
             c, taken, groups[g].first, groups[g].end);
@@ -27429,7 +27471,10 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
       while (pick < 0 && window_count) {
          unsigned best = 0;
          for (unsigned i = 1; i < window_count; ++i) {
-            if (windows[i].count > windows[best].count)
+            if (windows[i].count > windows[best].count ||
+                (windows[i].count == windows[best].count &&
+                 windows[i].end - windows[i].start <
+                    windows[best].end - windows[best].start))
                best = i;
          }
          const struct agx3_uniform_dma_window *w = &windows[best];
@@ -27472,10 +27517,6 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
          memcpy(freed, pick_freed, l.count * sizeof(freed[0]));
 
       const struct agx3_uniform_dma_candidate *head = &c[w->first];
-      if (head->source == AGX3_UNIFORM_DMA_POINTER &&
-          head->pointer != key->g17p_dma_root)
-         *set_pointer = head->pointer;
-
       if (head->source == AGX3_UNIFORM_DMA_BUFFER) {
          struct agx3_uniform_dma_copied copied;
          copied.count = 0;
@@ -27951,32 +27992,31 @@ agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
 
    const unsigned exports_end = info->push_count;
    unsigned vdest = AGX3_UNIFORM_DMA_VIRTUAL;
-   int set_pointer = -1;
    info->agx3_uniform_dma_count = 0;
 
    unsigned limit = 0;
    bool have_limit = false;
 
-   /* Buffers first: copying one also retires its descriptor's loads. */
+   /* Buffers and the root table first: copying a buffer also retires its
+    * descriptor's loads. */
    struct util_dynarray cands = UTIL_DYNARRAY_INIT;
-   agx3_uniform_dma_collect(nir, key, AGX3_UNIFORM_DMA_BUFFER, &cands);
+   agx3_uniform_dma_collect(nir, key, AGX3_UNIFORM_DMA_BUFFER, false, &cands);
+   agx3_uniform_dma_collect(nir, key, AGX3_UNIFORM_DMA_POINTER, false, &cands);
    if (util_dynarray_num_elements(&cands, struct agx3_uniform_dma_candidate)) {
       limit = agx3_uniform_dma_limit(nir);
       have_limit = true;
-      agx3_uniform_dma_take(nir, key, info, &cands, limit, exports_end, &vdest,
-                            &set_pointer);
+      agx3_uniform_dma_take(nir, key, info, &cands, limit, exports_end, &vdest);
    }
 
    if (info->agx3_uniform_dma_count)
       nir_opt_dce(nir);
 
    util_dynarray_clear(&cands);
-   agx3_uniform_dma_collect(nir, key, AGX3_UNIFORM_DMA_POINTER, &cands);
+   agx3_uniform_dma_collect(nir, key, AGX3_UNIFORM_DMA_POINTER, true, &cands);
    if (util_dynarray_num_elements(&cands, struct agx3_uniform_dma_candidate)) {
       if (!have_limit)
          limit = agx3_uniform_dma_limit(nir);
-      agx3_uniform_dma_take(nir, key, info, &cands, limit, exports_end, &vdest,
-                            &set_pointer);
+      agx3_uniform_dma_take(nir, key, info, &cands, limit, exports_end, &vdest);
    }
    util_dynarray_fini(&cands);
 

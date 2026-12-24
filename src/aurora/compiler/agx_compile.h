@@ -118,7 +118,10 @@ struct agx_rodata {
    uint16_t size_16;
 };
 
-#define AGX3_UNIFORM_DMA_MAX_SPANS 6
+/* Each span is at most two of a launch program's uniform ranges, and the
+ * driver tracks ranges in 32-bit masks. Vertex programs, which need the most
+ * other ranges, use up to eight. */
+#define AGX3_UNIFORM_DMA_MAX_SPANS 12
 
 enum agx3_uniform_dma_source {
    /* Memory at the 64-bit pointer held in uniform halves [pointer,

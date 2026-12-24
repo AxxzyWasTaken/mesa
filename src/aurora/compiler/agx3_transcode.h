@@ -84,7 +84,7 @@ bool agx3d_ioto_classify_ldimm(const uint8_t *code, size_t len,
                                unsigned instr_off, uint32_t expected_imm,
                                uint16_t *imm_off_out, uint8_t *imm_bytes_out);
 
-#define AGX3D_IOTO_PATCH_MAX_RANGES 20u
+#define AGX3D_IOTO_PATCH_MAX_RANGES 32u
 #define AGX3D_IOTO_PATCH_MAX_SITES  64u
 
 struct agx_ioto_load_relocation;

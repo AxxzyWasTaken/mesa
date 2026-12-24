@@ -9,6 +9,7 @@
 #include "compiler/nir/nir_constant_expressions.h"
 extern "C" {
 #include "aurora/lib/agx_abi.h"
+#include "aurora/lib/agx_chip.h"
 #include "agx_nir.h"
 }
 
@@ -3036,6 +3037,242 @@ TEST(AGX3FeatureMatchingOpts, G18gComputeUniformDmaLowersRootLoads)
    EXPECT_FALSE(part.info.agx3_main_uses_root_uniform);
    free(part.binary);
    ralloc_free(b.shader);
+}
+
+/* A vertex program without a constant program reads matrices spread over a
+ * constant buffer, as an uber-shader does, and its vertex strides from the
+ * root. The launch copies every one of them and nothing in between: each
+ * 16 bytes of a gap would cost a launch load and eight declared uniforms. */
+TEST(AGX3FeatureMatchingOpts, UniformDmaCopiesScatteredLoadsWithoutGaps)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      key.g17p_dma_set_mask = 1u;
+      key.g17p_dma_static_set_mask = 1u;
+      key.reserved_preamble = 8;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "uniform-dma-scattered-vs");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = VARYING_BIT_POS;
+
+      nir_def *root = load_preamble_base(&b, 1, 64, 0);
+      nir_def *vid = nir_load_vertex_id(&b);
+      nir_def *strides = nir_load_global_constant(
+         &b, 2, 32, nir_iadd_imm(&b, root, 272), .align_mul = 8);
+      nir_def *f = nir_u2f32(
+         &b, nir_iadd(&b, nir_imul(&b, vid, nir_channel(&b, strides, 0)),
+                      nir_channel(&b, strides, 1)));
+
+      /* Nine pairs of rows, 208 bytes apart. */
+      const unsigned pairs = 9, pitch_B = 208;
+      nir_def *pos[4] = {f, f, f, f};
+      nir_def *ubo = buffer_addr(&b, nir_imm_int(&b, 0), 4);
+      for (unsigned i = 0; i < 2 * pairs; ++i) {
+         nir_def *row = nir_load_global_constant(
+            &b, 4, 32,
+            nir_iadd_imm(&b, ubo, (i / 2) * pitch_B + (i % 2) * 16),
+            .align_mul = 16);
+         for (unsigned c = 0; c < 4; ++c)
+            pos[c] = nir_ffma(&b, pos[c], nir_channel(&b, row, c), f);
+      }
+      for (unsigned c = 0; c < 4; ++c)
+         nir_store_uvs_agx(&b, pos[c], nir_imm_intN_t(&b, c, 16));
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+
+      const struct agx_shader_info *info = &part.info;
+      EXPECT_EQ(info->device_loads, 0u);
+      EXPECT_FALSE(info->agx3_main_uses_root_uniform);
+      ASSERT_EQ(info->agx3_uniform_dma_count, pairs + 1);
+
+      uint32_t copied = 0;
+      bool saw_strides = false;
+      unsigned halfs = 0, end = 0;
+      for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i) {
+         const struct agx3_uniform_dma_span *sp = &info->agx3_uniform_dma[i];
+         halfs += ALIGN_POT(sp->halfs, 4);
+         end = MAX2(end, sp->dest + ALIGN_POT(sp->halfs, 4));
+         if (sp->source == AGX3_UNIFORM_DMA_POINTER) {
+            EXPECT_EQ(sp->pointer, 0u);
+            EXPECT_EQ(sp->offset_B, 272u);
+            EXPECT_EQ(sp->halfs, 4u);
+            saw_strides = true;
+            continue;
+         }
+         EXPECT_EQ(sp->source, AGX3_UNIFORM_DMA_BUFFER);
+         EXPECT_EQ(sp->offset_B % pitch_B, 0u);
+         EXPECT_EQ(sp->halfs, 16u);
+         copied |= BITFIELD_BIT(sp->offset_B / pitch_B);
+      }
+      EXPECT_TRUE(saw_strides);
+      EXPECT_EQ(copied, BITFIELD_MASK(pairs));
+      EXPECT_EQ(end, key.reserved_preamble + halfs);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* agx_nir_opt_ubo_granule_zero_page() checks the 64 bytes around a UBO load
+ * instead of the load. The launch copies such a load too, but only one that
+ * carries the access flag and lies within the bytes checked. */
+TEST(AGX3FeatureMatchingOpts, UniformDmaCopiesUboGranuleBoundedLoads)
+{
+   const struct {
+      unsigned offset_B, checked_B;
+      bool ubo_granule, copied;
+   } cases[] = {
+      {0, 0, true, true},     {16, 0, true, true},    {48, 0, true, true},
+      {64, 64, true, true},   {80, 64, true, true},   {240, 192, true, true},
+      {16, 0, false, false},  {80, 64, false, false},
+      /* Partly or wholly outside the bytes checked. */
+      {56, 0, true, false},   {80, 0, true, false},   {120, 64, true, false},
+      {16, 64, true, false},  {80, 128, true, false}, {80, 72, true, false},
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (const auto &t : cases) {
+         SCOPED_TRACE(testing::Message()
+                      << agx_chip_name(chip) << " offset " << t.offset_B
+                      << " checked " << t.checked_B << " granule "
+                      << t.ubo_granule);
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.g17p_uniform_dma = true;
+         key.g17p_dma_root = 0;
+         key.g17p_dma_set_mask = 1u;
+         key.g17p_dma_static_set_mask = 1u;
+         key.reserved_preamble = 8;
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "uniform-dma-granule-vs");
+         b.shader->info.io_lowered = true;
+         b.shader->info.outputs_written = VARYING_BIT_POS;
+
+         nir_def *set = load_preamble_base(&b, 1, 64, 4);
+         nir_def *desc = nir_load_global_constant(
+            &b, 4, 32, set,
+            .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                            ACCESS_BUFFER_BINDING_AGX),
+            .align_mul = 16);
+         nir_def *size = nir_channel(&b, desc, 2);
+         nir_def *valid =
+            t.checked_B ? nir_ult(&b, nir_imm_int(&b, t.checked_B), size)
+                        : nir_ine_imm(&b, size, 0);
+         nir_def *base = nir_bcsel(
+            &b, valid,
+            nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                   nir_channel(&b, desc, 1)),
+            nir_imm_int64(&b, AGX_ZERO_PAGE_ADDRESS));
+
+         unsigned access =
+            ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE;
+         if (t.ubo_granule)
+            access |= ACCESS_UBO_GRANULE_64_AGX;
+         nir_def *row = nir_load_global_constant(
+            &b, 4, 32, nir_iadd_imm(&b, base, t.offset_B),
+            .access = (gl_access_qualifier)access, .align_mul = 8);
+         nir_def *f = nir_u2f32(&b, nir_load_vertex_id(&b));
+         for (unsigned c = 0; c < 4; ++c) {
+            nir_store_uvs_agx(&b, nir_fadd(&b, f, nir_channel(&b, row, c)),
+                              nir_imm_intN_t(&b, c, 16));
+         }
+
+         agx_preprocess_nir(b.shader);
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+
+         bool copied = false;
+         for (unsigned i = 0; i < part.info.agx3_uniform_dma_count; ++i) {
+            const struct agx3_uniform_dma_span *sp =
+               &part.info.agx3_uniform_dma[i];
+            if (sp->source != AGX3_UNIFORM_DMA_BUFFER)
+               continue;
+            EXPECT_EQ(sp->offset_B, t.offset_B);
+            EXPECT_EQ(sp->halfs, 8u);
+            copied = true;
+         }
+         EXPECT_EQ(copied, t.copied);
+         EXPECT_EQ(part.info.device_loads == 0, t.copied);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/* A launch can copy through one descriptor set pointer only. The set with the
+ * most loads is used, even if no window of it covers more than another set's. */
+TEST(AGX3FeatureMatchingOpts, UniformDmaCopiesFromTheSetWithMostLoads)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (unsigned most : {0u, 1u}) {
+         SCOPED_TRACE(testing::Message()
+                      << agx_chip_name(chip) << " most loads from set "
+                      << most);
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.g17p_uniform_dma = true;
+         key.g17p_dma_root = 0;
+         key.g17p_dma_set_mask = 0x3;
+         key.reserved_preamble = 12;
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "uniform-dma-two-sets-vs");
+         b.shader->info.io_lowered = true;
+         b.shader->info.outputs_written = VARYING_BIT_POS;
+
+         /* Three descriptors 32 bytes apart in one set, one in the other. */
+         nir_def *vid = nir_load_vertex_id(&b);
+         nir_def *pos[4];
+         for (unsigned i = 0; i < 4; ++i) {
+            const unsigned set = i < 3 ? most : 1 - most;
+            nir_def *desc = nir_load_global_constant(
+               &b, 4, 32,
+               nir_iadd_imm(&b, load_preamble_base(&b, 1, 64, 4 + 4 * set),
+                            (i % 3) * 32),
+               .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                               ACCESS_BUFFER_BINDING_AGX),
+               .align_mul = 16);
+            nir_def *base = nir_pack_64_2x32_split(
+               &b, nir_channel(&b, desc, 0), nir_channel(&b, desc, 1));
+            pos[i] = nir_load_global_constant(
+               &b, 1, 32,
+               nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, vid, 2))),
+               .align_mul = 4);
+         }
+         for (unsigned c = 0; c < 4; ++c)
+            nir_store_uvs_agx(&b, pos[c], nir_imm_intN_t(&b, c, 16));
+
+         agx_preprocess_nir(b.shader);
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+
+         const struct agx_shader_info *info = &part.info;
+         ASSERT_EQ(info->agx3_uniform_dma_count, 3u);
+         for (unsigned i = 0; i < 3; ++i) {
+            EXPECT_EQ(info->agx3_uniform_dma[i].source,
+                      AGX3_UNIFORM_DMA_POINTER);
+            EXPECT_EQ(info->agx3_uniform_dma[i].pointer, 4 + 4 * most);
+            EXPECT_EQ(info->agx3_uniform_dma[i].offset_B % 32, 0u);
+         }
+         /* Four per-vertex loads and the other set's descriptor. */
+         EXPECT_EQ(info->device_loads, 5u);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
 }
 
 /* G18G graphics stages (VS and FS) form no constant program, so enabling

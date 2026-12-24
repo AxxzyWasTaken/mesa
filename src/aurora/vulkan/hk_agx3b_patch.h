@@ -32,8 +32,8 @@
 
 /* HK_AGX3_G17P_GRAPHICS_MAX_RANGES: a graphics stage with all its launch
  * copies (hk_g17p_graphics_uniform_ranges()). */
-#define HK_G17P_PATCH_MAX_RANGES  20
-#define HK_G17P_PATCH_MAX_RELOCS  32
+#define HK_G17P_PATCH_MAX_RANGES  32
+#define HK_G17P_PATCH_MAX_RELOCS  48
 #define HK_G17P_PATCH_CLUSTER_GAP ((uint64_t)INT16_MAX + 64)
 
 /* Relocation encoding flags in hk_g17p_patch_reloc::short_mask.

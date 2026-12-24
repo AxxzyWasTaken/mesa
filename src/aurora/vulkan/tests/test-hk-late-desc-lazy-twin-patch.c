@@ -28,8 +28,8 @@
  *     draw parameters. The uniforms of the epilog, the table of spilled render
  *     targets and the blend constants, follow those of the twin instead, which
  *     can have more than the recorded shader.
- *  7. A vertex shader with ray queries that needs all twenty uniform ranges
- *     of a launch records and patches.
+ *  7. A vertex shader with ray queries that needs all uniform ranges of a
+ *     launch records and patches.
  *  8. A patched compute launch with Gen1 native ray queries loads the ray query
  *     block that was uploaded for it, whether it was recorded by a direct or an
  *     indirect dispatch or as a trace-rays template.
@@ -2940,7 +2940,7 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
  * a texture, root data at a run time offset, constants that are no immediates,
  * and all uniform DMA spans, each of a buffer that ends inside it. */
 static nir_shader *
-build_twenty_range_vertex_shader(void)
+build_all_ranges_vertex_shader(void)
 {
    nir_shader *nir = build_sampled_2d_vertex_shader();
    nir_intrinsic_instr *store = final_store(nir);
@@ -2971,7 +2971,7 @@ build_twenty_range_vertex_shader(void)
          .desc_type = nir_descriptor_type_uniform_buffer);
       nir_deref_instr *base = nir_build_deref_cast(
          &b, desc, nir_var_mem_ubo, glsl_vec4_type(), 16);
-      for (unsigned v = 0; v < 3; ++v) {
+      for (unsigned v = 0; v < 2; ++v) {
          pos = nir_fadd(&b, pos, nir_load_deref(
             &b, nir_build_deref_ptr_as_array(&b, base, nir_imm_int(&b, v))));
       }
@@ -3023,7 +3023,7 @@ bind_short_ubos(struct patch_fixture *f, uint64_t distance)
 }
 
 static void
-test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
+test_agx3_all_ranges_ray_query_vertex(enum agx_chip chip)
 {
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
@@ -3042,7 +3042,7 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
    struct hk_api_shader *vs_api =
       compile_stage(&f->dev, MESA_SHADER_VERTEX,
-                    build_twenty_range_vertex_shader(), 2, layouts);
+                    build_all_ranges_vertex_shader(), 2, layouts);
    CHECK(vs_api->late_desc_lazy_twin && vs_api->border_source);
    struct hk_shader *hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];
    CHECK(hw_vs->info.agx3_gen1_fragment_rq);
@@ -3078,12 +3078,12 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
 
    memset(captured, 0, sizeof(captured));
    if (!hk_upload_usc_words(&f->cmd, hw_vs, linked_vs)) {
-      fprintf(stderr, "FAIL: a vertex program with 20 uniform ranges is "
-                      "refused\n");
+      fprintf(stderr, "FAIL: a vertex program with %u uniform ranges is "
+                      "refused\n", HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
       abort();
    }
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
-   CHECK(captured[0].count == 20);
+   CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
    const struct captured_ranges recorded = captured[0];
    const uint64_t root = gfx->root;
 
@@ -3103,7 +3103,7 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
    for (unsigned i = 1; i < 8 && !captured[0].independent; ++i) {
       bind_short_ubos(f, 0x400 + 0x40 * i);
       CHECK(hk_upload_usc_words(&f->cmd, hw_vs, linked_vs) != 0);
-      CHECK(captured[0].count == 20);
+      CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
    }
    CHECK(captured[0].independent);
 
@@ -3128,9 +3128,9 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
                        SHORT_UBO_ADDRESS + i * 0x400);
    }
    /* With the zero tails of the buffers. */
-   CHECK(captured[0].count == 20);
-   fprintf(stderr, "chip %u ray query vertex program with 20 uniform ranges "
-                   "OK\n", chip);
+   CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
+   fprintf(stderr, "chip %u ray query vertex program with %u uniform ranges "
+                   "OK\n", chip, HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
 
    hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
    free(ubo_layout);
@@ -6046,9 +6046,9 @@ main(int argc, char **argv)
       test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode);
    }
    test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE);
-   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G15G);
-   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G16G);
-   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G17P);
+   test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G15G);
+   test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G16G);
+   test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G17P);
    test_agx3_no_helper_scratch(AGX_CHIP_G17P);
    test_agx3_no_helper_scratch(AGX_CHIP_G17S);
    test_edge_cases_g17p();

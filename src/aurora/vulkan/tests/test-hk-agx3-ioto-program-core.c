@@ -2665,18 +2665,20 @@ test_compute_relocation_transactional_guards(void)
    return 0;
 }
 
-/* The largest vertex layout of the collector: twenty ranges that fill the
+/* The largest vertex layout of the collector: all ranges, which fill the
  * uniform file. The launch has no path without a patchable loader, so the
  * program and its relocations must fit whether the ranges share bases or each
  * have their own. */
 static int
-test_g17p_twenty_range_vertex_loader(void)
+test_g17p_largest_vertex_loader(void)
 {
    /* The ray query block, heap pointers, attribute bases and clamps, draw
-    * parameters, draw ID, root and constants, then six spans in two parts. */
+    * parameters, draw ID, root and constants, then twelve spans in two
+    * parts. */
    static const uint16_t sizes[] = {
-      168, 8, 64, 32, 4, 2, 36, 6, 16, 16, 16, 16,
-      16,  16, 16, 16, 16, 16, 16, 16,
+      168, 8, 64, 32, 4, 2, 36, 6,
+      8,   8, 8,  8,  8, 8, 8,  8, 8, 8, 8, 8,
+      8,   8, 8,  8,  8, 8, 8,  8, 8, 8, 8, 8,
    };
    static const enum agx_chip chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P,
@@ -2691,7 +2693,7 @@ test_g17p_twenty_range_vertex_loader(void)
       };
       halfs += sizes[i];
    }
-   CHECK(ARRAY_SIZE(sizes) == 20 && halfs == 512);
+   CHECK(ARRAY_SIZE(sizes) == HK_AGX3_G17P_GRAPHICS_MAX_RANGES && halfs == 512);
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
       for (unsigned independent = 0; independent < 2; ++independent) {
@@ -2779,7 +2781,7 @@ main(int argc, char **argv)
        test_rodata_and_blend_va_bounds() ||
        test_compute_imageblock_stride_truncation() ||
        test_compute_relocation_transactional_guards() ||
-       test_g17p_twenty_range_vertex_loader())
+       test_g17p_largest_vertex_loader())
       return 1;
 
    printf("Borealis AGX3 Ioto program core: %u checks passed\n", checks);
