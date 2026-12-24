@@ -209,6 +209,10 @@ struct hk_g17p_prepared_bind_tail {
    /* Control stream for which a late-desc lazy-twin FS site was recorded on
     * this prepared bind tail, so cross-CS reuse does not miss cs->scratch. */
    struct hk_cs *lazy_twin_cs;
+   /* Control stream that built this prepared bind tail while subset->superset
+    * upgrade tracking was active, preventing cross-CS sharing of a patchable
+    * HAL200 state block. */
+   struct hk_cs *superset_cs;
    struct agx_vdm_hal200_bind_tail tail;
    uint8_t scissors[AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS]
                    [AGX_SCISSOR_LENGTH];
@@ -1485,6 +1489,11 @@ struct hk_rendering_state {
     * draw/clear/split that touches them materializes the pass into a fresh
     * stream via hk_m5_materialize_deferred_colors(). */
    uint8_t deferred_color_mask;
+   /* When color_remapped is true, active resident tile slot `i` serves API
+    * colour attachment `color_api_slot[i]` (`-1` for inactive resident slots),
+    * enabling remapped superset -> subset intra-CB pass merging. */
+   int8_t color_api_slot[HK_MAX_RTS];
+   bool color_remapped;
    bool active_depth;
    bool active_stencil;
    struct hk_attachment depth_att;
@@ -1639,9 +1648,38 @@ hk_render_has_active_stencil(const struct hk_rendering_state *render)
           render->stencil_att.vk_format != VK_FORMAT_UNDEFINED;
 }
 
+static inline int
+hk_render_color_api_slot(const struct hk_rendering_state *render, uint32_t tile)
+{
+   if (tile >= render->color_att_count ||
+       !(render->active_color_mask & BITFIELD_BIT(tile)))
+      return -1;
+   return render->color_remapped ? (int)render->color_api_slot[tile]
+                                 : (int)tile;
+}
+
+static inline int
+hk_render_api_to_tile_slot(const struct hk_rendering_state *render,
+                           uint32_t api_slot)
+{
+   if (!render->color_remapped) {
+      if (api_slot < render->color_att_count &&
+          (render->active_color_mask & BITFIELD_BIT(api_slot)))
+         return (int)api_slot;
+      return -1;
+   }
+   u_foreach_bit(t, render->active_color_mask) {
+      if (t < render->color_att_count &&
+          render->color_api_slot[t] == (int8_t)api_slot)
+         return (int)t;
+   }
+   return -1;
+}
+
 struct hk_render_pass_template_sig {
    struct agx_tilebuffer_layout tilebuffer;
    VkFormat color_formats[HK_MAX_RTS];
+   int8_t color_api_slot[HK_MAX_RTS];
    VkFormat depth_format;
    VkFormat stencil_format;
    VkImageLayout depth_layout;
@@ -1649,6 +1687,7 @@ struct hk_render_pass_template_sig {
    uint32_t color_att_count;
    uint32_t view_mask;
    uint8_t active_color_mask;
+   bool color_remapped;
    bool active_depth;
    bool active_stencil;
    bool no_attachments;
@@ -1663,6 +1702,11 @@ hk_render_pass_template_build(const struct hk_rendering_state *render,
    sig->tilebuffer = render->tilebuffer;
    sig->color_att_count = render->color_att_count;
    sig->active_color_mask = render->active_color_mask;
+   sig->color_remapped = render->color_remapped;
+   if (render->color_remapped) {
+      memcpy(sig->color_api_slot, render->color_api_slot,
+             sizeof(sig->color_api_slot));
+   }
    sig->view_mask = render->view_mask;
    sig->active_depth = render->active_depth;
    sig->active_stencil = render->active_stencil;
@@ -1687,6 +1731,10 @@ hk_render_pass_template_matches(const struct hk_render_pass_template_sig *a,
    return a->valid && b->valid &&
           a->color_att_count == b->color_att_count &&
           a->active_color_mask == b->active_color_mask &&
+          a->color_remapped == b->color_remapped &&
+          (!a->color_remapped ||
+           memcmp(a->color_api_slot, b->color_api_slot,
+                  sizeof(a->color_api_slot)) == 0) &&
           a->view_mask == b->view_mask &&
           a->active_depth == b->active_depth &&
           a->active_stencil == b->active_stencil &&
@@ -2108,6 +2156,8 @@ struct hk_agx3_direct_draw_fast {
    bool draw_params_inline_imm;
    bool draw_params_ready;
    bool uses_base_param;
+   /* The fragment program is only right for draws of one instance. */
+   bool single_instance;
    bool dynbuf_bypass_ready;
    bool vb_has_base_source;
    bool vb_has_clamp_source;
@@ -2340,6 +2390,10 @@ struct hk_graphics_state {
     * shaders are flushed, from the topology that later sets provoking. */
    bool first_fan;
 
+   /* hk_draw() is recording a direct draw of one instance. Every other way to
+    * record a draw leaves this false. */
+   bool single_instance;
+
    struct {
       enum agx_visibility_mode mode;
 
@@ -2553,6 +2607,8 @@ struct hk_graphics_state {
       uint8_t app_color_written;
       uint16_t bg_clear_fill_rt;
       bool reads_tib;
+      /* hk_cmd_zero_flat_inputs() of the draw that `key` was built for. */
+      uint64_t zero_flat;
    } fast_link_fs;
 
    /* Saved VkRenderingInfo for a pass-merge continuation with speculative
@@ -3129,6 +3185,38 @@ struct hk_fs2cs_reads {
  * of its stream) is taken not to overflow the tiler heap. */
 #define HK_G17P_NO_OVERFLOW_PRIMITIVES 256
 
+/* Disjoint producer classes for pre-graphics CDM helper launches that may
+ * overlap via AGX_BARRIER_OVERLAP | AGX_PREGFX and coalesce into a single
+ * visibility flush at producer->consumer boundaries or stream close.
+ *
+ * Launches in the same class are mutually independent (disjoint outputs or
+ * atomic updates) and never read each other's outputs inside pre_gfx. Any
+ * transition to a different class (or to HK_PRE_GFX_OVERLAP_NONE) materializes
+ * one explicit visibility flush before the consumer launches. */
+enum hk_pre_gfx_overlap_class {
+   HK_PRE_GFX_OVERLAP_NONE = 0,
+   /* VDM-only / atomic-stat helpers (robust-index, indirect-VDM builders,
+    * atomic IA/task stats, mesh skip, adjacency index materialization,
+    * M5 task dispatch without task-stat readback, VDM indirect-count
+    * truncation, non-GS tessellation): consumed only by VDM/TA/3D. */
+   HK_PRE_GFX_OVERLAP_VDM,
+   /* Indirect-command argument producers (libagx_predicate_indirect,
+    * libagx_draw_indirect_byte_count): may be consumed by conditional
+    * rendering, DGC widening, robust-index, or VDM. */
+   HK_PRE_GFX_OVERLAP_ARG_PREP,
+   /* Conditional rendering draw-record predication
+    * (libagx_conditional_render): may be consumed by DGC widening,
+    * robust-index, GS/tess setup, or VDM. */
+   HK_PRE_GFX_OVERLAP_CONDITIONAL,
+   /* DGC dynamic index-buffer widening (libagx_dgc_widen_indices): may be
+    * consumed by robust-index, GS/tess, adjacency, or VDM. */
+   HK_PRE_GFX_OVERLAP_DGC_WIDEN,
+   /* Spilled compressed color attachment decompressions in
+    * hk_begin_rendering() (disjointness verified via hk_storage_batch;
+    * disabled under hk_cmd_alias_scope()). */
+   HK_PRE_GFX_OVERLAP_DECOMP,
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -3224,6 +3312,13 @@ struct hk_cs {
     * on this stream. Keeps earlier retired or other-stream transfers from
     * poisoning subsequent pure-SSBO compute barriers. */
    bool has_unflushed_xfer_write;
+   /* AGX3 CDM: set alongside has_unflushed_xfer_write when a tiled image
+    * upload (hk_tiled_upload_pending_flush(), hk_g17p_tiled_upload(), or
+    * hk_dispatch_raw_image_copy() with dest_tiled) wrote tiled image memory
+    * via global stores without setting cdm_stream_has_images. Prevents
+    * catch-all non-transfer MEMORY_READ barriers from deferring the strong
+    * visibility flush for those image uploads. Cleared on any strong flush. */
+   bool has_unflushed_tiled_upload;
 
    /* Per-stream flag set alongside has_unflushed_xfer_write whenever a
     * transfer write in this CDM stream may target an image (or sparse /
@@ -3260,6 +3355,11 @@ struct hk_cs {
     * (libagx_dgc_select_actions / libagx_dgc_patch_roots); materialized before
     * any non-DGC-prep dispatch on the stream or at stream close. */
    bool pending_dgc_prep_flush;
+   /* Deferred strong CDM visibility flush after an overlapping pre-graphics
+    * helper launch of enum hk_pre_gfx_overlap_class; materialized before any
+    * launch of a different class (or HK_PRE_GFX_OVERLAP_NONE) or at stream
+    * close. */
+   uint8_t pending_pre_gfx_overlap_class;
    /* Render stream: a draw runs programs from hk_cmd_buffer::state.
     * indirect_ioto_block. Pre-graphics stream: it waits for the renders whose
     * programs its builders overwrite there. */
@@ -3319,12 +3419,26 @@ struct hk_cs {
     * ALL_GRAPHICS / ALL_COMMANDS with INDIRECT_COMMAND_READ / MEMORY_READ, or
     * explicit INDIRECT_COMMAND_READ_BIT). Cleared on any strong CDM flush. */
    bool pending_indirect_arg_flush;
-   /* G15 CDM (agx_chip_indirect_geometry_flush()): a barrier or plain strong
-    * flush (0x60001560) made prior writes available without emitting the
-    * wide-visibility flush (0x600215fe) that CDM's direct indirect-argument
-    * fetch (Mode-1 GROUPS_MODE) requires on G15. Cleared only on a
-    * memory-scoped / wide-visibility flush or at stream close. */
+   /* AGX3 CDM: set alongside pending_ssbo_image_flush or
+    * pending_xfer_visibility_flush when a deferred barrier carried
+    * VK_ACCESS_2_MEMORY_READ_BIT in a compute-capable destination scope.
+    * Materializes a strong visibility flush before any non-meta compute or
+    * ray-tracing dispatch with a bound descriptor buffer (buffer_active != 0)
+    * or shader binding table (trace_rays_addr != 0), or at stream close.
+    * Cleared on any strong CDM flush. */
+   bool pending_memory_read_flush;
+   /* G15 CDM (agx_chip_indirect_geometry_flush()): a dependency covering
+    * indirect command reads (hk_dependency_covers_indirect_read()) ran while
+    * prior stream writes were not yet behind a wide-visibility flush
+    * (0x600215fe). Plain strong flushes (0x60001560) preserve it so a later
+    * Mode-1 GROUPS_MODE launch upgrades the trailing barrier to 0x600215fe.
+    * Cleared on a wide-visibility flush or at stream close (stream merges
+    * into an indirect-groups successor upgrade via has_indirect_groups). */
    bool pending_indirect_geom_flush;
+   /* AGX3 CDM: this stream emits a direct-CDM indirect launch (Mode-1
+    * GROUPS_MODE or Mode-2 INDIRECT_LOCAL). On G15, merging a predecessor CDM
+    * stream ahead of it must separate them with wide-visibility 0x600215fe. */
+   bool has_indirect_groups;
 
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
@@ -3739,6 +3853,30 @@ struct hk_cs {
       uint32_t count;
       uint32_t capacity;
    } g17p_mesh_skip_pending;
+
+   /* Pre-graphics stream: generated-command root descriptor tables queued
+    * across consecutive graphics vkCmdExecuteGeneratedCommandsEXT() calls.
+    * One libagx_dgc_patch_roots_batch launch patches them all before other
+    * pre-graphics work or stream end. */
+   struct {
+      struct agx_ptr roots;
+      struct agx_ptr desc_indices;
+      struct agx_ptr descs;
+      uint32_t count;
+      uint32_t capacity;
+      uint32_t desc_count;
+      uint32_t desc_capacity;
+   } dgc_patch_pending;
+
+   /* Pre-graphics stream: runtime VDM stream-link truncation jobs queued
+    * across consecutive DrawIndirectCount and counted graphics DGC calls.
+    * One libagx_patch_vdm_indirect_count_batch launch patches them all before
+    * other pre-graphics work or stream end. */
+   struct {
+      struct agx_ptr jobs;
+      uint32_t count;
+      uint32_t capacity;
+   } vdm_truncate_pending;
 
    /* A query copy or reset was recorded into this stream. */
    bool query_access;
@@ -4821,14 +4959,18 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->link_weak_end = NULL;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
+      if (a->current == a->memory_flush_end)
+         a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
+      a->pending_memory_read_flush = false;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
       a->has_unflushed_xfer_write = false;
+      a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
@@ -4856,14 +4998,18 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->link_weak_end = NULL;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
+      if (a->current == a->memory_flush_end)
+         a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
+      a->pending_memory_read_flush = false;
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
       a->has_unflushed_xfer_write = false;
+      a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
@@ -4897,6 +5043,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
                                   &b->g18_compute_resources);
    a->as_build |= b->as_build;
    a->uses_global_atomics |= b->uses_global_atomics;
+   a->has_indirect_groups |= b->has_indirect_groups;
    a->pack_loops |= b->pack_loops;
    a->calls_stream |= b->calls_stream;
    /* Indirect launches can leave pack_dispatches unchanged. A merged
@@ -5032,6 +5179,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
     * the merge, so pending jobs on b would be lost. */
    assert(!b->robust_index_pending.count);
    assert(!b->g17p_mesh_skip_pending.count);
+   assert(!b->dgc_patch_pending.count);
+   assert(!b->vdm_truncate_pending.count);
 
    /* Frame anatomy: the merged command runs b's programs too. Without them
     * its whole duration is charged to a's programs alone. */
@@ -5698,6 +5847,33 @@ struct hk_generated_commands_state {
    struct libagx_dgc_root *roots;
    uint32_t root_count;
    uint32_t root_capacity;
+
+   /* Pre-graphics stream currently batching this command's root patches, and
+    * the slot of `desc` inside `batch_cs->dgc_patch_pending.descs`. */
+   struct hk_cs *batch_cs;
+   uint16_t batch_desc_idx;
+};
+
+#define HK_M5_SUPERSET_MAX_DRAWS 8
+#define HK_M5_SUPERSET_MAX_SITES 16
+
+enum hk_m5_superset_site_kind {
+   HK_M5_SUPERSET_SITE_HAL300_PPP_FS,
+   HK_M5_SUPERSET_SITE_HAL200_PPP_FS,
+   HK_M5_SUPERSET_SITE_LEGACY_PPP_FS,
+};
+
+struct hk_m5_superset_fs_site {
+   enum hk_m5_superset_site_kind kind;
+   void *record_cpu;
+   struct hk_shader *fs;
+   struct hk_linked_shader *linked_fs;
+   struct hk_fast_link_key_fs link_key;
+   struct agx_ppp_hal200_fragment_fields hal200_fields;
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t range_count;
+   uint64_t root_ptr;
+   bool uses_blend_constant;
 };
 
 struct hk_cmd_buffer {
@@ -5923,8 +6099,14 @@ struct hk_cmd_buffer {
       /* Adding overlapping VK_EXT_device_generated_commands preparation
        * launches (libagx_dgc_select_actions / libagx_dgc_patch_roots). */
       bool dgc_prep_recording;
+      /* Active enum hk_pre_gfx_overlap_class while recording an overlapping
+       * pre-graphics helper launch (HK_PRE_GFX_OVERLAP_NONE otherwise). */
+      uint8_t pre_gfx_overlap_class;
       /* Adding to the pre-graphics stream's pending G17P mesh skip jobs. */
       bool g17p_mesh_skip_recording;
+      /* Adding to or flushing pre_gfx::dgc_patch_pending / vdm_truncate_pending. */
+      bool dgc_patch_recording;
+      bool vdm_truncate_recording;
       /* Adding to the pre-graphics stream's lazy Gen9 storage decompression. */
       bool g17p_storage_decomp_recording;
       /* Acquiring the compute stream for a G17P indirect dispatch batch. */
@@ -6050,8 +6232,14 @@ struct hk_cmd_buffer {
           * visible or WAW-ordered to non-attachment stages/accesses/layouts,
           * so a disjoint following render pass must flush it first. */
          bool non_att_visible;
+         /* True if the cleared image was in a layout that hides it from
+          * storage descriptors (e.g. COLOR_ATTACHMENT_OPTIMAL or
+          * TRANSFER_DST_OPTIMAL) when deferred and no subsequent barrier in
+          * this command buffer exposed it to a storage-capable layout. */
+         bool layout_hidden;
          /* Finalized clear-only VDM stream kept alive when an empty clear
-          * pass is deferred on native AGX3 / M5. Dropped if every cleared
+          * pass, or on M5 vkCmdClear*Image() of a compressed image, is
+          * deferred on native AGX3 / M5. Dropped if every cleared
           * attachment it owns is absorbed or superseded; left in
           * control_streams when a later render pass flushes it, so the clear
           * stays on VDM without a VDM->CDM->VDM crossing; dropped for a
@@ -6159,6 +6347,28 @@ struct hk_cmd_buffer {
       uint8_t saved_deferred_clear_count;
       struct hk_deferred_clear saved_deferred_clear[HK_MAX_DEFERRED_CLEARS];
    } m5_deferred_color;
+
+   /* Intra-CB subset -> superset render-pass upgrade tracking. Kept outside
+    * `state` and guarded by `tracking` / `patchable` so resets skip zeroing it. */
+   struct hk_m5_superset_state {
+      bool tracking;
+      bool patchable;
+      bool any_writes_z;
+      bool any_writes_s;
+      struct hk_cs *cs;
+      uint8_t fs_site_count;
+      uint8_t pass_type_site_count;
+      struct agx3_ioto_uniform_range
+         last_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+      uint8_t last_range_count;
+      bool last_ranges_valid;
+      uint64_t last_fs_program;
+      uint64_t last_root_ptr;
+      bool last_uses_blend_constant;
+      VkClearColorValue prev_clear_color[HK_MAX_RTS];
+      struct hk_m5_superset_fs_site fs_sites[HK_M5_SUPERSET_MAX_SITES];
+      uint32_t *pass_type_sites[HK_M5_SUPERSET_MAX_SITES];
+   } m5_superset;
 
    struct {
       struct hk_uploader main, usc, root, vdm, streams;
@@ -6532,6 +6742,19 @@ hk_cmd_buffer_drop_sparse_sites(struct hk_cmd_buffer *cmd, const void *from,
       sites[kept++] = sites[i];
    }
    cmd->sparse_sites.size = kept * sizeof(*sites);
+}
+
+/* Effective pre-graphics overlap class of the launch currently being recorded.
+ * robust_index_recording and indirect_vdm_recording share the VDM-only overlap
+ * domain so back-to-back VDM helpers never insert redundant cross-flushes. */
+static inline uint8_t
+hk_cmd_pre_gfx_overlap_class(const struct hk_cmd_buffer *cmd)
+{
+   if (cmd->state.pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE)
+      return cmd->state.pre_gfx_overlap_class;
+   if (cmd->state.robust_index_recording || cmd->state.indirect_vdm_recording)
+      return HK_PRE_GFX_OVERLAP_VDM;
+   return HK_PRE_GFX_OVERLAP_NONE;
 }
 
 static inline void
@@ -7830,6 +8053,11 @@ void hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
 bool hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     VkImageAspectFlags aspects, const VkClearValue *value,
                     uint32_t range_count, const VkImageSubresourceRange *ranges);
+bool hk_defer_clear_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                       VkImageAspectFlags aspects, const VkClearValue *value,
+                       uint32_t range_count,
+                       const VkImageSubresourceRange *ranges,
+                       bool layout_hidden);
 void hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd,
                                 struct hk_cs *vdm_cs);
 const VkRenderingInfo *
@@ -7888,6 +8116,8 @@ void hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd,
                                    struct hk_cs *cs);
 void hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs);
+void hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 /* Record the first command-buffer recording failure and its site without
  * pulling __vk_errorf from libvulkan_runtime into standalone unit tests. */
@@ -8116,17 +8346,23 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
    /* Other work for a pre-graphics stream follows the robust-index repairs
     * recorded before it. Launched here, before this call can decide to end
-    * the stream, so the launch never runs inside the stream's own end. */
+    * the stream, so the launch never runs inside the stream's own end.
+    * Clear any active caller overlap class around recursive drains so the
+    * drained work never inherits an unrelated producer class. */
+   const uint8_t saved_overlap_class = cmd->state.pre_gfx_overlap_class;
    if (compute && *ptr && !cmd->state.robust_index_recording) {
       if (unlikely((*ptr)->robust_index_pending.count)) {
+         cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
          hk_flush_robust_index_pending(cmd, *ptr);
+         cmd->state.pre_gfx_overlap_class = saved_overlap_class;
          if (vk_command_buffer_has_error(&cmd->vk))
             return NULL;
       }
       if (ptr == &cmd->current_cs.pre_gfx && *ptr &&
           unlikely((*ptr)->robust_index_only)) {
          (*ptr)->robust_index_only = false;
-         (*ptr)->overlap_precomp_end = NULL;
+         if (hk_cmd_pre_gfx_overlap_class(cmd) != HK_PRE_GFX_OVERLAP_VDM)
+            (*ptr)->overlap_precomp_end = NULL;
          if ((*ptr)->sync.robust_index_pre_gfx) {
             if (cmd->state.indirect_vdm_recording) {
                (*ptr)->sync.robust_index_pre_gfx = false;
@@ -8145,22 +8381,45 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    }
    if (compute && *ptr && unlikely((*ptr)->g17p_mesh_skip_pending.count) &&
        !cmd->state.g17p_mesh_skip_recording) {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       hk_flush_g17p_mesh_skip_pending(cmd, *ptr);
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
+   if (compute && *ptr && unlikely((*ptr)->dgc_patch_pending.count) &&
+       !cmd->state.dgc_patch_recording && !cmd->state.vdm_truncate_recording) {
+      hk_flush_dgc_patch_pending(cmd, *ptr);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
+   if (compute && *ptr && unlikely((*ptr)->vdm_truncate_pending.count) &&
+       !cmd->state.vdm_truncate_recording && !cmd->state.dgc_patch_recording) {
+      hk_flush_vdm_truncate_pending(cmd, *ptr);
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
    }
 
    if (compute && *ptr && unlikely((*ptr)->pending_indirect.size) &&
        !cmd->state.pending_indirect_recording) {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       hk_flush_pending_indirect(cmd, *ptr);
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
    }
 
    if (*ptr && (*ptr)->g18_dispatch_sealed) {
-      if ((*ptr)->imm_writes.size)
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      if (unlikely((*ptr)->dgc_patch_pending.count))
+         hk_flush_dgc_patch_pending(cmd, *ptr);
+      if (*ptr && unlikely((*ptr)->vdm_truncate_pending.count))
+         hk_flush_vdm_truncate_pending(cmd, *ptr);
+      if (*ptr && (*ptr)->imm_writes.size)
          hk_dispatch_imm_writes(cmd, *ptr);
-      *ptr = NULL;
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
+      if (*ptr && (*ptr)->g18_dispatch_sealed)
+         *ptr = NULL;
    }
 
    /* A recorded dependency may have ordered the open general compute stream
@@ -8175,13 +8434,19 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
    /* Work for the pre-graphics stream follows batched tessellation, geometry,
     * or conservative-mesh stages of the draws recorded before it. Queueing a
-    * G17P mesh-skip job only appends CPU metadata without emitting CDM work. */
+    * G17P mesh-skip, DGC root-patch, or VDM-truncate job only appends CPU
+    * metadata without emitting CDM work. */
    if (ptr == &cmd->current_cs.pre_gfx &&
        !cmd->state.g17p_mesh_skip_recording &&
+       !cmd->state.dgc_patch_recording &&
+       !cmd->state.vdm_truncate_recording &&
        ((cmd->tess_batch.draws && !cmd->tess_batch.recording) ||
         (cmd->gs_batch.draws && !cmd->gs_batch.recording) ||
-        (cmd->mesh_cons_batch.draws && !cmd->mesh_cons_batch.recording)))
+        (cmd->mesh_cons_batch.draws && !cmd->mesh_cons_batch.recording))) {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       hk_tess_batch_flush(cmd);
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
+   }
 
    /* Drain queued imm_writes on the general compute stream before any non-imm
     * compute work or query reset acquires it, and rotate off if draining
@@ -8189,7 +8454,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (compute && ptr == &cmd->current_cs.cs && *ptr &&
        unlikely((*ptr)->imm_writes.size) &&
        (!cmd->state.imm_write_recording || cmd->state.query_reset_recording)) {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       hk_dispatch_imm_writes(cmd, *ptr);
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
       if (*ptr && (*ptr)->g18_dispatch_sealed)
@@ -8299,8 +8566,11 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
    assert(*ptr != NULL);
    if (compute && unlikely((*ptr)->query_reset_pending) &&
-       !cmd->state.query_reset_recording)
+       !cmd->state.query_reset_recording) {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       hk_flush_query_resets(cmd, *ptr);
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
+   }
    if (compute && cmd->state.as_build_recording)
       (*ptr)->as_build = true;
    /* Transfer entry points also reuse an open CDM stream, so note each use,
@@ -8769,6 +9039,36 @@ hk_cmd_generates_indices(const struct hk_cmd_buffer *cmd)
           cmd->state.generated.index_token;
 }
 
+/* Whether an AGX3+ fragment shader cannot observe any root bytes modified by
+ * generated push-constant tokens (`push_dwords`). On AGX2, agx3_root_reads is
+ * not populated, so conservatively return false. */
+static inline bool
+hk_fs_ignores_generated_push(const struct hk_cmd_buffer *cmd,
+                             const struct hk_shader *fs, uint64_t push_dwords)
+{
+   if (!fs || !agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip))
+      return false;
+   if (fs->info.agx3_root_reads &
+       (HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT))
+      return false;
+   if (push_dwords && (fs->info.agx3_root_reads & HK_ROOT_READS_PUSH) &&
+       (!fs->info.agx3_push_read_dwords ||
+        (fs->info.agx3_push_read_dwords & push_dwords)))
+      return false;
+   return true;
+}
+
+/* Whether an AGX3+ fragment shader cannot observe any root bytes modified by
+ * the currently active graphics generated commands. */
+static inline bool
+hk_fs_ignores_generated_tokens(const struct hk_cmd_buffer *cmd,
+                               const struct hk_shader *fs)
+{
+   const struct hk_generated_commands_state *gen = &cmd->state.generated;
+   return !gen->vertex_bindings &&
+          hk_fs_ignores_generated_push(cmd, fs, gen->push_dwords);
+}
+
 /* Have the tokens of the current sequence written to a root table. False, with
  * the command buffer in error, if that is not possible. */
 bool hk_cmd_note_generated_root(struct hk_cmd_buffer *cmd, uint64_t address,
@@ -9180,6 +9480,20 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
             return;
          }
       }
+      if (unlikely(cs->dgc_patch_pending.count)) {
+         hk_flush_dgc_patch_pending(cmd, cs);
+         if (*ptr != cs) {
+            hk_cmd_buffer_end_compute_internal(cmd, ptr);
+            return;
+         }
+      }
+      if (unlikely(cs->vdm_truncate_pending.count)) {
+         hk_flush_vdm_truncate_pending(cmd, cs);
+         if (*ptr != cs) {
+            hk_cmd_buffer_end_compute_internal(cmd, ptr);
+            return;
+         }
+      }
       if (unlikely(cs->pending_indirect.size))
          hk_flush_pending_indirect(cmd, cs);
       if (unlikely(cs->query_reset_pending))
@@ -9410,6 +9724,27 @@ bool hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *info,
                                bool allow_owned_deferred_clear);
 bool hk_m5_g17p_storage_split_before_draw(struct hk_cmd_buffer *cmd);
+uint64_t hk_superset_upload_fs_program(
+   struct hk_cmd_buffer *cmd, struct hk_device *dev, struct hk_shader *s,
+   struct hk_linked_shader *linked,
+   const struct hk_m5_superset_fs_site *site);
+
+static inline void
+hk_m5_superset_clear(struct hk_cmd_buffer *cmd)
+{
+   cmd->m5_superset.tracking = false;
+   cmd->m5_superset.patchable = false;
+   cmd->m5_superset.cs = NULL;
+   cmd->m5_superset.last_ranges_valid = false;
+}
+
+static inline void
+hk_m5_superset_note_draw(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
+{
+   if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs &&
+                cs->stats.cmds > HK_M5_SUPERSET_MAX_DRAWS))
+      hk_m5_superset_clear(cmd);
+}
 
 /* Return whether a physical render was finalized (empty renders can vanish). */
 static inline void
@@ -9471,6 +9806,12 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
    if (cmd->current_cs.pre_gfx &&
        unlikely(cmd->current_cs.pre_gfx->g17p_mesh_skip_pending.count))
       hk_flush_g17p_mesh_skip_pending(cmd, cmd->current_cs.pre_gfx);
+   if (cmd->current_cs.pre_gfx &&
+       unlikely(cmd->current_cs.pre_gfx->dgc_patch_pending.count))
+      hk_flush_dgc_patch_pending(cmd, cmd->current_cs.pre_gfx);
+   if (cmd->current_cs.pre_gfx &&
+       unlikely(cmd->current_cs.pre_gfx->vdm_truncate_pending.count))
+      hk_flush_vdm_truncate_pending(cmd, cmd->current_cs.pre_gfx);
 
    assert(final_end || !cmd->used_gfx ||
           cmd->state.gfx.render.deferred_color_mask == 0);
@@ -10130,7 +10471,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
    if (cmd->state.gfx.render.color_att_count == 0 ||
-       cmd->state.gfx.render.lazy_clears.count > 0) {
+       cmd->state.gfx.render.lazy_clears.count > 0 ||
+       cmd->m5_superset.tracking) {
       if (!cs->m5_shader_reads_external &&
           (pre_raster_complex ||
            (hw_vs && (hw_vs->info.reads_external_memory ||
@@ -10246,9 +10588,7 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
    }
 
-   const bool upgrade_pre_img = pre_before && pre->sync.pre_gfx_no_img_sync;
-   if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
-       !upgrade_pre_img)
+   if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch)
       return;
 
    if (!hw_vs->info.reads_images)
@@ -10611,12 +10951,44 @@ void hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
 void hk_cmd_dispatch_indirect_addr(VkCommandBuffer command_buffer,
                                    VkDeviceAddress address);
 
+/* Where the records of one indirect-count or counted generated draw start in
+ * the VDM stream, as runs of evenly spaced addresses. Starts in the caller's
+ * stack array and moves to the heap when that is full. */
+struct hk_vdm_span_list {
+   struct libagx_vdm_draw_span *spans;
+   struct libagx_vdm_draw_span *stack_spans;
+   uint32_t cap;
+   uint32_t count;
+};
+
+/* Runtime VDM stream-link truncation state for a counted graphics
+ * vkCmdExecuteGeneratedCommandsEXT() call. */
+struct hk_dgc_vdm_truncate {
+   struct hk_cs *cs;
+   struct hk_vdm_span_list spans;
+   struct libagx_vdm_draw_span stack_spans[64];
+   bool active;
+};
+
 /* The draws and dispatches of vkCmdExecuteGeneratedCommandsEXT(). args are the
  * indirect arguments of a sequence, args_size_B covers those of all. */
 void hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd, uint64_t args,
                                   uint64_t args_size_B, uint64_t count);
 void hk_cmd_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
                            bool indexed);
+bool hk_cmd_dgc_vdm_truncate_begin(struct hk_cmd_buffer *cmd,
+                                   struct hk_dgc_vdm_truncate *trunc,
+                                   uint64_t args, uint64_t args_size_B,
+                                   uint64_t total_size_B, uint32_t stride_B,
+                                   uint32_t action_words, uint32_t max_count,
+                                   bool indexed);
+bool hk_cmd_dgc_vdm_truncate_record(struct hk_cmd_buffer *cmd,
+                                    struct hk_dgc_vdm_truncate *trunc,
+                                    uint32_t seq, uint64_t args, bool indexed);
+void hk_cmd_dgc_vdm_truncate_end(struct hk_cmd_buffer *cmd,
+                                 struct hk_dgc_vdm_truncate *trunc,
+                                 uint64_t count_addr, uint32_t max_count,
+                                 bool ok);
 void hk_cmd_draw_mesh_generated(struct hk_cmd_buffer *cmd, uint64_t grid);
 bool hk_cmd_multi_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
                                  uint64_t args_size_B, uint32_t stride_B,
@@ -10659,6 +11031,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    cs->anatomy_strong_tails++;
    cs->strong_flush_end = cs->current;
    cs->weak_barrier_end = NULL;
+   cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
    if (cmd->vk.base.device &&
        agx_chip_indirect_geometry_flush(hk_cmd_buffer_device(cmd)->dev.chip)) {
       cs->memory_flush_end = cs->current;

@@ -379,56 +379,13 @@ cf_list_is_single_empty_block(struct exec_list *list)
    return exec_list_is_empty(&nir_cf_node_as_block(node)->instr_list);
 }
 
-/* Detect a single top-level compute bounds guard (e.g. `if (gid < dims)`)
+/* Detect a dominant top-level compute bounds guard (e.g. `if (gid < dims)`)
  * wrapping > 80% of main's blocks so it does not incur the /8 cold-branch
- * penalty and preserves relative priority against speculative inner branches. */
+ * penalty and preserves relative priority against speculative inner branches.
+ * Small setup ifs (such as `if (local_invocation_index == 0)` shared-memory
+ * initialization) preceding the guard are tolerated. */
 static const nir_cf_node *
 find_top_level_compute_guard(nir_shader *nir)
-{
-   if (!mesa_shader_stage_is_compute(nir->info.stage))
-      return NULL;
-
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   if (!impl)
-      return NULL;
-
-   nir_if *guard = NULL;
-   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
-      if (node->type == nir_cf_node_loop)
-         return NULL;
-      if (node->type == nir_cf_node_if) {
-         if (guard)
-            return NULL;
-         guard = nir_cf_node_as_if(node);
-      }
-   }
-   if (!guard)
-      return NULL;
-
-   const unsigned total = count_cf_blocks(&impl->body);
-   if (total == 0)
-      return NULL;
-
-   const unsigned then_blocks = count_cf_blocks(&guard->then_list);
-   const unsigned else_blocks = count_cf_blocks(&guard->else_list);
-   const unsigned dominant = MAX2(then_blocks, else_blocks);
-   const unsigned wrapped = then_blocks + else_blocks;
-   const bool one_arm_empty =
-      cf_list_is_single_empty_block(&guard->else_list) ||
-      cf_list_is_single_empty_block(&guard->then_list);
-
-   if (dominant * 5u > total * 4u ||
-       (one_arm_empty && wrapped * 5u > total * 4u))
-      return &guard->cf_node;
-
-   return NULL;
-}
-
-/* Like find_top_level_compute_guard, but tolerate small setup ifs (such as
- * `if (local_invocation_index == 0)` shared-memory initialization) before a
- * dominant top-level bounds guard wrapping > 80% of main's blocks. */
-static const nir_cf_node *
-find_top_level_compute_guard_agx3c(nir_shader *nir)
 {
    if (!mesa_shader_stage_is_compute(nir->info.stage))
       return NULL;
@@ -472,6 +429,20 @@ find_top_level_compute_guard_agx3c(nir_shader *nir)
       return &guard->cf_node;
 
    return NULL;
+}
+
+static float
+agx_profile_loop_branch_cost(nir_shader *nir)
+{
+   /* Prefer the uniforms feeding the inner fog walk, where a dependent load
+    * can drain the loop. In the composite pass, leave room for shared values
+    * above the conditional samples. */
+   const struct agx_shader_profile *profile = agx_shader_profile(nir);
+   if (profile->kind == AGX_PROFILE_FOG)
+      return 0.25f;
+   if (profile->remat == AGX_REMAT_COMPOSITE)
+      return 4.0f;
+   return 2.0f;
 }
 
 static float
@@ -3517,6 +3488,7 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       weight_ctx.branches = branches;
       weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
       weight_ctx.min_weight = min_execution_weight(nir);
+      weight_ctx.loop_branch_cost = agx_profile_loop_branch_cost(nir);
       options.cb_data = &weight_ctx;
    } else if (agx3c) {
       /* Match AGX3B general uniform capacity (500 halves for fragment,
@@ -3552,19 +3524,9 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
                               nir_metadata_block_index);
          branches = surviving_branches(nir, &options, sizes, flatten);
          weight_ctx.branches = branches;
-         weight_ctx.top_level_guard = find_top_level_compute_guard_agx3c(nir);
+         weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
          weight_ctx.min_weight = min_execution_weight(nir);
-
-         /* Prefer the uniforms feeding the inner fog walk, where a
-          * dependent load can drain the loop. In the composite pass,
-          * leave room for shared values above the conditional samples.
-          */
-         const struct agx_shader_profile *profile = agx_shader_profile(nir);
-         if (profile->kind == AGX_PROFILE_FOG)
-            weight_ctx.loop_branch_cost = 0.25f;
-         else if (profile->remat == AGX_REMAT_COMPOSITE)
-            weight_ctx.loop_branch_cost = 4.0f;
-
+         weight_ctx.loop_branch_cost = agx_profile_loop_branch_cost(nir);
          options.cb_data = &weight_ctx;
       }
    }

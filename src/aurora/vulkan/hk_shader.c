@@ -23,6 +23,7 @@
 #include "hk_nir_fold_passthrough_gs.h"
 #include "hk_nir_vertex_preamble.h"
 #include "hk_nir_root_size.h"
+#include "hk_nir_single_instance.h"
 #include "hk_nir_lower_tes_rq.h"
 #include "hk_native_write_class.h"
 #include "aurora/compiler/agx3_compute_program.h"
@@ -923,6 +924,16 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
     * before agx_preprocess_nir() calls agx_nir_lower_subgroups_for_target(),
     * which would otherwise unroll them into up to 10 copies of each FP64 op. */
    NIR_PASS(_, nir, hk_nir_lower_fp64_subgroups);
+
+   /* Preserve the source evaluation order of gl_Position before
+    * agx_preprocess_nir_*() runs nir_opt_algebraic() and nir_lower_flrp():
+    * use-count-gated reassociations would otherwise evaluate the same
+    * position expression differently between a depth/G-buffer VS and a
+    * forward VS that also exports intermediates as varyings.  Must run
+    * after agx_nir_opt_matrix_chain(), which requires fast-math flags. */
+   if (nir->info.stage == MESA_SHADER_VERTEX &&
+       agx_chip_agx3_path(pre_chip))
+      NIR_PASS(_, nir, agx_nir_preserve_position_order);
 
    /* Optimize but allow copies because we haven't lowered them yet. */
    if (agx_chip_native_agx3(pre_chip) &&
@@ -14975,8 +14986,13 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * agx_optimize_nir while the native path is still available.
     * Only a profitability hint, later promotion remains unconditional.
     */
+   const bool border_removable =
+      !hk_layouts_have_late_sampled_descriptors(set_layout_count, set_layouts) ||
+      (allow_late_twin &&
+       hk_late_desc_lazy_twins_enabled(dev, nir->info.stage, next_stage_mask));
    const bool defer_border_merge =
-      lowered_border && nir->info.stage == MESA_SHADER_FRAGMENT &&
+      lowered_border && hk_lazy_border_min_lod_supported(dev->dev.chip) &&
+      border_removable &&
       !p_atomic_read(&hk_device_physical(dev)->border_emulation);
    if (!defer_border_merge && !nir->info.internal &&
        agx_isa_is_agx3(agx_chip_isa_encoding(dev->dev.chip))) {
@@ -19134,7 +19150,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          NIR_PASS(_, nir, agx_nir_specialize_sample_count, native_samples);
 
       /* Borealis offers programmable locations only for multisampling. */
-      if (agx_chip_g17_m5(dev->dev.chip) && native_samples == 1)
+      if (hk_chip_shares_center_w(dev->dev.chip, native_samples))
          NIR_PASS(_, nir, agx_nir_share_center_w, native_samples);
 
       if (!shader->info.fs.m5_inline_sample_shading)
@@ -19151,6 +19167,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          hk_fs_lower_first_fan(dev, nir, hk_fs_folds_first_fan(dev, key));
       shader->info.fs.needs_first_fan_variant =
          folded_first_fan && !key->fs.static_non_first_fan;
+      shader->info.fs.flat_inputs = hk_nir_flat_inputs(nir);
    } else if (sw_stage == MESA_SHADER_TESS_EVAL ||
               sw_stage == MESA_SHADER_TESS_CTRL) {
 
@@ -19210,6 +19227,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          if (sw_stage == MESA_SHADER_VERTEX &&
              agx_chip_agx3_path(dev->dev.chip))
             NIR_PASS(_, nir, agx_nir_preserve_position_order);
+         if (sw_stage == MESA_SHADER_VERTEX)
+            shader->info.single_instance_zero =
+               hk_nir_single_instance_zero_outputs(nir);
          hk_lower_hw_vs(dev, nir, shader, kill_psiz,
                         agx_chip_agx3_path(dev->dev.chip),
                         default_layer, hk_clip_m1_1(dev, features),
@@ -20958,6 +20978,9 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, agx_nir_apply_api_mask_to_force_early, dev->dev.chip);
    if (lr_samples)
       NIR_PASS(_, nir, agx_nir_specialize_sample_count, lr_samples);
+
+   if (hk_chip_shares_center_w(dev->dev.chip, native_samples))
+      NIR_PASS(_, nir, agx_nir_share_center_w, native_samples);
 
    if (!nir->info.fs.uses_sample_shading)
       NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);

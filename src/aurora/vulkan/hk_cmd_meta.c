@@ -6573,6 +6573,8 @@ hk_g17p_tiled_upload(struct hk_cmd_buffer *cmd,
    disp->CmdDispatch(cb, groups[0], groups[1], groups[2]);
    cmd->state.xfer_global_store_recording = was_global_store;
    cmd->state.meta_overlap = was_meta_overlap;
+   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
 }
 
 static_assert(sizeof(struct hk_tiled_upload_region) == 64,
@@ -6910,6 +6912,9 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
    cmd->state.xfer_upload_recording = was_xfer_upload;
    hk_sync_xfer_end(cmd);
 
+   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
+
    if (pending.crossed_barrier) {
       const VkMemoryBarrier2 barrier = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -7146,6 +7151,9 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
       cmd, agx_3d(args.width_el, args.height_el, args.slice_count),
       AGX_BARRIER_OVERLAP, args, variant);
    cmd->state.xfer_global_store_recording = was_global_store;
+   if (args.dest_tiled && cmd->current_cs.cs &&
+       cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
 }
 
 static void
@@ -9011,7 +9019,9 @@ hk_m5_is_compressed_r11(const struct hk_image *image)
  *    compression metadata to uncompressed on full-level overwrites (or
  *    decompress in place via libagx_agx3_decompress on partial rectangles,
  *    skipping tiles that are already uncompressed) and then store raw 32-bit
- *    words directly into the GPU-tiled body.
+ *    words directly into the GPU-tiled body. On M5 both sample a tile before
+ *    they write its metadata: fragment shaders could go on using the old one
+ *    otherwise (agx_chip_raw_metadata_writes_stale()).
  *  - Reads from compressed B10G11R11 (CopyImageToBuffer, CopyImage) stay
  *    strictly read-only: each thread inspects the source 16x16 tile's 64-bit
  *    metadata word and loads raw 32-bit words from the packed body for
@@ -10512,10 +10522,9 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
 
    /* Graphics-stage PBE imageStore writes to compressed storage images stay in
     * the PBE/compression coherency domain and race with out-of-band raw device
-    * loads. On M5 (G17S), raw CDM device-memory writes to compressed
-    * destinations also bypass the on-chip texture/AIL compression-metadata
-    * cache populated by prior render-pass sampling, causing subsequent texture
-    * reads to decode stale metadata against fresh pixels (0xffffffff / -NaN).
+    * loads. Raw writes to a compressed destination can also leave texture reads
+    * with stale metadata (0xffffffff / -NaN), see
+    * agx_chip_raw_metadata_writes_stale().
     * Compressed MSAA images also achieve high hardware compression ratios
     * where copying the full uncompressed backing store transfers far more DRAM
     * traffic than the compressed meta path. */
@@ -10523,7 +10532,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       src->vk.usage | dst->vk.usage |
       src->vk.stencil_usage | dst->vk.stencil_usage;
    const bool disallow_compressed =
-      agx_chip_hal300_path(dev->dev.chip) ||
+      agx_chip_raw_metadata_writes_stale(dev->dev.chip) ||
       (all_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
       src->vk.samples > VK_SAMPLE_COUNT_1_BIT;
 
@@ -11759,6 +11768,8 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    hk_fs2cs_flush_pending(cmd);
    if (cmd->used_gfx)
       cmd->state.gfx.render.copy_1to1.valid = false;
+   if (unlikely(cmd->m5_superset.tracking))
+      hk_m5_superset_clear(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
@@ -11799,9 +11810,12 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
                              VK_IMAGE_ASPECT_STENCIL_BIT) | active_zs;
       }
       if (att.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
-         if (att.colorAttachment >= HK_MAX_RTS ||
-             !(render->active_color_mask & BITFIELD_BIT(att.colorAttachment)))
+         const int tile_slot =
+            hk_render_api_to_tile_slot(render, att.colorAttachment);
+         if (tile_slot < 0)
             att.aspectMask &= ~VK_IMAGE_ASPECT_COLOR_BIT;
+         else
+            att.colorAttachment = (uint32_t)tile_slot;
       }
       if (!att.aspectMask)
          continue;

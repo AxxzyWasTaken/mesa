@@ -119,6 +119,7 @@ static unsigned checks;
    ROW(agx_chip_uses_legacy_precompiled_programs(c),                           \
        "1111 00000 0000 000000 0 0")                                            \
    ROW(agx_chip_hal300_path(c), "0000 00000 0000 001111 1 0")                   \
+   ROW(agx_chip_raw_metadata_writes_stale(c), "0000 00000 0000 001111 1 0")     \
    ROW(agx_chip_agx3_path(c), "0000 01110 0100 101111 1 0")                     \
    ROW(agx_chip_agx3bc_path(c), "0000 01110 0100 101111 0 0")                   \
    ROW(agx_chip_uses_attachment_hints(c), "0000 01110 0100 100000 1 0")         \

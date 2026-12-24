@@ -447,22 +447,10 @@ entry_has_buf_alias(const struct hk_g17p_storage_dirty_entry *entry)
    return hk_g17p_storage_image_may_alias_buffer(entry->image);
 }
 
-/* Storage descriptors name an image in GENERAL, RENDERING_LOCAL_READ or
- * SHARED_PRESENT (VUID-VkWriteDescriptorSet-descriptorType-04152). */
 static bool
 layout_hides_storage(VkImageLayout layout)
 {
-   switch (layout) {
-   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
-   case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
-      return true;
-   default:
-      return false;
-   }
+   return hk_g17p_storage_layout_hides_storage(layout);
 }
 
 /* Whether a storage shader can skip decompressing the entry. A buffer or
@@ -1622,6 +1610,27 @@ cmd_range_is_exposed(const struct hk_g17p_storage_cmd_state *st,
          return true;
    }
    return false;
+}
+
+void
+hk_g17p_storage_cmd_mark_dirty_ex(struct hk_cmd_buffer *cmd,
+                                  struct hk_image *image,
+                                  uint32_t base_mip, uint32_t mip_count,
+                                  uint32_t base_layer, uint32_t layer_count,
+                                  bool layout_hidden)
+{
+   struct hk_g17p_storage_dirty_entry entry;
+   if (!cmd || !make_dirty_entry(image, base_mip, mip_count, base_layer,
+                                 layer_count, &entry))
+      return;
+
+   const bool hidden =
+      layout_hidden && !cmd->in_meta &&
+      !cmd_range_is_exposed(&cmd->g17p_storage, image, entry.base_mip,
+                            entry.mip_count, entry.base_layer,
+                            entry.layer_count);
+   cmd_mark_dirty(cmd, image, entry.base_mip, entry.mip_count,
+                  entry.base_layer, entry.layer_count, hidden);
 }
 
 void

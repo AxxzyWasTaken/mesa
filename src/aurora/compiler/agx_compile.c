@@ -13431,11 +13431,12 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
 }
 
 static bool
-agx_lower_sincos(nir_shader *shader, unsigned native, bool m5)
+agx_lower_sincos(nir_shader *shader, unsigned native, bool try_first_quadrant)
 {
    struct agx_sincos_options opts = {
       .native = native,
-      .try_first_quadrant = m5 && shader->info.stage == MESA_SHADER_COMPUTE,
+      .try_first_quadrant =
+         try_first_quadrant && shader->info.stage == MESA_SHADER_COMPUTE,
    };
    return nir_shader_lower_instructions(shader, agx_lower_sincos_filter,
                                         agx_lower_sincos_impl, &opts);
@@ -14184,9 +14185,18 @@ agx_nir_has_alu64(const nir_shader *nir, nir_op opcode)
    return false;
 }
 
+#define AGX_POSITION_ORDER_VAR_MODES                                           \
+   (nir_var_function_temp | nir_var_shader_temp | nir_var_shader_out)
+
 struct agx_position_order_state {
    struct set *seen;
+   struct set *seen_cf;
+   struct set *seen_stores;
+   struct set *vars;
    struct util_dynarray todo;
+   unsigned any_var_modes;
+   unsigned all_var_modes;
+   bool vars_dirty;
 };
 
 static void
@@ -14210,40 +14220,119 @@ agx_position_order_control(struct agx_position_order_state *state,
                            nir_block *block)
 {
    for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
-      if (node->type == nir_cf_node_if)
-         agx_position_order_add(state, nir_cf_node_as_if(node)->condition.ssa);
-   }
-}
+      if (_mesa_set_search(state->seen_cf, node))
+         break;
+      _mesa_set_add(state->seen_cf, node);
 
-/* Preserve the source addition order of position, including shared operands.
- * A depth-only link must not reassociate its position differently merely
- * because a color link also uses an intermediate as a varying. Contracting
- * a multiply/add remains allowed; no other output is made invariant here. */
-bool
-agx_nir_preserve_position_order(nir_shader *nir)
-{
-   struct agx_position_order_state state = {
-      .seen = _mesa_pointer_set_create(NULL),
-   };
-   util_dynarray_init(&state.todo, NULL);
-   bool progress = false;
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
+      if (node->type == nir_cf_node_if) {
+         agx_position_order_add(state, nir_cf_node_as_if(node)->condition.ssa);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_foreach_block_in_cf_node(loop_block, node) {
+            if (!nir_block_ends_in_jump(loop_block))
                continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_store_output &&
-                nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_POS) {
-               agx_position_order_add(&state, intr->src[0].ssa);
-               agx_position_order_control(&state, block);
+            nir_jump_type jump =
+               nir_instr_as_jump(nir_block_last_instr(loop_block))->type;
+            if (jump == nir_jump_return || jump == nir_jump_halt) {
+               agx_position_order_control(state, loop_block);
+               continue;
             }
+            nir_cf_node *enclosing = loop_block->cf_node.parent;
+            while (enclosing && enclosing != node &&
+                   enclosing->type != nir_cf_node_loop)
+               enclosing = enclosing->parent;
+            if (enclosing == node)
+               agx_position_order_control(state, loop_block);
          }
       }
    }
+}
 
-   while (util_dynarray_num_elements(&state.todo, nir_def *)) {
-      nir_def *def = util_dynarray_pop(&state.todo, nir_def *);
+static bool
+agx_position_order_deref_is_pos(const nir_deref_instr *deref)
+{
+   const nir_deref_instr *member = NULL;
+   for (const nir_deref_instr *d = deref; d; d = nir_deref_instr_parent(d)) {
+      if (d->deref_type == nir_deref_type_struct) {
+         member = d;
+      } else if (d->deref_type == nir_deref_type_var) {
+         const nir_variable *var = d->var;
+         if (var->data.mode != nir_var_shader_out)
+            return false;
+         if (var->num_members > 0) {
+            if (member) {
+               return member->strct.index < (unsigned)var->num_members &&
+                      var->members[member->strct.index].location ==
+                         VARYING_SLOT_POS;
+            }
+            for (unsigned i = 0; i < (unsigned)var->num_members; i++) {
+               if (var->members[i].location == VARYING_SLOT_POS)
+                  return true;
+            }
+            return false;
+         }
+         return var->data.location == VARYING_SLOT_POS;
+      }
+   }
+   return false;
+}
+
+static bool
+agx_position_order_deref_tracked(const struct agx_position_order_state *state,
+                                 const nir_deref_instr *deref)
+{
+   if (agx_position_order_deref_is_pos(deref))
+      return true;
+
+   const nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (var) {
+      return _mesa_set_search(state->vars, var) != NULL ||
+             (var->data.mode & state->all_var_modes) != 0;
+   }
+
+   return (deref->modes & state->any_var_modes) != 0;
+}
+
+static void
+agx_position_order_deref_indices(struct agx_position_order_state *state,
+                                 nir_deref_instr *deref)
+{
+   for (nir_deref_instr *d = deref; d; d = nir_deref_instr_parent(d)) {
+      if (nir_deref_instr_is_arr(d))
+         agx_position_order_add(state, d->arr.index.ssa);
+      if (d->instr.block)
+         agx_position_order_control(state, d->instr.block);
+      if (d->deref_type == nir_deref_type_cast && !nir_deref_instr_parent(d))
+         agx_position_order_add(state, d->parent.ssa);
+   }
+}
+
+static void
+agx_position_order_visit_deref_store(struct agx_position_order_state *state,
+                                     nir_intrinsic_instr *intr,
+                                     nir_block *block)
+{
+   if (_mesa_set_search(state->seen_stores, &intr->instr))
+      return;
+
+   nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+   if (!dst || !agx_position_order_deref_tracked(state, dst))
+      return;
+
+   _mesa_set_add(state->seen_stores, &intr->instr);
+   agx_position_order_deref_indices(state, dst);
+   agx_position_order_add(state, intr->src[1].ssa);
+   if (intr->intrinsic == nir_intrinsic_memcpy_deref)
+      agx_position_order_add(state, intr->src[2].ssa);
+   agx_position_order_control(state, block);
+}
+
+static bool
+agx_position_order_drain(struct agx_position_order_state *state)
+{
+   bool progress = false;
+
+   while (util_dynarray_num_elements(&state->todo, nir_def *)) {
+      nir_def *def = util_dynarray_pop(&state->todo, nir_def *);
       nir_instr *instr = nir_def_instr(def);
       if (instr->type == nir_instr_type_alu) {
          nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -14253,13 +14342,104 @@ agx_nir_preserve_position_order(nir_shader *nir)
          alu->fp_math_ctrl |= flags;
       } else if (instr->type == nir_instr_type_phi) {
          nir_foreach_phi_src(src, nir_instr_as_phi(instr))
-            agx_position_order_control(&state, src->pred);
+            agx_position_order_control(state, src->pred);
+      } else if (instr->type == nir_instr_type_deref) {
+         nir_deref_instr *deref = nir_instr_as_deref(instr);
+         if (deref->deref_type == nir_deref_type_var) {
+            nir_variable *var = deref->var;
+            if ((var->data.mode & AGX_POSITION_ORDER_VAR_MODES) &&
+                !_mesa_set_search(state->vars, var)) {
+               _mesa_set_add(state->vars, var);
+               state->any_var_modes |= var->data.mode;
+               state->vars_dirty = true;
+            }
+         } else if (deref->deref_type == nir_deref_type_cast &&
+                    !nir_deref_instr_parent(deref)) {
+            unsigned modes = deref->modes & AGX_POSITION_ORDER_VAR_MODES;
+            if ((state->all_var_modes & modes) != modes) {
+               state->all_var_modes |= modes;
+               state->any_var_modes |= modes;
+               state->vars_dirty = true;
+            }
+         }
       }
       if (instr->block)
-         agx_position_order_control(&state, instr->block);
-      nir_foreach_src(instr, agx_position_order_src, &state);
+         agx_position_order_control(state, instr->block);
+      nir_foreach_src(instr, agx_position_order_src, state);
    }
+
+   return progress;
+}
+
+/* Preserve the source addition order of position, including shared operands.
+ * A depth-only link must not reassociate its position differently merely
+ * because a color link also uses an intermediate as a varying. Contracting
+ * a multiply/add remains allowed; no other output is made invariant here.
+ *
+ * Works both before I/O lowering (store_deref/copy_deref/memcpy_deref to
+ * VARYING_SLOT_POS and through intermediate temp variables, e.g. from
+ * nir_lower_io_vars_to_temporaries) and after I/O lowering (store_output). */
+bool
+agx_nir_preserve_position_order(nir_shader *nir)
+{
+   struct agx_position_order_state state = {
+      .seen = _mesa_pointer_set_create(NULL),
+      .seen_cf = _mesa_pointer_set_create(NULL),
+      .seen_stores = _mesa_pointer_set_create(NULL),
+      .vars = _mesa_pointer_set_create(NULL),
+   };
+   util_dynarray_init(&state.todo, NULL);
+   bool progress = false;
+   bool has_deref_stores = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_output) {
+               if (nir_intrinsic_io_semantics(intr).location ==
+                   VARYING_SLOT_POS) {
+                  agx_position_order_add(&state, intr->src[0].ssa);
+                  agx_position_order_add(&state, intr->src[1].ssa);
+                  agx_position_order_control(&state, block);
+               }
+            } else if (intr->intrinsic == nir_intrinsic_store_deref ||
+                       intr->intrinsic == nir_intrinsic_copy_deref ||
+                       intr->intrinsic == nir_intrinsic_memcpy_deref) {
+               has_deref_stores = true;
+               agx_position_order_visit_deref_store(&state, intr, block);
+            }
+         }
+      }
+   }
+
+   progress |= agx_position_order_drain(&state);
+
+   while (state.vars_dirty && has_deref_stores) {
+      state.vars_dirty = false;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_store_deref ||
+                   intr->intrinsic == nir_intrinsic_copy_deref ||
+                   intr->intrinsic == nir_intrinsic_memcpy_deref) {
+                  agx_position_order_visit_deref_store(&state, intr, block);
+               }
+            }
+         }
+      }
+      progress |= agx_position_order_drain(&state);
+   }
+
    util_dynarray_fini(&state.todo);
+   _mesa_set_destroy(state.vars, NULL);
+   _mesa_set_destroy(state.seen_stores, NULL);
+   _mesa_set_destroy(state.seen_cf, NULL);
    _mesa_set_destroy(state.seen, NULL);
 
    /* Only ALU math-control flags changed: no instruction, def or block did. */
@@ -17490,15 +17670,18 @@ pre_preamble:
        * so only M5 also shares saturating ends. */
       if (byte_indices || m5) {
          bool shared = false;
+         bool folded = false;
          NIR_PASS(shared, nir, agx_nir_share_bounds, m5);
-         if (nir->info.stage == MESA_SHADER_FRAGMENT)
-            NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
-         if (shared) {
+         /* Preserve the per-row usub_sat pattern matched later by
+          * AGX_PROFILE_VERTEX guard_full_rows(). */
+         if (agx_shader_profile(nir)->kind != AGX_PROFILE_VERTEX)
+            NIR_PASS(folded, nir, agx_nir_fold_field_offsets);
+         if (shared || folded) {
             bool dyn_collapsed = false;
             NIR_PASS(dyn_collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
             pre_fuse_dirty = true;
             NIR_PASS(_, nir, nir_opt_copy_prop);
-            if (dyn_collapsed)
+            if (dyn_collapsed || folded)
                NIR_PASS(_, nir, nir_opt_cse);
             NIR_PASS(_, nir, nir_opt_dce);
          }
@@ -24044,7 +24227,7 @@ after_schedule:
 
    if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
        !key->is_helper && !key->fast_compile &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
        agx_shader_profile(nir)->remat == AGX_REMAT_OPAQUE)
       AGX_PASS(ctx, agx3_fold_material_scale);
 
@@ -26032,7 +26215,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       const unsigned native =
          g17p ? 1 : (native_fragment_depth || g18g) ? 2 : 0;
       if (native) {
-         NIR_PASS(_, nir, agx_lower_sincos, native, m5);
+         NIR_PASS(_, nir, agx_lower_sincos, native, g17p || m5);
       } else {
          NIR_PASS(_, nir, agx_nir_lower_sincos);
          if (!nir->info.internal)
@@ -26126,7 +26309,8 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
        * implicit-derivative texture and quad/subgroup uses per consumer.
        */
       if (!post_lower) {
-         bool keep_light_phi = m5 && nir->info.stage == MESA_SHADER_COMPUTE &&
+         bool keep_light_phi = (g17p || m5) &&
+                               nir->info.stage == MESA_SHADER_COMPUTE &&
                                agx_shader_profile(nir)->keep_light_phi;
          NIR_PASS(_, nir, agx_nir_opt_sink_branch_alu, keep_light_phi);
       }
@@ -33996,7 +34180,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
        !form_preamble) {
       bool shared = false;
       NIR_PASS(shared, nir, agx_nir_share_bounds, true);
-      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      if (agx_shader_profile(nir)->kind != AGX_PROFILE_VERTEX)
          NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
       if (shared) {
          post_opt_progress = true;
@@ -34249,8 +34433,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      info->varyings.fs.nr_cf = key->fs.cf_base;
-      assign_coefficient_regs(nir, &info->varyings.fs);
+      if (key->fs_varyings_hint) {
+         info->varyings.fs = *key->fs_varyings_hint;
+      } else {
+         info->varyings.fs.nr_cf = key->fs.cf_base;
+         assign_coefficient_regs(nir, &info->varyings.fs);
+      }
       post_opt_progress = true;
    }
 
@@ -34905,7 +35093,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (stage == MESA_SHADER_COMPUTE && !key->is_helper && !key->secondary &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
        !info->agx3_uniform_dma_count &&
        agx_shader_profile(nir)->kind == AGX_PROFILE_FOG &&
        agx_reuse_fog_inputs(nir, key->reserved_preamble, info->push_count)) {
@@ -34918,7 +35106,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       agx_opt_profile_nir(nir);
 
    if (stage == MESA_SHADER_VERTEX && !key->fast_compile && !key->is_helper &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
        agx_vertex_loop_setup(nir, agx_shader_profile(nir)->kind == AGX_PROFILE_VERTEX)) {
       NIR_PASS(_, nir, nir_opt_cse);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -34926,7 +35114,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (stage == MESA_SHADER_COMPUTE && !key->fast_compile && !key->is_helper &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
        agx_profile_ray(nir) && agx_share_ray_fetches(nir)) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);

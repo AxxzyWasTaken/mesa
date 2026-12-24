@@ -511,6 +511,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST) != 0;
    const bool allow_att_write_images =
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES) != 0;
+   const bool allow_memory_read =
+      (flags & HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ) != 0;
 
    if (!dep || dep->pNext != NULL ||
        (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
@@ -591,15 +593,19 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
     * index, and AS_READ/WRITE accesses emitted by D3D12->Vulkan layers stay
     * deferred until an actual image/sampler/texel-buffer, indirect, transfer,
     * ray-traversal, or stream-end consumer runs.
-    * MEMORY_READ_BIT and DESCRIPTOR_BUFFER_READ_BIT_EXT remain rejected
-    * unconditionally so descriptor-buffer or catch-all read visibility flushes
-    * immediately. */
+    * When HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ is set, MEMORY_READ_BIT is
+    * also deferred and the caller tracks pending_memory_read_flush so
+    * descriptor-buffer and ray-tracing SBT launches materialize the flush.
+    * Explicit DESCRIPTOR_BUFFER_READ_BIT_EXT, COMMAND_PREPROCESS_READ_BIT_EXT,
+    * SHADER_BINDING_TABLE_READ_BIT_KHR, and HOST accesses remain rejected
+    * unconditionally. */
    const VkAccessFlags2 allowed_access =
       VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
       VK_ACCESS_2_SHADER_READ_BIT |
       VK_ACCESS_2_SHADER_WRITE_BIT |
       (allow_all_commands ? VK_ACCESS_2_MEMORY_WRITE_BIT : 0) |
+      (allow_memory_read ? VK_ACCESS_2_MEMORY_READ_BIT : 0) |
       VK_ACCESS_2_UNIFORM_READ_BIT |
       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
@@ -869,6 +875,8 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
       (flags & HK_COHERENT_XFER_ALLOW_ATT_WRITE) != 0;
    const bool allow_xfer_stage_src =
       (flags & HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC) != 0;
+   const bool allow_memory_read =
+      (flags & HK_COHERENT_XFER_ALLOW_MEMORY_READ) != 0;
    const VkPipelineStageFlags2 disallowed_stages =
       VK_PIPELINE_STAGE_2_HOST_BIT |
       VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
@@ -904,7 +912,8 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
       VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT |
       VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
       VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
-      VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT;
+      VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT |
+      VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR;
    const VkPipelineStageFlags2 xfer_src_stages =
       xfer_stages | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
    const VkAccessFlags2 xfer_src_access =
@@ -916,10 +925,15 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
        (dst_access & disallowed_dst_access))
       return false;
 
-   /* MEMORY_READ includes descriptor and indirect reads when their stages
-    * are in scope. Only a transfer-only destination limits it to reads
-    * covered by the coherent global-store path. */
-   if ((dst_access & VK_ACCESS_2_MEMORY_READ_BIT) && (dst_stage & ~xfer_stages))
+   /* MEMORY_READ includes descriptor, SBT, and indirect reads when their
+    * stages are in scope. Without allow_memory_read, only a transfer-only
+    * destination limits it to reads covered by the coherent global-store path;
+    * with allow_memory_read, the caller arms pending_memory_read_flush so
+    * descriptor-buffer and ray-tracing SBT launches (and pending_xfer_visibility_flush
+    * for indirect, image, and stream-end consumers) materialize the flush. */
+   if (!allow_memory_read &&
+       (dst_access & VK_ACCESS_2_MEMORY_READ_BIT) &&
+       (dst_stage & ~xfer_stages))
       return false;
 
    if ((src_stage & xfer_src_stages) &&

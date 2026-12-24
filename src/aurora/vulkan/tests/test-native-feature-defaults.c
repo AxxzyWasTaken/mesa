@@ -917,6 +917,20 @@ main(void)
    assert(!hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_AGX2));
    assert(!hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_UNKNOWN));
 
+   /* Single-sample smooth/centroid 1/W sharing applies to every AGX3 path
+    * chip (native AGX3B, M5, and G18G) and never to MSAA or unkeyed draws. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i) {
+      assert(hk_chip_shares_center_w(elide_chips[i], 1));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 0));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 2));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 4));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 8));
+   }
+   assert(!hk_chip_shares_center_w(AGX_CHIP_G13G, 1));
+   assert(!hk_chip_shares_center_w(AGX_CHIP_G14X, 1));
+   assert(!hk_chip_shares_center_w(AGX_CHIP_G15P, 1));
+   assert(!hk_chip_shares_center_w(AGX_CHIP_UNKNOWN, 1));
+
    puts("native feature defaults: ok");
    return 0;
 }

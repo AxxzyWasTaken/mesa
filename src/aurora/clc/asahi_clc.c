@@ -379,6 +379,8 @@ target_supports_program(const char *target, const nir_function *func)
       return !strcmp(target, "g17g");
    if (!strcmp(func->name, "libagx_agx3_decompress"))
       return target_has_spill_decompress(target);
+   if (!strcmp(func->name, "libagx_agx3_reset_compression_metadata"))
+      return agx_chip_raw_metadata_writes_stale(target_chip(target));
 
    if (!strcmp(target, "g17g") &&
        !strncmp(func->name, "libagx_d3d12_", strlen("libagx_d3d12_")))
@@ -431,10 +433,12 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_predicate_indirect") ||
           !strcmp(func->name, "libagx_build_indirect_vdm") ||
           !strcmp(func->name, "libagx_build_indirect_vdm_coalesce") ||
-          /* Runtime VDM stream truncation for drawIndirectCount: one
-           * invocation, binary search over constant spans, save/restore of one
-           * 8-byte VDM record header with a pre-packed VDM_STREAM_LINK. */
+          /* Runtime VDM stream truncation for drawIndirectCount and counted
+           * generated draw sequences: binary search over constant spans and
+           * save/restore of one 8-byte VDM record header with a pre-packed
+           * VDM_STREAM_LINK, either single-job or batched across calls. */
           !strcmp(func->name, "libagx_patch_vdm_indirect_count") ||
+          !strcmp(func->name, "libagx_patch_vdm_indirect_count_batch") ||
           /* VK_KHR_ray_tracing_pipeline's indirect trace-rays setup.  One
            * invocation, three constant loads, global stores and shifts
            * -- no atomics, no barriers, no printf, no scratch. */
@@ -533,6 +537,7 @@ target_supports_program(const char *target, const nir_function *func)
            * the shape of libagx_write_adj_indices_indirect: a heap allocation,
            * one barrier, then an index load and a 32-bit store each. */
           !strcmp(func->name, "libagx_dgc_patch_roots") ||
+          !strcmp(func->name, "libagx_dgc_patch_roots_batch") ||
           !strcmp(func->name, "libagx_dgc_select_actions") ||
           !strcmp(func->name, "libagx_dgc_widen_indices");
 }
@@ -759,7 +764,8 @@ compile_variant(FILE *fp_c, const nir_shader *kernel,
       }
 
       if (!strcmp(libfunc->name, "libagx_m5_decompress_rgba16f") ||
-          !strcmp(libfunc->name, "libagx_agx3_decompress")) {
+          !strcmp(libfunc->name, "libagx_agx3_decompress") ||
+          !strcmp(libfunc->name, "libagx_agx3_reset_compression_metadata")) {
          key.g17p_texture_uniform_base = AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
          NIR_PASS(_, clone, nir_shader_intrinsics_pass,
                   lower_m5_decompress_load, nir_metadata_none, NULL);

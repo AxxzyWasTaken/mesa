@@ -198,6 +198,28 @@ libagx_dgc_patch_root(CONST struct libagx_dgc_desc *desc,
                           root->size_B);
 }
 
+/*
+ * Patch one entry of a batched libagx_dgc_patch_roots_batch() launch, where
+ * each root table selects its owning struct libagx_dgc_desc from `descs` via
+ * `desc_indices[idx]`.
+ */
+static inline void
+libagx_dgc_patch_root_batch_one(CONST uint64_t *descs,
+                                CONST uint16_t *desc_indices,
+                                CONST struct libagx_dgc_root *roots,
+                                uint32_t idx, uint32_t count)
+{
+   if (idx >= count)
+      return;
+
+   const uint64_t desc_addr = descs[desc_indices[idx]];
+   if (!desc_addr)
+      return;
+
+   libagx_dgc_patch_root((CONST struct libagx_dgc_desc *)(uintptr_t)desc_addr,
+                         &roots[idx]);
+}
+
 /* Bytes per index for the type an index buffer token names, or 0. */
 static inline uint32_t
 libagx_dgc_index_size(uint32_t type, bool dxgi)
