@@ -278,9 +278,13 @@ agx_gallium_set_null_native_texture(enum agx_descriptor_generation generation,
    return agx_set_null_native_texture(generation, out);
 }
 
-bool agx_gallium_pack_native_pbe(enum agx_descriptor_generation generation,
-                                 struct agx_gallium_pbe_descriptor *out,
-                                 const struct AGX_PBE *semantic);
+static inline bool
+agx_gallium_pack_native_pbe(enum agx_descriptor_generation generation,
+                            struct agx_gallium_pbe_descriptor *out,
+                            const struct AGX_PBE *semantic)
+{
+   return agx_pack_native_pbe(generation, out, semantic);
+}
 
 static inline bool
 agx_gallium_pack_g18_native_pbe(struct agx_gallium_pbe_descriptor *out,

@@ -2351,7 +2351,8 @@ main(void)
       assert(!hk_pack_native_pbe(10, &packed, &semantic));
       semantic.buffer -= 16;
       semantic.page_aligned_layers = true;
-      assert(!hk_pack_native_pbe(10, &packed, &semantic));
+      assert(hk_pack_native_pbe(10, &packed, &semantic));
+      assert(!memcmp(&packed, expected_pbe, sizeof(expected_pbe)));
       semantic.page_aligned_layers = false;
       semantic.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
       assert(hk_pack_native_pbe(10, &packed, &semantic));

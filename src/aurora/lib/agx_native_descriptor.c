@@ -596,7 +596,10 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
          legacy->layout == AGX_LAYOUT_LINEAR || interchange
             ? legacy->stride + 4
             : 0,
-      .page_aligned_layers = legacy->page_aligned_layers,
+      /* A layout has the flag for all its layers. The compressed packet of a
+       * single one has no place for it (Gen10). */
+      .page_aligned_layers =
+         (legacy->compressed && !layered) ? false : legacy->page_aligned_layers,
       .srgb = legacy->srgb,
    };
 

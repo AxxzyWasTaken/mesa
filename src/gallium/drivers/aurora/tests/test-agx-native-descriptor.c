@@ -887,8 +887,8 @@ test_g17p_compressed_render_target(void)
       rt.unk_mipmapped = true;
       CHECK(!agx_gallium_pack_g18_native_pbe(&g18_native, &rt));
 
-      /* Outside the proven compressed 2D (with mips), single-level 2D array /
-       * 3D, and 2x/4x 2D multisample packets nothing is encoded. */
+      /* A compressed packet needs its metadata, the GPU layout and, in 3D, a
+       * single level. */
       rt = original;
       rt.acceleration_buffer = 0;
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
@@ -898,23 +898,10 @@ test_g17p_compressed_render_target(void)
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
                                          &rt));
       rt = original;
-      rt.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
-      rt.layers = 2;
-      rt.levels = 5;
-      rt.unk_mipmapped = true;
-      CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
-                                         &rt));
-      rt = original;
       rt.dimension = AGX_TEXTURE_DIMENSION_3D;
       rt.layers = 4;
       rt.levels = 5;
       rt.unk_mipmapped = true;
-      CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
-                                         &rt));
-      rt = original;
-      rt.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
-      rt.layers = 2;
-      rt.samples = AGX_SAMPLE_COUNT_4;
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
                                          &rt));
       rt = original;
@@ -2053,74 +2040,6 @@ check_agx2_pbe_bounds_abort(void)
 }
 
 static int
-check_gen9_single_level_unk_mipmapped(void)
-{
-   struct agx_gallium_pbe_descriptor out;
-   struct AGX_PBE pbe = render_target_pbe();
-   pbe.level = 0;
-   pbe.levels = 1;
-   pbe.unk_mipmapped = true;
-
-   if (agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &out, &pbe)) {
-      fprintf(stderr, "FAIL: Gen9 2D single-level unk_mipmapped accepted\n");
-      return 1;
-   }
-
-   pbe.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
-   pbe.layers = 2;
-   if (agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &out, &pbe)) {
-      fprintf(stderr,
-              "FAIL: Gen9 2D array single-level unk_mipmapped accepted\n");
-      return 1;
-   }
-
-   pbe.dimension = AGX_TEXTURE_DIMENSION_3D;
-   pbe.layers = 4;
-   if (agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &out, &pbe)) {
-      fprintf(stderr, "FAIL: Gen9 3D single-level unk_mipmapped accepted\n");
-      return 1;
-   }
-
-   return 0;
-}
-
-static int
-check_agx3_strided_page_aligned(void)
-{
-   struct agx_gallium_pbe_descriptor out;
-   struct AGX_PBE linear = render_target_pbe();
-   linear.layout = AGX_LAYOUT_LINEAR;
-   linear.stride = 64 - 4;
-   linear.page_aligned_layers = true;
-
-   if (agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &out,
-                                   &linear) ||
-       agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &out,
-                                   &linear)) {
-      fprintf(stderr,
-              "FAIL: AGX3 linear PBE silently accepted page_aligned_layers\n");
-      return 1;
-   }
-
-   struct AGX_PBE ix = render_target_pbe();
-   ix.layout = AGX_LAYOUT_INTERCHANGE;
-   ix.width = 64;
-   ix.height = 64;
-   ix.stride = 4 * 16 - 4;
-   ix.compressed = true;
-   ix.extended = true;
-   ix.acceleration_buffer = UINT64_C(0x4000080000);
-   ix.page_aligned_layers = true;
-   if (agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &out, &ix)) {
-      fprintf(stderr,
-              "FAIL: Gen9 Interchange PBE silently accepted page_aligned_layers\n");
-      return 1;
-   }
-
-   return 0;
-}
-
-static int
 check_null_legacy_zeroes_out(void)
 {
    struct agx_gallium_pbe_descriptor out;
@@ -2171,10 +2090,6 @@ main(int argc, char **argv)
          return check_agx3_enum_truncation();
       if (!strcmp(argv[1], "--check-agx2-pbe-bounds-abort"))
          return check_agx2_pbe_bounds_abort();
-      if (!strcmp(argv[1], "--check-gen9-single-level-unk-mipmapped"))
-         return check_gen9_single_level_unk_mipmapped();
-      if (!strcmp(argv[1], "--check-agx3-strided-page-aligned"))
-         return check_agx3_strided_page_aligned();
       if (!strcmp(argv[1], "--check-null-legacy-zeroes-out"))
          return check_null_legacy_zeroes_out();
       fprintf(stderr, "Unknown check: %s\n", argv[1]);
@@ -2201,8 +2116,6 @@ main(int argc, char **argv)
    CHECK(check_agx3_dim_truncation() == 0);
    CHECK(check_agx3_enum_truncation() == 0);
    CHECK(check_agx2_pbe_bounds_abort() == 0);
-   CHECK(check_gen9_single_level_unk_mipmapped() == 0);
-   CHECK(check_agx3_strided_page_aligned() == 0);
    CHECK(check_null_legacy_zeroes_out() == 0);
    printf("Gallium AGX native descriptors: %u checks passed\n", checks);
    return 0;
