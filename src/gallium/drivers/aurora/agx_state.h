@@ -2152,6 +2152,11 @@ void agx_legalize_compression(struct agx_context *ctx,
                               struct agx_resource *rsrc,
                               enum pipe_format format);
 
+void agx_legalize_render_compression(struct agx_context *ctx,
+                                     struct agx_resource *rsrc,
+                                     enum pipe_format format, unsigned level,
+                                     unsigned layer);
+
 struct agx_transfer {
    struct threaded_transfer base;
    void *map;
@@ -2483,6 +2488,24 @@ void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
 
 void agx_blit_render(struct pipe_context *pipe,
                      const struct pipe_blit_info *info);
+
+/* SNORM does not round trip through a shader, so its bytes are copied as SINT.
+ * The formats that start with alpha or X have no SINT form in the format table.
+ * RGBA does for them too: both sides of a copy use the same format, so the
+ * order of the channels does not matter. */
+static inline enum pipe_format
+agx_snorm_copy_format(enum pipe_format format)
+{
+   if (!util_format_is_snorm(format))
+      return format;
+
+   const enum pipe_format sint = util_format_snorm_to_sint(format);
+   if (ail_is_valid_pixel_format(sint))
+      return sint;
+
+   assert(util_format_get_blocksize(format) == 4);
+   return PIPE_FORMAT_R8G8B8A8_SINT;
+}
 
 void agx_run_late_resolve(struct agx_context *ctx);
 

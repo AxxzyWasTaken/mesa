@@ -197,6 +197,30 @@ agx_legalize_compression(struct agx_context *ctx, struct agx_resource *rsrc,
    }
 }
 
+/* As agx_legalize_compression(), for a colour view that is rendered to. The
+ * end-of-tile program needs an image descriptor for it, and that takes fewer
+ * formats of a compressed image than a texture descriptor. On M5, multisampled
+ * RGBA8 can be stored compressed as UNORM or SNORM but not as UINT. A render
+ * without a descriptor is dropped, so ask the function that packs it.
+ */
+void
+agx_legalize_render_compression(struct agx_context *ctx,
+                                struct agx_resource *rsrc,
+                                enum pipe_format format, unsigned level,
+                                unsigned layer)
+{
+   agx_legalize_compression(ctx, rsrc, format);
+
+   /* Depth and stencil attachments have no such descriptor. A texture is only
+    * compressed if its own format can be stored, and sRGB is stored as UNORM.
+    */
+   if (rsrc && rsrc->layout.compressed &&
+       !util_format_is_depth_or_stencil(format) &&
+       util_format_linear(format) != util_format_linear(rsrc->layout.format) &&
+       !agx_level_renderable(ctx, &rsrc->base.b, format, level, layer))
+      agx_decompress(ctx, rsrc, "Render target format");
+}
+
 static void
 agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
                       unsigned start_slot, unsigned count,
@@ -2073,6 +2097,29 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
          agx_decompress(ctx, zs, "Legacy G15 ZLS compression limit");
    }
 
+   /* Decompressing copies the texture with the blitter, which saves
+    * ctx->framebuffer and binds it again at the end. Do it before `state` is in
+    * there, or the same view is bound again, needs the same copy, and so on
+    * without end. */
+   for (unsigned i = 0; i < state->nr_cbufs; ++i) {
+      struct agx_resource *cb = agx_resource(state->cbufs[i].texture);
+      if (cb && !ctx->blitter->running)
+         cb->rendered_to = true;
+      agx_legalize_render_compression(ctx, cb, state->cbufs[i].format,
+                                      state->cbufs[i].level,
+                                      state->cbufs[i].first_layer);
+   }
+
+   if (state->resolve) {
+      struct agx_resource *res = agx_resource(state->resolve);
+      if (!ctx->blitter->running)
+         res->rendered_to = true;
+      agx_legalize_compression(ctx, res, state->resolve->format);
+   }
+
+   agx_legalize_compression(ctx, agx_resource(state->zsbuf.texture),
+                            state->zsbuf.format);
+
    util_copy_framebuffer_state(&ctx->framebuffer, state);
    ctx->g17g_mrt_spills_known = false;
    ctx->g17g_mrt_resident_known = false;
@@ -2085,23 +2132,6 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
     */
    if (agx_chip_hal300_path(agx_device(pctx->screen)->chip))
       pipe_resource_reference(&ctx->framebuffer.resolve, NULL);
-
-   for (unsigned i = 0; i < state->nr_cbufs; ++i) {
-      struct agx_resource *cb = agx_resource(ctx->framebuffer.cbufs[i].texture);
-      if (cb && !ctx->blitter->running)
-         cb->rendered_to = true;
-      agx_legalize_compression(ctx, cb, ctx->framebuffer.cbufs[i].format);
-   }
-
-   if (state->resolve) {
-      struct agx_resource *res = agx_resource(state->resolve);
-      if (!ctx->blitter->running)
-         res->rendered_to = true;
-      agx_legalize_compression(ctx, res, state->resolve->format);
-   }
-
-   agx_legalize_compression(ctx, agx_resource(ctx->framebuffer.zsbuf.texture),
-                            ctx->framebuffer.zsbuf.format);
 
    agx_try_zs_merge(ctx, state);
 
