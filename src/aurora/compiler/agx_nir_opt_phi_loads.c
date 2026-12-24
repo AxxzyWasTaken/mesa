@@ -57,12 +57,13 @@ struct phi_word {
    bool done;
 };
 
-static bool
-match_loaded_word(nir_def *def, const nir_block *merge,
-                  struct loaded_word *word)
+/* The component of a load that `def` is, directly or converted to 16 bits. The
+ * result has no def if there is no load that this pass can move. */
+static nir_scalar
+chase_loaded_word(nir_def *def)
 {
+   const nir_scalar none = {0};
    nir_scalar s = nir_scalar_resolved(def, 0);
-   *word = (struct loaded_word){0};
 
    if (nir_scalar_is_alu(s)) {
       switch (nir_scalar_alu_op(s)) {
@@ -71,30 +72,48 @@ match_loaded_word(nir_def *def, const nir_block *merge,
       case nir_op_u2u16:
          break;
       default:
-         return false;
+         return none;
       }
-      word->conversion = nir_def_as_alu(s.def);
       s = nir_scalar_chase_alu_src(s, 0);
       s = nir_scalar_chase_movs(s);
    }
 
    if (!nir_scalar_is_intrinsic(s))
-      return false;
+      return none;
 
    nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
    if (load->intrinsic != nir_intrinsic_load_agx &&
        load->intrinsic != nir_intrinsic_load_constant_agx)
-      return false;
+      return none;
 
    const enum gl_access_qualifier access = nir_intrinsic_access(load);
    if (!(access & ACCESS_CAN_REORDER) ||
        (access & (ACCESS_VOLATILE | ACCESS_COHERENT)))
-      return false;
+      return none;
 
    const enum pipe_format format = nir_intrinsic_format(load);
    if (!(format == PIPE_FORMAT_R32_UINT && load->def.bit_size == 32) &&
        !(format == PIPE_FORMAT_R16_UINT && load->def.bit_size == 16))
+      return none;
+
+   return s;
+}
+
+static bool
+match_loaded_word(nir_def *def, const nir_block *merge,
+                  struct loaded_word *word)
+{
+   const nir_scalar s = chase_loaded_word(def);
+   *word = (struct loaded_word){0};
+
+   if (!s.def)
       return false;
+
+   const nir_scalar value = nir_scalar_resolved(def, 0);
+   if (nir_scalar_is_alu(value))
+      word->conversion = nir_def_as_alu(value.def);
+
+   nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
 
    /* A load from before the branch is not one that the branch chose. */
    if (nir_block_dominates(load->instr.block, (nir_block *)merge))
@@ -544,44 +563,6 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
    return progress;
 }
 
-static bool
-is_candidate_load_src(nir_def *def, unsigned *bit_size)
-{
-   nir_scalar s = nir_scalar_resolved(def, 0);
-   if (nir_scalar_is_alu(s)) {
-      switch (nir_scalar_alu_op(s)) {
-      case nir_op_f2f16:
-      case nir_op_i2i16:
-      case nir_op_u2u16:
-         s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
-         break;
-      default:
-         return false;
-      }
-   }
-
-   if (!nir_scalar_is_intrinsic(s))
-      return false;
-
-   nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
-   if (load->intrinsic != nir_intrinsic_load_agx &&
-       load->intrinsic != nir_intrinsic_load_constant_agx)
-      return false;
-
-   const enum gl_access_qualifier access = nir_intrinsic_access(load);
-   if (!(access & ACCESS_CAN_REORDER) ||
-       (access & (ACCESS_VOLATILE | ACCESS_COHERENT)))
-      return false;
-
-   const enum pipe_format format = nir_intrinsic_format(load);
-   if (!(format == PIPE_FORMAT_R32_UINT && load->def.bit_size == 32) &&
-       !(format == PIPE_FORMAT_R16_UINT && load->def.bit_size == 16))
-      return false;
-
-   *bit_size = load->def.bit_size;
-   return true;
-}
-
 /* Cheap pre-scan so the trial loop does not clone shaders with no matching
  * merge phis. */
 bool
@@ -612,10 +593,9 @@ agx_nir_has_phi_load_candidate(nir_shader *shader)
             if (!s0 || !s1)
                continue;
 
-            unsigned bs[2];
-            if (is_candidate_load_src(s0->src.ssa, &bs[0]) &&
-                is_candidate_load_src(s1->src.ssa, &bs[1]) &&
-                bs[0] == bs[1]) {
+            const nir_scalar w0 = chase_loaded_word(s0->src.ssa);
+            const nir_scalar w1 = chase_loaded_word(s1->src.ssa);
+            if (w0.def && w1.def && w0.def->bit_size == w1.def->bit_size) {
                halves += phi->def.bit_size / 16;
                if (halves > 4)
                   return true;
