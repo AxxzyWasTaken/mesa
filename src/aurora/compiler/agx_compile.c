@@ -8167,8 +8167,16 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
                 I->src[s].size != AGX_SIZE_16)
                continue;
             agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-            agx_index wide = agx_temp(ctx, AGX_SIZE_32);
-            agx_fmov_to(&b, wide, I->src[s]);
+            agx_index wide = agx_temp(ctx, AGX_SIZE_32), half = I->src[s];
+            /* AGX3B's widening has no form with abs and neg together. Give it
+             * the abs and leave the minus of -|h| to the wide value. */
+            const bool negate =
+               ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && half.abs &&
+               half.neg;
+            if (negate)
+               half.neg = false;
+            agx_fmov_to(&b, wide, half);
+            wide.neg = negate;
             I->src[s] = wide;
             progress = true;
          }
