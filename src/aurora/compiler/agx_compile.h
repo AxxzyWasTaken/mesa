@@ -615,8 +615,9 @@ struct agx_device_key {
    /* Encoding used by the instruction packer, before any transcoding. */
    enum agx_isa_encoding encoding;
 
-   /* Does the target GPU need explicit cluster coherency for atomics?
-    * Only used on G13X.
+   /* Does the target GPU need explicit coherency between clusters or dies?
+    * Used for atomics on G13X and for fragment shader stores on multi-die
+    * AGX3C GPUs.
     */
    enum u_tristate needs_g13x_coherency;
 
