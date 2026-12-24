@@ -72,6 +72,7 @@ get_dynamic_state_groups(BITSET_WORD *dynamic,
 
    if (groups & MESA_VK_GRAPHICS_STATE_DISCARD_RECTANGLES_BIT) {
       BITSET_SET(dynamic, MESA_VK_DYNAMIC_DR_RECTANGLES);
+      BITSET_SET(dynamic, MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT);
       BITSET_SET(dynamic, MESA_VK_DYNAMIC_DR_ENABLE);
       BITSET_SET(dynamic, MESA_VK_DYNAMIC_DR_MODE);
    }
@@ -560,8 +561,16 @@ vk_discard_rectangles_state_init(struct vk_discard_rectangles_state *dr,
 {
    memset(dr, 0, sizeof(*dr));
 
-   if (dr_info == NULL)
+   if (dr_info == NULL) {
+      /* From the Vulkan spec: "If all [discard rectangle] dynamic states are
+       * enabled, the application can omit this structure [...]. In this case
+       * vkCmdSetDiscardRectangleEXT must be called to set the discard
+       * rectangle for all indices [0, maxDiscardRectangles)".
+       */
+      if (IS_DYNAMIC(DR_RECTANGLES) && IS_DYNAMIC(DR_ENABLE))
+         dr->rectangle_count = MESA_VK_MAX_DISCARD_RECTANGLES;
       return;
+   }
 
    assert(dr_info->discardRectangleCount <= MESA_VK_MAX_DISCARD_RECTANGLES);
    dr->mode = dr_info->discardRectangleMode;
@@ -2336,8 +2345,9 @@ vk_dynamic_graphics_state_copy_disjoint(
 
    COPY_IF_SET(DR_ENABLE, dr.enable);
    COPY_IF_SET(DR_MODE, dr.mode);
+   COPY_IF_SET(DR_RECTANGLE_COUNT, dr.rectangle_count);
    if (IS_SET_IN_SRC(DR_RECTANGLES)) {
-      COPY_MEMBER(dr.rectangle_count);
+      assert(IS_SET_IN_SRC(DR_RECTANGLE_COUNT));
       COPY_ARRAY(dr.rectangles, src->dr.rectangle_count);
    }
 
@@ -2604,8 +2614,9 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
 
    COPY_IF_SET(DR_ENABLE, dr.enable);
    COPY_IF_SET(DR_MODE, dr.mode);
+   COPY_IF_SET(DR_RECTANGLE_COUNT, dr.rectangle_count);
    if (IS_SET_IN_SRC(DR_RECTANGLES)) {
-      COPY_MEMBER(DR_RECTANGLES, dr.rectangle_count);
+      assert(IS_SET_IN_SRC(DR_RECTANGLE_COUNT));
       COPY_ARRAY(DR_RECTANGLES, dr.rectangles, src->dr.rectangle_count);
    }
 
@@ -3085,7 +3096,6 @@ vk_common_CmdSetDiscardRectangleEXT(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
    struct vk_dynamic_graphics_state *dyn = &cmd->dynamic_graphics_state;
 
-   SET_DYN_VALUE(dyn, DR_RECTANGLES, dr.rectangle_count, discardRectangleCount);
    SET_DYN_ARRAY(dyn, DR_RECTANGLES, dr.rectangles, firstDiscardRectangle,
                  discardRectangleCount, pDiscardRectangles);
 }
@@ -3964,6 +3974,7 @@ vk_dynamic_graphic_state_to_str(enum mesa_vk_dynamic_graphics_state state)
       NAME(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE);
       NAME(VP_DEPTH_CLAMP_RANGE);
       NAME(DR_RECTANGLES);
+      NAME(DR_RECTANGLE_COUNT);
       NAME(DR_MODE);
       NAME(DR_ENABLE);
       NAME(RS_RASTERIZER_DISCARD_ENABLE);

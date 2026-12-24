@@ -311,6 +311,43 @@ agx_nir_lower_line_stipple(nir_shader *s)
    return nir_progress(true, b->impl, nir_metadata_control_flow);
 }
 
+/*
+ * Insert code into a fragment shader prolog for the discard rectangle test of
+ * VK_EXT_discard_rectangles. The rectangles come from a table in memory, so
+ * moving them does not need another prolog.
+ */
+static bool
+agx_nir_lower_discard_rects(nir_shader *s, unsigned count, bool inclusive)
+{
+   assert(s->info.stage == MESA_SHADER_FRAGMENT);
+
+   nir_builder b_ =
+      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+   nir_builder *b = &b_;
+
+   nir_def *pixel = nir_load_pixel_coord(b);
+   nir_def *table = nir_load_discard_rects_agx(b);
+   nir_def *inside = nir_imm_false(b);
+
+   for (unsigned i = 0; i < count; ++i) {
+      nir_def *rect = nir_load_global_constant(
+         b, 4, 16, nir_iadd_imm(b, table, i * AGX_DISCARD_RECT_SIZE_B),
+         .align_mul = AGX_DISCARD_RECT_SIZE_B);
+      nir_def *in_rect =
+         nir_iand(b, nir_uge(b, pixel, nir_channels(b, rect, 0x3)),
+                  nir_ult(b, pixel, nir_channels(b, rect, 0xc)));
+
+      inside = nir_ior(b, inside,
+                       nir_iand(b, nir_channel(b, in_rect, 0),
+                                nir_channel(b, in_rect, 1)));
+   }
+
+   nir_demote_if(b, inclusive ? nir_inot(b, inside) : inside);
+   s->info.fs.uses_discard = true;
+
+   return nir_progress(true, b->impl, nir_metadata_control_flow);
+}
+
 static int
 map_vs_part_uniform(nir_intrinsic_instr *intr, unsigned nr_attribs,
                     unsigned uniform_base)
@@ -2386,6 +2423,13 @@ agx_nir_fs_prolog(nir_builder *b, const void *key_)
 
    if (key->line_stipple) {
       NIR_PASS(_, b->shader, agx_nir_lower_line_stipple);
+   }
+
+   /* Last, so that it runs first: the discard rectangle test precedes all
+    * other fragment operations, including the count of invocations. */
+   if (key->discard_rects) {
+      NIR_PASS(_, b->shader, agx_nir_lower_discard_rects, key->discard_rects,
+               key->discard_rects_inclusive);
    }
 
    /* A read-only early-reject prolog has no coverage to change: it only asks

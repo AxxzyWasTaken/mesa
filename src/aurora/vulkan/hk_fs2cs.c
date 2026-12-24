@@ -743,7 +743,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
        dyn->rs.conservative_mode !=
           VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT ||
        dyn->vp.viewport_count != 1 || dyn->vp.scissor_count != 1 ||
-       dyn->cb.logic_op_enable ||
+       dyn->cb.logic_op_enable || hk_discard_rect_count(dyn) ||
        dyn->ms.alpha_to_coverage_enable || dyn->ms.alpha_to_one_enable ||
        dyn->ms.rasterization_samples != VK_SAMPLE_COUNT_1_BIT ||
        dyn->ms.sample_locations_enable ||

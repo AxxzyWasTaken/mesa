@@ -314,6 +314,10 @@ struct hk_root_descriptor_table {
           * rasterization (GS rast_sw or compute mesh -> conservative GS). */
          uint64_t conservative_vp;
 
+         /* The table of discard rectangles (hk_flush_discard_rects()) while
+          * there are any. Fragment-root caching observes it. */
+         uint64_t discard_rects;
+
          /* Vertex attribute base addresses, indexed by compacted slot. */
          uint64_t attrib_base[AGX_MAX_VBUFS];
       } draw;
@@ -2095,6 +2099,11 @@ struct hk_graphics_state {
     * a tail rebuilt outside a full flush (vkCmdBindIndexBuffer) must not
     * vouch for a root whose attrib VAs predate the latest vertex binding. */
    uint64_t root_vertex_buffer_generation;
+
+   /* The last uploaded table of discard rectangles and its address, or zero
+    * if there was none. */
+   uint16_t discard_rects[MESA_VK_MAX_DISCARD_RECTANGLES][4];
+   uint64_t discard_rects_addr;
 
    uint64_t root;
    /* CPU copy and published byte size of the root uploaded at root
@@ -8383,6 +8392,14 @@ hk_cmd_mark_gfx_used(struct hk_cmd_buffer *cmd)
 
    cmd->used_gfx = true;
    hk_cmd_buffer_dirty_all(cmd);
+}
+
+/* The rectangles that the discard rectangle test compares with, 0 without the
+ * test. */
+static inline unsigned
+hk_discard_rect_count(const struct vk_dynamic_graphics_state *dyn)
+{
+   return dyn->dr.enable ? dyn->dr.rectangle_count : 0;
 }
 
 static inline struct hk_api_shader *
