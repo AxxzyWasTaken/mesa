@@ -1964,6 +1964,10 @@ hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       return;
 
    packet->sync.host_flush_kinds |= source->sync.host_flush_kinds;
+   if (source->qcopy_xfer_mem_barrier_gen)
+      packet->qcopy_xfer_mem_barrier_gen++;
+   if (source->qcopy_xfer_exec_barrier_gen)
+      packet->qcopy_xfer_exec_barrier_gen++;
    render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds);
 }
 
@@ -1997,6 +2001,10 @@ hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    }
 
    render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds);
+   if (source->qcopy_xfer_mem_barrier_gen)
+      packet->qcopy_xfer_mem_barrier_gen++;
+   if (source->qcopy_xfer_exec_barrier_gen)
+      packet->qcopy_xfer_exec_barrier_gen++;
    *preceding_kinds |= HK_SYNC_STAMP;
 }
 
@@ -2115,6 +2123,10 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       list_inithead(&cs->node);
       cs->cmd = packet;
       hk_sync_reset(packet);
+      packet->qcopy_record_gen = 0;
+      packet->qcopy_xfer_mem_barrier_gen = 0;
+      packet->qcopy_xfer_exec_barrier_gen = 0;
+      packet->qcopy_had_untracked_host_xfer = false;
       list_inithead(&packet->control_streams);
       return;
    }
@@ -2281,6 +2293,14 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->g17p_mesh_output = false;
    cs->render_pack_unsafe = false;
    cs->render_pack_members = 0;
+   cs->uses_bda = false;
+   cs->writes_bda = false;
+   cs->bda_mem_barrier_gen = 0;
+   cs->bda_exec_barrier_gen = 0;
+   packet->qcopy_record_gen = 0;
+   packet->qcopy_xfer_mem_barrier_gen = 0;
+   packet->qcopy_xfer_exec_barrier_gen = 0;
+   packet->qcopy_had_untracked_host_xfer = false;
    memset(cs->anatomy_fs, 0, sizeof(cs->anatomy_fs));
    memset(cs->anatomy_vs, 0, sizeof(cs->anatomy_vs));
    cs->anatomy_fs_other = cs->anatomy_vs_other = 0;
@@ -2398,6 +2418,32 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 
    cs->render_pack_members++;
    cs->stats.calls += item->stats.calls;
+   if (source->qcopy_had_untracked_host_xfer) {
+      if (!packet->qcopy_had_untracked_host_xfer ||
+          source->qcopy_record_gen < packet->qcopy_record_gen)
+         packet->qcopy_record_gen = source->qcopy_record_gen;
+      packet->qcopy_had_untracked_host_xfer = true;
+   }
+   if (item->uses_bda) {
+      cs->uses_bda = true;
+      if (packet->qcopy_xfer_mem_barrier_gen || item->bda_mem_barrier_gen) {
+         cs->bda_mem_barrier_gen = MAX2(
+            cs->bda_mem_barrier_gen,
+            MAX2(packet->qcopy_xfer_mem_barrier_gen, 1u));
+      }
+   }
+   if (item->writes_bda) {
+      cs->writes_bda = true;
+      if (packet->qcopy_xfer_exec_barrier_gen || item->bda_exec_barrier_gen) {
+         cs->bda_exec_barrier_gen = MAX2(
+            cs->bda_exec_barrier_gen,
+            MAX2(packet->qcopy_xfer_exec_barrier_gen, 1u));
+      }
+   }
+   if (source->qcopy_xfer_mem_barrier_gen)
+      packet->qcopy_xfer_mem_barrier_gen++;
+   if (source->qcopy_xfer_exec_barrier_gen)
+      packet->qcopy_xfer_exec_barrier_gen++;
    cs->stats.cmds += item->stats.cmds;
    cs->stats.flushes += item->stats.flushes;
    cs->stats.merged += item->stats.merged + !first;
@@ -2763,6 +2809,10 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    slice->vk.base.device = source->vk.base.device;
    slice->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
    slice->usage_flags = 0;
+   slice->qcopy_record_gen = source->qcopy_record_gen;
+   slice->qcopy_xfer_mem_barrier_gen = source->qcopy_xfer_mem_barrier_gen;
+   slice->qcopy_xfer_exec_barrier_gen = source->qcopy_xfer_exec_barrier_gen;
+   slice->qcopy_had_untracked_host_xfer = source->qcopy_had_untracked_host_xfer;
    memset(&slice->sync, 0, sizeof(slice->sync));
    slice->sync.epoch = source->sync.epoch;
    slice->sync.has_alias_image_render = source->sync.has_alias_image_render;
@@ -3532,6 +3582,7 @@ hk_render_pack_pre_cs_coalesce(
          merged.memory_flush_end =
             (visible_completion && hk_cdm_memory_scope_form(dev))
                ? merged.strong_flush_end : NULL;
+         merged.ends_with_memory_flush = merged.memory_flush_end != NULL;
          merged.visible_completion = visible_completion;
          merged.overlap_precomp_end = NULL;
          merged.app_dispatch_end = NULL;

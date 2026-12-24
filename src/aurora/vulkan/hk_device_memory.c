@@ -1032,6 +1032,8 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
       rb_tree_remove(&dev->cover_inputs, &mem->cover_node);
       simple_mtx_unlock(&dev->image_va_binds_lock);
    }
+   if (dev->host_qcopy_enabled && p_atomic_read_relaxed(&mem->qcopy_dst_watched))
+      hk_device_memory_unwatch_qcopy_dst(dev, mem);
 
    /* Freeing a mapped memory object unmaps it. The shared mapping goes with
     * the BO; an owned one belongs to this object alone. */
@@ -1880,4 +1882,279 @@ hk_device_memory_note_free_linear_alias(struct hk_device *dev,
       p_atomic_dec(&dev->live_linear_image_buffer_aliases);
    }
    simple_mtx_unlock(&dev->linear_alias_lock);
+}
+
+static inline uint32_t
+hk_qcopy_raw_addr_bloom_bit(uint64_t chunk)
+{
+   /* 64 KB granule splitmix64 mix -> 16-bit index into 64 Kbit bloom filter. */
+   uint64_t x = chunk * UINT64_C(0x9e3779b97f4a7c15);
+   x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+   x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+   return (uint32_t)((x ^ (x >> 31)) &
+                     (HK_QCOPY_RAW_ADDR_BLOOM_WORDS * 64u - 1u));
+}
+
+static bool
+hk_qcopy_raw_addr_bloom_range_hit(const struct hk_device *dev, uint64_t lo,
+                                  uint64_t hi)
+{
+   if (hi <= lo)
+      return false;
+   const uint64_t first = lo >> 16;
+   const uint64_t last = (hi - 1u) >> 16;
+   /* Cap huge slabs cleanly so a multi-GB allocation never loops endlessly. */
+   if (last - first >= HK_QCOPY_RAW_ADDR_BLOOM_WORDS * 64u)
+      return true;
+   for (uint64_t chunk = first; chunk <= last; ++chunk) {
+      const uint32_t bit = hk_qcopy_raw_addr_bloom_bit(chunk);
+      const uint64_t word = __atomic_load_n(
+         &dev->qcopy_raw_addr_bloom[bit >> 6], __ATOMIC_ACQUIRE);
+      if (word & (UINT64_C(1) << (bit & 63u)))
+         return true;
+   }
+   return false;
+}
+
+static void
+hk_qcopy_dst_watch_remove_locked(struct hk_device *dev, uint64_t lo,
+                                 uint64_t hi)
+{
+   uint32_t count = dev->qcopy_dst_watch_count;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (dev->qcopy_dst_watch[i].lo == lo &&
+          dev->qcopy_dst_watch[i].hi == hi) {
+         const uint32_t seq = dev->qcopy_dst_watch_seq;
+         __atomic_store_n(&dev->qcopy_dst_watch_seq, seq + 1u,
+                          __ATOMIC_RELEASE);
+         dev->qcopy_dst_watch[i] = dev->qcopy_dst_watch[count - 1u];
+         __atomic_store_n(&dev->qcopy_dst_watch_count, count - 1u,
+                          __ATOMIC_RELEASE);
+         __atomic_store_n(&dev->qcopy_dst_watch_seq, seq + 2u,
+                          __ATOMIC_RELEASE);
+         return;
+      }
+   }
+}
+
+void
+hk_device_memory_unwatch_qcopy_dst(struct hk_device *dev,
+                                   struct hk_device_memory *mem)
+{
+   if (!dev || !mem || !p_atomic_read_relaxed(&mem->qcopy_dst_watched))
+      return;
+
+   simple_mtx_lock(&dev->qcopy_dst_bind_lock);
+   if (mem->qcopy_dst_watched) {
+      if (mem->cover_size > 0 && mem->bo) {
+         const uint64_t lo = hk_device_memory_addr(mem);
+         const uint64_t hi = lo + mem->cover_size;
+         hk_qcopy_dst_watch_remove_locked(dev, lo, hi);
+      }
+      __atomic_store_n(&mem->qcopy_dst_watched, false, __ATOMIC_RELEASE);
+   }
+   simple_mtx_unlock(&dev->qcopy_dst_bind_lock);
+}
+
+uint64_t
+hk_device_memory_note_qcopy_dst_use(struct hk_device *dev,
+                                    struct hk_device_memory *mem)
+{
+   if (!dev || !mem)
+      return 0;
+
+   uint64_t gen = __atomic_load_n(&mem->qcopy_dst_bind_gen, __ATOMIC_ACQUIRE);
+   if (likely(gen != 0))
+      return gen;
+
+   simple_mtx_lock(&dev->qcopy_dst_bind_lock);
+   gen = __atomic_load_n(&mem->qcopy_dst_bind_gen, __ATOMIC_RELAXED);
+   if (!gen) {
+      __atomic_store_n(&mem->has_qcopy_dst_binding, true, __ATOMIC_SEQ_CST);
+      gen = __atomic_add_fetch(&dev->qcopy_dst_bind_gen, 1, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&mem->qcopy_dst_bind_gen, gen, __ATOMIC_RELEASE);
+
+      if (!p_atomic_read(&mem->qcopy_gpu_conflict_demoted) &&
+          mem->cover_size > 0 && mem->bo) {
+         const uint64_t lo = hk_device_memory_addr(mem);
+         const uint64_t hi = lo + mem->cover_size;
+         const uint32_t seq = dev->qcopy_dst_watch_seq;
+         __atomic_store_n(&dev->qcopy_dst_watch_seq, seq + 1u,
+                          __ATOMIC_RELEASE);
+         if (dev->qcopy_dst_watch_count < HK_QCOPY_DST_WATCH_MAX) {
+            dev->qcopy_dst_watch[dev->qcopy_dst_watch_count].lo = lo;
+            dev->qcopy_dst_watch[dev->qcopy_dst_watch_count].hi = hi;
+            __atomic_store_n(&dev->qcopy_dst_watch_count,
+                             dev->qcopy_dst_watch_count + 1u,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&mem->qcopy_dst_watched, true, __ATOMIC_RELEASE);
+         } else {
+            __atomic_store_n(&dev->qcopy_dst_watch_overflow, true,
+                             __ATOMIC_RELEASE);
+         }
+         __atomic_store_n(&dev->qcopy_dst_watch_seq, seq + 2u,
+                          __ATOMIC_RELEASE);
+
+         /* Dekker pair with hk_device_memory_note_qcopy_gpu_bound_addr():
+          * publish the watch entry before checking whether a raw-address API
+          * already touched this VA window prior to qcopy_dst registration. */
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         if (hk_qcopy_raw_addr_bloom_range_hit(dev, lo, hi)) {
+            if (!p_atomic_xchg(&mem->qcopy_gpu_conflict_demoted, true))
+               p_atomic_inc(&dev->qcopy_alias_gen);
+            if (mem->qcopy_dst_watched) {
+               hk_qcopy_dst_watch_remove_locked(dev, lo, hi);
+               __atomic_store_n(&mem->qcopy_dst_watched, false,
+                                __ATOMIC_RELEASE);
+            }
+         }
+      }
+
+      /* Dekker pair with hk_device_memory_note_qcopy_bda_queried(): only arm
+       * BDA stream-end memory flushes once a BDA-queried slab is actually
+       * registered as a host_qcopy destination. */
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      if (p_atomic_read(&mem->qcopy_bda_queried) &&
+          !p_atomic_read(&mem->qcopy_gpu_conflict_demoted) &&
+          !p_atomic_read_relaxed(&dev->has_qcopy_dst_bda))
+         p_atomic_set(&dev->has_qcopy_dst_bda, true);
+   }
+   simple_mtx_unlock(&dev->qcopy_dst_bind_lock);
+   return gen;
+}
+
+void
+hk_device_memory_note_qcopy_gpu_bound(struct hk_device *dev,
+                                      struct hk_device_memory *mem)
+{
+   if (!dev || !mem || !dev->host_qcopy_enabled ||
+       p_atomic_read_relaxed(&mem->qcopy_gpu_conflict_demoted))
+      return;
+
+   if (!p_atomic_xchg(&mem->qcopy_gpu_conflict_demoted, true)) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      if (p_atomic_read(&mem->has_qcopy_dst_binding)) {
+         p_atomic_inc(&dev->qcopy_alias_gen);
+         if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0) && mem->bo)
+            hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+      }
+      if (p_atomic_read_relaxed(&mem->qcopy_dst_watched))
+         hk_device_memory_unwatch_qcopy_dst(dev, mem);
+   }
+}
+
+static bool
+hk_qcopy_dst_watch_may_contain(const struct hk_device *dev, uint64_t addr)
+{
+   if (unlikely(__atomic_load_n(&dev->qcopy_dst_watch_overflow,
+                                __ATOMIC_ACQUIRE)))
+      return true;
+   if (likely(__atomic_load_n(&dev->qcopy_dst_watch_count,
+                              __ATOMIC_ACQUIRE) == 0))
+      return false;
+
+   for (;;) {
+      const uint32_t seq0 =
+         __atomic_load_n(&dev->qcopy_dst_watch_seq, __ATOMIC_ACQUIRE);
+      if (unlikely(seq0 & 1u))
+         continue;
+      if (unlikely(__atomic_load_n(&dev->qcopy_dst_watch_overflow,
+                                   __ATOMIC_ACQUIRE)))
+         return true;
+      const uint32_t count =
+         __atomic_load_n(&dev->qcopy_dst_watch_count, __ATOMIC_ACQUIRE);
+      bool hit = false;
+      for (uint32_t i = 0; i < count && i < HK_QCOPY_DST_WATCH_MAX; ++i) {
+         const uint64_t lo = dev->qcopy_dst_watch[i].lo;
+         const uint64_t hi = dev->qcopy_dst_watch[i].hi;
+         if (addr >= lo && addr < hi) {
+            hit = true;
+            break;
+         }
+      }
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      const uint32_t seq1 =
+         __atomic_load_n(&dev->qcopy_dst_watch_seq, __ATOMIC_RELAXED);
+      if (likely(seq0 == seq1))
+         return hit;
+   }
+}
+
+void
+hk_device_memory_note_qcopy_gpu_bound_addr(struct hk_device *dev, uint64_t addr)
+{
+   if (!dev || !addr || !dev->host_qcopy_enabled)
+      return;
+
+   /* Mark the 64 KB VA window in the pre-registration bloom filter first so any
+    * future host_qcopy destination registered in this window sees it (Dekker
+    * pair with hk_device_memory_note_qcopy_dst_use()). Steady-state calls hit
+    * an already-set bit with one ACQUIRE load and zero atomic RMWs. */
+   const uint32_t bit = hk_qcopy_raw_addr_bloom_bit(addr >> 16);
+   const uint64_t mask = UINT64_C(1) << (bit & 63u);
+   uint64_t *slot = &dev->qcopy_raw_addr_bloom[bit >> 6];
+   if (unlikely((__atomic_load_n(slot, __ATOMIC_ACQUIRE) & mask) == 0))
+      __atomic_fetch_or(slot, mask, __ATOMIC_SEQ_CST);
+
+   if (likely(!hk_qcopy_dst_watch_may_contain(dev, addr)))
+      return;
+
+   struct agx_bo *wait_bo = NULL;
+   struct hk_device_memory *unwatch_mem = NULL;
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   struct rb_node *node =
+      rb_tree_search(&dev->cover_inputs, &addr, hk_cover_input_compare);
+   if (node) {
+      struct hk_device_memory *mem =
+         rb_node_data(struct hk_device_memory, node, cover_node);
+      if (!p_atomic_read_relaxed(&mem->qcopy_gpu_conflict_demoted) &&
+          !p_atomic_xchg(&mem->qcopy_gpu_conflict_demoted, true)) {
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         if (p_atomic_read(&mem->has_qcopy_dst_binding)) {
+            p_atomic_inc(&dev->qcopy_alias_gen);
+            if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0) &&
+                mem->bo) {
+               wait_bo = mem->bo;
+               agx_bo_reference(wait_bo);
+            }
+         }
+      }
+      if (p_atomic_read_relaxed(&mem->qcopy_gpu_conflict_demoted) &&
+          p_atomic_read_relaxed(&mem->qcopy_dst_watched)) {
+         /* Keep BO alive only if needed; remove watch entry under
+          * qcopy_dst_bind_lock (leaf lock, never acquires image_va_binds_lock). */
+         unwatch_mem = mem;
+         hk_device_memory_unwatch_qcopy_dst(dev, unwatch_mem);
+      }
+   }
+   simple_mtx_unlock(&dev->image_va_binds_lock);
+
+   if (wait_bo) {
+      hk_device_wait_host_qcopy_dst_bo(dev, wait_bo);
+      agx_bo_unreference(&dev->dev, wait_bo);
+   }
+}
+
+void
+hk_device_memory_note_qcopy_bda_queried(struct hk_device *dev,
+                                        struct hk_device_memory *mem)
+{
+   if (!dev || !mem || !dev->host_qcopy_enabled ||
+       p_atomic_read_relaxed(&mem->qcopy_bda_queried))
+      return;
+
+   if (!p_atomic_xchg(&mem->qcopy_bda_queried, true)) {
+      const uint64_t seq =
+         __atomic_add_fetch(&dev->qcopy_bda_seq, 1, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&mem->qcopy_bda_query_seq, seq, __ATOMIC_RELEASE);
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      if (p_atomic_read(&mem->has_qcopy_dst_binding)) {
+         if (!p_atomic_read(&mem->qcopy_gpu_conflict_demoted) &&
+             !p_atomic_read_relaxed(&dev->has_qcopy_dst_bda))
+            p_atomic_set(&dev->has_qcopy_dst_bda, true);
+         p_atomic_inc(&dev->qcopy_alias_gen);
+         if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0) && mem->bo)
+            hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+      }
+   }
 }

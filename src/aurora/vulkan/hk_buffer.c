@@ -1038,25 +1038,39 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          }
 
          if (dev->host_qcopy_enabled) {
+            const bool disallowed_qcopy =
+               buffer->va != NULL || buffer->vk.create_flags != 0 ||
+               !buffer->va_bind_tracked ||
+               (buffer->vk.usage & ~HK_QCOPY_ALLOWED_USAGE) != 0;
+            if (disallowed_qcopy &&
+                !p_atomic_xchg(&mem->has_qcopy_disallowed_usage, true)) {
+               __atomic_thread_fence(__ATOMIC_SEQ_CST);
+               if (p_atomic_read(&mem->has_qcopy_dst_binding)) {
+                  p_atomic_inc(&dev->qcopy_alias_gen);
+                  if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
+                     hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+               }
+            }
             if (buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
                const bool had_qcopy =
                   p_atomic_read(&mem->has_qcopy_dst_binding);
-               if (!p_atomic_read(&mem->has_gpu_readable_binding)) {
-                  p_atomic_set(&mem->has_gpu_readable_binding, true);
+               const bool newly_gpu_readable =
+                  !p_atomic_xchg(&mem->has_gpu_readable_binding, true);
+               if (newly_gpu_readable) {
                   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                  if (p_atomic_read(&mem->has_qcopy_dst_binding))
+                  if (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) {
                      p_atomic_inc(&dev->qcopy_alias_gen);
+                     if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
+                        hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+                  }
                }
-               if ((had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
-                   unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
-                  hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
             } else {
                /* If mem already has a GPU-readable buffer or image binding,
-                * this TRANSFER_DST-only buffer is not host-qcopy-safe and
-                * binding it introduces no new alias on any earlier safe buffer
-                * (so never bump qcopy_alias_gen here). Otherwise publish
-                * has_qcopy_dst_binding before re-checking (Dekker pair with the
-                * GPU-readable/image bind paths). */
+                * this TRANSFER_DST-only buffer is not pure-safe (though it
+                * remains eligible through the multi-usage path if mem is not
+                * demoted). Otherwise publish has_qcopy_dst_binding before
+                * re-checking (Dekker pair with the GPU-readable/image bind
+                * paths). */
                if (p_atomic_read(&mem->has_gpu_readable_binding) ||
                    p_atomic_read(&mem->has_image_binding)) {
                   buffer->qcopy_dst_mem_safe = false;
@@ -1225,6 +1239,21 @@ hk_GetBufferOpaqueCaptureDescriptorDataEXT(
    };
    memcpy(pData, &capture, sizeof(capture));
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+hk_GetBufferDeviceAddress(VkDevice device,
+                          const VkBufferDeviceAddressInfo *pInfo)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VK_FROM_HANDLE(hk_buffer, buffer, pInfo->buffer);
+
+   if (dev->host_qcopy_enabled && buffer->qcopy_dst_mem &&
+       unlikely(!p_atomic_read_relaxed(
+          &buffer->qcopy_dst_mem->qcopy_bda_queried))) {
+      hk_device_memory_note_qcopy_bda_queried(dev, buffer->qcopy_dst_mem);
+   }
+   return buffer->vk.device_address;
 }
 
 VKAPI_ATTR uint64_t VKAPI_CALL

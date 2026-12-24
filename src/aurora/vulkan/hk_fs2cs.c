@@ -1914,6 +1914,13 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
                                 cdm_ro_stages);
    }
 
+   if (unlikely(!cmd->in_meta &&
+                (!vs_api->no_physical_access || !fs_api->no_physical_access))) {
+      hk_cs_note_bda_access(cmd, target_cs,
+                            !vs_api->cover_no_physical_writes ||
+                               !fs_api->cover_no_physical_writes);
+   }
+
    if (unlikely(needs_lazy_site && dispatch_record)) {
       const uint32_t vs_min_lod =
          (vs_api->late_desc_lazy_twin && vs_api->min_lod_source)

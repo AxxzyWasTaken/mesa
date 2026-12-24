@@ -1398,6 +1398,10 @@ struct hk_sync_queue {
    uint32_t retired_next, retired_count;
 
    uint64_t submitted[HK_SYNC_NUM_SQ];
+   /* Exact priors: highest CDM ordinal on this queue already covered by a
+    * memory-scoped deferred host flush (used to elide redundant host flushes
+    * when host_qcopy strips the sole CDM stream of a render-only submit). */
+   uint64_t host_flushed_cdm;
    /* Exact priors: every command of the submission being resolved waits
     * through these ordinals (same-queue semaphore waits, hk_gpu_waits.h).
     * Set by the submitter around hk_sync_resolve_submit_ex() and

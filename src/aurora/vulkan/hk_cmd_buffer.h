@@ -2363,6 +2363,12 @@ struct hk_graphics_state {
    uint32_t border_free_stages;
    uint32_t minmax_free_stages;
 
+   /* Stages bound to a graphics shader that may access or write physical
+    * storage buffer pointers (derived from hk_api_shader::no_physical_access
+    * and cover_no_physical_writes). */
+   uint32_t physical_access_stages;
+   uint32_t physical_write_stages;
+
    /* Stages bound to a shader with un-emulated image-view minLod candidate
     * classes that has an emulating twin to switch to once a matching view
     * appears, and the union of those un-emulated class bits across stages. */
@@ -3949,8 +3955,25 @@ struct hk_cs {
 
    /* Host-qcopy WAW/RAW tracking: true if this stream recorded a transfer/query
     * access to a potential host-qcopy destination whose exact VA range could
-    * not be recorded in qcopy_dst_writes. */
+    * not be recorded in qcopy_dst_writes. qcopy_dst_has_write is set only for
+    * actual GPU writes (not read-only transfer sources), and
+    * ends_with_memory_flush records whether the finalized CDM stream already
+    * ended with a memory-scoped visibility flush. */
    bool qcopy_dst_write_untracked;
+   bool qcopy_dst_has_write;
+   bool ends_with_memory_flush;
+
+   /* Host-qcopy BDA hazard tracking: whether this stream recorded a shader or
+    * raw-address command (dispatch, draw, RT, AS, DGC) that may access/write
+    * physical storage buffer addresses, and the command buffer's COPY->GPU
+    * memory/execution barrier generation at the latest BDA access (or earliest
+    * host_qcopy op) recorded into this stream. */
+   bool uses_bda;
+   bool writes_bda;
+   uint32_t bda_mem_barrier_gen;
+   uint32_t bda_exec_barrier_gen;
+   uint32_t qcopy_mem_barrier_gen;
+   uint32_t qcopy_exec_barrier_gen;
 
    /* Set if appending to ts_qresets hit OOM, disqualifying stream-level host
     * timestamp reset elision for this control stream. */
@@ -4482,6 +4505,14 @@ struct hk_host_qcopy_op {
    uint64_t dst_stride;
    uint64_t dst_va;
    uint64_t dst_size;
+   /* Backing VkDeviceMemory (guaranteed alive while a job referencing it is on
+    * a worker queue because hk_FreeMemory waits via
+    * hk_device_wait_host_qcopy_dst_bo), lazy registration generation, and
+    * whether the destination is a multi-usage slab (64B line conflict checks
+    * and sticky demotion). NULL / 0 / false for pure synthetic unit tests. */
+   struct hk_device_memory *dst_mem;
+   uint64_t dst_bind_gen;
+   bool dst_multi_usage;
 };
 
 /* Whether every command recorded into cs is a host-copyable query copy op,
@@ -5226,6 +5257,29 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       }
    }
    a->qcopy_dst_write_untracked |= b->qcopy_dst_write_untracked;
+   a->qcopy_dst_has_write |= b->qcopy_dst_has_write;
+   a->ends_with_memory_flush = b->ends_with_memory_flush;
+   if (b->uses_bda) {
+      a->uses_bda = true;
+      a->bda_mem_barrier_gen =
+         MAX2(a->bda_mem_barrier_gen, b->bda_mem_barrier_gen);
+   }
+   if (b->writes_bda) {
+      a->writes_bda = true;
+      a->bda_exec_barrier_gen =
+         MAX2(a->bda_exec_barrier_gen, b->bda_exec_barrier_gen);
+   }
+   if (b->host_qcopies.size) {
+      if (a->host_qcopies.size > b->host_qcopies.size) {
+         a->qcopy_mem_barrier_gen =
+            MIN2(a->qcopy_mem_barrier_gen, b->qcopy_mem_barrier_gen);
+         a->qcopy_exec_barrier_gen =
+            MIN2(a->qcopy_exec_barrier_gen, b->qcopy_exec_barrier_gen);
+      } else {
+         a->qcopy_mem_barrier_gen = b->qcopy_mem_barrier_gen;
+         a->qcopy_exec_barrier_gen = b->qcopy_exec_barrier_gen;
+      }
+   }
    if (b->qcopy_dst_writes.size && !a->qcopy_dst_write_untracked) {
       util_dynarray_foreach(&b->qcopy_dst_writes, struct hk_qcopy_dst_write, w) {
          hk_cs_note_qcopy_dst_write(a, w->lo, w->hi - w->lo);
@@ -5577,6 +5631,7 @@ struct hk_copy_pending {
    struct hk_qcopy_dst_write qcopy_dst_writes[HK_COPY_PENDING_QCOPY_WRITES_MAX];
    uint8_t qcopy_dst_count;
    bool qcopy_dst_untracked;
+   bool qcopy_dst_has_write;
 };
 
 /* Frame anatomy profiler only: API pipeline barriers */
@@ -6528,6 +6583,16 @@ struct hk_cmd_buffer {
    /* Whether any stream has stamp_redirects. */
    bool has_stamp_redirects;
 
+   /* Host-qcopy recording metadata: device qcopy_dst_bind_gen snapshotted at
+    * vkBeginCommandBuffer, whether any transfer/marker touched a host-coherent
+    * buffer whose memory was not yet registered as a host_qcopy destination,
+    * and monotonic COPY->GPU memory / execution barrier counters within this
+    * command buffer. */
+   uint64_t qcopy_record_gen;
+   uint32_t qcopy_xfer_mem_barrier_gen;
+   uint32_t qcopy_xfer_exec_barrier_gen;
+   bool qcopy_had_untracked_host_xfer;
+
    /* CmdClearAttachments is the sole vk_meta operation affected by
     * conditional rendering. */
    bool conditional_meta;
@@ -6829,6 +6894,43 @@ hk_cmd_note_alias_fd(struct hk_cmd_buffer *cmd)
 {
    cmd->state.touches_alias_fd = true;
 }
+
+static inline void
+hk_cs_note_bda_access(struct hk_cmd_buffer *cmd, struct hk_cs *cs, bool writes)
+{
+   if (!cs || cmd->in_meta)
+      return;
+   cs->uses_bda = true;
+   if (cmd->qcopy_xfer_mem_barrier_gen > cs->bda_mem_barrier_gen)
+      cs->bda_mem_barrier_gen = cmd->qcopy_xfer_mem_barrier_gen;
+   if (writes) {
+      cs->writes_bda = true;
+      if (cmd->qcopy_xfer_exec_barrier_gen > cs->bda_exec_barrier_gen)
+         cs->bda_exec_barrier_gen = cmd->qcopy_xfer_exec_barrier_gen;
+   }
+}
+
+static inline bool
+hk_cmd_track_qcopy_dst_mem(struct hk_cmd_buffer *cmd, bool raw_addr_wrapper,
+                           const struct hk_device_memory *qcopy_dst_mem)
+{
+   if (raw_addr_wrapper)
+      return true;
+   if (!qcopy_dst_mem)
+      return false;
+   if (__atomic_load_n(&qcopy_dst_mem->has_qcopy_dst_binding, __ATOMIC_ACQUIRE))
+      return true;
+   cmd->qcopy_had_untracked_host_xfer = true;
+   return false;
+}
+
+#define hk_cmd_track_qcopy_dst_buf(cmd, buf)                                   \
+   ({                                                                          \
+      const struct hk_buffer *_hk_qbuf = (buf);                                \
+      _hk_qbuf &&                                                              \
+         hk_cmd_track_qcopy_dst_mem((cmd), _hk_qbuf->raw_addr_wrapper,         \
+                                    _hk_qbuf->qcopy_dst_mem);                  \
+   })
 
 #define hk_cmd_note_alias_fd_buffer(cmd, buf)                                  \
    do {                                                                        \

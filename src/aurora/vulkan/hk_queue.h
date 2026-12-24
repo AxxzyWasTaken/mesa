@@ -117,6 +117,26 @@ struct hk_host_qcopy_worker {
    uint64_t stats_conflict_waw_imm;
    uint64_t stats_conflict_alias;
    uint64_t stats_conflict_events;
+   uint64_t stats_conflict_bda;
+   uint64_t stats_demoted_mems;
+   /* Highest CDM ordinal on this queue that wrote to a potential host_qcopy
+    * destination without a memory-scoped visibility flush (relevant only on
+    * hk_cdm_host_flush_needed() chips without COMPUTE_VISIBLE_COMPLETION),
+    * plus the timeline point of the host flush that published it (for
+    * cross-queue readers). */
+   uint64_t unpublished_dst_write_cdm;
+   uint64_t unpublished_flush_point;
+   /* Per-queue tracking of unflushed BDA-writing CDM streams (and the
+    * qcopy_bda_seq at submit time) so a subsequent host flush clears them
+    * without permanently disqualifying host_qcopy. */
+   uint64_t unpublished_bda_cdm;
+   uint64_t unpublished_bda_seq;
+   uint64_t unpublished_bda_flush_point;
+   uint64_t unpublished_bda_flush_seq;
+   /* True after a submission on this queue waited on any semaphore without
+    * emitting a memory-scoped CDM host flush; prevents host_flush elision from
+    * dropping a flush required for another queue's writes. */
+   bool foreign_wait_unflushed;
 };
 
 /* Kernel queues one hk_queue may spread its independent work over. */
@@ -765,6 +785,7 @@ enum hk_host_qcopy_conflict_bits {
       HK_HOST_QCOPY_CONFLICT_WAW_DST_IMM,
    HK_HOST_QCOPY_CONFLICT_ALIAS             = 1u << 5,
    HK_HOST_QCOPY_CONFLICT_EVENTS            = 1u << 6,
+   HK_HOST_QCOPY_CONFLICT_BDA               = 1u << 7,
 };
 
 uint32_t hk_host_qcopy_ops_conflict_mask(const struct hk_host_qcopy_op *ops,

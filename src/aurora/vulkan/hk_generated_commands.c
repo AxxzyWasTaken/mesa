@@ -572,6 +572,8 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
 {
    const bool graphics = action->action != HK_GENERATED_DISPATCH;
    const bool indices = layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_IB);
+   const bool has_raw_buf_tokens =
+      graphics && (layout->vertex_bindings != 0 || indices);
    const bool push_only_gfx = graphics && !layout->vertex_bindings && !indices;
    struct hk_generated_commands_state *gen = &cmd->state.generated;
 
@@ -650,6 +652,12 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
             break;
          }
       }
+      if (unlikely(has_raw_buf_tokens)) {
+         if (cmd->current_cs.gfx)
+            hk_cs_note_bda_access(cmd, cmd->current_cs.gfx, false);
+         if (cmd->current_cs.pre_gfx)
+            hk_cs_note_bda_access(cmd, cmd->current_cs.pre_gfx, false);
+      }
    }
 
    *gen = (struct hk_generated_commands_state){0};
@@ -673,6 +681,12 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
       if (trunc && trunc->active)
          hk_cmd_dgc_vdm_truncate_end(cmd, trunc, info->sequenceCountAddress,
                                      count, recorded_all);
+      if (unlikely(has_raw_buf_tokens)) {
+         if (cmd->current_cs.gfx)
+            hk_cs_note_bda_access(cmd, cmd->current_cs.gfx, false);
+         if (cmd->current_cs.pre_gfx)
+            hk_cs_note_bda_access(cmd, cmd->current_cs.pre_gfx, false);
+      }
    } else {
       descriptors->uploaded_root = (struct agx_ptr){0};
       descriptors->uploaded_root_size = 0;
@@ -693,6 +707,13 @@ hk_CmdExecuteGeneratedCommandsEXT(
    struct hk_generated_action_info action;
    if (!count || !hk_generated_action_info(layout, &action))
       return;
+
+   struct hk_device *dgc_dev = hk_cmd_buffer_device(cmd);
+   hk_device_memory_note_qcopy_gpu_bound_addr(dgc_dev, info->indirectAddress);
+   if (info->sequenceCountAddress) {
+      hk_device_memory_note_qcopy_gpu_bound_addr(dgc_dev,
+                                                 info->sequenceCountAddress);
+   }
 
    const bool graphics = action.action != HK_GENERATED_DISPATCH;
    uint64_t args = info->indirectAddress + action.offset_B;

@@ -7082,6 +7082,171 @@ main(int argc, char **argv)
       hk_query_stamps_finish(&hdev);
    }
 
+   /* Multi-usage host_qcopy eligibility, 64B line conflicts, same-submit BDA
+    * barriers, and pre-registration untracked transfer checks. */
+   {
+      struct hk_device_memory mem = {0};
+      struct hk_buffer buf = {
+         .vk = {
+            .usage = VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+                     VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT |
+                     VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+            .create_flags = 0,
+         },
+         .storage_backing_handle = 1,
+         .va_bind_tracked = true,
+         .qcopy_dst_mem = &mem,
+      };
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      assert(!hk_buffer_qcopy_dst_mem_is_safe(&buf));
+
+      buf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.create_flags = VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.create_flags = 0;
+
+      buf.va_bind_tracked = false;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.va_bind_tracked = true;
+
+      buf.vk.usage |= VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.usage &= ~VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
+      mem.has_image_binding = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.has_image_binding = false;
+      mem.has_sparse_qcopy_alias = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.has_sparse_qcopy_alias = false;
+      mem.has_qcopy_disallowed_usage = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.has_qcopy_disallowed_usage = false;
+      mem.qcopy_gpu_conflict_demoted = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.qcopy_gpu_conflict_demoted = false;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
+      struct hk_device udev = {0};
+      udev.dev.chip = AGX_CHIP_G17P;
+      udev.host_qcopy_enabled = true;
+
+      struct hk_host_qcopy_op multi_op = {
+         .pool_handle = 11,
+         .pool_offset = 0,
+         .pool_stride = 8,
+         .first_query = 0,
+         .query_count = 1,
+         .dst_va = 0x90000,
+         .dst_size = 8,
+         .dst_mem = &mem,
+         .dst_bind_gen = 2,
+         .dst_multi_usage = true,
+      };
+
+      /* 64B cache-line conflict for multi-usage slabs (same line conflicts;
+       * next 64B line does not). */
+      struct hk_cmd_buffer *cb_qc = alloc_test_cmdbuf(&udev);
+      cb_qc->qcopy_record_gen = 2;
+      struct hk_cs qc_cs;
+      init_host_qcopy_test_cs(&qc_cs, cb_qc, &multi_op, 7, false);
+      qc_cs.qcopy_mem_barrier_gen = 1;
+      qc_cs.qcopy_exec_barrier_gen = 1;
+
+      struct hk_cmd_buffer *cb_next = alloc_test_cmdbuf(&udev);
+      cb_next->qcopy_record_gen = 2;
+      struct hk_cs next_cs;
+      init_cdm_cs(&next_cs);
+      next_cs.cmd = cb_next;
+      next_cs.sync.kind = HK_SYNC_XFER;
+      next_cs.stats.cmds = 1;
+      list_addtail(&next_cs.node, &cb_next->control_streams);
+
+      bool mask[4];
+      uint8_t fb[4];
+      unsigned ops_out = 0;
+      struct hk_cmd_buffer *pair[] = {cb_qc, cb_next};
+
+      hk_cs_note_qcopy_dst_write(&next_cs, 0x90010, 8);
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      assert(hk_host_qcopy_ops_conflict_mask(&multi_op, 1, 7, 7, &cb_next, 1,
+                                             NULL, 0) ==
+             HK_HOST_QCOPY_CONFLICT_WAW_DST_RANGE);
+
+      util_dynarray_clear(&next_cs.qcopy_dst_writes);
+      hk_cs_note_qcopy_dst_write(&next_cs, 0x90040, 8);
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      assert(mask[0] && ops_out == 1);
+      assert(hk_host_qcopy_ops_conflict_mask(&multi_op, 1, 7, 7, &cb_next, 1,
+                                             NULL, 0) == 0);
+      util_dynarray_fini(&next_cs.qcopy_dst_writes);
+
+      /* Pre-registration untracked host transfer blocks only CBs recorded
+       * before dst_bind_gen. */
+      cb_next->qcopy_had_untracked_host_xfer = true;
+      cb_next->qcopy_record_gen = 2;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      cb_next->qcopy_record_gen = 1;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      assert(hk_host_qcopy_ops_conflict_mask(&multi_op, 1, 7, 7, &cb_next, 1,
+                                             NULL, 0) ==
+             HK_HOST_QCOPY_CONFLICT_WAW_DST_UNTRACKED);
+      cb_next->qcopy_had_untracked_host_xfer = false;
+      cb_next->qcopy_record_gen = 2;
+
+      /* Same-submit BDA barrier + shader checks. */
+      next_cs.sync.kind = HK_SYNC_COMPUTE;
+      next_cs.stats.calls = 1;
+      next_cs.uses_bda = true;
+      next_cs.bda_mem_barrier_gen = 1;
+      /* BDA not queried yet -> no BDA hazard. */
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      /* BDA queried + cross-CB mem barrier before next_cs -> blocked! */
+      mem.qcopy_bda_queried = true;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      /* No mem barrier before next_cs (bda_mem_barrier_gen == 0 and no
+       * barrier in cb_qc after qc_cs) -> still allowed! */
+      next_cs.bda_mem_barrier_gen = 0;
+      cb_qc->qcopy_xfer_mem_barrier_gen = 1;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      /* Barrier at end of cb_qc after qc_cs -> blocked! */
+      cb_qc->qcopy_xfer_mem_barrier_gen = 2;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      /* Execution-only barrier + writes_bda -> blocked! */
+      cb_qc->qcopy_xfer_mem_barrier_gen = 1;
+      next_cs.uses_bda = false;
+      next_cs.writes_bda = true;
+      next_cs.bda_exec_barrier_gen = 1;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      /* Demoted mem is rejected immediately at selection time. */
+      next_cs.writes_bda = false;
+      next_cs.bda_exec_barrier_gen = 0;
+      mem.qcopy_gpu_conflict_demoted = true;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+
+      util_dynarray_fini(&qc_cs.host_qcopies);
+      free(cb_qc);
+      free(cb_next);
+   }
+
    puts("hk_query_stamps: ok");
    return 0;
 }

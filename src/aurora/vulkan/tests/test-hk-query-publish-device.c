@@ -629,10 +629,11 @@ end_host_stamps(void)
 }
 
 /* Copy timestamps to a buffer of the given usage, whose memory another buffer
- * of usage alias also is bound to. The worker of the queue may only take the
- * copy if nothing on the GPU can read the memory: a later submission may, with
- * nothing but a barrier in between. In every case the copy must have a table
- * to take the values of other queries from, up to the largest one. */
+ * of usage alias also is bound to. Multi-usage host-coherent readback buffers
+ * (such as vkd3d-proton heaps) are eligible for the host worker until a
+ * disallowed usage or GPU conflict demotes their backing memory. In every case
+ * the copy must have a table to take the values of other queries from, up to
+ * the largest one. */
 static void
 check_timestamp_copy(const char *name, VkBufferUsageFlags usage,
                      VkBufferUsageFlags alias, uint32_t count,
@@ -752,11 +753,16 @@ check_joined_copies(void)
    }
    CHECK(found);
    const struct hk_stamp_redirect *r = only_table(found);
-   const bool ok = found->stats.query_copy_dispatches == 2 && r &&
-                   r->handle == timestamps->handle && r->count == 72 &&
+   const bool isolated_host =
+      util_dynarray_num_elements(&found->host_qcopies,
+                                 struct hk_host_qcopy_op) == 1;
+   const unsigned want_dispatches = isolated_host ? 1 : 2;
+   const bool ok = found->stats.query_copy_dispatches == want_dispatches &&
+                   r && r->handle == timestamps->handle && r->count == 72 &&
                    table_usable(found, r);
-   printf("%s %-24s %u copies joined\n", ok ? "ok  " : "FAIL", case_name,
-          (unsigned)found->stats.query_copy_dispatches);
+   printf("%s %-24s %u copies%s\n", ok ? "ok  " : "FAIL", case_name,
+          (unsigned)found->stats.query_copy_dispatches,
+          isolated_host ? " (isolated host_qcopy)" : " joined");
    failed |= !ok;
 
    watch_lo = watch_hi = 0;
@@ -777,18 +783,22 @@ check_timestamp_copies(void)
    check_timestamp_copy("copy to private", dst, 0, 72, wait, true, true);
    check_timestamp_copy("copy, no wait", dst, 0, 72, VK_QUERY_RESULT_64_BIT,
                         true, true);
-   check_timestamp_copy("copy to source", dst | src, 0, 72, wait, false, true);
+   check_timestamp_copy("copy to source", dst | src, 0, 72, wait, true, true);
    check_timestamp_copy("copy to address",
                         dst | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, 0, 72,
-                        wait, false, true);
-   check_timestamp_copy("copy to vkd3d", VKD3D_USAGE, 0, 72, wait, false, true);
-   check_timestamp_copy("copy to shared", dst, src, 72, wait, false, true);
+                        wait, true, true);
+   check_timestamp_copy("copy to vkd3d", VKD3D_USAGE, 0, 72, wait, true, true);
+   check_timestamp_copy("copy to shared", dst, src, 72, wait, true, true);
    check_timestamp_copy("copy to shared vkd3d", dst, VKD3D_USAGE, 72, wait,
-                        false, true);
+                        true, true);
    check_timestamp_copy("copy of a heap", VKD3D_USAGE, 0,
-                        HK_STAMP_REDIRECT_MAX_QUERIES, wait, false, true);
+                        HK_STAMP_REDIRECT_MAX_QUERIES, wait, true, true);
    check_timestamp_copy("copy of too many", VKD3D_USAGE, 0,
-                        HK_STAMP_REDIRECT_MAX_QUERIES + 1, wait, false, false);
+                        HK_STAMP_REDIRECT_MAX_QUERIES + 1, wait, true, false);
+   check_timestamp_copy(
+      "copy to disallowed",
+      VKD3D_USAGE | VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT, 0, 72,
+      wait, false, true);
 }
 
 int
