@@ -7702,6 +7702,29 @@ hk_m5_superset_demote_pass_type_word(uint32_t *word_cpu)
    }
 }
 
+static bool hk_layout_is_depth_read_only(uint32_t layout);
+static bool hk_layout_is_stencil_read_only(uint32_t layout);
+
+static inline bool
+hk_lazy_twin_site_is_ppp_fs(enum hk_lazy_twin_site_kind kind)
+{
+   return kind == HK_LAZY_TWIN_SITE_HAL200_PPP_FS ||
+          kind == HK_LAZY_TWIN_SITE_HAL300_PPP_FS ||
+          kind == HK_LAZY_TWIN_SITE_LEGACY_PPP_FS;
+}
+
+static inline bool
+hk_lazy_twin_site_matches_superset_kind(enum hk_lazy_twin_site_kind lt_kind,
+                                        enum hk_m5_superset_site_kind sup_kind)
+{
+   return (lt_kind == HK_LAZY_TWIN_SITE_HAL200_PPP_FS &&
+           sup_kind == HK_M5_SUPERSET_SITE_HAL200_PPP_FS) ||
+          (lt_kind == HK_LAZY_TWIN_SITE_HAL300_PPP_FS &&
+           sup_kind == HK_M5_SUPERSET_SITE_HAL300_PPP_FS) ||
+          (lt_kind == HK_LAZY_TWIN_SITE_LEGACY_PPP_FS &&
+           sup_kind == HK_M5_SUPERSET_SITE_LEGACY_PPP_FS);
+}
+
 static bool
 hk_m5_superset_check_added_image_hazard(
    struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
@@ -7760,17 +7783,32 @@ hk_m5_superset_check_added_image_hazard(
          read_only_zs && !ordered && !non_local_src && hk_img->va_bind_tracked &&
          !shares_memory &&
          !(image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+      const bool read_only_zs_layout =
+         aspect == VK_IMAGE_ASPECT_DEPTH_BIT
+            ? hk_layout_is_depth_read_only(layout)
+         : aspect == VK_IMAGE_ASPECT_STENCIL_BIT
+            ? hk_layout_is_stencil_read_only(layout)
+            : false;
+      /* A read-only depth/stencil aspect in a read-only layout with LOAD +
+       * STORE_OP_NONE and no layout transition cannot modify memory (Pass 1
+       * also has no memory writes and no writes to this aspect), so descriptor
+       * reads of the same image in Pass 1 (including via descriptor buffers)
+       * cannot create a read/write hazard. */
+      const bool pure_read_only_zs_ok =
+         read_only_zs_unaliased_ok && read_only_zs_layout &&
+         !read_before_transition;
       const uint64_t added_bloom =
          non_aliased_ok ? hk_m5_non_aliased_att_bloom(cmd, image)
          : read_only_zs_unaliased_ok ? hk_image_att_bloom_cmd(cmd, image)
                                      : UINT64_MAX;
-      if (!hk_sync_image_class(cmd) ||
-          (!non_aliased_ok && !read_only_zs_unaliased_ok) ||
-          added_bloom == UINT64_MAX ||
-          cs->m5_read_img_view_bloom == UINT64_MAX ||
-          (cs->m5_read_img_view_bloom & added_bloom) != 0 ||
-          (!att_only_layout &&
-           cmd->state.gfx.descriptors.buffer_active != 0))
+      if (!pure_read_only_zs_ok &&
+          (!hk_sync_image_class(cmd) ||
+           (!non_aliased_ok && !read_only_zs_unaliased_ok) ||
+           added_bloom == UINT64_MAX ||
+           cs->m5_read_img_view_bloom == UINT64_MAX ||
+           (cs->m5_read_img_view_bloom & added_bloom) != 0 ||
+           (!att_only_layout &&
+            cmd->state.gfx.descriptors.buffer_active != 0)))
          return false;
    } else if ((ordered || non_local_src) &&
               (hk_m5_attachment_image_aliasable(iview) || shares_memory)) {
@@ -7789,9 +7827,23 @@ hk_m5_superset_check_added_image_hazard(
       iview->vk.base_mip_level == allow_prev_zs_iview->vk.base_mip_level &&
       iview->vk.base_array_layer == allow_prev_zs_iview->vk.base_array_layer;
    if (!prev_synced_footprint) {
+      const bool added_aliasable =
+         hk_m5_attachment_image_aliasable(iview) || shares_memory ||
+         (!hk_img->va_bind_tracked && !hk_img->swapchain_memory);
       util_dynarray_foreach(&cmd->sync_pass_records,
                             struct hk_sync_pass_record, rec) {
-         if (rec->last && rec->last != cs && rec->fp.image == image)
+         if (!rec->last || rec->last == cs || !rec->fp.image)
+            continue;
+         if (rec->fp.image == image)
+            return false;
+         const struct hk_image *rec_img = container_of(
+            (const struct vk_image *)rec->fp.image, struct hk_image, vk);
+         if ((added_aliasable ||
+              (rec_img->vk.create_flags &
+               (VK_IMAGE_CREATE_ALIAS_BIT |
+                VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) ||
+              (!rec_img->va_bind_tracked && !rec_img->swapchain_memory)) &&
+             hk_images_va_overlap(hk_img, rec_img))
             return false;
       }
    }
@@ -7810,15 +7862,18 @@ hk_m5_superset_upgrade_head_pass(struct hk_cmd_buffer *cmd,
                                  const struct hk_rendering_state *prev,
                                  const struct hk_rendering_state *render,
                                  const struct hk_pass_merge_subset_result *subset,
-                                 bool any_image_transition)
+                                 bool any_image_transition, bool ordered,
+                                 bool non_local_src)
 {
    struct hk_render_pack_edges *e = &cmd->render_pack;
    if (!e->head || e->head_stream != cs)
       return true;
 
-   if (any_image_transition) {
+   if (any_image_transition || ordered || non_local_src) {
       e->head = false;
-      e->head_why = "superset transition";
+      e->head_why = any_image_transition ? "superset transition"
+                                         : (ordered ? "superset ordered"
+                                                    : "superset non-local");
       return false;
    }
 
@@ -7950,8 +8005,8 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    const bool can_try_upgrade =
       !why && cmd->m5_superset.patchable && cmd->m5_superset.cs == cs &&
       cs == prev->zls_first_cs && cs->stats.cmds <= HK_M5_SUPERSET_MAX_DRAWS &&
-      !m->any_image_transition && !m->color_att_src && !cs->m5_color_att_src &&
-      !cs->m5_shader_writes_memory && !hk_sync_xfer_pending(&cmd->sync);
+      !m->any_image_transition && !cs->m5_shader_writes_memory &&
+      !hk_sync_xfer_pending(&cmd->sync);
    bool allow_upgrade = can_try_upgrade;
 retry_eval:
    if (!why) {
@@ -8172,6 +8227,7 @@ retry_eval:
    uint8_t added_color_clear_mask = 0;
    bool need_boundary_color_clear = false;
    struct agx_tilebuffer_layout upgraded_tib = {0};
+   struct hk_fast_link_key_fs upgraded_keys[HK_M5_SUPERSET_MAX_SITES] = {0};
    struct hk_linked_shader *upgraded_linked[HK_M5_SUPERSET_MAX_SITES] = {0};
    uint64_t upgraded_prog[HK_M5_SUPERSET_MAX_SITES] = {0};
    struct agx_ppp_hal200_graphics_core
@@ -8191,7 +8247,7 @@ retry_eval:
           !prev->cr.whole_attachments ||
           agx_tilebuffer_spills(&prev->tilebuffer) ||
           cs->m5_shader_writes_memory || m->any_image_transition ||
-          color_att_src || hk_sync_xfer_pending(&cmd->sync) ||
+          hk_sync_xfer_pending(&cmd->sync) ||
           any_resolve || deferred_color_mask || color_added) {
          up_fail = "superset state";
       } else if (cs->stats.cmds > 0 &&
@@ -8366,11 +8422,38 @@ retry_eval:
                   }
                }
 
+               upgraded_keys[k] = new_key;
                upgraded_linked[k] = nl;
                upgraded_prog[k] = prog;
             }
 
             render->tilebuffer = saved_render_tib;
+         }
+
+         if (!up_fail) {
+            /* Every recorded lazy-twin FS site on this stream must correspond
+             * to an upgraded superset site so commit can migrate its link_key,
+             * tilebuffer, and HAL200 fields in lockstep with the PPP patch. */
+            util_dynarray_foreach(&cmd->lazy_twin_sites,
+                                  struct hk_lazy_twin_site, lt) {
+               if (lt->cs != cs || !hk_lazy_twin_site_is_ppp_fs(lt->kind))
+                  continue;
+               bool found = false;
+               for (unsigned k = 0; k < upgraded_fs_count; ++k) {
+                  const struct hk_m5_superset_fs_site *site =
+                     &cmd->m5_superset.fs_sites[k];
+                  if (site->record_cpu == lt->record &&
+                      hk_lazy_twin_site_matches_superset_kind(lt->kind,
+                                                              site->kind)) {
+                     found = true;
+                     break;
+                  }
+               }
+               if (!found) {
+                  up_fail = "superset lazy twin";
+                  break;
+               }
+            }
          }
       }
 
@@ -9201,6 +9284,8 @@ retry_eval:
             }
          }
          cs->m5_render_resources_last_size = 0;
+         cs->tile_resources.primary_bytes = 0;
+         cs->tile_resources.secondary_bytes = 0;
          const struct hk_bg_eot *programs[] = {
             &render->cr.bg.main, &render->cr.bg.partial,
             &render->cr.eot.main, &render->cr.eot.partial,
@@ -9260,6 +9345,32 @@ retry_eval:
                &cs->g18_render_resources, true, nl->b.nr_gprs, 0,
                DIV_ROUND_UP(nl->b.g17p_compiler_d, 2u));
          }
+      }
+
+      /* Migrate any recorded lazy-twin FS sites on this stream to the upgraded
+       * tilebuffer and FS link key so submit-time border/minLod/minmax twin
+       * patching compiles against the upgraded superset layout. */
+      util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site,
+                            lt) {
+         if (lt->cs != cs || !hk_lazy_twin_site_is_ppp_fs(lt->kind))
+            continue;
+         ASSERTED bool matched_lt = false;
+         for (unsigned k = 0; k < upgraded_fs_count; ++k) {
+            const struct hk_m5_superset_fs_site *site =
+               &cmd->m5_superset.fs_sites[k];
+            if (site->record_cpu == lt->record &&
+                hk_lazy_twin_site_matches_superset_kind(lt->kind,
+                                                        site->kind)) {
+               lt->fs.link_key = upgraded_keys[k];
+               lt->fs.tilebuffer = upgraded_tib;
+               lt->fs.spilled_rt_descs_gpu = 0;
+               if (lt->kind == HK_LAZY_TWIN_SITE_HAL200_PPP_FS)
+                  lt->fs.hal200_fields.stage_program = upgraded_prog[k];
+               matched_lt = true;
+               break;
+            }
+         }
+         assert(matched_lt);
       }
    } else if (color_eot_changed) {
       render->g17p_direct_color_resolve = false;
@@ -9554,6 +9665,15 @@ retry_eval:
          for (unsigned k = 0; k < cmd->m5_superset.pass_type_site_count; ++k)
             hk_m5_superset_demote_pass_type_word(
                cmd->m5_superset.pass_type_sites[k]);
+         util_dynarray_foreach(&cmd->lazy_twin_sites,
+                               struct hk_lazy_twin_site, lt) {
+            if (lt->cs != cs || !hk_lazy_twin_site_is_ppp_fs(lt->kind))
+               continue;
+            if (lt->fs.pass_type == AGX_PASS_TYPE_OPAQUE)
+               lt->fs.pass_type = AGX_PASS_TYPE_TRANSLUCENT;
+            else if (lt->fs.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH)
+               lt->fs.pass_type = AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH;
+         }
          cs->m5_ppp_emitted_valid = false;
       }
       if (agx_uses_fragment_attachments(&dev->dev)) {
@@ -9561,7 +9681,8 @@ retry_eval:
          hk_cs_capture_fragment_attachments(dev, render, cs);
       }
       hk_m5_superset_upgrade_head_pass(cmd, cs, prev, render, &subset,
-                                       m->any_image_transition);
+                                       m->any_image_transition, ordered,
+                                       non_local_src);
    }
 
    if (any_resolve) {
@@ -20843,7 +20964,7 @@ hk_m5_superset_note_fs_site(
 
    if (!record_cpu || cs->stats.cmds >= HK_M5_SUPERSET_MAX_DRAWS ||
        cmd->in_meta || cmd->in_clear_attachments ||
-       cmd->in_begin_rendering_clear || hk_cmd_late_lazy_fs_api(cmd) != NULL) {
+       cmd->in_begin_rendering_clear) {
       hk_m5_superset_clear(cmd);
       return;
    }
@@ -38886,6 +39007,8 @@ hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd, uint64_t args,
    hk_fs2cs_flush_pending(cmd);
    hk_fs2cs_end_deferred_cdm(cmd);
    hk_m5_pass_merge_end_ordered(cmd, "generated commands");
+   if (unlikely(cmd->m5_superset.tracking))
+      hk_m5_superset_clear(cmd);
 
    hk_xfer_check_draw(cmd, args, args + args_size_B);
    if (count)

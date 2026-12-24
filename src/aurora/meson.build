@@ -2261,7 +2261,11 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim, hk_pass_merge_subset_remap_device_test,
       ],
-      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G18_GRAPHICS_SCRATCH=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
       suite : ['asahi'],
     )
   endforeach
