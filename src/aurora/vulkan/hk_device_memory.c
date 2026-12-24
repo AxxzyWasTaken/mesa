@@ -23,6 +23,7 @@
 #include "vk_common_entrypoints.h"
 
 #include "aurora/lib/agx_device.h"
+#include "util/cache_ops.h"
 #include "util/log.h"
 #include "util/os_misc.h"
 #include "util/os_time.h"
@@ -1239,6 +1240,47 @@ VKAPI_ATTR VkResult VKAPI_CALL
 hk_FlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
                            const VkMappedMemoryRange *pMemoryRanges)
 {
+   if (!util_has_cache_ops() || !memoryRangeCount || !pMemoryRanges)
+      return VK_SUCCESS;
+
+   bool flushed = false;
+   for (uint32_t i = 0; i < memoryRangeCount; i++) {
+      const VkMappedMemoryRange *range = &pMemoryRanges[i];
+      VK_FROM_HANDLE(hk_device_memory, mem, range->memory);
+      if (!mem || !mem->bo || !mem->map)
+         continue;
+
+      /* Evict CPU-cached (AGX_BO_WRITEBACK or writable userptr) lines from
+       * CPU L2 (dc civac) so subsequent GPU reads do not stall snooping CPU L2.
+       * Never issue dc civac on read-only host mappings (requires write perm). */
+      const bool cpu_cached =
+         (mem->bo->flags & AGX_BO_WRITEBACK) ||
+         ((mem->bo->flags & AGX_BO_HOST_PTR) &&
+          !(mem->bo->flags & AGX_BO_READONLY));
+      if (!cpu_cached)
+         continue;
+
+      const uint64_t map_limit =
+         MIN2((uint64_t)mem->vk.size,
+              (uint64_t)(mem->map_owned ? mem->map_size
+                                        : agx_bo_map_size(mem->bo)));
+      if (range->offset >= map_limit)
+         continue;
+
+      const uint64_t avail = map_limit - range->offset;
+      const uint64_t size =
+         range->size == VK_WHOLE_SIZE ? avail : MIN2(range->size, avail);
+      if (!size || size > SIZE_MAX)
+         continue;
+
+      util_flush_inval_range_no_fence((uint8_t *)mem->map + range->offset,
+                                      (size_t)size);
+      flushed = true;
+   }
+
+   if (flushed)
+      util_post_flush_fence();
+
    return VK_SUCCESS;
 }
 

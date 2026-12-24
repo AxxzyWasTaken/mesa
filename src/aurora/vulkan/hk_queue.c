@@ -2011,6 +2011,9 @@ hk_sparse_buffer_map_commit(struct hk_bind_builder *b)
       &b->binds, struct drm_asahi_gem_bind_op);
    assert((count % 2) == 0);
 
+   uint64_t dirty_first = UINT64_MAX;
+   uint64_t dirty_end = 0;
+
    for (unsigned i = 0; i < count; i += 2) {
       const struct drm_asahi_gem_bind_op *op = &ops[i];
       assert(op->addr >= b->va->addr);
@@ -2025,22 +2028,34 @@ hk_sparse_buffer_map_commit(struct hk_bind_builder *b)
       if (result != VK_SUCCESS)
          return result;
 
-      for (uint64_t page = 0; map && page < pages; ++page) {
-         if (first + page >= b->buffer->sparse_map_entries)
-            break;
-
-         const uint64_t target = first + page;
-         const uint32_t mask = BITFIELD_BIT(target & 31);
-         if (resident)
-            map[target >> 5] |= mask;
-         else
-            map[target >> 5] &= ~mask;
+      if (map && first < b->buffer->sparse_map_entries && pages) {
+         const uint64_t limit =
+            MIN2(pages, b->buffer->sparse_map_entries - first);
+         const uint64_t last_target = first + limit - 1;
+         dirty_first = MIN2(dirty_first, first >> 5);
+         dirty_end = MAX2(dirty_end, (last_target >> 5) + 1);
+         for (uint64_t page = 0; page < limit; ++page) {
+            const uint64_t target = first + page;
+            const uint32_t mask = BITFIELD_BIT(target & 31);
+            if (resident)
+               map[target >> 5] |= mask;
+            else
+               map[target >> 5] &= ~mask;
+         }
       }
    }
 
-   if (b->buffer->sparse_map)
-      agx_bo_assert_range(b->buffer->sparse_map, 0,
-                          b->buffer->sparse_map->size);
+   if (b->buffer->sparse_map) {
+      if (dirty_first < dirty_end) {
+         const size_t offset =
+            sizeof(*header) + dirty_first * sizeof(uint32_t);
+         const size_t size = (dirty_end - dirty_first) * sizeof(uint32_t);
+         agx_bo_sync_for_device(b->buffer->sparse_map, offset, size);
+      } else {
+         agx_bo_assert_range(b->buffer->sparse_map, 0,
+                             b->buffer->sparse_map->size);
+      }
+   }
 
    return VK_SUCCESS;
 }
@@ -5955,9 +5970,9 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
    }
 
    if (cached) {
-      util_flush_range_no_fence(root_map, (size_t)count * root_stride);
-      util_flush_range_no_fence(ioto_map, (size_t)count * ioto_stride);
-      util_flush_range_no_fence(stream_map, (size_t)count * stream_stride);
+      util_flush_inval_range_no_fence(root_map, (size_t)count * root_stride);
+      util_flush_inval_range_no_fence(ioto_map, (size_t)count * ioto_stride);
+      util_flush_inval_range_no_fence(stream_map, (size_t)count * stream_stride);
       util_post_flush_fence();
    }
 
@@ -14665,7 +14680,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       if (cached) {
          const size_t written =
             (uint8_t *)cs->current - (uint8_t *)cs->start + HK_CS_SPACE_PADDING;
-         util_flush_range_no_fence(cs->start, written);
+         util_flush_inval_range_no_fence(cs->start, written);
       }
       hk_pack_finish_sync(cmd, cs);
       if (cs->uses_global_atomics)
@@ -14679,9 +14694,9 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
    if (cached) {
       if (ioto_map && ioto_off > 0)
-         util_flush_range_no_fence(ioto_map, ioto_off);
+         util_flush_inval_range_no_fence(ioto_map, ioto_off);
       if (root_map && root_off > 0)
-         util_flush_range_no_fence(root_map, root_off);
+         util_flush_inval_range_no_fence(root_map, root_off);
       util_post_flush_fence();
    }
 
@@ -14814,7 +14829,7 @@ hk_render_pack_patch_dbias_scissor_sites(struct hk_cs *cs, uint16_t sc_off,
          ((uint32_t)(uint16_t)(site->depth_bias + db_off) << 16);
       memcpy(site->word, &packed, sizeof(packed));
       if (cached)
-         util_flush_range_no_fence(site->word, sizeof(packed));
+         util_flush_inval_range_no_fence(site->word, sizeof(packed));
    }
    cs->rpack_scissor_off = sc_off;
    cs->rpack_dbias_off = db_off;
@@ -16234,7 +16249,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                      }
                      assert(off == pre_total_bytes);
                      if (pre_cached) {
-                        util_flush_range_no_fence(pre_map, pre_total_bytes);
+                        util_flush_inval_range_no_fence(pre_map, pre_total_bytes);
                         util_post_flush_fence();
                      }
                      queue->rpack.pre_bo = pre_bo;
@@ -16258,7 +16273,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    } else if (table_bo) {
       assert(table_bo_off == table_total_bytes);
       if (table_cached)
-         util_flush_range_no_fence(table_map, table_total_bytes);
+         util_flush_inval_range_no_fence(table_map, table_total_bytes);
       queue->rpack.table_bo = table_bo;
    }
 
@@ -16275,7 +16290,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
           !hk_render_pack_write_tail(dev->dev.chip, e, target))
          continue;
       if (cached)
-         util_flush_range_no_fence(
+         util_flush_inval_range_no_fence(
             e->terminate,
             agx_chip_is_agx2(dev->dev.chip)
                ? (target ? AGX_VDM_STREAM_LINK_LENGTH

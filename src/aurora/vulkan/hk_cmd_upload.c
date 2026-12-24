@@ -14,9 +14,10 @@ hk_upload_caches_enabled(enum agx_chip chip)
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
 
-/* Root BOs are CPU write-back on M3 and later, and nothing cleans them: only
- * shaders and the uniform loader read a root, as they read a uniform buffer
- * that the application puts in HOST_COHERENT | HOST_CACHED memory. */
+/* Root BOs are CPU write-back on M3 and later so recording can compare
+ * uploaded roots directly from CPU L1/L2 for deduplication, then cleaned and
+ * invalidated (dc civac) at command-buffer publication so GPU loads do not
+ * snoop CPU L2. */
 static struct agx_ptr
 hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)

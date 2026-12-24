@@ -231,6 +231,9 @@ hk_upload_rodata(struct hk_device *dev)
    if (!heap_map)
       goto fail;
    memset(heap_map, 0, heap_descs_B + heap_overflow_B);
+   if (agx_bo_sync_for_device(dev->rodata.heap_bo, 0,
+                              heap_descs_B + heap_overflow_B))
+      goto fail;
    dev->rodata.heap = dev->rodata.heap_bo->va->addr;
    dev->rodata.heap_overflow_addr = dev->rodata.heap + heap_descs_B;
    dev->rodata.heap_overflow =
