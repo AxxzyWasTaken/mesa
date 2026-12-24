@@ -174,8 +174,9 @@ enum hk_cdm_ssbo_barrier_flags {
    HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES = 1u << 0,
    /* Admit ALL_COMMANDS_BIT, MEMORY_WRITE_BIT, and multi-entry batched
     * graphics+compute memory/buffer barriers (still requiring at least one
-    * compute-capable producer and consumer, and still rejecting MEMORY_READ,
-    * DESCRIPTOR_BUFFER_READ, HOST, QFOTs, and non-compute transfer writes). */
+    * compute-capable producer and consumer, and still rejecting
+    * DESCRIPTOR_BUFFER_READ, COMMAND_PREPROCESS_READ, HOST, QFOTs, and
+    * non-compute transfer writes). */
    HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS = 1u << 1,
    /* Admit standalone COMPUTE -> DRAW_INDIRECT barriers on chips where
     * indirect dispatch argument fetch is coherent under weak CDM ordering
@@ -189,6 +190,13 @@ enum hk_cdm_ssbo_barrier_flags {
     * attachment writes are ordered by hk_sync_pipeline_barrier_info().
     * TRANSFER_WRITE_BIT and layout changes remain rejected. */
    HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES = 1u << 3,
+   /* Admit VK_ACCESS_2_MEMORY_READ_BIT in source and destination access scopes
+    * when the caller defers non-SSBO consumers (descriptor buffers,
+    * ray-tracing SBT, indirect arguments, images/texel buffers, transfers, and
+    * stream close) via pending flush flags. Explicit DESCRIPTOR_BUFFER_READ,
+    * COMMAND_PREPROCESS_READ, SHADER_BINDING_TABLE_READ, and HOST accesses
+    * remain unconditionally rejected. */
+   HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ = 1u << 4,
 };
 
 bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
@@ -213,6 +221,10 @@ enum hk_coherent_xfer_barrier_flags {
     * as qualifying for coherent global-store deferral in a non-image transfer
     * stream where all unflushed writes are already coherent global stores. */
    HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC = 1u << 1,
+   /* Admit VK_ACCESS_2_MEMORY_READ_BIT in non-transfer destination scopes; the
+    * caller must track pending_memory_read_flush for descriptor-buffer and
+    * ray-tracing SBT consumers. */
+   HK_COHERENT_XFER_ALLOW_MEMORY_READ = 1u << 2,
 };
 
 /* Whether a sync2 dependency contains only non-host, non-descriptor-buffer GPU

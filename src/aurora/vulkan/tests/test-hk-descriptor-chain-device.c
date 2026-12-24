@@ -470,7 +470,9 @@ check_dispatch_written(void)
    end_exact(0, 0);
 
    /* Each barrier of a call counts by itself: only the copy may read anything,
-    * and it fetches no descriptors. The dual-die M5 keeps its record there. */
+    * and it fetches no descriptors. Single-die pure-SSBO chips (which only arm
+    * pending_memory_read_flush when MEMORY_READ covers compute stages) and the
+    * dual-die M5 both keep their record there. */
    begin("dispatch, copy (MEMORY_READ) and compute (storage)");
    dispatch();
    written();
@@ -482,7 +484,7 @@ check_dispatch_written(void)
                       STAGE(COMPUTE_SHADER), STORAGE_READ),
             },
             NULL);
-   end_exact(1, 0);
+   end_exact(0, 0);
 }
 
 /* A barrier between compute and transfer work in check_sequences(). */
