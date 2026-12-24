@@ -231,6 +231,9 @@ hk_upload_rodata(struct hk_device *dev)
    if (!heap_map)
       goto fail;
    memset(heap_map, 0, heap_descs_B + heap_overflow_B);
+   if (agx_bo_sync_for_device(dev->rodata.heap_bo, 0,
+                              heap_descs_B + heap_overflow_B))
+      goto fail;
    dev->rodata.heap = dev->rodata.heap_bo->va->addr;
    dev->rodata.heap_overflow_addr = dev->rodata.heap + heap_descs_B;
    dev->rodata.heap_overflow =
@@ -314,6 +317,7 @@ hk_init_sampler_heap(struct hk_device *dev, struct hk_sampler_heap *h)
    h->ht = agx_sampler_packed_table_create(NULL);
    if (!h->ht)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   memset(h->copy_1to1_safe, 0, sizeof(h->copy_1to1_safe));
 
    VkResult result =
       hk_descriptor_table_init(dev, &h->table, sampler_size, 1024,
@@ -501,6 +505,8 @@ hk_sampler_heap_remove_locked(struct hk_device *dev, struct hk_sampler_heap *h,
    rc->refcount--;
 
    if (rc->refcount == 0) {
+      if (rc->index < HK_SAMPLER_HEAP_MAX_SLOTS)
+         BITSET_CLEAR(h->copy_1to1_safe, rc->index);
       if (rc->replay)
          hk_descriptor_table_remove_replay(dev, &h->table, rc->index);
       else
@@ -521,6 +527,47 @@ hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc)
    simple_mtx_lock(&h->lock);
    hk_sampler_heap_remove_locked(dev, h, rc);
    simple_mtx_unlock(&h->lock);
+}
+
+void
+hk_sampler_heap_note_copy_1to1_safe(struct hk_device *dev,
+                                    struct hk_rc_sampler *rc, bool safe,
+                                    int delta)
+{
+   struct hk_sampler_heap *h = &dev->samplers;
+   if (!rc || !h->ht || rc->index >= HK_SAMPLER_HEAP_MAX_SLOTS)
+      return;
+
+   simple_mtx_lock(&h->lock);
+   if (safe) {
+      if (delta > 0)
+         rc->copy_1to1_safe_refs++;
+      else if (rc->copy_1to1_safe_refs > 0)
+         rc->copy_1to1_safe_refs--;
+   } else {
+      if (delta > 0)
+         rc->copy_1to1_unsafe_refs++;
+      else if (rc->copy_1to1_unsafe_refs > 0)
+         rc->copy_1to1_unsafe_refs--;
+   }
+   if (rc->copy_1to1_safe_refs > 0 && rc->copy_1to1_unsafe_refs == 0)
+      BITSET_SET(h->copy_1to1_safe, rc->index);
+   else
+      BITSET_CLEAR(h->copy_1to1_safe, rc->index);
+   simple_mtx_unlock(&h->lock);
+}
+
+bool
+hk_sampler_heap_is_copy_1to1_safe(struct hk_device *dev, uint16_t raw_index)
+{
+   struct hk_sampler_heap *h = &dev->samplers;
+   if (!h->ht || raw_index >= HK_SAMPLER_HEAP_MAX_SLOTS)
+      return false;
+
+   simple_mtx_lock(&h->lock);
+   const bool safe = BITSET_TEST(h->copy_1to1_safe, raw_index);
+   simple_mtx_unlock(&h->lock);
+   return safe;
 }
 
 /* Register the kernel-maintained VM status mirror so the per-wait
@@ -1037,8 +1084,15 @@ hk_init_g17p_grid_helper(struct hk_device *dev,
    if (!agx_chip_native_indirect_compute(dev->dev.chip))
       return VK_SUCCESS;
 
-   VkResult result = hk_build_g17p_grid_helper(dev, pAllocator, false,
-                                               &dev->g17p_grid_helper);
+   /* HAL200 (G16G/G17P) and G15 with the HAL200-layout spill-carrying launch
+    * emit Mode-1 GROUPS_MODE (0x08000000) directly for non-sparse indirect
+    * dispatches and only need the sparse residency grid helper. Legacy G15
+    * keeps the non-sparse grid helper for Mode-2 launches. */
+   VkResult result = VK_SUCCESS;
+   if (!agx_dev_native_indirect_groups(&dev->dev)) {
+      result = hk_build_g17p_grid_helper(dev, pAllocator, false,
+                                         &dev->g17p_grid_helper);
+   }
 
    /* Only a sparse residency buffer can carry a residency bitmap, so only a
     * device that enabled the feature can ever select this helper; skip

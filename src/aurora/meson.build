@@ -249,6 +249,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A point size only in the vertices of points.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g18g']
+    test(
+      'hk-' + chip + '-point-twin',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_point_twin_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # The line width of lines and of triangles drawn as lines. Only the chips whose
   # draw record hk_cs.m5_ppp_emitted_state keeps.
   foreach chip : ['g17s', 'g17d', 'g18g']
@@ -610,6 +625,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Generated commands record the draws and dispatches they stand for, with the
+  # state their tokens set.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-generated-commands',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_generated_commands_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
   # Traces with several ray generation groups. drm/asahi reads the compute
   # streams of M3 and M4 at submit and refuses a Stream Link with return, so
   # there the launches are in the stream; the A18 Pro stream may call the chosen
@@ -860,6 +891,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       ],
       depends : [_dev_icd, libvulkan_aurora],
       suite : ['asahi'],
+    )
+  endforeach
+
+  # Vertex shaders that store to and load from an image and write the point size.
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-vertex-storage-image',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_vertex_storage_image,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+      timeout : 120,
     )
   endforeach
 

@@ -351,6 +351,11 @@ struct hk_queue {
    /* Scratch for submit-time bare CDM timestamp carrier coalescing/absorption. */
    struct util_dynarray absorb_mask;
    struct util_dynarray absorb_ts;
+   /* Scratch for submit-time producer-EOT dual-store copy fusion. */
+   struct util_dynarray fused_vdm_mask;
+   struct util_dynarray fused_prod_mask;
+   struct util_dynarray fused_skip_mask;
+   struct util_dynarray fused_vdm_remap;
 
    /* Rollback log for queue->sync before the submission being built, restored
     * when the kernel refuses it without taking any of it

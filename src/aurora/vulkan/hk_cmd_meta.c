@@ -11472,6 +11472,8 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
+   if (cmd->used_gfx)
+      cmd->state.gfx.render.copy_1to1.valid = false;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
@@ -12175,7 +12177,12 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(hk_image, dst, pCopyImageInfo->dstImage);
       hk_cmd_note_alias_fd_image(cmd, src);
       hk_cmd_note_alias_fd_image(cmd, dst);
+      hk_zclear_write_image(cmd, dst);
+      hk_undef_contents_note_write(cmd, dst);
    }
+
+   if (hk_try_fold_image_copy(cmd, pCopyImageInfo))
+      return;
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */

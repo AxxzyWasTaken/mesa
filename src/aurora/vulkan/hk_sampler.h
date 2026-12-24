@@ -44,6 +44,12 @@ struct hk_sampler {
     * (mag/min filter, anisotropy, comparison, unnormalized coordinates, YCbCr,
     * reduction mode) makes +1/64 a no-op at explicit level 0. */
    bool d3d_nearest_mip_noop_at_zero;
+   /* Provably identity-safe when sampling pixel centers at mip 0 of a 2D
+    * image (isotropic, non-compare, normalized, zero API bias, weighted
+    * average, no border/YCbCr/min-max emulation, and non-border wrap when
+    * linear-filtered). */
+   bool copy_1to1_safe;
+   bool copy_1to1_safe_noted;
 
    uint8_t plane_count;
    uint16_t lod_bias_fp16;

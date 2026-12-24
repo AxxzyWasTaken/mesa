@@ -1055,9 +1055,134 @@ TEST_F(PreamblePriority, PartialStoreKeepsItsVectorWidth)
    ralloc_free(b.shader);
 }
 
+static unsigned
+count_preamble_ifs(struct exec_list *cf_list)
+{
+   unsigned n = 0;
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         n++;
+         n += count_preamble_ifs(&nif->then_list);
+         n += count_preamble_ifs(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         n += count_preamble_ifs(&loop->body);
+         n += count_preamble_ifs(&loop->continue_list);
+      }
+   }
+   return n;
+}
+
+/* Sibling same-condition if-blocks in @preamble separated by store_preamble
+ * exports and intervening constants merge into a single if; narrower readonly
+ * loads at the same address reuse the wider load (subvector CSE); duplicate
+ * top-level store_preamble exports collapse to one slot; and a sibling if that
+ * depends on an SSA value defined between the ifs is NOT hoisted past its def. */
+TEST_F(PreamblePriority, MergeSameCondIfsSubvectorCSEAndDedupStores)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "merge_preamble_ifs");
+   nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *hdr = nir_load_global_constant(
+      &b, 4, 32, root, .access = ACCESS_CAN_SPECULATE, .align_mul = 16);
+   nir_def *cond = nir_ine_imm(&b, nir_channel(&b, hdr, 0), 0);
+   nir_def *other_cond = nir_ine_imm(&b, nir_channel(&b, hdr, 1), 0);
+   nir_def *ptr = nir_pack_64_2x32_split(&b, nir_channel(&b, hdr, 2),
+                                         nir_channel(&b, hdr, 3));
+   nir_def *zero3 = nir_imm_zero(&b, 3, 32);
+   nir_def *zero4 = nir_imm_zero(&b, 4, 32);
+
+   const enum gl_access_qualifier ro =
+      (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
+   /* First if (cond): loads vec3 from ptr (not speculatable, so kept inside if). */
+   nir_push_if(&b, cond);
+   nir_def *a_val = nir_load_global_constant(
+      &b, 3, 32, ptr, .access = ro, .align_mul = 4);
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *p1 = nir_if_phi(&b, a_val, zero3);
+   consume(&b, p1);
+
+   /* Intervening unrelated conditional defining a non-hoistable value mid_v. */
+   nir_push_if(&b, other_cond);
+   nir_def *mid_t = nir_load_global_constant(
+      &b, 1, 32, nir_iadd_imm(&b, ptr, 64), .access = ro, .align_mul = 4);
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *mid_v = nir_if_phi(&b, mid_t, nir_imm_int(&b, 0));
+   consume(&b, mid_v);
+
+   /* Second if (cond): independent of mid_v, loads vec4 from the exact same ptr
+    * (should merge with first if and CSE the vec3 load into vec4.xyz). */
+   nir_push_if(&b, cond);
+   nir_def *b_val = nir_load_global_constant(
+      &b, 4, 32, ptr, .access = ro, .align_mul = 4);
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *p2 = nir_if_phi(&b, b_val, zero4);
+   consume(&b, p2);
+   /* Also consume p2.xyz separately so a duplicate scalar/vec3 export would form
+    * after subvector CSE if stores were not deduplicated. */
+   consume(&b, nir_trim_vector(&b, p2, 3));
+
+   /* Third if (cond): depends on mid_v defined between if_a and if_c, so it
+    * must NOT hoist past mid_v's defining if (other_cond). */
+   nir_push_if(&b, cond);
+   nir_def *c_val = nir_load_global_constant(
+      &b, 1, 32, nir_iadd(&b, ptr, nir_u2u64(&b, mid_v)), .access = ro,
+      .align_mul = 4);
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *p3 = nir_if_phi(&b, c_val, nir_imm_int(&b, 0));
+   consume(&b, p3);
+
+   unsigned sizes[] = {4, 1000, 1000};
+   /* Pass flatten=NULL so the ifs survive into @preamble instead of flattening. */
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, NULL));
+   nir_validate_shader(b.shader, "merge_preamble_ifs");
+
+   nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+   ASSERT_NE(pre, nullptr);
+
+   /* 4 original ifs (cond, other_cond, cond, cond) -> first two 'cond' ifs
+    * merge into 1, third 'cond' stays after 'other_cond' => 3 ifs total. */
+   EXPECT_EQ(count_preamble_ifs(&pre->body), 3u);
+
+   /* The narrower vec3 load at ptr must be deduplicated into the vec4 load. */
+   unsigned ptr_vec3 = 0, ptr_vec4 = 0;
+   unsigned dup_store_vals = 0;
+   struct set *seen_store_defs = _mesa_pointer_set_create(NULL);
+   nir_foreach_block(block, pre) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+             !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE)) {
+            if (intr->num_components == 3)
+               ptr_vec3++;
+            else if (intr->num_components == 4)
+               ptr_vec4++;
+         } else if (intr->intrinsic == nir_intrinsic_store_preamble) {
+            if (_mesa_set_search(seen_store_defs, intr->src[0].ssa))
+               dup_store_vals++;
+            else
+               _mesa_set_add(seen_store_defs, intr->src[0].ssa);
+         }
+      }
+   }
+   _mesa_set_destroy(seen_store_defs, NULL);
+   EXPECT_EQ(ptr_vec3, 0u);
+   EXPECT_EQ(ptr_vec4, 1u);
+   EXPECT_EQ(dup_store_vals, 0u);
+
 /* On AGX3C, fragment preambles expand past 480 halves up to
  * AGX3B_FRAGMENT_PREAMBLE_LIMIT (500) while reserving the trailing 12 halves
  * below 512 and preserving explicit caller caps (such as 480-half rollback). */
+}
+
 TEST_F(PreamblePriority, Agx3cFragmentExpandsTo500AndRespectsCap)
 {
    {

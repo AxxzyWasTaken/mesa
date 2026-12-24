@@ -136,7 +136,7 @@ hk_cmd_bo_create(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
    if (agx_chip_agx3_path(dev->dev.chip)) {
       memset(bo->map, 0, bo->bo->size);
       if (flags & AGX_BO_WRITEBACK)
-         util_flush_range(bo->map, bo->bo->size);
+         util_flush_inval_range(bo->map, bo->bo->size);
    }
 
    *bo_out = bo;
@@ -1033,7 +1033,7 @@ hk_cmd_pool_clean_vdm_range(const struct hk_vdm_allocation *allocation,
    if (!slab->map || !size)
       return;
    const size_t clean_size = MIN2(size, (size_t)allocation->size);
-   util_flush_range_no_fence(
+   util_flush_inval_range_no_fence(
       (uint8_t *)slab->map + (allocation->addr - slab->bo->va->addr),
       clean_size);
 }

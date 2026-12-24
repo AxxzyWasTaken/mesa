@@ -26,6 +26,7 @@
 
 #include "hk_device.h"
 #include "hk_device_memory.h"
+#include "hk_fs_pixel_copy.h"
 #include "hk_identity_copy4.h"
 #include "hk_meta_gs_cache.h"
 #include "hk_nir_root_size.h"
@@ -271,6 +272,9 @@ struct hk_shader_info {
           * triangle fan to C while the pipeline does not rule those draws out,
           * so it has a hk_shader::first_fan_variant. */
          bool needs_first_fan_variant;
+         /* Pre-lowering proof that the fragment shader is a side-effect-free
+          * 1:1 copy from one static 2D texture to FRAG_RESULT_DATA0. */
+         struct hk_fs_copy_1to1 copy_1to1;
       } fs;
 
       struct {
@@ -486,6 +490,9 @@ struct hk_fast_link_key_fs {
    struct agx_fs_epilog_key epilog;
    struct hk_local_read_link_key local_read;
    bool pure_noop;
+   /* The GPU writes the push constants, so the program may not have a constant
+    * program that the CPU evaluates. */
+   bool generated_push;
 };
 
 /* Bounded lock-free cache of drawn immutable fast-linked variants on
@@ -1105,8 +1112,9 @@ struct hk_api_shader {
 
    /* Non-NULL for a vertex/TES shader that can meet a viewport which the
     * hardware cannot take: what the twin that moves the positions for it
-    * compiles from (hk_viewport_twin()). It has no NIR of its own if
-    * sw_vs_source has the same. */
+    * compiles from (hk_viewport_twin()). The twin also draws points if this
+    * shader writes no size for them. It has no NIR of its own if sw_vs_source
+    * has the same. */
    struct hk_border_source *viewport_source;
 
    /* Non-NULL for a compute shader matched as a separable 1D byte-image
@@ -2367,7 +2375,7 @@ hk_can_remap_viewport(const struct hk_api_shader *last)
 }
 
 /* The twin of a vertex/TES shader with a viewport_source that draws right with
- * every viewport. NULL if there is no memory for it. */
+ * every viewport and topology. NULL if there is no memory for it. */
 struct hk_api_shader *hk_viewport_twin(struct hk_device *dev,
                                        struct hk_api_shader *obj);
 

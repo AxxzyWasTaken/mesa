@@ -215,6 +215,10 @@ struct hk_descriptor_set {
    bool gfx_img_view_unsafe;
    /* True if the pool or layout permits update-after-bind / update-while-pending. */
    bool update_after_bind;
+   /* True when backed by a CPU write-back (AGX_BO_WRITEBACK) descriptor pool
+    * BO and cache maintenance ops are available, so descriptor writes evict
+    * written lines out of CPU L2 (dc civac) before GPU consumption. */
+   bool cpu_cached;
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
     * written or copied into this set. */
    bool has_alias_fd;

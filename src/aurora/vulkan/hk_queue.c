@@ -1056,9 +1056,11 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
 }
 
 static bool
-asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
-                       const struct hk_bg_eot *bg, bool cover_elide_z_load,
-                       struct drm_asahi_cmd_render *c)
+asahi_fill_vdm_command_ex(struct hk_device *dev, struct hk_cs *cs,
+                          const struct hk_bg_eot *bg, bool cover_elide_z_load,
+                          const struct hk_bg_eot *eot,
+                          bool force_process_empty_tiles, bool has_extra_att,
+                          struct drm_asahi_cmd_render *c)
 {
    memset(c, 0, sizeof(*c));
 
@@ -1208,14 +1210,14 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    c->isp_merge_upper_y = fui(tan_60 / c->height_px);
 
    c->bg.usc = bg->usc | 4;
-   c->eot.usc = cs->cr.eot.main.usc | 4;
+   c->eot.usc = eot->usc | 4;
    c->partial_bg.usc = cs->cr.bg.partial.usc | 4;
    c->partial_eot.usc = cs->cr.eot.partial.usc | 4;
 
    hk_drm_render_resource_specs_pack(
       &(struct hk_drm_render_resource_specs){
          .bg = bg->rsrc_spec,
-         .eot = cs->cr.eot.main.rsrc_spec,
+         .eot = eot->rsrc_spec,
          .partial_bg = cs->cr.bg.partial.rsrc_spec,
          .partial_eot = cs->cr.eot.partial.rsrc_spec,
       },
@@ -1239,7 +1241,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
 
    /* That flag alone doesn't reach a layer that is still completely empty at the
     * split (measured on G17P and G17S), so a pass with layers asks for both. */
-   if (cs->cr.process_empty_tiles ||
+   if (cs->cr.process_empty_tiles || force_process_empty_tiles ||
        (split_empty_tiles && cs->cr.layers > 1))
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
@@ -1247,10 +1249,12 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
     * fragment attachment list: the streams hk splits one pass into carry no
     * barrier between them, and prefix narrowing relies on the attachment list
     * covering every written attachment. */
+   const uint32_t att_count =
+      cs->fragment_attachments.count + (has_extra_att ? 1u : 0u);
    if (cs->cr.whole_attachments && cs->g17p_pass_begins &&
        cs->g17p_pass_ends && !cs->m5_continued_pass &&
        cs->fragment_attachments.complete &&
-       cs->fragment_attachments.count <= dev->dev.params.max_attachments &&
+       att_count <= dev->dev.params.max_attachments &&
        (dev->dev.params.features & DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS))
       c->flags |= DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS;
 
@@ -1300,6 +1304,15 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
       }
    }
    return true;
+}
+
+static bool
+asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
+                       const struct hk_bg_eot *bg, bool cover_elide_z_load,
+                       struct drm_asahi_cmd_render *c)
+{
+   return asahi_fill_vdm_command_ex(dev, cs, bg, cover_elide_z_load,
+                                    &cs->cr.eot.main, false, false, c);
 }
 
 static void
@@ -1366,18 +1379,26 @@ asahi_append_compute_attachments(struct hk_device *dev,
 }
 
 static void
-asahi_append_fragment_attachments(struct hk_device *dev,
-                                  struct util_dynarray *payload,
-                                  const struct hk_cs *cs)
+asahi_append_fragment_attachments_ex(
+   struct hk_device *dev, struct util_dynarray *payload, const struct hk_cs *cs,
+   const struct drm_asahi_attachment *extra_att)
 {
    if (!agx_uses_fragment_attachments(&dev->dev))
       return;
 
+   const bool has_extra = extra_att != NULL && extra_att->size != 0;
    const struct hk_drm_attachment_set *set = &cs->fragment_attachments;
+   struct hk_drm_attachment_set combined;
+   if (has_extra) {
+      combined = *set;
+      hk_drm_attachment_set_add(&combined, extra_att->pointer, extra_att->size);
+      set = &combined;
+   }
+
    /* Use the single subresource only for a complete, unpacked pass.
     * Otherwise keep all spans, including depth and stencil, as before. */
-   if (cs->target_size && cs->cr.whole_attachments && set->complete &&
-       set->count == 1 && dev->dev.params.max_attachments &&
+   if (!has_extra && cs->target_size && cs->cr.whole_attachments &&
+       set->complete && set->count == 1 && dev->dev.params.max_attachments &&
        cs->g17p_pass_begins && cs->g17p_pass_ends && !cs->m5_continued_pass &&
        !cs->render_pack_members && cs->stats.cmds == 1) {
       const struct drm_asahi_attachment range = {
@@ -1426,6 +1447,110 @@ asahi_append_fragment_attachments(struct hk_device *dev,
                      "Fragment attachment hint incomplete: retained %u, emitted %u (kernel limit %u)",
                      set->count, count, dev->dev.params.max_attachments);
    }
+}
+
+static unsigned
+hk_queue_select_fused_copy_vdms(
+   struct hk_device *dev, struct hk_queue *queue,
+   const struct vk_queue_submit *submit, const struct hk_cs *uts_cs,
+   unsigned stripped_total, const bool *combined_strip_mask,
+   unsigned stream_count, bool *fused_prod_mask, bool *fused_vdm_mask)
+{
+   memset(fused_prod_mask, 0, stream_count * sizeof(*fused_prod_mask));
+   memset(fused_vdm_mask, 0, stream_count * sizeof(*fused_vdm_mask));
+
+   const uint64_t alias_gen =
+      __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
+   unsigned fused_count = 0;
+   unsigned stream_idx = 0;
+
+   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+      struct hk_cmd_buffer *cmdbuf =
+         (struct hk_cmd_buffer *)submit->command_buffers[i];
+
+      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         const unsigned cur_idx = stream_idx++;
+         assert(cur_idx < stream_count);
+
+         if (cs->type != HK_CS_VDM || !cs->fused_copy)
+            continue;
+         if (stripped_total && combined_strip_mask[cur_idx])
+            continue;
+         if (cs->node.next == &cmdbuf->control_streams)
+            continue;
+
+         const struct hk_fused_copy *fc = cs->fused_copy;
+         struct hk_cs *copy_cs = list_entry(cs->node.next, struct hk_cs, node);
+         const unsigned copy_idx = cur_idx + 1;
+         if (copy_idx >= stream_count || copy_cs != fc->copy_cs ||
+             copy_cs->type != HK_CS_VDM || copy_cs == uts_cs ||
+             copy_cs->fused_copy != NULL)
+            continue;
+         if (stripped_total && combined_strip_mask[copy_idx])
+            continue;
+         if (cs->stream_owner || copy_cs->stream_owner || cs->cmd != cmdbuf ||
+             copy_cs->cmd != cmdbuf)
+            continue;
+         if (copy_cs->timestamp.start.handle ||
+             copy_cs->timestamp.vtx_end.handle ||
+             copy_cs->timestamp.end.handle ||
+             hk_cs_end_alias_count(copy_cs) != 0 ||
+             copy_cs->oq_stamp[0].handle || copy_cs->oq_stamp[1].handle ||
+             copy_cs->oq_stamp[2].handle || copy_cs->oq_stamp[3].handle ||
+             hk_sync_heap_slots(&copy_cs->sync) != 0)
+            continue;
+         if (alias_gen != fc->alias_gen)
+            continue;
+
+         if (fc->has_cover_draw || fc->has_affine_ubo) {
+            if (!queue->cover_inputs_ready)
+               continue;
+
+            struct hk_cover_order order = {.queue = queue};
+            if (unlikely(queue->cover_pending)) {
+               const struct vk_queue_submit *orig = queue->cover_submit;
+               bool found = false;
+               for (unsigned j = 0; j < orig->command_buffer_count; ++j) {
+                  if (orig->command_buffers[j] == &cmdbuf->vk) {
+                     order.pending = queue->cover_pending;
+                     order.cmd_index = j;
+                     found = true;
+                     break;
+                  }
+               }
+               if (!found)
+                  continue;
+            }
+
+            if (fc->has_cover_draw &&
+                hk_cover_evaluate_ordered(&copy_cs->cover_draw, order) != NULL)
+               continue;
+
+            if (fc->has_affine_ubo) {
+               if (hk_cover_input_miss(fc->ubo_input) != NULL)
+                  continue;
+               struct hk_cover_order ubo_order = order;
+               ubo_order.copy_count = fc->ubo_copy_count;
+               uint32_t avail = 0;
+               const uint8_t *ubo_bytes = hk_cover_resolve(
+                  fc->ubo_input, &avail, ubo_order, NULL, false);
+               if (!ubo_bytes || avail < fc->ubo_input.size)
+                  continue;
+               if (!hk_fs_copy_eval_affine_1to1(
+                      fc->scale, fc->bias, fc->pixel_origin_int,
+                      fc->ubo_min_offset, ubo_bytes, fc->ubo_input.size,
+                      fc->width, fc->height))
+                  continue;
+            }
+         }
+
+         fused_prod_mask[cur_idx] = true;
+         fused_vdm_mask[copy_idx] = true;
+         fused_count++;
+      }
+   }
+
+   return fused_count;
 }
 
 /* Batch ordered control streams into a single kernel SUBMIT ioctl across
@@ -2011,6 +2136,9 @@ hk_sparse_buffer_map_commit(struct hk_bind_builder *b)
       &b->binds, struct drm_asahi_gem_bind_op);
    assert((count % 2) == 0);
 
+   uint64_t dirty_first = UINT64_MAX;
+   uint64_t dirty_end = 0;
+
    for (unsigned i = 0; i < count; i += 2) {
       const struct drm_asahi_gem_bind_op *op = &ops[i];
       assert(op->addr >= b->va->addr);
@@ -2025,22 +2153,34 @@ hk_sparse_buffer_map_commit(struct hk_bind_builder *b)
       if (result != VK_SUCCESS)
          return result;
 
-      for (uint64_t page = 0; map && page < pages; ++page) {
-         if (first + page >= b->buffer->sparse_map_entries)
-            break;
-
-         const uint64_t target = first + page;
-         const uint32_t mask = BITFIELD_BIT(target & 31);
-         if (resident)
-            map[target >> 5] |= mask;
-         else
-            map[target >> 5] &= ~mask;
+      if (map && first < b->buffer->sparse_map_entries && pages) {
+         const uint64_t limit =
+            MIN2(pages, b->buffer->sparse_map_entries - first);
+         const uint64_t last_target = first + limit - 1;
+         dirty_first = MIN2(dirty_first, first >> 5);
+         dirty_end = MAX2(dirty_end, (last_target >> 5) + 1);
+         for (uint64_t page = 0; page < limit; ++page) {
+            const uint64_t target = first + page;
+            const uint32_t mask = BITFIELD_BIT(target & 31);
+            if (resident)
+               map[target >> 5] |= mask;
+            else
+               map[target >> 5] &= ~mask;
+         }
       }
    }
 
-   if (b->buffer->sparse_map)
-      agx_bo_assert_range(b->buffer->sparse_map, 0,
-                          b->buffer->sparse_map->size);
+   if (b->buffer->sparse_map) {
+      if (dirty_first < dirty_end) {
+         const size_t offset =
+            sizeof(*header) + dirty_first * sizeof(uint32_t);
+         const size_t size = (dirty_end - dirty_first) * sizeof(uint32_t);
+         agx_bo_sync_for_device(b->buffer->sparse_map, offset, size);
+      } else {
+         agx_bo_assert_range(b->buffer->sparse_map, 0,
+                             b->buffer->sparse_map->size);
+      }
+   }
 
    return VK_SUCCESS;
 }
@@ -5955,9 +6095,9 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
    }
 
    if (cached) {
-      util_flush_range_no_fence(root_map, (size_t)count * root_stride);
-      util_flush_range_no_fence(ioto_map, (size_t)count * ioto_stride);
-      util_flush_range_no_fence(stream_map, (size_t)count * stream_stride);
+      util_flush_inval_range_no_fence(root_map, (size_t)count * root_stride);
+      util_flush_inval_range_no_fence(ioto_map, (size_t)count * ioto_stride);
+      util_flush_inval_range_no_fence(stream_map, (size_t)count * stream_stride);
       util_post_flush_fence();
    }
 
@@ -6680,6 +6820,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    bool has_host_qcopy_candidates = false;
    bool has_host_qreset_candidates = false;
    bool has_ts_alias_candidates = false;
+   bool has_fused_copy_candidates = false;
    uint16_t host_flush_kinds = 0;
    struct hk_cs *uts_cs = NULL;
    unsigned render_rq = 0;
@@ -6716,6 +6857,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             has_host_qcopy_candidates = true;
          if (dev->host_qreset_enabled && unlikely(s->has_host_qreset))
             has_host_qreset_candidates = true;
+         if (unlikely(s->has_fused_copy))
+            has_fused_copy_candidates = true;
          if (unlikely(check_render_rq)) {
             if (s->has_vertex_rq)
                render_rq |= HK_RENDER_RQ_VERTEX;
@@ -6753,11 +6896,15 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                   (has_g18_render_res
                       ? sizeof(struct drm_asahi_cmd_render_g18)
                       : sizeof(struct drm_asahi_cmd_render_staged));
+               if (unlikely(cs->fused_copy != NULL))
+                  has_fused_copy_candidates = true;
                if (fragment_attachments) {
+                  const uint32_t att_count =
+                     cs->fragment_attachments.count +
+                     (cs->fused_copy != NULL ? 1u : 0u);
                   est_payload_bytes +=
                      sizeof(struct drm_asahi_cmd_header) +
-                     MIN2(cs->fragment_attachments.count,
-                          dev->dev.params.max_attachments) *
+                     MIN2(att_count, dev->dev.params.max_attachments) *
                         sizeof(struct drm_asahi_attachment);
                }
                if (has_render_res) {
@@ -7554,7 +7701,31 @@ check_ts_aliases:
    }
 
    const bool host_owns_signals = host_job != NULL && host_job->signal_count > 0;
-   const unsigned post_strip_command_count = command_count - stripped_total;
+   const unsigned resolved_count = command_count - prepend_cdm - host_flush;
+   unsigned fused_vdm_stripped = 0;
+   bool *fused_prod_mask = NULL;
+   bool *fused_vdm_mask = NULL;
+   if (unlikely(has_fused_copy_candidates) && queue->sync.exact_prior &&
+       !queue->sync.serialize && !dev->dev.is_virtio && resolved_count >= 2 &&
+       sq_count[HK_SYNC_VDM] >= 2) {
+      const bool masks_ok =
+         util_dynarray_resize(&queue->fused_prod_mask, bool, resolved_count) &&
+         util_dynarray_resize(&queue->fused_vdm_mask, bool, resolved_count) &&
+         util_dynarray_resize(&queue->fused_vdm_remap, uint32_t,
+                              sq_count[HK_SYNC_VDM] + 1) &&
+         (!stripped_total ||
+          util_dynarray_resize(&queue->fused_skip_mask, bool, resolved_count));
+      if (masks_ok) {
+         fused_prod_mask = queue->fused_prod_mask.data;
+         fused_vdm_mask = queue->fused_vdm_mask.data;
+         fused_vdm_stripped = hk_queue_select_fused_copy_vdms(
+            dev, queue, submit, uts_cs, stripped_total, combined_strip_mask,
+            resolved_count, fused_prod_mask, fused_vdm_mask);
+      }
+   }
+
+   const unsigned post_strip_command_count =
+      command_count - stripped_total - fused_vdm_stripped;
 
    /* Resolved sync fields, one entry per stream occurrence: a
     * simultaneous-use command buffer may occur more than once, and sibling
@@ -7563,9 +7734,10 @@ check_ts_aliases:
     * unless it allows simultaneous use. Those submissions need per-submit
     * sync_resolved storage because another queue can submit the same command
     * buffer concurrently. */
-   const unsigned resolved_count = command_count - prepend_cdm - host_flush;
    const unsigned remaining_streams =
-      resolved_count > stripped_total ? resolved_count - stripped_total : 0;
+      resolved_count > stripped_total + fused_vdm_stripped
+         ? resolved_count - stripped_total - fused_vdm_stripped
+         : 0;
    const uint64_t remaining_cdm =
       recorded_sq_count[HK_SYNC_CDM] > stripped_total
          ? recorded_sq_count[HK_SYNC_CDM] - stripped_total
@@ -7583,7 +7755,7 @@ check_ts_aliases:
    const bool need_resolved =
       resolved_count &&
       (submit->command_buffer_count > 1 || queue->sib.count > 1 ||
-       stripped_total > 0 || can_absorb_bare_cdm ||
+       stripped_total > 0 || fused_vdm_stripped > 0 || can_absorb_bare_cdm ||
        (((const struct hk_cmd_buffer *)submit->command_buffers[0])->usage_flags &
         VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
    if (need_resolved && !stripped_total &&
@@ -8085,6 +8257,26 @@ check_ts_aliases:
          completed, need_resolved ? queue->sync_resolved.data : NULL,
          &tail_raised);
    }
+   const bool *effective_skip_mask =
+      stripped_total ? combined_strip_mask : NULL;
+   if (sync_ok && resolve && fused_vdm_stripped > 0) {
+      const unsigned removed_vdm = hk_sync_strip_fused_copy_vdms(
+         &queue->sync, cmds, submit->command_buffer_count, prior_base,
+         &sq_count[HK_SYNC_VDM], queue->sync_resolved.data, resolved_count,
+         fused_vdm_mask, queue->fused_vdm_remap.data);
+      assert(removed_vdm == fused_vdm_stripped);
+      if (stripped_total) {
+         bool *merged_skip = queue->fused_skip_mask.data;
+         for (unsigned si = 0; si < resolved_count; ++si)
+            merged_skip[si] = combined_strip_mask[si] || fused_vdm_mask[si];
+         effective_skip_mask = merged_skip;
+      } else {
+         effective_skip_mask = fused_vdm_mask;
+      }
+      if (unlikely(anatomy)) {
+         hk_frame_anatomy_note(dev, "dual_store_copy fused=%u", removed_vdm);
+      }
+   }
    if (sync_ok && resolve && can_absorb_bare_cdm) {
       const struct hk_sync_absorb_opts absorb_opts = {
          .allow_vdm_absorb = true,
@@ -8101,7 +8293,7 @@ check_ts_aliases:
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) != 0,
          .redirect_stamps = true,
-         .skip_mask = stripped_total ? combined_strip_mask : NULL,
+         .skip_mask = effective_skip_mask,
          .pre_cdm = &pre_cdm,
       };
       absorbed_cdm = hk_sync_absorb_bare_stamp_carriers_ex(
@@ -8170,7 +8362,8 @@ check_ts_aliases:
    const bool sib_remap = queue->sib.count > 1 && queue->sib.used;
    bool sib_earlier = false;
    if (queue->sib.count > 1 && !replaced && !prepend_cdm && !stripped_total &&
-       !absorbed_cdm && !unlikely(anatomy) && !extra_bo_count &&
+       !fused_vdm_stripped && !absorbed_cdm && !unlikely(anatomy) &&
+       !extra_bo_count &&
        !wait_floor[HK_SYNC_VDM] && !wait_floor[HK_SYNC_CDM] &&
        !hk_sibling_packed_atomic_busy(dev, queue, done_cache) &&
        !(host_flush &&
@@ -8301,6 +8494,8 @@ check_ts_aliases:
          const struct hk_sync_resolved *sync =
             resolved ? resolved++ : &cs->sync.resolved;
          if (stripped_total && combined_strip_mask[cur_stream_idx])
+            continue;
+         if (fused_vdm_stripped && fused_vdm_mask[cur_stream_idx])
             continue;
          if (absorbed_cdm && absorbed_mask[cur_stream_idx]) {
             /* Pending until this submission retires, whichever command's
@@ -8599,20 +8794,32 @@ check_ts_aliases:
                        cs->stats.robust_index_draws,
                        cs->stats.robust_index_dispatches,
                        cs->stats.robust_index_batches);
+            const bool fuse_copy =
+               fused_vdm_stripped && fused_prod_mask[cur_stream_idx];
+            const struct hk_fused_copy *fc = fuse_copy ? cs->fused_copy : NULL;
+            const struct hk_bg_eot *eot = fc ? &fc->eot : &cs->cr.eot.main;
             assert(cs->stats.cmds > 0 || cs->cr.process_empty_tiles ||
-                   cs->timestamp.end.handle || cs->timestamp.start.handle ||
+                   fuse_copy || cs->timestamp.end.handle ||
+                   cs->timestamp.start.handle ||
                    cs->timestamp.vtx_end.handle);
 
-            asahi_append_fragment_attachments(dev, payload, cs);
+            asahi_append_fragment_attachments_ex(
+               dev, payload, cs, fc ? &fc->dst_attachment : NULL);
             if (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) {
                /* V2 kernels take 104-byte drm_asahi_render_program_v2 records
                 * through command 7; the tile record is widened to match. */
                const bool v2 = dev->dev.params.features &
                                DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
-               const struct drm_asahi_render_program_v2 tile = {
+               struct drm_asahi_render_program_v2 tile = {
                   .legacy = cs->tile_resources};
+               if (fuse_copy) {
+                  tile.legacy.primary_bytes = MAX2(tile.legacy.primary_bytes,
+                                                   eot->primary_storage_B);
+                  tile.legacy.secondary_bytes = MAX2(
+                     tile.legacy.secondary_bytes, eot->staging_storage_B);
+               }
                const size_t tile_bytes =
-                  v2 ? sizeof(tile) : sizeof(cs->tile_resources);
+                  v2 ? sizeof(tile) : sizeof(tile.legacy);
                struct drm_asahi_render_program_v2 scs[2];
                const size_t scs_bytes =
                   v2 && hk_gen1_rq_resources(&dev->dev)
@@ -8642,7 +8849,7 @@ check_ts_aliases:
                util_dynarray_append(payload, resources);
                util_dynarray_append_array(
                   payload, uint8_t,
-                  v2 ? (const void *)&tile : (const void *)&cs->tile_resources,
+                  v2 ? (const void *)&tile : (const void *)&tile.legacy,
                   tile_bytes);
                if (scs_bytes)
                   util_dynarray_append_array(payload, uint8_t, scs, scs_bytes);
@@ -8677,8 +8884,9 @@ check_ts_aliases:
                (cover_hit && cs->cover_draw.bg.usc) ? &cs->cover_draw.bg
                                                     : &cs->cr.bg.main;
             const bool cover_elide_z_load = cover_hit && cs->cover_draw.depth;
-            if (!asahi_fill_vdm_command(dev, cs, bg, cover_elide_z_load,
-                                        &cmd.legacy)) {
+            if (!asahi_fill_vdm_command_ex(
+                   dev, cs, bg, cover_elide_z_load, eot, fuse_copy,
+                   fc != NULL && fc->dst_attachment.size != 0, &cmd.legacy)) {
                hk_queue_reset_submit_payload(queue);
                if (unlikely(anatomy))
                   hk_frame_anatomy_end_submit(anatomy, dev, queue,
@@ -8940,7 +9148,7 @@ check_ts_aliases:
                   MAX2(g18_res.fragment_registers_16, 1u);
                const struct hk_bg_eot tile_progs[4] = {
                   *bg,
-                  cs->cr.eot.main,
+                  *eot,
                   cs->cr.bg.partial,
                   cs->cr.eot.partial,
                };
@@ -14665,7 +14873,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       if (cached) {
          const size_t written =
             (uint8_t *)cs->current - (uint8_t *)cs->start + HK_CS_SPACE_PADDING;
-         util_flush_range_no_fence(cs->start, written);
+         util_flush_inval_range_no_fence(cs->start, written);
       }
       hk_pack_finish_sync(cmd, cs);
       if (cs->uses_global_atomics)
@@ -14679,9 +14887,9 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
    if (cached) {
       if (ioto_map && ioto_off > 0)
-         util_flush_range_no_fence(ioto_map, ioto_off);
+         util_flush_inval_range_no_fence(ioto_map, ioto_off);
       if (root_map && root_off > 0)
-         util_flush_range_no_fence(root_map, root_off);
+         util_flush_inval_range_no_fence(root_map, root_off);
       util_post_flush_fence();
    }
 
@@ -14814,7 +15022,7 @@ hk_render_pack_patch_dbias_scissor_sites(struct hk_cs *cs, uint16_t sc_off,
          ((uint32_t)(uint16_t)(site->depth_bias + db_off) << 16);
       memcpy(site->word, &packed, sizeof(packed));
       if (cached)
-         util_flush_range_no_fence(site->word, sizeof(packed));
+         util_flush_inval_range_no_fence(site->word, sizeof(packed));
    }
    cs->rpack_scissor_off = sc_off;
    cs->rpack_dbias_off = db_off;
@@ -16234,7 +16442,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                      }
                      assert(off == pre_total_bytes);
                      if (pre_cached) {
-                        util_flush_range_no_fence(pre_map, pre_total_bytes);
+                        util_flush_inval_range_no_fence(pre_map, pre_total_bytes);
                         util_post_flush_fence();
                      }
                      queue->rpack.pre_bo = pre_bo;
@@ -16258,7 +16466,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    } else if (table_bo) {
       assert(table_bo_off == table_total_bytes);
       if (table_cached)
-         util_flush_range_no_fence(table_map, table_total_bytes);
+         util_flush_inval_range_no_fence(table_map, table_total_bytes);
       queue->rpack.table_bo = table_bo;
    }
 
@@ -16275,7 +16483,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
           !hk_render_pack_write_tail(dev->dev.chip, e, target))
          continue;
       if (cached)
-         util_flush_range_no_fence(
+         util_flush_inval_range_no_fence(
             e->terminate,
             agx_chip_is_agx2(dev->dev.chip)
                ? (target ? AGX_VDM_STREAM_LINK_LENGTH
@@ -16941,6 +17149,14 @@ hk_queue_trim_scratch(struct hk_queue *queue)
       util_dynarray_fini(&queue->absorb_ts);
    if (unlikely(queue->qcopy_remap.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
       util_dynarray_fini(&queue->qcopy_remap);
+   if (unlikely(queue->fused_vdm_mask.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->fused_vdm_mask);
+   if (unlikely(queue->fused_prod_mask.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->fused_prod_mask);
+   if (unlikely(queue->fused_skip_mask.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->fused_skip_mask);
+   if (unlikely(queue->fused_vdm_remap.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->fused_vdm_remap);
 }
 
 static VkResult
@@ -18430,6 +18646,10 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    util_dynarray_fini(&queue->qcopy_remap);
    util_dynarray_fini(&queue->absorb_mask);
    util_dynarray_fini(&queue->absorb_ts);
+   util_dynarray_fini(&queue->fused_vdm_mask);
+   util_dynarray_fini(&queue->fused_prod_mask);
+   util_dynarray_fini(&queue->fused_skip_mask);
+   util_dynarray_fini(&queue->fused_vdm_remap);
    util_dynarray_fini(&queue->submit_payload);
    hk_queue_pack_free_packets(queue);
    hk_queue_rpack_free_packets(queue);

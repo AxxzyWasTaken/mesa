@@ -8213,8 +8213,16 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
                 I->src[s].size != AGX_SIZE_16)
                continue;
             agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-            agx_index wide = agx_temp(ctx, AGX_SIZE_32);
-            agx_fmov_to(&b, wide, I->src[s]);
+            agx_index wide = agx_temp(ctx, AGX_SIZE_32), half = I->src[s];
+            /* AGX3B's widening has no form with abs and neg together. Give it
+             * the abs and leave the minus of -|h| to the wide value. */
+            const bool negate =
+               ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && half.abs &&
+               half.neg;
+            if (negate)
+               half.neg = false;
+            agx_fmov_to(&b, wide, half);
+            wide.neg = negate;
             I->src[s] = wide;
             progress = true;
          }
@@ -20195,10 +20203,14 @@ agx3_sink_vertex_outputs(agx_context *ctx)
       }
       case AGX_OPCODE_ATOMIC:
       case AGX_OPCODE_DEVICE_STORE:
+      case AGX_OPCODE_IMAGE_WRITE:
+      case AGX_OPCODE_SCOPED_BARRIER_AGX3:
          /* UVS is invocation-private output storage, disjoint from device
-          * memory. Delay only its stores, preserving the order of device
-          * memory accesses. SSA output values remain live until the terminal
-          * bundle. Barriers and control flow still refuse below. */
+          * memory and from images. Delay only its stores, preserving the order
+          * of device memory accesses, image accesses and the fences between
+          * them, which do not order UVS. The scheduler may have moved the
+          * stores up across any of these. SSA output values remain live until
+          * the terminal bundle. Control flow still refuses below. */
          break;
       default:
          /* Pure SSA producers may move relative to vertex writeout. Their
@@ -34625,6 +34637,14 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }
+
+      bool guarded_zero = false;
+      NIR_PASS(guarded_zero, nir, agx_nir_opt_guard_zero_blend);
+      if (guarded_zero) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
    }
 
    if (!nir->info.internal && !key->is_helper) {
@@ -34670,6 +34690,14 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             NIR_PASS(_, nir, nir_opt_dce);
             nir_divergence_analysis(nir);
          }
+      }
+
+      bool batched_guarded_txf = false;
+      NIR_PASS(batched_guarded_txf, nir, agx_nir_opt_batch_guarded_txf);
+      if (batched_guarded_txf) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
       }
 
       /* Rewrite fast-math clamped sqrt/max(sqrt, sqrt) endpoint guards to
@@ -34931,6 +34959,15 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
        agx3_native_compute && !key->is_helper && agx_nir_fold_coord_mode(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
+   }
+
+   if (!nir->info.internal && !key->is_helper) {
+      bool folded_preamble_ifs = false;
+      NIR_PASS(folded_preamble_ifs, nir, agx_nir_opt_preamble_flag_ifs);
+      if (folded_preamble_ifs) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
    }
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))

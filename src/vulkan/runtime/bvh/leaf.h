@@ -166,6 +166,36 @@ calculate_instance_node_bounds(vk_aabb blas_aabb, mat3x4 otw_matrix)
    return aabb;
 }
 
+/* One side of a transformed box, along the axis of a row of the transform. The
+ * terms can leave the float32 range although their sum does not, so add them up
+ * scaled down. This has to be precise, as NIR otherwise scales them after it
+ * multiplies them. */
+float
+transform_box_side(vec3 corner, vec4 row)
+{
+   precise vec3 terms = (corner * (1.0 / 4294967296.0)) * row.xyz;
+   precise float sum = terms.x + terms.y + terms.z + row.w * (1.0 / 4294967296.0);
+   precise float side = sum * 4294967296.0;
+   return side;
+}
+
+/* The center or the size of a transformed box can overflow although one of its
+ * sides is in range, or both. Take the sides from the corners on such an axis,
+ * so that only a side which is out of range itself becomes infinite. */
+void
+fix_overflowed_node_bounds(inout vk_aabb bounds, vk_aabb blas_aabb, mat3x4 otw_matrix)
+{
+   for (uint32_t i = 0; i < 3; i++) {
+      if (!isnan(bounds.min[i]) && !isinf(bounds.min[i]))
+         continue;
+
+      vec4 row = otw_matrix[i];
+      bvec3 mirrored = lessThan(row.xyz, vec3(0.0));
+      bounds.min[i] = transform_box_side(mix(blas_aabb.min, blas_aabb.max, mirrored), row);
+      bounds.max[i] = transform_box_side(mix(blas_aabb.max, blas_aabb.min, mirrored), row);
+   }
+}
+
 bool
 build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_t global_id)
 {
@@ -199,6 +229,13 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
 
    bounds = calculate_instance_node_bounds(blas_aabb, mat3x4(transform));
 
+   /* The lower side is the center minus half the size, so it is finite only if
+    * both are. An empty BLAS has no sides to take the bounds from: they stay NaN.
+    */
+   bool overflowed = any(isnan(bounds.min)) || any(isinf(bounds.min));
+   if (overflowed && all(lessThanEqual(blas_aabb.min, blas_aabb.max)))
+      fix_overflowed_node_bounds(bounds, blas_aabb, mat3x4(transform));
+
 #ifdef CALCULATE_FINE_INSTANCE_NODE_BOUNDS
    vec3 blas_aabb_extent = blas_aabb.max - blas_aabb.min;
    float blas_aabb_volume = blas_aabb_extent.x * blas_aabb_extent.y * blas_aabb_extent.z;
@@ -210,9 +247,9 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
    /* Only try calculating finer-grained instance node bounds if the volume of the transformed
     * instance AABB is significantly higher than the volume of the BLAS without transformations
     * applied. Otherwise, the finer-grained bounds won't be much smaller and the additional overhead
-    * wouldn't be worth it.
+    * wouldn't be worth it. Skip them if the bounds overflowed, as they would as well.
     */
-   if (bounds_volume > 1.4f * blas_aabb_volume)
+   if (!overflowed && bounds_volume > 1.4f * blas_aabb_volume)
       bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(blas, mat3x4(transform));
 #endif
 

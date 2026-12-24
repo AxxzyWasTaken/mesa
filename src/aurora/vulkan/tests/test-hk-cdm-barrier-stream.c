@@ -615,6 +615,7 @@ agx3_reset_cs_with_weak_barrier(struct fixture *f)
    f->cs.pending_ssbo_image_flush = false;
    f->cs.pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
    f->cs.pending_indirect_arg_flush = false;
+   f->cs.pending_indirect_geom_flush = false;
    f->cs.has_unflushed_xfer_write = false;
    f->cs.pending_xfer_visibility_flush = false;
    f->cs.pending_xfer_requires_global_store = false;
@@ -3570,12 +3571,114 @@ test_g17p_indirect_ssbo_weak_barrier(void)
    assert(!hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_GLOBAL));
    assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_LOCAL));
    assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0x10000, AGX_CDM_MODE_INDIRECT_GLOBAL));
+   /* With COMPUTE_TI_SPILL_LAUNCH, G15 uses native Mode-1 GROUPS_MODE, which
+    * feeds grid.ptr directly to CDM and therefore requires the G15 indirect
+    * geometry flush. */
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_GLOBAL));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_LOCAL));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0x10000, AGX_CDM_MODE_INDIRECT_GLOBAL));
    fixture_fini(&f);
 
    fixture_init(&f, AGX_CHIP_G17D, 17, 0);
    assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_GLOBAL));
    assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0, AGX_CDM_MODE_INDIRECT_LOCAL));
    fixture_fini(&f);
+}
+
+/* On G15 with COMPUTE_TI_SPILL_LAUNCH, Mode-1 indirect group counts need the
+ * wide-visibility flush (0x600215fe). An intervening plain strong flush
+ * (0x60001560) must not drop pending_indirect_geom_flush; only a wide
+ * visibility flush or G15 inline strong tail clears it. */
+static void
+test_agx3b_native_indirect_groups_g15_barrier(void)
+{
+   static const enum agx_chip g15_chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G15C,
+   };
+   const VkMemoryBarrier2 cs_ind_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   const VkDependencyInfo cs_ind_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_ind_bar,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(g15_chips); ++i) {
+      struct fixture f;
+      fixture_init(&f, g15_chips[i], 15, 0);
+      f.dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+      list_inithead(&f.cmd.control_streams);
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      agx3_reset_cs_with_weak_barrier(&f);
+      *(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) =
+         0x60000160u;
+
+      /* Weak SSBO/indirect barrier marks pending_indirect_geom_flush. */
+      hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
+      assert(f.cs.pending_indirect_geom_flush);
+      assert(f.cs.stats.flushes == 0);
+
+      /* Plain strong flush (0x60001560) clears strong/SSBO state but MUST
+       * preserve pending_indirect_geom_flush on G15. */
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.memory_flush_end != f.cs.current);
+      assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
+             0x60001560u);
+      assert(f.cs.pending_indirect_geom_flush);
+
+      /* Wide-visibility flush (0x600215fe) upgrades in place and clears
+       * pending_indirect_geom_flush. */
+      hk_cdm_visibility_flush(&f.dev, &f.cs, true);
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
+             0x600215feu);
+      assert(!f.cs.pending_indirect_geom_flush);
+
+      /* Inline strong tail on G15 packs 0x600215fe, advancing memory_flush_end
+       * and clearing pending_indirect_geom_flush. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cs.pending_indirect_geom_flush = true;
+      hk_cdm_note_g17p_inline_strong_tail(&f.cmd, &f.cs);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(!f.cs.pending_indirect_geom_flush);
+
+      /* Stream close with pending_indirect_geom_flush upgrades even a plain
+       * strong tail (0x60001560) to wide-visibility 0x600215fe so a merged or
+       * coalesced successor stream opening with Mode-1 GROUPS_MODE sees the
+       * counts. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      *(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) =
+         0x60000160u;
+      hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
+      assert(f.cs.pending_indirect_geom_flush);
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
+             0x60001560u);
+      assert(f.cs.pending_indirect_geom_flush);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
+             0x600215feu);
+      assert(!f.cs.pending_indirect_geom_flush);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
 }
 
 /* Full CDM visibility flushes (including inline strong-tail flushes and AGX2
@@ -9461,6 +9564,116 @@ test_agx3_read_only_first_scope(void)
    alias_copy_fixture_fini(&f);
 }
 
+/* vkd3d-proton adds the preprocess stage and its read access to every
+ * transition to or from indirect arguments. They must cost what the transition
+ * costs without them. A scope with preprocess writes keeps its flush. */
+static void
+test_agx3_preprocess_reads_are_indirect(void)
+{
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 ind = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkPipelineStageFlags2 pre =
+      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+   const VkAccessFlags2 read = VK_ACCESS_2_SHADER_READ_BIT;
+   const VkAccessFlags2 write = VK_ACCESS_2_SHADER_WRITE_BIT;
+   const VkAccessFlags2 ind_read = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+   const VkAccessFlags2 pre_read = VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+   const VkAccessFlags2 pre_write =
+      VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT;
+   const unsigned launches = 4;
+
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 src_stage;
+      VkAccessFlags2 src_access;
+      VkPipelineStageFlags2 dst_stage;
+      VkAccessFlags2 dst_access;
+      bool weak;
+   } cases[] = {
+      {"UAV to indirect arguments", comp, read | write, ind, ind_read, true},
+      {"UAV to indirect arguments and preprocessing", comp, read | write,
+       ind | pre, ind_read | pre_read, true},
+      {"UAV to indirect arguments of vkd3d-proton", comp, read | write,
+       comp | ind | pre, read | ind_read | pre_read, true},
+      {"UAV to preprocessing alone", comp, write, pre, pre_read, true},
+      {"indirect arguments and preprocessing to UAV", comp | ind | pre,
+       read | ind_read | pre_read, comp, read | write, true},
+
+      {"UAV to preprocess writes", comp, write, ind | pre,
+       ind_read | pre_read | pre_write, false},
+      {"UAV and preprocess writes to indirect arguments", comp | pre,
+       write | pre_write, ind, ind_read, false},
+      {"UAV to preprocessing and any write", comp, write, ind | pre,
+       ind_read | pre_read | VK_ACCESS_2_MEMORY_WRITE_BIT, false},
+      {"UAV to preprocessing and descriptors", comp, write, comp | pre,
+       pre_read | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT, false},
+   };
+   /* Memory barriers, buffer barriers, and more of these than fit on the
+    * stack. */
+   static const unsigned buffer_counts[] = {0, 1, 20};
+   unsigned failures = 0;
+
+   for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
+      for (unsigned n = 0; n < ARRAY_SIZE(cases); ++n) {
+         for (unsigned k = 0; k < ARRAY_SIZE(buffer_counts); ++k) {
+            const enum agx_chip chip = alias_copy_chips[c].chip;
+            const VkMemoryBarrier2 memory = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = cases[n].src_stage,
+               .srcAccessMask = cases[n].src_access,
+               .dstStageMask = cases[n].dst_stage,
+               .dstAccessMask = cases[n].dst_access,
+            };
+            VkBufferMemoryBarrier2 buffers[20];
+            for (unsigned i = 0; i < ARRAY_SIZE(buffers); ++i) {
+               buffers[i] = (VkBufferMemoryBarrier2){
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                  .srcStageMask = cases[n].src_stage,
+                  .srcAccessMask = cases[n].src_access,
+                  .dstStageMask = cases[n].dst_stage,
+                  .dstAccessMask = cases[n].dst_access,
+                  .size = VK_WHOLE_SIZE,
+               };
+            }
+            const VkDependencyInfo dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = buffer_counts[k] ? 0 : 1,
+               .pMemoryBarriers = &memory,
+               .bufferMemoryBarrierCount = buffer_counts[k],
+               .pBufferMemoryBarriers = buffers,
+            };
+
+            struct fixture f;
+            alias_copy_fixture_init(&f, chip, alias_copy_chips[c].gen,
+                                    alias_copy_chips[c].clusters, 0);
+            for (unsigned i = 0; i < launches; ++i) {
+               record_app_launch(&f, false);
+               hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+               /* The next launch may not overlap this one. */
+               assert(!f.cs.app_dispatch_end);
+               assert(!f.cs.overlap_precomp_end);
+            }
+
+            const unsigned expected = cases[n].weak ? 0 : launches;
+            if (f.cs.stats.flushes != expected) {
+               fprintf(stderr, "%s: %s, %u buffers: %u flushes, not %u\n",
+                       agx_chip_name(chip), cases[n].name, buffer_counts[k],
+                       (unsigned)f.cs.stats.flushes, expected);
+               failures++;
+            } else if (cases[n].weak && (cases[n].src_access & write)) {
+               /* Whoever fetches the arguments still finds the flush owed. */
+               assert(f.cs.pending_indirect_arg_flush);
+               hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+               assert(f.cs.stats.flushes == 1);
+               assert(!f.cs.pending_indirect_arg_flush);
+            }
+            alias_copy_fixture_fini(&f);
+         }
+      }
+   }
+   assert(failures == 0);
+}
+
 int
 main(void)
 {
@@ -9492,6 +9705,7 @@ main(void)
    test_agx3_xfer_chain_orders_uploads();
    test_agx3_xfer_chain_links();
    test_g17p_indirect_ssbo_weak_barrier();
+   test_agx3b_native_indirect_groups_g15_barrier();
    test_cdm_stream_has_images_reset_after_full_flush();
    test_cdm_war_exec_only_narrowing();
    test_wave7_cdm_flush_narrowing();
@@ -9519,6 +9733,7 @@ main(void)
    test_agx3_linear_image_buffer_alias_tracking();
    test_agx3_optimal_image_and_buffer_only_barriers();
    test_agx3_read_only_first_scope();
+   test_agx3_preprocess_reads_are_indirect();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

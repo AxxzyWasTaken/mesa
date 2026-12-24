@@ -33,6 +33,7 @@
 #include "hk_memory_budget.h"
 #include "hk_sampler.h"
 #include "hk_entrypoints.h"
+#include "hk_generated_commands_core.h"
 #include "hk_image.h"
 #include "hk_instance.h"
 #include "hk_agx3_as_format.h"
@@ -332,6 +333,7 @@ hk_get_device_extensions(const struct agx_device *dev,
        * spilling graphics shaders (agx_has_descriptor_buffer). */
       .EXT_descriptor_buffer = agx_has_descriptor_buffer(dev),
       .EXT_descriptor_indexing = true,
+      .EXT_device_generated_commands = true,
       .EXT_discard_rectangles = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = false,
@@ -879,6 +881,10 @@ hk_get_device_features(
       .descriptorBufferPushDescriptors =
          supported_extensions->EXT_descriptor_buffer,
 
+      /* VK_EXT_device_generated_commands */
+      .deviceGeneratedCommands = true,
+      .dynamicGeneratedPipelineLayout = true,
+
       /* VK_EXT_dynamic_rendering_unused_attachments */
       .dynamicRenderingUnusedAttachments = true,
 
@@ -1256,6 +1262,23 @@ hk_supported_shader_stages(const struct vk_features *features)
     * operations like any other compute code. */
    if (features->rayTracingPipeline)
       stages |= HK_RAY_TRACING_STAGES;
+
+   return stages;
+}
+
+/* Stages of the shaders that generated commands can run: every draw and
+ * dispatch goes through the ordinary indirect paths. Both mesh stages come
+ * together, as a mesh draw token launches whichever of them are bound, and a
+ * device without task shaders has none to bind. */
+static VkShaderStageFlags
+hk_generated_commands_stages(const struct vk_features *features)
+{
+   VkShaderStageFlags stages =
+      hk_supported_shader_stages(features) &
+      (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT);
+
+   if (features->meshShader)
+      stages |= VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
 
    return stages;
 }
@@ -1865,6 +1888,23 @@ hk_get_device_properties(const struct agx_device *dev,
          dev->main_heap_size + dev->extra_heap_size,
       .descriptorBufferAddressSpaceSize =
          dev->main_heap_size + dev->extra_heap_size,
+
+      /* VK_EXT_device_generated_commands */
+      .maxIndirectPipelineCount = 4096,
+      .maxIndirectShaderObjectCount = 0,
+      .maxIndirectSequenceCount = HK_DGC_MAX_SEQUENCES,
+      .maxIndirectCommandsTokenCount = HK_DGC_MAX_TOKENS,
+      .maxIndirectCommandsTokenOffset = HK_DGC_MAX_TOKEN_OFFSET,
+      .maxIndirectCommandsIndirectStride = HK_DGC_MAX_STRIDE,
+      .supportedIndirectCommandsInputModes =
+         VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT |
+         VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT,
+      .supportedIndirectCommandsShaderStages =
+         hk_generated_commands_stages(features),
+      .supportedIndirectCommandsShaderStagesPipelineBinding = 0,
+      .supportedIndirectCommandsShaderStagesShaderBinding = 0,
+      .deviceGeneratedCommandsTransformFeedback = false,
+      .deviceGeneratedCommandsMultiDrawIndirectCount = false,
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = true,

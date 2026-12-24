@@ -7,6 +7,7 @@ libagx_shader_files = files(
   'copy.cl',
   'as_properties.cl',
   'draws.cl',
+  'generated_commands.cl',
   'geometry.cl',
   'query.cl',
   'tessellation.cl',

@@ -525,6 +525,20 @@ hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
 }
 
 bool
+hk_agx3_g17p_native_indirect_groups_compute_launch_append(
+   const struct agx3_compute_program *program, uint64_t groups_va,
+   const uint32_t local_size[3], uint8_t barrier_flags,
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink)
+{
+   if (!program)
+      return false;
+   struct agx3_compute_program launch = *program;
+   launch.g15_hal200_launch = g15_hal200_launch;
+   return agx3_g17p_native_indirect_groups_compute_launch_append(
+      &launch, groups_va, local_size, barrier_flags, sink);
+}
+
+bool
 hk_agx3_g17g_graphics_program_bound(
    enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
    size_t range_count, size_t *size)

@@ -236,6 +236,7 @@ bool agx_nir_opt_coarse_ubo_bounds_ex(struct nir_shader *s,
                                       unsigned *main_instrs_out);
 bool agx_nir_opt_ubo_granule_zero_page(struct nir_shader *s);
 bool agx_nir_opt_batch_raymarch_tex(struct nir_shader *s, unsigned batch_size);
+bool agx_nir_opt_batch_guarded_txf(struct nir_shader *nir);
 bool agx_nir_opt_16bit_tex_returns(struct nir_shader *nir, bool agx3b, bool m5);
 bool agx_nir_fold_field_offsets(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
@@ -318,14 +319,14 @@ bool agx_nir_lower_texture(struct nir_shader *s);
  * never creates such a view. */
 #define AGX_NIR_TEXTURE_NO_LONG_BUFFER (1u << 12)
 bool agx_nir_lower_texture_for_generation(struct nir_shader *s, unsigned generation);
-/* robust_formatless_images: formatless image loads have not been lowered for
- * view-bounds robustness and require it. */
+/* robust_texel_fetch: texel fetches must be bounded to the view, in software
+ * unless AGX_NIR_TEXTURE_HW_TXF_BOUNDS says the hardware does it. */
 /* sparse_buffer_residency: ordinary texel-buffer reads must consult the
  * software sparse residency map, because the descriptor names the primary
  * mapping rather than the read-only shadow (hk_buffer_view.c). */
 bool agx_nir_lower_texture_with_buffer_metadata(struct nir_shader *s,
                                                unsigned generation,
-                                               bool robust_formatless_images,
+                                               bool robust_texel_fetch,
                                                uint64_t sparse_ro_offset,
                                                bool sparse_buffer_residency);
 struct nir_builder;
@@ -628,6 +629,8 @@ bool agx_nir_reassoc_const_offsets(struct nir_shader *shader);
 bool agx_nir_fold_aligned_masks(struct nir_shader *shader);
 bool agx_nir_guard_uniform_blend(struct nir_shader *shader);
 bool agx_nir_opt_guard_mix(struct nir_shader *shader);
+bool agx_nir_opt_guard_zero_blend(struct nir_shader *shader);
+bool agx_nir_opt_preamble_flag_ifs(struct nir_shader *shader);
 bool agx_nir_join_volume_writes(struct nir_shader *shader);
 bool agx_nir_opt_shared_tile_bounds(struct nir_shader *shader);
 bool agx_nir_opt_guard_selected_loads(struct nir_shader *shader);

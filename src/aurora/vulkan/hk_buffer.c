@@ -638,7 +638,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
          map->resource_base = buffer->va->addr;
          map->page_count = entries;
 
-         agx_bo_assert_range(buffer->sparse_map, 0, map_size_B);
+         agx_bo_sync_for_device(buffer->sparse_map, 0, map_size_B);
 
          if (desc_capture_replay) {
             if (sparse_map_fixed_addr % AIL_PAGESIZE != 0) {
@@ -958,6 +958,7 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |
       VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
       VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+      VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT |
       VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
       VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
       VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |

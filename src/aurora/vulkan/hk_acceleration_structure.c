@@ -4367,8 +4367,8 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
          goto fail;
    }
    if (util_has_cache_ops()) {
-      util_flush_range(code, 11108352);
-      util_flush_range(ift, 0x4000);
+      util_flush_inval_range(code, 11108352);
+      util_flush_inval_range(ift, 0x4000);
    }
    const uint32_t code_bind_flags =
       DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
@@ -4464,7 +4464,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
          if (size > 0x60000)
             memset(state + 0x60000, 0, size - 0x60000);
          if (cached)
-            util_flush_range(state, size);
+            util_flush_inval_range(state, size);
       }
    }
    if (dev->g17p_native_as) {
@@ -5504,7 +5504,7 @@ hk_CopyMemoryToAccelerationStructureKHR(
    } else {
       memcpy(blob_map, pInfo->src.hostAddress, bytes);
       if (util_has_cache_ops())
-         util_flush_range(blob_map, bytes);
+         util_flush_inval_range(blob_map, bytes);
       const VkCopyMemoryToAccelerationStructureInfoKHR info = {
          .sType = pInfo->sType,
          .src.deviceAddress = blob->va->addr,
