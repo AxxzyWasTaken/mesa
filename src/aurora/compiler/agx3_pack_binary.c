@@ -19019,7 +19019,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                agx_isa_is_agx3(enc) &&
                ctx->stage == MESA_SHADER_FRAGMENT && sample_group_member &&
                sample_group_members_remaining == 1 &&
-               (quad_consumer_after_last_member ||
+               !(ctx->key->dev.emit_agx3d && I->query_lod) &&
+               (loop_depth > 0 || quad_consumer_after_last_member ||
                 (ctx->key->dev.emit_agx3d && g17p_quad_op_after_group));
             const bool sample_group_nonterminal = keep_quad_open ||
                (g17p_sample_group && sample_group_member &&
