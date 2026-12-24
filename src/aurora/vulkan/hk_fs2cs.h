@@ -51,14 +51,30 @@ enum hk_fs2cs_topology {
  * a 1024x640 top bloom level into the same compute stream. HAL300 typed kicks
  * have lower per-kick overhead and cross the tile-vs-compute store breakeven
  * earlier, so keep the tighter 600k cap there. */
+/* On M6 (G18G / AGX3D), hardware 3D tile kicks are much cheaper than earlier
+ * generations, so a standalone full-screen compute pass loses above ~160x160
+ * (32k px) and breaks hardware pass merging on larger same-target sequences,
+ * while passes that coalesce into an open compute stream stay faster through
+ * 512x512 (262k px) without splitting chains into extra VDM/CDM handoffs. */
+#define HK_FS2CS_MAX_PIXELS_AGX3D_STANDALONE 32768u
+#define HK_FS2CS_MAX_PIXELS_AGX3D_COALESCED  262144u
 #define HK_FS2CS_MAX_PIXELS (1024u * 640u)
+
+static inline uint64_t
+hk_fs2cs_max_pixels_for_stream(enum agx_chip chip, bool coalescing)
+{
+   if (agx_chip_is_agx3d(chip))
+      return coalescing ? HK_FS2CS_MAX_PIXELS_AGX3D_COALESCED
+                        : HK_FS2CS_MAX_PIXELS_AGX3D_STANDALONE;
+   if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL300)
+      return HK_FS2CS_MAX_PIXELS_HAL300;
+   return HK_FS2CS_MAX_PIXELS;
+}
 
 static inline uint64_t
 hk_fs2cs_max_pixels(enum agx_chip chip)
 {
-   if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL300)
-      return HK_FS2CS_MAX_PIXELS_HAL300;
-   return HK_FS2CS_MAX_PIXELS;
+   return hk_fs2cs_max_pixels_for_stream(chip, true);
 }
 
 #define HK_FS2CS_MAX_RTS 4
@@ -253,6 +269,10 @@ struct hk_fs2cs_pending {
    struct vk_dynamic_graphics_state saved_dyn;
    struct vk_vertex_input_state saved_vi;
    bool has_saved_vi;
+   /* Set on AGX3D when a standalone pass was refused only by the standalone
+    * pixel budget (<= coalesced budget), so an immediately following eligible
+    * distinct-target pass can open a coalesced FS2CS compute stream. */
+   bool prev_refused_standalone;
 };
 
 /* Chips supported by HK_FS2CS: AGX2 (M1/M2), AGX3B (Gen9), and HAL300 (M5/G18G). */

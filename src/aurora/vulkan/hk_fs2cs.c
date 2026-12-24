@@ -682,6 +682,9 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    if (cmd->state.fs2cs.pending)
       return false;
 
+   const bool prev_refused_standalone = cmd->state.fs2cs.prev_refused_standalone;
+   cmd->state.fs2cs.prev_refused_standalone = false;
+
    /* Only primary, non-meta, first physical stream with zero prior draws. */
    struct hk_cs *vdm_cs = cmd->current_cs.gfx;
    if (!cmd->sync.in_pass || cmd->in_meta ||
@@ -920,7 +923,13 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
       return false;
    }
-   if ((uint64_t)disp_w * (uint64_t)disp_h > hk_fs2cs_max_pixels(dev->dev.chip)) {
+   const bool coalescing =
+      hk_fs2cs_cs_coalesceable(cmd->current_cs.cs) || prev_refused_standalone;
+   const uint64_t pixels = (uint64_t)disp_w * (uint64_t)disp_h;
+   if (pixels > hk_fs2cs_max_pixels_for_stream(dev->dev.chip, coalescing)) {
+      cmd->state.fs2cs.prev_refused_standalone =
+         agx_chip_is_agx3d(dev->dev.chip) && !coalescing &&
+         pixels <= HK_FS2CS_MAX_PIXELS_AGX3D_COALESCED;
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }

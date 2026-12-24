@@ -8710,6 +8710,7 @@ hk_cmd_reserve_compute_attachment(struct hk_cmd_buffer *cmd,
 static void
 hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 {
+   cmd->state.fs2cs.prev_refused_standalone = false;
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.cs);
 }
 

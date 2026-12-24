@@ -52,7 +52,7 @@ proc(const char *name)
 }
 #define PROC(name) ((PFN_vk##name)proc("vk" #name))
 
-#define SIZE   256
+#define SIZE   128
 #define FORMAT VK_FORMAT_R32_UINT
 
 /* SOURCE is only sampled. LARGE has more pixels than a dispatch may cover. No
