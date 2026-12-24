@@ -2276,6 +2276,7 @@ test_narrow_outputs(void)
       {31, 1, ALL, 98},
       /* 128 components with gl_Position, all that the API allows. */
       {1, 30, ALL, 124, VARYING_BIT_VIEWPORT, VARYING_BIT_VIEWPORT},
+      {1, 30, DILATE, 124, 0, VARYING_BIT_PRIMITIVE_ID},
       {1, 30, CAPTURE, 124, VARYING_BIT_LAYER, VARYING_BIT_LAYER},
       /* Those leave no word for gl_PrimitiveID. */
       {1, 30, CAPTURE, 124, VARYING_BIT_LAYER, VARYING_BIT_PRIMITIVE_ID},
@@ -2310,7 +2311,11 @@ test_narrow_outputs(void)
       const uint64_t others =
          cases[i].others | (cases[i].culls ? VARYING_BIT_CLIP_DIST0 : 0);
       const bool reads_id = cases[i].read & VARYING_BIT_PRIMITIVE_ID;
-      const bool passes_id = reads_id && cases[i].words < 124;
+      const bool passes_id =
+         reads_id &&
+         (cases[i].words < 124 ||
+          (!cases[i].others && !cases[i].culls &&
+           3 * cases[i].vec3s + 4 * cases[i].vec4s < 124));
       u_foreach_bit(test, cases[i].tests) {
          const bool xfb = test != 0, conservative = test != 1;
          struct sim_draw draw = {
