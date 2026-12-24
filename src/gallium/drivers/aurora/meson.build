@@ -1048,6 +1048,14 @@ if with_tests and with_tools.contains('drm-shim')
     env : ['ASAHI_SHIM_CHIP=g18g'],
     suite : ['asahi'],
   )
+  test(
+    'asahi-g18g-indirect-sync',
+    prog_python,
+    args : [files('tests/run-shim.py'), libasahi_noop_drm_shim,
+            asahi_submit_test, 'g18-indirect-sync'],
+    env : ['ASAHI_SHIM_CHIP=g18g'],
+    suite : ['asahi'],
+  )
   foreach name, zls_env : {
     'agx3b-zls-depth-only' : ['ASAHI_SHIM_CHIP=g16g'],
     'agx3b-g15g-zls-depth-only' : ['ASAHI_SHIM_CHIP=g15g'],
