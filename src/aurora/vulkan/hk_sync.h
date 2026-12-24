@@ -1629,6 +1629,12 @@ void hk_sync_dependency_chains(const VkDependencyInfo *info, uint16_t *src,
  * stage in its destination scope. */
 bool hk_sync_dependency_has_host_access(const VkDependencyInfo *info);
 
+/* Whether a memory or buffer barrier of the dependency makes memory visible to
+ * compute work that may read it other than through shader loads, such as
+ * descriptor buffers. The ordering record of a launch does not stand in for the
+ * strong flush there. */
+bool hk_sync_dependency_has_cdm_fetch(const VkDependencyInfo *info);
+
 /* Whether a memory or buffer barrier of the dependency continues the chain of
  * cs, an open compute stream (hk_cs::pending_gfx_chain), to compute work that
  * may read memory other than through shader loads, such as descriptor buffers.

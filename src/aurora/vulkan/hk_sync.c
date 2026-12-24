@@ -1227,21 +1227,49 @@ hk_sync_note_gfx_chain(struct hk_cs *cs, const VkDependencyInfo *info)
    }
 }
 
-/* Whether a barrier continues the chain to compute work that may read memory
+/* Whether the second scope of a barrier has compute work that may read memory
  * other than through shader loads: a descriptor buffer, or anything
- * (MEMORY_READ). An earlier barrier of the chain made the writes available, so
- * this one need not name them or the stages that wrote them. */
+ * (MEMORY_READ). */
+static bool
+barrier_has_cdm_fetch(VkPipelineStageFlags2 dst_stages,
+                      VkAccessFlags2 dst_access)
+{
+   const VkAccessFlags2 fetch_access =
+      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+      VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | VK_ACCESS_2_MEMORY_READ_BIT;
+   return (dst_access & fetch_access) &&
+          (hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE);
+}
+
+/* Image barriers do not count: they make only the image visible. */
+bool
+hk_sync_dependency_has_cdm_fetch(const VkDependencyInfo *info)
+{
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (barrier_has_cdm_fetch(b->dstStageMask, b->dstAccessMask))
+         return true;
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (barrier_has_cdm_fetch(b->dstStageMask, b->dstAccessMask))
+         return true;
+   }
+
+   return false;
+}
+
+/* Whether a barrier continues the chain to such work. An earlier barrier of
+ * the chain made the writes available, so this one need not name them or the
+ * stages that wrote them. */
 static bool
 barrier_chains_cdm_fetch(enum hk_sync_gfx_stage chain,
                          VkPipelineStageFlags2 src_stages,
                          VkPipelineStageFlags2 dst_stages,
                          VkAccessFlags2 dst_access)
 {
-   const VkAccessFlags2 fetch_access =
-      VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
-      VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | VK_ACCESS_2_MEMORY_READ_BIT;
-   return (dst_access & fetch_access) &&
-          (hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE) &&
+   return barrier_has_cdm_fetch(dst_stages, dst_access) &&
           barrier_continues_gfx_chain(chain, src_stages);
 }
 
