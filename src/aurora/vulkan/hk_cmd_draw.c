@@ -10964,8 +10964,13 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
    const struct hk_cs *head_pre = NULL;
    const struct hk_cs *head_cs =
       hk_render_pack_find_head_vdm(cmd, &head_pre, NULL);
-   if (head_pre)
+   if (head_pre) {
       e->head_has_pregfx = true;
+      e->head_pregfx_g17p_storage_safe =
+         hk_render_pack_pre_is_g17p_storage_safe(head_pre);
+   } else if (e->head_has_pregfx) {
+      e->head_pregfx_g17p_storage_safe = false;
+   }
    if (e->head && (!head_cs || !e->head_ended || e->head_stream != head_cs ||
                    e->head_seq != head_cs->sync.seq)) {
       e->head = false;
@@ -12830,6 +12835,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cmd->render_pack.head_stream = cs;
       cmd->render_pack.head_seq = cs ? cs->sync.seq : 0;
       cmd->render_pack.head_has_pregfx = cmd->current_cs.pre_gfx != NULL;
+      cmd->render_pack.head_pregfx_g17p_storage_safe =
+         hk_render_pack_pre_is_g17p_storage_safe(cmd->current_cs.pre_gfx);
    }
    void *const resume_current = cs ? cs->current : NULL;
    void *const end_before = cs ? cs->end : NULL;

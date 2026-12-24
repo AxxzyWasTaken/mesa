@@ -5242,6 +5242,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_api_dst_access |= b->anatomy_api_dst_access;
    a->pre_gfx_writes_preamble |= b->pre_gfx_writes_preamble;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
+   a->robust_index_only &= b->robust_index_only;
+   a->sync.robust_index_pre_gfx &= b->sync.robust_index_pre_gfx;
+   a->sync.indirect_vdm_pre_gfx &= b->sync.indirect_vdm_pre_gfx;
    return aliases_ok;
 }
 
@@ -8376,7 +8379,8 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (compute && ptr == &cmd->current_cs.pre_gfx && *ptr &&
        !cmd->state.indirect_vdm_recording &&
        !cmd->state.robust_index_recording &&
-       unlikely((*ptr)->sync.indirect_vdm_pre_gfx)) {
+       unlikely((*ptr)->sync.indirect_vdm_pre_gfx ||
+                (*ptr)->sync.robust_index_pre_gfx)) {
       hk_sync_promote_robust_index_pre_gfx(cmd, *ptr);
    }
    if (compute && *ptr && unlikely((*ptr)->g17p_mesh_skip_pending.count) &&
