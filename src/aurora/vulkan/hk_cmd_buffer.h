@@ -10116,6 +10116,22 @@ bool hk_attachmentless_render(const struct hk_cs *cs);
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
                                   uint32_t *height_px, uint32_t *layers);
 
+/* Compute the render command bounds submitted to the kernel. Under legacy
+ * drm/asahi, G18G validates depth_dimensions against full render bounds, so
+ * expand sub-rectangle depth/stencil passes to the ZLS surface size; drm/aurora
+ * accepts sub-rectangle render bounds directly. */
+static inline void
+hk_vdm_render_bounds(const struct agx_device *dev, const struct hk_cs *cs,
+                     uint32_t *width_px, uint32_t *height_px, uint32_t *layers)
+{
+   hk_attachmentless_vdm_bounds(cs, width_px, height_px, layers);
+   if (agx_chip_zls_full_render_bounds(dev->chip) && !dev->aurora_v2 &&
+       (cs->cr.depth.buffer || cs->cr.stencil.buffer)) {
+      *width_px = MAX2(*width_px, cs->cr.zls_width);
+      *height_px = MAX2(*height_px, cs->cr.zls_height);
+   }
+}
+
 bool hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
                                      VkImageType image_type,
                                      const struct ail_layout *layout_in,

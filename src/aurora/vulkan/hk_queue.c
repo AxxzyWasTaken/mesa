@@ -1073,16 +1073,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    }
 
    uint32_t width_px = 0, height_px = 0, layers = 0;
-   hk_attachmentless_vdm_bounds(cs, &width_px, &height_px, &layers);
-   /* Render-submit ABIs with agx_chip_zls_full_render_bounds() validate
-    * depth_dimensions == (width-1)|((height-1)<<16) when a depth or stencil
-    * attachment is bound; keep render bounds at least as large as the ZLS
-    * surface when the render area is a sub-rectangle. */
-   if (agx_chip_zls_full_render_bounds(dev->dev.chip) &&
-       (cs->cr.depth.buffer || cs->cr.stencil.buffer)) {
-      width_px = MAX2(width_px, cs->cr.zls_width);
-      height_px = MAX2(height_px, cs->cr.zls_height);
-   }
+   hk_vdm_render_bounds(&dev->dev, cs, &width_px, &height_px, &layers);
    c->width_px = width_px;
    c->height_px = height_px;
 
