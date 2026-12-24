@@ -39,21 +39,28 @@
  * against uniform squared thresholds e0_sq and e1_sq (precomputed in @preamble
  * or constant-folded, with a tiny outward safety margin so every skipped pixel
  * lies strictly inside the exact t == 0.0 or t == 1.0 plateau, and falling back
- * to NaN whenever !(scale > 0) or non-finite/overflow/inverted so !fge(m2, NaN)
- * and !fle(m2, NaN) always preserve the original execution) lets us:
+ * to e0_sq = -Inf, e1_sq = NaN whenever !(scale > 0) or non-finite/overflow/
+ * underflow/inverted so !fge(m2, NaN) is true for every m2 and flt(-Inf, m2)
+ * is true for every non-NaN m2 > -Inf while preserving exact fsat(NaN) == 0.0
+ * behavior on m2 == NaN / -Inf) lets us:
  *
- *   1. Replace `if (t != 1.0)` with `need_a = !fge(m2, e1_sq)` and
- *      `if (t != 0.0)` with `need_b = !fle(m2, e0_sq)`.
+ *   1. Replace `if (t != 1.0)` / `if (t < 1.0)` with `need_a = !fge(m2, e1_sq)`
+ *      and `if (t != 0.0)` / `if (0.0 < t)` with `need_b = flt(e0_sq, m2)`.
+ *      Because `s = fsat(...)` and `smoothstep(s)` are always in [0, 1] and
+ *      never NaN, `fneu` and `flt` endpoint guards are identical in the
+ *      original shader.
  *   2. Sink any `frsq(x_i)` whose remaining uses are all inside `if_a` into
  *      `if_a`'s then branch (eliminating 2 SFUs on t == 1.0 pixels).
  *   3. Inside `if_b`, guard `fsqrt(m2)`, `smoothstep()`, and the blend tail
  *      with `if (need_a)`: the `then` arm evaluates one `fsqrt(m2)` + blend
  *      only on transition pixels, while the `else` arm specializes the blend
  *      tail at `t = 1.0, a_phi = 0.0` (collapsing mix(0, B, 1) -> B).
- *   4. Because `e0_sq < e1_sq` strictly (or both are NaN), `need_a == false`
- *      implies `need_b == true` and `need_b == false` implies `need_a == true`,
- *      so `a_phi`'s dead `else` incoming `0.0` becomes `undef` (eliminating
- *      the `mov #0` fill block).
+ *   4. Because `need_a == false` requires `fge(m2, e1_sq)` (meaning neither
+ *      `m2` nor `e1_sq` is NaN, so `valid` is true and `e0_sq < e1_sq <= m2`,
+ *      hence `need_b = flt(e0_sq, m2)` is true), `need_a == false` always
+ *      implies `need_b == true` and `need_b == false` always implies
+ *      `need_a == true`, so `a_phi`'s dead `else` incoming `0.0` becomes
+ *      `undef` (eliminating the `mov #0` fill block).
  */
 
 #define AGX_SQRT_GUARD_MAX_DEPTH     8
@@ -555,8 +562,7 @@ match_clamped_sqrt_factor(nir_def *t, nir_block *block,
 }
 
 static bool
-match_endpoint_cond(nir_def *cond, nir_def **t_out, double *val_out,
-                    bool *is_fneu_out)
+match_endpoint_cond(nir_def *cond, nir_def **t_out, double *val_out)
 {
    if (!nir_def_is_alu(cond) || cond->bit_size != 1 || cond->num_components != 1)
       return false;
@@ -573,25 +579,21 @@ match_endpoint_cond(nir_def *cond, nir_def **t_out, double *val_out,
       if (scalar_is_f32_const(s1, 1.0) && is_scalar_f32(s0.def)) {
          *t_out = s0.def;
          *val_out = 1.0;
-         *is_fneu_out = true;
          return true;
       }
       if (scalar_is_f32_const(s0, 1.0) && is_scalar_f32(s1.def)) {
          *t_out = s1.def;
          *val_out = 1.0;
-         *is_fneu_out = true;
          return true;
       }
       if (scalar_is_f32_const(s1, 0.0) && is_scalar_f32(s0.def)) {
          *t_out = s0.def;
          *val_out = 0.0;
-         *is_fneu_out = true;
          return true;
       }
       if (scalar_is_f32_const(s0, 0.0) && is_scalar_f32(s1.def)) {
          *t_out = s1.def;
          *val_out = 0.0;
-         *is_fneu_out = true;
          return true;
       }
       return false;
@@ -601,13 +603,11 @@ match_endpoint_cond(nir_def *cond, nir_def **t_out, double *val_out,
    if (scalar_is_f32_const(s1, 1.0) && is_scalar_f32(s0.def)) {
       *t_out = s0.def;
       *val_out = 1.0;
-      *is_fneu_out = false;
       return true;
    }
    if (scalar_is_f32_const(s0, 0.0) && is_scalar_f32(s1.def)) {
       *t_out = s1.def;
       *val_out = 0.0;
-      *is_fneu_out = false;
       return true;
    }
 
@@ -757,7 +757,7 @@ build_squared_thresholds(nir_shader *shader, nir_builder *b_main,
 
       float f0 = (float)raw_e0;
       float f1 = (float)raw_e1;
-      if (!(f0 < f1))
+      if (!(f1 > 0.0f) || !(f0 < f1))
          return false;
 
       *e0_sq_out = nir_imm_float(b_main, f0);
@@ -782,6 +782,7 @@ build_squared_thresholds(nir_shader *shader, nir_builder *b_main,
       return false;
 
    nir_builder pb = nir_builder_at(nir_after_block(last_pre));
+   pb.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
    nir_def *pb_b =
       need_b ? resolve_param_in_preamble(&pb, pre, last_pre, m->b_or_bias)
              : nir_imm_float(&pb, 0.0f);
@@ -795,6 +796,7 @@ build_squared_thresholds(nir_shader *shader, nir_builder *b_main,
    nir_def *one = nir_imm_float(&pb, 1.0f);
    nir_def *neg_one = nir_imm_float(&pb, -1.0f);
    nir_def *pos_inf = nir_imm_float(&pb, INFINITY);
+   nir_def *neg_inf = nir_imm_float(&pb, -INFINITY);
    nir_def *nan_val = nir_imm_float(&pb, NAN);
 
    nir_def *inv_scale = need_scale ? nir_frcp(&pb, pb_scale) : one;
@@ -831,19 +833,27 @@ build_squared_thresholds(nir_shader *shader, nir_builder *b_main,
       &pb, nir_flt(&pb, zero, e0), e0_pos_sq,
       nir_bcsel(&pb, nir_flt(&pb, e0, zero), neg_one, zero));
 
-   /* Validate everything; on any degenerate uniform (scale <= 0, non-finite,
-    * overflow, or e0_sq >= e1_sq), store NaN into both slots so !fge(m2, NaN)
-    * and !fle(m2, NaN) evaluate to true and execute the exact original paths. */
+   /* Validate everything with NaN/Inf-preserving comparisons. On any
+    * degenerate uniform (scale <= 0, non-finite, overflow, underflowing
+    * raw_e1 <= 0, or raw_e0 >= raw_e1), store -Inf into e0_sq and NaN into
+    * e1_sq so:
+    *   - need_a = !fge(m2, NaN) -> true for all m2 (incl. NaN / ±Inf)
+    *   - need_b = flt(-Inf, m2) -> true for all non-NaN m2 > -Inf, and
+    *                               false for m2 == NaN / -Inf (matching
+    *                               fsat(NaN) == 0.0 -> flt(0.0, 0.0) == false)
+    * When valid, e0_sq < e1_sq and e1_sq > 0 strictly, so !need_a implies
+    * fge(m2, e1_sq) (non-NaN m2 >= e1_sq > e0_sq) => need_b == true. */
    nir_def *valid = nir_flt(&pb, zero, pb_scale);
    valid = nir_iand(&pb, valid, nir_flt(&pb, nir_fabs(&pb, pb_b), pos_inf));
    valid = nir_iand(&pb, valid, nir_flt(&pb, nir_fabs(&pb, pb_scale), pos_inf));
    valid = nir_iand(&pb, valid, nir_flt(&pb, nir_fabs(&pb, inv_scale), pos_inf));
    valid = nir_iand(&pb, valid, nir_flt(&pb, zero, e1));
+   valid = nir_iand(&pb, valid, nir_flt(&pb, zero, raw_e1));
    valid = nir_iand(&pb, valid, nir_flt(&pb, nir_fabs(&pb, raw_e1), pos_inf));
    valid = nir_iand(&pb, valid, nir_flt(&pb, nir_fabs(&pb, raw_e0), pos_inf));
    valid = nir_iand(&pb, valid, nir_flt(&pb, raw_e0, raw_e1));
 
-   nir_def *e0_sq = nir_bcsel(&pb, valid, raw_e0, nan_val);
+   nir_def *e0_sq = nir_bcsel(&pb, valid, raw_e0, neg_inf);
    nir_def *e1_sq = nir_bcsel(&pb, valid, raw_e1, nan_val);
 
    nir_store_preamble(&pb, e0_sq, .base = base,
@@ -1111,8 +1121,7 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
    nir_block *b_pre = nir_cf_node_as_block(nir_cf_node_prev(&if_a->cf_node));
    nir_def *t = NULL;
    double val_a = 0.0;
-   bool is_fneu_a = false;
-   if (!match_endpoint_cond(if_a->condition.ssa, &t, &val_a, &is_fneu_a))
+   if (!match_endpoint_cond(if_a->condition.ssa, &t, &val_a))
       return false;
 
    struct sqrt_guard_match m;
@@ -1144,13 +1153,11 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
       nir_def *m2 = m.num_roots == 2
                        ? nir_fmax_agx(&b, x0, materialize_scalar(&b, m.x[1]))
                        : x0;
-      nir_def *new_cond;
-      if (val_a == 1.0)
-         new_cond = is_fneu_a ? nir_inot(&b, nir_fge(&b, m2, e1_sq))
-                              : nir_flt(&b, m2, e1_sq);
-      else
-         new_cond = is_fneu_a ? nir_inot(&b, nir_fge(&b, e0_sq, m2))
-                              : nir_flt(&b, e0_sq, m2);
+      b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+      nir_def *new_cond = val_a == 1.0
+                             ? nir_inot(&b, nir_fge(&b, m2, e1_sq))
+                             : nir_flt(&b, e0_sq, m2);
+      b.fp_math_ctrl = nir_fp_fast_math;
 
       nir_instr *old_cond_a = nir_def_instr(if_a->condition.ssa);
       nir_src_rewrite(&if_a->condition, new_cond);
@@ -1189,8 +1196,7 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
 
    nir_def *t_b = NULL;
    double val_b = 0.0;
-   bool is_fneu_b = false;
-   if (!match_endpoint_cond(if_b->condition.ssa, &t_b, &val_b, &is_fneu_b) ||
+   if (!match_endpoint_cond(if_b->condition.ssa, &t_b, &val_b) ||
        t_b != t || val_b != 0.0)
       return false;
 
@@ -1312,15 +1318,15 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
    nir_def *m2 = m.num_roots == 2
                     ? nir_fmax_agx(&b, x0, materialize_scalar(&b, m.x[1]))
                     : x0;
-   nir_def *need_a = is_fneu_a ? nir_inot(&b, nir_fge(&b, m2, e1_sq))
-                               : nir_flt(&b, m2, e1_sq);
+   b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *need_a = nir_inot(&b, nir_fge(&b, m2, e1_sq));
    nir_src_rewrite(&if_a->condition, need_a);
 
    /* 2. Compute need_b before if_b; rewrite if_b condition. */
    b.cursor = nir_after_block_before_jump(b_mid);
-   nir_def *need_b = is_fneu_b ? nir_inot(&b, nir_fge(&b, e0_sq, m2))
-                               : nir_flt(&b, e0_sq, m2);
+   nir_def *need_b = nir_flt(&b, e0_sq, m2);
    nir_src_rewrite(&if_b->condition, need_b);
+   b.fp_math_ctrl = nir_fp_fast_math;
 
    /* 4. Identify live-out values of blend_tail (used outside blend_tail). */
    bool tail_live_out[AGX_SQRT_GUARD_MAX_TAIL] = {false};
@@ -1421,7 +1427,9 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
    /* 6. Replace dead 0.0 incoming on a_phi's b3 edge with undef whenever
     *    a_phi is only read inside blend_then (where need_a is true) and on
     *    b_end's b6 edge (where need_b is false, which implies need_a is true
-    *    since e0_sq < e1_sq or both are NaN). */
+    *    because need_a == false requires fge(m2, e1_sq), so neither m2 nor
+    *    e1_sq is NaN, valid is true, e0_sq < e1_sq <= m2, and therefore
+    *    need_b = flt(e0_sq, m2) is true). */
    nir_block *b_end = nir_cf_node_as_block(nir_cf_node_next(&if_b->cf_node));
    nir_block *b6 = nir_if_first_else_block(if_b);
    for (unsigned p = 0; p < num_a_phis; ++p) {

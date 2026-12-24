@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <gtest/gtest.h>
 
 #include "agx_compiler.h"
@@ -493,13 +494,205 @@ TEST(AgxOptSinkVaryings, PreservesAgx3EntryInputProtocolAndLoopInvariance)
    }
 }
 
+TEST(AgxOptSinkVaryings, CrossLaneThroughLoadUboBlocksSink)
+{
+   nir_shader *s = make_frag_shader("sink_cross_lane_load_ubo");
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+   nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+   nir_def *v_keep = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+   nir_def *v_sink = emit_load_varying(&b, bary, VARYING_SLOT_VAR1, 1, 1);
+   nir_def *v_alpha = emit_load_varying(&b, bary, VARYING_SLOT_VAR2, 2, 1);
+
+   /* ALU chain before sample_mask_agx feeding load_ubo -> ddx inside divergent
+    * CF: reverse cross-lane propagation must traverse load_ubo so neither the
+    * varying nor its feeding ALU sink past sample_mask_agx or into the if. */
+   nir_def *u_idx = nir_f2u32(&b, v_keep);
+   nir_def *byte_off = nir_ishl_imm(&b, u_idx, 2);
+
+   nir_def *kill = nir_flt(&b, v_alpha, nir_imm_float(&b, 0.5f));
+   nir_def *mask = nir_bcsel(&b, kill, nir_imm_intN_t(&b, 0, 16),
+                             nir_imm_intN_t(&b, 1, 16));
+   nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16), mask);
+
+   nir_if *nif = nir_push_if(&b, nir_flt(&b, v_alpha, nir_imm_float(&b, 0.75f)));
+   nir_def *ubo_val = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), byte_off);
+   nir_intrinsic_set_range(nir_def_as_intrinsic(ubo_val), 256);
+   nir_intrinsic_set_align(nir_def_as_intrinsic(ubo_val), 4, 0);
+   nir_def *d = nir_ddx(&b, ubo_val);
+   nir_def *r1 = nir_fadd(&b, d, v_sink);
+   nir_push_else(&b, nif);
+   nir_def *r2 = nir_imm_float(&b, 0.0f);
+   nir_pop_if(&b, nif);
+   emit_export(&b, nir_if_phi(&b, r1, r2), 8);
+
+   nir_divergence_analysis(s);
+   EXPECT_TRUE(agx_nir_opt_sink_varyings(s, true));
+   nir_validate_shader(s, "after sink_varyings load_ubo cross-lane");
+   nir_opt_dce(s);
+
+   /* v_keep (base 0) and its f2u32/ishl ALU must stay in start_block strictly
+    * before sample_mask_agx, while unrelated v_sink (base 1) sinks into nif. */
+   nir_block *start = nir_start_block(impl);
+   bool seen_sm = false;
+   bool v_keep_before_sm = false;
+   bool f2u_before_sm = false;
+   bool ishl_before_sm = false;
+   unsigned vars_after_sm = 0;
+   nir_foreach_instr(instr, start) {
+      if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+            seen_sm = true;
+         } else if (intr->intrinsic == nir_intrinsic_load_interpolated_input) {
+            if (seen_sm)
+               vars_after_sm++;
+            else if (nir_intrinsic_base(intr) == 0)
+               v_keep_before_sm = true;
+         }
+      } else if (instr->type == nir_instr_type_alu && !seen_sm) {
+         nir_op op = nir_instr_as_alu(instr)->op;
+         if (op == nir_op_f2u32)
+            f2u_before_sm = true;
+         else if (op == nir_op_ishl)
+            ishl_before_sm = true;
+      }
+   }
+   EXPECT_TRUE(seen_sm);
+   EXPECT_TRUE(v_keep_before_sm);
+   EXPECT_TRUE(f2u_before_sm);
+   EXPECT_TRUE(ishl_before_sm);
+   EXPECT_EQ(vars_after_sm, 0u);
+   EXPECT_EQ(count_varyings_in_block(start), 2u);
+
+   nir_block *then_b = nir_if_first_then_block(nif);
+   EXPECT_EQ(count_varyings_in_block(then_b), 1u);
+   bool found_v_sink = false;
+   nir_foreach_instr(instr, then_b) {
+      if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_interpolated_input &&
+             nir_intrinsic_base(intr) == 1)
+            found_v_sink = true;
+      }
+   }
+   EXPECT_TRUE(found_v_sink);
+
+   ralloc_free(s);
+}
+
+TEST(AgxOptSinkVaryings, CrossLaneThroughConvertAluTypesAndImplicitLodTex)
+{
+   nir_shader *s = make_frag_shader("sink_cross_lane_convert_tex");
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+   nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+   nir_def *v_pair = emit_load_varying(&b, bary, VARYING_SLOT_VAR1, 1, 2);
+   nir_def *v_cond = emit_load_varying(&b, bary, VARYING_SLOT_VAR2, 2, 1);
+
+   /* Component 0 feeds scalar ALU before sample_mask_agx -> convert_alu_types
+    * -> implicit-LOD nir_texop_tex in divergent CF (must NOT sink).
+    * Component 1 is non-cross-lane (must still scalarize and sink). */
+   nir_def *scaled = nir_fmul_imm(&b, nir_channel(&b, v_pair, 0), 2.0f);
+
+   nir_def *kill = nir_flt(&b, v_cond, nir_imm_float(&b, 0.5f));
+   nir_def *mask = nir_bcsel(&b, kill, nir_imm_intN_t(&b, 0, 16),
+                             nir_imm_intN_t(&b, 1, 16));
+   nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16), mask);
+
+   nir_if *nif = nir_push_if(&b, nir_flt(&b, v_cond, nir_imm_float(&b, 0.75f)));
+   nir_intrinsic_instr *conv = nir_intrinsic_instr_create(
+      s, nir_intrinsic_convert_alu_types);
+   conv->num_components = 1;
+   conv->src[0] = nir_src_for_ssa(scaled);
+   nir_intrinsic_set_src_type(conv, nir_type_float32);
+   nir_intrinsic_set_dest_type(conv, nir_type_float32);
+   nir_intrinsic_set_rounding_mode(conv, nir_rounding_mode_undef);
+   nir_intrinsic_set_saturate(conv, false);
+   nir_def_init(&conv->instr, &conv->def, 1, 32);
+   nir_builder_instr_insert(&b, &conv->instr);
+
+   nir_def *coord = nir_vec2(&b, &conv->def, nir_imm_float(&b, 0.5f));
+   nir_tex_instr *tex = nir_tex_instr_create(s, 1);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->texture_index = 0;
+   tex->sampler_index = 0;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_def *r1 = nir_fadd(&b, nir_channel(&b, &tex->def, 0),
+                          nir_channel(&b, v_pair, 1));
+   nir_push_else(&b, nif);
+   nir_def *r2 = nir_imm_float(&b, 0.0f);
+   nir_pop_if(&b, nif);
+   emit_export(&b, nir_if_phi(&b, r1, r2), 8);
+
+   nir_divergence_analysis(s);
+   EXPECT_TRUE(agx_nir_opt_sink_varyings(s, true));
+   nir_validate_shader(s, "after sink_varyings convert_alu_types + tex");
+   nir_opt_dce(s);
+
+   nir_block *start = nir_start_block(impl);
+   bool seen_sm = false;
+   bool comp0_before_sm = false;
+   bool fmul_before_sm = false;
+   unsigned vars_after_sm = 0;
+   nir_foreach_instr(instr, start) {
+      if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+            seen_sm = true;
+         } else if (intr->intrinsic == nir_intrinsic_load_interpolated_input) {
+            if (seen_sm) {
+               vars_after_sm++;
+            } else if (nir_intrinsic_base(intr) == 1 &&
+                       nir_intrinsic_component(intr) == 0u) {
+               comp0_before_sm = true;
+            }
+         }
+      } else if (instr->type == nir_instr_type_alu && !seen_sm &&
+                 nir_instr_as_alu(instr)->op == nir_op_fmul) {
+         fmul_before_sm = true;
+      }
+   }
+   EXPECT_TRUE(seen_sm);
+   EXPECT_TRUE(comp0_before_sm);
+   EXPECT_TRUE(fmul_before_sm);
+   EXPECT_EQ(vars_after_sm, 0u);
+   EXPECT_EQ(count_varyings_in_block(start), 2u);
+
+   /* Only component 1 (non-cross-lane) sinks into nif's then block. */
+   nir_block *then_b = nir_if_first_then_block(nif);
+   EXPECT_EQ(count_varyings_in_block(then_b), 1u);
+   bool found_comp1 = false;
+   nir_foreach_instr(instr, then_b) {
+      if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_interpolated_input &&
+             nir_intrinsic_base(intr) == 1 &&
+             nir_intrinsic_component(intr) == 1u)
+            found_comp1 = true;
+      }
+   }
+   EXPECT_TRUE(found_comp1);
+
+   ralloc_free(s);
+}
+
 /* =========================================================================
  * Pass 3: agx_nir_opt_sqrt_threshold_guards
  * ========================================================================= */
 
 static nir_shader *
 build_paired_sqrt_guard_shader(bool use_preamble, bool mark_exact,
-                               bool provably_nonneg)
+                               bool provably_nonneg, bool use_flt = false,
+                               bool reversed_preamble_ramp = false)
 {
    nir_shader *s = make_frag_shader("paired_sqrt_guard");
    nir_function_impl *impl = nir_shader_get_entrypoint(s);
@@ -513,12 +706,20 @@ build_paired_sqrt_guard_shader(bool use_preamble, bool mark_exact,
       impl->preamble = pre_fn;
 
       nir_builder pb = nir_builder_at(nir_after_impl(pre));
-      nir_def *r0 = nir_load_preamble(&pb, 1, 32, .base = 16);
-      nir_def *r1 = nir_load_preamble(&pb, 1, 32, .base = 18);
-      nir_store_preamble(&pb, nir_fneg(&pb, r0), .base = 24,
-                         .preamble_class = nir_preamble_class_general);
-      nir_store_preamble(&pb, nir_frcp(&pb, r1), .base = 26,
-                         .preamble_class = nir_preamble_class_general);
+      if (reversed_preamble_ramp) {
+         /* Reversed ramp: t = fsat((m - 2.0) * (-0.5)), so scale < 0 -> !valid. */
+         nir_store_preamble(&pb, nir_imm_float(&pb, -2.0f), .base = 24,
+                            .preamble_class = nir_preamble_class_general);
+         nir_store_preamble(&pb, nir_imm_float(&pb, -0.5f), .base = 26,
+                            .preamble_class = nir_preamble_class_general);
+      } else {
+         nir_def *r0 = nir_load_preamble(&pb, 1, 32, .base = 16);
+         nir_def *r1 = nir_load_preamble(&pb, 1, 32, .base = 18);
+         nir_store_preamble(&pb, nir_fneg(&pb, r0), .base = 24,
+                            .preamble_class = nir_preamble_class_general);
+         nir_store_preamble(&pb, nir_frcp(&pb, r1), .base = 26,
+                            .preamble_class = nir_preamble_class_general);
+      }
 
       b_off = nir_load_preamble(&b, 1, 32, .base = 24);
       scale = nir_load_preamble(&b, 1, 32, .base = 26);
@@ -562,13 +763,17 @@ build_paired_sqrt_guard_shader(bool use_preamble, bool mark_exact,
    b.fp_math_ctrl = nir_fp_fast_math;
 
    nir_def *zero_a = nir_imm_float(&b, 0.0f);
-   nir_if *if_a = nir_push_if(&b, nir_fneu_imm(&b, t, 1.0f));
+   nir_def *cond_a = use_flt ? nir_flt(&b, t, nir_imm_float(&b, 1.0f))
+                             : nir_fneu_imm(&b, t, 1.0f);
+   nir_if *if_a = nir_push_if(&b, cond_a);
    /* Arm A reuses rsq_u and rsq_v! */
    nir_def *a_val = nir_ffma(&b, rsq_u, du_x, nir_fmul(&b, rsq_v, dv_x));
    nir_pop_if(&b, if_a);
    nir_def *a_phi = nir_if_phi(&b, a_val, zero_a);
 
-   nir_if *if_b = nir_push_if(&b, nir_fneu_imm(&b, t, 0.0f));
+   nir_def *cond_b = use_flt ? nir_flt(&b, nir_imm_float(&b, 0.0f), t)
+                             : nir_fneu_imm(&b, t, 0.0f);
+   nir_if *if_b = nir_push_if(&b, cond_b);
    nir_def *b_sum = nir_fadd(&b, du_y, dv_y);
    nir_def *diff = nir_ffma(&b, b_sum, nir_imm_float(&b, 0.25f), nir_fneg(&b, a_phi));
    nir_def *blended = nir_ffma(&b, t, diff, a_phi);
@@ -676,6 +881,270 @@ TEST(AgxOptSqrtThresholdGuards, RejectsExactAndNonNonnegSources)
       nir_shader *s = build_paired_sqrt_guard_shader(false, false, false);
       nir_divergence_analysis(s);
       EXPECT_FALSE(agx_nir_opt_sqrt_threshold_guards(s, false, 0, nullptr));
+      ralloc_free(s);
+   }
+}
+
+static bool
+find_preamble_store_const_f32(nir_function_impl *pre, int base,
+                              float *val_out)
+{
+   nir_foreach_block(block, pre) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_preamble &&
+             nir_intrinsic_base(intr) == base &&
+             nir_src_is_const(intr->src[0])) {
+            *val_out = (float)nir_src_as_float(intr->src[0]);
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+TEST(AgxOptSqrtThresholdGuards, PreambleFltEndpointsCase2ReversedRampSafe)
+{
+   /* Case 2 with nir_op_flt endpoint guards (flt(t, 1.0) / flt(0.0, t)) and a
+    * dynamic preamble reversed ramp (scale = -0.5 < 0 -> !valid). */
+   for (bool reversed : {false, true}) {
+      nir_shader *s =
+         build_paired_sqrt_guard_shader(true, false, true, true, reversed);
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_divergence_analysis(s);
+
+      uint16_t push = 28;
+      EXPECT_TRUE(agx_nir_opt_sqrt_threshold_guards(s, true, 192, &push));
+      nir_validate_shader(s, "after sqrt threshold guards (flt case 2)");
+      EXPECT_EQ(push, 32u);
+
+      nir_opt_constant_folding(s);
+      nir_opt_copy_prop(s);
+      nir_opt_dce(s);
+
+      nir_if *if_a = nullptr, *if_b = nullptr;
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_if) {
+            if (!if_a)
+               if_a = nir_cf_node_as_if(node);
+            else if (!if_b)
+               if_b = nir_cf_node_as_if(node);
+         }
+      }
+      ASSERT_NE(if_a, nullptr);
+      ASSERT_NE(if_b, nullptr);
+
+      /* if_a must use !fge(m2, e1_sq) (preserving NaN/Inf) so e1_sq == NaN
+       * evaluates to conservative-true for all m2. */
+      const uint32_t want_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+      ASSERT_TRUE(nir_def_is_alu(if_a->condition.ssa));
+      nir_alu_instr *not_a = nir_def_as_alu(if_a->condition.ssa);
+      EXPECT_EQ(not_a->op, nir_op_inot);
+      ASSERT_TRUE(nir_def_is_alu(not_a->src[0].src.ssa));
+      nir_alu_instr *fge_a = nir_def_as_alu(not_a->src[0].src.ssa);
+      EXPECT_EQ(fge_a->op, nir_op_fge);
+      EXPECT_EQ((uint32_t)fge_a->fp_math_ctrl & want_ctrl, want_ctrl);
+
+      /* if_b must use flt(e0_sq, m2) (preserving NaN/Inf). */
+      ASSERT_TRUE(nir_def_is_alu(if_b->condition.ssa));
+      nir_alu_instr *flt_b = nir_def_as_alu(if_b->condition.ssa);
+      EXPECT_EQ(flt_b->op, nir_op_flt);
+      EXPECT_EQ((uint32_t)flt_b->fp_math_ctrl & want_ctrl, want_ctrl);
+
+      if (reversed) {
+         float e0_sq = 0.0f, e1_sq = 0.0f;
+         ASSERT_TRUE(find_preamble_store_const_f32(impl->preamble->impl, 28, &e0_sq));
+         ASSERT_TRUE(find_preamble_store_const_f32(impl->preamble->impl, 30, &e1_sq));
+         EXPECT_TRUE(std::isinf(e0_sq) && e0_sq < 0.0f);
+         EXPECT_TRUE(std::isnan(e1_sq));
+
+         /* Verify emitted guard semantics across edge cases, including x = 1.0
+          * (where reversed ramp gives t = 0.5), 0, +Inf, -Inf, and NaN:
+          *   - need_a && need_b are both true for all finite m2 >= 0 and +Inf
+          *   - need_a == true && need_b == false for m2 == NaN / -Inf
+          *   - !need_a && !need_b is NEVER true (a_phi's b3 undef is safe). */
+         const float samples[] = {
+            0.0f,
+            -0.0f,
+            1.0f,
+            4.0f,
+            -1.0f,
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(),
+         };
+         for (float m2 : samples) {
+            const bool need_a = !(m2 >= e1_sq);
+            const bool need_b = (e0_sq < m2);
+            EXPECT_TRUE(need_a);
+            EXPECT_FALSE(!need_a && !need_b);
+            if (std::isnan(m2) || (std::isinf(m2) && m2 < 0.0f))
+               EXPECT_FALSE(need_b);
+            else
+               EXPECT_TRUE(need_b);
+         }
+      }
+
+      ralloc_free(s);
+   }
+}
+
+TEST(AgxOptSqrtThresholdGuards, PreambleFltEndpointsCase1SingleGuardReversedRamp)
+{
+   /* Case 1 (single guard where t has no other uses) for both flt(t, 1.0) and
+    * flt(0.0, t) with a reversed-ramp preamble uniform (scale = -0.5 < 0). */
+   for (bool check_high_endpoint : {true, false}) {
+      nir_shader *s = make_frag_shader("case1_flt_reversed_ramp");
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_function *pre_fn = nir_function_create(s, "@preamble");
+      pre_fn->is_preamble = true;
+      nir_function_impl *pre = nir_function_impl_create(pre_fn);
+      impl->preamble = pre_fn;
+
+      nir_builder pb = nir_builder_at(nir_after_impl(pre));
+      nir_store_preamble(&pb, nir_imm_float(&pb, -2.0f), .base = 24,
+                         .preamble_class = nir_preamble_class_general);
+      nir_store_preamble(&pb, nir_imm_float(&pb, -0.5f), .base = 26,
+                         .preamble_class = nir_preamble_class_general);
+
+      nir_def *b_off = nir_load_preamble(&b, 1, 32, .base = 24);
+      nir_def *scale = nir_load_preamble(&b, 1, 32, .base = 26);
+
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *vx = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *x = nir_fmul(&b, vx, vx); /* provably >= 0 */
+      nir_def *t = nir_fsat(&b, nir_fmul(&b, nir_fadd(&b, nir_fsqrt(&b, x), b_off),
+                                         scale));
+
+      nir_def *cond = check_high_endpoint
+                         ? nir_flt(&b, t, nir_imm_float(&b, 1.0f))
+                         : nir_flt(&b, nir_imm_float(&b, 0.0f), t);
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *r1 = nir_fadd_imm(&b, vx, 1.0f);
+      nir_push_else(&b, nif);
+      nir_def *r2 = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, nif);
+      emit_export(&b, nir_if_phi(&b, r1, r2), 8);
+
+      nir_divergence_analysis(s);
+      uint16_t push = 28;
+      EXPECT_TRUE(agx_nir_opt_sqrt_threshold_guards(s, true, 192, &push));
+      nir_validate_shader(s, "after sqrt threshold guards (flt case 1)");
+      EXPECT_EQ(push, 32u);
+
+      nir_opt_constant_folding(s);
+      nir_opt_copy_prop(s);
+      nir_opt_dce(s);
+
+      float e0_sq = 0.0f, e1_sq = 0.0f;
+      ASSERT_TRUE(find_preamble_store_const_f32(pre, 28, &e0_sq));
+      ASSERT_TRUE(find_preamble_store_const_f32(pre, 30, &e1_sq));
+      EXPECT_TRUE(std::isinf(e0_sq) && e0_sq < 0.0f);
+      EXPECT_TRUE(std::isnan(e1_sq));
+
+      const uint32_t want_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+      ASSERT_TRUE(nir_def_is_alu(nif->condition.ssa));
+      nir_alu_instr *cond_alu = nir_def_as_alu(nif->condition.ssa);
+      if (check_high_endpoint) {
+         /* Must emit !fge(m2, e1_sq) -> conservative-true when e1_sq is NaN. */
+         EXPECT_EQ(cond_alu->op, nir_op_inot);
+         ASSERT_TRUE(nir_def_is_alu(cond_alu->src[0].src.ssa));
+         nir_alu_instr *fge_a = nir_def_as_alu(cond_alu->src[0].src.ssa);
+         EXPECT_EQ(fge_a->op, nir_op_fge);
+         EXPECT_EQ((uint32_t)fge_a->fp_math_ctrl & want_ctrl, want_ctrl);
+         EXPECT_TRUE(!(1.0f >= e1_sq));
+         EXPECT_TRUE(!(0.0f >= e1_sq));
+         EXPECT_TRUE(!(std::numeric_limits<float>::quiet_NaN() >= e1_sq));
+      } else {
+         /* Must emit flt(e0_sq, m2) -> conservative-true for all non-NaN
+          * m2 > -Inf when e0_sq == -Inf, and false for m2 == NaN. */
+         EXPECT_EQ(cond_alu->op, nir_op_flt);
+         EXPECT_EQ((uint32_t)cond_alu->fp_math_ctrl & want_ctrl, want_ctrl);
+         EXPECT_TRUE(e0_sq < 1.0f);
+         EXPECT_TRUE(e0_sq < 0.0f);
+         EXPECT_TRUE(e0_sq < std::numeric_limits<float>::infinity());
+         EXPECT_FALSE(e0_sq < std::numeric_limits<float>::quiet_NaN());
+      }
+
+      ralloc_free(s);
+   }
+}
+
+TEST(AgxOptSqrtThresholdGuards, RejectsUnderflowingE1Sq)
+{
+   /* When e0 < 0 (raw_e0 = -1.0) and tiny positive e1 underflows e1^2 to 0.0f,
+    * raw_e1 == 0.0f must be rejected (const) / marked !valid (preamble) so
+    * m2 == 0.0f cannot falsely satisfy fge(0.0f, 0.0f). */
+   {
+      nir_shader *s = make_frag_shader("const_underflow_e1");
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *vx = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *x = nir_fmul(&b, vx, vx);
+      nir_def *t = nir_fsat(&b, nir_fmul(&b,
+                                         nir_fadd(&b, nir_fsqrt(&b, x),
+                                                  nir_imm_float(&b, 1e-25f)),
+                                         nir_imm_float(&b, 0.5e25f)));
+      nir_if *nif = nir_push_if(&b, nir_flt(&b, t, nir_imm_float(&b, 1.0f)));
+      nir_def *r1 = nir_fadd_imm(&b, vx, 1.0f);
+      nir_push_else(&b, nif);
+      nir_def *r2 = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, nif);
+      emit_export(&b, nir_if_phi(&b, r1, r2), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_FALSE(agx_nir_opt_sqrt_threshold_guards(s, false, 0, nullptr));
+      ralloc_free(s);
+   }
+
+   {
+      nir_shader *s = make_frag_shader("preamble_underflow_e1");
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_function *pre_fn = nir_function_create(s, "@preamble");
+      pre_fn->is_preamble = true;
+      nir_function_impl *pre = nir_function_impl_create(pre_fn);
+      impl->preamble = pre_fn;
+
+      nir_builder pb = nir_builder_at(nir_after_impl(pre));
+      nir_store_preamble(&pb, nir_imm_float(&pb, 1e-25f), .base = 24,
+                         .preamble_class = nir_preamble_class_general);
+      nir_store_preamble(&pb, nir_imm_float(&pb, 0.5e25f), .base = 26,
+                         .preamble_class = nir_preamble_class_general);
+
+      nir_def *b_off = nir_load_preamble(&b, 1, 32, .base = 24);
+      nir_def *scale = nir_load_preamble(&b, 1, 32, .base = 26);
+
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *vx = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *x = nir_fmul(&b, vx, vx);
+      nir_def *t = nir_fsat(&b, nir_fmul(&b, nir_fadd(&b, nir_fsqrt(&b, x), b_off),
+                                         scale));
+      nir_if *nif = nir_push_if(&b, nir_flt(&b, t, nir_imm_float(&b, 1.0f)));
+      nir_def *r1 = nir_fadd_imm(&b, vx, 1.0f);
+      nir_push_else(&b, nif);
+      nir_def *r2 = nir_imm_float(&b, 0.0f);
+      nir_pop_if(&b, nif);
+      emit_export(&b, nir_if_phi(&b, r1, r2), 8);
+
+      nir_divergence_analysis(s);
+      uint16_t push = 28;
+      EXPECT_TRUE(agx_nir_opt_sqrt_threshold_guards(s, true, 192, &push));
+      nir_validate_shader(s, "after sqrt threshold guards (underflow e1)");
+      nir_opt_constant_folding(s);
+
+      float e0_sq = 0.0f, e1_sq = 0.0f;
+      ASSERT_TRUE(find_preamble_store_const_f32(pre, 28, &e0_sq));
+      ASSERT_TRUE(find_preamble_store_const_f32(pre, 30, &e1_sq));
+      EXPECT_TRUE(std::isinf(e0_sq) && e0_sq < 0.0f);
+      EXPECT_TRUE(std::isnan(e1_sq));
       ralloc_free(s);
    }
 }

@@ -178,7 +178,6 @@ mark_src_cross_lane_cb(nir_src *src, void *state)
           nir_intrinsic_load_interpolated_input) {
       ctx->info->var_comp_mask[def->index] |=
          BITFIELD_MASK(def->num_components);
-      return true;
    }
 
    if (!BITSET_TEST(ctx->info->defs, def->index)) {
@@ -205,7 +204,7 @@ compute_cross_lane_info(nir_function_impl *impl, struct cross_lane_info *info,
    } cb_ctx = {info, &wl};
 
    /* Seed from all cross-lane instructions (derivatives, implicit-deriv tex,
-    * subgroup/quad intrinsics, and any unknown intrinsics). */
+    * subgroup/quad intrinsics, calls, and any unknown intrinsics). */
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          bool is_cross_lane = false;
@@ -215,6 +214,9 @@ compute_cross_lane_info(nir_function_impl *impl, struct cross_lane_info *info,
          } else if (instr->type == nir_instr_type_tex) {
             nir_tex_instr *tex = nir_instr_as_tex(instr);
             is_cross_lane = !tex_is_per_lane_safe(tex->op);
+         } else if (instr->type == nir_instr_type_call ||
+                    instr->type == nir_instr_type_cmat_call) {
+            is_cross_lane = true;
          }
 
          if (is_cross_lane)
@@ -222,8 +224,10 @@ compute_cross_lane_info(nir_function_impl *impl, struct cross_lane_info *info,
       }
    }
 
-   /* Reverse propagate through ALU, phi, and tex instructions, preserving
-    * exact per-component sensitivity when reaching load_interpolated_input. */
+   /* Reverse propagate through all instruction types (ALU, phi, tex,
+    * intrinsic, deref, etc.), preserving exact per-component sensitivity when
+    * ALU reads load_interpolated_input while still visiting the varying's own
+    * sources (e.g. load_barycentric_at_offset / indirect offsets). */
    while (util_dynarray_num_elements(&wl, nir_def *) > 0) {
       nir_def *def = util_dynarray_pop(&wl, nir_def *);
       nir_instr *instr = nir_def_instr(def);
@@ -242,13 +246,13 @@ compute_cross_lane_info(nir_function_impl *impl, struct cross_lane_info *info,
                for (unsigned c = 0; c < ncomp; ++c)
                   read_mask |= BITFIELD_BIT(alu->src[s].swizzle[c]);
                info->var_comp_mask[sdef->index] |= read_mask;
-            } else if (!BITSET_TEST(info->defs, sdef->index)) {
+            }
+            if (!BITSET_TEST(info->defs, sdef->index)) {
                BITSET_SET(info->defs, sdef->index);
                util_dynarray_append(&wl, sdef);
             }
          }
-      } else if (instr->type == nir_instr_type_phi ||
-                 instr->type == nir_instr_type_tex) {
+      } else {
          nir_foreach_src(instr, mark_src_cross_lane_cb, &cb_ctx);
       }
    }
