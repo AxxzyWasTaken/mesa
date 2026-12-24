@@ -24000,6 +24000,7 @@ after_schedule:
    }
 
    AGX_PASS(ctx, agx3_fuse_fma_texture_publications);
+   AGX_PASS(ctx, agx3_fuse_inline_staging);
 
    if (!agx3_tile_store_payloads_fit(ctx)) {
       agx_set_refusal(ctx, "tile-store payload bank overflow", __LINE__);

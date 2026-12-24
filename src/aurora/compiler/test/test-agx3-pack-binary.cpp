@@ -6212,9 +6212,9 @@ TEST_F(AGX3PackBinary, ImageWriteOperandsStayLowUnderPressure)
 
       agx_index channels[4], xy[2];
       for (unsigned i = 0; i < 4; ++i)
-         channels[i] = agx_mov_imm(b, 32, i + 1);
+         channels[i] = agx_iadd(b, live[0], live[i + 1], 0);
       for (unsigned i = 0; i < 2; ++i)
-         xy[i] = agx_mov_imm(b, 32, i);
+         xy[i] = agx_iadd(b, live[0], live[i + 5], 0);
       agx_index record = agx_mov_imm(b, 32, 5);
       agx_index data = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
       agx_instr *data_collect = agx_collect_to(b, data, 4);

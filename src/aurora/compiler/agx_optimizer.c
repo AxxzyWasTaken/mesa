@@ -1964,14 +1964,16 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (def->src[0].type == AGX_INDEX_IMMEDIATE)
          continue;
 
-      /* Native AGX3B and AGX3C texel fetches can read a static descriptor
-       * directly from CProg uniforms. Keep it through copy propagation, then
-       * let uniform-source validation enforce the witnessed range/alignment. */
+      /* Native AGX3B and AGX3C texel fetches and image loads can read a static
+       * descriptor directly from CProg uniforms. Keep it through copy
+       * propagation, then let uniform-source validation enforce the witnessed
+       * range/alignment. */
       const bool agx3_texture_uniform =
          ctx->key &&
          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-         I->op == AGX_OPCODE_TEXTURE_LOAD && s == 3 &&
+         (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+          I->op == AGX_OPCODE_IMAGE_LOAD) && s == 3 &&
          def->src[0].type == AGX_INDEX_UNIFORM &&
          agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s,
                                   def->src[0].value, def->src[0].size);

@@ -462,8 +462,10 @@ TEST(AGX3ImageWrite, SplitReadsScalarsAndUniformIndex)
       b->shader->stage = MESA_SHADER_COMPUTE;
 
       const agx_index heap = agx_uniform(20, AGX_SIZE_64);
-      agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7);
-      agx_index z = agx_mov_imm(b, 32, 9), v = agx_mov_imm(b, 32, 11);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index v = agx_preload(b, agx_register(6, AGX_SIZE_32));
       agx_index low = agx_mov(b, agx_uniform(12, AGX_SIZE_32));
       agx_index high = agx_mov(b, agx_uniform(300, AGX_SIZE_32));
       auto store = [&](agx_index data, agx_index coords, agx_index index,
@@ -479,11 +481,12 @@ TEST(AGX3ImageWrite, SplitReadsScalarsAndUniformIndex)
       agx_index whole = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
       split_test_fetch(b, whole, split_write_vector(b, {x, y}), AGX_DIM_2D);
       store(whole, split_write_vector(b, {y, x}), high, AGX_DIM_2D);
-      /* 2: vectors that something else needs, or that hold a uniform. */
+      /* 2: vectors that something else needs, or that hold an unaligned
+       * uniform. */
       agx_index shared = split_write_vector(b, {x, y});
       split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), shared,
                        AGX_DIM_2D);
-      store(split_write_vector(b, {v, v, v, agx_uniform(8, AGX_SIZE_32)}),
+      store(split_write_vector(b, {v, v, v, agx_uniform(9, AGX_SIZE_32)}),
             shared, z, AGX_DIM_2D);
 
       const bool agx3 = encoding != AGX_ISA_ENCODING_AGX2;
@@ -499,8 +502,10 @@ TEST(AGX3ImageWrite, SplitReadsScalarsAndUniformIndex)
       ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
       EXPECT_TRUE(I->agx3_split_write_data && I->agx3_split_write_coords);
       EXPECT_EQ(I->dim, AGX_DIM_3D);
-      for (unsigned c = 0; c < 4; ++c)
-         EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, c), v)) << c;
+      for (unsigned c = 0; c < 4; ++c) {
+         const agx_index expected = c == 2 ? agx_immediate32(0) : v;
+         EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, c), expected)) << c;
+      }
       EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 0), x));
       EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 1), y));
       EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 2), z));
@@ -748,8 +753,9 @@ TEST(AGX3FetchBanks, SplitSampleCoordinatesReplaceCollects)
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_FRAGMENT;
-   agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7);
-   agx_index reference = agx_mov_imm(b, 32, 9);
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index reference = agx_preload(b, agx_register(4, AGX_SIZE_32));
    agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
    agx_instr *collect = agx_collect_to(b, coords, 2);
    collect->src[0] = x;
@@ -1125,9 +1131,10 @@ TEST(AGX3FetchBanks, SplitSample3DAnd2DArrayReplaceCollects)
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_FRAGMENT;
-      agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7),
-                z = agx_mov_imm(b, 32, 1);
-      agx_index ref = agx_mov_imm(b, 32, 9);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index ref = agx_preload(b, agx_register(6, AGX_SIZE_32));
       agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
       agx_instr *collect = agx_collect_to(b, coords, 3);
       collect->src[0] = x;
