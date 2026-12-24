@@ -18811,6 +18811,16 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
 
       NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog_for_device,
                dev->dev.chip, &shader->info.fs.epilog_key);
+
+      /* Test before the shading that does not decide coverage. G18G tests at
+       * the end of the shader wherever its last demote is, and with
+       * alpha-to-coverage in the main part the test waits for alpha. */
+      const bool tests_after_last_demote =
+         !agx_chip_hal300_path(dev->dev.chip) ||
+         agx_chip_g17_m5(dev->dev.chip);
+      if (tests_after_last_demote && !a2c_in_main)
+         NIR_PASS(_, nir, agx_nir_opt_hoist_demotes);
+
       if (agx_chip_hal300_path(dev->dev.chip)) {
          if (!m5_test_once)
             NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5,
