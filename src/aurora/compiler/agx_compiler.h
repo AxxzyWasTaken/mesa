@@ -828,6 +828,8 @@ bool agx_vs_preserves_loads(const struct agx_vs_schedule *base,
 unsigned agx3c_vertex_remat_target(const struct agx_shader_info *info);
 bool agx3c_vertex_remat_better(const struct agx_shader_info *base,
                                const struct agx_shader_info *trial);
+bool agx_ray_trial_better(const struct agx_shader_info *base,
+                          const struct agx_shader_info *trial);
 
 /* How the AGX3 packer lets a loop's breaks leave it (agx3_slot_core.h). */
 enum agx3_break_joins {

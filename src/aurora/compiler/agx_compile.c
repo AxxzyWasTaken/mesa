@@ -30337,6 +30337,25 @@ agx3c_vertex_remat_better(const struct agx_shader_info *base,
              (uint64_t)base->stats.native * 103;
 }
 
+/* Whether the 104-half trial of a three- or four-ray reflection program
+ * replaces the program found so far. The trial repeats a bounded amount of
+ * arithmetic for more resident threads, so nothing else may grow. It may do
+ * with fewer device loads: the earlier program can have repeated some to
+ * reach its own register count.
+ */
+bool
+agx_ray_trial_better(const struct agx_shader_info *base,
+                     const struct agx_shader_info *trial)
+{
+   return trial->nr_gprs && trial->nr_gprs <= AGX_RAY_TARGET_HALVES &&
+          !agx_effective_scratch_B(trial) &&
+          trial->stats.texture_operations == base->stats.texture_operations &&
+          trial->device_loads <= base->device_loads &&
+          trial->stats.native <= base->stats.native + 88 &&
+          trial->stats.carriers <= base->stats.carriers &&
+          trial->stats.cf_drains <= base->stats.cf_drains;
+}
+
 /* Each optional retry in agx_compile_function() compiles the whole function
  * again. Past this size one backend compile takes seconds, and a soft-fp64
  * ray-tracing kernel of 110,805 instructions went through nine of them. Keep
@@ -32491,13 +32510,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             AGX_SAMPLED_CAP_OFF, selected_budget, opt_select_shifted_half,
             &shifted, target, true, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0,
             &max_dist, NULL, &snap, &gate);
-         if (ok && info.nr_gprs && info.nr_gprs <= target &&
-             !agx_effective_scratch_B(&info) &&
-             info.stats.texture_operations == out->stats.texture_operations &&
-             info.device_loads == out->device_loads &&
-             info.stats.native <= out->stats.native + 88 &&
-             info.stats.carriers <= out->stats.carriers &&
-             info.stats.cf_drains <= out->stats.cf_drains) {
+         if (ok && agx_ray_trial_better(out, &info)) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
@@ -33809,6 +33822,17 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_dce);
    }
 
+   if (post_has_loops) {
+      bool merged_exits = false;
+      NIR_PASS(merged_exits, nir, agx_nir_opt_merge_loop_exits);
+      if (merged_exits) {
+         NIR_PASS(_, nir, nir_opt_remove_phis);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+         post_opt_progress = true;
+      }
+   }
+
    bool canonical_minmax_progress = false;
    NIR_PASS(canonical_minmax_progress, nir, agx_nir_opt_canonical_minmax);
    if (canonical_minmax_progress)
@@ -33816,6 +33840,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
 
    bool fmulz_abs_min_progress = false;
    NIR_PASS(fmulz_abs_min_progress, nir, agx_nir_opt_fmulz_abs_min);
+   NIR_PASS(fmulz_abs_min_progress, nir, agx_nir_opt_abs_minmax_compare);
    if (fmulz_abs_min_progress)
       NIR_PASS(_, nir, nir_opt_dce);
 
