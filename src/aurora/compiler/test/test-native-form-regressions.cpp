@@ -12043,7 +12043,11 @@ static bool
 plain_half_form_folds(enum agx_isa_encoding encoding, unsigned form,
                       unsigned sign)
 {
-   if (encoding != AGX_ISA_ENCODING_AGX3B)
+   if (encoding == AGX_ISA_ENCODING_AGX2)
+      return true;
+   if (form == HALF_RSQRT)
+      return false;
+   if (encoding == AGX_ISA_ENCODING_AGX3C)
       return true;
    return form == HALF_EXP2 && sign == 2;
 }
@@ -12096,18 +12100,20 @@ emit_plain_half_form(agx_builder *b, unsigned form, unsigned sign,
    return I;
 }
 
-/* On AGX3B half rsqrt, roundeven and trunc and the multiply that rounds f32 to
- * a half are only known with plain registers. Half exp2 is known with neg, but
- * not with abs. The optimizer has to leave |x| and -x in their own move in
- * front of them: the packer refused rsqrt(|h|), and sqrt(|h|), which is
- * srsqrt(|h|) * |h|. Where a form has the modifiers, they still have to fold.
+/* Half rsqrt is only known with a plain register on every AGX3, and on AGX3B so
+ * are half roundeven and trunc and the multiply that rounds f32 to a half. Half
+ * exp2 is known with neg there, but not with abs. The optimizer has to leave
+ * |x| and -x in their own move in front of them: the packer refused rsqrt(|h|),
+ * and sqrt(|h|), which is srsqrt(|h|) * |h|. Where a form has the modifiers,
+ * they still have to fold.
  *
  * Run what is left for every half. It has to give the correctly rounded result,
  * -0.0 and NaN included, so the multiply has to stay one instruction: rounding
  * to f32 first gives 15 wrong roots. Then pack it. */
 TEST(NativeForms, Agx3SignChangeStaysOffPlainHalfForms)
 {
-   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       for (unsigned form = 0; form < NUM_PLAIN_HALF_FORMS; ++form) {
          for (unsigned sign = 1; sign < 4; ++sign) {
             const bool absolute = (sign & 1) != 0, negate = (sign & 2) != 0;
@@ -12140,6 +12146,7 @@ TEST(NativeForms, Agx3SignChangeStaysOffPlainHalfForms)
             agx_lower_agx3_mixed_width_unary(b->shader);
             agx_materialize_agx3_alu_constants(b->shader);
             agx_lower_agx3_fma_sources(b->shader);
+            agx_lower_agx3c_unsupported_operands(b->shader);
 
             for (unsigned h = 0; h <= UINT16_MAX; ++h) {
                const double plain = _mesa_half_to_float(h);
@@ -12184,9 +12191,8 @@ TEST(NativeForms, Agx3SignChangeStaysOffPlainHalfForms)
       }
    }
 
-   /* The other encodings fold all of them. */
-   for (enum agx_chip chip :
-        {AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+   /* AGX2 has the modifiers on all of them. */
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G14G}) {
       for (unsigned form = 0; form < NUM_PLAIN_HALF_FORMS; ++form) {
          for (unsigned sign = 1; sign < 4; ++sign) {
             SCOPED_TRACE(testing::Message()
@@ -12211,7 +12217,7 @@ TEST(NativeForms, Agx3SignChangeStaysOffPlainHalfForms)
 }
 
 /* The same from NIR, for a half from memory, from a uniform and from the
- * constant program. */
+ * constant program. The driver forms no constant program for AGX3D. */
 TEST(NativeForms, Agx3HalfMathOfSignChangesCompiles)
 {
    enum { MEMORY, UNIFORM, CONSTANT_PROGRAM, NUM_SOURCES };
@@ -12223,8 +12229,15 @@ TEST(NativeForms, Agx3HalfMathOfSignChangesCompiles)
    static const char *const uses[] = {"", "-", "sat "};
    static const char *const signs[] = {"h", "|h|", "-h", "-|h|"};
 
-   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      agx_shader_key target = {};
+      agx_device_key_set_target(&target.dev, chip);
+      const bool agx3b = target.dev.encoding == AGX_ISA_ENCODING_AGX3B;
+
       for (unsigned source = 0; source < NUM_SOURCES; ++source) {
+         if (source == CONSTANT_PROGRAM && target.dev.emit_agx3d)
+            continue;
          for (unsigned i = 0; i < NUM_FORMS * NUM_USES; ++i) {
             const unsigned form = i / NUM_USES, use = i % NUM_USES;
             for (unsigned sign = 0; sign < ARRAY_SIZE(signs); ++sign) {
@@ -12266,10 +12279,12 @@ TEST(NativeForms, Agx3HalfMathOfSignChangesCompiles)
                _nir_build_store_global(&b, h, nir_iadd_imm(&b, addr, 8192),
                                        {.align_mul = 2});
 
-               agx_preprocess_nir_native(b.shader, chip);
+               if (agx3b)
+                  agx_preprocess_nir_native(b.shader, chip);
+               else
+                  agx_preprocess_nir_m5_chip(b.shader, chip);
 
-               agx_shader_key key = {};
-               agx_device_key_set_target(&key.dev, chip);
+               agx_shader_key key = target;
                key.no_preamble = source != CONSTANT_PROGRAM;
                key.agx3_native_cprog = !key.no_preamble;
                key.g17p_native_uniforms = !key.no_preamble;

@@ -221,8 +221,8 @@ agx3_lacks_float_modifier(enum agx_isa_encoding encoding, const agx_instr *I,
 
    switch (I->op) {
    case AGX_OPCODE_RSQRT:
-      /* The word form does take modifiers. */
-      return agx3b && half;
+      /* AGX3B and AGX3C alike. The word form does take modifiers. */
+      return agx_isa_is_agx3(encoding) && half;
    case AGX_OPCODE_ROUNDEVEN:
    case AGX_OPCODE_TRUNC:
       /* The word forms do take modifiers, and so does AGX3C at both widths
