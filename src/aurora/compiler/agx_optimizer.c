@@ -205,6 +205,45 @@ agx_can_fold_half_uniform(const agx_instr *I, agx_instr **defs)
    return half_uniforms == 1 && full_gpr;
 }
 
+/* AGX3 forms whose float sources are only known without some modifier. The tree
+ * has no capture with it, so agx3_pack_binary() refuses that. `def` is the
+ * source of the |x| or -x that would fold into `src`. vkQuake's ssao_evaluate
+ * has roundeven of a negated half. */
+static bool
+agx3_lacks_float_modifier(enum agx_isa_encoding encoding, const agx_instr *I,
+                          agx_index src, agx_index def)
+{
+   const bool agx3b = encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool half = src.size == AGX_SIZE_16;
+
+   if (!def.abs && !def.neg)
+      return false;
+
+   switch (I->op) {
+   case AGX_OPCODE_RSQRT:
+      /* AGX3B and AGX3C alike. The word form does take modifiers. */
+      return agx_isa_is_agx3(encoding) && half;
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_TRUNC:
+      /* The word forms do take modifiers, and so does AGX3C at both widths
+       * (agx3_alu_unary_m5). */
+      return agx3b && half;
+   case AGX_OPCODE_EXP2:
+      /* As above, but the half form has neg as well. */
+      return agx3b && half && def.abs;
+   case AGX_OPCODE_FMUL:
+      /* The f32 multiply that rounds to a half. Its sources are two words, or
+       * a word and a half: sqrt of a half x is srsqrt(x) * x. AGX3C takes
+       * modifiers on two words, and beside a half
+       * agx_lower_agx3c_unsupported_operands() applies them first. On AGX3B a
+       * modified word beside an immediate would pack, but stays separate too.
+       */
+      return agx3b && I->dest[0].size == AGX_SIZE_16;
+   default:
+      return false;
+   }
+}
+
 static void
 agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
 {
@@ -437,21 +476,11 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
             def->src[0].type != AGX_INDEX_REGISTER)))
          continue;
 
-      /* G17P's grounded f32 multiply into a half destination takes plain
-       * registers only. Keep |x| or -x as its own move in front of such a
-       * multiply rather than inventing an unencodable modified form. */
-      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          ins->op == AGX_OPCODE_FMUL && ins->dest[0].size == AGX_SIZE_16 &&
-          src.size == AGX_SIZE_32 && (def->src[0].abs || def->src[0].neg))
-         continue;
-
-      /* The half-width TRUNC/ROUNDEVEN forms are grounded for plain
-       * registers only; the packer refuses -x or |x| there, which fails the
-       * whole pipeline (vkQuake's ssao_evaluate: roundeven of a negated
-       * half). Keep the modifier on its own move in front instead. */
-      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          (ins->op == AGX_OPCODE_TRUNC || ins->op == AGX_OPCODE_ROUNDEVEN) &&
-          src.size == AGX_SIZE_16 && (def->src[0].abs || def->src[0].neg))
+      /* Keep |x| or -x as its own move in front of a form without that
+       * modifier. The packer refuses the folded form, and the whole shader
+       * with it. */
+      if (ctx->key && agx3_lacks_float_modifier(ctx->key->dev.encoding, ins,
+                                                src, def->src[0]))
          continue;
 
       const agx_index folded = agx_compose_float_src(src, def->src[0]);
