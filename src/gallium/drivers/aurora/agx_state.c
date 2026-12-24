@@ -19100,18 +19100,18 @@ agx_get_passthrough_gs(struct agx_context *ctx,
    if (corners)
       NIR_PASS(_, gs, agx_nir_lower_corners, corners);
 
+   /* Compact input and output driver locations (and update num_inputs /
+    * num_outputs for skipped outputs such as VARYING_SLOT_EDGE, compact
+    * arrays like gl_ClipDistance[8], and synthesized primitive IDs) so both
+    * draw_llvm (NIR) and nir_to_tgsi() find every output and match
+    * stream-output register_index. */
+   nir_assign_io_var_locations(gs, nir_var_shader_in);
+   nir_assign_io_var_locations(gs, nir_var_shader_out);
+
    struct pipe_shader_state state = {
       .type = PIPE_SHADER_IR_NIR,
       .ir.nir = gs,
    };
-   if (gs->xfb_info || prim_id) {
-      /* Compact input and output driver locations (and update num_inputs /
-       * num_outputs for compact arrays like gl_ClipDistance[8]) so both
-       * draw_llvm (NIR) and nir_to_tgsi() match register_index. The primitive
-       * ID would share one with another output otherwise. */
-      nir_assign_io_var_locations(gs, nir_var_shader_in);
-      nir_assign_io_var_locations(gs, nir_var_shader_out);
-   }
    if (gs->xfb_info) {
       const nir_xfb_info *xfb = gs->xfb_info;
       const unsigned count = MIN2(xfb->output_count, PIPE_MAX_SO_OUTPUTS);

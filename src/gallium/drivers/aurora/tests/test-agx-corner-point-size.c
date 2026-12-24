@@ -95,6 +95,7 @@ enum {
    WRITES_EDGE_FLAG = 1 << 1,
    WRITES_LAYER = 1 << 2,
    READS_FACE = 1 << 3,
+   LEGACY_COLOR = 1 << 4,
 };
 
 static const struct pipe_shader_state *
@@ -123,10 +124,14 @@ output(nir_builder *b, gl_varying_slot slot, const struct glsl_type *type)
 static struct outputs
 create_outputs(nir_builder *b, unsigned flags)
 {
+   const gl_varying_slot smooth =
+      flags & LEGACY_COLOR ? VARYING_SLOT_COL0 : VARYING_SLOT_VAR0;
+   const gl_varying_slot flat =
+      flags & LEGACY_COLOR ? VARYING_SLOT_COL1 : VARYING_SLOT_VAR1;
    struct outputs out = {
       .position = output(b, VARYING_SLOT_POS, glsl_vec4_type()),
-      .smooth = output(b, VARYING_SLOT_VAR0, glsl_vec4_type()),
-      .flat = output(b, VARYING_SLOT_VAR1, glsl_vec4_type()),
+      .smooth = output(b, smooth, glsl_vec4_type()),
+      .flat = output(b, flat, glsl_vec4_type()),
    };
    out.flat->data.interpolation = INTERP_MODE_FLAT;
    if (flags & WRITES_SIZE)
@@ -134,9 +139,8 @@ create_outputs(nir_builder *b, unsigned flags)
    return out;
 }
 
-/* Both varyings have the number of the vertex in x. */
-static void
-store_vertex(nir_builder *b, const struct outputs *out, nir_def *id)
+static nir_def *
+vertex_position(nir_builder *b, nir_def *id)
 {
    nir_def *position = nir_imm_vec4(b, 0, 0, 0, 1);
    for (unsigned v = 0; v < NUM_VERTICES; ++v) {
@@ -145,7 +149,14 @@ store_vertex(nir_builder *b, const struct outputs *out, nir_def *id)
                                         clip_coord(v, 2), clip_coord(v, 3)),
                            position);
    }
-   nir_store_var(b, out->position, position, 0xf);
+   return position;
+}
+
+/* Both varyings have the number of the vertex in x. */
+static void
+store_vertex(nir_builder *b, const struct outputs *out, nir_def *id)
+{
+   nir_store_var(b, out->position, vertex_position(b, id), 0xf);
 
    nir_def *x = nir_u2f32(b, id);
    nir_def *zero = nir_imm_float(b, 0), *one = nir_imm_float(b, 1);
@@ -177,6 +188,10 @@ create_vs(struct pipe_context *pctx, unsigned flags)
       layer->data.interpolation = INTERP_MODE_FLAT;
       nir_store_var(&b, layer, nir_imm_int(&b, 0), 0x1);
    }
+
+   /* Match st/mesa's location-sorted driver_location order so that
+    * VARYING_SLOT_EDGE sits ahead of VARYING_SLOT_VAR0. */
+   nir_assign_io_var_locations(b.shader, nir_var_shader_out);
 
    struct pipe_shader_state state;
    return pctx->create_vs_state(pctx, finish(&b, &state));
@@ -265,10 +280,14 @@ create_fs(struct pipe_context *pctx, unsigned flags)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   &agx_nir_options, "fs");
+   const gl_varying_slot smooth_slot =
+      flags & LEGACY_COLOR ? VARYING_SLOT_COL0 : VARYING_SLOT_VAR0;
+   const gl_varying_slot flat_slot =
+      flags & LEGACY_COLOR ? VARYING_SLOT_COL1 : VARYING_SLOT_VAR1;
    nir_variable *smooth = nir_create_variable_with_location(
-      b.shader, nir_var_shader_in, VARYING_SLOT_VAR0, glsl_vec4_type());
+      b.shader, nir_var_shader_in, smooth_slot, glsl_vec4_type());
    nir_variable *flat = nir_create_variable_with_location(
-      b.shader, nir_var_shader_in, VARYING_SLOT_VAR1, glsl_vec4_type());
+      b.shader, nir_var_shader_in, flat_slot, glsl_vec4_type());
    smooth->data.interpolation = INTERP_MODE_SMOOTH;
    flat->data.interpolation = INTERP_MODE_FLAT;
    nir_def *color =
@@ -349,6 +368,11 @@ read_points(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
 }
 
+static void (*point_reader)(struct pipe_context *,
+                            const struct pipe_draw_info *,
+                            const struct pipe_draw_start_count_bias *) =
+   read_points;
+
 static void
 hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
               unsigned drawid_offset,
@@ -359,8 +383,8 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    struct agx_context *ctx = agx_context(pctx);
    if (ctx->swtnl_inner) {
       CHECK(num_draws == 1 && !indirect);
-      if (info->mode == MESA_PRIM_POINTS)
-         read_points(pctx, info, draws);
+      if (info->mode == MESA_PRIM_POINTS && point_reader)
+         point_reader(pctx, info, draws);
    }
 
    nested = false;
@@ -445,6 +469,10 @@ static const struct test tests[] = {
    {"behind the viewer", MESA_PRIM_TRIANGLES, 6, 3, TRIANGLES(behind)},
    {"edge flags", MESA_PRIM_TRIANGLES, 0, 6, TRIANGLES(list),
     .flags = WRITES_EDGE_FLAG},
+   {"legacy color", MESA_PRIM_TRIANGLES, 0, 6, TRIANGLES(list),
+    .flags = LEGACY_COLOR},
+   {"legacy color, edge flags", MESA_PRIM_TRIANGLES, 0, 6, TRIANGLES(list),
+    .flags = LEGACY_COLOR | WRITES_EDGE_FLAG},
    {"geometry shader", MESA_PRIM_TRIANGLES, 0, 3, TRIANGLES(two_strips),
     GEOMETRY},
    {"indirect", MESA_PRIM_TRIANGLES, 0, 6, TRIANGLES(list), .indirect = true},
@@ -613,6 +641,213 @@ test_triangles(struct pipe_context *pctx, const char *name,
    expect("lost draws", seen.lost, 0);
 }
 
+/* Compatibility-profile shaders read legacy fixed-function varyings such as
+ * gl_Color (smooth or flat), gl_FogFragCoord, and gl_TexCoord[0] (either as a
+ * vertex varying or replaced by point-sprite coordinates). Check that the CPU
+ * path on M5 forwards the needed slots and drops replaced sprite coordinates. */
+struct legacy_expect_state {
+   unsigned floats;
+   bool flat0;
+   bool has_second;
+   unsigned count;
+};
+
+static struct legacy_expect_state legacy_expect;
+
+static void
+read_legacy_points(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                   const struct pipe_draw_start_count_bias *draw)
+{
+   const struct agx_context *ctx = agx_context(pctx);
+   CHECK(info->index_size == 4 && !info->has_user_indices);
+   const unsigned stride = ctx->attributes->pipe[0].src_stride;
+   const struct pipe_vertex_buffer *vb = &ctx->vertex_buffers[0];
+   if (info->mode != MESA_PRIM_POINTS ||
+       stride != legacy_expect.floats * sizeof(float)) {
+      seen.wrong++;
+      return;
+   }
+
+   for (unsigned i = 0; i < draw->count; ++i) {
+      uint32_t index;
+      float v[13] = {0};
+      CHECK(legacy_expect.floats <= ARRAY_SIZE(v));
+      pipe_buffer_read(pctx, info->index.resource,
+                       (draw->start + i) * sizeof(index), sizeof(index),
+                       &index);
+      pipe_buffer_read(pctx, vb->buffer.resource,
+                       vb->buffer_offset + index * stride, stride, v);
+
+      const unsigned vertex = legacy_expect.count++;
+      const unsigned provoking = vertex < 3 ? 2 : 5;
+      const unsigned want0 = legacy_expect.flat0 ? provoking : vertex;
+      bool right = vertex < 6 && v[4] == want0 &&
+                   v[legacy_expect.floats - 1] == point_size(vertex);
+      if (legacy_expect.has_second)
+         right &= v[8] == vertex && v[9] == 1;
+      for (unsigned c = 0; c < 4 && vertex < 6; ++c)
+         right &= v[c] == clip_coord(vertex, c);
+      if (!right) {
+         printf("FAIL: %s: point %u: pos=(%g %g %g %g) v4=%g v8=%g psiz=%g\n",
+                context, vertex, v[0], v[1], v[2], v[3], v[4], v[8],
+                v[legacy_expect.floats - 1]);
+         seen.wrong++;
+      }
+   }
+}
+
+static void *
+create_color_vs(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "col_vs");
+   nir_def *id = nir_load_vertex_id(&b);
+   nir_def *x = nir_u2f32(&b, id);
+   nir_def *zero = nir_imm_float(&b, 0), *one = nir_imm_float(&b, 1);
+   nir_store_var(&b, output(&b, VARYING_SLOT_POS, glsl_vec4_type()),
+                 vertex_position(&b, id), 0xf);
+   nir_store_var(&b, output(&b, VARYING_SLOT_COL0, glsl_vec4_type()),
+                 nir_vec4(&b, x, zero, zero, one), 0xf);
+   nir_store_var(&b, output(&b, VARYING_SLOT_PSIZ, glsl_float_type()),
+                 nir_fadd_imm(&b, x, point_size(0)), 0x1);
+   nir_assign_io_var_locations(b.shader, nir_var_shader_out);
+
+   struct pipe_shader_state state;
+   return pctx->create_vs_state(pctx, finish(&b, &state));
+}
+
+static void *
+create_color_fs(struct pipe_context *pctx, enum glsl_interp_mode mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "col_fs");
+   nir_variable *col = nir_create_variable_with_location(
+      b.shader, nir_var_shader_in, VARYING_SLOT_COL0, glsl_vec4_type());
+   col->data.interpolation = mode;
+   nir_variable *out = nir_create_variable_with_location(
+      b.shader, nir_var_shader_out, FRAG_RESULT_DATA0, glsl_vec4_type());
+   nir_store_var(&b, out, nir_load_var(&b, col), 0xf);
+
+   struct pipe_shader_state state;
+   return pctx->create_fs_state(pctx, finish(&b, &state));
+}
+
+static void *
+create_fog_tex_vs(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "fog_tex_vs");
+   nir_def *id = nir_load_vertex_id(&b);
+   nir_def *x = nir_u2f32(&b, id);
+   nir_def *zero = nir_imm_float(&b, 0), *one = nir_imm_float(&b, 1);
+   nir_store_var(&b, output(&b, VARYING_SLOT_POS, glsl_vec4_type()),
+                 vertex_position(&b, id), 0xf);
+   nir_store_var(&b, output(&b, VARYING_SLOT_FOGC, glsl_float_type()), x, 0x1);
+   nir_store_var(&b, output(&b, VARYING_SLOT_TEX0, glsl_vec4_type()),
+                 nir_vec4(&b, x, one, zero, one), 0xf);
+   nir_store_var(&b, output(&b, VARYING_SLOT_PSIZ, glsl_float_type()),
+                 nir_fadd_imm(&b, x, point_size(0)), 0x1);
+   nir_assign_io_var_locations(b.shader, nir_var_shader_out);
+
+   struct pipe_shader_state state;
+   return pctx->create_vs_state(pctx, finish(&b, &state));
+}
+
+static void *
+create_fog_tex_fs(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fog_tex_fs");
+   nir_variable *fog = nir_create_variable_with_location(
+      b.shader, nir_var_shader_in, VARYING_SLOT_FOGC, glsl_float_type());
+   nir_variable *tex = nir_create_variable_with_location(
+      b.shader, nir_var_shader_in, VARYING_SLOT_TEX0, glsl_vec4_type());
+   fog->data.interpolation = INTERP_MODE_SMOOTH;
+   tex->data.interpolation = INTERP_MODE_SMOOTH;
+   nir_def *color = nir_fadd(&b, nir_replicate(&b, nir_load_var(&b, fog), 4),
+                             nir_load_var(&b, tex));
+   nir_variable *out = nir_create_variable_with_location(
+      b.shader, nir_var_shader_out, FRAG_RESULT_DATA0, glsl_vec4_type());
+   nir_store_var(&b, out, color, 0xf);
+
+   struct pipe_shader_state state;
+   return pctx->create_fs_state(pctx, finish(&b, &state));
+}
+
+static void
+test_legacy_varyings(struct pipe_context *pctx)
+{
+   const bool cpu = agx_chip_g17_m5(agx_device(pctx->screen)->chip);
+   void *col_vs = create_color_vs(pctx);
+   void *smooth_col_fs = create_color_fs(pctx, INTERP_MODE_SMOOTH);
+   void *flat_col_fs = create_color_fs(pctx, INTERP_MODE_FLAT);
+   void *fog_tex_vs = create_fog_tex_vs(pctx);
+   void *fog_tex_fs = create_fog_tex_fs(pctx);
+   CHECK(col_vs && smooth_col_fs && flat_col_fs && fog_tex_vs && fog_tex_fs);
+
+   const struct {
+      const char *name;
+      void *vs, *fs;
+      unsigned floats;
+      bool flat0, has_second, sprite;
+   } cases[] = {
+      {"gl_Color smooth", col_vs, smooth_col_fs, 9},
+      {"gl_Color flat", col_vs, flat_col_fs, 9, .flat0 = true},
+      {"gl_FogFragCoord and gl_TexCoord[0]", fog_tex_vs, fog_tex_fs, 13,
+       .has_second = true},
+      {"gl_FogFragCoord and point-sprite gl_TexCoord[0]", fog_tex_vs,
+       fog_tex_fs, 9, .sprite = true},
+   };
+
+   const struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   const struct pipe_draw_start_count_bias draw = {.count = 6};
+
+   point_reader = read_legacy_points;
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      context = cases[i].name;
+      pctx->bind_vs_state(pctx, cases[i].vs);
+      pctx->bind_fs_state(pctx, cases[i].fs);
+
+      struct pipe_rasterizer_state rast = rasterizer();
+      if (cases[i].sprite) {
+         rast.point_quad_rasterization = true;
+         rast.sprite_coord_enable = 1;
+      }
+
+      legacy_expect = (struct legacy_expect_state){
+         .floats = cases[i].floats,
+         .flat0 = cases[i].flat0,
+         .has_second = cases[i].has_second,
+      };
+      draw_once(pctx, &rast, &info, NULL, &draw, 1);
+
+      expect("draws of triangles", seen.triangles, 0);
+      expect("lost draws", seen.lost, 0);
+      if (!cpu) {
+         expect("draws of points", seen.points, 1);
+         expect("draws of points with their own sizes", seen.sized, 1);
+      } else {
+         expect("draws of points", seen.points != 0, 1);
+         expect("draws of points without their own sizes",
+                seen.points - seen.sized, 0);
+         expect("wrong points", seen.wrong, 0);
+         expect("emitted points", legacy_expect.count, 6);
+      }
+   }
+
+   point_reader = read_points;
+   pctx->bind_vs_state(pctx, NULL);
+   pctx->bind_fs_state(pctx, NULL);
+   pctx->delete_vs_state(pctx, col_vs);
+   pctx->delete_fs_state(pctx, smooth_col_fs);
+   pctx->delete_fs_state(pctx, flat_col_fs);
+   pctx->delete_vs_state(pctx, fog_tex_vs);
+   pctx->delete_fs_state(pctx, fog_tex_fs);
+}
+
 int
 main(void)
 {
@@ -657,17 +892,22 @@ main(void)
    const struct pipe_depth_stencil_alpha_state zsa = {0};
    void *zs = pctx->create_depth_stencil_alpha_state(pctx, &zsa);
    void *fs = create_fs(pctx, 0);
+   void *legacy_fs = create_fs(pctx, LEGACY_COLOR);
    void *face_fs = create_fs(pctx, READS_FACE);
    void *vs = create_vs(pctx, WRITES_SIZE);
    void *plain_vs = create_vs(pctx, 0);
    void *edge_vs = create_vs(pctx, WRITES_SIZE | WRITES_EDGE_FLAG);
+   void *legacy_vs = create_vs(pctx, WRITES_SIZE | LEGACY_COLOR);
+   void *legacy_edge_vs =
+      create_vs(pctx, WRITES_SIZE | WRITES_EDGE_FLAG | LEGACY_COLOR);
    void *layer_vs = create_vs(pctx, WRITES_SIZE | WRITES_LAYER);
    void *gs = create_gs(pctx, WRITES_SIZE);
    void *plain_gs = create_gs(pctx, 0);
    void *tcs = create_tcs(pctx);
    void *tes = create_tes(pctx);
-   CHECK(ve && bs && zs && fs && face_fs && vs && plain_vs && edge_vs &&
-         layer_vs && gs && plain_gs && tcs && tes);
+   CHECK(ve && bs && zs && fs && legacy_fs && face_fs && vs && plain_vs &&
+         edge_vs && legacy_vs && legacy_edge_vs && layer_vs && gs && plain_gs &&
+         tcs && tes);
    pctx->bind_vertex_elements_state(pctx, ve);
    pctx->bind_blend_state(pctx, bs);
    pctx->bind_depth_stencil_alpha_state(pctx, zs);
@@ -677,8 +917,11 @@ main(void)
    /* Twice, as the second time the shaders are there already */
    for (unsigned round = 0; round < 2; ++round) {
       for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
-         pctx->bind_vs_state(pctx,
-                             tests[i].flags & WRITES_EDGE_FLAG ? edge_vs : vs);
+         const bool legacy = tests[i].flags & LEGACY_COLOR;
+         const bool edge = tests[i].flags & WRITES_EDGE_FLAG;
+         pctx->bind_vs_state(pctx, legacy ? (edge ? legacy_edge_vs : legacy_vs)
+                                          : (edge ? edge_vs : vs));
+         pctx->bind_fs_state(pctx, legacy ? legacy_fs : fs);
          pctx->bind_gs_state(pctx, tests[i].stages == GEOMETRY ? gs : NULL);
          test_points(pctx, &tests[i]);
          CHECK(agx_context(pctx)->stage[MESA_SHADER_GEOMETRY].shader ==
@@ -686,6 +929,7 @@ main(void)
       }
    }
    pctx->bind_gs_state(pctx, NULL);
+   pctx->bind_fs_state(pctx, fs);
 
    /* The draw module tessellates only with LLVM, and then M5 can't draw the
     * corners as points. */
@@ -746,6 +990,8 @@ main(void)
    test_triangles(pctx, "no size in the geometry shader", &rast);
    pctx->bind_gs_state(pctx, NULL);
 
+   test_legacy_varyings(pctx);
+
    pctx->set_framebuffer_state(pctx, &(struct pipe_framebuffer_state){0});
    pipe_resource_reference(&image, NULL);
    pctx->bind_vs_state(pctx, NULL);
@@ -756,12 +1002,15 @@ main(void)
    pctx->delete_vs_state(pctx, vs);
    pctx->delete_vs_state(pctx, plain_vs);
    pctx->delete_vs_state(pctx, edge_vs);
+   pctx->delete_vs_state(pctx, legacy_vs);
+   pctx->delete_vs_state(pctx, legacy_edge_vs);
    pctx->delete_vs_state(pctx, layer_vs);
    pctx->delete_gs_state(pctx, gs);
    pctx->delete_gs_state(pctx, plain_gs);
    pctx->delete_tcs_state(pctx, tcs);
    pctx->delete_tes_state(pctx, tes);
    pctx->delete_fs_state(pctx, fs);
+   pctx->delete_fs_state(pctx, legacy_fs);
    pctx->delete_fs_state(pctx, face_fs);
    pctx->delete_vertex_elements_state(pctx, ve);
    pctx->delete_blend_state(pctx, bs);
