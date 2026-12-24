@@ -614,6 +614,10 @@ asahi_g17p_compute_validate(
     * stage back to back; anything else after a launch still needs a barrier
     * first. */
    bool direct_tail = false;
+   /* need_barrier was set by a compact launch. hk_flush_pending_indirect()
+    * puts the indirect launches of a batch that may overlap back to back:
+    * their grids were written before the batch. */
+   bool indirect_tail = false;
    bool followed_link = false;
 
    if (stats)
@@ -661,14 +665,17 @@ asahi_g17p_compute_validate(
       const uint32_t header = agx3_cmdstream_load_le32(bytes);
       if ((header >> 29) == AGX_CDM_BLOCK_TYPE_LAUNCH &&
           ((header >> 27) & 3) == 2) {
-         if (need_barrier || available < AGX3_CDM_INDIRECT_LAUNCH_SIZE ||
+         if ((need_barrier && !indirect_tail) ||
+             available < AGX3_CDM_INDIRECT_LAUNCH_SIZE ||
              !validate_compact_compute_launch(memory, cursor, bytes))
             return fail_at(cursor, "invalid compact compute launch ordering");
 
          local.launches++;
          local.indirect_launches++;
+         local.unbarriered_launches += need_barrier;
          need_barrier = true;
          direct_tail = false;
+         indirect_tail = true;
          cursor += AGX3_CDM_INDIRECT_LAUNCH_SIZE;
          continue;
       }
@@ -708,6 +715,7 @@ asahi_g17p_compute_validate(
             record.data.launch.global_size[2] == 1;
          need_barrier = true;
          direct_tail = true;
+         indirect_tail = false;
          break;
       }
 
@@ -735,6 +743,7 @@ asahi_g17p_compute_validate(
          local.indirect_strong_barriers +=
             !direct_tail && record.data.barrier.flags == 0x5;
          need_barrier = false;
+         indirect_tail = false;
          break;
 
       case AGX3_CDM_RECORD_SSTT_FLUSH_INVALIDATE:
@@ -768,7 +777,10 @@ asahi_g17p_compute_validate(
 
       case AGX3_CDM_RECORD_STREAM_LINK: {
          const uint64_t target = record.data.stream_link.target;
-         if (need_barrier || record.data.stream_link.with_return || (target & 3) ||
+         /* g16/gate.rs refuses it: agx_dev_cdm_returning_link(). */
+         if (record.data.stream_link.with_return)
+            return fail_at(cursor, "compute stream link returns");
+         if (need_barrier || (target & 3) ||
              !memory->owned(memory->data, target, 4))
             return fail_at(cursor, "compute stream link is invalid");
 

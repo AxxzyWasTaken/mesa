@@ -826,6 +826,26 @@ agx_dev_g15_legacy_zls_compression_restricted(const struct agx_device *dev)
    return agx_chip_native_g15(dev->chip) && !agx_dev_g15_spill_launch(dev);
 }
 
+/* Whether the kernel runs a compute stream that calls another one: a Stream
+ * Link with return (0x3000xxxx).
+ *
+ * drm/asahi reads every compute stream of a classic AGX3 GPU at submit
+ * (g15/gate.rs for M3 on the older firmware, g16/gate.rs for M4 and for M3 on
+ * 27.2). It follows a plain link (0x2000xxxx) to the end of the stream, and
+ * fails the submit with EINVAL at a returning one. No feature bit reports
+ * this. drm/aurora, and the drm/asahi backend of the later GPUs (A18 Pro, M4
+ * Pro/Max, M5), only check that the stream is mapped.
+ *
+ * A virtio-gpu guest does not know which driver its host runs, so it has to
+ * expect drm/asahi. */
+static inline bool
+agx_dev_cdm_returning_link(const struct agx_device *dev)
+{
+   return agx_chip_has_record(dev->chip, AGX_RECORD_CDM_STREAM_LINK) &&
+          (dev->aurora_v2 != NULL || agx_chip_submission_model(dev->chip) !=
+                                        AGX_SUBMISSION_MODEL_CLASSIC);
+}
+
 /* Whether this device may form native preambles/constant programs for
  * COMPUTE work: the chips qualified in the chip table, plus G15 whose
  * firmware takes the spill-carrying compute launch. */

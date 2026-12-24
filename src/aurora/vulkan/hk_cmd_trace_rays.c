@@ -212,7 +212,7 @@ static inline bool
 hk_trace_rays_single_kick_supported(const struct agx_device *dev)
 {
    const enum agx_chip chip = dev->chip;
-   if (!agx_chip_has_record(chip, AGX_RECORD_CDM_STREAM_LINK))
+   if (!agx_dev_cdm_returning_link(dev))
       return false;
    if (agx_chip_g17_m5(chip))
       return true;
@@ -222,7 +222,9 @@ hk_trace_rays_single_kick_supported(const struct agx_device *dev)
 
 /*
  * Single-kick form of the per-raygen selection, used on M5, HAL200/G16G, and
- * G15 with the HAL200-layout spill-carrying launch (agx_dev_g15_spill_launch()).
+ * G15 with the HAL200-layout spill-carrying launch (agx_dev_g15_spill_launch()),
+ * where the kernel runs a returning Stream Link (agx_dev_cdm_returning_link():
+ * on G15 and G16G only drm/aurora does).
  * It is shaped like Metal's indirect command buffers: the host encodes each
  * kernel's direct launch as a template, one select invocation writes the chosen
  * launch into a slot, and the control stream reaches the slot through a
@@ -376,9 +378,10 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
  * `record_dims_addr` is where they must be copied to, or zero when the record
  * already contains them.
  *
- * On M5, HAL200/G16G, and spill-launch G15 this is done in a single kick
- * (hk_trace_rays_single_kick()); the indirect dispatches remain for the other
- * chips and for a pipeline whose kernels could not be templated.
+ * Where hk_trace_rays_single_kick_supported() allows it, this is done in a
+ * single kick (hk_trace_rays_single_kick()); the indirect dispatches remain for
+ * the other devices, among them G15 and G16G on drm/asahi, and for a pipeline
+ * whose kernels could not be templated.
  */
 static void
 hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,

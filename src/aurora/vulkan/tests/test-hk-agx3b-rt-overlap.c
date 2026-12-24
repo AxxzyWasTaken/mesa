@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "aurora/lib/agx3b_grid_helper_core.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
@@ -82,6 +83,7 @@ bo_map(uint64_t va)
 
 struct fixture {
    struct hk_device dev;
+   struct agx_aurora_v2_state aurora;
    struct hk_physical_device physical;
    VkCommandPool pool;
    struct hk_cmd_buffer *cmd;
@@ -424,11 +426,13 @@ create_raygen(const struct fixture *f, bool writes_images)
  * one of the launch in the slot, outside the stream. A buffer barrier between
  * the trace and a compute dispatch then needs none in the stream either. */
 static void
-test_single_kick(enum agx_chip chip, uint64_t features, bool writes_images,
-                 bool dynamic_alias)
+test_single_kick(enum agx_chip chip, uint64_t features, bool aurora,
+                 bool writes_images, bool dynamic_alias)
 {
    static struct fixture f;
    fixture_init(&f, chip, features);
+   if (aurora)
+      f.dev.dev.aurora_v2 = &f.aurora;
    programs_init(&f);
    f.dev.host_alias.dynamic = dynamic_alias;
    f.dev.host_alias.flush_word = 0x6000157cu;
@@ -510,6 +514,90 @@ test_single_kick(enum agx_chip chip, uint64_t features, bool writes_images,
              (dynamic_alias ? patched : strong_word(chip)));
    }
    assert(!vk_command_buffer_has_error(&f.cmd->vk));
+
+   f.cmd->rt.pipeline = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(kernels); ++i)
+      free(kernels[i].shader);
+   programs_fini(&f);
+   fixture_fini(&f);
+}
+
+/* Reads the stream as drm/asahi does at submit on G15 and G16G (g15/gate.rs,
+ * g16/gate.rs): these are the records it admits, and the only link among them
+ * is the one without return. Returns the number of launches. */
+static unsigned
+gate_launches(const struct fixture *f)
+{
+   const uint32_t *w = f->stream, *end = f->cs.current;
+   unsigned launches = 0;
+
+   while (w < end) {
+      switch (*w >> 29) {
+      case AGX_CDM_BLOCK_TYPE_LAUNCH: {
+         static const unsigned mode_words[] = {10, 9, 6};
+         const unsigned mode = (*w >> 27) & 3;
+         assert(mode < ARRAY_SIZE(mode_words));
+         w += mode_words[mode];
+         launches++;
+         break;
+      }
+      case AGX_CDM_BLOCK_TYPE_STREAM_LINK:
+         assert((*w & 0xffff0000u) == 0x20000000u);
+         w += AGX3_CDM_STREAM_LINK_SIZE / 4;
+         break;
+      default:
+         assert(*w == 0x60000160u || *w == 0x60001560u || *w == 0x600215feu ||
+                *w == 0x600201feu);
+         w++;
+         break;
+      }
+   }
+   assert(w == end);
+   return launches;
+}
+
+/* The same traces where the kernel refuses a returning link: a launch that
+ * writes the group counts, then for every ray generation group the grid helper
+ * and an indirect launch. Everything that runs is in the stream. */
+static void
+test_multi_dispatch(enum agx_chip chip, uint64_t features)
+{
+   static struct fixture f;
+   fixture_init(&f, chip, features);
+   programs_init(&f);
+
+   struct hk_rt_kernel kernels[] = {
+      {.shader = create_raygen(&f, false), .raygen_handle_index = 0},
+      {.shader = create_raygen(&f, false), .raygen_handle_index = 5},
+      {.shader = create_raygen(&f, false), .raygen_handle_index = 9},
+   };
+   struct hk_ray_tracing_pipeline pipeline = {
+      .kernel_count = ARRAY_SIZE(kernels),
+      .kernels = kernels,
+   };
+   f.cmd->rt.pipeline = &pipeline;
+
+   const VkStridedDeviceAddressRegionKHR sbt = {
+      .deviceAddress = 0x40000,
+      .stride = 64,
+      .size = 64,
+   };
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(f.cmd);
+   const unsigned per_trace = 1 + 2 * ARRAY_SIZE(kernels);
+
+   for (unsigned form = 0; form < 3; ++form) {
+      if (form == 0)
+         hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 640, 480, 1);
+      else if (form == 1)
+         hk_CmdTraceRaysIndirectKHR(cb, &sbt, &sbt, &sbt, &sbt, 0x123456000ull);
+      else
+         hk_CmdTraceRaysIndirect2KHR(cb, 0x234567000ull);
+      hk_flush_pending_indirect(f.cmd, &f.cs);
+      assert(!vk_command_buffer_has_error(&f.cmd->vk));
+
+      assert(gate_launches(&f) == (form + 1) * per_trace);
+      assert(!f.cs.calls_stream && !f.cs.link_weak_end);
+   }
 
    f.cmd->rt.pipeline = NULL;
    for (unsigned i = 0; i < ARRAY_SIZE(kernels); ++i)
@@ -651,21 +739,30 @@ main(void)
    static const struct {
       enum agx_chip chip;
       uint64_t features;
+      /* drm/asahi runs a returning link here, as drm/aurora does everywhere. */
+      bool asahi_returning_link;
    } devices[] = {
       /* The launch of a ray-traversal kernel carries thread-invariant spill,
        * which G15 has with this firmware only. */
-      {AGX_CHIP_G15G, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH},
-      {AGX_CHIP_G15S, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH},
-      {AGX_CHIP_G16G, 0},
-      {AGX_CHIP_G17P, 0},
+      {AGX_CHIP_G15G, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH, false},
+      {AGX_CHIP_G15S, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH, false},
+      {AGX_CHIP_G15C, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH, false},
+      {AGX_CHIP_G16G, 0, false},
+      {AGX_CHIP_G17P, 0, true},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(devices); ++i) {
       test_direct(devices[i].chip, devices[i].features);
       test_batched_indirect(devices[i].chip, devices[i].features);
       for (unsigned j = 0; j < 4; ++j) {
-         test_single_kick(devices[i].chip, devices[i].features, j & 1, j & 2);
+         test_single_kick(devices[i].chip, devices[i].features, true, j & 1,
+                          j & 2);
+         if (devices[i].asahi_returning_link)
+            test_single_kick(devices[i].chip, devices[i].features, false, j & 1,
+                             j & 2);
       }
+      if (!devices[i].asahi_returning_link)
+         test_multi_dispatch(devices[i].chip, devices[i].features);
       test_indirect_trace(devices[i].chip, devices[i].features, false);
       if (agx_chip_native_hal200(devices[i].chip))
          test_indirect_trace(devices[i].chip, devices[i].features, true);

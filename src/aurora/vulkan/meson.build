@@ -4109,6 +4109,13 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, '-Wl,-u,hk_CmdTraceRaysIndirectKHR'])
+  hk_rt_multi_raygen_device_test = executable(
+    'hk_rt_multi_raygen_device_test',
+    files('tests/test-hk-rt-multi-raygen-device.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, '-Wl,-u,hk_CmdTraceRaysIndirectKHR'])
   test('hk_agx3b_rt_overlap', executable('hk_agx3b_rt_overlap_test',
     files('tests/test-hk-agx3b-rt-overlap.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

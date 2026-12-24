@@ -10,6 +10,7 @@
 
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "agx_device_aurora.h"
 #include "agx_linker.h"
 #include "pool.h"
 
@@ -704,6 +705,33 @@ main(int argc, char **argv)
          !agx_dev_native_graphics_preamble(&dev) &&
          !agx_dev_g15_spill_launch(&dev) &&
          !agx_dev_g15_legacy_zls_compression_restricted(&dev));
+
+   /* drm/asahi refuses a compute stream with a returning Stream Link on G15
+    * and G16G, whatever features it reports; drm/aurora runs it there. The
+    * later GPUs take it from both, and the AGX2 ones have no such record. */
+   static const struct {
+      enum agx_chip chip;
+      bool asahi, aurora;
+   } returning_link[] = {
+      {AGX_CHIP_G13G, false, false}, {AGX_CHIP_G14X, false, false},
+      {AGX_CHIP_G15G, false, true},  {AGX_CHIP_G15S, false, true},
+      {AGX_CHIP_G15C, false, true},  {AGX_CHIP_G16G, false, true},
+      {AGX_CHIP_G17P, true, true},   {AGX_CHIP_G17G, true, true},
+      {AGX_CHIP_G17S, true, true},   {AGX_CHIP_G17C, true, true},
+      {AGX_CHIP_G17D, true, true},
+   };
+   struct agx_aurora_v2_state aurora = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(returning_link); ++i) {
+      device(&dev, returning_link[i].chip, ~UINT64_C(0),
+             DRM_ASAHI_GPU_HAL_LEGACY);
+      CHECK(agx_dev_cdm_returning_link(&dev) == returning_link[i].asahi);
+      /* A guest cannot tell what its host runs. */
+      dev.is_virtio = true;
+      CHECK(agx_dev_cdm_returning_link(&dev) == returning_link[i].asahi);
+      dev.is_virtio = false;
+      dev.aurora_v2 = &aurora;
+      CHECK(agx_dev_cdm_returning_link(&dev) == returning_link[i].aurora);
+   }
 
    /* Device-aware epilog policy disables blend_dst_first once G15 advertises
     * native graphics preambles (27.2 firmware), matching G16G and G17P. */

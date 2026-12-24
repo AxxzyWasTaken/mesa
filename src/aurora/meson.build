@@ -570,6 +570,38 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Traces with several ray generation groups. drm/asahi reads the compute
+  # streams of M3 and M4 at submit and refuses a Stream Link with return, so
+  # there the launches are in the stream; the A18 Pro stream may call the chosen
+  # one. The submit has to pass as well: on M4 the shim walks the stream, on M3
+  # with the 27.2 firmware it checks the packet only.
+  _g15_rt_env = [
+    'ASAHI_SHIM_G15_TI_SPILL_LAUNCH=1',
+    'ASAHI_SHIM_G15S_EXPECT_VALID=1',
+  ]
+  foreach chip : [
+    ['g15s', 'inline', _g15_rt_env],
+    ['g15c', 'inline', _g15_rt_env],
+    ['g16g', 'inline', ['ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+                        'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1']],
+    ['g17p', 'calls', []],
+  ]
+    test(
+      'hk-' + chip[0] + '-rt-multi-raygen',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_rt_multi_raygen_device_test, chip[1],
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip[0],
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ] + chip[2],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Shader-object binaries: an exported binary imports and exports again
   # unchanged; one whose root prefix or root metadata was edited and resealed
   # is refused. All tested chips carry the trimmed root prefix.
