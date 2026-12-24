@@ -687,6 +687,9 @@ hk_lazy_twin_patch_build_root(
    const uint32_t copy_size =
       MIN2(site->root_size, (uint32_t)sizeof(copy));
    memcpy(&copy, site->root_cpu, copy_size);
+   /* The recorded root can end before these, and the twin can read them: the
+    * min/max emulation loads the sampler state from the sampler heap. */
+   hk_root_set_device_constants(&copy, alloc->dev);
 
    uint64_t const_va = 0;
    if (twin_s->data_size) {

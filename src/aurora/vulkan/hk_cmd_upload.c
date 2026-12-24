@@ -65,19 +65,8 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          hk_root_descriptor_offset(shared_atomic64_locks) >=
             hk_root_descriptor_offset(printf_buffer_address),
       "cold device-constant root fields must sit at or past printf_buffer_address");
-   if (unlikely(root_size > hk_root_descriptor_offset(printf_buffer_address))) {
-      root->printf_buffer_address = dev->dev.printf_buffer_address;
-      root->sampler_heap_address =
-         dev->samplers.table.bo && dev->samplers.table.bo->va
-            ? dev->samplers.table.bo->va->addr
-            : 0;
-      root->physical_sparse_map = dev->physical_sparse_map
-         ? dev->physical_sparse_map->va->addr : 0;
-      root->physical_sparse_base = dev->dev.main_heap_base;
-      root->physical_sparse_size = dev->dev.main_heap_size;
-      root->shared_atomic64_locks =
-         dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
-   }
+   if (unlikely(root_size > hk_root_descriptor_offset(printf_buffer_address)))
+      hk_root_set_device_constants(root, dev);
 
    /* Dynamic buffers past the highest one ever bound are read by no bound
     * layout. Never read the uninitialized hole in an earlier upload.

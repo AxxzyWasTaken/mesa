@@ -5017,10 +5017,10 @@ fake_bo_map(uint64_t address)
    return NULL;
 }
 
-/* The push constants in the root that a program loads. A root starts with its
- * own address. */
+/* The 64 bits at `offset` in the root that a program loads. A root starts with
+ * its own address. */
 static uint64_t
-loaded_push(const struct captured_ranges *program)
+loaded_root_u64(const struct captured_ranges *program, size_t offset)
 {
    for (unsigned i = 0; i < program->count; ++i) {
       const uint64_t address = program->ranges[i].address;
@@ -5031,12 +5031,18 @@ loaded_push(const struct captured_ranges *program)
       memcpy(&self, map, sizeof(self));
       if (self != address)
          continue;
-      uint64_t push;
-      memcpy(&push, map + hk_root_descriptor_offset(push), sizeof(push));
-      return push;
+      uint64_t value;
+      memcpy(&value, map + offset, sizeof(value));
+      return value;
    }
    CHECK(!"a program that loads its root");
    return 0;
+}
+
+static uint64_t
+loaded_push(const struct captured_ranges *program)
+{
+   return loaded_root_u64(program, hk_root_descriptor_offset(push));
 }
 
 /* Submit as hk_queue_submit() does. Every site must now launch `twin`, each
@@ -5065,6 +5071,7 @@ submit_and_check_twins(struct patch_fixture *f, struct hk_api_shader *twin,
 
    const struct hk_linked_shader *linked = hk_only_variant(twin)->only_linked;
    const uint64_t shader_va = linked->b.bo->va->addr + linked->b.entry_offset;
+   const size_t heap_offset = hk_root_descriptor_offset(sampler_heap_address);
    for (unsigned i = 0; i < count; ++i) {
       const uint8_t *record = sites[i].record;
       const uint64_t program_va = decode_agx3_cdm_program_va(record);
@@ -5076,6 +5083,10 @@ submit_and_check_twins(struct patch_fixture *f, struct hk_api_shader *twin,
       CHECK(captured_compute.shader_vas[i] == shader_va);
       CHECK(loaded_push(&captured_compute.programs[i]) ==
             launch_push(launches[i]));
+      if (hk_shader_root_size(hk_only_variant(twin)) > heap_offset) {
+         CHECK(loaded_root_u64(&captured_compute.programs[i], heap_offset) ==
+               f->sampler_bo->va->addr);
+      }
       check_disjoint_ranges(&captured_compute.programs[i]);
 
       /* The launch keeps its mode, and its grid after the program words. */
@@ -5143,6 +5154,14 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
    struct hk_api_shader *twin = hk_resolve_emulation_twin_ex(
       &f->dev, api, force_full, source == LAZY_MINMAX);
    CHECK(twin && twin != api && emulates(twin, source));
+   if (source == LAZY_MINMAX) {
+      /* Only the twin reads the sampler heap, whose address the recorded roots
+       * do not hold. */
+      const size_t heap = hk_root_descriptor_offset(sampler_heap_address);
+      CHECK(hk_shader_root_size(hk_only_variant(twin)) > heap);
+      for (unsigned i = 0; i < BATCH; ++i)
+         CHECK(sites[i].root_size <= heap);
+   }
    static const unsigned launches[BATCH] = {0, 1, 2, 3};
    submit_and_check_twins(f, twin, force_full, launches, BATCH);
    check_only_programs_changed(before, f->cs.start, end, sites, BATCH);

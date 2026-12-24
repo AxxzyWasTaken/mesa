@@ -8444,6 +8444,24 @@ hk_shader_root_size(const struct hk_shader *s)
    return s->root_descriptor_size ? MIN2(s->root_descriptor_size, full) : full;
 }
 
+/* Write the root fields that are the same for every launch on the device. */
+static inline void
+hk_root_set_device_constants(struct hk_root_descriptor_table *root,
+                             const struct hk_device *dev)
+{
+   root->printf_buffer_address = dev->dev.printf_buffer_address;
+   root->sampler_heap_address =
+      dev->samplers.table.bo && dev->samplers.table.bo->va
+         ? dev->samplers.table.bo->va->addr
+         : 0;
+   root->physical_sparse_map =
+      dev->physical_sparse_map ? dev->physical_sparse_map->va->addr : 0;
+   root->physical_sparse_base = dev->dev.main_heap_base;
+   root->physical_sparse_size = dev->dev.main_heap_size;
+   root->shared_atomic64_locks =
+      dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
+}
+
 static inline size_t
 hk_gfx_root_descriptor_size(const struct hk_cmd_buffer *cmd)
 {
