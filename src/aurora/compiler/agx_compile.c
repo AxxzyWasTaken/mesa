@@ -12997,6 +12997,7 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
       stats->cf_drains = agx3_native_stats.cf_drains;
       stats->loop_cf_drains = agx3_native_stats.loop_cf_drains;
       stats->staging_copies = agx3_native_stats.staging_copies;
+      ctx->out->loop_carriers = MIN2(ctx->agx3_loop_carriers, UINT16_MAX);
    }
 }
 
@@ -29334,9 +29335,10 @@ agx_spill_saving_wait_slack(const struct agx_shader_info *base,
           agx_effective_scratch_B(cand) < agx_effective_scratch_B(base);
 }
 
-bool
-agx_m5_sampled_sched_better(const struct agx_shader_info *base,
-                            const struct agx_shader_info *cand)
+static bool
+agx_sampled_sched_better(const struct agx_shader_info *base,
+                         const struct agx_shader_info *cand,
+                         bool check_cf_drains)
 {
    if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
       return false;
@@ -29379,11 +29381,18 @@ agx_m5_sampled_sched_better(const struct agx_shader_info *base,
        cand->stats.native > base->stats.native + native_slack ||
        cand->stats.staging_copies > base->stats.staging_copies + staging_slack ||
        cand->stats.loop_cf_drains > base->stats.loop_cf_drains ||
-       (!eliminated_spills &&
+       (check_cf_drains && !eliminated_spills &&
         cand->stats.cf_drains > base->stats.cf_drains + cf_drain_slack))
       return false;
 
    return true;
+}
+
+bool
+agx_m5_sampled_sched_better(const struct agx_shader_info *base,
+                            const struct agx_shader_info *cand)
+{
+   return agx_sampled_sched_better(base, cand, true);
 }
 
 static bool
@@ -29453,6 +29462,43 @@ agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
    return agx_m5_sampled_sched_better(base, cand);
 }
 
+/* The register allocator counts samples in loops the same way
+ * (AGX_SAMPLED_CAP_IN_LOOP_WEIGHT).
+ */
+#define AGX_LOOP_WAIT_WEIGHT 4u
+
+/* Scoreboard waits, on instructions of their own or at branches */
+static unsigned
+agx_weighted_waits(const struct agx_shader_info *info)
+{
+   const unsigned in_loops = info->loop_carriers + info->stats.loop_cf_drains;
+
+   return info->stats.carriers + info->stats.cf_drains +
+          (AGX_LOOP_WAIT_WEIGHT - 1) * in_loops;
+}
+
+/*
+ * Whether a trial's waits cost no more than before. It may add waits outside
+ * loops, which a thread reaches once, if it removes enough of them from loops
+ * or only moves them to branches, and nothing else grows.
+ */
+static bool
+agx_waits_no_costlier(const struct agx_shader_info *base,
+                      const struct agx_shader_info *cand)
+{
+   if (cand->stats.carriers <= base->stats.carriers &&
+       cand->stats.cf_drains <= base->stats.cf_drains)
+      return true;
+
+   return cand->loop_carriers <= base->loop_carriers &&
+          cand->stats.loop_cf_drains <= base->stats.loop_cf_drains &&
+          cand->stats.instrs <= base->stats.instrs &&
+          cand->stats.native <= base->stats.native &&
+          cand->device_loads <= base->device_loads &&
+          cand->shared_loads <= base->shared_loads &&
+          agx_weighted_waits(cand) <= agx_weighted_waits(base);
+}
+
 bool
 agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                              const struct agx_shader_info *cand)
@@ -29461,9 +29507,8 @@ agx_m5_fragment_remat_better(const struct agx_shader_info *base,
    return !agx_spill_ops(&base->stats) && !agx_effective_scratch_B(base) &&
           !agx_spill_ops(&cand->stats) && !agx_effective_scratch_B(cand) &&
           cand->stats.texture_operations == base->stats.texture_operations &&
-          cand->stats.carriers <= base->stats.carriers &&
-          cand->stats.cf_drains <= base->stats.cf_drains &&
-          agx_m5_sampled_sched_better(base, cand);
+          agx_waits_no_costlier(base, cand) &&
+          agx_sampled_sched_better(base, cand, false);
 }
 
 bool

@@ -401,6 +401,9 @@ struct agx_shader_info {
    bool fs_spill_ra_hoist_rescued;
    bool m5_matmad_ilp_capped;
 
+   /* How many of stats.carriers wait inside a loop */
+   uint16_t loop_carriers;
+
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
     * struct agx3_uvs_reloc entries (agx3_vary_core.h) stored in the binary at
