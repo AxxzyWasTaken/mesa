@@ -839,8 +839,13 @@ hk_get_device_features(
       /* Pixel ordering covers only the samples a fragment covers, so two
        * pixel-rate fragments splitting one MSAA pixel overlap
        * (fragment_shader_interlock.basic.*.pixel_*.4xaa.no_sample_shading).
+       * At one sample per pixel both interlocks are the same. vkd3d-proton
+       * needs both for rasterizer ordered views, and with them for feature
+       * level 12_1, so it is told of both.
        */
-      .fragmentShaderPixelInterlock = false,
+      .fragmentShaderPixelInterlock =
+         supported_extensions->EXT_fragment_shader_interlock &&
+         instance->drirc.misc.pixel_interlock_by_sample,
       .fragmentShaderShadingRateInterlock = false,
 
       /* VK_EXT_custom_border_color */

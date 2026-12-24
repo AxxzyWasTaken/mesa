@@ -28736,6 +28736,21 @@ hk_cover_no_physical(nir_shader *nir)
    return true;
 }
 
+/* hk_pixel_interlock_by_sample does not order fragments that cover different
+ * samples of one pixel. Say so when a pipeline may depend on it. */
+static void
+hk_warn_pixel_interlock_msaa(const nir_shader *nir,
+                             const struct vk_graphics_pipeline_state *state)
+{
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       (nir->info.fs.pixel_interlock_ordered ||
+        nir->info.fs.pixel_interlock_unordered) &&
+       state && state->ms && state->ms->rasterization_samples > 1)
+      mesa_logw_once("hk: pixel interlock with %u samples: fragments that "
+                     "cover different samples of a pixel are not ordered",
+                     state->ms->rasterization_samples);
+}
+
 static VkResult
 hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                    struct vk_shader_compile_info *infos,
@@ -28819,6 +28834,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    memset(long_texel_trigger_mask, 0, sizeof(long_texel_trigger_mask));
    memset(can_post_lower, 0, sizeof(can_post_lower));
    for (uint32_t i = 0; i < shader_count; i++) {
+      hk_warn_pixel_interlock_msaa(infos[i].nir, state);
       vs_covers[i] = (struct hk_vs_cover_info){0};
       cover_no_physical[i] = hk_cover_no_physical(infos[i].nir);
       vs_reads_external_memory[i] = true;

@@ -97,6 +97,12 @@ def declare_options():
           "Tighter bounds are not implemented: a draw that needs them fails "
           "its command buffer",
           c_name="identity_depth_bounds"),
+        B("hk_pixel_interlock_by_sample", False,
+          "Report fragmentShaderPixelInterlock where fragments are ordered by "
+          "the samples they cover. That is exact with one sample per pixel. "
+          "With MSAA, fragments that cover different samples of one pixel are "
+          "not ordered",
+          c_name="pixel_interlock_by_sample"),
         B("hk_force_nan_preserve_min_max", False,
           "Treat FMin/FMax/FClamp like NMin/NMax/NClamp, which return the "
           "other operand for a NaN",

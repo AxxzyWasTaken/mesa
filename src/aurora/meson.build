@@ -700,6 +700,41 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # The D3D12 feature level that stock vkd3d-proton derives from the driver.
+  # M6 has no shaderResourceResidency, so no tiled resources tier 2.
+  foreach chip, level : {
+    'g13g' : '12_1',
+    'g13x' : '12_1',
+    'g14g' : '12_1',
+    'g15g' : '12_1',
+    'g15s' : '12_1',
+    'g16g' : '12_1',
+    'g17p' : '12_1',
+    't6041' : '12_1',
+    'g17s' : '12_1',
+    'g17d' : '12_1',
+    'g18g' : '11_1',
+  }
+    test(
+      'hk-' + chip + '-d3d12-feature-level',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_d3d12_feature_level,
+        level,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'DRIRC_CONFIGDIR=' + meson.current_source_dir() / 'vulkan',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Creating a compute pipeline returns for an Unroll-hinted loop whose body
   # ends in its only exit: nir_opt_loop peels it once per round, and the dead
   # loop left behind the exit must not be peeled again forever.
