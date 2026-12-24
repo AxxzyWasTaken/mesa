@@ -4,7 +4,8 @@
  */
 
 /*
- * Loads that both arms of a divergent if run.
+ * Loads that both arms of a divergent if run, or that one arm and the
+ * immediately following post-dominating merge block both run.
  *
  * A subgroup that diverges at an if runs both arms. What the arms have in
  * common then runs twice, and a load also waits twice. The usual source is a
@@ -12,6 +13,13 @@
  * ray tracing pipeline reads the shader record, the indices and the vertices
  * of the triangle before it does anything of its own, and a subgroup whose
  * rays hit four materials reads all of that four times.
+ *
+ * Similarly, when an if (even with a uniform condition or an empty opposite
+ * arm) never stops lanes and has an arm that computes the same load chain as
+ * the immediately following merge block, every lane entering the if reaches
+ * the merge block unconditionally. Hoisting the common load chain in front of
+ * the if is non-speculative and eliminates the duplicate load on the taken
+ * arm while keeping one execution on the untaken arm.
  *
  * Move such loads, and the arithmetic on the way to and from them, in front of
  * the if. Only what every lane computes in whichever arm it takes is moved, so
@@ -131,6 +139,62 @@ is_movable(nir_instr *instr)
           (is_load(instr) && nir_intrinsic_can_reorder(intr));
 }
 
+static bool
+is_readonly_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic == nir_intrinsic_load_constant_agx)
+      return true;
+   return intr->intrinsic == nir_intrinsic_load_agx &&
+          (nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE) != 0;
+}
+
+static bool
+is_barrier(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_barrier:
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+   case nir_intrinsic_fence_pbe_to_tex_agx:
+   case nir_intrinsic_fence_mem_to_tex_agx:
+   case nir_intrinsic_fence_pbe_to_tex_pixel_agx:
+   case nir_intrinsic_fence_helper_exit_agx:
+   case nir_intrinsic_rt_scs_barrier_agx:
+   case nir_intrinsic_fence_mesh_uvb_agx:
+   case nir_intrinsic_mesh_payload_entry_barrier_agx:
+   case nir_intrinsic_object_payload_exit_barrier_agx:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+may_write_memory(const nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_call:
+   case nir_instr_type_cmat_call:
+      return true;
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (is_barrier(instr))
+         return true;
+      return !(nir_intrinsic_infos[intr->intrinsic].flags &
+               NIR_INTRINSIC_CAN_ELIMINATE);
+   }
+   default:
+      return false;
+   }
+}
+
 /* Lanes may not get past this instruction. */
 static bool
 may_stop_lanes(const nir_instr *instr)
@@ -157,25 +221,57 @@ may_stop_lanes(const nir_instr *instr)
 }
 
 static bool
-cf_list_may_stop_lanes(struct exec_list *list)
+cf_list_may_stop_lanes_ex(struct exec_list *list, bool stop_on_barrier)
 {
    foreach_list_typed(nir_cf_node, node, node, list) {
       switch (node->type) {
       case nir_cf_node_block:
          nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
-            if (may_stop_lanes(instr))
+            if (may_stop_lanes(instr) || (stop_on_barrier && is_barrier(instr)))
                return true;
          }
          break;
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
-         if (cf_list_may_stop_lanes(&nif->then_list) ||
-             cf_list_may_stop_lanes(&nif->else_list))
+         if (cf_list_may_stop_lanes_ex(&nif->then_list, stop_on_barrier) ||
+             cf_list_may_stop_lanes_ex(&nif->else_list, stop_on_barrier))
             return true;
          break;
       }
       default:
          /* A loop need not end. */
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool
+cf_list_may_write_memory(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (may_write_memory(instr))
+               return true;
+         }
+         break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_may_write_memory(&nif->then_list) ||
+             cf_list_may_write_memory(&nif->else_list))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (cf_list_may_write_memory(&loop->body) ||
+             cf_list_may_write_memory(&loop->continue_list))
+            return true;
+         break;
+      }
+      default:
          return true;
       }
    }
@@ -253,16 +349,17 @@ hash_instr(const struct hoist_state *s, nir_block *pre, nir_instr *instr,
 
 /* Collect the movable instructions that every lane in the arm runs. */
 static void
-gather_arm(struct hoist_state *s, nir_block *pre, struct exec_list *list,
-           struct util_dynarray *instrs)
+gather_arm_ex(struct hoist_state *s, nir_block *pre, struct exec_list *list,
+              struct util_dynarray *instrs, bool stop_on_barrier,
+              bool disallow_writable_loads)
 {
    util_dynarray_clear(instrs);
 
    foreach_list_typed(nir_cf_node, node, node, list) {
       if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         if (cf_list_may_stop_lanes(&nif->then_list) ||
-             cf_list_may_stop_lanes(&nif->else_list))
+         if (cf_list_may_stop_lanes_ex(&nif->then_list, stop_on_barrier) ||
+             cf_list_may_stop_lanes_ex(&nif->else_list, stop_on_barrier))
             return;
          continue;
       }
@@ -270,17 +367,62 @@ gather_arm(struct hoist_state *s, nir_block *pre, struct exec_list *list,
          return;
 
       nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
-         if (may_stop_lanes(instr))
+         if (may_stop_lanes(instr) || (stop_on_barrier && is_barrier(instr)))
             return;
 
+         if (!is_movable(instr))
+            continue;
+         if (disallow_writable_loads && is_load(instr) &&
+             !is_readonly_load(instr))
+            continue;
+
          uint64_t hash;
-         if (!is_movable(instr) || !hash_instr(s, pre, instr, &hash))
+         if (!hash_instr(s, pre, instr, &hash))
             continue;
 
          s->values[nir_instr_def(instr)->index] =
             (struct value){.scan = s->scan, .hash = hash};
          util_dynarray_append(instrs, instr);
       }
+   }
+}
+
+static void
+gather_arm(struct hoist_state *s, nir_block *pre, struct exec_list *list,
+           struct util_dynarray *instrs)
+{
+   gather_arm_ex(s, pre, list, instrs, false, false);
+}
+
+/* Collect movable instructions in the post-dominating merge block up to the
+ * first lane-stopping instruction or barrier, blocking non-read-only loads if
+ * any write occurred in either arm or earlier in the merge block. */
+static void
+gather_merge(struct hoist_state *s, nir_block *pre, nir_block *merge,
+             struct util_dynarray *instrs, bool arms_write_mem)
+{
+   util_dynarray_clear(instrs);
+   bool seen_write = arms_write_mem;
+
+   nir_foreach_instr(instr, merge) {
+      if (may_stop_lanes(instr) || is_barrier(instr))
+         return;
+
+      if (may_write_memory(instr))
+         seen_write = true;
+
+      if (!is_movable(instr))
+         continue;
+      if (seen_write && is_load(instr) && !is_readonly_load(instr))
+         continue;
+
+      uint64_t hash;
+      if (!hash_instr(s, pre, instr, &hash))
+         continue;
+
+      s->values[nir_instr_def(instr)->index] =
+         (struct value){.scan = s->scan, .hash = hash};
+      util_dynarray_append(instrs, instr);
    }
 }
 
@@ -472,15 +614,22 @@ last_block(struct exec_list *list)
 }
 
 static unsigned
+block_peak(const struct hoist_state *s, nir_block *b)
+{
+   unsigned peak = s->out[b->index];
+   nir_foreach_instr(instr, b)
+      peak = MAX2(peak, s->at[instr->index]);
+   return peak;
+}
+
+static unsigned
 arm_peak(const struct hoist_state *s, struct exec_list *list)
 {
    const nir_block *end = nir_block_cf_tree_next(last_block(list));
    unsigned peak = 0;
    for (nir_block *b = first_block(list); b != end;
         b = nir_block_cf_tree_next(b)) {
-      nir_foreach_instr(instr, b)
-         peak = MAX2(peak, s->at[instr->index]);
-      peak = MAX2(peak, s->out[b->index]);
+      peak = MAX2(peak, block_peak(s, b));
    }
    return peak;
 }
@@ -603,6 +752,404 @@ try_hoist(struct hoist_state *s, nir_if *nif)
    return true;
 }
 
+struct postdom_use_info {
+   int uses;
+   bool live_out;
+   bool active;
+};
+
+struct postdom_src_ctx {
+   const struct hoist_state *s;
+   const struct pair *pairs;
+   struct postdom_use_info *info;
+   const bool *needed_in_merge;
+   uint32_t count;
+   bool is_merge;
+   int *delta;
+};
+
+static bool
+postdom_consume_src(nir_src *src, void *data)
+{
+   struct postdom_src_ctx *ctx = data;
+   const struct value *value = &ctx->s->values[src->ssa->index];
+   if (value->scan != ctx->s->scan || !value->pair || value->pair > ctx->count)
+      return true;
+
+   const uint32_t p = value->pair - 1;
+   nir_def *expected =
+      nir_instr_def(ctx->is_merge ? ctx->pairs[p].e : ctx->pairs[p].t);
+   if (src->ssa != expected)
+      return true;
+
+   if (ctx->info[p].active && ctx->info[p].uses > 0) {
+      ctx->info[p].uses--;
+      if (ctx->info[p].uses == 0 && !ctx->info[p].live_out) {
+         if (ctx->is_merge) {
+            if (ctx->pairs[p].last < ctx->count)
+               *ctx->delta += (int)ctx->pairs[p].halves;
+         } else {
+            if (ctx->pairs[p].last < ctx->count || ctx->needed_in_merge[p])
+               *ctx->delta += (int)ctx->pairs[p].halves;
+         }
+         ctx->info[p].active = false;
+      }
+   }
+   return true;
+}
+
+/* Account for hoisting `count` pairs from `(arm_list, merge)` into `pre`.
+ * Unlike `(then, else)` hoisting, results used in `merge` stay live past their
+ * last use in `arm_list`, while hoisted intermediates are freed while they
+ * were live in `arm_list`. */
+static bool
+check_arm_postdom(struct hoist_state *s, struct exec_list *arm_list,
+                  uint32_t count, const bool *needed_in_merge, unsigned limit,
+                  bool commit)
+{
+   const struct pair *pairs = util_dynarray_begin(&s->pairs);
+   struct postdom_use_info *info =
+      rzalloc_array(s->mem_ctx, struct postdom_use_info, count);
+   if (!info)
+      return false;
+
+   const bool single_block = first_block(arm_list) == last_block(arm_list);
+   int delta = 0;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (pairs[i].last >= count)
+         delta += (int)pairs[i].halves;
+
+      nir_def *t = nir_instr_def(pairs[i].t);
+      nir_block *t_blk = pairs[i].t->block;
+      nir_foreach_use_including_if(use, t) {
+         if (nir_src_is_if(use)) {
+            info[i].live_out = true;
+         } else if (nir_src_use_instr(use)->block == t_blk) {
+            info[i].uses++;
+         } else {
+            info[i].live_out = true;
+         }
+      }
+   }
+
+   bool ok = true;
+   const nir_block *end = nir_block_cf_tree_next(last_block(arm_list));
+   for (nir_block *b = first_block(arm_list); b != end;
+        b = nir_block_cf_tree_next(b)) {
+      struct postdom_src_ctx src_ctx = {
+         .s = s,
+         .pairs = pairs,
+         .info = info,
+         .needed_in_merge = needed_in_merge,
+         .count = count,
+         .is_merge = false,
+         .delta = &delta,
+      };
+
+      nir_foreach_instr(instr, b) {
+         const nir_def *def = nir_instr_def(instr);
+         const struct value *value = def ? &s->values[def->index] : NULL;
+         if (value && value->scan == s->scan && value->pair &&
+             value->pair <= count && pairs[value->pair - 1].t == instr) {
+            const uint32_t p = value->pair - 1;
+            nir_foreach_src(instr, postdom_consume_src, &src_ctx);
+
+            if (pairs[p].last >= count) {
+               if (!info[p].live_out) {
+                  if (info[p].uses > 0 || !needed_in_merge[p]) {
+                     delta -= (int)pairs[p].halves;
+                     info[p].active = info[p].uses > 0;
+                  }
+               } else if (single_block) {
+                  /* Already live out of the arm's single block (e.g. a merge
+                   * phi), so from here on it adds zero extra pressure. */
+                  delta -= (int)pairs[p].halves;
+               }
+            } else if (!info[p].live_out && info[p].uses > 0) {
+               delta -= (int)pairs[p].halves;
+               info[p].active = true;
+            }
+            continue;
+         }
+
+         const unsigned next_at =
+            (unsigned)MAX2(0, (int)s->at[instr->index] + delta);
+         if (commit) {
+            s->at[instr->index] = next_at;
+            s->peak = MAX2(s->peak, next_at);
+         } else if (next_at > limit) {
+            ok = false;
+            goto done;
+         }
+
+         if (instr->type != nir_instr_type_phi)
+            nir_foreach_src(instr, postdom_consume_src, &src_ctx);
+      }
+
+      const unsigned next_out =
+         (unsigned)MAX2(0, (int)s->out[b->index] + delta);
+      if (commit) {
+         s->out[b->index] = next_out;
+         s->peak = MAX2(s->peak, next_out);
+      } else if (next_out > limit) {
+         ok = false;
+         goto done;
+      }
+   }
+
+done:
+   ralloc_free(info);
+   return ok;
+}
+
+static bool
+check_other_arm_postdom(struct hoist_state *s, struct exec_list *other_list,
+                        unsigned extra_halves, unsigned limit, bool commit)
+{
+   if (!extra_halves)
+      return true;
+
+   const nir_block *end = nir_block_cf_tree_next(last_block(other_list));
+   for (nir_block *b = first_block(other_list); b != end;
+        b = nir_block_cf_tree_next(b)) {
+      nir_foreach_instr(instr, b) {
+         const unsigned next_at = s->at[instr->index] + extra_halves;
+         if (commit) {
+            s->at[instr->index] = next_at;
+            s->peak = MAX2(s->peak, next_at);
+         } else if (next_at > limit) {
+            return false;
+         }
+      }
+
+      const unsigned next_out = s->out[b->index] + extra_halves;
+      if (commit) {
+         s->out[b->index] = next_out;
+         s->peak = MAX2(s->peak, next_out);
+      } else if (next_out > limit) {
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+check_merge_postdom(struct hoist_state *s, nir_block *merge, uint32_t count,
+                    const bool *needed_in_merge, unsigned limit, bool commit)
+{
+   const struct pair *pairs = util_dynarray_begin(&s->pairs);
+   struct postdom_use_info *info =
+      rzalloc_array(s->mem_ctx, struct postdom_use_info, count);
+   if (!info)
+      return false;
+
+   int delta = 0;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (pairs[i].last >= count && needed_in_merge[i])
+         delta += (int)pairs[i].halves;
+
+      if (pairs[i].last < count) {
+         nir_def *e = nir_instr_def(pairs[i].e);
+         nir_foreach_use_including_if(use, e) {
+            if (nir_src_is_if(use) || nir_src_use_instr(use)->block != merge)
+               info[i].live_out = true;
+            else
+               info[i].uses++;
+         }
+      }
+   }
+
+   struct postdom_src_ctx src_ctx = {
+      .s = s,
+      .pairs = pairs,
+      .info = info,
+      .needed_in_merge = needed_in_merge,
+      .count = count,
+      .is_merge = true,
+      .delta = &delta,
+   };
+
+   bool ok = true;
+   nir_foreach_instr(instr, merge) {
+      const nir_def *def = nir_instr_def(instr);
+      const struct value *value = def ? &s->values[def->index] : NULL;
+      if (value && value->scan == s->scan && value->pair &&
+          value->pair <= count && pairs[value->pair - 1].e == instr) {
+         const uint32_t p = value->pair - 1;
+         nir_foreach_src(instr, postdom_consume_src, &src_ctx);
+
+         if (pairs[p].last >= count && needed_in_merge[p]) {
+            delta -= (int)pairs[p].halves;
+         } else if (pairs[p].last < count && !info[p].live_out &&
+                    info[p].uses > 0) {
+            delta -= (int)pairs[p].halves;
+            info[p].active = true;
+         }
+         continue;
+      }
+
+      const unsigned next_at =
+         (unsigned)MAX2(0, (int)s->at[instr->index] + delta);
+      if (commit) {
+         s->at[instr->index] = next_at;
+         s->peak = MAX2(s->peak, next_at);
+      } else if (next_at > limit) {
+         ok = false;
+         goto done;
+      }
+   }
+
+done:
+   ralloc_free(info);
+   return ok;
+}
+
+static bool
+try_hoist_postdom_arm(struct hoist_state *s, nir_block *pre,
+                      struct exec_list *arm_list, struct exec_list *other_list,
+                      nir_block *merge, bool arms_write_mem)
+{
+   s->scan++;
+   gather_arm_ex(s, pre, arm_list, &s->then_instrs, true, arms_write_mem);
+   if (!s->then_instrs.size)
+      return false;
+
+   gather_merge(s, pre, merge, &s->else_instrs, arms_write_mem);
+   if (!s->else_instrs.size)
+      return false;
+
+   find_pairs(s, pre);
+   bool any_load = false;
+   util_dynarray_foreach(&s->pairs, struct pair, pair) {
+      const uint32_t i = pair - (struct pair *)util_dynarray_begin(&s->pairs);
+      nir_def *t = nir_instr_def(pair->t), *e = nir_instr_def(pair->e);
+      pair->halves = def_halves(t);
+      pair->last = last_pair_to_read(s, e, last_pair_to_read(s, t, i));
+      any_load |= is_load(pair->t);
+   }
+   if (!any_load)
+      return false;
+
+   /* Keep max-occupancy shaders in their tier, allow non-spilling shaders up
+    * to the non-spilling ceiling (AGX3B_NUM_REGS - 8 = 184 halves), and never
+    * push already-spilling shaders above their existing peak. */
+   const unsigned max_occ_regs =
+      agx_occupancy_for_register_count(0).max_registers;
+   const unsigned nospill_regs = AGX3B_NUM_REGS - 8;
+   const unsigned postdom_shared =
+      s->peak <= max_occ_regs
+         ? max_occ_regs
+         : (s->peak <= nospill_regs ? nospill_regs : s->peak);
+   const unsigned arm_limit = MAX2(arm_peak(s, arm_list), postdom_shared);
+   const unsigned other_limit = MAX2(arm_peak(s, other_list), postdom_shared);
+   const unsigned merge_limit = MAX2(block_peak(s, merge), postdom_shared);
+   const unsigned pre_limit = MAX2(MAX2(arm_limit, other_limit), merge_limit);
+
+   find_prefixes(s);
+   if (!s->prefixes.size)
+      return false;
+
+   const uint32_t total_pairs =
+      util_dynarray_num_elements(&s->pairs, struct pair);
+   const struct pair *pairs = util_dynarray_begin(&s->pairs);
+   uint32_t *merge_last = rzalloc_array(s->mem_ctx, uint32_t, total_pairs);
+   bool *needed_in_merge = rzalloc_array(s->mem_ctx, bool, total_pairs);
+   if (!merge_last || !needed_in_merge) {
+      ralloc_free(merge_last);
+      ralloc_free(needed_in_merge);
+      return false;
+   }
+   for (uint32_t i = 0; i < total_pairs; ++i)
+      merge_last[i] = last_pair_to_read(s, nir_instr_def(pairs[i].e), i);
+
+   uint32_t count = 0;
+   unsigned live = 0, most = 0, extra_other = 0, tries = 0;
+   util_dynarray_foreach_reverse(&s->prefixes, struct prefix, prefix) {
+      if (s->out[pre->index] + prefix->most > pre_limit)
+         continue;
+
+      unsigned merge_extra = 0;
+      for (uint32_t i = 0; i < prefix->count; ++i) {
+         const bool need =
+            pairs[i].last >= prefix->count && merge_last[i] >= prefix->count;
+         needed_in_merge[i] = need;
+         if (need)
+            merge_extra += pairs[i].halves;
+      }
+
+      if (check_arm_postdom(s, arm_list, prefix->count, needed_in_merge,
+                            arm_limit, false) &&
+          check_other_arm_postdom(s, other_list, merge_extra, other_limit,
+                                  false) &&
+          check_merge_postdom(s, merge, prefix->count, needed_in_merge,
+                              merge_limit, false)) {
+         count = prefix->count;
+         live = prefix->live;
+         most = prefix->most;
+         extra_other = merge_extra;
+         break;
+      }
+      if (++tries == MAX_TRIES)
+         break;
+   }
+
+   if (!count) {
+      ralloc_free(merge_last);
+      ralloc_free(needed_in_merge);
+      return false;
+   }
+
+   check_arm_postdom(s, arm_list, count, needed_in_merge, arm_limit, true);
+   check_other_arm_postdom(s, other_list, extra_other, other_limit, true);
+   check_merge_postdom(s, merge, count, needed_in_merge, merge_limit, true);
+
+   for (uint32_t i = 0; i < count; ++i) {
+      const unsigned hoisted_at = s->out[pre->index] + most;
+      s->at[pairs[i].t->index] = hoisted_at;
+      s->peak = MAX2(s->peak, hoisted_at);
+      nir_instr_remove(pairs[i].t);
+      nir_instr_insert_after_block(pre, pairs[i].t);
+      nir_def_rewrite_uses(nir_instr_def(pairs[i].e),
+                           nir_instr_def(pairs[i].t));
+      nir_instr_remove(pairs[i].e);
+   }
+   s->out[pre->index] += live;
+   s->peak = MAX2(s->peak, s->out[pre->index]);
+
+   ralloc_free(merge_last);
+   ralloc_free(needed_in_merge);
+   return true;
+}
+
+static bool
+try_hoist_postdom(struct hoist_state *s, nir_if *nif)
+{
+   nir_cf_node *next = nir_cf_node_next(&nif->cf_node);
+   if (!next || next->type != nir_cf_node_block)
+      return false;
+
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+   nir_block *merge = nir_cf_node_as_block(next);
+   if (nir_block_is_unreachable(pre) || nir_block_is_unreachable(merge))
+      return false;
+
+   /* Every active lane entering `nif` must reach `merge` without stopping or
+    * crossing a barrier so hoisting `(arm, merge) -> pre` is non-speculative. */
+   if (cf_list_may_stop_lanes_ex(&nif->then_list, true) ||
+       cf_list_may_stop_lanes_ex(&nif->else_list, true))
+      return false;
+
+   const bool arms_write_mem = cf_list_may_write_memory(&nif->then_list) ||
+                               cf_list_may_write_memory(&nif->else_list);
+
+   bool progress = false;
+   progress |= try_hoist_postdom_arm(s, pre, &nif->then_list, &nif->else_list,
+                                     merge, arms_write_mem);
+   progress |= try_hoist_postdom_arm(s, pre, &nif->else_list, &nif->then_list,
+                                     merge, arms_write_mem);
+   return progress;
+}
+
 static bool
 hoist_in_cf_list(struct hoist_state *s, struct exec_list *list)
 {
@@ -613,6 +1160,7 @@ hoist_in_cf_list(struct hoist_state *s, struct exec_list *list)
          progress |= hoist_in_cf_list(s, &nif->then_list);
          progress |= hoist_in_cf_list(s, &nif->else_list);
          progress |= try_hoist(s, nif);
+         progress |= try_hoist_postdom(s, nif);
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
          progress |= hoist_in_cf_list(s, &loop->body);
@@ -686,7 +1234,18 @@ estimate_pressure(struct hoist_state *s)
    }
 }
 
-/* Whether some divergent if has a load in both arms. */
+static bool
+block_has_load(nir_block *block)
+{
+   nir_foreach_instr(instr, block) {
+      if (is_load(instr))
+         return true;
+   }
+   return false;
+}
+
+/* Whether some divergent if has a load in both arms, or some if has a load in
+ * an arm and in its immediately following post-dominating merge block. */
 static bool
 has_candidate(struct exec_list *list, bool *has_load)
 {
@@ -704,6 +1263,12 @@ has_candidate(struct exec_list *list, bool *has_load)
              has_candidate(&nif->else_list, &else_load) ||
              (then_load && else_load && nir_src_is_divergent(&nif->condition)))
             return true;
+         if (then_load || else_load) {
+            nir_cf_node *next = nir_cf_node_next(node);
+            if (next && next->type == nir_cf_node_block &&
+                block_has_load(nir_cf_node_as_block(next)))
+               return true;
+         }
          load |= then_load || else_load;
          break;
       }

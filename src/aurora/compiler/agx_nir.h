@@ -235,6 +235,10 @@ bool agx_nir_opt_coarse_ubo_bounds_ex(struct nir_shader *s,
                                       uint16_t max_preamble_uniforms,
                                       unsigned *main_instrs_out);
 bool agx_nir_opt_ubo_granule_zero_page(struct nir_shader *s);
+bool agx_nir_opt_ubo_zero_page_implication(struct nir_shader *shader,
+                                           bool soft_fault);
+bool agx_nir_opt_ubo_zero_page_clusters(struct nir_shader *shader);
+bool agx_nir_opt_ubo_zero_page(struct nir_shader *shader, bool soft_fault);
 bool agx_nir_opt_batch_raymarch_tex(struct nir_shader *s, unsigned batch_size);
 bool agx_nir_opt_batch_guarded_txf(struct nir_shader *nir);
 bool agx_nir_opt_16bit_tex_returns(struct nir_shader *nir, bool agx3b, bool m5);
