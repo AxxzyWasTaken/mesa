@@ -4835,6 +4835,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               pDependencyInfo->imageMemoryBarrierCount == 0 &&
               !hk_sync_xfer_pending(&cmd->sync) &&
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
+              !hk_sync_dependency_has_cdm_fetch(pDependencyInfo) &&
               cs->current == cs->weak_barrier_end) {
       /* Where every launch's ordering record has memory scope
        * (agx_cdm_ordering_memory_scope()), a dependency from compute to
@@ -4842,7 +4843,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * launch's record in place of the strong flush; the next application
        * dispatch may not drop it. Image barriers, transfer sources, chains
        * from transfers that wait for a flush, and host access take the
-       * memory-scoped strong flush below. */
+       * memory-scoped strong flush below. So do descriptor buffer and
+       * MEMORY_READ reads of compute work, as on the chips with weak ordering
+       * records (hk_dependency_is_compute_stream_ssbo_ex()): whether the
+       * scoped record covers the fetch of descriptors that a dispatch wrote
+       * has not been measured (mesa#3748). */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
    } else if (cs &&

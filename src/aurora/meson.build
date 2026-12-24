@@ -592,7 +592,8 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
   endif
 
   # Descriptors written on the GPU are flushed before a dispatch fetches them,
-  # also when the barriers in between go through graphics stages.
+  # also when the barriers in between go through graphics stages, and also where
+  # ordering records have memory scope (g17d).
   foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g17d']
     test(
       'hk-' + chip + '-descriptor-chain',
