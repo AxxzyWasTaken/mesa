@@ -1065,7 +1065,7 @@ TEST(NarrowBarriers, PruneBarrierModesPreservesRealHazards)
       store_global_word(
          &b, nir_iadd_imm(&b, v, 1),
          nir_iadd(&b, base,
-                  nir_u2u64(&b, nir_ishl_imm(&b, nir_ixor_imm(&b, t, 1), 2))));
+                  nir_u2u64(&b, nir_ishl_imm(&b, nir_ixor(&b, t, nir_imm_int(&b, 1)), 2))));
 
       EXPECT_TRUE(agx_nir_narrow_subgroup0_barriers(b.shader));
       nir_validate_shader(b.shader, "aliased-readonly-war-keeps-dev");
