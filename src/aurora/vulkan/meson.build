@@ -2544,6 +2544,12 @@ if with_tests and ld_args_gc_sections.length() > 0
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args]), suite : ['asahi'])
+  test('hk_cover_note', executable('hk_cover_note_test',
+    files('tests/test-hk-cover-note.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps, dep_thread, dep_m], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'], timeout : 60)
   test('hk_rt_on_demand', executable('hk_rt_on_demand_test',
     files('tests/test-hk-rt-on-demand.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

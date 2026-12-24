@@ -1371,6 +1371,16 @@ hk_cover_write_miss(const struct hk_device_memory *mem,
    }
 }
 
+/* Once the device has physical writes, hk_cover_input_miss() rejects all memory
+ * that an application can have an address of (cover_bda), and neither is ever
+ * cleared. Notes for such memory then change no proof, only what the frame
+ * anatomy says. Many threads write descriptors, so spare them the locks. */
+static inline bool
+hk_cover_addressable_rejected(const struct hk_device *dev)
+{
+   return p_atomic_read(&dev->cover_physical_writes) && !dev->cover_notes;
+}
+
 void
 hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
                     uint64_t size, enum hk_cover_write_cause cause)
@@ -1385,6 +1395,11 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
 {
    if (p_atomic_read(&mem->cover_gpu_written))
       return;
+   if (p_atomic_read(&mem->cover_bda) && !mem->cover_notes) {
+      const struct hk_device *dev = (const struct hk_device *)mem->vk.base.device;
+      if (dev && hk_cover_addressable_rejected(dev))
+         return;
+   }
    if (!size || offset >= mem->vk.size || size > mem->vk.size - offset) {
       hk_cover_note_write(mem, cause);
       return;
@@ -1470,6 +1485,9 @@ void
 hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size)
 {
    if (!addr || !size || !dev->dev.ops.bo_mmap_independent)
+      return;
+
+   if (hk_cover_addressable_rejected(dev))
       return;
 
    simple_mtx_lock(&dev->image_va_binds_lock);
