@@ -486,6 +486,9 @@ struct hk_fast_link_key_fs {
    struct agx_fs_epilog_key epilog;
    struct hk_local_read_link_key local_read;
    bool pure_noop;
+   /* The GPU writes the push constants, so the program may not have a constant
+    * program that the CPU evaluates. */
+   bool generated_push;
 };
 
 /* Bounded lock-free cache of drawn immutable fast-linked variants on

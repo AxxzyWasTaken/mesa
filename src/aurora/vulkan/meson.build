@@ -162,6 +162,8 @@ hk_files = files(
   'hk_queue_flush.h',
   'hk_frame_anatomy.c',
   'hk_frame_anatomy.h',
+  'hk_generated_commands.c',
+  'hk_generated_commands_core.h',
   'hk_sampler.c',
   'hk_sampler.h',
   'hk_shader.c',
@@ -292,6 +294,20 @@ if with_tests
         idep_nir, idep_mesautil, idep_libagx,
         idep_libagx_shaders_h, idep_agx_pack,
         idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      ],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout]),
+    suite : ['asahi'])
+
+  test('hk_generated_commands',
+    executable('hk_generated_commands_test',
+      files('tests/test-hk-generated-commands.c'),
+      include_directories : [
+        include_directories('.'), inc_gallium, inc_gallium_aux, inc_include,
+        inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      ],
+      dependencies : [
+        idep_nir, idep_mesautil, idep_libagx,
+        idep_libagx_shaders_h, idep_agx_pack, idep_vulkan_runtime,
       ],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout]),
     suite : ['asahi'])
@@ -4141,6 +4157,16 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
+  hk_generated_commands_device_test = executable(
+    'hk_generated_commands_device_test',
+    files('tests/test-hk-generated-commands-device.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args,
+      '-Wl,--wrap=hk_cmd_buffer_upload_root',
+      '-Wl,--wrap=hk_cmd_buffer_upload_compute_root',
+      '-Wl,-u,hk_CmdExecuteGeneratedCommandsEXT'])
   hk_indirect_barrier_device_test = executable(
     'hk_indirect_barrier_device_test',
     files('tests/test-hk-indirect-barrier-device.c'),

@@ -77,6 +77,7 @@
 #include "aurora/lib/agx_vdm_stream_terminate_core.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
 #include "libagx_dgc.h"
+#include "aurora/libagx/generated_commands.h"
 #include "pool.h"
 #include "shader_enums.h"
 #include "vk_pipeline_layout.h"
@@ -745,6 +746,14 @@ hk_lazy_twin_patch_build_root(
       return 0;
    copy.root_desc_addr = dst.gpu;
    memcpy(dst.cpu, &copy, clamped_size);
+   if (site->generated_root) {
+      site->generated_root->address = dst.gpu;
+      site->generated_root->size_B = clamped_size;
+      if (alloc->cached) {
+         util_flush_range_no_fence(site->generated_root,
+                                   sizeof(*site->generated_root));
+      }
+   }
    if (root_cpu_out)
       *root_cpu_out = (const struct hk_root_descriptor_table *)dst.cpu;
    return dst.gpu;
@@ -927,6 +936,14 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
       return 0;
    }
    *dst = *site;
+   if (unlikely(cmd->state.generated.active) && !cmd->in_meta) {
+      dst->generated_root = hk_cmd_reserve_generated_root(cmd);
+      if (!dst->generated_root) {
+         (void)util_dynarray_pop(&cmd->lazy_twin_sites,
+                                 struct hk_lazy_twin_site);
+         return 0;
+      }
+   }
    if (dst->needs_border)
       cmd->lazy_twin_needs_border = true;
    if (dst->needs_minmax)
@@ -8533,6 +8550,21 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
                                    const struct agx3_ioto_uniform_range *ranges,
                                    size_t count);
 
+/* Whether a replay may put the push constants and draw parameters it knows
+ * into the loader as immediates. */
+static inline bool
+hk_g17p_launch_inlines_push(const struct hk_cmd_buffer *cmd,
+                            const struct hk_g17p_launch *launch)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_VERTEX];
+   return launch->inline_push_loader &&
+          !hk_cmd_generated_push(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) &&
+          !(vs && vs->late_desc_lazy_twin) &&
+          (!launch->inline_push_loader->has_draw_params ||
+           gfx->g17p_draw_params_host_valid);
+}
+
 /* The stage program of s from a matching recorded launch: the ranges
  * hk_g17p_graphics_uniform_ranges() would collect for root, published with the
  * loader of the recording. 0 when they do not fit that loader. Push constants
@@ -8546,11 +8578,7 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
                          uint64_t root, uint64_t push_root, uint64_t header)
 {
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (launch->inline_push_loader &&
-       !(gfx->shaders[MESA_SHADER_VERTEX] &&
-         gfx->shaders[MESA_SHADER_VERTEX]->late_desc_lazy_twin) &&
-       (!launch->inline_push_loader->has_draw_params ||
-        gfx->g17p_draw_params_host_valid)) {
+   if (hk_g17p_launch_inlines_push(cmd, launch)) {
       return hk_g17p_inline_push_loader_publish(
          cmd, linked, cached, launch->inline_push_loader,
          gfx->descriptors.root.push, gfx->g17p_draw_params_value);
@@ -9547,11 +9575,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       (!launch->has_general_root ||
        !(s->info.agx3_root_reads & HK_ROOT_READS_VERTEX_INPUT));
 
-   if (launch->inline_push_loader &&
-       !(gfx->shaders[MESA_SHADER_VERTEX] &&
-         gfx->shaders[MESA_SHADER_VERTEX]->late_desc_lazy_twin) &&
-       (!launch->inline_push_loader->has_draw_params ||
-        gfx->g17p_draw_params_host_valid)) {
+   if (hk_g17p_launch_inlines_push(cmd, launch)) {
       const struct hk_g17p_inline_push_loader *il = launch->inline_push_loader;
       const bool push_ok =
          il->push_count == 0 ||
@@ -11359,11 +11383,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                    s->info.agx3_push_read_dwords, desc))
       return 0;
 
-   if (launch->inline_push_loader &&
-       !(gfx->shaders[MESA_SHADER_VERTEX] &&
-         gfx->shaders[MESA_SHADER_VERTEX]->late_desc_lazy_twin) &&
-       (!launch->inline_push_loader->has_draw_params ||
-        gfx->g17p_draw_params_host_valid)) {
+   if (hk_g17p_launch_inlines_push(cmd, launch)) {
       const uint64_t published = hk_g17p_inline_push_loader_publish(
          cmd, linked, &gfx->g17p_ioto[0], launch->inline_push_loader,
          desc->root.push, gfx->g17p_draw_params_value);

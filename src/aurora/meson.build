@@ -585,6 +585,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Generated commands record the draws and dispatches they stand for, with the
+  # state their tokens set.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-generated-commands',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_generated_commands_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
   # Traces with several ray generation groups. drm/asahi reads the compute
   # streams of M3 and M4 at submit and refuses a Stream Link with return, so
   # there the launches are in the stream; the A18 Pro stream may call the chosen

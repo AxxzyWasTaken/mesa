@@ -178,7 +178,13 @@ struct agx_velem_key {
    uint8_t binding : 5;
 
    bool has_offset : 1;
-   uint8_t _pad0 : 7;
+
+   /* The stride is not known when linking. The base has it
+    * (AGX_ABI_VBO_BASE_STRIDE_SHIFT), counted in elements of the format the
+    * attribute is fetched with, or in bytes if it is unaligned.
+    */
+   bool stride_in_base : 1;
+   uint8_t _pad0 : 6;
    uint8_t _pad1;
 };
 static_assert(sizeof(struct agx_velem_key) == 12, "packed");

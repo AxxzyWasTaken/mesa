@@ -9253,6 +9253,10 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        api->min_lod_source || api->lod_bias_source ||
        api->long_texel_source) &&
       s == hk_only_variant(api);
+   /* The kernels that stand in for a recognized shader are chosen by the push
+    * constants it would read. */
+   const bool match_kernels =
+      !late_lazy && !hk_cmd_generated_push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
    const uint32_t orig_groups[3] = {grid.count[0], grid.count[1], grid.count[2]};
 
    struct agx_workgroup local_size =
@@ -9285,7 +9289,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    bool has_im2col_push = false;
    uint32_t im2col_push_off = 0;
    struct hk_im2col_push im2col_push = {0};
-   if (!late_lazy && api && api->identity_copy4 && !api->compute_pair && !in_threads && !invocation_stat) {
+   if (match_kernels && api && api->identity_copy4 && !api->compute_pair && !in_threads && !invocation_stat) {
       selected = hk_select_identity_copy4(cmd, api, s, &grid, &copy4_cert, &loop_bound,
                                           &has_im2col_push, &im2col_push_off, &im2col_push);
       /* Record-time no-op self-copy elision: runs after
@@ -9299,13 +9303,13 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       local_size = agx_workgroup(selected->b.info.workgroup_size[0],
                                  selected->b.info.workgroup_size[1],
                                  selected->b.info.workgroup_size[2]);
-   } else if (!late_lazy && api && api->tensor_op_primary && !api->identity_copy4 &&
+   } else if (match_kernels && api && api->tensor_op_primary && !api->identity_copy4 &&
               !api->compute_pair && !in_threads && !invocation_stat) {
       selected = hk_select_tensor_op(cmd, api, s, &grid);
       local_size = agx_workgroup(selected->b.info.workgroup_size[0],
                                  selected->b.info.workgroup_size[1],
                                  selected->b.info.workgroup_size[2]);
-   } else if (!late_lazy && api && api->depthwise_vec4 && api->compute_pair &&
+   } else if (match_kernels && api && api->depthwise_vec4 && api->compute_pair &&
               api->compute_pair->role == HK_COMPUTE_PAIR_DEPTHWISE &&
               !in_threads && !invocation_stat) {
       selected = hk_select_depthwise_vec4(cmd, api, s, &grid, pack_loop_params, &loop_bound);
@@ -9314,7 +9318,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       local_size = agx_workgroup(selected->b.info.workgroup_size[0],
                                  selected->b.info.workgroup_size[1],
                                  selected->b.info.workgroup_size[2]);
-   } else if (!late_lazy && api && (api->gemm_cmat16 || api->gemm_cmat32 || api->gemm_cmat64) &&
+   } else if (match_kernels && api && (api->gemm_cmat16 || api->gemm_cmat32 || api->gemm_cmat64) &&
               api->compute_pair &&
               api->compute_pair->role == HK_COMPUTE_PAIR_GEMM &&
               !in_threads && !invocation_stat) {
@@ -9497,7 +9501,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       hk_root_mark_dirty(desc);
    }
    const bool pair_chip =
-      !late_lazy &&
+      match_kernels &&
       hk_compute_pair_fusion_chip(hk_cmd_buffer_device(cmd)->dev.chip);
    if (pair_chip && !in_threads && !invocation_stat && api && api->compute_pair &&
        (selected == s || selected_alt_kind != HK_COMPUTE_PAIR_ALT_NONE))
@@ -11126,6 +11130,12 @@ hk_dispatch_indirect(struct hk_cmd_buffer *cmd, uint64_t dispatch_addr,
    cmd->sync.indirect = true;
    dispatch(cmd, agx_grid_indirect(dispatch_addr));
    cmd->sync.indirect = false;
+}
+
+void
+hk_cmd_dispatch_generated(struct hk_cmd_buffer *cmd, uint64_t args)
+{
+   hk_dispatch_indirect(cmd, args, 0);
 }
 
 /* The indirect dispatch arguments of buffer at offset: their address and the

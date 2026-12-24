@@ -285,7 +285,7 @@ finish_64bit_vbo_load(nir_builder *b, nir_intrinsic_instr *intr,
 static nir_def *
 fetch_unaligned(nir_builder *b, const struct ctx *ctx,
                 nir_intrinsic_instr *intr, const struct agx_velem_key *attrib,
-                nir_def *base, nir_def *el, nir_def *oob)
+                nir_def *base, nir_def *stride_B, nir_def *el, nir_def *oob)
 {
    const enum pipe_format format = attrib->format;
    const unsigned size_B = util_format_get_blocksize(format);
@@ -297,7 +297,8 @@ fetch_unaligned(nir_builder *b, const struct ctx *ctx,
    if (ctx->rs.level >= AGX_ROBUSTNESS_GL)
       el = nir_bcsel(b, oob, nir_imm_int(b, 0), el);
 
-   nir_def *offset_B = nir_imul_imm(b, el, attrib->stride);
+   nir_def *offset_B = stride_B ? nir_imul(b, el, stride_B)
+                                : nir_imul_imm(b, el, attrib->stride);
    nir_def *words[4];
    for (unsigned w = 0; w < DIV_ROUND_UP(size_B, 4); ++w) {
       const unsigned bytes = MIN2(size_B - 4 * w, 4);
@@ -459,10 +460,23 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    nir_def *base = nir_load_vbo_base_agx(b, buf_handle);
+   nir_def *stride_in_base = NULL;
+
+   if (attrib.stride_in_base) {
+      assert(!ctx->dynamic_strides && !stride);
+      static_assert(AGX_ABI_VBO_BASE_STRIDE_SHIFT >= 32, "in the high word");
+
+      const unsigned shift = AGX_ABI_VBO_BASE_STRIDE_SHIFT - 32;
+      nir_def *hi = nir_unpack_64_2x32_split_y(b, base);
+      stride_in_base = nir_ushr_imm(b, hi, shift);
+      base = nir_pack_64_2x32_split(b, nir_unpack_64_2x32_split_x(b, base),
+                                    nir_iand_imm(b, hi, BITFIELD_MASK(shift)));
+   }
 
    if (attrib.unaligned) {
-      nir_def_rewrite_uses(
-         &intr->def, fetch_unaligned(b, ctx, intr, &attrib, base, el, oob));
+      nir_def_rewrite_uses(&intr->def,
+                           fetch_unaligned(b, ctx, intr, &attrib, base,
+                                           stride_in_base, el, oob));
       return true;
    }
 
@@ -502,6 +516,8 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
       }
       stride_el_def =
          nir_load_vbo_stride_agx(b, nir_imm_int(b, stride_slot));
+   } else if (stride_in_base) {
+      stride_el_def = stride_in_base;
    }
 
    nir_def *stride_offset_el = nir_imul(b, el, stride_el_def);
