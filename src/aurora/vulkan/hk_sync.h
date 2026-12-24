@@ -1630,6 +1630,23 @@ uint16_t hk_sync_chain_classes(VkPipelineStageFlags2 stages);
 void hk_sync_dependency_chains(const VkDependencyInfo *info, uint16_t *src,
                                uint16_t *dst);
 
+/* Whether a barrier's second scope performs a device-to-host memory domain
+ * operation: names a host access, or MEMORY_READ or MEMORY_WRITE with the
+ * host stage in its destination scope. ALL_COMMANDS does not include the host
+ * stage. A host write needs the earlier device writes written back first as
+ * much as a host read does: a line written back after it would overwrite it. */
+static inline bool
+hk_sync_barrier_has_host_access(VkPipelineStageFlags2 dst_stages,
+                                VkAccessFlags2 dst_access)
+{
+   if (dst_access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT))
+      return true;
+
+   return (dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT) &&
+          (dst_access &
+           (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT));
+}
+
 /* Whether a dependency performs a device-to-host memory domain operation: a
  * barrier names a host access, or MEMORY_READ or MEMORY_WRITE with the host
  * stage in its destination scope. */

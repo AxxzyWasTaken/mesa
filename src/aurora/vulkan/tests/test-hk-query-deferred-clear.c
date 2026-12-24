@@ -3830,6 +3830,112 @@ test_barrier_pending_z_store(void)
    hk_barrier_pending_z_store(&cmd, &dep);
    assert(cmd.state.pending_z_store.cs == &prev_cs);
 
+   /* 5b. Unrelated TRANSFER -> HOST memory barrier (e.g. draining a disjoint
+    * buffer marker) preserves pending_z_store, whereas chaining
+    * LATE_FRAGMENT_TESTS -> TRANSFER before TRANSFER -> HOST invalidates it. */
+   const VkMemoryBarrier2 xfer_host_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkDependencyInfo xfer_host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &xfer_host_mb,
+   };
+   cmd.state.pending_z_store = base;
+   hk_barrier_pending_z_store(&cmd, &xfer_host_dep);
+   assert(cmd.state.pending_z_store.cs == &prev_cs);
+
+   /* Two barriers in the same VkDependencyInfo do not chain into one another,
+    * while a subsequent TRANSFER -> HOST barrier follows the recorded chain. */
+   const VkMemoryBarrier2 chain_pair[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      },
+      xfer_host_mb,
+   };
+   const VkDependencyInfo chain_pair_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 2,
+      .pMemoryBarriers = chain_pair,
+   };
+   cmd.state.pending_z_store = base;
+   hk_barrier_pending_z_store(&cmd, &chain_pair_dep);
+   assert(cmd.state.pending_z_store.cs == &prev_cs);
+   hk_barrier_pending_z_store(&cmd, &xfer_host_dep);
+   assert(cmd.state.pending_z_store.cs == NULL);
+
+   /* Execution-only LATE_FRAGMENT_TESTS -> HOST followed by HOST -> HOST
+    * HOST_READ invalidates via host_stage_reached. */
+   const VkMemoryBarrier2 to_host_exec = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+   };
+   const VkMemoryBarrier2 host_to_host_read = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkDependencyInfo to_host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &to_host_exec,
+   };
+   const VkDependencyInfo host_read_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &host_to_host_read,
+   };
+   cmd.state.pending_z_store = base;
+   hk_barrier_pending_z_store(&cmd, &to_host_dep);
+   assert(cmd.state.pending_z_store.cs == &prev_cs);
+   hk_barrier_pending_z_store(&cmd, &host_read_dep);
+   assert(cmd.state.pending_z_store.cs == NULL);
+
+   /* Direct host access on z_img's own image barrier invalidates, while host
+    * access on a disjoint image or buffer barrier preserves pending_z_store. */
+   {
+      VkImageMemoryBarrier2 host_ib = img_bar;
+      host_ib.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+      host_ib.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+      VkDependencyInfo d = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &host_ib,
+      };
+      host_ib.image = hk_image_to_handle(&other_img);
+      cmd.state.pending_z_store = base;
+      hk_barrier_pending_z_store(&cmd, &d);
+      assert(cmd.state.pending_z_store.cs == &prev_cs);
+
+      host_ib.image = hk_image_to_handle(&z_img);
+      cmd.state.pending_z_store = base;
+      hk_barrier_pending_z_store(&cmd, &d);
+      assert(cmd.state.pending_z_store.cs == NULL);
+
+      VkBufferMemoryBarrier2 host_bb = buf_bar;
+      host_bb.buffer = hk_buffer_to_handle(&disjoint_buf);
+      host_bb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+      host_bb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+      VkDependencyInfo bd = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &host_bb,
+      };
+      cmd.state.pending_z_store = base;
+      hk_barrier_pending_z_store(&cmd, &bd);
+      assert(cmd.state.pending_z_store.cs == &prev_cs);
+   }
+
    /* 6. hk_defer_clear() on carried pending_z_store refuses to kill when
     * image_va_alias_gen moved, and kills cleanly when it still matches. */
    const VkClearValue clear_val = {.depthStencil = {.depth = 1.0f, .stencil = 0}};

@@ -1411,6 +1411,8 @@ struct hk_pending_z_store {
    bool empty_tiles_s;
    bool can_carry;
    bool carried;
+   bool host_stage_reached;
+   uint16_t host_chain;
    uint64_t depth_bloom;
    uint64_t stencil_bloom;
    uint64_t alias_gen;

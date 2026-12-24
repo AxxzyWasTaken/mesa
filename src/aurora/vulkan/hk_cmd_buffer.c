@@ -14615,19 +14615,24 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
 
 /* Invalidate a pending depth/stencil store (either out-of-pass or carried
  * inside an active disjoint render pass) when a pipeline barrier exposes its
- * memory to the host, transfers queue ownership, transitions to presentation,
- * or names an overlapping buffer or aliasing image. A non-host layout
- * transition on the image itself (e.g., to DEPTH_STENCIL_READ_ONLY_OPTIMAL for
- * depth-only sampling while carrying a pending stencil store) does not itself
- * read the image; any subsequent shader read is checked by per-plane
- * descriptor tracking. */
+ * memory to the host (directly from depth/stencil stages or through an
+ * earlier execution dependency chain), transfers queue ownership, transitions
+ * to presentation, or names an overlapping buffer or aliasing image.
+ *
+ * A host barrier whose first synchronization scope does not reach the
+ * depth/stencil write (e.g., a TRANSFER -> HOST barrier draining a disjoint
+ * buffer marker) cannot synchronize with this store and leaves it intact.
+ * A non-host layout transition on the image itself (e.g., to
+ * DEPTH_STENCIL_READ_ONLY_OPTIMAL for depth-only sampling while carrying a
+ * pending stencil store) does not itself read the image; any subsequent
+ * shader read is checked by per-plane descriptor tracking. */
 static void
 hk_barrier_check_pending_z_slot(struct hk_pending_z_store *p,
                                 const VkDependencyInfo *info)
 {
    if (!p->cs)
       return;
-   if (!info || !p->image || hk_sync_dependency_has_host_access(info)) {
+   if (!info || !p->image) {
       p->cs = NULL;
       return;
    }
@@ -14640,6 +14645,32 @@ hk_barrier_check_pending_z_slot(struct hk_pending_z_store *p,
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
       VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT;
 
+   /* Stages from which a barrier's first scope can reach this pending Z/S
+    * store (initially fragment/depth-stencil stages, plus any stages reached
+    * via earlier execution dependency chains). Barriers in the same
+    * VkDependencyInfo do not chain into one another. */
+   const uint16_t reach = p->host_chain | HK_SYNC_GFX_FRAG;
+   const bool host_reached = p->host_stage_reached;
+   uint16_t next_chain = 0;
+   bool next_host_stage = false;
+
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      const bool src_reaches =
+         (hk_sync_chain_src(b->srcStageMask) & reach) != 0 ||
+         (host_reached && (b->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT));
+      if (src_reaches) {
+         if (hk_sync_barrier_has_host_access(b->dstStageMask,
+                                             b->dstAccessMask)) {
+            p->cs = NULL;
+            return;
+         }
+         next_chain |= hk_sync_chain_dst(b->dstStageMask);
+         next_host_stage |=
+            (b->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) != 0;
+      }
+   }
+
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
       if ((b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
@@ -14647,6 +14678,12 @@ hk_barrier_check_pending_z_slot(struct hk_pending_z_store *p,
           hk_image_va_overlaps_buffer_barrier(z_img, b)) {
          p->cs = NULL;
          return;
+      }
+      if ((hk_sync_chain_src(b->srcStageMask) & reach) != 0 ||
+          (host_reached && (b->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT))) {
+         next_chain |= hk_sync_chain_dst(b->dstStageMask);
+         next_host_stage |=
+            (b->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) != 0;
       }
    }
 
@@ -14661,7 +14698,9 @@ hk_barrier_check_pending_z_slot(struct hk_pending_z_store *p,
       if (b_img == z_img) {
          if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
              b->newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
-             b->newLayout == VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR) {
+             b->newLayout == VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR ||
+             hk_sync_barrier_has_host_access(b->dstStageMask,
+                                             b->dstAccessMask)) {
             p->cs = NULL;
             return;
          }
@@ -14669,14 +14708,23 @@ hk_barrier_check_pending_z_slot(struct hk_pending_z_store *p,
          p->cs = NULL;
          return;
       }
+      if ((hk_sync_chain_src(b->srcStageMask) & reach) != 0 ||
+          (host_reached && (b->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT))) {
+         next_chain |= hk_sync_chain_dst(b->dstStageMask);
+         next_host_stage |=
+            (b->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) != 0;
+      }
    }
+
+   p->host_chain |= next_chain;
+   p->host_stage_reached |= next_host_stage;
 }
 
 void
 hk_barrier_pending_z_store(struct hk_cmd_buffer *cmd,
                            const VkDependencyInfo *info)
 {
-   if (!cmd)
+   if (!cmd || cmd->driver_barrier)
       return;
    if (unlikely(cmd->state.pending_z_store.cs))
       hk_barrier_check_pending_z_slot(&cmd->state.pending_z_store, info);
