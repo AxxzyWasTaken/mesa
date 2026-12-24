@@ -234,8 +234,8 @@ swtnl_destroy(struct vbuf_render *render)
 
 /* The vertex shader that hands the CPU's output vertices to the fragment
  * shader: attribute 0 is the position, then one vec4 per varying slot, then
- * the point size. The primitive ID is a vec4 of equal words, and one is passed
- * on. */
+ * the point size. The primitive ID and fog coordinate are 1-component
+ * varyings carried in a vec4 attribute, and one component is passed on. */
 static void *
 agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
 {
@@ -276,7 +276,9 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
       const gl_varying_slot slot = order[attrib];
       const unsigned in_comps = slot == VARYING_SLOT_PSIZ ? 1 : 4;
       const unsigned out_comps =
-         slot == VARYING_SLOT_PRIMITIVE_ID ? 1 : in_comps;
+         (slot == VARYING_SLOT_PRIMITIVE_ID || slot == VARYING_SLOT_FOGC)
+            ? 1
+            : in_comps;
 
       nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
                                              glsl_vec_type(in_comps), "in");
@@ -2375,13 +2377,24 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       draw_set_tess_state(draw, ctx->default_outer_level,
                           ctx->default_inner_level);
 
-   /* What the fragment shader reads, from the last stage's outputs. */
+   /* What the fragment shader reads, from the last stage's outputs. Include
+    * the legacy fixed-function varyings (colours, fog, texture coordinates,
+    * back colours, clip distances) alongside the generic slots, except any
+    * texture coordinates that point sprites replace on the rasterizer. */
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    agx_shader_wait_ready(fs);
-   uint64_t slots =
-      (fs ? fs->info.inputs_read : 0) & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32);
    const bool points =
       agx_swtnl_output_prim(ctx, info->mode) == MESA_PRIM_POINTS;
+   const uint8_t sprite_coord_enable =
+      points ? ctx->rast->base.sprite_coord_enable : 0;
+   const uint64_t user_slots =
+      BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) |
+      BITFIELD64_RANGE(VARYING_SLOT_COL0,
+                       VARYING_SLOT_TEX7 - VARYING_SLOT_COL0 + 1) |
+      VARYING_BIT_BFC0 | VARYING_BIT_BFC1 |
+      VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1;
+   uint64_t slots = (fs ? fs->info.inputs_read : 0) & user_slots &
+                    ~((uint64_t)sprite_coord_enable << VARYING_SLOT_TEX0);
 
    draw_prepare_shader_outputs(draw);
    if (fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) && (tes || gs)) {

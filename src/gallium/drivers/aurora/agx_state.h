@@ -398,6 +398,27 @@ struct agx_fast_link_key {
    unsigned nr_samples_shaded;
 };
 
+/* What a program that outputs the corners of triangles as points depends on
+ * (agx_nir_lower_corners()). */
+struct agx_corner_key {
+   /* Varyings that have the value of the provoking vertex */
+   uint64_t flat;
+
+   /* What the draw assembles, if the program is the driver's own */
+   uint8_t prim;
+
+   /* The enum pipe_face to leave out, and which way round a front face is in
+    * normalized device coordinates */
+   uint8_t cull_face;
+   bool front_ccw;
+
+   bool flatshade_first;
+   bool edge_flags;
+   bool prim_id;
+   uint8_t pad[2];
+};
+static_assert(sizeof(struct agx_corner_key) == 16, "no implicit padding");
+
 struct agx_uncompiled_shader {
    struct pipe_shader_state base;
    mesa_shader_stage type;
@@ -435,6 +456,10 @@ struct agx_uncompiled_shader {
       /* A vertex shader that writes gl_ViewportIndex or clip distances. */
       bool writes_viewport;
       bool writes_clip_distance;
+      /* A stage before the fragment shader that writes gl_PointSize. */
+      bool writes_point_size;
+      /* A fragment shader that reads gl_FrontFacing. */
+      bool reads_front_face;
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
       /* agx_nir_notices_samples */
@@ -516,6 +541,10 @@ struct agx_uncompiled_shader {
    struct agx_uncompiled_shader *passthrough_progs[MESA_PRIM_COUNT][3][2][2];
    struct agx_uncompiled_shader *passthrough_tcs[32];
 
+   /* agx_corner_key -> agx_uncompiled_shader: geometry shaders that output the
+    * corners of the triangles this shader outputs, NULL until the first one */
+   struct hash_table *corner_progs;
+
    /* agx_fast_link_key -> agx_linked_shader */
    struct hash_table *linked_shaders;
 
@@ -540,6 +569,7 @@ struct agx_uncompiled_shader {
    uint8_t g17g_mrt_inputs_valid;
 
    enum mesa_prim gs_mode;
+   unsigned gs_vertices_out;
 
    /* Whether the shader accesses indexed samplers via the bindless heap */
    bool uses_bindless_samplers;
@@ -2183,6 +2213,15 @@ void agx_set_cbuf_uniforms(struct agx_batch *batch, mesa_shader_stage stage);
 void agx_set_ssbo_uniforms(struct agx_batch *batch, mesa_shader_stage stage);
 
 bool agx_nir_lower_point_size(nir_shader *nir, bool insert_write);
+
+/* The points for a strip of that many vertices: three for each triangle */
+static inline unsigned
+agx_corner_points(unsigned strip_vertices)
+{
+   return strip_vertices < 3 ? 0 : 3 * (strip_vertices - 2);
+}
+
+bool agx_nir_lower_corners(nir_shader *gs, const struct agx_corner_key *key);
 
 bool agx_nir_lower_sysvals(nir_shader *shader, mesa_shader_stage desc_stage,
                            bool lower_draw_params,
