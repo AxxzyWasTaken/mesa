@@ -1757,8 +1757,8 @@ void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * through descriptors the driver cannot enumerate and writes no memory: like
  * hk_sync_vertex_images(), except that the vertex half skips earlier renders
  * whose written attachments cs binds in attachment-only layouts
- * (struct hk_sync_att_list). Falls back to hk_sync_vertex_images() when that
- * proof is unavailable. */
+ * (struct hk_sync_att_list) and pre_gfx (which never runs hardware VS draws)
+ * is not upgraded with HK_SYNC_GFX_IMG even when that proof is unavailable. */
 void hk_sync_vertex_images_readonly(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
 void hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
