@@ -6340,6 +6340,14 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    replace_pointer(&st->brl_transition_last[sq], cs, prev);
    replace_pointer(&st->stamp_copy_after[sq], cs, prev);
    replace_pointer(&st->pass_vdm, cs, NULL);
+   replace_pointer(&st->in_pass_marker_cs, cs, NULL);
+   replace_pointer(&st->pass_heap_last[sq], cs, prev);
+   for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
+      replace_pointer(&st->last_heap_slot[hs][sq], cs, prev);
+   if (st->as_build_end_cs == cs) {
+      st->as_build_end_cs = NULL;
+      st->as_build_end_cmds = 0;
+   }
    replace_pointer(&st->att_barrier_vdm, cs, prev);
    replace_pointer(&st->barrier_skip[sq], cs, prev);
    replace_pointer(&st->att_transition_vdm, cs, prev);
