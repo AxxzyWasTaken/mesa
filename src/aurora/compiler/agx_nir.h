@@ -124,6 +124,7 @@ bool agx_nir_opt_affine_iv_sr(struct nir_shader *shader);
 bool agx_nir_opt_affine_iv_sr_for_budget(struct nir_shader *shader,
                                          unsigned max_regs);
 bool agx_nir_opt_uniform_matmul(struct nir_shader *shader, bool preserve_scalar_dma);
+bool agx_nir_opt_matrix_chain(struct nir_shader *shader);
 bool agx_nir_opt_loop_accumulators(struct nir_shader *shader);
 bool agx_nir_opt_unobserved_phis(struct nir_shader *shader);
 void agx_nir_mark_unobserved_phi_srcs(struct nir_function_impl *impl);
