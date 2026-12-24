@@ -20492,7 +20492,9 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
    const bool broadcast = partitions >= 2 && stores == partitions && !loads &&
                           common_coverage && list_length(&ctx->blocks) == 1;
    if (!partitions || partitions > AGX_MAX_RTS ||
-       (!broadcast && stores != partitions * ctx->key->fs.nr_samples))
+       (!broadcast &&
+        (stores % partitions != 0 || stores < partitions ||
+         stores > partitions * ctx->key->fs.nr_samples)))
       AGX3_ORDER_REFUSE();
    if (broadcast) {
       unsigned depth_state = 0;

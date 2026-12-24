@@ -20445,8 +20445,9 @@ hk_fs_defers_api_sample_mask(const struct hk_device *dev,
 {
    return has_sample_mask && !nontrivial_force_early &&
           (agx_chip_native_agx3(dev->dev.chip) ||
-           (agx_chip_g17_m5(dev->dev.chip) && !fs->b.info.writes_sample_mask &&
-            !cull_distance_size && !line_stipple));
+           (agx_chip_hal300_path(dev->dev.chip) &&
+            !fs->b.info.writes_sample_mask && !cull_distance_size &&
+            !line_stipple));
 }
 
 /* Everything outside a fragment shader that its fast-link key depends on. */

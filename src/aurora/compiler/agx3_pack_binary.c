@@ -11379,7 +11379,7 @@ agx3_g17p_sample_store_protocol(agx_context *ctx, bool colour)
       target_count ? targets[0].stores : 0;
    if (g18) {
       if (depth || target_count != 1 ||
-          (samples != 2 && samples != 4) || samples != ctx->key->fs.nr_samples ||
+          samples < 1 || samples > ctx->key->fs.nr_samples ||
           colour_signals != samples)
          return 0;
       /* Native G18 2x/4x clear, sample-ID and reload programs share one
@@ -12352,7 +12352,8 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
       list_length(&ctx->blocks) == 1;
    if (!stored_partitions ||
        (g18_ms && !g18_broadcast &&
-        stores_per_partition != ctx->key->fs.nr_samples) ||
+        (stores_per_partition < 1 ||
+         stores_per_partition > ctx->key->fs.nr_samples)) ||
        (stores_per_partition != 1 &&
         !(p.multisample &&
           stores_per_partition <= ctx->key->fs.nr_samples)) ||

@@ -407,6 +407,62 @@ run_for_chip(enum agx_chip chip, uint64_t features)
       hk_api_shader_destroy(&dev->vk, &app_empty->vk, &dev->vk.alloc);
    }
 
+   /* 12. Partial API sample mask defers to the epilog (no FS prolog) on
+    * G17P, G17G, and G18G when no prolog-only feature is active; stays in the
+    * prolog on AGX2 or when cull_distance/writes_sample_mask is active on
+    * HAL300 (G17G/G18G). */
+   {
+      struct hk_shader hw_vs = {0};
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "c7 sample mask FS");
+      nir_store_output(&nb, nir_imm_vec4(&nb, 1.0f, 0.5f, 0.25f, 1.0f),
+                       nir_imm_int(&nb, 0),
+                       .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                        .num_slots = 1});
+      nb.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+      struct hk_api_shader *color_fs = compile_fs(dev, nb.shader);
+
+      for (unsigned si = 0; si < 2; ++si) {
+         const unsigned samples = si ? 4u : 1u;
+         const uint32_t mask = si ? 0x5u : 0x0u;
+         const enum pipe_format fmts[1] = {PIPE_FORMAT_R8G8B8A8_UNORM};
+         struct hk_cmd_buffer cmd = {0};
+         cmd.vk.base.device = &dev->vk;
+         cmd.vk.dynamic_graphics_state.ms.rasterization_samples = samples;
+         cmd.vk.dynamic_graphics_state.ms.sample_mask = mask;
+         cmd.vk.dynamic_graphics_state.cb.attachment_count = 1;
+         cmd.vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
+         cmd.vk.dynamic_graphics_state.cal.color_map[0] = 0;
+         cmd.state.gfx.render.color_att_count = 1;
+         cmd.state.gfx.render.color_att[0].vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+         cmd.state.gfx.render.tilebuffer =
+            agx_build_tilebuffer_layout(fmts, 1, samples, false);
+         cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = color_fs;
+
+         struct hk_fast_link_key_fs key;
+         CHECK(hk_fill_fast_link_key_fs(&cmd, hk_fs_variant(color_fs, samples),
+                                        &hw_vs, &key, false));
+         const bool expect_defer = agx_chip_agx3_path(chip);
+         CHECK(key.epilog.defer_api_sample_mask == expect_defer);
+         CHECK(key.epilog.api_sample_mask == mask);
+         CHECK(key.prolog.api_sample_mask == (expect_defer ? 0xffu : mask));
+
+         /* With cull distances active, HAL300 (G17G/G18G) keeps the mask in the
+          * prolog because a prolog is already required. */
+         if (agx_chip_hal300_path(chip)) {
+            hw_vs.info.cull_distance_array_size = 1;
+            struct hk_fast_link_key_fs key_cull;
+            CHECK(hk_fill_fast_link_key_fs(
+               &cmd, hk_fs_variant(color_fs, samples), &hw_vs, &key_cull,
+               false));
+            CHECK(!key_cull.epilog.defer_api_sample_mask);
+            CHECK(key_cull.prolog.api_sample_mask == mask);
+            hw_vs.info.cull_distance_array_size = 0;
+         }
+      }
+      hk_api_shader_destroy(&dev->vk, &color_fs->vk, &dev->vk.alloc);
+   }
+
    hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, &dev->vk.alloc);
    hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
    free_fake_bos();
