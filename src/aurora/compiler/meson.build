@@ -31,6 +31,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_subgroup_reduce.c',
   'agx_nir_opt_shared_index_sort.c',
   'agx_nir_opt_shared_vec2.c',
+  'agx_nir_opt_workgroup_tex_tile.c',
   'agx_nir_unroll_and_jam.c',
   'agx_nir_unroll_runtime_loops.c',
   'agx_nir_narrow_barriers.c',
@@ -1136,6 +1137,7 @@ if with_tests
          'test/test-u8x4-hsum.cpp',
          'test/test-guard-chains.cpp',
       'test/test-workgroup-origin.cpp',
+      'test/test-workgroup-tex-tile.cpp',
          'test/test-hoist-loads.cpp',
       'test/test-insert-waits.cpp',
          # agx_chip_isa_encoding() (test-native-form-regressions.cpp) lives
