@@ -54,15 +54,32 @@ struct hk_fs_copy_1to1 {
 
    uint16_t tex_set, tex_binding;
    uint16_t samp_set, samp_binding;
-   /* Compiled push-descriptor offset + 1 (0 = no proven push binding). */
+   uint32_t tex_array_idx;
+   uint32_t samp_array_idx;
+   /* Push-constant-indexed sampler array (e.g. DXVK 2048-entry bindless
+    * sampler heap indexed by a 16-bit push constant):
+    *   raw = load_u{samp_idx_bits}(push + samp_idx_push_off)
+    *   idx = min((raw >> samp_idx_shift) & samp_idx_mask, samp_idx_clamp) */
+   bool samp_idx_is_push;
+   uint8_t samp_idx_bits;  /* 8, 16, or 32 */
+   uint8_t samp_idx_shift; /* 0..31 */
+   uint16_t samp_idx_push_off;
+   uint32_t samp_idx_mask;
+   uint32_t samp_idx_clamp; /* UINT32_MAX if unclamped in NIR */
+
+   /* Compiled push-descriptor offset + 1 (0 = no proven push binding).
+    * When samp_idx_is_push, samp_push_off holds element 0's offset + 1 and
+    * samp_push_array_size bounds the element index. */
    uint16_t tex_push_off;
    uint16_t samp_push_off;
+   uint32_t samp_push_array_size;
    bool tex_push_native_sampler_idx;
    bool samp_push_native_sampler_idx;
    bool tex_push_combined;
 
    /* Single UBO supplying any HK_FS_COPY_SCALAR_UBO operands (if ubo_bytes > 0). */
    uint16_t ubo_set, ubo_binding;
+   uint32_t ubo_array_idx;
    uint16_t ubo_push_off; /* Compiled layout offset + 1 */
    uint32_t ubo_min_offset;
    uint32_t ubo_bytes;

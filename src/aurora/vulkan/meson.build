@@ -4378,7 +4378,7 @@ if with_tests
     hk_entrypoints[0],
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
-    dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_layout],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_compiler, libasahi_layout],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create']),
     timeout : 30, suite : ['asahi'])

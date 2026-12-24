@@ -24120,8 +24120,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
            : (struct hk_vs_cover_info){0};
    struct hk_fs_copy_1to1 fs_copy =
       fs_copy_in ? *fs_copy_in
-      : (!twin_of && info->stage == MESA_SHADER_FRAGMENT &&
-         !info->nir->info.io_lowered)
+      : (!twin_of && info->stage == MESA_SHADER_FRAGMENT)
            ? hk_fs_analyze_pixel_copy(info->nir)
            : (struct hk_fs_copy_1to1){0};
    if (fs_copy.kind != HK_FS_COPY_NONE && !twin_of) {
@@ -27227,9 +27226,14 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
    bool per_vertex_twin = false;
    const uint64_t per_vertex_slots =
       hk_twin_per_vertex_slots(dev->dev.chip, obj, src, &per_vertex_twin);
+   const struct hk_fs_copy_1to1 *twin_fs_copy =
+      (obj->vk.stage == MESA_SHADER_FRAGMENT && !mesh_fs)
+         ? (obj->sample_source ? &obj->sample_source->fs_copy
+                               : &obj->variants[0].info.fs.copy_1to1)
+         : NULL;
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
                                             src, mesh_fs, false, false, false,
-                                            NULL, NULL, NULL, NULL,
+                                            NULL, twin_fs_copy, NULL, NULL,
                                             m5_no_grid_record,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
@@ -29228,7 +29232,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
              (agx_chip_agx3_path(dev->dev.chip) ||
               agx_chip_is_agx2(dev->dev.chip)))
             vs_covers[i] = hk_vs_analyze_coverage(nir, dev->cover_notes);
-         if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.io_lowered)
+         if (nir->info.stage == MESA_SHADER_FRAGMENT)
             fs_copies[i] = hk_fs_analyze_pixel_copy(nir);
          vs_reads_external_memory[i] = hk_shader_reads_external_memory(nir);
          vs_reads_ubo[i] = hk_shader_reads_ubo(nir);

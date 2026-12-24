@@ -235,6 +235,17 @@ struct hk_device {
     * aliasing. */
    uint64_t image_va_alias_gen;
 
+   /* Monotonic atomic counters and active-writer counts tracking updates,
+    * copies, frees, and pool resets on UPDATE_AFTER_BIND descriptor sets.
+    * Snapshotted when reading UAB descriptors at draw record time and
+    * re-checked at submit time so producer-EOT dual-store copy fusion can
+    * safely inspect bindless sampler/resource heaps while refusing fusion
+    * if any UAB descriptor changes before submit. */
+   uint64_t uab_sampler_update_gen;
+   uint32_t uab_sampler_writers;
+   uint64_t uab_resource_update_gen;
+   uint32_t uab_resource_writers;
+
    /* Atomic count of active linear-shader-image / buffer memory aliases:
     * - +1 per private VkDeviceMemory with BOTH bound_buffers > 0 AND
     *   bound_linear_shader_images > 0 (tracked under linear_alias_lock);
