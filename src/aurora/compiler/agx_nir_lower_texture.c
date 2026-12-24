@@ -953,19 +953,155 @@ agx_texel_buffer_access_may_be_long(nir_alu_type type, unsigned bit_size,
  *    else
  *       return txf(texture_as_2d, vec2(x % 1024, x / 1024));
  *
- * A view past 2^28 texels (AGX_G17P_BUFFER_TEXTURE_RAW_LONG_*) is read from
- * memory as well. fixed_format is 0 for a known hardware view, 1 for a view
- * known to be read from memory (RGB32 or long), AGX_BUFFER_NOT_RGB32 for a
- * hardware or long view, else negative.
+ * A view past 2^28 texels (AGX_G17P_BUFFER_TEXTURE_RAW_LONG_*) and non-sparse
+ * identity-swizzle 32-bit uniform texel buffers (R32, RG32, RGBA32) are read
+ * from memory as well.
  */
-#define AGX_BUFFER_NOT_RGB32 (-2)
+enum agx_buffer_fixed_format {
+   AGX_BUFFER_FORMAT_UNKNOWN,
+   AGX_BUFFER_FORMAT_HW,
+   AGX_BUFFER_FORMAT_HW_OR_LONG,
+   AGX_BUFFER_FORMAT_MEMORY_NON_RGBA32,
+};
+
+static nir_def *
+emit_raw_format_load(nir_builder *b, nir_def *base, nir_def *view_coord,
+                     unsigned format_comps, unsigned eff_read_mask,
+                     nir_def *zero, nir_def *one)
+{
+   assert(format_comps >= 1 && format_comps <= 4);
+   const unsigned active_mask = eff_read_mask & BITFIELD_MASK(format_comps);
+   const unsigned load_comps = util_last_bit(active_mask);
+   nir_def *loaded = NULL;
+
+   if (load_comps > 0) {
+      nir_def *offset;
+      switch (format_comps) {
+      case 1:
+         offset = nir_ishl_imm(b, nir_u2u64(b, view_coord), 2);
+         break;
+      case 2:
+         offset = nir_ishl_imm(b, nir_u2u64(b, view_coord), 3);
+         break;
+      case 3:
+         /* In-bounds RGB32 buffer indices fit the 32-bit multiply by three,
+          * as in libagx_texture_load_rgb32. Keep the address add fully
+          * 64-bit.
+          */
+         offset =
+            nir_ishl_imm(b, nir_u2u64(b, nir_imul_imm(b, view_coord, 3)), 2);
+         break;
+      case 4:
+         offset = nir_ishl_imm(b, nir_u2u64(b, view_coord), 4);
+         break;
+      default:
+         UNREACHABLE("invalid raw texel buffer component count");
+      }
+
+      nir_def *address = nir_iadd(b, base, offset);
+      /* Do not mark ACCESS_CAN_SPECULATE because safety relies on the
+       * enclosing in-bounds check.
+       */
+      loaded =
+         nir_load_global_constant(b, load_comps, 32, address, .align_mul = 4);
+   }
+
+   nir_def *comps[4] = {zero, zero, zero, one};
+   for (unsigned c = 0; c < load_comps; ++c)
+      comps[c] = nir_channel(b, loaded, c);
+   return nir_vec(b, comps, 4);
+}
+
+static nir_def *
+emit_fast_raw_buffer_load(nir_builder *b, nir_def *base, nir_def *view_coord,
+                          nir_def *kind, bool is_float, unsigned eff_read_mask,
+                          bool include_rgba32)
+{
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *one = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+
+   if (!eff_read_mask)
+      return nir_vec4(b, zero, zero, zero, one);
+
+   /* Scalar .x reads share one branchless constant-cache load across R32,
+    * RG32, RGB32, and RGBA32: kind in {1=RGB32, 2=RGBA32, 3=R32, 4=RG32} maps
+    * via ((kind + 1) & 3) + 1 to word strides {3, 4, 1, 2}. Because kind is
+    * uniform, the stride folds into the shader preamble and view_coord * stride
+    * stays within 32 bits for all non-long views (elements <= 2^28).
+    */
+   static_assert(((AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 + 1u) & 3u) + 1u == 3u &&
+                    ((AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 + 1u) & 3u) + 1u ==
+                       4u &&
+                    ((AGX_G17P_BUFFER_TEXTURE_RAW_R32 + 1u) & 3u) + 1u == 1u &&
+                    ((AGX_G17P_BUFFER_TEXTURE_RAW_RG32 + 1u) & 3u) + 1u == 2u,
+                 "raw texel buffer kind-to-stride mapping");
+   if ((eff_read_mask & ~0x1u) == 0) {
+      nir_def *stride =
+         nir_iadd_imm(b, nir_iand_imm(b, nir_iadd_imm(b, kind, 1), 3), 1);
+      nir_def *word_idx = nir_imul(b, view_coord, stride);
+      nir_def *address =
+         nir_iadd(b, base, nir_ishl_imm(b, nir_u2u64(b, word_idx), 2));
+      nir_def *x =
+         nir_load_global_constant(b, 1, 32, address, .align_mul = 4);
+      return nir_vec4(b, x, zero, zero, one);
+   }
+
+   /* Multi-component reads dispatch on the uniform raw kind so each format
+    * loads only its in-bounds components with a constant shift (<< 2, << 3,
+    * << 4) or *3, and supplies (0, 0, 1) for missing channels. Keep RGB32 in
+    * the final else so only outer format-group choices compare kind == RGB32.
+    */
+   nir_if *rgba_if = NULL;
+   nir_def *rgba_val = NULL;
+   if (include_rgba32) {
+      rgba_if = nir_push_if(
+         b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32));
+      rgba_val = emit_raw_format_load(b, base, view_coord, 4, eff_read_mask,
+                                      zero, one);
+      nir_push_else(b, rgba_if);
+   }
+
+   nir_if *r32_if =
+      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_R32));
+   nir_def *r32_val =
+      emit_raw_format_load(b, base, view_coord, 1, eff_read_mask, zero, one);
+   nir_push_else(b, r32_if);
+
+   nir_if *rg32_if =
+      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RG32));
+   nir_def *rg32_val =
+      emit_raw_format_load(b, base, view_coord, 2, eff_read_mask, zero, one);
+   nir_push_else(b, rg32_if);
+
+   nir_def *rgb32_val =
+      emit_raw_format_load(b, base, view_coord, 3, eff_read_mask, zero, one);
+
+   nir_pop_if(b, rg32_if);
+   nir_def *res = nir_if_phi(b, rg32_val, rgb32_val);
+
+   nir_pop_if(b, r32_if);
+   res = nir_if_phi(b, r32_val, res);
+
+   if (rgba_if) {
+      nir_pop_if(b, rgba_if);
+      res = nir_if_phi(b, rgba_val, res);
+   }
+
+   return res;
+}
 
 static bool
 lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
                      const struct agx_texture_lower_options *options,
-                     int fixed_format, bool known_in_bounds, nir_def **result)
+                     enum agx_buffer_fixed_format fixed_format,
+                     bool known_in_bounds, int read_mask, nir_def **result)
 {
-   nir_def *coord = nir_steal_tex_src(tex, nir_tex_src_coord);
+   const unsigned result_size = nir_tex_instr_result_size(tex);
+   unsigned eff_read_mask =
+      read_mask >= 0 ? (unsigned)read_mask : nir_def_components_read(&tex->def);
+   eff_read_mask &= BITFIELD_MASK(result_size);
+
+   nir_def *view_coord = nir_steal_tex_src(tex, nir_tex_src_coord);
    nir_def *bound_metadata = NULL;
    if (tex->backend_flags & AGX_TEXTURE_FLAG_BUFFER_METADATA) {
       bound_metadata = nir_steal_tex_src(tex, nir_tex_src_backend2);
@@ -976,16 +1112,10 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
    nir_def *size = bound_metadata ? nir_channel(b, bound_metadata, 0)
                                   : nir_get_texture_size(b, tex);
    nir_def *oob = known_in_bounds ? nir_imm_bool(b, false) :
-      nir_uge(b, coord, size);
+      nir_uge(b, view_coord, size);
 
-   /* Apply the buffer offset after calculating oob but before remapping */
    nir_def *desc =
       bound_metadata ? NULL : buffer_texture_descriptor_ptr(b, tex, options);
-   nir_def *view_coord = coord;
-   coord = bound_metadata
-              ? coord
-              : apply_buffer_tail_offset(b, desc, desc, coord, buffer_metadata,
-                                         options, false);
 
    /* The descriptor names the primary mapping, so an unbound page reads the
     * shared scratch page rather than zero.  Mask the result at the end, from
@@ -998,42 +1128,66 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
          : NULL;
    tex->backend_flags &= ~AGX_TEXTURE_FLAG_BUFFER_RESIDENT;
 
-   coord = buffer_coord_with_oob(b, coord, oob);
-
    bool is_float = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
 
-   /* Lower RGB32 reads, and reads of views past 2^28 texels, to memory if the
-    * format requires. If we are out-of-bounds, we use the hardware path so we
-    * get a zero texel.
+   /* Lower RGB32 reads, non-sparse 32-bit uniform R32/RG32/RGBA32 reads, and
+    * reads of views past 2^28 texels to memory. If we are out-of-bounds, we
+    * use the hardware path so we get a zero texel.
     */
    const bool may_be_long =
       !(options && options->no_long_buffer) &&
       agx_texel_buffer_access_may_be_long(tex->dest_type, tex->def.bit_size,
                                           PIPE_FORMAT_NONE);
-   if (fixed_format == AGX_BUFFER_NOT_RGB32 && !may_be_long)
-      fixed_format = 0;
+   if (fixed_format == AGX_BUFFER_FORMAT_HW_OR_LONG && !may_be_long)
+      fixed_format = AGX_BUFFER_FORMAT_HW;
+
+   const bool allow_fast_raw =
+      buffer_metadata && !bound_metadata && tex->def.bit_size == 32 &&
+      (fixed_format == AGX_BUFFER_FORMAT_UNKNOWN ||
+       fixed_format == AGX_BUFFER_FORMAT_MEMORY_NON_RGBA32);
 
    nir_def *kind = NULL;
-   if (buffer_metadata && !bound_metadata && fixed_format != 0) {
+   if (buffer_metadata && !bound_metadata &&
+       fixed_format != AGX_BUFFER_FORMAT_HW) {
       kind =
          load_buffer_metadata(b, desc, AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET, 32);
    }
    nir_def *is_long = kind && may_be_long
       ? nir_uge_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8)
       : NULL;
-   assert(is_long || fixed_format != AGX_BUFFER_NOT_RGB32);
-   nir_def *is_memory = fixed_format >= 0
-      ? nir_imm_bool(b, fixed_format)
-      : fixed_format == AGX_BUFFER_NOT_RGB32
-      ? is_long
-      : bound_metadata
-      ? nir_ine_imm(b, nir_channel(b, bound_metadata, 1), 0)
-      : buffer_metadata
-      ? (is_long
+   assert(is_long || fixed_format != AGX_BUFFER_FORMAT_HW_OR_LONG);
+
+   nir_def *is_memory;
+   switch (fixed_format) {
+   case AGX_BUFFER_FORMAT_HW:
+      is_memory = nir_imm_bool(b, false);
+      break;
+   case AGX_BUFFER_FORMAT_MEMORY_NON_RGBA32:
+      is_memory = nir_imm_bool(b, true);
+      break;
+   case AGX_BUFFER_FORMAT_HW_OR_LONG:
+      is_memory = is_long;
+      break;
+   case AGX_BUFFER_FORMAT_UNKNOWN:
+      if (bound_metadata) {
+         is_memory = nir_ine_imm(b, nir_channel(b, bound_metadata, 1), 0);
+      } else if (allow_fast_raw) {
+         is_memory = is_long
+            ? nir_ine_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_NONE)
+            : nir_ult_imm(b, nir_iadd_imm(b, kind, -1),
+                          AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 - 1);
+      } else if (buffer_metadata) {
+         is_memory = is_long
             ? nir_ior(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32),
                       is_long)
-            : nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32))
-      : libagx_texture_is_rgb32(b, desc);
+            : nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32);
+      } else {
+         is_memory = libagx_texture_is_rgb32(b, desc);
+      }
+      break;
+   default:
+      UNREACHABLE("invalid fixed_format");
+   }
    nir_if *nif = nir_push_if(b, nir_iand(b, is_memory, nir_inot(b, oob)));
 
    nir_def *rgb32;
@@ -1045,15 +1199,19 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
       nir_if *long_if = NULL;
       nir_def *raw = NULL;
       if (is_long) {
-         if (fixed_format != AGX_BUFFER_NOT_RGB32)
+         if (fixed_format != AGX_BUFFER_FORMAT_HW_OR_LONG)
             long_if = nir_push_if(b, is_long);
          raw = libagx_buffer_raw_load(b, base, view_coord, kind);
          if (long_if)
             nir_push_else(b, long_if);
       }
 
-      if (fixed_format == AGX_BUFFER_NOT_RGB32) {
+      if (fixed_format == AGX_BUFFER_FORMAT_HW_OR_LONG) {
          rgb32 = raw;
+      } else if (allow_fast_raw) {
+         rgb32 = emit_fast_raw_buffer_load(
+            b, base, view_coord, kind, is_float, eff_read_mask,
+            fixed_format == AGX_BUFFER_FORMAT_UNKNOWN);
       } else {
          /* In-bounds RGB32 buffer indices fit the 32-bit multiply by three,
           * as in libagx_texture_load_rgb32. Keep the address add fully
@@ -1079,7 +1237,7 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
       rgb32 = libagx_texture_load_rgb32(b, desc, view_coord,
                                         nir_imm_bool(b, is_float));
    }
-   rgb32 = nir_trim_vector(b, rgb32, nir_tex_instr_result_size(tex));
+   rgb32 = nir_trim_vector(b, rgb32, result_size);
    if (tex->def.bit_size != 32) {
       rgb32 = nir_convert_to_bit_size(
          b, rgb32, nir_alu_type_get_base_type(tex->dest_type),
@@ -1099,7 +1257,14 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
 
    nir_push_else(b, nif);
 
-   /* Otherwise, lower the texture instruction to read from 2D */
+   /* Otherwise, lower the texture instruction to read from 2D. Apply the tail
+    * offset and OOB sentinel here so the raw memory fast path skips both.
+    */
+   nir_def *coord = bound_metadata
+      ? view_coord
+      : apply_buffer_tail_offset(b, desc, desc, view_coord, buffer_metadata,
+                                 options, false);
+   coord = buffer_coord_with_oob(b, coord, oob);
    assert(coord->num_components == 1 && "buffer textures are 1D");
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
 
@@ -1545,11 +1710,12 @@ emit_buffer_format_span_branch(nir_builder *b, nir_shader *shader,
           * narrower one for every kind but RGB32, which includes long views. */
          lower_buffer_texture(b, tcopy, true, options,
                               raw_mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
-                                 ? 1
+                                 ? AGX_BUFFER_FORMAT_MEMORY_NON_RGBA32
                               : tcopy->def.bit_size == 32
-                                 ? 0
-                                 : AGX_BUFFER_NOT_RGB32,
-                              false, &out_defs[m]);
+                                 ? AGX_BUFFER_FORMAT_HW
+                                 : AGX_BUFFER_FORMAT_HW_OR_LONG,
+                              false, (int)nir_def_components_read(body_defs[m]),
+                              &out_defs[m]);
       } else {
          out_defs[m] = nir_instr_def(copy);
          b->cursor = nir_after_instr(copy);
@@ -1691,12 +1857,14 @@ lower_buffer_format_group(nir_shader *shader, nir_tex_instr *first,
             if (path)
                nir_push_else(&b, all);
             for (unsigned i = 0; i < tex_count; ++i) {
+               const unsigned read_mask = nir_def_components_read(&tex[i]->def);
                nir_tex_instr *copy =
                   nir_instr_as_tex(nir_instr_clone(shader, &tex[i]->instr));
                nir_builder_instr_insert(&b, &copy->instr);
                b.cursor = nir_before_instr(&copy->instr);
-               lower_buffer_texture(&b, copy, true, options, 1, !path,
-                                    &rgb[path][i]);
+               lower_buffer_texture(&b, copy, true, options,
+                                    AGX_BUFFER_FORMAT_MEMORY_NON_RGBA32, !path,
+                                    (int)read_mask, &rgb[path][i]);
             }
          }
          nir_pop_if(&b, all);
@@ -1704,12 +1872,14 @@ lower_buffer_format_group(nir_shader *shader, nir_tex_instr *first,
             rgb_out[i] = nir_if_phi(&b, rgb[0][i], rgb[1][i]);
       } else {
          for (unsigned i = 0; i < tex_count; ++i) {
+            const unsigned read_mask = nir_def_components_read(&tex[i]->def);
             nir_tex_instr *copy =
                nir_instr_as_tex(nir_instr_clone(shader, &tex[i]->instr));
             nir_builder_instr_insert(&b, &copy->instr);
             b.cursor = nir_before_instr(&copy->instr);
-            lower_buffer_texture(&b, copy, true, options, 1, false,
-                                 &rgb_out[i]);
+            lower_buffer_texture(&b, copy, true, options,
+                                 AGX_BUFFER_FORMAT_MEMORY_NON_RGBA32, false,
+                                 (int)read_mask, &rgb_out[i]);
          }
       }
 
@@ -1724,14 +1894,16 @@ lower_buffer_format_group(nir_shader *shader, nir_tex_instr *first,
 
       nir_push_else(&b, nif);
       for (unsigned i = 0; i < tex_count; ++i) {
+         const unsigned read_mask = nir_def_components_read(&tex[i]->def);
          nir_tex_instr *copy =
             nir_instr_as_tex(nir_instr_clone(shader, &tex[i]->instr));
          nir_builder_instr_insert(&b, &copy->instr);
          b.cursor = nir_before_instr(&copy->instr);
          /* As in emit_buffer_format_span_branch() */
-         lower_buffer_texture(&b, copy, true, options,
-                              allow_rgba32 ? 0 : AGX_BUFFER_NOT_RGB32, false,
-                              &values[1][i]);
+         lower_buffer_texture(
+            &b, copy, true, options,
+            allow_rgba32 ? AGX_BUFFER_FORMAT_HW : AGX_BUFFER_FORMAT_HW_OR_LONG,
+            false, (int)read_mask, &values[1][i]);
       }
       nir_pop_if(&b, nif);
 
@@ -1920,7 +2092,8 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
 
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
       return lower_buffer_texture(b, tex, buffer_uses_sideband_metadata(options),
-                                  options, -1, false, NULL);
+                                  options, AGX_BUFFER_FORMAT_UNKNOWN, false, -1,
+                                  NULL);
    }
 
    /* Don't lower twice */

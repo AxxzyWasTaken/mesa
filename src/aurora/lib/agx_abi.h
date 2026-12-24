@@ -118,20 +118,25 @@
 #define AGX_G17P_BUFFER_TEXTURE_RAW_NONE     0u
 #define AGX_G17P_BUFFER_TEXTURE_RAW_RGB32    1u
 #define AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32   2u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_R32      3u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_RG32     4u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_IS_UNIFORM_ONLY(kind) \
+   ((kind) >= AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 &&       \
+    (kind) < AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8)
 /* A view past the 2^28 texels a 2D descriptor can address, which the shader
  * reads and writes as plain memory at the exact address; its texture and PBE
  * are clamped stand-ins. Only unsigned integer formats.
  */
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8      3u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8     4u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8   5u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16     6u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16    7u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16  8u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32     9u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32    10u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32  11u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGB10A2 12u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8      5u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8     6u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8   7u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16     8u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16    9u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16  10u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32     11u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32    12u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32  13u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGB10A2 14u
 /* Sparse residency for a texel buffer.  G17P's buffer texture descriptor is
  * never put in AGX_IMAGE_MODE_SPARSE (hk_buffer_view.c builds a plain linear
  * 2D texture), so the hardware has no residency to report for one.  A sparse

@@ -3166,13 +3166,24 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
    struct test_env *e = create_env(chip, false);
    VkDevice dev = hk_device_to_handle(&e->dev);
 
-   e->bviews[0].buffer_metadata.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32;
-   e->bviews[1].buffer_metadata.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_RGB32;
-   e->bviews[2].buffer_metadata.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
+   const uint32_t mode_batches[2][4] = {
+      {
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGB32,
+      },
+      {
+         AGX_G17P_BUFFER_TEXTURE_RAW_NONE,
+         AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+      },
+   };
 
    const VkDescriptorSetLayoutBinding bindings[] = {
-      {0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 3, VK_SHADER_STAGE_ALL, NULL},
-      {1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 3, VK_SHADER_STAGE_ALL, NULL},
+      {0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4, VK_SHADER_STAGE_ALL, NULL},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 4, VK_SHADER_STAGE_ALL, NULL},
    };
    struct hk_descriptor_set_layout *layout =
       create_layout(e, 0, bindings, ARRAY_SIZE(bindings), NULL);
@@ -3185,10 +3196,11 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
    struct hk_descriptor_set set;
    init_set(&set, layout, buf, set_size);
 
-   VkBufferView views[3] = {
+   VkBufferView views[4] = {
       hk_buffer_view_to_handle(&e->bviews[0]),
       hk_buffer_view_to_handle(&e->bviews[1]),
       hk_buffer_view_to_handle(&e->bviews[2]),
+      hk_buffer_view_to_handle(&e->bviews[3]),
    };
    const VkWriteDescriptorSet writes[2] = {
       {
@@ -3196,7 +3208,7 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
          .dstSet = hk_descriptor_set_to_handle(&set),
          .dstBinding = 0,
          .dstArrayElement = 0,
-         .descriptorCount = 3,
+         .descriptorCount = 4,
          .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
          .pTexelBufferView = views,
       },
@@ -3205,37 +3217,44 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
          .dstSet = hk_descriptor_set_to_handle(&set),
          .dstBinding = 1,
          .dstArrayElement = 0,
-         .descriptorCount = 3,
+         .descriptorCount = 4,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
          .pTexelBufferView = views,
       },
    };
-   hk_UpdateDescriptorSets(dev, 2, writes, 0, NULL);
 
-   for (unsigned i = 0; i < 3; ++i) {
-      struct hk_g17p_buffer_texture_metadata meta_u, meta_s;
-      const uint8_t *u_slot =
-         buf + layout->binding[0].offset + i * layout->binding[0].stride;
-      const uint8_t *s_slot =
-         buf + layout->binding[1].offset + i * layout->binding[1].stride;
-      memcpy(&meta_u, u_slot + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
-             sizeof(meta_u));
-      memcpy(&meta_s, s_slot + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
-             sizeof(meta_s));
+   for (unsigned b = 0; b < ARRAY_SIZE(mode_batches); ++b) {
+      for (unsigned i = 0; i < 4; ++i)
+         e->bviews[i].buffer_metadata.rgb32 = mode_batches[b][i];
 
-      assert(meta_u.elements == e->bviews[i].buffer_metadata.elements);
-      assert(meta_u.offset_el == e->bviews[i].buffer_metadata.offset_el);
-      assert(meta_u.address == e->bviews[i].buffer_metadata.address);
-      assert(meta_u.rgb32 == e->bviews[i].buffer_metadata.rgb32);
+      hk_UpdateDescriptorSets(dev, 2, writes, 0, NULL);
 
-      assert(meta_s.elements == e->bviews[i].buffer_metadata.elements);
-      assert(meta_s.offset_el == e->bviews[i].buffer_metadata.offset_el);
-      assert(meta_s.address == e->bviews[i].buffer_metadata.address);
-      const uint32_t expected_storage_mode =
-         e->bviews[i].buffer_metadata.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32
-            ? AGX_G17P_BUFFER_TEXTURE_RAW_NONE
-            : e->bviews[i].buffer_metadata.rgb32;
-      assert(meta_s.rgb32 == expected_storage_mode);
+      for (unsigned i = 0; i < 4; ++i) {
+         struct hk_g17p_buffer_texture_metadata meta_u, meta_s;
+         const uint8_t *u_slot =
+            buf + layout->binding[0].offset + i * layout->binding[0].stride;
+         const uint8_t *s_slot =
+            buf + layout->binding[1].offset + i * layout->binding[1].stride;
+         memcpy(&meta_u, u_slot + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+                sizeof(meta_u));
+         memcpy(&meta_s, s_slot + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+                sizeof(meta_s));
+
+         assert(meta_u.elements == e->bviews[i].buffer_metadata.elements);
+         assert(meta_u.offset_el == e->bviews[i].buffer_metadata.offset_el);
+         assert(meta_u.address == e->bviews[i].buffer_metadata.address);
+         assert(meta_u.rgb32 == e->bviews[i].buffer_metadata.rgb32);
+
+         assert(meta_s.elements == e->bviews[i].buffer_metadata.elements);
+         assert(meta_s.offset_el == e->bviews[i].buffer_metadata.offset_el);
+         assert(meta_s.address == e->bviews[i].buffer_metadata.address);
+         const uint32_t expected_storage_mode =
+            AGX_G17P_BUFFER_TEXTURE_RAW_IS_UNIFORM_ONLY(
+               e->bviews[i].buffer_metadata.rgb32)
+               ? AGX_G17P_BUFFER_TEXTURE_RAW_NONE
+               : e->bviews[i].buffer_metadata.rgb32;
+         assert(meta_s.rgb32 == expected_storage_mode);
+      }
    }
 
    free(buf);
