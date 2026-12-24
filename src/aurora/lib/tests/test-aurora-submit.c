@@ -1064,9 +1064,19 @@ test_flags_and_features(void)
                    DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES) ==
                 (pair_feats[i] == narrows));
          assert(!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS));
+         /* Everywhere else a render's fragment stage names the previous
+          * render, which tiling that names any render then waits for. */
+         assert(agx_aurora_v2_tiling_waits_previous(&m.info) ==
+                (pair_feats[i] != narrows));
       }
    }
    m.info.feat_compat = 0;
+   struct drm_aurora_device_info m5_info = m.info;
+   m5_info.hal_generation = 300;
+   assert(!agx_aurora_v2_tiling_waits_previous(&m5_info));
+   m5_info.hal_generation = 200;
+   m5_info.sched_tier = DRM_AURORA_TIER_SKSM_HAL300;
+   assert(!agx_aurora_v2_tiling_waits_previous(&m5_info));
 
    /* The kernel feature bit controls the launch format independently of
     * the firmware version reported in device info. */

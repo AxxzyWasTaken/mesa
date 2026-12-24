@@ -2497,6 +2497,102 @@ test_g17p_tiling_order(void)
    T("no pass of a staged chain takes fragment barriers", flagged == 0);
 }
 
+/* What the tiling of a render waited for where naming any render waits for
+ * the previous one (hk_sync_queue::ta_waits_previous). */
+static void
+test_g17p_tiling_waited(void)
+{
+   T("nothing has waited yet", !hk_drm_g17p_tiling_waited(40, 0, 0) &&
+                                  !hk_drm_g17p_tiling_waited(0, 0, 0));
+   /* Render 41 was staged: its tiling named render 38 and waited for 40. */
+   T("a render the earlier tiling waited for need not be named",
+     hk_drm_g17p_tiling_waited(41, 40, 41) &&
+        hk_drm_g17p_tiling_waited(43, 39, 41));
+   T("the render whose tiling waited has not finished itself",
+     !hk_drm_g17p_tiling_waited(41, 41, 41));
+   T("a render that need not tile after it learns nothing from it",
+     !hk_drm_g17p_tiling_waited(40, 39, 41));
+
+   /* Every chain of LEN renders with each choice of what the two halves need,
+    * of a narrower compute prefix and of the size, through the choice in
+    * hk_queue.c with and without the rule, and through what drm/aurora
+    * promises: tiling that names a render starts after the previous render has
+    * finished, and tiling kicks run in the order of the whole prefixes. */
+   enum { LEN = 5 };
+   unsigned radix[LEN], chains = 1;
+   for (unsigned n = 0; n < LEN; ++n) {
+      /* 0 <= vertex <= whole <= n, a compute split, and the size */
+      radix[n] = (n + 1) * (n + 2) / 2 * 4;
+      chains *= radix[n];
+   }
+
+   unsigned lost = 0, later = 0, earlier = 0, large_changed = 0;
+   for (unsigned id = 0; id < chains; ++id) {
+      /* What had finished when each render's tiling started, and whether the
+       * tiling named a render. */
+      uint64_t done[2][LEN + 1] = {{0}};
+      bool names[2][LEN + 1] = {{false}};
+      for (unsigned rule = 0; rule < 2; ++rule) {
+         uint64_t cover = 0, waited = 0;
+         unsigned rest = id;
+         for (unsigned n = 0; n < LEN; ++n) {
+            const unsigned pick = rest % radix[n];
+            rest /= radix[n];
+            const bool small = pick & 1, cdm = pick & 2;
+            uint64_t whole = 0, vertex = pick >> 2;
+            while (vertex > whole)
+               vertex -= ++whole;
+
+            uint64_t named = vertex;
+            if (rule && small &&
+                hk_drm_g17p_tiling_waited(whole, vertex, waited)) {
+               named = 0;
+               hk_drm_g17p_tiling_cover_staged(vertex, &cover);
+            } else if (cdm) {
+               uint16_t barrier = DRM_ASAHI_BARRIER_NONE;
+               if (small) {
+                  hk_drm_g17p_tiling_drop_covered(0, n, whole, vertex, &barrier,
+                                                  &named, &cover);
+               } else {
+                  hk_drm_g17p_tiling_cover_staged(vertex, &cover);
+               }
+            } else {
+               uint64_t next = cover;
+               if (hk_drm_g17p_tiling_ordered(0, n, whole, vertex,
+                                              vertex == 0 && whole != 0,
+                                              &next)) {
+                  named = 0;
+               } else if (hk_drm_g17p_stage_render_prefix(
+                             DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2, true,
+                             whole, vertex)) {
+                  hk_drm_g17p_tiling_cover_staged(vertex, &cover);
+               } else {
+                  cover = next;
+               }
+            }
+            if (named)
+               waited = n + 1;
+
+            uint64_t ready = named ? n : 0;
+            for (unsigned p = 1; p <= whole; ++p)
+               ready = MAX2(ready, done[rule][p]);
+            done[rule][n + 1] = ready;
+            names[rule][n + 1] = named != 0;
+            lost += ready < vertex;
+            if (rule) {
+               later += ready > done[0][n + 1];
+               earlier += ready < done[0][n + 1];
+               large_changed += !small && names[0][n + 1] != names[1][n + 1];
+            }
+         }
+      }
+   }
+   T("no chain tiles before a render its vertex half needs", lost == 0);
+   T("no chain tiles later than without the rule", later == 0);
+   T("some chains tile earlier with it", earlier > 0);
+   T("a render that may overflow names what it named", large_changed == 0);
+}
+
 /* Sibling kernel queues: once siblings have run compute work, the primary
  * kernel queue's compute ordinals run ahead of the queue's own (base 20,
  * kernel queue 50). Both prefixes of a split render, the whole one and the
@@ -15886,6 +15982,7 @@ main(void)
    test_discard_transition_carry();
    test_g17p_vertex_after_memory_writers();
    test_g17p_tiling_order();
+   test_g17p_tiling_waited();
    test_sibling_prefix();
    test_chain_first_skips_empty_buffers();
    test_timestamp_carrier_with_lowered_wait();
@@ -16916,6 +17013,7 @@ main(void)
         hk_sync_host_flush_prefix(&uq->sync, HK_SYNC_GFX, prior_base, sq_count,
                                   fb, fp));
       uq->sync.ta_cover = 999;
+      uq->sync.ta_waited = 999;
 
       T("undo detached after resolve", uq->sync.undo == NULL);
       T("undo small stays inline",

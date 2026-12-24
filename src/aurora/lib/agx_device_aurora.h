@@ -107,6 +107,18 @@ agx_aurora_v2_m5_commands(const struct drm_aurora_device_info *info)
           info->sched_tier >= DRM_AURORA_TIER_SKSM_HAL300;
 }
 
+/* Whether tiling that names any earlier render starts after every earlier
+ * render of its queue. Classic and HAL200 kernels hold such tiling for the
+ * later of the renders its two stages name, because a partial render runs
+ * fragment work while the render tiles, and agx_aurora_v2_submit() names the
+ * previous render for the fragment stage unless it narrows render prefixes. */
+static inline bool
+agx_aurora_v2_tiling_waits_previous(const struct drm_aurora_device_info *info)
+{
+   return !agx_aurora_v2_m5_commands(info) &&
+          !agx_aurora_v2_narrows_render_prior(info->feat_compat);
+}
+
 static inline bool
 agx_aurora_render_prior(const struct agx_device *dev)
 {
