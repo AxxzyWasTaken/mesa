@@ -138,6 +138,7 @@ void hk_host_reset_timestamp_queries(const struct hk_ts_query_reset *resets,
                                      unsigned count);
 
 struct hk_as_pending_prop_write;
+struct hk_as_pending_qcopy;
 struct hk_buffer;
 void hk_cmd_write_as_properties_batch(
    struct hk_cmd_buffer *cmd, const struct hk_as_pending_prop_write *writes,
@@ -146,6 +147,9 @@ void hk_cmd_copy_query_pool_results_immediate(
    struct hk_cmd_buffer *cmd, struct hk_query_pool *pool, uint32_t firstQuery,
    uint32_t queryCount, struct hk_buffer *dst_buffer, VkDeviceSize dstOffset,
    VkDeviceSize stride, VkQueryResultFlags flags);
+void hk_cmd_copy_query_pool_results_batch(
+   struct hk_cmd_buffer *cmd, const struct hk_as_pending_qcopy *qcopies,
+   uint32_t count);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_query_pool, vk.base, VkQueryPool,
                                VK_OBJECT_TYPE_QUERY_POOL)
