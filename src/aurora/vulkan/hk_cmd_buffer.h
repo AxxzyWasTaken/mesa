@@ -6058,6 +6058,11 @@ struct hk_cmd_buffer {
           * visible or WAW-ordered to non-attachment stages/accesses/layouts,
           * so a disjoint following render pass must flush it first. */
          bool non_att_visible;
+         /* True if the cleared image was in a layout that hides it from
+          * storage descriptors (e.g. COLOR_ATTACHMENT_OPTIMAL or
+          * TRANSFER_DST_OPTIMAL) when deferred and no subsequent barrier in
+          * this command buffer exposed it to a storage-capable layout. */
+         bool layout_hidden;
          /* Finalized clear-only VDM stream kept alive when an empty clear
           * pass, or on M5 vkCmdClear*Image() of a compressed image, is
           * deferred on native AGX3 / M5. Dropped if every cleared
@@ -7839,6 +7844,11 @@ void hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
 bool hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     VkImageAspectFlags aspects, const VkClearValue *value,
                     uint32_t range_count, const VkImageSubresourceRange *ranges);
+bool hk_defer_clear_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                       VkImageAspectFlags aspects, const VkClearValue *value,
+                       uint32_t range_count,
+                       const VkImageSubresourceRange *ranges,
+                       bool layout_hidden);
 void hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd,
                                 struct hk_cs *vdm_cs);
 const VkRenderingInfo *
