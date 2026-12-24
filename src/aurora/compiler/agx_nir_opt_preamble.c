@@ -1849,6 +1849,198 @@ agx_nir_export_select_flags_as_halves(nir_shader *nir, bool branches)
    return true;
 }
 
+static bool
+is_finite_nonzero_f16_bits(uint16_t bits)
+{
+   const uint16_t exp = bits & 0x7c00u;
+   return exp != 0 && exp != 0x7c00u;
+}
+
+/* Match a 32-bit zero-extended FP16 boolean flag stored by opt_preamble_flag:
+ * either `u2u32(bcsel(c, nz_f16, +0.0h))` or a constant-folded
+ * `bcsel(c, 0x0000xxxx, 0x00000000)` where `xxxx` is finite non-zero FP16.
+ * Because +0.0h encodes as 0x00000000 and the non-zero arm encodes as a
+ * non-zero 32-bit word, `fneu(u16, 0.0h)` and `ine(u32, 0)` are identical. */
+static bool
+store_is_word_f16_flag(const nir_intrinsic_instr *store)
+{
+   if (store->src[0].ssa->num_components != 1 ||
+       store->src[0].ssa->bit_size != 32)
+      return false;
+
+   nir_scalar s = nir_scalar_chase_movs(nir_scalar_resolved(store->src[0].ssa, 0));
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   if (nir_scalar_alu_op(s) == nir_op_u2u32) {
+      nir_scalar inner = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (!nir_scalar_is_alu(inner) || nir_scalar_alu_op(inner) != nir_op_bcsel ||
+          inner.def->bit_size != 16)
+         return false;
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 2));
+      if (!nir_scalar_is_const(a) || !nir_scalar_is_const(b))
+         return false;
+      uint16_t va = (uint16_t)nir_scalar_as_uint(a);
+      uint16_t vb = (uint16_t)nir_scalar_as_uint(b);
+      return (va == 0 && is_finite_nonzero_f16_bits(vb)) ||
+             (vb == 0 && is_finite_nonzero_f16_bits(va));
+   }
+
+   if (nir_scalar_alu_op(s) == nir_op_bcsel) {
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 2));
+      if (!nir_scalar_is_const(a) || !nir_scalar_is_const(b))
+         return false;
+      uint32_t va = (uint32_t)nir_scalar_as_uint(a);
+      uint32_t vb = (uint32_t)nir_scalar_as_uint(b);
+      return (va == 0 && (vb >> 16) == 0 && is_finite_nonzero_f16_bits(vb)) ||
+             (vb == 0 && (va >> 16) == 0 && is_finite_nonzero_f16_bits(va));
+   }
+
+   return false;
+}
+
+static bool
+rewrite_preamble_flag_ifs_in_list(nir_builder *b, struct exec_list *cf_list,
+                                  const BITSET_WORD *valid_word)
+{
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool invert = false;
+         nir_scalar cond = nir_scalar_chase_movs(
+            nir_scalar_resolved(nif->condition.ssa, 0));
+         while (nir_scalar_is_alu(cond) &&
+                nir_scalar_alu_op(cond) == nir_op_inot &&
+                cond.def->bit_size == 1 && cond.def->num_components == 1) {
+            invert = !invert;
+            cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+         }
+
+         if (nir_scalar_is_alu(cond) &&
+             (nir_scalar_alu_op(cond) == nir_op_fneu ||
+              nir_scalar_alu_op(cond) == nir_op_feq)) {
+            if (nir_scalar_alu_op(cond) == nir_op_feq)
+               invert = !invert;
+            for (unsigned i = 0; i < 2; ++i) {
+               nir_scalar lhs =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, i));
+               nir_scalar rhs =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1 - i));
+               if (!nir_scalar_is_const(rhs) || rhs.def->bit_size != 16 ||
+                   nir_scalar_as_float(rhs) != 0.0)
+                  continue;
+               if (lhs.def->bit_size != 16 || lhs.def->num_components != 1 ||
+                   lhs.comp != 0)
+                  continue;
+               nir_instr *li = nir_def_instr(lhs.def);
+               if (li->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(li);
+               if (intr->intrinsic != nir_intrinsic_load_preamble ||
+                   nir_intrinsic_preamble_class(intr) !=
+                      nir_preamble_class_general)
+                  continue;
+               unsigned base = nir_intrinsic_base(intr);
+               if (base >= 512 || !BITSET_TEST(valid_word, base))
+                  continue;
+
+               b->cursor = nir_before_cf_node(&nif->cf_node);
+               nir_def *word = nir_load_preamble(b, 1, 32, .base = base);
+               nir_def *new_cond =
+                  invert ? nir_ieq_imm(b, word, 0) : nir_ine_imm(b, word, 0);
+               nir_src_rewrite(&nif->condition, new_cond);
+               progress = true;
+               break;
+            }
+         }
+
+         progress |= rewrite_preamble_flag_ifs_in_list(b, &nif->then_list,
+                                                       valid_word);
+         progress |= rewrite_preamble_flag_ifs_in_list(b, &nif->else_list,
+                                                       valid_word);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |=
+            rewrite_preamble_flag_ifs_in_list(b, &loop->body, valid_word);
+         progress |= rewrite_preamble_flag_ifs_in_list(b, &loop->continue_list,
+                                                       valid_word);
+      }
+   }
+
+   return progress;
+}
+
+/* Late passes (such as guard_uniform_blend and sink_varyings) can turn
+ * `bcsel(fneu(load_preamble_16(base), 0.0h), ...)` into an `if` after
+ * opt_preamble_flag has already run. Lower those branch conditions back to
+ * native 32-bit `ine(load_preamble_32(base), 0)` when `@preamble` uniquely
+ * writes a zero-extended FP16 flag word at `base`. */
+bool
+agx_nir_opt_preamble_flag_ifs(nir_shader *shader)
+{
+   nir_function_impl *main = nir_shader_get_entrypoint(shader);
+   if (!main || !main->preamble || !main->preamble->impl) {
+      if (main)
+         nir_no_progress(main);
+      return false;
+   }
+   nir_function_impl *pre = main->preamble->impl;
+
+   BITSET_DECLARE(valid_word, 512) = {0};
+   BITSET_DECLARE(seen_half, 512) = {0};
+   BITSET_DECLARE(dirty_half, 512) = {0};
+
+   nir_foreach_block(block, pre) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_preamble ||
+             nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+            continue;
+
+         const unsigned base = nir_intrinsic_base(intr);
+         const unsigned halves =
+            MAX2(intr->src[0].ssa->bit_size, 16) *
+            intr->src[0].ssa->num_components / 16;
+         const bool unconditional = block->cf_node.parent == &pre->cf_node;
+         const bool ok = unconditional && !(base & 1u) && base + 2 <= 512 &&
+                         store_is_word_f16_flag(intr);
+
+         for (unsigned h = base; h < MIN2(base + halves, 512u); ++h) {
+            if (BITSET_TEST(seen_half, h))
+               BITSET_SET(dirty_half, h);
+            BITSET_SET(seen_half, h);
+            if (!ok)
+               BITSET_SET(dirty_half, h);
+         }
+         if (ok)
+            BITSET_SET(valid_word, base);
+      }
+   }
+
+   for (unsigned base = 0; base + 1 < 512; ++base) {
+      if (BITSET_TEST(valid_word, base) &&
+          (BITSET_TEST(dirty_half, base) || BITSET_TEST(dirty_half, base + 1)))
+         BITSET_CLEAR(valid_word, base);
+   }
+
+   nir_no_progress(pre);
+   if (BITSET_IS_EMPTY(valid_word)) {
+      nir_no_progress(main);
+      return false;
+   }
+
+   nir_builder b = nir_builder_create(main);
+   bool progress = rewrite_preamble_flag_ifs_in_list(&b, &main->body, valid_word);
+   nir_progress(progress, main, nir_metadata_control_flow);
+   return progress;
+}
+
 /*
  * A constant read of a buffer under non-uniform control flow would serve the
  * constant program as well as any other, but hoisting it makes the read happen
