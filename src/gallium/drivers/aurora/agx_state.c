@@ -4435,14 +4435,18 @@ agx_compile_variant(struct agx_device *dev,
             NIR_PASS(_, nir, nir_opt_constant_folding);
             /* Kills go into the one testing update where they can: a
              * kill-only update of part of a multisampled pixel loses the
-             * killed samples' previous contents. Depth/stencil exports and
-             * memory writes keep the kills where they happen. */
+             * killed samples' previous contents. Memory writes keep the
+             * kills where they happen. Depth/stencil exports leave nothing to
+             * lower: the epilog gets the discards as a sample mask, and its
+             * depth/stencil writes run the tests. */
             const uint64_t zs = BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
                                 BITFIELD64_BIT(FRAG_RESULT_STENCIL);
-            if (!(nir->info.outputs_written & zs) && !nir->info.writes_memory)
-               NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update);
-            else
-               NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred);
+            if (!(nir->info.outputs_written & zs)) {
+               if (!nir->info.writes_memory)
+                  NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update);
+               else
+                  NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred);
+            }
          }
       } else if (nir->info.fs.uses_sample_shading) {
          /* Ensure the sample ID is preserved in register */
