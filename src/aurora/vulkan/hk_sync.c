@@ -1470,6 +1470,8 @@ hk_sync_note_xfer_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const struct hk_sync_xfer_dst *dst = &st->xfer_dst;
    assert(cs->type == HK_CS_CDM);
    cs->has_unflushed_xfer_write = true;
+   if (!dst->img_bloom_known || dst->img_bloom != 0)
+      cs->has_unflushed_xfer_image_write = true;
    cs->sync.xfer_img_bloom |= dst->img_bloom_known ? dst->img_bloom : UINT64_MAX;
 
    if (dst->valid && !dst->device_address) {

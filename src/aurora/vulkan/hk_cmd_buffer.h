@@ -3181,6 +3181,15 @@ struct hk_cs {
     * poisoning subsequent pure-SSBO compute barriers. */
    bool has_unflushed_xfer_write;
 
+   /* Per-stream flag set alongside has_unflushed_xfer_write whenever a
+    * transfer write in this CDM stream may target an image (or sparse /
+    * raw-address buffer whose backing memory can alias an image). Cleared on
+    * any strong CDM flush. While false, buffer-only global-store transfers
+    * cannot alias optimal VkImages when live_linear_image_buffer_aliases == 0,
+    * allowing optimal-texture-reading SSBO compute shaders to defer flushes
+    * under weak ordering. */
+   bool has_unflushed_xfer_image_write;
+
    /* AGX3 CDM: sticky deferred visibility obligation from a TRANSFER_WRITE ->
     * non-TRANSFER barrier recorded while this stream holds transfer writes.
     * Skipped by subsequent independent CopyBufferToImage uploads and flushed
@@ -4770,6 +4779,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
       a->has_unflushed_xfer_write = false;
+      a->has_unflushed_xfer_image_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
       a->pending_xfer_chain = false;
@@ -4804,6 +4814,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
       a->has_unflushed_xfer_write = false;
+      a->has_unflushed_xfer_image_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
       a->pending_xfer_chain = false;
@@ -6514,6 +6525,10 @@ bool hk_agx3_shader_needs_ssbo_flush_for_cdm(
    const struct hk_linked_shader *linked);
 bool hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                           const struct hk_shader *s);
+bool hk_agx3_shader_is_pure_ssbo_for_xfer(struct hk_cmd_buffer *cmd,
+                                          const struct hk_cs *cs,
+                                          const struct hk_shader *s,
+                                          const struct hk_linked_shader *linked);
 void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs, bool needs_flush,
                                      bool writes_images);
@@ -8202,6 +8217,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          cmd->sync.xfer_dst.img_bloom_known ? cmd->sync.xfer_dst.img_bloom
                                             : UINT64_MAX;
       (*ptr)->has_unflushed_xfer_write = true;
+      if (!cmd->sync.xfer_dst.img_bloom_known ||
+          cmd->sync.xfer_dst.img_bloom != 0)
+         (*ptr)->has_unflushed_xfer_image_write = true;
       if (agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip))
          hk_sync_note_xfer_write(cmd, *ptr);
    }

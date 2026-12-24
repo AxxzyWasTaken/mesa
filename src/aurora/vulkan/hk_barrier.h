@@ -182,6 +182,13 @@ enum hk_cdm_ssbo_barrier_flags {
     * (agx_chip_cdm_indirect_arg_weak()). Never admits DRAW_INDIRECT as a
     * producer stage. */
    HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST = 1u << 2,
+   /* Admit batched same-layout VkImageMemoryBarrier2 entries whose
+    * srcAccessMask carries COLOR_ATTACHMENT_WRITE_BIT or
+    * DEPTH_STENCIL_ATTACHMENT_WRITE_BIT when the open CDM stream holds no
+    * graphics/FS2CS work (!fs2cs_stream && !gfx_open); any prior VDM
+    * attachment writes are ordered by hk_sync_pipeline_barrier_info().
+    * TRANSFER_WRITE_BIT and layout changes remain rejected. */
+   HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES = 1u << 3,
 };
 
 bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
@@ -194,12 +201,28 @@ bool hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep);
  * independent CopyBufferToImage uploads in the same AGX3 CDM stream. */
 bool hk_dependency_is_deferrable_xfer_visibility(const VkDependencyInfo *dep);
 
+enum hk_coherent_xfer_barrier_flags {
+   /* Admit batched COLOR_ATTACHMENT_WRITE_BIT and
+    * DEPTH_STENCIL_ATTACHMENT_WRITE_BIT in srcAccessMask when the open CDM
+    * stream holds no graphics/FS2CS work (!fs2cs_stream && !gfx_open). Prior
+    * VDM attachment writes are ordered by hk_sync_pipeline_barrier_info(). */
+   HK_COHERENT_XFER_ALLOW_ATT_WRITE = 1u << 0,
+   /* Treat any barrier entry whose srcStageMask includes a transfer stage (or
+    * ALL_COMMANDS) with non-zero allowed srcAccessMask (e.g. batched
+    * SHADER_WRITE / SHADER_READ / attachment writes without TRANSFER_WRITE)
+    * as qualifying for coherent global-store deferral in a non-image transfer
+    * stream where all unflushed writes are already coherent global stores. */
+   HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC = 1u << 1,
+};
+
 /* Whether a sync2 dependency contains only non-host, non-descriptor-buffer GPU
  * barriers without image decompress/TRANSFER_SRC transitions, so an open
  * global-store-only transfer CDM stream on agx_chip_cdm_pure_ssbo_weak() chips
  * can keep the weak 0x60000160 ordering barrier across consecutive coherent
  * global-store transfers while deferring the strong cache flush until a
  * non-global-store consumer or stream close. */
+bool hk_dependency_is_coherent_xfer_barrier_ex(const VkDependencyInfo *dep,
+                                               uint32_t flags);
 bool hk_dependency_is_coherent_xfer_barrier(const VkDependencyInfo *dep);
 
 /* Whether a dependency orders only transfers among themselves: every stage it
