@@ -286,9 +286,12 @@ sim_compile_meta_shader(struct hk_device *dev,
    gs->obj = *out;
    gs->builder = input->builder;
 
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options, NULL);
+   const bool conservative = input->key[0] == HK_META_GS_CONSERVATIVE;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      conservative ? "hk_conservative_defer" : NULL);
    input->builder(&b, key);
+   const unsigned gs_vertices_out = b.shader->info.gs.vertices_out;
    sim_optimize(b.shader);
 
    struct poly_gs_info info;
@@ -296,9 +299,16 @@ sim_compile_meta_shader(struct hk_device *dev,
    nir[HK_GS_VARIANT_MAIN] = b.shader;
    CHECK(hk_nir_lower_gs_ex(
       b.shader, &nir[HK_GS_VARIANT_COUNT], &nir[HK_GS_VARIANT_RAST],
-      &nir[HK_GS_VARIANT_RAST_SW], &nir[HK_GS_VARIANT_PRE], &info, NULL,
-      HK_GS_RAY_QUERY_NONE, hk_gs_side_effects_mode(dev->dev.chip), NULL,
-      false));
+      conservative ? NULL : &nir[HK_GS_VARIANT_RAST_SW],
+      &nir[HK_GS_VARIANT_PRE], &info, NULL, HK_GS_RAY_QUERY_NONE,
+      hk_gs_side_effects_mode(dev->dev.chip), NULL, false));
+   if (conservative) {
+      hk_nir_conservative_expand_outputs(nir[HK_GS_VARIANT_RAST], key,
+                                         gs_vertices_out);
+      nir[HK_GS_VARIANT_RAST_SW] =
+         nir_shader_clone(NULL, nir[HK_GS_VARIANT_RAST]);
+      CHECK(nir[HK_GS_VARIANT_RAST_SW]);
+   }
    const struct poly_gs_info *compiled = &hk_count_gs_variant(gs->obj)->info.gs;
    CHECK(info.shape == compiled->shape && info.mode == compiled->mode);
    CHECK(info.max_indices == compiled->max_indices);
@@ -894,6 +904,11 @@ sim_rasterize(struct agx_draw draw, struct sim_result *r)
    struct hk_cmd_buffer *cmd = &sim->cmd;
    const struct hk_shader *hw = hk_bound_hw_vs(&cmd->state.gfx);
    const enum mesa_prim prim = hk_rast_prim(cmd);
+   if (sim->draw->conservative &&
+       (sim->dev.dev.chip == AGX_CHIP_G18G ||
+        sim->dev.dev.chip == AGX_CHIP_G17G)) {
+      CHECK(hw->b.info.scratch_size == 0);
+   }
    nir_shader *nir = sim_nir(hw);
    if (agx_is_indirect(draw.b)) {
       const uint32_t *args = sim_ptr(draw.b.ptr, 20, false);
@@ -2261,6 +2276,7 @@ test_narrow_outputs(void)
       {31, 1, ALL, 98},
       /* 128 components with gl_Position, all that the API allows. */
       {1, 30, ALL, 124, VARYING_BIT_VIEWPORT, VARYING_BIT_VIEWPORT},
+      {1, 30, DILATE, 124, 0, VARYING_BIT_PRIMITIVE_ID},
       {1, 30, CAPTURE, 124, VARYING_BIT_LAYER, VARYING_BIT_LAYER},
       /* Those leave no word for gl_PrimitiveID. */
       {1, 30, CAPTURE, 124, VARYING_BIT_LAYER, VARYING_BIT_PRIMITIVE_ID},
@@ -2295,7 +2311,11 @@ test_narrow_outputs(void)
       const uint64_t others =
          cases[i].others | (cases[i].culls ? VARYING_BIT_CLIP_DIST0 : 0);
       const bool reads_id = cases[i].read & VARYING_BIT_PRIMITIVE_ID;
-      const bool passes_id = reads_id && cases[i].words < 124;
+      const bool passes_id =
+         reads_id &&
+         (cases[i].words < 124 ||
+          (!cases[i].others && !cases[i].culls &&
+           3 * cases[i].vec3s + 4 * cases[i].vec4s < 124));
       u_foreach_bit(test, cases[i].tests) {
          const bool xfb = test != 0, conservative = test != 1;
          struct sim_draw draw = {
@@ -2676,6 +2696,7 @@ main(int argc, char **argv)
       {"shared_g13g", AGX_CHIP_G13G, test_shared_location},
       {"shared_g17p", AGX_CHIP_G17P, test_shared_location},
       {"shared_g17g", AGX_CHIP_G17G, test_shared_location},
+      {"shared_g18g", AGX_CHIP_G18G, test_shared_location},
       {"stream_query_g13g", AGX_CHIP_G13G, test_stream_query},
       {"stream_query_g17p", AGX_CHIP_G17P, test_stream_query},
       {"stream_query_g17g", AGX_CHIP_G17G, test_stream_query},

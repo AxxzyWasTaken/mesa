@@ -468,6 +468,10 @@ unsigned
 agx_g18g_native_mixed_layered_epilog_mask(
    const struct agx_tilebuffer_layout *tib);
 
+unsigned
+agx_g18g_native_mixed_resident_epilog_mask(
+   const struct agx_tilebuffer_layout *tib);
+
 /* The IMGWBLK f29 tile class Apple's end of tile uses for a witnessed format:
  * 0 8-bit integer lanes, 1 16-bit lanes, 2 32-bit lanes, 3 tile bytes in the
  * attachment's own encoding (8-bit normalized, RGB10A2, R11G11B10F). */

@@ -596,6 +596,111 @@ cse_block_pressure(agx_context *ctx, agx_block *block, unsigned position,
 }
 
 static bool
+is_negatable_float_diff(const agx_instr *I)
+{
+   if ((I->op != AGX_OPCODE_FADD && I->op != AGX_OPCODE_HADD) ||
+       I->nr_dests != 1 || I->nr_srcs != 2 || I->saturate ||
+       !I->no_signed_zero || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory || agx_channels(I->dest[0]) != 1)
+      return false;
+
+   if (I->src[0].abs || I->src[1].abs || I->src[0].neg == I->src[1].neg)
+      return false;
+
+   if ((I->src[0].type != AGX_INDEX_NORMAL &&
+        I->src[0].type != AGX_INDEX_UNIFORM) ||
+       (I->src[1].type != AGX_INDEX_NORMAL &&
+        I->src[1].type != AGX_INDEX_UNIFORM))
+      return false;
+
+   return true;
+}
+
+static bool
+use_accepts_negated_diff(const agx_context *ctx, const agx_instr *user,
+                         unsigned src_idx)
+{
+   enum agx_size expected_size;
+   switch (user->op) {
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_FFMA:
+      expected_size = AGX_SIZE_32;
+      break;
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_HFMA:
+      expected_size = AGX_SIZE_16;
+      break;
+   default:
+      return false;
+   }
+
+   if (user->nr_dests != 1 || user->dest[0].memory)
+      return false;
+
+   /* If the consumer already takes |src|, negating the input is a no-op. */
+   if (user->src[src_idx].abs)
+      return true;
+
+   if (user->dest[0].size != expected_size || user->round_toward_zero)
+      return false;
+
+   /* Post-legalization AGX3 packing rejects .neg on HMUL, AGX3B HADD,
+    * AGX3C saturated HADD, and AGX3B saturated HFMA. */
+   if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding)) {
+      const enum agx_isa_encoding enc = ctx->key->dev.encoding;
+      if (user->op == AGX_OPCODE_HMUL)
+         return false;
+      if (user->op == AGX_OPCODE_HADD &&
+          (enc == AGX_ISA_ENCODING_AGX3B ||
+           (user->saturate && !ctx->key->dev.emit_agx3d)))
+         return false;
+      if (user->op == AGX_OPCODE_HFMA && user->saturate &&
+          enc == AGX_ISA_ENCODING_AGX3B)
+         return false;
+   }
+
+   /* Keep all operands register-based and same-width so flipping .neg never
+    * invalidates AGX3 uniform or mixed-width float operand encodings. */
+   agx_foreach_src(user, s) {
+      if (user->src[s].type != AGX_INDEX_NORMAL || user->src[s].memory ||
+          user->src[s].size != expected_size)
+         return false;
+   }
+   return true;
+}
+
+static agx_instr *
+find_negated_float_diff(struct set *instr_set, agx_instr *I)
+{
+   if (!is_negatable_float_diff(I))
+      return NULL;
+
+   /* Mutate I in place rather than copying onto the stack so struct padding
+    * bytes hashed by hash_instr stay identical to heap-allocated instructions. */
+   const bool saved_neg0 = I->src[0].neg;
+   const bool saved_neg1 = I->src[1].neg;
+   const bool saved_nsz = I->no_signed_zero;
+
+   I->src[0].neg = !saved_neg0;
+   I->src[1].neg = !saved_neg1;
+   struct set_entry *entry = _mesa_set_search(instr_set, I);
+   if (!entry) {
+      /* An earlier difference computed with signed-zero preservation still
+       * produces the exact negated value for every non-zero result, which is
+       * valid for a consumer with no_signed_zero = true. */
+      I->no_signed_zero = false;
+      entry = _mesa_set_search(instr_set, I);
+   }
+
+   I->src[0].neg = saved_neg0;
+   I->src[1].neg = saved_neg1;
+   I->no_signed_zero = saved_nsz;
+   return entry ? (agx_instr *)entry->key : NULL;
+}
+
+static bool
 block_has_two_cse_candidates(const agx_context *ctx, agx_block *block)
 {
    unsigned n = 0;
@@ -634,6 +739,50 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
                                : calloc(ctx->alloc, sizeof(*replacement));
    if (replacement == stack_replacement)
       memset(stack_replacement, 0, ctx->alloc * sizeof(*replacement));
+   uint8_t stack_repl_neg[1024];
+   uint8_t *repl_neg = ctx->alloc <= ARRAY_SIZE(stack_repl_neg)
+                          ? stack_repl_neg
+                          : calloc(ctx->alloc, sizeof(*repl_neg));
+   if (repl_neg == stack_repl_neg)
+      memset(stack_repl_neg, 0, ctx->alloc * sizeof(*repl_neg));
+
+   /* Precompute which negatable float differences have all uses inside their
+    * defining block and accept a negated operand without extra copies. */
+   BITSET_WORD *can_negate_cse = NULL;
+   agx_block **def_block = NULL;
+   bool any_neg_diff = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (is_negatable_float_diff(I) && instr_can_cse(ctx, I)) {
+         any_neg_diff = true;
+         break;
+      }
+   }
+   if (any_neg_diff) {
+      can_negate_cse = BITSET_CALLOC(ctx->alloc);
+      def_block = calloc(ctx->alloc, sizeof(*def_block));
+      if (can_negate_cse && def_block) {
+         agx_foreach_block(ctx, block) {
+            agx_foreach_instr_in_block(block, I) {
+               if (is_negatable_float_diff(I) && instr_can_cse(ctx, I)) {
+                  const unsigned v = I->dest[0].value;
+                  BITSET_SET(can_negate_cse, v);
+                  def_block[v] = block;
+               }
+            }
+         }
+         agx_foreach_block(ctx, block) {
+            agx_foreach_instr_in_block(block, I) {
+               agx_foreach_ssa_src(I, s) {
+                  const unsigned v = I->src[s].value;
+                  if (BITSET_TEST(can_negate_cse, v) &&
+                      (block != def_block[v] ||
+                       !use_accepts_negated_diff(ctx, I, s)))
+                     BITSET_CLEAR(can_negate_cse, v);
+               }
+            }
+         }
+      }
+   }
    struct util_dynarray touched_repl = UTIL_DYNARRAY_INIT;
    unsigned stack_last[1024];
    unsigned *last = NULL;
@@ -728,8 +877,10 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
       if (!block_has_two_cse_candidates(ctx, block))
          continue;
 
-      util_dynarray_foreach(&touched_repl, unsigned, v)
+      util_dynarray_foreach(&touched_repl, unsigned, v) {
          replacement[*v] = agx_null();
+         repl_neg[*v] = 0;
+      }
       util_dynarray_clear(&touched_repl);
       if (instr_set->entries > 0)
          _mesa_set_clear(instr_set, NULL);
@@ -763,20 +914,39 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
       agx_foreach_instr_in_block(block, instr) {
          ++position;
          agx_foreach_ssa_src(instr, s) {
-            agx_index repl = replacement[instr->src[s].value];
+            const unsigned v = instr->src[s].value;
+            agx_index repl = replacement[v];
             if (!agx_is_null(repl)) {
+               const bool flip_neg = repl_neg[v] && !instr->src[s].abs;
                agx_replace_src(instr, s, repl);
+               if (flip_neg)
+                  instr->src[s].neg = !instr->src[s].neg;
                changed = true;
             }
          }
          if (!instr_can_cse(ctx, instr))
             continue;
 
-         bool found;
-         struct set_entry *entry =
-            _mesa_set_search_or_add(instr_set, instr, &found);
+         struct set_entry *entry = _mesa_set_search(instr_set, instr);
+         bool found = entry != NULL;
+         bool negated_match = false;
+         agx_instr *match = found ? (agx_instr *)entry->key : NULL;
+
+         if (!found && can_negate_cse && instr->nr_dests == 1 &&
+             BITSET_TEST(can_negate_cse, instr->dest[0].value)) {
+            match = find_negated_float_diff(instr_set, instr);
+            if (match) {
+               found = true;
+               negated_match = true;
+            }
+         }
+
+         if (!found) {
+            _mesa_set_add(instr_set, instr);
+            continue;
+         }
+
          if (found) {
-            agx_instr *match = (agx_instr *)entry->key;
             if (require_overlap) {
                bool safe = true;
                unsigned min_ext_from = position;
@@ -814,9 +984,13 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
                   }
                }
                if (!safe) {
-                  instr->shift_amount_zero_or_16 |=
-                     match->shift_amount_zero_or_16;
-                  entry->key = instr;
+                  if (!negated_match) {
+                     instr->shift_amount_zero_or_16 |=
+                        match->shift_amount_zero_or_16;
+                     entry->key = instr;
+                  } else {
+                     _mesa_set_add(instr_set, instr);
+                  }
                   continue;
                }
                agx_foreach_ssa_dest(instr, d) {
@@ -833,13 +1007,16 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
                   }
                }
             }
-            match->shift_amount_zero_or_16 |= instr->shift_amount_zero_or_16;
+            if (!negated_match) {
+               match->shift_amount_zero_or_16 |= instr->shift_amount_zero_or_16;
+            }
             changed = true;
             agx_foreach_dest(instr, d) {
                const unsigned dest = instr->dest[d].value;
                if (agx_is_null(replacement[dest]))
                   util_dynarray_append(&touched_repl, dest);
                replacement[dest] = match->dest[d];
+               repl_neg[dest] = negated_match ? 1 : 0;
             }
          }
       }
@@ -857,6 +1034,10 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
       free(block_offsets);
    if (live && live != stack_live)
       free(live);
+   free(def_block);
+   free(can_negate_cse);
+   if (repl_neg != stack_repl_neg)
+      free(repl_neg);
    if (replacement != stack_replacement)
       free(replacement);
    _mesa_set_destroy(instr_set, NULL);

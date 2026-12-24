@@ -4405,8 +4405,11 @@ agx3_tile_store_bank(agx_context *ctx)
     * So size the bank by what the stores actually need, prefix included, and
     * widen to the same halves 0..63 the plain MRT bank below already uses past
     * four targets rather than inventing a third bank. */
-   if ((ctx->key->g17p_emrt && ctx->agx3_mrt_tile_ops_ordered &&
-        list_length(&ctx->blocks) > 1) ||
+   const bool g18_1x_interlock =
+      agx_is_g18g(&ctx->key->dev) && ctx->key->secondary &&
+      ctx->any_interlock && ctx->key->fs.nr_samples <= 1;
+   if (((ctx->key->g17p_emrt || g18_1x_interlock) &&
+        ctx->agx3_mrt_tile_ops_ordered && list_length(&ctx->blocks) > 1) ||
        ctx->agx3_local_read_tile_ops) {
       const unsigned prefix = ALIGN_POT(reserved_size(ctx), payload_align);
       return prefix + payload_halves > 32 ? 64 : 32;
@@ -5834,19 +5837,25 @@ agx_ra(agx_context *ctx)
       if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           agx_is_texture_publication(I)) {
-         /* Scalar 3D publication can use the full M5 source register field.
-          * Keep every other publication within the original low-bank range.
-          */
+         /* Scalar publications on M5 (AGX3C) use the wide scalar COPY which
+          * reads the full 256-half GPR file for x/y/ref, while an array layer
+          * in src[3] still uses PACK_SMPIR's 7-bit GPR source. */
          bool wide_scalar = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            ctx->stage == MESA_SHADER_FRAGMENT &&
+            !ctx->key->dev.emit_agx3d &&
             I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
-            I->nr_srcs == 3 && !agx_is_null(I->src[2]);
-         for (unsigned s = 0; s < I->nr_srcs && wide_scalar; ++s)
-            wide_scalar &= !agx_is_null(I->src[s]) &&
-                           I->src[s].size == AGX_SIZE_32;
+            (I->nr_srcs == 3 ||
+             (I->nr_srcs == 4 && I->dim == AGX_DIM_2D_ARRAY));
+         for (unsigned s = 0; s < MIN2(I->nr_srcs, 3u) && wide_scalar; ++s) {
+            if (!agx_is_null(I->src[s]) &&
+                (I->src[s].type == AGX_INDEX_NORMAL ||
+                 I->src[s].type == AGX_INDEX_REGISTER))
+               wide_scalar &= I->src[s].size == AGX_SIZE_32;
+         }
          if (!wide_scalar) {
             agx_foreach_ssa_src(I, s)
                BITSET_SET(texture_gpr, I->src[s].value);
+         } else if (I->nr_srcs == 4 && I->src[3].type == AGX_INDEX_NORMAL) {
+            BITSET_SET(texture_gpr, I->src[3].value);
          }
       }
 
@@ -5959,7 +5968,7 @@ agx_ra(agx_context *ctx)
            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           I->op == AGX_OPCODE_IMAGE_WRITE) {
          for (unsigned s = 0; s < I->nr_srcs; ++s) {
-            if ((s == 0 || s == 1 || s == 4) &&
+            if (agx3_image_write_low_source(s) &&
                 I->src[s].type == AGX_INDEX_NORMAL)
                BITSET_SET(texture_gpr, I->src[s].value);
          }
@@ -6352,6 +6361,15 @@ agx_ra(agx_context *ctx)
 
       /* Lower away RA pseudo-instructions */
       agx_builder b = agx_init_builder(ctx, agx_after_instr(ins));
+
+      /* The reciprocal overwrites the RHW it reads, so nothing else can. */
+      if (ins->op == AGX_OPCODE_CENTER_RCP_W_AGX3) {
+         agx_rhw_interp_agx3_to(&b, ins->dest[0], agx_immediate(ins->imm),
+                                agx_zero(), AGX_INTERPOLATION_CENTER);
+         agx_persp_rcp_agx3_to(&b, ins->dest[0], ins->dest[0], ins->imm);
+         agx_remove_instruction(ins);
+         continue;
+      }
 
       if (ins->op == AGX_OPCODE_COLLECT) {
          assert(ins->dest[0].type == AGX_INDEX_REGISTER);

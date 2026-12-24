@@ -2740,6 +2740,87 @@ TEST_F(HoistLoads, AgxFsOccTrialBetterGuards)
    EXPECT_FALSE(agx_fs_occ_trial_better(&base, &bad, true));
 }
 
+/* A lift may add waits outside loops if it removes enough from loops. */
+TEST_F(HoistLoads, AgxFsOccTrialBetterWeighsWaitsInLoops)
+{
+   /* A G-buffer shader of Cyberpunk 2077 on M3: 640 threads */
+   agx_shader_info base = {};
+   base.nr_gprs = 150;
+   base.device_loads = 37;
+   base.loop_carriers = 3;
+   base.stats.texture_operations = 12;
+   base.stats.carriers = 6;
+   base.stats.instrs = 668;
+   base.stats.native = 716;
+   base.stats.staging_copies = 40;
+
+   /* The same shader with 896 threads */
+   agx_shader_info lifted = base;
+   lifted.nr_gprs = 112;
+   lifted.loop_carriers = 2;
+   lifted.stats.carriers = 7;
+   lifted.stats.cf_drains = 1;
+   lifted.stats.instrs = 609;
+   lifted.stats.native = 658;
+
+   /* One wait moved to a branch, and nothing gained but threads */
+   agx_shader_info moved = base;
+   moved.nr_gprs = 112;
+   moved.stats.carriers = 5;
+   moved.stats.cf_drains = 1;
+
+   /* One wait less in the loop for four more outside */
+   agx_shader_info limit = base;
+   limit.nr_gprs = 112;
+   limit.loop_carriers = 2;
+   limit.stats.carriers = 9;
+
+   for (bool no_extra_loads : {false, true}) {
+      EXPECT_TRUE(agx_fs_occ_trial_better(&base, &lifted, no_extra_loads));
+      EXPECT_TRUE(agx_fs_occ_trial_better(&base, &moved, no_extra_loads));
+      EXPECT_TRUE(agx_fs_occ_trial_better(&base, &limit, no_extra_loads));
+
+      const struct {
+         const char *name;
+         void (*change)(agx_shader_info *);
+      } worse[] = {
+         {"another wait", [](agx_shader_info *i) { i->stats.carriers++; }},
+         {"another branch wait",
+          [](agx_shader_info *i) { i->stats.cf_drains++; }},
+         {"more waits in a loop, fewer outside",
+          [](agx_shader_info *i) {
+             i->loop_carriers = 4;
+             i->stats.carriers = 0;
+             i->stats.cf_drains = 1;
+          }},
+         {"a branch wait in a loop",
+          [](agx_shader_info *i) {
+             i->loop_carriers = 0;
+             i->stats.cf_drains = 1;
+             i->stats.loop_cf_drains = 1;
+          }},
+         {"more instructions", [](agx_shader_info *i) { i->stats.instrs++; }},
+         {"more native instructions",
+          [](agx_shader_info *i) { i->stats.native++; }},
+         {"another device load",
+          [](agx_shader_info *i) { i->device_loads++; }},
+         {"a shared load", [](agx_shader_info *i) { i->shared_loads++; }},
+         {"another texture operation",
+          [](agx_shader_info *i) { i->stats.texture_operations++; }},
+         {"a spill", [](agx_shader_info *i) { i->stats.spills = 1; }},
+         {"the same tier", [](agx_shader_info *i) { i->nr_gprs = 148; }},
+      };
+      for (const auto &w : worse) {
+         for (const agx_shader_info &at_limit : {moved, limit}) {
+            agx_shader_info bad = at_limit;
+            w.change(&bad);
+            EXPECT_FALSE(agx_fs_occ_trial_better(&base, &bad, no_extra_loads))
+               << w.name;
+         }
+      }
+   }
+}
+
 TEST_F(HoistLoads, Agx3BPerBlockRaCapPreservesNonPeakHoistingAboveCap)
 {
    /* On AGX3B (G17P) fragment shaders under m5_hoist_ra_cap == 10:

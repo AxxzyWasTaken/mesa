@@ -66,6 +66,30 @@ struct ray {
 #define MAX_RAYS  4
 #define MAX_LEVEL 3
 
+/* How a shader gets from a constant, like a specialization constant, to the
+ * condition of a trace or call.  From GATE_DERIVED on, that is
+ *
+ *    uint mode = 0;
+ *    if (ON)
+ *       mode = 2;
+ *    if (mode == 2)
+ *       trace();
+ *
+ * or the mode selects an element of a constant array, which is compared. */
+enum gate {
+   GATE_DIRECT,      /* if (ON) trace(); */
+   GATE_DERIVED,
+   GATE_CHAIN,       /* a mode that depends on another, and so on */
+   GATE_ARRAY,
+   GATE_SMALL_TABLE, /* another index into the array is dynamic */
+   GATE_TABLE,       /* the same, with an array that becomes constant data */
+   GATES,
+};
+#define CHAIN_LENGTH 5
+
+/* Records of the callable shader binding table. */
+#define CALLABLES 2
+
 static struct test {
    unsigned depth;
    VkPipelineCreateFlags flags;
@@ -85,22 +109,46 @@ static struct test {
    struct ray nested;
    /* But a constant turns that off, like a specialization constant could. */
    bool casts_disabled;
+   /* Raygen runs the first callable shader. */
+   bool calls;
+   /* Raygen and the first miss shader cast a nested ray too, and the first
+    * callable shader calls the second, unless a constant turns that off. */
+   bool others, others_disabled;
+   /* The way from all these constants to the conditions. */
+   enum gate gate;
    /* Closest-hit shaders read the word nobody else reads. */
    bool reads_unused;
+   /* Any-hit shader only inspects candidates (no payload/global writes). */
+   bool pure_any_hit;
+   /* Any-hit shader writes to a global counter instead of the payload. */
+   bool ahit_global_store;
+   /* Bitmask of gl_ObjectToWorldEXT columns loaded in closest-hit. */
+   uint32_t otw_col_mask;
    /* Link raygen and miss shaders with hit groups from another library. */
    bool libraries;
 } test;
+
+static uint32_t ahit_side_effect;
+static uint32_t test_instance_record[48] __attribute__((aligned(64)));
+static const uint32_t test_otw_words[12] = {
+   0x3f800000u, 0x3e800000u, 0xbf000000u,
+   0x40000000u, 0x3f400000u, 0x3e000000u,
+   0xbf800000u, 0x40400000u, 0x3f000000u,
+   0x41200000u, 0xc0a00000u, 0x40e00000u,
+};
 
 static void
 print_test(void)
 {
    fprintf(stderr, "depth %u, flags %x, dynamic flags %u, dynamic array %u, "
            "any hit %u, closest hit %u, empty miss %u, boxes %u, casts %u "
-           "(%x %u %u, disabled %u), reads unused %u, libraries %u, rays",
+           "(%x %u %u, disabled %u), calls %u, others %u (disabled %u), gate %u, "
+           "reads unused %u, libraries %u, rays",
            test.depth, test.flags, test.dynamic_flags, test.dynamic_array,
            test.any_hit, test.closest_hit, test.empty_miss, test.boxes,
            test.casts, test.nested.flags, test.nested.sbt, test.nested.miss,
-           test.casts_disabled, test.reads_unused, test.libraries);
+           test.casts_disabled, test.calls, test.others, test.others_disabled,
+           test.gate, test.reads_unused, test.libraries);
    for (unsigned i = 0; i < test.ray_count; ++i) {
       fprintf(stderr, " (%x %u %u)", test.rays[i].flags, test.rays[i].sbt,
               test.rays[i].miss);
@@ -127,14 +175,19 @@ enum {
 
 #define TABLE 32
 
+/* The index of the ray that a miss shader casts. */
+#define MISS_INDEX 7
+
 static uint32_t result;
 
 /* What the reference did. */
 static struct {
    /* Rays cast, and those of which only a hit or a miss matters. */
    unsigned rays, first_hits;
-   /* Entries of closest-hit shaders that may cast rays. */
-   unsigned casting_hits;
+   /* Entries of hit and miss shaders that may cast rays. */
+   unsigned casting;
+   /* Entries of callable shaders. */
+   unsigned calls;
 } reference;
 
 static uint32_t
@@ -167,8 +220,52 @@ runs_closest_hit(void)
    return test.closest_hit == REAL;
 }
 
+/* The array that a mode selects from, if any. */
+static unsigned
+gate_elements(void)
+{
+   return test.gate == GATE_TABLE ? 16 : test.gate >= GATE_ARRAY ? 4 : 0;
+}
+
+/* These have nothing in common that would replace the array by a formula. */
+static uint32_t
+gate_element(unsigned i)
+{
+   return mix(i + 1);
+}
+
+/* What the dynamic index into the array adds to a value of the shader. */
+static uint32_t
+pass_gate(uint32_t x)
+{
+   return test.gate >= GATE_SMALL_TABLE ? x + gate_element(x % gate_elements()) : x;
+}
+
 static uint32_t cast(const struct ray *ray, uint32_t acc, uint32_t i,
                      uint32_t level);
+
+/* A hit or miss shader goes through a gate, to cast a ray if that is open. */
+static uint32_t
+recast(uint32_t x, uint32_t i, uint32_t level, bool casts)
+{
+   x = pass_gate(x);
+   if (casts) {
+      ++reference.casting;
+      if (level < MAX_LEVEL && x & 3)
+         x = cast(&test.nested, x, i, level + 1) + i;
+   }
+   return x;
+}
+
+static uint32_t
+call(uint32_t x, unsigned record)
+{
+   ++reference.calls;
+   if (record)
+      return x * 13 + 5;
+   x = pass_gate(x * 11 + 3);
+   return test.others && !test.others_disabled ? x ^ call(x, 1) : x;
+}
 
 static void
 trace(uint32_t *p, const struct ray *ray, uint32_t origin, uint32_t level)
@@ -185,7 +282,8 @@ trace(uint32_t *p, const struct ray *ray, uint32_t origin, uint32_t level)
    for (unsigned i = 0; i < count && !terminate; ++i) {
       const uint32_t candidate = primitive(origin, i);
       if (any) {
-         p[ALL] += candidate ^ p[FOR_ANY_HIT];
+         if (!test.pure_any_hit && !test.ahit_global_store)
+            p[ALL] += candidate ^ p[FOR_ANY_HIT];
          if (candidate & 2)
             continue;
          terminate = candidate & 4;
@@ -193,24 +291,31 @@ trace(uint32_t *p, const struct ray *ray, uint32_t origin, uint32_t level)
       hit = true;
       prim = candidate;
       terminate |= !!(ray->flags & TERMINATE);
+      if (skips && (!any || test.pure_any_hit))
+         terminate = true;
    }
 
    if (!hit) {
       if (ray->miss && test.empty_miss)
          return;
-      p[ALL] = (p[ALL] ^ (ray->miss ? 0x5555 : 0x1234)) + p[FOR_MISS];
+      uint32_t x = (p[ALL] ^ (ray->miss ? 0x5555 : 0x1234)) + p[FOR_MISS];
       p[RESULT] = ray->miss;
+      if (!ray->miss)
+         x = recast(x, MISS_INDEX, level,
+                    test.others && !test.others_disabled && test.depth > 1);
+      p[ALL] = x;
    } else if (!skips && ray->sbt != GROUP_NULL) {
       const bool casts = ray->sbt == GROUP_CASTS;
       uint32_t x = p[ALL] * (casts ? 7 : 5) + prim;
       if (test.reads_unused)
          x ^= p[UNUSED_IN];
-      p[RESULT] = prim >> 3;
-      if (casts && test.casts && !test.casts_disabled) {
-         ++reference.casting_hits;
-         if (level < MAX_LEVEL && x & 3)
-            x = cast(&test.nested, x, prim, level + 1) + prim;
+      u_foreach_bit(c, test.otw_col_mask) {
+         for (unsigned r = 0; r < 3; ++r)
+            x = x * 13 + test_otw_words[c * 3 + r];
       }
+      p[RESULT] = prim >> 3;
+      if (casts)
+         x = recast(x, prim, level, test.casts && !test.casts_disabled);
       p[ALL] = x;
    }
 }
@@ -235,6 +340,11 @@ run_reference(uint32_t launch)
       table[i] = acc * (i + 3);
    for (unsigned i = 0; i < test.ray_count; ++i)
       acc = cast(&test.rays[i], acc, i, 1);
+   acc = pass_gate(acc);
+   if (test.others && !test.others_disabled)
+      acc = cast(&test.nested, acc, MAX_RAYS, 1);
+   if (test.calls)
+      acc = acc * 31 + call(acc, 0);
    return test.dynamic_array ? acc ^ table[acc % TABLE] : acc;
 }
 
@@ -250,6 +360,48 @@ set(nir_builder *b, nir_variable *array, unsigned i, nir_def *v)
 {
    nir_store_deref(
       b, nir_build_deref_array_imm(b, nir_build_deref_var(b, array), i), v, 1);
+}
+
+static nir_def *
+look_up(nir_builder *b, nir_variable *array, nir_def *i)
+{
+   return nir_load_deref(
+      b, nir_build_deref_array(b, nir_build_deref_var(b, array), i));
+}
+
+/* Whether the constant `on` is true, by way of the gate.  See pass_gate() for
+ * what happens to x. */
+static nir_def *
+emit_gate(nir_builder *b, bool on, nir_def **x)
+{
+   nir_def *open = nir_ieq_imm(b, nir_imm_int(b, on), 1);
+   if (test.gate == GATE_DIRECT)
+      return open;
+
+   nir_variable *array = NULL;
+   if (gate_elements()) {
+      array = nir_local_variable_create(
+         b->impl, glsl_array_type(glsl_uint_type(), gate_elements(), 0), "modes");
+      for (unsigned i = 0; i < gate_elements(); ++i)
+         set(b, array, i, nir_imm_int(b, gate_element(i)));
+   }
+
+   for (unsigned i = 0; i < (test.gate == GATE_CHAIN ? CHAIN_LENGTH : 1); ++i) {
+      nir_variable *mode =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "mode");
+      nir_store_var(b, mode, nir_imm_int(b, 0), 1);
+      nir_push_if(b, open);
+      nir_store_var(b, mode, nir_imm_int(b, 2), 1);
+      nir_pop_if(b, NULL);
+      nir_def *v = nir_load_var(b, mode);
+      open = array ? nir_ieq_imm(b, look_up(b, array, v), gate_element(2))
+                   : nir_ieq_imm(b, v, 2);
+   }
+   if (test.gate >= GATE_SMALL_TABLE) {
+      *x = nir_iadd(b, *x, look_up(b, array,
+                                   nir_umod_imm(b, *x, gate_elements())));
+   }
+   return open;
 }
 
 static nir_variable *
@@ -290,6 +442,60 @@ emit_cast(nir_builder *b, nir_variable *p, const struct ray *ray, nir_def *acc,
    return nir_iadd(b, nir_imul_imm(b, acc, 31), v);
 }
 
+/* recast().  Without `exists`, the shader has no trace behind the gate. */
+static nir_def *
+emit_recast(nir_builder *b, nir_def *x, nir_def *i, bool exists, bool disabled)
+{
+   nir_def *open = emit_gate(b, !disabled, &x);
+   if (!exists)
+      return x;
+
+   nir_variable *q = create_payload(b, nir_var_shader_call_data_out);
+   nir_def *before = x;
+   nir_if *enabled = nir_push_if(b, open);
+   nir_def *level = nir_channel(b, nir_load_ray_world_origin(b), 1);
+   nir_push_if(b, nir_iand(b, nir_ult_imm(b, level, MAX_LEVEL),
+                           nir_test_mask(b, x, 3)));
+   nir_def *y = nir_iadd(b, i, emit_cast(b, q, &test.nested, x, i,
+                                         nir_iadd_imm(b, level, 1)));
+   nir_pop_if(b, NULL);
+   x = nir_if_phi(b, y, x);
+   nir_pop_if(b, enabled);
+   return nir_if_phi(b, x, before);
+}
+
+static nir_def *
+emit_call(nir_builder *b, nir_def *x, unsigned record)
+{
+   nir_variable *data = nir_variable_create(
+      b->shader, nir_var_shader_call_data_out, glsl_uint_type(), "data");
+   nir_store_var(b, data, x, 1);
+   nir_execute_callable(b, nir_imm_int(b, record),
+                        &nir_build_deref_var(b, data)->def);
+   return nir_load_var(b, data);
+}
+
+static void
+emit_callable(nir_builder *b, unsigned record)
+{
+   nir_variable *data = nir_variable_create(
+      b->shader, nir_var_shader_call_data_in, glsl_uint_type(), "data");
+   nir_def *x = nir_load_var(b, data);
+   if (record) {
+      x = nir_iadd_imm(b, nir_imul_imm(b, x, 13), 5);
+   } else {
+      x = nir_iadd_imm(b, nir_imul_imm(b, x, 11), 3);
+      nir_def *open = emit_gate(b, !test.others_disabled, &x);
+      if (test.others) {
+         nir_push_if(b, open);
+         nir_def *y = nir_ixor(b, x, emit_call(b, x, 1));
+         nir_pop_if(b, NULL);
+         x = nir_if_phi(b, y, x);
+      }
+   }
+   nir_store_var(b, data, x, 1);
+}
+
 static void
 emit_raygen(nir_builder *b)
 {
@@ -308,10 +514,18 @@ emit_raygen(nir_builder *b)
       acc = emit_cast(b, p, &test.rays[i], acc, nir_imm_int(b, i),
                       nir_imm_int(b, 1));
    }
-   if (table) {
-      acc = nir_ixor(b, acc, nir_load_deref(b, nir_build_deref_array(
-         b, nir_build_deref_var(b, table), nir_umod_imm(b, acc, TABLE))));
+   nir_def *open = emit_gate(b, !test.others_disabled, &acc);
+   if (test.others) {
+      nir_push_if(b, open);
+      nir_def *v = emit_cast(b, p, &test.nested, acc, nir_imm_int(b, MAX_RAYS),
+                             nir_imm_int(b, 1));
+      nir_pop_if(b, NULL);
+      acc = nir_if_phi(b, v, acc);
    }
+   if (test.calls)
+      acc = nir_iadd(b, nir_imul_imm(b, acc, 31), emit_call(b, acc, 0));
+   if (table)
+      acc = nir_ixor(b, acc, look_up(b, table, nir_umod_imm(b, acc, TABLE)));
    nir_store_global(b, acc, nir_imm_int64(b, (uintptr_t)&result), .align_mul = 4);
 }
 
@@ -330,11 +544,31 @@ emit_callee(nir_builder *b, mesa_shader_stage stage, unsigned which)
       x = nir_iadd(b, nir_ixor(b, x, nir_imm_int(b, which ? 0x5555 : 0x1234)),
                    get(b, p, FOR_MISS));
       set(b, p, RESULT, nir_imm_int(b, which));
+      if (!which) {
+         /* At depth 1, only a ray that is turned off is valid here. */
+         x = emit_recast(b, x, nir_imm_int(b, MISS_INDEX),
+                         test.others && (test.depth > 1 || test.others_disabled),
+                         test.others_disabled);
+      }
    } else if (stage == MESA_SHADER_ANY_HIT) {
       if (test.any_hit == EMPTY)
          return;
       nir_def *prim = nir_load_primitive_id(b);
-      set(b, p, ALL, nir_iadd(b, x, nir_ixor(b, prim, get(b, p, FOR_ANY_HIT))));
+      if (test.pure_any_hit) {
+         /* Read payload and use a local temp without mutating payload or
+          * global memory: still pure for TerminateOnFirstHitKHR promotion. */
+         nir_variable *tmp =
+            nir_local_variable_create(b->impl, glsl_uint_type(), "tmp");
+         nir_store_var(b, tmp, nir_ixor(b, prim, get(b, p, FOR_ANY_HIT)), 1);
+         (void)nir_load_var(b, tmp);
+      } else if (test.ahit_global_store) {
+         nir_store_global(b, prim,
+                          nir_imm_int64(b, (uintptr_t)&ahit_side_effect),
+                          .align_mul = 4);
+      } else {
+         set(b, p, ALL,
+             nir_iadd(b, x, nir_ixor(b, prim, get(b, p, FOR_ANY_HIT))));
+      }
       nir_push_if(b, nir_test_mask(b, prim, 2));
       nir_ignore_ray_intersection(b);
       nir_jump(b, nir_jump_halt);
@@ -352,22 +586,14 @@ emit_callee(nir_builder *b, mesa_shader_stage stage, unsigned which)
       x = nir_iadd(b, nir_imul_imm(b, x, casts ? 7 : 5), prim);
       if (test.reads_unused)
          x = nir_ixor(b, x, get(b, p, UNUSED_IN));
-      set(b, p, RESULT, nir_ushr_imm(b, prim, 3));
-      if (casts && test.casts) {
-         nir_variable *q = create_payload(b, nir_var_shader_call_data_out);
-         nir_def *hit = x;
-         nir_if *enabled =
-            nir_push_if(b, nir_ieq_imm(b, nir_imm_int(b, test.casts_disabled), 0));
-         nir_def *level = nir_channel(b, nir_load_ray_world_origin(b), 1);
-         nir_push_if(b, nir_iand(b, nir_ult_imm(b, level, MAX_LEVEL),
-                                 nir_test_mask(b, x, 3)));
-         nir_def *y = nir_iadd(b, prim, emit_cast(b, q, &test.nested, x, prim,
-                                                  nir_iadd_imm(b, level, 1)));
-         nir_pop_if(b, NULL);
-         x = nir_if_phi(b, y, x);
-         nir_pop_if(b, enabled);
-         x = nir_if_phi(b, x, hit);
+      u_foreach_bit(c, test.otw_col_mask) {
+         nir_def *col = nir_load_ray_object_to_world(b, .column = c);
+         for (unsigned r = 0; r < 3; ++r)
+            x = nir_iadd(b, nir_imul_imm(b, x, 13), nir_channel(b, col, r));
       }
+      set(b, p, RESULT, nir_ushr_imm(b, prim, 3));
+      if (casts)
+         x = emit_recast(b, x, prim, test.casts, test.casts_disabled);
    }
    set(b, p, UNUSED_OUT, nir_ixor(b, x, nir_imm_int(b, UNUSED_OUT_MAGIC)));
    set(b, p, ALL, x);
@@ -390,6 +616,8 @@ __wrap_vk_pipeline_shader_stage_to_nir(
    nir_builder b = nir_builder_init_simple_shader(stage, nir_options, "stage");
    if (stage == MESA_SHADER_RAYGEN)
       emit_raygen(&b);
+   else if (stage == MESA_SHADER_CALLABLE)
+      emit_callable(&b, info->pName[0] - '0');
    else
       emit_callee(&b, stage, info->pName[0] - '0');
    nir_validate_shader(b.shader, "specialize fixture");
@@ -401,6 +629,8 @@ __wrap_vk_pipeline_shader_stage_to_nir(
 /* ------------------------------------------------------------------------ */
 /* NIR interpreter                                                           */
 /* ------------------------------------------------------------------------ */
+
+static nir_shader *kernel;
 
 /* What the kernel did. */
 struct counts {
@@ -508,6 +738,9 @@ run_ray_query(struct interp *s, nir_intrinsic_instr *intr, nir_const_value *dest
       case nir_ray_query_value_intersection_t:
          dest[0].f32 = committed && !s->committed ? 100.0f : 1.0f;
          break;
+      case nir_ray_query_value_intersection_instance_address:
+         dest[0].u64 = (uintptr_t)test_instance_record;
+         break;
       default:
          break;
       }
@@ -534,6 +767,16 @@ run_intrinsic(struct interp *s, nir_intrinsic_instr *intr)
       move((void *)(uintptr_t)as_uint(s, intr->src[0]), dest, intr->def.bit_size,
            comps, false);
       break;
+   case nir_intrinsic_load_constant: {
+      const uint64_t offset = as_uint(s, intr->src[0]);
+      CHECK(offset + intr->def.num_components * intr->def.bit_size / 8 <=
+            nir_intrinsic_range(intr));
+      CHECK(nir_intrinsic_base(intr) + nir_intrinsic_range(intr) <=
+            kernel->constant_data_size);
+      move((uint8_t *)kernel->constant_data + nir_intrinsic_base(intr) + offset,
+           dest, intr->def.bit_size, comps, false);
+      break;
+   }
    case nir_intrinsic_store_global:
       move((void *)(uintptr_t)as_uint(s, intr->src[1]), value(s, intr->src[0]),
            intr->src[0].ssa->bit_size, nir_intrinsic_write_mask(intr), true);
@@ -672,8 +915,6 @@ run_list(struct interp *s, struct exec_list *list)
 
 /* ------------------------------------------------------------------------ */
 
-static nir_shader *kernel;
-
 VkResult __wrap_hk_compile_shader(
    struct hk_device *dev, struct vk_shader_compile_info *info,
    const struct vk_graphics_pipeline_state *state,
@@ -725,6 +966,7 @@ struct outcome {
    struct counts counts;
    /* Static instructions of the kernel. */
    unsigned size;
+   unsigned global_vec4_loads, global_vec3_loads;
    bool stores_unused_out, stores_unused_in, stores_kept;
 };
 
@@ -755,10 +997,15 @@ run_kernel(VkPipeline handle)
 
    const struct hk_ray_tracing_pipeline *pipeline =
       hk_ray_tracing_pipeline_from_handle(handle);
-   uint8_t records[3 + HIT_GROUPS][64] = {0};
-   CHECK(pipeline->group_count <= ARRAY_SIZE(records));
-   for (unsigned i = 0; i < pipeline->group_count; ++i)
-      memcpy(records[i], &pipeline->groups[i].handle, sizeof(pipeline->groups[i].handle));
+   uint8_t records[3 + HIT_GROUPS][64] = {0}, callables[CALLABLES][64] = {0};
+   /* The groups of callable shaders are the last ones. */
+   const unsigned first_callable =
+      pipeline->group_count - (test.calls ? CALLABLES : 0);
+   CHECK(first_callable <= ARRAY_SIZE(records));
+   for (unsigned i = 0; i < pipeline->group_count; ++i) {
+      memcpy(i < first_callable ? records[i] : callables[i - first_callable],
+             &pipeline->groups[i].handle, sizeof(pipeline->groups[i].handle));
+   }
    const VkTraceRaysIndirectCommand2KHR command = {
       .raygenShaderRecordAddress = (uintptr_t)records[0],
       .raygenShaderRecordSize = 64,
@@ -766,6 +1013,9 @@ run_kernel(VkPipeline handle)
       .missShaderBindingTableSize = 128, .missShaderBindingTableStride = 64,
       .hitShaderBindingTableAddress = (uintptr_t)records[3],
       .hitShaderBindingTableSize = HIT_GROUPS * 64, .hitShaderBindingTableStride = 64,
+      .callableShaderBindingTableAddress = (uintptr_t)callables,
+      .callableShaderBindingTableSize = sizeof(callables),
+      .callableShaderBindingTableStride = 64,
       .width = 1024, .height = 4, .depth = 1,
    };
 
@@ -779,6 +1029,17 @@ run_kernel(VkPipeline handle)
       nir_foreach_instr(instr, block) {
          outcome.size += instr->type == nir_instr_type_alu ||
                          instr->type == nir_instr_type_intrinsic;
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global &&
+                intr->def.bit_size == 32) {
+               if (intr->def.num_components == 4 &&
+                   nir_intrinsic_align_mul(intr) >= 16)
+                  outcome.global_vec4_loads++;
+               else if (intr->def.num_components == 3)
+                  outcome.global_vec3_loads++;
+            }
+         }
       }
    }
 
@@ -825,7 +1086,10 @@ same_callers(const struct test *a, const struct test *b)
    return callers.pipeline && a->depth == b->depth && a->flags == b->flags &&
           a->ray_count == b->ray_count && a->dynamic_flags == b->dynamic_flags &&
           a->dynamic_array == b->dynamic_array &&
-          a->empty_miss == b->empty_miss &&
+          a->empty_miss == b->empty_miss && a->calls == b->calls &&
+          a->others == b->others && a->others_disabled == b->others_disabled &&
+          a->gate == b->gate &&
+          !memcmp(&a->nested, &b->nested, sizeof(a->nested)) &&
           !memcmp(a->rays, b->rays, sizeof(a->rays));
 }
 
@@ -851,8 +1115,8 @@ check_pipeline(void)
    CHECK(vk_common_CreateShaderModule(hk_device_to_handle(&dev), &module_info,
                                       NULL, &module) == VK_SUCCESS);
    const uint32_t none = VK_SHADER_UNUSED_KHR;
-   VkPipelineShaderStageCreateInfo stages[8];
-   VkRayTracingShaderGroupCreateInfoKHR groups[3 + HIT_GROUPS];
+   VkPipelineShaderStageCreateInfo stages[7 + CALLABLES];
+   VkRayTracingShaderGroupCreateInfoKHR groups[3 + HIT_GROUPS + CALLABLES];
    unsigned stage_count = 0, group_count = 0;
 #define STAGE(bit, name) (stages[stage_count] = (VkPipelineShaderStageCreateInfo){ \
       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,            \
@@ -886,6 +1150,12 @@ check_pipeline(void)
       GROUP(PROCEDURAL_HIT_GROUP, none, chits[0], none, isec);
       GROUP(TRIANGLES_HIT_GROUP, none, none, none, none);
    }
+   if (test.calls) {
+      const uint32_t callable_0 = STAGE(CALLABLE, "0");
+      const uint32_t callable_1 = STAGE(CALLABLE, "1");
+      GROUP(GENERAL, callable_0, none, none, none);
+      GROUP(GENERAL, callable_1, none, none, none);
+   }
 
    kernel = NULL;
    const VkRayTracingPipelineInterfaceCreateInfoKHR interface = {
@@ -917,7 +1187,8 @@ check_pipeline(void)
       }
 
       for (unsigned i = first_hit_group; i < group_count; ++i) {
-         uint32_t *indices[] = {&groups[i].closestHitShader,
+         uint32_t *indices[] = {&groups[i].generalShader,
+                                &groups[i].closestHitShader,
                                 &groups[i].anyHitShader,
                                 &groups[i].intersectionShader};
          for (unsigned j = 0; j < ARRAY_SIZE(indices); ++j) {
@@ -968,14 +1239,15 @@ report(const char *name)
    return o;
 }
 
-/* The trace and the resume of each ray, the start, the end, and closest-hit
- * shaders that cast rays, but no other hit or miss shader. */
+/* The trace and the resume of each ray, the start, the end, hit and miss shaders
+ * that cast rays, but no others, and the start and the resume of each call. */
 static void
 check_iterations(const struct outcome *o)
 {
    if (test.depth > 1) {
       CHECK(o->counts.iterations <=
-            2 * reference.rays + reference.casting_hits + 2 * LAUNCHES);
+            2 * reference.rays + reference.casting + 2 * reference.calls +
+            2 * LAUNCHES);
    }
 }
 
@@ -1007,6 +1279,80 @@ check_counts(unsigned depth)
    o = report("any-hit shader");
    check_iterations(&o);
    CHECK(o.counts.candidates && !o.counts.first_hits && o.stores_kept);
+
+   /* Impure any-hit shaders (payload or global stores) must never promote
+    * SkipClosestHitShader rays to TerminateOnFirstHitKHR. */
+   reset(depth);
+   test.any_hit = REAL;
+   set_flags(SKIP_CHIT);
+   const struct outcome impure_skip = report("impure any-hit, skip chit");
+   check_iterations(&impure_skip);
+   CHECK(!impure_skip.counts.first_hits);
+
+   reset(depth);
+   test.any_hit = REAL;
+   test.ahit_global_store = true;
+   set_flags(SKIP_CHIT);
+   o = report("global-store any-hit, skip chit");
+   check_iterations(&o);
+   CHECK(!o.counts.first_hits);
+
+   /* Pure cutout any-hit shaders (read-only + local temp + ignore/terminate)
+    * promote SkipClosestHitShader and no-CHIT rays to TerminateOnFirstHitKHR,
+    * cutting candidate visits while matching the reference exactly. */
+   reset(depth);
+   test.any_hit = REAL;
+   test.pure_any_hit = true;
+   set_flags(SKIP_CHIT);
+   o = report("pure any-hit, skip chit");
+   check_iterations(&o);
+   CHECK(o.counts.first_hits == o.counts.rays);
+   CHECK(o.counts.candidates < impure_skip.counts.candidates);
+
+   reset(depth);
+   test.any_hit = REAL;
+   test.pure_any_hit = true;
+   test.closest_hit = ABSENT;
+   o = report("pure any-hit, no closest-hit");
+   check_iterations(&o);
+   CHECK(o.counts.first_hits == o.counts.rays);
+
+   reset(depth);
+   test.any_hit = REAL;
+   test.pure_any_hit = true;
+   test.dynamic_flags = true;
+   test.rays[0].flags = SKIP_CHIT;
+   test.rays[1].flags = 0;
+   test.rays[2].flags = SKIP_CHIT;
+   o = report("pure any-hit, dynamic flags");
+   check_iterations(&o);
+   CHECK(o.counts.first_hits == reference.first_hits &&
+         o.counts.first_hits < o.counts.rays);
+
+   /* Native gl_ObjectToWorldEXT lowers to 16-byte aligned vec4 loads (3 per
+    * closest-hit stage for all four columns after CSE, 1-2 for a single
+    * column) with zero unaligned vec3 loads. The test pipeline has two
+    * closest-hit stages. */
+   reset(depth);
+   test.ray_count = 1;
+   test.rays[0] = (struct ray){.flags = OPAQUE, .sbt = GROUP_ANY_HIT, .miss = 0};
+   test.otw_col_mask = 0xf;
+   o = report("native otw full matrix");
+   check_iterations(&o);
+   CHECK(o.global_vec3_loads == 0);
+   CHECK(o.global_vec4_loads == 6);
+
+   test.otw_col_mask = 1u << 3;
+   o = report("native otw single col 3");
+   check_iterations(&o);
+   CHECK(o.global_vec3_loads == 0);
+   CHECK(o.global_vec4_loads == 2);
+
+   test.otw_col_mask = 1u << 1;
+   o = report("native otw single col 1");
+   check_iterations(&o);
+   CHECK(o.global_vec3_loads == 0);
+   CHECK(o.global_vec4_loads == 4);
 
    /* Without that, all geometry is opaque. */
    reset(depth);
@@ -1092,7 +1438,69 @@ check_counts(unsigned depth)
    test.casts_disabled = true;
    o = report("rays from hits, disabled");
    check_iterations(&o);
-   CHECK(o.size <= plain.size && !reference.casting_hits);
+   CHECK(o.size <= plain.size && !reference.casting);
+}
+
+/* However many steps lie between a constant and the condition of a trace or a
+ * call: if it is off, the pipeline is created, and is what it would be without
+ * that code.  If it is on, the shader still casts or calls. */
+static void
+check_gates(unsigned depth)
+{
+   static const char *const names[GATES] = {
+      [GATE_DIRECT] = "constant", [GATE_DERIVED] = "derived",
+      [GATE_CHAIN] = "chain", [GATE_ARRAY] = "array",
+      [GATE_SMALL_TABLE] = "small table", [GATE_TABLE] = "table",
+   };
+   char name[64];
+
+   for (enum gate gate = 0; gate < GATES; ++gate) {
+      reset(depth);
+      test.gate = gate;
+      test.nested = (struct ray){.sbt = GROUP_CASTS};
+
+      if (depth > 1) {
+         snprintf(name, sizeof(name), "%s, no rays from hits", names[gate]);
+         const struct outcome without = report(name);
+
+         test.casts = test.casts_disabled = true;
+         snprintf(name, sizeof(name), "%s, rays from hits off", names[gate]);
+         const struct outcome off = report(name);
+         check_iterations(&off);
+         CHECK(off.size <= without.size && !reference.casting);
+
+         test.casts_disabled = false;
+         snprintf(name, sizeof(name), "%s, rays from hits on", names[gate]);
+         const struct outcome on = report(name);
+         check_iterations(&on);
+         CHECK(on.counts.rays > off.counts.rays && reference.casting);
+      }
+
+      /* If hits cast rays, the other shaders are split at their calls too. */
+      test.calls = true;
+      for (unsigned casts = 0; casts < (depth > 1 ? 2 : 1); ++casts) {
+         test.casts = casts;
+         test.others = false;
+         snprintf(name, sizeof(name), "%s, no others", names[gate]);
+         const struct outcome without = report(name);
+         check_iterations(&without);
+
+         test.others = test.others_disabled = true;
+         snprintf(name, sizeof(name), "%s, others off", names[gate]);
+         const struct outcome off = report(name);
+         check_iterations(&off);
+         CHECK(off.size <= without.size);
+         CHECK(off.counts.rays == without.counts.rays);
+         CHECK(reference.calls == LAUNCHES);
+
+         test.others_disabled = false;
+         snprintf(name, sizeof(name), "%s, others on", names[gate]);
+         const struct outcome on = report(name);
+         check_iterations(&on);
+         CHECK(on.counts.rays > off.counts.rays);
+         CHECK(reference.calls == 2 * LAUNCHES);
+      }
+   }
 }
 
 /* The linked pipelines must differ although they share a library. */
@@ -1170,6 +1578,7 @@ check_random(unsigned count)
       /* GROUP_NULL has no closest-hit shader. */
       if (draw(&seed, 2) && test.closest_hit != ABSENT && !test.boxes)
          test.flags |= NO_NULL(CLOSEST_HIT);
+      test.gate = i % GATES;
 
       const struct outcome o = check_pipeline();
       check_iterations(&o);
@@ -1365,6 +1774,12 @@ main(void)
 
    check_payloads();
 
+   memset(test_instance_record, 0, sizeof(test_instance_record));
+   const uint64_t otw_rel = 128;
+   memcpy((uint8_t *)test_instance_record + 104, &otw_rel, sizeof(otw_rel));
+   memcpy((uint8_t *)test_instance_record + 128, test_otw_words,
+          sizeof(test_otw_words));
+
    /* The older format only differs in how rays are cast. */
    for (unsigned gen1 = 0; gen1 < 2; ++gen1) {
       dev.dev.chip = gen1 ? AGX_CHIP_G17P : AGX_CHIP_G17C;
@@ -1374,6 +1789,8 @@ main(void)
       /* Inlined, and with continuations. */
       check_counts(1);
       check_counts(4);
+      check_gates(1);
+      check_gates(4);
       check_libraries(1);
       check_libraries(4);
       check_random(gen1 ? 100 : 400);

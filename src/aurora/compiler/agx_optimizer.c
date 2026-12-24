@@ -1990,7 +1990,7 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
                 odef->src[0].size == other->size)
                *other = odef->src[0];
          }
-         if (agx3_tex_uniform_pair_unwitnessed(ctx, I, pair[0], pair[1]))
+         if (agx3_tex_uniform_pair_unsupported(ctx, I, pair[0], pair[1]))
             continue;
          if (m5_sample_uniform) {
             const agx_index u = pair[s - 3];

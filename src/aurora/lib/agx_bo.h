@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <time.h>
 #include "util/list.h"
+#include "util/u_atomic.h"
 
 struct agx_device;
 
@@ -177,6 +178,10 @@ struct agx_bo {
    /* Current writer, if any (queue in upper 32 bits, syncobj in lower 32 bits) */
    uint64_t writer;
 
+   /* The Gallium context whose batches used this BO since it was allocated: 0
+    * for none, AGX_BO_SEVERAL_USERS if more than one did. */
+   uint64_t user;
+
    /* Update atomically */
    int32_t refcnt;
 
@@ -200,6 +205,28 @@ static inline uint64_t
 agx_bo_writer(uint32_t queue, uint32_t syncobj)
 {
    return (((uint64_t)queue) << 32) | syncobj;
+}
+
+#define AGX_BO_SEVERAL_USERS UINT64_MAX
+
+/* Several contexts may do this at the same time. */
+static inline void
+agx_bo_add_user(struct agx_bo *bo, uint64_t user)
+{
+   const uint64_t known = p_atomic_read_relaxed(&bo->user);
+   if (known == user || known == AGX_BO_SEVERAL_USERS)
+      return;
+
+   const uint64_t prev = p_atomic_cmpxchg(&bo->user, 0, user);
+   if (prev && prev != user)
+      p_atomic_set(&bo->user, AGX_BO_SEVERAL_USERS);
+}
+
+static inline bool
+agx_bo_has_other_user(struct agx_bo *bo, uint64_t user)
+{
+   const uint64_t known = p_atomic_read(&bo->user);
+   return known && known != user;
 }
 
 typedef bool (*agx_bo_alloc_check_fn)(size_t size, void *data);

@@ -281,16 +281,23 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
                             tile_limit, SSA_BANK_LOW_GPR, &any);
 
       if ((is_agx3b || is_agx3c) && agx_is_texture_publication(I)) {
-         bool wide_scalar = is_agx3c && ctx->stage == MESA_SHADER_FRAGMENT &&
+         bool wide_scalar = is_agx3c && !ctx->key->dev.emit_agx3d &&
                             I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
-                            I->nr_srcs == 3 && !agx_is_null(I->src[2]);
-         for (unsigned s = 0; s < I->nr_srcs && wide_scalar; ++s)
-            wide_scalar &= !agx_is_null(I->src[s]) &&
-                           I->src[s].size == AGX_SIZE_32;
+                            (I->nr_srcs == 3 ||
+                             (I->nr_srcs == 4 && I->dim == AGX_DIM_2D_ARRAY));
+         for (unsigned s = 0; s < MIN2(I->nr_srcs, 3u) && wide_scalar; ++s) {
+            if (!agx_is_null(I->src[s]) &&
+                (I->src[s].type == AGX_INDEX_NORMAL ||
+                 I->src[s].type == AGX_INDEX_REGISTER))
+               wide_scalar &= I->src[s].size == AGX_SIZE_32;
+         }
          if (!wide_scalar) {
             agx_foreach_ssa_src(I, s)
                cap_ssa_limit(limits, flags, alloc, I->src[s], tex_limit,
                              SSA_BANK_TEX_GPR, &any);
+         } else if (I->nr_srcs == 4 && I->src[3].type == AGX_INDEX_NORMAL) {
+            cap_ssa_limit(limits, flags, alloc, I->src[3], tex_limit,
+                          SSA_BANK_TEX_GPR, &any);
          }
       }
 
@@ -359,7 +366,7 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
 
       if ((is_agx3b || is_agx3c) && I->op == AGX_OPCODE_IMAGE_WRITE) {
          for (unsigned s = 0; s < I->nr_srcs; ++s) {
-            if (s == 0 || s == 1 || s == 4)
+            if (agx3_image_write_low_source(s))
                cap_ssa_limit(limits, flags, alloc, I->src[s], tex_limit,
                              SSA_BANK_TEX_GPR, &any);
          }

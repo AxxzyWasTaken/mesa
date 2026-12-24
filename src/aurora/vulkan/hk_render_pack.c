@@ -1747,13 +1747,35 @@ render_pack_cdm_img_bloom(const struct hk_cmd_buffer *source,
    return chain->prior & ~req->prior ? UINT64_MAX : source->sync.cdm_img_bloom;
 }
 
+/* Adds what HK_SYNC_GFX_IMG asks of subqueue sq to the vertex half of a packet
+ * whose vertex shaders read images. The resolver narrows dep_ta_img_prior to
+ * the renders they can read from (resolve_exact_vdm_ta_bloom()): by the bloom
+ * of the images they read or, where those are not known, by the attachments
+ * that every member excludes from descriptors. In the second case a requirement
+ * that image barriers narrowed to the renders of their own images keeps that
+ * bloom instead, so that the packet never waits for more than it names. */
+static void
+render_pack_add_vertex_images(struct hk_cs *cs, unsigned sq, uint16_t prior,
+                              uint64_t vdm_img_bloom, uint64_t cdm_img_bloom)
+{
+   const bool known = !cs->sync.vtx_img_unsafe;
+   const bool any_image = !vdm_img_bloom || vdm_img_bloom == UINT64_MAX;
+   if (sq == HK_SYNC_VDM &&
+       (known || (any_image && hk_sync_stream_excl_ok(&cs->sync))))
+      cs->sync.dep_ta_img_prior |= prior;
+   else if (sq == HK_SYNC_CDM && known && cdm_img_bloom != UINT64_MAX &&
+            !(cdm_img_bloom & cs->sync.vtx_img_bloom))
+      cs->sync.dep_ta_cdm_img_prior |= prior;
+   else
+      hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], prior, vdm_img_bloom);
+}
+
 static void
 render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                              const struct hk_cmd_buffer *source,
                              const uint16_t *preceding_kinds)
 {
    const uint16_t carry = hk_sync_full_kinds(cs->sync.kind);
-   const bool exact_bloom = cs->sync.vtx_images && !cs->sync.vtx_img_unsafe;
    const uint16_t ta_carry =
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
       (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
@@ -1780,19 +1802,13 @@ render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             hk_sync_dep_merge_prior(&cs->sync.dep[sq], chain.prior,
                                     chain.rpack_vdm_img_bloom);
          if (ta_carry & BITFIELD_BIT(k)) {
-            if (exact_bloom && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) {
-               if (sq == HK_SYNC_VDM)
-                  cs->sync.dep_ta_img_prior |= chain.prior;
-               else if (cdm_img_bloom == UINT64_MAX ||
-                        (cdm_img_bloom & cs->sync.vtx_img_bloom))
-                  hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], chain.prior,
-                                          chain.rpack_vdm_img_bloom);
-               else
-                  cs->sync.dep_ta_cdm_img_prior |= chain.prior;
-            } else {
+            if (BITFIELD_BIT(k) == HK_SYNC_GFX_IMG)
+               render_pack_add_vertex_images(cs, sq, chain.prior,
+                                             chain.rpack_vdm_img_bloom,
+                                             cdm_img_bloom);
+            else
                hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], chain.prior,
                                        chain.rpack_vdm_img_bloom);
-            }
          }
       }
    }
@@ -1976,6 +1992,11 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    uint64_t att_bloom = 0;
    uint64_t read_img_bloom = 0;
    uint64_t vtx_img_bloom = 0;
+   bool vtx_img_full = false;
+   bool atts_exact = true;
+   bool any_atts = false;
+   struct hk_sync_att_list written_atts = {0};
+   struct hk_sync_att_list excl_atts = {0};
    for (unsigned m = 0; m < count; ++m) {
       if (!members[m] || list_is_empty(&members[m]->control_streams) ||
           hk_render_pack_is_timestamp_only_cb(members[m], NULL))
@@ -2002,6 +2023,21 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       att_bloom |= item->sync.att_bloom;
       read_img_bloom |= item->sync.read_img_bloom;
       vtx_img_bloom |= item->sync.vtx_img_bloom;
+      vtx_img_full |= item->sync.vtx_img_full;
+      /* As hk_sync_merge() joins two streams of a command buffer: the
+       * packet writes what any member writes, and only what every member
+       * binds in an attachment-only layout is out of reach of the vertex
+       * shaders of all. A member whose writes are not known by image leaves
+       * the packet's unknown. */
+      if (!item->sync.atts_exact || item->sync.brl_transition ||
+          item->sync.alias_image_render ||
+          !hk_sync_att_list_union(&written_atts, &item->sync.written_atts))
+         atts_exact = false;
+      if (any_atts)
+         hk_sync_att_list_intersect(&excl_atts, &item->sync.excl_atts);
+      else
+         excl_atts = item->sync.excl_atts;
+      any_atts = true;
    }
    const uint8_t zls_restore = zls_elided_any & ~zls_elided_all;
 
@@ -2087,6 +2123,10 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.att_bloom = att_bloom;
    cs->sync.read_img_bloom = read_img_bloom;
    cs->sync.vtx_img_bloom = vtx_img_bloom;
+   cs->sync.vtx_img_full = vtx_img_full;
+   cs->sync.atts_exact = atts_exact;
+   cs->sync.written_atts = written_atts;
+   cs->sync.excl_atts = excl_atts;
 
    /* Summed or joined over the members by hk_render_pack_add(). */
    memset(&cs->stats, 0, sizeof(cs->stats));
@@ -2306,7 +2346,6 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    const bool has_suffix =
       last && !single_vdm_cb && item->node.next != &source->control_streams;
    const uint16_t carry = hk_sync_full_kinds(cs->sync.kind);
-   const bool exact_bloom = cs->sync.vtx_images && !cs->sync.vtx_img_unsafe;
    const uint16_t ta_carry =
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
       (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
@@ -2409,19 +2448,12 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          if (carry & BITFIELD_BIT(k))
             hk_sync_dep_merge_prior(&cs->sync.dep[sq], req_prior, req_bloom);
          if (ta_carry & BITFIELD_BIT(k)) {
-            if (exact_bloom && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) {
-               if (sq == HK_SYNC_VDM)
-                  cs->sync.dep_ta_img_prior |= req_prior;
-               else if (cdm_img_bloom == UINT64_MAX ||
-                        (cdm_img_bloom & cs->sync.vtx_img_bloom))
-                  hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req_prior,
-                                          req_bloom);
-               else
-                  cs->sync.dep_ta_cdm_img_prior |= req_prior;
-            } else {
+            if (BITFIELD_BIT(k) == HK_SYNC_GFX_IMG)
+               render_pack_add_vertex_images(cs, sq, req_prior, req_bloom,
+                                             cdm_img_bloom);
+            else
                hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req_prior,
                                        req_bloom);
-            }
          }
       }
    }

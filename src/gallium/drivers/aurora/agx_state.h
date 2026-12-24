@@ -1321,6 +1321,9 @@ struct agx_context {
 
    /* Queue handle */
    uint32_t queue_id, virt_ring_idx;
+   /* This context in agx_bo::user. Never reused on the screen, and known before
+    * the queue is. */
+   uint64_t bo_user;
    /* The queue returns from a submission with output syncs before it retires
     * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT). */
    bool async_submit;
@@ -1904,7 +1907,7 @@ struct agx_resource {
    uint64_t desc_generation;
 
    /* Per-batch sequence number (batch->seq) of the most recent full-surface
-    * in-place decompression of this Gen9 shared compressed resource. Cleared
+    * in-place decompression of this shared compressed resource. Cleared
     * whenever a compressed write targets this resource in the same batch.
     */
    uint64_t last_shared_decompress_seq;
@@ -2045,22 +2048,31 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
           rsrc->layout.tiling == AIL_TILING_INTERCHANGE;
 }
 
-/* Whether the resource is a Gen9 shared/shareable GPU-tiled compressed colour
- * image. Its backing BO cannot be reallocated in agx_decompress() (which would
- * detach it from peer/display dma-buf holders); instead, writable shader-image
- * bindings, incompatible-class views, feedback loops, and spilled render
- * targets decompress it in place via libagx_agx3_decompress. Strictly gated to
- * AGX_DESCRIPTOR_GENERATION_9 so AGX2 (G13/G14) and Gen10 stay unchanged.
+/* Whether the resource is a shared/shareable GPU-tiled compressed image that
+ * is decompressed in place. Its backing BO cannot be reallocated in
+ * agx_decompress() (which would detach it from peer/display dma-buf holders);
+ * instead, writable shader-image bindings, incompatible-class views, feedback
+ * loops, and spilled render targets run agx_decompress_inplace() and use
+ * uncompressed descriptors. That also marks every tile uncompressed in the
+ * metadata, so the modifier does not change and peers keep reading the image
+ * through it.
+ *
+ * AGX2 (G13/G14) decompresses every compressed format this way, Gen9 only
+ * colour. Gen10 has no in-place decompression in Gallium.
  */
 static inline bool
-agx_resource_is_gen9_shared_compressed(const struct agx_resource *rsrc)
+agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
 {
-   return agx_resource_is_shared(rsrc) && rsrc->layout.compressed &&
-          rsrc->layout.tiling == AIL_TILING_GPU &&
-          !util_format_is_depth_or_stencil(rsrc->layout.format) &&
-          agx_chip_descriptor_generation(
-             agx_device(rsrc->base.b.screen)->chip) ==
-             AGX_DESCRIPTOR_GENERATION_9;
+   if (!agx_resource_is_shared(rsrc) || !rsrc->layout.compressed ||
+       rsrc->layout.tiling != AIL_TILING_GPU)
+      return false;
+
+   const enum agx_descriptor_generation generation =
+      agx_chip_descriptor_generation(agx_device(rsrc->base.b.screen)->chip);
+
+   return agx_gallium_shared_compression_supported(generation) ||
+          (generation == AGX_DESCRIPTOR_GENERATION_9 &&
+           !util_format_is_depth_or_stencil(rsrc->layout.format));
 }
 
 static inline bool
@@ -2332,6 +2344,7 @@ agx_batch_add_bo_internal(struct agx_batch *batch, struct agx_bo *bo)
    /* One reference per distinct BO, released when the batch retires. */
    util_dynarray_append(&batch->bo_list.list, bo);
    agx_bo_reference(bo);
+   agx_bo_add_user(bo, batch->ctx->bo_user);
 }
 
 static inline void

@@ -5,6 +5,7 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_range_analysis.h"
 #include "agx_nir.h"
 #include <string.h>
 
@@ -157,6 +158,27 @@ zero_constant(nir_scalar s)
           (nir_scalar_as_uint(s) & 0x7fffffffu) == 0;
 }
 
+struct signed_zero_state {
+   bool ftz_only;
+   nir_fp_analysis_state fp;
+};
+
+/* Whether one compare and select, r < o ? o : r for max or o < r ? o : r for
+ * min, is an exact signed-zero min/max. It returns r when the operands tie or
+ * are unordered. So r must not be NaN, and a tie of two zeros must not need o:
+ * max needs +0 and min needs -0. A compare may flush denormals, so a fraction
+ * counts as a zero of its sign.
+ */
+static bool
+select_orders_zeros(fp_class_mask r, fp_class_mask o, bool is_max)
+{
+   const fp_class_mask neg = FP_CLASS_NEG_ZERO | FP_CLASS_LT_ZERO_GT_NEG_ONE;
+   const fp_class_mask pos = FP_CLASS_POS_ZERO | FP_CLASS_GT_ZERO_LT_POS_ONE;
+
+   return !(r & FP_CLASS_NAN) &&
+          (!(r & (is_max ? neg : pos)) || !(o & (is_max ? pos : neg)));
+}
+
 /* fcmpsel returns one of its operands unchanged, so the hardware min/max is
  * already exact for signed zeros except when +0 and -0 tie: then it returns
  * its second operand. Integer min/max of the bits orders the two zeros as
@@ -168,16 +190,23 @@ zero_constant(nir_scalar s)
  * a pick differs from the exact result only by a denormal. NaNs never
  * tie. This replaces the generic lower_fminmax_signed_zero emulation (up to
  * 9 instructions) with 3, with the bare min/max when a source is a nonzero
- * constant, or with one select against a zero constant.
+ * constant, or with one select against a zero constant or where the classes of
+ * the sources show that the select orders the zeros. That select is not
+ * written as fmin_agx/fmax_agx, which are commutative: CSE may swap their
+ * operands, and with them the result of a tie.
  */
 static bool
-lower_signed_zero(nir_builder *b, nir_alu_instr *alu, void *data)
+lower_signed_zero(nir_builder *b, nir_instr *instr, void *data)
 {
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
    if (!nir_alu_instr_is_signed_zero_preserve(alu) ||
        alu->def.num_components != 1)
       return false;
 
-   const bool *ftz_only = data;
+   struct signed_zero_state *state = data;
 
    /* Deferring signed-zero fmin/fmax lowering past preprocess lets
     * nir_opt_algebraic fold fmin(fmax(x, 0.0), 1.0) into fsat(x) while
@@ -224,15 +253,25 @@ lower_signed_zero(nir_builder *b, nir_alu_instr *alu, void *data)
       nir_def *take_x = is_max ? (negative ? nir_fge(b, x, z) : nir_flt(b, z, x))
                                : (negative ? nir_flt(b, x, z) : nir_fge(b, z, x));
       res = nir_bcsel(b, take_x, x, z);
-   } else {
+   } else if (nonzero_constant(src0) || nonzero_constant(src1)) {
       res = is_max ? nir_fmax_agx(b, s0, s1) : nir_fmin_agx(b, s0, s1);
-      if (!nonzero_constant(src0) && !nonzero_constant(src1)) {
+   } else {
+      const fp_class_mask c0 = nir_analyze_fp_class(&state->fp, s0);
+      const fp_class_mask c1 = nir_analyze_fp_class(&state->fp, s1);
+      const bool first = select_orders_zeros(c0, c1, is_max);
+
+      if (first || select_orders_zeros(c1, c0, is_max)) {
+         nir_def *r = first ? s0 : s1;
+         nir_def *o = first ? s1 : s0;
+         res = nir_bcsel(b, is_max ? nir_flt(b, r, o) : nir_flt(b, o, r), o, r);
+      } else {
          nir_def *tie = is_max ? nir_imax(b, s0, s1) : nir_imin(b, s0, s1);
+         res = is_max ? nir_fmax_agx(b, s0, s1) : nir_fmin_agx(b, s0, s1);
          res = nir_bcsel(b, nir_feq(b, s0, s1), tie, res);
       }
    }
 
-   if (needs_flush(b->shader, src0, src1, is_max, *ftz_only))
+   if (needs_flush(b->shader, src0, src1, is_max, state->ftz_only))
       res = flush(b, res);
 
    nir_def_replace(&alu->def, res);
@@ -242,8 +281,20 @@ lower_signed_zero(nir_builder *b, nir_alu_instr *alu, void *data)
 bool
 agx_nir_lower_fminmax_signed_zero(nir_shader *s, bool ftz_only)
 {
-   return nir_shader_alu_pass(s, lower_signed_zero, nir_metadata_control_flow,
-                              &ftz_only);
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, s) {
+      struct signed_zero_state state = {
+         .ftz_only = ftz_only,
+         .fp = nir_create_fp_analysis_state(impl),
+      };
+
+      progress |= nir_function_instructions_pass(
+         impl, lower_signed_zero, nir_metadata_control_flow, &state);
+      nir_free_fp_analysis_state(&state.fp);
+   }
+
+   return progress;
 }
 
 bool

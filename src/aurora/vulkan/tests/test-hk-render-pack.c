@@ -4686,6 +4686,230 @@ test_multi_stream_tail_unrelated_barrier_vdm_wait(bool exact)
    }
 }
 
+/* Identities of the images of test_packed_vertex_image_excl(), never
+ * dereferenced. */
+static const char excl_images[4];
+
+/* cs writes w0 and w1; it binds x0 and x1 in attachment-only layouts. */
+static void
+set_atts(struct hk_cs *cs, const void *w0, const void *w1, const void *x0,
+         const void *x1)
+{
+   struct hk_sync_stream *s = &cs->sync;
+   s->atts_exact = true;
+   s->written_atts.count = s->excl_atts.count = 0;
+   const void *w[] = {w0, w1}, *x[] = {x0, x1};
+   for (unsigned i = 0; i < 2; ++i) {
+      if (w[i])
+         hk_sync_att_list_add(&s->written_atts, w[i], 0, 0, 1,
+                              HK_SYNC_ATT_COLOR);
+      if (x[i])
+         hk_sync_att_list_add(&s->excl_atts, x[i], 0, 0, 1, HK_SYNC_ATT_COLOR);
+   }
+}
+
+static bool
+ta_unwaited(const struct hk_cs *cs)
+{
+   return cs->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+          !cs->sync.resolved.prior_ta[HK_SYNC_VDM];
+}
+
+static bool
+ta_waits_on(const struct hk_cs *cs, const struct hk_cs *on)
+{
+   return cs->sync.resolved.barrier_ta[HK_SYNC_VDM] == on->sync.resolved.index;
+}
+
+/* A packet of two members whose vertex shaders read images the driver cannot
+ * enumerate, behind a render that writes V. Its vertex half needs no wait on
+ * that render exactly when every member binds V in an attachment-only layout,
+ * as for separate command buffers (hk_sync_vertex_images_readonly()); its
+ * fragment half always waits. */
+static void
+test_packed_vertex_image_excl(bool exact)
+{
+   const void *v = &excl_images[0], *g = &excl_images[1];
+   const void *other = &excl_images[2], *other2 = &excl_images[3];
+   const unsigned img = util_logbase2(HK_SYNC_GFX_IMG);
+   enum {
+      ALL_BIND,       /* both members bind V and G */
+      BLOOM_MEMBER,   /* ... and the reads of one of them are enumerated */
+      HEAD_NOT_BOUND, /* the first member does not bind V */
+      TAIL_NOT_BOUND, /* the second member does not */
+      TAIL_FULL,      /* the second member needs every image wait */
+      TAIL_EXEC,      /* its pre-rasterization work writes memory */
+      EARLIER_OTHER,  /* the earlier render writes another image too */
+      EARLIER_INEXACT,
+      EARLIER_MEMORY,
+      CASES,
+   };
+   /* How the requirement reaches the packet: from the end of the first
+    * member's command buffer, from the start of the second's, or from a
+    * command buffer of barriers alone between the two. */
+   enum { TAIL_BARRIER, HEAD_BARRIER, BRIDGE, ROUTES };
+
+   for (unsigned route = 0; route < ROUTES; ++route) {
+      for (unsigned c = 0; c < CASES; ++c) {
+         struct hk_cmd_buffer *cb1 = new_cmd();
+         struct hk_cs *cs0 = add_stream(cb1, false);
+         init_vdm_split_cs(cs0, 1);
+         struct hk_cs *cs1 = add_stream(cb1, false);
+         init_vdm_split_cs(cs1, 6);
+         cs1->tib.tile_size = 32 * 32;
+         cs1->tile_resources.stage = 1;
+         struct hk_cmd_buffer *cb2 = split(5);
+         struct hk_cs *cs2 = first_cs(cb2);
+
+         set_atts(cs0, v, c == EARLIER_OTHER ? other : NULL, NULL, NULL);
+         if (c == EARLIER_INEXACT)
+            cs0->sync.atts_exact = false;
+         if (c == EARLIER_MEMORY)
+            cs0->sync.kind |= HK_SYNC_GFX_MEM;
+         set_atts(cs1, v, g, c == HEAD_NOT_BOUND ? NULL : v, g);
+         set_atts(cs2, v, g, c == TAIL_NOT_BOUND ? NULL : v, g);
+         cs1->sync.vtx_images = cs2->sync.vtx_images = true;
+         cs1->sync.vtx_img_unsafe = c != BLOOM_MEMBER;
+         cs2->sync.vtx_img_unsafe = true;
+         cs2->sync.vtx_img_full = c == TAIL_FULL || c == TAIL_EXEC;
+         cs2->sync.vtx_exec = c == TAIL_EXEC;
+         if (c == BLOOM_MEMBER)
+            cs1->sync.vtx_img_bloom = hk_sync_image_bloom(0x100000);
+         /* V is also what the fragment half loads. */
+         cs1->sync.dep[HK_SYNC_VDM].cut = cs0;
+
+         if (route == TAIL_BARRIER) {
+            hk_sync_after_stream(cb1, cs1, HK_SYNC_GFX_IMG);
+         } else if (route == HEAD_BARRIER) {
+            cs2->sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+            if (cs2->sync.vtx_img_full)
+               cs2->sync.dep_ta[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+            else
+               cs2->sync.dep_ta_img_prior = HK_SYNC_GFX;
+         }
+         set_terminate(cb1);
+
+         struct hk_cmd_buffer *prefix = new_cmd();
+         struct hk_cs *prefix_cs = test_alloc(sizeof(struct hk_cs));
+         unsigned n = 0;
+         T("excl pack: prefix slice",
+           hk_render_pack_build_slice(prefix, prefix_cs, cb1, cs0, cs0, false,
+                                      true, NULL, NULL, &n) &&
+              n == 1);
+
+         struct hk_cmd_buffer *pkt = new_cmd();
+         struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+         util_dynarray_init(&pcs->render_resources, NULL);
+         struct hk_cmd_buffer *pair[] = {cb1, cb2};
+         hk_render_pack_init(pkt, pcs, pair, 2);
+         uint16_t prec = 0;
+         bool ok = hk_render_pack_add(pkt, pcs, cb1, cs1, true, false, &prec);
+         if (route == BRIDGE) {
+            struct hk_cmd_buffer *bridge = new_cmd();
+            bridge->sync.req[img][HK_SYNC_VDM].prior = HK_SYNC_GFX;
+            hk_render_pack_add_empty_bridge(pkt, pcs, bridge, &prec);
+         }
+         ok &= hk_render_pack_add(pkt, pcs, cb2, cs2, false, true, &prec);
+         hk_render_pack_finish(pkt, pcs);
+         T("excl pack: packet builds", ok);
+
+         struct hk_cmd_buffer *sub[] = {prefix, pkt};
+         T("excl pack: resolves",
+           hk_sync_resolve_submit(new_queue(exact), sub, 2, false, false, 0,
+                                  NULL));
+         T("excl pack: the fragment half waits for the earlier render",
+           wait_of(pcs, HK_SYNC_VDM, 0, exact) ==
+              prefix_cs[0].sync.resolved.index);
+         /* Without exact priors the resolver narrows no image wait. */
+         if (exact && (c == ALL_BIND || c == BLOOM_MEMBER))
+            T("excl pack: tiling overlaps a render of excluded attachments",
+              ta_unwaited(pcs));
+         else
+            T("excl pack: tiling waits for what a vertex shader may read",
+              ta_waits_on(pcs, &prefix_cs[0]));
+      }
+   }
+
+   /* A barrier that names one image keeps to the renders of that image: the
+    * proof must not widen its wait to later renders of others. */
+   {
+      const uint64_t bloom_a = hk_sync_image_bloom(0x100000);
+      uint64_t k = 0x200000;
+      while (hk_sync_image_bloom(k) == bloom_a)
+         k += 0x10000;
+      struct hk_cmd_buffer *a = split(1), *b = split(1);
+      set_atts(first_cs(a), other, NULL, NULL, NULL);
+      set_atts(first_cs(b), other2, NULL, NULL, NULL);
+      first_cs(a)->sync.att_bloom = bloom_a;
+      first_cs(b)->sync.att_bloom = hk_sync_image_bloom(k);
+      struct hk_cmd_buffer *m[] = {split(5), split(6)};
+      for (unsigned i = 0; i < 2; ++i) {
+         struct hk_cs *cs = first_cs(m[i]);
+         set_atts(cs, v, NULL, v, NULL);
+         cs->sync.vtx_images = cs->sync.vtx_img_unsafe = true;
+      }
+      struct hk_cmd_buffer *bridge = new_cmd();
+      hk_sync_dep_merge_prior(&bridge->sync.req[img][HK_SYNC_VDM], HK_SYNC_GFX,
+                              bloom_a);
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      hk_render_pack_init(pkt, pcs, m, 2);
+      uint16_t prec = 0;
+      bool ok =
+         hk_render_pack_add(pkt, pcs, m[0], first_cs(m[0]), true, false, &prec);
+      hk_render_pack_add_empty_bridge(pkt, pcs, bridge, &prec);
+      ok &=
+         hk_render_pack_add(pkt, pcs, m[1], first_cs(m[1]), false, true, &prec);
+      hk_render_pack_finish(pkt, pcs);
+      struct hk_cmd_buffer *sub[] = {a, b, pkt};
+      T("excl pack: named image resolves",
+        ok && hk_sync_resolve_submit(new_queue(exact), sub, 3, false, false, 0,
+                                     NULL));
+      T("excl pack: tiling waits for the named image's render, not a later one",
+        ta_waits_on(pcs, first_cs(exact ? a : b)));
+   }
+
+   /* A later render tests a packet as one render that writes what its members
+    * write. */
+   for (unsigned c = 0; c < 3; ++c) {
+      struct hk_cmd_buffer *m[] = {split(5), split(6)};
+      set_atts(first_cs(m[0]), v, NULL, v, NULL);
+      set_atts(first_cs(m[1]), g, NULL, g, NULL);
+      if (c == 2)
+         first_cs(m[0])->sync.atts_exact = false;
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      hk_render_pack_init(pkt, pcs, m, 2);
+      uint16_t prec = 0;
+      T("excl pack: later render's packet builds",
+        hk_render_pack_add(pkt, pcs, m[0], first_cs(m[0]), true, false,
+                           &prec) &&
+           hk_render_pack_add(pkt, pcs, m[1], first_cs(m[1]), false, true,
+                              &prec));
+      hk_render_pack_finish(pkt, pcs);
+
+      struct hk_cmd_buffer *later = split(7);
+      struct hk_cs *l = first_cs(later);
+      set_atts(l, v, g, v, c == 1 ? NULL : g);
+      l->sync.vtx_images = l->sync.vtx_img_unsafe = true;
+      l->sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+      l->sync.dep_ta_img_prior = HK_SYNC_GFX;
+      struct hk_cmd_buffer *sub[] = {pkt, later};
+      T("excl pack: later render resolves",
+        hk_sync_resolve_submit(new_queue(exact), sub, 2, false, false, 0,
+                               NULL) &&
+           wait_of(l, HK_SYNC_VDM, 0, exact) == pcs->sync.resolved.index);
+      if (exact && c == 0)
+         T("excl pack: a later render binding all a packet writes overlaps it",
+           ta_unwaited(l));
+      else
+         T("excl pack: a later render waits for a packet it may read",
+           ta_waits_on(l, pcs));
+   }
+}
+
 static void
 test_gs_draw_primitive_bound(void)
 {
@@ -5393,6 +5617,8 @@ main(int argc, char **argv)
       test_multi_stream_edges(true);
       test_multi_stream_tail_unrelated_barrier_vdm_wait(false);
       test_multi_stream_tail_unrelated_barrier_vdm_wait(true);
+      test_packed_vertex_image_excl(false);
+      test_packed_vertex_image_excl(true);
       test_render_pack_drop_lead_ts();
       test_robust_index_unshatter_pack();
       test_robust_index_pre_cs_coalesce();

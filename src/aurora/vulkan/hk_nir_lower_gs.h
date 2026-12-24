@@ -5,6 +5,7 @@
 #define HK_NIR_LOWER_GS_H
 
 #include "aurora/lib/agx_chip.h"
+#include "compiler/nir/nir_builder.h"
 #include "nir.h"
 #include "poly/nir/poly_nir.h"
 
@@ -58,5 +59,93 @@ bool hk_nir_lower_gs_ex(nir_shader *gs, nir_shader **count, nir_shader **rast,
                         poly_nir_remove_dead_fn remove_dead, bool per_vertex);
 
 bool hk_nir_lower_gs_rast_sw(nir_shader *rast_sw, uint32_t vp_root_offset_B);
+
+/* The number of components of a varying slot of the input vertices, which have
+ * the cull distances packed behind the clip distances. */
+static inline unsigned
+hk_conservative_components(const struct poly_passthrough_gs_key *key,
+                           unsigned loc)
+{
+   assert(loc != VARYING_SLOT_CULL_DIST0 && loc != VARYING_SLOT_CULL_DIST1);
+   if (loc != VARYING_SLOT_CLIP_DIST0 && loc != VARYING_SLOT_CLIP_DIST1)
+      return key->output_components[loc];
+
+   const unsigned words =
+      key->clip_distance_array_size + key->cull_distance_array_size;
+   return MIN2(words - 4 * (loc - VARYING_SLOT_CLIP_DIST0), 4);
+}
+
+/* The output component for one of those. The geometry shader leaves the clipper
+ * no distances, so agx_nir_separate_cull_distances() cannot tell the arrays in
+ * its outputs apart. Put the cull distances in their own slots here. */
+static inline unsigned
+hk_conservative_output_slot(const struct poly_passthrough_gs_key *key,
+                            unsigned loc, unsigned *component)
+{
+   if (loc != VARYING_SLOT_CLIP_DIST0 && loc != VARYING_SLOT_CLIP_DIST1)
+      return loc;
+
+   const unsigned word = 4 * (loc - VARYING_SLOT_CLIP_DIST0) + *component;
+   if (word < key->clip_distance_array_size)
+      return loc;
+
+   const unsigned i = word - key->clip_distance_array_size;
+   *component = i % 4;
+   return VARYING_SLOT_CULL_DIST0 + i / 4;
+}
+
+static inline uint64_t
+hk_conservative_outputs_written(const struct poly_passthrough_gs_key *key,
+                                uint64_t outputs)
+{
+   uint64_t written = 0;
+   u_foreach_bit64(loc, outputs) {
+      const unsigned comps = hk_conservative_components(key, loc);
+      for (unsigned c = 0; c < comps; ++c) {
+         unsigned component = c;
+         written |=
+            BITFIELD64_BIT(hk_conservative_output_slot(key, loc, &component));
+      }
+   }
+   return written;
+}
+
+/* Load one varying slot of an input vertex. If the vertices carry no
+ * gl_PrimitiveID to copy, it is the index of the input triangle. */
+static inline nir_def *
+hk_conservative_load_input(nir_builder *b,
+                           const struct poly_passthrough_gs_key *key,
+                           unsigned loc, nir_def *vertex)
+{
+   if (loc == VARYING_SLOT_PRIMITIVE_ID && key->primitive_id)
+      return nir_load_primitive_id(b);
+
+   unsigned adjusted_loc = loc;
+   nir_def *offset = nir_imm_int(b, 0);
+   unsigned num_slots = 1;
+   unsigned comps = key->output_components[loc];
+   if (loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST1) {
+      adjusted_loc--;
+      offset = nir_imm_int(b, 1);
+   }
+   if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
+       adjusted_loc == VARYING_SLOT_CULL_DIST0) {
+      num_slots = key->cull_distance_array_size + key->clip_distance_array_size;
+      comps = (loc > adjusted_loc) ? (num_slots - 4) : MIN2(num_slots, 4);
+   }
+   nir_io_semantics sem = {
+      .location = adjusted_loc,
+      .num_slots = num_slots,
+   };
+   nir_alu_type type =
+      (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
+   return nir_load_per_vertex_input(b, comps, nir_alu_type_get_type_size(type),
+                                    vertex, offset, .io_semantics = sem,
+                                    .dest_type = type);
+}
+
+void hk_nir_conservative_expand_outputs(
+   nir_shader *rast, const struct poly_passthrough_gs_key *key,
+   unsigned vertices_out);
 
 #endif

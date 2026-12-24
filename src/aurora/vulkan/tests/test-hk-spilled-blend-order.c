@@ -76,7 +76,11 @@ static const struct framebuffer framebuffers[] = {
     false},
    {"layered RGBA32F", PIPE_FORMAT_R32G32B32A32_FLOAT,
     PIPE_FORMAT_R32G32B32A32_FLOAT, true},
+   {"layered RGBA16F", PIPE_FORMAT_R16G16B16A16_FLOAT,
+    PIPE_FORMAT_R16G16B16A16_FLOAT, true},
    {"RGBA8", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, false},
+   {"layered RGBA32F and RGBA8", PIPE_FORMAT_R32G32B32A32_FLOAT,
+    PIPE_FORMAT_R8G8B8A8_UNORM, true},
    {"RGBA8 and RGBA16F", PIPE_FORMAT_R8G8B8A8_UNORM,
     PIPE_FORMAT_R16G16B16A16_FLOAT, false},
 };
@@ -88,7 +92,7 @@ struct draw {
    uint8_t written; /* attachments the fragment shader writes */
    uint8_t masked;  /* attachments with an empty write mask */
    bool blend, write_z;
-   bool write_s, sample_shading;
+   bool write_s, sample_shading, alpha_to_coverage, partial_mask, g18_only;
 };
 
 static const struct draw draws[] = {
@@ -103,6 +107,20 @@ static const struct draw draws[] = {
    {"blend of targets 0 and 7 with depth", 1, 0x81, 0x00, true, true},
    {"blend of targets 0 and 1", 1, 0x03, 0x00, true, false},
    {"blend of targets 0 and 1 with depth", 1, 0x03, 0x00, true, true},
+   {"opaque of target 1", 1, 0x02, 0x00, false, false},
+   {"blend of target 1", 1, 0x02, 0x00, true, false},
+   {"opaque of target 2", 1, 0x04, 0x00, false, false},
+   {"blend of target 2", 1, 0x04, 0x00, true, false},
+   {"opaque of targets 0 and 1", 1, 0x03, 0x00, false, false},
+   {"opaque of targets 0..3", 1, 0x0f, 0x00, false, false},
+   {"blend of targets 0..3", 1, 0x0f, 0x00, true, false},
+   {"blend of target 1, RGB mask", 1, 0x02, 0x00, true, false, .partial_mask = true},
+   {"opaque of targets 0 and 1, RGB mask", 1, 0x03, 0x00, false, false, .partial_mask = true},
+   {"blend of targets 0 and 1, RGB mask", 1, 0x03, 0x00, true, false, .partial_mask = true},
+   {"opaque targets 0 and 1 with alpha-to-coverage", 1, 0x03, 0x00, false, false, .alpha_to_coverage = true},
+   {"blend targets 0 and 1 with alpha-to-coverage", 1, 0x03, 0x00, true, false, .alpha_to_coverage = true},
+   {"opaque targets 0 and 1 with alpha-to-coverage and depth", 1, 0x03, 0x00, false, true, .alpha_to_coverage = true},
+   {"blend targets 0 and 1 with alpha-to-coverage and depth", 1, 0x03, 0x00, true, true, .alpha_to_coverage = true},
    {"blend of target 7", 1, 0x80, 0x00, true, false},
    {"blend of target 7 with depth", 1, 0x80, 0x00, true, true},
    {"blend of targets 1 and 7", 1, 0x82, 0x00, true, false},
@@ -113,6 +131,10 @@ static const struct draw draws[] = {
    {"opaque targets 2 and 7", 1, 0x84, 0x00, false, false},
    {"blend of targets 6 and 7", 1, 0xc0, 0x00, true, false},
    {"blend, targets 0..6", 1, 0x7f, 0x00, true, false},
+   {"blend of targets 1, 2 and 7", 1, 0x86, 0x00, true, false, .g18_only = true},
+   {"opaque targets 0, 1 and 7, RGB mask", 1, 0x83, 0x00, false, false, .partial_mask = true, .g18_only = true},
+   {"blend targets 0, 1 and 7, RGB mask", 1, 0x83, 0x00, true, false, .partial_mask = true, .g18_only = true},
+   {"opaque targets 0, 1 and 7 with alpha-to-coverage", 1, 0x83, 0x00, false, false, .alpha_to_coverage = true, .g18_only = true},
    {"clear at 2x", 2, 0xff, 0x00, false, false},
    {"blend at 2x", 2, 0xff, 0x00, true, false},
    {"clear of target 7 at 2x", 2, 0x80, 0x00, false, false},
@@ -187,10 +209,13 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
    key.link.write_z = d->write_z;
    key.link.write_s = d->write_s;
    key.link.sample_shading = d->sample_shading;
+   key.blend.alpha_to_coverage = d->alpha_to_coverage;
    key.g18_native_mixed =
       agx_chip_native_mixed_epilog(chip) &&
       (agx_g18g_native_mixed_layered_mask(tib) != 0 ||
-       (d->masked &&
+       (agx_tilebuffer_spills(tib) &&
+        agx_g18g_native_mixed_resident_epilog_mask(tib) != 0) ||
+       ((d->masked || d->partial_mask) &&
         (agx_g18g_word_mrt_mask(tib) != 0 ||
          agx_g18g_raw32_mrt_mask(tib) != 0) &&
         agx_g18g_native_mixed_layered_epilog_mask(tib) != 0));
@@ -202,7 +227,8 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
    for (unsigned rt = 0; rt < ARRAY_SIZE(key.rt_formats); ++rt) {
       key.rt_formats[rt] = tib->logical_format[rt];
       key.remap[rt] = rt;
-      key.blend.rt[rt].colormask = (d->masked & BITFIELD_BIT(rt)) ? 0 : 0xf;
+      key.blend.rt[rt].colormask =
+         (d->masked & BITFIELD_BIT(rt)) ? 0 : (d->partial_mask ? 0x7 : 0xf);
       key.blend.rt[rt].mode = agx_pack_blend_standard(
          PIPE_BLEND_ADD, src, dst, PIPE_BLEND_ADD, src, dst);
    }
@@ -668,18 +694,15 @@ test_draws(enum agx_chip chip, const char *name, const struct framebuffer *fb)
       /* The 2x and 4x draws are here for the interlock of a spilled target.
        * Without one, the driver also moves the depth writes of all samples
        * ahead of the first tile access, which this test does not. */
+      if (d->g18_only && !agx_chip_is_agx3d(chip))
+         continue;
       if (d->samples > 1 && !spilled)
+         continue;
+      if (!spilled && !agx_chip_is_agx3d(chip) && d->blend &&
+          util_bitcount(d->written) == 1)
          continue;
       const uint8_t resident = d->written & ~spilled;
       const uint8_t stored = d->written & spilled & ~d->masked;
-
-      /* No one-sample G18G epilog that stores a spilled target and two
-       * resident ones compiles, with or without depth: the store is
-       * conditional, and the tile accesses are ordered in one block only.
-       * Only a layered framebuffer spills there. */
-      if (agx_chip_is_agx3d(chip) && d->samples == 1 && stored &&
-          util_bitcount(resident) > 1)
-         continue;
 
       struct agx_shader_part part;
       if (!compile_epilog(chip, d, &tib, &part)) {
@@ -697,7 +720,12 @@ test_draws(enum agx_chip chip, const char *name, const struct framebuffer *fb)
       unsigned tile_classes = 0;
       if (agx_chip_agx3_path(chip) && util_bitcount(resident) == 1) {
          const unsigned rt = ffs(resident) - 1;
-         tile_classes = PAIR0 << (2 * (rt < 3 ? rt : 0));
+         unsigned ordinal = 0;
+         for (unsigned other = 0; other < ARRAY_SIZE(formats); ++other) {
+            if (!tib.spilled[other] && tib._offset_B[other] < tib._offset_B[rt])
+               ordinal++;
+         }
+         tile_classes = PAIR0 << (2 * (ordinal < 3 ? ordinal : 0));
       }
 
       /* G18G also ends a depth write, and every 2x and 4x fragment, with the
@@ -714,7 +742,7 @@ test_draws(enum agx_chip chip, const char *name, const struct framebuffer *fb)
          });
       const unsigned samples = o.sample_loop ? 1 : d->samples;
       if (o.ok && (o.writes != util_bitcount(stored) * samples ||
-                   o.reads != (d->blend ? o.writes : 0)))
+                   o.reads != ((d->blend || d->partial_mask) ? o.writes : 0)))
          fail(chip_name, d->name, "does not access each spilled target once");
       if (o.ok &&
           (d->samples == 1 ? o.depths != d->write_z : !o.depths != !d->write_z))

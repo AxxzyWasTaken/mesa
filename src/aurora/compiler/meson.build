@@ -46,6 +46,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_affine_iv_sr.c',
   'agx_shader_profile.c',
   'agx_nir_opt_uniform_matmul.c',
+  'agx_nir_opt_matrix_chain.c',
   'agx_nir_opt_loop_accumulators.c',
   'agx_nir_opt_unobserved_phis.c',
   'agx_nir_opt_guard_alu.c',
@@ -97,6 +98,7 @@ libasahi_agx_files = files(
   'agx_nir_share_bounds.c',
   'agx_nir_lower_frag_sidefx.c',
   'agx_nir_lower_sample_mask.c',
+  'agx_nir_opt_hoist_demotes.c',
   'agx_nir_rematerialize_handles.c',
   'agx_nir_lower_discard_zs_emit.c',
   'agx_nir_lower_interpolation.c',
@@ -985,6 +987,7 @@ if with_tests
          'test/test-contract-invariant.cpp',
          'test/test-isfinite-ffma-cancel.cpp',
          'test/test-uniform-matmul.cpp',
+         'test/test-matrix-chain.cpp',
          'test/test-monotonic-bit-insert.cpp',
          'test/test-agx3-feature-matching-opts.cpp',
          'test/test-agx3-byte-lut-extract.cpp',
@@ -999,6 +1002,7 @@ if with_tests
          'test/test-spill-fallback.cpp',
          'test/test-spill-repeat-pair.cpp',
          'test/test-spill-far-clean-evict.cpp',
+         'test/test-spill-repeat-varying.cpp',
          'test/test-coarse-ubo-bounds.cpp',
          'test/test-spill-edge-scratch.cpp',
          'test/test-spill-phi-sources.cpp',
@@ -1042,6 +1046,7 @@ if with_tests
          'test/test-preamble-half-exports.cpp',
          'test/test-preamble-half-loop-operands.cpp',
          'test/test-demote-early-kill.cpp',
+         'test/test-hoist-demotes.cpp',
          'test/test-preamble-half-word-exports.cpp',
          'test/test-preamble-hoist.cpp',
          'test/test-quad-control.cpp',
@@ -1184,12 +1189,40 @@ if with_tests
   )
 
   test(
+    'agx3_rt_gen1_instance_push',
+    executable(
+      'agx3_rt_gen1_instance_push_test',
+      files('test/test-agx3-rt-gen1-instance-push.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_scs_touch',
     executable(
       'agx3_scs_touch_test',
       files('test/test-agx3-scs-touch.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx3_rt_gen1_triangle',
+    executable(
+      'agx3_rt_gen1_triangle_test',
+      files('test/test-agx3-rt-gen1-triangle.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
     ),

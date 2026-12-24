@@ -513,7 +513,11 @@ gen1_candidate_packet(nir_builder *b, nir_def *query, nir_def *lane,
  * When both CullOpaque and CullNoOpaque are set simultaneously, bits [18:17]
  * cannot encode both; candidate mode falls back to GEN1_RQ_CONTROL_QUEUE
  * (0x9142) and software culls all candidates, while compact mode forces
- * NoOpaque + SkipTriangles so nothing commits. */
+ * NoOpaque + SkipTriangles so nothing commits.
+ *
+ * Bit 8 is set and bit 9 is clear in every control word. The triangle program
+ * relies on that: it always stores the barycentrics of a hit, and has no store
+ * for bit 9. */
 #define GEN1_RQ_CONTROL_QUEUE                 0x9142u
 #define GEN1_RQ_CONTROL_COMMIT_OPAQUE         0x0142u
 #define GEN1_RQ_CONTROL_COMMIT_ALL            0x4942u

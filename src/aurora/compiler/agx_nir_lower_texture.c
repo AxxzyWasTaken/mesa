@@ -694,25 +694,22 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
  * with the resource's base address and its page count, so the lookup is three
  * constant loads and a bit test.
  *
- * Returns true for a descriptor with no residency map -- an ordinary buffer,
- * or a format whose element size is not a power of two -- so callers do not
- * have to special-case one.  Out-of-bounds is the caller's business: hardware
- * robustness already returns a defined zero texel for it.
+ * Call it only where `has_map` holds. Out-of-bounds is the caller's business:
+ * hardware robustness already returns a defined zero texel for it.
  */
 static nir_def *
-buffer_texel_resident(nir_builder *b, nir_def *desc, nir_def *element,
+buffer_texel_resident(nir_builder *b, nir_def *desc, nir_def *sparse,
+                      nir_def *has_map, nir_def *element,
                       const struct agx_texture_lower_options *options)
 {
-   nir_def *sparse = load_buffer_metadata(
-      b, desc, AGX_G17P_BUFFER_TEXTURE_SPARSE_OFFSET, 32);
    nir_def *map_page =
       nir_ushr_imm(b, sparse, AGX_G17P_BUFFER_TEXTURE_SPARSE_MAP_SHIFT);
    nir_def *elsize_log2 =
       nir_iand_imm(b, sparse, AGX_G17P_BUFFER_TEXTURE_SPARSE_ELSIZE_MASK);
-   nir_def *has_map = nir_ine_imm(b, map_page, 0);
 
-   /* Every global load below is speculative: without a map they address the
-    * zero page rather than whatever the packed word happens to hold. */
+   /* The map's header is the same for every texel, so a preamble may read it
+    * ahead of the branch: without a map, it reads the zero page rather than
+    * whatever the packed word happens to hold. */
    static_assert(AIL_PAGESIZE == (1u << 14), "update the page shift");
    nir_def *map_base = nir_ishl_imm(b, nir_u2u64(b, map_page), 14);
    nir_def *safe_map_base = nir_bcsel(b, has_map, map_base,
@@ -738,12 +735,11 @@ buffer_texel_resident(nir_builder *b, nir_def *desc, nir_def *element,
    nir_def *word_addr = nir_iadd_imm(
       b, nir_iadd(b, map_base, nir_ishl_imm(b, nir_ushr_imm(b, page, 5), 2)),
       AGX_SPARSE_BUFFER_MAP_BITMAP_OFFSET);
-   nir_def *safe_word_addr =
-      nir_bcsel(b, nir_iand(b, has_map, in_range), word_addr,
-                nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
-   nir_def *word = nir_load_global_constant(
-      b, 1, 32, safe_word_addr, .align_mul = 4,
-      .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+   nir_def *safe_word_addr = nir_bcsel(
+      b, in_range, word_addr, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+   nir_def *word = nir_load_global_constant(b, 1, 32, safe_word_addr,
+                                            .align_mul = 4,
+                                            .access = ACCESS_CAN_REORDER);
    /* Test the bit with a variable MASK, not `(word >> (page & 31)) & 1`.
     *
     * That shape is folded by agx_nir_fuse_algebraic_late into
@@ -766,8 +762,61 @@ buffer_texel_resident(nir_builder *b, nir_def *desc, nir_def *element,
       b, word,
       nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, nir_u2u32(b, page), 31)));
 
-   return nir_ior(b, nir_inot(b, has_map),
-                  nir_iand(b, in_range, nir_ine_imm(b, bit, 0)));
+   return nir_iand(b, in_range, nir_ine_imm(b, bit, 0));
+}
+
+/*
+ * Zero a texel read from an unbound page of a sparse buffer. `sparse` is the
+ * descriptor's residency word, and `resident`, if not NULL, receives whether
+ * the page is bound. `oob` (or NULL) counts as bound: hardware robustness
+ * already returns a defined zero texel there.
+ *
+ * Few of the buffers that a shader reads are sparse, even in an application
+ * that creates some, and every read takes this path once it has. A descriptor
+ * without a map -- an ordinary buffer, or a format whose element size is not a
+ * power of two -- therefore branches over the lookup and the selects. The
+ * branch is uniform for a uniform descriptor. A fetch already ends in a branch
+ * on the view's format, so it does not wait for loads any earlier either.
+ */
+static nir_def *
+mask_unbound_buffer_texel(nir_builder *b, nir_def *desc, nir_def *sparse,
+                          nir_def *element, nir_def *oob, nir_def *texel,
+                          nir_def **resident,
+                          const struct agx_texture_lower_options *options)
+{
+   nir_def *has_map =
+      nir_uge_imm(b, sparse, 1u << AGX_G17P_BUFFER_TEXTURE_SPARSE_MAP_SHIFT);
+   nir_def *always = nir_imm_true(b);
+   nir_if *nif = nir_push_if(b, has_map);
+   nif->control = nir_selection_control_dont_flatten;
+
+   nir_def *bound =
+      buffer_texel_resident(b, desc, sparse, has_map, element, options);
+   if (oob)
+      bound = nir_ior(b, oob, bound);
+   nir_def *masked = nir_bcsel(
+      b, bound, texel, nir_imm_zero(b, texel->num_components, texel->bit_size));
+
+   nir_pop_if(b, nif);
+
+   if (resident)
+      *resident = nir_if_phi(b, bound, always);
+   return nir_if_phi(b, masked, texel);
+}
+
+static nir_def *
+load_buffer_residency_word(nir_builder *b, nir_def *desc)
+{
+   return load_buffer_metadata(b, desc, AGX_G17P_BUFFER_TEXTURE_SPARSE_OFFSET,
+                               32);
+}
+
+/* Replace a texel by a value computed from a copy of it. */
+static void
+replace_buffer_texel(nir_def *texel, nir_def *copy, nir_def *replacement)
+{
+   nir_def_rewrite_uses(texel, replacement);
+   nir_src_rewrite(&nir_def_as_alu(copy)->src[0].src, texel);
 }
 
 /*
@@ -815,31 +864,33 @@ lower_sparse_buffer_texture(nir_builder *b, nir_instr *instr, void *data)
       load_buffer_view_size(b, desc, buffer_uses_sideband_metadata(options),
                             options);
    nir_def *oob = nir_uge(b, coord, elements);
+   nir_def *sparse = load_buffer_residency_word(b, desc);
 
-   /* An out-of-bounds fetch returns a defined zero texel through hardware
-    * robustness, so call it resident rather than inventing a page for it. */
-   nir_def *resident =
-      nir_ior(b, oob, buffer_texel_resident(b, desc, coord, options));
+   /* Drop the hardware residency request and re-attach ours. The texel is
+    * masked here, so lower_buffer_texture() need not look the page up again. */
+   const unsigned dense = tex->def.num_components - 1;
+   tex->is_sparse = false;
+   tex->def.num_components = dense;
+   tex->backend_flags |= AGX_TEXTURE_FLAG_BUFFER_RESIDENT;
+
+   b->cursor = nir_after_instr(instr);
+
+   nir_def *copy = nir_mov(b, &tex->def);
+   nir_def *resident;
+   nir_def *masked = mask_unbound_buffer_texel(b, desc, sparse, coord, oob,
+                                               copy, &resident, options);
 
    /* AGX_RESIDENT is the resident code; agx_nir_lower_texture's
     * is_sparse_texels_resident lowering tests bit 0. */
    nir_def *code = nir_bcsel(b, resident, nir_imm_int(b, AGX_RESIDENT),
                              nir_imm_int(b, AGX_RESIDENT ^ 1));
 
-   /* Drop the hardware residency request and re-attach ours. */
-   const unsigned dense = tex->def.num_components - 1;
-   tex->is_sparse = false;
-   tex->def.num_components = dense;
-
-   b->cursor = nir_after_instr(instr);
-
    nir_def *comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned i = 0; i < dense; ++i)
-      comps[i] = nir_channel(b, &tex->def, i);
+      comps[i] = nir_channel(b, masked, i);
    comps[dense] = nir_u2uN(b, code, tex->def.bit_size);
 
-   nir_def *full = nir_vec(b, comps, dense + 1);
-   nir_def_rewrite_uses_after(&tex->def, full);
+   replace_buffer_texel(&tex->def, copy, nir_vec(b, comps, dense + 1));
    return true;
 }
 
@@ -937,15 +988,15 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
                                          options, false);
 
    /* The descriptor names the primary mapping, so an unbound page reads the
-    * shared scratch page rather than zero.  Decide residency from the texel's
-    * own index, before the out-of-bounds remap below destroys it, and mask the
-    * result at the end.  A sparse fetch has already had its residency code
-    * attached by lower_sparse_buffer_texture(), which clears is_sparse; its
-    * data still has to be masked here, and CSE folds the two lookups. */
-   nir_def *resident =
-      (buffer_metadata && options && options->sparse_buffer_residency)
-         ? buffer_texel_resident(b, desc, view_coord, options)
+    * shared scratch page rather than zero.  Mask the result at the end, from
+    * the texel's own index.  lower_sparse_buffer_texture() has already done so
+    * for a sparse fetch. */
+   nir_def *sparse =
+      (buffer_metadata && options && options->sparse_buffer_residency &&
+       !(tex->backend_flags & AGX_TEXTURE_FLAG_BUFFER_RESIDENT))
+         ? load_buffer_residency_word(b, desc)
          : NULL;
+   tex->backend_flags &= ~AGX_TEXTURE_FLAG_BUFFER_RESIDENT;
 
    coord = buffer_coord_with_oob(b, coord, oob);
 
@@ -1068,11 +1119,12 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
    nir_phi_src *else_src = nir_phi_get_src_from_block(phi_instr, else_block);
    nir_src_rewrite(&else_src->src, &tex->def);
 
-   if (resident) {
+   if (sparse) {
       b->cursor = nir_after_phis(phi_instr->instr.block);
-      nir_def *zero = nir_imm_zero(b, phi->num_components, phi->bit_size);
-      nir_def *masked = nir_bcsel(b, resident, phi, zero);
-      nir_def_rewrite_uses_after(phi, masked);
+      nir_def *copy = nir_mov(b, phi);
+      nir_def *masked = mask_unbound_buffer_texel(
+         b, desc, sparse, view_coord, NULL, copy, NULL, options);
+      replace_buffer_texel(phi, copy, masked);
       phi = masked;
    }
 
@@ -2745,7 +2797,7 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
    const bool known_in_bounds =
       (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) != 0;
    nir_def *oob = NULL;
-   nir_def *resident = NULL;
+   nir_def *sparse_desc = NULL, *sparse_word = NULL, *sparse_oob = NULL;
    nir_def *raw_word = NULL, *raw_kind = NULL, *raw_base = NULL;
    nir_def *raw_valid = NULL;
 
@@ -2801,9 +2853,9 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
           * defined zero texel through hardware robustness and count as
           * resident, matching lower_sparse_buffer_texture(). */
          if (buffer_metadata && options->sparse_buffer_residency) {
-            resident = buffer_texel_resident(b, desc, view_coord, options);
-            if (oob)
-               resident = nir_ior(b, oob, resident);
+            sparse_desc = desc;
+            sparse_word = load_buffer_residency_word(b, desc);
+            sparse_oob = oob;
          }
       }
    } else if (intr->intrinsic == nir_intrinsic_bindless_image_store) {
@@ -2899,7 +2951,7 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
       }
    }
 
-   if (resident) {
+   if (sparse_word) {
       const bool sparse =
          intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
       /* A sparse load's last component is the residency code, which the
@@ -2911,11 +2963,15 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
       if (!loaded)
          b->cursor = nir_after_instr(&intr->instr);
 
+      nir_def *copy = nir_mov(b, value);
+      nir_def *resident;
+      nir_def *masked = mask_unbound_buffer_texel(
+         b, sparse_desc, sparse_word, view_coord, sparse_oob,
+         nir_trim_vector(b, copy, data), &resident, options);
+
       nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-      nir_def *zero = nir_imm_zero(b, 1, intr->def.bit_size);
-      for (unsigned i = 0; i < data; ++i) {
-         comps[i] = nir_bcsel(b, resident, nir_channel(b, value, i), zero);
-      }
+      for (unsigned i = 0; i < data; ++i)
+         comps[i] = nir_channel(b, masked, i);
       if (sparse) {
          comps[data] = nir_u2uN(
             b,
@@ -2924,8 +2980,8 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
             intr->def.bit_size);
       }
 
-      nir_def_rewrite_uses_after(value,
-                                 nir_vec(b, comps, intr->def.num_components));
+      replace_buffer_texel(value, copy,
+                           nir_vec(b, comps, intr->def.num_components));
    }
 }
 
@@ -4015,7 +4071,7 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, legalize_image_lod,
             nir_metadata_control_flow, NULL);
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_images,
-            nir_metadata_control_flow, (void *)&options);
+            nir_metadata_none, (void *)&options);
    /* Widen 16-bit texture coordinates, comparators, offsets, and gradients
     * (e.g. from GLES mediump lowering) to 32-bit before any texture pass
     * compares them against 32-bit sizes, packs bank-6 offsets, or calls
@@ -4056,7 +4112,7 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
     * sparse it before lower_buffer_texture() turns it into a 2D fetch. */
    if (buffer_metadata) {
       NIR_PASS(progress, s, nir_shader_instructions_pass,
-               lower_sparse_buffer_texture, nir_metadata_control_flow,
+               lower_sparse_buffer_texture, nir_metadata_none,
                (void *)&options);
    }
 

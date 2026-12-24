@@ -1979,3 +1979,75 @@ TEST(LowerAddressCheckedOffsets, FragmentFieldOffsetsFoldInAGX3BCompile)
    free(part.binary);
    ralloc_free(b.shader);
 }
+
+TEST(LowerAddressCheckedOffsets, FoldChainedAndDisjointOrByteOffsets)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "checked_byte_offsets");
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 6), 0);
+
+   /* 1. Multi-step iadd chain over bounded bcsel + imadshl_agx folds +48. */
+   nir_def *bounded = nir_bcsel(&b, cond, nir_umin_imm(&b, x, 0x3ffu),
+                                nir_imm_int(&b, 0));
+   nir_def *stride = nir_imadshl_agx(&b, bounded, nir_imm_int(&b, 96),
+                                     nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+   nir_def *off_chain = nir_iadd_imm(&b, nir_iadd_imm(&b, stride, 16), 32);
+   nir_def *ld_chain = nir_load_constant_agx(
+      &b, 1, 32, ptr, off_chain,
+      .base = AGX_NIR_MEMORY_INDEX_BYTES, .format = PIPE_FORMAT_R32_UINT,
+      .sign_extend = 0);
+
+   /* 2. Disjoint ior(ishl(x, 7), 48) folds +48 even when x is unbounded. */
+   nir_def *sh7 = nir_ishl_imm(&b, x, 7);
+   nir_def *off_or = nir_ior_imm(&b, sh7, 48);
+   nir_def *ld_or = nir_load_constant_agx(
+      &b, 1, 32, ptr, off_or,
+      .base = AGX_NIR_MEMORY_INDEX_BYTES, .format = PIPE_FORMAT_R32_UINT,
+      .sign_extend = 0);
+
+   /* 3. Negative control: overlapping ior(ishl(x, 4), 48) must NOT fold. */
+   nir_def *sh4 = nir_ishl_imm(&b, x, 4);
+   nir_def *off_overlap = nir_ior_imm(&b, sh4, 48);
+   nir_def *ld_overlap = nir_load_constant_agx(
+      &b, 1, 32, ptr, off_overlap,
+      .base = AGX_NIR_MEMORY_INDEX_BYTES, .format = PIPE_FORMAT_R32_UINT,
+      .sign_extend = 0);
+
+   /* 4. Negative control: wrapping iadd(x, 32) on unbounded x must NOT fold. */
+   nir_def *off_wrap = nir_iadd_imm(&b, x, 32);
+   nir_def *ld_wrap = nir_load_constant_agx(
+      &b, 1, 32, ptr, off_wrap,
+      .base = AGX_NIR_MEMORY_INDEX_BYTES, .format = PIPE_FORMAT_R32_UINT,
+      .sign_extend = 0);
+
+   nir_store_global(&b, nir_vec4(&b, ld_chain, ld_or, ld_overlap, ld_wrap),
+                    nir_load_preamble(&b, 1, 64, .base = 8), .write_mask = 15);
+
+   ASSERT_TRUE(agx_nir_fold_agx_byte_offsets(b.shader, true, true));
+   nir_validate_shader(b.shader, "checked_byte_offsets");
+
+   auto byte_off = [](nir_def *d) -> int16_t {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(nir_def_instr(d));
+      return (int16_t)(nir_intrinsic_base(intr) >>
+                       AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+   };
+   auto off_ssa = [](nir_def *d) -> nir_def * {
+      return nir_instr_as_intrinsic(nir_def_instr(d))->src[1].ssa;
+   };
+
+   EXPECT_EQ(byte_off(ld_chain), 48);
+   EXPECT_EQ(off_ssa(ld_chain), stride);
+
+   EXPECT_EQ(byte_off(ld_or), 48);
+   EXPECT_EQ(off_ssa(ld_or), sh7);
+
+   EXPECT_EQ(byte_off(ld_overlap), 0);
+   EXPECT_EQ(off_ssa(ld_overlap), off_overlap);
+
+   EXPECT_EQ(byte_off(ld_wrap), 0);
+   EXPECT_EQ(off_ssa(ld_wrap), off_wrap);
+
+   ralloc_free(b.shader);
+}

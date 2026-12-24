@@ -314,6 +314,10 @@ struct hk_root_descriptor_table {
           * rasterization (GS rast_sw or compute mesh -> conservative GS). */
          uint64_t conservative_vp;
 
+         /* The table of discard rectangles (hk_flush_discard_rects()) while
+          * there are any. Fragment-root caching observes it. */
+         uint64_t discard_rects;
+
          /* Vertex attribute base addresses, indexed by compacted slot. */
          uint64_t attrib_base[AGX_MAX_VBUFS];
       } draw;
@@ -2095,6 +2099,11 @@ struct hk_graphics_state {
     * a tail rebuilt outside a full flush (vkCmdBindIndexBuffer) must not
     * vouch for a root whose attrib VAs predate the latest vertex binding. */
    uint64_t root_vertex_buffer_generation;
+
+   /* The last uploaded table of discard rectangles and its address, or zero
+    * if there was none. */
+   uint16_t discard_rects[MESA_VK_MAX_DISCARD_RECTANGLES][4];
+   uint64_t discard_rects_addr;
 
    uint64_t root;
    /* CPU copy and published byte size of the root uploaded at root
@@ -4205,6 +4214,9 @@ struct hk_g17p_pending_indirect {
    /* The shader writes images. No flush recorded before the batch is emitted
     * covers those writes. */
    bool writes_images;
+   /* Likewise for a launch of an acceleration-structure build. The build may
+    * be over when the batch is emitted, so the launch has to remember it. */
+   bool as_build;
    /* What hk_cmd_buffer_add_lazy_twin_site() returned for this launch, or 0.
     * hk_flush_pending_indirect() gives that site its record. */
    uint32_t lazy_twin_site;
@@ -5759,6 +5771,18 @@ struct hk_cmd_buffer {
       /* An event is set, reset or waited on: the host or another queue can
        * observe this recording before its submission completes. */
       bool uses_events;
+
+      /* A dependency made writes available to the host, and an event is set
+       * behind it: the host may read them as soon as it sees the event
+       * (hk_event_write()). */
+      bool host_dep, host_event;
+
+      /* Set by vkEndCommandBuffer: a compute command does not end with the
+       * flush that hk_cdm_publish_flush() records, so the CPU may see what it
+       * wrote only once the kernel has retired it. The number of the first
+       * such stream (hk_sync_stream::seq). */
+      bool unpublished_cdm;
+      uint32_t unpublished_cdm_seq;
 
       /* A wait for an event the host may set: its barriers name HOST or no
        * device stage as their source (hk_CmdWaitEvents2()). */
@@ -8405,6 +8429,14 @@ hk_cmd_mark_gfx_used(struct hk_cmd_buffer *cmd)
 
    cmd->used_gfx = true;
    hk_cmd_buffer_dirty_all(cmd);
+}
+
+/* The rectangles that the discard rectangle test compares with, 0 without the
+ * test. */
+static inline unsigned
+hk_discard_rect_count(const struct vk_dynamic_graphics_state *dyn)
+{
+   return dyn->dr.enable ? dyn->dr.rectangle_count : 0;
 }
 
 static inline struct hk_api_shader *

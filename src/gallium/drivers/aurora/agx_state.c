@@ -263,7 +263,7 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
          if (image->shader_access & PIPE_IMAGE_ACCESS_WRITE)
             assert(rsrc->layout.writeable_image ||
                    agx_resource_is_shared_interchange(rsrc) ||
-                   agx_resource_is_gen9_shared_compressed(rsrc));
+                   agx_resource_decompresses_in_place(rsrc));
       }
    }
 
@@ -2485,6 +2485,28 @@ sampler_view_for_surface(const struct pipe_surface *surf)
    };
 }
 
+/* Whether colour attachment @rt has to be read back through an uncompressed
+ * descriptor: it was decompressed in place (batch->feedback) and its end-of-tile
+ * store leaves it uncompressed. The metadata says so too, so on AGX2 a view that
+ * is compatible with the compression keeps its compressed descriptor. A view of
+ * another channel class has none.
+ */
+static bool
+agx_attachment_reads_uncompressed(const struct agx_batch *batch, unsigned rt)
+{
+   const struct pipe_surface *surf = &batch->key.cbufs[rt];
+   const struct agx_resource *rsrc = agx_resource(surf->texture);
+
+   if (!(batch->feedback & (PIPE_CLEAR_COLOR0 << rt)) ||
+       !agx_resource_decompresses_in_place(rsrc))
+      return false;
+
+   return !agx_gallium_shared_compression_supported(
+             agx_chip_descriptor_generation(
+                agx_device(batch->ctx->base.screen)->chip)) ||
+          !ail_is_view_compatible(&rsrc->layout, surf->format);
+}
+
 static bool
 target_is_array(enum pipe_texture_target target)
 {
@@ -2891,7 +2913,7 @@ agx_level_renderable(struct agx_context *ctx, struct pipe_resource *prsc,
 
    struct agx_resource *rsrc = agx_resource(prsc);
    const bool no_compress =
-      agx_resource_is_gen9_shared_compressed(rsrc) &&
+      agx_resource_decompresses_in_place(rsrc) &&
       !ail_is_view_compatible(&rsrc->layout, view.format);
 
    return agx_batch_upload_pbe(&scratch, &pbe, &view, true, true, false,
@@ -8570,9 +8592,7 @@ agx_upload_spilled_rt_descriptors(void *out, struct agx_batch *batch,
       struct pipe_sampler_view sampler_view = sampler_view_for_surface(surf);
       sampler_view.target = PIPE_TEXTURE_2D_ARRAY;
 
-      const bool no_compress =
-         agx_resource_is_gen9_shared_compressed(rsrc) &&
-         !!(batch->feedback & (PIPE_CLEAR_COLOR0 << rt));
+      const bool no_compress = agx_attachment_reads_uncompressed(batch, rt);
       if (!agx_pack_texture_internal(generation, texture, rsrc, surf->format,
                                      &sampler_view, no_compress))
          {
@@ -8821,13 +8841,12 @@ agx_decode_video_interchange(struct agx_batch *batch, struct agx_resource *rsrc,
 }
 
 static void
-agx_decompress_gen9_shared_view(struct agx_batch *batch,
-                                struct agx_resource *rsrc,
-                                unsigned first_level, unsigned last_level,
-                                unsigned first_layer, unsigned last_layer,
-                                const char *reason)
+agx_decompress_shared_view(struct agx_batch *batch, struct agx_resource *rsrc,
+                           unsigned first_level, unsigned last_level,
+                           unsigned first_layer, unsigned last_layer,
+                           const char *reason)
 {
-   assert(agx_resource_is_gen9_shared_compressed(rsrc));
+   assert(agx_resource_decompresses_in_place(rsrc));
 
    /* If this resource is also a color attachment of a render batch, keep its
     * end-of-tile store uncompressed for attachments covered by the decompressed
@@ -9015,16 +9034,16 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          return;
       }
 
-      /* A Gen9 shared compressed texture viewed through an incompatible format
+      /* A shared compressed texture viewed through an incompatible format
        * class cannot swap its backing BO; decompress the accessed range in
-       * place via libagx_agx3_decompress so an uncompressed descriptor reads
-       * exact twiddled pixels while keeping metadata uncompressed for peers. */
+       * place so an uncompressed descriptor reads exact twiddled pixels while
+       * keeping metadata uncompressed for peers. */
       const bool tex_no_compress =
          tex->base.target != PIPE_BUFFER &&
-         agx_resource_is_gen9_shared_compressed(rsrc) &&
+         agx_resource_decompresses_in_place(rsrc) &&
          !ail_is_view_compatible(&rsrc->layout, tex->format);
       if (tex_no_compress) {
-         agx_decompress_gen9_shared_view(
+         agx_decompress_shared_view(
             batch, rsrc, tex->base.u.tex.first_level,
             tex->base.u.tex.last_level, tex->base.u.tex.first_layer,
             tex->base.u.tex.last_layer,
@@ -9148,14 +9167,16 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
 
       bool internal = (view->access & PIPE_IMAGE_ACCESS_DRIVER_INTERNAL);
       struct agx_resource *img_rsrc = agx_resource(view->resource);
+      /* The blitters' own images store whole compressed tiles, so only a view
+       * from another format class needs those decompressed. */
       const bool img_no_compress =
-         !internal && view->resource->target != PIPE_BUFFER &&
-         agx_resource_is_gen9_shared_compressed(img_rsrc) &&
-         ((view->shader_access & PIPE_IMAGE_ACCESS_WRITE) ||
+         view->resource->target != PIPE_BUFFER &&
+         agx_resource_decompresses_in_place(img_rsrc) &&
+         ((!internal && (view->shader_access & PIPE_IMAGE_ACCESS_WRITE)) ||
           !ail_is_view_compatible(&img_rsrc->layout, view->format));
 
       if (img_no_compress) {
-         agx_decompress_gen9_shared_view(
+         agx_decompress_shared_view(
             batch, img_rsrc, view->u.tex.level, view->u.tex.level,
             view->u.tex.first_layer, view->u.tex.last_layer,
             "Shared compressed shader image");
@@ -9260,7 +9281,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
        * batch) may re-compress tiles, so subsequent uncompressed views in the
        * same batch must decompress again. */
       if (!img_no_compress && view->resource->target != PIPE_BUFFER &&
-          agx_resource_is_gen9_shared_compressed(img_rsrc) &&
+          agx_resource_decompresses_in_place(img_rsrc) &&
           (needs_pbe || (view->shader_access & PIPE_IMAGE_ACCESS_WRITE) ||
            (internal && (view->access & PIPE_IMAGE_ACCESS_WRITE)))) {
          p_atomic_set(&img_rsrc->last_shared_decompress_seq, 0);
@@ -13690,10 +13711,7 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
          if (raw_f16 != PIPE_FORMAT_NONE) {
             view.format = raw_f16;
          } else {
-            view.format = !agx_rg11b10_tile_is_packed_float(dev->chip) &&
-                                view.format == PIPE_FORMAT_R11G11B10_FLOAT
-                             ? PIPE_FORMAT_R32_UINT
-                             : util_format_linear(view.format);
+            view.format = util_format_linear(view.format);
          }
          if (!agx_batch_upload_pbe(
                 batch, (struct agx_gallium_pbe_descriptor *)pbe.cpu + pbe_index,
@@ -14080,8 +14098,7 @@ agx_g17p_build_mixed_bg_eot(struct agx_batch *batch,
             struct pipe_sampler_view sampler_view =
                sampler_view_for_surface(surfs[i]);
             const bool no_compress =
-               agx_resource_is_gen9_shared_compressed(rsrc) &&
-               !!(batch->feedback & (PIPE_CLEAR_COLOR0 << rts[i]));
+               agx_attachment_reads_uncompressed(batch, rts[i]);
             if (!agx_pack_texture_internal(
                    descriptor_generation,
                    agx_texture_descriptor_at(textures.cpu, descriptor_size,
@@ -14575,7 +14592,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
 
    for (unsigned rt = 0; rt < batch->key.nr_cbufs; ++rt) {
       const struct pipe_surface *surf = &batch->key.cbufs[rt];
-      /* A Gen9 shared compressed attachment with batch->feedback set has
+      /* A shared compressed attachment with batch->feedback set has
        * already been decompressed in place by agx_batch_init_state() (or
        * agx_legalize_feedback_loop_surf()) and uses uncompressed no_compress
        * reload/store descriptors below; keep rejecting all other incompatible
@@ -14583,7 +14600,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
       if (surf->texture &&
           !ail_is_view_compatible(&agx_resource(surf->texture)->layout,
                                   surf->format) &&
-          !(agx_resource_is_gen9_shared_compressed(
+          !(agx_resource_decompresses_in_place(
                agx_resource(surf->texture)) &&
             (batch->feedback & (PIPE_CLEAR_COLOR0 << rt))))
          return agx_reject_g17g_tile(batch,
@@ -15085,8 +15102,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
                   agx_texture_descriptor_at(textures.cpu, descriptor_size,
                                             rt * 2);
                const bool no_compress =
-                  agx_resource_is_gen9_shared_compressed(rsrc) &&
-                  !!(batch->feedback & (PIPE_CLEAR_COLOR0 << rt));
+                  agx_attachment_reads_uncompressed(batch, rt);
                if (!agx_pack_texture_internal(descriptor_generation, texture,
                                               rsrc, attachment->format,
                                               &sampler_view, no_compress))
@@ -15166,9 +15182,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
          struct agx_resource *rsrc = agx_resource(surf->texture);
          struct pipe_sampler_view sampler_view = sampler_view_for_surface(surf);
 
-         const bool no_compress =
-            agx_resource_is_gen9_shared_compressed(rsrc) &&
-            !!(batch->feedback & (PIPE_CLEAR_COLOR0 << rt));
+         const bool no_compress = agx_attachment_reads_uncompressed(batch, rt);
          if (!agx_pack_texture_internal(descriptor_generation, texture.cpu,
                                         rsrc, surf->format, &sampler_view,
                                         no_compress))
@@ -15820,15 +15834,13 @@ agx_batch_init_state(struct agx_batch *batch)
             rsrc->rendered_to = true;
 
          if (!ail_is_view_compatible(&rsrc->layout, batch->key.cbufs[i].format)) {
-            if (agx_resource_is_gen9_shared_compressed(rsrc)) {
+            if (agx_resource_decompresses_in_place(rsrc)) {
                if (ail_is_level_logically_compressed(&rsrc->layout, level) &&
                    !(batch->feedback & (PIPE_CLEAR_COLOR0 << i)) &&
                    !(agx_tilebuffer_spills(&batch->tilebuffer_layout) &&
                      batch->tilebuffer_layout.spilled[i])) {
-                  struct pipe_surface decomp_surf = batch->key.cbufs[i];
-                  decomp_surf.format = rsrc->layout.format;
                   agx_decompress_inplace(
-                     batch, &decomp_surf,
+                     batch, &batch->key.cbufs[i],
                      "Incompatible compressed render target");
                }
                batch->feedback |= PIPE_CLEAR_COLOR0 << i;
@@ -19961,7 +19973,7 @@ agx_g17g_mrt_spills_encodable(struct agx_context *ctx)
 
       struct agx_resource *rsrc = agx_resource(surf->texture);
       const bool no_compress =
-         agx_resource_is_gen9_shared_compressed(rsrc) &&
+         agx_resource_decompresses_in_place(rsrc) &&
          !ail_is_view_compatible(&rsrc->layout, surf->format);
       if (!agx_pack_texture_internal(generation, &texture, rsrc, surf->format,
                                      &sampler_view, no_compress) ||
@@ -24356,14 +24368,17 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 
    batch->uniforms.tables[AGX_SYSVAL_TABLE_GRID] = 0;
 
-   /* If the next dispatch might overflow, flush now. TODO: If this is ever hit
-    * in practice, we can use CDM stream links.
+   /* If the next dispatch might overflow, flush now. It can come after an
+    * in-place decompression for each of its textures and images. TODO: If this
+    * is ever hit in practice, we can use CDM stream links.
     */
    size_t dispatch_upper_bound =
       AGX_CDM_LAUNCH_WORD_0_LENGTH + AGX_CDM_LAUNCH_WORD_1_LENGTH +
       AGX_CDM_UNK_G14X_LENGTH + AGX_CDM_INDIRECT_LENGTH +
       AGX_CDM_GLOBAL_SIZE_LENGTH + AGX_CDM_LOCAL_SIZE_LENGTH +
       AGX_CDM_BARRIER_LENGTH;
+   dispatch_upper_bound *=
+      1 + PIPE_MAX_SHADER_SAMPLER_VIEWS + PIPE_MAX_SHADER_IMAGES;
 
    if (batch->cdm.current + dispatch_upper_bound >= batch->cdm.end)
       agx_flush_batch_for_reason(ctx, batch, "CDM overfull");
@@ -24613,7 +24628,7 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
          width_tl, height_tl, tile.width_el, tile.height_el,
          ail_metadata_tile(layout).height_el, 0, pack_mode, samples_log2,
          layered ? 1 : 0);
-      if (agx_resource_is_gen9_shared_compressed(rsrc) && batch->seq &&
+      if (agx_resource_decompresses_in_place(rsrc) && batch->seq &&
           !batch->native_rejected && rsrc->base.b.last_level == 0 &&
           layer == 0 && surf->last_layer == util_max_layer(&rsrc->base.b, level))
          p_atomic_set(&rsrc->last_shared_decompress_seq, batch->seq);
@@ -24637,13 +24652,20 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
       &batch->pool, sizeof(struct libagx_decompress_images), 64);
    struct libagx_decompress_images *img = images.cpu;
 
-   struct pipe_sampler_view sampler_view = sampler_view_for_surface(surf);
+   /* The surface can view the image through another channel class, which the
+    * compressed tiles cannot be read with. Copy those raw through the format
+    * they were compressed with instead. */
+   struct pipe_surface copy = *surf;
+   if (!ail_is_view_compatible(layout, copy.format))
+      copy.format = util_format_linear(layout->format);
+
+   struct pipe_sampler_view sampler_view = sampler_view_for_surface(&copy);
    sampler_view.target = PIPE_TEXTURE_2D_ARRAY;
-   struct pipe_image_view view = image_view_for_surface(surf);
+   struct pipe_image_view view = image_view_for_surface(&copy);
    struct agx_gallium_texture_descriptor native_texture;
    struct agx_gallium_pbe_descriptor native_pbe;
    if (!agx_pack_texture(descriptor_generation, &native_texture, rsrc,
-                         surf->format, &sampler_view))
+                         copy.format, &sampler_view))
       {
          agx_native_descriptor_reject_batch(batch, "decompression texture");
          return;

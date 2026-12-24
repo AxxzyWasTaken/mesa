@@ -72,10 +72,17 @@ extern "C" {
  * point, which later rematerialization removes, so do not apply
  * INNER_LOOP_SPILL_OPS here. A kernel that spilled throughout its bounce loop
  * ran slower at each step down.
+ *
+ * With other registers the packer also waits for loads in other places. Do not
+ * refuse the threads for a wait or two more in the loops of a large kernel:
+ * allow one for each NATIVE_PER_LOOP_WAIT native instructions. A short kernel,
+ * in which a loop can be most of the work, may add none.
  */
 #define AGX_M5_RT_STRAIGHT_SPILL_BUDGET    128u
+#define AGX_M5_RT_STRAIGHT_SPILL_BUDGETS   {128u, 136u, 144u, 160u}
 #define AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS  16u
 #define AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B 192u
+#define AGX_M5_RT_STRAIGHT_SPILL_NATIVE_PER_LOOP_WAIT 4096u
 
 /* An RT kernel of more than INSTRS instructions that still has SPILL_OPS
  * allocator spills with the largest budget keeps that budget. A smaller budget
@@ -95,6 +102,11 @@ bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
 unsigned agx_m5_rt_next_step_up_budget(unsigned budget, bool kept);
 bool agx_rt_budget_hopeless(const struct agx_shader_info *info);
+bool agx_rt_straight_spill_needed_for_budget(
+   const struct agx_shader_info *current, unsigned budget);
+bool agx_rt_straight_spill_worthwhile_for_budget(
+   const struct agx_shader_info *current, const struct agx_shader_info *trial,
+   unsigned budget);
 bool agx_rt_straight_spill_needed(const struct agx_shader_info *current);
 bool agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
                                       const struct agx_shader_info *trial);
@@ -645,7 +657,19 @@ typedef struct {
    /* Second IADD of a clamped 32-bit index << 5 with no unsigned wrap. */
    bool bounded_stride : 1;
 
+   /* AGX3 image write with independent scalar data and/or coordinates.
+    * imgwci reads both from its staging bank, and one COPY per component
+    * fills that bank, so neither needs a contiguous register vector. With
+    * agx3_split_write_data, src[0] is red and src[5..7] are green, blue and
+    * alpha. With agx3_split_write_coords, src[1] is x, src[8] is y and src[9]
+    * is z or the layer (null for a 2D write). Either flag gives the write
+    * AGX3_SPLIT_WRITE_SRCS sources; the ones it does not use are null. */
+   bool agx3_split_write_data : 1;
+   bool agx3_split_write_coords : 1;
+
 } agx_instr;
+
+#define AGX3_SPLIT_WRITE_SRCS 10
 
 static inline uint32_t
 agx_texture_resource(const agx_instr *I)
@@ -662,10 +686,22 @@ agx_is_texture_publication(const agx_instr *I)
 }
 
 static inline bool
-agx_is_zero_layer_array_publication(const agx_instr *I)
+agx_is_array_publication(const agx_instr *I)
 {
    return I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
           I->dim == AGX_DIM_2D_ARRAY;
+}
+
+static inline bool
+agx_is_zero_layer_array_publication(const agx_instr *I)
+{
+   return agx_is_array_publication(I) && I->nr_srcs == 3;
+}
+
+static inline bool
+agx_is_reg_layer_array_publication(const agx_instr *I)
+{
+   return agx_is_array_publication(I) && I->nr_srcs == 4;
 }
 
 static inline uint32_t
@@ -1544,6 +1580,59 @@ agx3_tex_coord(const agx_instr *I, unsigned c)
    return coord;
 }
 
+static inline bool
+agx3_is_split_image_write(const agx_instr *I)
+{
+   return I->agx3_split_write_data || I->agx3_split_write_coords;
+}
+
+/* Source holding data component c of an image write. */
+static inline unsigned
+agx3_image_write_data_src(const agx_instr *I, unsigned c)
+{
+   return I->agx3_split_write_data && c ? 4 + c : 0;
+}
+
+/* Source holding coordinate c of an image write. */
+static inline unsigned
+agx3_image_write_coord_src(const agx_instr *I, unsigned c)
+{
+   return I->agx3_split_write_coords && c ? 7 + c : 1;
+}
+
+/* Data component c of an image write: that word of its data vector, or its
+ * own scalar source. */
+static inline agx_index
+agx3_image_write_data(const agx_instr *I, unsigned c)
+{
+   agx_index data = I->src[agx3_image_write_data_src(I, c)];
+   if (!I->agx3_split_write_data) {
+      data.value += 2 * c;
+      data.channels_m1 = 0;
+   }
+   return data;
+}
+
+/* Coordinate c of an image write, likewise. */
+static inline agx_index
+agx3_image_write_coord(const agx_instr *I, unsigned c)
+{
+   agx_index coord = I->src[agx3_image_write_coord_src(I, c)];
+   if (!I->agx3_split_write_coords) {
+      coord.value += 2 * c;
+      coord.channels_m1 = 0;
+   }
+   return coord;
+}
+
+/* Whether source s of an AGX3 image write names a register that its staging
+ * COPYs or its descriptor index read through a seven-bit field. */
+static inline bool
+agx3_image_write_low_source(unsigned s)
+{
+   return s != 2 && s != 3;
+}
+
 /* A standalone layer occupies a whole sampler word. A register level,
  * minimum or dynamic offset needs its own bits of the same word.
  */
@@ -1569,7 +1658,7 @@ agx3_tex_zero_layer(const agx_instr *I)
           !layer.memory && !layer.abs && !layer.neg && agx3_standalone_layer(I);
 }
 
-bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
+bool agx3_tex_uniform_pair_unsupported(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
 /* Whether a main-program float add, multiply or FMA is a native
@@ -1653,6 +1742,7 @@ bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
 bool agx3_split_texture_coordinates(agx_context *ctx);
+bool agx3_split_image_writes(agx_context *ctx);
 bool agx3_fold_m5_zero_layers(agx_context *ctx);
 bool agx3_reserve_cube_scratch(agx_context *ctx);
 void agx_lower_uniform_sources(agx_context *ctx);
@@ -1703,6 +1793,8 @@ bool agx3b_should_retry_texture_cliffs(const struct agx_shader_info *best,
                                        bool skipped_texture_cliff);
 bool agx3b_texture_cliff_retry_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand);
+bool agx3b_compute_occ_preserves_sample_overlap(
+   const struct agx_shader_info *base, const struct agx_shader_info *cand);
 bool agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base);
 bool agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
@@ -1734,6 +1826,8 @@ void agx_measure_sample_overlaps(const agx_context *ctx,
                                  struct agx_sample_overlap_stats *out);
 bool agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand);
+bool agx3_image_write_split_better(const struct agx_shader_info *base,
+                                   const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);
 int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);

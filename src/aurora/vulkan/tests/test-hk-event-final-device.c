@@ -12,6 +12,10 @@
  * render has completed, and has to take it at once where no render is ahead of
  * it.
  *
+ * The same goes for a compute command ahead of the one that sets the event,
+ * unless it ends with the flush that makes its writes visible to the CPU. The
+ * test looks for that flush in the recorded streams.
+ *
  * An event within the reach of one stream can instead be set by the kernel
  * when the stream retires, with a timestamp. What a retired render wrote is in
  * memory, so that needs no completed submission.
@@ -162,6 +166,8 @@ note_submit(struct agx_device *device, struct drm_asahi_submit *submit,
 static VkEvent event;
 static struct hk_event *ev;
 static enum { STORE, RENDER_RETIRES, COMPUTE_RETIRES } how;
+/* The number of the stream with the store, UINT32_MAX if there is none. */
+static uint32_t store_seq;
 static unsigned stores;
 static uint32_t store_value;
 static uint64_t store_word;
@@ -497,6 +503,11 @@ render(VkCommandBuffer cb)
 #define COPY    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT
 #define COMPUTE                                                                \
    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+#define SHADERS                                                                \
+   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |                                    \
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,                                 \
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+#define NOTHING VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE
 #define HOST    VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT
 #define ALL                                                                    \
    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,                                       \
@@ -559,8 +570,38 @@ set_event(VkCommandBuffer cb, VkMemoryBarrier2 b)
    };
    stores = 0;
    PROC(CmdSetEvent2)(cb, event, &dep);
-   if (hk_cmd_buffer_from_handle(cb)->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+   const struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
       note_how(cb);
+      const struct hk_cs *cs = cmd->current_cs.cs;
+      store_seq = how == STORE && cs ? cs->sync.seq : UINT32_MAX;
+   }
+}
+
+/* How many compute commands of a command buffer that has ended keep what they
+ * wrote from the CPU until the kernel has retired them, of those ahead of the
+ * stream `before`. Only a flush at the end of the command itself changes that,
+ * the one that hk_cdm_publish_flush() records: a flush in a later command does
+ * not reach these writes (#3724). The CPU sees what AGX2 wrote. */
+static unsigned
+count_unpublished(VkCommandBuffer cb, uint32_t before)
+{
+   if (!agx_chip_agx3_path(dev->dev.chip))
+      return 0;
+
+   uint8_t flush[AGX3_CDM_BARRIER_SIZE];
+   CHECK(hk_cdm_pack_visibility_flush(dev, true, flush));
+   unsigned count = 0;
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type != HK_CS_CDM || !cs->stats.cmds || cs->sync.seq >= before)
+         continue;
+      const uint8_t *const last = (const uint8_t *)cs->current -
+                                  AGX3_CDM_STREAM_TERMINATE_SIZE -
+                                  sizeof(flush);
+      count += memcmp(last, flush, sizeof(flush)) != 0;
+   }
+   return count;
 }
 
 static void
@@ -788,6 +829,123 @@ no_render(void)
    cb = primary();
    set_event(cb, dependency(COMPUTE, HOST));
    check_earlier(point, cb, !queue->sync.exact_prior);
+   end_case();
+}
+
+/* The report of #3724: a copy, then something that ends its compute command,
+ * and an event behind a barrier that makes the data available to the host. */
+static void
+copy_before_render(void)
+{
+   for (unsigned again = 0; again < 2; ++again) {
+      begin_case(again ? "copy, render, copy, event" : "copy, render, event");
+      VkCommandBuffer cb = primary();
+      fill(cb);
+      barrier(cb, dependency(COPY, SHADERS));
+      render(cb);
+      if (again) {
+         barrier(cb, dependency(COPY, COPY));
+         fill(cb);
+      }
+      barrier(cb, dependency(COPY, HOST));
+      set_event(cb, dependency(COPY, COPY));
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      const unsigned left = count_unpublished(cb, store_seq);
+      check_alone(submit(1, &cb), how == STORE && left);
+
+      /* The driver can still give the copy its flush here, so that the host
+       * need not wait. */
+      if (how == STORE && hk_cdm_flush_recorded(dev)) {
+         printf("%s %-40s %u commands without the flush\n",
+                left ? "FAIL" : "ok  ", case_name, left);
+         failed |= left != 0;
+      }
+      end_case();
+   }
+
+   /* No dependency names the host, which has no use for the flush then. */
+   begin_case("copy, render, event for the device");
+   VkCommandBuffer cb = primary();
+   fill(cb);
+   barrier(cb, dependency(COPY, SHADERS));
+   hk_cmd_buffer_end_compute(hk_cmd_buffer_from_handle(cb));
+   render(cb);
+   set_event(cb, dependency(COPY, COMPUTE));
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   const unsigned left = count_unpublished(cb, store_seq);
+   check_alone(submit(1, &cb), how == STORE && left);
+   if (hk_cdm_memory_scope_form(dev) && !hk_cdm_visible_completion(dev) &&
+       !hk_cdm_alias_scope(dev) && !dev->host_alias.dynamic) {
+      printf("%s %-40s %u commands without the flush\n", left ? "ok  " : "FAIL",
+             case_name, left);
+      failed |= !left;
+   }
+   end_case();
+}
+
+/* The copy is in an earlier command buffer, or in an earlier submission: then
+ * only that one has to complete. The barrier to the host is in the same command
+ * buffer as the copy, or as the event. */
+static void
+copy_in_earlier_command_buffer(void)
+{
+   static const char *const names[2][2] = {
+      {"copy in an earlier command buffer", "copy and barrier in an earlier one"},
+      {"copy in an earlier submission", "copy and barrier in an earlier submit"},
+   };
+   for (unsigned i = 0; i < 4; ++i) {
+      const bool with_copy = i & 1, apart = i & 2;
+      begin_case(names[apart][with_copy]);
+      const VkCommandBuffer cb[2] = {primary(), primary()};
+      fill(cb[0]);
+      if (with_copy)
+         barrier(cb[0], dependency(COPY, HOST));
+      else
+         barrier(cb[0], dependency(COPY, SHADERS));
+      CHECK(PROC(EndCommandBuffer)(cb[0]) == VK_SUCCESS);
+      const uint64_t copied = apart ? submit(1, cb) : 0;
+
+      if (!with_copy)
+         barrier(cb[1], dependency(COPY, HOST));
+      set_event(cb[1], dependency(COPY, COPY));
+      CHECK(PROC(EndCommandBuffer)(cb[1]) == VK_SUCCESS);
+      const uint64_t point = apart ? submit(1, &cb[1]) : submit(2, cb);
+
+      const bool early = how != STORE || !count_unpublished(cb[0], UINT32_MAX);
+      expect("before the GPU sets it", false);
+      gpu_sets_event();
+      expect("while the copy may be in a cache", early);
+      if (apart) {
+         completed = copied;
+         expect("once the copy completed", true);
+      }
+      completed = point;
+      expect("once it completed", true);
+      end_case();
+   }
+}
+
+/* The event says nothing about these copies: the host takes it at once. */
+static void
+copy_out_of_scope(void)
+{
+   begin_case("event, copy in a later command buffer");
+   VkCommandBuffer cb[2] = {primary(), primary()};
+   set_event(cb[0], dependency(ALL, HOST));
+   fill(cb[1]);
+   CHECK(PROC(EndCommandBuffer)(cb[0]) == VK_SUCCESS);
+   CHECK(PROC(EndCommandBuffer)(cb[1]) == VK_SUCCESS);
+   check_alone(submit(2, cb), false);
+   end_case();
+
+   begin_case("copy, event with no first scope");
+   cb[0] = primary();
+   cb[1] = primary();
+   fill(cb[0]);
+   set_event(cb[1], dependency(NOTHING, NOTHING));
+   CHECK(PROC(EndCommandBuffer)(cb[0]) == VK_SUCCESS);
+   CHECK(PROC(EndCommandBuffer)(cb[1]) == VK_SUCCESS);
+   check_alone(submit(2, cb), false);
    end_case();
 }
 
@@ -1328,13 +1486,23 @@ wait_for_device(void)
    end_case();
 }
 
+/* Whether to refuse a command buffer with a render and an event. On AGX2 the
+ * host takes an event as it is, whatever was submitted. For a kernel that takes
+ * one command at a time the driver splits the command buffer, and then it has no
+ * way to take it back (queue_submit_looped()). */
+static bool
+can_refuse(void)
+{
+   return agx_chip_agx3_path(dev->dev.chip) &&
+          dev->dev.params.max_commands_per_submission != 1;
+}
+
 /* A submission the kernel refuses never completes: the host does not wait for
  * it, and sees an earlier set of the event once that one completed. */
 static void
 refused(void)
 {
-   /* On AGX2 the host takes an event as it is, whatever was submitted. */
-   if (!agx_chip_agx3_path(dev->dev.chip))
+   if (!can_refuse())
       return;
 
    begin_case("a later submission is refused");
@@ -1442,13 +1610,12 @@ wait_for_semaphore(bool timeline, bool between)
    VkSemaphore semaphore = create_semaphore(timeline);
    VkCommandBuffer cb = primary();
    render(cb);
-   const uint64_t render_point =
-      submit_with(queue, cb, VK_NULL_HANDLE, 0, semaphore);
+   uint64_t ahead = submit_with(queue, cb, VK_NULL_HANDLE, 0, semaphore);
    if (between) {
       cb = primary();
       fill(cb);
-      submit_with(queue, cb, semaphore, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                  VK_NULL_HANDLE);
+      ahead = submit_with(queue, cb, semaphore,
+                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_NULL_HANDLE);
    }
    const unsigned between_held_for = held_for;
    cb = primary();
@@ -1466,9 +1633,9 @@ wait_for_semaphore(bool timeline, bool between)
       gpu_sets_event();
       expect("while the render runs", final_when_set());
    }
-   completed = render_point;
+   completed = ahead;
    gpu_sets_event();
-   expect("once the render completed", true);
+   expect("once the work ahead completed", true);
    completed = point;
    expect("once it completed", true);
    end_case();
@@ -1826,7 +1993,7 @@ set_by_host_behind_reset(void)
 static void
 refused_reset(void)
 {
-   if (!agx_chip_agx3_path(dev->dev.chip))
+   if (!can_refuse())
       return;
 
    begin_case("a submission with a reset is refused");
@@ -1925,8 +2092,9 @@ static struct {
       bool set;
       struct gpu_set by;
       uint64_t point;
-      /* The point of the last render in the first scope of a set. */
-      uint64_t render;
+      /* The point of the last work in the first scope of a set whose writes the
+       * CPU does not see before that. */
+      uint64_t ahead;
    } steps[MAX_STEPS];
    unsigned nr, ran;
    /* The next one, a reset, has cleared the status but not counted itself. */
@@ -1963,8 +2131,8 @@ wrong_to_read(bool set, bool in_flight)
    if (set) {
       if (!prog.set)
          return "set, but it is reset";
-      if (!as_is && by && !step_reached(by, by->render))
-         return "set while the render runs";
+      if (!as_is && by && !step_reached(by, by->ahead))
+         return "set while work ahead of it runs";
    } else if (prog.set) {
       if (as_is)
          return "reset, but it is set";
@@ -2006,13 +2174,16 @@ note_gpu_step(enum gpu_step step)
 struct random_buffer {
    VkCommandBuffer cb;
    bool rendered;
+   /* A compute command keeps its writes from the CPU. */
+   bool unpublished;
    unsigned nr;
    struct {
       bool set;
       struct gpu_set by;
+      uint32_t store_seq;
       /* What the first scope of a set holds: anything, a render of the command
-       * buffer itself. */
-      bool all, render;
+       * buffer itself, and such a compute command of it. */
+      bool all, render, unpublished;
    } ops[3];
 };
 
@@ -2027,6 +2198,13 @@ random_buffer(void)
          render(buffer.cb);
          barrier(buffer.cb, dependency(FRAGMENT, HOST));
          buffer.rendered = true;
+      }
+      if (rnd(3) == 0) {
+         fill(buffer.cb);
+         if (rnd(2))
+            barrier(buffer.cb, dependency(COPY, HOST));
+         if (rnd(2))
+            hk_cmd_buffer_end_compute(hk_cmd_buffer_from_handle(buffer.cb));
       }
       buffer.ops[i].set = rnd(3) != 0;
       buffer.ops[i].all = rnd(3) != 0;
@@ -2049,8 +2227,15 @@ random_buffer(void)
          set_event(buffer.cb, dependency(ALL, ALL));
       }
       buffer.ops[i].by = last_set();
+      buffer.ops[i].store_seq = store_seq;
    }
    CHECK(PROC(EndCommandBuffer)(buffer.cb) == VK_SUCCESS);
+   buffer.unpublished = count_unpublished(buffer.cb, UINT32_MAX);
+   for (unsigned i = 0; i < buffer.nr; ++i) {
+      if (buffer.ops[i].set)
+         buffer.ops[i].unpublished =
+            count_unpublished(buffer.cb, buffer.ops[i].store_seq);
+   }
    return buffer;
 }
 
@@ -2060,7 +2245,7 @@ random_program(unsigned program)
    struct random_buffer buffers[MAX_STEPS];
    unsigned nr_buffers = 0;
    const unsigned nr_queues = second_queue && program % 2 ? 2 : 1;
-   uint64_t last_render[2] = {0, 0};
+   uint64_t last_render[2] = {0, 0}, last_unpublished[2] = {0, 0};
 
    /* The operations that had run when the host saw the event set, -1 if it did
     * not, and those the host knows to have run: it saw a reset since, or
@@ -2106,11 +2291,20 @@ random_program(unsigned program)
                .point = point,
             };
             if (buffer->ops[o].all && step.by.how != RENDER_RETIRES)
-               step.render = buffer->ops[o].render ? point : last_render[q];
+               step.ahead = buffer->ops[o].render ? point : last_render[q];
+            /* A command that the kernel retires has the earlier ones retired
+             * as well. */
+            if (buffer->ops[o].all && step.by.how == STORE) {
+               step.ahead = MAX2(step.ahead, buffer->ops[o].unpublished
+                                                ? point
+                                                : last_unpublished[q]);
+            }
             prog.steps[prog.nr++] = step;
          }
          if (buffer->rendered)
             last_render[q] = point;
+         if (buffer->unpublished)
+            last_unpublished[q] = point;
       } else if (action < 9 && can_run) {
          const enum gpu_step step = next_gpu_step();
          if (step == SETS)
@@ -2158,8 +2352,8 @@ random_program(unsigned program)
             note_gpu_step(step);
             was_reset |= !prog.set;
             for (unsigned set = 0; set < 2; ++set) {
-               if (!wrong_to_read(set, in_flight))
-                  wrong[set] = NULL;
+               if (wrong[set])
+                  wrong[set] = wrong_to_read(set, in_flight);
             }
          } else {
             status = PROC(GetEventStatus)(device, event);
@@ -2330,6 +2524,9 @@ run(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, bool with_stamps)
    render_in_earlier_command_buffer();
    render_in_earlier_submission();
    no_render();
+   copy_before_render();
+   copy_in_earlier_command_buffer();
+   copy_out_of_scope();
    set_by_host();
    const VkEventCreateInfo event_info = {
       .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,

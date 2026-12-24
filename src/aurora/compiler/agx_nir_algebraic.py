@@ -895,6 +895,18 @@ fold_aligned_masks = [
     (('iadd(agx_iadd_disjoint_masks_nested)', ('iand', 'x@32', '#c'),
       ('iadd', 'a@32', ('iand', 'x@32', '#d'))),
      ('iadd', 'a', ('iand', 'x', ('ior', c, d)))),
+    # Distribute an outer constant shift across a single-use constant-offset
+    # ior/iadd of a shifted index: ((a << m) op c) << k == (a << (m+k)) op (c << k)
+    # when 1 <= m, k and m + k < 32. Lets CSE share one combined shift and lets
+    # address lowering and bounds sharing fold (c << k) into load/check immediates.
+    (('ishl@32(agx_is_nested_const_shift32)',
+      ('ior(is_used_once)', ('ishl@32', 'a@32', '#m'), '#c'), '#k'),
+     ('ior', ('ishl', 'a', ('iadd', ('iand', 'm', 31), ('iand', 'k', 31))),
+      ('ishl', 'c', ('iand', 'k', 31)))),
+    (('ishl@32(agx_is_nested_const_shift32)',
+      ('iadd(is_used_once)', ('ishl@32', 'a@32', '#m'), '#c'), '#k'),
+     ('iadd', ('ishl', 'a', ('iadd', ('iand', 'm', 31), ('iand', 'k', 31))),
+      ('ishl', 'c', ('iand', 'k', 31)))),
 ]
 
 m5_narrow_to_float = [

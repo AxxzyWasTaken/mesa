@@ -154,6 +154,147 @@ TEST(FminmaxSignedZero, MatchesIEEE)
    }
 }
 
+namespace {
+
+/* Source shapes whose classes the analysis knows. */
+enum shape {
+   SHAPE_ANY,     /* x */
+   SHAPE_SAT,     /* fsat(x): [+0, 1], never NaN */
+   SHAPE_NEG_SAT, /* -fsat(x): [-1, -0], never NaN */
+   SHAPE_ABS,     /* |x|: no -0, but maybe NaN */
+   SHAPE_COUNT,
+};
+
+nir_def *
+build_shape(nir_builder *b, nir_def *x, enum shape shape)
+{
+   switch (shape) {
+   case SHAPE_SAT:
+      return nir_fsat(b, x);
+   case SHAPE_NEG_SAT:
+      return nir_fneg(b, nir_fsat(b, x));
+   case SHAPE_ABS:
+      return nir_fabs(b, x);
+   default:
+      return x;
+   }
+}
+
+uint32_t
+apply_shape(uint32_t x, enum shape shape)
+{
+   if (shape == SHAPE_ABS)
+      return x & 0x7fffffffu;
+   if (shape == SHAPE_ANY)
+      return x;
+   /* fsat keeps a positive denormal here: the folder does not flush. */
+   uint32_t sat = is_nan(x) || (x >> 31) ? 0u
+                  : x > 0x3f800000u      ? 0x3f800000u
+                                         : x;
+   return shape == SHAPE_NEG_SAT ? (sat | 0x80000000u) : sat;
+}
+
+/* One select suffices if either source can be the one a tie returns. */
+bool
+one_select(enum shape a, enum shape b, bool is_max)
+{
+   if (is_max) {
+      /* sat holds the +0 a tie needs. Two -sat have no +0 to miss. */
+      return a == SHAPE_SAT || b == SHAPE_SAT ||
+             (a == SHAPE_NEG_SAT && b == SHAPE_NEG_SAT);
+   }
+   /* -sat holds the -0 a tie needs. sat has no -0 to miss against a source
+    * without one. |x| may be NaN, so sat must be the one returned. */
+   return a == SHAPE_NEG_SAT || b == SHAPE_NEG_SAT ||
+          (a == SHAPE_SAT && (b == SHAPE_SAT || b == SHAPE_ABS)) ||
+          (a == SHAPE_ABS && b == SHAPE_SAT);
+}
+
+} // namespace
+
+/* Where the classes of the sources order the zeros, one compare and select is
+ * exact, whichever source has the known class. */
+TEST(FminmaxSignedZero, KnownClassesNeedOneSelect)
+{
+   for (unsigned sa = 0; sa < SHAPE_COUNT; ++sa) {
+      for (unsigned sb = 0; sb < SHAPE_COUNT; ++sb) {
+         for (bool is_max : {false, true}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "classed minmax");
+            nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+            nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+            b.fp_math_ctrl = nir_fp_preserve_sz_inf_nan;
+            nir_def *s0 = build_shape(&b, x, (enum shape)sa);
+            nir_def *s1 = build_shape(&b, y, (enum shape)sb);
+            nir_def *out = is_max ? nir_fmax(&b, s0, s1) : nir_fmin(&b, s0, s1);
+            agx_test_store_output(&b, out, nir_imm_int(&b, 0), nir_type_float32,
+                                  FRAG_RESULT_DATA0);
+
+            SCOPED_TRACE(testing::Message()
+                         << "shapes " << sa << " " << sb << " max " << is_max);
+            ASSERT_TRUE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
+            nir_validate_shader(b.shader, "classed minmax");
+
+            const bool one = one_select((enum shape)sa, (enum shape)sb, is_max);
+            EXPECT_EQ(count(b.shader, nir_op_bcsel), 1u);
+            EXPECT_EQ(count(b.shader, nir_op_flt), one ? 1u : 0u);
+            EXPECT_EQ(count(b.shader, nir_op_feq), one ? 0u : 1u);
+            EXPECT_EQ(count(b.shader, nir_op_imax) +
+                         count(b.shader, nir_op_imin) +
+                         count(b.shader, nir_op_fmax_agx) +
+                         count(b.shader, nir_op_fmin_agx),
+                      one ? 0u : 2u);
+
+            for (uint32_t xv : values) {
+               for (uint32_t yv : values) {
+                  nir_shader *clone = nir_shader_clone(NULL, b.shader);
+                  nir_function_impl *impl = nir_shader_get_entrypoint(clone);
+                  nir_builder cb = nir_builder_at(nir_before_impl(impl));
+                  uint32_t got = ~0u;
+                  nir_foreach_block(block, impl) {
+                     nir_foreach_instr_safe(instr, block) {
+                        if (instr->type != nir_instr_type_intrinsic)
+                           continue;
+                        nir_intrinsic_instr *intr =
+                           nir_instr_as_intrinsic(instr);
+                        if (intr->intrinsic == nir_intrinsic_load_preamble) {
+                           nir_def_rewrite_uses(
+                              &intr->def,
+                              nir_imm_int(&cb,
+                                          nir_intrinsic_base(intr) ? yv : xv));
+                        }
+                     }
+                  }
+                  nir_opt_constant_folding(clone);
+                  nir_foreach_block(block, impl) {
+                     nir_foreach_instr(instr, block) {
+                        if (instr->type == nir_instr_type_intrinsic &&
+                            nir_instr_as_intrinsic(instr)->intrinsic ==
+                               nir_intrinsic_store_output) {
+                           nir_src *src =
+                              &nir_instr_as_intrinsic(instr)->src[0];
+                           ASSERT_TRUE(nir_src_is_const(*src));
+                           got = nir_src_as_uint(*src);
+                        }
+                     }
+                  }
+                  ralloc_free(clone);
+
+                  const uint32_t expected =
+                     reference(apply_shape(xv, (enum shape)sa),
+                               apply_shape(yv, (enum shape)sb), is_max, false);
+                  if (is_nan(expected))
+                     EXPECT_TRUE(is_nan(got)) << std::hex << xv << " " << yv;
+                  else
+                     EXPECT_EQ(got, expected) << std::hex << xv << " " << yv;
+               }
+            }
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 /* A tie with a nonzero constant is between identical bits: no tie select. */
 TEST(FminmaxSignedZero, NonzeroConstantIsBare)
 {

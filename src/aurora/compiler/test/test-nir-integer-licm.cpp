@@ -1313,6 +1313,84 @@ TEST(NirIntegerLicm, Agx3SinkToLcaPeakBlockEarlyDef)
    ralloc_free(b.shader);
 }
 
+/* A spilling shader loads next to the use, unless something may write what it
+ * loads or the use is in a loop that the load is not in.
+ */
+TEST(NirIntegerLicm, Agx3SinkToLcaSinksReorderableLoads)
+{
+   const auto reorder =
+      (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   const auto coherent =
+      (enum gl_access_qualifier)(reorder | ACCESS_COHERENT);
+
+   const struct {
+      const char *name;
+      enum gl_access_qualifier access;
+      bool constant_memory, use_in_loop, sink_loads, sinks;
+   } cases[] = {
+      {"buffer load", reorder, false, false, true, true},
+      {"divergent constant load", reorder, true, false, true, true},
+      {"buffer load without spills", reorder, false, false, false, false},
+      {"divergent constant load without spills", reorder, true, false, false,
+       false},
+      {"writable buffer", (enum gl_access_qualifier)0, false, false, true,
+       false},
+      {"coherent buffer", coherent, false, false, true, false},
+      {"use in a deeper loop", reorder, false, true, true, false},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.name);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3-sink-lca-loads");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.io_lowered = true;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+
+      /* A row of a matrix, held across the block below. */
+      nir_def *row =
+         c.constant_memory
+            ? nir_load_constant_agx(&b, 4, 32, ptr, x, .access = c.access,
+                                    .base = 2, .format = PIPE_FORMAT_R32_UINT)
+            : nir_load_agx(&b, 4, 32, ptr, x, .access = c.access, .base = 2,
+                           .format = PIPE_FORMAT_R32_UINT);
+      nir_block *entry = nir_def_instr(row)->block;
+
+      nir_push_if(&b, cond);
+      nir_store_global(
+         &b, nir_f2u32(&b, emit_readonly_pressure_chain(&b, ptr, x, 54)), ptr,
+         .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_loop *loop = c.use_in_loop ? nir_push_loop(&b) : NULL;
+      if (!loop)
+         nir_push_if(&b, cond);
+      nir_def *use = nir_iadd(&b, nir_channel(&b, row, 0), x);
+      nir_block *use_block = nir_def_instr(use)->block;
+      nir_store_global(&b, use, nir_iadd_imm(&b, ptr, 4), .align_mul = 4);
+      if (loop) {
+         nir_jump(&b, nir_jump_break);
+         nir_pop_loop(&b, loop);
+      } else {
+         nir_pop_if(&b, NULL);
+      }
+
+      nir_divergence_analysis(b.shader);
+      nir_validate_shader(b.shader, "agx3-sink-lca-loads pre");
+      agx_nir_opt_sink_to_lca_ex(b.shader, AGX_ISA_ENCODING_AGX3B,
+                                 c.sink_loads);
+      nir_validate_shader(b.shader, "agx3-sink-lca-loads post");
+      EXPECT_EQ(nir_def_instr(row)->block, c.sinks ? use_block : entry);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(NirIntegerLicm, Agx3SinkConvIfConstLoads)
 {
    for (bool divergent_cond : {false, true}) {

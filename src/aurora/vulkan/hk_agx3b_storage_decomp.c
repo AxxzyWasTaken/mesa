@@ -4065,6 +4065,8 @@ build_intra_cb_slice(struct hk_cmd_buffer *slice, struct hk_cs *cs_buf,
       slice->sync.has_gpu_query_reset = source->sync.has_gpu_query_reset;
       slice->sync.host_flush_kinds = source->sync.host_flush_kinds;
       slice->state.uses_events = source->state.uses_events;
+      slice->state.unpublished_cdm = source->state.unpublished_cdm;
+      slice->state.unpublished_cdm_seq = source->state.unpublished_cdm_seq;
       /* Borrow read-only views of source->oq_ends and event_cmds for
        * submission tracking; hk_g17p_storage_submit_retire clears them
        * without freeing. */

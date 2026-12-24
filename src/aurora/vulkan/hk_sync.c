@@ -2035,13 +2035,10 @@ render_written_covered(const struct hk_sync_stream *s,
           hk_sync_atts_covered_by(&s->written_atts, excl);
 }
 
-/* The exclusion proof applies to cs: a read-only vertex half with a
- * non-empty exclusion list. */
 static bool
 vertex_images_excl_ok(const struct hk_cs *cs)
 {
-   return !cs->sync.vtx_img_full && !cs->sync.vtx_exec &&
-          cs->sync.excl_atts.count;
+   return hk_sync_stream_excl_ok(&cs->sync);
 }
 
 void

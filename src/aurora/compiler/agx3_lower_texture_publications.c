@@ -94,6 +94,12 @@ preserves_publications(const agx_instr *I)
 static bool
 m5_preserves_staging(const agx_instr *I)
 {
+   /* Keep M5 staging-cache lifetimes disjoint from explicit texture
+    * publications and native staged coordinate streams. */
+   if (agx_texture_resource(I) || agx_is_texture_publication(I) ||
+       I->agx3_tex_coord_start || I->agx3_tex_coord_stage ||
+       I->agx3_tex_coords_staged)
+      return false;
    if (preserves_publications(I))
       return true;
    return I->op == AGX_OPCODE_DEVICE_LOAD && I->nr_dests == 1 &&
@@ -193,7 +199,8 @@ m5_plain_fetch(const agx_instr *I, bool allow_array)
         I->op != AGX_OPCODE_IMAGE_LOAD) ||
        (I->dim != AGX_DIM_2D && !(allow_array && I->dim == AGX_DIM_2D_ARRAY)) ||
        I->nr_srcs != (split ? 8 : 6) || I->nr_dests != 1 ||
-       I->agx3_tex_coords_staged || I->offset || I->shadow || I->sparse ||
+       agx_texture_resource(I) || I->agx3_tex_coords_staged || I->offset ||
+       I->shadow || I->sparse ||
        I->query_lod || I->gather != AGX_GATHER_NONE ||
        I->src[1].type != AGX_INDEX_IMMEDIATE || I->src[1].memory ||
        I->src[1].abs || I->src[1].neg ||
@@ -235,13 +242,13 @@ agx3_m5_next_fetch(const agx_block *block, const agx_instr *fetch,
             return I;
          /* Bound live bank hold distance so cached banks never starve the
           * 8-bank fetch file and trigger extra retirement wait carriers. */
-         if (++intervening_tex >= 4)
+         if (++intervening_tex >= 8)
             return NULL;
          continue;
       }
       if (allow_samples && I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
          if ((m5_xy_sample(I, false, true) || m5_plain_array_sample(I)) &&
-             ++intervening_tex < 4)
+             ++intervening_tex < 8)
             continue;
          return NULL;
       }
@@ -309,7 +316,7 @@ agx3_m5_next_array_sample(const agx_block *block, const agx_instr *sample,
        * Bound the lookahead as for plain fetches and XY samples. */
       if (allow_interleaved &&
           (array || m5_xy_sample(I, false, true) || m5_plain_fetch(I, true)) &&
-          ++intervening_tex < 4)
+          ++intervening_tex < 8)
          continue;
 
       if (!m5_preserves_staging(I))
@@ -357,14 +364,14 @@ agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
                   ? same_register_value(I->src[1], sample->src[1])
                   : I->src[1].type == AGX_INDEX_IMMEDIATE)))
             return I;
-         if (allow_interleaved && ++intervening_tex < 4)
+         if (allow_interleaved && ++intervening_tex < 8)
             continue;
          return NULL;
       }
       if (allow_interleaved &&
           (I->op == AGX_OPCODE_TEXTURE_LOAD ||
            I->op == AGX_OPCODE_IMAGE_LOAD)) {
-         if (m5_plain_fetch(I, false) && ++intervening_tex < 4)
+         if (m5_plain_fetch(I, false) && ++intervening_tex < 8)
             continue;
          return NULL;
       }
@@ -994,6 +1001,152 @@ agx3_split_texture_coordinates(agx_context *ctx)
    return split_texture_coordinates(ctx, false);
 }
 
+/* The COLLECT defining an image write's vector operand, if each component can
+ * be staged from its own scalar and no other instruction needs the vector. */
+static const agx_instr *
+split_write_collect(agx_index vector, agx_instr *const *defs,
+                    const unsigned *other_uses)
+{
+   if (vector.type != AGX_INDEX_NORMAL || vector.memory ||
+       vector.size != AGX_SIZE_32 || other_uses[vector.value])
+      return NULL;
+
+   const agx_instr *collect = defs[vector.value];
+   if (!collect || collect->op != AGX_OPCODE_COLLECT ||
+       collect->nr_srcs != agx_channels(vector))
+      return NULL;
+
+   bool defined = false;
+   agx_foreach_src(collect, c) {
+      if (collect->src[c].type == AGX_INDEX_UNDEF)
+         continue;
+      if (collect->src[c].type != AGX_INDEX_NORMAL ||
+          !scalar_publication_source(collect->src[c]))
+         return NULL;
+      defined = true;
+   }
+   return defined ? collect : NULL;
+}
+
+/* Component c of a splittable vector. An undefined one still takes its COPY,
+ * from the register of a component that is defined. */
+static agx_index
+split_write_component(const agx_instr *collect, unsigned c)
+{
+   agx_index component = collect->src[c];
+   for (unsigned i = 0; component.type == AGX_INDEX_UNDEF; ++i)
+      component = collect->src[i];
+
+   /* Liveness is recomputed by RA; drop the collect's annotations. */
+   component.kill = component.cache = component.discard = false;
+   return component;
+}
+
+/* The uniform an image write's descriptor index is a plain copy of, if
+ * imgwci can name it directly (f93, f99 3). 252 is the lowest limit of the
+ * AGX3 encoders. */
+static agx_index
+image_write_uniform_index(agx_index index, agx_instr *const *defs)
+{
+   const agx_instr *def =
+      index.type == AGX_INDEX_NORMAL ? defs[index.value] : NULL;
+   return def && scalar_publication_source(index) &&
+                def->op == AGX_OPCODE_MOV &&
+                agx3b_scalar_pub_uniform(def->src[0]) &&
+                def->src[0].value <= 252
+             ? def->src[0] : agx_null();
+}
+
+/* imgwci reads its coordinates and data from a private staging bank that one
+ * COPY per component fills, and its descriptor index from a register or a
+ * uniform. Collecting the components into contiguous registers first only
+ * adds moves and, for a splat, three registers' worth of copies of one value.
+ * Name the scalars and the uniform in the write instead. */
+bool
+agx3_split_image_writes(agx_context *ctx)
+{
+   if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
+        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C) ||
+       ctx->is_preamble || !ctx->alloc)
+      return false;
+
+   bool has_write = false;
+   bool immutable_uniforms = true;
+   agx_foreach_instr_global(ctx, I) {
+      has_write |= I->op == AGX_OPCODE_IMAGE_WRITE;
+      immutable_uniforms &= I->op != AGX_OPCODE_UNIFORM_STORE &&
+                            I->op != AGX_OPCODE_UNIFORM_FADD_AGX3 &&
+                            I->op != AGX_OPCODE_UNIFORM_FMUL_AGX3 &&
+                            I->op != AGX_OPCODE_UNIFORM_FFMA_AGX3;
+   }
+   if (!has_write)
+      return false;
+
+   agx_instr **defs = calloc(ctx->alloc, sizeof(*defs));
+   unsigned *other_uses = calloc(ctx->alloc, sizeof(*other_uses));
+   bool progress = false;
+   if (!defs || !other_uses)
+      goto out;
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d)
+         defs[I->dest[d].value] = I;
+      agx_foreach_ssa_src(I, s) {
+         if (I->op != AGX_OPCODE_IMAGE_WRITE || s > 1)
+            other_uses[I->src[s].value]++;
+      }
+   }
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op != AGX_OPCODE_IMAGE_WRITE || I->nr_srcs != 5)
+         continue;
+
+      if (immutable_uniforms) {
+         const agx_index uniform = image_write_uniform_index(I->src[4], defs);
+         if (!agx_is_null(uniform)) {
+            I->src[4] = uniform;
+            progress = true;
+         }
+      }
+
+      const agx_instr *data =
+         agx_channels(I->src[0]) == 4
+            ? split_write_collect(I->src[0], defs, other_uses) : NULL;
+      const unsigned coords = agx_channels(I->src[1]);
+      const agx_instr *coord =
+         coords == 2 || coords == 3
+            ? split_write_collect(I->src[1], defs, other_uses) : NULL;
+      if (!data && !coord)
+         continue;
+
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_instr *split = agx_alloc_instr(&b, I->op, 0, AGX3_SPLIT_WRITE_SRCS);
+      memcpy(&split->op, &I->op, sizeof(*I) - offsetof(agx_instr, op));
+      split->nr_srcs = AGX3_SPLIT_WRITE_SRCS;
+      split->agx3_split_write_data = data != NULL;
+      split->agx3_split_write_coords = coord != NULL;
+      agx_foreach_src(split, s)
+         split->src[s] = s < I->nr_srcs ? I->src[s] : agx_null();
+      for (unsigned c = 0; data && c < 4; ++c) {
+         split->src[agx3_image_write_data_src(split, c)] =
+            split_write_component(data, c);
+      }
+      for (unsigned c = 0; coord && c < coords; ++c) {
+         split->src[agx3_image_write_coord_src(split, c)] =
+            split_write_component(coord, c);
+      }
+
+      agx_builder_insert(&b.cursor, split);
+      agx_remove_instruction(I);
+      progress = true;
+   }
+
+out:
+   free(defs);
+   free(other_uses);
+   return progress;
+}
+
 bool
 agx3_fold_m5_zero_layers(agx_context *ctx)
 {
@@ -1089,9 +1242,13 @@ scalar_publication_lod_ok(const agx_instr *I, bool compute)
 {
    assert(I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
           I->nr_srcs == (I->agx3_split_coords ? 8 : 6));
-   if (compute)
+   if (compute) {
+      if (I->gather != AGX_GATHER_NONE)
+         return I->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
+                I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0;
       return I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
              I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0;
+   }
 
    if (I->dim == AGX_DIM_2D_ARRAY && I->shadow)
       return I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
@@ -1113,21 +1270,23 @@ scalar_texture_publication_candidate(const agx_instr *I, bool m5, bool compute)
        (I->offset && !I->offset_xyz) || I->nr_dests != 1)
       return false;
 
-   const bool zero_layer_array = !m5 && I->dim == AGX_DIM_2D_ARRAY;
-   if (!zero_layer_array && I->dim != (m5 ? AGX_DIM_3D : AGX_DIM_2D))
+   const bool array = I->dim == AGX_DIM_2D_ARRAY;
+   const bool three_d = m5 && I->dim == AGX_DIM_3D;
+   if (!array && !three_d && I->dim != AGX_DIM_2D)
       return false;
 
-   if (zero_layer_array) {
+   if (array) {
       if (I->sparse)
          return false;
       if (I->agx3_split_coords) {
-         if (I->nr_srcs != 8 || !agx3_tex_zero_layer(I) ||
+         if (I->nr_srcs != 8 ||
              I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
              I->src[0].abs || I->src[0].neg || I->src[0].size != AGX_SIZE_32 ||
              agx_channels(I->src[0]) != 1 ||
              I->src[6].type != AGX_INDEX_NORMAL || I->src[6].memory ||
              I->src[6].abs || I->src[6].neg || I->src[6].size != AGX_SIZE_32 ||
-             agx_channels(I->src[6]) != 1)
+             agx_channels(I->src[6]) != 1 ||
+             (!agx3_tex_zero_layer(I) && !scalar_publication_source(I->src[7])))
             return false;
       } else {
          if (I->nr_srcs != 6 ||
@@ -1140,19 +1299,27 @@ scalar_texture_publication_candidate(const agx_instr *I, bool m5, bool compute)
       if (I->agx3_split_coords || I->nr_srcs != 6 ||
           I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
           I->src[0].abs || I->src[0].neg || I->src[0].size != AGX_SIZE_32 ||
-          agx_channels(I->src[0]) != (m5 ? 3 : 2))
+          agx_channels(I->src[0]) != (three_d ? 3 : 2))
          return false;
    }
 
-   return (!compute ||
+   const bool compute_shadow_array =
+      array && I->shadow && !I->offset && I->gather == AGX_GATHER_NONE &&
+      I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+      I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0;
+   const bool compute_gather =
+      !three_d && !I->shadow && !I->sparse && !I->offset &&
+      I->gather != AGX_GATHER_NONE && I->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
+      I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0;
+
+   return (!compute || compute_shadow_array || compute_gather ||
            (!I->shadow && !I->sparse && I->gather == AGX_GATHER_NONE &&
             (!I->offset ||
              (I->src[5].type == AGX_INDEX_IMMEDIATE &&
               I->src[5].value == I->offset_xyz)))) &&
-          (!m5 || (I->dest[0].size == AGX_SIZE_32 &&
-                   !I->shadow && !I->offset && !I->sparse &&
-                   I->gather == AGX_GATHER_NONE &&
-                   I->lod_mode == AGX_LOD_MODE_AUTO_LOD)) &&
+          (!three_d || (I->dest[0].size == AGX_SIZE_32 &&
+                        !I->shadow && !I->offset && !I->sparse &&
+                        I->gather == AGX_GATHER_NONE)) &&
           scalar_publication_lod_ok(I, compute);
 }
 
@@ -1163,7 +1330,7 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
    const bool compute = ctx->stage == MESA_SHADER_COMPUTE;
    if ((!m5 && ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
        agx_is_g18g(&ctx->key->dev) ||
-       (ctx->stage != MESA_SHADER_FRAGMENT && (m5 || !compute)) ||
+       (ctx->stage != MESA_SHADER_FRAGMENT && !compute) ||
        ctx->is_preamble || !ctx->alloc)
       return false;
 
@@ -1198,10 +1365,11 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
    }
 
    struct scalar_publication {
-      agx_index x, y, reference;
+      agx_index x, y, reference, layer;
       uint32_t value;
       unsigned cost;
-      bool zero_layer_array;
+      bool array;
+      bool three_d;
    };
    bool progress = false;
    agx_foreach_block(ctx, block) {
@@ -1210,61 +1378,80 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
       agx_foreach_instr_in_block_safe(block, I) {
          agx_instr *cur = I;
          bool eligible = scalar_texture_publication_candidate(I, m5, compute);
-         const bool zero_layer_array =
-            eligible && !m5 && I->dim == AGX_DIM_2D_ARRAY;
+         const bool array = eligible && I->dim == AGX_DIM_2D_ARRAY;
+         const bool three_d = eligible && m5 && I->dim == AGX_DIM_3D;
+         bool reg_layer_array = false;
          agx_index raw_x = agx_null(), raw_y = agx_null(), raw_z = agx_null();
+         agx_index layer = agx_null();
          if (eligible) {
-            if (zero_layer_array && I->agx3_split_coords) {
+            if (array && I->agx3_split_coords) {
                raw_x = I->src[0];
                raw_y = I->src[6];
+               if (agx3_tex_zero_layer(I)) {
+                  layer = agx_zero();
+               } else if (scalar_publication_source(I->src[7])) {
+                  reg_layer_array = true;
+                  layer = I->src[7];
+                  layer.kill = layer.cache = layer.discard = false;
+               } else {
+                  eligible = false;
+               }
             } else {
                agx_instr *collect = defs[I->src[0].value];
-               const unsigned want_srcs = (m5 || zero_layer_array) ? 3 : 2;
+               const unsigned want_srcs = (three_d || array) ? 3 : 2;
                eligible &= collect && collect->op == AGX_OPCODE_COLLECT &&
                            collect->nr_srcs == want_srcs;
                if (eligible) {
                   raw_x = collect->src[0];
                   raw_y = collect->src[1];
-                  if (m5) {
+                  if (three_d) {
                      raw_z = collect->src[2];
-                  } else if (zero_layer_array) {
-                     const agx_instr *layer =
-                        collect->src[2].type == AGX_INDEX_NORMAL
-                           ? defs[collect->src[2].value]
+                  } else if (array) {
+                     const agx_index raw_layer = collect->src[2];
+                     const agx_instr *layer_def =
+                        raw_layer.type == AGX_INDEX_NORMAL
+                           ? defs[raw_layer.value]
                            : NULL;
-                     eligible &= layer && layer->op == AGX_OPCODE_MOV_IMM &&
-                                 layer->imm == 0;
+                     if (layer_def && layer_def->op == AGX_OPCODE_MOV_IMM &&
+                         layer_def->imm == 0) {
+                        layer = agx_zero();
+                     } else if (raw_layer.type == AGX_INDEX_NORMAL &&
+                                scalar_publication_source(raw_layer)) {
+                        reg_layer_array = true;
+                        layer = raw_layer;
+                        layer.kill = layer.cache = layer.discard = false;
+                     } else {
+                        eligible = false;
+                     }
                   }
                }
             }
          }
          eligible &=
-            m5 ? (scalar_publication_source(raw_x) &&
-                  scalar_publication_source(raw_y) &&
-                  scalar_publication_source(raw_z) &&
-                  (!I->shadow || scalar_publication_source(I->src[5])))
-               : (agx3b_scalar_publication_source(raw_x, immutable_uniforms) &&
-                  agx3b_scalar_publication_source(raw_y, immutable_uniforms) &&
-                  (!I->shadow ||
-                   agx3b_scalar_publication_source(I->src[5],
-                                                   immutable_uniforms)));
+            agx3b_scalar_publication_source(raw_x, immutable_uniforms) &&
+            agx3b_scalar_publication_source(raw_y, immutable_uniforms) &&
+            (!three_d ||
+             agx3b_scalar_publication_source(raw_z, immutable_uniforms)) &&
+            (!I->shadow ||
+             agx3b_scalar_publication_source(I->src[5], immutable_uniforms));
          if (eligible) {
-            agx_index x = m5 ? raw_x
-                             : agx3b_resolve_scalar_pub_source(
-                                  raw_x, defs, immutable_uniforms);
-            agx_index y = m5 ? raw_y
-                             : agx3b_resolve_scalar_pub_source(
-                                  raw_y, defs, immutable_uniforms);
+            agx_index x =
+               agx3b_resolve_scalar_pub_source(raw_x, defs, immutable_uniforms);
+            agx_index y =
+               agx3b_resolve_scalar_pub_source(raw_y, defs, immutable_uniforms);
             agx_index reference =
-               m5 ? raw_z
-                  : I->shadow ? agx3b_resolve_scalar_pub_source(
-                                   I->src[5], defs, immutable_uniforms)
-                              : agx_null();
+               three_d ? agx3b_resolve_scalar_pub_source(raw_z, defs,
+                                                         immutable_uniforms)
+               : I->shadow ? agx3b_resolve_scalar_pub_source(
+                                I->src[5], defs, immutable_uniforms)
+                           : agx_null();
             unsigned match = count;
             for (unsigned j = 0; j < count; ++j) {
-               if (available[j].zero_layer_array == zero_layer_array &&
+               if (available[j].array == array &&
+                   available[j].three_d == three_d &&
                    same_register_value(available[j].x, x) &&
                    same_register_value(available[j].y, y) &&
+                   same_register_value(available[j].layer, layer) &&
                    publication_covers(available[j].reference, reference)) {
                   match = j;
                   break;
@@ -1279,27 +1466,40 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
                available[count - 1] = hit;
             } else {
                const unsigned cost =
-                  zero_layer_array ? 8 : ((m5 || I->shadow) ? 8 : 4);
+                  array ? 8 : ((three_d || I->shadow) ? 8 : 4);
                while (reserved + cost > AGX3_STAGING_HALFS) {
                   reserved -= available[0].cost;
                   memmove(available, available + 1, --count * sizeof(*available));
                }
                agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-               /* The M5 publication stages x, y and z with the wide scalar
-                * COPY, which reads the whole register file, so it reads
-                * them where they live. */
-               agx_instr *pub = agx_publish_texture_scalar_agx3(
-                  &b, x, y, reference, ++next);
-               if (zero_layer_array)
+               /* The M5 publication stages x, y and z/ref with the wide scalar
+                * COPY, which reads the whole register file; a register array
+                * layer uses PACK_SMPIR's 7-bit register operand. */
+               agx_instr *pub;
+               if (reg_layer_array) {
+                  pub = agx_alloc_instr(
+                     &b, AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3, 0, 4);
+                  pub->src[0] = x;
+                  pub->src[1] = y;
+                  pub->src[2] = reference;
+                  pub->src[3] = layer;
+                  pub->imm = ++next;
                   pub->dim = AGX_DIM_2D_ARRAY;
+                  agx_builder_insert(&b.cursor, pub);
+               } else {
+                  pub = agx_publish_texture_scalar_agx3(
+                     &b, x, y, reference, ++next);
+                  if (array)
+                     pub->dim = AGX_DIM_2D_ARRAY;
+               }
                value = next;
                available[count++] = (struct scalar_publication){
-                  x, y, reference, value, cost, zero_layer_array,
+                  x, y, reference, layer, value, cost, array, three_d,
                };
                reserved += cost;
             }
             const unsigned res_channels =
-               zero_layer_array ? 4 : ((m5 || I->shadow) ? 3 : 2);
+               array ? 4 : ((three_d || I->shadow) ? 3 : 2);
             if (I->agx3_split_coords) {
                agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
                agx_instr *sample = agx_alloc_instr(&b, I->op, 1, 6);
@@ -1390,18 +1590,20 @@ texture_publications_fit(agx_context *ctx)
          active_halves = 6;
       if (agx_is_texture_publication(I)) {
          const bool scalar = I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
-         const bool zero_layer_array = agx_is_zero_layer_array_publication(I);
+         const bool array_pub = agx_is_array_publication(I);
          if (!I->imm || ids[I->imm])
             goto done;
          if (I->agx3_tex_coords_staged) {
             if (active == UINT32_MAX)
                goto done;
-            if (zero_layer_array) {
+            if (array_pub) {
                active_halves = 8;
                values[active].alignment = 8;
             } else if (scalar && !agx_is_null(I->src[2])) {
                active_halves = 6;
             }
+            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
+               values[active].alignment = 8;
             values[active].halves = active_halves;
             values[active].fixed_base = UINT16_MAX;
             ids[I->imm] = active + 1;
@@ -1410,10 +1612,12 @@ texture_publications_fit(agx_context *ctx)
             ids[I->imm] = ++value_count;
             values[value_count - 1] = (struct agx3_resource_value){
                .producer = k,
-               .halves = zero_layer_array
+               .halves = array_pub
                   ? 8
                   : (agx_is_null(I->src[scalar ? 2 : 1]) ? 4 : 6),
-               .alignment = zero_layer_array ? 8 : 4,
+               .alignment =
+                  (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+                   array_pub) ? 8 : 4,
                .fixed_base = UINT16_MAX,
             };
          }
@@ -1459,7 +1663,8 @@ staging_without_resource(const agx_instr *I)
 }
 
 static bool
-fma_staging_producer(const agx_instr *I, bool immutable_uniforms)
+fma_staging_producer(const agx_instr *I, enum agx_isa_encoding enc,
+                     bool immutable_uniforms)
 {
    if (!I || I->nr_dests != 1 ||
        I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].size != AGX_SIZE_32 ||
@@ -1467,7 +1672,8 @@ fma_staging_producer(const agx_instr *I, bool immutable_uniforms)
       return false;
 
    if (I->op == AGX_OPCODE_PERSP_MUL_AGX3) {
-      if (I->saturate || I->nr_srcs != 2 || I->imm > 0x7f)
+      if (enc != AGX_ISA_ENCODING_AGX3B || I->saturate || I->nr_srcs != 2 ||
+          I->imm > 0x7f)
          return false;
       for (unsigned i = 0; i < 2; ++i) {
          const agx_index src = I->src[i];
@@ -1523,7 +1729,9 @@ fma_staging_producer(const agx_instr *I, bool immutable_uniforms)
 bool
 agx3_fuse_fma_texture_publications(agx_context *ctx)
 {
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
+   const enum agx_isa_encoding enc = ctx->key->dev.encoding;
+   if ((enc != AGX_ISA_ENCODING_AGX3B &&
+        !(enc == AGX_ISA_ENCODING_AGX3C && !agx_is_g18g(&ctx->key->dev))) ||
        (ctx->stage != MESA_SHADER_FRAGMENT &&
         ctx->stage != MESA_SHADER_COMPUTE) ||
        ctx->is_preamble || !ctx->alloc ||
@@ -1533,7 +1741,8 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
    bool has_pub = false;
    agx_foreach_instr_global(ctx, I) {
       if (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
-          !I->agx3_tex_coords_staged && I->nr_srcs == 3) {
+          !I->agx3_tex_coords_staged &&
+          (I->nr_srcs == 3 || agx_is_reg_layer_array_publication(I))) {
          has_pub = true;
          break;
       }
@@ -1590,7 +1799,8 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
       agx_foreach_instr_in_block_safe(pub_block, publication) {
       if (publication->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
           publication->agx3_tex_coords_staged ||
-          publication->nr_srcs != 3)
+          (publication->nr_srcs != 3 &&
+           !agx_is_reg_layer_array_publication(publication)))
          continue;
       const unsigned ncomps = agx_is_null(publication->src[2]) ? 2 : 3;
       agx_instr *producer[3] = {NULL, NULL, NULL};
@@ -1600,7 +1810,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
              agx_channels(src) != 1 || src.abs || src.neg || src.memory ||
              uses[src.value] != 1 || def_block[src.value] != pub_block ||
-             !fma_staging_producer(defs[src.value], immutable))
+             !fma_staging_producer(defs[src.value], enc, immutable))
             continue;
          agx_instr *P = defs[src.value];
          bool dup = false;
@@ -1682,7 +1892,9 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
       }
 
       const bool all_fused = eligible_mask == BITFIELD_MASK(ncomps);
-      const bool can_hoist = all_fused && ncomps == 2 && !crosses_staging;
+      const bool can_hoist = all_fused && ncomps == 2 &&
+                             !agx_is_reg_layer_array_publication(publication) &&
+                             !crosses_staging;
       struct list_head *publication_prev = publication->link.prev;
       struct list_head *publication_next = publication->link.next;
       struct list_head *hoist_anchor =
@@ -1755,6 +1967,135 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
       }
       }
    }
+   /* On AGX3C (and for register-layer 2D_ARRAY publications on AGX3B/AGX3C),
+    * a single-use unfused all-GPR publication burns an extra scoreboard slot
+    * and wait carrier and blocks stage-cache lookahead without saving any
+    * staging copy. Revert such publications back to split-coord samples. */
+   unsigned max_res = 0;
+   agx_foreach_instr_global(ctx, I)
+      max_res = MAX3(max_res, agx_publication_resource(I),
+                     agx_texture_resource(I));
+   if (max_res) {
+      unsigned *res_uses = calloc(max_res + 1, sizeof(*res_uses));
+      unsigned *res_rem = calloc(max_res + 1, sizeof(*res_rem));
+      agx_instr **res_pub = calloc(max_res + 1, sizeof(*res_pub));
+      agx_block **res_pub_block = calloc(max_res + 1, sizeof(*res_pub_block));
+      if (res_uses && res_rem && res_pub && res_pub_block) {
+         agx_foreach_block(ctx, block) {
+            agx_foreach_instr_in_block(block, I) {
+               unsigned id = agx_texture_resource(I);
+               if (id && id <= max_res) {
+                  res_uses[id]++;
+                  res_rem[id]++;
+               }
+               unsigned pid = agx_publication_resource(I);
+               if (pid && pid <= max_res) {
+                  res_pub[pid] = I;
+                  res_pub_block[pid] = block;
+               }
+            }
+         }
+         /* Iterate consumers (sample) rather than producers (pub): pub always
+          * precedes sample in the block, so removing both pub and sample never
+          * invalidates sample's saved next pointer. Never revert inside
+          * another live publication's range, or the unpublished split sample
+          * could clobber the outer publication's staging bank. */
+         agx_foreach_block(ctx, block) {
+            unsigned live_pubs = 0;
+            agx_foreach_instr_in_block_safe(block, sample) {
+               unsigned pid = agx_publication_resource(sample);
+               if (pid && pid <= max_res && res_uses[pid] > 0)
+                  live_pubs++;
+               unsigned id = agx_texture_resource(sample);
+               if (!id || id > max_res)
+                  continue;
+               bool other_live = live_pubs > (res_pub_block[id] == block ? 1u : 0u);
+               if (res_rem[id] > 0) {
+                  res_rem[id]--;
+                  if (res_rem[id] == 0 && res_pub_block[id] == block && live_pubs > 0)
+                     live_pubs--;
+               }
+               if (other_live || res_uses[id] != 1 || res_pub_block[id] != block)
+                  continue;
+               agx_instr *pub = res_pub[id];
+               if (!pub || pub->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
+                   pub->agx3_tex_coords_staged)
+                  continue;
+               const bool cleanup_ok =
+                  (enc == AGX_ISA_ENCODING_AGX3C &&
+                   !agx_is_g18g(&ctx->key->dev)) ||
+                  agx_is_reg_layer_array_publication(pub);
+               if (!cleanup_ok)
+                  continue;
+               bool all_gpr = true;
+               for (unsigned s = 0; s < pub->nr_srcs; ++s) {
+                  if (!agx_is_null(pub->src[s]) &&
+                      pub->src[s].type != AGX_INDEX_NORMAL)
+                     all_gpr = false;
+               }
+               if (!all_gpr)
+                  continue;
+               if (sample->op != AGX_OPCODE_TEXTURE_SAMPLE ||
+                   sample->nr_srcs != 6 || sample->agx3_split_coords ||
+                   sample->sparse ||
+                   (sample->dim != AGX_DIM_2D &&
+                    sample->dim != AGX_DIM_2D_ARRAY &&
+                    sample->dim != AGX_DIM_3D))
+                  continue;
+               agx_index c0 = pub->src[0];
+               agx_index c1 = pub->src[1];
+               agx_index c2 = sample->dim == AGX_DIM_2D_ARRAY
+                  ? (pub->nr_srcs == 4 ? pub->src[3] : agx_zero())
+                  : (sample->dim == AGX_DIM_3D ? pub->src[2] : agx_null());
+               agx_index ref = sample->shadow ? pub->src[2] : agx_null();
+               /* Preserve agx3_split_texture_coordinates()'s non-aliasing
+                * invariant between coordinates and srcs 1..5. */
+               bool aliases = false;
+               agx_index coords[3] = {c0, c1, c2};
+               for (unsigned c = 0; c < 3; ++c) {
+                  if (coords[c].type != AGX_INDEX_NORMAL)
+                     continue;
+                  for (unsigned s = 1; s < 6; ++s) {
+                     agx_index other = (s == 5 && sample->shadow)
+                        ? ref : sample->src[s];
+                     if (other.type == AGX_INDEX_NORMAL &&
+                         other.value == coords[c].value)
+                        aliases = true;
+                  }
+               }
+               if (aliases)
+                  continue;
+               c0.kill = c0.cache = c0.discard = false;
+               c1.kill = c1.cache = c1.discard = false;
+               c2.kill = c2.cache = c2.discard = false;
+               ref.kill = ref.cache = ref.discard = false;
+               agx_builder b = agx_init_builder(ctx, agx_before_instr(sample));
+               agx_instr *split = agx_alloc_instr(&b, sample->op, 1, 8);
+               memcpy(&split->op, &sample->op,
+                      sizeof(*sample) - offsetof(agx_instr, op));
+               split->nr_srcs = 8;
+               split->dest[0] = sample->dest[0];
+               memcpy(split->src, sample->src, 6 * sizeof(agx_index));
+               split->src[0] = c0;
+               split->src[6] = c1;
+               split->src[7] = c2;
+               if (sample->shadow)
+                  split->src[5] = ref;
+               split->agx3_split_coords = true;
+               agx_builder_insert(&b.cursor, split);
+               agx_remove_instruction(sample);
+               agx_remove_instruction(pub);
+               res_pub[id] = NULL;
+               progress = true;
+            }
+         }
+      }
+      free(res_uses);
+      free(res_rem);
+      free(res_pub);
+      free(res_pub_block);
+   }
+
    if (measured)
       agx_demand_info_fini(&demand_info);
    if (uses != stack_uses)

@@ -901,18 +901,17 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
          agx_tilebuffer_physical_format(&key->tib, rt);
       if (key->tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT &&
           agx_rg11b10_tile_is_packed_float(cache->dev->chip)) {
-         /* M5 reads the packed word as the packed-float tile format and
-          * converts it to the R11G11B10 PBE (agx_rt0_pbe_format). */
+         /* M5 and G18G read the packed word as the packed-float tile format and
+          * convert it to the R11G11B10 PBE (agx_rt0_pbe_format). */
          physical = (enum pipe_format)AIL_ISA_FORMAT_RG11B10F;
       } else if (agx_chip_agx3_path(cache->dev->chip) &&
                  (key->tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT ||
                   key->tib.logical_format[rt] == PIPE_FORMAT_R9G9B9E5_FLOAT)) {
          /* G17P keeps packed-float tiles as one raw 32-bit word. The matching
           * PBE descriptor also uses R32_UINT to preserve those exact bits.
-          * G17G stores RG11B10Float and RGB9E5Float tiles the same way: one
-          * 32-bit lane (port/fbwit lstcol/lldcol W32 mask1). G18G packs
-          * R11G11B10 explicitly into one raw word as well; texture views
-          * retain the original decoding format. */
+          * G17G stores RGB9E5Float tiles the same way: one 32-bit lane
+          * (port/fbwit lstcol/lldcol W32 mask1). Texture views retain the
+          * original decoding format. */
          physical = PIPE_FORMAT_R32_UINT;
       } else if ((agx_chip_agx3bc_path(cache->dev->chip) || g18g) &&
           util_format_is_srgb(key->tib.logical_format[rt])) {
