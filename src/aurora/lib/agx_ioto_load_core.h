@@ -178,6 +178,7 @@ struct agx_ioto_load_core {
    size_t relocation_capacity;
 
    uint32_t next_sequence;
+   uint32_t completed_rounds;
    uint8_t initial_gpr_dwords;
    uint8_t current_gpr_dwords;
    bool fast_path_enabled;

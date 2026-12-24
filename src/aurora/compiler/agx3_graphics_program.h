@@ -78,6 +78,10 @@ struct agx3_g17p_graphics_program_desc {
     * recorded relocations can be patched for other addresses. */
    bool patchable;
 
+   /* Per-range address-independent mask
+    * (agx3_ioto_uniform_program_desc::patchable_mask). */
+   uint64_t patchable_mask;
+
    /* Executed after resource publication and the terminal state protocol.
     * program_va must name the actual first byte for relative external
     * branches; absolute G17P branches can be copied unchanged to another

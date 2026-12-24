@@ -7187,6 +7187,7 @@ struct hk_g17p_gfx_loader {
    /* Must stay at offset 0 (linked-list teardown in hk_shader.c and tests). */
    struct hk_g17p_gfx_loader *next;
    const struct hk_shader *s;
+   uint64_t independent_mask;
    uint16_t length;
    uint16_t bytes_offset;
    uint16_t cold_offset;
@@ -7317,31 +7318,41 @@ hk_g17p_gfx_loader_matches(const struct hk_g17p_gfx_loader *l,
 static struct hk_g17p_gfx_loader *
 hk_g17p_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
                           const struct hk_agx3_g17p_graphics_program_desc *desc,
-                          bool independent)
+                          uint64_t independent_mask)
 {
    const bool is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
+   if (desc->uniform_range_count > HK_G17P_PATCH_MAX_RANGES)
+      return NULL;
    if (is_agx3d &&
        (desc->scratch_size != 0 || desc->cprog_inputs != NULL ||
-        desc->constant_program.code_size != 0 ||
-        desc->uniform_range_count > HK_G17P_PATCH_MAX_RANGES))
+        desc->constant_program.code_size != 0))
       return NULL;
+
+   const uint64_t valid_mask = BITFIELD64_MASK(desc->uniform_range_count);
+   const uint64_t ind_mask = independent_mask & valid_mask;
+   const bool all_independent =
+      desc->uniform_range_count > 0 && ind_mask == valid_mask;
 
    struct hk_agx3_g17p_graphics_program_desc composed = *desc;
    /* Any aligned address inside the USC window: with absolute constant
     * program branches the bytes do not depend on it. */
    composed.program_va = dev->dev.shader_base + 0x10000;
-   composed.patchable = independent;
+   composed.patchable = all_independent;
+   composed.patchable_mask = all_independent ? 0 : ind_mask;
 
    struct agx3_ioto_uniform_range synth_ranges[HK_G17P_PATCH_MAX_RANGES];
    const struct agx3_ioto_uniform_range *gen_ranges = desc->uniform_ranges;
-   if (is_agx3d && independent) {
+   if (is_agx3d && ind_mask) {
       /* Synthetic disjoint 48-bit addresses with lo > 0xffff and 1 <= hi <= 0xffff
        * guarantee 32-bit verbatim low and 16-bit verbatim high AGX3D ldimms,
-       * so an independent AGX3D loader fits every 48-bit GPU VA. */
+       * so each independent range fits every 48-bit GPU VA while static ranges
+       * keep their real addresses and share bases. */
       for (unsigned i = 0; i < desc->uniform_range_count; ++i) {
          synth_ranges[i] = desc->uniform_ranges[i];
-         synth_ranges[i].address =
-            (UINT64_C(0x10) << 32) | (UINT64_C(0x00100000) * (i + 1u));
+         if (ind_mask & BITFIELD64_BIT(i)) {
+            synth_ranges[i].address =
+               (UINT64_C(0x10) << 32) | (UINT64_C(0x00100000) * (i + 1u));
+         }
       }
       composed.uniform_ranges = synth_ranges;
       gen_ranges = synth_ranges;
@@ -7364,9 +7375,10 @@ hk_g17p_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
       goto out;
 
    struct hk_g17p_patch_plan plan;
-   if (!hk_g17p_patch_plan_init(&plan, gen_ranges, desc->uniform_range_count,
-                                t->relocations, t->relocation_count,
-                                t->program.length, independent))
+   if (!hk_g17p_patch_plan_init_mask(&plan, gen_ranges,
+                                     desc->uniform_range_count,
+                                     t->relocations, t->relocation_count,
+                                     t->program.length, ind_mask))
       goto out;
 
    const uint8_t *prog_bytes = t->program.bytes;
@@ -7450,6 +7462,7 @@ hk_g17p_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
       goto out;
 
    l->s = s;
+   l->independent_mask = ind_mask;
    l->imageblock = desc->imageblock;
    l->threadgroup_memory_size_B = desc->threadgroup_memory_size_B;
    l->range_count = plan.range_count;
@@ -8633,7 +8646,7 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
                                    struct hk_shader *s,
                                    struct hk_linked_shader *linked,
                                    const struct agx3_ioto_uniform_range *ranges,
-                                   size_t count);
+                                   size_t count, uint64_t required_mask);
 
 static inline uint64_t
 hk_g17p_launch_indexed_address(const struct hk_descriptor_state *desc,
@@ -8817,9 +8830,18 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
           hk_g17p_gfx_loader_fits(launch->bypass_loader, ranges)) {
          l = launch->bypass_loader;
       } else if (header || split_push) {
+         uint64_t ind_mask = 0;
+         for (unsigned i = 0; i < count; ++i) {
+            if ((header && launch->source[i] == HK_G17P_RANGE_SOURCE_ROOT) ||
+                (split_push && launch->source[i] == HK_G17P_RANGE_SOURCE_PUSH) ||
+                launch->source[i] == HK_G17P_RANGE_SOURCE_INDEXED)
+               ind_mask |= BITFIELD64_BIT(i);
+         }
+         if (!ind_mask)
+            ind_mask = ~UINT64_C(0);
          const struct hk_g17p_gfx_loader *ind =
             hk_g17p_gfx_loader_get_independent(cmd, (struct hk_shader *)launch->s,
-                                               linked, ranges, count);
+                                               linked, ranges, count, ind_mask);
          if (!ind || !hk_g17p_gfx_loader_fits(ind, ranges))
             return 0;
          launch->bypass_loader = ind;
@@ -8880,7 +8902,7 @@ hk_g17p_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                            struct hk_linked_shader *linked,
                            struct hk_g17p_graphics_ioto_cache_entry *cached,
                            const struct agx3_ioto_uniform_range *ranges,
-                           size_t range_count)
+                           size_t range_count, const uint8_t *sources)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
@@ -8930,14 +8952,20 @@ hk_g17p_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          return 0;
 
       /* A layout whose ranges keep moving relative to each other gets one
-       * program with a base per range, which fits any addresses. The elements
-       * that push constants select move with every draw. */
-      bool independent = shapes >= HK_G17P_GFX_LOADER_MAX_SHAPES;
-      for (unsigned i = 0; i < s->b.info.agx3_uniform_dma_count; ++i)
-         independent |= s->b.info.agx3_uniform_dma[i].source ==
-                        AGX3_UNIFORM_DMA_INDEXED;
+       * program with a base per range, which fits any addresses. Otherwise
+       * only indexed ranges (selected by push constants per draw) isolate
+       * their bases, keeping static root/set/UBO/zero-page ranges shared. */
+      uint64_t independent_mask =
+         shapes >= HK_G17P_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : 0;
+      if (independent_mask != ~UINT64_C(0) && sources &&
+          range_count <= HK_G17P_PATCH_MAX_RANGES) {
+         for (unsigned i = 0; i < range_count; ++i) {
+            if (sources[i] == HK_G17P_RANGE_SOURCE_INDEXED)
+               independent_mask |= BITFIELD64_BIT(i);
+         }
+      }
       struct hk_g17p_gfx_loader *created =
-         hk_g17p_gfx_loader_create(dev, s, &desc, independent);
+         hk_g17p_gfx_loader_create(dev, s, &desc, independent_mask);
       if (!created)
          return 0;
 
@@ -9144,7 +9172,8 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          }
       }
       struct hk_g17p_gfx_loader *created = hk_g17p_gfx_loader_create(
-         dev, s, &desc, shapes >= HK_G17P_GFX_LOADER_MAX_SHAPES);
+         dev, s, &desc,
+         shapes >= HK_G17P_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : 0);
       if (!created)
          return 0;
 
@@ -9521,10 +9550,13 @@ hk_agx3_multi_draw_ioto_finish(struct hk_cmd_buffer *cmd,
 }
 
 static inline bool
-hk_g17p_gfx_loader_agx3d_unconstrained(const struct hk_g17p_gfx_loader *l)
+hk_g17p_gfx_loader_agx3d_unconstrained(const struct hk_g17p_gfx_loader *l,
+                                       uint64_t mask)
 {
    const struct hk_g17p_patch_reloc *relocs = hk_g17p_gfx_loader_relocs(l);
    for (unsigned r = 0; r < l->reloc_count; ++r) {
+      if (!(mask & BITFIELD64_BIT(relocs[r].range)))
+         continue;
       if (relocs[r].short_mask & (HK_G17P_RELOC_AGX3D_LO_16 |
                                   HK_G17P_RELOC_AGX3D_LO_ZERO |
                                   HK_G17P_RELOC_AGX3D_HI_ZERO))
@@ -9538,7 +9570,7 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
                                    struct hk_shader *s,
                                    struct hk_linked_shader *linked,
                                    const struct agx3_ioto_uniform_range *ranges,
-                                   size_t count)
+                                   size_t count, uint64_t required_mask)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
@@ -9555,18 +9587,22 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
    };
    const bool has_constant_program =
       s->b.info.has_preamble && gfx->g17p_hoisted_preamble_va == 0;
+   const uint64_t want_mask = required_mask & BITFIELD64_MASK(count);
 
+   unsigned shapes = 0;
    for (struct hk_g17p_gfx_loader *it =
            p_atomic_read(&linked->g17p_gfx_loaders);
         it; it = it->next) {
-      if (!it->shared &&
-          (!is_agx3d || hk_g17p_gfx_loader_agx3d_unconstrained(it)) &&
-          hk_g17p_gfx_loader_matches(it, s, &imageblock, ranges, count,
-                                     has_constant_program, 0) &&
-          it->length &&
-          it->length <= HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE &&
-          hk_g17p_gfx_loader_fits(it, ranges))
+      if ((it->independent_mask & want_mask) != want_mask ||
+          (is_agx3d && !hk_g17p_gfx_loader_agx3d_unconstrained(it, want_mask)) ||
+          !hk_g17p_gfx_loader_matches(it, s, &imageblock, ranges, count,
+                                      has_constant_program, 0) ||
+          !it->length ||
+          it->length > HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE)
+         continue;
+      if (hk_g17p_gfx_loader_fits(it, ranges))
          return it;
+      ++shapes;
    }
 
    struct hk_agx3_g17p_graphics_program_desc desc;
@@ -9574,8 +9610,10 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
                                            &desc))
       return NULL;
 
+   const uint64_t create_mask =
+      shapes >= HK_G17P_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : want_mask;
    struct hk_g17p_gfx_loader *created =
-      hk_g17p_gfx_loader_create(dev, s, &desc, true);
+      hk_g17p_gfx_loader_create(dev, s, &desc, create_mask);
    if (!created)
       return NULL;
 
@@ -9588,7 +9626,8 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
          break;
    }
 
-   if (created->shared || !created->length ||
+   if ((created->independent_mask & want_mask) != want_mask ||
+       !created->length ||
        created->length > HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE ||
        !hk_g17p_gfx_loader_fits(created, ranges))
       return NULL;
@@ -9887,13 +9926,30 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
     * range shares a patch-plan cluster with any range outside its lockstep
     * group: push ranges move together inside the contiguous push slice,
     * dynamic-buffer ranges move together only when they reference the same
-    * root dynamic_buffers[] descriptor, and draw_params / attrib_base /
-    * attrib_clamps each move independently. */
+    * root dynamic_buffers[] descriptor, and indexed / draw_params /
+    * attrib_base / attrib_clamps each move independently. */
+   const uint64_t bypass_ind_mask =
+      (want_push ? push_mask : 0) | (want_dynbuf ? dynbuf_mask : 0) |
+      (want_indexed ? indexed_mask : 0) |
+      (want_draw_params ? draw_params_mask : 0) |
+      (want_vb_base ? vb_base_mask : 0) | (want_vb_clamp ? vb_clamp_mask : 0);
    if (l->shared) {
       const uint8_t *leaders = hk_g17p_gfx_loader_leaders(l);
       const uint64_t *addresses = hk_g17p_gfx_loader_addresses(l);
-      /* An indexed range moves on its own (hk_g17p_publish_gfx_loader()). */
-      can_indexed = false;
+      if (can_indexed) {
+         for (unsigned i = 0; i < l->range_count; ++i) {
+            const unsigned leader = leaders[i];
+            if (indexed_mask & BITFIELD64_BIT(i)) {
+               if (leader != i) {
+                  can_indexed = false;
+                  break;
+               }
+            } else if (indexed_mask & BITFIELD64_BIT(leader)) {
+               can_indexed = false;
+               break;
+            }
+         }
+      }
       if (can_push) {
          for (unsigned i = 0; i < l->range_count; ++i) {
             const unsigned leader = leaders[i];
@@ -9973,38 +10029,31 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             }
          }
       }
+   }
 
-      /* If the initial full-root loader clustered any bypassable range with
-       * root or another bypass source, promote to a cached independent loader
-       * so every bypass source patches cleanly on the very next draw. */
-      if ((want_push && !can_push) || (want_dynbuf && !can_dynbuf) ||
-          (want_indexed && !can_indexed) ||
-          (want_draw_params && !can_draw_params) ||
-          (want_vb_base && !can_vb_base) || (want_vb_clamp && !can_vb_clamp)) {
-         const struct hk_g17p_gfx_loader *ind =
-            hk_g17p_gfx_loader_get_independent(cmd, s, linked,
-                                               cached->loader_ranges,
-                                               launch->count);
-         if (ind) {
-            l = ind;
-            launch->bypass_loader = ind;
-            can_push = want_push;
-            can_dynbuf = want_dynbuf;
-            can_indexed = want_indexed;
-            can_draw_params = want_draw_params;
-            can_vb_base = want_vb_base;
-            can_vb_clamp = want_vb_clamp;
-         }
-      }
-   } else if (agx_chip_is_agx3d(dev->dev.chip) &&
-              !hk_g17p_gfx_loader_agx3d_unconstrained(l)) {
+   /* If the initial full-root loader clustered any bypassable range with
+    * root or another bypass source (or AGX3D constrained a bypass range's
+    * immediate width), promote to a cached loader where only the dynamic
+    * bypass ranges are independent so static ranges remain shared. */
+   if ((want_push && !can_push) || (want_dynbuf && !can_dynbuf) ||
+       (want_indexed && !can_indexed) ||
+       (want_draw_params && !can_draw_params) ||
+       (want_vb_base && !can_vb_base) || (want_vb_clamp && !can_vb_clamp) ||
+       (agx_chip_is_agx3d(dev->dev.chip) &&
+        !hk_g17p_gfx_loader_agx3d_unconstrained(l, bypass_ind_mask))) {
       const struct hk_g17p_gfx_loader *ind =
          hk_g17p_gfx_loader_get_independent(cmd, s, linked,
                                             cached->loader_ranges,
-                                            launch->count);
+                                            launch->count, bypass_ind_mask);
       if (ind) {
          l = ind;
          launch->bypass_loader = ind;
+         can_push = want_push;
+         can_dynbuf = want_dynbuf;
+         can_indexed = want_indexed;
+         can_draw_params = want_draw_params;
+         can_vb_base = want_vb_base;
+         can_vb_clamp = want_vb_clamp;
       }
    }
 
@@ -10329,15 +10378,18 @@ hk_agx3_indirect_ioto_prepare(
          s->b.info.has_preamble && gfx->g17p_hoisted_preamble_va == 0;
 
       l = NULL;
+      unsigned shapes = 0;
       for (struct hk_g17p_gfx_loader *it =
               p_atomic_read(&linked->g17p_gfx_loaders);
            it; it = it->next) {
-         if (hk_g17p_gfx_loader_matches(it, s, &imageblock, first, count,
-                                        has_constant_program, 0) &&
-             hk_agx3_indirect_loader_fits(it, launch, first, last)) {
+         if (!hk_g17p_gfx_loader_matches(it, s, &imageblock, first, count,
+                                         has_constant_program, 0))
+            continue;
+         if (hk_agx3_indirect_loader_fits(it, launch, first, last)) {
             l = it;
             break;
          }
+         ++shapes;
       }
 
       if (!l) {
@@ -10346,8 +10398,20 @@ hk_agx3_indirect_ioto_prepare(
                                                  &desc))
             return false;
 
+         uint64_t ind_mask =
+            shapes >= HK_G17P_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : 0;
+         if (ind_mask != ~UINT64_C(0)) {
+            for (unsigned i = 0; i < count; ++i) {
+               if (launch->source[i] == HK_G17P_RANGE_SOURCE_DRAW_PARAMS ||
+                   launch->source[i] == HK_G17P_RANGE_SOURCE_DRAW_ID ||
+                   launch->source[i] == HK_G17P_RANGE_SOURCE_INDEXED)
+                  ind_mask |= BITFIELD64_BIT(i);
+            }
+            if (!ind_mask)
+               ind_mask = ~UINT64_C(0);
+         }
          struct hk_g17p_gfx_loader *created =
-            hk_g17p_gfx_loader_create(dev, s, &desc, true);
+            hk_g17p_gfx_loader_create(dev, s, &desc, ind_mask);
          if (!created)
             return false;
 
@@ -11003,7 +11067,7 @@ hk_agx3_upload_graphics_program_slow(
    if (hk_g17p_graphics_uniform_ranges(cmd, s, linked, root, loader_ranges,
                                        &loader_range_count, sources)) {
       const uint64_t published = hk_g17p_publish_gfx_loader(
-         cmd, s, linked, cached, loader_ranges, loader_range_count);
+         cmd, s, linked, cached, loader_ranges, loader_range_count, sources);
       if (published) {
          hk_g17p_launch_record(cmd, stage, slot, s, linked, cached->loader,
                                flags, hw_vs, root, loader_ranges,
@@ -11678,7 +11742,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        * push constants) have a different cluster shape than the initial full-root
        * loader. Build or look up a matching loader once and cache it on launch. */
       published = hk_g17p_publish_gfx_loader(
-         cmd, s, linked, &gfx->g17p_ioto[0], ranges, count);
+         cmd, s, linked, &gfx->g17p_ioto[0], ranges, count, launch->source);
       if (published)
          launch->bypass_loader = gfx->g17p_ioto[0].loader;
    }
@@ -11904,7 +11968,7 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
                                              ranges, count);
    } else {
       published = hk_g17p_publish_gfx_loader(
-         cmd, s, linked, &gfx->g17p_ioto[1], ranges, count);
+         cmd, s, linked, &gfx->g17p_ioto[1], ranges, count, launch->source);
       if (published)
          launch->bypass_loader = gfx->g17p_ioto[1].loader;
    }
