@@ -1658,7 +1658,8 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
    /* Draw-feeding GS/tess compute prepasses run on current_cs.pre_gfx and must
     * never defer their trailing flush; cs == current_cs.cs enforces this. */
    const bool defer =
-      allow_defer && cs == cs->cmd->current_cs.cs && !cs->cmd->in_meta &&
+      allow_defer && cs == cs->cmd->current_cs.cs &&
+      (!cs->cmd->in_meta || cs->cmd->state.meta_overlap) &&
       !HK_PERF(dev, FULLCDMBARRIER) &&
       agx_chip_is_agx2(dev->dev.chip);
    assert(!defer || cs != cs->cmd->current_cs.pre_gfx);
@@ -3268,7 +3269,7 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       /* The direct path below ends an AGX_BARRIER_ALL launch in the strong
        * flush its consumer relies on. Give the indirect launch the same:
        * strengthen its weak tail in place. */
-      if (barrier & AGX_BARRIER_ALL)
+      if ((barrier & AGX_BARRIER_ALL) || HK_PERF(dev, FULLCDMBARRIER))
          hk_cdm_cache_flush(dev, cs);
       if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy))
          hk_frame_anatomy_note_precomp(cs, idx, grid);
@@ -3297,7 +3298,8 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
     * the AGX2 flush-after-launch contract when the caller requests the common
     * all-memory barrier; HAL200 encodes Apple's witnessed strong value 5 in
     * the four-byte tail of this dispatch. */
-   const uint8_t barrier_flags = (barrier & AGX_BARRIER_ALL) ? 0x5 : 0;
+   const uint8_t barrier_flags =
+      ((barrier & AGX_BARRIER_ALL) || HK_PERF(dev, FULLCDMBARRIER)) ? 0x5 : 0;
    const bool overlap =
       (barrier & AGX_BARRIER_OVERLAP) && barrier_flags == 0 &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
@@ -3476,7 +3478,8 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       .data = (uint8_t *)cs->current,
       .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
    };
-   const uint8_t flags = (barrier & AGX_BARRIER_ALL) ? 5 : 0;
+   const uint8_t flags =
+      ((barrier & AGX_BARRIER_ALL) || HK_PERF(dev, FULLCDMBARRIER)) ? 5 : 0;
    const uint32_t local[] = {
       prog->b.workgroup.x, prog->b.workgroup.y, prog->b.workgroup.z,
    };
