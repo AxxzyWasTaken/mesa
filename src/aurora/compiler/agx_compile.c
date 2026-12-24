@@ -145,6 +145,42 @@ agx_set_refusal(const agx_context *ctx, const char *what, unsigned line)
             __FILE__, line);
 }
 
+/* Give the empty `trial` the first `prefix` bytes of `binary`, which come before
+ * the function that is compiled. */
+static bool
+agx_copy_prefix(struct util_dynarray *trial, const struct util_dynarray *binary,
+                unsigned prefix)
+{
+   if (!prefix)
+      return true;
+
+   void *data = util_dynarray_grow_bytes(trial, 1, prefix);
+   if (data)
+      memcpy(data, binary->data, prefix);
+   return data != NULL;
+}
+
+/* Start another compile of a function whose program so far is in `binary`. If
+ * the compile fails it overwrites the last refusal, so save that in `refusal`,
+ * of AGX_REFUSAL_SIZE bytes. The caller keeps the trial or drops it. */
+static bool
+agx_begin_trial(struct util_dynarray *trial, const struct util_dynarray *binary,
+                unsigned prefix, char *refusal)
+{
+   snprintf(refusal, AGX_REFUSAL_SIZE, "%s", agx_last_compile_refusal());
+   return agx_copy_prefix(trial, binary, prefix);
+}
+
+/* Free a trial that is not kept, and forget why it was refused. */
+static void
+agx_drop_trial(struct util_dynarray *trial, const char *refusal)
+{
+   util_dynarray_fini(trial);
+   char *buf = agx_refusal_buffer(false);
+   if (buf)
+      memcpy(buf, refusal, strlen(refusal) + 1);
+}
+
 /* Fast-linked fragment programs blend the colour epilog inline. */
 uint32_t
 agx_get_fs_structure_flags(void)
@@ -24008,16 +24044,9 @@ after_schedule:
           !ctx->is_preamble && !key->fast_compile &&
           !(agx_compiler_debug & AGX_DBG_NOSCHED)) {
          struct util_dynarray trial = {0};
-         bool ok = true;
-         if (initial_binary_size) {
-            void *data =
-               util_dynarray_grow_bytes(&trial, initial_binary_size, 1);
-            ok = data != NULL;
-            if (ok)
-               memcpy(data, binary->data, initial_binary_size);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         bool ok =
+            agx_begin_trial(&trial, binary, initial_binary_size, refusal);
          struct agx_shader_info trial_out = initial_out;
          struct agx_shader_key trial_key = initial_key;
          unsigned trial_offset = 0;
@@ -24047,10 +24076,7 @@ after_schedule:
                *attempt = trial_attempt;
             return true;
          }
-         util_dynarray_fini(&trial);
-         char *buf = agx_refusal_buffer(false);
-         if (buf)
-            memcpy(buf, refusal, strlen(refusal) + 1);
+         agx_drop_trial(&trial, refusal);
       }
 
       /* Spilling only targets total demand; pinned values can still leave the
@@ -29365,15 +29391,8 @@ agx_try_rt_straight_spill_ladder(
          continue;
 
       struct util_dynarray trial = {0};
-      bool ok = true;
-      if (prefix) {
-         void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-         ok = data != NULL;
-         if (ok)
-            memcpy(data, binary->data, prefix);
-      }
       char refusal[AGX_REFUSAL_SIZE];
-      snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+      bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
       struct agx_shader_info info = *initial_out;
       struct agx_shader_key trial_key = *initial_key;
       unsigned offset = 0;
@@ -29402,10 +29421,7 @@ agx_try_rt_straight_spill_ladder(
          return true;
       }
 
-      util_dynarray_fini(&trial);
-      char *buf = agx_refusal_buffer(false);
-      if (buf)
-         memcpy(buf, refusal, strlen(refusal) + 1);
+      agx_drop_trial(&trial, refusal);
    }
 
    return false;
@@ -29521,14 +29537,9 @@ agx_compile_function_with_rt_budget_retries(
          break;
 
       struct util_dynarray trial = {0};
-      if (prefix) {
-         void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-         if (!data)
-            break;
-         memcpy(data, binary->data, prefix);
-      }
       char refusal[AGX_REFUSAL_SIZE];
-      snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+      if (!agx_begin_trial(&trial, binary, prefix, refusal))
+         break;
       struct agx_shader_info info = initial_out;
       struct agx_shader_key trial_key = initial_key;
       unsigned offset = 0;
@@ -29559,10 +29570,7 @@ agx_compile_function_with_rt_budget_retries(
          compiled = true;
          selected_budget = tier;
       } else {
-         util_dynarray_fini(&trial);
-         char *buf = agx_refusal_buffer(false);
-         if (buf)
-            memcpy(buf, refusal, strlen(refusal) + 1);
+         agx_drop_trial(&trial, refusal);
          if (!compiled && did_select_shifted_half)
             *did_select_shifted_half |= shifted;
       }
@@ -30396,15 +30404,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       if (r && agx2_cs_spill_retry && agx2_need_pf_retry &&
           out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
          struct util_dynarray trial = {0};
-         bool ok = true;
-         if (prefix) {
-            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-            ok = data != NULL;
-            if (ok)
-               memcpy(data, binary->data, prefix);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
          struct agx_shader_info info = saved_out;
          struct agx_shader_key trial_key = saved_key;
          unsigned offset = 0;
@@ -30447,10 +30448,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
          } else {
-            util_dynarray_fini(&trial);
-            char *buf = agx_refusal_buffer(false);
-            if (buf)
-               memcpy(buf, refusal, strlen(refusal) + 1);
+            agx_drop_trial(&trial, refusal);
          }
       }
       ralloc_free(snap.ctx);
@@ -30492,14 +30490,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             continue;
          }
          struct util_dynarray trial = {0};
-         if (prefix) {
-            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-            if (!data)
-               break;
-            memcpy(data, binary->data, prefix);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         if (!agx_begin_trial(&trial, binary, prefix, refusal))
+            break;
          struct agx_shader_info info = initial_out;
          struct agx_shader_key trial_key = initial_key;
          unsigned offset = 0;
@@ -30522,10 +30515,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             hoist_max_dist = trial_hoist_dist;
             selected_budget = step;
          } else {
-            util_dynarray_fini(&trial);
-            char *buf = agx_refusal_buffer(false);
-            if (buf)
-               memcpy(buf, refusal, strlen(refusal) + 1);
+            agx_drop_trial(&trial, refusal);
          }
       }
    }
@@ -30625,15 +30615,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          }
 
          struct util_dynarray trial = {0};
-         bool ok = true;
-         if (prefix) {
-            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-            ok = data != NULL;
-            if (ok)
-               memcpy(data, binary->data, prefix);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
          struct agx_shader_info info = initial_out;
          struct agx_shader_key trial_key = initial_key;
          unsigned offset = 0;
@@ -30702,10 +30685,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                 agx_spill_ops(&out->stats) == 0)
                break;
          } else {
-            util_dynarray_fini(&trial);
-            char *buf = agx_refusal_buffer(false);
-            if (buf)
-               memcpy(buf, refusal, strlen(refusal) + 1);
+            agx_drop_trial(&trial, refusal);
          }
       }
    }
@@ -30744,15 +30724,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          }
 
          struct util_dynarray trial = {0};
-         bool ok = true;
-         if (prefix) {
-            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-            ok = data != NULL;
-            if (ok)
-               memcpy(data, binary->data, prefix);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
          struct agx_shader_info info = initial_out;
          struct agx_shader_key trial_key = initial_key;
          unsigned offset = 0;
@@ -30800,10 +30773,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             selected_hoist_ra_cap = cap;
             hoist_max_dist = trial_max_dist;
          } else {
-            util_dynarray_fini(&trial);
-            char *buf = agx_refusal_buffer(false);
-            if (buf)
-               memcpy(buf, refusal, strlen(refusal) + 1);
+            agx_drop_trial(&trial, refusal);
          }
       }
    }
@@ -30834,15 +30804,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const unsigned cap = spill_ra_caps[ri];
 
          struct util_dynarray trial = {0};
-         bool ok = true;
-         if (prefix) {
-            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-            ok = data != NULL;
-            if (ok)
-               memcpy(data, binary->data, prefix);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
          struct agx_shader_info info = initial_out;
          struct agx_shader_key trial_key = initial_key;
          unsigned offset = 0;
@@ -30867,10 +30830,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             selected_hoist_ra_cap = cap;
             hoist_max_dist = trial_max_dist;
          } else {
-            util_dynarray_fini(&trial);
-            char *buf = agx_refusal_buffer(false);
-            if (buf)
-               memcpy(buf, refusal, strlen(refusal) + 1);
+            agx_drop_trial(&trial, refusal);
          }
       }
    }
@@ -30910,15 +30870,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    if ((try_unhoisted && !compiled) || check_compute_hoist ||
        check_m5_fs_hoist || check_agx3b_cliff_hoist || retry_unhoist_spill) {
       struct util_dynarray trial = {0};
-      bool ok = true;
-      if (prefix) {
-         void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-         ok = data != NULL;
-         if (ok)
-            memcpy(data, binary->data, prefix);
-      }
       char refusal[AGX_REFUSAL_SIZE];
-      snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+      bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
       struct agx_shader_info info = initial_out;
       struct agx_shader_key trial_key = initial_key;
       unsigned offset = 0;
@@ -31014,10 +30967,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          hoist_max_dist = 0;
          compiled = true;
       } else {
-         util_dynarray_fini(&trial);
-         char *buf = agx_refusal_buffer(false);
-         if (buf)
-            memcpy(buf, refusal, strlen(refusal) + 1);
+         agx_drop_trial(&trial, refusal);
          /* Both refused: let the caller retry without the shifted-half fold
           * if either build took it. */
          if (!compiled && did_select_shifted_half)
@@ -31071,15 +31021,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          }
 
          struct util_dynarray trial = {0};
-         bool ok = true;
-         if (prefix) {
-            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-            ok = data != NULL;
-            if (ok)
-               memcpy(data, binary->data, prefix);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
          struct agx_shader_info info = initial_out;
          struct agx_shader_key trial_key = initial_key;
          unsigned offset = 0;
@@ -31170,10 +31113,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          } else {
             if (ok && candidate.vs.count)
                ralloc_free(candidate.vs.events);
-            util_dynarray_fini(&trial);
-            char *buf = agx_refusal_buffer(false);
-            if (buf)
-               memcpy(buf, refusal, strlen(refusal) + 1);
+            agx_drop_trial(&trial, refusal);
          }
       }
    }
@@ -31300,15 +31240,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
          nir_function_impl *cand_impl = nir_shader_get_entrypoint(cand_nir);
          struct util_dynarray trial = {0};
-         bool ok = true;
-         if (prefix) {
-            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-            ok = data != NULL;
-            if (ok)
-               memcpy(data, binary->data, prefix);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
          struct agx_shader_info info = initial_out;
          struct agx_shader_key trial_key = initial_key;
          unsigned offset = 0;
@@ -31328,13 +31261,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              (agx_spill_ops(&info.stats) < agx_spill_ops(&out->stats) ||
               agx_effective_scratch_B(&info) < agx_effective_scratch_B(out))) {
             struct util_dynarray cut_trial = {0};
-            bool cut_ok = true;
-            if (prefix) {
-               void *data = util_dynarray_grow_bytes(&cut_trial, prefix, 1);
-               cut_ok = data != NULL;
-               if (cut_ok)
-                  memcpy(data, binary->data, prefix);
-            }
+            bool cut_ok = agx_copy_prefix(&cut_trial, binary, prefix);
             struct agx_shader_info cut_info = initial_out;
             struct agx_shader_key cut_key = initial_key;
             unsigned cut_offset = 0;
@@ -31417,13 +31344,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              nir->info.stage == MESA_SHADER_COMPUTE && hoist_window != 0 &&
              selected_hoist_ra_cap != 0) {
             struct util_dynarray unhoist_trial = {0};
-            bool uok = true;
-            if (prefix) {
-               void *data = util_dynarray_grow_bytes(&unhoist_trial, prefix, 1);
-               uok = data != NULL;
-               if (uok)
-                  memcpy(data, binary->data, prefix);
-            }
+            bool uok = agx_copy_prefix(&unhoist_trial, binary, prefix);
             struct agx_shader_info uinfo = initial_out;
             struct agx_shader_key ukey = initial_key;
             unsigned uoffset = 0;
@@ -31518,11 +31439,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   ralloc_free(cand_snap.ctx);
                }
             }
-            util_dynarray_fini(&trial);
-            if (!rt_lca_win) {
-               char *buf = agx_refusal_buffer(false);
-               if (buf)
-                  memcpy(buf, refusal, strlen(refusal) + 1);
+            if (rt_lca_win) {
+               util_dynarray_fini(&trial);
+            } else {
+               agx_drop_trial(&trial, refusal);
                ralloc_free(cand_nir);
             }
          }
@@ -31572,14 +31492,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          for (unsigned mode = 0; mode < max_modes; ++mode) {
             const bool bounded_tps = mode == 1u;
             struct util_dynarray trial = {0};
-            if (prefix) {
-               void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-               if (!data)
-                  break;
-               memcpy(data, binary->data, prefix);
-            }
             char refusal[AGX_REFUSAL_SIZE];
-            snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+            if (!agx_begin_trial(&trial, binary, prefix, refusal))
+               break;
             struct agx_shader_info info = initial_out;
             struct agx_shader_key trial_key = initial_key;
             unsigned offset = 0;
@@ -31629,10 +31544,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                stepped = true;
                break;
             }
-            util_dynarray_fini(&trial);
-            char *buf = agx_refusal_buffer(false);
-            if (buf)
-               memcpy(buf, refusal, strlen(refusal) + 1);
+            agx_drop_trial(&trial, refusal);
          }
          if (!stepped) {
             if (started_above_160 && ++misses <= 1u)
@@ -31839,14 +31751,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          }
 
          struct util_dynarray trial = {0};
-         if (prefix) {
-            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-            if (!data)
-               break;
-            memcpy(data, binary->data, prefix);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         if (!agx_begin_trial(&trial, binary, prefix, refusal))
+            break;
          struct agx_shader_info info = initial_out;
          struct agx_shader_key trial_key = initial_key;
          unsigned offset;
@@ -32088,10 +31995,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             continue;
          }
 
-         util_dynarray_fini(&trial);
-         char *buf = agx_refusal_buffer(false);
-         if (buf)
-            memcpy(buf, refusal, strlen(refusal) + 1);
+         agx_drop_trial(&trial, refusal);
       }
 
       if (!lifted_tier)
@@ -32157,15 +32061,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          }
 
          struct util_dynarray trial = {0};
-         bool ok = true;
-         if (prefix) {
-            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-            ok = data != NULL;
-            if (ok)
-               memcpy(data, binary->data, prefix);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
          struct agx_shader_info info = initial_out;
          struct agx_shader_key trial_key = initial_key;
          unsigned offset = 0;
@@ -32193,10 +32090,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                 max_threads)
                break;
          } else {
-            util_dynarray_fini(&trial);
-            char *buf = agx_refusal_buffer(false);
-            if (buf)
-               memcpy(buf, refusal, strlen(refusal) + 1);
+            agx_drop_trial(&trial, refusal);
          }
       }
    }
@@ -32253,15 +32147,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             for (unsigned bi = 0; bi < ARRAY_SIZE(width_budgets); ++bi) {
                const unsigned wb = width_budgets[bi];
                struct util_dynarray trial = {0};
-               if (prefix) {
-                  void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-                  if (!data)
-                     break;
-                  memcpy(data, binary->data, prefix);
-               }
                char refusal[AGX_REFUSAL_SIZE];
-               snprintf(refusal, sizeof(refusal), "%s",
-                        agx_last_compile_refusal());
+               if (!agx_begin_trial(&trial, binary, prefix, refusal))
+                  break;
                struct agx_shader_info info = initial_out;
                struct agx_shader_key trial_key = initial_key;
                unsigned offset = 0;
@@ -32329,10 +32217,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   break;
                }
 
-               util_dynarray_fini(&trial);
-               char *buf = agx_refusal_buffer(false);
-               if (buf)
-                  memcpy(buf, refusal, strlen(refusal) + 1);
+               agx_drop_trial(&trial, refusal);
             }
          }
 
@@ -32381,15 +32266,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             for (unsigned bi = 0; bi < ARRAY_SIZE(width_budgets); ++bi) {
                const unsigned wb = width_budgets[bi];
                struct util_dynarray trial = {0};
-               if (prefix) {
-                  void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-                  if (!data)
-                     break;
-                  memcpy(data, binary->data, prefix);
-               }
                char refusal[AGX_REFUSAL_SIZE];
-               snprintf(refusal, sizeof(refusal), "%s",
-                        agx_last_compile_refusal());
+               if (!agx_begin_trial(&trial, binary, prefix, refusal))
+                  break;
                struct agx_shader_info info = initial_out;
                struct agx_shader_key trial_key = initial_key;
                unsigned offset = 0;
@@ -32458,10 +32337,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   break;
                }
 
-               util_dynarray_fini(&trial);
-               char *buf = agx_refusal_buffer(false);
-               if (buf)
-                  memcpy(buf, refusal, strlen(refusal) + 1);
+               agx_drop_trial(&trial, refusal);
             }
          }
 
@@ -32505,15 +32381,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const unsigned nr_dense_trials = hoist_window == 0 ? 2u : 1u;
          for (unsigned di = 0; di < nr_dense_trials; ++di) {
             struct util_dynarray trial = {0};
-            bool ok = true;
-            if (prefix) {
-               void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-               ok = data != NULL;
-               if (ok)
-                  memcpy(data, binary->data, prefix);
-            }
             char refusal[AGX_REFUSAL_SIZE];
-            snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+            bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
             struct agx_shader_info info = initial_out;
             struct agx_shader_key trial_key = initial_key;
             unsigned offset = 0;
@@ -32541,10 +32410,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                selected_hoist_ra_cap = dense_trials[di].hcap;
                selected_dense_cap = dense_cap;
             } else {
-               util_dynarray_fini(&trial);
-               char *buf = agx_refusal_buffer(false);
-               if (buf)
-                  memcpy(buf, refusal, strlen(refusal) + 1);
+               agx_drop_trial(&trial, refusal);
             }
          }
       }
@@ -32558,16 +32424,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       do {
          const unsigned target = AGX_RAY_TARGET_HALVES;
          struct util_dynarray trial = {0};
-         if (prefix) {
-            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-            if (!data) {
-               util_dynarray_fini(&trial);
-               break;
-            }
-            memcpy(data, binary->data, prefix);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         if (!agx_begin_trial(&trial, binary, prefix, refusal))
+            break;
          struct agx_shader_info info = initial_out;
          struct agx_shader_key trial_key = initial_key;
          unsigned offset = 0;
@@ -32603,10 +32462,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             selected_ray = true;
             break;
          }
-         util_dynarray_fini(&trial);
-         char *buf = agx_refusal_buffer(false);
-         if (buf)
-            memcpy(buf, refusal, strlen(refusal) + 1);
+         agx_drop_trial(&trial, refusal);
       } while (false);
    }
    /* Under the sampled occupancy caps, a pressure-first schedule can still
@@ -32632,14 +32488,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       for (unsigned si = 0; si < ARRAY_SIZE(schedules); ++si) {
          const unsigned target = schedules[si].cap;
          struct util_dynarray trial = {0};
-         if (prefix) {
-            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-            if (!data)
-               break;
-            memcpy(data, binary->data, prefix);
-         }
          char refusal[AGX_REFUSAL_SIZE];
-         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         if (!agx_begin_trial(&trial, binary, prefix, refusal))
+            break;
          struct agx_shader_info info = initial_out;
          struct agx_shader_key trial_key = initial_key;
          unsigned offset = 0;
@@ -32674,10 +32525,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             selected_ray = false;
             break;
          }
-         util_dynarray_fini(&trial);
-         char *buf = agx_refusal_buffer(false);
-         if (buf)
-            memcpy(buf, refusal, strlen(refusal) + 1);
+         agx_drop_trial(&trial, refusal);
       }
    }
 
@@ -32689,15 +32537,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    if (m5_compute && retry_remat && can_retry && out->nr_gprs > 0 &&
        agx_nir_has_image_store(nir)) {
       struct util_dynarray trial = {0};
-      bool ok = true;
-      if (prefix) {
-         void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
-         ok = data != NULL;
-         if (ok)
-            memcpy(data, binary->data, prefix);
-      }
       char refusal[AGX_REFUSAL_SIZE];
-      snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+      bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
       struct agx_shader_info info = initial_out;
       struct agx_shader_key trial_key = initial_key;
       unsigned offset = 0;
@@ -32726,10 +32567,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          if (did_select_shifted_half)
             *did_select_shifted_half = shifted;
       } else {
-         util_dynarray_fini(&trial);
-         char *buf = agx_refusal_buffer(false);
-         if (buf)
-            memcpy(buf, refusal, strlen(refusal) + 1);
+         agx_drop_trial(&trial, refusal);
       }
    }
 
@@ -34679,20 +34517,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             nir_opt_dce(diamond_nir);
             nir_divergence_analysis(diamond_nir);
             struct util_dynarray trial_binary = UTIL_DYNARRAY_INIT;
-            bool prefix_ok = true;
-            if (saved_size) {
-               void *dst = util_dynarray_grow_bytes(&trial_binary, 1, saved_size);
-               if (dst)
-                  memcpy(dst, binary.data, saved_size);
-               else
-                  prefix_ok = false;
-            }
             struct agx_shader_info trial_info = saved_info;
             struct agx_shader_key trial_key = saved_key;
             unsigned trial_offset = 0;
             bool trial_shifted = false;
             const bool trial_ok =
-               prefix_ok &&
+               agx_copy_prefix(&trial_binary, &binary, saved_size) &&
                agx_compile_function(diamond_nir,
                                     nir_shader_get_entrypoint(diamond_nir),
                                     &trial_key, &trial_binary, &trial_info,
