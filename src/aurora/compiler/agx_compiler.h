@@ -1889,14 +1889,25 @@ bool agx_ra_find_regs_simple(const BITSET_WORD *used, unsigned count,
                              unsigned *out);
 bool agx3_is_async(const agx_instr *I);
 
+/* Register demand in 16-bit registers before an instruction, and with its
+ * destinations live. The latter still counts the sources that it is the last to
+ * read, except for a split that register allocation coalesces. */
+struct agx_instr_demand {
+   unsigned before, after;
+};
+
 /* What register demand needs to know about each SSA value. Moving or removing
  * instructions keeps it valid; adding or resizing a definition does not. */
 struct agx_demand_info {
    bool remat;
-   uint8_t *widths, *classes;
-   uint8_t stack_widths[1024], stack_classes[1024];
+   /* In 16-bit registers, 0 for a value in memory */
+   uint8_t *widths;
+   uint8_t stack_widths[1024];
    /* Values with a reader, gathered once an instruction asks. */
    BITSET_WORD *read;
+   /* If set after agx_demand_info_init(), agx_calc_block_register_demand() also
+    * stores the demand of each instruction of the block here, in order. */
+   struct agx_instr_demand *instrs;
 };
 
 void agx_demand_info_init(struct agx_demand_info *info, agx_context *ctx,

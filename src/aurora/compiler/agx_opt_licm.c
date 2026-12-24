@@ -620,20 +620,18 @@ struct licm_analysis {
    unsigned reserved;
    unsigned file_regs;
 
-   /* Per-SSA widths (0 for RA_MEM, power-of-two halves for RA_GPR) and AGX3
-    * bank limits/flags, computed once per pass and updated incrementally when
-    * values are merged into a representative. */
-   uint8_t *widths;
+   /* Per-SSA widths for register demand and the bank checks, computed once per
+    * pass. */
+   struct agx_demand_info demand;
+
+   /* Per-SSA AGX3 bank limits/flags, computed once per pass and updated
+    * incrementally when values are merged into a representative. */
    uint16_t *ssa_limit;
    uint8_t *ssa_flags;
    bool has_bank_limits;
    bool mrt_high_gpr_active;
    unsigned all_caps[8];
    unsigned nr_all_caps;
-
-   /* Built lazily only if ENTER_QUERY_M5 is encountered. */
-   BITSET_WORD *enter_query_read;
-   bool enter_query_read_built;
 
    /* Cached per-block register demand matching
     * agx_calc_register_demand_per_block(ctx, false, ...). */
@@ -692,7 +690,6 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
    const unsigned alloc_sz = MAX2(an->alloc, 1u);
    const unsigned blk_sz = MAX2(nr_blocks, 1u);
 
-   an->widths = calloc(alloc_sz, sizeof(*an->widths));
    an->block_demand = calloc(blk_sz, sizeof(*an->block_demand));
    an->use_head = malloc(alloc_sz * sizeof(*an->use_head));
    an->use_tail = malloc(alloc_sz * sizeof(*an->use_tail));
@@ -700,9 +697,11 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
    an->block_slot = malloc(blk_sz * sizeof(*an->block_slot));
    an->bfs_stamp = calloc(blk_sz, sizeof(*an->bfs_stamp));
    an->bfs_queue = malloc(blk_sz * sizeof(*an->bfs_queue));
-   if (!an->widths || !an->block_demand || !an->use_head || !an->use_tail ||
+   if (!an->block_demand || !an->use_head || !an->use_tail ||
        !an->affected_id || !an->block_slot || !an->bfs_stamp || !an->bfs_queue)
       return false;
+
+   agx_demand_info_init(&an->demand, ctx, false);
 
    for (unsigned i = 0; i < alloc_sz; ++i) {
       an->use_head[i] = UINT32_MAX;
@@ -712,15 +711,9 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
    for (unsigned i = 0; i < blk_sz; ++i)
       an->block_slot[i] = -1;
 
-   /* Single pass over the shader: collect GPR widths and candidate use lists. */
+   /* Collect candidate use lists. */
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
-         agx_foreach_ssa_dest(I, d) {
-            if (!I->dest[d].memory && I->dest[d].value < an->alloc) {
-               an->widths[I->dest[d].value] =
-                  util_next_power_of_two(agx_index_size_16(I->dest[d]));
-            }
-         }
          if (cand_ssa) {
             agx_foreach_ssa_src(I, s) {
                unsigned v = I->src[s].value;
@@ -760,7 +753,7 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
       if (!an->ssa_limit || !an->ssa_flags)
          return false;
       an->has_bank_limits = compute_ssa_bank_limits(
-         ctx, an->ssa_limit, an->ssa_flags, an->widths, an->alloc,
+         ctx, an->ssa_limit, an->ssa_flags, an->demand.widths, an->alloc,
          &an->mrt_high_gpr_active);
       if (an->has_bank_limits) {
          for (unsigned v = 0; v < an->alloc; ++v) {
@@ -786,7 +779,6 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
 static void
 licm_analysis_fini(struct licm_analysis *an)
 {
-   free(an->enter_query_read);
    free(an->bfs_queue);
    free(an->bfs_stamp);
    free(an->block_slot);
@@ -796,103 +788,12 @@ licm_analysis_fini(struct licm_analysis *an)
    free(an->block_demand);
    free(an->ssa_flags);
    free(an->ssa_limit);
-   free(an->widths);
+   agx_demand_info_fini(&an->demand);
    util_dynarray_fini(&an->kill_saves);
    util_dynarray_fini(&an->bank_saves);
    util_dynarray_fini(&an->dirty_blocks);
    util_dynarray_fini(&an->affected_vals);
    util_dynarray_fini(&an->uses);
-}
-
-/* Single-block register demand matching agx_calc_register_demand_per_block(ctx,
- * false, ...). */
-static unsigned
-block_demand_one(struct licm_analysis *an, const agx_block *block)
-{
-   const agx_context *ctx = an->ctx;
-   const uint8_t *widths = an->widths;
-   const unsigned alloc = an->alloc;
-
-   unsigned demand = an->reserved;
-   unsigned block_max = 0;
-
-   U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
-      if (i < alloc)
-         demand += widths[i];
-   }
-   block_max = MAX2(demand, block_max);
-
-   unsigned late_kill_count = 0;
-   agx_foreach_instr_in_block(block, I) {
-      if (I->op == AGX_OPCODE_PHI)
-         continue;
-
-      if (I->op == AGX_OPCODE_PRELOAD) {
-         unsigned size = agx_size_align_16(I->src[0].size);
-         block_max = MAX2(block_max, I->src[0].value + size);
-      } else if (I->op == AGX_OPCODE_EXPORT) {
-         unsigned size = agx_size_align_16(I->src[0].size);
-         block_max = MAX2(block_max, I->imm + size);
-      }
-
-      demand -= late_kill_count;
-      late_kill_count = 0;
-      const bool split = agx_trial_coalesces_split(ctx, I);
-
-      agx_foreach_src(I, s) {
-         if (!I->src[s].kill)
-            continue;
-         assert(I->src[s].type == AGX_INDEX_NORMAL);
-         if (I->src[s].memory || I->src[s].value >= alloc)
-            continue;
-
-         bool skip = false;
-         for (unsigned backwards = 0; backwards < s; ++backwards) {
-            if (agx_is_equiv(I->src[backwards], I->src[s])) {
-               skip = true;
-               break;
-            }
-         }
-         if (!skip) {
-            if (split)
-               demand -= widths[I->src[s].value];
-            else
-               late_kill_count += widths[I->src[s].value];
-         }
-      }
-
-      agx_foreach_ssa_dest(I, d) {
-         if (I->dest[d].memory || I->dest[d].value >= alloc)
-            continue;
-
-         unsigned real_width = widths[I->dest[d].value];
-         unsigned pot_width = util_next_power_of_two(real_width);
-         demand += pot_width;
-         late_kill_count += (pot_width - real_width);
-
-         if (I->op == AGX_OPCODE_ENTER_QUERY_M5) {
-            if (!an->enter_query_read_built) {
-               an->enter_query_read = BITSET_CALLOC(MAX2(alloc, 1u));
-               if (an->enter_query_read) {
-                  agx_foreach_instr_global(ctx, J) {
-                     agx_foreach_ssa_src(J, js) {
-                        if (J->src[js].value < alloc)
-                           BITSET_SET(an->enter_query_read, J->src[js].value);
-                     }
-                  }
-               }
-               an->enter_query_read_built = true;
-            }
-            if (an->enter_query_read &&
-                !BITSET_TEST(an->enter_query_read, I->dest[d].value))
-               late_kill_count += real_width;
-         }
-      }
-
-      block_max = MAX2(demand, block_max);
-   }
-
-   return block_max;
 }
 
 static void
@@ -901,7 +802,8 @@ licm_analysis_refresh_full(struct licm_analysis *an)
    agx_compute_liveness(an->ctx);
    for (unsigned b = 0; b < an->nr_blocks; ++b) {
       if (an->blocks[b])
-         an->block_demand[b] = block_demand_one(an, an->blocks[b]);
+         an->block_demand[b] =
+            agx_calc_block_register_demand(an->ctx, an->blocks[b], &an->demand);
       else
          an->block_demand[b] = 0;
    }
@@ -1516,7 +1418,7 @@ ssa_bank_fits_cached(const struct licm_analysis *an, const unsigned *vals,
    const unsigned file_regs = an->file_regs;
    const uint16_t *ssa_limit = an->ssa_limit;
    const uint8_t *ssa_flags = an->ssa_flags;
-   const uint8_t *widths = an->widths;
+   const uint8_t *widths = an->demand.widths;
 
    unsigned min_val_lim = UINT_MAX;
    bool any_high_gpr = false;
@@ -1638,7 +1540,8 @@ licm_hoist_fits(struct licm_analysis *an, const struct licm_loop *loop,
       unsigned loop_demand = 0;
       for (unsigned slot = 0; slot < nr_dirty; ++slot) {
          unsigned b = dirty[slot];
-         unsigned d = block_demand_one(an, an->blocks[b]);
+         unsigned d =
+            agx_calc_block_register_demand(an->ctx, an->blocks[b], &an->demand);
          trial_demands[slot] = d;
          if (b == pre->index)
             pre_demand = d;
@@ -2624,7 +2527,8 @@ dom_cse_fits(struct licm_analysis *an, const unsigned *block_width,
       bool fits = true;
       for (unsigned slot = 0; slot < nr_dirty; ++slot) {
          unsigned b = dirty[slot];
-         unsigned d = block_demand_one(an, an->blocks[b]);
+         unsigned d =
+            agx_calc_block_register_demand(an->ctx, an->blocks[b], &an->demand);
          trial_demands[slot] = d;
          dirty_max = MAX2(dirty_max, d);
          if (an->ctx->has_spill_pcopy_reserved && d > orig_demand[b] &&

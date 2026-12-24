@@ -296,22 +296,18 @@ agx_values_read(agx_context *ctx)
    return read;
 }
 
-/* Gather the widths and classes that register demand depends on. */
+/* Gather the widths that register demand depends on. */
 void
 agx_demand_info_init(struct agx_demand_info *info, agx_context *ctx, bool remat)
 {
-   static_assert(RA_CLASSES <= UINT8_MAX, "ra_class fits in uint8_t");
    const bool on_stack = ctx->alloc <= ARRAY_SIZE(info->stack_widths);
    info->remat = remat;
    info->widths =
       on_stack ? info->stack_widths : calloc(ctx->alloc, sizeof(uint8_t));
-   info->classes =
-      on_stack ? info->stack_classes : calloc(ctx->alloc, sizeof(uint8_t));
    info->read = NULL;
-   if (on_stack) {
+   info->instrs = NULL;
+   if (on_stack)
       memset(info->widths, 0, ctx->alloc * sizeof(uint8_t));
-      memset(info->classes, 0, ctx->alloc * sizeof(uint8_t));
-   }
 
    agx_foreach_instr_global(ctx, I) {
       if (remat && (I->op == AGX_OPCODE_MOV_IMM ||
@@ -319,12 +315,14 @@ agx_demand_info_init(struct agx_demand_info *info, agx_context *ctx, bool remat)
          continue;
 
       agx_foreach_ssa_dest(I, d) {
+         if (ra_class_for_index(I->dest[d]) != RA_GPR)
+            continue;
+
          unsigned v = I->dest[d].value;
          assert(info->widths[v] == 0 && "broken SSA");
          /* Round up vectors for easier live range splitting */
          info->widths[v] =
             util_next_power_of_two(agx_index_size_16(I->dest[d]));
-         info->classes[v] = ra_class_for_index(I->dest[d]);
       }
    }
 }
@@ -335,8 +333,6 @@ agx_demand_info_fini(struct agx_demand_info *info)
    free(info->read);
    if (info->widths != info->stack_widths)
       free(info->widths);
-   if (info->classes != info->stack_classes)
-      free(info->classes);
 }
 
 /*
@@ -357,8 +353,7 @@ agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
 
    /* Everything live-in */
    U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
-      if (info->classes[i] == RA_GPR)
-         demand += info->widths[i];
+      demand += info->widths[i];
    }
 
    block_max = MAX2(demand, block_max);
@@ -372,7 +367,13 @@ agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
       printf("\n");
    }
 
+   struct agx_instr_demand *next = info->instrs;
+
    agx_foreach_instr_in_block(block, I) {
+      struct agx_instr_demand *instr_demand = next ? next++ : NULL;
+      if (instr_demand)
+         instr_demand->before = instr_demand->after = demand;
+
       /* Phis happen in parallel and are already accounted for in the live-in
        * set, just skip them so we don't double count.
        */
@@ -399,6 +400,8 @@ agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
       /* Handle late-kill registers from last instruction */
       demand -= late_kill_count;
       late_kill_count = 0;
+      if (instr_demand)
+         instr_demand->before = demand;
       const bool split = agx_trial_coalesces_split(ctx, I);
 
       /* Late-kill sources the first time we see them. This simplifies RA. We
@@ -451,6 +454,8 @@ agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
          }
       }
 
+      if (instr_demand)
+         instr_demand->after = demand;
       block_max = MAX2(demand, block_max);
    }
 
