@@ -194,3 +194,28 @@ TEST(u_cpu_detect, edge_cases_zero_and_large_caps)
    EXPECT_EQ(big_cap, UINT16_MAX);
    EXPECT_EQ(clamp, UINT16_MAX);
 }
+
+TEST(u_cpu_detect, min_capacity)
+{
+   /* No capacities, or all the same: nothing to clamp to. */
+   const uint64_t uniform[] = { 1024, 1024, 1024, 1024 };
+   EXPECT_EQ(util_cpu_detect_min_capacity(NULL, 4), 0);
+   EXPECT_EQ(util_cpu_detect_min_capacity(uniform, 0), 0);
+   EXPECT_EQ(util_cpu_detect_min_capacity(uniform, 1), 0);
+   EXPECT_EQ(util_cpu_detect_min_capacity(uniform, ARRAY_SIZE(uniform)), 0);
+
+   /* Small CPUs below and above half the largest capacity, in any order. */
+   const uint64_t below_half[] = { 1024, 426, 426, 426, 426, 1024 };
+   EXPECT_EQ(util_cpu_detect_min_capacity(below_half, ARRAY_SIZE(below_half)), 426);
+   const uint64_t above_half[] = { 1024, 576, 576, 1024 };
+   EXPECT_EQ(util_cpu_detect_min_capacity(above_half, ARRAY_SIZE(above_half)), 576);
+   const uint64_t near_largest[] = { 754, 754, 1024, 1024 };
+   EXPECT_EQ(util_cpu_detect_min_capacity(near_largest, ARRAY_SIZE(near_largest)), 754);
+
+   /* Three tiers: the smallest one. */
+   const uint64_t tiers[] = { 250, 250, 700, 700, 1024 };
+   EXPECT_EQ(util_cpu_detect_min_capacity(tiers, ARRAY_SIZE(tiers)), 250);
+
+   const uint64_t huge_caps[] = { 100000, 300000 };
+   EXPECT_EQ(util_cpu_detect_min_capacity(huge_caps, ARRAY_SIZE(huge_caps)), UINT16_MAX);
+}
