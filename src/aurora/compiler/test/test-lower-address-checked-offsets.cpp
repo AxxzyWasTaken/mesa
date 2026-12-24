@@ -1980,6 +1980,96 @@ TEST(LowerAddressCheckedOffsets, FragmentFieldOffsetsFoldInAGX3BCompile)
    ralloc_free(b.shader);
 }
 
+TEST(LowerAddressCheckedOffsets, NonFragmentFieldOffsetsFoldAcrossAGX3Chips)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+   };
+   const mesa_shader_stage stages[] = {
+      MESA_SHADER_COMPUTE,
+      MESA_SHADER_VERTEX,
+   };
+
+   for (enum agx_chip chip : chips) {
+      for (mesa_shader_stage stage : stages) {
+         SCOPED_TRACE(chip);
+         SCOPED_TRACE(stage);
+         nir_builder b = nir_builder_init_simple_shader(
+            stage, &agx_nir_options, "agx3 non-fragment field offsets");
+         b.shader->info.internal = false;
+         b.shader->info.io_lowered = true;
+         if (stage == MESA_SHADER_COMPUTE) {
+            b.shader->info.workgroup_size[0] = 32;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+         }
+
+         nir_def *size = nir_load_preamble(&b, 1, 32, .base = 2);
+         nir_def *idx = stage == MESA_SHADER_COMPUTE
+                           ? nir_load_local_invocation_index(&b)
+                           : nir_load_vertex_id(&b);
+         nir_def *base = nir_ishl_imm(&b, idx, 7);
+         nir_def *field_a = nir_iadd_imm(&b, base, 104);
+         nir_def *rest_a = nir_usub_sat(&b, size, field_a);
+         nir_def *first = nir_bounds_agx(&b, idx, nir_imm_int(&b, 4), rest_a);
+
+         nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, idx, 1), 0);
+         nir_push_if(&b, cond);
+         nir_def *field_b = nir_iadd_imm(&b, base, 64);
+         nir_def *rest_b = nir_usub_sat(&b, size, field_b);
+         nir_def *second = nir_bounds_agx(&b, idx, nir_imm_int(&b, 8), rest_b);
+         nir_pop_if(&b, NULL);
+         nir_def *sum = nir_iadd(&b, first, nir_if_phi(&b, second, nir_imm_int(&b, 0)));
+
+         if (stage == MESA_SHADER_COMPUTE) {
+            nir_store_global(&b, sum, nir_load_preamble(&b, 1, 64, .base = 4),
+                             .align_mul = 4);
+         } else {
+            for (unsigned c = 0; c < 4; ++c) {
+               nir_store_uvs_agx(&b, c == 0 ? sum : nir_imm_int(&b, 0),
+                                 nir_imm_intN_t(&b, c, 16));
+            }
+            b.shader->info.outputs_written = VARYING_BIT_POS;
+         }
+
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.reserved_preamble = 8;
+
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+         EXPECT_GT(part.info.main_size, 0u);
+
+         bool saw_108 = false, saw_72 = false;
+         unsigned usubs = 0;
+         nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_usub_sat) {
+                  ++usubs;
+               } else if (alu->op == nir_op_bounds_agx &&
+                          nir_src_is_const(alu->src[1].src)) {
+                  const uint32_t imm = nir_alu_src_as_uint(alu->src[1]);
+                  saw_108 |= (imm == 108u);
+                  saw_72 |= (imm == 72u);
+               }
+            }
+         }
+         EXPECT_TRUE(saw_108);
+         EXPECT_TRUE(saw_72);
+         EXPECT_EQ(usubs, 1u);
+
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 TEST(LowerAddressCheckedOffsets, FoldChainedAndDisjointOrByteOffsets)
 {
    nir_builder b = nir_builder_init_simple_shader(

@@ -13431,11 +13431,12 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
 }
 
 static bool
-agx_lower_sincos(nir_shader *shader, unsigned native, bool m5)
+agx_lower_sincos(nir_shader *shader, unsigned native, bool try_first_quadrant)
 {
    struct agx_sincos_options opts = {
       .native = native,
-      .try_first_quadrant = m5 && shader->info.stage == MESA_SHADER_COMPUTE,
+      .try_first_quadrant =
+         try_first_quadrant && shader->info.stage == MESA_SHADER_COMPUTE,
    };
    return nir_shader_lower_instructions(shader, agx_lower_sincos_filter,
                                         agx_lower_sincos_impl, &opts);
@@ -17669,15 +17670,18 @@ pre_preamble:
        * so only M5 also shares saturating ends. */
       if (byte_indices || m5) {
          bool shared = false;
+         bool folded = false;
          NIR_PASS(shared, nir, agx_nir_share_bounds, m5);
-         if (nir->info.stage == MESA_SHADER_FRAGMENT)
-            NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
-         if (shared) {
+         /* Preserve the per-row usub_sat pattern matched later by
+          * AGX_PROFILE_VERTEX guard_full_rows(). */
+         if (agx_shader_profile(nir)->kind != AGX_PROFILE_VERTEX)
+            NIR_PASS(folded, nir, agx_nir_fold_field_offsets);
+         if (shared || folded) {
             bool dyn_collapsed = false;
             NIR_PASS(dyn_collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
             pre_fuse_dirty = true;
             NIR_PASS(_, nir, nir_opt_copy_prop);
-            if (dyn_collapsed)
+            if (dyn_collapsed || folded)
                NIR_PASS(_, nir, nir_opt_cse);
             NIR_PASS(_, nir, nir_opt_dce);
          }
@@ -24223,7 +24227,7 @@ after_schedule:
 
    if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
        !key->is_helper && !key->fast_compile &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
        agx_shader_profile(nir)->remat == AGX_REMAT_OPAQUE)
       AGX_PASS(ctx, agx3_fold_material_scale);
 
@@ -26211,7 +26215,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       const unsigned native =
          g17p ? 1 : (native_fragment_depth || g18g) ? 2 : 0;
       if (native) {
-         NIR_PASS(_, nir, agx_lower_sincos, native, m5);
+         NIR_PASS(_, nir, agx_lower_sincos, native, g17p || m5);
       } else {
          NIR_PASS(_, nir, agx_nir_lower_sincos);
          if (!nir->info.internal)
@@ -26305,7 +26309,8 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
        * implicit-derivative texture and quad/subgroup uses per consumer.
        */
       if (!post_lower) {
-         bool keep_light_phi = m5 && nir->info.stage == MESA_SHADER_COMPUTE &&
+         bool keep_light_phi = (g17p || m5) &&
+                               nir->info.stage == MESA_SHADER_COMPUTE &&
                                agx_shader_profile(nir)->keep_light_phi;
          NIR_PASS(_, nir, agx_nir_opt_sink_branch_alu, keep_light_phi);
       }
@@ -34175,7 +34180,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
        !form_preamble) {
       bool shared = false;
       NIR_PASS(shared, nir, agx_nir_share_bounds, true);
-      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      if (agx_shader_profile(nir)->kind != AGX_PROFILE_VERTEX)
          NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
       if (shared) {
          post_opt_progress = true;
@@ -35088,7 +35093,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (stage == MESA_SHADER_COMPUTE && !key->is_helper && !key->secondary &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
        !info->agx3_uniform_dma_count &&
        agx_shader_profile(nir)->kind == AGX_PROFILE_FOG &&
        agx_reuse_fog_inputs(nir, key->reserved_preamble, info->push_count)) {
@@ -35101,7 +35106,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       agx_opt_profile_nir(nir);
 
    if (stage == MESA_SHADER_VERTEX && !key->fast_compile && !key->is_helper &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
        agx_vertex_loop_setup(nir, agx_shader_profile(nir)->kind == AGX_PROFILE_VERTEX)) {
       NIR_PASS(_, nir, nir_opt_cse);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -35109,7 +35114,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (stage == MESA_SHADER_COMPUTE && !key->fast_compile && !key->is_helper &&
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
        agx_profile_ray(nir) && agx_share_ray_fetches(nir)) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
