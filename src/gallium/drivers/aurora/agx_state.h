@@ -1452,6 +1452,7 @@ struct agx_context {
    bool is_noop;
 
    bool in_tess;
+   bool in_texture_subdata;
 
    /* M5: the part of a patch draw being drawn, when one render cannot hold
     * all of it (agx_draw_patches_split). Zero otherwise.
@@ -1805,6 +1806,10 @@ struct agx_screen {
    /* Monotonic generation bumped on every resource BO/layout swap so peer
     * share-group contexts re-upload descriptors and VBOs. */
    uint64_t desc_generation;
+   /* Monotonic counter bumped whenever any context is created or destroyed on
+    * this screen, paired with agx_resource::create_context_seq to prove no
+    * second context could have touched or bound a resource. */
+   uint64_t context_seq;
    /* Lock to protect (flush_wait_seqid, flush_pub_gen) updates and reads */
    simple_mtx_t flush_seqid_lock;
 
@@ -1895,6 +1900,26 @@ struct agx_resource {
     * whenever a compressed write targets this resource in the same batch.
     */
    uint64_t last_shared_decompress_seq;
+
+   /* Behavior tracking for small private Gen9 compressed textures: st/mesa
+    * attaches PIPE_BIND_RENDER_TARGET to every renderable GL texture (including
+    * R8/RGBA8 glyph caches), so track whether this resource has ever been bound
+    * as a render target, the screen context_seq at creation, and repeat CPU
+    * subdata uploads. After a sustained run of repeat uploads to a small
+    * single-context never-rendered-to private texture, agx_decompress()
+    * converts it once to uncompressed GPU_TILED (never re-compressed).
+    */
+   uint64_t create_context_seq;
+   uint8_t subdata_uploads;
+   bool rendered_to;
+   /* True if this private Gen9 texture was kept uncompressed at creation or
+    * converted from compression at runtime by the small/dynamic upload gate.
+    * While another context may have seen the resource and this context has an
+    * unsignalled server wait (glWaitSync), synchronized CPU uploads route
+    * through a GPU staging blit so GPU ordering against foreign readers is
+    * preserved without stalling the CPU.
+    */
+   bool upload_uncompressed;
 
    /* Import-only AVD Apple Interchange (AX12/AX03) video plane state.
     * rsrc->bo holds the linear shadow texture seen by descriptors; src_bo
