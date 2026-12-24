@@ -23869,6 +23869,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   bool allow_tier0,
                   nir_shader *mesh_sw_nir_in,
                   nir_shader *mesh_flat_fs_nir_in,
+                  const struct poly_passthrough_gs_key *conservative_gs,
                   struct hk_api_shader **shader_out)
 {
    /* Compiled for a fragment shader reading PerVertexKHR inputs; a G17P mesh
@@ -25820,9 +25821,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          (!hk_native_rq_profile(dev) && nir->info.ray_queries > 0)
             ? (dev->m5_native_as ? HK_GS_RAY_QUERY_M5_SW : HK_GS_RAY_QUERY_SW)
             : HK_GS_RAY_QUERY_NONE;
+      const unsigned gs_vertices_out = nir->info.gs.vertices_out;
       if (!hk_nir_lower_gs_ex(nir, &count, &rast,
-                              need_rast_sw ? &rast_sw : NULL, &pre_gs,
-                              &count_variant->info.gs,
+                              (need_rast_sw && !conservative_gs) ? &rast_sw : NULL,
+                              &pre_gs, &count_variant->info.gs,
                               hk_native_rq_profile(dev) ? &rq_layout : NULL,
                               sw_gs_queries, side_effects, NULL, per_vertex)) {
          ralloc_free(nir);
@@ -25833,6 +25835,21 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_errorf(dev, VK_ERROR_UNKNOWN,
                           "Gen1 native GS ray query lowering failed");
+      }
+      if (conservative_gs) {
+         hk_nir_conservative_expand_outputs(rast, conservative_gs,
+                                            gs_vertices_out);
+         if (need_rast_sw) {
+            rast_sw = nir_shader_clone(NULL, rast);
+            if (!rast_sw) {
+               ralloc_free(nir);
+               ralloc_free(count);
+               ralloc_free(rast);
+               ralloc_free(pre_gs);
+               hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+               return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+         }
       }
 
       /* Lower deferred global 64-bit float atomics per GS variant now that
@@ -26603,7 +26620,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             false, 0u, false, false, 0u,
                                             HK_TWIN_BORDER,
                                             false, NULL, false, 0, true, true,
-                                            NULL, NULL, shader_out);
+                                            NULL, NULL, NULL, shader_out);
    if (result == VK_SUCCESS)
       hk_twin_prebuild_add(dev, *shader_out, allocator);
    if (bs_cand.tiled_nir)
@@ -26643,7 +26660,7 @@ static void
 hk_meta_gs_key(struct hk_device *dev, const struct hk_internal_key *key,
                cache_key out)
 {
-   static const char tag[] = "hk generated gs v1";
+   static const char tag[] = "hk generated gs v2";
    const struct vk_features *features = &dev->vk.enabled_features;
    const uint32_t options[] = {
       hk_shader_binary_version(dev->dev.chip),
@@ -26727,8 +26744,10 @@ hk_compile_meta_shader(struct hk_device *dev,
          return VK_SUCCESS;
    }
 
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options, NULL);
+   const bool conservative = input->key[0] == HK_META_GS_CONSERVATIVE;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      conservative ? "hk_conservative_defer" : NULL);
    input->builder(&b, gs);
 
    const struct vk_pipeline_robustness_state rs = {
@@ -26745,7 +26764,14 @@ hk_compile_meta_shader(struct hk_device *dev,
    };
 
    hk_preprocess_nir_internal(dev->vk.physical, b.shader);
-   VkResult result = hk_compile_shader(dev, &info, NULL, NULL, NULL, out);
+   VkResult result = hk_compile_shader_impl(
+      dev, &info, NULL, NULL, NULL, NULL, NULL, false, false, false, NULL, NULL,
+      NULL, false, false, NULL, NULL, NULL, NULL, NULL, false, 0u, false, 0u,
+      0u, false, false, 0u, false, false, false, false, 0u, false, false, 0u,
+      HK_TWIN_BORDER, false, NULL, false, 0, true, true, NULL, NULL,
+      conservative ? gs : NULL, out);
+   if (result == VK_SUCCESS)
+      hk_twin_prebuild_add(dev, *out, NULL);
    if (result != VK_SUCCESS || !cache)
       return result;
 
@@ -26998,7 +27024,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                              src != obj->mesh_source) ||
                                                (obj->sw_vs_source != NULL &&
                                                 src != obj->sw_vs_source),
-                                            false, NULL, NULL, &shader);
+                                            false, NULL, NULL, NULL, &shader);
    if (result == VK_SUCCESS) {
       for (unsigned v = 0; v < hk_api_num_variants(shader); ++v) {
          if (shader->variants[v].g17p_mono_postopt_nir) {
@@ -29699,6 +29725,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                                 has_compute_pair)),
                                    mesh_sw_nirs[i],
                                    mesh_flat_fs_nirs[i],
+                                   NULL,
                                    (struct hk_api_shader **)&shaders_out[i]);
       }
       if (bs_cands[i].tiled_nir) {
