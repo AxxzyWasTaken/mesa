@@ -5282,8 +5282,9 @@ struct hk_ioto_arena {
 };
 
 #define HK_MAX_DEFERRED_CLEARS 16
-STATIC_ASSERT(HK_M5_ORDERED_ATT_IMGS_MAX >=
-              HK_MAX_RTS + 2 + HK_MAX_DEFERRED_CLEARS);
+static_assert(HK_M5_ORDERED_ATT_IMGS_MAX >=
+              HK_MAX_RTS + 2 + HK_MAX_DEFERRED_CLEARS,
+              "HK_M5_ORDERED_ATT_IMGS_MAX must fit RTs + Z/S + deferred clears");
 
 /* Buffer copy regions dispatched together (hk_cmd_meta.c). The regions
  * live in hk_cmd_buffer::copy_regions and are uploaded as one table when the
