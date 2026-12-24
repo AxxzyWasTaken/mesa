@@ -1474,7 +1474,7 @@ hk_cdm_defer_att_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           (cs->current == cs->weak_barrier_end ||
            cs->current == cs->strong_flush_end) &&
           !hk_cmd_alias_scope(cmd) &&
-          hk_sync_dependency_is_color_att_only(dep);
+          hk_sync_dependency_is_att_only(dep);
 }
 
 bool

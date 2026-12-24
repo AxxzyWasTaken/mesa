@@ -6201,6 +6201,38 @@ test_fs2cs_deferred_att_barrier_for_chip(enum agx_chip chip, unsigned arch_gen)
    f.dev.host_alias.dynamic = false;
    f.cmd.state.touches_alias_fd = false;
 
+   /* 15. Combined color + depth/stencil attachment-only global barriers (e.g.
+    *     vkd3d-proton post-renderpass barriers) also defer on FS2CS streams
+    *     and still flush on overlapping attachments or non-attachment work. */
+   const VkMemoryBarrier2 color_ds_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+   };
+   const VkDependencyInfo color_ds_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &color_ds_mb,
+   };
+   RESET();
+   hk_CmdPipelineBarrier2(cb, &color_ds_dep);
+   assert(f.cs.pending_att_flush && !f.cs.unflushed_cut);
+   assert(f.cs.stats.flushes == 0 && !f.cs.strong_flush_end);
+   assert(fs2cs_join(&f, &render, false));
+   assert(f.cs.pending_att_flush && f.cs.stats.flushes == 0);
+   assert(!fs2cs_join(&f, &render, true));
+   assert(f.cs.stats.flushes == 1 && !f.cs.pending_att_flush);
+
 #undef FLUSHED
 #undef DEFER
 #undef RESET

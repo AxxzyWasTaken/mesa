@@ -9066,6 +9066,224 @@ test_color_att_only_barrier_narrowing(void)
         r4->sync.dep[HK_SYNC_VDM].cut == r3);
       T("split D32_S8 + att_transition_vdm submit resolves", submit(q, cmd));
    }
+
+   /* 25. Depth/stencil-only (EARLY_Z|LATE_Z) and combined color+depth
+    * (COLOR_OUT|EARLY_Z|LATE_Z) global VkMemoryBarrier2 deferral:
+    * - Disjoint depth cascades (shadow-cascade pattern) do not serialize.
+    * - Disjoint color+depth passes do not serialize.
+    * - Overlapping depth attachments keep the VDM wait.
+    * - Sampled-then-depth WAR hazard keeps the VDM wait.
+    * - Barrier chain (EARLY_Z|LATE_Z -> EARLY_Z|LATE_Z followed by
+    *   FRAGMENT_SHADER -> COMPUTE) preserves the wait on deferred att_barrier_vdm.
+    * - Adding FRAGMENT_SHADER or SHADER_READ to the barrier disables deferral. */
+   {
+      const VkMemoryBarrier2 ds_only_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      };
+      const VkDependencyInfo ds_only_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &ds_only_mb,
+      };
+      const VkMemoryBarrier2 color_ds_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      };
+      const VkDependencyInfo color_ds_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &color_ds_mb,
+      };
+
+      /* (a) Disjoint depth-only shadow cascades skip inter-cascade VDM waits,
+       * while a closing FRAGMENT_SHADER -> COMPUTE barrier chains onto them. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img1_obj, 0, 0, 1, 256, 128,
+                                       area_full, false, false, true, true,
+                                       false, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *d1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &ds_only_dep, true);
+      T("depth-only global memory barrier defers into att_barrier_vdm",
+        cmd->sync.att_barrier_vdm == d1);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img2_obj, 0, 0, 1, 256, 128,
+                                       area_full, false, false, true, true,
+                                       false, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *d2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &ds_only_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img3_obj, 0, 0, 1, 256, 128,
+                                       area_full, false, false, true, true,
+                                       false, 0x300000, 0x380000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *d3 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &ds_only_dep, true);
+
+      const VkMemoryBarrier2 chain_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo chain_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &chain_mb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &chain_dep, true);
+      struct hk_cs *c_after = add(cmd, true);
+
+      T("disjoint depth-only cascade chain resolves", submit(q, cmd));
+      T("disjoint depth cascades skip inter-cascade VDM barriers",
+        d1->sync.resolved.index == 1 && d2->sync.resolved.index == 2 &&
+        d3->sync.resolved.index == 3 &&
+        waits_on_nothing(d2, HK_SYNC_VDM) &&
+        waits_on_nothing(d3, HK_SYNC_VDM));
+      T("chained FRAG -> COMPUTE barrier waits on deferred depth cascades",
+        c_after->sync.resolved.barrier[HK_SYNC_VDM] == 3);
+
+      /* (b) Disjoint color+depth passes across combined COLOR_OUT|EARLY_Z|LATE_Z
+       * global memory barrier skip VDM wait; overlapping depth pass keeps it. */
+      q = new_queue(true);
+      cmd = color_att_cmd();
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img1_obj, 0, 0, 1, 256, 128,
+                                       area_full, false, false, true, true,
+                                       false, 0x100000, 0x180000);
+      hk_sync_pass_footprint_va_layout(cmd, &img2_obj, 0, 0, 1, 256, 128,
+                                       area_full, false, false, true, true,
+                                       false, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *cd1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &color_ds_dep, true);
+      T("color+depth global memory barrier defers into att_barrier_vdm",
+        cmd->sync.att_barrier_vdm == cd1);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img3_obj, 0, 0, 1, 256, 128,
+                                       area_full, false, false, true, true,
+                                       false, 0x300000, 0x380000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *cd2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &color_ds_dep, true);
+
+      /* Overlapping depth attachment (img2) must wait on cd1. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img2_obj, 0, 0, 1, 256, 128,
+                                       area_full, false, true, true, true,
+                                       false, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *cd3 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      T("color+depth disjoint + overlapping resolves", submit(q, cmd));
+      T("disjoint pass skips VDM barrier; overlapping depth waits on cd1",
+        cd1->sync.resolved.index == 1 && cd2->sync.resolved.index == 2 &&
+        cd3->sync.resolved.index == 3 &&
+        waits_on_nothing(cd2, HK_SYNC_VDM) &&
+        cd3->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+      /* (c) Sampled-then-depth WAR hazard (GENERAL layout) keeps VDM wait. */
+      q = new_queue(true);
+      cmd = color_att_cmd();
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img1_obj, 0, 0, 1, 256, 128,
+                                       area_full, false, false, true, true,
+                                       true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *w1 = add(cmd, false);
+      w1->sync.read_img_bloom |= hk_sync_image_bloom(0x200000);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &ds_only_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img2_obj, 0, 0, 1, 256, 128,
+                                       area_full, false, false, true, true,
+                                       true, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *w2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      T("sampled-then-depth WAR resolves", submit(q, cmd));
+      T("depth attachment after sampled read keeps VDM WAR barrier",
+        w1->sync.resolved.index == 1 &&
+        w2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+      /* (d) Adding FRAGMENT_SHADER stage prevents deferral. */
+      q = new_queue(true);
+      cmd = color_att_cmd();
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img1_obj, 0, 0, 1, 256, 128,
+                                       area_full, false, false, true, true,
+                                       false, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *n1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      VkMemoryBarrier2 fs_mb = ds_only_mb;
+      fs_mb.srcStageMask |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      const VkDependencyInfo fs_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &fs_mb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &fs_dep, true);
+      T("FRAGMENT_SHADER stage prevents depth barrier deferral",
+        cmd->sync.att_barrier_vdm == NULL);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img2_obj, 0, 0, 1, 256, 128,
+                                       area_full, false, false, true, true,
+                                       false, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *n2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      T("non-deferred FRAGMENT_SHADER barrier resolves", submit(q, cmd));
+      T("non-deferred FRAGMENT_SHADER barrier keeps VDM wait",
+        n1->sync.resolved.index == 1 &&
+        n2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+   }
 }
 
 static struct hk_cmd_buffer *
