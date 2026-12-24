@@ -1123,6 +1123,7 @@ if with_tests
          'test/test-agx3c-float-minmax-reduce.cpp',
          'test/test-lower-address-wide-shift.cpp',
          'test/test-lower-address-two-offsets.cpp',
+         'test/test-lower-address-split-carry.cpp',
          'test/test-select-shifted-half.cpp',
          'test/test-lane-function-shuffle.cpp',
          'test/test-agx3c-copy-schedule.cpp',
