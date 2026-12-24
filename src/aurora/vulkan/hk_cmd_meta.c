@@ -12591,6 +12591,7 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
                             VkDeviceSize dstOffset, uint32_t marker)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain_keep_markers(cmd);
    if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)

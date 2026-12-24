@@ -7335,6 +7335,11 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    cs->render_pack_zls_elided_aspects = 0;
    cs->g17p_pass_ends = false;
    cs->m5_continued_pass = true;
+   if (color_added || deferred_color_mask ||
+       subset.active_depth != prev->active_depth ||
+       subset.active_stencil != prev->active_stencil)
+      cs->intra_pack_has_first = false;
+   cs->intra_pack_valid = false;
    cs->stale_atts |= hk_render_written_atts(prev) | added_color_clear_mask;
    cs->m5_ordered = ordered;
    cs->m5_non_local_src = non_local_src;
@@ -7961,6 +7966,8 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
    cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(prev);
    cs->render_pack_zls_elided_aspects = 0;
    cs->g17p_pass_ends = false;
+   cs->intra_pack_has_first = false;
+   cs->intra_pack_valid = false;
    cmd->current_cs.gfx = cs;
    if (cmd->used_gfx && cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
@@ -8101,6 +8108,7 @@ hk_render_pack_att_from_render(struct hk_render_pack_att *out,
       out->g17p_storage_decomp = hk_img->g17p_storage_decomp;
    }
    out->g17p_uncompressed_eot = att->g17p_uncompressed_eot;
+   out->feedback_loop = att->feedback_loop;
 }
 
 static bool
@@ -8578,6 +8586,158 @@ hk_render_pack_pass_from_render(struct hk_render_pack_pass *p,
    p->view_mask = render->view_mask;
    p->flags = render->flags;
    p->color_count = render->color_att_count;
+}
+
+static void
+hk_vdm_intra_pack_note_att(const struct hk_render_pack_att *att, bool is_color,
+                           bool is_stencil, uint64_t *bloom_out,
+                           bool *all_non_aliased)
+{
+   if (!att->iview)
+      return;
+   if (att->aliasable || att->resolve_mode != VK_RESOLVE_MODE_NONE ||
+       att->resolve_image || !att->image) {
+      *all_non_aliased = false;
+      return;
+   }
+   const VkImageCreateFlags unsafe_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   if ((att->image->create_flags & unsafe_flags) ||
+       att->image->external_handle_types ||
+       att->image->tiling != VK_IMAGE_TILING_OPTIMAL) {
+      *all_non_aliased = false;
+      return;
+   }
+   const struct hk_image *hk_img =
+      container_of(att->image, struct hk_image, vk);
+   if (hk_img->plane_count == 0 ||
+       hk_img->plane_count > ARRAY_SIZE(hk_img->planes) ||
+       hk_img->disjoint || hk_img->ax03 ||
+       (!hk_img->swapchain_memory &&
+        (!hk_img->va_bind_tracked ||
+         __atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) != 0))) {
+      *all_non_aliased = false;
+      return;
+   }
+   if (is_color) {
+      for (uint8_t p = 0; p < hk_img->plane_count; ++p) {
+         if (!hk_img->planes[p].addr) {
+            *all_non_aliased = false;
+            return;
+         }
+         *bloom_out |= hk_sync_image_bloom(hk_img->planes[p].addr);
+      }
+   } else {
+      const unsigned plane =
+         is_stencil && hk_split_depth_stencil(att->image->format) ? 1 : 0;
+      if (plane >= hk_img->plane_count || !hk_img->planes[plane].addr) {
+         *all_non_aliased = false;
+         return;
+      }
+      *bloom_out |= hk_sync_image_bloom(hk_img->planes[plane].addr);
+   }
+}
+
+static bool
+hk_layout_is_depth_read_only(uint32_t layout)
+{
+   return layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+}
+
+static bool
+hk_layout_is_stencil_read_only(uint32_t layout)
+{
+   return layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+}
+
+static void
+hk_vdm_intra_pack_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                         const struct hk_rendering_state *render,
+                         bool eligible)
+{
+   if (!cs)
+      return;
+   if (!eligible || !cs->intra_pack_has_first ||
+       cs->reorder_fence_epoch != cmd->state.reorder_fence_epoch ||
+       !cs->g17p_pass_begins || !cs->g17p_pass_ends ||
+       (render->flags &
+        (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT))) {
+      cs->intra_pack_has_first = false;
+      cs->intra_pack_valid = false;
+      return;
+   }
+
+   struct hk_vdm_intra_pack *ip = &cs->intra_pack;
+   hk_render_pack_pass_from_render(&ip->last_pass, render);
+   ip->written_atts |= hk_render_written_atts(render);
+   ip->has_g17p_storage_dirty |= hk_render_marks_g17p_storage_dirty(render);
+   ip->vdm_tail_terminate = NULL;
+   ip->vdm_tail_end = NULL;
+
+   agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zc);
+   if (cs->render_pack_zls_elided_aspects) {
+      agx_unpack(NULL, &cs->render_pack_full_zls_control, ZLS_CONTROL, full);
+      if (cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+         zc.z_load = full.z_load;
+         zc.z_store = false;
+      }
+      if (cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+         zc.s_load = full.s_load;
+         zc.s_store = false;
+      }
+   }
+   const VkAttachmentLoadOp z_load_op =
+      ip->last_pass.att[HK_RENDER_PACK_DEPTH].load_op;
+   const bool depth_unmodified =
+      !zc.z_store && zc.z_load &&
+      (z_load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+       z_load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
+      !(cs->render_pack_zls_elided_load & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+      (((render->g17p_zls_elide_mask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+        !(render->g17p_zls_written & VK_IMAGE_ASPECT_DEPTH_BIT)) ||
+       hk_layout_is_depth_read_only(
+          ip->last_pass.att[HK_RENDER_PACK_DEPTH].layout));
+   if (render->depth_att.iview && !depth_unmodified)
+      ip->zls_modified |= VK_IMAGE_ASPECT_DEPTH_BIT;
+
+   const VkAttachmentLoadOp s_load_op =
+      ip->last_pass.att[HK_RENDER_PACK_STENCIL].load_op;
+   const bool stencil_unmodified =
+      !zc.s_store && zc.s_load &&
+      (s_load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+       s_load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
+      !(cs->render_pack_zls_elided_load & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+      (((render->g17p_zls_elide_mask & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+        !(render->g17p_zls_written & VK_IMAGE_ASPECT_STENCIL_BIT)) ||
+       hk_layout_is_stencil_read_only(
+          ip->last_pass.att[HK_RENDER_PACK_STENCIL].layout));
+   if (render->stencil_att.iview && !stencil_unmodified)
+      ip->zls_modified |= VK_IMAGE_ASPECT_STENCIL_BIT;
+
+   const struct hk_render_pack_pass *passes[2] = {&ip->first_pass,
+                                                  &ip->last_pass};
+   for (unsigned p = 0; p < 2; ++p) {
+      const struct hk_render_pack_pass *rp = passes[p];
+      for (unsigned i = 0; i < rp->color_count; ++i)
+         hk_vdm_intra_pack_note_att(&rp->att[i], true, false,
+                                    &ip->color_att_bloom,
+                                    &ip->all_atts_non_aliased);
+      hk_vdm_intra_pack_note_att(&rp->att[HK_RENDER_PACK_DEPTH], false, false,
+                                 &ip->depth_att_bloom,
+                                 &ip->all_atts_non_aliased);
+      hk_vdm_intra_pack_note_att(&rp->att[HK_RENDER_PACK_STENCIL], false, true,
+                                 &ip->stencil_att_bloom,
+                                 &ip->all_atts_non_aliased);
+   }
+   cs->intra_pack_valid = true;
 }
 
 /* A render pass instance begins: the first one of the command buffer may be
@@ -9825,6 +9985,25 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    cs->cr.zls_control = render->cr.zls_control;
    cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(render);
    cs->g17p_pass_begins = true;
+   cs->reorder_fence_epoch = cmd->state.reorder_fence_epoch;
+   if (!cmd->in_meta && cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       hk_pass_merge_supported(dev->dev.chip) &&
+       !(render->flags &
+         (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT))) {
+      struct hk_vdm_intra_pack *ip = &cs->intra_pack;
+      hk_render_pack_pass_from_render(&ip->first_pass, render);
+      ip->written_atts = 0;
+      ip->zls_modified = 0;
+      ip->has_g17p_storage_dirty = false;
+      ip->all_atts_non_aliased = true;
+      ip->color_att_bloom = 0;
+      ip->depth_att_bloom = 0;
+      ip->stencil_att_bloom = 0;
+      ip->vdm_tail_terminate = NULL;
+      ip->vdm_tail_end = NULL;
+      cs->intra_pack_has_first = true;
+      cs->intra_pack_valid = false;
+   }
    cs->stale_atts = hk_render_cleared_atts(render);
    if (unlikely(cmd->zclear.pending.use)) {
       cs->zclear = cmd->zclear.pending;
@@ -10514,7 +10693,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    }
 
    hk_g17p_finish_color(cmd, cs);
-   if (hk_g17p_shrink_unused_color_tib(cmd, cs)) {
+   const bool shrunk_unused_tib = hk_g17p_shrink_unused_color_tib(cmd, cs);
+   if (shrunk_unused_tib) {
       continuable = false;
       rpack_refusal = "unused color tib shrunk";
       if (cmd->render_pack.head_stream == cs) {
@@ -10669,11 +10849,24 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
     * Spilled attachments were decompressed in place and stored via eMRT. */
    hk_g17p_storage_mark_render_dirty(cmd, render, false);
 
+   const bool had_aux_cdm =
+      cmd->current_cs.pre_gfx != NULL || cmd->current_cs.post_gfx != NULL;
+
    perf_debug(cmd, "End rendering");
    if (!hk_cmd_buffer_end_graphics_ex(cmd, true))
       cs = NULL;
 
    const bool need_resolve = hk_render_needs_meta_resolve(render);
+
+   if (cs) {
+      const bool intra_ok =
+         !had_aux_cdm && !shrunk_unused_tib && !cs->sync.heap_slot &&
+         !need_resolve && !cmd->in_meta &&
+         cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+         !cmd->state.oq_pending_render &&
+         !vk_command_buffer_has_error(&cmd->vk);
+      hk_vdm_intra_pack_finish(cmd, cs, render, intra_ok);
+   }
 
    /* If this single-stream pass absorbed kept clear-only VDM stream(s) under
     * VK_IMAGE_LAYOUT_GENERAL or a non-attachment barrier, drop those earlier
@@ -11180,6 +11373,8 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
    }
 
    cmd->pass_merge.valid = false;
+   cs->intra_pack_valid = false;
+   cs->intra_pack_has_first = false;
    if (cmd->render_pack.head && cmd->render_pack.head_stream == cs) {
       cmd->render_pack.head = false;
       cmd->render_pack.head_why = "resolve";
@@ -11688,6 +11883,10 @@ hk_heap(struct hk_cmd_buffer *cmd)
       hk_queue_reset_heap(cmd, addr);
 
       cmd->uses_heap = true;
+   }
+   if (cmd->current_cs.gfx) {
+      cmd->current_cs.gfx->intra_pack_has_first = false;
+      cmd->current_cs.gfx->intra_pack_valid = false;
    }
 
    return dev->rodata.heap + (uint64_t)cmd->heap_slot * sizeof(struct poly_heap);
@@ -22539,6 +22738,7 @@ hk_update_effective_fragment_pass_type(struct hk_cmd_buffer *cmd,
 
    if (!linked_fs) {
       gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
+      cs->vdm_has_non_translucent = true;
       return;
    }
 
@@ -22547,6 +22747,8 @@ hk_update_effective_fragment_pass_type(struct hk_cmd_buffer *cmd,
    const bool tag_write_disable = fc.tag_write_disable;
    if (agx_chip_isa(dev->dev.chip) != AGX_ISA_AGX3) {
       gfx->effective_fragment_pass_type = linked_pass;
+      if (linked_pass != AGX_PASS_TYPE_TRANSLUCENT)
+         cs->vdm_has_non_translucent = true;
       if (gfx->render.color_att_count == 0 && !hk_rast_discard(cmd) &&
           !tag_write_disable &&
           (linked_pass == AGX_PASS_TYPE_OPAQUE ||
@@ -22577,6 +22779,8 @@ hk_update_effective_fragment_pass_type(struct hk_cmd_buffer *cmd,
       hk_rast_discard(cmd), cmd->in_clear_attachments,
       promote_pt_for_full_quads, color_written, preserved_color_mask,
       &cs->opaque_color_written);
+   if (gfx->effective_fragment_pass_type != AGX_PASS_TYPE_TRANSLUCENT)
+      cs->vdm_has_non_translucent = true;
 
    if (gfx->render.color_att_count == 0 && !hk_rast_discard(cmd) &&
        !tag_write_disable &&
@@ -35806,6 +36010,7 @@ hk_CmdBeginConditionalRenderingEXT(
    const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    /* Predicated draws patch their records in pre-graphics compute. */
@@ -35832,6 +36037,7 @@ VKAPI_ATTR void VKAPI_CALL
 hk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    struct hk_conditional_render_state *conditional =
@@ -36095,6 +36301,7 @@ hk_CmdBeginConditionalRendering2EXT(
    const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);

@@ -664,6 +664,32 @@ if with_tests
       suite : ['asahi'],
     )
 
+    # Intra-command-buffer independent VDM pass hoisting and continuation
+    # packing (hk_render_pack_reorder_vdm() + hk_sync_hoist_vdm_before())
+    # resolved through the real hk_sync resolver; no device or GPU.
+    test(
+      'hk_vdm_hoist_pack',
+      executable(
+        'hk_vdm_hoist_pack_test',
+        files('tests/test-hk-vdm-hoist-pack.c', 'hk_render_pack.c',
+              'hk_drm_render_core.c', 'hk_sync.c'),
+        link_with : [libasahi_lib],
+        include_directories : [
+          include_directories('.'),
+          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
+          inc_virtio_gpu, inc_virtio_vdrm,
+        ],
+        dependencies : [
+          idep_nir_headers, idep_mesautil, idep_libagx,
+          idep_libagx_shaders_h, idep_agx_pack,
+          idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+        ],
+        link_args : [hk_test_ld_args],
+        gnu_symbol_visibility : 'hidden',
+      ),
+      suite : ['asahi'],
+    )
+
     # The deferred occlusion-availability resolver against mock control
     # streams, with the real hk_sync stream bookkeeping it drops streams from.
     test(

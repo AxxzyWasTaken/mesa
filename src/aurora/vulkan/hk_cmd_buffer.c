@@ -2008,6 +2008,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                       const VkCommandBuffer *pCommandBuffers)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
 
@@ -3105,6 +3106,36 @@ hk_cmd_note_unpublished_cdm(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
    cmd->state.unpublished_cdm = true;
 }
 
+static uint64_t
+hk_vdm_hoist_link_target(struct hk_cmd_buffer *cmd, uint64_t addr)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (hk_g17p_vdm_low_window_enabled(&dev->dev)) {
+      const uint64_t compact = hk_g17p_vdm_compact(cmd, addr);
+      return compact;
+   }
+   if (agx_chip_hal300_path(dev->dev.chip)) {
+      uint64_t compact = 0;
+      return agx_m5_vdm_compact(addr, &compact) ? compact : 0;
+   }
+   return addr;
+}
+
+static uint64_t
+hk_vdm_hoist_upload_table(struct hk_cmd_buffer *cmd, const void *data,
+                          size_t size, size_t align, bool usc)
+{
+   return usc ? hk_pool_usc_upload(cmd, data, size, align)
+              : hk_pool_upload(cmd, data, size, align);
+}
+
+static const struct hk_vdm_hoist_ops hk_vdm_hoist_ops = {
+   .mark_linked = hk_cmd_buffer_mark_stream_linked_cpu,
+   .link_target = hk_vdm_hoist_link_target,
+   .upload_table = hk_vdm_hoist_upload_table,
+   .recycle_cs = hk_cs_recycle_for_cmd,
+};
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -3161,8 +3192,14 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
       cmd->render_pack.tail_epoch == cmd->sync.epoch;
    if (likely(!(dev->dev.debug & AGX_DBG_NOMERGE))) {
       hk_cmd_buffer_merge_control_streams(cmd);
+      const unsigned hoisted =
+         hk_render_pack_reorder_vdm(cmd, &hk_vdm_hoist_ops);
+      if (hoisted && unlikely(dev->frame_anatomy)) {
+         hk_frame_anatomy_note(dev, "pass-merge hoist-pack: merged=%u",
+                               hoisted);
+      }
    }
-   if (rpack_tail_clean)
+   if (rpack_tail_clean && cmd->render_pack.tail_open)
       cmd->render_pack.tail_epoch = cmd->sync.epoch;
 
    /* We cannot terminate CDM control streams until after merging, since merging
@@ -3291,6 +3328,58 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
  * zeroed metadata does not decode as zero), so layout-only/WAR transitions
  * without availability or visibility accesses do not require a strong cache
  * flush. */
+static bool
+hk_barrier_fences_vdm_reorder(const VkDependencyInfo *info)
+{
+   if (!info || info->pNext != NULL)
+      return true;
+   if ((info->memoryBarrierCount && !info->pMemoryBarriers) ||
+       (info->bufferMemoryBarrierCount && !info->pBufferMemoryBarriers) ||
+       (info->imageMemoryBarrierCount && !info->pImageMemoryBarriers))
+      return true;
+   const VkPipelineStageFlags2 host_stage = VK_PIPELINE_STAGE_2_HOST_BIT;
+   const VkAccessFlags2 host_access =
+      VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          ((b->srcStageMask | b->dstStageMask) & host_stage) ||
+          ((b->srcAccessMask | b->dstAccessMask) & host_access))
+         return true;
+   }
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          ((b->srcStageMask | b->dstStageMask) & host_stage) ||
+          ((b->srcAccessMask | b->dstAccessMask) & host_access))
+         return true;
+   }
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          ((b->srcStageMask | b->dstStageMask) & host_stage) ||
+          ((b->srcAccessMask | b->dstAccessMask) & host_access))
+         return true;
+      if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+         VK_FROM_HANDLE(hk_image, img, b->image);
+         if (!img || img->vk.external_handle_types ||
+             img->vk.tiling != VK_IMAGE_TILING_OPTIMAL || img->ax03 ||
+             (img->vk.create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
+                                      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+            return true;
+      }
+   }
+   return false;
+}
+
 static bool
 hk_dependency_needs_cache_flush_impl(const struct hk_cmd_buffer *cmd,
                                      const VkDependencyInfo *info,
@@ -4187,6 +4276,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    /* For an event behind this one (hk_event_write()). */
    if (!cmd->state.host_dep)
       cmd->state.host_dep = hk_sync_host_flush_kinds(pDependencyInfo) != 0;
+
+   if (hk_barrier_fences_vdm_reorder(pDependencyInfo))
+      cmd->state.reorder_fence_epoch++;
 
    cmd->suspended_pass.valid = false;
 

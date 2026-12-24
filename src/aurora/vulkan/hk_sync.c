@@ -6943,6 +6943,172 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    }
 }
 
+static void
+hoist_merge_a_transitive(struct hk_sync_dep dst[HK_SYNC_NUM_SQ],
+                         const struct hk_sync_dep src[HK_SYNC_NUM_SQ])
+{
+   hk_sync_dep_merge_prior(&dst[HK_SYNC_VDM], src[HK_SYNC_VDM].prior,
+                           src[HK_SYNC_VDM].rpack_vdm_img_bloom);
+   dst[HK_SYNC_CDM].cut =
+      hk_sync_later(dst[HK_SYNC_CDM].cut, src[HK_SYNC_CDM].cut);
+   hk_sync_dep_merge_prior(&dst[HK_SYNC_CDM], src[HK_SYNC_CDM].prior,
+                           src[HK_SYNC_CDM].rpack_vdm_img_bloom);
+}
+
+static bool
+hoist_in_prefix(struct hk_cs *const *hoisted, unsigned limit,
+                const struct hk_cs *cs)
+{
+   for (unsigned i = 0; i < limit; ++i) {
+      if (hoisted[i] == cs)
+         return true;
+   }
+   return false;
+}
+
+void
+hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
+                         struct hk_cs *const *hoisted, unsigned count,
+                         struct hk_cs *c)
+{
+   if (!cmd || !a || !hoisted || !count || !c)
+      return;
+
+   struct hk_sync_state *st = &cmd->sync;
+   assert(a->type == HK_CS_VDM && c->type == HK_CS_VDM);
+
+   if (st->lead_ts_vdm == a || st->lead_ts_vdm == c ||
+       hoist_in_prefix(hoisted, count, st->lead_ts_vdm))
+      hk_sync_resolve_lead_ts(cmd, false);
+
+   struct hk_cs *const prev_vdm = previous_on_sq(cmd, a);
+
+   if (a->sync.usc_inval_elided)
+      hk_sync_restore_usc_inval(cmd, a);
+   if (st->usc_inval_vdm == a || st->usc_inval_vdm == c)
+      st->usc_inval_vdm = NULL;
+
+   uint32_t seq_slots[HK_VDM_HOIST_MAX_INTERVENING + 1];
+   assert(count <= HK_VDM_HOIST_MAX_INTERVENING);
+   seq_slots[0] = a->sync.seq;
+
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cs *b = hoisted[i];
+      assert(b->type == HK_CS_VDM);
+      seq_slots[i + 1] = b->sync.seq;
+
+      if (b->sync.usc_inval_elided)
+         hk_sync_restore_usc_inval(cmd, b);
+      if (st->usc_inval_vdm == b)
+         st->usc_inval_vdm = NULL;
+
+      /* In the prefix model, a cut at `a` covered all VDM work <= prev_vdm
+       * plus `a` (and transitively `a`'s prior/CDM waits on both its 3D and TA
+       * halves). Since `b` is data-independent of `a`, keep the wait on
+       * `prev_vdm` and `a`'s transitive prior/CDM waits. A cut at an earlier
+       * hoisted stream `b_j` still covers `prev_vdm`, so preserve `a`'s
+       * transitive prior/CDM waits too. */
+      if (b->sync.dep[HK_SYNC_VDM].cut == a) {
+         b->sync.dep[HK_SYNC_VDM].cut = prev_vdm;
+         hoist_merge_a_transitive(b->sync.dep, a->sync.dep);
+         hoist_merge_a_transitive(b->sync.dep, a->sync.dep_ta);
+      } else if (hoist_in_prefix(hoisted, i, b->sync.dep[HK_SYNC_VDM].cut)) {
+         hoist_merge_a_transitive(b->sync.dep, a->sync.dep);
+         hoist_merge_a_transitive(b->sync.dep, a->sync.dep_ta);
+      }
+
+      if (b->sync.dep_ta[HK_SYNC_VDM].cut == a) {
+         b->sync.dep_ta[HK_SYNC_VDM].cut = prev_vdm;
+         hoist_merge_a_transitive(b->sync.dep_ta, a->sync.dep);
+         hoist_merge_a_transitive(b->sync.dep_ta, a->sync.dep_ta);
+      } else if (hoist_in_prefix(hoisted, i, b->sync.dep_ta[HK_SYNC_VDM].cut)) {
+         hoist_merge_a_transitive(b->sync.dep_ta, a->sync.dep);
+         hoist_merge_a_transitive(b->sync.dep_ta, a->sync.dep_ta);
+      }
+
+      replace_pointer(&b->sync.att_barrier_fallback, a, prev_vdm);
+      replace_pointer(&b->sync.skip_fallback[HK_SYNC_VDM], a, prev_vdm);
+      replace_pointer(&b->sync.prev_mem, a, a->sync.prev_mem);
+      replace_pointer(&b->sync.frag_vdm_mem_covered, a,
+                      a->sync.frag_vdm_mem_covered);
+   }
+
+   /* Rewrite cuts on `c` that named `a` to `prev_vdm` before moving `hoisted`
+    * ahead of `a`, so merging `c` into `a` does not spuriously make `a+c` (or
+    * its vertex half) wait on `hoisted[count - 1]` when `c` did not. */
+   if (c->sync.dep[HK_SYNC_VDM].cut == a) {
+      c->sync.dep[HK_SYNC_VDM].cut = prev_vdm;
+      hoist_merge_a_transitive(c->sync.dep, a->sync.dep);
+      hoist_merge_a_transitive(c->sync.dep, a->sync.dep_ta);
+   }
+   if (c->sync.dep_ta[HK_SYNC_VDM].cut == a) {
+      c->sync.dep_ta[HK_SYNC_VDM].cut = prev_vdm;
+      hoist_merge_a_transitive(c->sync.dep_ta, a->sync.dep);
+      hoist_merge_a_transitive(c->sync.dep_ta, a->sync.dep_ta);
+   }
+   replace_pointer(&c->sync.att_barrier_fallback, a, prev_vdm);
+   replace_pointer(&c->sync.skip_fallback[HK_SYNC_VDM], a, prev_vdm);
+   replace_pointer(&c->sync.prev_mem, a, a->sync.prev_mem);
+   replace_pointer(&c->sync.frag_vdm_mem_covered, a,
+                   a->sync.frag_vdm_mem_covered);
+
+   /* Move hoisted[0..count-1] in order immediately before `a`, preserving
+    * strictly monotonic sync.seq within the [a .. hoisted[count-1]] span
+    * without disturbing any stream outside [a .. c]. */
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cs *b = hoisted[i];
+      list_del(&b->node);
+      list_addtail(&b->node, &a->node);
+      b->sync.seq = seq_slots[i];
+   }
+   a->sync.seq = seq_slots[count];
+
+   /* Any downstream stream (or CB-tail sync state) that pointed to a hoisted
+    * stream B_j previously waited on `{<= prev_vdm, a, B_1..B_j}`. Because `a`
+    * now sits after `B_1..B_k`, upgrade every such reference to `a`. */
+   for (struct list_head *n = c->node.next; n != &cmd->control_streams;
+        n = n->next) {
+      struct hk_cs *it = list_entry(n, struct hk_cs, node);
+      for (unsigned i = 0; i < count; ++i) {
+         struct hk_cs *b = hoisted[i];
+         replace_pointer(&it->sync.dep[HK_SYNC_VDM].cut, b, a);
+         replace_pointer(&it->sync.dep_ta[HK_SYNC_VDM].cut, b, a);
+         replace_pointer(&it->sync.prev_mem, b, a);
+         replace_pointer(&it->sync.skip_fallback[HK_SYNC_VDM], b, a);
+         replace_pointer(&it->sync.att_barrier_fallback, b, a);
+         replace_pointer(&it->sync.frag_vdm_mem_covered, b, a);
+      }
+      if (it->type == HK_CS_VDM && it->sync.usc_inval_elided)
+         hk_sync_restore_usc_inval(cmd, it);
+   }
+
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cs *b = hoisted[i];
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         replace_pointer(&st->last[k][HK_SYNC_VDM], b, a);
+         replace_pointer(&st->req[k][HK_SYNC_VDM].cut, b, a);
+         replace_pointer(&st->pass_req[k][HK_SYNC_VDM].cut, b, a);
+      }
+      replace_pointer(&st->last_any[HK_SYNC_VDM], b, a);
+      replace_pointer(&st->barrier_skip[HK_SYNC_VDM], b, a);
+      replace_pointer(&st->internal[HK_SYNC_VDM].cut, b, a);
+      replace_pointer(&st->brl_transition_dep[HK_SYNC_VDM].cut, b, a);
+      replace_pointer(&st->brl_transition_last[HK_SYNC_VDM], b, a);
+      replace_pointer(&st->stamp_copy_after[HK_SYNC_VDM], b, a);
+      replace_pointer(&st->pass_heap_last[HK_SYNC_VDM], b, a);
+      replace_pointer(&st->att_barrier_vdm, b, a);
+      replace_pointer(&st->att_transition_vdm, b, a);
+      frag_img_barriers_replace_stream(st, b, a);
+      replace_pointer(&st->last_non_exact_gfx_vdm, b, a);
+      for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
+         replace_pointer(&st->last_heap_slot[hs][HK_SYNC_VDM], b, a);
+      xfer_replace_stream(st, b, a);
+   }
+
+   cmd->sync_pass_records_monotonic = false;
+   st->epoch++;
+}
+
 /*
  * Timestamps. vkCmdWriteTimestamp2 (Vulkan 1.3, 17.5) defines an execution
  * dependency whose first scope is all earlier commands in the given stage
