@@ -11,7 +11,7 @@
  * past the omitted [1792, 8320) region, and point every branch back at the
  * instruction it reached in the full body. test-agx3b-compact-rq.c compares
  * only lengths, which let mesa#2924's bug through: the compact triangle body
- * had also dropped ops 523..530, the leaf-action arm that updates the hit
+ * had also dropped the leaf-action arm, ops 449..456, that updates the hit
  * word.
  *
  * Every check reports and fails on its own, so the test still checks in
@@ -71,7 +71,7 @@ struct compact_spec {
    const struct op_range *omit;
    unsigned omit_count;
    /* Ops of the full program replaced by a different instruction in the
-    * compact body (e.g., triangle op 494 draining scoreboards). */
+    * compact body (e.g., triangle op 424 draining scoreboards). */
    const struct op_replace *replace;
    unsigned replace_count;
    /* Immediate SCS offsets that move down by OMITTED_REGION_SIZE. Each one
@@ -438,15 +438,15 @@ check_program(const struct compact_spec *spec,
 }
 
 /* The triangle leaf leaves out its candidate-queue code: the
- * enqueue block 355..493 (op 354 branches over it), and the queue-full
- * check 514..522 with the end 531 that closes it. Ops 523..530 between
+ * enqueue block 258..423 (op 257 branches over it), and the queue-full
+ * check 440..448 with the end 457 that closes it. Ops 449..456 between
  * them stay: they pick the leaf action and update the hit word at query
  * offset 260 (mesa#2924). The instance pointers move from 8960/9152 to
  * 2432/2624. */
 static const struct op_range triangle_omit[] = {
-   {355, 493},
-   {514, 522},
-   {531, 531},
+   {258, 423},
+   {440, 448},
+   {457, 457},
 };
 static const unsigned triangle_rebase[] = {8960, 8964, 9152, 9156};
 
@@ -548,10 +548,10 @@ main(void)
       return 1;
    }
 
-   /* Compact triangle replaces op 494 (clr r19 on the non-opaque arm) with a
-    * 16-bit zeroing AND carrying scoreboard wait mask 0x3f so ops 169/170
-    * (r18/r74) have completed before op 496 despite omitting ops 355..493. */
-   struct op_replace triangle_replace[1] = {{.op = 494}};
+   /* Compact triangle replaces op 424 (clr r19 on the non-opaque arm) with a
+    * 16-bit zeroing AND carrying scoreboard wait mask 0x3f so ops 158/159
+    * (r18/r74) have completed before op 426 despite omitting ops 258..423. */
+   struct op_replace triangle_replace[1] = {{.op = 424}};
    if (!agx3_alu_bit_imm(ENC, AGX3_ALU_BAND, true, 19, 19, 0,
                          AGX3_ALU_HINT_NONE, 0x3f,
                          triangle_replace[0].bytes,
