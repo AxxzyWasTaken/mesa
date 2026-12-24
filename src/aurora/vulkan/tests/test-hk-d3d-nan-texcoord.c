@@ -834,6 +834,58 @@ test_nonneg_fsqrt_and_positive_normalize_log_div(void)
 }
 
 static void
+test_narrowing_float_conversion_overflow(void)
+{
+   nir_builder b = make_fs("narrowing_float_overflow");
+   nir_def *ubo_addr = nir_imm_int64(&b, 0x20000);
+   nir_def *u32_in = nir_load_global_constant(&b, ubo_addr, 4, 1, 32);
+   nir_def *f32_ubo = u32_in;
+
+   /* Narrowing f2f16 / f2f16_rtne can overflow finite fp32 (> 65504.0f) to +Inf
+    * (or -Inf), so h * 0.0f16 can produce NaN and MUST keep its sanitizer. */
+   nir_def *h_rtne = nir_f2f16_rtne(&b, f32_ubo);
+   nir_def *h_def = nir_f2f16(&b, f32_ubo);
+   nir_def *nan_rtne = nir_fmul_imm(&b, h_rtne, 0.0);
+   nir_def *nan_def = nir_fmul_imm(&b, h_def, 0.0);
+
+   /* Narrowing f2f16_rtz clamps finite overflow to +-65504.0, so finite * 0
+    * remains finite; widening f2f32(f16) also preserves finiteness. */
+   nir_def *h_rtz = nir_f2f16_rtz(&b, f32_ubo);
+   nir_def *fin_rtz = nir_fmul_imm(&b, h_rtz, 0.0);
+   nir_def *fin_widen = nir_fmul_imm(&b, nir_f2f32(&b, h_rtz), 0.0);
+
+   /* Narrowing f2f32 from fp64 can overflow finite fp64 (> FLT_MAX) to +-Inf. */
+   nir_def *f64_ubo = nir_load_global_constant(&b, ubo_addr, 8, 1, 64);
+   nir_def *nan_f64 = nir_fmul_imm(&b, nir_f2f32(&b, f64_ubo), 0.0);
+
+   nir_tex_instr *t_rtne = emit_tex(
+      &b, nir_vec2(&b, nir_f2f32(&b, nan_rtne), nir_imm_float(&b, 0.5f)),
+      GLSL_SAMPLER_DIM_2D);
+   nir_tex_instr *t_def = emit_tex(
+      &b, nir_vec2(&b, nir_f2f32(&b, nan_def), nir_imm_float(&b, 0.5f)),
+      GLSL_SAMPLER_DIM_2D);
+   nir_tex_instr *t_rtz = emit_tex(
+      &b, nir_vec2(&b, nir_f2f32(&b, fin_rtz), fin_widen),
+      GLSL_SAMPLER_DIM_2D);
+   nir_tex_instr *t_f64 = emit_tex(
+      &b, nir_vec2(&b, nan_f64, nir_imm_float(&b, 0.5f)),
+      GLSL_SAMPLER_DIM_2D);
+
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, &t_rtne->def, &t_def->def),
+                           nir_fadd(&b, &t_rtz->def, &t_f64->def));
+   nir_store_output(&b, sum, nir_imm_int(&b, 0));
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after narrowing_float_overflow");
+   CHECK(coord_is_checked(t_rtne, 0) && !coord_is_checked(t_rtne, 1));
+   CHECK(coord_is_checked(t_def, 0) && !coord_is_checked(t_def, 1));
+   CHECK(!coord_is_checked(t_rtz, 0) && !coord_is_checked(t_rtz, 1));
+   CHECK(coord_is_checked(t_f64, 0) && !coord_is_checked(t_f64, 1));
+   CHECK(count_nan_sanitizers(b.shader) == 3u);
+   ralloc_free(b.shader);
+}
+
+static void
 check_drirc_option(const char *engine_name, bool expect_enabled)
 {
    struct hk_instance instance = {0};
@@ -867,6 +919,7 @@ main(void)
    test_single_sided_clamp_arithmetic();
    test_trig_exp2_and_fp16_int_conversions();
    test_nonneg_fsqrt_and_positive_normalize_log_div();
+   test_narrowing_float_conversion_overflow();
    glsl_type_singleton_decref();
 
    check_drirc_option("DXVK", true);

@@ -439,16 +439,24 @@ alu_nf_state(const nir_alu_instr *alu, unsigned comp,
    case nir_op_fround_even:
       return alu_src_nf_state(alu, 0, comp, state) | NF_ZERO;
 
-   /* Widening conversions preserve exact value classes; narrowing conversions
-    * can flush small normal magnitudes to subnormal/zero. */
+   /* Widening conversions preserve exact value classes. Narrowing conversions
+    * can flush small normal magnitudes to subnormal/zero, and (except RTZ,
+    * which clamps finite overflow to +-MAX_FINITE) can overflow finite values
+    * to +-Inf (e.g. fp32 > 65504.0f -> fp16 +Inf). */
    case nir_op_f2f16:
    case nir_op_f2f16_rtne:
    case nir_op_f2f16_rtz:
    case nir_op_f2f32:
    case nir_op_f2f64: {
       uint8_t s = alu_src_nf_state(alu, 0, comp, state);
-      if (alu->def.bit_size < alu->src[0].src.ssa->bit_size)
+      if (alu->def.bit_size < alu->src[0].src.ssa->bit_size) {
          s |= NF_ZERO;
+         if (alu->op != nir_op_f2f16_rtz) {
+            s |= NF_POS_INF;
+            if (s & NF_NEG)
+               s |= NF_NEG_INF;
+         }
+      }
       return s;
    }
 
