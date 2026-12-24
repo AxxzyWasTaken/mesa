@@ -182,8 +182,9 @@ static bool
 kept_record(void)
 {
    const struct hk_cs *cs = cmd->current_cs.cs;
-   return cs == hook.cs && cs->chunk.gpu == hook.chunk &&
-          cs->current > hook.end && !is_launch(hook.end[-1]);
+   const uint32_t *current = cs->current;
+   return cs == hook.cs && cs->chunk.gpu == hook.chunk && current > hook.end &&
+          !is_launch(hook.end[-1]);
 }
 
 /* The barriers of vkd3d-proton around an upload. */
