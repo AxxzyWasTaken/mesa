@@ -12336,6 +12336,11 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
       lod = word;
    }
 
+   const bool level_word = instr->backend_flags & AGX_TEXTURE_FLAG_LEVEL_WORD;
+   assert(!level_word ||
+          (lod.size == AGX_SIZE_32 &&
+           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
+
    agx_index dst = agx_def_index(&instr->def);
 
    /* Pack the shadow reference and offset sources into the one texture IR
@@ -12456,8 +12461,8 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    /* The packer reads the G17P offset from the instruction, not from src[5],
     * so it survives being split away from the comparator above. */
    I->offset_xyz = offset_xyz;
-   /* A C sample's packed parameter is a word, not an unpacked half-float. */
-   I->memory_is_packed = packed_lod;
+   /* A packed parameter is a word, not an unpacked half-float. */
+   I->memory_is_packed = packed_lod || level_word;
 
    if (is_txf) {
       I->op = AGX_OPCODE_TEXTURE_LOAD;
@@ -17450,6 +17455,9 @@ pre_preamble:
          agx3_inline_cheap_vertex_preamble(nir);
          NIR_PASS(_, nir, nir_opt_dce);
       }
+
+      if (agx3b)
+         NIR_PASS(pre_fuse_dirty, nir, agx_nir_pack_uniform_levels);
 
       if (ts_count && state_promotion)
          *ts_count = sizes[1];

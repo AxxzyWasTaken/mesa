@@ -324,7 +324,7 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
                cap_ssa_limit(limits, flags, alloc, I->src[7], tex_limit,
                              SSA_BANK_TEX_GPR, &any);
             if (I->nr_srcs > 1 &&
-                (is_agx3c ||
+                (is_agx3c || agx3b_has_level_word(I) ||
                  (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
                   (I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
                    I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN ||

@@ -5928,8 +5928,10 @@ agx_ra(agx_context *ctx)
             BITSET_SET(texture_gpr, I->src[1].value);
 
          /* M5 PACK_SMPIR level/bias operands retain a seven-bit source,
-          * even though SMP can return into the complete register file. */
-         if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          * even though SMP can return into the complete register file. So does
+          * the COPY of an AGX3B level word. */
+         if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+              agx3b_has_level_word(I)) &&
              I->src[1].type == AGX_INDEX_NORMAL)
             BITSET_SET(texture_gpr, I->src[1].value);
 

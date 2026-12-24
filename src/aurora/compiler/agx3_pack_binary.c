@@ -4882,6 +4882,14 @@ agx3_sample_stages_on_own_slot(enum agx_isa_encoding enc, bool emit_agx3d,
 #define AGX3_IMAGE_LOAD_JOIN_CLASS 4
 #define AGX3_IMAGE_LOAD_JOIN_LIMIT 8
 
+/* The staging half a scalar publication's component c lands in: X, Y and a
+ * reference in turn, or X, Y and the word its layer and level share. */
+static unsigned
+agx3_publication_half(const agx_instr *I, unsigned c)
+{
+   return c == 2 && agx3b_has_level_word(I) ? AGX3_TEX_G17G_LEVEL_WORD : 2 * c;
+}
+
 /* The layer and per-lane LOD share the word at bank + 6. Descriptors
  * are SMP operands and do not participate in this publication.
  */
@@ -4989,7 +4997,11 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
     * share one operand test: a live single-channel 16-bit register. */
    const bool scalar_lod_reg = agx3_tex_plain_reg(I->src[1]) &&
       I->src[1].size == AGX_SIZE_16 && agx_channels(I->src[1]) == 1;
-   const bool packed_lod_reg = enc == AGX_ISA_ENCODING_AGX3C &&
+   const bool level_word = enc == AGX_ISA_ENCODING_AGX3B &&
+      agx3b_has_level_word(I);
+   const bool published_level = published && level_word &&
+      agx_is_null(I->src[1]) && (explicit_lod || register_bias);
+   const bool packed_lod_reg = (enc == AGX_ISA_ENCODING_AGX3C || level_word) &&
       I->memory_is_packed && agx3_tex_plain_reg(I->src[1]) &&
       I->src[1].size == AGX_SIZE_32 && agx_channels(I->src[1]) == 1 &&
       !(I->src[1].value & 1) && I->src[1].value < 128;
@@ -5013,7 +5025,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       (I->src[1].value & 1) == 0 &&
       I->src[1].value + (2 * (gradient_channels + gradient_min)) - 2 < 128;
    const bool valid_lod = bias_min ?
-      bias_min_operand : explicit_lod ?
+      bias_min_operand : published_level ? true : explicit_lod ?
       (valid_immediate_lod || native_scalar_lod_reg) :
       biased_lod
          ? (valid_immediate_bias &&
@@ -5085,9 +5097,9 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       !I->src[0].cache && !I->src[0].discard &&
       I->src[0].size == AGX_SIZE_32 &&
       agx_channels(I->src[0]) ==
-         (I->dim == AGX_DIM_2D_ARRAY ? 4
+         ((I->dim == AGX_DIM_2D_ARRAY || level_word) ? 4
           : (three_d || shadow) ? 3 : 2) &&
-      (implicit_lod || immediate_lod) &&
+      (implicit_lod || immediate_lod || published_level) &&
       (agx_is_null(I->src[5]) || (!shadow && immediate_offset)) &&
       (!offset || immediate_offset);
    if (scalar_cube) {
@@ -5297,6 +5309,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
    const bool m5_banked_2d_grad = enc == AGX_ISA_ENCODING_AGX3C && !g18g &&
       !vertex_stage && agx3_m5_banked_2d_grad(I);
    const bool combined_array_lod = array && !cube && !staged_offset &&
+      !published_level &&
       ((explicit_lod && !immediate_lod) || register_bias || min_lod);
    const bool relocatable_array = array && !cube &&
       !query_lod && !staged_offset && !register_offset &&
@@ -5459,25 +5472,31 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
          return agx3_tex_decline(I, __LINE__);
       wait_mask = 0;
    } else if (combined_array_lod && !reuse_xy) {
-      if (!agx3_tex_stage_array_lod_at(
-             enc, bank_base, c2.value, I->src[1].value, stage_slot,
-             wait_mask,
-             enc == AGX_ISA_ENCODING_AGX3C ? !c2_early_discard
-                                           : c2.cache,
-             c2_early_discard,
-             enc == AGX_ISA_ENCODING_AGX3C ? !I->src[1].discard
-                                           : I->src[1].cache,
-             I->src[1].discard, bytes, &len) ||
-          !agx3_append(emission, bytes, len))
+      const bool staged = level_word
+         ? agx3_tex_stage_copy_hints(
+              enc, bank_base + AGX3_TEX_G17G_LEVEL_WORD, I->src[1].value,
+              stage_slot, wait_mask, I->src[1].cache, I->src[1].discard,
+              bytes, &len)
+         : agx3_tex_stage_array_lod_at(
+              enc, bank_base, c2.value, I->src[1].value, stage_slot,
+              wait_mask,
+              enc == AGX_ISA_ENCODING_AGX3C ? !c2_early_discard
+                                            : c2.cache,
+              c2_early_discard,
+              enc == AGX_ISA_ENCODING_AGX3C ? !I->src[1].discard
+                                            : I->src[1].cache,
+              I->src[1].discard, bytes, &len);
+      if (!staged || !agx3_append(emission, bytes, len))
          return agx3_tex_decline(I, __LINE__);
       wait_mask = 0;
    } else if (((explicit_lod && !immediate_lod) || register_bias) &&
-              !cube_register_lod && !reuse_xy) {
+              !cube_register_lod && !reuse_xy && !published_level) {
       const bool staged = packed_lod_reg
          ? agx3_tex_stage_copy_hints(enc, bank_base + 6, I->src[1].value,
                                      stage_slot, wait_mask,
-                                     !I->src[1].discard, I->src[1].discard,
-                                     bytes, &len)
+                                     level_word ? I->src[1].cache
+                                                : !I->src[1].discard,
+                                     I->src[1].discard, bytes, &len)
          : agx3_tex_stage_typed_lod_at(enc, bank_base, I->src[1].value,
                                       stage_slot, wait_mask,
                                       I->src[1].cache, I->src[1].discard,
@@ -18179,19 +18198,20 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      const agx_index src = I->src[c];
                      if (agx_is_null(src))
                         continue;
+                     const uint16_t half = base + agx3_publication_half(I, c);
                      uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
                      bool emitted = false;
                      if (src.type == AGX_INDEX_IMMEDIATE) {
                         emitted = src.value == 0
-                           ? agx3_stage_clr(enc, base + 2 * c, false,
+                           ? agx3_stage_clr(enc, half, false,
                                             native_coord_slot, 0, bytes, &len)
-                           : agx3_stage_ldimm(enc, base + 2 * c, src.value,
-                                              false, native_coord_slot, 0,
-                                              bytes, &len);
+                           : agx3_stage_ldimm(enc, half, src.value, false,
+                                              native_coord_slot, 0, bytes,
+                                              &len);
                      } else if (src.type == AGX_INDEX_UNIFORM) {
                         emitted = agx3_stage_copy_uniform(
-                           enc, base + 2 * c, src.value, native_coord_slot, 0,
-                           bytes, &len);
+                           enc, half, src.value, native_coord_slot, 0, bytes,
+                           &len);
                      } else {
                         bool last = true;
                         for (unsigned later = c + 1; later < nsrcs; ++later) {
@@ -18205,17 +18225,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                            last = false;
                         emitted = m5_pub
                            ? agx3_tex_stage_copy_scalar_m5(
-                                base + 2 * c, src.value, native_coord_slot, 0,
+                                half, src.value, native_coord_slot, 0,
                                 !(src.discard && last), src.discard && last,
                                 bytes, &len)
                            : agx3_tex_stage_copy_hints(
-                                enc, base + 2 * c, src.value, native_coord_slot,
-                                0, src.cache, src.discard && last, bytes, &len);
+                                enc, half, src.value, native_coord_slot, 0,
+                                src.cache, src.discard && last, bytes, &len);
                      }
                      if (!emitted || !agx3_append(emission, bytes, len))
                         AGX3_REFUSE(I);
                   }
-                  if (zero_layer_array) {
+                  if (zero_layer_array && !agx3b_has_level_word(I)) {
                      uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
                      if (!agx3_stage_clr(enc, base + AGX3_TEX_G17G_LEVEL_WORD,
                                          false, native_coord_slot, 0, bytes,
@@ -18312,20 +18332,20 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                const agx_index src = I->src[scalar ? c : (c < 2 ? 0 : 1)];
                if (array_pub && c == 2 && agx_is_null(src))
                   continue;
+               const uint16_t half = base + agx3_publication_half(I, c);
                uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
                bool copied = false;
                if (scalar && (enc == AGX_ISA_ENCODING_AGX3B || m5_scalar) &&
                    src.type == AGX_INDEX_IMMEDIATE) {
                   copied = src.value == 0
-                     ? agx3_stage_clr(enc, base + 2 * c, false, slot, 0, bytes,
-                                      &len)
-                     : agx3_stage_ldimm(enc, base + 2 * c, src.value, false,
-                                        slot, 0, bytes, &len);
+                     ? agx3_stage_clr(enc, half, false, slot, 0, bytes, &len)
+                     : agx3_stage_ldimm(enc, half, src.value, false, slot, 0,
+                                        bytes, &len);
                } else if (scalar &&
                           (enc == AGX_ISA_ENCODING_AGX3B || m5_scalar) &&
                           src.type == AGX_INDEX_UNIFORM) {
-                  copied = agx3_stage_copy_uniform(enc, base + 2 * c, src.value,
-                                                   slot, 0, bytes, &len);
+                  copied = agx3_stage_copy_uniform(enc, half, src.value, slot,
+                                                   0, bytes, &len);
                } else {
                   const uint16_t reg = src.value + (!scalar && c == 1 ? 2 : 0);
                   /* Scalar coordinates/reference may alias one physical GPR.
@@ -18347,17 +18367,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   const bool wide_scalar = m5_scalar;
                   copied = wide_scalar
                      ? agx3_tex_stage_copy_scalar_m5(
-                          base + 2 * c, reg, slot, 0, !(src.discard && last),
+                          half, reg, slot, 0, !(src.discard && last),
                           src.discard && last, bytes, &len)
                      : agx3_tex_stage_copy_hints(
-                          enc, base + 2 * c, reg, slot, 0,
+                          enc, half, reg, slot, 0,
                           m5_scalar ? !(src.discard && last) : src.cache,
                           src.discard && last, bytes, &len);
                }
                if (!copied || !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
             }
-            if (zero_layer_array) {
+            if (zero_layer_array && !agx3b_has_level_word(I)) {
                uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
                if (!agx3_stage_clr(enc, base + AGX3_TEX_G17G_LEVEL_WORD, false,
                                    slot, 0, bytes, &len) ||

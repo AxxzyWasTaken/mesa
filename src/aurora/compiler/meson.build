@@ -1047,6 +1047,7 @@ if with_tests
         'test/test-preamble-bases.cpp',
          'test/test-cprog-cleanup.cpp',
          'test/test-agx3c-packed-lod.cpp',
+         'test/test-agx3b-level-word.cpp',
          'test/test-preamble-half-exports.cpp',
          'test/test-preamble-half-loop-operands.cpp',
          'test/test-demote-early-kill.cpp',
