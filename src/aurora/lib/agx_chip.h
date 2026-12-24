@@ -175,9 +175,9 @@ enum agx_chip_record {
    AGX_RECORD_PPP_VIEWPORT = 1 << 21,
    AGX_RECORD_PPP_W_CLAMP_CULL2 = 1 << 22,
    AGX_RECORD_VDM_STREAM_LINK_AGX2 = 1 << 23,
-   /* The CDM ordering record (flags 0) with memory scope, 0x6000017c, which
-    * agx_cdm_ordering_memory_scope() gives every M5 launch on a multi-die
-    * device. Hardware results on G17D. */
+   /* The CDM ordering record (flags 0) with bit-4 memory scope, 0x60000170,
+    * which agx_cdm_ordering_memory_scope() gives every M5 launch on a
+    * multi-die device. Hardware results on G17D. */
    AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY = 1 << 24,
    /* The strong CDM flush (flags 5) as a record of its own, not only as the
     * tail of a launch (hk_cdm_flush_recorded()). */
