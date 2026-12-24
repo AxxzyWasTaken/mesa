@@ -1508,41 +1508,48 @@ TEST(AGX3UniformALU, VertexTextureUniformQualification)
 
 TEST(AGX3UniformALU, TextureUniformOperandPairs)
 {
-   /* Only the descriptor-kind pairs native G17P code uses stay in the
-    * uniform file: uniform/uniform, and (outside cube sampling) a uniform
-    * texture with an immediate sampler. A uniform beside a register, or a
-    * cube uniform beside an immediate, is materialized so the sample keeps
-    * its register form. */
+   /* Outside cube sampling, a uniform handle stays in the uniform file beside
+    * a uniform or a register, and a uniform texture also beside an immediate
+    * sampler. Cubes only keep uniform/uniform. Any other uniform is copied to
+    * a register. */
    enum other { OTHER_UNIFORM, OTHER_IMMEDIATE, OTHER_REGISTER };
-   for (auto dim : {AGX_DIM_2D, AGX_DIM_CUBE, AGX_DIM_CUBE_ARRAY}) {
-      for (auto other : {OTHER_UNIFORM, OTHER_IMMEDIATE, OTHER_REGISTER}) {
-         void *mem = ralloc_context(NULL);
-         agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-         agx_builder *b = agx_test_builder(mem);
-         b->shader->key = &key;
-         b->shader->stage = MESA_SHADER_FRAGMENT;
-         agx_index texture = agx_mov(b, agx_uniform(12, AGX_SIZE_64));
-         agx_index sampler =
-            other == OTHER_UNIFORM ? agx_mov(b, agx_uniform(16, AGX_SIZE_64))
-            : other == OTHER_IMMEDIATE ? agx_immediate(3)
-                                       : agx_register(4, AGX_SIZE_64);
-         agx_instr *I = agx_texture_sample_to(
-            b, agx_temp(b->shader, AGX_SIZE_32), agx_register(0, AGX_SIZE_32),
-            agx_uniform(8, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64),
-            texture, sampler, agx_null(), dim, AGX_LOD_MODE_LOD_MIN, 0,
-            false, false, false, AGX_GATHER_NONE, false);
-         agx_optimizer_forward(b->shader);
-         agx_lower_uniform_sources(b->shader);
-         const bool cube = dim != AGX_DIM_2D;
-         const bool keep = other == OTHER_UNIFORM ||
-                           (other == OTHER_IMMEDIATE && !cube);
-         EXPECT_EQ(I->src[3].type == AGX_INDEX_UNIFORM, keep)
-            << "dim " << dim << " other " << other;
-         EXPECT_EQ(I->src[4].type == AGX_INDEX_UNIFORM,
-                   other == OTHER_UNIFORM)
-            << "dim " << dim << " other " << other;
-         ralloc_free(mem);
+   for (auto dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY, AGX_DIM_3D, AGX_DIM_CUBE,
+                    AGX_DIM_CUBE_ARRAY}) {
+      for (bool uniform_sampler : {false, true}) {
+         for (auto other : {OTHER_UNIFORM, OTHER_IMMEDIATE, OTHER_REGISTER}) {
+            void *mem = ralloc_context(NULL);
+            agx_shader_key key = {};
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+            agx_builder *b = agx_test_builder(mem);
+            b->shader->key = &key;
+            b->shader->stage = MESA_SHADER_FRAGMENT;
+            agx_index u = agx_mov(b, agx_uniform(12, AGX_SIZE_64));
+            agx_index p =
+               other == OTHER_UNIFORM ? agx_mov(b, agx_uniform(16, AGX_SIZE_64))
+               : other == OTHER_IMMEDIATE ? agx_immediate(3)
+                                          : agx_register(4, AGX_SIZE_64);
+            agx_instr *I = agx_texture_sample_to(
+               b, agx_temp(b->shader, AGX_SIZE_32),
+               agx_register(0, AGX_SIZE_32), agx_uniform(8, AGX_SIZE_32),
+               agx_uniform(0, AGX_SIZE_64), uniform_sampler ? p : u,
+               uniform_sampler ? u : p, agx_null(), dim, AGX_LOD_MODE_LOD_MIN,
+               0, false, false, false, AGX_GATHER_NONE, false);
+            agx_optimizer_forward(b->shader);
+            agx_lower_uniform_sources(b->shader);
+            const bool cube = dim == AGX_DIM_CUBE || dim == AGX_DIM_CUBE_ARRAY;
+            const bool keep =
+               other == OTHER_UNIFORM ||
+               (!cube && (other == OTHER_REGISTER || !uniform_sampler));
+            EXPECT_EQ(I->src[uniform_sampler ? 4 : 3].type == AGX_INDEX_UNIFORM,
+                      keep)
+               << "dim " << dim << " uniform_sampler " << uniform_sampler
+               << " other " << other;
+            EXPECT_EQ(I->src[uniform_sampler ? 3 : 4].type == AGX_INDEX_UNIFORM,
+                      other == OTHER_UNIFORM)
+               << "dim " << dim << " uniform_sampler " << uniform_sampler
+               << " other " << other;
+            ralloc_free(mem);
+         }
       }
    }
 }

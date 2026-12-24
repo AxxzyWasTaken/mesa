@@ -1634,7 +1634,7 @@ agx3_tex_zero_layer(const agx_instr *I)
           !layer.memory && !layer.abs && !layer.neg && agx3_standalone_layer(I);
 }
 
-bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
+bool agx3_tex_uniform_pair_unsupported(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
 /* Whether a main-program float add, multiply or FMA is a native

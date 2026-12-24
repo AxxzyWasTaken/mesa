@@ -426,14 +426,13 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
 }
 
 /*
- * SMP texture/sampler descriptor operands kept in the uniform file
- * (AGX_G17P_TEX_UNIFORM_OPERANDS, or the vertex-only qualification) are
- * restricted to the operand-kind pairs Apple's G17P compiler emits:
- * uniform/uniform and, outside cube sampling, a uniform texture with an
- * immediate sampler (native corpus: f103/f132 = 3/3 and 3/1 only, never a
- * register beside a uniform). Cube pairs are grounded only as same-kind pairs
- * (agx3_tex_core.c). Returns true when `texture`/`sampler`, as they would be
- * encoded, contain a retained uniform in any other pairing.
+ * SMP selects the kind of its texture (f103) and of its sampler (f132)
+ * separately, so outside cube sampling a uniform may sit beside a register, as
+ * on AGX3C. Bindless materials need that: each layer picks its own texture, but
+ * all share a sampler. An immediate texture beside a uniform sampler, and cube
+ * pairs of different kinds, are not supported (agx3_tex_core.c). Returns true
+ * when `texture`/`sampler`, as they would be encoded, contain a retained uniform
+ * in such a pair.
  */
 static bool
 agx_tex_uniform_stays(const agx_context *ctx, agx_index src, unsigned s)
@@ -445,7 +444,7 @@ agx_tex_uniform_stays(const agx_context *ctx, agx_index src, unsigned s)
 }
 
 bool
-agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx, const agx_instr *I,
+agx3_tex_uniform_pair_unsupported(const agx_context *ctx, const agx_instr *I,
                                   agx_index texture, agx_index sampler)
 {
    if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
@@ -462,11 +461,9 @@ agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx, const agx_instr *I,
       any_uniform |= stays;
    }
    const bool cube = I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY;
-   const bool witnessed =
-      kind[0] == kind[1] ||
-      (!cube && kind[0] == AGX_INDEX_UNIFORM &&
-       kind[1] == AGX_INDEX_IMMEDIATE);
-   return any_uniform && !witnessed;
+   const bool supported =
+      kind[0] == kind[1] || (!cube && kind[0] != AGX_INDEX_IMMEDIATE);
+   return any_uniform && !supported;
 }
 
 /*
@@ -2429,11 +2426,11 @@ agx_lower_uniform_sources(agx_context *ctx)
       bool keep_m5_fsel_uniform[4];
       agx3c_fsel_uniforms_kept(ctx, I, keep_m5_fsel_uniform);
 
-      /* An unwitnessed descriptor pair (agx3_tex_uniform_pair_unwitnessed)
+      /* An unsupported descriptor pair (agx3_tex_uniform_pair_unsupported)
        * materializes its uniform operand, keeping the register form. */
       const bool copy_tex_uniform =
          I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-         agx3_tex_uniform_pair_unwitnessed(ctx, I, I->src[3], I->src[4]);
+         agx3_tex_uniform_pair_unsupported(ctx, I, I->src[3], I->src[4]);
 
       /* Non-G18G AGX3C fragment and compute SMP can read either the texture
        * or the sampler handle independently from an aligned low-file 64-bit
