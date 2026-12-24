@@ -14209,9 +14209,12 @@ hk_g17p_mono_layout_mismatch(const struct agx_shader_part *a,
                                           &m->info.agx3_uniform_dma[i]))
             return "agx3_uniform_dma";
       }
-   } else if (a->info.agx3_uniform_dma_count &&
-              m->info.push_count > a->info.agx3_uniform_dma[0].dest) {
-      return "push_count over dma";
+   } else if (a->info.agx3_uniform_dma_count) {
+      unsigned min_dest = a->info.agx3_uniform_dma[0].dest;
+      for (unsigned i = 1; i < a->info.agx3_uniform_dma_count; ++i)
+         min_dest = MIN2(min_dest, a->info.agx3_uniform_dma[i].dest);
+      if (m->info.push_count > min_dest)
+         return "push_count over dma";
    }
    if (m->info.rodata.size_16 == 0) {
       if (a->info.rodata.size_16 &&
