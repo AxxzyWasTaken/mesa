@@ -94,6 +94,12 @@ preserves_publications(const agx_instr *I)
 static bool
 m5_preserves_staging(const agx_instr *I)
 {
+   /* Keep M5 staging-cache lifetimes disjoint from explicit texture
+    * publications and native staged coordinate streams. */
+   if (agx_texture_resource(I) || agx_is_texture_publication(I) ||
+       I->agx3_tex_coord_start || I->agx3_tex_coord_stage ||
+       I->agx3_tex_coords_staged)
+      return false;
    if (preserves_publications(I))
       return true;
    return I->op == AGX_OPCODE_DEVICE_LOAD && I->nr_dests == 1 &&
@@ -193,7 +199,8 @@ m5_plain_fetch(const agx_instr *I, bool allow_array)
         I->op != AGX_OPCODE_IMAGE_LOAD) ||
        (I->dim != AGX_DIM_2D && !(allow_array && I->dim == AGX_DIM_2D_ARRAY)) ||
        I->nr_srcs != (split ? 8 : 6) || I->nr_dests != 1 ||
-       I->agx3_tex_coords_staged || I->offset || I->shadow || I->sparse ||
+       agx_texture_resource(I) || I->agx3_tex_coords_staged || I->offset ||
+       I->shadow || I->sparse ||
        I->query_lod || I->gather != AGX_GATHER_NONE ||
        I->src[1].type != AGX_INDEX_IMMEDIATE || I->src[1].memory ||
        I->src[1].abs || I->src[1].neg ||

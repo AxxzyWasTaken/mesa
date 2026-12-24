@@ -28430,6 +28430,158 @@ TEST_F(AGX3PackBinary, Agx3bSplitSampleReusesCachedXYAcrossDeviceLoad)
    EXPECT_EQ(b->shader->agx3_staging_halfs, 4u);
 }
 
+TEST_F(AGX3PackBinary, StageCacheWorksAlongsideSeparatePublications)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = m5 ? AGX_CHIP_G17S : AGX_CHIP_G17P;
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index pub_coord = agx_register(0, AGX_SIZE_32);
+      pub_coord.channels_m1 = m5 ? 2 : 1;
+      if (m5) {
+         agx_publish_texture_scalar_agx3(b, agx_register(0, AGX_SIZE_32),
+                                         agx_register(2, AGX_SIZE_32),
+                                         agx_register(4, AGX_SIZE_32), 1);
+      } else {
+         agx_publish_texture_agx3(b, pub_coord, agx_null(), 1);
+      }
+
+      agx_index sample_dst = agx_register(8, AGX_SIZE_32);
+      sample_dst.channels_m1 = 3;
+      agx_instr *sample = agx_texture_sample_to(
+         b, sample_dst, pub_coord, agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_null(),
+         m5 ? AGX_DIM_3D : AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false,
+         false, AGX_GATHER_NONE, false);
+      sample->mask = 15;
+      sample->src[0] = agx_get_vec_index(1, AGX_SIZE_32, m5 ? 3 : 2);
+      sample->src[0].type = AGX_INDEX_RESOURCE;
+
+      /* After the published sample finishes its last use, a following pair of
+       * identical 2D fetches still shares one cached staging bank instead of
+       * allocating a third bank. */
+      agx_index coord = agx_register(32, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      const agx_index heap = agx_uniform(6, AGX_SIZE_64);
+      for (unsigned i = 0; i < 2; ++i) {
+         agx_index data = agx_register(16 + 8 * i, AGX_SIZE_32);
+         data.channels_m1 = 3;
+         agx_image_load_to(b, data, coord, agx_immediate(0), heap,
+                           agx_register(40 + 8 * i, AGX_SIZE_64),
+                           agx_immediate(0), agx_null(), AGX_DIM_2D,
+                           AGX_LOD_MODE_AUTO_LOD, 15, false, false, false);
+      }
+      agx_stop(b);
+
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << "enc=" << enc << " " << agx3_last_pack_refusal();
+      /* Bank 0 holds the publication; both image loads share bank 8 (halves
+       * 8..11) instead of advancing into bank 16 (20 halves). */
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 12u) << "enc=" << enc;
+   }
+}
+
+TEST_F(AGX3PackBinary, StageCacheDoesNotOverlapLivePublication)
+{
+   /* 1. Staging-cache lookahead must never cross a published consumer or a
+    *    PUBLISH_TEXTURE_AGX3 instruction. */
+   {
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index pub_coord = agx_register(0, AGX_SIZE_32);
+      pub_coord.channels_m1 = 1;
+      agx_publish_texture_agx3(b, pub_coord, agx_null(), 1);
+
+      agx_index arr_coord = agx_register(4, AGX_SIZE_32);
+      arr_coord.channels_m1 = 2;
+      agx_index d0 = agx_register(16, AGX_SIZE_32);
+      d0.channels_m1 = 3;
+      agx_instr *array0 = agx_texture_sample_to(
+         b, d0, arr_coord, agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D_ARRAY,
+         AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE, false);
+      array0->mask = 15;
+
+      agx_index pub_dst = agx_register(24, AGX_SIZE_32);
+      pub_dst.channels_m1 = 3;
+      agx_instr *pub_sample = agx_texture_sample_to(
+         b, pub_dst, pub_coord, agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+         AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE, false);
+      pub_sample->mask = 15;
+      pub_sample->src[0] = agx_get_vec_index(1, AGX_SIZE_32, 2);
+      pub_sample->src[0].type = AGX_INDEX_RESOURCE;
+
+      agx_index d1 = agx_register(32, AGX_SIZE_32);
+      d1.channels_m1 = 3;
+      agx_instr *array1 = agx_texture_sample_to(
+         b, d1, arr_coord, agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D_ARRAY,
+         AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE, false);
+      array1->mask = 15;
+      agx_stop(b);
+
+      agx_block *block = agx_start_block(b->shader);
+      EXPECT_EQ(agx3_m5_next_array_sample(block, array0, true), nullptr);
+      EXPECT_FALSE(pack(b).empty()) << agx3_last_pack_refusal();
+   }
+
+   /* 2. Fetches issued while an explicit publication is live must not open a
+    *    stage_cache entry and must still pack cleanly across AGX3B/AGX3C. */
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = m5 ? AGX_CHIP_G17S : AGX_CHIP_G17P;
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index pub_coord = agx_register(0, AGX_SIZE_32);
+      pub_coord.channels_m1 = m5 ? 2 : 1;
+      if (m5) {
+         agx_publish_texture_scalar_agx3(b, agx_register(0, AGX_SIZE_32),
+                                         agx_register(2, AGX_SIZE_32),
+                                         agx_register(4, AGX_SIZE_32), 1);
+      } else {
+         agx_publish_texture_agx3(b, pub_coord, agx_null(), 1);
+      }
+
+      agx_index coord = agx_register(6, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      const agx_index heap = agx_uniform(6, AGX_SIZE_64);
+      for (unsigned i = 0; i < 2; ++i) {
+         agx_index data = agx_register(16 + 8 * i, AGX_SIZE_32);
+         data.channels_m1 = 3;
+         agx_image_load_to(b, data, coord, agx_immediate(0), heap,
+                           agx_register(40 + 8 * i, AGX_SIZE_64),
+                           agx_immediate(0), agx_null(), AGX_DIM_2D,
+                           AGX_LOD_MODE_AUTO_LOD, 15, false, false, false);
+      }
+
+      agx_index pub_dst = agx_register(8, AGX_SIZE_32);
+      pub_dst.channels_m1 = 3;
+      agx_instr *pub_sample = agx_texture_sample_to(
+         b, pub_dst, pub_coord, agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_null(),
+         m5 ? AGX_DIM_3D : AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false,
+         false, AGX_GATHER_NONE, false);
+      pub_sample->mask = 15;
+      pub_sample->src[0] = agx_get_vec_index(1, AGX_SIZE_32, m5 ? 3 : 2);
+      pub_sample->src[0].type = AGX_INDEX_RESOURCE;
+      agx_stop(b);
+
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << "enc=" << enc << " " << agx3_last_pack_refusal();
+      /* Because the publication is still live across both image loads, the
+       * first load must not open a stage-cache entry for the second. */
+      EXPECT_GE(b->shader->agx3_staging_halfs, 20u) << "enc=" << enc;
+   }
+}
+
 TEST(AGX3VertexExportAlu, Agx3bFullStagedVertexOutputFusionAndPack)
 {
    void *mem = ralloc_context(NULL);

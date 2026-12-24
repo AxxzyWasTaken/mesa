@@ -14321,6 +14321,19 @@ agx3_pack_trace_finish(struct agx3_pack_trace *t, agx_context *ctx,
 }
 
 static bool
+agx3_has_live_pub_resource(const struct agx3_resource_value *resources,
+                           const uint32_t *resource_last_use,
+                           unsigned resource_count, unsigned instr_index)
+{
+   for (unsigned rv = 0; rv < resource_count; ++rv) {
+      if (resources[rv].producer <= instr_index &&
+          instr_index <= resource_last_use[rv])
+         return true;
+   }
+   return false;
+}
+
+static bool
 agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                  const struct agx3_pack_share *share)
 {
@@ -16091,6 +16104,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                resources[active_coord_resource].alignment = 8;
             resources[active_coord_resource].fixed_base = UINT16_MAX;
             publication_values[I->imm] = active_coord_resource + 1;
+            resource_last_use[active_coord_resource] = k - 1;
             active_coord_resource = UINT32_MAX;
             active_coord_mask = 0;
             bool has_unfused = zero_layer_array;
@@ -16429,6 +16443,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                .producer = k - 1, .halves = 4, .alignment = 4,
                .fixed_base = I->op == AGX_OPCODE_FFMA ? UINT16_MAX : 0,
             };
+            resource_last_use[active_coord_resource] = k - 1;
          }
          if (I->agx3_tex_coord_stage) {
             if (active_coord_resource == UINT32_MAX)
@@ -16443,6 +16458,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                .instruction = k - 1, .value = active_coord_resource,
                .first = 0, .count = 4, .through_completion = true,
             };
+            resource_last_use[active_coord_resource] = k - 1;
             active_coord_resource = UINT32_MAX;
          }
          if (agx_is_texture_publication(I) && !partial_staged_pub) {
@@ -16462,6 +16478,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   (enc == AGX_ISA_ENCODING_AGX3C || zero_layer_array) ? 8 : 4,
                .fixed_base = UINT16_MAX,
             };
+            resource_last_use[value] = k - 1;
          }
          if (agx_texture_resource(I)) {
             const unsigned id = agx_texture_resource(I);
@@ -17182,7 +17199,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    const bool use_stage_cache =
       (enc == AGX_ISA_ENCODING_AGX3B ||
        (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d)) &&
-      !ctx->is_preamble && !resource_count &&
+      !ctx->is_preamble &&
       (ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE);
 
    /* A consumer of a published texture looks up its producer's slot, which
@@ -18825,8 +18842,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      break;
                   }
                }
+               const bool live_pub_resource = agx3_has_live_pub_resource(
+                  resources, resource_last_use, resource_count, instr_index);
                if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
                     I->op == AGX_OPCODE_IMAGE_LOAD) && !open_pixel_fetch &&
+                   !live_pub_resource &&
                    stage_cache_active < ARRAY_SIZE(stage_cache)) {
                   const bool same_op_only =
                      image_writes_left != 0 &&
@@ -19270,8 +19290,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                }
             }
             if (use_stage_cache) {
+               const bool live_pub_resource = agx3_has_live_pub_resource(
+                  resources, resource_last_use, resource_count, instr_index);
                if (staged_sample && !published && !native_staged_coords &&
-                   !open_pixel && bank_base + sample_span <= 64 &&
+                   !open_pixel && !live_pub_resource &&
+                   bank_base + sample_span <= 64 &&
                    stage_cache_active < ARRAY_SIZE(stage_cache)) {
                   const agx_instr *next_sample = NULL;
                   bool next_reuse_grad = false;
