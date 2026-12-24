@@ -780,8 +780,8 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
          nir_store_var(&b, has_op_v, has_op, 1);
          nir_store_var(&b, op_t_v, nir_bcsel(&b, has_op, op_t, old_committed_t), 1);
 
-         /* Opaque-only callers read this record after traversal ends.
-          * Preserve prior opaque hits across forced suspends unless this
+         /* Shaders read this record after traversal ends, and copy a candidate
+          * they accept into it. Preserve prior hits across suspends unless this
           * callback replaces them. Visibility rays consume only status, and
           * end here. */
          nir_def *vis_fast = nir_iand(
