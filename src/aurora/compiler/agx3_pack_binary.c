@@ -5295,10 +5295,10 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
     * mode-specific ABI; only the relocatable profile can choose a new base.
     */
    /* A fragment 3D sample relocates with implicit derivatives or with a
-    * plain explicit level; a compute one with any plain explicit level
-    * (agx3_m5_banked_explicit_3d()). G18G returned above. */
+    * plain explicit level; vertex and compute ones with any plain explicit
+    * level (agx3_m5_banked_explicit_3d()). G18G returned above. */
    const bool m5_explicit_3d = enc == AGX_ISA_ENCODING_AGX3C && three_d &&
-      !vertex_stage && agx3_m5_banked_explicit_3d(I);
+      agx3_m5_banked_explicit_3d(I);
    const bool m5_fragment_3d = enc == AGX_ISA_ENCODING_AGX3C && three_d &&
       !vertex_stage && !compute_stage &&
       (implicit_lod || (published && (immediate_lod || biased_lod)));
@@ -19355,12 +19355,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             const bool m5_fragment_3d =
                ctx->stage == MESA_SHADER_FRAGMENT &&
                I->lod_mode == AGX_LOD_MODE_AUTO_LOD;
-            /* XYZ and a plain explicit level move as one eight-half group
-             * in fragment and compute programs; G18G keeps its own
-             * sampler layout. */
+            /* XYZ and a plain explicit level move together in fragment,
+             * compute, and vertex programs (8 halves in fragment/compute and
+             * immediate-level vertex, 16 halves for register-level vertex);
+             * G18G keeps its own sampler layout. */
             const bool m5_explicit_3d =
                (ctx->stage == MESA_SHADER_FRAGMENT ||
-                ctx->stage == MESA_SHADER_COMPUTE) &&
+                ctx->stage == MESA_SHADER_COMPUTE ||
+                ctx->stage == MESA_SHADER_VERTEX) &&
                !ctx->key->dev.emit_agx3d && agx3_m5_banked_explicit_3d(I);
             const bool m5_banked_3d =
                enc == AGX_ISA_ENCODING_AGX3C && I->dim == AGX_DIM_3D &&
