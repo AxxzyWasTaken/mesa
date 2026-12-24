@@ -753,6 +753,19 @@ if with_tests
     suite : ['asahi'],
   )
 
+  # Includes the OpenCL source, which reads memory through several types.
+  test(
+    'hk_gen1_as_copy',
+    executable(
+      'hk_gen1_as_copy_test',
+      files('tests/test-hk-gen1-as-copy.c'),
+      include_directories : [inc_include, inc_src],
+      c_args : [c_msvc_compat_args, no_override_init_args,
+                '-fno-strict-aliasing'],
+    ),
+    suite : ['asahi'],
+  )
+
   test(
     'hk_agx3c_as_precomp',
     executable(

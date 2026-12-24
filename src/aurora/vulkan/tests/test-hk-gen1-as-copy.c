@@ -1,0 +1,271 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * Run the Gen1 acceleration structure copy kernels on the CPU.
+ *
+ * Their launches do not grow with the acceleration structure object, so every
+ * thread goes over a share of the live data. Check that the shares of all
+ * threads together copy and rebase all of a structure and write nothing else,
+ * for launches from a single thread to one with nothing to do for most.
+ */
+#include "util/macros.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* What as_properties.cl needs of OpenCL C. Threads run one at a time. */
+#define global
+#define KERNEL(wg_size) static UNUSED void
+#define min(a, b) MIN2(a, b)
+#define max(a, b) MAX2(a, b)
+static struct {
+   uint32_t x;
+} cl_global_id;
+#include "aurora/libagx/as_properties.cl"
+
+#undef NDEBUG
+#include <assert.h>
+
+#define SLOT        LIBAGX_GEN1_AS_SLOT_BYTES
+#define OBJECT_MAX  (512u * 1024u)
+#define UNTOUCHED   0xa5
+#define DEST_ID     0x1234u
+#define INSTANCES   2u
+#define RECORD_MARK 0x1au
+
+/* An object of size bytes at data that holds a structure. */
+struct object {
+   uint8_t *data;
+   uint64_t size;
+   struct libagx_gen1_as_metadata live;
+   uint32_t entry[4];
+};
+
+static uint32_t rng = 1;
+
+static uint32_t
+rnd(uint32_t bound)
+{
+   rng ^= rng << 13;
+   rng ^= rng >> 17;
+   rng ^= rng << 5;
+   return rng % bound;
+}
+
+static void
+fill_random(uint8_t *data, uint64_t bytes)
+{
+   for (uint64_t i = 0; i < bytes; ++i)
+      data[i] = rnd(256);
+}
+
+/* A structure of random nodes and, for instances, records whose second slot
+ * often looks like a node, in an object with room to spare after it. */
+static void
+make_source(struct object *o, bool instances, uint32_t slots, bool retained,
+            bool table)
+{
+   const uint64_t tail = (uint64_t)slots * SLOT;
+   uint64_t *words = (uint64_t *)o->data;
+   uint32_t records = 0;
+
+   fill_random(o->data, o->size);
+   for (uint32_t s = 3; s < slots; ++s) {
+      uint8_t *slot = o->data + (uint64_t)s * SLOT;
+      if (instances && s + 1 < slots && rnd(3) == 0) {
+         uint64_t *pointer = (uint64_t *)(o->data + tail) + 2 * records++;
+         pointer[0] = (uint64_t)s * SLOT + 4;
+         pointer[1] = rnd(8) ? 1 : 0;
+         slot[0] = RECORD_MARK;
+         slot[SLOT] = rnd(2) ? 0xa0 : rnd(256);
+         /* Only a record that a pointer names is restored. */
+         if (!pointer[1])
+            slot[SLOT] = 0;
+         ++s;
+      } else {
+         slot[0] = rnd(2) ? 0xa0 + 2 * rnd(5) : 0x48;
+      }
+   }
+   o->data[0] = 0xa0;
+   words[LIBAGX_GEN1_AS_SIZE_WORD] = tail;
+   words[LIBAGX_GEN1_AS_TAIL_WORD] = tail;
+   words[LIBAGX_GEN1_AS_POINTER_WORD] = tail;
+
+   o->live = (struct libagx_gen1_as_metadata){
+      .native_base = (uint64_t)(uintptr_t)o->data,
+      .image_bytes = tail + 16 * records,
+      .leaf_bound = records,
+      .geometry_type = instances ? INSTANCES : 0,
+      .resource_id = 7,
+      .version = LIBAGX_GEN1_AS_METADATA_VERSION,
+   };
+   o->live.storage_bytes = o->live.image_bytes;
+   if (retained) {
+      o->live.retained_offset = ALIGN_POT(o->live.image_bytes, 256) + 256;
+      o->live.retained_bytes = 108 + 4 * rnd(5000);
+      o->live.storage_bytes = o->live.retained_offset + o->live.retained_bytes;
+   }
+
+   memset(o->entry, 0, sizeof(o->entry));
+   if (table) {
+      const uint32_t geometries = 1 + rnd(6), primitives = 1 + rnd(300);
+      const uint64_t offset = ALIGN_POT(o->live.storage_bytes, 16) + 16 * rnd(9);
+      const uint64_t address = (uint64_t)(uintptr_t)o->data + offset;
+      uint32_t *header = (uint32_t *)(o->data + offset);
+      header[0] = LIBAGX_GEN1_VERTEX_TABLE_MAGIC;
+      header[1] = geometries;
+      header[2] = ALIGN_POT(16 + 4 * geometries, 16);
+      header[3] = primitives;
+      o->entry[0] = (uint32_t)address;
+      o->entry[1] = address >> 32;
+      o->entry[2] = geometries;
+      o->entry[3] = primitives;
+      assert(offset + header[2] + 36 * primitives <= o->size);
+   }
+}
+
+/* What a copy with a rebase by delta must leave in the destination. */
+static void
+expect_copy(struct object *e, const struct object *src, uint8_t *address,
+            bool compact, uint32_t delta)
+{
+   const struct libagx_gen1_as_metadata *live = &src->live;
+   uint64_t *words = (uint64_t *)e->data;
+
+   memset(e->data, UNTOUCHED, e->size);
+   memcpy(e->data, src->data, live->image_bytes);
+   words[LIBAGX_GEN1_AS_BASE_WORD] = (uint64_t)(uintptr_t)address;
+   ((uint32_t *)&words[LIBAGX_GEN1_AS_ID_WORD])[0] = DEST_ID;
+
+   const uint64_t slots = words[LIBAGX_GEN1_AS_TAIL_WORD] / SLOT;
+   for (uint64_t s = 0; delta && s < slots; ++s) {
+      uint32_t *node = (uint32_t *)(e->data + s * SLOT);
+      if (s == 1 || s == 2)
+         continue;
+      if ((node[0] & 0xff) == RECORD_MARK) {
+         ++s; /* its second slot is no node, whatever it looks like */
+      } else if (libagx_gen1_as_is_node(node[0])) {
+         const uint32_t child =
+            ((node[10] << 16) | (node[12] & 0xffff)) + delta;
+         node[10] = (node[10] & 0xffff0000u) | (child >> 16);
+         node[12] = (node[12] & 0xffff0000u) | (child & 0xffff);
+      }
+   }
+
+   e->live = *live;
+   e->live.native_base = (uint64_t)(uintptr_t)address;
+   e->live.resource_id = DEST_ID;
+   uint64_t end = live->storage_bytes;
+   if (compact) {
+      end = live->image_bytes;
+      if (live->retained_bytes) {
+         e->live.retained_offset = ALIGN_POT(live->image_bytes, 8);
+         end = e->live.retained_offset + live->retained_bytes;
+      }
+      e->live.storage_bytes = end;
+   }
+   if (live->retained_bytes)
+      memcpy(e->data + e->live.retained_offset,
+             src->data + live->retained_offset, live->retained_bytes);
+
+   memset(e->entry, 0, sizeof(e->entry));
+   if (src->entry[2]) {
+      const uint64_t from = (src->entry[0] | (uint64_t)src->entry[1] << 32) -
+                            (uint64_t)(uintptr_t)src->data;
+      const uint64_t to = compact ? ALIGN_POT(end, 16) : from;
+      const uint64_t table = (uint64_t)(uintptr_t)address + to;
+      memcpy(e->data + to, src->data + from,
+             ALIGN_POT(16 + 4 * src->entry[2], 16) + 36 * src->entry[3]);
+      e->entry[0] = (uint32_t)table;
+      e->entry[1] = table >> 32;
+      e->entry[2] = src->entry[2];
+      e->entry[3] = src->entry[3];
+   }
+}
+
+/* Run every thread of a launch, starting with a random one. */
+#define LAUNCH(threads, kernel, ...)                                           \
+   do {                                                                        \
+      const uint32_t first_ = rnd(threads);                                    \
+      for (uint32_t t_ = 0; t_ < (threads); ++t_) {                            \
+         cl_global_id.x = (first_ + t_) % (threads);                           \
+         kernel(__VA_ARGS__, threads);                                         \
+      }                                                                        \
+   } while (0)
+
+static void
+check(struct object *src, struct object *dst, struct object *expected,
+      bool compact, uint32_t delta, uint32_t max_threads)
+{
+   uint64_t *image = (uint64_t *)dst->data, *source = (uint64_t *)src->data;
+   uint64_t *metadata = (uint64_t *)&src->live;
+   const uint32_t pieces = DIV_ROUND_UP(src->size, 16);
+   const uint32_t slots = DIV_ROUND_UP(src->size, SLOT);
+   const uint32_t records = src->size / 128;
+
+   memset(dst->data, UNTOUCHED, dst->size);
+   memset(dst->entry, UNTOUCHED, sizeof(dst->entry));
+   memset(&dst->live, UNTOUCHED, sizeof(dst->live));
+
+   LAUNCH(MIN2(pieces, max_threads), libagx_gen1_as_copy, image, source,
+          (uint64_t *)&dst->live, metadata, DEST_ID, compact, dst->entry,
+          src->entry, dst->size, src->size);
+   if (delta) {
+      LAUNCH(MIN2(slots, max_threads), libagx_gen1_as_rebase, image, 0, delta,
+             slots);
+      LAUNCH(MIN2(records, max_threads), libagx_gen1_as_restore_records, image,
+             0, source, 0, metadata, records);
+   }
+
+   expect_copy(expected, src, dst->data, compact, delta);
+   assert(!memcmp(dst->data, expected->data, dst->size));
+   assert(!memcmp(&dst->live, &expected->live, sizeof(dst->live)));
+   assert(!memcmp(dst->entry, expected->entry, sizeof(dst->entry)));
+}
+
+static bool
+alloc_object(struct object *o)
+{
+   *o = (struct object){.data = aligned_alloc(16384, OBJECT_MAX)};
+   return o->data != NULL;
+}
+
+int
+main(void)
+{
+   static const uint32_t max_threads[] = {
+      1, 3, 32, 1000, LIBAGX_GEN1_AS_COPY_MAX_THREADS,
+   };
+   struct object src, dst, expected;
+   unsigned checks = 0;
+
+   if (!alloc_object(&src) || !alloc_object(&dst) || !alloc_object(&expected))
+      return 1;
+
+   for (unsigned i = 0; i < 64; ++i) {
+      /* Up to 2048 slots, and often so few that the retained data or the
+       * vertex table is longer than the image. */
+      const uint32_t slots = 3 + rnd(rnd(3) ? 2046 : 8);
+      src.size = OBJECT_MAX - 16 * rnd(1024);
+      dst.size = expected.size = OBJECT_MAX - 16 * rnd(1024);
+      make_source(&src, i & 1, slots, i & 2, i & 4);
+
+      for (unsigned t = 0; t < ARRAY_SIZE(max_threads); ++t) {
+         for (unsigned compact = 0; compact < 2; ++compact) {
+            const uint32_t delta = rnd(3) ? rnd(256) : 0;
+            check(&src, &dst, &expected, compact, delta, max_threads[t]);
+            checks++;
+         }
+      }
+   }
+
+   free(src.data);
+   free(dst.data);
+   free(expected.data);
+   printf("hk_gen1_as_copy: ok (%u copies)\n", checks);
+   return 0;
+}

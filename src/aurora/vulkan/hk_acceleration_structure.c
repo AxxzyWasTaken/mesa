@@ -4948,6 +4948,14 @@ hk_gen1_as_chain_barrier(struct hk_cmd_buffer *cmd)
              : AGX_BARRIER_ALL;
 }
 
+/* The size of a launch that goes over the pieces of a structure that has room
+ * for this many (LIBAGX_GEN1_AS_COPY_MAX_THREADS). */
+static uint32_t
+hk_gen1_as_copy_threads(uint64_t pieces)
+{
+   return MIN2(pieces, LIBAGX_GEN1_AS_COPY_MAX_THREADS);
+}
+
 /* Moves the image at image (serialized: inside a serialized blob) by delta
  * slots relative to its traversal base, then restores the instance-record
  * slots the node scan cannot tell apart from nodes, from source. bytes bounds
@@ -4959,12 +4967,17 @@ hk_gen1_as_rebase(struct hk_cmd_buffer *cmd, uint64_t image, bool serialized,
 {
    if (!delta)
       return;
-   libagx_gen1_as_rebase(cmd, agx_1d(DIV_ROUND_UP(bytes, LIBAGX_GEN1_AS_SLOT_BYTES)),
+   const uint32_t slots = DIV_ROUND_UP(bytes, LIBAGX_GEN1_AS_SLOT_BYTES);
+   const uint32_t records = MAX2(bytes / 128, 1);
+   const uint32_t slot_threads = hk_gen1_as_copy_threads(slots);
+   const uint32_t record_threads = hk_gen1_as_copy_threads(records);
+   libagx_gen1_as_rebase(cmd, agx_1d(slot_threads),
                          hk_gen1_as_chain_barrier(cmd), image, serialized,
-                         delta);
-   libagx_gen1_as_restore_records(cmd, agx_1d(MAX2(bytes / 128, 1)),
+                         delta, slots, slot_threads);
+   libagx_gen1_as_restore_records(cmd, agx_1d(record_threads),
                                   AGX_BARRIER_ALL, image, serialized, source,
-                                  source_serialized, metadata);
+                                  source_serialized, metadata, records,
+                                  record_threads);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -5016,12 +5029,14 @@ hk_CmdCopyAccelerationStructureKHR(
       return;
    const uint32_t delta =
       hk_gen1_as_slot_bias(dev, dst) - hk_gen1_as_slot_bias(dev, src);
-   libagx_gen1_as_copy(cmd, agx_1d(DIV_ROUND_UP(src->size, 16)),
+   const uint32_t threads =
+      hk_gen1_as_copy_threads(DIV_ROUND_UP(src->size, 16));
+   libagx_gen1_as_copy(cmd, agx_1d(threads),
                       delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
                       hk_as_native_va(dst),
                       hk_as_native_va(src), dst_metadata, src_metadata, dst_id,
                       info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
-                      dst_entry, src_entry, dst->size, src->size);
+                      dst_entry, src_entry, dst->size, src->size, threads);
    hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size, delta,
                      hk_as_native_va(src), false, src_metadata);
 }
