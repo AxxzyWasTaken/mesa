@@ -728,6 +728,7 @@ for _vars in (('p@32', 'q@32'),
 
 # Simplify texel-snap fract cancellation:
 #   (a*b + f) - ((a*b + e) - d)  -->  d + (f - e)
+#   (a + c) - (b + c)            -->  a - b  (finite #c, at least one add single-use)
 opt_ffma_offset_cancel = [
     (('~fadd(nnan,ninf,nsz)',
       ('fneg', ('~fadd(nnan,ninf,nsz)', ('~ffma(nnan,ninf,nsz)', 'a@32', 'b@32', '#e'), ('fneg', 'd@32'))),
@@ -737,6 +738,14 @@ opt_ffma_offset_cancel = [
       ('fneg', ('~fadd(nnan,ninf,nsz)', ('fneg', 'd@32'), ('~ffma(nnan,ninf,nsz)', 'a@32', 'b@32', '#e'))),
       ('~ffma(nnan,ninf,nsz)', 'a', 'b', '#f')),
      ('fadd', 'd', ('fsub', 'f', 'e'))),
+    (('~fadd(nnan,ninf,nsz)',
+      ('~fadd(is_used_once,nnan,ninf,nsz)', 'a', '#c(agx_is_finite_float_const)'),
+      ('fneg', ('~fadd(nnan,ninf,nsz)', 'b', '#c'))),
+     ('fadd', 'a', ('fneg', 'b'))),
+    (('~fadd(nnan,ninf,nsz)',
+      ('~fadd(nnan,ninf,nsz)', 'a', '#c(agx_is_finite_float_const)'),
+      ('fneg', ('~fadd(is_used_once,nnan,ninf,nsz)', 'b', '#c'))),
+     ('fadd', 'a', ('fneg', 'b'))),
 ]
 
 opt_flrp_contract = [
@@ -1159,6 +1168,22 @@ static bool
 agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
 {
    return agx_only_read_by_flushing_alu_impl(instr, 0);
+}
+
+static bool
+agx_is_finite_float_const(UNUSED const nir_search_state *state,
+                          const nir_alu_instr *instr, unsigned src,
+                          unsigned num_components, const uint8_t *swizzle)
+{
+   if (!nir_src_is_const(instr->src[src].src))
+      return false;
+
+   for (unsigned i = 0; i < num_components; ++i) {
+      double v = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
+      if (!isfinite(v))
+         return false;
+   }
+   return true;
 }
 """)
 
