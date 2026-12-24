@@ -23,13 +23,20 @@ void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                 void *data, size_t data_size);
 
 static struct hk_cs *last_fill_cs;
+static unsigned fill_count, fast_clear_count;
 
 void
 __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            enum agx_barrier barrier, enum libagx_program idx,
                            void *data, size_t data_size)
 {
-   assert(idx == LIBAGX_FILL_UINT4);
+   if (idx == LIBAGX_FILL_UINT4) {
+      fill_count++;
+   } else {
+      assert(data_size == sizeof(struct libagx_fast_clear_args));
+      assert(idx >= LIBAGX_FAST_CLEAR(0, 0) && idx <= LIBAGX_FAST_CLEAR(4, 2));
+      fast_clear_count++;
+   }
    assert(!cmd->state.query_reset_recording);
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true);
    assert(cs);
@@ -3327,6 +3334,223 @@ test_lazy_general_deferred_clear_vdm(void)
    util_dynarray_fini(&cmd.render_pack_undef_alias_images);
 }
 
+/* A compressed copy of make_clear_test_image()'s layout. */
+static void
+compress_clear_test_image(struct hk_image *img)
+{
+   for (unsigned p = 0; p < img->plane_count; ++p) {
+      struct ail_layout *layout = &img->planes[p].layout;
+      layout->compressed = true;
+      layout->width_px = img->vk.extent.width;
+      layout->height_px = img->vk.extent.height;
+      layout->depth_px = 1;
+      layout->levels = img->vk.mip_levels;
+      layout->metadata_offset_B = layout->size_B / 2;
+      layout->compression_layer_stride_B = 0x10000;
+      for (unsigned l = 0; l < img->vk.mip_levels; ++l) {
+         layout->tilesize_el[l] = (struct ail_tile){64, 64};
+         layout->level_offsets_B[l] = l * 0x1000;
+      }
+      layout->level_offsets_B[img->vk.mip_levels] = 0x100000;
+   }
+}
+
+/* On HAL300 chips a compute job that writes compression metadata leaves texture
+ * reads with the old copy (agx_chip_raw_metadata_writes_stale()). A render pass
+ * that only clears a compressed attachment has to stay a render there, whatever
+ * comes after it: also the end of the command buffer, or compute work.
+ */
+static void
+test_compressed_clear_pass_stays_render(enum agx_chip chip)
+{
+   const bool stale = agx_chip_raw_metadata_writes_stale(chip);
+   assert(stale == (chip != AGX_CHIP_G17P));
+
+   struct hk_physical_device pdev = {0};
+   pdev.queue_family_count = 1;
+   pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device dev = {0};
+   dev.vk.physical = &pdev.vk;
+   dev.dev.chip = chip;
+   struct agx_precompiled_shader dummy_fill = {0};
+   dev.bg_eot.precomp[LIBAGX_FILL_UINT4] = &dummy_fill;
+
+   struct hk_cmd_pool pool = {0};
+   pool.vk.queue_family_index = 0;
+   list_inithead(&pool.free_cs);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.pool = &pool.vk;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[1024 * 1024];
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.streams.map = stream_buf;
+   cmd.uploader.streams.capacity = sizeof(stream_buf);
+   cmd.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_render_pack_reset(&cmd.render_pack);
+
+   struct hk_device_memory mem = {0};
+   struct hk_image z_img = make_clear_test_image(
+      &mem, 0x10000000ULL, 0x200000ULL, 256, 256, VK_FORMAT_D32_SFLOAT,
+      VK_IMAGE_ASPECT_DEPTH_BIT,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      0, 6, 1);
+   struct hk_image plain_z_img = z_img;
+   plain_z_img.planes[0].addr = 0x20000000ULL;
+   compress_clear_test_image(&z_img);
+   struct hk_image rt_img = make_clear_test_image(
+      &mem, 0x30000000ULL, 0x200000ULL, 256, 256,
+      VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1, 1);
+   struct hk_image_view rt_view = make_clear_test_view(
+      &rt_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+
+   enum clear_case {
+      CLEAR_COMPRESSED,
+      CLEAR_UNCOMPRESSED,
+      /* The levels below 16 pixels have no metadata. */
+      CLEAR_SMALL_LEVEL,
+      /* One render that clears an uncompressed colour target as well. */
+      CLEAR_WITH_COLOR,
+      /* The pass goes on in another stream. */
+      CLEAR_THEN_CONTINUE,
+      CLEAR_NOT_STORED,
+      CLEAR_COMPUTE_FOLLOWS,
+      CLEAR_TAKEN_BY_NEXT_PASS,
+      CLEAR_CASES,
+   };
+
+   for (enum clear_case c = 0; c < CLEAR_CASES; ++c) {
+      if (!stale && (c == CLEAR_THEN_CONTINUE || c == CLEAR_NOT_STORED))
+         continue;
+
+      hk_sync_reset(&cmd);
+      cmd.current_cs.cs = NULL;
+      const unsigned level = c == CLEAR_SMALL_LEVEL ? 5 : 0;
+      const uint32_t size = 256 >> level;
+      struct hk_image_view z_view = make_clear_test_view(
+         c == CLEAR_UNCOMPRESSED ? &plain_z_img : &z_img, VK_IMAGE_VIEW_TYPE_2D,
+         VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, level, 0);
+      const bool stored = c != CLEAR_NOT_STORED;
+
+      struct hk_cs *clear = record_render(&cmd);
+      clear->g17p_pass_ends = c != CLEAR_THEN_CONTINUE;
+      clear->cr.process_empty_tiles = stored;
+      clear->cr.width = clear->cr.height = size;
+      clear->tib.nr_samples = 1;
+      cmd.current_cs.gfx = clear;
+      cmd.sync.pass_vdm = clear;
+      cmd.state.gfx.render = (struct hk_rendering_state){
+         .area = {.extent = {size, size}},
+         .layer_count = 1,
+         .color_att_count = c == CLEAR_WITH_COLOR,
+         .color_att[0] = {
+            .iview = &rt_view,
+            .vk_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+            .clear = true,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+         .depth_att = {
+            .iview = &z_view,
+            .vk_format = VK_FORMAT_D32_SFLOAT,
+            .clear = true,
+            .store_op = stored ? VK_ATTACHMENT_STORE_OP_STORE
+                               : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         },
+         .unstored_clears = stored ? 0 : VK_IMAGE_ASPECT_DEPTH_BIT,
+      };
+
+      fill_count = fast_clear_count = 0;
+      const bool replaced = hk_optimize_empty_vdm(&cmd);
+      cmd.current_cs.gfx = NULL;
+      assert(replaced == !stored);
+      /* Only the last stream of a pass can wait for a pass that takes it. */
+      assert(cmd.state.deferred_clear_count ==
+             (!stored || c == CLEAR_THEN_CONTINUE ? 0
+              : c == CLEAR_WITH_COLOR             ? 2
+                                                  : 1));
+
+      if (c == CLEAR_TAKEN_BY_NEXT_PASS) {
+         const VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&z_view),
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {.extent = {size, size}},
+            .layerCount = 1,
+            .pDepthAttachment = &att,
+         };
+         VkRenderingInfo copy;
+         VkRenderingAttachmentInfo copy_col[HK_MAX_RTS], copy_z, copy_s;
+         const VkRenderingInfo *taken = hk_take_deferred_clears(
+            &cmd, &info, &copy, copy_col, &copy_z, &copy_s);
+         assert(taken == &copy);
+         assert(taken->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+         assert(cmd.state.deferred_clear_count == 0);
+         assert(list_is_empty(&cmd.control_streams));
+         assert(fill_count + fast_clear_count == 0);
+         continue;
+      }
+
+      /* Later work waits for the clear, however it is done. */
+      hk_sync_barrier(&cmd, HK_SYNC_GFX, HK_SYNC_ALL);
+      struct hk_cs *after = NULL;
+      if (c == CLEAR_COMPUTE_FOLLOWS) {
+         after = hk_cmd_buffer_get_cs(&cmd, true);
+         assert(after);
+      } else {
+         hk_flush_deferred_clears(&cmd); /* as vkEndCommandBuffer() does */
+      }
+      assert(cmd.state.deferred_clear_count == 0);
+      assert(!vk_command_buffer_has_error(&cmd.vk));
+
+      const bool compressed = c != CLEAR_UNCOMPRESSED && c != CLEAR_SMALL_LEVEL;
+      if (!stored) {
+         assert(list_is_empty(&cmd.control_streams));
+         assert(fill_count + fast_clear_count == 0);
+      } else if (stale && compressed) {
+         assert(fill_count + fast_clear_count == 0);
+         assert(list_first_entry(&cmd.control_streams, struct hk_cs, node) ==
+                clear);
+         assert(clear->type == HK_CS_VDM);
+         assert(clear->cr.process_empty_tiles);
+         assert(clear->scissor.size && clear->depth_bias.size);
+         if (after)
+            assert(after->sync.dep[HK_SYNC_VDM].cut == clear);
+      } else {
+         assert(fast_clear_count == compressed);
+         assert(fill_count == (!compressed || c == CLEAR_WITH_COLOR));
+         list_for_each_entry(struct hk_cs, cs, &cmd.control_streams, node)
+            assert(cs->type == HK_CS_CDM);
+      }
+
+      list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+   }
+
+   list_for_each_entry_safe(struct hk_cs, cs, &pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd.sync_pass_records);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_images);
+}
+
 static void
 test_pending_z_store_hold_buffer_hardening(void)
 {
@@ -3986,6 +4210,10 @@ main(void)
    test_local_att_narrowing_and_chaining();
    test_disjoint_multi_clear_accumulation();
    test_lazy_general_deferred_clear_vdm();
+   test_compressed_clear_pass_stays_render(AGX_CHIP_G17P);
+   test_compressed_clear_pass_stays_render(AGX_CHIP_G17G);
+   test_compressed_clear_pass_stays_render(AGX_CHIP_G17S);
+   test_compressed_clear_pass_stays_render(AGX_CHIP_G18G);
    test_pending_z_store_hold_buffer_hardening();
    test_lazy_general_non_vdm_deferred_clear();
    test_barrier_pending_z_store();

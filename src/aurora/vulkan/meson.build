@@ -1632,6 +1632,18 @@ if with_tests
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_clear_image_device_test = executable('hk_clear_image_device_test',
+    [files('tests/test-hk-clear-image-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args, '-Wl,--wrap=hk_dispatch_precomp'])
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_marker_batch_device_test = executable('hk_marker_batch_device_test',
     [files('tests/test-hk-marker-batch-device.c'), libagx[1],
       libagx_shaders[0]],
@@ -3750,6 +3762,15 @@ if with_tests
   g17p_vulkan_clear_pass_load = executable(
     'g17p-vulkan-clear-pass-load',
     files('tests/agx3b_vulkan_clear_pass_load.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_clear_then_sample = executable(
+    'hk-vulkan-clear-then-sample',
+    files('tests/hk_vulkan_clear_then_sample.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],

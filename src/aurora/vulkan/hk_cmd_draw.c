@@ -9733,7 +9733,9 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
       ((uint64_t)layer * layout->compression_layer_stride_B);
    const uint64_t tile_uncompressed = ail_tile_mode_uncompressed(layout->format);
 
-   if (reset_only) {
+   /* Where fragment shaders can miss a plain write of the metadata, compute has
+    * to sample every tile before it, as the decompression does. */
+   if (reset_only && !agx_chip_raw_metadata_writes_stale(dev->dev.chip)) {
       libagx_reset_compression_metadata(
          cmd, agx_3d(width_tl, height_tl, layer_count), barrier, metadata,
          tile_uncompressed, layout->compression_layer_stride_B / 8, width_tl,
@@ -9741,12 +9743,12 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
       return true;
    }
 
-   uint32_t pack_mode;
+   uint32_t pack_mode = 0;
    const enum agx_channels channels = ail_pixel_format[layout->format].channels;
    if (layout->tiling != AIL_TILING_GPU || !dev->samplers.table.bo ||
        (layout->sample_count_sa != 1 && layout->sample_count_sa != 2 &&
         layout->sample_count_sa != 4) ||
-       !hk_g17p_decompress_pack_mode(channels, &pack_mode))
+       (!reset_only && !hk_g17p_decompress_pack_mode(channels, &pack_mode)))
       return false;
 
    const bool msaa = layout->sample_count_sa > 1;
@@ -9788,6 +9790,16 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
    if (!desc_va)
       return false;
 
+   if (reset_only) {
+      libagx_agx3_reset_compression_metadata(
+         cmd, agx_3d(width_tl, height_tl, layer_count), barrier, desc_va,
+         dev->samplers.table.bo->va->addr, metadata, tile_uncompressed,
+         layout->compression_layer_stride_B / 8, width_tl, height_tl,
+         ail_metadata_tile(layout).height_el, 0, 0,
+         util_logbase2(layout->sample_count_sa), layered ? 1 : 0);
+      return true;
+   }
+
    const struct ail_tile tile = layout->tilesize_el[level];
    const uint32_t level_width_px = u_minify(layout->width_px, level);
    const uint32_t level_height_px = u_minify(layout->height_px, level);
@@ -9799,7 +9811,7 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
       layout->layer_stride_B, layout->compression_layer_stride_B / 8,
       align(level_width_px, tile.width_el), level_width_px, level_height_px,
       width_tl, height_tl, tile.width_el, tile.height_el,
-      ail_metadata_tile(layout).height_el, 0, pack_mode,
+      ail_metadata_tile(layout).height_el, 0, pack_mode, 0,
       util_logbase2(layout->sample_count_sa), layered ? 1 : 0);
    return true;
 }

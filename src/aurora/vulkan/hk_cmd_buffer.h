@@ -6051,7 +6051,8 @@ struct hk_cmd_buffer {
           * so a disjoint following render pass must flush it first. */
          bool non_att_visible;
          /* Finalized clear-only VDM stream kept alive when an empty clear
-          * pass is deferred on native AGX3 / M5. Dropped if every cleared
+          * pass, or on M5 vkCmdClear*Image() of a compressed image, is
+          * deferred on native AGX3 / M5. Dropped if every cleared
           * attachment it owns is absorbed or superseded; left in
           * control_streams when a later render pass flushes it, so the clear
           * stays on VDM without a VDM->CDM->VDM crossing; dropped for a

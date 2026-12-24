@@ -379,6 +379,8 @@ target_supports_program(const char *target, const nir_function *func)
       return !strcmp(target, "g17g");
    if (!strcmp(func->name, "libagx_agx3_decompress"))
       return target_has_spill_decompress(target);
+   if (!strcmp(func->name, "libagx_agx3_reset_compression_metadata"))
+      return agx_chip_raw_metadata_writes_stale(target_chip(target));
 
    if (!strcmp(target, "g17g") &&
        !strncmp(func->name, "libagx_d3d12_", strlen("libagx_d3d12_")))
@@ -759,7 +761,8 @@ compile_variant(FILE *fp_c, const nir_shader *kernel,
       }
 
       if (!strcmp(libfunc->name, "libagx_m5_decompress_rgba16f") ||
-          !strcmp(libfunc->name, "libagx_agx3_decompress")) {
+          !strcmp(libfunc->name, "libagx_agx3_decompress") ||
+          !strcmp(libfunc->name, "libagx_agx3_reset_compression_metadata")) {
          key.g17p_texture_uniform_base = AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
          NIR_PASS(_, clone, nir_shader_intrinsics_pass,
                   lower_m5_decompress_load, nir_metadata_none, NULL);

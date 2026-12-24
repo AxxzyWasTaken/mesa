@@ -9011,7 +9011,9 @@ hk_m5_is_compressed_r11(const struct hk_image *image)
  *    compression metadata to uncompressed on full-level overwrites (or
  *    decompress in place via libagx_agx3_decompress on partial rectangles,
  *    skipping tiles that are already uncompressed) and then store raw 32-bit
- *    words directly into the GPU-tiled body.
+ *    words directly into the GPU-tiled body. On M5 both sample a tile before
+ *    they write its metadata: fragment shaders could go on using the old one
+ *    otherwise (agx_chip_raw_metadata_writes_stale()).
  *  - Reads from compressed B10G11R11 (CopyImageToBuffer, CopyImage) stay
  *    strictly read-only: each thread inspects the source 16x16 tile's 64-bit
  *    metadata word and loads raw 32-bit words from the packed body for
@@ -10512,10 +10514,9 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
 
    /* Graphics-stage PBE imageStore writes to compressed storage images stay in
     * the PBE/compression coherency domain and race with out-of-band raw device
-    * loads. On M5 (G17S), raw CDM device-memory writes to compressed
-    * destinations also bypass the on-chip texture/AIL compression-metadata
-    * cache populated by prior render-pass sampling, causing subsequent texture
-    * reads to decode stale metadata against fresh pixels (0xffffffff / -NaN).
+    * loads. Raw writes to a compressed destination can also leave texture reads
+    * with stale metadata (0xffffffff / -NaN), see
+    * agx_chip_raw_metadata_writes_stale().
     * Compressed MSAA images also achieve high hardware compression ratios
     * where copying the full uncompressed backing store transfers far more DRAM
     * traffic than the compressed meta path. */
@@ -10523,7 +10524,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       src->vk.usage | dst->vk.usage |
       src->vk.stencil_usage | dst->vk.stencil_usage;
    const bool disallow_compressed =
-      agx_chip_hal300_path(dev->dev.chip) ||
+      agx_chip_raw_metadata_writes_stale(dev->dev.chip) ||
       (all_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
       src->vk.samples > VK_SAMPLE_COUNT_1_BIT;
 
