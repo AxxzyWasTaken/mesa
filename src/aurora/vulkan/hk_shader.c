@@ -19234,8 +19234,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       nir->info.stage == MESA_SHADER_GEOMETRY ||
       nir->info.stage == MESA_SHADER_TESS_CTRL;
    const bool allow_scratch =
-      (!nir->info.internal ||
-       (allow_internal_scratch && hk_compute_launch_takes_scratch(&dev->dev))) &&
+      (allow_internal_scratch ? hk_compute_launch_takes_scratch(&dev->dev)
+                              : !nir->info.internal) &&
       !hk_vertex_program_lacks_scratch(
          nir->info.stage, sw_stage,
          hk_queue_lacks_vertex_scratch(&dev->dev));

@@ -4141,6 +4141,97 @@ check_stats_of_refusals(const char *path)
    free(pdev);
 }
 
+/* FS2CS compiles application VS+FS shaders, so the fused compute NIR must not
+ * carry nir_builder_init_simple_shader()'s info.internal flag (which triggers
+ * software IEEE flog2/fdiv/frcp expansion in agx_nir_lower_math). In AGX3B
+ * block-store mode, single-triangle draws keep the fallback !full_cover
+ * quadrant loop rolled while leaving the full_cover fast loop unrollable;
+ * two-triangle draws leave both loops unrollable so M3 (no compute CProg
+ * preamble) stays within HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS. */
+static void
+check_app_shader_internal_and_slow_loop_unroll(void)
+{
+   nir_shader *vs = make_fullscreen_vs();
+   nir_shader *fs = make_test_fs(TEST_FS_AFFINE_TEX);
+   struct agx_robustness vbo_rs = {0};
+
+   /* 1-triangle block-store draw: !info.internal, fast loop unrollable,
+    * fallback !full_cover loop marked dont_unroll. */
+   struct hk_fs2cs_key key1 = {
+      .vs_id = 910,
+      .fs_id = 911,
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_count = 1,
+      .block_fmt = HK_FS2CS_BLOCK_F16_4,
+      .pbe_set = 2,
+      .rts = {{.base_type = HK_FS2CS_RT_FLOAT,
+               .clamp_mode = HK_FS2CS_CLAMP_NONE,
+               .write_mask = 0xf,
+               .fs_loc = 0}},
+   };
+   nir_shader *cs1 = hk_nir_build_fs2cs(vs, fs, &key1, vbo_rs, NULL);
+   CHECK(cs1 != NULL);
+   CHECK(!cs1->info.internal);
+
+   nir_function_impl *impl1 = nir_shader_get_entrypoint(cs1);
+   unsigned fast_loops = 0, slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl1->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control ==
+                  nir_loop_control_dont_unroll);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs1);
+
+   /* 2-triangle strip block-store draw: !info.internal, both loops unrollable. */
+   struct hk_fs2cs_key key2 = key1;
+   key2.num_verts = 4;
+   key2.topology = HK_FS2CS_TOPO_TRI_STRIP;
+   nir_shader *cs2 = hk_nir_build_fs2cs(vs, fs, &key2, vbo_rs, NULL);
+   CHECK(cs2 != NULL);
+   CHECK(!cs2->info.internal);
+
+   nir_function_impl *impl2 = nir_shader_get_entrypoint(cs2);
+   fast_loops = 0;
+   slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl2->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control == nir_loop_control_none);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs2);
+
+   ralloc_free(vs);
+   ralloc_free(fs);
+}
+
 int
 main(void)
 {
@@ -4184,6 +4275,7 @@ main(void)
    check_fs2cs_read_img_scope();
    check_fs2cs_buffer_active_cdm_ro_paired();
    check_agx3b_block_store_rmw_draw_shape();
+   check_app_shader_internal_and_slow_loop_unroll();
    check_stats_of_refusals(stats_path);
 
    unlink(stats_path);

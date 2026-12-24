@@ -2569,6 +2569,11 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "hk_fs2cs");
    nir_shader *cs = b.shader;
+   /* FS2CS fuses application VS+FS shaders into a compute dispatch; clear the
+    * driver-internal flag set by nir_builder_init_simple_shader() so app-math
+    * lowering (e.g. hardware flog2/frcp/fdiv instead of software IEEE
+    * emulations) and AGX3 compute passes match the original graphics shaders. */
+   cs->info.internal = false;
    cs->info.workgroup_size[0] = wg_sz;
    cs->info.workgroup_size[1] = wg_sz;
    cs->info.workgroup_size[2] = 1;
@@ -3138,6 +3143,14 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
             nir_local_variable_create(b.impl, glsl_uint_type(), "fs2cs_slow_q");
          nir_store_var(&b, slow_q_var, nir_imm_int(&b, 0), 1);
          slow_loop = nir_push_loop(&b);
+         /* Keep the fallback !full_cover quadrant loop rolled on single-triangle
+          * draws so NIR does not duplicate the general homogeneous rasterizer 4x
+          * into cold code alongside the 4x-unrolled full_cover fast path.
+          * Two-triangle draws keep the slow loop unrolled so M3 (no compute
+          * CProg preamble) does not carry both triangles' setup equations across
+          * a loop backedge and exceed HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS. */
+         if (!has_tri1)
+            slow_loop->control = nir_loop_control_dont_unroll;
          nir_def *q = nir_load_var(&b, slow_q_var);
          nir_push_if(&b, nir_uge_imm(&b, q, 4));
          nir_jump(&b, nir_jump_break);
