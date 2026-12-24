@@ -1439,22 +1439,42 @@ hk_rt_emit_stage_dispatch(nir_builder *b, struct hk_rt_compiler *compiler,
       hi = ranges[n - 1].last;
    }
 
-   if (n == count) {
-      hk_rt_emit_switch(b, handle, ranges, n, lo, hi,
-                        hk_rt_emit_dispatch_target, &dispatch);
-      return;
+   nir_def *key = handle;
+   if (n != count) {
+      /* Some stage has more than one range: find out which stage it is first. */
+      nir_variable *call =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "rt.call");
+      nir_store_var(b, call, nir_imm_int(b, count), 0x1);
+      hk_rt_select_target(b, call, handle, ranges, n, lo, hi);
+      for (uint32_t i = 0; i < count; ++i)
+         ranges[i] = (struct hk_rt_handle_range){i, i, i};
+
+      key = nir_load_var(b, call);
+      n = count;
+      lo = 0;
+      hi = never_null ? count - 1 : count;
    }
 
-   /* Some stage has more than one range: find out which stage it is first. */
-   nir_variable *call =
-      nir_local_variable_create(b->impl, glsl_uint_type(), "rt.call");
-   nir_store_var(b, call, nir_imm_int(b, count), 0x1);
-   hk_rt_select_target(b, call, handle, ranges, n, lo, hi);
-   for (uint32_t i = 0; i < count; ++i)
-      ranges[i] = (struct hk_rt_handle_range){i, i, i};
-   hk_rt_emit_switch(b, nir_load_var(b, call), ranges, count, 0,
-                     never_null ? count - 1 : count,
-                     hk_rt_emit_dispatch_target, &dispatch);
+   /* Ask once if there may be a stage at all. Every way through the switch
+    * then runs one, unless there are handles without a stage in between, and
+    * the compiler can move what all the stages do in front of the switch
+    * (agx_nir_opt_hoist_if_loads). It also saves the last test of each chain. */
+   nir_def *any = NULL;
+   if (n > 1) {
+      const struct hk_rt_handle_range all = {
+         .first = ranges[0].first,
+         .last = ranges[n - 1].last,
+      };
+      any = hk_rt_in_range(b, key, &all, lo, hi);
+      lo = all.first;
+      hi = all.last;
+   }
+   if (any)
+      nir_push_if(b, any);
+   hk_rt_emit_switch(b, key, ranges, n, lo, hi, hk_rt_emit_dispatch_target,
+                     &dispatch);
+   if (any)
+      nir_pop_if(b, NULL);
 }
 
 static void

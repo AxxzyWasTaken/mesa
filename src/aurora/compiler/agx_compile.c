@@ -33522,9 +33522,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    if (!nir->info.internal && !key->is_helper) {
       bool hoisted_if_alu = false;
       NIR_PASS(hoisted_if_alu, nir, agx_nir_opt_hoist_if_common_alu);
+      /* Addresses are lowered by now, so that whole chains match. */
+      bool hoisted_if_loads = false;
+      NIR_PASS(hoisted_if_loads, nir, agx_nir_opt_hoist_if_loads);
       bool sunk_phi_bcsel = false;
       NIR_PASS(sunk_phi_bcsel, nir, agx_nir_opt_sink_phi_bcsel);
-      if (hoisted_if_alu || sunk_phi_bcsel) {
+      if (hoisted_if_alu || hoisted_if_loads || sunk_phi_bcsel) {
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
          if (sunk_phi_bcsel) {

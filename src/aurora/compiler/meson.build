@@ -24,6 +24,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_global_atomic64.c',
   'agx_nir_opt_factor_const_mul.c',
   'agx_nir_opt_hoist_fanin_alu.c',
+  'agx_nir_opt_hoist_if_loads.c',
   'agx_nir_opt_nonneg_idiv.c',
   'agx_nir_opt_half_bitfield_extract.c',
   'agx_nir_opt_flatten_loads.c',
@@ -1506,6 +1507,19 @@ if with_tests
     executable(
       'agx_nir_opt_select_load_test',
       files('test/test-opt-select-load.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_opt_hoist_if_loads',
+    executable(
+      'agx_nir_opt_hoist_if_loads_test',
+      files('test/test-opt-hoist-if-loads.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
