@@ -391,6 +391,10 @@ bool agx_nir_lower_sample_intrinsics(struct nir_shader *shader,
 bool agx_nir_lower_sample_intrinsics_wide(struct nir_shader *shader,
                                           bool ignore_sample_mask_without_msaa);
 
+bool agx_nir_notices_samples(const struct nir_shader *shader);
+
+bool agx_nir_lower_multisample_off(struct nir_shader *shader, bool per_pixel);
+
 uint32_t agx_tilebuffer_total_size(struct agx_tilebuffer_layout *tib);
 
 enum pipe_format

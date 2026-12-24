@@ -1635,6 +1635,24 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
    }
 }
 
+/*
+ * Whether the draw is not multisampled (GL_MULTISAMPLE is off) although its
+ * target is. A primitive then covers a pixel as if there was one sample at the
+ * center of the pixel, and all samples get the result. The hardware does that
+ * if a draw has the "Primitive MSAA" bit.
+ *
+ * The blitter is left out. It covers whole pixels, and its shaders copy each
+ * sample, whatever its rasterizer state says.
+ */
+static bool
+agx_multisample_off(const struct agx_batch *batch)
+{
+   const struct agx_context *ctx = batch->ctx;
+
+   return util_framebuffer_get_num_samples(&batch->key) > 1 &&
+          !ctx->rast->base.multisample && !ctx->blitter->running;
+}
+
 /* What the scissors for the coming draw have to be clipped to the viewports for.
  *
  * It only makes a difference for viewports with an edge between two pixels. It
@@ -1652,6 +1670,10 @@ agx_viewport_pixel_inset(const struct agx_batch *batch)
        rast->fill_front != PIPE_POLYGON_MODE_FILL ||
        rast->fill_back != PIPE_POLYGON_MODE_FILL)
       return (struct agx_pixel_inset){0};
+
+   /* Only the center of a pixel counts. */
+   if (agx_multisample_off(batch))
+      return agx_pixel_inset_samples(0x88, 1);
 
    return agx_pixel_inset_samples(batch->uniforms.ppp_multisamplectl,
                                   batch->tilebuffer_layout.nr_samples);
@@ -3914,6 +3936,20 @@ agx_forget_shade_model_qualifiers(nir_shader *nir)
       nir->info.known_interpolation_qualifiers = false;
 }
 
+/*
+ * Whether a fragment shader that runs once per sample can run once per pixel
+ * instead when a draw is not multisampled. It can't if it reads the
+ * framebuffer, where each sample has its own value. And M6 draws with shaders
+ * that write memory need a program for each sample (agx_g18_msaa_memory_shader).
+ */
+static bool
+agx_fs_can_run_per_pixel(const struct agx_device *dev,
+                         const struct agx_uncompiled_shader *so)
+{
+   return !so->info.uses_fbfetch &&
+          !(agx_chip_is_agx3d(dev->chip) && so->info.writes_memory);
+}
+
 /* The hardware interpolates at most AGX_MAX_INTERPOLATED_WORDS user words.
  * When the driver synthesized gl_PrimitiveID for a tessellation evaluation
  * shader or a passthrough geometry shader, drop it again if keeping it would
@@ -4123,6 +4159,11 @@ agx_compile_variant(struct agx_device *dev,
       agx_gallium_preprocess_nir(dev, pre_gs);
    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       struct asahi_fs_shader_key *key = &key_->fs;
+
+      if (key->multisample_off)
+         NIR_PASS(_, nir, agx_nir_lower_multisample_off,
+                  agx_fs_can_run_per_pixel(dev, so));
+
       const bool writes_sample_mask =
          nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
 
@@ -5976,6 +6017,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       so->info.writes_memory = nir->info.writes_memory;
       so->info.writes_api_sample_mask =
          nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
+      so->info.notices_samples = agx_nir_notices_samples(nir);
       agx_nir_analyze_fs_color_output_masks(
          nir, so->info.fs_unconditional_color_masks, &so->info.fs_uses_discard);
       so->info.inputs_linear_shaded = nir->info.linear_varyings;
@@ -7700,6 +7742,26 @@ agx_fs_inline_uniforms(struct agx_context *ctx,
    }
 }
 
+/* Whether the draw needs a fragment shader that doesn't notice the samples */
+static bool
+agx_fs_multisample_off(const struct agx_batch *batch)
+{
+   return agx_multisample_off(batch) &&
+          batch->ctx->stage[MESA_SHADER_FRAGMENT].shader->info.notices_samples;
+}
+
+/* Whether the bound variant of the fragment shader runs once per sample */
+static bool
+agx_fs_runs_per_sample(const struct agx_batch *batch)
+{
+   const struct agx_compiled_shader *fs = batch->ctx->fs;
+
+   return fs && fs->so && fs->so->info.uses_sample_shading &&
+          !(agx_fs_multisample_off(batch) &&
+            agx_fs_can_run_per_pixel(agx_device(batch->ctx->base.screen),
+                                     fs->so));
+}
+
 static bool
 agx_update_fs(struct agx_batch *batch)
 {
@@ -7773,6 +7835,8 @@ agx_update_fs(struct agx_batch *batch)
          key.rt_formats[i] = batch->key.cbufs[i].format;
       }
    }
+
+   key.multisample_off = agx_fs_multisample_off(batch);
 
    if (ctx->g17g_mrt_split)
       key.g17g_mrt_output = ctx->g17g_mrt_rt + 1;
@@ -7882,7 +7946,7 @@ agx_update_fs(struct agx_batch *batch)
     * unrolled depth stores. Keep write_z in the compiled shader's state
     * metadata for PPP, but do not link another store from unused exports. */
    if (agx_chip_is_agx3d(dev->chip) && (nr_samples == 2 || nr_samples == 4) &&
-       ctx->fs->so && ctx->fs->so->info.uses_sample_shading &&
+       agx_fs_runs_per_sample(batch) &&
        !ctx->fs->epilog_key.sample_shading &&
        ctx->fs->b.info.writes_sample_mask && ctx->fs->epilog_key.write_z) {
       link_key.epilog.fs.link.write_z = false;
@@ -16300,6 +16364,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
          ((cf && cf->reads_z) ? 0x200000 : 0) |
          ((UINT32_C(1) << clip_dist_words) - 1),
       .cull_mode = rast->base.cull_face,
+      .primitive_msaa = agx_multisample_off(batch),
       .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       /* The same provoking vertex as the VDM selector above. Honeykrisp
        * programs both on M5 (46478b5cfdc: with the PPP selector left at 0,
@@ -16504,6 +16569,7 @@ agx_g17p_draw_state(struct agx_batch *batch,
 
    state->line_width = rast->line_width;
    state->polygon_mode = rast->polygon_mode;
+   state->bresenham_lines = agx_multisample_off(batch);
    state->cull_mode = rast->base.cull_face;
    state->front_face_ccw = rast->base.front_ccw;
    state->provoking = rast->base.flatshade_first ? 0 : 2;
@@ -16839,7 +16905,7 @@ agx_g18_msaa_memory_shader(struct agx_context *ctx, struct agx_batch *batch)
     * agx_update_fs clears that duplicate epilog export before linking. */
    const bool admitted = agx_chip_is_agx3d(dev->chip) &&
           (samples == 2 || samples == 4) && fs && fs->so && fs->so->info.writes_memory &&
-          fs->so->info.uses_sample_shading && !fs->so->info.uses_fbfetch &&
+          agx_fs_runs_per_sample(batch) && !fs->so->info.uses_fbfetch &&
           !fs->b.info.early_fragment_tests &&
           !fs->epilog_key.sample_shading && !fs->epilog_key.loc_written &&
           (!fs->epilog_key.write_z || fs->b.info.writes_sample_mask) &&
@@ -16851,7 +16917,7 @@ agx_g18_msaa_memory_shader(struct agx_context *ctx, struct agx_batch *batch)
               "fbfetch=%u early=%u epilog_sample=%u colours=%#x "
               "write_z=%u write_s=%u write_mask=%u reads_tib=%u\n",
               samples, agx_chip_is_agx3d(dev->chip),
-              fs->so->info.uses_sample_shading,
+              agx_fs_runs_per_sample(batch),
               fs->so->info.uses_fbfetch, fs->b.info.early_fragment_tests,
               fs->epilog_key.sample_shading, fs->epilog_key.loc_written,
               fs->epilog_key.write_z, fs->epilog_key.write_s,
@@ -16867,13 +16933,14 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
    struct agx_device *dev = agx_device(ctx->base.screen);
    const struct agx_compiled_shader *fs = ctx->fs;
    const bool no_color = batch->key.nr_cbufs == 0;
+   const bool per_sample = agx_fs_runs_per_sample(batch);
    const bool unrolled_depth =
-      no_color && fs && fs->so && fs->so->info.uses_sample_shading &&
-      fs->epilog_key.write_z && !fs->epilog_key.sample_shading;
+      no_color && per_sample && fs->epilog_key.write_z &&
+      !fs->epilog_key.sample_shading;
    const bool unrolled_colour =
-      !no_color && fs && fs->so && fs->so->info.uses_sample_shading &&
-      fs->epilog_key.sample_shading && !fs->epilog_key.write_z &&
-      !fs->epilog_key.write_s && !fs->so->info.writes_memory;
+      !no_color && per_sample && fs->epilog_key.sample_shading &&
+      !fs->epilog_key.write_z && !fs->epilog_key.write_s &&
+      !fs->so->info.writes_memory;
    const bool unrolled_memory = agx_g18_msaa_memory_shader(ctx, batch);
    /* The compiler records every emitted mask form. Color unrolling may use
     * the same full-target late transaction as the per-pixel profile, with
@@ -16908,17 +16975,16 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
     * transaction. Keep it separate from shader masks, explicit early tests
     * and Z/S exports, which have their own ordering requirements. */
    const bool per_pixel_api_mask =
-      fs && fs->so && !fs->b.info.early_fragment_tests &&
-      !fs->so->info.uses_sample_shading && !fs->so->info.writes_memory &&
-      !fs->epilog_key.sample_shading && !fs->epilog_key.write_z &&
-      !fs->epilog_key.write_s && !fs->b.info.writes_sample_mask &&
-      !fs->b.info.reads_tib;
+      fs && fs->so && !fs->b.info.early_fragment_tests && !per_sample &&
+      !fs->so->info.writes_memory && !fs->epilog_key.sample_shading &&
+      !fs->epilog_key.write_z && !fs->epilog_key.write_s &&
+      !fs->b.info.writes_sample_mask && !fs->b.info.reads_tib;
    /* Native G18 dynamic coverage uses the same late SR39/MOVMSK transaction
     * at 2x and 4x. The compiler proves full-testing versus non-testing words;
     * this per-pixel profile adds no sample loop, memory or Z/S export. */
    const bool per_pixel_mask =
       fs && fs->so && fs->b.info.writes_sample_mask &&
-      !fs->b.info.early_fragment_tests && !fs->so->info.uses_sample_shading &&
+      !fs->b.info.early_fragment_tests && !per_sample &&
       !fs->so->info.writes_memory && !fs->so->info.uses_fbfetch &&
       !fs->epilog_key.sample_shading && !fs->epilog_key.write_z &&
       !fs->epilog_key.write_s && !fs->b.info.reads_tib;
@@ -17011,7 +17077,6 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
              fragment_pass == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH)) ||
            resident_mrt_preserve || g18_fbfetch_unrolled ||
            per_pixel_translucent) &&
-          ctx->rast->base.multisample &&
            (per_pixel_api_mask || per_pixel_api_shader_mask ||
             unrolled_colour || unrolled_memory ||
            (ctx->sample_mask & BITFIELD_MASK(batch->tilebuffer_layout.nr_samples)) ==
@@ -17019,8 +17084,8 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
           (!ctx->blend->key.alpha_to_coverage || per_pixel_a2c) &&
           fs && fs->so && (!fs->so->info.uses_fbfetch || g18_fbfetch_unrolled) &&
           (!fs->so->info.writes_memory || unrolled_memory) &&
-          (!fs->so->info.uses_sample_shading || unrolled_depth ||
-           unrolled_colour || unrolled_memory) &&
+          (!per_sample || unrolled_depth || unrolled_colour ||
+           unrolled_memory) &&
           (!fs->epilog_key.sample_shading || unrolled_colour) &&
           !fs->epilog_key.write_s &&
           (!fs->b.info.writes_sample_mask || per_pixel_mask ||
@@ -17052,8 +17117,7 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
               AGX_PASS_TYPE_PUNCH_THROUGH, ctx->rast->base.multisample,
               ctx->sample_mask, ctx->blend->key.alpha_to_coverage,
               !!fs, fs && fs->so, fs && fs->so && fs->so->info.uses_fbfetch,
-              fs && fs->so && fs->so->info.writes_memory,
-              fs && fs->so && fs->so->info.uses_sample_shading,
+              fs && fs->so && fs->so->info.writes_memory, per_sample,
               fs && fs->epilog_key.sample_shading,
               fs && fs->epilog_key.write_s,
               fs && fs->b.info.writes_sample_mask, fs && fs->b.info.reads_tib,
@@ -17528,6 +17592,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .fragment_writes_depth = ctx->fs->epilog_key.write_z,
       .varying_table = batch->varyings, .cf_binding_count = cf->nr_bindings,
       .cull_mode = rast->base.cull_face,
+      .primitive_msaa = agx_multisample_off(batch),
       .front_face_ccw = rast->base.front_ccw, .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,
       .line_width_valid = agx_chip_is_agx3d(dev->chip) &&
@@ -17991,6 +18056,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
 
    if (dirty.cull) {
       agx_ppp_push_merged(&ppp, CULL, cfg, ctx->rast->cull) {
+         cfg.primitive_msaa = agx_multisample_off(batch);
          cfg.front_face_ccw = ctx->rast->base.front_ccw;
       }
    }

@@ -178,9 +178,9 @@ struct agx_ppp_hal300_graphics_core {
 
 /* G17G-family parts (agx3c) and G18G. G18G takes its own packer, which reads
  * the fields its J873 captures ground and ignores the G17G-family-only ones
- * (fragment_ti_*, depth_clip_disable, polygon_mode, primitive_msaa,
- * no_color_writes, fragment_depth_mode, fragment_reads_*, layer_output,
- * tag_write_disable, cf_register_count, visibility_*, viewport_count).
+ * (fragment_ti_*, no_color_writes, fragment_depth_mode, fragment_reads_*,
+ * layer_output, tag_write_disable, cf_register_count, visibility_*,
+ * viewport_count).
  * On failure out is untouched. */
 bool agx_ppp_hal300_graphics_core_pack(
    enum agx_chip chip, const struct agx_ppp_hal300_graphics_fields *fields,
