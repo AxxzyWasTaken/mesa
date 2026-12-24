@@ -649,3 +649,9 @@ bool agx_nir_opt_shared_flat_phase_cse(struct nir_shader *shader);
 bool agx_nir_opt_shared_vec2(struct nir_shader *shader);
 bool agx_nir_opt_workgroup_tex_tile(struct nir_shader *shader);
 bool agx_nir_clamp_unorm16_unit_z(struct nir_shader *shader);
+bool agx_nir_opt_log_sqrt(struct nir_shader *shader);
+bool agx_nir_opt_sink_varyings(struct nir_shader *shader, bool is_agx3);
+bool agx_nir_opt_sqrt_threshold_guards(struct nir_shader *shader,
+                                       bool allow_preamble,
+                                       unsigned max_preamble_halves,
+                                       uint16_t *push_count);
