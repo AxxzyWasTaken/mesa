@@ -989,6 +989,14 @@ hk_sync_stream_vtx_gates(const struct hk_sync_stream *stream)
           (stream->vtx_ubo ? HK_SYNC_GFX_VTX_UBO : 0);
 }
 
+/* The exclusion proof (struct hk_sync_att_list) applies to a render: a
+ * read-only vertex half with a non-empty exclusion list. */
+static inline bool
+hk_sync_stream_excl_ok(const struct hk_sync_stream *stream)
+{
+   return !stream->vtx_img_full && !stream->vtx_exec && stream->excl_atts.count;
+}
+
 static inline uint16_t
 hk_sync_stream_carry(const struct hk_sync_stream *stream, uint16_t kind)
 {
