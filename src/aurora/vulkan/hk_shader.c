@@ -12687,7 +12687,12 @@ lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
 }
 
 /* An absent ViewportIndex or Layer reads as zero. The draw root already
- * records a zero UVS index for outputs missing from the bound producer. */
+ * records a zero UVS index for outputs missing from the bound producer.
+ *
+ * Only a fragment shader that is not linked with the stage before it needs
+ * this. nir_opt_varyings() replaces an absent input with zero itself, and can
+ * supply a present one in another way, such as a constant. The output then has
+ * no UVS index either, but the input must not read as zero. */
 static bool
 lower_default_input_fs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -14383,7 +14388,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                 struct vk_descriptor_set_layout *const *set_layouts,
                 enum hk_feature_key features, bool defer_min_lod,
                 bool defer_minmax, bool defer_sparse_bda, bool defer_lod_bias,
-                bool defer_long_texel, bool allow_late_twin,
+                bool defer_long_texel, bool allow_late_twin, bool linked,
                 struct hk_pack_loop_bound *pack_loop_bound,
                 bool *can_post_lower_out,
                 uint16_t *minmax_set_mask_out)
@@ -15052,7 +15057,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                nir_lower_io_use_interpolated_input_intrinsics);
 
    bool lowered_viewport = false;
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !linked) {
       gl_varying_slot viewport = VARYING_SLOT_VIEWPORT;
       NIR_PASS(lowered_viewport, nir, nir_shader_intrinsics_pass,
                lower_default_input_fs, nir_metadata_control_flow, &viewport);
@@ -15099,7 +15104,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
 {
    hk_lower_nir_ex(dev, nir, rs, is_multiview, next_stage_mask,
                    set_layout_count, set_layouts, features, false, false, false,
-                   false, false, true, NULL, NULL, NULL);
+                   false, false, true, false, NULL, NULL, NULL);
 }
 
 static bool
@@ -24088,7 +24093,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                                info->set_layouts, features, deferred_min_lod,
                                deferred_minmax, deferred_sparse_bda,
                                deferred_lod_bias, deferred_long_texel,
-                               allow_late_twin, NULL, &lr_can_post_lower, NULL);
+                               allow_late_twin, false, NULL, &lr_can_post_lower,
+                               NULL);
                if (deferred_sparse_bda)
                   hk_lower_nir_post_sparse(dev, lr_nir, info->robustness, false);
                if (deferred_min_lod || deferred_minmax || deferred_sparse_bda ||
@@ -24119,7 +24125,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                       info->set_layout_count, info->set_layouts, features,
                       deferred_min_lod, deferred_minmax, deferred_sparse_bda,
                       deferred_lod_bias, deferred_long_texel, allow_late_twin,
-                      &local_pack_lb, &can_post_lower, &minmax_set_mask);
+                      false, &local_pack_lb, &can_post_lower,
+                      &minmax_set_mask);
    }
 
    /* On M5, defer physical sparse-BDA, sparse SSBO store/atomic, and sparse
@@ -26398,7 +26405,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             hk_lower_nir_ex(dev, tiled_nir, info->robustness, false,
                             info->next_stage_mask, info->set_layout_count,
                             info->set_layouts, features, false, false, false,
-                            false, false, true, &bs->shader.pack_loop_bound, NULL, NULL);
+                            false, false, true, false,
+                            &bs->shader.pack_loop_bound, NULL, NULL);
             VkResult bs_res = hk_compile_nir(
                dev, pAllocator, tiled_nir, info->flags, info->robustness, key,
                features, &bs->shader, sw_stage, true, NULL,
@@ -26426,7 +26434,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             hk_lower_nir_ex(dev, tiled_nir, info->robustness, false,
                             info->next_stage_mask, info->set_layout_count,
                             info->set_layouts, features, false, false, false,
-                            false, false, true, &s2d->shader.pack_loop_bound, NULL, NULL);
+                            false, false, true, false,
+                            &s2d->shader.pack_loop_bound, NULL, NULL);
             VkResult s2d_res = hk_compile_nir(
                dev, pAllocator, tiled_nir, info->flags, info->robustness, key,
                features, &s2d->shader, sw_stage, true, NULL,
@@ -26471,7 +26480,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             hk_lower_nir_ex(dev, opt_nir, info->robustness, false,
                             info->next_stage_mask, info->set_layout_count,
                             info->set_layouts, features, false, false, false,
-                            false, false, true, &co->shader.pack_loop_bound, NULL, NULL);
+                            false, false, true, false,
+                            &co->shader.pack_loop_bound, NULL, NULL);
             VkResult co_res = hk_compile_nir(
                dev, pAllocator, opt_nir, info->flags, info->robustness, key,
                features, &co->shader, sw_stage, true, NULL,
@@ -29084,8 +29094,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                info->set_layouts, hk_features,
                                deferred_min_lod[i], deferred_minmax[i],
                                deferred_sparse_bda[i], deferred_lod_bias[i],
-                               deferred_long_texel[i], allow_late_twin, NULL,
-                               &lr_can_post_lower, NULL);
+                               deferred_long_texel[i], allow_late_twin, false,
+                               NULL, &lr_can_post_lower, NULL);
                if (deferred_sparse_bda[i])
                   hk_lower_nir_post_sparse(dev, lr_nirs[i], info->robustness,
                                            false);
@@ -29193,12 +29203,16 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          }
       }
 
+      /* Stages that are compiled together are linked, but not if the fragment
+       * shader has local reads. */
+      const bool linked = shader_count > 1 && !lr_nirs[i];
+
       hk_lower_nir_ex(dev, nir, info->robustness, is_multiview,
                       info->next_stage_mask, info->set_layout_count,
                       info->set_layouts, hk_features, deferred_min_lod[i],
                       deferred_minmax[i], deferred_sparse_bda[i],
                       deferred_lod_bias[i], deferred_long_texel[i],
-                      allow_late_twin, &pack_loop_bounds[i],
+                      allow_late_twin, linked, &pack_loop_bounds[i],
                       &can_post_lower[i], &minmax_set_mask[i]);
       if (mesh_sw_nirs[i]) {
          if (!(info->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT))
