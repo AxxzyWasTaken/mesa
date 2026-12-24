@@ -1396,6 +1396,29 @@ enum PACKED hk_layout_support {
    HK_LAYOUT_UNSUPPORTED,
 };
 
+/* AGX3: an earlier render pass instance stored a whole depth/stencil image
+ * that nothing recorded since may have read. A later instance or clear that
+ * overwrites depth and/or stencil over the whole image makes those aspect
+ * stores dead (hk_take_pending_z_store()). Kept across commands deferred
+ * clears survive (deferred_clear_hold), and carried across disjoint
+ * single-stream render passes whose shaders do not read the pending plane(s)
+ * via descriptors when can_carry is true. */
+struct hk_pending_z_store {
+   struct hk_cs *cs;
+   const struct hk_image *image;
+   VkImageAspectFlags aspects;
+   bool empty_tiles_other;
+   bool empty_tiles_z;
+   bool empty_tiles_s;
+   bool can_carry;
+   bool carried;
+   bool host_stage_reached;
+   uint16_t host_chain;
+   uint64_t depth_bloom;
+   uint64_t stencil_bloom;
+   uint64_t alias_gen;
+};
+
 struct hk_cover_input {
    struct hk_device_memory *mem;
    uint64_t offset;
@@ -1562,20 +1585,27 @@ struct hk_rendering_state {
    uint8_t bg_live_mask;
    uint16_t bg_clear_fill_rt;
 
-   /* Kept clear-only VDM streams whose attachments were absorbed under
-    * VK_IMAGE_LAYOUT_GENERAL or non-attachment barriers and may be dropped
-    * at hk_CmdEndRendering2KHR() if the pass never reads them outside their
-    * attachment bindings. */
+   /* Kept clear-only VDM streams and isolated lazy CDM clear streams whose
+    * attachments were absorbed under VK_IMAGE_LAYOUT_GENERAL or
+    * non-attachment barriers and may be dropped at hk_CmdEndRendering2KHR() if
+    * the pass never reads them outside their attachment bindings. */
    struct hk_cs *lazy_clear_pass_cs;
    uint32_t lazy_clear_pass_next_seq;
    struct hk_lazy_clear_vdm_list {
-      struct hk_cs *vdms[HK_MAX_RTS + 1];
+      struct hk_cs *vdms[2 * (HK_MAX_RTS + 1)];
       uint8_t count;
       uint64_t bloom;
       uint64_t alias_gen;
       VkImageAspectFlags zls_store_aspects;
       bool any_store;
    } lazy_clears;
+
+   /* Pending depth/stencil store from an earlier render pass carried across
+    * this disjoint render pass while validating that no shader in this pass
+    * reads the carried plane(s) via descriptors. */
+   struct hk_pending_z_store carried_z_store;
+   struct hk_cs *carry_pending_z_cs;
+   uint32_t carry_pending_z_next_seq;
 
    struct hk_render_copy_1to1 copy_1to1;
 
@@ -3517,7 +3547,8 @@ struct hk_cs {
    const struct vk_image *m5_ordered_att_imgs[HK_MAX_RTS + 2];
    uint8_t m5_ordered_att_img_count;
    /* Plane-VA bloom of VkImageView descriptors read by graphics shaders in
-    * this render pass (excludes VkBufferView texel buffers). */
+    * this render pass (excludes VkBufferView texel buffers; tracks per-aspect
+    * planes for split depth/stencil images). */
    uint64_t m5_read_img_view_bloom;
    uint64_t m5_read_img_view_desc_gen;
    /* Command-buffer reorder-fence epoch when this VDM stream began. */
@@ -5947,19 +5978,7 @@ struct hk_cmd_buffer {
        * hk_resolve_pending_oq_available(). */
       struct hk_cs *oq_pending_render;
 
-      /* AGX3: the last render pass instance stored a whole depth/stencil image
-       * that nothing recorded since may have read. A later instance or clear
-       * that overwrites depth and/or stencil over the whole image makes those
-       * aspect stores dead (hk_take_pending_z_store()). Kept across exactly
-       * the commands deferred clears survive (deferred_clear_hold). */
-      struct hk_pending_z_store {
-         struct hk_cs *cs;
-         const struct hk_image *image;
-         VkImageAspectFlags aspects;
-         bool empty_tiles_other;
-         bool empty_tiles_z;
-         bool empty_tiles_s;
-      } pending_z_store;
+      struct hk_pending_z_store pending_z_store;
 
       /* M5: the open render stream is an ordered continuation (hk_cs::
        * m5_ordered) and a command recorded since may read the instance's
@@ -6457,6 +6476,26 @@ hk_cmd_buffer_move_alias_sites(struct hk_cmd_buffer *cmd, const void *from,
                                               : to + offset - skip);
    }
 }
+
+/* Drops alias patch sites whose target word lies in [from, from_end), used
+ * when a single-chunk CDM stream is discarded before recycling its BO. */
+static inline void
+hk_cmd_buffer_drop_alias_sites(struct hk_cmd_buffer *cmd, const void *from,
+                               const void *from_end)
+{
+   struct hk_alias_site *sites = cmd->alias_sites.data;
+   const unsigned count =
+      util_dynarray_num_elements(&cmd->alias_sites, struct hk_alias_site);
+   unsigned kept = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      const uint8_t *word = (const uint8_t *)sites[i].word;
+      if (word >= (const uint8_t *)from && word < (const uint8_t *)from_end)
+         continue;
+      sites[kept++] = sites[i];
+   }
+   cmd->alias_sites.size = kept * sizeof(*sites);
+}
+
 /* A patch site: the stream word of an AGX2 barrier record emitted with the
  * reduced flag word while the device held no sparse resource. `value` is
  * the full-word record, written at submit when a sparse resource exists by
@@ -6465,6 +6504,24 @@ struct hk_sparse_site {
    uint32_t *word;
    uint32_t value;
 };
+
+/* Drops AGX2 sparse patch sites whose target word lies in [from, from_end). */
+static inline void
+hk_cmd_buffer_drop_sparse_sites(struct hk_cmd_buffer *cmd, const void *from,
+                                const void *from_end)
+{
+   struct hk_sparse_site *sites = cmd->sparse_sites.data;
+   const unsigned count =
+      util_dynarray_num_elements(&cmd->sparse_sites, struct hk_sparse_site);
+   unsigned kept = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      const uint8_t *word = (const uint8_t *)sites[i].word;
+      if (word >= (const uint8_t *)from && word < (const uint8_t *)from_end)
+         continue;
+      sites[kept++] = sites[i];
+   }
+   cmd->sparse_sites.size = kept * sizeof(*sites);
+}
 
 static inline void
 hk_cmd_note_alias_fd(struct hk_cmd_buffer *cmd)
@@ -7707,8 +7764,14 @@ void hk_flush_deferred_clears_before_render(struct hk_cmd_buffer *cmd);
  * the deferred-clear array; disjoint kept-VDM clears stay deferred across
  * vkCmdBeginRendering so back-to-back ClearRTV passes accumulate and absorb
  * into the following multi-RT pass (or batch into one CDM stream at EndCB). */
-void hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
+bool hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
                                          const VkRenderingInfo *info);
+void hk_flush_lazy_deferred_clears(struct hk_cmd_buffer *cmd,
+                                   const struct hk_deferred_clear *lazy_fills,
+                                   unsigned lazy_fill_count,
+                                   struct hk_lazy_clear_vdm_list *lazy_out);
+void hk_barrier_pending_z_store(struct hk_cmd_buffer *cmd,
+                                const VkDependencyInfo *info);
 
 /* Aspects of the depth/stencil image of the pending store are overwritten as a
  * whole before anything read them: drop those aspect stores (see
@@ -7754,6 +7817,15 @@ bool hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     uint32_t range_count, const VkImageSubresourceRange *ranges);
 void hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd,
                                 struct hk_cs *vdm_cs);
+const VkRenderingInfo *
+hk_take_deferred_clears_full(struct hk_cmd_buffer *cmd,
+                             const VkRenderingInfo *info, VkRenderingInfo *copy,
+                             VkRenderingAttachmentInfo *color,
+                             VkRenderingAttachmentInfo *depth,
+                             VkRenderingAttachmentInfo *stencil,
+                             struct hk_lazy_clear_vdm_list *lazy_out,
+                             struct hk_deferred_clear *lazy_fills_out,
+                             unsigned *lazy_fill_count_out);
 const VkRenderingInfo *
 hk_take_deferred_clears_ex(struct hk_cmd_buffer *cmd,
                            const VkRenderingInfo *info, VkRenderingInfo *copy,
@@ -9443,6 +9515,8 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
       if (!final_end) {
          cmd->state.gfx.render.lazy_clears.count = 0;
          cmd->state.gfx.render.lazy_clear_pass_cs = NULL;
+         cmd->state.gfx.render.carried_z_store.cs = NULL;
+         cmd->state.gfx.render.carry_pending_z_cs = NULL;
       }
    }
 
