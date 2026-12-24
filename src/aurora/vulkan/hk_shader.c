@@ -21804,7 +21804,7 @@ hk_tier1_variant_cache_key(struct hk_device *dev, const nir_shader *nir,
    const bool ok = hk_tier1_variant_cache_key_bytes(
       dev, nir_blob.data, nir_blob.size, flags, rs, key, features, hints,
       sw_stage, set_layout_count, static_set_mask, has_ia, ia_mask,
-      g17p_collapsed_sample_shading, false, false, out);
+      g17p_collapsed_sample_shading, false, false, false, out);
    blob_finish(&nir_blob);
    return ok;
 }
