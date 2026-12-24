@@ -372,6 +372,11 @@ if with_tests
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
 
+  test('hk_robust_image', executable('hk_robust_image_test',
+    files('tests/test-hk-robust-image.c', 'hk_nir_lower_robust_image.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src],
+    dependencies : [idep_nir, idep_mesautil, idep_agx_pack]), suite : ['asahi'])
+
   test('hk_g16_host_use', executable('hk_g16_host_use_test',
     files('tests/test-hk-g16-host-use.c', 'hk_g16_host_use.c'),
     include_directories : [include_directories('.'), inc_include, inc_src,

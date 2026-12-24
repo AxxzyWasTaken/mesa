@@ -12738,62 +12738,6 @@ lower_subpass_dim(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
    return true;
 }
 
-static bool
-should_lower_robust(const nir_intrinsic_instr *intr, const void *data)
-{
-   /* The hardware is robust, but our software image atomics are not. Unlike the
-    * GL driver, we don't use the common buffer image lowering, using the
-    * agx_nir_lower_texture lowering for robustImageAccess2 semantics.
-    */
-   if (nir_intrinsic_has_access(intr) &&
-       (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
-      return false;
-
-   if (data && *(const bool *)data &&
-       (intr->intrinsic == nir_intrinsic_image_deref_load ||
-        intr->intrinsic == nir_intrinsic_image_deref_store))
-      return true;
-
-   if ((intr->intrinsic == nir_intrinsic_image_deref_load &&
-        intr->def.bit_size == 64 &&
-        (nir_intrinsic_access(intr) & ACCESS_ATOMIC)) ||
-       (intr->intrinsic == nir_intrinsic_image_deref_store &&
-        nir_src_bit_size(intr->src[3]) == 64 &&
-        (nir_intrinsic_access(intr) & ACCESS_ATOMIC)))
-      return true;
-
-   return intr->intrinsic == nir_intrinsic_image_deref_atomic ||
-          intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
-}
-
-/* robustImageAccess2 returns (0,0,0,1) out of bounds for a view whose format
- * has no alpha channel and (0,0,0,0) otherwise. A load without a format
- * qualifier reads that from the native texture descriptor: hk packs the
- * format's swizzle into it, so the alpha swizzle is the constant one exactly
- * for alpha-less formats, and the null descriptor swizzles alpha to zero. */
-static nir_def *
-hk_native_robust_oob_alpha(nir_builder *b, nir_intrinsic_instr *load,
-                           const void *data)
-{
-   const nir_alu_type type = nir_intrinsic_dest_type(load);
-   const unsigned bit_size = load->def.bit_size;
-   nir_def *zero = nir_imm_zero(b, 1, bit_size);
-   nir_def *one = nir_alu_type_get_base_type(type) == nir_type_float
-                     ? nir_imm_floatN_t(b, 1, bit_size)
-                     : nir_imm_intN_t(b, 1, bit_size);
-
-   /* The descriptor read is resolved by hk_nir_lower_descriptors, which runs
-    * after this pass; the wrap itself must precede descriptor lowering so
-    * the native read path's own coordinate clamp applies inside the branch. */
-   if (!(data && *(const bool *)data) ||
-       load->intrinsic != nir_intrinsic_image_deref_load)
-      return one;
-
-   nir_def *word0 = nir_load_image_descriptor_word_agx(b, load->src[0].ssa);
-   nir_def *swizzle_a = nir_ubitfield_extract_imm(b, word0, 25, 3);
-   return nir_bcsel(b, nir_ieq_imm(b, swizzle_a, AGX_CHANNEL_1), one, zero);
-}
-
 /*
  * ViewIndex reaches the rasterizer as the layer ID, so the ViewIndex -> Layer
  * store belongs in the last pre-rasterization stage and nowhere else: a store
@@ -14182,13 +14126,6 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    const bool hw_txf_bounds =
       agx_chip_hw_texel_fetch_bounds(dev->dev.chip) &&
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
-   const bool native_robust_images =
-      agx_chip_explicit_robust_image_bounds(dev->dev.chip) &&
-      rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
-   const bool lower_agx3_robust_fetches =
-      agx_chip_agx3_path(dev->dev.chip) &&
-      !native_robust_images &&
-      rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
 
    if (agx_chip_descriptor_generation(dev->dev.chip) == 9) {
       NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
@@ -14208,8 +14145,6 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       BITSET_SET(nir->info.texture_buffers, 0);
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
-      /* hk_nir_lower_robust_image_access() leaves formatless loads to this
-       * pass. */
       unsigned tex_gen = agx_chip_descriptor_generation(dev->dev.chip);
       if (agx_chip_is_agx3d(dev->dev.chip))
          tex_gen |= AGX_NIR_TEXTURE_GENERATION_G18G |
@@ -14224,8 +14159,9 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       const bool sparse_texel_residency =
          lower_sparse_texel && dev->vk.enabled_features.sparseResidencyBuffer;
       NIR_PASS(_, nir, agx_nir_lower_texture_with_buffer_metadata,
-               tex_gen, lower_agx3_robust_fetches, dev->dev.sparse_ro_offset,
-               sparse_texel_residency);
+               tex_gen,
+               rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+               dev->dev.sparse_ro_offset, sparse_texel_residency);
    } else {
       if (dev->physical_sparse_map &&
           hk_sparse_texel_residency_from_map(&dev->dev)) {
@@ -14550,35 +14486,28 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * while derefs are still present. */
    NIR_PASS(_, nir, nir_lower_memory_model);
 
-   /* G17P's texture/PBE accesses stay inside mapped memory, but native 2D
-    * image accesses outside the Vulkan view can alias another texel in the
-    * same image. Use the common NIR image-size predicate when the selected
-    * pipeline robustness mode requires view-bounds semantics. G15 and G16G
-    * need the same bounds and take them from native_robust_images below. AGX2
-    * and the Gen10 units (M5, G18G) return the specified value in hardware. */
-   const bool lower_g17p_robust_images =
-      agx_chip_view_bounds_robust_images(dev->dev.chip) &&
+   /* The hardware bounds storage image loads to the view, as it does texel
+    * fetches (agx_chip_hw_texel_fetch_bounds()), which are the same
+    * instruction on the same descriptor. Gen9 (G15, G16, G17P) differs in
+    * three ways. It clamps a multisampled coordinate to the edge texel, so
+    * those loads take the image-size predicate. It clamps an array layer to
+    * the last one, which agx_nir_lower_texture checks for every array load.
+    * And a store outside the view can alias another texel of the image, so
+    * stores take the predicate too. */
+   const bool robust_images =
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
-   const bool native_robust_images =
-      agx_chip_explicit_robust_image_bounds(dev->dev.chip) &&
-      rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
+   const bool gen9_robust_images =
+      robust_images && agx_chip_descriptor_generation(dev->dev.chip) ==
+                          AGX_DESCRIPTOR_GENERATION_9;
 
    /* A G17P image load does not see a store made earlier in the same
     * invocation; forward the stored value. Run it before the robust lowering
     * so the loads and stores it tracks are still unconditional. */
    if (agx_chip_image_load_misses_own_store(dev->dev.chip))
       NIR_PASS(_, nir, hk_nir_forward_image_stores,
-               lower_g17p_robust_images || native_robust_images ||
-                  (features & HK_FEAT_NULL_DESCRIPTOR));
-   NIR_PASS(_, nir, hk_nir_lower_robust_image_access,
-            lower_g17p_robust_images);
-   if (native_robust_images) {
-      NIR_PASS(_, nir, nir_lower_robust_access_cb,
-               should_lower_robust, hk_native_robust_oob_alpha,
-               &native_robust_images);
-   }
-   assert(!native_robust_images ||
-          agx_chip_hw_texel_fetch_bounds(dev->dev.chip));
+               robust_images || (features & HK_FEAT_NULL_DESCRIPTOR));
+   NIR_PASS(_, nir, hk_nir_lower_robust_image_access, gen9_robust_images,
+            gen9_robust_images);
 
    /* We must do early lowering before hk_nir_lower_descriptors, since this will
     * create lod_bias instructions.

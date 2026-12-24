@@ -238,7 +238,6 @@ enum agx_chip_quirk {
    AGX_QUIRK_NATIVE_RENDER_CONTEXT = 1 << 0,
    AGX_QUIRK_USC_HELPER_SLOT_PER_CORE = 1 << 1,
    AGX_QUIRK_USC_BASE_PAGE_FILL_RETURNS = 1 << 2,
-   AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS = 1 << 3,
    AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT = 1 << 4,
    AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE = 1 << 5,
    /* Hardware-qualified HAL200/AGX3B/GPU0 Ioto CProg + preamble (G16G, G17P);
@@ -264,9 +263,6 @@ enum agx_chip_quirk {
    /* GPU caches are VA-tagged, so cross-VA alias barriers require memory
     * scope (hk_cdm_alias_scope()). */
    AGX_QUIRK_VA_TAGGED_CACHES = 1 << 15,
-   /* Native 2D image accesses outside a Vulkan view can alias another texel in
-    * the same image, requiring NIR view-bounds robustness predicates. */
-   AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES = 1 << 16,
    /* Unlinked vertex shaders write varyings at constant indices relocated at
     * link time so concurrent contexts do not collide on runtime UVS loads. */
    AGX_QUIRK_RELOCATABLE_UVS = 1 << 17,
@@ -303,9 +299,8 @@ enum agx_chip_quirk {
 
 /* The native chips that are not G17P: G15G, G15S, G15C and G16G. */
 #define AGX_QUIRKS_NATIVE_PRE_G17                                              \
-   (AGX_QUIRKS_NATIVE | AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS |               \
-    AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RELOAD_2X_CLEAN |              \
-    AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES)
+   (AGX_QUIRKS_NATIVE | AGX_QUIRK_SPARSE_UNMAPPED_ALIAS |                      \
+    AGX_QUIRK_RELOAD_2X_CLEAN | AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES)
 
 #define AGX_QUIRKS_G17P                                                        \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_NATIVE_RENDER_CONTEXT |                      \
@@ -313,8 +308,7 @@ enum agx_chip_quirk {
     AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE | AGX_QUIRK_NATIVE_PREAMBLE |        \
     AGX_QUIRK_UNORDERED_START_STAMPS | AGX_QUIRK_SPARSE_UNMAPPED_ALIAS |       \
     AGX_QUIRK_ALWAYS_SPARSE_MAP | AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK |   \
-    AGX_QUIRK_VA_TAGGED_CACHES | AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES |         \
-    AGX_QUIRK_RELOCATABLE_UVS |                                                \
+    AGX_QUIRK_VA_TAGGED_CACHES | AGX_QUIRK_RELOCATABLE_UVS |                   \
     AGX_QUIRK_GEN1_IMPLICIT_RT_MESH | AGX_QUIRK_RELOAD_2X_DESKTOP_ID |         \
     AGX_QUIRK_RA_PREFER_HIGH_BANK)
 
@@ -1357,14 +1351,6 @@ agx_chip_host_write_flush(enum agx_chip chip)
                                      : AGX_HOST_WRITE_FLUSH_NONE;
 }
 
-/* Whether native 2D image accesses outside a Vulkan view can alias another
- * texel in the same image and need NIR view-bounds robustness predicates. */
-static inline bool
-agx_chip_view_bounds_robust_images(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES;
-}
-
 /* Whether unlinked vertex shaders emit constant varying indices relocated at
  * link time. */
 static inline bool
@@ -1668,17 +1654,6 @@ agx_chip_texture_descriptor_spare_word(enum agx_chip chip)
    return agx_chip_descriptor_generation(chip) >= AGX_DESCRIPTOR_GENERATION_9;
 }
 
-/* Robust image accesses on native chips need explicit Vulkan view bounds:
- * native 2D accesses outside the view alias other texels of the image. G17P
- * lowers them together with its own hardware defects; G15 and G16 parts
- * bound the coordinates in NIR and take the out-of-bounds alpha from the
- * view swizzle. */
-static inline bool
-agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS;
-}
-
 /*
  * Whether an indirect indexed VDM Index List bounds its index fetch in
  * hardware the way robustBufferAccess2 requires: indices past the record's
@@ -1760,8 +1735,8 @@ agx_chip_vdm_indirect_index_bounds(enum agx_chip chip)
  *     X/Y check on Gen9 txf_ms alongside the sample and layer checks.
  *
  * Enabled across all Gen10 descriptor parts (M5 G17G/S/C/D and M6 G18G) and
- * all Gen9 native AGX3 parts (G15, G16, G17P). Storage image accesses on
- * G15/G16 keep their software bounds via agx_chip_explicit_robust_image_bounds().
+ * all Gen9 native AGX3 parts (G15, G16, G17P). Storage image loads are the same
+ * fetch and rely on the same bounds (hk_lower_nir_ex()).
  */
 static inline bool
 agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)

@@ -2955,104 +2955,62 @@ fold_formatless_descriptor(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
-/* A formatless load has no format to fold its robustImageAccess2 value from.
- * With view-bounds robustness, G17P reads texel 0 for an out-of-bounds
- * coordinate and selects zero with the view's missing-alpha one afterwards:
- * (0, 0, 0, 1) for an R32F view, (0, 0, 0, 0) for an RGBA32F view. A formatted
- * load, or one without robustness, is left alone. */
+/* Gen9 bounds the x/y of a storage image load to the view in hardware, so the
+ * load keeps its own coordinate and reads no descriptor, with or without a
+ * format qualifier. It clamps an array layer instead, so an array load moves x
+ * outside the view when the layer is, unless the driver already bounded it. */
 static bool
-test_g17p_formatless_robust_image_load(void)
+test_gen9_image_load_hw_bounds(void)
 {
-   for (unsigned robust = 0; robust < 2; ++robust) {
-      for (unsigned formatted = 0; formatted < 2; ++formatted) {
-         for (unsigned alpha_one = 0; alpha_one < 2; ++alpha_one) {
-            nir_builder b = nir_builder_init_simple_shader(
-               MESA_SHADER_COMPUTE, &agx_nir_options,
-               "G17P formatless robust image load");
-            nir_def *handle =
-               nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
-            /* x = 7 is outside the 4x4 image below. */
-            nir_def *load = nir_bindless_image_load(
-               &b, 4, 32, handle, nir_imm_ivec4(&b, 7, 3, 0, 0),
-               nir_imm_int(&b, 0), nir_imm_intN_t(&b, 0, 16),
-               .image_dim = GLSL_SAMPLER_DIM_2D,
-               .format = formatted ? PIPE_FORMAT_R32_FLOAT : PIPE_FORMAT_NONE,
-               .dest_type = nir_type_float32);
-            nir_store_ssbo(&b, load, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
-                           .write_mask = 15, .align_mul = 16);
-            b.shader->info.num_ssbos = 1;
-            agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, robust, 0, false);
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      const bool array = mode & 1, formatted = mode & 2, in_bounds = mode >= 4;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen9 image load bounds");
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *coord =
+         nir_pad_vector(&b, nir_load_global_invocation_id(&b, 32), 4);
+      nir_def *load = nir_bindless_image_load(
+         &b, 4, 32, handle, coord, nir_imm_int(&b, 0),
+         nir_imm_intN_t(&b, 0, 16),
+         .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = array,
+         .format = formatted ? PIPE_FORMAT_R32_FLOAT : PIPE_FORMAT_NONE,
+         .access = in_bounds ? ACCESS_IN_BOUNDS : 0,
+         .dest_type = nir_type_float32);
+      nir_store_ssbo(&b, load, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                     .write_mask = 15, .align_mul = 16);
+      b.shader->info.num_ssbos = 1;
+      agx_nir_lower_texture_with_buffer_metadata(
+         b.shader, 9 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false);
 
-            /* The surviving read is clamped by a select on the predicate. */
-            bool clamped = false;
-            nir_foreach_function_impl(impl, b.shader) {
-               nir_foreach_block(block, impl) {
-                  nir_foreach_instr(instr, block) {
-                     if (instr->type != nir_instr_type_intrinsic ||
-                         nir_instr_as_intrinsic(instr)->intrinsic !=
-                            nir_intrinsic_bindless_image_load)
-                        continue;
-                     nir_instr *coord =
-                        nir_def_instr(nir_instr_as_intrinsic(instr)->src[1].ssa);
-                     clamped = coord->type == nir_instr_type_alu &&
-                               nir_instr_as_alu(coord)->op == nir_op_bcsel;
-                  }
+      unsigned loads = 0, descriptor_reads = 0, selects = 0;
+      bool own_coord = false;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu) {
+               selects += nir_instr_as_alu(instr)->op == nir_op_bcsel;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               descriptor_reads +=
+                  intr->intrinsic == nir_intrinsic_load_global_constant;
+               if (intr->intrinsic == nir_intrinsic_bindless_image_load) {
+                  loads++;
+                  own_coord = intr->src[1].ssa == coord;
                }
             }
-
-            /* Gen9 texture: 2D, 4x4, swizzle A = 1 (Channel 1) or A. */
-            struct formatless_load_fixture f = {0};
-            const uint64_t word0 = 2 | (2 << 4) |
-                                   ((alpha_one ? 4ull : 3ull) << 25) |
-                                   (3ull << 28) | (3ull << 42);
-            const uint64_t word1 = UINT64_C(0x123456780) >> 4;
-            memcpy(f.texture, &word0, 8);
-            memcpy(f.texture + 8, &word1, 8);
-            bool progress;
-            do {
-               progress = nir_shader_intrinsics_pass(
-                  b.shader, fold_formatless_descriptor,
-                  nir_metadata_control_flow, &f);
-               progress |= nir_opt_constant_folding(b.shader);
-               progress |= nir_opt_algebraic(b.shader);
-               progress |= nir_opt_dead_cf(b.shader);
-               progress |= nir_opt_remove_phis(b.shader);
-               progress |= nir_opt_dce(b.shader);
-               progress |= nir_opt_copy_prop(b.shader);
-            } while (progress);
-
-            bool constant = false;
-            float stored[4] = {0};
-            nir_foreach_function_impl(impl, b.shader) {
-               nir_foreach_block(block, impl) {
-                  nir_foreach_instr(instr, block) {
-                     if (instr->type != nir_instr_type_intrinsic)
-                        continue;
-                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-                     if (intr->intrinsic != nir_intrinsic_store_ssbo)
-                        continue;
-                     constant = nir_src_is_const(intr->src[0]);
-                     for (unsigned c = 0; constant && c < 4; ++c)
-                        stored[c] = nir_src_comp_as_float(intr->src[0], c);
-                  }
-               }
-            }
-            ralloc_free(b.shader);
-
-            const bool lowered = robust && !formatted;
-            if (lowered != constant || lowered != clamped)
-               return false;
-            if (lowered &&
-                (stored[0] != 0.0f || stored[1] != 0.0f || stored[2] != 0.0f ||
-                 stored[3] != (alpha_one ? 1.0f : 0.0f)))
-               return false;
          }
       }
+      ralloc_free(b.shader);
+
+      const bool checked = array && !in_bounds;
+      if (loads != 1 || own_coord == checked || (selects != 0) != checked ||
+          (descriptor_reads != 0) != checked)
+         return false;
    }
    return true;
 }
 
-/* An invalid texelFetch on G17P likewise returns zero with the view's
+/* An invalid texelFetch on G17P returns zero with the view's
  * missing-alpha one, not zero alone. */
 static bool
 test_g17p_robust_texel_fetch_value(void)
@@ -12183,8 +12141,8 @@ main(int argc, char **argv)
       all_ok = false;
    }
 
-   if (!test_g17p_formatless_robust_image_load()) {
-      fputs("formatless robust image load lowering mismatch\n", stderr);
+   if (!test_gen9_image_load_hw_bounds()) {
+      fputs("Gen9 image load bounds lowering mismatch\n", stderr);
       all_ok = false;
    }
 

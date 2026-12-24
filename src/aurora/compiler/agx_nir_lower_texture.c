@@ -36,8 +36,6 @@ struct agx_texture_lower_options {
    bool image_sideband;
    bool level_zero_extent;
    agx_buffer_texture_metadata_cb buffer_metadata_cb;
-   /* Formatless image loads still need view-bounds robustness. */
-   bool robust_formatless_images;
    /* G17P texel fetches need explicit view-bounds checks (image robustness). */
    bool robust_texel_fetch;
    /* AGX_NIR_TEXTURE_HW_TXF_BOUNDS: hardware enforces view bounds and
@@ -518,9 +516,9 @@ has_nonzero_lod(nir_tex_instr *tex)
  * descriptor records as a constant-one alpha swizzle.
  */
 static nir_def *
-g17p_robust_oob_value_ex(nir_builder *b, nir_def *texture_descriptor,
-                         nir_alu_type dest_type, unsigned num_components,
-                         unsigned bit_size, nir_def *zero_oob)
+g17p_robust_oob_value(nir_builder *b, nir_def *texture_descriptor,
+                      nir_alu_type dest_type, unsigned num_components,
+                      unsigned bit_size, nir_def *zero_oob)
 {
    nir_def *zero = nir_imm_zero(b, num_components, bit_size);
    if (num_components != 4)
@@ -534,15 +532,6 @@ g17p_robust_oob_value_ex(nir_builder *b, nir_def *texture_descriptor,
       alpha_one = nir_iand(b, alpha_one, nir_inot(b, zero_oob));
    return nir_vector_insert_imm(
       b, zero, nir_bcsel(b, alpha_one, one, nir_channel(b, zero, 3)), 3);
-}
-
-static nir_def *
-g17p_robust_oob_value(nir_builder *b, nir_def *texture_descriptor,
-                      nir_alu_type dest_type, unsigned num_components,
-                      unsigned bit_size)
-{
-   return g17p_robust_oob_value_ex(b, texture_descriptor, dest_type,
-                                   num_components, bit_size, NULL);
 }
 
 /* Match a sole-use same-block bcsel(zero_oob, 0, tex) after a texel fetch,
@@ -2420,7 +2409,7 @@ offset_lowered:
 
    if (g17p_txf_oob) {
       b->cursor = nir_before_instr(instr);
-      nir_def *oob_value = g17p_robust_oob_value_ex(
+      nir_def *oob_value = g17p_robust_oob_value(
          b, texture_descriptor_ptr(b, tex), tex->dest_type,
          tex->def.num_components, tex->def.bit_size, g17p_txf_zero_oob);
       b->cursor = nir_after_instr(instr);
@@ -2994,52 +2983,6 @@ lower_image_load_robustness(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
-/*
- * A formatless load's robustImageAccess2 value depends on the bound view: zero,
- * with a one alpha when its format has none. The common robust-access lowering
- * can only fold that from the intrinsic's format, so the driver leaves G17P
- * formatless loads to this pass. Predicate the load against the image size,
- * read texel 0 for an invalid coordinate so the native fetch stays inside the
- * image, and select the view's out-of-bounds value after the fetch.
- */
-static void
-lower_g17p_formatless_image_load(nir_builder *b, nir_intrinsic_instr *intr)
-{
-   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
-   const bool is_array = nir_intrinsic_image_array(intr);
-   const unsigned num_coords = nir_image_intrinsic_coord_components(intr);
-   const bool cube = dim == GLSL_SAMPLER_DIM_CUBE;
-
-   /* The size of a cube is that of one face, and a cube array counts cubes. */
-   nir_def *size =
-      nir_build_tex(b, nir_texop_txs, .texture_handle = intr->src[0].ssa,
-                    .lod = nir_imm_int(b, 0), .dim = dim, .is_array = is_array,
-                    .can_speculate = nir_instr_can_speculate(&intr->instr));
-   if (cube) {
-      nir_def *layers = is_array ? nir_channel(b, size, 2) : nir_imm_int(b, 6);
-      size = nir_vec3(b, nir_channel(b, size, 0), nir_channel(b, size, 1),
-                      layers);
-   }
-
-   nir_def *coord = intr->src[1].ssa;
-   nir_def *oob = nir_bany(b, nir_uge(b, nir_trim_vector(b, coord, num_coords),
-                                      nir_trim_vector(b, size, num_coords)));
-   nir_src_rewrite(&intr->src[1],
-                   nir_bcsel(b, oob,
-                             nir_imm_zero(b, coord->num_components,
-                                          coord->bit_size),
-                             coord));
-
-   nir_def *oob_value = g17p_robust_oob_value(
-      b, nir_load_from_texture_handle_agx(b, intr->src[0].ssa),
-      nir_intrinsic_dest_type(intr), intr->def.num_components,
-      intr->def.bit_size);
-
-   b->cursor = nir_after_instr(&intr->instr);
-   nir_def_rewrite_uses_after(&intr->def,
-                              nir_bcsel(b, oob, oob_value, &intr->def));
-}
-
 nir_alu_type
 agx_image_store_base_type(const nir_intrinsic_instr *intr)
 {
@@ -3167,18 +3110,9 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          }
       }
 
-      if (gen9 && options->robust_formatless_images &&
-          intr->intrinsic == nir_intrinsic_bindless_image_load &&
-          nir_intrinsic_format(intr) == PIPE_FORMAT_NONE &&
-          !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) &&
-          nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_MS &&
-          nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF &&
-          intr->def.num_components == 4) {
-         lower_g17p_formatless_image_load(b, intr);
-         b->cursor = nir_before_instr(&intr->instr);
-      } else if (intr->intrinsic == nir_intrinsic_image_load ||
-                 intr->intrinsic == nir_intrinsic_bindless_image_load ||
-                 intr->intrinsic == nir_intrinsic_bindless_image_sparse_load) {
+      if (intr->intrinsic == nir_intrinsic_image_load ||
+          intr->intrinsic == nir_intrinsic_bindless_image_load ||
+          intr->intrinsic == nir_intrinsic_bindless_image_sparse_load) {
          lower_image_load_robustness(b, intr,
                                       gen9 || (options && options->gen10),
                                       g18g);
@@ -3941,8 +3875,8 @@ saturate_hw_txf_srcs(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 
 static bool
 lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
-              bool robust_formatless_images, bool robust_texel_fetch,
-              uint64_t sparse_ro_offset, bool sparse_buffer_residency,
+              bool robust_texel_fetch, uint64_t sparse_ro_offset,
+              bool sparse_buffer_residency,
               agx_buffer_texture_metadata_cb buffer_metadata_cb)
 {
    bool progress = false;
@@ -3969,7 +3903,6 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
       .image_sideband = image_sideband,
       .level_zero_extent = level_zero_extent,
       .buffer_metadata_cb = buffer_metadata_cb,
-      .robust_formatless_images = robust_formatless_images,
       .robust_texel_fetch = robust_texel_fetch,
       .hw_txf_bounds = hw_txf_bounds,
       .sparse_ro_offset = sparse_ro_offset,
@@ -4108,21 +4041,19 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
 bool
 agx_nir_lower_texture_for_generation(nir_shader *s, unsigned generation)
 {
-   return lower_texture(s, generation, false, false, true, 0, false, NULL);
+   return lower_texture(s, generation, false, true, 0, false, NULL);
 }
 
 bool
 agx_nir_lower_texture_with_buffer_metadata(nir_shader *s, unsigned generation,
-                                           bool robust_formatless_images,
+                                           bool robust_texel_fetch,
                                            uint64_t sparse_ro_offset,
                                            bool sparse_buffer_residency)
 {
-   /* hk's image robustness covers both formatless loads and texel fetches.
-    * When HW_TXF_BOUNDS is set, texel fetches use the hardware-bounded path
-    * while formatless image loads still retain their Gen9 software bounds. */
+   /* With HW_TXF_BOUNDS the hardware bounds texel fetches itself. */
    const bool hw_txf_bounds = generation & AGX_NIR_TEXTURE_HW_TXF_BOUNDS;
-   return lower_texture(s, generation, true, robust_formatless_images,
-                        robust_formatless_images && !hw_txf_bounds,
+   return lower_texture(s, generation, true,
+                        robust_texel_fetch && !hw_txf_bounds,
                         sparse_ro_offset, sparse_buffer_residency, NULL);
 }
 
@@ -4131,8 +4062,8 @@ agx_nir_lower_texture_with_buffer_metadata_cb(
    nir_shader *s, unsigned generation,
    agx_buffer_texture_metadata_cb buffer_metadata, bool robust_texel_fetch)
 {
-   return lower_texture(s, generation, true, false, robust_texel_fetch, 0,
-                        false, buffer_metadata);
+   return lower_texture(s, generation, true, robust_texel_fetch, 0, false,
+                        buffer_metadata);
 }
 
 bool
