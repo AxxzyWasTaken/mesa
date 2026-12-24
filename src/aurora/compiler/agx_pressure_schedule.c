@@ -260,6 +260,9 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
    struct sched_node *coverage = NULL;
    struct sched_node *preload = NULL;
 
+   /* Last discard or depth/stencil emit */
+   struct sched_node *test = NULL;
+
    /* Last memory load/store per disjoint address space (device, threadgroup
     * local, private stack).  Global device memory, on-chip local memory, and
     * per-thread stack cannot alias each other, so a local_store must not
@@ -411,6 +414,15 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
       /* Make sure externally visible side effects happen before a discard */
       if (discards)
          add_dep(node, memory_store[SCHED_MEM_DEVICE]);
+
+      /* Keep texture reads below the discard or depth/stencil emit they follow:
+       * fragments that end there must not pay for them. choose_instr() hoists
+       * these above the reads, but the ILP schedule would then issue the reads
+       * early and undo that. */
+      if (discards)
+         test = node;
+      else if (is_pressure_tex_read(I))
+         add_dep(node, test);
 
       if (order_vary_stores && I->op == AGX_OPCODE_ST_VARY)
          serialize(node, &vary_store);
