@@ -12140,7 +12140,10 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
    else if (!g18 && !ctx->key->secondary &&
             !ctx->key->fs.ignore_tib_dependencies &&
             (ctx->key->no_stop ||
-             !(agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND)))
+             (!(agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND) &&
+              !(ctx->key->g17p_emrt &&
+                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                ctx->key->fs.nr_samples > 1))))
       declined = __LINE__;
    else if (!multi_block && list_length(&ctx->blocks) != 1 && !tail)
       declined = __LINE__;
@@ -15315,6 +15318,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    unsigned tile_loads_left = 0;
    unsigned tile_loads_seen = 0;
    unsigned tile_stores_left = 0;
+   unsigned first_tile_store_offset = UINT_MAX;
+   bool multi_tile_store_partitions = false;
    unsigned image_writes_left = 0;
    unsigned texture_samples_left = 0;
    /* A derivative or quad operation after the last sample-group member: see
@@ -15446,8 +15451,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
               agx3_g18g_indirect_gather(scan_I) ||
               agx3_g18g_binding_sample(scan_I)))
             has_packed_array_layer = true;
-         if (scan_I->op == AGX_OPCODE_ST_TILE)
+         if (scan_I->op == AGX_OPCODE_ST_TILE) {
             tile_stores_left++;
+            if (first_tile_store_offset == UINT_MAX)
+               first_tile_store_offset = scan_I->pixel_offset;
+            else if (scan_I->pixel_offset != first_tile_store_offset)
+               multi_tile_store_partitions = true;
+         }
          if (scan_I->op == AGX_OPCODE_SIGNAL_PIX)
             g17p_final_release = scan_I;
          else if (scan_I->op == AGX_OPCODE_WAIT_PIX ||
@@ -15735,10 +15745,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    /* Multiple colour stores need an attachment-specific pixel transaction.
     * Emitting individual tile operations without a proven partition graph
     * produces a syntactically valid shader that writes only partition zero. */
-   if ((enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d ||
+   const bool require_mrt_protocol =
+      ((enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d ||
         (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->fs.nr_samples <= 1)) &&
+       tile_stores_left > 1) ||
+      (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+       ctx->key->fs.nr_samples > 1 && tile_stores_left > 1 &&
+       (multi_tile_store_partitions ||
+        (!ctx->key->fs.ignore_tib_dependencies && first_tile_store_offset != 0)));
+   if (require_mrt_protocol &&
        ctx->stage == MESA_SHADER_FRAGMENT &&
-       tile_stores_left > 1 && !g17p_mrt.valid && !g17p_multi_background &&
+       !g17p_mrt.valid && !g17p_multi_background &&
        !g17p_msaa_background_stores && !g17p_sample_colour_stores &&
        !g18_sample_colour_stores && !g18_ms_mrt_background) {
       char *first = agx3_refusal_buffer(true);

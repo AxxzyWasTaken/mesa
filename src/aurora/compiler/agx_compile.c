@@ -20673,7 +20673,15 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
       return false;
 
    agx_block *tail = g18 ? NULL : agx_reconverged_mrt_tail(ctx);
-   if (ctx->key->g17p_emrt && ctx->key->secondary &&
+   /* Mandatory M5 inline sample-shaded spilling programs compile as complete
+    * primary shaders (secondary=false, no_stop=false, g17p_emrt=true) and need
+    * the same multi-block resident-partition ordering as secondary eMRT
+    * epilogs. */
+   const bool m5_inline_emrt =
+      ctx->key->g17p_emrt && !ctx->key->secondary && !ctx->key->no_stop &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !ctx->key->dev.emit_agx3d && ctx->key->fs.nr_samples > 1;
+   if (ctx->key->g17p_emrt && (ctx->key->secondary || m5_inline_emrt) &&
        agx_isa_is_agx3(ctx->key->dev.encoding) &&
        ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->fs.nr_samples >= 1 &&
        list_length(&ctx->blocks) > 1 && !tail) {

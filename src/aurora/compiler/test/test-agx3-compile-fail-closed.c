@@ -2673,6 +2673,199 @@ check_g16g_block_upload_variants(void)
           check_g17p_f16_block_store_compute();
 }
 
+static bool
+check_m5_msaa_unordered_mrt_refusal(void)
+{
+   /* #4056: On M5 (G17G/AGX3C), a multisampled fragment shader that stores
+    * more than one tile partition without a valid MRT/background protocol must
+    * be refused rather than silently waiting only for partition 0. */
+   const unsigned sample_counts[] = {2, 4, 8};
+   for (unsigned s = 0; s < ARRAY_SIZE(sample_counts); ++s) {
+      const unsigned samples = sample_counts[s];
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "m5 msaa unordered mrt");
+      b.shader->info.io_lowered = true;
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *c0 = nir_imm_ivec4(&b, 0x3f800000, 0, 0, 0x3f800000);
+      nir_def *c1 = nir_imm_ivec4(&b, 0, 0x3f800000, 0, 0x3f800000);
+      /* Control flow around tile stores declines the single-block MRT protocol
+       * while leaving stores to two distinct partitions (offsets 0 and 4). */
+      nir_push_if(&b, cond);
+      {
+         nir_store_local_pixel_agx(&b, c0, nir_imm_intN_t(&b, 0xff, 16),
+                                   nir_undef(&b, 2, 16), .base = 0,
+                                   .write_mask = 0xf,
+                                   .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM,
+                                   .target = 0);
+         nir_store_local_pixel_agx(&b, c1, nir_imm_intN_t(&b, 0xff, 16),
+                                   nir_undef(&b, 2, 16), .base = 4,
+                                   .write_mask = 0xf,
+                                   .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM,
+                                   .target = 1);
+      }
+      nir_pop_if(&b, NULL);
+
+      struct agx_shader_key key = {
+         .secondary = true,
+         .fs.nr_samples = samples,
+      };
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+      BITSET_SET(key.g17p_tile_partitions, 0);
+      BITSET_SET(key.g17p_tile_partitions, 4);
+
+      struct agx_shader_part part;
+      memset(&part, 0xa5, sizeof(part));
+      if (agx_compile_shader_nir(b.shader, &key, &part)) {
+         fprintf(stderr,
+                 "M5 %ux unordered multi-partition MSAA fragment was accepted\n",
+                 samples);
+         free(part.binary);
+         ralloc_free(b.shader);
+         return false;
+      }
+      const char *refusal = agx_last_compile_refusal();
+      if (!refusal || !strstr(refusal, "MRT protocol declined")) {
+         fprintf(stderr,
+                 "M5 %ux unordered multi-partition MSAA refusal was '%s', "
+                 "expected MRT protocol declined\n",
+                 samples, refusal ? refusal : "(null)");
+         ralloc_free(b.shader);
+         return false;
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Unordered M5 4x MSAA storing only a non-zero partition (offset 4) across
+    * multiple stores must also be refused rather than waiting on class 12. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "m5 msaa unordered non-zero rt");
+      b.shader->info.io_lowered = true;
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *cov = nir_u2u16(&b, nir_load_preamble(&b, 1, 32, .base = 2));
+      nir_def *c1 = nir_imm_ivec4(&b, 0, 0x3f800000, 0, 0x3f800000);
+      nir_push_if(&b, cond);
+      {
+         for (unsigned sample = 0; sample < 4; ++sample) {
+            nir_def *mask = nir_iand_imm(&b, cov, 1u << sample);
+            nir_store_local_pixel_agx(&b, c1, mask,
+                                      nir_undef(&b, 2, 16), .base = 4,
+                                      .write_mask = 0xf,
+                                      .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM,
+                                      .target = 1);
+         }
+      }
+      nir_pop_if(&b, NULL);
+
+      struct agx_shader_key key = {
+         .secondary = true,
+         .fs.nr_samples = 4,
+      };
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+      BITSET_SET(key.g17p_tile_partitions, 0);
+      BITSET_SET(key.g17p_tile_partitions, 4);
+
+      struct agx_shader_part part = {0};
+      if (agx_compile_shader_nir(b.shader, &key, &part)) {
+         fprintf(stderr,
+                 "M5 4x unordered non-zero partition MSAA fragment was accepted\n");
+         free(part.binary);
+         ralloc_free(b.shader);
+         return false;
+      }
+      const char *refusal = agx_last_compile_refusal();
+      if (!refusal || !strstr(refusal, "MRT protocol declined")) {
+         fprintf(stderr,
+                 "M5 4x unordered non-zero partition MSAA refusal was '%s', "
+                 "expected MRT protocol declined\n",
+                 refusal ? refusal : "(null)");
+         ralloc_free(b.shader);
+         return false;
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Contrasting valid case: M5 4x MSAA shader storing multiple unrolled
+    * samples to a SINGLE tile partition (offset 0) must still compile. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "m5 msaa single partition");
+      b.shader->info.io_lowered = true;
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *cov = nir_u2u16(&b, nir_load_preamble(&b, 1, 32, .base = 2));
+      nir_def *c0 = nir_imm_ivec4(&b, 0x3f800000, 0, 0, 0x3f800000);
+      nir_push_if(&b, cond);
+      {
+         for (unsigned sample = 0; sample < 4; ++sample) {
+            nir_def *mask = nir_iand_imm(&b, cov, 1u << sample);
+            nir_store_local_pixel_agx(&b, c0, mask,
+                                      nir_undef(&b, 2, 16), .base = 0,
+                                      .write_mask = 0xf,
+                                      .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM,
+                                      .target = 0);
+         }
+      }
+      nir_pop_if(&b, NULL);
+
+      struct agx_shader_key key = {
+         .secondary = true,
+         .fs.nr_samples = 4,
+      };
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+
+      struct agx_shader_part part = {0};
+      if (!agx_compile_shader_nir(b.shader, &key, &part)) {
+         fprintf(stderr,
+                 "M5 4x single-partition MSAA fragment was unexpectedly refused: %s\n",
+                 agx_last_compile_refusal());
+         ralloc_free(b.shader);
+         return false;
+      }
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Contrasting valid case: M5 4x MSAA multi-target background must still compile. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "m5 msaa mrt background");
+      b.shader->info.io_lowered = true;
+      nir_def *mask = nir_u2u16(&b, nir_load_preamble(&b, 1, 32, .base = 0));
+      nir_def *c0 = nir_imm_ivec4(&b, 0x3f800000, 0, 0, 0x3f800000);
+      nir_def *c1 = nir_imm_ivec4(&b, 0, 0x3f800000, 0, 0x3f800000);
+      nir_store_local_pixel_agx(&b, c0, mask,
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf,
+                                .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM,
+                                .target = 0);
+      nir_store_local_pixel_agx(&b, c1, mask,
+                                nir_undef(&b, 2, 16), .base = 4,
+                                .write_mask = 0xf,
+                                .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM,
+                                .target = 1);
+
+      struct agx_shader_key key = {
+         .fs.nr_samples = 4,
+         .fs.ignore_tib_dependencies = true,
+         .g17p_mrt_bg = true,
+      };
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+
+      struct agx_shader_part part = {0};
+      if (!agx_compile_shader_nir(b.shader, &key, &part)) {
+         fprintf(stderr,
+                 "M5 4x MSAA multi-target background was unexpectedly refused: %s\n",
+                 agx_last_compile_refusal());
+         ralloc_free(b.shader);
+         return false;
+      }
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3030,6 +3223,9 @@ main(int argc, char **argv)
 
       ralloc_free(b.shader);
    }
+
+   if (!check_m5_msaa_unordered_mrt_refusal())
+      return 1;
 
    glsl_type_singleton_decref();
 
