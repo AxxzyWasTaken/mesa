@@ -2251,6 +2251,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Remapped superset->subset and subset->superset intra-CB pass merge plus
+  # cross-CB depth/stencil STORE->NONE packing.
+  foreach chip : ['g13g', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-pass-merge-subset-remap',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_pass_merge_subset_remap_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # The same with the stream check, for A18 Pro and M4 Max. It refuses a draw
   # whose Cull and Cull 2 words disagree on whether it is discarded, but cannot
   # tell which draws should be. Left out:

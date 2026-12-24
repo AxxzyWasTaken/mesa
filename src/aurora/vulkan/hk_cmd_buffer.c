@@ -1969,6 +1969,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    }
    cmd->pass_merge.valid = false;
    cmd->suspended_pass.valid = false;
+   hk_m5_superset_clear(cmd);
    hk_render_pack_reset(&cmd->render_pack);
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
    util_dynarray_clear(&cmd->render_pack_undef_alias_images);
@@ -3133,6 +3134,7 @@ hk_flush_render_stores(struct hk_cmd_buffer *cmd, uint16_t dst_kinds)
 
    /* An ended pass instance cannot continue across this work. */
    cmd->pass_merge.valid = false;
+   hk_m5_superset_clear(cmd);
    cmd->render_pack.tail_open = false;
    cmd->render_pack.tail_why = "render store flush";
    cmd->state.render_stores = 0;
@@ -3997,6 +3999,7 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    /* The transition is work now: an ended pass instance cannot continue
     * across it (hk_m5_pass_merge_classify() assumes transitions do none). */
    cmd->pass_merge.valid = false;
+   hk_m5_superset_clear(cmd);
    cmd->render_pack.tail_open = false;
    cmd->render_pack.tail_why = "layout transition work";
 }
@@ -8333,6 +8336,42 @@ hk_g17p_gfx_loader_ranges_equal(const struct agx3_ioto_uniform_range *a,
    return true;
 }
 
+static inline void
+hk_superset_capture_agx3_fs_ranges(
+   struct hk_cmd_buffer *cmd,
+   const struct agx3_ioto_uniform_range *ranges, size_t range_count,
+   uint64_t prog)
+{
+   if (unlikely(cmd->m5_superset.tracking && prog &&
+                range_count <= HK_AGX3_G17P_GRAPHICS_MAX_RANGES)) {
+      memcpy(cmd->m5_superset.last_ranges, ranges,
+             range_count * sizeof(ranges[0]));
+      cmd->m5_superset.last_range_count = (uint8_t)range_count;
+      cmd->m5_superset.last_fs_program = prog;
+      cmd->m5_superset.last_ranges_valid = true;
+   }
+}
+
+static inline void
+hk_superset_capture_agx3_fs_launch_ranges(
+   struct hk_cmd_buffer *cmd, const struct hk_g17p_launch *launch,
+   const struct agx3_ioto_uniform_range *ranges, size_t count, uint64_t prog)
+{
+   if (unlikely(cmd->m5_superset.tracking && prog &&
+                count <= HK_AGX3_G17P_GRAPHICS_MAX_RANGES)) {
+      for (unsigned i = 0; i < count; ++i) {
+         cmd->m5_superset.last_ranges[i] = (struct agx3_ioto_uniform_range){
+            .address = ranges[i].address,
+            .start_halfs = launch->start_halfs[i],
+            .size_halfs = launch->size_halfs[i],
+         };
+      }
+      cmd->m5_superset.last_range_count = (uint8_t)count;
+      cmd->m5_superset.last_fs_program = prog;
+      cmd->m5_superset.last_ranges_valid = true;
+   }
+}
+
 /* Publish l with the draw's range addresses, or a cached program when they
  * match an entry already emitted into cmd->ioto. */
 static uint64_t
@@ -8343,6 +8382,10 @@ hk_g17p_gfx_loader_publish(struct hk_cmd_buffer *cmd,
                            const struct agx3_ioto_uniform_range *ranges,
                            size_t range_count)
 {
+   const bool capture_fs =
+      unlikely(cmd->m5_superset.tracking &&
+               cached == &cmd->state.gfx.g17p_ioto[1]);
+
    /* The program is a function of the loader and the range addresses.
     * Compare fields explicitly rather than with memcmp():
     * struct agx3_ioto_uniform_range has 4 bytes of internal padding that
@@ -8350,15 +8393,23 @@ hk_g17p_gfx_loader_publish(struct hk_cmd_buffer *cmd,
    if (cached->loader == l && cached->loader_linked == linked &&
        cached->loader_program &&
        hk_g17p_gfx_loader_ranges_equal(cached->loader_ranges, ranges,
-                                       range_count))
+                                       range_count)) {
+      if (unlikely(capture_fs))
+         hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count,
+                                            cached->loader_program);
       return cached->loader_program;
+   }
 
    uint32_t digest = 0;
    bool digest_valid = false;
    const uint64_t history_hit = hk_g17p_ioto_cache_hit_gfx_history(
       cached, linked, l, ranges, range_count, &digest, &digest_valid);
-   if (history_hit)
+   if (history_hit) {
+      if (unlikely(capture_fs))
+         hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count,
+                                            history_hit);
       return history_hit;
+   }
 
    const uint64_t published = hk_g17p_gfx_loader_emit(cmd, l, ranges);
    if (!published)
@@ -8375,6 +8426,8 @@ hk_g17p_gfx_loader_publish(struct hk_cmd_buffer *cmd,
    cached->inline_push_count = 0;
    cached->inline_has_draw_params = false;
    memcpy(cached->loader_ranges, ranges, range_count * sizeof(ranges[0]));
+   if (unlikely(capture_fs))
+      hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count, published);
    return published;
 }
 
@@ -8947,7 +9000,9 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
                          uint64_t root, uint64_t push_root, uint64_t header)
 {
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (hk_g17p_launch_inlines_push(cmd, launch)) {
+   const bool capture_fs =
+      unlikely(cmd->m5_superset.tracking && cached == &gfx->g17p_ioto[1]);
+   if (!capture_fs && hk_g17p_launch_inlines_push(cmd, launch)) {
       return hk_g17p_inline_push_loader_publish(
          cmd, linked, cached, launch->inline_push_loader,
          gfx->descriptors.root.push, gfx->g17p_draw_params_value);
@@ -8963,7 +9018,7 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
                              cached->loader_linked == linked &&
                              cached->loader_program != 0;
    bool cache_match = same_primary;
-   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES] = {0};
 
    if (likely(launch->simple_sources)) {
       const uint64_t root_mask = launch->root_src_mask;
@@ -8976,8 +9031,13 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
                   diff |= cached->loader_ranges[i].address ^ address;
                ranges[i].address = address;
             }
-            if (likely(same_primary && diff == 0))
+            if (likely(same_primary && diff == 0)) {
+               if (unlikely(capture_fs)) {
+                  hk_superset_capture_agx3_fs_launch_ranges(
+                     cmd, launch, ranges, count, cached->loader_program);
+               }
                return cached->loader_program;
+            }
             cache_match = false;
          } else {
             for (unsigned i = 0; i < count; ++i) {
@@ -9127,8 +9187,13 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
       }
    }
 
-   if (likely(cache_match))
+   if (likely(cache_match)) {
+      if (unlikely(capture_fs)) {
+         hk_superset_capture_agx3_fs_launch_ranges(cmd, launch, ranges, count,
+                                                   cached->loader_program);
+      }
       return cached->loader_program;
+   }
 
    if (unlikely(!hk_g17p_gfx_loader_fits(l, ranges))) {
       for (unsigned i = 0; i < count; ++i) {
@@ -9165,8 +9230,13 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
    bool digest_valid = false;
    const uint64_t history_hit = hk_g17p_ioto_cache_hit_gfx_history(
       cached, linked, l, ranges, count, &digest, &digest_valid);
-   if (history_hit)
+   if (history_hit) {
+      if (unlikely(capture_fs)) {
+         hk_superset_capture_agx3_fs_launch_ranges(cmd, launch, ranges, count,
+                                                   history_hit);
+      }
       return history_hit;
+   }
 
    const uint64_t published = hk_g17p_gfx_loader_emit(cmd, l, ranges);
    if (unlikely(!published))
@@ -9193,6 +9263,10 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
             .address = ranges[i].address,
          };
       }
+   }
+   if (unlikely(capture_fs)) {
+      hk_superset_capture_agx3_fs_launch_ranges(cmd, launch, ranges, count,
+                                                published);
    }
    return published;
 }
@@ -11122,27 +11196,22 @@ hk_agx3d_indirect_ioto_prepare(
 }
 
 static ATTRIBUTE_NOINLINE uint64_t
-hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
-                                struct hk_device *dev, struct hk_shader *s,
-                                struct hk_linked_shader *linked)
+hk_g18g_upload_graphics_program_ranges(
+   struct hk_cmd_buffer *cmd, struct hk_device *dev, struct hk_shader *s,
+   struct hk_linked_shader *linked,
+   const struct agx3_ioto_uniform_range *ranges, size_t range_count,
+   bool note_resources, bool set_cmd_error)
 {
-   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   size_t range_count = 0;
    struct hk_agx3_g17p_graphics_program_desc desc;
    size_t capacity;
 
-   /* G17G retains its native uncached composer. G17P's new loader and
-    * replay records describe a different instruction encoding. */
-   if (!hk_g17p_basic_graphics_program_supported(cmd, s, linked) ||
-       !hk_g17p_graphics_uniform_ranges(cmd, s, linked, cmd->state.gfx.root,
-                                        ranges, &range_count, sources) ||
-       !hk_g17p_graphics_program_desc_init(cmd, s, linked, ranges,
+   if (!hk_g17p_graphics_program_desc_init(cmd, s, linked, ranges,
                                            range_count, &desc) ||
        !hk_agx3_g17g_graphics_program_bound(
           agx_chip_is_agx3d(dev->dev.chip) ? AGX_CHIP_G17G : dev->dev.chip,
           ranges, range_count, &capacity)) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      if (set_cmd_error)
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return 0;
    }
 
@@ -11161,7 +11230,8 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
    desc.program_va = reservation.va;
    if (!agx_va_in_usc_window(&dev->dev, desc.program_va) ||
        !agx_va_in_usc_window(&dev->dev, desc.shader_va)) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      if (set_cmd_error)
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
       return 0;
    }
 
@@ -11181,11 +11251,13 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
             tib->tile_size == 32u * 32u &&
             (tib->sample_size_B == 0u || tib->sample_size_B == 8u);
          if (!tps_envelope_ok) {
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            if (set_cmd_error)
+               vk_command_buffer_set_error(&cmd->vk,
+                                           VK_ERROR_FEATURE_NOT_PRESENT);
             return 0;
          }
       }
-      if (cmd->current_cs.gfx) {
+      if (note_resources && cmd->current_cs.gfx) {
          hk_g18_note_render_stage_resources(
             &cmd->current_cs.gfx->g18_render_resources, desc.fragment,
             desc.nr_gprs, desc.scratch_size,
@@ -11247,7 +11319,9 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
          g18_tmpl ? g18_tmpl->program.length : program.length;
       if (!generated || src_len > capacity) {
          free(g18_tmpl);
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         if (set_cmd_error)
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_FEATURE_NOT_PRESENT);
          return 0;
       }
 
@@ -11281,8 +11355,9 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
                    why ? why : "longer than the reservation", at);
          util_dynarray_fini(&code);
          free(g18_tmpl);
-         vk_command_buffer_set_error(&cmd->vk,
-                                     VK_ERROR_FEATURE_NOT_PRESENT);
+         if (set_cmd_error)
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_FEATURE_NOT_PRESENT);
          return 0;
       }
       const size_t published_size = code.size;
@@ -11313,15 +11388,43 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
    struct hk_agx3_g17p_graphics_program program;
    if (!hk_agx3_g17g_basic_graphics_program_generate(dev->dev.chip, &desc,
                                                      &program)) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      if (set_cmd_error)
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return 0;
    }
    if (program.length > capacity) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      if (set_cmd_error)
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return 0;
    }
    memcpy(reservation.map, program.bytes, program.length);
    return hk_cmd_publish_ioto_program(cmd, &reservation, program.length);
+}
+
+static ATTRIBUTE_NOINLINE uint64_t
+hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
+                                struct hk_device *dev, struct hk_shader *s,
+                                struct hk_linked_shader *linked)
+{
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   size_t range_count = 0;
+
+   /* G17G retains its native uncached composer. G17P's new loader and
+    * replay records describe a different instruction encoding. */
+   if (!hk_g17p_basic_graphics_program_supported(cmd, s, linked) ||
+       !hk_g17p_graphics_uniform_ranges(cmd, s, linked, cmd->state.gfx.root,
+                                        ranges, &range_count, sources)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return 0;
+   }
+
+   const uint64_t prog = hk_g18g_upload_graphics_program_ranges(
+      cmd, dev, s, linked, ranges, range_count, true, true);
+   if (unlikely(prog && cmd->m5_superset.tracking &&
+                s->info.stage == MESA_SHADER_FRAGMENT))
+      hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count, prog);
+   return prog;
 }
 
 static ATTRIBUTE_NOINLINE uint64_t
@@ -11570,7 +11673,16 @@ hk_agx2_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_device *dev,
    agx_usc_uniform(&b, root_unif, 4 * (1 + s->info.set_count), root_ptr);
 
    agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
-   return agx_usc_addr(&dev->dev, t.gpu);
+   const uint64_t addr = agx_usc_addr(&dev->dev, t.gpu);
+   if (sw_stage == MESA_SHADER_FRAGMENT &&
+       unlikely(cmd->m5_superset.tracking)) {
+      cmd->m5_superset.last_root_ptr = root_ptr;
+      cmd->m5_superset.last_uses_blend_constant =
+         hk_cmd_uses_blend_constant(cmd);
+      cmd->m5_superset.last_fs_program = addr;
+      cmd->m5_superset.last_ranges_valid = true;
+   }
+   return addr;
 }
 
 static ATTRIBUTE_NOINLINE uint64_t
@@ -12299,6 +12411,64 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    else if (s->info.stage == MESA_SHADER_FRAGMENT)
       hk_gfx_reset_fs_slices(&cmd->state.gfx);
    return hk_upload_usc_words_internal(cmd, s, linked);
+}
+
+uint64_t
+hk_superset_upload_fs_program(struct hk_cmd_buffer *cmd, struct hk_device *dev,
+                              struct hk_shader *s,
+                              struct hk_linked_shader *linked,
+                              const struct hk_m5_superset_fs_site *site)
+{
+   if (!s || !linked || !site)
+      return 0;
+   if (linked->g17p_layout)
+      s = linked->g17p_layout;
+   s = hk_linked_shader_source(s, linked);
+   if (s->info.stage != MESA_SHADER_FRAGMENT)
+      return 0;
+
+   if (!agx_chip_agx3_path(dev->dev.chip)) {
+      if (agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer))
+         return 0;
+      const size_t usc_size = hk_agx2_vs_usc_max_size(s);
+      struct agx_ptr t = hk_pool_usc_alloc(cmd, usc_size, 64);
+      if (!t.cpu)
+         return 0;
+      struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
+      if (site->uses_blend_constant) {
+         agx_usc_uniform(
+            &b, 4, 8,
+            site->root_ptr + hk_root_descriptor_offset(draw.blend_constant));
+      }
+      agx_usc_push_packed(&b, SHARED, &cmd->state.gfx.render.tilebuffer.usc);
+      agx_usc_uniform(&b, AGX_ABI_FUNI_ROOT, 4 * (1 + s->info.set_count),
+                      site->root_ptr);
+      agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
+      return agx_usc_addr(&dev->dev, t.gpu);
+   }
+
+   if (site->range_count > HK_AGX3_G17P_GRAPHICS_MAX_RANGES)
+      return 0;
+
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
+      const uint32_t g18_scratch =
+         MAX2(linked->b.scratch_size, linked->b.agx3_spectpr_scratch_size);
+      if (g18_scratch != 0 || s->b.info.has_preamble ||
+          s->info.agx3_gen1_fragment_rq) {
+         return hk_g18g_upload_graphics_program_ranges(
+            cmd, dev, s, linked, site->ranges, site->range_count, false, false);
+      }
+   }
+
+   struct hk_g17p_graphics_ioto_cache_entry tmp_cached = {0};
+   uint64_t prog = hk_g17p_publish_gfx_loader(
+      cmd, s, linked, &tmp_cached, site->ranges, site->range_count, NULL);
+   if (!prog && agx_chip_is_agx3d(dev->dev.chip) &&
+       !vk_command_buffer_has_error(&cmd->vk)) {
+      prog = hk_g18g_upload_graphics_program_ranges(
+         cmd, dev, s, linked, site->ranges, site->range_count, false, false);
+   }
+   return prog;
 }
 
 uint64_t
@@ -14093,6 +14263,8 @@ hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs)
       cmd->pass_merge.valid = false;
       cmd->pass_merge.cs = NULL;
    }
+   if (cmd->m5_superset.cs == vdm_cs)
+      hk_m5_superset_clear(cmd);
    if (vdm_cs->alias_sites) {
       assert(!vdm_cs->stream_linked && !vdm_cs->link_weak_end);
       hk_cmd_buffer_drop_alias_sites(cmd, vdm_cs->start, vdm_cs->current);
