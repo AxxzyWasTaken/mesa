@@ -522,6 +522,228 @@ TEST(LowerAddressSplitCarry, RejectsUnsoundAndInvalidTargets)
    }
 }
 
+TEST(LowerAddressSplitCarry, RejectsUnaryAndVectorCondInputs)
+{
+   enum cond_case {
+      CASE_BCSEL_INOT,
+      CASE_B2I32_INOT,
+      CASE_U2U32_B2B1,
+      CASE_HI_BCSEL_INOT_PLUS1,
+      CASE_ZERO_HI_B2I32_INOT,
+      CASE_BCSEL_BALL_IEQUAL2,
+      CASE_B2I32_BANY_INEQUAL2,
+      CASE_U2U32_NON_BOOL1_U16,
+      CASE_COUNT,
+   };
+
+   for (int tc = 0; tc < CASE_COUNT; ++tc) {
+      for (int late = 0; late < 2; ++late) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "unary_vec_cond");
+         nir_def *a = nir_load_preamble(&b, 1, 32, .base = 0);
+         nir_def *hi_base = nir_load_preamble(&b, 1, 32, .base = 2);
+         nir_def *d = nir_load_preamble(&b, 1, 32, .base = 4);
+         nir_def *lo = nir_iadd(&b, a, d);
+         nir_def *hi = NULL;
+
+         switch (tc) {
+         case CASE_BCSEL_INOT: {
+            nir_def *cond = nir_inot(&b, nir_ult(&b, lo, a));
+            hi = nir_iadd(&b, hi_base,
+                          nir_bcsel(&b, cond, nir_imm_int(&b, 1),
+                                    nir_imm_int(&b, 0)));
+            break;
+         }
+         case CASE_B2I32_INOT: {
+            nir_def *cond = nir_inot(&b, nir_ult(&b, lo, a));
+            hi = nir_iadd(&b, hi_base, nir_b2i32(&b, cond));
+            break;
+         }
+         case CASE_U2U32_B2B1: {
+            nir_def *flag32 = nir_load_preamble(&b, 1, 32, .base = 6);
+            nir_def *cond = nir_b2b1(&b, flag32);
+            hi = nir_iadd(&b, hi_base, nir_u2u32(&b, cond));
+            break;
+         }
+         case CASE_HI_BCSEL_INOT_PLUS1: {
+            nir_def *cond = nir_inot(&b, nir_ult(&b, lo, a));
+            hi = nir_bcsel(&b, cond, nir_iadd_imm(&b, hi_base, 1), hi_base);
+            break;
+         }
+         case CASE_ZERO_HI_B2I32_INOT: {
+            nir_def *cond = nir_inot(&b, nir_ult(&b, lo, a));
+            hi = nir_b2i32(&b, cond);
+            break;
+         }
+         case CASE_BCSEL_BALL_IEQUAL2: {
+            nir_def *cond =
+               nir_ball_iequal2(&b, nir_vec2(&b, lo, a), nir_vec2(&b, a, lo));
+            hi = nir_iadd(&b, hi_base,
+                          nir_bcsel(&b, cond, nir_imm_int(&b, 1),
+                                    nir_imm_int(&b, 0)));
+            break;
+         }
+         case CASE_B2I32_BANY_INEQUAL2: {
+            nir_def *cond = nir_bany_inequal2(&b, nir_vec2(&b, lo, a),
+                                              nir_vec2(&b, a, lo));
+            hi = nir_iadd(&b, hi_base, nir_b2i32(&b, cond));
+            break;
+         }
+         case CASE_U2U32_NON_BOOL1_U16: {
+            hi = nir_iadd(&b, hi_base, nir_u2u32(&b, nir_u2u16(&b, d)));
+            break;
+         }
+         default:
+            UNREACHABLE("unexpected case");
+         }
+
+         nir_def *addr = nir_pack_64_2x32_split(&b, lo, hi);
+         if (!late) {
+            nir_def *v = nir_load_global_constant(&b, 1, 32, addr,
+                                                  .align_mul = 4);
+            nir_store_global(&b, v, nir_load_preamble(&b, 1, 64, .base = 8),
+                             .align_mul = 4);
+            agx_nir_lower_address(b.shader, true, true, true);
+            nir_validate_shader(b.shader, "unary_vec_cond_lower");
+            EXPECT_TRUE(shader_has_op(b.shader, nir_op_pack_64_2x32_split))
+               << "tc=" << tc;
+         } else {
+            nir_def *v = nir_load_agx(&b, 1, 32, addr, nir_imm_int(&b, 0),
+                                      .base = 0, .format = PIPE_FORMAT_R32_UINT,
+                                      .sign_extend = false);
+            nir_store_agx(&b, v, nir_load_preamble(&b, 1, 64, .base = 8),
+                          nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+            EXPECT_FALSE(agx_nir_fold_agx_byte_offsets(b.shader, true, false))
+               << "tc=" << tc;
+            nir_validate_shader(b.shader, "unary_vec_cond_late");
+            EXPECT_TRUE(shader_has_op(b.shader, nir_op_pack_64_2x32_split))
+               << "tc=" << tc;
+         }
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+TEST(LowerAddressSplitCarry, PreservesSubFormatPeelShift)
+{
+   struct subfmt_case {
+      unsigned bits;
+      enum pipe_format fmt;
+      unsigned shift;
+      int32_t late_k;
+      bool late_se;
+      int16_t expect_late_byte_off;
+   };
+   const subfmt_case cases[] = {
+      /* R32_UINT (format_shift=2) with exact sub-format shift 1 */
+      {32, PIPE_FORMAT_R32_UINT, 1, 0, false, 0},
+      {32, PIPE_FORMAT_R32_UINT, 1, 3, true, 12},
+      /* R32G32_UINT (format_shift=3) with exact sub-format shift 2 */
+      {64, PIPE_FORMAT_R32G32_UINT, 2, 0, false, 0},
+      {64, PIPE_FORMAT_R32G32_UINT, 2, 2, true, 16},
+   };
+
+   const uint32_t idx_samples[] = {0u, 1u, 7u, 0x123u, 0xffffu};
+
+   for (const subfmt_case &tc : cases) {
+      for (uint32_t idx_val : idx_samples) {
+         const uint32_t a_val = 0xfffffff0u;
+         const uint32_t b_val = 0x20u;
+         const uint32_t d_val = (idx_val & 0xffffu) << tc.shift;
+
+         /* 1. Pre-lowering agx_nir_lower_address */
+         if (tc.late_k == 0) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "subfmt_lower");
+            nir_def *a = nir_load_preamble(&b, 1, 32, .base = 0);
+            nir_def *hi_base = nir_load_preamble(&b, 1, 32, .base = 2);
+            nir_def *idx_raw = nir_load_preamble(&b, 1, 32, .base = 4);
+            nir_def *idx = nir_iand_imm(&b, idx_raw, 0xffff);
+            nir_def *lo = nir_iadd(&b, a, nir_ishl_imm(&b, idx, tc.shift));
+            nir_def *hi =
+               nir_iadd(&b, hi_base,
+                        nir_bcsel(&b, nir_ult(&b, lo, a), nir_imm_int(&b, 1),
+                                  nir_imm_int(&b, 0)));
+            nir_def *addr = nir_pack_64_2x32_split(&b, lo, hi);
+            nir_def *v = nir_load_global(&b, 1, tc.bits, addr,
+                                         .align_mul = tc.bits / 8);
+            nir_store_global(&b, v, nir_load_preamble(&b, 1, 64, .base = 8),
+                             .align_mul = tc.bits / 8);
+
+            agx_nir_lower_address(b.shader, true, true, true);
+            nir_validate_shader(b.shader, "subfmt_lower");
+            ASSERT_FALSE(shader_has_op(b.shader, nir_op_ult));
+
+            nir_intrinsic_instr *ld =
+               find_intrinsic(b.shader, nir_intrinsic_load_agx);
+            ASSERT_NE(ld, nullptr);
+            EXPECT_NE(nir_intrinsic_base(ld) & AGX_NIR_MEMORY_INDEX_BYTES, 0u);
+
+            b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+            nir_def_rewrite_uses(a, nir_imm_int(&b, a_val));
+            nir_def_rewrite_uses(hi_base, nir_imm_int(&b, b_val));
+            nir_def_rewrite_uses(idx_raw, nir_imm_int(&b, idx_val));
+            nir_opt_constant_folding(b.shader);
+
+            EXPECT_EQ(eval_agx_load_addr(b.shader, ld),
+                      ref_split_carry(a_val, b_val, a_val + d_val, 0))
+               << "lower bits=" << tc.bits << " shift=" << tc.shift
+               << " idx=" << idx_val;
+            ralloc_free(b.shader);
+         }
+
+         /* 2. Late agx_nir_fold_agx_byte_offsets */
+         {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "subfmt_late");
+            nir_def *a = nir_load_preamble(&b, 1, 32, .base = 0);
+            nir_def *hi_base = nir_load_preamble(&b, 1, 32, .base = 2);
+            nir_def *idx_raw = nir_load_preamble(&b, 1, 32, .base = 4);
+            nir_def *idx = nir_iand_imm(&b, idx_raw, 0xffff);
+            nir_def *lo = nir_iadd(&b, a, nir_ishl_imm(&b, idx, tc.shift));
+            nir_def *hi =
+               nir_iadd(&b, hi_base,
+                        nir_bcsel(&b, nir_ult(&b, lo, a), nir_imm_int(&b, 1),
+                                  nir_imm_int(&b, 0)));
+            nir_def *addr = nir_pack_64_2x32_split(&b, lo, hi);
+            nir_def *v = nir_load_agx(&b, 1, tc.bits, addr,
+                                      nir_imm_int(&b, tc.late_k), .base = 0,
+                                      .format = tc.fmt,
+                                      .sign_extend = tc.late_se);
+            nir_store_agx(&b, v, nir_load_preamble(&b, 1, 64, .base = 8),
+                          nir_imm_int(&b, 0), .format = tc.fmt);
+
+            ASSERT_TRUE(agx_nir_fold_agx_byte_offsets(b.shader, true, false));
+            nir_opt_dce(b.shader);
+            nir_validate_shader(b.shader, "subfmt_late");
+            ASSERT_FALSE(shader_has_op(b.shader, nir_op_ult));
+
+            nir_intrinsic_instr *ld =
+               find_intrinsic(b.shader, nir_intrinsic_load_agx);
+            ASSERT_NE(ld, nullptr);
+            EXPECT_FALSE(nir_intrinsic_sign_extend(ld));
+            EXPECT_NE(nir_intrinsic_base(ld) & AGX_NIR_MEMORY_INDEX_BYTES, 0u);
+            EXPECT_EQ((int16_t)(nir_intrinsic_base(ld) >>
+                                AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                      tc.expect_late_byte_off);
+
+            b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+            nir_def_rewrite_uses(a, nir_imm_int(&b, a_val));
+            nir_def_rewrite_uses(hi_base, nir_imm_int(&b, b_val));
+            nir_def_rewrite_uses(idx_raw, nir_imm_int(&b, idx_val));
+            nir_opt_constant_folding(b.shader);
+
+            EXPECT_EQ(eval_agx_load_addr(b.shader, ld),
+                      ref_split_carry(a_val, b_val, a_val + d_val,
+                                      tc.expect_late_byte_off))
+               << "late bits=" << tc.bits << " shift=" << tc.shift
+               << " k=" << tc.late_k << " idx=" << idx_val;
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 TEST(LowerAddressSplitCarry, MultiChipEndToEndCompile)
 {
    const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G17S, AGX_CHIP_G18G};

@@ -869,16 +869,15 @@ match_carry_cmp_base_lo(nir_scalar cond, nir_scalar lo, bool want_lt,
       return false;
 
    const nir_op op = nir_scalar_alu_op(cond);
+   if (op != (want_lt ? nir_op_ult : nir_op_uge))
+      return false;
+
    nir_scalar lhs = nir_scalar_chase_alu_src(cond, 0);
    nir_scalar rhs = nir_scalar_chase_alu_src(cond, 1);
    if (lhs.def->bit_size != 32 || rhs.def->bit_size != 32)
       return false;
 
-   if (want_lt && op == nir_op_ult && scalars_equal(lhs, lo)) {
-      *base_lo_out = rhs;
-      return true;
-   }
-   if (!want_lt && op == nir_op_uge && scalars_equal(lhs, lo)) {
+   if (scalars_equal(lhs, lo)) {
       *base_lo_out = rhs;
       return true;
    }
@@ -2170,7 +2169,8 @@ match_base:
          struct split_carry_match sc;
          if (match_split_carry_u32_add(base, &sc)) {
             const bool allow_byte = byte_indices && !shift_must_match;
-            nir_scalar narrow = build_split_carry_offset(b, &sc);
+            nir_scalar raw_narrow = build_split_carry_offset(b, &sc);
+            nir_scalar narrow = raw_narrow;
             uint8_t shift = 0;
             const bool allow_iand_peel = options->byte_offsets;
             peel_scaled_u32(b, options, &narrow, &shift, max_shift, false,
@@ -2181,13 +2181,13 @@ match_base:
                if (rescale_wide_shift(b, &narrow, &wide, max_shift, false))
                   shift = wide;
             }
-            if (shift >= format_shift || (allow_byte && shift == 0)) {
+            if (shift >= format_shift || allow_byte) {
+               const bool use_scaled = shift >= format_shift;
                match = (struct match){
                   .base = build_split_carry_base64(b, &sc),
-                  .offset = narrow,
-                  .shift = shift >= format_shift
-                              ? shift - format_shift
-                              : AGX_NIR_MEMORY_INDEX_BYTES,
+                  .offset = use_scaled ? narrow : raw_narrow,
+                  .shift = use_scaled ? (shift - format_shift)
+                                      : AGX_NIR_MEMORY_INDEX_BYTES,
                   .sign_extend = false,
                };
                goto matched;
@@ -2763,7 +2763,8 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
    /* Fold manual 32-bit split-carry pointer adds into the AGX3 hardware
     * base + zero-extended 32-bit byte index (+ inline byte offset when the
     * existing index is a small constant). */
-   if (base_src->ssa->bit_size == 64 && nir_scalar_is_const(off)) {
+   if (base_src->ssa->bit_size == 64 && base_src->ssa->num_components == 1 &&
+       nir_scalar_is_const(off)) {
       const bool cur_se = nir_intrinsic_sign_extend(intr);
       const uint32_t k_u32 = (uint32_t)nir_scalar_as_uint(off);
       const int64_t ext_k =
@@ -2776,7 +2777,8 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
                                     &sc)) {
          b->cursor = nir_before_instr(&intr->instr);
          nir_scalar new_base = build_split_carry_base64(b, &sc);
-         nir_scalar narrow = build_split_carry_offset(b, &sc);
+         nir_scalar raw_narrow = build_split_carry_offset(b, &sc);
+         nir_scalar narrow = raw_narrow;
          const bool access_in_bounds =
             (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) != 0;
          uint8_t peel_shift = 0;
@@ -2785,14 +2787,15 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
 
          nir_src_rewrite(base_src, nir_channel(b, new_base.def, new_base.comp));
          nir_intrinsic_set_sign_extend(intr, false);
-         off = narrow;
          cur_byte_offset = next_byte_offset;
          if (peel_shift >= format_shift) {
+            off = narrow;
             new_flags = (flags & ~(3u | AGX_NIR_MEMORY_INDEX_BYTES)) |
                         (peel_shift - format_shift);
             bytes = false;
             scale = peel_shift;
          } else {
+            off = raw_narrow;
             new_flags = (flags & ~3u) | AGX_NIR_MEMORY_INDEX_BYTES;
             bytes = true;
             scale = 0;
