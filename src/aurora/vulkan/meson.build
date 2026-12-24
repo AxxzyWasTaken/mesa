@@ -3547,6 +3547,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  aurora_descriptor_interleave = executable(
+    'aurora-descriptor-interleave',
+    files('tests/aurora_descriptor_interleave.c'),
+    include_directories : [inc_include, inc_src],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_descriptor_handles = executable(
     'hk-vulkan-descriptor-handles',
     files('tests/hk_vulkan_descriptor_handles.c'),

@@ -1797,8 +1797,8 @@ hk_get_device_properties(const struct agx_device *dev,
 
       /* VK_EXT_descriptor_buffer. A descriptor-buffer set is the same memory
        * a descriptor pool hands out, so every size is the binding stride of
-       * that type, and set offsets keep the 64-byte inline-uniform and
-       * 32-byte storage PBE record alignment pool sets have. Push descriptors
+       * that type, and set offsets keep every record as aligned as pool sets
+       * do (hk_descriptor_buffer_offset_alignment()). Push descriptors
        * keep their own command-buffer storage and do not require a bound push
        * descriptor buffer. Embedded samplers and samplers share the device
        * sampler heap.
@@ -1806,7 +1806,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .combinedImageSamplerDescriptorSingleArray = true,
       .bufferlessPushDescriptors = true,
       .allowSamplerImageViewPostSubmitCreation = false,
-      .descriptorBufferOffsetAlignment = HK_MIN_UBO_ALIGNMENT,
+      .descriptorBufferOffsetAlignment =
+         hk_descriptor_buffer_offset_alignment(dev),
       .maxDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxResourceDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxSamplerDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,

@@ -2011,6 +2011,35 @@ test_mutable_descriptor_stride_sizing(enum agx_chip chip)
       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
       VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
    };
+   const VkDescriptorType texel_only[] = {
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+   };
+   const VkDescriptorType texel_ssbo[] = {
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+   };
+   /* An AGX3 texel buffer descriptor is its 96-byte record, which leaves room
+    * for a storage buffer descriptor in a 128-byte mutable element. The
+    * 48-byte AGX2 record leaves none in 64 bytes, so it is padded. */
+   const uint32_t texel_packed = agx2 ? 48 : 96;
+   const uint32_t texel_db = agx2 ? 64 : 96;
+   for (unsigned t = 0; t < ARRAY_SIZE(texel_only); ++t)
+      assert(hk_descriptor_buffer_size(&pdev->dev, texel_only[t]) == texel_db);
+   assert(hk_descriptor_buffer_size(&pdev->dev,
+                                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ==
+          util_next_power_of_two(texel_packed));
+
+   /* Sets may start at any multiple of the largest binding alignment. */
+   const uint32_t set_align = hk_descriptor_buffer_offset_alignment(&pdev->dev);
+   assert(set_align == (agx2 ? 64 : 32));
+   for (unsigned t = 0; t <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT; ++t) {
+      uint32_t stride = 0, align_val = 0;
+      if (hk_descriptor_stride_align_for_type(pdev, t, NULL, &stride,
+                                              &align_val) &&
+          align_val)
+         assert(set_align % align_val == 0);
+   }
 
    const struct {
       const VkDescriptorType *types;
@@ -2031,6 +2060,10 @@ test_mutable_descriptor_stride_sizing(enum agx_chip chip)
        agx2 ? sampled_stride : 16, sampled_db_stride},
       {vkd3d_typed, ARRAY_SIZE(vkd3d_typed), max_packed,
        agx2 ? sampled_stride : HK_G17P_STORAGE_ALIGNMENT, max_db},
+      {texel_only, ARRAY_SIZE(texel_only), texel_packed,
+       agx2 ? 8 : HK_G17P_STORAGE_ALIGNMENT, texel_db},
+      {texel_ssbo, ARRAY_SIZE(texel_ssbo), align(texel_packed, 32), 32,
+       texel_db},
       {NULL, 0, max_packed,
        agx2 ? sampled_stride : HK_G17P_STORAGE_ALIGNMENT, max_db},
    };
@@ -2065,9 +2098,11 @@ test_mutable_descriptor_stride_sizing(enum agx_chip chip)
          pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
          VK_DESCRIPTOR_TYPE_MUTABLE_EXT, list_ptr, &db_stride, &db_align));
       assert(db_stride == cases[c].expected_db);
-      assert(util_is_power_of_two_nonzero(db_stride));
-      assert(db_stride == 8 || db_stride == 16 || db_stride == 32 ||
-             db_stride == 64 || db_stride == 128);
+      assert(db_stride % db_align == 0);
+      if (cases[c].types != texel_only && cases[c].types != texel_ssbo) {
+         assert(db_stride == 8 || db_stride == 16 || db_stride == 32 ||
+                db_stride == 64 || db_stride == 128);
+      }
    }
 
    /* End-to-end layout check: DESCRIPTOR_BUFFER_BIT_EXT | PUSH_DESCRIPTOR_BIT

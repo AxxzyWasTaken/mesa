@@ -142,6 +142,9 @@ bool hk_descriptor_stride_align_for_layout(
 uint32_t hk_descriptor_buffer_size(const struct agx_device *dev,
                                    VkDescriptorType type);
 
+/* The alignment of a set in a descriptor buffer */
+uint32_t hk_descriptor_buffer_offset_alignment(const struct agx_device *dev);
+
 void hk_descriptor_set_layout_hash(struct hk_descriptor_set_layout *layout);
 
 struct blob;

@@ -1,0 +1,59 @@
+#version 460
+// Every kind of resource read and written through vkd3d-proton's interleaved
+// descriptor heap (aurora_descriptor_interleave.c): typed descriptors at the
+// start of each element, through set 0, and buffer descriptors further into the
+// same element, through set 1. A group is 8 elements of the heap.
+// Without DIVERGENT, a dispatch uses one group. With it, threads alternate
+// between both groups, so every descriptor index is non-uniform.
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#ifdef DIVERGENT
+#define INDEX(i) nonuniformEXT(i)
+#else
+#define INDEX(i) (i)
+#endif
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) writeonly buffer Out { uvec4 v[]; } results[];
+layout(set = 0, binding = 1) uniform utextureBuffer typed_srv[];
+layout(set = 0, binding = 1, r32ui) uniform uimageBuffer typed_uav[];
+layout(set = 0, binding = 1) uniform utexture2D image_srv[];
+layout(set = 0, binding = 1, r32ui) uniform writeonly uimage2D image_uav[];
+layout(std430, set = 1, binding = 0) buffer Raw { uint v[]; } raw[];
+layout(std140, set = 1, binding = 0) uniform Cbv { uvec4 v[4]; } cbv[];
+
+layout(push_constant) uniform P { uint group; uint pass; } pc;
+
+const uint SRV = 0u, UAV = 1u, CBV = 2u, IMAGE_UAV = 3u, IMAGE_SRV = 4u, COUNTER = 5u;
+
+void
+main()
+{
+#ifdef DIVERGENT
+   const uint group = gl_GlobalInvocationID.x & 1u;
+   const uint i = gl_GlobalInvocationID.x >> 1;
+#else
+   const uint group = pc.group;
+   const uint i = gl_GlobalInvocationID.x;
+#endif
+   const uint h = group * 8u;
+   const ivec2 p = ivec2(i % 8u, i / 8u);
+
+   const uint typed = texelFetch(typed_srv[INDEX(h + SRV)], int(i)).x;
+   const uint plain = raw[INDEX(h + SRV)].v[i];
+   const uint constant = cbv[INDEX(h + CBV)].v[i / 4u % 4u][i % 4u];
+   const uint texel = texelFetch(image_srv[INDEX(h + IMAGE_SRV)], p, 0).x;
+
+   // Even elements through the texel buffer, odd ones through the raw buffer
+   if ((i & 1u) == 0u)
+      imageStore(typed_uav[INDEX(h + UAV)], int(i), uvec4(typed + pc.pass));
+   else
+      raw[INDEX(h + UAV)].v[i] = plain + pc.pass;
+   imageStore(image_uav[INDEX(h + IMAGE_UAV)], p, uvec4(constant + pc.pass));
+
+   // A structured buffer with a counter, which takes the place of the typed view
+   imageAtomicAdd(typed_uav[INDEX(h + COUNTER)], 0, 1u);
+   raw[INDEX(h + COUNTER)].v[i] = texel ^ pc.pass;
+
+   results[1].v[group * 64u + i] = uvec4(typed, plain, constant, texel);
+}
