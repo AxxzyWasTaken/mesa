@@ -583,7 +583,7 @@ count_agx3_barrier(const agx_shader_part &part, enum agx_isa_encoding encoding,
 TEST(NarrowBarriers, PruneAllMemoryBarrierInSharedLoopAndReduction)
 {
    const gl_access_qualifier ro =
-      (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_RESTRICT);
 
    /* 1. 64-thread tiled loop with RO global loads + shared reduction + final
     *    store_global after the loop: every AllMemoryBarrierWithGroupSync()
@@ -772,7 +772,7 @@ TEST(NarrowBarriers, PruneUnusedImageAndSharedModesWholeShader)
     *    SCOPE_WORKGROUP execution rendezvous. */
    {
       const gl_access_qualifier ro =
-         (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_RESTRICT);
       nir_builder b = compute_shader("variable-wg-prune", 16);
       b.shader->info.workgroup_size_variable = true;
       nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
@@ -1047,6 +1047,59 @@ TEST(NarrowBarriers, PruneBarrierModesPreservesRealHazards)
       EXPECT_NE(nir_intrinsic_memory_modes(wait) & nir_var_image, 0u);
       ralloc_free(b.shader);
    }
+
+   /* 7. Aliased readonly load (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER
+    *    without ACCESS_RESTRICT) -> barrier(DEVICE) -> store MUST preserve
+    *    device modes at SCOPE_DEVICE so aliased writeonly bindings cannot race
+    *    with the read. */
+   {
+      nir_builder b = compute_shader("aliased-readonly-war-keeps-dev", 64);
+      nir_def *t = nir_load_local_invocation_index(&b);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      const gl_access_qualifier aliased_ro =
+         (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *v = load_global_word(
+         &b, nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, t, 2))),
+         aliased_ro);
+      nir_intrinsic_instr *bar = emit_all_mem_barrier(&b);
+      store_global_word(
+         &b, nir_iadd_imm(&b, v, 1),
+         nir_iadd(&b, base,
+                  nir_u2u64(&b, nir_ishl_imm(&b, nir_ixor_imm(&b, t, 1), 2))));
+
+      EXPECT_TRUE(agx_nir_narrow_subgroup0_barriers(b.shader));
+      nir_validate_shader(b.shader, "aliased-readonly-war-keeps-dev");
+      EXPECT_EQ(nir_intrinsic_memory_modes(bar) & nir_var_image, 0u);
+      EXPECT_NE(nir_intrinsic_memory_modes(bar) &
+                   (nir_var_mem_global | nir_var_mem_ssbo),
+                0u);
+      EXPECT_EQ(nir_intrinsic_memory_scope(bar), SCOPE_DEVICE);
+      ralloc_free(b.shader);
+   }
+
+   /* 8. Cross-workgroup acquire-before-store / WAR-before-release
+    *    (mut_read_before && write_after, zero write_before, zero
+    *    mut_read_after) MUST preserve SCOPE_DEVICE rather than clamping to
+    *    SCOPE_WORKGROUP. */
+   {
+      nir_builder b = compute_shader("cross-wg-mut-read-before-store", 64);
+      nir_def *t = nir_load_local_invocation_index(&b);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *flag = load_global_word(&b, base, ACCESS_COHERENT);
+      nir_intrinsic_instr *bar = emit_all_mem_barrier(&b);
+      store_global_word(
+         &b, nir_iadd(&b, flag, t),
+         nir_iadd_imm(&b, nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, t, 2))), 64));
+
+      EXPECT_TRUE(agx_nir_narrow_subgroup0_barriers(b.shader));
+      nir_validate_shader(b.shader, "cross-wg-mut-read-before-store");
+      EXPECT_EQ(nir_intrinsic_memory_modes(bar) & nir_var_image, 0u);
+      EXPECT_NE(nir_intrinsic_memory_modes(bar) &
+                   (nir_var_mem_global | nir_var_mem_ssbo),
+                0u);
+      EXPECT_EQ(nir_intrinsic_memory_scope(bar), SCOPE_DEVICE);
+      ralloc_free(b.shader);
+   }
 }
 
 /* End-to-end compile check across all four Apple GPU families (AGX2, AGX3B,
@@ -1068,13 +1121,14 @@ TEST(NarrowBarriers, PruneAllMemoryBarrierEndToEndAllChipFamilies)
       {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true},
    };
    const gl_access_qualifier ro =
-      (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_RESTRICT);
 
    for (unsigned width : {64u, 32u}) {
       for (const auto &t : targets) {
          SCOPED_TRACE(::testing::Message()
                       << "width=" << width << " chip=" << t.chip);
          nir_builder b = compute_shader("e2e-prune-all-barrier", width);
+         b.shader->info.internal = false;
          b.shader->info.shared_size = width * 4;
          nir_def *i = nir_load_local_invocation_index(&b);
          nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);

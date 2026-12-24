@@ -66,11 +66,16 @@ is_split_control_barrier(const nir_intrinsic_instr *intr)
 static bool
 access_is_mutable(const nir_intrinsic_instr *intr)
 {
-   if (!nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr))
+   if (!nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr) ||
+       !nir_intrinsic_has_access(intr))
       return true;
-   return nir_intrinsic_has_access(intr) &&
-          (nir_intrinsic_access(intr) &
-           (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)) != 0;
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   /* Like agx_compile.c, ACCESS_CAN_REORDER alone only proves the binding
+    * itself is NonWritable; without ACCESS_RESTRICT, another binding or BDA
+    * pointer in the same shader may alias the same memory and write it. */
+   if (!(access & ACCESS_RESTRICT))
+      return true;
+   return (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)) != 0;
 }
 
 #define IMAGE_CASES(op)                         \
@@ -640,7 +645,8 @@ prune_unused_barrier_modes(nir_shader *shader, bool single_subgroup)
 
                      const bool needs_cross_wg =
                         mem_scope >= SCOPE_QUEUE_FAMILY &&
-                        (write_before || (mut_read_before && mut_read_after));
+                        (write_before ||
+                         (mut_read_before && (mut_read_after || write_after)));
                      const bool needs_wg_dev =
                         (write_before && any_after) ||
                         ((mut_read_before || tex_read_before) && write_after);
