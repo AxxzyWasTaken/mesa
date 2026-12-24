@@ -39,7 +39,7 @@
    } while (0)
 
 /* Report every draw that is wrong, not only the first. */
-static unsigned failures, checked, moved;
+static unsigned failures, checked, misfits, blit_draws;
 static char label[160];
 
 #define EXPECT(cond)                                                           \
@@ -78,6 +78,7 @@ static const struct {
    {"upside down", {FLIPPED, FLIPPED, FLIPPED}},
 };
 
+/* Those of the next draw, which can be one of a blit. */
 static struct pipe_viewport_state current[VIEWPORTS];
 
 static void
@@ -209,7 +210,10 @@ static bool
 state_has_viewport(const struct agx_batch *batch, float tx, float sx, float ty,
                    float sy, const struct pipe_viewport_state *vp)
 {
-   const float words[6] = {tx, sx, ty, sy, vp->translate[2], vp->scale[2]};
+   const bool halfz = batch->ctx->rast->base.clip_halfz;
+   const float tz = halfz ? vp->translate[2] : vp->translate[2] - vp->scale[2];
+   const float sz = halfz ? vp->scale[2] : vp->scale[2] * 2;
+   const float words[6] = {tx, sx, ty, sy, tz, sz};
    return find_bytes(&batch->pool, words, sizeof(words)) ||
           find_bytes(&batch->pipeline_pool, words, sizeof(words));
 }
@@ -272,7 +276,7 @@ check_draw(const struct agx_context *ctx)
       EXPECT(table && !memcmp(table, want, sizeof(want)));
    }
    checked++;
-   moved += misfit;
+   misfits += misfit;
 }
 
 /* Look at the innermost draws: the driver calls draw_vbo again for each part of
@@ -307,6 +311,19 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    nested = true;
 }
 
+static void (*real_set_viewport_states)(struct pipe_context *, unsigned,
+                                        unsigned,
+                                        const struct pipe_viewport_state *);
+
+static void
+hook_set_viewport_states(struct pipe_context *pctx, unsigned start,
+                         unsigned count, const struct pipe_viewport_state *vp)
+{
+   CHECK(start + count <= VIEWPORTS);
+   memmove(&current[start], vp, count * sizeof(*vp));
+   real_set_viewport_states(pctx, start, count, vp);
+}
+
 static void
 draw(struct pipe_context *pctx, bool patches)
 {
@@ -338,10 +355,11 @@ bind_shaders(struct pipe_context *pctx, const struct shaders *s)
 static void
 set_viewports(struct pipe_context *pctx, const struct rect vp[VIEWPORTS])
 {
+   struct pipe_viewport_state states[VIEWPORTS];
    static unsigned nr;
    nr++;
    for (unsigned i = 0; i < VIEWPORTS; ++i) {
-      current[i] = (struct pipe_viewport_state){
+      states[i] = (struct pipe_viewport_state){
          .scale = {vp[i].width / 2, vp[i].height / 2,
                    0.5f + (nr * VIEWPORTS + i) / 4096.0f},
          .translate = {vp[i].x + vp[i].width / 2, vp[i].y + vp[i].height / 2,
@@ -352,7 +370,40 @@ set_viewports(struct pipe_context *pctx, const struct rect vp[VIEWPORTS])
          .swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W,
       };
    }
-   pctx->set_viewport_states(pctx, 0, VIEWPORTS, current);
+   pctx->set_viewport_states(pctx, 0, VIEWPORTS, states);
+}
+
+static void
+set_target(struct pipe_context *pctx, struct pipe_resource *rt)
+{
+   const struct pipe_framebuffer_state fb = {
+      .width = SIZE,
+      .height = SIZE,
+      .layers = 1,
+      .nr_cbufs = 1,
+      .cbufs[0] = {.texture = rt, .format = rt->format},
+   };
+   pctx->set_framebuffer_state(pctx, &fb);
+}
+
+/* Twice as large, so that it is not only a copy. */
+static void
+blit(struct pipe_context *pctx, struct pipe_resource *dst,
+     struct pipe_resource *src)
+{
+   const struct pipe_blit_info info = {
+      .dst = {.resource = dst,
+              .format = dst->format,
+              .box = {.width = SIZE, .height = SIZE, .depth = 1}},
+      .src = {.resource = src,
+              .format = src->format,
+              .box = {.width = SIZE / 2, .height = SIZE / 2, .depth = 1}},
+      .mask = PIPE_MASK_RGBA,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+   const unsigned before = checked + failures;
+   pctx->blit(pctx, &info);
+   blit_draws += checked + failures - before;
 }
 
 int
@@ -376,6 +427,8 @@ main(void)
    CHECK(pctx);
    real_draw_vbo = pctx->draw_vbo;
    pctx->draw_vbo = hook_draw_vbo;
+   real_set_viewport_states = pctx->set_viewport_states;
+   pctx->set_viewport_states = hook_set_viewport_states;
 
    const struct pipe_rasterizer_state rast = {
       .depth_clip_near = true,
@@ -409,16 +462,12 @@ main(void)
       .array_size = 1,
       .bind = PIPE_BIND_RENDER_TARGET,
    };
-   struct pipe_resource *rt = screen->resource_create(screen, &templ);
-   CHECK(rt);
-   const struct pipe_framebuffer_state fb = {
-      .width = SIZE,
-      .height = SIZE,
-      .layers = 1,
-      .nr_cbufs = 1,
-      .cbufs[0] = {.texture = rt, .format = templ.format},
-   };
-   pctx->set_framebuffer_state(pctx, &fb);
+   struct pipe_resource *rt[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      rt[i] = screen->resource_create(screen, &templ);
+      CHECK(rt[i]);
+   }
+   set_target(pctx, rt[0]);
 
    struct pipe_shader_state state = {.type = PIPE_SHADER_IR_NIR};
    void *vs[2], *gs[2];
@@ -483,6 +532,47 @@ main(void)
       }
    }
 
+   /* And go to another framebuffer and back, whose batch still has the table of
+    * its last draw, or have a blit in between, which has a viewport and shaders
+    * of its own. */
+   static const unsigned far_away[] = {2, 5};
+   for (unsigned f = 0; f < ARRAY_SIZE(far_away); ++f) {
+      const unsigned v = far_away[f];
+      for (unsigned s = 0; s < ARRAY_SIZE(shaders); ++s) {
+         if (shaders[s].index && agx_chip_g17_m5(chip))
+            continue;
+
+         const struct {
+            const char *name;
+            unsigned target, viewports;
+            bool blit;
+         } steps[] = {
+            {"at first", 0, v},
+            {"in another framebuffer", 1, v},
+            {"ordinary in the other one", 1, 0},
+            {"ordinary, back in the first", 0, 0},
+            {"far, back in the first", 0, v},
+            {"after a blit into the framebuffer", 0, v, true},
+            {"in the other one, after a blit into the first", 1, v, true},
+            {"ordinary after that", 1, 0},
+         };
+         bind_shaders(pctx, &shaders[s]);
+         for (unsigned i = 0; i < ARRAY_SIZE(steps); ++i) {
+            snprintf(label, sizeof(label), "%s, %s, %s", shaders[s].name,
+                     viewports[v].name, steps[i].name);
+            set_target(pctx, rt[steps[i].target]);
+            if (i == 0 || steps[i].viewports != steps[i - 1].viewports)
+               set_viewports(pctx, viewports[steps[i].viewports].vp);
+            if (steps[i].blit)
+               blit(pctx, rt[0], rt[1]);
+            draw(pctx, shaders[s].tes);
+         }
+      }
+   }
+   /* M1 and M2 blit with a compute shader. */
+   CHECK(blit_draws ||
+         agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2);
+
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_tes_state(pctx, NULL);
    pctx->bind_gs_state(pctx, NULL);
@@ -498,14 +588,16 @@ main(void)
    pctx->delete_depth_stencil_alpha_state(pctx, cso_depth);
    pctx->delete_vertex_elements_state(pctx, cso_ve);
    pctx->destroy(pctx);
-   pipe_resource_reference(&rt, NULL);
+   for (unsigned i = 0; i < 2; ++i)
+      pipe_resource_reference(&rt[i], NULL);
    screen->destroy(screen);
    driDestroyOptionInfo(&info);
    close(fd);
    glsl_type_singleton_decref();
 
-   printf("%s: %u draws, %u with moved positions, %u failures\n",
-          agx_chip_name(chip), checked, moved, failures);
-   CHECK(moved);
+   printf("%s: %u draws, %u of them in blits, %u in viewports that do not fit, "
+          "%u failures\n",
+          agx_chip_name(chip), checked, blit_draws, misfits, failures);
+   CHECK(misfits);
    return failures ? 1 : 0;
 }

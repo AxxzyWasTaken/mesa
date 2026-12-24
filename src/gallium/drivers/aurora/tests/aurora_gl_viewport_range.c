@@ -288,7 +288,7 @@ check_bands(const struct viewport *vp, const double corner[3][3], double z_from)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
    static const struct {
       const char *name;
@@ -358,6 +358,7 @@ main(void)
                                                     : TRIANGLES,
          .clip = mode->need & NEED_CLIP,
          .samples = 1,
+         .list = argc > 1 && !strcmp(argv[1], "list"),
       };
       GLuint program = create_program(mode);
       glUseProgram(program);

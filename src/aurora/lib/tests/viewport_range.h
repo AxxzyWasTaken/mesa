@@ -7,6 +7,9 @@
  *
  * Each pixel has the interpolated place of the corners in the first two
  * channels, the depth in the third, and 1 in the last one if it is drawn.
+ *
+ * With the argument "list", the tests print the wrong pixels, at most LIST_MAX
+ * of a primitive.
  */
 
 #pragma once
@@ -22,6 +25,7 @@
 #define SHAPES     8
 #define POINT_SIZE 9.0f
 #define CLIP_X     100.0
+#define LIST_MAX   300
 
 struct viewport {
    float x, y, width, height;
@@ -38,6 +42,7 @@ struct look {
    bool clip; /* at CLIP_X, by a clip distance */
    bool conservative;
    unsigned samples;
+   bool list;
 };
 
 struct result {
@@ -143,6 +148,21 @@ moved(const double c[3][3], int line, double x, double y, const float *got)
    return fmax(fabs(got[0] - at[0]), fabs(got[1] - at[1])) / step;
 }
 
+static void
+list_pixel(const double c[3][3], unsigned before, unsigned i, const char *what,
+           double off, const float *p)
+{
+   if (before >= LIST_MAX)
+      return;
+   if (!before)
+      printf("   corners (x, y, w): %.9g %.9g %.9g, %.9g %.9g %.9g, %.9g %.9g "
+             "%.9g\n",
+             c[0][0], c[0][1], c[0][2], c[1][0], c[1][1], c[1][2], c[2][0],
+             c[2][1], c[2][2]);
+   printf("   pixel %u %u %s: %.3f pixels off, drew %.9g %.9g %.9g %g\n",
+          i % SIZE, i / SIZE, what, off, p[0], p[1], p[2], p[3]);
+}
+
 static struct result
 check_pixels(const struct look *look, const float (*pixels)[4],
              const double corner[3][3])
@@ -198,7 +218,11 @@ check_pixels(const struct look *look, const float (*pixels)[4],
       if (fabs(inside) < slack)
          continue;
       const bool ordinary_band = i / SIZE / BAND != 1;
+      const unsigned before = r.extra + r.missing + r.moved + r.depth;
       if (inside < 0 || !drawn) {
+         if (look->list && (inside > 0 || drawn))
+            list_pixel(corner, before, i, drawn ? "too many" : "missing", off,
+                       p);
          r.extra += inside < 0 && drawn;
          r.missing += inside > 0;
          r.ordinary += ordinary_band && (inside > 0 || drawn);
@@ -206,6 +230,9 @@ check_pixels(const struct look *look, const float (*pixels)[4],
       }
       const bool moved_here = !(off <= tolerance);
       const bool depth_here = !(fabs(p[2] - (0.5 + depth_x * 1e-6)) <= 2e-6);
+      if (look->list && (moved_here || depth_here))
+         list_pixel(corner, before, i, moved_here ? "position" : "depth", off,
+                    p);
       r.moved += moved_here;
       r.depth += depth_here;
       r.ordinary += ordinary_band && (moved_here || depth_here);
@@ -254,7 +281,10 @@ random_in(double low, double high)
 
 /* A primitive with an edge through the target and corners up to one and a half
  * times the viewport away, so that some get out of the range of the hardware.
- * Points have all three in the target. */
+ * Points have two in the target. The center of the third is next to it, but
+ * inside of the viewport, so the part of the point in the target has to be
+ * there. It is next to the band in the middle: the ordinary viewports end at
+ * the edge of the target. */
 static void
 shape(enum primitive primitive, const struct viewport *vp, unsigned index,
       double corner[3][3])
@@ -272,6 +302,11 @@ shape(enum primitive primitive, const struct viewport *vp, unsigned index,
       if (primitive == POINTS) {
          at[0] = random_in(20, 100) + 120 * i;
          at[1] = random_in(20, 360);
+         if (i == 2) {
+            const bool left = index & 2 && vp->x < -POINT_SIZE;
+            at[0] = left ? -2.25 : SIZE + 2.25;
+            at[1] = random_in(BAND + POINT_SIZE, 2 * BAND - POINT_SIZE);
+         }
       }
       /* The shader gets floats, so these are the real places. */
       corner[i][0] = (float)at[0];

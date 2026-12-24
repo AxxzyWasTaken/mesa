@@ -649,7 +649,7 @@ init(void)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
    static const struct {
       const char *name;
@@ -684,6 +684,7 @@ main(void)
          .clip = mode->need & NEED_CLIP,
          .conservative = mode->need & NEED_CONSERVATIVE,
          .samples = mode->samples,
+         .list = argc > 1 && !strcmp(argv[1], "list"),
       };
       unsigned mode_wrong = 0;
       double worst = 0;

@@ -635,6 +635,7 @@ agx_batch_init(struct agx_context *ctx,
     * conditions.
     */
    batch->uniforms.tables[AGX_SYSVAL_TABLE_PARAMS] = 0;
+   batch->uniforms.viewport_remap = 0;
 
    /* We need to emit prim state at the start. Max collides with all. */
    batch->reduced_prim = MESA_PRIM_COUNT;
