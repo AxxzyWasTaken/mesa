@@ -4,11 +4,12 @@
  * aurora-viewport-edge: draws in viewports that have an edge between two
  * pixels, checked pixel by pixel. Needs the GPU, run it by hand.
  *
- * A triangle that goes past the viewport on all sides must not draw a pixel in a
- * row or column that has no sample in the viewport. This is checked for one and
- * for four samples, with one draw per render and with two. With four, an edge
- * can be between the samples of a pixel. Such a pixel gets all of its samples,
- * as only whole pixels can be hidden. The test counts them, but does not fail.
+ * A triangle that goes past the viewport on all sides must draw the samples in
+ * the viewport, and no others. This is checked for one and for four samples,
+ * with one draw per render and with two. With four, an edge can be between the
+ * samples of a pixel, and the resolved image tells how many of them the
+ * triangle has drawn. To see which ones, it is also drawn with a mask for one
+ * sample at a time.
  *
  * Lines and points must still draw the pixels at the edges. The pattern of a
  * stippled line that comes in over an edge must start at its first pixel, with
@@ -35,8 +36,9 @@
       }                                                                        \
    } while (0)
 
-#define SIZE   128
-#define FORMAT VK_FORMAT_R8G8B8A8_UNORM
+#define SIZE        128
+#define ALL_SAMPLES UINT32_MAX
+#define FORMAT      VK_FORMAT_R8G8B8A8_UNORM
 
 static VkPhysicalDevice pdev;
 static VkDevice dev;
@@ -133,7 +135,7 @@ destroy_target(struct target t)
 
 static VkPipeline
 create_pipeline(const struct primitive *prim, const VkViewport *viewport,
-                unsigned samples)
+                unsigned samples, VkSampleMask mask)
 {
    const VkPipelineShaderStageCreateInfo stages[] = {
       {
@@ -181,6 +183,7 @@ create_pipeline(const struct primitive *prim, const VkViewport *viewport,
    const VkPipelineMultisampleStateCreateInfo ms = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
       .rasterizationSamples = samples,
+      .pSampleMask = &mask,
    };
    const VkPipelineColorBlendAttachmentState blend = {.colorWriteMask = 0xf};
    const VkPipelineColorBlendStateCreateInfo cb = {
@@ -236,17 +239,17 @@ image_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout old_layout,
    vkCmdPipelineBarrier2(cb, &dep);
 }
 
-/* Draws the primitive in white on black, and leaves the (resolved) image in
- * pixels[]. */
+/* Draws the samples in the mask of the primitive in white on black, and leaves
+ * the (resolved) image in pixels[]. */
 static void
 render(const struct primitive *prim, VkViewport vp, unsigned samples,
-       unsigned draws)
+       VkSampleMask mask, unsigned draws)
 {
    const struct target single = create_target(1);
    struct target multi = {0};
    if (samples > 1)
       multi = create_target(samples);
-   VkPipeline pipeline = create_pipeline(prim, &vp, samples);
+   VkPipeline pipeline = create_pipeline(prim, &vp, samples, mask);
 
    const VkCommandBufferAllocateInfo cai = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -362,7 +365,8 @@ inside(unsigned p, uint8_t sample, float start, float size)
 }
 
 static void
-test_triangle(const VkViewport *vp, unsigned samples, unsigned draws)
+test_triangle(const VkViewport *vp, unsigned samples, VkSampleMask mask,
+              unsigned draws)
 {
    static const struct primitive triangle = {
       .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
@@ -370,41 +374,40 @@ test_triangle(const VkViewport *vp, unsigned samples, unsigned draws)
       .pos = {{-160, -160}, {480, -160}, {-160, 480}},
    };
    const uint8_t (*locations)[2] = samples == 1 ? samples_1x : samples_4x;
-   unsigned bad = 0, partial = 0, first[2] = {0};
+   unsigned bad = 0, too_many = 0, first[3] = {0};
 
-   render(&triangle, *vp, samples, draws);
+   render(&triangle, *vp, samples, mask, draws);
    for (unsigned y = 0; y < SIZE; ++y) {
       for (unsigned x = 0; x < SIZE; ++x) {
-         unsigned both = 0, in_x = 0, in_y = 0;
+         unsigned count = 0;
          for (unsigned s = 0; s < samples; ++s) {
-            const bool sx = inside(x, locations[s][0], vp->x, vp->width);
-            const bool sy = inside(y, locations[s][1], vp->y, vp->height);
-            both += sx && sy;
-            in_x += sx;
-            in_y += sy;
+            count += (mask >> s & 1) &&
+                     inside(x, locations[s][0], vp->x, vp->width) &&
+                     inside(y, locations[s][1], vp->y, vp->height);
          }
-         const uint8_t got = pixel(x, y);
-         const bool wrong = !in_x || !in_y    ? got != 0
-                            : both == samples ? got != 255
-                                              : false;
-         partial += in_x && in_y && both < samples &&
-                    abs(got - (int)(both * 255 / samples)) > 2;
-         if (wrong && !bad++) {
+         /* The resolve can round the average of some of the samples. */
+         const int want = count * 255 / samples, got = pixel(x, y);
+         if (abs(got - want) <= (count % samples ? 2 : 0))
+            continue;
+         too_many += got > want;
+         if (!bad++) {
             first[0] = x;
             first[1] = y;
+            first[2] = want;
          }
       }
    }
 
    char what[64], detail[128] = "";
-   snprintf(what, sizeof(what), "%ux triangle, %u draw%s", samples, draws,
-            draws > 1 ? "s" : "");
+   int length = snprintf(what, sizeof(what), "%ux triangle, %u draw%s", samples,
+                         draws, draws > 1 ? "s" : "");
+   if (mask != ALL_SAMPLES)
+      snprintf(what + length, sizeof(what) - length, ", sample mask %#x", mask);
    if (bad)
-      snprintf(detail, sizeof(detail), ", the first is (%u, %u) = %u", first[0],
-               first[1], pixel(first[0], first[1]));
-   else if (partial)
       snprintf(detail, sizeof(detail),
-               " (%u partly in the viewport have too many samples)", partial);
+               ", %u with too many samples, the first is (%u, %u) = %u, not %u",
+               too_many, first[0], first[1], pixel(first[0], first[1]),
+               first[2]);
    result(what, vp, bad, detail);
 }
 
@@ -422,7 +425,7 @@ test_first_pixel(const VkViewport *vp)
                  {v ? 50.5f : 150, v ? 150 : 50.5f}},
       };
       unsigned bad = 0;
-      render(&line, *vp, 1, 2);
+      render(&line, *vp, 1, ALL_SAMPLES, 2);
       for (unsigned i = first; i < end; ++i)
          bad += pixel(v ? 50 : i, v ? i : 50) != 255;
       for (unsigned i = 0; i < first; ++i)
@@ -435,7 +438,7 @@ test_first_pixel(const VkViewport *vp)
       .vertices = 1,
       .pos = {{first + 0.875f, first + 0.875f}},
    };
-   render(&point, *vp, 1, 2);
+   render(&point, *vp, 1, ALL_SAMPLES, 2);
    result("point", vp, pixel(first, first) != 255, "");
 }
 
@@ -460,7 +463,7 @@ test_stipple(const VkViewport *vp)
          .pos = {{v ? at : from, v ? from : at}, {v ? at : to, v ? to : at}},
       };
 
-      render(&line, *vp, 1, 2);
+      render(&line, *vp, 1, ALL_SAMPLES, 2);
       unsigned bad = 0;
       char detail[64] = ", pixels ";
       for (int pos = -2; pos < 32; ++pos) {
@@ -612,9 +615,11 @@ main(void)
    init();
    for (unsigned i = 0; i < sizeof(viewports) / sizeof(viewports[0]); ++i) {
       for (unsigned samples = 1; samples <= 4; samples += 3) {
-         test_triangle(&viewports[i], samples, 1);
-         test_triangle(&viewports[i], samples, 2);
+         test_triangle(&viewports[i], samples, ALL_SAMPLES, 1);
+         test_triangle(&viewports[i], samples, ALL_SAMPLES, 2);
       }
+      for (unsigned s = 0; s < 4; ++s)
+         test_triangle(&viewports[i], 4, 1u << s, 1);
    }
    test_first_pixel(&viewports[0]);
    if (stipple_supported)

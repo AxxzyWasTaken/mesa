@@ -1704,6 +1704,9 @@ movable_zs_source(nir_def *def)
        * coordinates. Both inputs are invariant across coverage/Z/S updates. */
       case nir_intrinsic_load_frag_coord:
       case nir_intrinsic_load_pixel_coord:
+      /* Nor do the edges of the viewports change, which come from the root. */
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_global_constant:
          return true;
       default:
          return false;
@@ -1992,6 +1995,9 @@ m5_pixel_rate_instr(const nir_instr *instr)
    /* The coverage dither is per pixel. */
    case nir_intrinsic_load_frag_coord:
    case nir_intrinsic_load_pixel_coord:
+   /* So are the samples outside of the viewports. */
+   case nir_intrinsic_load_preamble:
+   case nir_intrinsic_load_global_constant:
       return true;
    default:
       return false;

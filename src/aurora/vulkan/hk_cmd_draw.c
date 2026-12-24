@@ -14392,7 +14392,7 @@ hk_uniform_blend_key(const struct agx_fs_epilog_key *key)
        key->clear_fill_rt || key->blend.logicop_enable ||
        key->blend.alpha_to_coverage ||
        key->blend.alpha_to_one || key->defer_api_sample_mask ||
-       key->remap[0] != 0 ||
+       key->viewport_cuts || key->remap[0] != 0 ||
        !hk_uniform_blend_format_ok(key->rt_formats[0]) ||
        key->blend_formats[0] != PIPE_FORMAT_NONE ||
        key->scaled_formats[0] != PIPE_FORMAT_NONE ||
@@ -16017,7 +16017,17 @@ hk_fs_mono_eligible(const struct hk_device *dev, const struct hk_shader *shader,
    return (uniform_blend || shader->info.fs.m5_inline_sample_shading ||
            (agx_chip_agx3_path(dev->dev.chip) &&
             (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND))) &&
-          key->nr_samples_shaded == 0 && shader->g17p_mono_nir;
+          key->nr_samples_shaded == 0 && !key->epilog.viewport_cuts &&
+          shader->g17p_mono_nir;
+}
+
+/* Whether the prolog or the epilog reads the root: the address of a statistics
+ * counter, the state of stippled lines, or the edges of the viewports. */
+static bool
+hk_fs_key_uses_root(const struct hk_fast_link_key_fs *key)
+{
+   return key->prolog.statistics || key->prolog.line_stipple ||
+          key->prolog.viewport_cuts || key->epilog.viewport_cuts;
 }
 
 /* Link an inline-blend program (consumed) for the key. Not published. */
@@ -16065,8 +16075,7 @@ hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
    mono_linked->g17p_unrecorded_reads = unrecorded_reads;
    mono_linked->g17p_blend_constant_base = key->epilog.blend_constant_base;
    mono_linked->g17p_emrt_heap_base = key->epilog.emrt_heap_base;
-   mono_linked->g17p_prolog_uses_root =
-      key->prolog.statistics || key->prolog.line_stipple;
+   mono_linked->g17p_prolog_uses_root = hk_fs_key_uses_root(key);
    mono_linked->g16_host = *host;
    mono_linked->fs_color_written =
       hk_fs_color_written(key, agx_chip_g17_m5(dev->dev.chip));
@@ -16237,7 +16246,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    /* TODO: prolog without fs needs to work too... */
    bool needs_prolog = key->prolog.statistics || key->prolog.run_zs_tests ||
                        key->prolog.cull_distance_size ||
-                       key->prolog.line_stipple ||
+                       key->prolog.line_stipple || key->prolog.viewport_cuts ||
                        key->prolog.api_sample_mask != 0xff;
 
    struct agx_shader_part *prolog = NULL;
@@ -16286,8 +16295,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
             mono_linked->g17p_blend_constant_base =
                key->epilog.blend_constant_base;
             mono_linked->g17p_emrt_heap_base = key->epilog.emrt_heap_base;
-            mono_linked->g17p_prolog_uses_root =
-               key->prolog.statistics || key->prolog.line_stipple;
+            mono_linked->g17p_prolog_uses_root = hk_fs_key_uses_root(key);
             mono_linked->fs_color_written =
                hk_fs_color_written(key, agx_chip_g17_m5(dev->dev.chip));
             hk_shader_fast_link_publish_locked_hashed(shader, mono_linked, key,
@@ -16388,8 +16396,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    }
    linked->g17p_blend_constant_base = key->epilog.blend_constant_base;
    linked->g17p_emrt_heap_base = key->epilog.emrt_heap_base;
-   linked->g17p_prolog_uses_root =
-      key->prolog.statistics || key->prolog.line_stipple;
+   linked->g17p_prolog_uses_root = hk_fs_key_uses_root(key);
    linked->fs_color_written =
       hk_fs_color_written(key, agx_chip_g17_m5(dev->dev.chip));
    linked->partial_mrt_opaque_eligible =
@@ -16901,6 +16908,29 @@ hk_fs_depth_clamp_range(const struct vk_dynamic_graphics_state *dyn,
 static inline uint64_t
 hk_draw_sample_locations_ctrl(const struct vk_dynamic_graphics_state *dyn);
 
+static bool
+hk_viewports_fractional(const struct vk_dynamic_graphics_state *dyn)
+{
+   for (unsigned i = 0; i < dyn->vp.viewport_count; ++i) {
+      const VkViewport *vp = &dyn->vp.viewports[i];
+
+      if (agx_viewport_edge_is_fractional(vp->x) ||
+          agx_viewport_edge_is_fractional(vp->x + vp->width) ||
+          agx_viewport_edge_is_fractional(vp->y) ||
+          agx_viewport_edge_is_fractional(vp->y + vp->height))
+         return true;
+   }
+
+   return false;
+}
+
+static inline unsigned
+hk_draw_nr_samples(const struct vk_dynamic_graphics_state *dyn)
+{
+   return dyn->ms.sample_locations_enable ? dyn->ms.sample_locations->per_pixel
+                                          : dyn->ms.rasterization_samples;
+}
+
 /* What the scissors for the coming draw have to be clipped to the viewports for.
  *
  * It only makes a difference for viewports with an edge between two pixels. It
@@ -16912,22 +16942,9 @@ hk_viewport_pixel_inset(const struct hk_cmd_buffer *cmd)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-   bool fractional = false;
+   const unsigned nr_samples = hk_draw_nr_samples(dyn);
 
-   for (unsigned i = 0; i < dyn->vp.viewport_count; ++i) {
-      const VkViewport *vp = &dyn->vp.viewports[i];
-
-      fractional |= agx_viewport_edge_is_fractional(vp->x) ||
-                    agx_viewport_edge_is_fractional(vp->x + vp->width) ||
-                    agx_viewport_edge_is_fractional(vp->y) ||
-                    agx_viewport_edge_is_fractional(vp->y + vp->height);
-   }
-
-   const unsigned nr_samples = dyn->ms.sample_locations_enable
-                                  ? dyn->ms.sample_locations->per_pixel
-                                  : dyn->ms.rasterization_samples;
-
-   if (!fractional || !nr_samples ||
+   if (!hk_viewports_fractional(dyn) || !nr_samples ||
        cmd->state.gfx.object_type != AGX_OBJECT_TYPE_TRIANGLE ||
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ||
        hk_conservative_rast_active(cmd))
@@ -16947,6 +16964,83 @@ hk_update_viewport_inset(struct hk_cmd_buffer *cmd)
 
    cmd->state.gfx.viewport_inset = inset;
    return changed;
+}
+
+/* The number of viewports, if one ends between the samples of a pixel and the
+ * coming draw can fill those outside of it. The scissor cannot hide them, so
+ * the fragment prolog or epilog has to. Zero for all other draws, which do not
+ * pay for this.
+ *
+ * Only filled triangles draw a sample because it is covered, so this has the
+ * same conditions as hk_viewport_pixel_inset(). But the fragment shader can be
+ * linked before the draw updates the object type.
+ *
+ * Also returns the records of the viewports, if @cuts is not NULL.
+ */
+static unsigned
+hk_viewport_cuts(struct hk_cmd_buffer *cmd, struct agx_viewport_cut *cuts)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const unsigned nr_samples = hk_draw_nr_samples(dyn);
+
+   if (likely(nr_samples <= 1) || cmd->in_meta ||
+       dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ||
+       !hk_viewports_fractional(dyn))
+      return 0;
+
+   struct hk_api_shader *mesh = cmd->state.gfx.shaders[MESA_SHADER_MESH];
+   const enum mesa_prim prim = mesh ? hk_main_mesh_variant(mesh)->info.mesh.prim
+                                    : hk_rast_prim(cmd);
+   if (u_reduced_prim(prim) != MESA_PRIM_TRIANGLES ||
+       hk_conservative_rast_active(cmd))
+      return 0;
+
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const uint64_t samples = hk_draw_sample_locations_ctrl(dyn);
+   bool hides = false;
+
+   for (unsigned i = 0; i < dyn->vp.viewport_count; ++i) {
+      const VkViewport *vp = &dyn->vp.viewports[i];
+      const struct agx_viewport_cut cut = agx_viewport_cut(
+         vp->x, vp->x + vp->width, vp->y, vp->y + vp->height, samples,
+         nr_samples, render->cr.width, render->cr.height);
+
+      hides |= agx_viewport_cut_hides(&cut);
+      if (cuts)
+         cuts[i] = cut;
+   }
+
+   return hides ? dyn->vp.viewport_count : 0;
+}
+
+/* Upload the records that the fragment prolog or epilog of the coming draw
+ * reads. It does not look at the root without them, so the last ones can stay
+ * there. */
+static void
+hk_flush_viewport_cuts(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   if (likely(!hk_viewport_cuts(cmd, NULL)))
+      return;
+
+   struct agx_viewport_cut cuts[HK_MAX_VIEWPORTS] = {0};
+   hk_viewport_cuts(cmd, cuts);
+   if (desc->root.draw.viewport_cut &&
+       !memcmp(gfx->viewport_cuts, cuts, sizeof(cuts)))
+      return;
+
+   const uint64_t table = hk_pool_upload(cmd, cuts, sizeof(cuts), 16);
+   if (!table) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   memcpy(gfx->viewport_cuts, cuts, sizeof(cuts));
+   desc->root.draw.viewport_cut = table;
+   hk_root_mark_dirty(desc);
 }
 
 /* Tell the last vertex stage what the viewports in the stream, which are those
@@ -18782,8 +18876,8 @@ static bool hk_g17p_draw_state_offset(struct hk_cmd_buffer *cmd,
  * depth-bias records moved) the 8-byte draw-state selector record, leaving the
  * rest of the latched bind tail untouched. Returns false without modifying
  * stream output or scissor / depth-bias arrays if any root-dependent input
- * (line_y_bias, fs_depth_clamp, viewport_remap), non-depth-bias raster_control
- * bit, viewport count, or index limit changed. */
+ * (line_y_bias, fs_depth_clamp, viewport_remap, viewport_cut),
+ * non-depth-bias raster_control bit, viewport count, or index limit changed. */
 static ATTRIBUTE_NOINLINE bool
 hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint8_t **out, bool check_vp_root,
@@ -18828,6 +18922,12 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * table can still name a table for them, and the twin is still bound. */
       if (unlikely(desc->root.draw.viewport_remap || gfx->viewport_misfit ||
                    !hk_viewports_fit(&dyn->vp)))
+         return false;
+      /* Leave it to hk_flush_viewport_cuts() if one of them ends between the
+       * samples of a pixel, or did. That can also need another fragment
+       * program. */
+      if (unlikely(gfx->fast_link_fs.viewport_cuts ||
+                   hk_viewport_cuts(cmd, NULL)))
          return false;
    }
 
@@ -20484,13 +20584,12 @@ static bool
 hk_fs_defers_api_sample_mask(const struct hk_device *dev,
                              const struct hk_shader *fs, bool has_sample_mask,
                              bool nontrivial_force_early,
-                             unsigned cull_distance_size, bool line_stipple)
+                             bool prolog_discards_anyway)
 {
    return has_sample_mask && !nontrivial_force_early &&
           (agx_chip_native_agx3(dev->dev.chip) ||
            (agx_chip_hal300_path(dev->dev.chip) &&
-            !fs->b.info.writes_sample_mask && !cull_distance_size &&
-            !line_stipple));
+            !fs->b.info.writes_sample_mask && !prolog_discards_anyway));
 }
 
 /* Everything outside a fragment shader that its fast-link key depends on. */
@@ -20504,6 +20603,8 @@ struct hk_fs_link_inputs {
    uint8_t active_color_mask;
    unsigned cull_distance_size;
    uint32_t view_mask;
+   /* hk_viewport_cuts() */
+   uint8_t viewport_cuts;
    bool line_stipple;
    bool statistics;
    bool depth_attachment;
@@ -20645,6 +20746,7 @@ hk_cmd_fs_link_inputs(struct hk_cmd_buffer *cmd, const struct hk_shader *hw_vs)
       .active_color_mask = render->active_color_mask,
       .cull_distance_size = hw_vs->info.cull_distance_array_size,
       .view_mask = render->view_mask,
+      .viewport_cuts = hk_viewport_cuts(cmd, NULL),
       .line_stipple = hk_line_stipple_active(cmd),
       .statistics = hk_fs_stats_enabled(cmd),
       .depth_attachment = hk_render_has_active_depth(render),
@@ -21089,9 +21191,21 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       fs && (fs->b.info.early_fragment_tests &&
              (fs->b.info.writes_sample_mask || fs->info.fs.writes_memory));
    bool epilog_discards = hk_fs_epilog_discards(fs, dyn, nontrivial_force_early);
+
+   /* Kill the samples outside of the viewports. There is no part to do it, or
+    * none that can read the root, for ray queries on native AGX3 chips and for
+    * shaders that run per sample on M5: they draw these samples. */
+   const unsigned viewport_cuts =
+      fs && (fs->info.fs.m5_inline_sample_shading ||
+             fs->info.agx3_gen1_fragment_rq) ? 0 : in->viewport_cuts;
+   const bool epilog_cuts =
+      viewport_cuts &&
+      agx_viewport_cuts_in_epilog(dev->dev.chip, nontrivial_force_early);
+   const bool prolog_cuts = viewport_cuts && !epilog_cuts;
+
    bool defer_api_sample_mask = hk_fs_defers_api_sample_mask(
-      dev, fs, has_sample_mask, nontrivial_force_early, in->cull_distance_size,
-      in->line_stipple);
+      dev, fs, has_sample_mask, nontrivial_force_early,
+      in->cull_distance_size || in->line_stipple || prolog_cuts);
 
    const bool native_samples = agx_chip_agx3_path(dev->dev.chip);
    if (native_samples && fs->info.fs.uses_sample_shading &&
@@ -21143,16 +21257,20 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
             ? api_sample_mask
             : 0xff,
       .prolog.nr_samples = native_samples ? samples : 0,
+      .prolog.viewport_cuts = prolog_cuts ? viewport_cuts : 0,
+      .prolog.viewport_cut_root_B =
+         prolog_cuts ? hk_root_descriptor_offset(draw.viewport_cut) : 0,
       .nr_samples_shaded = samples_shaded,
    };
 
    bool prolog_discards =
-      (has_sample_mask && !defer_api_sample_mask) ||
+      (has_sample_mask && !defer_api_sample_mask) || prolog_cuts ||
       key->prolog.cull_distance_size || key->prolog.line_stipple;
    if (key->prolog.statistics || prolog_discards) {
       key->prolog.run_zs_tests = !nontrivial_force_early &&
                                  !fs->b.info.writes_sample_mask &&
-                                 !epilog_discards && prolog_discards;
+                                 !epilog_discards && !epilog_cuts &&
+                                 prolog_discards;
       if (key->prolog.cull_distance_size || key->prolog.line_stipple)
          key->prolog.cf_base = fs->b.info.varyings.fs.nr_cf;
    }
@@ -21175,7 +21293,17 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
                                : 0,
       .defer_api_sample_mask = defer_api_sample_mask,
       .api_sample_mask = api_sample_mask,
+      .viewport_cuts = epilog_cuts ? viewport_cuts : 0,
+      .viewport_cut_root_B =
+         epilog_cuts ? hk_root_descriptor_offset(draw.viewport_cut) : 0,
    };
+   /* A main shader that discards has run the tests by itself. For the samples
+    * outside of the viewports the epilog must not run them again, so it only
+    * keeps their colour. */
+   if (epilog_cuts && fs->b.info.writes_sample_mask && !epilog_discards &&
+       !defer_api_sample_mask)
+      key->epilog.link.already_ran_zs = true;
+
    if (hk_g17p_read_only_early_reject_in(dev, fs, in, samples,
                                          prolog_discards)) {
       key->prolog.run_zs_tests = true;
@@ -21324,8 +21452,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
         agx_g18g_native_mixed_layered_epilog_mask(in->tib) != 0));
 
    /* run_zs_tests is no obstacle: with no statistics, cull distance, line
-    * stipple or API mask, only a read-only early reject sets it, and that
-    * prolog changes no coverage and exports nothing. */
+    * stipple, viewport cut or API mask, only a read-only early reject sets it,
+    * and that prolog changes no coverage and exports nothing. */
    /* Late lazy-twin patching cannot split the render pass after recording, so
     * refuse on-chip tile reads if the bound FS is still late-patchable (#4129). */
    if (fs && fs->local_read_nir && hk_local_read_tilebuffer(dev->dev.chip) &&
@@ -21335,6 +21463,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
        !key->epilog.blend.alpha_to_one && !key->epilog.defer_api_sample_mask &&
        !key->prolog.statistics && !key->prolog.cull_distance_size &&
        !key->prolog.line_stipple && key->prolog.api_sample_mask == 0xff &&
+       !viewport_cuts &&
        !key->epilog.link.write_z && !key->epilog.link.write_s &&
        !agx_tilebuffer_spills(in->tib) && in->view_mask == 0 &&
        (key->nr_samples_shaded == 0 ||
@@ -21401,7 +21530,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
        !key->epilog.preserve_rt && !key->epilog.blend.alpha_to_coverage &&
        !key->epilog.blend.alpha_to_one &&
        !key->epilog.link.sample_mask_after_force_early &&
-       !key->epilog.defer_api_sample_mask && !key->epilog.link.broadcast_rt0 &&
+       !key->epilog.defer_api_sample_mask && !viewport_cuts &&
+       !key->epilog.link.broadcast_rt0 &&
        in->cmd->current_cs.gfx->bg_clear_fill_rt != 0) {
       const struct hk_cs *cs = in->cmd->current_cs.gfx;
       const unsigned opaque_blend = agx_pack_blend_standard(
@@ -21475,6 +21605,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       !key->prolog.statistics &&
       !key->prolog.cull_distance_size &&
       !key->prolog.line_stipple &&
+      !viewport_cuts &&
       !has_sample_mask &&
       key->prolog.api_sample_mask == 0xff &&
       !key->prolog.run_zs_tests &&
@@ -22556,6 +22687,7 @@ hk_fast_link_fs_is_valid(struct hk_cmd_buffer *cmd,
    if (hk_fs_stats_enabled(cmd) != gfx->fast_link_fs.key.prolog.statistics ||
        hk_line_stipple_active(cmd) !=
           gfx->fast_link_fs.key.prolog.line_stipple ||
+       hk_viewport_cuts(cmd, NULL) != gfx->fast_link_fs.viewport_cuts ||
        hk_fs_clear_fill_stale(cmd, cs))
       return false;
 
@@ -22608,6 +22740,7 @@ hk_link_fs(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
       hk_linked_shader_source(fs, linked)->b.info.reads_tib ||
       linked->uses_local_read_tile;
    gfx->fast_link_fs.desc_gen = gfx->descriptors.generation;
+   gfx->fast_link_fs.viewport_cuts = hk_viewport_cuts(cmd, NULL);
    return true;
 }
 
@@ -22857,7 +22990,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          const bool early_reject_line_stipple = hk_line_stipple_active(cmd);
          const bool early_reject_defer_api_mask = hk_fs_defers_api_sample_mask(
             dev, fs, early_reject_has_api_mask, nontrivial_force_early,
-            hw_vs->info.cull_distance_array_size, early_reject_line_stipple);
+            hw_vs->info.cull_distance_array_size || early_reject_line_stipple);
          const bool early_reject_prolog_discards =
             (early_reject_has_api_mask && !early_reject_defer_api_mask) ||
             hw_vs->info.cull_distance_array_size || early_reject_line_stipple;
@@ -22929,6 +23062,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (gfx->dirty & HK_DIRTY_VB))) {
       hk_flush_vertex_attribs_root(cmd, sw_vs);
    }
+
+   hk_flush_viewport_cuts(cmd);
 
    if (!hk_fast_link_fs_is_valid(cmd, cs, fs, hw_vs)) {
       struct hk_fast_link_key_fs key;
