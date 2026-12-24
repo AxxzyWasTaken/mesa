@@ -4845,6 +4845,10 @@ hk_rt_optimize_nir(nir_shader *nir)
  * constant.  Calls in such code must not count: they would decide how the
  * pipeline is compiled, and nir_lower_shader_calls() fails if it removes one
  * of the calls that it has counted.
+ *
+ * The condition can be several steps away from the constant, and each step only
+ * folds once the code of the step before is gone.  Arrays are steps too: when
+ * the last index into one becomes a constant, its elements become values.
  */
 static void
 hk_rt_remove_disabled_code(nir_shader *nir)
@@ -4854,6 +4858,7 @@ hk_rt_remove_disabled_code(nir_shader *nir)
    do {
       progress = false;
 
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
       NIR_PASS(progress, nir, nir_opt_copy_prop);
       NIR_PASS(progress, nir, nir_opt_remove_phis);
       NIR_PASS(progress, nir, nir_opt_algebraic);
@@ -5287,7 +5292,6 @@ hk_compile_ray_tracing_stages(
       NIR_PASS(_, nir, nir_lower_var_copies);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
-      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       /* Drop what specialization constants turn off, also through values
        * derived from them.  A trace that is still there counts as one that
        * runs, and nir_lower_shader_calls() must not lose one after it has
@@ -5321,7 +5325,8 @@ hk_compile_ray_tracing_stages(
        * them as scratch slots, matching ordinary compute shaders in
        * hk_preprocess_nir_internal().  hk_call_ray_tracing_stage() merges each
        * stage's constant_data into the megakernel and rebases load_constant. */
-      NIR_PASS(_, nir, nir_opt_large_constants,
+      bool tables = false;
+      NIR_PASS(tables, nir, nir_opt_large_constants,
                glsl_get_natural_size_align_bytes, 32);
 
       /* Lower small read-only-dynamic runtime temp arrays (<= 4 elements,
@@ -5329,11 +5334,13 @@ hk_compile_ray_tracing_stages(
        * lowering claims them as thread-private scratch slots, matching
        * agx_preprocess_nir()'s small-array lowering for compute/graphics. */
       unsigned stage_bcsel_exp = 0;
-      if (hk_nir_lower_small_readonly_temp_arrays(nir, &stage_bcsel_exp)) {
-         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-         NIR_PASS(_, nir, nir_opt_copy_prop);
-         NIR_PASS(_, nir, nir_opt_constant_folding);
-         NIR_PASS(_, nir, nir_opt_dce);
+      tables |= hk_nir_lower_small_readonly_temp_arrays(nir, &stage_bcsel_exp);
+
+      /* What a constant index selects from these tables folds only now, and may
+       * turn off more code.  No pass from here to nir_lower_shader_calls()
+       * folds a condition any more, only addresses. */
+      if (tables) {
+         hk_rt_remove_disabled_code(nir);
          NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp,
                   NULL);
       }
