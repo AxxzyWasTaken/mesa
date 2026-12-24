@@ -350,7 +350,7 @@ vertex_id_for_topology_class(nir_builder *b, nir_def *vert, enum mesa_prim cls)
 
 static nir_def *
 poly_load_per_vertex_input_stage(nir_builder *b, nir_intrinsic_instr *intr,
-                                 nir_def *vertex, bool is_gs)
+                                 nir_def *vertex, bool is_gs, bool allow_cse)
 {
    assert(intr->intrinsic == nir_intrinsic_load_per_vertex_input);
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
@@ -376,8 +376,15 @@ poly_load_per_vertex_input_stage(nir_builder *b, nir_intrinsic_instr *intr,
    addr = nir_iadd_imm(b, addr, 4 * nir_intrinsic_component(intr));
    /* Vertex output storage has one raw word per component, including narrow
     * interfaces. */
-   nir_def *value = nir_load_global_constant(b, intr->def.num_components, 32,
-                                             addr, .align_mul = 4);
+   /* Terminal-block reloads in poly_nir_lower_gs_rast_inputs() must not be
+    * CSE-merged with earlier clipping-stage loads, or the reloaded clip/cull
+    * distances stay live across all clipping loops. */
+   nir_def *value =
+      allow_cse
+         ? nir_load_global_constant(b, intr->def.num_components, 32, addr,
+                                    .align_mul = 4)
+         : nir_load_global(b, intr->def.num_components, 32, addr,
+                           .align_mul = 4);
    return nir_u2uN(b, value, intr->def.bit_size);
 }
 
@@ -386,7 +393,7 @@ poly_load_per_vertex_input(nir_builder *b, nir_intrinsic_instr *intr,
                            nir_def *vertex)
 {
    return poly_load_per_vertex_input_stage(
-      b, intr, vertex, b->shader->info.stage == MESA_SHADER_GEOMETRY);
+      b, intr, vertex, b->shader->info.stage == MESA_SHADER_GEOMETRY, true);
 }
 
 nir_def *
@@ -2295,7 +2302,8 @@ poly_nir_lower_gs_rast_inputs(nir_shader *rast, enum mesa_prim input_primitive,
             nir_def *v = gs_rast_input_vertex(&b, intr->src[0].ssa,
                                               st.input_primitive,
                                               st.instance_id, st.primitive_id);
-            nir_def *val = poly_load_per_vertex_input_stage(&b, intr, v, true);
+            nir_def *val =
+               poly_load_per_vertex_input_stage(&b, intr, v, true, false);
             nir_def_replace(&intr->def, val);
          } else if (intr->intrinsic == nir_intrinsic_load_primitive_id) {
             nir_def_replace(&intr->def, st.primitive_id);
