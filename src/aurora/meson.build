@@ -838,6 +838,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Vertex shaders that store to and load from an image and write the point size.
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-vertex-storage-image',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_vertex_storage_image,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
   # Arrays of arrays of ray queries in compute, tessellation evaluation and
   # geometry shaders (issue #3986).
   foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s-kernel', 'g18g']

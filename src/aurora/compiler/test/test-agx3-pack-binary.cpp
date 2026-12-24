@@ -13908,6 +13908,85 @@ TEST_F(AGX3PackBinary, VertexImageWriteBeforeTerminalOutputs)
    EXPECT_FALSE(pack(b).empty());
 }
 
+/* A write to an image that the shader also reads has a texture fence behind it.
+ * The fence does not order UVS either. A vertex shader with a default layer has
+ * the point size at index 5, stored as an immediate. AGX3B has no encoding for
+ * it ahead of an image write, so the sink has to move it past the fences. */
+TEST_F(AGX3PackBinary, VertexImageFenceBeforeTerminalOutputs)
+{
+   for (auto chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+                     AGX_CHIP_G18G}) {
+      for (bool sink : {false, true}) {
+         SCOPED_TRACE(agx_chip_info(chip)->name);
+         SCOPED_TRACE(sink);
+         agx_device_key_set_target(&key.dev, chip);
+         const bool agx3b = key.dev.encoding == AGX_ISA_ENCODING_AGX3B;
+         if (!sink && !agx3b)
+            continue;
+
+         agx_builder *b = builder(key.dev.encoding);
+         b->shader->stage = MESA_SHADER_VERTEX;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_VERTEX;
+         b->shader->out = rzalloc(mem_ctx, struct agx_shader_info);
+
+         /* Position, layer varying, point size, packed layer and viewport. */
+         const float outputs[] = {0, 0, 0, 1, 0, 1, 0};
+         for (unsigned i = 0; i < ARRAY_SIZE(outputs); ++i) {
+            const uint32_t bits = fui(outputs[i]);
+            agx_st_vary(b, agx_immediate(i),
+                        agx3b ? agx_immediate32(bits) : agx_mov_imm(b, 32, bits));
+         }
+
+         auto vec = [&](unsigned n, uint32_t first) {
+            agx_index comps[4];
+            for (unsigned c = 0; c < n; ++c)
+               comps[c] = agx_mov_imm(b, 32, first + c);
+            agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, n);
+            agx_instr *collect = agx_collect_to(b, v, n);
+            for (unsigned c = 0; c < n; ++c)
+               collect->src[c] = comps[c];
+            return v;
+         };
+         for (unsigned w = 0; w < 2; ++w) {
+            agx_index data = vec(4, 0x100 * (w + 1)), coords = vec(2, 7 + w);
+            agx_instr *write = agx_image_write(
+               b, data, coords, agx_immediate(0), agx_uniform(0, AGX_SIZE_64),
+               agx_mov_imm(b, 32, w), AGX_DIM_2D, false);
+            write->format = AGX_FORMAT_I8;
+            agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT);
+         }
+         agx_stop(b);
+
+         if (sink) {
+            ASSERT_TRUE(agx3_sink_vertex_outputs(b->shader));
+
+            /* Every write keeps its fence, and the outputs come last. */
+            std::vector<unsigned> effects, indices;
+            agx_foreach_instr_global(b->shader, I) {
+               if (!agx_opcodes_info[I->op].can_eliminate)
+                  effects.push_back(I->op);
+               if (I->op == AGX_OPCODE_ST_VARY)
+                  indices.push_back(I->src[0].value);
+            }
+            const std::vector<unsigned> want = {
+               AGX_OPCODE_IMAGE_WRITE, AGX_OPCODE_SCOPED_BARRIER_AGX3,
+               AGX_OPCODE_IMAGE_WRITE, AGX_OPCODE_SCOPED_BARRIER_AGX3,
+               AGX_OPCODE_ST_VARY, AGX_OPCODE_ST_VARY, AGX_OPCODE_ST_VARY,
+               AGX_OPCODE_ST_VARY, AGX_OPCODE_ST_VARY, AGX_OPCODE_ST_VARY,
+               AGX_OPCODE_ST_VARY, AGX_OPCODE_STOP,
+            };
+            EXPECT_EQ(effects, want);
+            EXPECT_EQ(indices, (std::vector<unsigned>{0, 1, 2, 3, 4, 5, 6}));
+         }
+
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+         EXPECT_EQ(pack(b, sink).empty(), !sink) << agx3_last_pack_refusal();
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, SixOutputTailSinkingPreservesValuesThroughRA)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);

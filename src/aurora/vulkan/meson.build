@@ -3357,6 +3357,36 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_vertex_storage_image_spv = []
+  foreach type, args : {
+    '1d' : ['-DIMAGE=image1D', '-DAXES=1', '-DHEIGHT=11'],
+    '1d_array' : ['-DIMAGE=image1DArray', '-DAXES=2', '-DHEIGHT=11'],
+    '2d' : ['-DIMAGE=image2D', '-DAXES=2', '-DHEIGHT=11'],
+    '2d_array' : ['-DIMAGE=image2DArray', '-DAXES=3', '-DHEIGHT=11'],
+    '3d' : ['-DIMAGE=image3D', '-DAXES=3', '-DHEIGHT=11'],
+    'cube' : ['-DIMAGE=imageCube', '-DAXES=3', '-DHEIGHT=5'],
+  }
+    foreach suffix, format : {'' : [], '_format' : ['-DFORMAT=1']}
+      name = type + suffix
+      hk_vulkan_vertex_storage_image_spv += custom_target(
+        'hk_vulkan_vertex_storage_image_' + name + '.spv.h',
+        input : 'tests/hk_vulkan_vertex_storage_image.glsl',
+        output : 'hk_vulkan_vertex_storage_image_' + name + '.spv.h',
+        command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', '-S', 'vert',
+                   args, format, '--vn', 'image_' + name + '_spv',
+                   '-o', '@OUTPUT@', '@INPUT@'] + glslang_quiet)
+    endforeach
+  endforeach
+  hk_vulkan_vertex_storage_image = executable(
+    'hk-vulkan-vertex-storage-image',
+    files('tests/hk_vulkan_vertex_storage_image.c'),
+    hk_vulkan_vertex_storage_image_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   hk_vulkan_leftover_vertices_spv = []
   foreach name, args : {
     'vert' : ['-S', 'vert', '-DVERT=1'],
