@@ -2673,12 +2673,14 @@ static int
 test_g17p_largest_vertex_loader(void)
 {
    /* The ray query block, heap pointers, attribute bases and clamps, draw
-    * parameters, draw ID, root and constants, then twelve spans in two
-    * parts. */
+    * parameters, draw ID, root and constants, then fifty-six DMA ranges
+    * filling the 512-half uniform file within the 128-chunk limit. */
    static const uint16_t sizes[] = {
       168, 8, 64, 32, 4, 2, 36, 6,
-      8,   8, 8,  8,  8, 8, 8,  8, 8, 8, 8, 8,
-      8,   8, 8,  8,  8, 8, 8,  8, 8, 8, 8, 8,
+      4,   4, 4,  4,  4, 4, 4,  4, 4, 4, 4, 4, 4, 4, 4, 4,
+      4,   4, 4,  4,  4, 4, 4,  4, 4, 4, 4, 4, 4, 4, 4, 4,
+      4,   4, 4,  4,  4, 4, 4,  4,
+      2,   2, 2,  2,  2, 2, 2,  2, 2, 2, 2, 2, 2, 2, 2, 2,
    };
    static const enum agx_chip chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P,

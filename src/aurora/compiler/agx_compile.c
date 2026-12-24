@@ -26484,21 +26484,27 @@ agx3_uniform_dma_offset(nir_intrinsic_instr *intr, unsigned *size_B)
       return -1;
 
    const unsigned field = nir_intrinsic_base(intr);
-   if (field & (AGX_NIR_MEMORY_INDEX_BYTES | AGX_NIR_MEMORY_PACKED_COUNT_MASK))
+   const int16_t field_offset_B =
+      (int16_t)(field >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+   const unsigned scale = field & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK;
+   if (scale > 3 && scale != AGX_NIR_MEMORY_INDEX_BYTES)
       return -1;
 
    const int format_shift = agx3_uniform_dma_format_shift(intr);
    if (format_shift < 0)
       return -1;
 
+   const unsigned shift =
+      scale == AGX_NIR_MEMORY_INDEX_BYTES ? 0 : format_shift + scale;
    const int64_t index = nir_intrinsic_sign_extend(intr)
                             ? nir_src_as_int(intr->src[1])
                             : (int64_t)nir_src_as_uint(intr->src[1]);
-   if (index < 0 || index > (1 << 20) || field > 3)
+   if (index < -(INT64_C(1) << 24) || index > (INT64_C(1) << 24))
       return -1;
 
-   const uint64_t offset_B = (uint64_t)index << (format_shift + field);
-   if (offset_B > (UINT32_C(1) << 24))
+   const int64_t offset_B = index * (INT64_C(1) << shift) + field_offset_B;
+   if (offset_B < 0 || offset_B > (INT64_C(1) << 24) ||
+       (offset_B & ((1u << format_shift) - 1)) != 0)
       return -1;
 
    *size_B = intr->def.num_components << format_shift;
@@ -26944,6 +26950,7 @@ agx3_uniform_dma_indexed(const struct agx_shader_key *key,
    /* Elements of whole dwords keep the address of a copy aligned. */
    const unsigned size_B = intr->def.num_components << format_shift;
    if (!clamped || !max || shift < 2 || size_B > (1u << shift) ||
+       (offset_B & ((1u << format_shift) - 1)) != 0 ||
        ((uint64_t)max << shift) + offset_B > INT32_MAX)
       return false;
 
@@ -27584,15 +27591,28 @@ agx3_uniform_dma_layout_copies(nir_shader *nir,
       _mesa_hash_table_destroy(loads, NULL);
 }
 
-/* Place the best windows of `cands` while spans remain, most loads first,
- * at virtual bases from *vdest on. A window is taken only if, with the
- * results it lets go, the packed results and every copy still end within
- * `limit`. */
+/* Virtual uniform allocator for launch uniform DMA spans. Every span of 4 or
+ * more halves starts 4-half aligned so 64-bit uniform pairs stay foldable;
+ * trailing 2-half alignment holes are queued and reused for 2-half (32-bit)
+ * spans so single-dword copies do not waste uniform budget. */
+struct agx3_uniform_dma_alloc {
+   unsigned vdest;
+   unsigned end;
+   unsigned hole_head;
+   unsigned hole_tail;
+   unsigned holes[AGX3_UNIFORM_DMA_MAX_SPANS];
+};
+
+/* Place the best windows of `cands` while spans remain, most loads per half
+ * of uniform space first, at virtual bases from `alloc`. A window is taken
+ * only if, with the results it lets go, the packed results and every copy
+ * still end within `limit`. */
 static void
 agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
                       struct agx_shader_info *info,
                       struct util_dynarray *cands, unsigned limit,
-                      unsigned exports_end, unsigned *vdest)
+                      unsigned exports_end,
+                      struct agx3_uniform_dma_alloc *alloc)
 {
    const unsigned n =
       util_dynarray_num_elements(cands, struct agx3_uniform_dma_candidate);
@@ -27681,10 +27701,18 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
       while (pick < 0 && window_count) {
          unsigned best = 0;
          for (unsigned i = 1; i < window_count; ++i) {
-            if (windows[i].count > windows[best].count ||
-                (windows[i].count == windows[best].count &&
-                 windows[i].end - windows[i].start <
-                    windows[best].end - windows[best].start))
+            const uint64_t lhs =
+               (uint64_t)windows[i].count *
+               (windows[best].end - windows[best].start);
+            const uint64_t rhs =
+               (uint64_t)windows[best].count *
+               (windows[i].end - windows[i].start);
+            if (lhs > rhs ||
+                (lhs == rhs &&
+                 (windows[i].count > windows[best].count ||
+                  (windows[i].count == windows[best].count &&
+                   windows[i].end - windows[i].start <
+                      windows[best].end - windows[best].start))))
                best = i;
          }
          const struct agx3_uniform_dma_window *w = &windows[best];
@@ -27708,9 +27736,13 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
          }
 
          const unsigned halfs = (w->end - w->start) / 2;
-         const unsigned copies = *vdest - AGX3_UNIFORM_DMA_VIRTUAL;
+         const bool use_hole = halfs == 2 && alloc->hole_head < alloc->hole_tail;
+         const unsigned dest =
+            use_hole ? alloc->holes[alloc->hole_head] : alloc->vdest;
+         const unsigned new_end =
+            MAX2(alloc->end, dest + halfs) - AGX3_UNIFORM_DMA_VIRTUAL;
          if (ALIGN_POT(agx3_uniform_dma_packed_end(&l, pick_freed), 4) +
-                copies + halfs <= limit) {
+                new_end <= limit) {
             pick = best;
             if (l.count)
                memcpy(pending, left, l.count);
@@ -27723,6 +27755,9 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
 
       const struct agx3_uniform_dma_window *w = &windows[pick];
       const unsigned halfs = (w->end - w->start) / 2;
+      const bool use_hole = halfs == 2 && alloc->hole_head < alloc->hole_tail;
+      const unsigned dest =
+         use_hole ? alloc->holes[alloc->hole_head++] : alloc->vdest;
       if (l.count)
          memcpy(freed, pick_freed, l.count * sizeof(freed[0]));
 
@@ -27760,7 +27795,7 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
 
          nir_intrinsic_instr *load = c[k].load;
          nir_builder b = nir_builder_at(nir_before_instr(&load->instr));
-         const unsigned offset_B = *vdest * 2 + c[k].offset_B - w->start;
+         const unsigned offset_B = dest * 2 + c[k].offset_B - w->start;
          nir_def *value;
          if (load->def.bit_size == 8) {
             /* Bytes come out of their copied dwords. */
@@ -27786,13 +27821,18 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
             .source = head->source,
             .pointer = head->pointer,
             .descriptor_B = head->descriptor_B,
-            .dest = *vdest,
+            .dest = dest,
             .halfs = halfs,
             .offset_B = w->start,
             .index = head->index,
          };
       ranges_left -= agx3_uniform_dma_source_ranges(head->source);
-      *vdest += ALIGN_POT(halfs, 4);
+      alloc->end = MAX2(alloc->end, dest + halfs);
+      if (!use_hole) {
+         if ((halfs & 3) == 2 && alloc->hole_tail < ARRAY_SIZE(alloc->holes))
+            alloc->holes[alloc->hole_tail++] = dest + halfs;
+         alloc->vdest += ALIGN_POT(halfs, 4);
+      }
    }
 
    if (copied_ht)
@@ -28203,7 +28243,10 @@ agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
       return false;
 
    const unsigned exports_end = info->push_count;
-   unsigned vdest = AGX3_UNIFORM_DMA_VIRTUAL;
+   struct agx3_uniform_dma_alloc alloc = {
+      .vdest = AGX3_UNIFORM_DMA_VIRTUAL,
+      .end = AGX3_UNIFORM_DMA_VIRTUAL,
+   };
    info->agx3_uniform_dma_count = 0;
 
    unsigned limit = 0;
@@ -28218,7 +28261,7 @@ agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
    if (util_dynarray_num_elements(&cands, struct agx3_uniform_dma_candidate)) {
       limit = agx3_uniform_dma_limit(nir);
       have_limit = true;
-      agx3_uniform_dma_take(nir, key, info, &cands, limit, exports_end, &vdest);
+      agx3_uniform_dma_take(nir, key, info, &cands, limit, exports_end, &alloc);
    }
 
    if (info->agx3_uniform_dma_count)
@@ -28230,7 +28273,7 @@ agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
    if (util_dynarray_num_elements(&cands, struct agx3_uniform_dma_candidate)) {
       if (!have_limit)
          limit = agx3_uniform_dma_limit(nir);
-      agx3_uniform_dma_take(nir, key, info, &cands, limit, exports_end, &vdest);
+      agx3_uniform_dma_take(nir, key, info, &cands, limit, exports_end, &alloc);
    }
    util_dynarray_fini(&cands);
 
@@ -28258,7 +28301,7 @@ agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
    }
    for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i)
       info->agx3_uniform_dma[i].dest += start - AGX3_UNIFORM_DMA_VIRTUAL;
-   info->push_count = start + vdest - AGX3_UNIFORM_DMA_VIRTUAL;
+   info->push_count = start + alloc.end - AGX3_UNIFORM_DMA_VIRTUAL;
    assert(info->push_count <= AGX_NUM_UNIFORMS);
    return true;
 }

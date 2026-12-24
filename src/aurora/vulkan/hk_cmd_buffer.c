@@ -8536,7 +8536,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
    launch->provoking = gfx->provoking;
    launch->flags = flags;
    launch->count = count;
-   uint32_t root_src_mask = 0;
+   uint64_t root_src_mask = 0;
    bool simple_sources = true;
    for (unsigned i = 0; i < count; ++i) {
       switch (launch->source[i]) {
@@ -8544,13 +8544,13 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
          if (root_sets_only)
             simple_sources = false;
          else
-            root_src_mask |= BITFIELD_BIT(i);
+            root_src_mask |= BITFIELD64_BIT(i);
          break;
       case HK_G17P_RANGE_SOURCE_PUSH:
       case HK_G17P_RANGE_SOURCE_ATTRIB_BASE:
       case HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP:
       case HK_G17P_RANGE_SOURCE_BLEND_CONST:
-         root_src_mask |= BITFIELD_BIT(i);
+         root_src_mask |= BITFIELD64_BIT(i);
          break;
       case HK_G17P_RANGE_SOURCE_DRAW_PARAMS:
       case HK_G17P_RANGE_SOURCE_SET:
@@ -8681,10 +8681,10 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
 
    if (likely(launch->simple_sources)) {
-      const uint32_t root_mask = launch->root_src_mask;
+      const uint64_t root_mask = launch->root_src_mask;
       for (unsigned i = 0; i < count; ++i) {
          uint64_t address;
-         if (root_mask & BITFIELD_BIT(i)) {
+         if (root_mask & BITFIELD64_BIT(i)) {
             const uint8_t source = launch->source[i];
             address =
                source == HK_G17P_RANGE_SOURCE_ROOT && header
@@ -9443,15 +9443,15 @@ hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        launch->count > HK_G17P_PATCH_MAX_RANGES)
       return false;
 
-   uint32_t draw_params_mask = 0;
-   uint32_t draw_id_mask = 0;
+   uint64_t draw_params_mask = 0;
+   uint64_t draw_id_mask = 0;
    for (unsigned i = 0; i < launch->count; ++i) {
       if (launch->source[i] == HK_G17P_RANGE_SOURCE_DRAW_PARAMS)
-         draw_params_mask |= BITFIELD_BIT(i);
+         draw_params_mask |= BITFIELD64_BIT(i);
       else if (launch->source[i] == HK_G17P_RANGE_SOURCE_DRAW_ID)
-         draw_id_mask |= BITFIELD_BIT(i);
+         draw_id_mask |= BITFIELD64_BIT(i);
    }
-   const uint32_t dyn_mask = draw_params_mask | draw_id_mask;
+   const uint64_t dyn_mask = draw_params_mask | draw_id_mask;
 
    /* Static ranges stay at cached->loader_ranges; require that no dynamic
     * range shares a cluster with any other range so moving DRAW_PARAMS or
@@ -9460,10 +9460,10 @@ hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       const uint8_t *leaders = hk_g17p_gfx_loader_leaders(l);
       for (unsigned i = 0; i < l->range_count; ++i) {
          const unsigned leader = leaders[i];
-         if (dyn_mask & BITFIELD_BIT(i)) {
+         if (dyn_mask & BITFIELD64_BIT(i)) {
             if (leader != i)
                return false;
-         } else if (dyn_mask & BITFIELD_BIT(leader)) {
+         } else if (dyn_mask & BITFIELD64_BIT(leader)) {
             return false;
          }
       }
@@ -9480,14 +9480,14 @@ hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    unsigned dyn_reloc_count = 0;
    for (unsigned r = 0; r < l->reloc_count; ++r) {
       const struct hk_g17p_patch_reloc *rel = &relocs[r];
-      if (!(dyn_mask & BITFIELD_BIT(rel->range)))
+      if (!(dyn_mask & BITFIELD64_BIT(rel->range)))
          continue;
       tpl->dyn_relocs[dyn_reloc_count++] = (struct hk_agx3_multi_draw_ioto_reloc){
          .dest = {rel->dest[0], rel->dest[1]},
          .delta = rel->delta,
          .offset = rel->offset,
          .short_mask = rel->short_mask,
-         .is_draw_id = (draw_id_mask & BITFIELD_BIT(rel->range)) != 0,
+         .is_draw_id = (draw_id_mask & BITFIELD64_BIT(rel->range)) != 0,
       };
    }
 
@@ -9510,9 +9510,9 @@ hk_agx3_multi_draw_ioto_finish(struct hk_cmd_buffer *cmd,
 {
    struct hk_g17p_graphics_ioto_cache_entry *cached =
       &cmd->state.gfx.g17p_ioto[0];
-   u_foreach_bit(r, tpl->draw_params_mask)
+   u_foreach_bit64(r, tpl->draw_params_mask)
       cached->loader_ranges[r].address = draw_params;
-   u_foreach_bit(r, tpl->draw_id_mask)
+   u_foreach_bit64(r, tpl->draw_id_mask)
       cached->loader_ranges[r].address = draw_id_ptr;
    cached->loader_program = pipeline_program;
    cached->loader_range_count = cached->loader ? cached->loader->range_count : 0;
@@ -9762,12 +9762,12 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    bool draw_params_ranges_ok = true;
    bool vb_base_ranges_ok = true;
    bool vb_clamp_ranges_ok = true;
-   uint32_t push_mask = 0;
-   uint32_t dynbuf_mask = 0;
-   uint32_t indexed_mask = 0;
-   uint32_t draw_params_mask = 0;
-   uint32_t vb_base_mask = 0;
-   uint32_t vb_clamp_mask = 0;
+   uint64_t push_mask = 0;
+   uint64_t dynbuf_mask = 0;
+   uint64_t indexed_mask = 0;
+   uint64_t draw_params_mask = 0;
+   uint64_t vb_base_mask = 0;
+   uint64_t vb_clamp_mask = 0;
    uint8_t push_range_count = 0;
    uint8_t dynbuf_range_count = 0;
    uint8_t indexed_range_count = 0;
@@ -9788,7 +9788,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             push_ranges_ok = false;
             continue;
          }
-         push_mask |= BITFIELD_BIT(i);
+         push_mask |= BITFIELD64_BIT(i);
          fast->push_ranges[push_range_count++] =
             (struct hk_agx3_push_range_sync){
                .range = (uint8_t)i,
@@ -9807,7 +9807,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             dynbuf_ranges_ok = false;
             continue;
          }
-         dynbuf_mask |= BITFIELD_BIT(i);
+         dynbuf_mask |= BITFIELD64_BIT(i);
          range_to_dynbuf[i] = (int8_t)dynbuf_range_count;
          fast->dynbuf_ranges[dynbuf_range_count++] =
             (struct hk_agx3_dynbuf_range_sync){
@@ -9817,7 +9817,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                .range = (uint8_t)i,
             };
       } else if (launch->source[i] == HK_G17P_RANGE_SOURCE_INDEXED) {
-         indexed_mask |= BITFIELD_BIT(i);
+         indexed_mask |= BITFIELD64_BIT(i);
          range_to_indexed[i] = indexed_range_count;
          fast->indexed_ranges[indexed_range_count++] =
             (struct hk_agx3_indexed_range_sync){
@@ -9831,7 +9831,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             continue;
          }
          has_draw_params_source = true;
-         draw_params_mask = BITFIELD_BIT(i);
+         draw_params_mask = BITFIELD64_BIT(i);
          draw_params_range = (uint8_t)i;
       } else if (launch->source[i] == HK_G17P_RANGE_SOURCE_ATTRIB_BASE) {
          const uint32_t size_B = 2u * launch->size_halfs[i];
@@ -9843,7 +9843,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             continue;
          }
          has_vb_base_source = true;
-         vb_base_mask = BITFIELD_BIT(i);
+         vb_base_mask = BITFIELD64_BIT(i);
          vb_base_range = (uint8_t)i;
          vb_base_size_B = (uint16_t)size_B;
       } else if (launch->source[i] == HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP) {
@@ -9857,7 +9857,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             continue;
          }
          has_vb_clamp_source = true;
-         vb_clamp_mask = BITFIELD_BIT(i);
+         vb_clamp_mask = BITFIELD64_BIT(i);
          vb_clamp_range = (uint8_t)i;
          vb_clamp_size_B = (uint16_t)size_B;
       }
@@ -9897,8 +9897,8 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       if (can_push) {
          for (unsigned i = 0; i < l->range_count; ++i) {
             const unsigned leader = leaders[i];
-            const bool i_push = (push_mask & BITFIELD_BIT(i)) != 0;
-            const bool l_push = (push_mask & BITFIELD_BIT(leader)) != 0;
+            const bool i_push = (push_mask & BITFIELD64_BIT(i)) != 0;
+            const bool l_push = (push_mask & BITFIELD64_BIT(leader)) != 0;
             if (i_push != l_push) {
                can_push = false;
                break;
@@ -9915,8 +9915,8 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       if (can_dynbuf) {
          for (unsigned i = 0; i < l->range_count; ++i) {
             const unsigned leader = leaders[i];
-            const bool i_dyn = (dynbuf_mask & BITFIELD_BIT(i)) != 0;
-            const bool l_dyn = (dynbuf_mask & BITFIELD_BIT(leader)) != 0;
+            const bool i_dyn = (dynbuf_mask & BITFIELD64_BIT(i)) != 0;
+            const bool l_dyn = (dynbuf_mask & BITFIELD64_BIT(leader)) != 0;
             if (i_dyn != l_dyn) {
                can_dynbuf = false;
                break;
@@ -9934,12 +9934,12 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       if (can_draw_params) {
          for (unsigned i = 0; i < l->range_count; ++i) {
             const unsigned leader = leaders[i];
-            if (draw_params_mask & BITFIELD_BIT(i)) {
+            if (draw_params_mask & BITFIELD64_BIT(i)) {
                if (leader != i) {
                   can_draw_params = false;
                   break;
                }
-            } else if (draw_params_mask & BITFIELD_BIT(leader)) {
+            } else if (draw_params_mask & BITFIELD64_BIT(leader)) {
                can_draw_params = false;
                break;
             }
@@ -9948,12 +9948,12 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       if (can_vb_base) {
          for (unsigned i = 0; i < l->range_count; ++i) {
             const unsigned leader = leaders[i];
-            if (vb_base_mask & BITFIELD_BIT(i)) {
+            if (vb_base_mask & BITFIELD64_BIT(i)) {
                if (leader != i) {
                   can_vb_base = false;
                   break;
                }
-            } else if (vb_base_mask & BITFIELD_BIT(leader)) {
+            } else if (vb_base_mask & BITFIELD64_BIT(leader)) {
                can_vb_base = false;
                break;
             }
@@ -9962,12 +9962,12 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       if (can_vb_clamp) {
          for (unsigned i = 0; i < l->range_count; ++i) {
             const unsigned leader = leaders[i];
-            if (vb_clamp_mask & BITFIELD_BIT(i)) {
+            if (vb_clamp_mask & BITFIELD64_BIT(i)) {
                if (leader != i) {
                   can_vb_clamp = false;
                   break;
                }
-            } else if (vb_clamp_mask & BITFIELD_BIT(leader)) {
+            } else if (vb_clamp_mask & BITFIELD64_BIT(leader)) {
                can_vb_clamp = false;
                break;
             }
@@ -10024,7 +10024,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    uint8_t vb_clamp_reloc_count = 0;
    for (unsigned r = 0; r < l->reloc_count; ++r) {
       const struct hk_g17p_patch_reloc *rel = &relocs[r];
-      if (can_push && (push_mask & BITFIELD_BIT(rel->range))) {
+      if (can_push && (push_mask & BITFIELD64_BIT(rel->range))) {
          const uint64_t rel_off =
             (launch->offset[rel->range] - slice_origin) + rel->delta;
          if (rel_off > UINT32_MAX) {
@@ -10038,7 +10038,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                .offset = rel->offset,
                .short_mask = rel->short_mask,
             };
-      } else if (can_dynbuf && (dynbuf_mask & BITFIELD_BIT(rel->range))) {
+      } else if (can_dynbuf && (dynbuf_mask & BITFIELD64_BIT(rel->range))) {
          assert(range_to_dynbuf[rel->range] >= 0);
          fast->dynbuf_relocs[dynbuf_reloc_count++] =
             (struct hk_agx3_dynbuf_ioto_reloc){
@@ -10048,7 +10048,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                .dynbuf_idx = (uint8_t)range_to_dynbuf[rel->range],
                .short_mask = rel->short_mask,
             };
-      } else if (can_indexed && (indexed_mask & BITFIELD_BIT(rel->range))) {
+      } else if (can_indexed && (indexed_mask & BITFIELD64_BIT(rel->range))) {
          fast->indexed_relocs[indexed_reloc_count++] =
             (struct hk_agx3_dynbuf_ioto_reloc){
                .dest = {rel->dest[0], rel->dest[1]},
@@ -10058,7 +10058,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                .short_mask = rel->short_mask,
             };
       } else if (can_draw_params &&
-                 (draw_params_mask & BITFIELD_BIT(rel->range))) {
+                 (draw_params_mask & BITFIELD64_BIT(rel->range))) {
          fast->draw_params_relocs[draw_params_reloc_count++] =
             (struct hk_agx3_push_ioto_reloc){
                .dest = {rel->dest[0], rel->dest[1]},
@@ -10066,7 +10066,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                .offset = rel->offset,
                .short_mask = rel->short_mask,
             };
-      } else if (can_vb_base && (vb_base_mask & BITFIELD_BIT(rel->range))) {
+      } else if (can_vb_base && (vb_base_mask & BITFIELD64_BIT(rel->range))) {
          if (vb_base_reloc_count >= ARRAY_SIZE(fast->vb_base_relocs)) {
             can_vb_base = false;
             continue;
@@ -10078,7 +10078,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                .offset = rel->offset,
                .short_mask = rel->short_mask,
             };
-      } else if (can_vb_clamp && (vb_clamp_mask & BITFIELD_BIT(rel->range))) {
+      } else if (can_vb_clamp && (vb_clamp_mask & BITFIELD64_BIT(rel->range))) {
          if (vb_clamp_reloc_count >= ARRAY_SIZE(fast->vb_clamp_relocs)) {
             can_vb_clamp = false;
             continue;

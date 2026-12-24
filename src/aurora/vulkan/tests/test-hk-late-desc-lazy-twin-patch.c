@@ -2973,10 +2973,11 @@ build_all_ranges_vertex_shader(void)
             .desc_type = nir_descriptor_type_uniform_buffer),
          .desc_type = nir_descriptor_type_uniform_buffer);
       nir_deref_instr *base = nir_build_deref_cast(
-         &b, desc, nir_var_mem_ubo, glsl_vec4_type(), 16);
+         &b, desc, nir_var_mem_ubo, glsl_float_type(), 4);
       for (unsigned v = 0; v < 2; ++v) {
-         pos = nir_fadd(&b, pos, nir_load_deref(
-            &b, nir_build_deref_ptr_as_array(&b, base, nir_imm_int(&b, v))));
+         nir_def *val = nir_load_deref(
+            &b, nir_build_deref_ptr_as_array(&b, base, nir_imm_int(&b, v)));
+         pos = nir_fadd(&b, pos, nir_vec4(&b, val, val, val, val));
       }
    }
    nir_src_rewrite(&store->src[1], pos);
@@ -3006,7 +3007,7 @@ create_dynamic_ubo_layout(struct hk_physical_device *pdev, unsigned count)
 
 #define SHORT_UBO_ADDRESS UINT64_C(0x76000000)
 
-/* Bind buffers of one vec4 with the given distance between them. */
+/* Bind buffers of one float with the given distance between them. */
 static void
 bind_short_ubos(struct patch_fixture *f, uint64_t distance)
 {
@@ -3014,7 +3015,7 @@ bind_short_ubos(struct patch_fixture *f, uint64_t distance)
    for (unsigned i = 0; i < SHORT_UBOS; ++i) {
       gfx->descriptors.root.dynamic_buffers[i] = (struct hk_buffer_address){
          .base_addr = SHORT_UBO_ADDRESS + i * distance,
-         .size = 16,
+         .size = 4,
       };
    }
    gfx->descriptors.dynamic_buffer_end = SHORT_UBOS;

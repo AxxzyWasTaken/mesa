@@ -3505,13 +3505,14 @@ TEST(AGX3FeatureMatchingOpts, UniformDmaKeepsToTheRangeBudget)
 {
    struct agx_shader_key key = push_indexed_key(AGX_CHIP_G17S);
    key.g17p_dma_static_set_mask = 1u;
-   for (unsigned buffers : {4u, 16u}) {
+   for (unsigned buffers : {8u, 32u}) {
       SCOPED_TRACE(testing::Message() << buffers << " buffers");
       with_vertex_shader(
          key,
          [&](nir_builder *b, nir_def *) {
             nir_def *sum = nir_imm_int(b, 0);
-            /* Two loads each, so that buffers are copied first. */
+            /* Two non-adjacent loads each (2/16 B), tying indexed loads on
+             * density and winning on load count. */
             for (unsigned i = 0; i < buffers; ++i) {
                nir_def *desc = nir_load_global_constant(
                   b, 4, 32,
@@ -3529,9 +3530,12 @@ TEST(AGX3FeatureMatchingOpts, UniformDmaKeepsToTheRangeBudget)
                         .align_mul = 4));
                }
             }
-            for (unsigned i = 0; i < 24; ++i) {
-               nir_def *element = nir_umin_imm(
-                  b, load_root_dword(b, TEST_PUSH_B + 4 * i), 99);
+            /* 24 push words at 8-byte stride (24/188 B, one root span) feed
+             * 48 distinct indexed spans via two add offsets. */
+            for (unsigned i = 0; i < 48; ++i) {
+               nir_def *push = load_root_dword(b, TEST_PUSH_B + 8 * (i % 24));
+               nir_def *idx = i < 24 ? push : nir_iadd_imm(b, push, 1);
+               nir_def *element = nir_umin_imm(b, idx, 99);
                sum = nir_iadd(b, nir_imul_imm(b, sum, 3),
                               add_channels(b, nir_imm_int(b, 0),
                                            load_set_dwords(
@@ -3552,13 +3556,222 @@ TEST(AGX3FeatureMatchingOpts, UniformDmaKeepsToTheRangeBudget)
             EXPECT_LE(info->agx3_uniform_dma_count, AGX3_UNIFORM_DMA_MAX_SPANS);
             EXPECT_EQ(ranges, AGX3_UNIFORM_DMA_MAX_RANGES);
 
-            /* One span has the push constants of the elements that are still
-             * loaded. An odd range is left beside 11 buffers of 16. */
+            /* One root span takes 1 range; 8 buffers leave 39 indexed ranges
+             * (48 spans total), and 27 of 32 buffers leave 1 odd range. */
             EXPECT_EQ(spans[AGX3_UNIFORM_DMA_POINTER], 1u);
-            EXPECT_EQ(spans[AGX3_UNIFORM_DMA_BUFFER], buffers == 4 ? 4u : 11u);
-            EXPECT_EQ(spans[AGX3_UNIFORM_DMA_INDEXED], buffers == 4 ? 15u : 1u);
+            EXPECT_EQ(spans[AGX3_UNIFORM_DMA_BUFFER], buffers == 8 ? 8u : 27u);
+            EXPECT_EQ(spans[AGX3_UNIFORM_DMA_INDEXED], buffers == 8 ? 39u : 1u);
          });
    }
+}
+
+/* Constant-index load_constant_agx intrinsics with folded AGX3C byte offsets
+ * (bits 16..31 of base) or AGX_NIR_MEMORY_INDEX_BYTES must still lower into
+ * launch uniform DMA spans, while misaligned byte offsets and packed loads
+ * stay rejected. */
+TEST(AGX3FeatureMatchingOpts, UniformDmaDecodesFoldedByteOffsetAndIndexBytes)
+{
+   struct agx_shader_key key = push_indexed_key(AGX_CHIP_G17S);
+   key.g17p_dma_static_set_mask = 1u;
+   key.reserved_preamble = 12;
+
+   auto make_base = [](unsigned scale, int16_t byte_off) -> int {
+      return (int)(scale | ((uint32_t)(uint16_t)byte_off
+                            << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT));
+   };
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "udma-byteoff-vs");
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+
+   nir_def *root = load_preamble_base(&b, 1, 64, 0);
+   nir_def *set0 = load_preamble_base(&b, 1, 64, 4);
+
+   /* 1. Root load via AGX_NIR_MEMORY_INDEX_BYTES + byte offset (+8) -> 776B */
+   nir_def *r1 = nir_load_constant_agx(
+      &b, 1, 32, root, nir_imm_int(&b, 768),
+      .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                      ACCESS_NON_WRITEABLE),
+      .base = make_base(AGX_NIR_MEMORY_INDEX_BYTES, 8),
+      .format = PIPE_FORMAT_R32_UINT);
+
+   /* 2. Static-set UBO descriptor loaded with folded byte offset (+4), and
+    *    UBO payload loaded with negative folded byte offset (index=4*4 - 4 = 12B)
+    *    and a matching bounds_agx check that must drop. */
+   nir_def *desc = nir_load_constant_agx(
+      &b, 4, 32, set0, nir_imm_int(&b, 3),
+      .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                      ACCESS_BUFFER_BINDING_AGX),
+      .base = make_base(0, 4),
+      .format = PIPE_FORMAT_R32_UINT);
+   nir_def *ubo_ptr = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                             nir_channel(&b, desc, 1));
+   nir_def *ubo_size = nir_channel(&b, desc, 2);
+   nir_def *u_raw = nir_load_constant_agx(
+      &b, 1, 32, ubo_ptr, nir_imm_int(&b, 4),
+      .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                      ACCESS_NON_WRITEABLE),
+      .base = make_base(0, -4),
+      .format = PIPE_FORMAT_R32_UINT);
+   nir_def *u_val = nir_bounds_agx(&b, u_raw, nir_imm_int(&b, 16), ubo_size);
+
+   /* 3. Misaligned 32-bit byte offset (+2) must NOT be lowered to DMA. */
+   nir_def *misaligned = nir_load_constant_agx(
+      &b, 1, 32, root, nir_imm_int(&b, 800),
+      .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                      ACCESS_NON_WRITEABLE),
+      .base = make_base(AGX_NIR_MEMORY_INDEX_BYTES, 2),
+      .format = PIPE_FORMAT_R32_UINT);
+
+   nir_def *acc = nir_iadd(&b, nir_iadd(&b, r1, u_val), misaligned);
+   nir_def *f = nir_u2f32(&b, nir_iadd(&b, acc, nir_load_vertex_id(&b)));
+   for (unsigned c = 0; c < 4; ++c)
+      nir_store_uvs_agx(&b, f, nir_imm_intN_t(&b, c, 16));
+
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+
+   bool saw_root = false, saw_ubo = false, saw_misaligned = false;
+   for (unsigned i = 0; i < part.info.agx3_uniform_dma_count; ++i) {
+      const struct agx3_uniform_dma_span *sp = &part.info.agx3_uniform_dma[i];
+      if (sp->source == AGX3_UNIFORM_DMA_POINTER && sp->pointer == 0 &&
+          sp->offset_B == 776u && sp->halfs == 2u)
+         saw_root = true;
+      if (sp->source == AGX3_UNIFORM_DMA_BUFFER && sp->pointer == 4 &&
+          sp->descriptor_B == 16u && sp->offset_B == 12u && sp->halfs == 2u)
+         saw_ubo = true;
+      if (sp->source == AGX3_UNIFORM_DMA_POINTER && sp->pointer == 0 &&
+          sp->offset_B == 800u)
+         saw_misaligned = true;
+   }
+   EXPECT_TRUE(saw_root);
+   EXPECT_TRUE(saw_ubo);
+   EXPECT_FALSE(saw_misaligned);
+   /* Only the rejected misaligned load stays as a device load in the binary;
+    * the folded-offset root load and bounded UBO load both moved to DMA. */
+   EXPECT_EQ(part.info.device_loads, 1u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+/* Under uniform-budget pressure, denser windows (more loads per half) win over
+ * sparse wide windows, and 2-half spans reuse the trailing alignment holes of
+ * (halfs % 4 == 2) spans without disturbing 4-half alignment of >=4-half spans. */
+TEST(AGX3FeatureMatchingOpts, UniformDmaDensityAndTwoHalfHoleReuse)
+{
+   struct agx_shader_key key = push_indexed_key(AGX_CHIP_G17S);
+   key.g17p_dma_static_set_mask = 1u;
+   key.reserved_preamble = 12;
+
+   /* Part 1: 2-half hole reuse keeps >=4-half spans 4-half aligned. */
+   with_vertex_shader(
+      key,
+      [](nir_builder *b, nir_def *) {
+         nir_def *sum = nir_imm_int(b, 0);
+         nir_def *set0 = load_preamble_base(b, 1, 64, 4);
+         /* Four buffers: two 2-half (1-dword) spans pack into one 4-half slot
+          * via hole reuse, followed by 4-half and 6-half spans that stay
+          * 4-half aligned without trailing padding past push_count. */
+         const unsigned dwords[4] = {1, 1, 2, 3};
+         for (unsigned bi = 0; bi < 4; ++bi) {
+            nir_def *desc = nir_load_global_constant(
+               b, 4, 32, nir_iadd_imm(b, set0, bi * 16),
+               .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                               ACCESS_BUFFER_BINDING_AGX),
+               .align_mul = 16);
+            nir_def *ubo = nir_pack_64_2x32_split(
+               b, nir_channel(b, desc, 0), nir_channel(b, desc, 1));
+            for (unsigned j = 0; j < dwords[bi]; ++j) {
+               sum = nir_iadd(
+                  b, nir_imul_imm(b, sum, 3),
+                  nir_load_global_constant(
+                     b, 1, 32, nir_iadd_imm(b, ubo, j * 4), .align_mul = 4));
+            }
+         }
+         return sum;
+      },
+      [](const struct agx_shader_info *info) {
+         ASSERT_EQ(info->agx3_uniform_dma_count, 4u);
+         const struct agx3_uniform_dma_span *s2[2] = {NULL, NULL};
+         const struct agx3_uniform_dma_span *s4 = NULL, *s6 = NULL;
+         unsigned n2 = 0;
+         for (unsigned i = 0; i < 4; ++i) {
+            const struct agx3_uniform_dma_span *sp = &info->agx3_uniform_dma[i];
+            if (sp->halfs == 2 && n2 < 2)
+               s2[n2++] = sp;
+            else if (sp->halfs == 4)
+               s4 = sp;
+            else if (sp->halfs == 6)
+               s6 = sp;
+         }
+         ASSERT_TRUE(n2 == 2 && s4 && s6);
+         EXPECT_EQ(s2[0]->dest % 4u, 0u);
+         /* The second 2-half span packs into the trailing hole of the first
+          * instead of taking a fresh 4-half slot. */
+         EXPECT_EQ(s2[1]->dest, s2[0]->dest + 2u);
+         EXPECT_EQ(s4->dest % 4u, 0u);
+         EXPECT_EQ(s6->dest % 4u, 0u);
+         EXPECT_EQ(s4->dest, s2[0]->dest + 4u);
+         EXPECT_EQ(s6->dest, s2[0]->dest + 8u);
+         EXPECT_EQ(info->push_count, s2[0]->dest + 14u);
+      });
+
+   /* Part 2: Density prioritization under a tight uniform budget.
+    * Reserve 456 halves so only 24 halves remain in the 480-half VS window,
+    * which fits either the 6 dense 4-half buffers (12 loads) or the single
+    * sparse 18-half buffer (3 loads). */
+   key.reserved_preamble = 456;
+   with_vertex_shader(
+      key,
+      [](nir_builder *b, nir_def *) {
+         nir_def *sum = nir_imm_int(b, 0);
+         nir_def *set0 = load_preamble_base(b, 1, 64, 4);
+
+         /* Sparse buffer 0: 3 loads across 44 bytes (22 halfs, density 3/44). */
+         nir_def *d0 = nir_load_global_constant(
+            b, 4, 32, set0,
+            .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                            ACCESS_BUFFER_BINDING_AGX),
+            .align_mul = 16);
+         nir_def *u0 = nir_pack_64_2x32_split(b, nir_channel(b, d0, 0),
+                                              nir_channel(b, d0, 1));
+         for (unsigned off : {0u, 16u, 32u}) {
+            sum = nir_iadd(
+               b, nir_imul_imm(b, sum, 3),
+               nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, u0, off),
+                                        .align_mul = 4));
+         }
+
+         /* Six dense buffers 1..6: 2 loads in 8 bytes each (4 halfs, 2/8). */
+         for (unsigned bi = 1; bi <= 6; ++bi) {
+            nir_def *d = nir_load_global_constant(
+               b, 4, 32, nir_iadd_imm(b, set0, bi * 16),
+               .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                               ACCESS_BUFFER_BINDING_AGX),
+               .align_mul = 16);
+            nir_def *u = nir_pack_64_2x32_split(b, nir_channel(b, d, 0),
+                                                nir_channel(b, d, 1));
+            for (unsigned off : {0u, 4u}) {
+               sum = nir_iadd(
+                  b, nir_imul_imm(b, sum, 3),
+                  nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, u, off),
+                                           .align_mul = 4));
+            }
+         }
+         return sum;
+      },
+      [](const struct agx_shader_info *info) {
+         /* All 6 dense buffers (12 loads in 24 halfs) must be chosen over the
+          * single sparse buffer (3 loads in 18 halfs). */
+         EXPECT_EQ(info->agx3_uniform_dma_count, 6u);
+         for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i) {
+            EXPECT_EQ(info->agx3_uniform_dma[i].source, AGX3_UNIFORM_DMA_BUFFER);
+            EXPECT_NE(info->agx3_uniform_dma[i].descriptor_B, 0u);
+            EXPECT_EQ(info->agx3_uniform_dma[i].halfs, 4u);
+         }
+      });
 }
 
 TEST(AGX3FeatureMatchingOpts, UniformDmaIndexClampsAndWraps)

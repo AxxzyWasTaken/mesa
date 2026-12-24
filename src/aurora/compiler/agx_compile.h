@@ -118,12 +118,14 @@ struct agx_rodata {
    uint16_t size_16;
 };
 
-/* The driver tracks a launch program's uniform ranges in 32-bit masks. Vertex
+/* The driver tracks a launch program's uniform ranges in 64-bit masks. Vertex
  * programs, which need the most other ranges, use up to eight, which leaves
  * AGX3_UNIFORM_DMA_MAX_RANGES for spans. A span is as many ranges as
- * agx3_uniform_dma_source_ranges() says. */
-#define AGX3_UNIFORM_DMA_MAX_SPANS 20
-#define AGX3_UNIFORM_DMA_MAX_RANGES 24
+ * agx3_uniform_dma_source_ranges() says. Up to 64 disjoint even-sized ranges
+ * covering at most 512 uniform halves emit at most 512/8 + 64*3/4 = 112 load
+ * chunks, within AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS (128). */
+#define AGX3_UNIFORM_DMA_MAX_SPANS 48
+#define AGX3_UNIFORM_DMA_MAX_RANGES 56
 
 enum agx3_uniform_dma_source {
    /* Memory at the 64-bit pointer held in uniform halves [pointer,

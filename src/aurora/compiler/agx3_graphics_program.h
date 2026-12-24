@@ -36,11 +36,11 @@
  * texture and UBO bases, the UBO size, two 16-bit root sysvals, and for some
  * variants promoted constants -- and a budget of seven refused every one of
  * them ("no G17P vertex program could be built for this draw"), leaving GPU
- * WebRender black. Thirty-two covers the GL collector's realistic worst case
- * (every root and stage-table field a vertex shader can read, each split by
- * element size) with room to spare; the chunk and body bounds below remain
- * the real limits and are still enforced per program. */
-#define AGX3_G17P_GRAPHICS_MAX_RANGES 32u
+ * WebRender black. Sixty-four covers both the GL collector's worst case and a
+ * full set of graphics launch uniform DMA spans (8 fixed vertex ranges + 56
+ * DMA ranges, matching the driver's 64-bit range masks); the chunk (128) and
+ * body bounds below remain the real limits and are still enforced per program. */
+#define AGX3_G17P_GRAPHICS_MAX_RANGES 64u
 #define AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS 128u
 #define AGX3_G17P_GRAPHICS_ROOT_BASE_HALF 0u
 #define AGX3_G17P_GRAPHICS_ROOT_GPR_DWORDS 2u

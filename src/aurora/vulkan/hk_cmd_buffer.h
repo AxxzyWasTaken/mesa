@@ -1782,7 +1782,7 @@ struct hk_g17p_launch {
    bool simple_sources;
    /* These ranges must be checked even when the root is clean. */
    bool recheck_ranges;
-   uint32_t root_src_mask;
+   uint64_t root_src_mask;
    uint16_t push_min_B;
    uint16_t push_size_B;
    /* What a bypassing fragment launch copies of the root: the bytes its shader
@@ -5015,7 +5015,7 @@ struct hk_rt_stack_replay {
    struct hk_root_descriptor_table root;
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    uint8_t range_count;
-   uint32_t root_range_mask;
+   uint64_t root_range_mask;
    uint64_t shader_va;
    uint32_t shader_binary_size;
    uint32_t scratch_size;
@@ -5042,10 +5042,10 @@ struct hk_g17p_compute_launch_cache {
    uint8_t kind;
    uint16_t range_count;
    uint16_t program_length;
-   uint32_t root_range_mask;
-   uint32_t push_range_mask;
-   uint32_t set_range_mask;
-   uint32_t buffer_range_mask;
+   uint64_t root_range_mask;
+   uint64_t push_range_mask;
+   uint64_t set_range_mask;
+   uint64_t buffer_range_mask;
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
    const void *loader;
@@ -9379,8 +9379,8 @@ struct hk_agx3_multi_draw_ioto_tpl {
    uint16_t length;
    bool cached_cmd_mem;
    uint8_t dyn_reloc_count;
-   uint32_t draw_params_mask;
-   uint32_t draw_id_mask;
+   uint64_t draw_params_mask;
+   uint64_t draw_id_mask;
    struct hk_agx3_multi_draw_ioto_reloc dyn_relocs[HK_G17P_PATCH_MAX_RELOCS];
 };
 

@@ -67,7 +67,7 @@ struct hk_agx3_g17p_graphics_program_desc {
  * program can publish. Aliases the composer's capacity so the driver and
  * agx3_g17p_graphics_program_bound() can never disagree about it.
  *
- * The worst case is a vertex program, which can request all thirty-two:
+ * The worst case is a vertex program, which can request all sixty-four:
  *
  *   1. vertex attribute bases              nr_attribs != 0
  *   2. vertex attribute clamps             nr_attribs != 0
@@ -78,15 +78,15 @@ struct hk_agx3_g17p_graphics_program_desc {
  *   7. promoted constants                  rodata.size_16 != 0
  *   8. Gen1 ray query uniform block        agx3_gen1_fragment_rq
  *      or results of a hoisted preamble    g17p_hoisted_preamble_va
- *   9-32. uniform DMA spans                agx3_uniform_dma_source_ranges()
+ *   9-64. uniform DMA spans                agx3_uniform_dma_source_ranges()
  *
  * The combined-sampler range is not in that list: it is fragment-only, and
- * a fragment program's own worst case is twenty-nine, as one with ray queries
+ * a fragment program's own worst case is sixty-one, as one with ray queries
  * has neither blend constants nor a spill table. hk_cmd_buffer.c static-asserts
  * this derivation against the collector.
  */
 /* Honeykrisp's collector is fixed-shape, with a matching cache key. */
-#define HK_AGX3_G17P_GRAPHICS_MAX_RANGES 32u
+#define HK_AGX3_G17P_GRAPHICS_MAX_RANGES 64u
 
 struct hk_agx3_g17p_graphics_program {
    uint8_t bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
