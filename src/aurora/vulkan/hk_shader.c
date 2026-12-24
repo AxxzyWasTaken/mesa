@@ -14486,14 +14486,13 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * while derefs are still present. */
    NIR_PASS(_, nir, nir_lower_memory_model);
 
-   /* The hardware bounds storage image loads to the view, as it does texel
-    * fetches (agx_chip_hw_texel_fetch_bounds()), which are the same
-    * instruction on the same descriptor. Gen9 (G15, G16, G17P) differs in
-    * three ways. It clamps a multisampled coordinate to the edge texel, so
-    * those loads take the image-size predicate. It clamps an array layer to
-    * the last one, which agx_nir_lower_texture checks for every array load.
-    * And a store outside the view can alias another texel of the image, so
-    * stores take the predicate too. */
+   /* The hardware bounds storage images to the view. It drops a store outside
+    * and returns the specified value for a load, as for texel fetches
+    * (agx_chip_hw_texel_fetch_bounds()), which are the same instruction on the
+    * same descriptor. Gen9 (G15, G16, G17P) differs in two ways. It clamps a
+    * multisampled coordinate to the edge texel, so those loads take the
+    * image-size predicate. It clamps the array layer of a load to the last one,
+    * which agx_nir_lower_texture checks for every array load. */
    const bool robust_images =
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
    const bool gen9_robust_images =
@@ -14506,8 +14505,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    if (agx_chip_image_load_misses_own_store(dev->dev.chip))
       NIR_PASS(_, nir, hk_nir_forward_image_stores,
                robust_images || (features & HK_FEAT_NULL_DESCRIPTOR));
-   NIR_PASS(_, nir, hk_nir_lower_robust_image_access, gen9_robust_images,
-            gen9_robust_images);
+   NIR_PASS(_, nir, hk_nir_lower_robust_image_access, gen9_robust_images);
 
    /* We must do early lowering before hk_nir_lower_descriptors, since this will
     * create lod_bias instructions.
