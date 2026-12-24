@@ -342,20 +342,13 @@ hk_cmd_write_as_properties_batch(
             return;
       }
    } else {
-      /* These direct precompiled property reads use normal global loads/stores
-       * (no indirect geometry fetch, no PBE image stores). Use a single
-       * visibility flush for the entire batch unless host/VA aliasing requires
-       * memory scope, and record a dynamic alias patch site otherwise. */
-      const bool need_mem = hk_cmd_alias_scope(cmd);
-      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-      hk_cdm_visibility_flush(dev, cs, need_mem);
-      if (!need_mem)
-         hk_cdm_note_alias_site(cmd, cs);
-      cs->overlap_precomp_end = NULL;
-
       /* Each launch only reads its structure and writes one report, and no
        * report is written twice without a reset in between: let them overlap
-       * across every GPU generation. */
+       * across every GPU generation. Emit the single pre-batch visibility flush
+       * lazily right before the first launch so OOM in metadata/vertex-table
+       * setup stops before touching the control stream. */
+      const bool need_mem = hk_cmd_alias_scope(cmd);
+      bool pre_flushed = false;
       const enum agx_barrier barrier =
          hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER)
             ? AGX_BARRIER_OVERLAP
@@ -371,6 +364,18 @@ hk_cmd_write_as_properties_batch(
             if (!metadata || !hk_vertex_table_entry(cmd, as, &entry)) {
                cmd->state.xfer_global_store_recording = was_global_store;
                return;
+            }
+            if (!pre_flushed) {
+               hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+               if (vk_command_buffer_has_error(&cmd->vk)) {
+                  cmd->state.xfer_global_store_recording = was_global_store;
+                  return;
+               }
+               hk_cdm_visibility_flush(dev, cs, need_mem);
+               if (!need_mem)
+                  hk_cdm_note_alias_site(cmd, cs);
+               cs->overlap_precomp_end = NULL;
+               pre_flushed = true;
             }
             libagx_gen1_as_property(
                cmd, agx_1d(1), barrier,
@@ -390,6 +395,18 @@ hk_cmd_write_as_properties_batch(
          } else {
             uint32_t kind = 0;
             hk_as_property_kind(w->query_type, &kind);
+            if (!pre_flushed) {
+               hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+               if (vk_command_buffer_has_error(&cmd->vk)) {
+                  cmd->state.xfer_global_store_recording = was_global_store;
+                  return;
+               }
+               hk_cdm_visibility_flush(dev, cs, need_mem);
+               if (!need_mem)
+                  hk_cdm_note_alias_site(cmd, cs);
+               cs->overlap_precomp_end = NULL;
+               pre_flushed = true;
+            }
             libagx_agx3_as_property(
                cmd, agx_1d(1), barrier,
                ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
