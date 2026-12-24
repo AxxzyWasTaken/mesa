@@ -254,6 +254,9 @@ struct stream_fixture {
    struct hk_device dev;
    struct hk_cmd_buffer cmd;
    struct hk_cs cs;
+   struct agx_va sampler_va;
+   struct agx_bo sampler_bo;
+   uint8_t upload_buf[0x4000];
    uint32_t stream[0x1000];
 };
 
@@ -269,8 +272,15 @@ check_stream(enum agx_chip chip, uint32_t perftest, bool alias, bool again,
    f.dev.dev.chip = chip;
    f.dev.perftest = perftest;
    f.dev.may_alias_memory = alias;
+   f.sampler_va.addr = UINT64_C(0x90000000);
+   f.sampler_bo.va = &f.sampler_va;
+   f.dev.samplers.table.bo = &f.sampler_bo;
    f.cmd.vk.base.device = &f.dev.vk;
    list_inithead(&f.cmd.control_streams);
+   list_inithead(&f.cmd.uploader.main.bos);
+   f.cmd.uploader.main.map = f.upload_buf;
+   f.cmd.uploader.main.capacity = sizeof(f.upload_buf);
+   f.cmd.uploader.main.base = UINT64_C(0x30000000);
    hk_g17p_storage_cmd_init(&f.cmd.g17p_storage);
    f.cs.cmd = &f.cmd;
    f.cs.type = HK_CS_CDM;
