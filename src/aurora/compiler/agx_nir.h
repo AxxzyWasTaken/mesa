@@ -623,6 +623,7 @@ bool agx_nir_opt_u8_absdiff_fp(struct nir_shader *shader);
 bool agx_nir_reassoc_const_offsets(struct nir_shader *shader);
 bool agx_nir_fold_aligned_masks(struct nir_shader *shader);
 bool agx_nir_guard_uniform_blend(struct nir_shader *shader);
+bool agx_nir_opt_guard_mix(struct nir_shader *shader);
 bool agx_nir_join_volume_writes(struct nir_shader *shader);
 bool agx_nir_opt_shared_tile_bounds(struct nir_shader *shader);
 bool agx_nir_opt_guard_selected_loads(struct nir_shader *shader);

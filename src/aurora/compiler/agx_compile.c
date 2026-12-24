@@ -34080,6 +34080,24 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (!nir->info.internal && !key->is_helper) {
+      bool guarded_mix = false;
+      for (unsigned i = 0; i < 8; i++) {
+         bool progress = false;
+         NIR_PASS(progress, nir, agx_nir_opt_guard_mix);
+         if (!progress)
+            break;
+         guarded_mix = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+      if (guarded_mix) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
+   if (!nir->info.internal && !key->is_helper) {
       bool hoisted_if_alu = false;
       NIR_PASS(hoisted_if_alu, nir, agx_nir_opt_hoist_if_common_alu);
       /* Addresses are lowered by now, so that whole chains match. */
