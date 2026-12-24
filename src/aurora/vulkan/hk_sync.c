@@ -1193,7 +1193,8 @@ void
 hk_sync_note_gfx_chain(struct hk_cs *cs, const VkDependencyInfo *info)
 {
    if (!cs ||
-       !(cs->pending_xfer_visibility_flush || cs->pending_ssbo_image_flush))
+       !(cs->pending_xfer_visibility_flush || cs->pending_ssbo_image_flush ||
+         cs->pending_gfx_visibility_flush))
       return;
 
    /* The barriers of one dependency do not continue each other. Image barriers
@@ -1286,6 +1287,60 @@ hk_sync_dependency_chains_cdm_fetch(const struct hk_cs *cs,
    }
 
    return false;
+}
+
+static bool
+barrier_chains_cdm(enum hk_sync_gfx_stage chain,
+                   VkPipelineStageFlags2 src_stages,
+                   VkPipelineStageFlags2 dst_stages,
+                   VkAccessFlags2 dst_access, bool *chains_host)
+{
+   if (!barrier_continues_gfx_chain(chain, src_stages))
+      return false;
+
+   const bool host = (dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT) != 0 ||
+                     hk_sync_barrier_has_host_access(dst_stages, dst_access);
+   const bool cdm = (hk_sync_kinds_dst(dst_stages) &
+                     (HK_SYNC_COMPUTE | HK_SYNC_XFER | HK_SYNC_GFX_INDIRECT)) !=
+                    0;
+   if (host && chains_host)
+      *chains_host = true;
+   return cdm || host;
+}
+
+bool
+hk_sync_dependency_chains_cdm(const struct hk_cs *cs,
+                              const VkDependencyInfo *info, bool *chains_host)
+{
+   if (chains_host)
+      *chains_host = false;
+   if (!cs || !cs->pending_gfx_visibility_flush ||
+       cs->pending_gfx_chain == HK_SYNC_GFX_STAGE_NONE)
+      return false;
+
+   bool chained = false;
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      chained |= barrier_chains_cdm(cs->pending_gfx_chain, b->srcStageMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    chains_host);
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      chained |= barrier_chains_cdm(cs->pending_gfx_chain, b->srcStageMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    chains_host);
+   }
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      chained |= barrier_chains_cdm(cs->pending_gfx_chain, b->srcStageMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    chains_host);
+   }
+
+   return chained;
 }
 
 /* Vulkan 1.4, 7.1 "Execution and Memory Dependencies": a destination access

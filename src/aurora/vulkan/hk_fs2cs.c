@@ -650,21 +650,28 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
                                    unordered_transition);
 
    if (overlaps_open_cs || unbarriered_dep || writes_read_image ||
+       open_cs->pending_gfx_visibility_flush ||
+       open_cs->pending_image_write_flush ||
        (open_cs->pending_att_flush && !att_deferred)) {
+      const bool flush_mem =
+         alias_scope || open_cs->pending_gfx_visibility_alias;
       if (unlikely(open_cs->pending_indirect.size))
          hk_flush_pending_indirect(cmd, open_cs);
-      if (hk_cdm_visibility_flush_needed(dev, open_cs, alias_scope)) {
+      if (hk_cdm_visibility_flush_needed(dev, open_cs, flush_mem)) {
          hk_ensure_cs_has_space(cmd, open_cs,
                                 agx2 ? AGX_CDM_BARRIER_LENGTH
                                      : AGX3_CDM_BARRIER_SIZE);
-         hk_cdm_visibility_flush(dev, open_cs, alias_scope);
+         hk_cdm_visibility_flush(dev, open_cs, flush_mem);
       } else {
          open_cs->app_dispatch_end = NULL;
          open_cs->overlap_precomp_end = NULL;
       }
-      if (!agx2 && !alias_scope)
+      if (!agx2 && !flush_mem)
          hk_cdm_note_alias_site(cmd, open_cs);
       open_cs->pending_att_flush = false;
+      open_cs->pending_gfx_visibility_flush = false;
+      open_cs->pending_gfx_visibility_alias = false;
+      open_cs->pending_image_write_flush = false;
       return false;
    }
 

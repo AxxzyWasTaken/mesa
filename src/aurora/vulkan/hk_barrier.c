@@ -511,12 +511,15 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST) != 0;
    const bool allow_att_write_images =
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES) != 0;
+   const bool allow_image_layout =
+      (flags & HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT) != 0;
 
    if (!dep || dep->pNext != NULL ||
        (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
       return false;
 
-   if (!allow_noop_image_barriers && dep->imageMemoryBarrierCount != 0)
+   if (!allow_noop_image_barriers && !allow_image_layout &&
+       dep->imageMemoryBarrierCount != 0)
       return false;
 
    if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0 &&
@@ -684,15 +687,20 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
-          b->oldLayout != b->newLayout ||
+          (!allow_image_layout && b->oldLayout != b->newLayout) ||
           b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
           b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          b->newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
           (b->srcStageMask & ~allowed_src_stages) != 0 ||
           (b->dstStageMask & ~allowed_dst_stages) != 0 ||
           (b->srcAccessMask & ~allowed_access) != 0 ||
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
       if (b->srcAccessMask & image_non_compute_write_access)
+         return false;
+      if ((b->srcAccessMask & image_att_write_access) &&
+          b->oldLayout != b->newLayout)
          return false;
       if ((b->srcAccessMask & image_write_access) &&
           !(b->srcStageMask & compute_src_stage))

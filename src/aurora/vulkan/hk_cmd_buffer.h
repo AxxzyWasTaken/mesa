@@ -2861,6 +2861,12 @@ struct hk_compute_state {
     * samplers (including bindless), so Vulkan 1.0 SHADER_READ/WRITE barriers
     * keep the default word. */
    bool cdm_stream_has_images;
+   /* True alongside cdm_stream_has_images when every image-writing dispatch in
+    * the open AGX3 CDM stream since the last strong flush is known to write
+    * only non-texel-buffer images (reads_texel_buffers == false, non-meta).
+    * Zero-initialized to false so manual test setups and unknown/meta/texel
+    * image writers fail closed. */
+   bool cdm_stream_optimal_images_only;
    /* True if any acceleration-structure build/update dispatch ran in the open
     * CDM stream since the last strong visibility flush, so a subsequent
     * ray-traversal dispatch must materialize the deferred visibility flush for
@@ -3211,9 +3217,27 @@ struct hk_cs {
     * storage-texel/image, indirect, ray-traversal, or meta consumer in the
     * same stream (or stream close) still emits a full/strong flush. */
    bool pending_ssbo_image_flush;
+   /* AGX3 CDM: set alongside pending_ssbo_image_flush when an open stream
+    * carrying optimal-only PBE image writes deferred a compute barrier across
+    * subsequent pure-SSBO dispatches. Unlike pending_ssbo_image_flush alone
+    * (which optimal read-only textures skip because they cannot alias SSBOs),
+    * ANY image-reading or image-writing launch materializes this flush. */
+   bool pending_image_write_flush;
+   /* AGX3 CDM: sticky deferred visibility obligation from a compute ->
+    * strictly graphics-only barrier (dst_kinds has no compute, transfer, or
+    * indirect/predicated compute stages). Kept out of the open stream while
+    * non-chaining compute work runs, and materialized on stream close, events,
+    * render-pass entry, fs2cs join, or a barrier that chains from
+    * pending_gfx_chain back to CDM/indirect/host. */
+   bool pending_gfx_visibility_flush;
+   /* AGX3 CDM: set alongside pending_gfx_visibility_flush when alias_scope was
+    * true at the deferred barrier, so the eventual flush keeps memory scope
+    * even if live aliases drop before stream close. */
+   bool pending_gfx_visibility_alias;
    /* AGX3 CDM: the earliest graphics stage that waits for compute or transfer
     * work of this stream whose flush is deferred (pending_ssbo_image_flush,
-    * pending_xfer_visibility_flush), through one barrier or a chain of them.
+    * pending_xfer_visibility_flush, pending_gfx_visibility_flush), through one
+    * barrier or a chain of them.
     * Only a later barrier that starts at this stage or behind it continues a
     * dependency on writes that are not flushed yet. Reset on any strong CDM
     * flush. */
@@ -4357,6 +4381,8 @@ struct hk_g17p_pending_indirect {
    /* The shader writes images. No flush recorded before the batch is emitted
     * covers those writes. */
    bool writes_images;
+   /* The shader may write storage texel buffers (or is meta/unknown). */
+   bool writes_texel_buffers;
    /* Likewise for a launch of an acceleration-structure build. The build may
     * be over when the batch is emitted, so the launch has to remember it. */
    bool as_build;
@@ -4823,6 +4849,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
+      a->pending_image_write_flush = false;
+      a->pending_gfx_visibility_flush = false;
+      a->pending_gfx_visibility_alias = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->pending_indirect_geom_flush =
@@ -4858,6 +4887,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
+      a->pending_image_write_flush = false;
+      a->pending_gfx_visibility_flush = false;
+      a->pending_gfx_visibility_alias = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
       a->pending_indirect_arg_flush = false;
       a->pending_indirect_geom_flush =
@@ -6591,8 +6623,26 @@ void hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
  * until something that can depend on it follows (hk_cs::pending_att_flush),
  * and the flush it left out. */
 void hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_cdm_flush_deferred_gfx_vis(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 bool hk_cdm_defer_att_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               const VkDependencyInfo *dep);
+
+/* Record PBE image writes on the open compute stream without promoting a
+ * stream that already contains texel-buffer/meta image writes back to
+ * optimal-only. */
+static inline void
+hk_cdm_note_image_write(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                        bool writes_texel_buffers)
+{
+   if (cs != cmd->current_cs.cs)
+      return;
+   if (!cmd->state.cs.cdm_stream_has_images) {
+      cmd->state.cs.cdm_stream_has_images = true;
+      cmd->state.cs.cdm_stream_optimal_images_only = !writes_texel_buffers;
+   } else if (writes_texel_buffers) {
+      cmd->state.cs.cdm_stream_optimal_images_only = false;
+   }
+}
 
 /* Before emitting an AGX3 compute dispatch: if a prior pure-SSBO barrier
  * deferred its visibility flush and this dispatch consumes images/texels/
@@ -6604,12 +6654,17 @@ bool hk_cdm_defer_att_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 bool hk_agx3_shader_needs_ssbo_flush_for_cdm(
    struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    const struct hk_linked_shader *linked);
+bool hk_agx3_shader_accesses_images_for_cdm(
+   const struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+   const struct hk_linked_shader *linked);
 bool hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                           const struct hk_shader *s);
 bool hk_agx3_shader_is_pure_ssbo_for_xfer(struct hk_cmd_buffer *cmd,
                                           const struct hk_cs *cs,
                                           const struct hk_shader *s,
                                           const struct hk_linked_shader *linked);
+bool hk_agx3_shader_writes_texel_buffers_for_cdm(
+   const struct hk_cmd_buffer *cmd, const struct hk_shader *s);
 void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs, bool needs_flush,
                                      bool writes_images);
@@ -6617,6 +6672,10 @@ void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
 /* As hk_agx3_prepare_cdm_dispatch_ex(), for a launch that may be a transfer
  * hk_cmd_xfer_one_address() describes. Such a launch ends with
  * hk_cdm_count_launch(). */
+void hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                   bool needs_flush, bool writes_images,
+                                   bool writes_texel_buffers,
+                                   bool one_address);
 void hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 bool needs_flush, bool writes_images,
                                 bool one_address);
@@ -10667,6 +10726,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    }
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
+      cmd->state.cs.cdm_stream_optimal_images_only = false;
       cmd->state.cs.cdm_stream_has_as_build = false;
    }
 }
@@ -10757,7 +10817,7 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size);
    if (uses_images && cs == cmd->current_cs.cs &&
        cs->current != cs->strong_flush_end)
-      cmd->state.cs.cdm_stream_has_images = true;
+      hk_cdm_note_image_write(cmd, cs, true);
 }
 
 void hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
