@@ -11768,6 +11768,8 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    hk_fs2cs_flush_pending(cmd);
    if (cmd->used_gfx)
       cmd->state.gfx.render.copy_1to1.valid = false;
+   if (unlikely(cmd->m5_superset.tracking))
+      hk_m5_superset_clear(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
@@ -11808,9 +11810,12 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
                              VK_IMAGE_ASPECT_STENCIL_BIT) | active_zs;
       }
       if (att.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
-         if (att.colorAttachment >= HK_MAX_RTS ||
-             !(render->active_color_mask & BITFIELD_BIT(att.colorAttachment)))
+         const int tile_slot =
+            hk_render_api_to_tile_slot(render, att.colorAttachment);
+         if (tile_slot < 0)
             att.aspectMask &= ~VK_IMAGE_ASPECT_COLOR_BIT;
+         else
+            att.colorAttachment = (uint32_t)tile_slot;
       }
       if (!att.aspectMask)
          continue;

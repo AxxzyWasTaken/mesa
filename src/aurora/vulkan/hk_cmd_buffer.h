@@ -209,6 +209,10 @@ struct hk_g17p_prepared_bind_tail {
    /* Control stream for which a late-desc lazy-twin FS site was recorded on
     * this prepared bind tail, so cross-CS reuse does not miss cs->scratch. */
    struct hk_cs *lazy_twin_cs;
+   /* Control stream that built this prepared bind tail while subset->superset
+    * upgrade tracking was active, preventing cross-CS sharing of a patchable
+    * HAL200 state block. */
+   struct hk_cs *superset_cs;
    struct agx_vdm_hal200_bind_tail tail;
    uint8_t scissors[AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS]
                    [AGX_SCISSOR_LENGTH];
@@ -1485,6 +1489,11 @@ struct hk_rendering_state {
     * draw/clear/split that touches them materializes the pass into a fresh
     * stream via hk_m5_materialize_deferred_colors(). */
    uint8_t deferred_color_mask;
+   /* When color_remapped is true, active resident tile slot `i` serves API
+    * colour attachment `color_api_slot[i]` (`-1` for inactive resident slots),
+    * enabling remapped superset -> subset intra-CB pass merging. */
+   int8_t color_api_slot[HK_MAX_RTS];
+   bool color_remapped;
    bool active_depth;
    bool active_stencil;
    struct hk_attachment depth_att;
@@ -1639,9 +1648,38 @@ hk_render_has_active_stencil(const struct hk_rendering_state *render)
           render->stencil_att.vk_format != VK_FORMAT_UNDEFINED;
 }
 
+static inline int
+hk_render_color_api_slot(const struct hk_rendering_state *render, uint32_t tile)
+{
+   if (tile >= render->color_att_count ||
+       !(render->active_color_mask & BITFIELD_BIT(tile)))
+      return -1;
+   return render->color_remapped ? (int)render->color_api_slot[tile]
+                                 : (int)tile;
+}
+
+static inline int
+hk_render_api_to_tile_slot(const struct hk_rendering_state *render,
+                           uint32_t api_slot)
+{
+   if (!render->color_remapped) {
+      if (api_slot < render->color_att_count &&
+          (render->active_color_mask & BITFIELD_BIT(api_slot)))
+         return (int)api_slot;
+      return -1;
+   }
+   u_foreach_bit(t, render->active_color_mask) {
+      if (t < render->color_att_count &&
+          render->color_api_slot[t] == (int8_t)api_slot)
+         return (int)t;
+   }
+   return -1;
+}
+
 struct hk_render_pass_template_sig {
    struct agx_tilebuffer_layout tilebuffer;
    VkFormat color_formats[HK_MAX_RTS];
+   int8_t color_api_slot[HK_MAX_RTS];
    VkFormat depth_format;
    VkFormat stencil_format;
    VkImageLayout depth_layout;
@@ -1649,6 +1687,7 @@ struct hk_render_pass_template_sig {
    uint32_t color_att_count;
    uint32_t view_mask;
    uint8_t active_color_mask;
+   bool color_remapped;
    bool active_depth;
    bool active_stencil;
    bool no_attachments;
@@ -1663,6 +1702,11 @@ hk_render_pass_template_build(const struct hk_rendering_state *render,
    sig->tilebuffer = render->tilebuffer;
    sig->color_att_count = render->color_att_count;
    sig->active_color_mask = render->active_color_mask;
+   sig->color_remapped = render->color_remapped;
+   if (render->color_remapped) {
+      memcpy(sig->color_api_slot, render->color_api_slot,
+             sizeof(sig->color_api_slot));
+   }
    sig->view_mask = render->view_mask;
    sig->active_depth = render->active_depth;
    sig->active_stencil = render->active_stencil;
@@ -1687,6 +1731,10 @@ hk_render_pass_template_matches(const struct hk_render_pass_template_sig *a,
    return a->valid && b->valid &&
           a->color_att_count == b->color_att_count &&
           a->active_color_mask == b->active_color_mask &&
+          a->color_remapped == b->color_remapped &&
+          (!a->color_remapped ||
+           memcmp(a->color_api_slot, b->color_api_slot,
+                  sizeof(a->color_api_slot)) == 0) &&
           a->view_mask == b->view_mask &&
           a->active_depth == b->active_depth &&
           a->active_stencil == b->active_stencil &&
@@ -5765,6 +5813,28 @@ struct hk_generated_commands_state {
    uint16_t batch_desc_idx;
 };
 
+#define HK_M5_SUPERSET_MAX_DRAWS 8
+#define HK_M5_SUPERSET_MAX_SITES 16
+
+enum hk_m5_superset_site_kind {
+   HK_M5_SUPERSET_SITE_HAL300_PPP_FS,
+   HK_M5_SUPERSET_SITE_HAL200_PPP_FS,
+   HK_M5_SUPERSET_SITE_LEGACY_PPP_FS,
+};
+
+struct hk_m5_superset_fs_site {
+   enum hk_m5_superset_site_kind kind;
+   void *record_cpu;
+   struct hk_shader *fs;
+   struct hk_linked_shader *linked_fs;
+   struct hk_fast_link_key_fs link_key;
+   struct agx_ppp_hal200_fragment_fields hal200_fields;
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t range_count;
+   uint64_t root_ptr;
+   bool uses_blend_constant;
+};
+
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -6233,6 +6303,28 @@ struct hk_cmd_buffer {
       uint8_t saved_deferred_clear_count;
       struct hk_deferred_clear saved_deferred_clear[HK_MAX_DEFERRED_CLEARS];
    } m5_deferred_color;
+
+   /* Intra-CB subset -> superset render-pass upgrade tracking. Kept outside
+    * `state` and guarded by `tracking` / `patchable` so resets skip zeroing it. */
+   struct hk_m5_superset_state {
+      bool tracking;
+      bool patchable;
+      bool any_writes_z;
+      bool any_writes_s;
+      struct hk_cs *cs;
+      uint8_t fs_site_count;
+      uint8_t pass_type_site_count;
+      struct agx3_ioto_uniform_range
+         last_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+      uint8_t last_range_count;
+      bool last_ranges_valid;
+      uint64_t last_fs_program;
+      uint64_t last_root_ptr;
+      bool last_uses_blend_constant;
+      VkClearColorValue prev_clear_color[HK_MAX_RTS];
+      struct hk_m5_superset_fs_site fs_sites[HK_M5_SUPERSET_MAX_SITES];
+      uint32_t *pass_type_sites[HK_M5_SUPERSET_MAX_SITES];
+   } m5_superset;
 
    struct {
       struct hk_uploader main, usc, root, vdm, streams;
@@ -9555,6 +9647,27 @@ bool hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *info,
                                bool allow_owned_deferred_clear);
 bool hk_m5_g17p_storage_split_before_draw(struct hk_cmd_buffer *cmd);
+uint64_t hk_superset_upload_fs_program(
+   struct hk_cmd_buffer *cmd, struct hk_device *dev, struct hk_shader *s,
+   struct hk_linked_shader *linked,
+   const struct hk_m5_superset_fs_site *site);
+
+static inline void
+hk_m5_superset_clear(struct hk_cmd_buffer *cmd)
+{
+   cmd->m5_superset.tracking = false;
+   cmd->m5_superset.patchable = false;
+   cmd->m5_superset.cs = NULL;
+   cmd->m5_superset.last_ranges_valid = false;
+}
+
+static inline void
+hk_m5_superset_note_draw(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
+{
+   if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs &&
+                cs->stats.cmds > HK_M5_SUPERSET_MAX_DRAWS))
+      hk_m5_superset_clear(cmd);
+}
 
 /* Return whether a physical render was finalized (empty renders can vanish). */
 static inline void
@@ -10281,7 +10394,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
    if (cmd->state.gfx.render.color_att_count == 0 ||
-       cmd->state.gfx.render.lazy_clears.count > 0) {
+       cmd->state.gfx.render.lazy_clears.count > 0 ||
+       cmd->m5_superset.tracking) {
       if (!cs->m5_shader_reads_external &&
           (pre_raster_complex ||
            (hw_vs && (hw_vs->info.reads_external_memory ||
