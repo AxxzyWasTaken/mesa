@@ -275,6 +275,9 @@ struct hk_shader_info {
          /* Pre-lowering proof that the fragment shader is a side-effect-free
           * 1:1 copy from one static 2D texture to FRAG_RESULT_DATA0. */
          struct hk_fs_copy_1to1 copy_1to1;
+         /* The varying components that this main reads as flat inputs
+          * (hk_nir_flat_inputs()). */
+         uint64_t flat_inputs;
       } fs;
 
       struct {
@@ -317,6 +320,11 @@ struct hk_shader_info {
     * Only original vertex/tess/geom hardware variants qualify. False is unknown.
     */
    bool default_layer_zero;
+
+   /* The varying components that this vertex shader writes as zero in a draw of
+    * one instance (hk_nir_single_instance_zero_outputs()). Always 0 in other
+    * stages, so also in the hardware vertex programs made from them. */
+   uint64_t single_instance_zero;
 
    /* External API memory writes (stores, atomics, transform feedback). */
    bool writes_external_memory;
@@ -489,11 +497,21 @@ struct hk_fast_link_key_fs {
    struct agx_fs_prolog_key prolog;
    struct agx_fs_epilog_key epilog;
    struct hk_local_read_link_key local_read;
+   /* The flat inputs that are zero in this draw, as they come from the index of
+    * its only instance: the low and high half of a mask as in
+    * hk_shader_info::fs.flat_inputs. Only the inline-blend program uses it. */
+   uint32_t zero_flat[2];
    bool pure_noop;
    /* The GPU writes the push constants, so the program may not have a constant
     * program that the CPU evaluates. */
    bool generated_push;
 };
+
+static inline uint64_t
+hk_fast_link_key_zero_flat(const struct hk_fast_link_key_fs *key)
+{
+   return key->zero_flat[0] | ((uint64_t)key->zero_flat[1] << 32);
+}
 
 /* Bounded lock-free cache of drawn immutable fast-linked variants on
  * shader->linked. Sixteen slots cover dynamic state / vertex-input prolog

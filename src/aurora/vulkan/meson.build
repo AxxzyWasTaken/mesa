@@ -33,6 +33,8 @@ hk_files = files(
   'hk_fs2cs.c',
   'hk_fs2cs.h',
   'hk_nir_fs2cs.c',
+  'hk_nir_single_instance.c',
+  'hk_nir_single_instance.h',
   'hk_g16_host_use.c',
   'hk_cmd_meta.c',
   'hk_cmd_trace_rays.c',
@@ -2264,6 +2266,14 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
+  test('hk_single_instance_flat', executable('hk_single_instance_flat_test',
+    files('tests/test-hk-single-instance-flat.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
   test('hk_m5_mesh_sw_reparent', executable('hk_m5_mesh_sw_reparent_test',
     files('tests/test-hk-m5-mesh-sw-reparent.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -3078,6 +3088,15 @@ if with_tests
   brl_vulkan_inline_blend_async = executable(
     'brl-vulkan-inline-blend-async',
     files('tests/brl_vulkan_inline_blend_async.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), cc.find_library('m')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_single_instance_flat = executable(
+    'brl-vulkan-single-instance-flat',
+    files('tests/brl_vulkan_single_instance_flat.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), cc.find_library('m')],
     c_args : [c_msvc_compat_args],
