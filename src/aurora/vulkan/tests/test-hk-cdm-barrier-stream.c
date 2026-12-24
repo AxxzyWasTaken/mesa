@@ -9564,6 +9564,116 @@ test_agx3_read_only_first_scope(void)
    alias_copy_fixture_fini(&f);
 }
 
+/* vkd3d-proton adds the preprocess stage and its read access to every
+ * transition to or from indirect arguments. They must cost what the transition
+ * costs without them. A scope with preprocess writes keeps its flush. */
+static void
+test_agx3_preprocess_reads_are_indirect(void)
+{
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 ind = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkPipelineStageFlags2 pre =
+      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+   const VkAccessFlags2 read = VK_ACCESS_2_SHADER_READ_BIT;
+   const VkAccessFlags2 write = VK_ACCESS_2_SHADER_WRITE_BIT;
+   const VkAccessFlags2 ind_read = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+   const VkAccessFlags2 pre_read = VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+   const VkAccessFlags2 pre_write =
+      VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT;
+   const unsigned launches = 4;
+
+   const struct {
+      const char *name;
+      VkPipelineStageFlags2 src_stage;
+      VkAccessFlags2 src_access;
+      VkPipelineStageFlags2 dst_stage;
+      VkAccessFlags2 dst_access;
+      bool weak;
+   } cases[] = {
+      {"UAV to indirect arguments", comp, read | write, ind, ind_read, true},
+      {"UAV to indirect arguments and preprocessing", comp, read | write,
+       ind | pre, ind_read | pre_read, true},
+      {"UAV to indirect arguments of vkd3d-proton", comp, read | write,
+       comp | ind | pre, read | ind_read | pre_read, true},
+      {"UAV to preprocessing alone", comp, write, pre, pre_read, true},
+      {"indirect arguments and preprocessing to UAV", comp | ind | pre,
+       read | ind_read | pre_read, comp, read | write, true},
+
+      {"UAV to preprocess writes", comp, write, ind | pre,
+       ind_read | pre_read | pre_write, false},
+      {"UAV and preprocess writes to indirect arguments", comp | pre,
+       write | pre_write, ind, ind_read, false},
+      {"UAV to preprocessing and any write", comp, write, ind | pre,
+       ind_read | pre_read | VK_ACCESS_2_MEMORY_WRITE_BIT, false},
+      {"UAV to preprocessing and descriptors", comp, write, comp | pre,
+       pre_read | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT, false},
+   };
+   /* Memory barriers, buffer barriers, and more of these than fit on the
+    * stack. */
+   static const unsigned buffer_counts[] = {0, 1, 20};
+   unsigned failures = 0;
+
+   for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
+      for (unsigned n = 0; n < ARRAY_SIZE(cases); ++n) {
+         for (unsigned k = 0; k < ARRAY_SIZE(buffer_counts); ++k) {
+            const enum agx_chip chip = alias_copy_chips[c].chip;
+            const VkMemoryBarrier2 memory = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = cases[n].src_stage,
+               .srcAccessMask = cases[n].src_access,
+               .dstStageMask = cases[n].dst_stage,
+               .dstAccessMask = cases[n].dst_access,
+            };
+            VkBufferMemoryBarrier2 buffers[20];
+            for (unsigned i = 0; i < ARRAY_SIZE(buffers); ++i) {
+               buffers[i] = (VkBufferMemoryBarrier2){
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                  .srcStageMask = cases[n].src_stage,
+                  .srcAccessMask = cases[n].src_access,
+                  .dstStageMask = cases[n].dst_stage,
+                  .dstAccessMask = cases[n].dst_access,
+                  .size = VK_WHOLE_SIZE,
+               };
+            }
+            const VkDependencyInfo dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = buffer_counts[k] ? 0 : 1,
+               .pMemoryBarriers = &memory,
+               .bufferMemoryBarrierCount = buffer_counts[k],
+               .pBufferMemoryBarriers = buffers,
+            };
+
+            struct fixture f;
+            alias_copy_fixture_init(&f, chip, alias_copy_chips[c].gen,
+                                    alias_copy_chips[c].clusters, 0);
+            for (unsigned i = 0; i < launches; ++i) {
+               record_app_launch(&f, false);
+               hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+               /* The next launch may not overlap this one. */
+               assert(!f.cs.app_dispatch_end);
+               assert(!f.cs.overlap_precomp_end);
+            }
+
+            const unsigned expected = cases[n].weak ? 0 : launches;
+            if (f.cs.stats.flushes != expected) {
+               fprintf(stderr, "%s: %s, %u buffers: %u flushes, not %u\n",
+                       agx_chip_name(chip), cases[n].name, buffer_counts[k],
+                       (unsigned)f.cs.stats.flushes, expected);
+               failures++;
+            } else if (cases[n].weak && (cases[n].src_access & write)) {
+               /* Whoever fetches the arguments still finds the flush owed. */
+               assert(f.cs.pending_indirect_arg_flush);
+               hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+               assert(f.cs.stats.flushes == 1);
+               assert(!f.cs.pending_indirect_arg_flush);
+            }
+            alias_copy_fixture_fini(&f);
+         }
+      }
+   }
+   assert(failures == 0);
+}
+
 int
 main(void)
 {
@@ -9623,6 +9733,7 @@ main(void)
    test_agx3_linear_image_buffer_alias_tracking();
    test_agx3_optimal_image_and_buffer_only_barriers();
    test_agx3_read_only_first_scope();
+   test_agx3_preprocess_reads_are_indirect();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

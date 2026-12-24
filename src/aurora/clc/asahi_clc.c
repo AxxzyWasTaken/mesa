@@ -527,7 +527,14 @@ target_supports_program(const char *target, const nir_function *func)
            * heap allocation and one barrier -- both already qualified here by
            * libagx_unroll_restart, which allocates from the same heap with the
            * same printf-free poly_heap_try_alloc_offs(). */
-          !strcmp(func->name, "libagx_write_adj_indices_indirect");
+          !strcmp(func->name, "libagx_write_adj_indices_indirect") ||
+          /* Generated commands. Patching root tables and selecting arguments
+           * are loops of global loads and 32-bit stores. Widening indices is
+           * the shape of libagx_write_adj_indices_indirect: a heap allocation,
+           * one barrier, then an index load and a 32-bit store each. */
+          !strcmp(func->name, "libagx_dgc_patch_roots") ||
+          !strcmp(func->name, "libagx_dgc_select_actions") ||
+          !strcmp(func->name, "libagx_dgc_widen_indices");
 }
 
 /* AGX3 has no grounded INTL instruction encoding. Expand the 16-bit Morton

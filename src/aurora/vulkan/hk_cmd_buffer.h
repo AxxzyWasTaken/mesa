@@ -5609,6 +5609,36 @@ hk_as_build_va_intervals_conflict(const struct hk_as_build_va_interval *a,
    return (a->write || b->write) && a->start < b->end && b->start < a->end;
 }
 
+/*
+ * vkCmdExecuteGeneratedCommandsEXT() records an ordinary indirect draw or
+ * dispatch for every sequence. The push constants and vertex buffers its
+ * tokens set are not known then: libagx_dgc_patch_roots() copies them into the
+ * root descriptor table of each sequence ahead of the first one. While active,
+ * nothing may take those values from the CPU copy of the root.
+ */
+struct hk_generated_commands_state {
+   bool active;
+   VkPipelineBindPoint bind_point;
+   /* The sequence being recorded. */
+   uint32_t sequence;
+
+   /* Push constant dwords and vertex bindings that tokens write. */
+   uint64_t push_dwords;
+   uint32_t vertex_bindings;
+
+   /* The index buffer token of the sequence, or 0. */
+   uint64_t index_token;
+   bool index_token_is_dxgi;
+
+   /* The struct libagx_dgc_desc that every job below shares. */
+   uint64_t desc;
+   /* The root tables of the current libagx_dgc_patch_roots() launch, filled in
+    * as they are uploaded. */
+   struct libagx_dgc_root *roots;
+   uint32_t root_count;
+   uint32_t root_capacity;
+};
+
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -5937,6 +5967,9 @@ struct hk_cmd_buffer {
          uint32_t stride;
          const char *reason;
       } indirect_cpu;
+
+      /* vkCmdExecuteGeneratedCommandsEXT() is recording its sequences. */
+      struct hk_generated_commands_state generated;
 
       /* Per recording; reported at submission so reused command buffers are
        * counted each time. Reasons overlap, total counts physical splits. */
@@ -6606,6 +6639,10 @@ struct hk_lazy_twin_site {
    uint64_t root_gpu;
    const void *root_cpu;
    uint32_t root_size;
+
+   /* Generated commands: names a copy of the root made at submission to the
+    * kernel that writes the tokens. */
+   struct libagx_dgc_root *generated_root;
 
    /* The uniform block that recording uploaded for a program with Gen1 native
     * ray queries, or empty. The twin's program loads the same one. */
@@ -8547,6 +8584,53 @@ hk_bound_fs_obj(const struct hk_graphics_state *gfx)
    return gfx->fbl_fs ? gfx->fbl_fs : gfx->shaders[MESA_SHADER_FRAGMENT];
 }
 
+/* Whether the root tables uploaded for bind_point belong to generated commands.
+ * Internal draws and dispatches in between are not part of them. */
+static inline bool
+hk_cmd_generates_roots(const struct hk_cmd_buffer *cmd,
+                       VkPipelineBindPoint bind_point)
+{
+   const struct hk_generated_commands_state *gen = &cmd->state.generated;
+   return unlikely(gen->active) && !cmd->in_meta &&
+          gen->bind_point == bind_point;
+}
+
+/* The push constant dwords only the GPU knows: root.push[] does not hold what
+ * the shaders read there. */
+static inline uint64_t
+hk_cmd_generated_push(const struct hk_cmd_buffer *cmd,
+                      VkPipelineBindPoint bind_point)
+{
+   return hk_cmd_generates_roots(cmd, bind_point)
+             ? cmd->state.generated.push_dwords
+             : 0;
+}
+
+/* Vertex bindings whose address, size and stride only the GPU knows. */
+static inline uint32_t
+hk_cmd_generated_vertex_bindings(const struct hk_cmd_buffer *cmd)
+{
+   return hk_cmd_generates_roots(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS)
+             ? cmd->state.generated.vertex_bindings
+             : 0;
+}
+
+/* Whether an index buffer token supplies the indices of the draw. */
+static inline bool
+hk_cmd_generates_indices(const struct hk_cmd_buffer *cmd)
+{
+   return hk_cmd_generates_roots(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) &&
+          cmd->state.generated.index_token;
+}
+
+/* Have the tokens of the current sequence written to a root table. False, with
+ * the command buffer in error, if that is not possible. */
+bool hk_cmd_note_generated_root(struct hk_cmd_buffer *cmd, uint64_t address,
+                                uint32_t size_B);
+
+/* An entry for a copy that is only made at submission, if at all. */
+struct libagx_dgc_root *hk_cmd_reserve_generated_root(struct hk_cmd_buffer *cmd);
+
 static inline struct hk_shader *
 hk_bound_fs(struct hk_cmd_buffer *cmd)
 {
@@ -10378,6 +10462,19 @@ void hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
  * GPU VA. Sparse application buffers must use the public entrypoint. */
 void hk_cmd_dispatch_indirect_addr(VkCommandBuffer command_buffer,
                                    VkDeviceAddress address);
+
+/* The draws and dispatches of vkCmdExecuteGeneratedCommandsEXT(). args are the
+ * indirect arguments of a sequence, args_size_B covers those of all. */
+void hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd, uint64_t args,
+                                  uint64_t args_size_B, uint64_t count);
+void hk_cmd_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
+                           bool indexed);
+void hk_cmd_draw_mesh_generated(struct hk_cmd_buffer *cmd, uint64_t grid);
+bool hk_cmd_multi_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
+                                 uint64_t args_size_B, uint32_t stride_B,
+                                 uint32_t max_count, uint64_t count,
+                                 bool indexed);
+void hk_cmd_dispatch_generated(struct hk_cmd_buffer *cmd, uint64_t args);
 
 /* Likewise for a launch geometry the GPU wrote, {global threads[3], workgroup
  * size[3]}, which the launch consumes without a grid helper. The workgroup

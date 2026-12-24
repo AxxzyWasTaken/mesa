@@ -17366,7 +17366,8 @@ hk_fs_mono_eligible(const struct hk_device *dev, const struct hk_shader *shader,
    return (uniform_blend || shader->info.fs.m5_inline_sample_shading ||
            (agx_chip_agx3_path(dev->dev.chip) &&
             (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND))) &&
-          key->nr_samples_shaded == 0 && shader->g17p_mono_nir;
+          key->nr_samples_shaded == 0 && !key->generated_push &&
+          shader->g17p_mono_nir;
 }
 
 /* Whether the prolog loads from the root table. */
@@ -21867,6 +21868,7 @@ struct hk_fs_link_inputs {
    bool depth_attachment;
    bool stencil_attachment;
    bool occlusion;
+   bool generated_push;
 };
 
 static inline bool
@@ -22009,6 +22011,8 @@ hk_cmd_fs_link_inputs(struct hk_cmd_buffer *cmd, const struct hk_shader *hw_vs)
       .depth_attachment = hk_render_has_active_depth(render),
       .stencil_attachment = hk_render_has_active_stencil(render),
       .occlusion = gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE,
+      .generated_push =
+         hk_cmd_generated_push(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) != 0,
    };
 }
 
@@ -22262,6 +22266,35 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
    }
 }
 
+/* Nothing is known of the address and the stride of the bindings that generated
+ * commands set. libagx_dgc_patch_roots() puts the stride into the base. legacy
+ * is whether VK_EXT_legacy_vertex_attributes is enabled. */
+static void
+hk_vs_link_key_generated_vb(const struct hk_shader *sw_vs,
+                            const struct vk_vertex_input_state *vi,
+                            uint32_t bindings, bool legacy,
+                            struct hk_fast_link_key_vs *key)
+{
+   if (!sw_vs->info.vs.use_prolog)
+      return;
+
+   const uint64_t attribs_read = sw_vs->info.vs.attribs_read;
+   u_foreach_bit64(a, attribs_read & vi->attributes_valid) {
+      if (!(bindings & BITFIELD_BIT(vi->attributes[a].binding)))
+         continue;
+
+      const unsigned slot = util_bitcount64(attribs_read & BITFIELD64_MASK(a));
+      struct agx_velem_key *attrib = &key->prolog.attribs[slot];
+      const enum pipe_format ifmt = agx_vbo_internal_format(attrib->format);
+
+      attrib->stride = 0;
+      attrib->stride_in_base = true;
+      attrib->has_offset = false;
+      attrib->unaligned = legacy && ifmt != PIPE_FORMAT_NONE &&
+                          util_format_get_blocksize(ifmt) > 1;
+   }
+}
+
 /* The flat and linear masks to link a hardware vertex program with a
  * relocatable UVS layout for a fragment shader (agx_uvs_relocation_map()).
  * Fragment shaders that place the varyings alike get the same masks, as the
@@ -22356,6 +22389,11 @@ hk_fill_fast_link_key_vs(struct hk_cmd_buffer *cmd, struct hk_shader *sw_vs,
                         indexed, index_size, restart, dyn->vi,
                         dyn->vi_binding_strides, vb,
                         dyn->vertex_input_robustness, key);
+
+   const uint32_t generated = hk_cmd_generated_vertex_bindings(cmd);
+   if (unlikely(generated))
+      hk_vs_link_key_generated_vb(sw_vs, dyn->vi, generated, vb != NULL, key);
+
    hk_uvs_fs_masks(sw_vs, hk_bound_fs(cmd), &key->uvs_flat, &key->uvs_linear);
 }
 
@@ -22861,6 +22899,9 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       noop_key.prolog.api_sample_mask = 0xff;
       noop_key.pure_noop = true;
       memcpy(key, &noop_key, sizeof(*key));
+   } else {
+      key->generated_push = in->generated_push &&
+                            hk_g16_host_eval_allowed(dev, &key->epilog);
    }
 
    return true;
@@ -28537,6 +28578,28 @@ hk_flush_local_read_split(struct hk_cmd_buffer *cmd,
    return cs;
 }
 
+/* The index buffer token of a generated draw is only known to the GPU, which
+ * then widens the indices the draw reads into the geometry heap. */
+static bool
+hk_widen_generated_indices(struct hk_cmd_buffer *cmd, struct agx_draw *draw)
+{
+   const struct hk_generated_commands_state *gen = &cmd->state.generated;
+   assert(draw->indexed && agx_is_indirect(draw->b));
+
+   const uint64_t out =
+      hk_pool_alloc(cmd, sizeof(VkDrawIndexedIndirectCommand), 4).gpu;
+   if (!out)
+      return false;
+
+   libagx_dgc_widen_indices(cmd, agx_1d(1024), AGX_BARRIER_ALL | AGX_PREGFX,
+                            hk_heap(cmd), gen->index_token, draw->b.ptr, out,
+                            gen->index_token_is_dxgi, draw->restart);
+
+   *draw = agx_draw_indexed_indirect(out, hk_heap_base(cmd), hk_heap_size(cmd),
+                                     AGX_INDEX_SIZE_U32, draw->restart);
+   return true;
+}
+
 static __attribute__((hot)) struct hk_cs *
 hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                    struct agx_draw *draw, bool *needs_idx_robust,
@@ -28794,9 +28857,12 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       dyn->ia.primitive_topology <=
          VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
    adj &= !geom;
+   const bool generated_indices =
+      draw->indexed && hk_cmd_generates_indices(cmd);
    *needs_idx_robust =
-      draw->indexed ? hk_needs_index_robustness(cmd, draw, conditional_direct)
-                    : false;
+      draw->indexed && !generated_indices
+         ? hk_needs_index_robustness(cmd, draw, conditional_direct)
+         : false;
    const enum agx_primitive ia_prim =
       dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST
          ? AGX_PRIMITIVE_POINTS
@@ -28804,7 +28870,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    const bool robust_uses_inline =
       *needs_idx_robust && !adj && !batch &&
       hk_robust_index_inline_eligible(cmd, draw, ia_prim, NULL);
-   const bool needs_heap = geom || tess ||
+   const bool needs_heap = geom || tess || generated_indices ||
       (*needs_idx_robust && !adj && !robust_uses_inline) ||
       (adj && (draw->restart ||
                (agx_chip_agx3_path(dev->dev.chip) &&
@@ -28899,6 +28965,9 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
     * resets cmd->heap_slot_assigned) and before parameter upload or lowering
     * can dereference the heap. Direct adjacency without restart uses no heap. */
    if (needs_heap && !hk_cmd_ensure_geometry_heap(cmd))
+      return NULL;
+
+   if (generated_indices && !hk_widen_generated_indices(cmd, draw))
       return NULL;
 
    /* Note what the draw does only now: it lands in this stream, not in one that
@@ -36884,6 +36953,66 @@ hk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       offset < buffer->vk.size ? buffer->vk.size - offset : 0,
       hk_buffer_address_ro(count_buffer, countBufferOffset), maxDrawCount,
       stride, true);
+}
+
+/* Generated draws read their arguments and the sequence count ahead of the
+ * render, like indirect count draws. */
+void
+hk_cmd_begin_generated_draws(struct hk_cmd_buffer *cmd, uint64_t args,
+                             uint64_t args_size_B, uint64_t count)
+{
+   hk_cmd_mark_gfx_used(cmd);
+   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_end_deferred_cdm(cmd);
+   hk_m5_pass_merge_end_ordered(cmd, "generated commands");
+
+   hk_xfer_check_draw(cmd, args, args + args_size_B);
+   if (count)
+      hk_xfer_check_draw(cmd, count, count + sizeof(uint32_t));
+}
+
+/* The draw of one sequence. It is the only one of its command: gl_DrawID is
+ * zero. */
+void
+hk_cmd_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args, bool indexed)
+{
+   const struct hk_addr_range ib = cmd->state.gfx.index.buffer;
+
+   hk_draw(cmd, 0,
+           indexed ? agx_draw_indexed_indirect(args, ib.addr, ib.range, 0, 0)
+                   : agx_draw_indirect(args));
+}
+
+void
+hk_cmd_draw_mesh_generated(struct hk_cmd_buffer *cmd, uint64_t grid)
+{
+   hk_foreach_view(cmd)
+      hk_draw_mesh_native(cmd, grid, NULL, 0, 0);
+}
+
+/* Sequences that are draws and nothing else are the records of a multi-draw.
+ * False if the vertex shader can tell the difference. */
+bool
+hk_cmd_multi_draw_generated(struct hk_cmd_buffer *cmd, uint64_t args,
+                            uint64_t args_size_B, uint32_t stride_B,
+                            uint32_t max_count, uint64_t count, bool indexed)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (!gfx->shaders[MESA_SHADER_VERTEX] ||
+       hk_bound_sw_vs(gfx)->b.info.uses_draw_id)
+      return false;
+
+   VkCommandBuffer handle = hk_cmd_buffer_to_handle(cmd);
+   if (count) {
+      hk_draw_indirect_count(handle, args, args_size_B, count, max_count,
+                             stride_B, indexed);
+   } else if (indexed) {
+      hk_draw_indexed_indirect_inner(handle, args, 0, max_count, stride_B,
+                                     true);
+   } else {
+      hk_draw_indirect_inner(handle, args, 0, max_count, stride_B, true);
+   }
+   return true;
 }
 
 VKAPI_ATTR void VKAPI_CALL

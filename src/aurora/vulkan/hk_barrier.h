@@ -134,6 +134,25 @@ hk_local_read_zs_aspect_read(bool active, bool mapped, unsigned index,
 }
 
 
+/* Preprocessing of generated commands does nothing here. Their tokens are read
+ * when the commands execute, like other indirect arguments. So for a barrier
+ * the preprocess stage and its read access are DRAW_INDIRECT and
+ * INDIRECT_COMMAND_READ. vkd3d-proton names both in every transition to or from
+ * indirect arguments as soon as the extension is there.
+ *
+ * A scope that may stand for preprocess writes (COMMAND_PREPROCESS_WRITE,
+ * MEMORY_WRITE) stays as it is. */
+bool hk_dependency_reads_preprocess(const VkDependencyInfo *dep);
+
+/* The same dependency without the scopes that
+ * hk_dependency_reads_preprocess() looks for. The arrays have room for the
+ * barriers of in, and *out points to them. */
+void hk_dependency_lower_preprocess(const VkDependencyInfo *in,
+                                    VkDependencyInfo *out,
+                                    VkMemoryBarrier2 *memory,
+                                    VkBufferMemoryBarrier2 *buffers,
+                                    VkImageMemoryBarrier2 *images);
+
 /* Whether a sync2 dependency declares only local compute-to-compute storage
  * buffer ordering (no image barriers, no queue-family ownership transfer, no
  * non-compute stages, no non-storage accesses, no unknown pNext extensions).
