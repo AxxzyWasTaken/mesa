@@ -190,6 +190,11 @@ struct hk_image {
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;
 
+   /* Atomic: the value of the last fill that later passes may start from, and
+    * how many more of them prepare for it (hk_cclear.h). */
+   uint32_t cclear_passes;
+   uint32_t cclear_value[4];
+
    /* Live non-disjoint image VA interval tracking on va_bind_mem->image_va_binds
     * for exact ALIAS_BIT att_bloom (hk_sync.c). Tree linkage and va_bind_mem are
     * protected by hk_device::image_va_binds_lock; has_va_alias is monotonic
