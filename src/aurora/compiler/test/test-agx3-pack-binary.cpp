@@ -13850,6 +13850,64 @@ TEST_F(AGX3PackBinary, VertexStoreBeforeTerminalOutputs)
    EXPECT_EQ(next, 5u);
 }
 
+/* A storage image write likewise cannot touch UVS. Vertex shaders that store
+ * to an image between their outputs and STOP had no encoding for the point
+ * size unless the sink moved the outputs behind the image write, which must
+ * keep its place after the image it follows. */
+TEST_F(AGX3PackBinary, VertexImageWriteBeforeTerminalOutputs)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   b->shader->stage = MESA_SHADER_VERTEX;
+   b->shader->nir = rzalloc(mem_ctx, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_VERTEX;
+
+   agx_index zero = agx_mov_imm(b, 32, 0);
+   agx_index one = agx_mov_imm(b, 32, 0x3f800000);
+   for (unsigned i = 0; i < 5; ++i)
+      agx_st_vary(b, agx_immediate(i), i < 3 ? zero : one);
+
+   agx_instr *writes[2];
+   for (unsigned w = 0; w < ARRAY_SIZE(writes); ++w) {
+      agx_index channels[4], xy[2];
+      for (unsigned c = 0; c < 4; ++c)
+         channels[c] = agx_mov_imm(b, 32, 0x100 * (w + 1) + c);
+      for (unsigned c = 0; c < 2; ++c)
+         xy[c] = agx_mov_imm(b, 32, 7 + w + c);
+      agx_index data = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *collect = agx_collect_to(b, data, 4);
+      for (unsigned c = 0; c < 4; ++c)
+         collect->src[c] = channels[c];
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      collect = agx_collect_to(b, coords, 2);
+      for (unsigned c = 0; c < 2; ++c)
+         collect->src[c] = xy[c];
+      writes[w] = agx_image_write(b, data, coords, agx_immediate(0),
+                                  agx_uniform(0, AGX_SIZE_64),
+                                  agx_mov_imm(b, 32, w), AGX_DIM_2D, false);
+      writes[w]->format = AGX_FORMAT_I8;
+   }
+   agx_stop(b);
+
+   ASSERT_TRUE(agx3_sink_vertex_outputs(b->shader));
+   unsigned next = 0, written = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_IMAGE_WRITE) {
+         ASSERT_LT(written, ARRAY_SIZE(writes));
+         EXPECT_EQ(I, writes[written++]);
+         EXPECT_EQ(next, 0u);
+      } else if (I->op == AGX_OPCODE_ST_VARY) {
+         EXPECT_EQ(written, ARRAY_SIZE(writes));
+         EXPECT_EQ(I->src[0].value, next++);
+      } else if (next) {
+         EXPECT_EQ(I->op, AGX_OPCODE_STOP);
+      }
+   }
+   EXPECT_EQ(next, 5u);
+
+   agx_ra(b->shader);
+   EXPECT_FALSE(pack(b).empty());
+}
+
 TEST_F(AGX3PackBinary, SixOutputTailSinkingPreservesValuesThroughRA)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
