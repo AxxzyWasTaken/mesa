@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "agx_nir.h"
+#include "aurora/libagx/query.h"
 #include "hk_agx3c_acceleration_structure.h"
 #include "hk_barrier.h"
 #include "hk_buffer.h"
@@ -25,6 +26,7 @@
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_pack.h"
+#include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "libagx_shaders.h"
 #include "nir_builder.h"
