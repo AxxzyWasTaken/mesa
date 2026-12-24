@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <assert.h>
+#include <float.h>
 #include "c11/threads.h"
 #include "agx_abi.h"
 #include "agx_bg_eot.h"
@@ -13013,30 +13014,70 @@ hk_rast_prim(struct hk_cmd_buffer *cmd)
    }
 }
 
-/* Tell hk_nir_passthrough_gs_conservative() how large half a pixel is. That
- * depends on the viewport, which a stage before it that writes gl_ViewportIndex
- * selects. `outputs` are those of that stage. Drawing to a viewport that is not
- * set is undefined, so its size does not matter. */
+/* What hk_nir_passthrough_gs_conservative() has to know of a viewport, in the
+ * layout of poly_geometry_params. */
+struct hk_conservative_viewport {
+   float ndc_half[2];
+   float ndc_bounds[4];
+};
+static_assert(offsetof(struct poly_geometry_params, conservative_ndc_bounds) -
+                    offsetof(struct poly_geometry_params,
+                             conservative_ndc_half_x) ==
+                 offsetof(struct hk_conservative_viewport, ndc_bounds),
+              "the geometry shader reads both in the same way");
+
+/* Where one axis of the framebuffer is in the NDC of a viewport, with a pixel
+ * on each side, so that rounding does not reach a pixel of the framebuffer. */
+static void
+hk_conservative_ndc_bounds(float start, float extent, unsigned size, float *min,
+                           float *max)
+{
+   if (extent == 0.0f) {
+      *min = -FLT_MAX;
+      *max = FLT_MAX;
+      return;
+   }
+
+   const float a = (-1.0f - start) / extent * 2.0f - 1.0f;
+   const float b = (size + 1.0f - start) / extent * 2.0f - 1.0f;
+   *min = MIN2(a, b);
+   *max = MAX2(a, b);
+}
+
+/* Tell hk_nir_passthrough_gs_conservative() how large half a pixel is and where
+ * the framebuffer ends. That depends on the viewport, which a stage before it
+ * that writes gl_ViewportIndex selects. `outputs` are those of that stage.
+ * Drawing to a viewport that is not set is undefined, so its size does not
+ * matter. */
 static bool
 hk_set_conservative_half_px(struct hk_cmd_buffer *cmd, uint64_t outputs,
                             struct poly_geometry_params *params)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-   float half[HK_MAX_VIEWPORTS][2] = {0};
+   const struct hk_render_registers *cr = &cmd->state.gfx.render.cr;
+   struct hk_conservative_viewport views[HK_MAX_VIEWPORTS] = {0};
    for (unsigned i = 0; i < MIN2(dyn->vp.viewport_count, HK_MAX_VIEWPORTS);
         ++i) {
       const VkViewport *vp = &dyn->vp.viewports[i];
-      half[i][0] = hk_conservative_ndc_half_px(vp->width);
-      half[i][1] = hk_conservative_ndc_half_px(vp->height);
+      float *bounds = views[i].ndc_bounds;
+      views[i].ndc_half[0] = hk_conservative_ndc_half_px(vp->width);
+      views[i].ndc_half[1] = hk_conservative_ndc_half_px(vp->height);
+      hk_conservative_ndc_bounds(vp->x, vp->width, cr->width, &bounds[0],
+                                 &bounds[2]);
+      hk_conservative_ndc_bounds(vp->y, vp->height, cr->height, &bounds[1],
+                                 &bounds[3]);
    }
 
-   params->conservative_ndc_half_x = half[0][0];
-   params->conservative_ndc_half_y = half[0][1];
+   params->conservative_ndc_half_x = views[0].ndc_half[0];
+   params->conservative_ndc_half_y = views[0].ndc_half[1];
+   memcpy(params->conservative_ndc_bounds, views[0].ndc_bounds,
+          sizeof(params->conservative_ndc_bounds));
    if (!(outputs & VARYING_BIT_VIEWPORT))
       return true;
 
-   params->conservative_ndc_half = hk_pool_upload(cmd, half, sizeof(half), 8);
+   params->conservative_ndc_half =
+      hk_pool_upload(cmd, views, sizeof(views), 8);
    if (!params->conservative_ndc_half) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return false;
@@ -26856,6 +26897,33 @@ hk_conservative_clip_box(nir_builder *b, nir_def *box, nir_variable *poly,
    nir_pop_loop(b, NULL);
 }
 
+/* The box in NDC, as (min x, min y, max x, max y), that the dilated polygon is
+ * cut to: half a pixel around the bounds of the polygon, but not further than
+ * the framebuffer. view_addr is that of a hk_conservative_viewport.
+ *
+ * A cut corner is about a pixel wide, so some triangles of the strip are, too.
+ * If the corners are far outside of the framebuffer, these get so long that the
+ * hardware interpolates a few pixels off in them (issue #4143). */
+static nir_def *
+hk_conservative_box(nir_builder *b, nir_def *bounds, nir_def *hx, nir_def *hy,
+                    nir_def *view_addr)
+{
+   nir_def *fb = nir_load_global(
+      b, 4, 32,
+      nir_iadd_imm(b, view_addr,
+                   offsetof(struct hk_conservative_viewport, ndc_bounds)),
+      .align_mul = 4);
+   nir_def *half[2] = {hx, hy}, *box[4];
+   for (unsigned i = 0; i < 2; ++i) {
+      box[i] = nir_fmax(b, nir_fsub(b, nir_channel(b, bounds, i), half[i]),
+                        nir_channel(b, fb, i));
+      box[2 + i] =
+         nir_fmin(b, nir_fadd(b, nir_channel(b, bounds, 2 + i), half[i]),
+                  nir_channel(b, fb, 2 + i));
+   }
+   return nir_vec(b, box, 4);
+}
+
 /* The plane in NDC with the inward normal (nx, ny) that is half a pixel outside
  * a polygon. It is placed at the vertex that is farthest out, so that it cannot
  * cut the polygon when the normal of a very short edge is not exact. */
@@ -27145,7 +27213,7 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    }
 
    nir_def *gp = nir_load_geometry_param_buffer_poly(b);
-   nir_def *half_px_addr = nir_iadd_imm(
+   nir_def *view_addr = nir_iadd_imm(
       b, gp, offsetof(struct poly_geometry_params, conservative_ndc_half_x));
    if (inputs & VARYING_BIT_VIEWPORT) {
       /* The triangle goes to the viewport of its provoking vertex, as
@@ -27164,11 +27232,12 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
             b, gp,
             offsetof(struct poly_geometry_params, conservative_ndc_half)),
          .align_mul = 8);
-      half_px_addr = nir_iadd(
+      view_addr = nir_iadd(
          b, table,
-         nir_u2u64(b, nir_imul_imm(b, viewport, 2 * sizeof(float))));
+         nir_u2u64(b, nir_imul_imm(b, viewport,
+                                   sizeof(struct hk_conservative_viewport))));
    }
-   nir_def *half_px = nir_load_global(b, 2, 32, half_px_addr, .align_mul = 4);
+   nir_def *half_px = nir_load_global(b, 2, 32, view_addr, .align_mul = 4);
    nir_def *hx = nir_channel(b, half_px, 0);
    nir_def *hy = nir_channel(b, half_px, 1);
    nir_def *flat_outputs =
@@ -27210,22 +27279,17 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       nir_def *hi_x = nir_fmax(b, ax[0], nir_fmax(b, ax[1], ax[2]));
       nir_def *lo_y = nir_fmin(b, ay[0], nir_fmin(b, ay[1], ay[2]));
       nir_def *hi_y = nir_fmax(b, ay[0], nir_fmax(b, ay[1], ay[2]));
+      nir_def *bounds = nir_vec4(b, lo_x, lo_y, hi_x, hi_y);
 
       if (clip_planes) {
-         nir_def *whole = nir_vec4(b, lo_x, lo_y, hi_x, hi_y);
          nir_push_if(b, nir_ine_imm(b, clip.cut, 0));
          nir_def *visible =
             hk_conservative_project(b, vis, nir_load_var(b, vis_cnt),
                                     in_vals[VARYING_SLOT_POS], vis, eps);
          nir_pop_if(b, NULL);
-         nir_def *bounds = nir_if_phi(b, visible, whole);
-         lo_x = nir_channel(b, bounds, 0);
-         lo_y = nir_channel(b, bounds, 1);
-         hi_x = nir_channel(b, bounds, 2);
-         hi_y = nir_channel(b, bounds, 3);
+         bounds = nir_if_phi(b, visible, bounds);
       }
-      nir_def *xmin = nir_fsub(b, lo_x, hx), *xmax = nir_fadd(b, hi_x, hx);
-      nir_def *ymin = nir_fsub(b, lo_y, hy), *ymax = nir_fadd(b, hi_y, hy);
+      nir_def *box = hk_conservative_box(b, bounds, hx, hy, view_addr);
 
       nir_def *sgn = nir_bcsel(b, nir_fgt_imm(b, tri.det, 0.0f),
                                nir_imm_float(b, 1.0f), nir_imm_float(b, -1.0f));
@@ -27273,18 +27337,17 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       nir_store_var(b, cnt_a, nir_imm_int(b, 3), 1);
 
       if (clip_planes) {
-         hk_conservative_clip_box(b, nir_vec4(b, xmin, ymin, xmax, ymax),
-                                  poly_a, cnt_a);
+         hk_conservative_clip_box(b, box, poly_a, cnt_a);
          hk_conservative_apply_clip(b, &clip, poly_a, cnt_a);
       } else {
          hk_conservative_clip_plane(b, poly_a, cnt_a, poly_b, cnt_b, 0, true,
-                                    xmin);
+                                    nir_channel(b, box, 0));
          hk_conservative_clip_plane(b, poly_b, cnt_b, poly_a, cnt_a, 0, false,
-                                    xmax);
+                                    nir_channel(b, box, 2));
          hk_conservative_clip_plane(b, poly_a, cnt_a, poly_b, cnt_b, 1, true,
-                                    ymin);
+                                    nir_channel(b, box, 1));
          hk_conservative_clip_plane(b, poly_b, cnt_b, poly_a, cnt_a, 1, false,
-                                    ymax);
+                                    nir_channel(b, box, 3));
       }
 
       nir_def *n_out = nir_load_var(b, cnt_a);
@@ -27478,15 +27541,22 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                nir_iand(b, nir_fgt_imm(b, nir_fabs(b, area2), 1e-12f),
                         nir_fgt_imm(b, nir_fabs(b, t.det), 1e-12f));
 
+            /* The polygon starts as this box. Next to the framebuffer, the box
+             * is inside out, and there is nothing to draw. */
+            nir_def *box = hk_conservative_box(b, bounds, hx, hy, view_addr);
+            nir_def *xmin = nir_channel(b, box, 0);
+            nir_def *ymin = nir_channel(b, box, 1);
+            nir_def *xmax = nir_channel(b, box, 2);
+            nir_def *ymax = nir_channel(b, box, 3);
+            near_valid = nir_iand(
+               b, near_valid,
+               nir_iand(b, nir_flt(b, xmin, xmax), nir_flt(b, ymin, ymax)));
+
             nir_push_if(b, near_valid);
             {
                nir_def *sgn = nir_bcsel(b, nir_fgt_imm(b, area2, 0.0f),
                                         nir_imm_float(b, 1.0f),
                                         nir_imm_float(b, -1.0f));
-               nir_def *xmin = nir_fsub(b, nir_channel(b, bounds, 0), hx);
-               nir_def *xmax = nir_fadd(b, nir_channel(b, bounds, 2), hx);
-               nir_def *ymin = nir_fsub(b, nir_channel(b, bounds, 1), hy);
-               nir_def *ymax = nir_fadd(b, nir_channel(b, bounds, 3), hy);
 
                nir_variable *poly_a = nir_local_variable_create(
                   b->impl, glsl_array_type(glsl_vec2_type(), out_max, 0),
