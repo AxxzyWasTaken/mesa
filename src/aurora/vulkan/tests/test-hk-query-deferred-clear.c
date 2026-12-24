@@ -22,8 +22,35 @@ void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                 enum agx_barrier barrier, enum libagx_program idx,
                                 void *data, size_t data_size);
 
+struct hk_cs *__real_hk_clear_deferred_batch_with_render(
+   struct hk_cmd_buffer *cmd,
+   const struct hk_deferred_clear *const *color_entries, unsigned color_count,
+   const struct hk_deferred_clear *depth_entry,
+   const struct hk_deferred_clear *stencil_entry, uint32_t width,
+   uint32_t height, bool from_gfx);
+struct hk_cs *__wrap_hk_clear_deferred_batch_with_render(
+   struct hk_cmd_buffer *cmd,
+   const struct hk_deferred_clear *const *color_entries, unsigned color_count,
+   const struct hk_deferred_clear *depth_entry,
+   const struct hk_deferred_clear *stencil_entry, uint32_t width,
+   uint32_t height, bool from_gfx);
+
 static struct hk_cs *last_fill_cs;
 static unsigned fill_count, fast_clear_count;
+
+struct mock_coalesce_batch_rec {
+   unsigned color_count;
+   const struct hk_image *color_imgs[HK_MAX_RTS];
+   VkFormat color_fmts[HK_MAX_RTS];
+   const struct hk_image *depth_img;
+   const struct hk_image *stencil_img;
+   uint32_t width, height;
+   bool from_gfx;
+   struct hk_cs *cs;
+};
+static bool mock_coalesce_render;
+static unsigned mock_coalesce_count;
+static struct mock_coalesce_batch_rec mock_coalesce_recs[HK_MAX_DEFERRED_CLEARS];
 
 void
 __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
@@ -56,6 +83,46 @@ record_render(struct hk_cmd_buffer *cmd)
    cs->cr.process_empty_tiles = true;
    cs->current = hk_cmd_buffer_emit_vdm_terminate(cmd, cs->current);
    hk_sync_end_rendering(cmd, false);
+   return cs;
+}
+
+struct hk_cs *
+__wrap_hk_clear_deferred_batch_with_render(
+   struct hk_cmd_buffer *cmd,
+   const struct hk_deferred_clear *const *color_entries, unsigned color_count,
+   const struct hk_deferred_clear *depth_entry,
+   const struct hk_deferred_clear *stencil_entry, uint32_t width,
+   uint32_t height, bool from_gfx)
+{
+   if (!mock_coalesce_render) {
+      return __real_hk_clear_deferred_batch_with_render(
+         cmd, color_entries, color_count, depth_entry, stencil_entry, width,
+         height, from_gfx);
+   }
+
+   if (!from_gfx)
+      hk_sync_xfer_begin(cmd);
+   struct hk_cs *cs = record_render(cmd);
+   if (!from_gfx)
+      hk_sync_xfer_end(cmd);
+
+   assert(mock_coalesce_count < ARRAY_SIZE(mock_coalesce_recs));
+   struct mock_coalesce_batch_rec *r = &mock_coalesce_recs[mock_coalesce_count++];
+   *r = (struct mock_coalesce_batch_rec){
+      .color_count = color_count,
+      .depth_img = depth_entry ? depth_entry->image : NULL,
+      .stencil_img = stencil_entry ? stencil_entry->image : NULL,
+      .width = width,
+      .height = height,
+      .from_gfx = from_gfx,
+      .cs = cs,
+   };
+   for (unsigned i = 0; i < color_count; ++i) {
+      r->color_imgs[i] = color_entries[i]->image;
+      r->color_fmts[i] = color_entries[i]->format != VK_FORMAT_UNDEFINED
+                            ? color_entries[i]->format
+                            : color_entries[i]->image->vk.format;
+   }
    return cs;
 }
 
@@ -4195,6 +4262,486 @@ test_barrier_pending_z_store(void)
    }
 }
 
+static unsigned
+count_streams(const struct hk_cmd_buffer *cmd, enum hk_cs_type type)
+{
+   unsigned n = 0;
+   list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == type)
+         n++;
+   }
+   return n;
+}
+
+static struct hk_cs *
+push_deferred_clear_vdm(struct hk_cmd_buffer *cmd, struct hk_image *img,
+                        VkImageAspectFlags aspects, VkFormat fmt,
+                        bool from_gfx)
+{
+   if (!from_gfx)
+      hk_sync_xfer_begin(cmd);
+   struct hk_cs *cs = record_render(cmd);
+   if (!from_gfx)
+      hk_sync_xfer_end(cmd);
+
+   assert(cmd->state.deferred_clear_count < HK_MAX_DEFERRED_CLEARS);
+   struct hk_deferred_clear *e =
+      &cmd->state.deferred_clear[cmd->state.deferred_clear_count++];
+   *e = (struct hk_deferred_clear){
+      .image = img,
+      .aspects = aspects,
+      .format = fmt,
+      .from_gfx = from_gfx,
+      .vdm_cs = cs,
+   };
+   memcpy(e->gfx_dep, cs->sync.dep, sizeof(e->gfx_dep));
+   return cs;
+}
+
+static void
+reset_coalesce_cmd(struct hk_cmd_buffer *cmd, struct hk_cmd_pool *pool)
+{
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &pool->free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   hk_sync_reset(cmd);
+   cmd->state.deferred_clear_count = 0;
+   cmd->current_cs.gfx = NULL;
+   cmd->current_cs.cs = NULL;
+   cmd->uploader.main.offset = 0;
+   cmd->uploader.streams.offset = 0;
+   mock_coalesce_count = 0;
+   fill_count = 0;
+   fast_clear_count = 0;
+   last_fill_cs = NULL;
+}
+
+static void
+test_coalesce_deferred_clear_vdms(void)
+{
+   struct hk_physical_device pdev = {0};
+   pdev.queue_family_count = 1;
+   pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device dev = {0};
+   dev.vk.physical = &pdev.vk;
+   dev.dev.chip = AGX_CHIP_G17S;
+   dev.dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   struct agx_precompiled_shader dummy_fill = {0};
+   dev.bg_eot.precomp[LIBAGX_FILL_UINT4] = &dummy_fill;
+
+   struct hk_cmd_pool pool = {0};
+   pool.vk.queue_family_index = 0;
+   list_inithead(&pool.free_cs);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.pool = &pool.vk;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[2 * 1024 * 1024];
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.streams.map = stream_buf;
+   cmd.uploader.streams.capacity = sizeof(stream_buf);
+   cmd.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_render_pack_reset(&cmd.render_pack);
+
+   struct hk_device_memory mem = {0};
+   mock_coalesce_render = true;
+
+   /* 1. G17S & G18G: 8x 4B compressed colour + 1x compressed D32S8 (9 kept
+    * VDMs) coalesce into 1 multi-attachment VDM with 0 compute fills. */
+   static const enum agx_chip stale_chips[] = {AGX_CHIP_G17S, AGX_CHIP_G18G};
+   for (unsigned ci = 0; ci < ARRAY_SIZE(stale_chips); ++ci) {
+      dev.dev.chip = stale_chips[ci];
+      reset_coalesce_cmd(&cmd, &pool);
+
+      struct hk_image rts[8];
+      for (unsigned i = 0; i < 8; ++i) {
+         rts[i] = make_clear_test_image(
+            &mem, 0x10000000ULL + (uint64_t)i * 0x1000000ULL, 0x800000ULL,
+            3024, 1964, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            0, 1, 1);
+         rts[i].planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+         compress_clear_test_image(&rts[i]);
+         push_deferred_clear_vdm(&cmd, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                                 VK_FORMAT_R8G8B8A8_UNORM, true);
+      }
+      struct hk_image ds = make_clear_test_image(
+         &mem, 0x20000000ULL, 0x800000ULL, 3024, 1964,
+         VK_FORMAT_D32_SFLOAT_S8_UINT,
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT,
+         0, 1, 1);
+      compress_clear_test_image(&ds);
+      push_deferred_clear_vdm(
+         &cmd, &ds, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+         VK_FORMAT_UNDEFINED, true);
+
+      assert(count_streams(&cmd, HK_CS_VDM) == 9);
+      hk_flush_deferred_clears(&cmd);
+      assert(cmd.state.deferred_clear_count == 0);
+      assert(mock_coalesce_count == 1);
+      assert(mock_coalesce_recs[0].color_count == 8);
+      assert(mock_coalesce_recs[0].depth_img == &ds);
+      assert(mock_coalesce_recs[0].stencil_img == &ds);
+      assert(mock_coalesce_recs[0].width == 3024 &&
+             mock_coalesce_recs[0].height == 1964);
+      assert(count_streams(&cmd, HK_CS_VDM) == 1);
+      assert(count_streams(&cmd, HK_CS_CDM) == 0);
+      assert(fill_count == 0 && fast_clear_count == 0);
+   }
+
+   /* 2. Mixed compressed + uncompressed flush: uncompressed VDM drops to a
+    * CDM fill, remaining 2 compressed VDMs coalesce into 1 VDM, and the
+    * uncompressed entry's gfx_dep[VDM].cut is upgraded without dangling. */
+   dev.dev.chip = AGX_CHIP_G17S;
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_image c0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 1024, 1024,
+         VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+         1, 1);
+      c0.planes[0].layout.format = PIPE_FORMAT_R16G16_FLOAT;
+      compress_clear_test_image(&c0);
+      struct hk_image c1 = c0;
+      c1.planes[0].addr = 0x11000000ULL;
+      struct hk_image u0 = make_clear_test_image(
+         &mem, 0x12000000ULL, 0x400000ULL, 1024, 1024, VK_FORMAT_R32_UINT,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1,
+         1);
+      u0.planes[0].layout.format = PIPE_FORMAT_R32_UINT;
+
+      struct hk_cs *v0 = push_deferred_clear_vdm(
+         &cmd, &c0, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R16G16_SFLOAT, true);
+      struct hk_cs *v1 = push_deferred_clear_vdm(
+         &cmd, &c1, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R16G16_SFLOAT, true);
+      hk_sync_barrier(&cmd, HK_SYNC_GFX, HK_SYNC_GFX);
+      struct hk_cs *vu = push_deferred_clear_vdm(
+         &cmd, &u0, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R32_UINT, true);
+      assert(vu->sync.dep[HK_SYNC_VDM].cut == v1);
+      assert(cmd.state.deferred_clear[2].gfx_dep[HK_SYNC_VDM].cut == v1);
+      (void)v0;
+
+      hk_flush_deferred_clears(&cmd);
+      assert(mock_coalesce_count == 1);
+      assert(mock_coalesce_recs[0].color_count == 2);
+      assert(count_streams(&cmd, HK_CS_VDM) == 1);
+      assert(count_streams(&cmd, HK_CS_CDM) == 1);
+      assert(fill_count == 1);
+      assert(last_fill_cs->sync.dep[HK_SYNC_VDM].cut ==
+             mock_coalesce_recs[0].cs);
+   }
+
+   /* 3. Depth-only + stencil-only on the same image merge into 1 VDM; two
+    * distinct depth/stencil images cannot share one pass and stay untouched. */
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_image ds = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 512, 512,
+         VK_FORMAT_D32_SFLOAT_S8_UINT,
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT,
+         0, 1, 1);
+      compress_clear_test_image(&ds);
+      push_deferred_clear_vdm(&cmd, &ds, VK_IMAGE_ASPECT_DEPTH_BIT,
+                              VK_FORMAT_UNDEFINED, true);
+      push_deferred_clear_vdm(&cmd, &ds, VK_IMAGE_ASPECT_STENCIL_BIT,
+                              VK_FORMAT_UNDEFINED, true);
+      hk_flush_deferred_clears(&cmd);
+      assert(mock_coalesce_count == 1);
+      assert(mock_coalesce_recs[0].depth_img == &ds);
+      assert(mock_coalesce_recs[0].stencil_img == &ds);
+      assert(count_streams(&cmd, HK_CS_VDM) == 1);
+   }
+
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_image ds0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 512, 512, VK_FORMAT_D32_SFLOAT,
+         VK_IMAGE_ASPECT_DEPTH_BIT,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT,
+         0, 1, 1);
+      compress_clear_test_image(&ds0);
+      struct hk_image ds1 = ds0;
+      ds1.planes[0].addr = 0x11000000ULL;
+      struct hk_cs *v0 = push_deferred_clear_vdm(
+         &cmd, &ds0, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_UNDEFINED, true);
+      struct hk_cs *v1 = push_deferred_clear_vdm(
+         &cmd, &ds1, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_UNDEFINED, true);
+      hk_flush_deferred_clears(&cmd);
+      assert(mock_coalesce_count == 0);
+      assert(count_streams(&cmd, HK_CS_VDM) == 2);
+      assert(list_first_entry(&cmd.control_streams, struct hk_cs, node) == v0);
+      assert(list_last_entry(&cmd.control_streams, struct hk_cs, node) == v1);
+   }
+
+   /* 4. Leading singleton extent is trimmed untouched; trailing pair coalesces.
+    * Interleaved extents [3024, 1512, 3024] coalesce to 2 VDMs. */
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_image small = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x200000ULL, 1512, 982, VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+         1, 1);
+      small.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      compress_clear_test_image(&small);
+      struct hk_image big0 = make_clear_test_image(
+         &mem, 0x11000000ULL, 0x400000ULL, 3024, 1964,
+         VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+         1, 1);
+      big0.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      compress_clear_test_image(&big0);
+      struct hk_image big1 = big0;
+      big1.planes[0].addr = 0x12000000ULL;
+
+      struct hk_cs *v_small = push_deferred_clear_vdm(
+         &cmd, &small, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM,
+         true);
+      push_deferred_clear_vdm(&cmd, &big0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, true);
+      push_deferred_clear_vdm(&cmd, &big1, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, true);
+      hk_flush_deferred_clears(&cmd);
+      assert(mock_coalesce_count == 1);
+      assert(mock_coalesce_recs[0].color_count == 2);
+      assert(mock_coalesce_recs[0].width == 3024);
+      assert(count_streams(&cmd, HK_CS_VDM) == 2);
+      assert(list_first_entry(&cmd.control_streams, struct hk_cs, node) ==
+             v_small);
+   }
+
+   /* 5. Tilebuffer guard: 5x RGBA32F on G17S (64 KiB -> 80 B/px shrinks tile)
+    * splits into 4 + 1; 5x RGBA16F splits into 4 + 1 on G17P (32 KiB) and
+    * coalesces into 1 VDM on G17S (64 KiB). */
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_image r32[5];
+      for (unsigned i = 0; i < 5; ++i) {
+         r32[i] = make_clear_test_image(
+            &mem, 0x10000000ULL + (uint64_t)i * 0x1000000ULL, 0x800000ULL,
+            1024, 1024, VK_FORMAT_R32G32B32A32_SFLOAT,
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            0, 1, 1);
+         r32[i].planes[0].layout.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+         compress_clear_test_image(&r32[i]);
+         push_deferred_clear_vdm(&cmd, &r32[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                                 VK_FORMAT_R32G32B32A32_SFLOAT, true);
+      }
+      hk_flush_deferred_clears(&cmd);
+      assert(mock_coalesce_count == 2);
+      assert(mock_coalesce_recs[0].color_count == 4);
+      assert(mock_coalesce_recs[1].color_count == 1);
+      assert(count_streams(&cmd, HK_CS_VDM) == 2);
+   }
+
+   {
+      VkFormat r16_5[5] = {
+         VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+         VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+         VK_FORMAT_R16G16B16A16_SFLOAT,
+      };
+      dev.dev.chip = AGX_CHIP_G17P;
+      assert(hk_deferred_clear_tilebuffer_fits(&dev, r16_5, 4));
+      assert(!hk_deferred_clear_tilebuffer_fits(&dev, r16_5, 5));
+      dev.dev.chip = AGX_CHIP_G17S;
+      assert(hk_deferred_clear_tilebuffer_fits(&dev, r16_5, 5));
+   }
+
+   /* 6. Sync preservation: external incoming VDM/CDM dependencies are unioned
+    * (with internal edges stripped to prev_vdm, never self-wait) and outgoing
+    * barriers recorded before flush are upgraded to the coalesced VDM. */
+   dev.dev.chip = AGX_CHIP_G17S;
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_cs *prev_vdm = record_render(&cmd);
+      struct hk_cs *prev_cdm = hk_cmd_buffer_get_cs(&cmd, true);
+      prev_cdm->stats.cmds++;
+      hk_cmd_buffer_end_compute(&cmd);
+      hk_sync_barrier(&cmd, HK_SYNC_GFX | HK_SYNC_COMPUTE, HK_SYNC_GFX);
+
+      struct hk_image c0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 1024, 1024,
+         VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+         1, 1);
+      c0.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      compress_clear_test_image(&c0);
+      struct hk_image c1 = c0;
+      c1.planes[0].addr = 0x11000000ULL;
+
+      struct hk_cs *o0 = push_deferred_clear_vdm(
+         &cmd, &c0, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, true);
+      hk_sync_barrier(&cmd, HK_SYNC_GFX, HK_SYNC_GFX);
+      struct hk_cs *o1 = push_deferred_clear_vdm(
+         &cmd, &c1, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, true);
+      assert(o1->sync.dep[HK_SYNC_VDM].cut == o0);
+
+      hk_sync_barrier(&cmd, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      const unsigned comp_idx = util_logbase2(HK_SYNC_COMPUTE);
+      assert(cmd.sync.req[comp_idx][HK_SYNC_VDM].cut == o1);
+
+      hk_flush_deferred_clears(&cmd);
+      assert(mock_coalesce_count == 1);
+      struct hk_cs *new0 = mock_coalesce_recs[0].cs;
+      assert(new0->sync.dep[HK_SYNC_VDM].cut == prev_vdm);
+      assert(new0->sync.dep[HK_SYNC_CDM].cut == prev_cdm);
+      assert(cmd.sync.req[comp_idx][HK_SYNC_VDM].cut == new0);
+
+      struct hk_cs *after = hk_cmd_buffer_get_cs(&cmd, true);
+      after->stats.cmds++;
+      assert(after->sync.dep[HK_SYNC_VDM].cut == new0);
+   }
+
+   /* 7. Fail-closed guards: intervening work breaks tail contiguity, stamped
+    * VDMs are excluded, and different from_gfx classes are never mixed. */
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_image c0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 512, 512, VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+         1, 1);
+      c0.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      compress_clear_test_image(&c0);
+      struct hk_image c1 = c0;
+      c1.planes[0].addr = 0x11000000ULL;
+
+      push_deferred_clear_vdm(&cmd, &c0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, true);
+      struct hk_cs *mid = record_render(&cmd);
+      mid->stats.cmds = 1;
+      push_deferred_clear_vdm(&cmd, &c1, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, true);
+      hk_flush_deferred_clears(&cmd);
+      assert(mock_coalesce_count == 0);
+      assert(count_streams(&cmd, HK_CS_VDM) == 3);
+   }
+
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_image c0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 512, 512, VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+         1, 1);
+      c0.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      compress_clear_test_image(&c0);
+      struct hk_image c1 = c0;
+      c1.planes[0].addr = 0x11000000ULL;
+
+      struct hk_cs *o0 = push_deferred_clear_vdm(
+         &cmd, &c0, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, true);
+      o0->timestamp.end.handle = 1;
+      push_deferred_clear_vdm(&cmd, &c1, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, true);
+      hk_flush_deferred_clears(&cmd);
+      assert(mock_coalesce_count == 0);
+      assert(count_streams(&cmd, HK_CS_VDM) == 2);
+   }
+
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_image c0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 512, 512, VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+         1, 1);
+      c0.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      compress_clear_test_image(&c0);
+      struct hk_image c1 = c0;
+      c1.planes[0].addr = 0x11000000ULL;
+
+      push_deferred_clear_vdm(&cmd, &c0, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, true);
+      push_deferred_clear_vdm(&cmd, &c1, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, false);
+      hk_flush_deferred_clears(&cmd);
+      assert(mock_coalesce_count == 0);
+      assert(count_streams(&cmd, HK_CS_VDM) == 2);
+   }
+
+   /* 8. VA-aliasing images are never reordered or placed in the same batch:
+    * [c0(X), c1(X)] stays 2 untouched VDMs; [c0(X), c1(X), c2(Y)] leaves c0
+    * untouched in front and coalesces only the conflict-free tail [c1, c2]. */
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_image c0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 512, 512, VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+         VK_IMAGE_CREATE_ALIAS_BIT, 1, 1);
+      c0.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      compress_clear_test_image(&c0);
+      struct hk_image c1 = c0;
+      c1.planes[0].addr = 0x10000000ULL;
+
+      struct hk_cs *v0 = push_deferred_clear_vdm(
+         &cmd, &c0, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, true);
+      struct hk_cs *v1 = push_deferred_clear_vdm(
+         &cmd, &c1, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, true);
+      hk_flush_deferred_clears(&cmd);
+      assert(mock_coalesce_count == 0);
+      assert(count_streams(&cmd, HK_CS_VDM) == 2);
+      assert(list_first_entry(&cmd.control_streams, struct hk_cs, node) == v0);
+      assert(list_last_entry(&cmd.control_streams, struct hk_cs, node) == v1);
+   }
+
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      struct hk_image c0 = make_clear_test_image(
+         &mem, 0x10000000ULL, 0x400000ULL, 512, 512, VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+         VK_IMAGE_CREATE_ALIAS_BIT, 1, 1);
+      c0.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      compress_clear_test_image(&c0);
+      struct hk_image c1 = c0;
+      /* Overlapping VA range with c0. */
+      c1.planes[0].addr = 0x10000000ULL;
+      struct hk_image c2 = c0;
+      c2.planes[0].addr = 0x12000000ULL;
+
+      struct hk_cs *v0 = push_deferred_clear_vdm(
+         &cmd, &c0, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, true);
+      push_deferred_clear_vdm(&cmd, &c1, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, true);
+      push_deferred_clear_vdm(&cmd, &c2, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_FORMAT_R8G8B8A8_UNORM, true);
+      hk_flush_deferred_clears(&cmd);
+      /* c0 stays untouched in front; conflict-free tail [c1, c2] coalesces. */
+      assert(mock_coalesce_count == 1);
+      assert(mock_coalesce_recs[0].color_count == 2);
+      assert(mock_coalesce_recs[0].color_imgs[0] == &c1);
+      assert(mock_coalesce_recs[0].color_imgs[1] == &c2);
+      assert(count_streams(&cmd, HK_CS_VDM) == 2);
+      assert(list_first_entry(&cmd.control_streams, struct hk_cs, node) == v0);
+   }
+
+   mock_coalesce_render = false;
+   reset_coalesce_cmd(&cmd, &pool);
+   util_dynarray_fini(&cmd.sync_pass_records);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_images);
+}
+
 int
 main(void)
 {
@@ -4217,5 +4764,6 @@ main(void)
    test_pending_z_store_hold_buffer_hardening();
    test_lazy_general_non_vdm_deferred_clear();
    test_barrier_pending_z_store();
+   test_coalesce_deferred_clear_vdms();
    return 0;
 }

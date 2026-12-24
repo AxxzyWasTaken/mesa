@@ -6160,6 +6160,24 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
    return narrow;
 }
 
+bool
+hk_deferred_clear_tilebuffer_fits(const struct hk_device *dev,
+                                  const VkFormat *vk_formats, unsigned count)
+{
+   if (count <= 1)
+      return true;
+   if (count > HK_MAX_RTS)
+      return false;
+
+   const struct agx_tilebuffer_layout base =
+      hk_tilebuffer_layout(dev, vk_formats, sizeof(VkFormat), 1, 1, false,
+                           false, 0);
+   const struct agx_tilebuffer_layout tib =
+      hk_tilebuffer_layout(dev, vk_formats, sizeof(VkFormat), count, 1, false,
+                           false, 0);
+   return !agx_tilebuffer_spills(&tib) && tib.tile_size >= base.tile_size;
+}
+
 /* M5 compressed multisample colour attachments stay in the tilebuffer: a
  * spilled attachment is read back during the pass through its texture view,
  * and compressed reads do not observe the pass's own memory stores.

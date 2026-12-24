@@ -7151,6 +7151,141 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    }
 }
 
+static bool
+sync_cs_in_set(const struct hk_cs *cs, struct hk_cs *const *set, unsigned count)
+{
+   if (!cs)
+      return false;
+   for (unsigned i = 0; i < count; ++i) {
+      if (set[i] == cs)
+         return true;
+   }
+   return false;
+}
+
+/* Replace a contiguous block of VDM streams old_vdms[0..old_count-1] with the
+ * freshly recorded VDM streams new_vdms[0..new_count-1] that immediately follow
+ * them at the tail of cmd->control_streams. Every incoming dependency carried
+ * by old_vdms[] (with internal cuts stripped back to the VDM before old_vdms[0])
+ * is applied to each new stream, and every sync-state reference pointing into
+ * old_vdms[] is upgraded to new_vdms[new_count - 1]. */
+void
+hk_sync_replace_tail_vdms(struct hk_cmd_buffer *cmd,
+                          struct hk_cs *const *old_vdms, unsigned old_count,
+                          struct hk_cs *const *new_vdms, unsigned new_count)
+{
+   assert(old_count > 0 && new_count > 0);
+   struct hk_sync_state *st = &cmd->sync;
+   struct hk_cs *first_old = old_vdms[0];
+   struct hk_cs *prev_vdm = previous_on_sq(cmd, first_old);
+   struct hk_cs *prev_mem = first_old->sync.prev_mem;
+   struct hk_cs *last_new = new_vdms[new_count - 1];
+
+   st->epoch++;
+
+   struct hk_sync_dep merged_dep[HK_SYNC_NUM_SQ] = {0};
+   struct hk_sync_dep merged_ta[HK_SYNC_NUM_SQ] = {0};
+   bool any_old_usc_inval = false;
+   for (unsigned i = 0; i < old_count; ++i) {
+      const struct hk_cs *o = old_vdms[i];
+      assert(o->type == HK_CS_VDM);
+      any_old_usc_inval |= !o->sync.usc_inval_elided;
+
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ], ta[HK_SYNC_NUM_SQ];
+      memcpy(dep, o->sync.dep, sizeof(dep));
+      memcpy(ta, o->sync.dep_ta, sizeof(ta));
+      if (sync_cs_in_set(dep[HK_SYNC_VDM].cut, old_vdms, old_count))
+         dep[HK_SYNC_VDM].cut = prev_vdm;
+      if (sync_cs_in_set(ta[HK_SYNC_VDM].cut, old_vdms, old_count))
+         ta[HK_SYNC_VDM].cut = prev_vdm;
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         dep_max(&merged_dep[sq], &dep[sq]);
+         dep_max(&merged_ta[sq], &ta[sq]);
+         if (o->sync.skip_fallback[sq] &&
+             (sq != HK_SYNC_VDM ||
+              !sync_cs_in_set(o->sync.skip_fallback[sq], old_vdms, old_count))) {
+            merged_dep[sq].cut =
+               hk_sync_later(merged_dep[sq].cut, o->sync.skip_fallback[sq]);
+         }
+      }
+      if (o->sync.att_barrier_fallback &&
+          !sync_cs_in_set(o->sync.att_barrier_fallback, old_vdms, old_count)) {
+         merged_dep[HK_SYNC_VDM].cut =
+            hk_sync_later(merged_dep[HK_SYNC_VDM].cut,
+                          o->sync.att_barrier_fallback);
+      }
+   }
+
+   if (sync_cs_in_set(st->usc_inval_vdm, old_vdms, old_count))
+      st->usc_inval_vdm = NULL;
+
+   for (unsigned b = 0; b < new_count; ++b) {
+      struct hk_cs *n = new_vdms[b];
+      assert(n->type == HK_CS_VDM);
+      if (sync_cs_in_set(n->sync.dep[HK_SYNC_VDM].cut, old_vdms, old_count))
+         n->sync.dep[HK_SYNC_VDM].cut = prev_vdm;
+      if (sync_cs_in_set(n->sync.dep_ta[HK_SYNC_VDM].cut, old_vdms, old_count))
+         n->sync.dep_ta[HK_SYNC_VDM].cut = prev_vdm;
+      if (sync_cs_in_set(n->sync.att_barrier_fallback, old_vdms, old_count))
+         n->sync.att_barrier_fallback = prev_vdm;
+      if (sync_cs_in_set(n->sync.skip_fallback[HK_SYNC_VDM], old_vdms,
+                         old_count))
+         n->sync.skip_fallback[HK_SYNC_VDM] = prev_vdm;
+      if (sync_cs_in_set(n->sync.prev_mem, old_vdms, old_count))
+         n->sync.prev_mem = prev_mem;
+      if (sync_cs_in_set(n->sync.frag_vdm_mem_covered, old_vdms, old_count))
+         n->sync.frag_vdm_mem_covered = prev_mem;
+
+      stream_wait_frag(n, merged_dep);
+      hk_sync_stream_wait(n, merged_ta);
+      usc_inval_update_coverage(n);
+      if (n->sync.usc_inval_elided &&
+          (any_old_usc_inval || !st->usc_inval_vdm ||
+           !n->sync.dep[HK_SYNC_VDM].cut ||
+           n->sync.dep[HK_SYNC_VDM].cut->sync.seq <
+              st->usc_inval_vdm->sync.seq ||
+           !usc_inval_waits_covered(n, st->usc_inval_vdm)))
+         hk_sync_restore_usc_inval(cmd, n);
+   }
+
+   for (unsigned i = 0; i < old_count; ++i) {
+      struct hk_cs *o = old_vdms[i];
+      if (st->lead_ts_vdm == o) {
+         st->lead_ts_vdm = NULL;
+         memset(st->lead_ts_dep, 0, sizeof(st->lead_ts_dep));
+      } else if (st->lead_ts_vdm) {
+         replace_pointer(&st->lead_ts_dep[HK_SYNC_VDM].cut, o, last_new);
+      }
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         replace_pointer(&st->last[k][HK_SYNC_VDM], o, last_new);
+         replace_pointer(&st->req[k][HK_SYNC_VDM].cut, o, last_new);
+         replace_pointer(&st->pass_req[k][HK_SYNC_VDM].cut, o, last_new);
+      }
+      replace_pointer(&st->last_any[HK_SYNC_VDM], o, last_new);
+      replace_pointer(&st->barrier_skip[HK_SYNC_VDM], o, last_new);
+      replace_pointer(&st->internal[HK_SYNC_VDM].cut, o, last_new);
+      replace_pointer(&st->brl_transition_dep[HK_SYNC_VDM].cut, o, last_new);
+      replace_pointer(&st->brl_transition_last[HK_SYNC_VDM], o, last_new);
+      replace_pointer(&st->stamp_copy_after[HK_SYNC_VDM], o, last_new);
+      replace_pointer(&st->pass_heap_last[HK_SYNC_VDM], o, last_new);
+      replace_pointer(&st->att_barrier_vdm, o, last_new);
+      replace_pointer(&st->att_transition_vdm, o, last_new);
+      frag_img_barriers_replace_stream(st, o, last_new);
+      replace_pointer(&st->last_non_exact_gfx_vdm, o, last_new);
+      if (st->usc_inval_vdm == o)
+         st->usc_inval_vdm = NULL;
+      for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
+         replace_pointer(&st->last_heap_slot[hs][HK_SYNC_VDM], o, last_new);
+      xfer_replace_stream(st, o, last_new);
+      records_replace_stream(cmd, o, last_new, true);
+      for (unsigned d = 0; d < cmd->state.deferred_clear_count; ++d) {
+         replace_pointer(
+            &cmd->state.deferred_clear[d].gfx_dep[HK_SYNC_VDM].cut, o,
+            last_new);
+      }
+   }
+}
+
 static void
 hoist_merge_a_transitive(struct hk_sync_dep dst[HK_SYNC_NUM_SQ],
                          const struct hk_sync_dep src[HK_SYNC_NUM_SQ])

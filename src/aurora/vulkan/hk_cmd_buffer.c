@@ -14767,7 +14767,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 
    /* If the pass goes on in another stream, that one also loads the clears
     * that the pass doesn't store. If it ends here, those need no clear. */
-   if (only_render_clears) {
+   if (only_render_clears || cmd->state.coalescing_clear_vdm) {
       if (!cs->g17p_pass_ends && render->unstored_clears)
          cs->cr.process_empty_tiles = true;
       if (cs->cr.process_empty_tiles) {
@@ -15617,9 +15617,456 @@ hk_flush_deferred_clear_gfx_batch_end(
    cmd->sync.kind_override = 0;
 }
 
+struct hk_clear_vdm_batch {
+   uint32_t width, height;
+   bool from_gfx;
+   unsigned color_count;
+   unsigned color_idx[HK_MAX_RTS];
+   VkFormat color_formats[HK_MAX_RTS];
+   int depth_idx;
+   int stencil_idx;
+   struct hk_image *ds_image;
+   uint32_t ds_mip;
+   uint32_t ds_layer;
+   struct hk_cs *sole_vdm;
+   bool multi_vdm;
+};
+
+static bool
+hk_clear_vdm_in_set(const struct hk_cs *cs, struct hk_cs *const *set,
+                    unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      if (set[i] == cs)
+         return true;
+   }
+   return false;
+}
+
+static bool
+hk_clear_vdm_batch_has_vdm(const struct hk_clear_vdm_batch *b,
+                           const struct hk_deferred_clear *entries,
+                           const struct hk_cs *vdm)
+{
+   for (unsigned i = 0; i < b->color_count; ++i) {
+      if (entries[b->color_idx[i]].vdm_cs == vdm)
+         return true;
+   }
+   if (b->depth_idx >= 0 && entries[b->depth_idx].vdm_cs == vdm)
+      return true;
+   if (b->stencil_idx >= 0 && entries[b->stencil_idx].vdm_cs == vdm)
+      return true;
+   return false;
+}
+
+static void
+hk_clear_vdm_batch_note_vdm(struct hk_clear_vdm_batch *b, struct hk_cs *vdm)
+{
+   if (!b->sole_vdm)
+      b->sole_vdm = vdm;
+   else if (b->sole_vdm != vdm)
+      b->multi_vdm = true;
+}
+
+static bool
+hk_clear_vdm_image_conflicts(const struct hk_image *a, const struct hk_image *b)
+{
+   return a == b || hk_images_va_overlap_exact(a, b);
+}
+
+static unsigned
+hk_plan_clear_vdm_batches(const struct hk_device *dev,
+                          const struct hk_deferred_clear *entries,
+                          unsigned count, struct hk_cs *const *old_vdms,
+                          unsigned old_count,
+                          struct hk_clear_vdm_batch *batches)
+{
+   unsigned batch_count = 0;
+
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_deferred_clear *e = &entries[i];
+      if (!e->vdm_cs || !hk_clear_vdm_in_set(e->vdm_cs, old_vdms, old_count))
+         continue;
+
+      const uint32_t w = u_minify(e->image->vk.extent.width, e->base_mip_level);
+      const uint32_t h = u_minify(e->image->vk.extent.height, e->base_mip_level);
+      const bool is_color = e->aspects == VK_IMAGE_ASPECT_COLOR_BIT;
+      const bool want_d = (e->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+      const bool want_s = (e->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+      const VkFormat view_fmt =
+         (is_color && e->format != VK_FORMAT_UNDEFINED) ? e->format
+                                                        : e->image->vk.format;
+
+      bool placed = false;
+      for (unsigned b = 0; b < batch_count; ++b) {
+         struct hk_clear_vdm_batch *dst = &batches[b];
+         if (dst->width != w || dst->height != h ||
+             dst->from_gfx != e->from_gfx)
+            continue;
+
+         if (is_color) {
+            if (dst->color_count >= HK_MAX_RTS)
+               continue;
+            bool conflict =
+               dst->ds_image && hk_clear_vdm_image_conflicts(dst->ds_image, e->image);
+            for (unsigned c = 0; !conflict && c < dst->color_count; ++c) {
+               if (hk_clear_vdm_image_conflicts(
+                      entries[dst->color_idx[c]].image, e->image))
+                  conflict = true;
+            }
+            if (conflict)
+               continue;
+
+            VkFormat trial[HK_MAX_RTS];
+            memcpy(trial, dst->color_formats,
+                   dst->color_count * sizeof(trial[0]));
+            trial[dst->color_count] = view_fmt;
+            if (!hk_deferred_clear_tilebuffer_fits(dev, trial,
+                                                   dst->color_count + 1))
+               continue;
+
+            dst->color_formats[dst->color_count] = view_fmt;
+            dst->color_idx[dst->color_count++] = i;
+            hk_clear_vdm_batch_note_vdm(dst, e->vdm_cs);
+            placed = true;
+            break;
+         } else {
+            if (!dst->ds_image) {
+               bool conflict = false;
+               for (unsigned c = 0; !conflict && c < dst->color_count; ++c) {
+                  if (hk_clear_vdm_image_conflicts(
+                         entries[dst->color_idx[c]].image, e->image))
+                     conflict = true;
+               }
+               if (conflict)
+                  continue;
+
+               dst->ds_image = e->image;
+               dst->ds_mip = e->base_mip_level;
+               dst->ds_layer = e->base_array_layer;
+               if (want_d)
+                  dst->depth_idx = (int)i;
+               if (want_s)
+                  dst->stencil_idx = (int)i;
+               hk_clear_vdm_batch_note_vdm(dst, e->vdm_cs);
+               placed = true;
+               break;
+            } else if (dst->ds_image == e->image &&
+                       dst->ds_mip == e->base_mip_level &&
+                       dst->ds_layer == e->base_array_layer &&
+                       (!want_d || dst->depth_idx < 0) &&
+                       (!want_s || dst->stencil_idx < 0)) {
+               if (want_d)
+                  dst->depth_idx = (int)i;
+               if (want_s)
+                  dst->stencil_idx = (int)i;
+               hk_clear_vdm_batch_note_vdm(dst, e->vdm_cs);
+               placed = true;
+               break;
+            }
+         }
+      }
+
+      if (!placed) {
+         assert(batch_count < HK_MAX_DEFERRED_CLEARS);
+         struct hk_clear_vdm_batch *dst = &batches[batch_count++];
+         *dst = (struct hk_clear_vdm_batch){
+            .width = w,
+            .height = h,
+            .from_gfx = e->from_gfx,
+            .depth_idx = -1,
+            .stencil_idx = -1,
+            .sole_vdm = e->vdm_cs,
+         };
+         if (is_color) {
+            dst->color_formats[0] = view_fmt;
+            dst->color_idx[0] = i;
+            dst->color_count = 1;
+         } else {
+            dst->ds_image = e->image;
+            dst->ds_mip = e->base_mip_level;
+            dst->ds_layer = e->base_array_layer;
+            if (want_d)
+               dst->depth_idx = (int)i;
+            if (want_s)
+               dst->stencil_idx = (int)i;
+         }
+      }
+   }
+
+   return batch_count;
+}
+
+static bool
+hk_clear_vdm_entry_eligible(const struct hk_cmd_buffer *cmd,
+                            const struct hk_deferred_clear *e)
+{
+   const struct hk_cs *v = e->vdm_cs;
+   if (!v || v->type != HK_CS_VDM || v->stats.cmds != 0 ||
+       v->m5_continued_pass ||
+       (v->sync.kind & (HK_SYNC_STAMP | HK_SYNC_QRESET)) ||
+       v->timestamp.start.handle || v->timestamp.end.handle ||
+       v->timestamp.vtx_end.handle || v->stream_linked || v->link_weak_end ||
+       v->calls_stream || v->sync.brl_transition || v->sync.heap_slot ||
+       cmd->sync.lead_ts_vdm == v || cmd->sync.as_build_end_cs == v ||
+       hk_deferred_clear_vdm_in_use(cmd, v))
+      return false;
+
+   if (!e->image || e->image->vk.samples != 1 ||
+       e->image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       e->image->vk.extent.depth != 1 ||
+       e->base_mip_level >= e->image->vk.mip_levels ||
+       e->base_array_layer >= e->image->vk.array_layers)
+      return false;
+
+   const VkImageAspectFlags ds_mask =
+      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   return e->aspects == VK_IMAGE_ASPECT_COLOR_BIT ||
+          (e->aspects != 0 && (e->aspects & ~ds_mask) == 0);
+}
+
+/* When multiple kept clear-only VDM streams sit contiguously at the tail of
+ * cmd->control_streams (for example consecutive single-attachment ClearRTV /
+ * ClearDSV passes flushed at vkEndCommandBuffer() on M5/M6), coalesce
+ * same-extent disjoint clears into fewer multi-attachment empty render passes
+ * without shrinking tile size or spilling the tilebuffer. */
+static void
+hk_coalesce_deferred_clear_vdms(struct hk_cmd_buffer *cmd, const char *why,
+                                struct hk_deferred_clear *entries,
+                                unsigned count)
+{
+   if (count < 2 || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       cmd->in_meta || cmd->sync.in_pass || cmd->current_cs.cs ||
+       cmd->suspended_pass.valid || cmd->sync.suspended_last ||
+       cmd->copy_pending.batch.count ||
+       vk_command_buffer_has_error(&cmd->vk) ||
+       hk_sync_xfer_pending(&cmd->sync) || cmd->sync.internal_active ||
+       cmd->sync.brl_transition_active || cmd->sync.pending_start_ts.handle ||
+       cmd->sync.lead_ts.handle || cmd->state.oq_pending_render ||
+       cmd->marker_pending.count || list_is_empty(&cmd->control_streams))
+      return;
+
+   struct hk_cs *cand_vdms[HK_MAX_DEFERRED_CLEARS];
+   bool cand_ok[HK_MAX_DEFERRED_CLEARS];
+   unsigned cand_count = 0;
+
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cs *v = entries[i].vdm_cs;
+      if (!v)
+         continue;
+      const bool ok = hk_clear_vdm_entry_eligible(cmd, &entries[i]);
+      unsigned slot = cand_count;
+      for (unsigned k = 0; k < cand_count; ++k) {
+         if (cand_vdms[k] == v) {
+            slot = k;
+            break;
+         }
+      }
+      if (slot == cand_count) {
+         cand_vdms[cand_count] = v;
+         cand_ok[cand_count] = ok;
+         cand_count++;
+      } else {
+         cand_ok[slot] &= ok;
+      }
+   }
+
+   struct hk_cs *elig_vdms[HK_MAX_DEFERRED_CLEARS];
+   unsigned elig_count = 0;
+   for (unsigned k = 0; k < cand_count; ++k) {
+      if (cand_ok[k])
+         elig_vdms[elig_count++] = cand_vdms[k];
+   }
+   if (elig_count < 2)
+      return;
+
+   /* Collect only the contiguous tail of cmd->control_streams that belongs to
+    * elig_vdms[] so coalescing never reorders across intervening work. */
+   struct hk_cs *rev_tail[HK_MAX_DEFERRED_CLEARS];
+   unsigned old_count = 0;
+   list_for_each_entry_rev(struct hk_cs, it, &cmd->control_streams, node) {
+      if (!hk_clear_vdm_in_set(it, elig_vdms, elig_count))
+         break;
+      rev_tail[old_count++] = it;
+      if (old_count == elig_count)
+         break;
+   }
+   if (old_count < 2)
+      return;
+
+   struct hk_cs *old_vdms[HK_MAX_DEFERRED_CLEARS];
+   for (unsigned i = 0; i < old_count; ++i)
+      old_vdms[i] = rev_tail[old_count - 1 - i];
+
+   /* Never reorder across aliasing images: if two entries in old_vdms[]
+    * overlap in VA (other than disjoint depth/stencil aspects on the exact
+    * same subresource), trim the earlier VDM out of the coalescing window so
+    * every remaining batch is strictly pairwise VA-disjoint. */
+   for (unsigned trim = 0; trim < old_count; ) {
+      bool conflict_at_or_before = false;
+      for (unsigned i = 0; i < count && !conflict_at_or_before; ++i) {
+         const struct hk_deferred_clear *a = &entries[i];
+         if (!a->vdm_cs ||
+             !hk_clear_vdm_in_set(a->vdm_cs, &old_vdms[trim],
+                                  old_count - trim))
+            continue;
+         unsigned pos_a = old_count;
+         for (unsigned p = trim; p < old_count; ++p) {
+            if (old_vdms[p] == a->vdm_cs) {
+               pos_a = p;
+               break;
+            }
+         }
+         for (unsigned j = i + 1; j < count; ++j) {
+            const struct hk_deferred_clear *b = &entries[j];
+            if (!b->vdm_cs ||
+                !hk_clear_vdm_in_set(b->vdm_cs, &old_vdms[trim],
+                                     old_count - trim))
+               continue;
+            if (!hk_clear_vdm_image_conflicts(a->image, b->image))
+               continue;
+            const bool same_ds_disjoint =
+               a->image == b->image &&
+               a->base_mip_level == b->base_mip_level &&
+               a->base_array_layer == b->base_array_layer &&
+               ((a->aspects == VK_IMAGE_ASPECT_DEPTH_BIT &&
+                 b->aspects == VK_IMAGE_ASPECT_STENCIL_BIT) ||
+                (a->aspects == VK_IMAGE_ASPECT_STENCIL_BIT &&
+                 b->aspects == VK_IMAGE_ASPECT_DEPTH_BIT));
+            if (same_ds_disjoint)
+               continue;
+            unsigned pos_b = old_count;
+            for (unsigned p = trim; p < old_count; ++p) {
+               if (old_vdms[p] == b->vdm_cs) {
+                  pos_b = p;
+                  break;
+               }
+            }
+            const unsigned earlier = MIN2(pos_a, pos_b);
+            trim = earlier + 1;
+            conflict_at_or_before = true;
+            break;
+         }
+      }
+      if (!conflict_at_or_before) {
+         if (trim > 0) {
+            old_count -= trim;
+            memmove(&old_vdms[0], &old_vdms[trim],
+                    old_count * sizeof(old_vdms[0]));
+         }
+         break;
+      }
+      if (old_count - trim < 2)
+         return;
+   }
+   if (old_count < 2)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_clear_vdm_batch batches[HK_MAX_DEFERRED_CLEARS];
+   unsigned batch_count = 0;
+
+   while (old_count >= 2) {
+      batch_count = hk_plan_clear_vdm_batches(dev, entries, count, old_vdms,
+                                              old_count, batches);
+      if (batch_count == 0 || batch_count >= old_count)
+         return;
+
+      bool first_merged = false;
+      for (unsigned b = 0; b < batch_count; ++b) {
+         if (batches[b].multi_vdm &&
+             hk_clear_vdm_batch_has_vdm(&batches[b], entries, old_vdms[0])) {
+            first_merged = true;
+            break;
+         }
+      }
+      if (first_merged)
+         break;
+
+      memmove(&old_vdms[0], &old_vdms[1],
+              (--old_count) * sizeof(old_vdms[0]));
+   }
+   if (old_count < 2 || batch_count == 0 || batch_count >= old_count)
+      return;
+
+   struct hk_cs *new_vdms[HK_MAX_DEFERRED_CLEARS];
+   for (unsigned b = 0; b < batch_count; ++b) {
+      const struct hk_clear_vdm_batch *batch = &batches[b];
+      const struct hk_deferred_clear *color_ptrs[HK_MAX_RTS];
+      for (unsigned c = 0; c < batch->color_count; ++c)
+         color_ptrs[c] = &entries[batch->color_idx[c]];
+      const struct hk_deferred_clear *depth_ptr =
+         batch->depth_idx >= 0 ? &entries[batch->depth_idx] : NULL;
+      const struct hk_deferred_clear *stencil_ptr =
+         batch->stencil_idx >= 0 ? &entries[batch->stencil_idx] : NULL;
+
+      new_vdms[b] = hk_clear_deferred_batch_with_render(
+         cmd, color_ptrs, batch->color_count, depth_ptr, stencil_ptr,
+         batch->width, batch->height, batch->from_gfx);
+      if (!new_vdms[b]) {
+         for (unsigned k = b; k-- > 0;)
+            hk_drop_deferred_clear_vdm(cmd, new_vdms[k]);
+         return;
+      }
+   }
+
+   hk_sync_replace_tail_vdms(cmd, old_vdms, old_count, new_vdms, batch_count);
+
+   struct hk_cs *last_new = new_vdms[batch_count - 1];
+   for (unsigned i = 0; i < count; ++i) {
+      if (hk_clear_vdm_in_set(entries[i].gfx_dep[HK_SYNC_VDM].cut, old_vdms,
+                              old_count))
+         entries[i].gfx_dep[HK_SYNC_VDM].cut = last_new;
+   }
+   for (unsigned b = 0; b < batch_count; ++b) {
+      const struct hk_clear_vdm_batch *batch = &batches[b];
+      for (unsigned c = 0; c < batch->color_count; ++c)
+         entries[batch->color_idx[c]].vdm_cs = new_vdms[b];
+      if (batch->depth_idx >= 0)
+         entries[batch->depth_idx].vdm_cs = new_vdms[b];
+      if (batch->stencil_idx >= 0)
+         entries[batch->stencil_idx].vdm_cs = new_vdms[b];
+   }
+
+   for (unsigned i = old_count; i-- > 0;) {
+      struct hk_cs *vdm_cs = old_vdms[i];
+      if (cmd->render_pack.head_stream == vdm_cs) {
+         cmd->render_pack.head = false;
+         cmd->render_pack.head_stream = NULL;
+         cmd->render_pack.head_why = "deferred clear";
+      }
+      if (cmd->render_pack.tail_stream == vdm_cs) {
+         cmd->render_pack.tail_open = false;
+         cmd->render_pack.tail_stream = NULL;
+      }
+      if (cmd->pass_merge.cs == vdm_cs) {
+         cmd->pass_merge.valid = false;
+         cmd->pass_merge.cs = NULL;
+      }
+      if (vdm_cs->alias_sites) {
+         assert(!vdm_cs->stream_linked && !vdm_cs->link_weak_end);
+         hk_cmd_buffer_drop_alias_sites(cmd, vdm_cs->start, vdm_cs->current);
+         vdm_cs->alias_sites = 0;
+      }
+      if (vdm_cs->sparse_sites) {
+         assert(!vdm_cs->stream_linked);
+         hk_cmd_buffer_drop_sparse_sites(cmd, vdm_cs->start, vdm_cs->current);
+         vdm_cs->sparse_sites = 0;
+      }
+      list_del(&vdm_cs->node);
+      hk_cs_recycle_for_cmd(cmd, vdm_cs);
+   }
+
+   if (unlikely(dev->frame_anatomy)) {
+      hk_frame_anatomy_note(dev,
+                            "deferred-clear coalesced %u vdms -> %u vdms by %s",
+                            old_count, batch_count, why);
+   }
+}
+
 static void
 hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
-                                const struct hk_deferred_clear *entries,
+                                struct hk_deferred_clear *entries,
                                 unsigned count)
 {
    if (!count)
@@ -15627,6 +16074,7 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    cmd->state.deferred_clear_flushing = true;
+   hk_coalesce_deferred_clear_vdms(cmd, why, entries, count);
    bool any_xfer = false, any_gfx = false;
    unsigned gfx_batch[HK_MAX_DEFERRED_CLEARS];
    unsigned gfx_batch_count = 0;
@@ -15922,7 +16370,10 @@ hk_flush_lazy_deferred_clears(struct hk_cmd_buffer *cmd,
    struct list_head *before_lazy = cmd->control_streams.prev;
    const uint8_t saved_count = lazy_out->count;
 
-   hk_flush_deferred_clear_entries(cmd, "render pass", lazy_fills,
+   struct hk_deferred_clear lazy_copy[HK_MAX_DEFERRED_CLEARS];
+   assert(lazy_fill_count <= HK_MAX_DEFERRED_CLEARS);
+   memcpy(lazy_copy, lazy_fills, lazy_fill_count * sizeof(lazy_copy[0]));
+   hk_flush_deferred_clear_entries(cmd, "render pass", lazy_copy,
                                    lazy_fill_count);
    hk_cmd_buffer_end_compute(cmd);
 

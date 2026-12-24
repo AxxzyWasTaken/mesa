@@ -1827,6 +1827,11 @@ void hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                    struct hk_cs *from);
+void hk_sync_replace_tail_vdms(struct hk_cmd_buffer *cmd,
+                               struct hk_cs *const *old_vdms,
+                               unsigned old_count,
+                               struct hk_cs *const *new_vdms,
+                               unsigned new_count);
 void hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
                               struct hk_cs *const *hoisted, unsigned count,
                               struct hk_cs *c);

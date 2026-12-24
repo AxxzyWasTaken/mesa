@@ -4182,7 +4182,8 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
-      '-Wl,--wrap=hk_dispatch_precomp']),
+      '-Wl,--wrap=hk_dispatch_precomp',
+      '-Wl,--wrap=hk_clear_deferred_batch_with_render']),
     suite : ['asahi'])
   test('hk_xfb_offsets', executable('hk_xfb_offsets_test',
     files('tests/test-hk-xfb-offsets.c'),

@@ -6083,6 +6083,9 @@ struct hk_cmd_buffer {
       bool deferred_clear_flushing_at_end;
       /* Recording a buffer-only command that does not touch their memory. */
       bool deferred_clear_hold;
+      /* Recording a coalesced multi-attachment empty clear render pass: keep
+       * its VDM render intact in hk_optimize_empty_vdm(). */
+      bool coalescing_clear_vdm;
 
       /* Incremented on commands that intra-CB VDM hoisting must never cross
        * (events, queries, timestamps, conditional rendering, secondary CBs,
@@ -8060,6 +8063,15 @@ bool hk_defer_clear_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
                        bool layout_hidden);
 void hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd,
                                 struct hk_cs *vdm_cs);
+bool hk_deferred_clear_tilebuffer_fits(const struct hk_device *dev,
+                                       const VkFormat *vk_formats,
+                                       unsigned count);
+struct hk_cs *hk_clear_deferred_batch_with_render(
+   struct hk_cmd_buffer *cmd,
+   const struct hk_deferred_clear *const *color_entries, unsigned color_count,
+   const struct hk_deferred_clear *depth_entry,
+   const struct hk_deferred_clear *stencil_entry, uint32_t width,
+   uint32_t height, bool from_gfx);
 const VkRenderingInfo *
 hk_take_deferred_clears_full(struct hk_cmd_buffer *cmd,
                              const VkRenderingInfo *info, VkRenderingInfo *copy,
