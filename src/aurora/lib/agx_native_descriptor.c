@@ -506,33 +506,10 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
        ((gen9 || gen10) && interchange &&
         legacy->dimension == AGX_TEXTURE_DIMENSION_2D)) &&
       !multisample;
-   /* Qualified Gen10 compressed 2x/4x MSAA formats: 4-byte (R32F/U32, RG16F,
-    * RGB10A2_UNORM, RGBA8_UNORM/sRGB/SNORM) and 8-byte RGBA16 (UNORM/SNORM/
-    * UINT/FLOAT), sharing the witnessed single-sample compressed PBE packet
-    * plus MSAA dimension/selector. See agx_pbe_agx3_2d_multisample_pack(). */
+   /* agx_pbe_agx3_2d_multisample_pack() has the layouts, sample counts and
+    * formats that Gen10 can compress. */
    const bool compressed_gen10_msaa =
-      gen10 &&
-      legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED &&
-      legacy->layout == AGX_LAYOUT_GPU &&
-      legacy->layers == 1 && legacy->level == 0 && legacy->levels == 1 &&
-      !legacy->unk_mipmapped &&
-      (legacy->samples == AGX_SAMPLE_COUNT_2 ||
-       legacy->samples == AGX_SAMPLE_COUNT_4) &&
-      ((legacy->channels == AGX_CHANNELS_R32 &&
-        (legacy->type == AGX_TEXTURE_TYPE_UINT ||
-         legacy->type == AGX_TEXTURE_TYPE_FLOAT) && !legacy->srgb) ||
-       (legacy->channels == AGX_CHANNELS_R16G16 &&
-        legacy->type == AGX_TEXTURE_TYPE_FLOAT && !legacy->srgb) ||
-       (legacy->channels == AGX_CHANNELS_R10G10B10A2 &&
-        legacy->type == AGX_TEXTURE_TYPE_UNORM && !legacy->srgb) ||
-       (legacy->channels == AGX_CHANNELS_R8G8B8A8 &&
-        (legacy->type == AGX_TEXTURE_TYPE_UNORM ||
-         (legacy->type == AGX_TEXTURE_TYPE_SNORM && !legacy->srgb))) ||
-       (legacy->channels == AGX_CHANNELS_R16G16B16A16 &&
-        (legacy->type == AGX_TEXTURE_TYPE_UNORM ||
-         legacy->type == AGX_TEXTURE_TYPE_SNORM ||
-         legacy->type == AGX_TEXTURE_TYPE_UINT ||
-         legacy->type == AGX_TEXTURE_TYPE_FLOAT) && !legacy->srgb));
+      gen10 && legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED;
 
    const uint32_t max_dimension = gen9 ? 16384u : 32768u;
    if ((!layered && !multisample &&
@@ -596,7 +573,10 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
          legacy->layout == AGX_LAYOUT_LINEAR || interchange
             ? legacy->stride + 4
             : 0,
-      .page_aligned_layers = legacy->page_aligned_layers,
+      /* A layout has the flag for all its layers. The compressed packet of a
+       * single one has no place for it (Gen10). */
+      .page_aligned_layers =
+         (legacy->compressed && !layered) ? false : legacy->page_aligned_layers,
       .srgb = legacy->srgb,
    };
 
@@ -620,126 +600,6 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
                                              legacy->levels, &packed))
          : agx_pbe_agx3_2d_mip_pack(agx3_generation, &fields, legacy->level,
                                     legacy->levels, &packed);
-   if (!valid)
-      return false;
-
-   static_assert(sizeof(out->opaque) == sizeof(packed.bytes),
-                 "opaque descriptor matches the packed size");
-   memcpy(out->opaque, packed.bytes, sizeof(packed.bytes));
-   return true;
-}
-
-bool
-agx_pack_g18_native_pbe(struct agx_native_pbe_descriptor *out,
-                        const struct AGX_PBE *legacy)
-{
-   if (!out || !legacy ||
-       spans_overlap(out, AGX_NATIVE_DESCRIPTOR_AGX3_SIZE, legacy,
-                     sizeof(*legacy)))
-      return false;
-
-   memset(out, 0, AGX_NATIVE_DESCRIPTOR_AGX3_SIZE);
-
-   const bool array_multisample =
-      legacy->dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
-   const bool multisample =
-      legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
-      array_multisample;
-   const bool g18_layered =
-      legacy->dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
-      legacy->dimension == AGX_TEXTURE_DIMENSION_3D;
-   const bool layered = g18_layered || array_multisample;
-
-   const bool interchange = legacy->layout == AGX_LAYOUT_INTERCHANGE;
-   const bool compressed_1x =
-      legacy->compressed && !multisample &&
-      ((legacy->layout == AGX_LAYOUT_GPU &&
-        (legacy->dimension == AGX_TEXTURE_DIMENSION_2D ||
-         legacy->dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
-         (legacy->dimension == AGX_TEXTURE_DIMENSION_3D &&
-          legacy->level == 0 && legacy->levels == 1 &&
-          !legacy->unk_mipmapped))) ||
-       (interchange && legacy->dimension == AGX_TEXTURE_DIMENSION_2D &&
-        legacy->level == 0 && legacy->levels == 1 && !legacy->unk_mipmapped));
-
-   if ((!layered && !multisample &&
-        legacy->dimension != AGX_TEXTURE_DIMENSION_2D) ||
-       legacy->width < 1u || legacy->width > 32768u ||
-       legacy->height < 1u || legacy->height > 32768u ||
-       (unsigned)legacy->channels > 0x7fu ||
-       (unsigned)legacy->type > AGX_TEXTURE_TYPE_XR ||
-       (unsigned)legacy->swizzle_r > AGX_CHANNEL_A ||
-       (unsigned)legacy->swizzle_g > AGX_CHANNEL_A ||
-       (unsigned)legacy->swizzle_b > AGX_CHANNEL_A ||
-       (unsigned)legacy->swizzle_a > AGX_CHANNEL_A ||
-       (legacy->layout == AGX_LAYOUT_LINEAR &&
-        (legacy->level != 0 || legacy->levels != 1 ||
-         legacy->unk_mipmapped)) ||
-       (legacy->layout != AGX_LAYOUT_LINEAR &&
-        legacy->layout != AGX_LAYOUT_TWIDDLED &&
-        legacy->layout != AGX_LAYOUT_GPU &&
-        !(interchange && !layered && !multisample && legacy->compressed &&
-          legacy->level == 0 && legacy->levels == 1 &&
-          !legacy->unk_mipmapped)) ||
-       legacy->unk_52 || legacy->rotate_90 || legacy->flip_vertical ||
-       (multisample ? (legacy->samples != AGX_SAMPLE_COUNT_2 &&
-                       legacy->samples != AGX_SAMPLE_COUNT_4)
-                    : legacy->samples != AGX_SAMPLE_COUNT_2) ||
-       (legacy->compressed && !multisample && !compressed_1x) ||
-       legacy->mode != AGX_IMAGE_MODE_NORMAL ||
-       (!layered && legacy->layers != 1) ||
-       (g18_layered && legacy->layout == AGX_LAYOUT_LINEAR) ||
-       (multisample && (legacy->layout == AGX_LAYOUT_LINEAR ||
-                        legacy->level != 0 || legacy->levels != 1 ||
-                        legacy->unk_mipmapped)) ||
-       legacy->srgb || (legacy->extended != legacy->compressed) ||
-       (legacy->layout == AGX_LAYOUT_LINEAR || interchange
-           ? legacy->stride < 12 || legacy->stride > UINT32_MAX - 4
-           : legacy->stride != 0) ||
-       (!legacy->compressed && !multisample && legacy->acceleration_buffer) ||
-       legacy->depth_linear != 1 || legacy->layer_stride_linear ||
-       legacy->level_offset_sw || legacy->aligned_width_msaa_sw ||
-       legacy->sample_count_log2_sw || legacy->tile_width_sw != 1 ||
-       legacy->tile_height_sw != 1 || legacy->layer_stride_sw ||
-       legacy->buffer_offset_sw)
-      return false;
-
-   const struct agx_pbe_agx3_2d_fields fields = {
-      .layout = legacy->layout,
-      .channels = legacy->channels,
-      .type = legacy->type,
-      .swizzle_r = legacy->swizzle_r,
-      .swizzle_g = legacy->swizzle_g,
-      .swizzle_b = legacy->swizzle_b,
-      .swizzle_a = legacy->swizzle_a,
-      .width = legacy->width,
-      .height = legacy->height,
-      .buffer = legacy->buffer,
-      .compressed = legacy->compressed,
-      .acceleration_buffer = legacy->acceleration_buffer,
-      .stride_B =
-         legacy->layout == AGX_LAYOUT_LINEAR || interchange
-            ? legacy->stride + 4
-            : 0,
-      .page_aligned_layers =
-         (legacy->compressed && !layered) ? false : legacy->page_aligned_layers,
-      .srgb = legacy->srgb,
-   };
-
-   struct agx_pbe_agx3_descriptor packed;
-   const unsigned samples = legacy->samples == AGX_SAMPLE_COUNT_4 ? 4u : 2u;
-   const bool valid =
-      g18_layered
-         ? agx_pbe_g18_layered_mip_pack(&fields, legacy->dimension,
-                                        legacy->layers, legacy->level,
-                                        legacy->levels, &packed)
-      : multisample
-         ? (array_multisample
-               ? agx_pbe_g18_2d_array_multisample_pack(&fields, legacy->layers,
-                                                       samples, &packed)
-               : agx_pbe_g18_2d_multisample_pack(&fields, samples, &packed))
-         : agx_pbe_g18_2d_mip_pack(&fields, legacy->level, legacy->levels,
-                                   &packed);
    if (!valid)
       return false;
 
