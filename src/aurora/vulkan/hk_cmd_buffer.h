@@ -5733,6 +5733,18 @@ struct hk_cmd_buffer {
        * observe this recording before its submission completes. */
       bool uses_events;
 
+      /* A dependency made writes available to the host, and an event is set
+       * behind it: the host may read them as soon as it sees the event
+       * (hk_event_write()). */
+      bool host_dep, host_event;
+
+      /* Set by vkEndCommandBuffer: a compute command does not end with the
+       * flush that hk_cdm_publish_flush() records, so the CPU may see what it
+       * wrote only once the kernel has retired it. The number of the first
+       * such stream (hk_sync_stream::seq). */
+      bool unpublished_cdm;
+      uint32_t unpublished_cdm_seq;
+
       /* A wait for an event the host may set: its barriers name HOST or no
        * device stage as their source (hk_CmdWaitEvents2()). */
       bool alias_host_wait;

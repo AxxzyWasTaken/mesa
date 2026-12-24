@@ -3090,6 +3090,17 @@ hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
    hk_flush_render_stores(cmd, dst_kinds);
 }
 
+/* Note a compute stream that does not publish its writes to the CPU by its end
+ * (hk_event_set_is_final()). */
+static void
+hk_cmd_note_unpublished_cdm(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
+{
+   if (!cmd->state.unpublished_cdm ||
+       cs->sync.seq < cmd->state.unpublished_cdm_seq)
+      cmd->state.unpublished_cdm_seq = cs->sync.seq;
+   cmd->state.unpublished_cdm = true;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -3177,8 +3188,13 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           * (hk_pack_runs()). The end of a G17P command already
           * publishes its writes to every address (bt xsub with the second
           * address created while the writer runs reads exact), so G17P
-          * streams end with their own records. */
-         if (dev->host_alias.dynamic && agx_chip_g17_m5(dev->dev.chip) &&
+          * streams end with their own records.
+          *
+          * On any AGX3 chip the streams end that way if an event tells the
+          * host to read what they wrote. The flush in front of the event
+          * covers only the command it is in (hk_event_write()). */
+         if (((dev->host_alias.dynamic && agx_chip_g17_m5(dev->dev.chip)) ||
+              cmd->state.host_event) &&
              hk_cdm_visibility_flush_needed(dev, cs, true)) {
             if (cs->current != cs->weak_barrier_end &&
                 cs->current != cs->strong_flush_end)
@@ -3208,7 +3224,12 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
             cs->visible_completion = cs->current == cs->strong_flush_end &&
                                      cs->current == cs->memory_flush_end;
          }
+         if (hk_cdm_visibility_flush_needed(dev, cs, true))
+            hk_cmd_note_unpublished_cdm(cmd, cs);
          cs->current = hk_cmd_buffer_emit_cdm_terminate(cmd, cs->current);
+      } else if (cs->type == HK_CS_CDM && !cs->memory_flush_end) {
+         /* The last launch of a sealed stream decided its flush. */
+         hk_cmd_note_unpublished_cdm(cmd, cs);
       }
    }
 
@@ -4151,6 +4172,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       return;
 
    hk_cmd_note_alias_fd_dep(cmd, pDependencyInfo);
+
+   /* For an event behind this one (hk_event_write()). */
+   if (!cmd->state.host_dep)
+      cmd->state.host_dep = hk_sync_host_flush_kinds(pDependencyInfo) != 0;
 
    cmd->suspended_pass.valid = false;
 

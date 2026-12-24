@@ -6660,6 +6660,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    bool has_query_reset = false;
    bool any_oq_ends = false;
    bool any_uses_events = false;
+   bool unpublished_cdm = false;
    bool has_host_qcopy_candidates = false;
    bool has_host_qreset_candidates = false;
    bool has_ts_alias_candidates = false;
@@ -6785,6 +6786,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          host_flush_kinds |= cmdbuf->sync.host_flush_kinds;
          any_oq_ends |= cmdbuf->oq_ends.size != 0;
          any_uses_events |= cmdbuf->state.uses_events;
+         unpublished_cdm |= cmdbuf->state.unpublished_cdm;
       }
    }
    if (!same_submit) {
@@ -6795,6 +6797,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          host_flush_kinds |= cmdbuf->sync.host_flush_kinds;
          any_oq_ends |= cmdbuf->oq_ends.size != 0;
          any_uses_events |= cmdbuf->state.uses_events;
+         unpublished_cdm |= cmdbuf->state.unpublished_cdm;
       }
    }
    if (unlikely(!hk_sync_submit_stream_count_fits(recorded_sq_count))) {
@@ -9427,6 +9430,8 @@ check_ts_aliases:
          queue->drm.last_sq_point[HK_SYNC_VDM] = queue->drm.timeline_value;
       if (nr_cdm)
          queue->drm.last_sq_point[HK_SYNC_CDM] = queue->drm.timeline_value;
+      if (unpublished_cdm)
+         queue->drm.unpublished_cdm_point = queue->drm.timeline_value;
       if (has_query_reset)
          queue->drm.last_query_reset_point = queue->drm.timeline_value;
       if (tail_raised)
