@@ -1166,3 +1166,139 @@ hk_g17p_va_ranges_overlap(uint64_t a_addr, uint64_t a_size,
    const uint64_t b_end = b_addr + b_size;
    return a_addr < b_end && b_addr < a_end;
 }
+
+static bool
+hk_1to1_rgba8_classify_format(VkFormat format, bool *is_srgb, bool *is_bgra)
+{
+   switch (format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+      *is_srgb = false;
+      *is_bgra = false;
+      return true;
+   case VK_FORMAT_B8G8R8A8_UNORM:
+      *is_srgb = false;
+      *is_bgra = true;
+      return true;
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+      *is_srgb = true;
+      *is_bgra = false;
+      return true;
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      *is_srgb = true;
+      *is_bgra = true;
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool
+hk_1to1_rgba8_blit_formats(VkFormat src_format, VkFormat dst_format,
+                           bool *swap_rb_out)
+{
+   bool src_srgb = false, src_bgra = false;
+   bool dst_srgb = false, dst_bgra = false;
+   if (!hk_1to1_rgba8_classify_format(src_format, &src_srgb, &src_bgra) ||
+       !hk_1to1_rgba8_classify_format(dst_format, &dst_srgb, &dst_bgra) ||
+       src_srgb != dst_srgb) {
+      if (swap_rb_out)
+         *swap_rb_out = false;
+      return false;
+   }
+
+   if (swap_rb_out)
+      *swap_rb_out = src_bgra != dst_bgra;
+   return true;
+}
+
+static bool
+hk_1to1_blit_axis_bounds(int32_t a, int32_t b, uint32_t limit,
+                         uint32_t *min_out, uint32_t *len_out, bool *rev_out)
+{
+   if (a < 0 || b < 0 || a == b)
+      return false;
+
+   const bool rev = a > b;
+   const uint32_t lo = (uint32_t)(rev ? b : a);
+   const uint32_t hi = (uint32_t)(rev ? a : b);
+   if (hi > limit)
+      return false;
+
+   *min_out = lo;
+   *len_out = hi - lo;
+   *rev_out = rev;
+   return true;
+}
+
+bool
+hk_1to1_rgba8_blit_region_plan(const VkImageBlit2 *region,
+                               uint32_t src_mip_w, uint32_t src_mip_h,
+                               uint32_t dst_mip_w, uint32_t dst_mip_h,
+                               struct hk_1to1_rgba8_blit_plan *plan)
+{
+   if (plan)
+      memset(plan, 0, sizeof(*plan));
+   if (!region || !plan || !src_mip_w || !src_mip_h || !dst_mip_w || !dst_mip_h)
+      return false;
+
+   const VkOffset3D s0 = region->srcOffsets[0];
+   const VkOffset3D s1 = region->srcOffsets[1];
+   const VkOffset3D d0 = region->dstOffsets[0];
+   const VkOffset3D d1 = region->dstOffsets[1];
+   if (s0.z != 0 || s1.z != 1 || d0.z != 0 || d1.z != 1)
+      return false;
+
+   uint32_t sx_min, sw, sy_min, sh, dx_min, dw, dy_min, dh;
+   bool sx_rev, sy_rev, dx_rev, dy_rev;
+   if (!hk_1to1_blit_axis_bounds(s0.x, s1.x, src_mip_w, &sx_min, &sw,
+                                 &sx_rev) ||
+       !hk_1to1_blit_axis_bounds(s0.y, s1.y, src_mip_h, &sy_min, &sh,
+                                 &sy_rev) ||
+       !hk_1to1_blit_axis_bounds(d0.x, d1.x, dst_mip_w, &dx_min, &dw,
+                                 &dx_rev) ||
+       !hk_1to1_blit_axis_bounds(d0.y, d1.y, dst_mip_h, &dy_min, &dh,
+                                 &dy_rev))
+      return false;
+
+   if (sw != dw || sh != dh)
+      return false;
+
+   const bool flip_x = sx_rev != dx_rev;
+   const bool flip_y = sy_rev != dy_rev;
+   *plan = (struct hk_1to1_rgba8_blit_plan){
+      .src_x0 = flip_x ? (sx_min + sw - 1u) : sx_min,
+      .src_y0 = flip_y ? (sy_min + sh - 1u) : sy_min,
+      .dst_x0 = dx_min,
+      .dst_y0 = dy_min,
+      .width = dw,
+      .height = dh,
+      .flip_x = flip_x,
+      .flip_y = flip_y,
+      .exact_tile = (dw & 31u) == 0 && (dh & 31u) == 0,
+   };
+   return true;
+}
+
+bool
+hk_1to1_rgba8_blit_linear_use_vec4(uint64_t dst_row0_addr,
+                                   uint32_t dst_pitch_B, uint32_t width,
+                                   uint32_t height)
+{
+   if (!width || !height || (dst_row0_addr & 15u) != 0 ||
+       (dst_pitch_B & 15u) != 0 || (width & 3u) != 0)
+      return false;
+
+   const uint64_t row_stride_vec4 = (uint64_t)(dst_pitch_B >> 4);
+   const uint64_t width_vec4 = (uint64_t)(width >> 2);
+   if (row_stride_vec4 < width_vec4)
+      return false;
+   uint64_t last_row_off = 0, last_end = 0;
+   if (!hk_u64_mul(height - 1u, row_stride_vec4, &last_row_off) ||
+       !hk_u64_add(last_row_off, width_vec4, &last_end) ||
+       last_end > UINT32_MAX)
+      return false;
+
+   return true;
+}
