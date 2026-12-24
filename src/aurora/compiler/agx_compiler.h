@@ -645,7 +645,19 @@ typedef struct {
    /* Second IADD of a clamped 32-bit index << 5 with no unsigned wrap. */
    bool bounded_stride : 1;
 
+   /* AGX3 image write with independent scalar data and/or coordinates.
+    * imgwci reads both from its staging bank, and one COPY per component
+    * fills that bank, so neither needs a contiguous register vector. With
+    * agx3_split_write_data, src[0] is red and src[5..7] are green, blue and
+    * alpha. With agx3_split_write_coords, src[1] is x, src[8] is y and src[9]
+    * is z or the layer (null for a 2D write). Either flag gives the write
+    * AGX3_SPLIT_WRITE_SRCS sources; the ones it does not use are null. */
+   bool agx3_split_write_data : 1;
+   bool agx3_split_write_coords : 1;
+
 } agx_instr;
+
+#define AGX3_SPLIT_WRITE_SRCS 10
 
 static inline uint32_t
 agx_texture_resource(const agx_instr *I)
@@ -1544,6 +1556,59 @@ agx3_tex_coord(const agx_instr *I, unsigned c)
    return coord;
 }
 
+static inline bool
+agx3_is_split_image_write(const agx_instr *I)
+{
+   return I->agx3_split_write_data || I->agx3_split_write_coords;
+}
+
+/* Source holding data component c of an image write. */
+static inline unsigned
+agx3_image_write_data_src(const agx_instr *I, unsigned c)
+{
+   return I->agx3_split_write_data && c ? 4 + c : 0;
+}
+
+/* Source holding coordinate c of an image write. */
+static inline unsigned
+agx3_image_write_coord_src(const agx_instr *I, unsigned c)
+{
+   return I->agx3_split_write_coords && c ? 7 + c : 1;
+}
+
+/* Data component c of an image write: that word of its data vector, or its
+ * own scalar source. */
+static inline agx_index
+agx3_image_write_data(const agx_instr *I, unsigned c)
+{
+   agx_index data = I->src[agx3_image_write_data_src(I, c)];
+   if (!I->agx3_split_write_data) {
+      data.value += 2 * c;
+      data.channels_m1 = 0;
+   }
+   return data;
+}
+
+/* Coordinate c of an image write, likewise. */
+static inline agx_index
+agx3_image_write_coord(const agx_instr *I, unsigned c)
+{
+   agx_index coord = I->src[agx3_image_write_coord_src(I, c)];
+   if (!I->agx3_split_write_coords) {
+      coord.value += 2 * c;
+      coord.channels_m1 = 0;
+   }
+   return coord;
+}
+
+/* Whether source s of an AGX3 image write names a register that its staging
+ * COPYs or its descriptor index read through a seven-bit field. */
+static inline bool
+agx3_image_write_low_source(unsigned s)
+{
+   return s != 2 && s != 3;
+}
+
 /* A standalone layer occupies a whole sampler word. A register level,
  * minimum or dynamic offset needs its own bits of the same word.
  */
@@ -1653,6 +1718,7 @@ bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
 bool agx3_split_texture_coordinates(agx_context *ctx);
+bool agx3_split_image_writes(agx_context *ctx);
 bool agx3_fold_m5_zero_layers(agx_context *ctx);
 bool agx3_reserve_cube_scratch(agx_context *ctx);
 void agx_lower_uniform_sources(agx_context *ctx);
@@ -1734,6 +1800,8 @@ void agx_measure_sample_overlaps(const agx_context *ctx,
                                  struct agx_sample_overlap_stats *out);
 bool agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand);
+bool agx3_image_write_split_better(const struct agx_shader_info *base,
+                                   const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);
 int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);

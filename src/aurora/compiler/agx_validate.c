@@ -495,9 +495,15 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
       return (I->zs & 1) ? 4 : 2;
 
    case AGX_OPCODE_IMAGE_WRITE:
-      if (s == 0)
+      if (agx3_is_split_image_write(I)) {
+         assert((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                 ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+                I->nr_srcs == AGX3_SPLIT_WRITE_SRCS);
+      }
+
+      if (s == 0 && !I->agx3_split_write_data)
          return 4 * size /* data */;
-      else if (s == 1)
+      else if (s == 1 && !I->agx3_split_write_coords)
          return agx_coordinate_registers(I, I->src[1].size);
       else
          return size;

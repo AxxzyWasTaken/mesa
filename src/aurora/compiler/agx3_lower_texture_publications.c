@@ -1001,6 +1001,152 @@ agx3_split_texture_coordinates(agx_context *ctx)
    return split_texture_coordinates(ctx, false);
 }
 
+/* The COLLECT defining an image write's vector operand, if each component can
+ * be staged from its own scalar and no other instruction needs the vector. */
+static const agx_instr *
+split_write_collect(agx_index vector, agx_instr *const *defs,
+                    const unsigned *other_uses)
+{
+   if (vector.type != AGX_INDEX_NORMAL || vector.memory ||
+       vector.size != AGX_SIZE_32 || other_uses[vector.value])
+      return NULL;
+
+   const agx_instr *collect = defs[vector.value];
+   if (!collect || collect->op != AGX_OPCODE_COLLECT ||
+       collect->nr_srcs != agx_channels(vector))
+      return NULL;
+
+   bool defined = false;
+   agx_foreach_src(collect, c) {
+      if (collect->src[c].type == AGX_INDEX_UNDEF)
+         continue;
+      if (collect->src[c].type != AGX_INDEX_NORMAL ||
+          !scalar_publication_source(collect->src[c]))
+         return NULL;
+      defined = true;
+   }
+   return defined ? collect : NULL;
+}
+
+/* Component c of a splittable vector. An undefined one still takes its COPY,
+ * from the register of a component that is defined. */
+static agx_index
+split_write_component(const agx_instr *collect, unsigned c)
+{
+   agx_index component = collect->src[c];
+   for (unsigned i = 0; component.type == AGX_INDEX_UNDEF; ++i)
+      component = collect->src[i];
+
+   /* Liveness is recomputed by RA; drop the collect's annotations. */
+   component.kill = component.cache = component.discard = false;
+   return component;
+}
+
+/* The uniform an image write's descriptor index is a plain copy of, if
+ * imgwci can name it directly (f93, f99 3). 252 is the lowest limit of the
+ * AGX3 encoders. */
+static agx_index
+image_write_uniform_index(agx_index index, agx_instr *const *defs)
+{
+   const agx_instr *def =
+      index.type == AGX_INDEX_NORMAL ? defs[index.value] : NULL;
+   return def && scalar_publication_source(index) &&
+                def->op == AGX_OPCODE_MOV &&
+                agx3b_scalar_pub_uniform(def->src[0]) &&
+                def->src[0].value <= 252
+             ? def->src[0] : agx_null();
+}
+
+/* imgwci reads its coordinates and data from a private staging bank that one
+ * COPY per component fills, and its descriptor index from a register or a
+ * uniform. Collecting the components into contiguous registers first only
+ * adds moves and, for a splat, three registers' worth of copies of one value.
+ * Name the scalars and the uniform in the write instead. */
+bool
+agx3_split_image_writes(agx_context *ctx)
+{
+   if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
+        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C) ||
+       ctx->is_preamble || !ctx->alloc)
+      return false;
+
+   bool has_write = false;
+   bool immutable_uniforms = true;
+   agx_foreach_instr_global(ctx, I) {
+      has_write |= I->op == AGX_OPCODE_IMAGE_WRITE;
+      immutable_uniforms &= I->op != AGX_OPCODE_UNIFORM_STORE &&
+                            I->op != AGX_OPCODE_UNIFORM_FADD_AGX3 &&
+                            I->op != AGX_OPCODE_UNIFORM_FMUL_AGX3 &&
+                            I->op != AGX_OPCODE_UNIFORM_FFMA_AGX3;
+   }
+   if (!has_write)
+      return false;
+
+   agx_instr **defs = calloc(ctx->alloc, sizeof(*defs));
+   unsigned *other_uses = calloc(ctx->alloc, sizeof(*other_uses));
+   bool progress = false;
+   if (!defs || !other_uses)
+      goto out;
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d)
+         defs[I->dest[d].value] = I;
+      agx_foreach_ssa_src(I, s) {
+         if (I->op != AGX_OPCODE_IMAGE_WRITE || s > 1)
+            other_uses[I->src[s].value]++;
+      }
+   }
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op != AGX_OPCODE_IMAGE_WRITE || I->nr_srcs != 5)
+         continue;
+
+      if (immutable_uniforms) {
+         const agx_index uniform = image_write_uniform_index(I->src[4], defs);
+         if (!agx_is_null(uniform)) {
+            I->src[4] = uniform;
+            progress = true;
+         }
+      }
+
+      const agx_instr *data =
+         agx_channels(I->src[0]) == 4
+            ? split_write_collect(I->src[0], defs, other_uses) : NULL;
+      const unsigned coords = agx_channels(I->src[1]);
+      const agx_instr *coord =
+         coords == 2 || coords == 3
+            ? split_write_collect(I->src[1], defs, other_uses) : NULL;
+      if (!data && !coord)
+         continue;
+
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_instr *split = agx_alloc_instr(&b, I->op, 0, AGX3_SPLIT_WRITE_SRCS);
+      memcpy(&split->op, &I->op, sizeof(*I) - offsetof(agx_instr, op));
+      split->nr_srcs = AGX3_SPLIT_WRITE_SRCS;
+      split->agx3_split_write_data = data != NULL;
+      split->agx3_split_write_coords = coord != NULL;
+      agx_foreach_src(split, s)
+         split->src[s] = s < I->nr_srcs ? I->src[s] : agx_null();
+      for (unsigned c = 0; data && c < 4; ++c) {
+         split->src[agx3_image_write_data_src(split, c)] =
+            split_write_component(data, c);
+      }
+      for (unsigned c = 0; coord && c < coords; ++c) {
+         split->src[agx3_image_write_coord_src(split, c)] =
+            split_write_component(coord, c);
+      }
+
+      agx_builder_insert(&b.cursor, split);
+      agx_remove_instruction(I);
+      progress = true;
+   }
+
+out:
+   free(defs);
+   free(other_uses);
+   return progress;
+}
+
 bool
 agx3_fold_m5_zero_layers(agx_context *ctx)
 {

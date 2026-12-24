@@ -359,7 +359,7 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
 
       if ((is_agx3b || is_agx3c) && I->op == AGX_OPCODE_IMAGE_WRITE) {
          for (unsigned s = 0; s < I->nr_srcs; ++s) {
-            if (s == 0 || s == 1 || s == 4)
+            if (agx3_image_write_low_source(s))
                cap_ssa_limit(limits, flags, alloc, I->src[s], tex_limit,
                              SSA_BANK_TEX_GPR, &any);
          }

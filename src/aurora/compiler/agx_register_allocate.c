@@ -5959,7 +5959,7 @@ agx_ra(agx_context *ctx)
            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           I->op == AGX_OPCODE_IMAGE_WRITE) {
          for (unsigned s = 0; s < I->nr_srcs; ++s) {
-            if ((s == 0 || s == 1 || s == 4) &&
+            if (agx3_image_write_low_source(s) &&
                 I->src[s].type == AGX_INDEX_NORMAL)
                BITSET_SET(texture_gpr, I->src[s].value);
          }

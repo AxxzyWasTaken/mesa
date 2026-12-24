@@ -3046,6 +3046,47 @@ agx3_image_write_copy(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
       : agx3_stage_copy_source(enc, dest, src, kill, slot, wait, out, len);
 }
 
+/* The data and coordinate registers an image write stages, each a plain
+ * 32-bit register no higher than `last`. */
+static bool
+agx3_image_write_operands_ok(const agx_instr *I, unsigned coords, unsigned last)
+{
+   if (I->nr_srcs !=
+          (agx3_is_split_image_write(I) ? AGX3_SPLIT_WRITE_SRCS : 5) ||
+       agx_channels(I->src[0]) != (I->agx3_split_write_data ? 1 : 4) ||
+       agx_channels(I->src[1]) != (I->agx3_split_write_coords ? 1 : coords) ||
+       (I->agx3_split_write_coords && coords == 2 && !agx_is_null(I->src[9])))
+      return false;
+
+   for (unsigned c = 0; c < 4 + coords; ++c) {
+      const agx_index r = c < 4 ? agx3_image_write_data(I, c)
+                                : agx3_image_write_coord(I, c - 4);
+      if (!agx3_tex_plain_reg(r) || r.size != AGX_SIZE_32 ||
+          agx_channels(r) != 1 || (r.value & 1) || r.value > last)
+         return false;
+   }
+   return true;
+}
+
+/* Whether the COPY of data component c may discard its register. Scalar
+ * sources can repeat, so only the last read of a register by the write
+ * discards it: its descriptor index, the later data components and the first
+ * `coords_after` coordinates (those staged after the data) all follow. */
+static bool
+agx3_image_write_data_discard(const agx_instr *I, unsigned c,
+                              unsigned coords_after)
+{
+   const unsigned value = agx3_image_write_data(I, c).value;
+   bool discard = I->src[agx3_image_write_data_src(I, c)].discard &&
+                  (I->src[4].type != AGX_INDEX_REGISTER ||
+                   I->src[4].value != value);
+   for (unsigned i = c + 1; i < 4; ++i)
+      discard &= agx3_image_write_data(I, i).value != value;
+   for (unsigned i = 0; i < coords_after; ++i)
+      discard &= agx3_image_write_coord(I, i).value != value;
+   return discard;
+}
+
 static bool
 agx3_emit_storage_image_write(struct util_dynarray *emission,
                               enum agx_isa_encoding enc, enum agx_chip chip,
@@ -3069,9 +3110,16 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
       ((I->src[4].value == 0 && I->format == AGX_FORMAT_I8) ||
        (I->src[4].value == 1 &&
         (normalized || I->format == AGX_FORMAT_I8)));
+   const bool uniform_index =
+      I->src[4].type == AGX_INDEX_UNIFORM && I->src[4].size == AGX_SIZE_32 &&
+      agx_channels(I->src[4]) == 1 && !(I->src[4].value & 1) &&
+      I->src[4].value <= 254 && !I->src[4].memory && !I->src[4].abs &&
+      !I->src[4].neg && !I->src[4].kill && !I->src[4].cache &&
+      !I->src[4].discard;
    /* A bindless store names its descriptor set's uniform halves as the PBE
-    * heap (f79) and carries the PBE record index in a GPR (f92);
-    * hk_g17p_lower_storage_records() converts the byte offset to that index.
+    * heap (f79) and carries the PBE record index in a GPR (f92) or a uniform
+    * (f93); hk_g17p_lower_storage_records() converts the byte offset to that
+    * index.
     * Heap and index are independent operands, and the state operand's form
     * is independent of f70 (normalized data): int and uint encode alike. */
    const bool heap_state =
@@ -3080,10 +3128,11 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
       I->src[3].value <= 508 && !I->src[3].memory && !I->src[3].abs &&
       !I->src[3].neg && !I->src[3].kill && !I->src[3].cache &&
       !I->src[3].discard &&
-      agx3_tex_plain_reg(I->src[4]) &&
-      I->src[4].size == AGX_SIZE_32 && agx_channels(I->src[4]) == 1 &&
-      !(I->src[4].value & 1) && I->src[4].value <= 126 &&
-      !(I->src[4].cache && (I->src[4].discard || I->src[4].kill));
+      (uniform_index ||
+       (agx3_tex_plain_reg(I->src[4]) &&
+        I->src[4].size == AGX_SIZE_32 && agx_channels(I->src[4]) == 1 &&
+        !(I->src[4].value & 1) && I->src[4].value <= 126 &&
+        !(I->src[4].cache && (I->src[4].discard || I->src[4].kill))));
    /* Gallium on G17G names a statically bound image unit with an immediate
     * state index: the image's PBE record follows its texture records in the
     * stage table (image_records pairs), so that operand is the record, and
@@ -3114,14 +3163,9 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
                ((array || three_d) && I->format != AGX_FORMAT_I8) ||
                (I->format != AGX_FORMAT_I8 && I->format != AGX_FORMAT_I32 &&
                 I->format != AGX_FORMAT_U8NORM))) ||
-       I->nr_srcs != 5 ||
        (I->dim != AGX_DIM_2D && !array && !three_d) ||
        (wait_mask & ~((1u << slots) - 1)) != 0 ||
-       !agx3_tex_plain_reg(I->src[0]) || I->src[0].size != AGX_SIZE_32 ||
-       agx_channels(I->src[0]) != 4 || (I->src[0].value & 1) ||
-       I->src[0].value > (m5 ? 120 : 248) || !agx3_tex_plain_reg(I->src[1]) ||
-       I->src[1].size != AGX_SIZE_32 || agx_channels(I->src[1]) != coords ||
-       (I->src[1].value & 1) || I->src[1].value + 2 * (coords - 1) > (m5 ? 126 : 254) ||
+       !agx3_image_write_operands_ok(I, coords, m5 ? 126 : 254) ||
        !agx3_tex_imm(I->src[2], 0) ||
        (!immediate_state && !heap_state && !table_state)) {
       if (agx_compiler_debug & AGX_DBG_SHADERS)
@@ -3213,18 +3257,21 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
     * The scoreboard wait goes on the FIRST staged COPY of the group (the
     * coordinates), as for every other staged producer: a coordinate from an
     * outstanding device load must retire before it is copied. */
-   if (!agx3_image_write_copy(enc, bank, I->src[1].value, false, slot,
-                               wait_mask, coord_bytes, &coord_len) ||
+   if (!agx3_image_write_copy(enc, bank, agx3_image_write_coord(I, 0).value,
+                               false, slot, wait_mask, coord_bytes,
+                               &coord_len) ||
        !agx3_append(&staged, coord_bytes, coord_len) ||
-       !agx3_image_write_copy(enc, bank + 2, I->src[1].value + 2, false,
-                               slot, 0, coord_bytes, &coord_len) ||
+       !agx3_image_write_copy(enc, bank + 2, agx3_image_write_coord(I, 1).value,
+                               false, slot, 0, coord_bytes, &coord_len) ||
        !agx3_append(&staged, coord_bytes, coord_len) ||
        (three_d &&
-        (!agx3_image_write_copy(enc, bank + 4, I->src[1].value + 4, false,
+        (!agx3_image_write_copy(enc, bank + 4,
+                                 agx3_image_write_coord(I, 2).value, false,
                                  slot, 0, coord_bytes, &coord_len) ||
          !agx3_append(&staged, coord_bytes, coord_len))) ||
        (array &&
-        (!agx3_tex_stage_image_write_layer(enc, I->src[1].value + 4,
+        (!agx3_tex_stage_image_write_layer(enc,
+                                           agx3_image_write_coord(I, 2).value,
                                            bank + 6, slot, 0, false, false,
                                            layer_bytes, &layer_len) ||
          !agx3_append(&staged, layer_bytes, layer_len)))) {
@@ -3235,11 +3282,10 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
 
    for (unsigned c = 0; c < 4; ++c) {
       uint8_t bytes[AGX3_STAGE_MAX_LENGTH], len = 0;
-      const unsigned source = I->src[0].value + 2 * c;
-      const bool index_alias = m5 && heap_state && source == I->src[4].value;
-      if (!agx3_image_write_copy(enc, data_dest[c], source,
-                                  I->src[0].discard && !index_alias, slot, 0,
-                                  bytes, &len) ||
+      if (!agx3_image_write_copy(enc, data_dest[c],
+                                  agx3_image_write_data(I, c).value,
+                                  agx3_image_write_data_discard(I, c, 0), slot,
+                                  0, bytes, &len) ||
           !agx3_append(&staged, bytes, len)) {
          if (agx_compiler_debug & AGX_DBG_SHADERS)
             fprintf(stderr, "G17P imgwci data compose refusal: component=%u\n", c);
@@ -3252,8 +3298,9 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
       .wait_mask = wait_mask,
       .staging_bank = bank,
       .result_slot = slot,
-      .image_kind = heap_state ? AGX3_TEX_OPERAND_REGISTER :
-                                 AGX3_TEX_OPERAND_IMMEDIATE,
+      .image_kind = !heap_state   ? AGX3_TEX_OPERAND_IMMEDIATE :
+                    uniform_index ? AGX3_TEX_OPERAND_UNIFORM :
+                                    AGX3_TEX_OPERAND_REGISTER,
       .image_value = I->src[4].value,
       .image_kill = heap_state && (I->src[4].discard || I->src[4].kill),
       .normalized = normalized,
@@ -3418,13 +3465,10 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
    if (enc != AGX_ISA_ENCODING_AGX3C || !admitted_stage || !banks ||
        bank_floor + bank_span > bank_limit ||
        bank_limit > AGX3_STAGED_WRITE_LIMIT ||
-       I->nr_dests != 0 || I->nr_srcs != 5 ||
+       I->nr_dests != 0 ||
        (I->dim != AGX_DIM_2D && !array && !three_d) || !typed ||
        (wait_mask & ~UINT16_C(0xff)) ||
-       !agx3_tex_plain_reg(I->src[0]) || I->src[0].size != AGX_SIZE_32 ||
-       agx_channels(I->src[0]) != 4 || (I->src[0].value & 1) ||
-       !agx3_tex_plain_reg(I->src[1]) || I->src[1].size != AGX_SIZE_32 ||
-       agx_channels(I->src[1]) != coords || (I->src[1].value & 1) ||
+       !agx3_image_write_operands_ok(I, coords, AGX_NUM_REGS - 2) ||
        !agx3_tex_imm(I->src[2], 0) || (!implicit_heap && !uniform_heap) ||
        (!immediate_index && !register_index && !uniform_index)) {
       if (agx_compiler_debug & (AGX_DBG_SHADERS | AGX_DBG_REFUSE))
@@ -3499,15 +3543,18 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
    bool ok = true;
    for (unsigned c = 0; c < components && ok; ++c) {
       uint8_t bytes[AGX3_STAGE_MAX_LENGTH], len = 0;
-      ok = agx3_stage_copy_source(enc, bank + 2 * c, I->src[0].value + 2 * c,
-                                  I->src[0].discard, slot,
+      ok = agx3_stage_copy_source(enc, bank + 2 * c,
+                                  agx3_image_write_data(I, c).value,
+                                  agx3_image_write_data_discard(I, c, coords),
+                                  slot,
                                   c == 0 ? copy_wait : 0, bytes, &len) &&
            agx3_append(&staged, bytes, len);
    }
    for (unsigned c = 0; c < 2 + three_d && ok; ++c) {
       uint8_t bytes[AGX3_STAGE_MAX_LENGTH], len = 0;
-      ok = agx3_stage_copy_source(enc, x_half + 2 * c, I->src[1].value + 2 * c,
-                                  false, slot, 0, bytes, &len) &&
+      ok = agx3_stage_copy_source(enc, x_half + 2 * c,
+                                  agx3_image_write_coord(I, c).value, false,
+                                  slot, 0, bytes, &len) &&
            agx3_append(&staged, bytes, len);
    }
    /* The layer is the coordinate vector's last read, and takes its liveness
@@ -3515,10 +3562,10 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
     * discards it there (f27 1). */
    if (ok && array) {
       uint8_t bytes[AGX3_TEX_MAX_LENGTH], len = 0;
-      ok = agx3_tex_stage_image_write_layer(enc, I->src[1].value + 4,
-                                            x_half + 4, slot, 0,
-                                            I->src[1].cache,
-                                            I->src[1].discard, bytes, &len) &&
+      const agx_index layer = agx3_image_write_coord(I, 2);
+      ok = agx3_tex_stage_image_write_layer(enc, layer.value, x_half + 4, slot,
+                                            0, layer.cache, layer.discard,
+                                            bytes, &len) &&
            agx3_append(&staged, bytes, len);
    }
    if (ok) {

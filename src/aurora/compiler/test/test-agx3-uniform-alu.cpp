@@ -428,6 +428,145 @@ TEST(AGX3FetchBanks, SplitCoordinatesReplaceCollects)
    ralloc_free(mem);
 }
 
+static agx_index
+split_write_vector(agx_builder *b, std::vector<agx_index> components)
+{
+   agx_index vector = agx_vec_temp(b->shader, AGX_SIZE_32, components.size());
+   agx_instr *collect = agx_collect_to(b, vector, components.size());
+   for (unsigned c = 0; c < components.size(); ++c)
+      collect->src[c] = components[c];
+   return vector;
+}
+
+static agx_instr *
+split_write_nth(agx_context *ctx, unsigned n)
+{
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_IMAGE_WRITE && n-- == 0)
+         return I;
+   }
+   return NULL;
+}
+
+TEST(AGX3ImageWrite, SplitReadsScalarsAndUniformIndex)
+{
+   for (enum agx_isa_encoding encoding :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C,
+         AGX_ISA_ENCODING_AGX2}) {
+      SCOPED_TRACE(encoding);
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = encoding;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      const agx_index heap = agx_uniform(20, AGX_SIZE_64);
+      agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7);
+      agx_index z = agx_mov_imm(b, 32, 9), v = agx_mov_imm(b, 32, 11);
+      agx_index low = agx_mov(b, agx_uniform(12, AGX_SIZE_32));
+      agx_index high = agx_mov(b, agx_uniform(300, AGX_SIZE_32));
+      auto store = [&](agx_index data, agx_index coords, agx_index index,
+                       enum agx_dim dim) {
+         agx_image_write(b, data, coords, agx_immediate(0), heap, index, dim,
+                         false);
+      };
+
+      /* 0: a splat with a missing component, 3D, uniform index. */
+      store(split_write_vector(b, {v, v, agx_undef(AGX_SIZE_32), v}),
+            split_write_vector(b, {x, y, z}), low, AGX_DIM_3D);
+      /* 1: data that is a vector already, and an index out of range. */
+      agx_index whole = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      split_test_fetch(b, whole, split_write_vector(b, {x, y}), AGX_DIM_2D);
+      store(whole, split_write_vector(b, {y, x}), high, AGX_DIM_2D);
+      /* 2: vectors that something else needs, or that hold a uniform. */
+      agx_index shared = split_write_vector(b, {x, y});
+      split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), shared,
+                       AGX_DIM_2D);
+      store(split_write_vector(b, {v, v, v, agx_uniform(8, AGX_SIZE_32)}),
+            shared, z, AGX_DIM_2D);
+
+      const bool agx3 = encoding != AGX_ISA_ENCODING_AGX2;
+      EXPECT_EQ(agx3_split_image_writes(b->shader), agx3);
+
+      agx_instr *I = split_write_nth(b->shader, 0);
+      if (!agx3) {
+         EXPECT_EQ(I->nr_srcs, 5);
+         EXPECT_EQ(I->src[4].value, low.value);
+         ralloc_free(mem);
+         continue;
+      }
+      ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
+      EXPECT_TRUE(I->agx3_split_write_data && I->agx3_split_write_coords);
+      EXPECT_EQ(I->dim, AGX_DIM_3D);
+      for (unsigned c = 0; c < 4; ++c)
+         EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, c), v)) << c;
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 0), x));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 1), y));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 2), z));
+      EXPECT_EQ(I->src[3].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(I->src[4].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(I->src[4].value, 12u);
+
+      I = split_write_nth(b->shader, 1);
+      ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
+      EXPECT_FALSE(I->agx3_split_write_data);
+      EXPECT_TRUE(I->agx3_split_write_coords);
+      EXPECT_EQ(I->src[0].value, whole.value);
+      EXPECT_EQ(agx_channels(I->src[0]), 4u);
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 0), y));
+      EXPECT_TRUE(agx_is_null(I->src[9]));
+      EXPECT_EQ(I->src[4].value, high.value);
+
+      I = split_write_nth(b->shader, 2);
+      EXPECT_EQ(I->nr_srcs, 5);
+      EXPECT_EQ(I->src[1].value, shared.value);
+      EXPECT_EQ(I->src[4].value, z.value);
+
+      /* Nothing is left to do. */
+      EXPECT_FALSE(agx3_split_image_writes(b->shader));
+      ralloc_free(mem);
+   }
+}
+
+/* The shorter program has to win without costing anything else. */
+TEST(AGX3ImageWrite, SplitIsKeptOnlyWhenNothingRegresses)
+{
+   struct agx_shader_info base = {};
+   base.nr_gprs = 112;
+   base.stats.instrs = 1000;
+   base.stats.native = 1200;
+   base.stats.spills = base.stats.fills = 2;
+   base.stats.carriers = 4;
+   base.device_loads = 8;
+   base.nonloop_sample_overlaps = 5;
+   EXPECT_FALSE(agx3_image_write_split_better(&base, &base));
+
+   struct agx_shader_info better = base;
+   better.stats.instrs -= 3;
+   better.stats.native -= 3;
+   EXPECT_TRUE(agx3_image_write_split_better(&base, &better));
+
+   struct agx_shader_info worse = better;
+   worse.nr_gprs = 120;
+   EXPECT_FALSE(agx3_image_write_split_better(&base, &worse));
+   worse = better;
+   worse.stats.fills++;
+   EXPECT_FALSE(agx3_image_write_split_better(&base, &worse));
+   worse = better;
+   worse.scratch_size = 16;
+   EXPECT_FALSE(agx3_image_write_split_better(&base, &worse));
+   worse = better;
+   worse.stats.carriers++;
+   EXPECT_FALSE(agx3_image_write_split_better(&base, &worse));
+   worse = better;
+   worse.device_loads++;
+   EXPECT_FALSE(agx3_image_write_split_better(&base, &worse));
+   worse = better;
+   worse.nonloop_sample_overlaps--;
+   EXPECT_FALSE(agx3_image_write_split_better(&base, &worse));
+}
+
 TEST(AGX3FetchBanks, SplitCoordinatesAGX3B)
 {
    for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_MS, AGX_DIM_2D_ARRAY}) {
