@@ -478,6 +478,9 @@ TEST(WorkgroupTexTile, RejectsNegativeAndUnsafeCases)
       s->info.shared_element_index_agx = false;
       s->info.internal = true;
       EXPECT_FALSE(agx_nir_opt_workgroup_tex_tile(s));
+      s->info.internal = false;
+      s->info.cs.image_block_size_per_thread_agx = 8;
+      EXPECT_FALSE(agx_nir_opt_workgroup_tex_tile(s));
       ralloc_free(s);
    }
 

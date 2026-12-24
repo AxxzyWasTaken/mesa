@@ -1356,6 +1356,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             }
             use_block_store = true;
             key.block_fmt = (uint8_t)bfmt;
+            key.no_compute_cprog = agx_chip_native_g15(dev->dev.chip) ? 1 : 0;
          }
       } else if (!supports_compressed_pbe &&
                  ail_is_level_logically_compressed(layout,

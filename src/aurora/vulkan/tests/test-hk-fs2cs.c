@@ -4141,6 +4141,173 @@ check_stats_of_refusals(const char *path)
    free(pdev);
 }
 
+/* FS2CS compiles application VS+FS shaders, so the fused compute NIR must not
+ * carry nir_builder_init_simple_shader()'s info.internal flag (which triggers
+ * software IEEE flog2/fdiv/frcp expansion in agx_nir_lower_math). In AGX3B
+ * block-store mode, single-triangle draws keep the fallback !full_cover
+ * quadrant loop rolled while leaving the full_cover fast loop unrollable;
+ * two-triangle draws leave both loops unrollable so M3 (no compute CProg
+ * preamble) stays within HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS. */
+static void
+check_app_shader_internal_and_slow_loop_unroll(void)
+{
+   nir_shader *vs = make_fullscreen_vs();
+   nir_shader *fs = make_test_fs(TEST_FS_AFFINE_TEX);
+   struct agx_robustness vbo_rs = {0};
+
+   /* 1-triangle block-store draw: !info.internal, fast loop unrollable,
+    * fallback !full_cover loop marked dont_unroll. */
+   struct hk_fs2cs_key key1 = {
+      .vs_id = 910,
+      .fs_id = 911,
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_count = 1,
+      .block_fmt = HK_FS2CS_BLOCK_F16_4,
+      .pbe_set = 2,
+      .rts = {{.base_type = HK_FS2CS_RT_FLOAT,
+               .clamp_mode = HK_FS2CS_CLAMP_NONE,
+               .write_mask = 0xf,
+               .fs_loc = 0}},
+   };
+   nir_shader *cs1 = hk_nir_build_fs2cs(vs, fs, &key1, vbo_rs, NULL);
+   CHECK(cs1 != NULL);
+   CHECK(cs1->info.internal);
+   CHECK(cs1->info.app_math_agx);
+
+   nir_function_impl *impl1 = nir_shader_get_entrypoint(cs1);
+   unsigned fast_loops = 0, slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl1->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control ==
+                  nir_loop_control_dont_unroll);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs1);
+
+   /* 1-triangle block-store draw without compute CProg preamble (G15):
+    * both loops stay unrollable so setup stays under MAX_CS_GPRS. */
+   struct hk_fs2cs_key key1_nocprog = key1;
+   key1_nocprog.no_compute_cprog = 1;
+   nir_shader *cs1_nc = hk_nir_build_fs2cs(vs, fs, &key1_nocprog, vbo_rs, NULL);
+   CHECK(cs1_nc != NULL);
+   CHECK(cs1_nc->info.internal);
+   CHECK(cs1_nc->info.app_math_agx);
+   nir_function_impl *impl1_nc = nir_shader_get_entrypoint(cs1_nc);
+   fast_loops = 0;
+   slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl1_nc->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control == nir_loop_control_none);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs1_nc);
+
+   /* 2-triangle strip block-store draw: info.internal + app_math_agx, both loops unrollable. */
+   struct hk_fs2cs_key key2 = key1;
+   key2.num_verts = 4;
+   key2.topology = HK_FS2CS_TOPO_TRI_STRIP;
+   nir_shader *cs2 = hk_nir_build_fs2cs(vs, fs, &key2, vbo_rs, NULL);
+   CHECK(cs2 != NULL);
+   CHECK(cs2->info.internal);
+   CHECK(cs2->info.app_math_agx);
+
+   nir_function_impl *impl2 = nir_shader_get_entrypoint(cs2);
+   fast_loops = 0;
+   slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl2->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control == nir_loop_control_none);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs2);
+
+   /* 5-tap texelFetch block-store FS2CS draw: imageblock occupies threadgroup
+    * memory, so workgroup_tex_tile must skip it (keeping shared_size == 0)
+    * rather than adding shared memory that AGX3B compute launches reject. */
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "txf5_fs");
+   nir_def *fc = nir_f2i32(&fb, nir_trim_vector(&fb, nir_load_frag_coord(&fb), 2));
+   nir_def *px = nir_channel(&fb, fc, 0);
+   nir_def *py = nir_channel(&fb, fc, 1);
+   nir_def *tex_off = nir_load_preamble(&fb, 1, 16, .base = 32);
+   static const int offs[5][2] = {{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+   nir_def *sum = nir_imm_vec4(&fb, 0, 0, 0, 0);
+   for (unsigned i = 0; i < 5; ++i) {
+      nir_tex_instr *txf = nir_tex_instr_create(fb.shader, 3);
+      txf->op = nir_texop_txf;
+      txf->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txf->dest_type = nir_type_float32;
+      txf->coord_components = 2;
+      txf->src[0] = nir_tex_src_for_ssa(
+         nir_tex_src_coord,
+         nir_vec2(&fb, nir_iadd_imm(&fb, px, offs[i][0]),
+                  nir_iadd_imm(&fb, py, offs[i][1])));
+      txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&fb, 0));
+      txf->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_off);
+      nir_def_init(&txf->instr, &txf->def, 4, 32);
+      nir_builder_instr_insert(&fb, &txf->instr);
+      sum = nir_fadd(&fb, sum, &txf->def);
+   }
+   nir_io_semantics out_sem = {.location = FRAG_RESULT_DATA0, .num_slots = 1};
+   nir_store_output(&fb, sum, nir_imm_int(&fb, 0), .io_semantics = out_sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   nir_shader *cs_txf = hk_nir_build_fs2cs(vs, fb.shader, &key1, vbo_rs, NULL);
+   CHECK(cs_txf != NULL);
+   CHECK(cs_txf->info.internal);
+   CHECK(cs_txf->info.app_math_agx);
+   CHECK(cs_txf->info.cs.image_block_size_per_thread_agx != 0);
+   CHECK(cs_txf->info.shared_size == 0);
+   CHECK(!agx_nir_opt_workgroup_tex_tile(cs_txf));
+   CHECK(cs_txf->info.shared_size == 0);
+   ralloc_free(cs_txf);
+   ralloc_free(fb.shader);
+
+   ralloc_free(vs);
+   ralloc_free(fs);
+}
+
 int
 main(void)
 {
@@ -4184,6 +4351,7 @@ main(void)
    check_fs2cs_read_img_scope();
    check_fs2cs_buffer_active_cdm_ro_paired();
    check_agx3b_block_store_rmw_draw_shape();
+   check_app_shader_internal_and_slow_loop_unroll();
    check_stats_of_refusals(stats_path);
 
    unlink(stats_path);

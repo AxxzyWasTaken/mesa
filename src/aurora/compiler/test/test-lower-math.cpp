@@ -343,6 +343,28 @@ TEST_F(LowerMathTest, AppShaderUnmarkedTrigStaysStock)
    EXPECT_EQ(count_alu(nir_op_fsin), 1u);
 }
 
+TEST_F(LowerMathTest, InternalAppMathUsesAppLowering)
+{
+   /* Driver-synthesized shaders around application code (info.internal = true,
+    * info.app_math_agx = true) must take the application FP32 math path
+    * instead of software IEEE div_rn / soft_log2 / Payne-Hanek trig. */
+   b.shader->info.internal = true;
+   b.shader->info.app_math_agx = true;
+   nir_def *a = nir_undef(&b, 1, 32);
+   nir_def *d = nir_undef(&b, 1, 32);
+   nir_fdiv(&b, a, d);
+   nir_flog2(&b, a);
+   nir_fsin(&b, a);
+
+   ASSERT_TRUE(agx_nir_lower_fdiv(b.shader));
+   EXPECT_EQ(count_alu(nir_op_fdiv), 0u);
+   EXPECT_EQ(count_alu(nir_op_frcp), 1u);
+   EXPECT_EQ(count_alu(nir_op_fmul), 1u);
+   EXPECT_EQ(count_alu(nir_op_flog2), 1u);
+   EXPECT_FALSE(agx_nir_lower_sincos(b.shader));
+   EXPECT_EQ(count_alu(nir_op_fsin), 1u);
+}
+
 TEST_F(LowerMathTest, DivPreserveModeLowersEmittedMul)
 {
    /* The a * frcp(d) rewrite runs before denorm-preserve lowering, the

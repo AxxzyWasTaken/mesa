@@ -2794,6 +2794,11 @@ agx_nir_opt_workgroup_tex_tile(nir_shader *shader)
        shader->info.shared_element_index_agx)
       return false;
 
+   /* An imageblock lives in threadgroup memory. The launch does not support
+    * other threadgroup memory next to it. */
+   if (shader->info.cs.image_block_size_per_thread_agx)
+      return false;
+
    const unsigned wx = shader->info.workgroup_size[0];
    const unsigned wy = shader->info.workgroup_size[1];
    const unsigned wz = shader->info.workgroup_size[2];

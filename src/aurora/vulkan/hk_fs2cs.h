@@ -213,6 +213,7 @@ struct hk_fs2cs_key {
    uint8_t rt_count;            /* 1..HK_FS2CS_MAX_RTS */
    uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
    uint8_t block_fmt;           /* enum hk_fs2cs_block_fmt (0 = scalar PBE) */
+   uint8_t no_compute_cprog;    /* 1 when compute lacks CProg preambles (G15) */
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
 
