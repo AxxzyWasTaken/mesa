@@ -964,7 +964,8 @@ agx_gen10_private_compression_allowed(const struct agx_device *dev,
    return false;
 }
 
-/* Gen10 (AGX3C) private depth and stencil compression (AGX3D stays plain):
+/* Gen10 (HAL300: M5 / AGX3C and M6 / AGX3D) private depth and stencil
+ * compression:
  *   - 1x single-level 2D, 2D arrays, cubemaps, and cube arrays: Z32_FLOAT,
  *     Z16_UNORM, and S8_UINT (including both separated planes of Z32F_S8 and
  *     Z24S8);
@@ -979,16 +980,27 @@ static bool
 agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
                                             const struct pipe_resource *templ)
 {
-   if (!agx_chip_g17_m5(dev->chip) || templ->depth0 != 1 ||
+   if (!agx_chip_hal300_path(dev->chip) || templ->depth0 != 1 ||
        templ->last_level != 0 || templ->width0 < 16 || templ->height0 < 16 ||
        (templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL)))
       return false;
 
+   const bool agx3d = agx_chip_is_agx3d(dev->chip);
+
    if (templ->nr_samples <= 1) {
+      /* On G18G, keep S8_UINT plain until G18G 1x compressed PBE descriptors
+       * are supported (stencil blits write S8_UINT through a 2D PBE target). */
       const bool format_ok = templ->format == PIPE_FORMAT_Z32_FLOAT ||
                              templ->format == PIPE_FORMAT_Z16_UNORM ||
-                             templ->format == PIPE_FORMAT_S8_UINT;
+                             (!agx3d && templ->format == PIPE_FORMAT_S8_UINT);
       if (!format_ok)
+         return false;
+
+      /* On G18G, agx_g18_layered_d16_native() admits layered D16 renders only
+       * when the depth layout is uncompressed, so keep multi-layer Z16_UNORM
+       * plain. */
+      if (agx3d && templ->format == PIPE_FORMAT_Z16_UNORM &&
+          templ->array_size > 1)
          return false;
 
       if (templ->target == PIPE_TEXTURE_2D)
@@ -1002,7 +1014,9 @@ agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
       return false;
    }
 
-   if (templ->target != PIPE_TEXTURE_2D || templ->array_size > 1 ||
+   /* Keep multisample depth/stencil plain on G18G until G18G multisample
+    * compressed blit sources are supported. */
+   if (agx3d || templ->target != PIPE_TEXTURE_2D || templ->array_size > 1 ||
        (templ->nr_samples != 2 && templ->nr_samples != 4) ||
        !(dev->params.features & DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION))
       return false;

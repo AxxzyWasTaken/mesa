@@ -206,6 +206,7 @@ if with_tests and with_tools.contains('drm-shim')
     prog_python,
     args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_g17g_raster_state_test],
     env : ['ASAHI_SHIM_CHIP=g18g', 'ASAHI_GL_NOOP_SHIM=1',
+           'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
            'MESA_SHADER_CACHE_DISABLE=true'],
     suite : ['asahi'],
   )
@@ -613,6 +614,18 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
+  test(
+    'asahi-g18g-depth-compression',
+    prog_python,
+    args : [
+      files('tests/run-shim.py'), libasahi_noop_drm_shim,
+      asahi_m5_compression_test,
+    ],
+    env : ['ASAHI_SHIM_CHIP=g18g', 'ASAHI_GL_NOOP_SHIM=1',
+           'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+           'MESA_SHADER_CACHE_DISABLE=true'],
+    suite : ['asahi'],
+  )
 
   asahi_m5_primitive_budget_test = executable(
     'asahi-m5-primitive-budget',
