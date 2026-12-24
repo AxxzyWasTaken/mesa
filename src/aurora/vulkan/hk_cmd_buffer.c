@@ -4086,6 +4086,30 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   /* Everything below tells barriers apart by their scopes, and a stage it does
+    * not know costs a full flush. */
+   if (hk_dependency_reads_preprocess(pDependencyInfo)) {
+      const VkDependencyInfo *dep = pDependencyInfo;
+      STACK_ARRAY(VkMemoryBarrier2, memory, dep->memoryBarrierCount);
+      STACK_ARRAY(VkBufferMemoryBarrier2, buffers,
+                  dep->bufferMemoryBarrierCount);
+      STACK_ARRAY(VkImageMemoryBarrier2, images, dep->imageMemoryBarrierCount);
+      const bool lowered = memory && buffers && images;
+
+      if (lowered) {
+         VkDependencyInfo info;
+         hk_dependency_lower_preprocess(dep, &info, memory, buffers, images);
+         hk_CmdPipelineBarrier2(commandBuffer, &info);
+      }
+
+      STACK_ARRAY_FINISH(memory);
+      STACK_ARRAY_FINISH(buffers);
+      STACK_ARRAY_FINISH(images);
+      /* Out of memory: the barrier as given flushes more than it has to. */
+      if (lowered)
+         return;
+   }
+
    if (unlikely(cmd->as_build_pending.infos.size)) {
       if (!(cmd->state.render_stores & HK_RENDER_STORES_AVAILABLE) &&
           hk_as_build_pending_barrier_keeps(cmd, pDependencyInfo)) {

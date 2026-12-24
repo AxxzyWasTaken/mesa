@@ -368,6 +368,89 @@ hk_barrier_split_reason_name(enum hk_barrier_split_reason reason)
    return names[reason];
 }
 
+static bool
+scope_reads_preprocess(VkPipelineStageFlags2 stages, VkAccessFlags2 access)
+{
+   const VkAccessFlags2 writes = VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT |
+                                 VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+   return ((stages & VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT) ||
+           (access & VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT)) &&
+          !(access & writes);
+}
+
+static void
+lower_preprocess_scope(VkPipelineStageFlags2 *stages, VkAccessFlags2 *access)
+{
+   const VkPipelineStageFlags2 stage =
+      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+   const VkAccessFlags2 read = VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+
+   if (!scope_reads_preprocess(*stages, *access))
+      return;
+
+   if (*stages & stage)
+      *stages = (*stages & ~stage) | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   if (*access & read)
+      *access = (*access & ~read) | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+}
+
+#define READS_PREPROCESS(b)                                                    \
+   (scope_reads_preprocess((b)->srcStageMask, (b)->srcAccessMask) ||           \
+    scope_reads_preprocess((b)->dstStageMask, (b)->dstAccessMask))
+
+#define LOWER_PREPROCESS(b)                                                    \
+   do {                                                                        \
+      lower_preprocess_scope(&(b)->srcStageMask, &(b)->srcAccessMask);         \
+      lower_preprocess_scope(&(b)->dstStageMask, &(b)->dstAccessMask);         \
+   } while (0)
+
+bool
+hk_dependency_reads_preprocess(const VkDependencyInfo *dep)
+{
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      if (READS_PREPROCESS(&dep->pMemoryBarriers[i]))
+         return true;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      if (READS_PREPROCESS(&dep->pBufferMemoryBarriers[i]))
+         return true;
+   }
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      if (READS_PREPROCESS(&dep->pImageMemoryBarriers[i]))
+         return true;
+   }
+   return false;
+}
+
+void
+hk_dependency_lower_preprocess(const VkDependencyInfo *in,
+                               VkDependencyInfo *out, VkMemoryBarrier2 *memory,
+                               VkBufferMemoryBarrier2 *buffers,
+                               VkImageMemoryBarrier2 *images)
+{
+   for (uint32_t i = 0; i < in->memoryBarrierCount; ++i) {
+      memory[i] = in->pMemoryBarriers[i];
+      LOWER_PREPROCESS(&memory[i]);
+   }
+   for (uint32_t i = 0; i < in->bufferMemoryBarrierCount; ++i) {
+      buffers[i] = in->pBufferMemoryBarriers[i];
+      LOWER_PREPROCESS(&buffers[i]);
+   }
+   for (uint32_t i = 0; i < in->imageMemoryBarrierCount; ++i) {
+      images[i] = in->pImageMemoryBarriers[i];
+      LOWER_PREPROCESS(&images[i]);
+   }
+
+   *out = *in;
+   out->pMemoryBarriers = memory;
+   out->pBufferMemoryBarriers = buffers;
+   out->pImageMemoryBarriers = images;
+}
+
+#undef READS_PREPROCESS
+#undef LOWER_PREPROCESS
+
 bool
 hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep)
 {
