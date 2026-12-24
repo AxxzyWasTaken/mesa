@@ -2,17 +2,22 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * The line width in the draw record of M5 and M6 (run under the no-op DRM shim,
- * one run per chip).
+ * The line width in the draw's records (run under the no-op DRM shim, one run
+ * per chip).
  *
  * VK_POLYGON_MODE_LINE draws the edges of triangles as line segments, and
  * lineWidth is the width of those. So the width has to go out for lines and for
  * such edges, also after a draw that changes only the width or only the mode.
+ *
+ * The hardware takes the size of the corners in VK_POLYGON_MODE_POINT from the
+ * same field. Without polygonModePointSize they are 1 pixel wide.
  */
 #include "agx3b_vulkan_gpl_fast_link_shaders.h"
+#include "agx_hal200_draw_state.h"
 #include "agx_helpers.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_ppp_records_test.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -81,28 +86,68 @@ static const struct draw {
    {"corners, 16 wide", TRIANGLES, CORNERS, 16},
 };
 
-/* The words for the front and the back in the record hold the line width in bits
- * 8 to 15 and the polygon mode in bits 18 and 19. */
-#define FACE_RECORD 4
+struct face {
+   unsigned width, mode;
+};
+
+/* All chips have the line width in bits 8 to 15 and the polygon mode in bits 18
+ * and 19. */
+static struct face
+unpack_face(uint32_t word)
+{
+   return (struct face){.width = (word >> 8) & 0xff, .mode = (word >> 18) & 3};
+}
+
+/* The front and the back for the last draw, whose stream starts at begin. For M3
+ * to A18 Pro this is the state that the driver packed last. On M1 and M2, sent
+ * keeps what the draws before it have sent. */
+static void
+read_faces(struct hk_cmd_buffer *cmd, const uint8_t *begin,
+           struct ppp_records *sent, struct face faces[2])
+{
+   const struct hk_cs *cs = cmd->current_cs.gfx;
+   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
+
+   if (agx_chip_is_agx2_isa(chip)) {
+      ppp_records_read(cmd, begin, cs->current, sent);
+      const struct AGX_FRAGMENT_FACE *both[] = {&sent->front_face,
+                                                &sent->back_face};
+      for (unsigned i = 0; i < 2; ++i)
+         faces[i] = (struct face){both[i]->line_width, both[i]->polygon_mode};
+   } else if (agx_chip_native_agx3(chip)) {
+      const uint8_t *state = cmd->state.gfx.g17p_bind_tail_memo.state_cpu;
+      CHECK(state);
+      uint32_t record[AGX_PPP_HAL200_PRIMARY_FACE_LENGTH / 4];
+      memcpy(record, state + AGX_HAL200_PRIMARY_FACE_OFFSET, sizeof(record));
+      CHECK(record[0] == AGX_PPP_HAL200_PRIMARY_FACE_HEADER);
+      faces[0] = unpack_face(record[2]);
+      faces[1] = unpack_face(record[4]);
+   } else {
+      CHECK(cs->m5_ppp_emitted_valid);
+      const struct agx_ppp_hal300_graphics_core *core =
+         &cs->m5_ppp_emitted_state;
+      const unsigned primary_face = 4;
+      uint32_t record[4];
+      CHECK(core->lengths[primary_face] >= sizeof(record));
+      memcpy(record, core->bytes + core->offsets[primary_face],
+             sizeof(record));
+      faces[0] = unpack_face(record[2]);
+      faces[1] = unpack_face(record[3]);
+   }
+}
 
 static void
-check_draw(const struct hk_cs *cs, unsigned samples, bool dynamic,
+check_draw(const struct face faces[2], unsigned samples, bool dynamic,
            const struct draw *d)
 {
-   CHECK(cs && cs->m5_ppp_emitted_valid);
-   const struct agx_ppp_hal300_graphics_core *core = &cs->m5_ppp_emitted_state;
-   uint32_t record[4];
-   CHECK(core->lengths[FACE_RECORD] >= sizeof(record));
-   memcpy(record, core->bytes + core->offsets[FACE_RECORD], sizeof(record));
-
    const unsigned want_mode =
       d->mode == EDGES ? 1 : (d->mode == CORNERS ? 2 : 0);
    const float expected_w =
       (d->topology == TRIANGLES && d->mode == CORNERS) ? 1.0f : d->width;
    const unsigned want_width = agx_pack_line_width(expected_w);
    for (unsigned back = 0; back < 2; ++back) {
-      const unsigned width = (record[2 + back] >> 8) & 0xff;
-      const unsigned mode = (record[2 + back] >> 18) & 3;
+      const unsigned width = faces[back].width;
+      const unsigned mode = faces[back].mode;
       /* Nothing reads the width of filled triangles. */
       const bool has_width =
          d->topology == LINES || d->mode == EDGES || d->mode == CORNERS;
@@ -275,6 +320,8 @@ check(VkCommandPool pool, VkShaderModule vs, VkShaderModule fs,
       .pColorAttachments = &att,
    };
    PROC(CmdBeginRendering)(cb, &rendering);
+   struct hk_cs *cs = NULL;
+   struct ppp_records sent = {0};
    for (unsigned i = 0; i < ARRAY_SIZE(draws); ++i) {
       const struct draw *d = &draws[i];
       if (!dynamic || !i)
@@ -285,8 +332,13 @@ check(VkCommandPool pool, VkShaderModule vs, VkShaderModule fs,
          PROC(CmdSetPolygonModeEXT)(cb, d->mode);
          PROC(CmdSetLineWidth)(cb, d->width);
       }
+      const uint8_t *begin = cs ? cs->current : NULL;
       PROC(CmdDraw)(cb, 6, 1, 0, 0);
-      check_draw(cmd->current_cs.gfx, samples, dynamic, d);
+      CHECK(cmd->current_cs.gfx && (!cs || cmd->current_cs.gfx == cs));
+      cs = cmd->current_cs.gfx;
+      struct face faces[2];
+      read_faces(cmd, begin ? begin : cs->start, &sent, faces);
+      check_draw(faces, samples, dynamic, d);
    }
    PROC(CmdEndRendering)(cb);
    CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);

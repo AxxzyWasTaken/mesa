@@ -300,9 +300,10 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # The line width of lines and of triangles drawn as lines. Only the chips whose
-  # draw record hk_cs.m5_ppp_emitted_state keeps.
-  foreach chip : ['g17s', 'g17d', 'g18g']
+  # The line width of lines and of triangles drawn as lines, and the size of the
+  # corners of triangles drawn as points.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g17d', 'g18g']
     test(
       'hk-' + chip + '-line-width',
       prog_python,
