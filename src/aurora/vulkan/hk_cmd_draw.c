@@ -33706,10 +33706,8 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    uint32_t vdm_pipeline_raw_template = 0;
    uint32_t draw_state_offset = 0;
 
-   struct hk_vdm_allocation *draw_ids_span = NULL;
-   struct hk_vdm_allocation *coalesced_cmds_span = NULL;
-   struct hk_vdm_allocation *sub_ioto_span = NULL;
-   struct hk_vdm_allocation *sub_vdm_spans[HK_INDIRECT_VDM_MAX_SLICES] = {0};
+   struct hk_cmd_gpu_build build;
+   hk_cmd_gpu_begin(cmd, &build);
    struct agx_bo *sub_ioto_bo = NULL;
    struct hk_linked_shader *linked_hw_vs = NULL;
 
@@ -33844,16 +33842,13 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    if (!hk_agx3_vdm_stream_target(cmd, return_va, &return_compact))
       goto fallback;
 
-   struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
-
    if (coalesce) {
       const size_t coalesced_cmds_B = (size_t)max_draw_count * cmd_size;
-      struct agx_ptr coalesced_cmds;
-      if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_DATA_GPU, coalesced_cmds_B,
-                                 16, &coalesced_cmds, &coalesced_cmds_span) !=
-          VK_SUCCESS)
+      struct hk_cmd_gpu_piece coalesced_cmds;
+      if (hk_cmd_gpu_alloc(cmd, &build, HK_CMD_SLAB_DATA_GPU, coalesced_cmds_B,
+                           16, &coalesced_cmds) != VK_SUCCESS)
          goto fallback;
-      coalesced_cmds_gpu = coalesced_cmds.gpu;
+      coalesced_cmds_gpu = coalesced_cmds.addr;
       if (!coalesced_cmds_gpu || (coalesced_cmds_gpu & 15u) != 0 ||
           coalesced_cmds_gpu >= va_limit ||
           coalesced_cmds_B > va_limit - coalesced_cmds_gpu)
@@ -33863,11 +33858,11 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    if (republishes) {
       if (uses_draw_id) {
          const size_t draw_ids_B = (size_t)max_draw_count * sizeof(uint32_t);
-         struct agx_ptr draw_ids;
-         if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_DATA_GPU, draw_ids_B, 64,
-                                    &draw_ids, &draw_ids_span) != VK_SUCCESS)
+         struct hk_cmd_gpu_piece draw_ids;
+         if (hk_cmd_gpu_alloc(cmd, &build, HK_CMD_SLAB_DATA_GPU, draw_ids_B, 64,
+                              &draw_ids) != VK_SUCCESS)
             goto fallback;
-         draw_ids_gpu = draw_ids.gpu;
+         draw_ids_gpu = draw_ids.addr;
          if (!draw_ids_gpu || draw_ids_gpu >= va_limit ||
              draw_ids_B > va_limit - draw_ids_gpu)
             goto fallback;
@@ -33915,12 +33910,12 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
             goto fallback;
          }
       } else if (total_ioto_B <= HK_CMD_SLAB_MAX_SIZE) {
-         struct agx_ptr sub_ioto;
-         if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_IOTO_GPU, total_ioto_B,
-                                    AGX_IOTO_PROGRAM_ALIGNMENT, &sub_ioto,
-                                    &sub_ioto_span) != VK_SUCCESS)
+         struct hk_cmd_gpu_piece sub_ioto;
+         if (hk_cmd_gpu_alloc(cmd, &build, HK_CMD_SLAB_IOTO_GPU, total_ioto_B,
+                              AGX_IOTO_PROGRAM_ALIGNMENT,
+                              &sub_ioto) != VK_SUCCESS)
             goto fallback;
-         ioto_out_gpu = sub_ioto.gpu;
+         ioto_out_gpu = sub_ioto.addr;
       } else {
          sub_ioto_bo =
             agx_bo_create(&dev->dev, total_ioto_B, AGX_IOTO_PROGRAM_ALIGNMENT,
@@ -33996,32 +33991,30 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
       if (slice_vdm_bytes > HK_CMD_SLAB_MAX_SIZE)
          goto fallback;
 
-      struct agx_ptr sub_vdm;
-      if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_VDM_GPU, slice_vdm_bytes,
-                                 256, &sub_vdm, &sub_vdm_spans[s]) !=
-          VK_SUCCESS)
+      struct hk_cmd_gpu_piece sub_vdm;
+      if (hk_cmd_gpu_alloc(cmd, &build, HK_CMD_SLAB_VDM_GPU, slice_vdm_bytes,
+                           256, &sub_vdm) != VK_SUCCESS)
          goto fallback;
 
-      uint64_t slice_vdm_gpu = sub_vdm.gpu;
+      uint64_t slice_vdm_gpu = sub_vdm.addr;
       uint64_t slice_vdm_compact = 0;
       const uint64_t last_chunk_off =
          coalesce && slice_wgs > 1u
             ? (uint64_t)(slice_wgs - 1u) * slice_chunk_vdm_stride_B
             : 0u;
       if (hk_g17p_vdm_low_window_enabled(&dev->dev)) {
-         if (sub_vdm_spans[s]->alias) {
+         if (sub_vdm.alias) {
             uint32_t alias_compact = 0;
-            if (!agx_g17p_vdm_alias_compact(sub_vdm_spans[s]->alias,
-                                            &alias_compact))
+            if (!agx_g17p_vdm_alias_compact(sub_vdm.alias, &alias_compact))
                goto fallback;
             if (last_chunk_off &&
-                (!agx_g17p_vdm_alias_range_valid(sub_vdm_spans[s]->alias,
+                (!agx_g17p_vdm_alias_range_valid(sub_vdm.alias,
                                                  slice_vdm_bytes) ||
                  (uint64_t)alias_compact + last_chunk_off > UINT32_MAX))
                goto fallback;
             /* Write and fetch the sub-stream through the same GPU VA so CDM
              * writes and VDM reads stay coherent without dual-VA aliasing. */
-            slice_vdm_gpu = sub_vdm_spans[s]->alias;
+            slice_vdm_gpu = sub_vdm.alias;
             slice_vdm_compact = alias_compact;
          } else {
             uint64_t end_compact = 0;
@@ -34117,14 +34110,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    }
 
    /* Commit allocations and main-stream jump. */
-   if (draw_ids_span)
-      list_addtail(&draw_ids_span->link, &cmd->vdm_allocations);
-   if (coalesced_cmds_span)
-      list_addtail(&coalesced_cmds_span->link, &cmd->vdm_allocations);
-   if (sub_ioto_span)
-      list_addtail(&sub_ioto_span->link, &cmd->vdm_allocations);
-   for (uint32_t s = 0; s < num_slices; ++s)
-      list_addtail(&sub_vdm_spans[s]->link, &cmd->vdm_allocations);
+   hk_cmd_gpu_commit(cmd, &build);
    if (sub_ioto_bo)
       util_dynarray_append(&cmd->large_bos, sub_ioto_bo);
    if (in_ioto_block) {
@@ -34212,16 +34198,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    return true;
 
 fallback:
-   if (draw_ids_span)
-      hk_device_free_span(dev, draw_ids_span);
-   if (coalesced_cmds_span)
-      hk_device_free_span(dev, coalesced_cmds_span);
-   if (sub_ioto_span)
-      hk_device_free_span(dev, sub_ioto_span);
-   for (uint32_t s = 0; s < num_slices; ++s) {
-      if (sub_vdm_spans[s])
-         hk_device_free_span(dev, sub_vdm_spans[s]);
-   }
+   hk_cmd_gpu_abort(cmd, &build);
    if (sub_ioto_bo)
       agx_bo_unreference(&dev->dev, sub_ioto_bo);
    hk_agx3_close_dangling_bind_tail(cmd, cs, tail_emitted);
@@ -34236,16 +34213,7 @@ fallback:
           hk_indirect_gpu_refuse(cmd, why);
 
 fallback_err:
-   if (draw_ids_span)
-      hk_device_free_span(dev, draw_ids_span);
-   if (coalesced_cmds_span)
-      hk_device_free_span(dev, coalesced_cmds_span);
-   if (sub_ioto_span)
-      hk_device_free_span(dev, sub_ioto_span);
-   for (uint32_t s = 0; s < num_slices; ++s) {
-      if (sub_vdm_spans[s])
-         hk_device_free_span(dev, sub_vdm_spans[s]);
-   }
+   hk_cmd_gpu_abort(cmd, &build);
    if (sub_ioto_bo)
       agx_bo_unreference(&dev->dev, sub_ioto_bo);
    return true;

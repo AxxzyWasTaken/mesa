@@ -1518,6 +1518,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    memset(cmd->g17p_vdm_recent_allocations, 0,
           sizeof(cmd->g17p_vdm_recent_allocations));
    memset(cmd->g17p_vdm_recent_bos, 0, sizeof(cmd->g17p_vdm_recent_bos));
+   memset(cmd->gpu_chunks, 0, sizeof(cmd->gpu_chunks));
 
    if (cmd->used_gfx)
       hk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);

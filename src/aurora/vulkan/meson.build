@@ -4210,6 +4210,21 @@ if with_tests
       '-Wl,--wrap=__vk_errorf']),
     timeout : 30, suite : ['asahi'])
 
+  # Memory of GPU-built multi-draws: chunks, abandoned draws and resets.
+  test('hk_cmd_gpu_build', executable('hk_cmd_gpu_build_test',
+    files('tests/test-hk-cmd-gpu-build.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=__vk_errorf',
+      '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=agx_bo_bind',
+      '-Wl,--wrap=util_vma_heap_alloc']),
+    timeout : 30, suite : ['asahi'])
+
   test('hk_cs_pregfx_fuse', executable('hk_cs_pregfx_fuse_test',
     files('tests/test-hk-cs-pregfx-fuse.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
