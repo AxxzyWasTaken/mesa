@@ -28087,6 +28087,166 @@ TEST_F(AGX3PackBinary, M5VertexStoreWrapWaitsOnPriorUvswSlot)
              code + bin.size);
 }
 
+/* G18G compares two halves in a branch, but not two negated ones. -a < -b must
+ * become a > b, with the same result for zeros, infinities and NaN. An abs and
+ * a minus on one side only must stay. */
+TEST_F(AGX3PackBinary, G18GBranchOnTwoNegatedHalves)
+{
+   enum { NEG = 1, ABS = 2, ONE = 4 };
+   static const char *const names[] = {"half", "-half", "|half|", "-|half|",
+                                       "1.0"};
+   /* With one minus the packer only takes -half against a constant. The
+    * optimizer does not make the others, but their meaning must stay too. */
+   static const struct {
+      unsigned lhs, rhs;
+      bool packs;
+   } cases[] = {
+      {NEG, NEG, true},        {NEG | ABS, NEG, true},
+      {NEG, NEG | ABS, true},  {NEG | ABS, NEG | ABS, true},
+      {NEG, ONE, true},        {ONE, NEG, true},
+      {NEG, 0, false},         {0, NEG, false},
+      {NEG, ABS, false},       {ABS, NEG, false},
+      {NEG | ABS, 0, false},   {0, NEG | ABS, false},
+      {NEG | ABS, ONE, false}, {ONE, NEG | ABS, false},
+   };
+   static const uint16_t halves[] = {
+      0x0000, 0x8000, 0x3c00, 0xbc00, 0x3e00, 0x0001, 0x7c00, 0xfc00, 0x7e00,
+   };
+   auto holds = [](unsigned cond, float a, float b) {
+      switch (cond) {
+      case AGX_FCOND_EQ:  return a == b;
+      case AGX_FCOND_LT:  return a < b;
+      case AGX_FCOND_GT:  return a > b;
+      case AGX_FCOND_GE:  return a >= b;
+      case AGX_FCOND_LE:  return a <= b;
+      case AGX_FCOND_LTN: return !(a >= b);
+      case AGX_FCOND_GTN: return !(a <= b);
+      default:            return false;
+      }
+   };
+
+   /* Bits: invert, then the case */
+   for (unsigned i = 0; i < 2 * ARRAY_SIZE(cases); ++i) {
+      const auto &t = cases[i / 2];
+      const bool invert = i & 1;
+      for (enum agx_fcond cond :
+           {AGX_FCOND_EQ, AGX_FCOND_LT, AGX_FCOND_GT, AGX_FCOND_GE,
+            AGX_FCOND_LE, AGX_FCOND_LTN, AGX_FCOND_GTN}) {
+         SCOPED_TRACE(testing::Message()
+                      << names[t.lhs] << " against " << names[t.rhs]
+                      << ", condition " << cond << (invert ? " inverted" : ""));
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         agx_shader_info info = {};
+         b->shader->out = &info;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+         auto side = [&](unsigned reg, unsigned signs) {
+            agx_index half = agx_preload(b, agx_register(reg, AGX_SIZE_16));
+            half.neg = signs & NEG;
+            half.abs = signs & ABS;
+            return signs == ONE ? agx_immediate_f(1.0f) : half;
+         };
+         const agx_index lhs = side(0, t.lhs), rhs = side(1, t.rhs);
+         agx_instr *cmp = agx_if_fcmp(b, lhs, rhs, 1, cond, invert, NULL);
+         agx_pop_exec(b, 1);
+         agx_stop(b);
+         agx_lower_agx3_cf_constants(b->shader);
+
+         bool same = true;
+         for (uint16_t p : halves) {
+            for (uint16_t q : halves) {
+               auto read = [&](agx_index src) {
+                  const bool imm = src.type == AGX_INDEX_IMMEDIATE;
+                  EXPECT_TRUE(imm || src.value == lhs.value ||
+                              src.value == rhs.value);
+                  float v =
+                     imm ? agx_minifloat_decode(src.value)
+                         : _mesa_half_to_float(src.value == lhs.value ? p : q);
+                  v = src.abs ? fabsf(v) : v;
+                  return src.neg ? -v : v;
+               };
+               same &= (holds(cmp->fcond, read(cmp->src[0]),
+                              read(cmp->src[1])) != cmp->invert_cond) ==
+                       (holds(cond, read(lhs), read(rhs)) != invert);
+            }
+         }
+         EXPECT_TRUE(same);
+
+         if (t.packs) {
+            agx_ra(b->shader);
+            agx_lower_pseudo(b->shader);
+            agx_opt_register_cache(b->shader);
+            EXPECT_FALSE(pack(b).empty()) << agx3_last_pack_refusal();
+         }
+      }
+   }
+}
+
+/* The same from NIR: `if (0 < a - b)` on two float16 values, and as the exit
+ * of a loop. */
+TEST_F(AGX3PackBinary, Agx3BranchOnSignOfHalfDifferenceCompiles)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      /* Bits: a loop, the zero comes second, >= instead of <. */
+      for (unsigned i = 0; i < 8; ++i) {
+         const bool in_loop = i & 1, zero_second = i & 2, ge = i & 4;
+         SCOPED_TRACE(testing::Message()
+                      << agx_chip_name(chip) << (in_loop ? " loop " : " if ")
+                      << (zero_second ? "a - b" : "0") << (ge ? " >= " : " < ")
+                      << (zero_second ? "0" : "a - b"));
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "agx3 half difference");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *buf = agx_test_load_preamble(&b, 1, 64, 0);
+         nir_def *tid = nir_load_local_invocation_index(&b);
+         nir_def *addr =
+            nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, tid, 4)));
+         if (in_loop)
+            nir_push_loop(&b);
+
+         nir_def *w = nir_load_global(&b, 1, 32, addr, .align_mul = 16);
+         nir_def *h = nir_load_global(&b, 2, 16, nir_iadd_imm(&b, addr, 4),
+                                      .align_mul = 4);
+         nir_def *zero = nir_imm_floatN_t(&b, 0.0, 16);
+         nir_def *d =
+            nir_fsub(&b, nir_channel(&b, h, 0), nir_channel(&b, h, 1));
+         nir_def *l = zero_second ? d : zero, *r = zero_second ? zero : d;
+         nir_def *c = ge ? nir_fge(&b, l, r) : nir_flt(&b, l, r);
+         if (in_loop)
+            nir_break_if(&b, c);
+         else
+            nir_push_if(&b, c);
+         nir_store_global(&b, nir_fmul(&b, w, w), addr, .align_mul = 16);
+         if (in_loop)
+            nir_pop_loop(&b, NULL);
+         else
+            nir_pop_if(&b, NULL);
+
+         agx_shader_key k = {};
+         agx_device_key_set_target(&k.dev, chip);
+         k.no_preamble = true;
+         k.reserved_preamble = 16;
+         if (k.dev.encoding == AGX_ISA_ENCODING_AGX3B)
+            agx_preprocess_nir_native(b.shader, chip);
+         else
+            agx_preprocess_nir_m5_chip(b.shader, chip);
+
+         agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &k, &part))
+            << agx_last_compile_refusal();
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 /* On G18G (M6), all-half register shifts (BFI/sll and BFEIL/srl with a 16-bit
  * register shift count) encode 8-bit half register indices (0..255), matching
  * agx3_alu_shift_reg(). High-pressure geometry shaders in 8bit_storage place

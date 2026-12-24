@@ -8075,6 +8075,15 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
          if ((I->op == AGX_OPCODE_IF_FCMP ||
               I->op == AGX_OPCODE_WHILE_FCMP ||
               I->op == AGX_OPCODE_BREAK_IF_FCMP) && I->nr_srcs == 2) {
+            /* The comparison of two halves has no neg. NIR leaves 0 < a - b as
+             * -a < -b, which is a > b, for NaN too. */
+            if (I->src[0].size == AGX_SIZE_16 &&
+                I->src[1].size == AGX_SIZE_16 && I->src[0].neg &&
+                I->src[1].neg) {
+               I->src[0].neg = I->src[1].neg = false;
+               I->fcond = agx_fcond_mirror(I->fcond);
+               progress = true;
+            }
             for (unsigned s = 0; s < 2; ++s) {
                if (I->src[s].type != AGX_INDEX_NORMAL ||
                    I->src[s].size != AGX_SIZE_16 ||
