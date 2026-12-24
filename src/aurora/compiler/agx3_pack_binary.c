@@ -15865,10 +15865,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          ? agx3_g17g_deferred_colour_wait(ctx) : NULL;
    /* The partition a non-MRT colour transaction belongs to selects its
     * classes, exactly as the MRT protocol selects a lone store's. */
+   const bool lone_tile_colour =
+      !g17p_mrt.valid && !ctx->key->fs.ignore_tib_dependencies &&
+      (g17p_colour_protocol || g17p_blend_protocol ||
+       (tile_stores_left == 1 && !g17p_sample_colour_stores &&
+        !g18_sample_colour_stores));
    unsigned g17p_lone_pair = 0;
    if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
-       ctx->stage == MESA_SHADER_FRAGMENT &&
-       !g17p_mrt.valid && (g17p_colour_protocol || g17p_blend_protocol) &&
+       ctx->stage == MESA_SHADER_FRAGMENT && lone_tile_colour &&
        !agx3_g17p_lone_colour_pair(ctx, &g17p_lone_pair))
       AGX3_PACK_FAIL();
    /* The fused colour link template is the class-12 form only. */
@@ -15877,9 +15881,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                                   g17p_lone_pair == 0);
    ctx->agx3_colour_link.colour_classes =
       g17p_mrt.valid ? g17p_mrt.classes
-                     : (g17p_colour_protocol || g17p_blend_protocol
-                           ? BITFIELD_BIT(g17p_lone_pair)
-                           : 0);
+                     : (lone_tile_colour ? BITFIELD_BIT(g17p_lone_pair) : 0);
    ctx->agx3_colour_link.interlock = interlock;
    /* The interlock's own bracket, for a program that also accesses the tile
     * or needs a final release: the classes acquired at its wait and released

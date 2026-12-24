@@ -569,7 +569,7 @@ static inline struct agx_tilebuffer_layout
 agx_fs_epilog_tilebuffer_layout(const struct agx_fs_epilog_key *key)
 {
    struct agx_tilebuffer_layout tib =
-      key->g18_native_mixed
+      key->g18_native_mixed && !key->native_spills
          ? agx_build_tilebuffer_layout_g18_mixed(key->rt_formats,
                                                  ARRAY_SIZE(key->rt_formats))
       : key->rt0_resident

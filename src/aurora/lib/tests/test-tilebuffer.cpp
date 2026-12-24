@@ -1524,6 +1524,37 @@ TEST(Tilebuffer, G18GNativeMixedEpilogMask)
       agx_build_tilebuffer_layout_g18_mixed_layered(layered_wide, 5, true);
    EXPECT_EQ(agx_g18g_native_mixed_layered_mask(&layered_wide_tib), 0u);
    EXPECT_EQ(agx_g18g_native_mixed_layered_epilog_mask(&layered_wide_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_resident_epilog_mask(&layered_wide_tib), 0u);
+
+   /* Layered 1x spilling layouts keep index-ordered resident targets in the
+    * 32B layered tile; resident_epilog_mask exposes them while the unspilled
+    * masks stay 0. */
+   enum pipe_format layered_8x16f[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   struct agx_tilebuffer_layout layered_8x16f_tib =
+      agx_build_tilebuffer_layout_resident(layered_8x16f, 8, 1, true, 32, 32768,
+                                           2048, 0);
+   EXPECT_TRUE(agx_tilebuffer_spills(&layered_8x16f_tib));
+   EXPECT_EQ(agx_g18g_native_mixed_layered_mask(&layered_8x16f_tib), 0u);
+   EXPECT_EQ(agx_g18g_native_mixed_resident_epilog_mask(&layered_8x16f_tib),
+             0xfu);
+
+   enum pipe_format layered_8x32f[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   struct agx_tilebuffer_layout layered_8x32f_tib =
+      agx_build_tilebuffer_layout_resident(layered_8x32f, 8, 1, true, 32, 32768,
+                                           2048, 0);
+   EXPECT_TRUE(agx_tilebuffer_spills(&layered_8x32f_tib));
+   EXPECT_EQ(agx_g18g_native_mixed_resident_epilog_mask(&layered_8x32f_tib),
+             0x3u);
 
    struct agx_tilebuffer_layout msaa_tib =
       agx_build_tilebuffer_layout_resident(rgba8, 3, 4, false, 64, 65536, 2048,

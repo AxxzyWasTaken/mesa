@@ -21316,6 +21316,8 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    key->epilog.g18_native_mixed =
       agx_chip_native_mixed_epilog(dev->dev.chip) &&
       (agx_g18g_native_mixed_layered_mask(in->tib) != 0 ||
+       (agx_tilebuffer_spills(in->tib) &&
+        agx_g18g_native_mixed_resident_epilog_mask(in->tib) != 0) ||
        (has_masked_rt &&
         (agx_g18g_word_mrt_mask(in->tib) != 0 ||
          agx_g18g_raw32_mrt_mask(in->tib) != 0) &&
