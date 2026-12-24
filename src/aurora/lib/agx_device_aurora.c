@@ -256,16 +256,16 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    if (info.hal_generation < 200)
       f |= DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
    /* Partial renders ordered behind the fragment work a render's fragment
-    * half waits for, as stock reports them: only where the firmware holds a
-    * tiler-heap overflow partial render back while that fragment work is
-    * outstanding, the HAL300 protocol (M5, and the A18 Pro on 27.2, which
-    * keeps HAL200 silicon). Classic and HAL200 firmware (T6041 26B123 among
-    * them) runs the partial render while the render tiles, without its
-    * fragment waits. Without the bit, Borealis orders tile hazards in both
-    * halves and keeps complete writes of one attachment in order
+    * half waits for: either advertised explicitly by the kernel
+    * (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS: Classic kernels with explicit
+    * FS-ring prior barriers and HAL300/HAL400 kernels) or implied on legacy
+    * HAL300 kernels that predate the feature bit (m5_commands). Older Classic
+    * kernels without the bit and HAL200 kernels leave it clear, keeping
+    * Borealis conservative on tile hazards in both halves
     * (hk_device::load_hazard_frag, unordered_partial_renders). */
    const bool m5_commands = agx_aurora_v2_m5_commands(&info);
-   if (m5_commands)
+   if ((info.feat_compat & DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS) ||
+       m5_commands)
       f |= DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
    /* As stock reports them: AS builds and mesh output where the kernel takes
     * AS_BUILD and keeps mesh renders apart (Classic, HAL200), whole-attachment
@@ -404,6 +404,7 @@ agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       va = agx_va_alloc(dev, size, align, va_flags, 0);
    if (!va) {
       fprintf(stderr, "aurora v2: failed to allocate BO VMA\n");
+      errno = ENOSPC;
       return NULL;
    }
 

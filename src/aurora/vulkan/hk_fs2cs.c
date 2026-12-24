@@ -1727,17 +1727,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    root_copy.draw.geometry_params = params_gpu;
    root_copy.draw.vs_constant_data_addr = vs_const;
    root_copy.draw.fs_constant_data_addr = fs_const;
-   root_copy.printf_buffer_address = dev->dev.printf_buffer_address;
-   root_copy.sampler_heap_address =
-      dev->samplers.table.bo && dev->samplers.table.bo->va
-         ? dev->samplers.table.bo->va->addr
-         : 0;
-   root_copy.physical_sparse_map =
-      dev->physical_sparse_map ? dev->physical_sparse_map->va->addr : 0;
-   root_copy.physical_sparse_base = dev->dev.main_heap_base;
-   root_copy.physical_sparse_size = dev->dev.main_heap_size;
-   root_copy.shared_atomic64_locks =
-      dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
+   hk_root_set_device_constants(&root_copy, dev);
    memcpy(root_alloc.cpu, &root_copy, root_size);
 
    /* Determine whether we can coalesce into the open FS2CS CDM stream or must

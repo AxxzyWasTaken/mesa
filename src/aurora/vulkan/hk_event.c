@@ -981,6 +981,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                 const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
 
@@ -1068,6 +1069,7 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                   VkPipelineStageFlags2 stageMask)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    hk_flush_deferred_clears(cmd);
@@ -1116,6 +1118,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                   const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    hk_sync_fold_att_barrier(cmd);

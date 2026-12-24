@@ -1372,6 +1372,7 @@ struct hk_fs_sample_source {
    void *lr_nir;
    size_t lr_nir_size;
    struct hk_local_read_info lr_info;
+   struct hk_fs_copy_1to1 fs_copy;
    bool has_input_attachments;
    uint8_t input_attachment_mask;
    bool api_reads_external_memory;
@@ -19350,9 +19351,12 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        (agx_chip_direct_compute_uniform_dma(dev->dev.chip) && cs_dma)) {
       backend_key.g17p_uniform_dma = true;
       backend_key.g17p_dma_root = root;
-      if (vs_dma)
+      if (vs_dma) {
          backend_key.preamble_root_size_B = shader->root_descriptor_size
             ? shader->root_descriptor_size : sizeof(struct hk_root_descriptor_table);
+         backend_key.g17p_dma_push_B = hk_root_descriptor_offset(push);
+         backend_key.g17p_dma_push_size_B = HK_MAX_PUSH_SIZE;
+      }
       backend_key.g17p_dma_set_mask =
          (uint8_t)BITFIELD_MASK(MIN2(set_count, 8));
       backend_key.g17p_dma_static_set_mask =
@@ -20867,6 +20871,7 @@ static VkResult
 hk_fs_sample_source_init(struct hk_api_shader *obj, const nir_shader *nir,
                          const nir_shader *lr_nir,
                          const struct hk_local_read_info *lr_info,
+                         const struct hk_fs_copy_1to1 *fs_copy,
                          bool has_input_attachments,
                          uint8_t input_attachment_mask,
                          bool api_reads_external_memory, bool api_reads_ubo,
@@ -20888,6 +20893,8 @@ hk_fs_sample_source_init(struct hk_api_shader *obj, const nir_shader *nir,
       if (hk_serialize_nested_nir(lr_nir, &src->lr_nir, &src->lr_nir_size))
          src->lr_info = *lr_info;
    }
+   if (fs_copy)
+      src->fs_copy = *fs_copy;
    src->has_input_attachments = has_input_attachments;
    src->input_attachment_mask = input_attachment_mask;
    src->api_reads_external_memory = api_reads_external_memory;
@@ -21060,6 +21067,8 @@ hk_compile_fs_sample_variant(struct hk_device *dev,
          src->has_input_attachments;
       obj->variants[i].info.fs.input_attachment_mask =
          src->input_attachment_mask;
+      if (samples == 1)
+         obj->variants[i].info.fs.copy_1to1 = src->fs_copy;
       hk_fs_finalize_reads_external(&obj->variants[i],
                                     src->api_reads_external_memory,
                                     src->api_reads_ubo);
@@ -21923,8 +21932,8 @@ hk_tier1_recover(struct hk_device *dev, struct hk_api_shader *obj)
    const size_t job_size =
       obj->tier1_source->nir_size + sizeof(struct hk_tier1_reopt);
    if (hk_reopt_try_reserve(&dev->reopt.recover_jobs, &dev->reopt.recover_bytes,
-                            job_size, HK_REOPT_MAX_PENDING_JOBS,
-                            HK_REOPT_MAX_PENDING_BYTES))
+                            job_size, dev->reopt.max_jobs,
+                            dev->reopt.max_bytes))
       hk_tier1_reopt_start(dev, obj, job_size, true);
 }
 
@@ -23845,6 +23854,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   bool no_default_layer, bool mesh_default_layer,
                   bool independent_layer_fs,
                   const struct hk_vs_cover_info *vs_covers,
+                  const struct hk_fs_copy_1to1 *fs_copy_in,
                   const bool *reads_external_memory_in,
                   const bool *reads_ubo_in,
                   bool m5_no_grid_record,
@@ -23931,6 +23941,19 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          info->stage == MESA_SHADER_VERTEX && !info->nir->info.io_lowered)
            ? hk_vs_analyze_coverage(info->nir, dev->cover_notes)
            : (struct hk_vs_cover_info){0};
+   struct hk_fs_copy_1to1 fs_copy =
+      fs_copy_in ? *fs_copy_in
+      : (!twin_of && info->stage == MESA_SHADER_FRAGMENT &&
+         !info->nir->info.io_lowered)
+           ? hk_fs_analyze_pixel_copy(info->nir)
+           : (struct hk_fs_copy_1to1){0};
+   if (fs_copy.kind != HK_FS_COPY_NONE && !twin_of) {
+      const struct hk_sampled_image_descriptor_layout desc_layout =
+         hk_sampled_image_descriptor_layout(
+            agx_chip_descriptor_generation(dev->dev.chip));
+      hk_fs_copy_populate_push_offsets(&fs_copy, info->set_layout_count,
+                                       info->set_layouts, desc_layout.stride);
+   }
    enum hk_feature_key features =
       twin_of ? twin_of->features
               : hk_make_feature_key(dev->dev.chip, vk_features, state,
@@ -26224,8 +26247,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if (agx_chip_hal300_path(dev->dev.chip))
          key->fs.m5_position_samples = 0;
 
-      result = hk_fs_sample_source_init(obj, nir, lr_nir, &lr_info, has_ia,
-                                        ia_mask, api_reads_external_memory,
+      result = hk_fs_sample_source_init(obj, nir, lr_nir, &lr_info, &fs_copy,
+                                        has_ia, ia_mask,
+                                        api_reads_external_memory,
                                         api_reads_ubo, key, info, features,
                                         static_set_mask);
       ralloc_free(lr_nir);
@@ -26254,9 +26278,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       const bool reopt_room =
          reopt_enabled &&
          __atomic_load_n(&dev->reopt.pending_jobs, __ATOMIC_RELAXED) <
-            HK_REOPT_MAX_PENDING_JOBS &&
+            dev->reopt.max_jobs &&
          __atomic_load_n(&dev->reopt.pending_bytes, __ATOMIC_RELAXED) <
-            HK_REOPT_MAX_PENDING_BYTES;
+            dev->reopt.max_bytes;
 
       /* A cached fragment needs no background job slot. */
       const bool try_tier1 =
@@ -26336,9 +26360,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   tier1_nir_size + sizeof(struct hk_tier1_reopt);
                if (!hk_reopt_try_reserve(&dev->reopt.pending_jobs,
                                          &dev->reopt.pending_bytes,
-                                         reopt_job_size,
-                                         HK_REOPT_MAX_PENDING_JOBS,
-                                         HK_REOPT_MAX_PENDING_BYTES)) {
+                                         reopt_job_size, dev->reopt.max_jobs,
+                                         dev->reopt.max_bytes)) {
                   free(tier1_nir_data);
                   tier1_nir_data = NULL;
                   tier1_nir_size = 0;
@@ -26419,6 +26442,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
       }
+      if (sw_stage == MESA_SHADER_FRAGMENT)
+         shader->info.fs.copy_1to1 = fs_copy;
       if (fs2cs_nir && !shader->info.fs.has_input_attachments &&
           !shader->info.writes_external_memory &&
           !shader->info.writes_images &&
@@ -26623,7 +26648,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
    VkResult result = hk_compile_shader_impl(dev, info, state, features,
                                             allocator, NULL, NULL, false, false,
-                                            false, NULL, NULL, NULL, false,
+                                            false, NULL, NULL, NULL, NULL, false,
                                             false, bs_ptr, s2d_ptr, co_ptr,
                                             NULL, NULL, false, 0u, false, 0u, 0u,
                                             false, false, 0u, false, false, false,
@@ -26776,9 +26801,9 @@ hk_compile_meta_shader(struct hk_device *dev,
    hk_preprocess_nir_internal(dev->vk.physical, b.shader);
    VkResult result = hk_compile_shader_impl(
       dev, &info, NULL, NULL, NULL, NULL, NULL, false, false, false, NULL, NULL,
-      NULL, false, false, NULL, NULL, NULL, NULL, NULL, false, 0u, false, 0u,
-      0u, false, false, 0u, false, false, false, false, 0u, false, false, 0u,
-      HK_TWIN_BORDER, false, NULL, false, 0, true, true, NULL, NULL,
+      NULL, NULL, false, false, NULL, NULL, NULL, NULL, NULL, false, 0u, false,
+      0u, 0u, false, false, 0u, false, false, false, false, 0u, false, false,
+      0u, HK_TWIN_BORDER, false, NULL, false, 0, true, true, NULL, NULL,
       conservative ? gs : NULL, out);
    if (result == VK_SUCCESS)
       hk_twin_prebuild_add(dev, *out, NULL);
@@ -27010,7 +27035,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
       hk_twin_per_vertex_slots(dev->dev.chip, obj, src, &per_vertex_twin);
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
                                             src, mesh_fs, false, false, false,
-                                            NULL, NULL, NULL, m5_no_grid_record,
+                                            NULL, NULL, NULL, NULL,
+                                            m5_no_grid_record,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
                                             ia_mask, twin_deferred_min_lod,
@@ -28902,6 +28928,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    bool has_ias[shader_count];
    uint8_t ia_masks[shader_count];
    struct hk_vs_cover_info vs_covers[shader_count];
+   struct hk_fs_copy_1to1 fs_copies[shader_count];
    bool cover_no_physical_writes[shader_count];
    bool vs_reads_external_memory[shader_count];
    bool vs_reads_ubo[shader_count];
@@ -28952,6 +28979,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    for (uint32_t i = 0; i < shader_count; i++) {
       hk_warn_pixel_interlock_msaa(infos[i].nir, state);
       vs_covers[i] = (struct hk_vs_cover_info){0};
+      fs_copies[i] = (struct hk_fs_copy_1to1){0};
       cover_no_physical_writes[i] = hk_cover_no_physical_writes(infos[i].nir);
       vs_reads_external_memory[i] = true;
       vs_reads_ubo[i] = true;
@@ -29006,6 +29034,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
              (agx_chip_agx3_path(dev->dev.chip) ||
               agx_chip_is_agx2(dev->dev.chip)))
             vs_covers[i] = hk_vs_analyze_coverage(nir, dev->cover_notes);
+         if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.io_lowered)
+            fs_copies[i] = hk_fs_analyze_pixel_copy(nir);
          vs_reads_external_memory[i] = hk_shader_reads_external_memory(nir);
          vs_reads_ubo[i] = hk_shader_reads_ubo(nir);
       }
@@ -29705,6 +29735,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    mesh_default_layer &&
                                       stage_info.stage == MESA_SHADER_MESH,
                                    independent_layer_fs, &vs_covers[i],
+                                   &fs_copies[i],
                                    &vs_reads_external_memory[i],
                                    &vs_reads_ubo[i],
                                    no_grid_record, false,
@@ -30043,13 +30074,22 @@ hk_deserialized_root_valid(const struct hk_shader_info *info,
                  hk_root_descriptor_offset(push), full))
       return false;
 
+   unsigned dma_ranges = 0;
    for (unsigned i = 0; i < b_info->agx3_uniform_dma_count; ++i) {
       const struct agx3_uniform_dma_span *span = &b_info->agx3_uniform_dma[i];
       if (span->source == AGX3_UNIFORM_DMA_POINTER &&
           span->pointer == info->agx3_root_uniform &&
           (uint64_t)span->offset_B + 2 * span->halfs > size)
          return false;
+      if (span->source > AGX3_UNIFORM_DMA_INDEXED ||
+          (span->source == AGX3_UNIFORM_DMA_INDEXED &&
+           !hk_g17p_dma_indexed_valid(span)))
+         return false;
+      dma_ranges += agx3_uniform_dma_source_ranges(span->source);
    }
+   if (dma_ranges > AGX3_UNIFORM_DMA_MAX_RANGES)
+      return false;
+
    const struct hk_root_spans *spans = &info->agx3_root_spans;
    for (unsigned i = 0; i < ARRAY_SIZE(spans->end_B); ++i) {
       if (spans->end_B[i] > full || spans->start_B[i] > spans->end_B[i])
@@ -30388,6 +30428,7 @@ hk_fs_sample_source_deserialize(struct hk_api_shader *obj,
    }
    src->has_input_attachments = obj->variants[0].info.fs.has_input_attachments;
    src->input_attachment_mask = obj->variants[0].info.fs.input_attachment_mask;
+   src->fs_copy = obj->variants[0].info.fs.copy_1to1;
    src->api_reads_external_memory = obj->variants[0].info.reads_external_memory;
    src->api_reads_ubo = obj->variants[0].info.reads_ubo;
    obj->sample_source = src;

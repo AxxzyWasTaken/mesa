@@ -12,6 +12,8 @@
 #include <xf86drm.h>
 #endif
 #include "drm-uapi/asahi_drm.h"
+#include "util/cache_ops.h"
+#include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/cnd_monotonic.h"
 #include "util/log.h"
@@ -377,13 +379,40 @@ agx_bo_assert_range(ASSERTED struct agx_bo *bo, ASSERTED size_t offset,
    assert(offset <= bo->size && size <= bo->size - offset);
 }
 
-/* Make CPU writes to a BO range visible to the GPU. Linux DRM mappings are
- * coherent, so this only checks the range; the M5 sparse/physical paths call
- * it where a non-coherent winsys would need a flush. Returns 0 on success. */
+/*
+ * Bytes mapped at `bo->_map`. Backends that map the whole BO may leave
+ * `_map_size` zero; everything that tears a mapping down must go through this
+ * rather than assuming `bo->size`. See the field comment in agx_bo.h.
+ */
+static inline size_t
+agx_bo_map_size(const struct agx_bo *bo)
+{
+   return bo->_map_size ?: bo->size;
+}
+
+/* Make CPU writes to a BO range visible to the GPU without leaving lines
+ * resident in CPU L2. On Apple Silicon, GPU reads of CPU-cached lines still
+ * sitting in CPU L2 stall ~3.2x-4.9x even across the coherent Inner Shareable
+ * domain, so clean-and-invalidate (dc civac) mapped writable CPU-cached ranges.
+ * Never issue dc civac on read-only host pointers (requires write permission).
+ * Returns 0 on success. */
 static inline int
 agx_bo_sync_for_device(struct agx_bo *bo, size_t offset, size_t size)
 {
    agx_bo_assert_range(bo, offset, size);
+   const bool cpu_cached =
+      !(bo->flags & AGX_BO_HOST_PTR)
+         ? (bo->flags & AGX_BO_WRITEBACK) != 0
+         : !(bo->flags & AGX_BO_READONLY);
+   if (size && cpu_cached && util_has_cache_ops()) {
+      void *map = p_atomic_read(&bo->_map);
+      if (map) {
+         const size_t map_size = agx_bo_map_size(bo);
+         if (offset < map_size)
+            util_flush_inval_range((uint8_t *)map + offset,
+                                   MIN2(size, map_size - offset));
+      }
+   }
    return 0;
 }
 
@@ -442,17 +471,6 @@ agx_rw_addr_to_ro(const struct agx_device *dev, uint64_t addr)
  * object's range; dEQP-VK.memory.map_placed.* reserves guard pages
  * immediately after it, fills them, and checks the pattern survives.
  */
-/*
- * Bytes mapped at `bo->_map`. Backends that map the whole BO may leave
- * `_map_size` zero; everything that tears a mapping down must go through this
- * rather than assuming `bo->size`. See the field comment in agx_bo.h.
- */
-static inline size_t
-agx_bo_map_size(const struct agx_bo *bo)
-{
-   return bo->_map_size ?: bo->size;
-}
-
 static inline void *
 agx_bo_map_placed(struct agx_bo *bo, void *fixed_addr, size_t length)
 {
@@ -659,7 +677,8 @@ agx_compute_only(const struct agx_device *dev)
 
 /*
  * Whether every M5 compute barrier takes memory scope: every launch's ordering
- * record (0x6000017c) and every flush recorded for a dependency, whatever
+ * record (0x60000170 on G17D, bit 4 only) and every flush recorded for a
+ * dependency, whatever
  * memory the device can alias (hk_cdm_alias_scope()). Selected by what the
  * kernel reports, a GPU of more than one die, as agx_gather_device_key()
  * already selects multi-die coherency, and only where the scoped ordering

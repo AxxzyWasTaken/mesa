@@ -21,10 +21,14 @@
  *   5. Fragment push constants: a copy of just the bytes that the shader
  *      reads, used again while they stay the same, and the stream state taken
  *      back when the vertex half of the draw runs out of upload space.
- *   6. Guardrails and declines: local_read_nir, combined samplers, VS image
- *      reads, gen1_fragment_rq, hoisted preamble, patch_draw_params +
+ *   6. Guardrails and declines: local_read_nir, combined samplers,
+ *      gen1_fragment_rq, hoisted preamble, patch_draw_params +
  *      desc_rebind, invalid draw_params host copy, pending push descriptors,
  *      insufficient CS space, and bypass uploader-exhaustion non-fallback.
+ *   7. Image-reading vertex shaders (hw_vs->info.reads_images): stay on fast
+ *      desc_rebind (including preamble root-uniform VS push+VB region switches
+ *      without FS PPP churn) and update pre-raster VS image sync state
+ *      (vtx_img_bloom, vtx_img_unsafe, alias gen, push-descriptor reuse).
  */
 
 #undef NDEBUG
@@ -1304,8 +1308,8 @@ test_declines_and_guardrails(void)
       .index_buffer_range_B = gfx->index.buffer.range,
    };
 
-   /* Arm declines desc_rebind_ready on combined samplers, VS image reads,
-    * gen1_fragment_rq, and local_read_nir. */
+   /* Arm declines desc_rebind_ready on combined samplers, gen1_fragment_rq,
+    * and local_read_nir; image-reading VS now stays armed. */
    fs->info.agx3_combined_sampler_valid = true;
    hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
    CHECK(fast->valid && !fast->desc_rebind_ready);
@@ -1313,7 +1317,7 @@ test_declines_and_guardrails(void)
 
    hw_vs->info.reads_images = true;
    hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
-   CHECK(fast->valid && !fast->desc_rebind_ready);
+   CHECK(fast->valid && fast->desc_rebind_ready);
    hw_vs->info.reads_images = false;
 
    fs->info.agx3_gen1_fragment_rq = true;
@@ -2415,6 +2419,176 @@ test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier(void)
    printf("PASS test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier\n");
 }
 
+static void
+test_vs_image_reads_desc_rebind_and_sync(void)
+{
+   /* 1. Sodium-shaped terrain draw: VS reads images and its preamble reads
+    * root uniforms (forcing root_bypass_ok == false), while FS reads only set
+    * 1. Push-constant + VB region switches must stay on fast direct-draw via
+    * desc_rebind without re-emitting FS PPP state. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, true);
+      f.dev.dev.params.features |= DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_descriptor_state *desc = &gfx->descriptors;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+      hw_vs->info.reads_images = true;
+      hw_vs->b.info.has_preamble = true;
+      hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+      hw_vs->b.info.agx3_preamble_uses_root_uniform = true;
+
+      const uint64_t bloom_a = UINT64_C(1) << 5;
+      const uint64_t bloom_b = UINT64_C(1) << 19;
+      f.set0_a->vs_img_bloom = bloom_a;
+      f.set0_b->vs_img_bloom = bloom_b;
+
+      bind_initial_and_arm(&f, false);
+      CHECK(fast->valid && !fast->root_bypass_ok && fast->desc_rebind_ready);
+
+      hk_note_pre_raster_images_ex(cmd, &f.cs, true);
+      CHECK(f.cs.sync.vtx_images && !f.cs.sync.vtx_img_unsafe);
+      CHECK((f.cs.sync.vtx_img_bloom & bloom_a) == bloom_a);
+      CHECK((f.cs.sync.vtx_img_bloom & bloom_b) == 0);
+
+      const uint64_t fs_prog0 = f.cs.g17p_bind_tail.fs_program;
+      const uint64_t vs_prog0 = fast->last_vs_program;
+      const uint64_t root0 = gfx->root;
+
+      /* Chunk region switch: 20B push constants + new VB, same descriptor set. */
+      const uint32_t pc[5] = {10, 20, 30, 40, 50};
+      hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd),
+                          vk_pipeline_layout_to_handle(&f.pl),
+                          VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), pc);
+      const struct hk_addr_range vb1 = {
+         .addr = UINT64_C(0x71000000),
+         .range = 4096,
+      };
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb1);
+
+      uint8_t *vdm_before = f.cs.current;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      /* Only VS VDM update + 28B draw — zero FS PPP emission. */
+      CHECK((uint8_t *)f.cs.current - vdm_before ==
+            AGX_VDM_STATE_UPDATE_LENGTH + 28);
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog0);
+      CHECK(fast->last_vs_program != vs_prog0);
+      CHECK(gfx->root != root0 && fast->root == gfx->root);
+      CHECK(desc->root.draw.attrib_base[0] == UINT64_C(0x71000000));
+      CHECK(!(gfx->dirty & HK_DIRTY_VB));
+
+      /* Descriptor set rebind on set 0 must record set0_b's vs_img_bloom. */
+      VkDescriptorSet s0b = hk_descriptor_set_to_handle(f.set0_b);
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0b,
+                               0, NULL);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(!f.cs.sync.vtx_img_unsafe);
+      CHECK((f.cs.sync.vtx_img_bloom & (bloom_a | bloom_b)) ==
+            (bloom_a | bloom_b));
+
+      /* Inline push-descriptor rebind, including byte-identical last_gpu_addr
+       * reuse (root_changed == false), must still update vtx_img_bloom. */
+      const uint64_t bloom_c = UINT64_C(1) << 33;
+      const uint64_t bloom_d = UINT64_C(1) << 47;
+      struct hk_push_descriptor_set push1 = {
+         .size = 64,
+         .data_dirty = true,
+         .vs_img_bloom = bloom_c,
+      };
+      memset(push1.data, 0x3c, 64);
+      desc->push[1] = &push1;
+      desc->push_active |= BITFIELD_BIT(1);
+      desc->push_dirty |= BITFIELD_BIT(1);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(!f.cs.sync.vtx_img_unsafe);
+      CHECK((f.cs.sync.vtx_img_bloom & bloom_c) == bloom_c);
+
+      /* Simulate push-descriptor cache hit (same last_gpu_addr, non_dynbuf
+       * generation unchanged) with updated vs_img_bloom. */
+      push1.last_gpu_addr = desc->root.sets[1];
+      push1.last_size = 64;
+      push1.data_dirty = false;
+      push1.vs_img_bloom |= bloom_d;
+      desc->push_dirty |= BITFIELD_BIT(1);
+      const uint64_t gen_before = desc->non_dynbuf_generation;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(desc->non_dynbuf_generation == gen_before);
+      CHECK((f.cs.sync.vtx_img_bloom & bloom_d) == bloom_d);
+
+      desc->push[1] = NULL;
+      desc->push_active &= ~BITFIELD_BIT(1);
+
+      /* Rebinding a descriptor set with vs_img_unsafe escalates vtx_img_unsafe. */
+      f.set0_a->vs_img_unsafe = true;
+      VkDescriptorSet s0a = hk_descriptor_set_to_handle(f.set0_a);
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a,
+                               0, NULL);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.vtx_img_unsafe);
+
+      fixture_fini(&f);
+   }
+
+   /* 2. Stale vs_img_alias_state and descriptor-buffer rebind fail closed to
+    * vtx_img_unsafe on fast desc_rebind. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      struct test_fixture f;
+      fixture_init(&f, mode == 1);
+      f.dev.dev.params.features |= DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+      hw_vs->info.reads_images = true;
+      f.set0_a->vs_img_bloom = UINT64_C(1) << 2;
+      bind_initial_and_arm(&f, false);
+      CHECK(fast->valid && fast->desc_rebind_ready);
+      hk_note_pre_raster_images_ex(cmd, &f.cs, true);
+      CHECK(!f.cs.sync.vtx_img_unsafe);
+
+      if (mode == 0) {
+         /* Stale alias generation on newly bound set0_b. */
+         f.dev.image_va_alias_gen = 5;
+         f.set0_b->vs_img_alias_state = 2; /* gen 1 != 5 */
+         VkDescriptorSet s0b = hk_descriptor_set_to_handle(f.set0_b);
+         hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                                  VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  vk_pipeline_layout_to_handle(&f.pl), 0, 1,
+                                  &s0b, 0, NULL);
+      } else {
+         /* Descriptor buffer rebind sets desc->buffer_active != 0. */
+         cmd->state.descriptor_buffers[0] = UINT64_C(0x31000000);
+         const uint32_t db_idx = 0;
+         const VkDeviceSize db_off = 0x100;
+         const VkSetDescriptorBufferOffsetsInfoEXT db_oi = {
+            .sType = VK_STRUCTURE_TYPE_SET_DESCRIPTOR_BUFFER_OFFSETS_INFO_EXT,
+            .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+            .layout = vk_pipeline_layout_to_handle(&f.pl),
+            .firstSet = 0,
+            .setCount = 1,
+            .pBufferIndices = &db_idx,
+            .pOffsets = &db_off,
+         };
+         hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd),
+                                              &db_oi);
+      }
+
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.vtx_img_unsafe);
+      fixture_fini(&f);
+   }
+
+   printf("PASS test_vs_image_reads_desc_rebind_and_sync\n");
+}
+
 int
 main(void)
 {
@@ -2431,5 +2605,6 @@ main(void)
    test_fast_ppp_word_parity_and_dyn_desc_rebind();
    test_descbuf_noop_does_not_split_m5_pass_merge();
    test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier();
+   test_vs_image_reads_desc_rebind_and_sync();
    return 0;
 }

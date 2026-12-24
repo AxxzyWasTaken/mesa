@@ -70,6 +70,11 @@ bool hk_image_pack_eot_pbe_ex(struct hk_device *dev, struct hk_image *image,
 bool hk_image_pack_eot_pbe(struct hk_device *dev, struct hk_image *image,
                            uint32_t mip_level, uint32_t base_layer,
                            struct hk_native_pbe_descriptor *out);
+bool hk_image_pack_sampled_1to1_tex(struct hk_device *dev,
+                                    struct hk_image *image, uint32_t mip_level,
+                                    uint32_t level_count, uint32_t base_layer,
+                                    VkFormat format,
+                                    struct hk_native_texture_descriptor *out);
 bool hk_image_view_pack_uncompressed_eot_pbe(
    struct hk_device *dev, const struct hk_image_view *view, unsigned view_plane,
    bool layered, struct hk_native_pbe_descriptor *out);

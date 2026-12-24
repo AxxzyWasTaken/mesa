@@ -397,6 +397,9 @@ struct st_common_variant_key
    /* remove clip distance outputs when no clip plane is enabled */
    bool drop_clip_dist;
 
+   /* mask of clip distances to write as 0, because their planes are disabled */
+   uint8_t disable_clip_dist;
+
    /* Whether st_variant::driver_shader is for the draw module,
     * not for the driver.
     */

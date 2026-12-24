@@ -43,6 +43,7 @@
 #include "hk_conditional_render_core.h"
 #include "hk_early_reject.h"
 #include "hk_fs2cs.h"
+#include "hk_fs_pixel_copy.h"
 #include "hk_fragment_main_tests.h"
 #include "hk_agx3b_storage_decomp.h"
 #include "hk_shader.h"
@@ -1395,6 +1396,27 @@ enum PACKED hk_layout_support {
    HK_LAYOUT_UNSUPPORTED,
 };
 
+struct hk_cover_input {
+   struct hk_device_memory *mem;
+   uint64_t offset;
+   uint32_t size;
+};
+
+/* Record-time 1:1 fullscreen pixel-copy draw summary for producer-EOT
+ * dual-store copy fusion (validated on the first draw of a candidate copy
+ * pass and invalidated on any subsequent draw or clear). */
+struct hk_render_copy_1to1 {
+   bool valid;
+   bool has_cover_draw;
+   bool has_affine_ubo;
+   uint8_t pixel_origin_int;
+   uint32_t ubo_min_offset;
+   uint32_t ubo_copy_count;
+   struct hk_fs_copy_scalar scale[2];
+   struct hk_fs_copy_scalar bias[2];
+   struct hk_cover_input ubo_input;
+};
+
 struct hk_rendering_state {
    VkRenderingFlagBits flags;
 
@@ -1555,6 +1577,8 @@ struct hk_rendering_state {
       bool any_store;
    } lazy_clears;
 
+   struct hk_render_copy_1to1 copy_1to1;
+
    /* Keep color_att last so hk_CmdBeginRendering() can zero only the prefix
     * before color_att and initialize color_att[0..color_att_count-1] via
     * hk_attachment_init(). Readers must never access color_att[i] for
@@ -1702,6 +1726,9 @@ enum hk_g17p_range_source {
    HK_G17P_RANGE_SOURCE_BUFFER_ZERO,
    HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER,
    HK_G17P_RANGE_SOURCE_SPILLED_RTS,
+   /* The element of a bound descriptor set that a push constant selects
+    * (hk_g17p_dma_indexed_address()). */
+   HK_G17P_RANGE_SOURCE_INDEXED,
    /* No replay recipe for this upload. */
    HK_G17P_RANGE_SOURCE_UPLOADED,
 };
@@ -1779,7 +1806,7 @@ struct hk_g17p_launch {
    bool simple_sources;
    /* These ranges must be checked even when the root is clean. */
    bool recheck_ranges;
-   uint32_t root_src_mask;
+   uint64_t root_src_mask;
    uint16_t push_min_B;
    uint16_t push_size_B;
    /* What a bypassing fragment launch copies of the root: the bytes its shader
@@ -1796,9 +1823,11 @@ struct hk_g17p_launch {
    uint32_t sampler_update_seq;
    uint32_t sampler_count;
    uint8_t source[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   /* Descriptor set of a SET or BUFFER range; HK_G17P_LAUNCH_ROOT_SET for a
-    * BUFFER range whose descriptor is in the root. */
+   /* Descriptor set of a SET, INDEXED or BUFFER range; HK_G17P_LAUNCH_ROOT_SET
+    * for a BUFFER range whose descriptor is in the root. */
    uint8_t set[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   /* Uniform DMA span of an INDEXED range. */
+   uint8_t span[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint16_t start_halfs[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint16_t size_halfs[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    /* Byte of a BUFFER range's descriptor in its root or set. */
@@ -1912,6 +1941,15 @@ struct hk_agx3_dynbuf_range_sync {
    uint8_t range;
 };
 
+/* A range of such a template that reads the descriptor set element a push
+ * constant selects. Its relocations are hk_agx3_dynbuf_ioto_reloc entries with
+ * an index into indexed_ranges[], patched when HK_ROOT_DIRTY_PUSH is set. */
+struct hk_agx3_indexed_range_sync {
+   const struct agx3_uniform_dma_span *span;
+   uint8_t set;
+   uint8_t range;
+};
+
 /* Cached steady-state direct-draw emitter for native AGX3 and M5. It checks
  * command-buffer generations in O(1) on each hk_CmdDraw() / hk_CmdDrawIndexed()
  * call so consecutive draws with
@@ -1999,6 +2037,8 @@ struct hk_agx3_direct_draw_fast {
    uint8_t draw_params_range;
    uint8_t dynbuf_reloc_count;
    uint8_t dynbuf_range_count;
+   uint8_t indexed_reloc_count;
+   uint8_t indexed_range_count;
    uint8_t vb_base_reloc_count;
    uint8_t vb_clamp_reloc_count;
    uint8_t vb_base_range;
@@ -2055,6 +2095,9 @@ struct hk_agx3_direct_draw_fast {
    struct hk_agx3_push_ioto_reloc draw_params_relocs[HK_G17P_PATCH_MAX_RELOCS];
    struct hk_agx3_dynbuf_ioto_reloc dynbuf_relocs[HK_G17P_PATCH_MAX_RELOCS];
    struct hk_agx3_dynbuf_range_sync dynbuf_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct hk_agx3_dynbuf_ioto_reloc indexed_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_indexed_range_sync
+      indexed_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    struct hk_agx3_push_ioto_reloc vb_base_relocs[4];
    struct hk_agx3_push_ioto_reloc vb_clamp_relocs[4];
    struct hk_agx3_vb_slot vb_slots[AGX_MAX_VBUFS];
@@ -2990,12 +3033,6 @@ struct hk_dbias_scissor_site {
    uint16_t depth_bias;
 };
 
-struct hk_cover_input {
-   struct hk_device_memory *mem;
-   uint64_t offset;
-   uint32_t size;
-};
-
 struct hk_cover_draw {
    struct hk_position_program program;
    struct hk_cover_input vertex, index, ubos[HK_POS_UBOS];
@@ -3005,7 +3042,30 @@ struct hk_cover_draw {
    int32_t bias;
    uint8_t shape, required, count, index_size, width, components;
    uint8_t mask;
+   bool depth;
    struct hk_bg_eot bg;
+};
+
+/* Producer-EOT dual-store copy fusion metadata attached to the producing
+ * VDM stream (cs_prod) when an immediately following single-draw fullscreen
+ * copy pass (copy_cs) is provably equivalent to storing RT0 to both RT_A
+ * and RT_B in cs_prod's end-of-tile shader. Kept out-of-line so copy_cs
+ * stays intact as a fallback for repeated or unproven submits. */
+struct hk_fused_copy {
+   struct hk_cs *copy_cs;
+   struct hk_bg_eot eot;
+   struct drm_asahi_attachment dst_attachment;
+   uint64_t alias_gen;
+   uint32_t width;
+   uint32_t height;
+   bool has_cover_draw;
+   bool has_affine_ubo;
+   uint8_t pixel_origin_int;
+   uint32_t ubo_min_offset;
+   uint32_t ubo_copy_count;
+   struct hk_fs_copy_scalar scale[2];
+   struct hk_fs_copy_scalar bias[2];
+   struct hk_cover_input ubo_input;
 };
 
 /* The images that the full-screen passes run as dispatches of a compute stream
@@ -3302,6 +3362,9 @@ struct hk_cs {
    /* Simultaneous-use G18G oversized RT launch replay metadata, materialized
     * with a fresh submission-owned stack BO on every vkQueueSubmit(). */
    struct hk_rt_stack_replay *rt_stack_replay;
+   /* Producer-EOT dual-store copy fusion metadata when a trailing fullscreen
+    * 1:1 copy pass can be fused into this VDM stream's EOT at submit time. */
+   struct hk_fused_copy *fused_copy;
 
    /* Whether the sampler heap is required. Although we always must maintain the
     * heap for correctness, it's often not necessary since we can push lots of
@@ -3364,6 +3427,9 @@ struct hk_cs {
    /* A fragment shader recorded in this stream reads textures, images, input
     * attachments, or external memory. */
    bool fs_reads_images;
+   /* AGX2 WAR guard: any graphics shader stage recorded in this stream reads
+    * textures, images, texel buffers, input attachments, or writes memory. */
+   bool gfx_reads_images;
 
    /* M5: the continued instance was ordered after this stream's earlier work
     * by a dependency that is not framebuffer-local (hk_m5_pass_merge_begin()).
@@ -3428,7 +3494,15 @@ struct hk_cs {
    /* Plane-VA bloom of VkImageView descriptors read by graphics shaders in
     * this render pass (excludes VkBufferView texel buffers). */
    uint64_t m5_read_img_view_bloom;
-   uint32_t m5_read_img_view_desc_gen;
+   uint64_t m5_read_img_view_desc_gen;
+   /* Command-buffer reorder-fence epoch when this VDM stream began. */
+   uint32_t reorder_fence_epoch;
+   /* True if any draw recorded into this VDM stream used a pass type other
+    * than pure AGX_PASS_TYPE_TRANSLUCENT or wrote gl_FragDepth. */
+   bool vdm_has_non_translucent;
+   /* Guards hk_cs::intra_pack in Section 3 below. */
+   bool intra_pack_has_first;
+   bool intra_pack_valid;
    /* Whether any graphics shader recorded into this depth-only / lazy-clear
     * render pass may read external memory (buffers or images). Used when a
     * later pass adds an untracked non-swapchain image (linear/external) whose
@@ -3880,6 +3954,10 @@ struct hk_cs {
    struct agx_zls_control_packed render_pack_full_zls_control;
    struct hk_render_depth_state render_pack_full_depth;
    struct hk_render_stencil_state render_pack_full_stencil;
+
+   /* Per-VDM snapshot for intra-command-buffer pass hoisting and continuation
+    * packing; guarded by intra_pack_has_first / intra_pack_valid above. */
+   struct hk_vdm_intra_pack intra_pack;
 
    /* Native AGX3 inline occlusion availability records; guarded by
     * oq_pending_count above. */
@@ -4983,7 +5061,7 @@ struct hk_uploader {
    bool needs_clean;
 };
 
-#define HK_G17P_COMPUTE_MAX_RANGES (4u + 2u * AGX3_UNIFORM_DMA_MAX_SPANS)
+#define HK_G17P_COMPUTE_MAX_RANGES (4u + AGX3_UNIFORM_DMA_MAX_RANGES)
 
 /* Materialization record for a G18G oversized-RT-stack launch recorded into a
  * VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT command buffer.  Each
@@ -4996,7 +5074,7 @@ struct hk_rt_stack_replay {
    struct hk_root_descriptor_table root;
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    uint8_t range_count;
-   uint32_t root_range_mask;
+   uint64_t root_range_mask;
    uint64_t shader_va;
    uint32_t shader_binary_size;
    uint32_t scratch_size;
@@ -5023,10 +5101,10 @@ struct hk_g17p_compute_launch_cache {
    uint8_t kind;
    uint16_t range_count;
    uint16_t program_length;
-   uint32_t root_range_mask;
-   uint32_t push_range_mask;
-   uint32_t set_range_mask;
-   uint32_t buffer_range_mask;
+   uint64_t root_range_mask;
+   uint64_t push_range_mask;
+   uint64_t set_range_mask;
+   uint64_t buffer_range_mask;
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
    const void *loader;
@@ -5740,6 +5818,8 @@ struct hk_cmd_buffer {
       } constant_data[MESA_SHADER_STAGES];
       /* vkCmdBindDescriptorBuffersEXT() */
       uint64_t descriptor_buffers[HK_MAX_DESCRIPTOR_BUFFERS];
+      /* Where the VkBuffer at that address ends, 0 if unknown. */
+      uint64_t descriptor_buffer_ends[HK_MAX_DESCRIPTOR_BUFFERS];
       struct hk_conditional_render_state conditional;
 
       /* How the subpass being recorded gets its commands. The runtime begins
@@ -5753,6 +5833,11 @@ struct hk_cmd_buffer {
       bool deferred_clear_flushing_at_end;
       /* Recording a buffer-only command that does not touch their memory. */
       bool deferred_clear_hold;
+
+      /* Incremented on commands that intra-CB VDM hoisting must never cross
+       * (events, queries, timestamps, conditional rendering, secondary CBs,
+       * host/QFOT/alias-UNDEFINED barriers, buffer markers). */
+      uint32_t reorder_fence_epoch;
 
       /* Suppress consumption of pending resets while recording another reset. */
       bool query_reset_recording;
@@ -5884,6 +5969,7 @@ struct hk_cmd_buffer {
       /* Guarded tail of `state`, skipped by the bulk reset memset:
        * - deferred_clear[]: guarded by deferred_clear_count above
        * - pending_msaa_resolve: guarded by .cs (cleared explicitly on reset)
+       * - pending_dual_store: guarded by .cs (cleared explicitly on reset)
        * - cs: guarded by cmd->used_cs (cleared on reset only when used; the
        *   3 cdm_barrier/stream bools are cleared explicitly otherwise)
        * - gfx: guarded by cmd->used_gfx (cleared on reset only when used). */
@@ -5927,6 +6013,27 @@ struct hk_cmd_buffer {
          uint32_t next_seq;
          bool fs_barrier_seen;
       } pending_msaa_resolve;
+
+      /* The last ended single-stream single-sample render pass stored one
+       * active colour attachment. An immediately following full-image
+       * vkCmdCopyImage2 or single-draw fullscreen 1:1 copy pass of that
+       * attachment can fuse into cs's end-of-tile program via dual_store_rt0. */
+      struct hk_pending_dual_store {
+         struct hk_cs *cs;
+         const struct hk_image *src_image;
+         const struct hk_image *z_image;
+         const struct hk_image *s_image;
+         struct hk_native_pbe_descriptor src_eot_pbe;
+         struct agx_tilebuffer_layout tib;
+         VkFormat src_format;
+         VkAttachmentLoadOp src_load_op;
+         uint32_t src_mip_level;
+         uint32_t src_base_layer;
+         uint32_t next_seq;
+         uint64_t alias_gen;
+         bool fs_barrier_seen;
+         bool copy_pass_active;
+      } pending_dual_store;
 
       struct hk_fs2cs_pending fs2cs;
       struct hk_compute_state cs;
@@ -5992,8 +6099,11 @@ struct hk_cmd_buffer {
       struct hk_uploader main, usc, root, vdm, streams;
    } uploader;
 
-   /* Command-pool slab spans leased by this command buffer's VDM uploader. */
+   /* Command-pool slab spans leased by this command buffer's VDM uploader and
+    * its GPU-built multi-draws. */
    struct list_head vdm_allocations;
+   /* The chunk in use of each GPU-written slab class, in vdm_allocations. */
+   struct hk_cmd_gpu_chunk gpu_chunks[HK_CMD_SLAB_GPU_COUNT];
    /* 4-entry MRU of recently addressed VDM spans (slot 0 stays in
     * g17p_vdm_last_allocation). Recording and submission often alternate
     * between a few active VDM chunks and stream/main BOs. */
@@ -6200,6 +6310,9 @@ struct hk_cmd_buffer {
     * or sparse patch sites are rewritten, and cleared on begin/reset/destroy. */
    uint64_t pack_gen;
 
+   /* True if any VDM stream in control_streams carries fused_copy metadata. */
+   bool has_fused_copy;
+
    /* Summary of submit-time slow-path features (enum hk_cmd_submit_flag),
     * finalized once in hk_EndCommandBuffer() and cleared on begin/reset. */
    uint32_t submit_flags;
@@ -6223,6 +6336,7 @@ struct hk_cmd_buffer {
       bool has_head_vdm_edge;
       bool has_tail_vdm_edge;
       bool has_single_stream;
+      bool has_fused_copy;
       /* Geometry heap slots the streams use (hk_sync_heap_slots()). */
       uint8_t heap_slots;
    } submit_summary;
@@ -6547,6 +6661,8 @@ struct hk_lazy_twin_site {
          struct hk_fast_link_key_vs link_key;
          uint64_t draw_params;
          uint64_t draw_id_ptr;
+         /* hk_descriptor_state::set_sizes of the draw. */
+         uint32_t set_sizes[HK_MAX_SETS];
          const void *vb_base_cpu;
          const void *vb_clamp_cpu;
          const void *push_cpu;
@@ -6772,6 +6888,7 @@ uint64_t hk_lazy_twin_upload_agx2_fs_usc(
    const struct hk_shader *s, const struct hk_linked_shader *linked,
    uint64_t root_ptr, const struct hk_lazy_twin_site *site);
 bool hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
+                             const uint32_t *set_sizes,
                              const struct hk_shader *s, uint64_t root_ptr,
                              struct agx3_ioto_uniform_range *ranges,
                              size_t max_ranges, size_t *count_io);
@@ -7586,6 +7703,8 @@ hk_kill_pending_z_store_aspects(struct hk_cmd_buffer *cmd,
    p->aspects &= ~kill;
    p->cs->cr.process_empty_tiles =
       p->empty_tiles_other || p->empty_tiles_z || p->empty_tiles_s;
+   p->cs->intra_pack_valid = false;
+   p->cs->intra_pack_has_first = false;
    if (!p->aspects)
       p->cs = NULL;
 }
@@ -7859,6 +7978,12 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       cmd->state.pending_z_store.cs = NULL;
    if (unlikely(cmd->state.pending_msaa_resolve.cs))
       cmd->state.pending_msaa_resolve.cs = NULL;
+   if (unlikely(cmd->state.pending_dual_store.cs) &&
+       (compute || !cmd->state.pending_dual_store.copy_pass_active ||
+        ptr != &cmd->current_cs.gfx)) {
+      cmd->state.pending_dual_store.cs = NULL;
+      cmd->state.pending_dual_store.copy_pass_active = false;
+   }
    if (unlikely(cmd->state.oq_pending_render) &&
        (ptr == &cmd->current_cs.post_gfx ||
         cmd->current_cs.gfx != cmd->state.oq_pending_render))
@@ -8528,6 +8653,24 @@ hk_shader_root_size(const struct hk_shader *s)
    return s->root_descriptor_size ? MIN2(s->root_descriptor_size, full) : full;
 }
 
+/* Write the root fields that are the same for every launch on the device. */
+static inline void
+hk_root_set_device_constants(struct hk_root_descriptor_table *root,
+                             const struct hk_device *dev)
+{
+   root->printf_buffer_address = dev->dev.printf_buffer_address;
+   root->sampler_heap_address =
+      dev->samplers.table.bo && dev->samplers.table.bo->va
+         ? dev->samplers.table.bo->va->addr
+         : 0;
+   root->physical_sparse_map =
+      dev->physical_sparse_map ? dev->physical_sparse_map->va->addr : 0;
+   root->physical_sparse_base = dev->dev.main_heap_base;
+   root->physical_sparse_size = dev->dev.main_heap_size;
+   root->shared_atomic64_locks =
+      dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
+}
+
 static inline size_t
 hk_gfx_root_descriptor_size(const struct hk_cmd_buffer *cmd)
 {
@@ -8751,6 +8894,8 @@ hk_cs_destroy(struct hk_cs *cs)
    free(cs->rt_stack_replay);
    cs->rt_stack_replay = NULL;
    cs->rt_global_stack_bo = NULL;
+   free(cs->fused_copy);
+   cs->fused_copy = NULL;
 
    free(cs);
 }
@@ -8804,6 +8949,8 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    free(cs->rt_stack_replay);
    cs->rt_stack_replay = NULL;
    cs->rt_global_stack_bo = NULL;
+   free(cs->fused_copy);
+   cs->fused_copy = NULL;
    list_add(&cs->node, &pool->free_cs);
    pool->num_free_cs++;
 }
@@ -9306,6 +9453,8 @@ void hk_render_pack_barrier_done(struct hk_cmd_buffer *cmd);
 void hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd);
 bool hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
                               const VkResolveImageInfo2 *info);
+bool hk_try_fold_image_copy(struct hk_cmd_buffer *cmd,
+                            const VkCopyImageInfo2 *info);
 
 /* An ordered continuation (hk_cs::m5_ordered) ends at a command that may
  * break its memory equivalence (reason names the command). */
@@ -9421,8 +9570,8 @@ struct hk_agx3_multi_draw_ioto_tpl {
    uint16_t length;
    bool cached_cmd_mem;
    uint8_t dyn_reloc_count;
-   uint32_t draw_params_mask;
-   uint32_t draw_id_mask;
+   uint64_t draw_params_mask;
+   uint64_t draw_id_mask;
    struct hk_agx3_multi_draw_ioto_reloc dyn_relocs[HK_G17P_PATCH_MAX_RELOCS];
 };
 
@@ -9584,6 +9733,14 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
         s->info.fs.has_input_attachments || s->info.fs.writes_memory ||
         s->info.writes_external_memory))
       cs->fs_reads_images = true;
+   if (s->info.stage != MESA_SHADER_COMPUTE &&
+       (s->b.info.uses_txf || s->b.info.uses_sampler_heap ||
+        s->b.info.texture_state_count || s->b.info.sampler_state_count ||
+        s->info.reads_images || s->info.reads_texel_buffers ||
+        s->info.writes_external_memory ||
+        (s->info.stage == MESA_SHADER_FRAGMENT &&
+         (s->info.fs.has_input_attachments || s->info.fs.writes_memory))))
+      cs->gfx_reads_images = true;
 
    /* G17P, M5, and G18G publish a shader's spill frame as thread-private
     * storage in their SPECTPR. There is no helper-program stack, and the
@@ -9698,6 +9855,63 @@ hk_sync_cs_covers_cdm_ro_frag(const struct hk_cmd_buffer *cmd,
    return true;
 }
 
+/* Record the plane-VA bloom of attachment-capable VkImageView descriptors
+ * read by graphics shaders in this render pass (and whether any draw used a
+ * non-translucent pass type or depth export), across all chips supporting
+ * pass merge. Memoized by desc->non_dynbuf_generation. */
+static inline void
+hk_note_gfx_read_image_views(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             const struct hk_shader *hw_vs,
+                             const struct hk_shader *fs,
+                             bool pre_raster_complex)
+{
+   if (cmd->state.gfx.effective_fragment_pass_type !=
+          AGX_PASS_TYPE_TRANSLUCENT ||
+       !fs || fs->info.fs.epilog_key.write_z || fs->info.fs.epilog_key.write_s)
+      cs->vdm_has_non_translucent = true;
+
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!hk_pass_merge_supported(dev->dev.chip))
+      return;
+
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   if (cs->m5_read_img_view_bloom != UINT64_MAX &&
+       (pre_raster_complex ||
+        (hw_vs && hw_vs->info.reads_images) ||
+        (fs && fs->info.reads_images))) {
+      if (unlikely(cmd->in_meta || pre_raster_complex || desc->buffer_active)) {
+         cs->m5_read_img_view_bloom = UINT64_MAX;
+      } else if (unlikely(desc->push_dirty) ||
+                 cs->m5_read_img_view_desc_gen !=
+                    desc->non_dynbuf_generation + 1) {
+         uint64_t view_bloom = 0;
+         uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
+         u_foreach_bit(s, active_sets) {
+            if (desc->push_active & BITFIELD_BIT(s)) {
+               if (!desc->push[s] || desc->push[s]->gfx_img_view_unsafe) {
+                  view_bloom = UINT64_MAX;
+                  break;
+               }
+               view_bloom |= desc->push[s]->gfx_img_view_bloom;
+            } else {
+               const struct hk_descriptor_set *set = desc->sets[s];
+               if (!set || !set->layout || set->layout->has_uab_gfx_images ||
+                   __atomic_load_n(&set->gfx_img_view_unsafe,
+                                   __ATOMIC_RELAXED)) {
+                  view_bloom = UINT64_MAX;
+                  break;
+               }
+               view_bloom |=
+                  __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_RELAXED);
+            }
+         }
+         cs->m5_read_img_view_bloom |= view_bloom;
+         if (likely(!desc->push_dirty))
+            cs->m5_read_img_view_desc_gen = desc->non_dynbuf_generation + 1;
+      }
+   }
+}
+
 /* Record the bloom of images read by any graphics stage of this render so
  * narrowed COLOR_ATTACHMENT_OUTPUT barriers preserve WAR execution order when
  * a later render writes one of those images as an attachment, and materialize
@@ -9709,6 +9923,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         const struct hk_shader *hw_vs,
                         const struct hk_shader *fs, bool pre_raster_complex)
 {
+   hk_note_gfx_read_image_views(cmd, cs, hw_vs, fs, pre_raster_complex);
+
    if (!hk_sync_image_class(cmd))
       return;
 
@@ -9764,43 +9980,6 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                    fs->info.reads_images || fs->info.reads_texel_buffers))))
          cs->m5_shader_reads_external = true;
    }
-   if ((cmd->state.gfx.render.color_att_count == 0 ||
-        cmd->state.gfx.render.lazy_clears.count > 0) &&
-       cs->m5_read_img_view_bloom != UINT64_MAX &&
-       (pre_raster_complex ||
-        (hw_vs && hw_vs->info.reads_images) ||
-        (fs && fs->info.reads_images))) {
-      if (unlikely(pre_raster_complex || desc->buffer_active)) {
-         cs->m5_read_img_view_bloom = UINT64_MAX;
-      } else if (unlikely(desc->push_dirty) ||
-                 cs->m5_read_img_view_desc_gen !=
-                    desc->non_dynbuf_generation + 1) {
-         uint64_t view_bloom = 0;
-         uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
-         u_foreach_bit(s, active_sets) {
-            if (desc->push_active & BITFIELD_BIT(s)) {
-               if (!desc->push[s] || desc->push[s]->gfx_img_view_unsafe) {
-                  view_bloom = UINT64_MAX;
-                  break;
-               }
-               view_bloom |= desc->push[s]->gfx_img_view_bloom;
-            } else {
-               const struct hk_descriptor_set *set = desc->sets[s];
-               if (!set || !set->layout || set->layout->has_uab_gfx_images ||
-                   __atomic_load_n(&set->gfx_img_view_unsafe,
-                                   __ATOMIC_RELAXED)) {
-                  view_bloom = UINT64_MAX;
-                  break;
-               }
-               view_bloom |=
-                  __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_RELAXED);
-            }
-         }
-         cs->m5_read_img_view_bloom |= view_bloom;
-         if (likely(!desc->push_dirty))
-            cs->m5_read_img_view_desc_gen = desc->non_dynbuf_generation + 1;
-      }
-   }
    const bool need_frag_img =
       unlikely(cmd->sync.frag_img_barrier_count) &&
       !hk_sync_cs_covers_frag_img(cmd, cs);
@@ -9840,9 +10019,6 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              bool indexed)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (!hk_sync_image_class(cmd))
-      return;
-
    const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
    const bool non_vs_pre_raster =
       gfx->shaders[MESA_SHADER_TESS_CTRL] ||
@@ -9853,6 +10029,21 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool pre_raster_complex =
       !hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
       non_vs_pre_raster;
+
+   if (!hk_sync_image_class(cmd)) {
+      const struct hk_shader *fs = hk_bound_fs(cmd);
+      hk_note_gfx_read_image_views(cmd, cs, hw_vs, fs, pre_raster_complex);
+      if (!cs->gfx_reads_images &&
+          (pre_raster_complex || hw_vs->info.reads_images ||
+           hw_vs->info.reads_texel_buffers ||
+           (fs && (fs->info.reads_images || fs->info.reads_texel_buffers ||
+                   fs->info.fs.has_input_attachments ||
+                   fs->info.fs.writes_memory ||
+                   fs->info.writes_external_memory))))
+         cs->gfx_reads_images = true;
+      return;
+   }
+
    const struct hk_descriptor_state *desc = &gfx->descriptors;
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
@@ -9992,6 +10183,60 @@ hk_g17p_dma_set_base_from_index(const struct hk_cmd_buffer *cmd, int8_t set_idx)
 
    const uint64_t base = cmd->state.gfx.descriptors.root.sets[set_idx];
    return base ? base : AGX_ZERO_PAGE_ADDRESS;
+}
+
+/* The address an AGX3_UNIFORM_DMA_INDEXED span reads: the element that the push
+ * constants select in the set of set_B bytes at set_addr. An application may
+ * leave a push constant that a draw does not use undefined, so the element can
+ * lie past the end of the set, where nothing may be mapped: read the zero page
+ * there. Each span stays within one stride-aligned element (and one 16 KiB
+ * page when stride > 16 KiB), so when it starts in the set it cannot straddle
+ * a 16 KiB-aligned set_end to zero an in-bounds prefix, and any trailing bytes
+ * past a non-page-aligned set_end stay within the set's last mapped page. */
+static inline uint64_t
+hk_g17p_dma_indexed_address(const struct agx3_uniform_dma_span *span,
+                            uint64_t set_addr, uint32_t set_B,
+                            const uint8_t push[HK_MAX_PUSH_SIZE])
+{
+   assert(span->source == AGX3_UNIFORM_DMA_INDEXED);
+   uint32_t value;
+   memcpy(&value,
+          push + (span->descriptor_B - hk_root_descriptor_offset(push)),
+          sizeof(value));
+   const uint64_t offset =
+      agx3_uniform_dma_index_B(&span->index, value) + span->offset_B;
+   if (!set_addr || offset >= set_B || set_addr > UINT64_MAX - set_B)
+      return AGX_ZERO_PAGE_ADDRESS;
+   const uint64_t set_end = set_addr + set_B;
+   if (set_end > UINT64_MAX - UINT64_C(16383))
+      return AGX_ZERO_PAGE_ADDRESS;
+   const uint64_t address = set_addr + offset;
+   const uint64_t page_end = ALIGN_POT(set_end, UINT64_C(16384));
+   return 2u * (uint64_t)span->halfs <= page_end - address
+             ? address
+             : AGX_ZERO_PAGE_ADDRESS;
+}
+
+/* Whether the push constant and the uniforms an AGX3_UNIFORM_DMA_INDEXED span
+ * names exist, and the span stays within one stride-aligned element (and one
+ * 16 KiB page when stride > 16 KiB). */
+static inline bool
+hk_g17p_dma_indexed_valid(const struct agx3_uniform_dma_span *span)
+{
+   const unsigned push_B = hk_root_descriptor_offset(push);
+   if (span->descriptor_B < push_B ||
+       span->descriptor_B + 4u > push_B + HK_MAX_PUSH_SIZE ||
+       (span->descriptor_B & 3) || (span->offset_B & 3) ||
+       !span->halfs || (span->halfs & 1) ||
+       span->index.shift < 2 || span->index.shift >= 32)
+      return false;
+
+   const unsigned align_shift = MIN2((unsigned)span->index.shift, 14u);
+   const uint64_t end_B =
+      (uint64_t)span->offset_B + 2u * (uint64_t)span->halfs;
+   const uint64_t stride_end =
+      ((uint64_t)(span->offset_B >> align_shift) + 1u) << align_shift;
+   return end_B <= stride_end;
 }
 
 struct agx3_ioto_uniform_range;

@@ -11472,6 +11472,8 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
+   if (cmd->used_gfx)
+      cmd->state.gfx.render.copy_1to1.valid = false;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
@@ -11668,31 +11670,10 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
  * as the application's barrier required. */
 #define HK_COPY_QUEUE_MAX_SIZE (1u << 20)
 
-#define HK_COPY_QUEUE_STAGES                                                   \
-   (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |      \
-    VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |           \
-    VK_PIPELINE_STAGE_2_CLEAR_BIT)
-
 bool
 hk_copy_pending_barrier_keeps(const VkDependencyInfo *dep)
 {
-   if (dep->pNext || dep->imageMemoryBarrierCount)
-      return false;
-
-   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
-      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
-      if (b->pNext || ((b->srcStageMask | b->dstStageMask) &
-                       ~(VkPipelineStageFlags2)HK_COPY_QUEUE_STAGES))
-         return false;
-   }
-   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
-      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
-      if (b->pNext || ((b->srcStageMask | b->dstStageMask) &
-                       ~(VkPipelineStageFlags2)HK_COPY_QUEUE_STAGES) ||
-          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
-         return false;
-   }
-   return true;
+   return !dep->imageMemoryBarrierCount && hk_dependency_is_xfer_only(dep);
 }
 
 struct hk_qcopy_dst_capture
@@ -11743,6 +11724,29 @@ hk_qcopy_dst_capture_note(struct hk_cmd_buffer *cmd,
    }
 }
 
+static inline bool
+hk_buffer_va_unknown_for_clear_hold(const struct hk_buffer *buf)
+{
+   return !buf ||
+          (buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
+          buf->va != NULL || buf->raw_addr_wrapper;
+}
+
+static void
+hk_deferred_clears_hold_buffer_range(struct hk_cmd_buffer *cmd,
+                                     const struct hk_buffer *buffer,
+                                     uint64_t offset, uint64_t size, bool ro)
+{
+   if (hk_buffer_va_unknown_for_clear_hold(buffer)) {
+      hk_deferred_clears_hold_buffer(cmd, 0, 1);
+      return;
+   }
+   hk_deferred_clears_hold_buffer(cmd,
+                                  ro ? hk_buffer_address_ro(buffer, offset)
+                                     : hk_buffer_address_rw(buffer, offset),
+                                  size);
+}
+
 void
 hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
 {
@@ -11754,6 +11758,19 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
    perf_debug(cmd, "Queued buffer copies: %u regions in one dispatch%s",
               pending.batch.count,
               pending.crossed_barrier ? ", across a transfer barrier" : "");
+
+   const bool hold_clears =
+      cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs;
+   if (hold_clears) {
+      for (uint32_t i = 0;
+           i < pending.batch.count &&
+           (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs);
+           ++i) {
+         const struct hk_copy_region *r = &cmd->copy_regions[i];
+         hk_deferred_clears_hold_buffer(cmd, r->src, r->size);
+         hk_deferred_clears_hold_buffer(cmd, r->dst, r->size);
+      }
+   }
 
    const bool track_qcopy =
       pending.qcopy_dst_count > 0 || pending.qcopy_dst_untracked;
@@ -11776,6 +11793,8 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->state.xfer_upload_recording = was_xfer_upload;
    hk_sync_xfer_end(cmd);
+   if (hold_clears)
+      cmd->state.deferred_clear_hold = false;
 
    if (track_qcopy) {
       if (pending.qcopy_dst_untracked) {
@@ -11909,15 +11928,18 @@ hk_copy_buffer_now(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
    if (dev->g17p_storage_decomp.enabled)
       cmd->g17p_storage.writes_buffer_mem = true;
 
-   if (cmd->state.deferred_clear_count) {
+   if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs) {
       VK_FROM_HANDLE(hk_buffer, src, info->srcBuffer);
       VK_FROM_HANDLE(hk_buffer, dst, info->dstBuffer);
-      for (uint32_t r = 0; r < info->regionCount; ++r) {
+      for (uint32_t r = 0;
+           r < info->regionCount &&
+           (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs);
+           ++r) {
          const VkBufferCopy2 *region = &info->pRegions[r];
-         hk_deferred_clears_hold_buffer(
-            cmd, hk_buffer_address_ro(src, region->srcOffset), region->size);
-         hk_deferred_clears_hold_buffer(
-            cmd, hk_buffer_address_rw(dst, region->dstOffset), region->size);
+         hk_deferred_clears_hold_buffer_range(cmd, src, region->srcOffset,
+                                              region->size, true);
+         hk_deferred_clears_hold_buffer_range(cmd, dst, region->dstOffset,
+                                              region->size, false);
       }
    }
 
@@ -12155,7 +12177,12 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(hk_image, dst, pCopyImageInfo->dstImage);
       hk_cmd_note_alias_fd_image(cmd, src);
       hk_cmd_note_alias_fd_image(cmd, dst);
+      hk_zclear_write_image(cmd, dst);
+      hk_undef_contents_note_write(cmd, dst);
    }
+
+   if (hk_try_fold_image_copy(cmd, pCopyImageInfo))
+      return;
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
@@ -12173,11 +12200,11 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
       cmd->g17p_storage.writes_buffer_mem = true;
 
-   if (cmd->state.deferred_clear_count) {
+   if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs) {
       VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
-      hk_deferred_clears_hold_buffer(
-         cmd, hk_buffer_address_rw(buffer, dstOffset),
-         vk_buffer_range(&buffer->vk, dstOffset, dstRange));
+      hk_deferred_clears_hold_buffer_range(
+         cmd, buffer, dstOffset,
+         vk_buffer_range(&buffer->vk, dstOffset, dstRange), false);
    }
 
    /* Transfer stage: the streams recorded here belong to the transfer
@@ -12210,10 +12237,10 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
       cmd->g17p_storage.writes_buffer_mem = true;
 
-   if (cmd->state.deferred_clear_count) {
+   if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs) {
       VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
-      hk_deferred_clears_hold_buffer(
-         cmd, hk_buffer_address_rw(buffer, dstOffset), dstRange);
+      hk_deferred_clears_hold_buffer_range(cmd, buffer, dstOffset, dstRange,
+                                           false);
    }
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -12422,10 +12449,11 @@ hk_marker_pending_write(struct hk_cmd_buffer *cmd, bool before_render)
 
    for (uint32_t i = 0; i < m.count; ++i) {
       const struct hk_marker_write *w = &m.writes[i];
-      /* Clears after the markers can stay deferred. */
-      if (cmd->state.deferred_clear_count) {
-         hk_deferred_clears_hold_buffer(
-            cmd, hk_buffer_address_rw(w->buffer, w->offset), sizeof(uint32_t));
+      /* Clears and pending depth/stencil stores after the markers can stay
+       * live when the marker writes disjoint memory. */
+      if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs) {
+         hk_deferred_clears_hold_buffer_range(cmd, w->buffer, w->offset,
+                                              sizeof(uint32_t), false);
       }
       hk_write_marker(cmd, w->buffer, w->offset, w->value, src_kinds);
       cmd->state.deferred_clear_hold = false;
@@ -12570,6 +12598,7 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
                             VkDeviceSize dstOffset, uint32_t marker)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain_keep_markers(cmd);
    if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
@@ -12610,8 +12639,12 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
       if (src_kinds & (HK_SYNC_GFX | HK_SYNC_XFER))
          hk_flush_deferred_clears(cmd);
       else
-         hk_deferred_clears_hold_buffer(
-            cmd, hk_buffer_address_rw(buffer, dstOffset), sizeof(uint32_t));
+         hk_deferred_clears_hold_buffer_range(cmd, buffer, dstOffset,
+                                              sizeof(uint32_t), false);
+   } else if (cmd->state.pending_z_store.cs && !cmd->sync.in_pass &&
+              !cmd->current_cs.gfx) {
+      hk_deferred_clears_hold_buffer_range(cmd, buffer, dstOffset,
+                                           sizeof(uint32_t), false);
    }
 
    if (cmd->sync.in_pass || cmd->current_cs.gfx) {

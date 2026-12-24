@@ -14,9 +14,10 @@ hk_upload_caches_enabled(enum agx_chip chip)
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
 
-/* Root BOs are CPU write-back on M3 and later, and nothing cleans them: only
- * shaders and the uniform loader read a root, as they read a uniform buffer
- * that the application puts in HOST_COHERENT | HOST_CACHED memory. */
+/* Root BOs are CPU write-back on M3 and later so recording can compare
+ * uploaded roots directly from CPU L1/L2 for deduplication, then cleaned and
+ * invalidated (dc civac) at command-buffer publication so GPU loads do not
+ * snoop CPU L2. */
 static struct agx_ptr
 hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)
@@ -66,19 +67,8 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          hk_root_descriptor_offset(shared_atomic64_locks) >=
             hk_root_descriptor_offset(printf_buffer_address),
       "cold device-constant root fields must sit at or past printf_buffer_address");
-   if (unlikely(root_size > hk_root_descriptor_offset(printf_buffer_address))) {
-      root->printf_buffer_address = dev->dev.printf_buffer_address;
-      root->sampler_heap_address =
-         dev->samplers.table.bo && dev->samplers.table.bo->va
-            ? dev->samplers.table.bo->va->addr
-            : 0;
-      root->physical_sparse_map = dev->physical_sparse_map
-         ? dev->physical_sparse_map->va->addr : 0;
-      root->physical_sparse_base = dev->dev.main_heap_base;
-      root->physical_sparse_size = dev->dev.main_heap_size;
-      root->shared_atomic64_locks =
-         dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
-   }
+   if (unlikely(root_size > hk_root_descriptor_offset(printf_buffer_address)))
+      hk_root_set_device_constants(root, dev);
 
    /* Dynamic buffers past the highest one ever bound are read by no bound
     * layout. Never read the uninitialized hole in an earlier upload.

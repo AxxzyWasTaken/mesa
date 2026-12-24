@@ -91,6 +91,10 @@ struct hk_buffer {
    struct list_head linear_alias_link;
 
    struct hk_fa_cover_reject *cover_reject;
+
+   /** Link in hk_device::descriptor_buffers, if it may hold descriptors and has
+    * an address. */
+   struct list_head descriptor_buffer_link;
 };
 
 /* Tracked direct bindings keep their memory link until destruction/free.
@@ -337,6 +341,10 @@ bool hk_sparse_residency_overlaps(struct hk_device *dev, uint64_t address,
  * outlives every command recorded with that address. */
 const struct hk_buffer *hk_sparse_buffer_at(struct hk_device *dev,
                                             uint64_t address);
+
+/* The end address of the VkBuffer with a descriptor buffer usage that contains
+ * `address`, or 0. */
+uint64_t hk_descriptor_buffer_end(struct hk_device *dev, uint64_t address);
 
 /* The buffer, if any, that a command given an address range must treat as
  * the range's buffer: only a range the application does not promise to be

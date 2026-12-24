@@ -467,22 +467,7 @@ instrs_equal(const void *_i1, const void *_i2)
    return true;
 }
 
-/* M5 unpacked 2D/3D scalar LOD/bias samples require their half-float source to
- * be discarded at the sample (agx3_pack_binary.c). Extending the live range of
- * that source past the sample strips the discard bit. */
-static bool
-m5_unpacked_scalar_lod(const agx_context *ctx, const agx_instr *I)
-{
-   return ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->memory_is_packed &&
-          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
-          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
-          I->src[1].type == AGX_INDEX_NORMAL &&
-          I->src[1].size == AGX_SIZE_16;
-}
-
-/* The source of I that must die at I, or -1. Besides the LOD above, an
+/* The source of I that must die at I, or -1. Besides an unpacked LOD, an
  * accumulating matmad16_agx3 writes its result over its accumulator, which
  * agx_lower_agx3_matrix_sources() copies for each one: merging two of those
  * copies leaves the first matmad16 nothing it may overwrite, and RA refuses
@@ -490,7 +475,7 @@ m5_unpacked_scalar_lod(const agx_context *ctx, const agx_instr *I)
 static int
 src_must_die(const agx_context *ctx, const agx_instr *I)
 {
-   if (m5_unpacked_scalar_lod(ctx, I))
+   if (agx3c_unpacked_scalar_lod(ctx, I))
       return 1;
    if (I->op == AGX_OPCODE_MATMAD16_AGX3 &&
        !(I->matrix_type & AGX3_MATRIX_ZERO_ACCUM) &&

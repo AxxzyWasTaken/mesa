@@ -28,8 +28,8 @@
  *     draw parameters. The uniforms of the epilog, the table of spilled render
  *     targets and the blend constants, follow those of the twin instead, which
  *     can have more than the recorded shader.
- *  7. A vertex shader with ray queries that needs all twenty uniform ranges
- *     of a launch records and patches.
+ *  7. A vertex shader with ray queries that needs all uniform ranges of a
+ *     launch records and patches.
  *  8. A patched compute launch with Gen1 native ray queries loads the ray query
  *     block that was uploaded for it, whether it was recorded by a direct or an
  *     indirect dispatch or as a trace-rays template.
@@ -2938,9 +2938,12 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
 /* A vertex shader that needs every uniform range a launch can have: the ray
  * query block, an attribute's base and clamp, the first vertex, the draw ID,
  * a texture, root data at a run time offset, constants that are no immediates,
- * and all uniform DMA spans, each of a buffer that ends inside it. */
+ * and as many uniform DMA spans as have two ranges, each of a buffer that ends
+ * inside it. */
+#define SHORT_UBOS (AGX3_UNIFORM_DMA_MAX_RANGES / 2)
+
 static nir_shader *
-build_twenty_range_vertex_shader(void)
+build_all_ranges_vertex_shader(void)
 {
    nir_shader *nir = build_sampled_2d_vertex_shader();
    nir_intrinsic_instr *store = final_store(nir);
@@ -2962,7 +2965,7 @@ build_twenty_range_vertex_shader(void)
       hk_ubo_addr_format(vk_robustness_disabled.uniform_buffers);
    const unsigned comps = nir_address_format_num_components(fmt);
    const unsigned bits = nir_address_format_bit_size(fmt);
-   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+   for (unsigned i = 0; i < SHORT_UBOS; ++i) {
       nir_def *desc = nir_load_vulkan_descriptor(
          &b, comps, bits,
          nir_vulkan_resource_index(
@@ -2970,10 +2973,11 @@ build_twenty_range_vertex_shader(void)
             .desc_type = nir_descriptor_type_uniform_buffer),
          .desc_type = nir_descriptor_type_uniform_buffer);
       nir_deref_instr *base = nir_build_deref_cast(
-         &b, desc, nir_var_mem_ubo, glsl_vec4_type(), 16);
-      for (unsigned v = 0; v < 3; ++v) {
-         pos = nir_fadd(&b, pos, nir_load_deref(
-            &b, nir_build_deref_ptr_as_array(&b, base, nir_imm_int(&b, v))));
+         &b, desc, nir_var_mem_ubo, glsl_float_type(), 4);
+      for (unsigned v = 0; v < 2; ++v) {
+         nir_def *val = nir_load_deref(
+            &b, nir_build_deref_ptr_as_array(&b, base, nir_imm_int(&b, v)));
+         pos = nir_fadd(&b, pos, nir_vec4(&b, val, val, val, val));
       }
    }
    nir_src_rewrite(&store->src[1], pos);
@@ -3003,18 +3007,18 @@ create_dynamic_ubo_layout(struct hk_physical_device *pdev, unsigned count)
 
 #define SHORT_UBO_ADDRESS UINT64_C(0x76000000)
 
-/* Bind buffers of one vec4 with the given distance between them. */
+/* Bind buffers of one float with the given distance between them. */
 static void
 bind_short_ubos(struct patch_fixture *f, uint64_t distance)
 {
    struct hk_graphics_state *gfx = &f->cmd.state.gfx;
-   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+   for (unsigned i = 0; i < SHORT_UBOS; ++i) {
       gfx->descriptors.root.dynamic_buffers[i] = (struct hk_buffer_address){
          .base_addr = SHORT_UBO_ADDRESS + i * distance,
-         .size = 16,
+         .size = 4,
       };
    }
-   gfx->descriptors.dynamic_buffer_end = AGX3_UNIFORM_DMA_MAX_SPANS;
+   gfx->descriptors.dynamic_buffer_end = SHORT_UBOS;
    hk_root_mark_dirty(&gfx->descriptors);
    gfx->root =
       hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -3023,7 +3027,7 @@ bind_short_ubos(struct patch_fixture *f, uint64_t distance)
 }
 
 static void
-test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
+test_agx3_all_ranges_ray_query_vertex(enum agx_chip chip)
 {
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
@@ -3034,7 +3038,7 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
       &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
    struct hk_descriptor_set_layout *ubo_layout =
-      create_dynamic_ubo_layout(&f->pdev, AGX3_UNIFORM_DMA_MAX_SPANS);
+      create_dynamic_ubo_layout(&f->pdev, SHORT_UBOS);
    struct vk_descriptor_set_layout *layouts[2] = {&late_layout->vk,
                                                   &ubo_layout->vk};
 
@@ -3042,13 +3046,13 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
    struct hk_api_shader *vs_api =
       compile_stage(&f->dev, MESA_SHADER_VERTEX,
-                    build_twenty_range_vertex_shader(), 2, layouts);
+                    build_all_ranges_vertex_shader(), 2, layouts);
    CHECK(vs_api->late_desc_lazy_twin && vs_api->border_source);
    struct hk_shader *hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];
    CHECK(hw_vs->info.agx3_gen1_fragment_rq);
    CHECK(hw_vs->info.agx3_indexed_sampler_valid);
    CHECK(hw_vs->b.info.rodata.size_16 != 0);
-   CHECK(hw_vs->b.info.agx3_uniform_dma_count == AGX3_UNIFORM_DMA_MAX_SPANS);
+   CHECK(hw_vs->b.info.agx3_uniform_dma_count == SHORT_UBOS);
    /* The budget counts the block and a hoisted preamble as one range. */
    CHECK(!hw_vs->b.info.agx3_preamble_hoistable);
 
@@ -3078,12 +3082,12 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
 
    memset(captured, 0, sizeof(captured));
    if (!hk_upload_usc_words(&f->cmd, hw_vs, linked_vs)) {
-      fprintf(stderr, "FAIL: a vertex program with 20 uniform ranges is "
-                      "refused\n");
+      fprintf(stderr, "FAIL: a vertex program with %u uniform ranges is "
+                      "refused\n", HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
       abort();
    }
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
-   CHECK(captured[0].count == 20);
+   CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
    const struct captured_ranges recorded = captured[0];
    const uint64_t root = gfx->root;
 
@@ -3103,7 +3107,7 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
    for (unsigned i = 1; i < 8 && !captured[0].independent; ++i) {
       bind_short_ubos(f, 0x400 + 0x40 * i);
       CHECK(hk_upload_usc_words(&f->cmd, hw_vs, linked_vs) != 0);
-      CHECK(captured[0].count == 20);
+      CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
    }
    CHECK(captured[0].independent);
 
@@ -3123,14 +3127,14 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
    check_twin_loads(&recorded, &captured[0], "draw parameters",
                     gfx->draw_params);
    check_twin_loads(&recorded, &captured[0], "draw ID", gfx->draw_id_ptr);
-   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+   for (unsigned i = 0; i < SHORT_UBOS; ++i) {
       check_twin_loads(&recorded, &captured[0], "uniform buffers",
                        SHORT_UBO_ADDRESS + i * 0x400);
    }
    /* With the zero tails of the buffers. */
-   CHECK(captured[0].count == 20);
-   fprintf(stderr, "chip %u ray query vertex program with 20 uniform ranges "
-                   "OK\n", chip);
+   CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
+   fprintf(stderr, "chip %u ray query vertex program with %u uniform ranges "
+                   "OK\n", chip, HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
 
    hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
    free(ubo_layout);
@@ -5017,10 +5021,10 @@ fake_bo_map(uint64_t address)
    return NULL;
 }
 
-/* The push constants in the root that a program loads. A root starts with its
- * own address. */
+/* The 64 bits at `offset` in the root that a program loads. A root starts with
+ * its own address. */
 static uint64_t
-loaded_push(const struct captured_ranges *program)
+loaded_root_u64(const struct captured_ranges *program, size_t offset)
 {
    for (unsigned i = 0; i < program->count; ++i) {
       const uint64_t address = program->ranges[i].address;
@@ -5031,12 +5035,18 @@ loaded_push(const struct captured_ranges *program)
       memcpy(&self, map, sizeof(self));
       if (self != address)
          continue;
-      uint64_t push;
-      memcpy(&push, map + hk_root_descriptor_offset(push), sizeof(push));
-      return push;
+      uint64_t value;
+      memcpy(&value, map + offset, sizeof(value));
+      return value;
    }
    CHECK(!"a program that loads its root");
    return 0;
+}
+
+static uint64_t
+loaded_push(const struct captured_ranges *program)
+{
+   return loaded_root_u64(program, hk_root_descriptor_offset(push));
 }
 
 /* Submit as hk_queue_submit() does. Every site must now launch `twin`, each
@@ -5065,6 +5075,7 @@ submit_and_check_twins(struct patch_fixture *f, struct hk_api_shader *twin,
 
    const struct hk_linked_shader *linked = hk_only_variant(twin)->only_linked;
    const uint64_t shader_va = linked->b.bo->va->addr + linked->b.entry_offset;
+   const size_t heap_offset = hk_root_descriptor_offset(sampler_heap_address);
    for (unsigned i = 0; i < count; ++i) {
       const uint8_t *record = sites[i].record;
       const uint64_t program_va = decode_agx3_cdm_program_va(record);
@@ -5076,6 +5087,10 @@ submit_and_check_twins(struct patch_fixture *f, struct hk_api_shader *twin,
       CHECK(captured_compute.shader_vas[i] == shader_va);
       CHECK(loaded_push(&captured_compute.programs[i]) ==
             launch_push(launches[i]));
+      if (hk_shader_root_size(hk_only_variant(twin)) > heap_offset) {
+         CHECK(loaded_root_u64(&captured_compute.programs[i], heap_offset) ==
+               f->sampler_bo->va->addr);
+      }
       check_disjoint_ranges(&captured_compute.programs[i]);
 
       /* The launch keeps its mode, and its grid after the program words. */
@@ -5143,6 +5158,14 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
    struct hk_api_shader *twin = hk_resolve_emulation_twin_ex(
       &f->dev, api, force_full, source == LAZY_MINMAX);
    CHECK(twin && twin != api && emulates(twin, source));
+   if (source == LAZY_MINMAX) {
+      /* Only the twin reads the sampler heap, whose address the recorded roots
+       * do not hold. */
+      const size_t heap = hk_root_descriptor_offset(sampler_heap_address);
+      CHECK(hk_shader_root_size(hk_only_variant(twin)) > heap);
+      for (unsigned i = 0; i < BATCH; ++i)
+         CHECK(sites[i].root_size <= heap);
+   }
    static const unsigned launches[BATCH] = {0, 1, 2, 3};
    submit_and_check_twins(f, twin, force_full, launches, BATCH);
    check_only_programs_changed(before, f->cs.start, end, sites, BATCH);
@@ -5994,6 +6017,95 @@ test_local_read_fs_disables_late_desc_lazy_twin(void)
    }
 }
 
+static void
+test_g17p_dma_indexed_address_and_valid(void)
+{
+   const uint16_t push_B = hk_root_descriptor_offset(push);
+   uint8_t push[HK_MAX_PUSH_SIZE] = {0};
+
+   /* 1. Validation rejects zero/odd halfs and spans straddling a stride
+    *    boundary or a 16 KiB page boundary (when stride > 16 KiB). */
+   struct agx3_uniform_dma_span span = {
+      .source = AGX3_UNIFORM_DMA_INDEXED,
+      .pointer = 8,
+      .descriptor_B = push_B,
+      .dest = 16,
+      .halfs = 2,
+      .offset_B = 60,
+      .index = {.add = 0, .max = 255, .shift = 6},
+   };
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+
+   span.offset_B = 0;
+   span.halfs = 32;
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+
+   span.offset_B = 60;
+   span.halfs = 4; /* [60, 68) straddles 64-byte stride boundary */
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+
+   span.offset_B = 60;
+   span.halfs = 0;
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+   span.halfs = 3;
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+
+   span.index.shift = 15;
+   span.offset_B = 16380;
+   span.halfs = 2; /* [16380, 16384) stays within 16 KiB page */
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+   span.halfs = 4; /* [16380, 16388) straddles 16 KiB page */
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+
+   /* 2. Address resolution at a 16 KiB-aligned set_end preserves the valid
+    *    tail span [set_end - 4, set_end) and redirects OOB next element to
+    *    AGX_ZERO_PAGE_ADDRESS. */
+   const uint64_t set_addr = UINT64_C(0x100000);
+   const uint32_t idx_last = 255;
+   memcpy(push, &idx_last, sizeof(idx_last));
+
+   span.index = (struct agx3_uniform_dma_index){.add = 0, .max = 255, .shift = 6};
+   span.offset_B = 60;
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 16384u, push) ==
+         set_addr + 16380u);
+
+   span.offset_B = 64;
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 16384u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+
+   /* 3. Non-stride-multiple set_B still resolves in-bounds elements within
+    *    the set's mapped 16 KiB page and zeros past set_end. */
+   const uint32_t idx_one = 1;
+   memcpy(push, &idx_one, sizeof(idx_one));
+   span.offset_B = 0;
+   span.halfs = 32;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 100u, push) ==
+         set_addr + 64u);
+
+   const uint32_t idx_two = 2;
+   memcpy(push, &idx_two, sizeof(idx_two));
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 100u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+
+   /* 4. Zero base/size and address-arithmetic wraparound resolve safely to
+    *    AGX_ZERO_PAGE_ADDRESS. */
+   const uint32_t idx_zero = 0;
+   memcpy(push, &idx_zero, sizeof(idx_zero));
+   span.offset_B = 0;
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, 0, 16384u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 0u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+   CHECK(hk_g17p_dma_indexed_address(&span, UINT64_MAX - 63u, 64u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+   CHECK(hk_g17p_dma_indexed_address(&span, UINT64_MAX - 16383u, 64u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6027,9 +6139,9 @@ main(int argc, char **argv)
       test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode);
    }
    test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE);
-   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G15G);
-   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G16G);
-   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G17P);
+   test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G15G);
+   test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G16G);
+   test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G17P);
    test_agx3_no_helper_scratch(AGX_CHIP_G17P);
    test_agx3_no_helper_scratch(AGX_CHIP_G17S);
    test_edge_cases_g17p();
@@ -6074,6 +6186,7 @@ main(int argc, char **argv)
    test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G17S);
    test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G18G);
    test_local_read_fs_disables_late_desc_lazy_twin();
+   test_g17p_dma_indexed_address_and_valid();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

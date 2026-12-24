@@ -4684,6 +4684,295 @@ sink_past_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
    return progress;
 }
 
+/* Whether code from before the node cannot move to after it. */
+static bool
+cf_node_blocks_sink(nir_cf_node *node)
+{
+   if (node->type == nir_cf_node_block) {
+      nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+         if (instr_blocks_tex_sink(instr))
+            return true;
+         if (instr->type == nir_instr_type_jump) {
+            nir_jump_type type = nir_instr_as_jump(instr)->type;
+            if (type != nir_jump_break && type != nir_jump_continue)
+               return true;
+         }
+      }
+      return false;
+   }
+
+   struct exec_list *lists[2] = {0};
+   if (node->type == nir_cf_node_if) {
+      lists[0] = &nir_cf_node_as_if(node)->then_list;
+      lists[1] = &nir_cf_node_as_if(node)->else_list;
+   } else {
+      nir_loop *loop = nir_cf_node_as_loop(node);
+      lists[0] = &loop->body;
+      if (nir_loop_has_continue_construct(loop))
+         lists[1] = &loop->continue_list;
+   }
+
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!lists[i])
+         continue;
+      foreach_list_typed(nir_cf_node, child, node, lists[i]) {
+         if (cf_node_blocks_sink(child))
+            return true;
+      }
+   }
+   return false;
+}
+
+static unsigned
+region_def_halves(const nir_def *def)
+{
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef ||
+       (instr->type == nir_instr_type_intrinsic &&
+        nir_instr_as_intrinsic(instr)->intrinsic ==
+           nir_intrinsic_load_preamble))
+      return 0;
+
+   return def->num_components * DIV_ROUND_UP(def->bit_size, 16);
+}
+
+struct sink_if_ctx {
+   nir_block *first;            /* the block after the if */
+   nir_block *before_end;       /* the block before the loop */
+   nir_block *after;            /* the block after the loop */
+   struct set *moved;           /* definitions that move */
+   struct util_dynarray instrs; /* instructions after the if that move */
+   struct set *counted;         /* inputs that are in "added" */
+   unsigned added;
+};
+
+static bool
+sink_if_add_input(nir_src *src, void *data)
+{
+   struct sink_if_ctx *ctx = data;
+   nir_def *def = src->ssa;
+
+   if (!_mesa_set_search(ctx->moved, def) &&
+       !u_sparse_bitset_test(&ctx->after->live_in, def->index) &&
+       !_mesa_set_search(ctx->counted, def)) {
+      _mesa_set_add(ctx->counted, def);
+      ctx->added += region_def_halves(def);
+   }
+   return true;
+}
+
+/* Everything that reads a definition that moves has to move as well, or be
+ * after the loop already.
+ */
+static bool
+sink_if_add_readers(struct sink_if_ctx *ctx, nir_def *def)
+{
+   nir_foreach_use_including_if(use, def) {
+      nir_block *block = src_use_block_for_dom(use);
+      if (nir_block_is_unreachable(block))
+         return false;
+      if (nir_block_dominates(ctx->after, block))
+         continue;
+      if (nir_src_is_if(use))
+         return false;
+
+      nir_instr *instr = nir_src_use_instr(use);
+      nir_def *result = nir_instr_def(instr);
+      if (!result || instr->type == nir_instr_type_phi ||
+          block->cf_node.parent != ctx->first->cf_node.parent ||
+          block->index < ctx->first->index ||
+          block->index > ctx->before_end->index)
+         return false;
+      if (_mesa_set_search(ctx->moved, result))
+         continue;
+
+      _mesa_set_add(ctx->moved, result);
+      util_dynarray_append(&ctx->instrs, instr);
+      if (!sink_if_add_readers(ctx, result))
+         return false;
+   }
+   return true;
+}
+
+static bool
+cf_list_is_movable(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type == nir_instr_type_jump ||
+                instr_blocks_tex_sink(instr))
+               return false;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (!cf_list_is_movable(&nif->then_list) ||
+             !cf_list_is_movable(&nif->else_list))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+static int
+cmp_instr_position(const void *a, const void *b)
+{
+   const nir_instr *x = *(nir_instr *const *)a, *y = *(nir_instr *const *)b;
+   if (x->block != y->block)
+      return x->block->index < y->block->index ? -1 : 1;
+   return x->index < y->index ? -1 : x->index > y->index;
+}
+
+static bool
+sink_if_past_node(nir_if *nif, nir_cf_node *node)
+{
+   if (!cf_list_is_movable(&nif->then_list) ||
+       !cf_list_is_movable(&nif->else_list))
+      return false;
+
+   struct sink_if_ctx ctx = {
+      .first = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node)),
+      .before_end = nir_cf_node_as_block(nir_cf_node_prev(node)),
+      .after = nir_cf_node_as_block(nir_cf_node_next(node)),
+      .moved = _mesa_pointer_set_create(NULL),
+      .counted = _mesa_pointer_set_create(NULL),
+      .instrs = UTIL_DYNARRAY_INIT,
+   };
+
+   /* Only the phis are visible outside of the if. */
+   for (nir_block *block = nir_if_first_then_block(nif); block != ctx.first;
+        block = nir_block_cf_tree_next(block)) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def)
+            _mesa_set_add(ctx.moved, def);
+      }
+   }
+   nir_foreach_phi(phi, ctx.first)
+      _mesa_set_add(ctx.moved, &phi->def);
+
+   bool ok = true;
+   nir_foreach_phi(phi, ctx.first) {
+      if (!sink_if_add_readers(&ctx, &phi->def)) {
+         ok = false;
+         break;
+      }
+   }
+
+   unsigned saved = 0;
+   if (ok) {
+      nir_foreach_phi(phi, ctx.first) {
+         if (u_sparse_bitset_test(&ctx.after->live_in, phi->def.index))
+            saved += region_def_halves(&phi->def);
+         nir_foreach_src(&phi->instr, sink_if_add_input, &ctx);
+      }
+      util_dynarray_foreach(&ctx.instrs, nir_instr *, instr) {
+         nir_def *def = nir_instr_def(*instr);
+         if (u_sparse_bitset_test(&ctx.after->live_in, def->index))
+            saved += region_def_halves(def);
+         nir_foreach_src(*instr, sink_if_add_input, &ctx);
+      }
+      sink_if_add_input(&nif->condition, &ctx);
+      for (nir_block *block = nir_if_first_then_block(nif); block != ctx.first;
+           block = nir_block_cf_tree_next(block)) {
+         nir_foreach_instr(instr, block)
+            nir_foreach_src(instr, sink_if_add_input, &ctx);
+         nir_if *inner = nir_block_get_following_if(block);
+         if (inner)
+            sink_if_add_input(&inner->condition, &ctx);
+      }
+      ok = saved > ctx.added;
+   }
+
+   if (ok) {
+      qsort(util_dynarray_begin(&ctx.instrs),
+            util_dynarray_num_elements(&ctx.instrs, nir_instr *),
+            sizeof(nir_instr *), cmp_instr_position);
+
+      nir_cf_list list;
+      nir_cf_extract(&list, nir_before_cf_node(&nif->cf_node),
+                     nir_after_phis(ctx.first));
+      nir_cursor cursor = nir_cf_reinsert(&list, nir_after_phis(ctx.after));
+      util_dynarray_foreach(&ctx.instrs, nir_instr *, instr) {
+         nir_instr_move(cursor, *instr);
+         cursor = nir_after_instr(*instr);
+      }
+   }
+
+   util_dynarray_fini(&ctx.instrs);
+   _mesa_set_destroy(ctx.moved, NULL);
+   _mesa_set_destroy(ctx.counted, NULL);
+   return ok;
+}
+
+/* One step of sink_ifs_past_loops(): move the last if that can move */
+static bool
+sink_an_if_past_loop(struct exec_list *cf_list)
+{
+   foreach_list_typed_reverse(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block)
+         continue;
+
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (!cf_list_has_loop(&nif->then_list) &&
+             !cf_list_has_loop(&nif->else_list))
+            continue;
+         if (sink_an_if_past_loop(&nif->then_list) ||
+             sink_an_if_past_loop(&nif->else_list))
+            return true;
+      }
+
+      if (nir_block_is_unreachable(
+             nir_cf_node_as_block(nir_cf_node_next(node))))
+         continue;
+
+      /* Nothing between the if and the end of the loop may write memory,
+       * discard, or be a barrier. */
+      if (cf_node_blocks_sink(node))
+         continue;
+
+      for (nir_cf_node *prev = nir_cf_node_prev(node); prev;
+           prev = nir_cf_node_prev(prev)) {
+         if (prev->type == nir_cf_node_if &&
+             sink_if_past_node(nir_cf_node_as_if(prev), node))
+            return true;
+         if (cf_node_blocks_sink(prev))
+            break;
+      }
+   }
+   return false;
+}
+
+/*
+ * Move whole ifs past a loop when only code after the loop reads their results.
+ * Large lighting shaders sample their probes and reflections under ifs before
+ * the light loop, and add them to its sum. The results then fill registers in
+ * the loop, where the pressure is highest. The inputs of the ifs are mostly
+ * live after the loop as well.
+ */
+static bool
+sink_ifs_past_loops(nir_function_impl *impl)
+{
+   bool progress = false;
+
+   while (true) {
+      nir_metadata_require(impl,
+                           nir_metadata_block_index | nir_metadata_instr_index |
+                              nir_metadata_dominance | nir_metadata_live_defs);
+      if (!sink_an_if_past_loop(&impl->body))
+         break;
+
+      nir_progress(true, impl, nir_metadata_none);
+      progress = true;
+   }
+
+   return progress;
+}
+
 /*
  * Sink pure epilogue-only definitions past high-pressure loops (and
  * rematerialize pure system-value/uniform-rooted epilogue values after the
@@ -4708,6 +4997,9 @@ agx_nir_opt_sink_past_loops_ex(nir_shader *shader,
          nir_no_progress(impl);
          continue;
       }
+
+      if (aggressive)
+         progress |= sink_ifs_past_loops(impl);
 
       nir_metadata_require(impl, nir_metadata_block_index |
                                     nir_metadata_dominance |

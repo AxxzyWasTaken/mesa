@@ -15,6 +15,7 @@
 #include "hk_native_descriptor.h"
 
 #include "util/blob.h"
+#include "util/cache_ops.h"
 #include "vk_pipeline_layout.h"
 
 static bool
@@ -456,6 +457,8 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
       memcpy(map, layout->embedded_samplers, size);
+      if (util_has_cache_ops())
+         util_flush_inval_range(map, size);
       agx_bo_assert_range(bo, 0, size);
       layout->embedded_samplers_bo = bo;
    }

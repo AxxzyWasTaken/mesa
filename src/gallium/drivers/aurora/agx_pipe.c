@@ -1842,7 +1842,7 @@ agx_staging_format(enum pipe_format format)
              "no other depth/stencil formats allowed for staging");
 
       /* However, snorm does not round trip, so don't use that for staging */
-      return util_format_snorm_to_sint(format);
+      return agx_snorm_copy_format(format);
    }
 }
 

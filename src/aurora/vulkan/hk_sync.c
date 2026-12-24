@@ -256,11 +256,24 @@ struct recent_tile_index {
    uint16_t next[HK_SYNC_RECENT_FOOTPRINTS];
 };
 
-/* Tile hazards: see hk_sync.h. */
+static inline bool
+va_ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)
+{
+   return a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1;
+}
+
+/* Tile hazards: see hk_sync.h. Split depth/stencil images share one VkImage
+ * pointer across distinct plane GPU VA spans; when both footprints have exact
+ * complete-plane VA spans that are disjoint, they touch separate planes and
+ * cannot share a tile. */
 static bool
 footprints_share_tile(const struct hk_sync_footprint *a,
                       const struct hk_sync_footprint *b)
 {
+   if (a->va_exact && b->va_exact &&
+       !va_ranges_overlap(a->va_start, a->va_end, b->va_start, b->va_end))
+      return false;
+
    return (a->preserve || b->preserve) &&
           a->image == b->image && a->level == b->level &&
           a->layer0 < b->layer1 && b->layer0 < a->layer1 &&
@@ -277,12 +290,6 @@ footprints_whole_tiles(const struct hk_sync_footprint *a,
                        const struct hk_sync_footprint *b)
 {
    return !a->partial && !b->partial;
-}
-
-static inline bool
-va_ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)
-{
-   return a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1;
 }
 
 /* Exact attachment overlap for pure COLOR_ATTACHMENT_OUTPUT ->
@@ -6936,6 +6943,172 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    }
 }
 
+static void
+hoist_merge_a_transitive(struct hk_sync_dep dst[HK_SYNC_NUM_SQ],
+                         const struct hk_sync_dep src[HK_SYNC_NUM_SQ])
+{
+   hk_sync_dep_merge_prior(&dst[HK_SYNC_VDM], src[HK_SYNC_VDM].prior,
+                           src[HK_SYNC_VDM].rpack_vdm_img_bloom);
+   dst[HK_SYNC_CDM].cut =
+      hk_sync_later(dst[HK_SYNC_CDM].cut, src[HK_SYNC_CDM].cut);
+   hk_sync_dep_merge_prior(&dst[HK_SYNC_CDM], src[HK_SYNC_CDM].prior,
+                           src[HK_SYNC_CDM].rpack_vdm_img_bloom);
+}
+
+static bool
+hoist_in_prefix(struct hk_cs *const *hoisted, unsigned limit,
+                const struct hk_cs *cs)
+{
+   for (unsigned i = 0; i < limit; ++i) {
+      if (hoisted[i] == cs)
+         return true;
+   }
+   return false;
+}
+
+void
+hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
+                         struct hk_cs *const *hoisted, unsigned count,
+                         struct hk_cs *c)
+{
+   if (!cmd || !a || !hoisted || !count || !c)
+      return;
+
+   struct hk_sync_state *st = &cmd->sync;
+   assert(a->type == HK_CS_VDM && c->type == HK_CS_VDM);
+
+   if (st->lead_ts_vdm == a || st->lead_ts_vdm == c ||
+       hoist_in_prefix(hoisted, count, st->lead_ts_vdm))
+      hk_sync_resolve_lead_ts(cmd, false);
+
+   struct hk_cs *const prev_vdm = previous_on_sq(cmd, a);
+
+   if (a->sync.usc_inval_elided)
+      hk_sync_restore_usc_inval(cmd, a);
+   if (st->usc_inval_vdm == a || st->usc_inval_vdm == c)
+      st->usc_inval_vdm = NULL;
+
+   uint32_t seq_slots[HK_VDM_HOIST_MAX_INTERVENING + 1];
+   assert(count <= HK_VDM_HOIST_MAX_INTERVENING);
+   seq_slots[0] = a->sync.seq;
+
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cs *b = hoisted[i];
+      assert(b->type == HK_CS_VDM);
+      seq_slots[i + 1] = b->sync.seq;
+
+      if (b->sync.usc_inval_elided)
+         hk_sync_restore_usc_inval(cmd, b);
+      if (st->usc_inval_vdm == b)
+         st->usc_inval_vdm = NULL;
+
+      /* In the prefix model, a cut at `a` covered all VDM work <= prev_vdm
+       * plus `a` (and transitively `a`'s prior/CDM waits on both its 3D and TA
+       * halves). Since `b` is data-independent of `a`, keep the wait on
+       * `prev_vdm` and `a`'s transitive prior/CDM waits. A cut at an earlier
+       * hoisted stream `b_j` still covers `prev_vdm`, so preserve `a`'s
+       * transitive prior/CDM waits too. */
+      if (b->sync.dep[HK_SYNC_VDM].cut == a) {
+         b->sync.dep[HK_SYNC_VDM].cut = prev_vdm;
+         hoist_merge_a_transitive(b->sync.dep, a->sync.dep);
+         hoist_merge_a_transitive(b->sync.dep, a->sync.dep_ta);
+      } else if (hoist_in_prefix(hoisted, i, b->sync.dep[HK_SYNC_VDM].cut)) {
+         hoist_merge_a_transitive(b->sync.dep, a->sync.dep);
+         hoist_merge_a_transitive(b->sync.dep, a->sync.dep_ta);
+      }
+
+      if (b->sync.dep_ta[HK_SYNC_VDM].cut == a) {
+         b->sync.dep_ta[HK_SYNC_VDM].cut = prev_vdm;
+         hoist_merge_a_transitive(b->sync.dep_ta, a->sync.dep);
+         hoist_merge_a_transitive(b->sync.dep_ta, a->sync.dep_ta);
+      } else if (hoist_in_prefix(hoisted, i, b->sync.dep_ta[HK_SYNC_VDM].cut)) {
+         hoist_merge_a_transitive(b->sync.dep_ta, a->sync.dep);
+         hoist_merge_a_transitive(b->sync.dep_ta, a->sync.dep_ta);
+      }
+
+      replace_pointer(&b->sync.att_barrier_fallback, a, prev_vdm);
+      replace_pointer(&b->sync.skip_fallback[HK_SYNC_VDM], a, prev_vdm);
+      replace_pointer(&b->sync.prev_mem, a, a->sync.prev_mem);
+      replace_pointer(&b->sync.frag_vdm_mem_covered, a,
+                      a->sync.frag_vdm_mem_covered);
+   }
+
+   /* Rewrite cuts on `c` that named `a` to `prev_vdm` before moving `hoisted`
+    * ahead of `a`, so merging `c` into `a` does not spuriously make `a+c` (or
+    * its vertex half) wait on `hoisted[count - 1]` when `c` did not. */
+   if (c->sync.dep[HK_SYNC_VDM].cut == a) {
+      c->sync.dep[HK_SYNC_VDM].cut = prev_vdm;
+      hoist_merge_a_transitive(c->sync.dep, a->sync.dep);
+      hoist_merge_a_transitive(c->sync.dep, a->sync.dep_ta);
+   }
+   if (c->sync.dep_ta[HK_SYNC_VDM].cut == a) {
+      c->sync.dep_ta[HK_SYNC_VDM].cut = prev_vdm;
+      hoist_merge_a_transitive(c->sync.dep_ta, a->sync.dep);
+      hoist_merge_a_transitive(c->sync.dep_ta, a->sync.dep_ta);
+   }
+   replace_pointer(&c->sync.att_barrier_fallback, a, prev_vdm);
+   replace_pointer(&c->sync.skip_fallback[HK_SYNC_VDM], a, prev_vdm);
+   replace_pointer(&c->sync.prev_mem, a, a->sync.prev_mem);
+   replace_pointer(&c->sync.frag_vdm_mem_covered, a,
+                   a->sync.frag_vdm_mem_covered);
+
+   /* Move hoisted[0..count-1] in order immediately before `a`, preserving
+    * strictly monotonic sync.seq within the [a .. hoisted[count-1]] span
+    * without disturbing any stream outside [a .. c]. */
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cs *b = hoisted[i];
+      list_del(&b->node);
+      list_addtail(&b->node, &a->node);
+      b->sync.seq = seq_slots[i];
+   }
+   a->sync.seq = seq_slots[count];
+
+   /* Any downstream stream (or CB-tail sync state) that pointed to a hoisted
+    * stream B_j previously waited on `{<= prev_vdm, a, B_1..B_j}`. Because `a`
+    * now sits after `B_1..B_k`, upgrade every such reference to `a`. */
+   for (struct list_head *n = c->node.next; n != &cmd->control_streams;
+        n = n->next) {
+      struct hk_cs *it = list_entry(n, struct hk_cs, node);
+      for (unsigned i = 0; i < count; ++i) {
+         struct hk_cs *b = hoisted[i];
+         replace_pointer(&it->sync.dep[HK_SYNC_VDM].cut, b, a);
+         replace_pointer(&it->sync.dep_ta[HK_SYNC_VDM].cut, b, a);
+         replace_pointer(&it->sync.prev_mem, b, a);
+         replace_pointer(&it->sync.skip_fallback[HK_SYNC_VDM], b, a);
+         replace_pointer(&it->sync.att_barrier_fallback, b, a);
+         replace_pointer(&it->sync.frag_vdm_mem_covered, b, a);
+      }
+      if (it->type == HK_CS_VDM && it->sync.usc_inval_elided)
+         hk_sync_restore_usc_inval(cmd, it);
+   }
+
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cs *b = hoisted[i];
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         replace_pointer(&st->last[k][HK_SYNC_VDM], b, a);
+         replace_pointer(&st->req[k][HK_SYNC_VDM].cut, b, a);
+         replace_pointer(&st->pass_req[k][HK_SYNC_VDM].cut, b, a);
+      }
+      replace_pointer(&st->last_any[HK_SYNC_VDM], b, a);
+      replace_pointer(&st->barrier_skip[HK_SYNC_VDM], b, a);
+      replace_pointer(&st->internal[HK_SYNC_VDM].cut, b, a);
+      replace_pointer(&st->brl_transition_dep[HK_SYNC_VDM].cut, b, a);
+      replace_pointer(&st->brl_transition_last[HK_SYNC_VDM], b, a);
+      replace_pointer(&st->stamp_copy_after[HK_SYNC_VDM], b, a);
+      replace_pointer(&st->pass_heap_last[HK_SYNC_VDM], b, a);
+      replace_pointer(&st->att_barrier_vdm, b, a);
+      replace_pointer(&st->att_transition_vdm, b, a);
+      frag_img_barriers_replace_stream(st, b, a);
+      replace_pointer(&st->last_non_exact_gfx_vdm, b, a);
+      for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
+         replace_pointer(&st->last_heap_slot[hs][HK_SYNC_VDM], b, a);
+      xfer_replace_stream(st, b, a);
+   }
+
+   cmd->sync_pass_records_monotonic = false;
+   st->epoch++;
+}
+
 /*
  * Timestamps. vkCmdWriteTimestamp2 (Vulkan 1.3, 17.5) defines an execution
  * dependency whose first scope is all earlier commands in the given stage
@@ -11198,6 +11371,226 @@ hk_sync_strip_host_qcopies(
    return stripped_count;
 }
 
+static inline void
+sync_remap_vdm_ref_strip(uint16_t *barrier, uint64_t *prior, uint64_t base_vdm,
+                         const uint32_t *vdm_map, uint32_t max_old_vdm)
+{
+   if (*barrier != DRM_ASAHI_BARRIER_NONE && *barrier != 0) {
+      assert(*barrier <= max_old_vdm);
+      const uint32_t mapped = vdm_map[*barrier];
+      assert(mapped > 0);
+      *barrier = (uint16_t)mapped;
+   } else if (*prior > base_vdm) {
+      const uint64_t off = *prior - base_vdm;
+      assert(off <= max_old_vdm);
+      const uint32_t mapped = vdm_map[off];
+      assert(mapped > 0);
+      *prior = base_vdm + mapped;
+   }
+}
+
+static inline void
+sync_remap_vdm_ord_strip(uint64_t *ord, uint64_t base_vdm,
+                         const uint32_t *vdm_map, uint32_t max_old_vdm)
+{
+   if (*ord > base_vdm) {
+      const uint64_t off = *ord - base_vdm;
+      if (off <= max_old_vdm) {
+         assert(vdm_map[off] > 0);
+         *ord = base_vdm + vdm_map[off];
+      }
+   }
+}
+
+unsigned
+hk_sync_strip_fused_copy_vdms(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, const uint64_t prior_base[HK_SYNC_NUM_SQ],
+   uint32_t *sq_vdm_count, struct hk_sync_resolved *resolved,
+   unsigned stream_count, const bool *strip_vdm_mask, uint32_t *vdm_map)
+{
+   assert(q->exact_prior && !q->serialize && resolved && strip_vdm_mask &&
+          vdm_map);
+
+   const uint64_t base_vdm = prior_base[HK_SYNC_VDM];
+   const uint64_t base_cdm = prior_base[HK_SYNC_CDM];
+
+   uint32_t old_vdm = 0;
+   uint32_t new_vdm = 0;
+   uint32_t prev_vdm_idx = UINT32_MAX;
+   uint32_t prev_vdm_old = 0;
+   uint32_t prev_vdm_new = 0;
+   vdm_map[0] = 0;
+
+   unsigned stripped_count = 0;
+   unsigned stream_idx = 0;
+
+   for (unsigned i = 0; i < cmdbuf_count; ++i) {
+      struct hk_cmd_buffer *cmdbuf = cmdbufs[i];
+      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         const unsigned idx = stream_idx++;
+         assert(idx < stream_count);
+
+         struct hk_sync_resolved *sync = &resolved[idx];
+
+         if (cs->type == HK_CS_VDM && strip_vdm_mask[idx]) {
+            old_vdm++;
+            assert(old_vdm <= *sq_vdm_count);
+            assert(prev_vdm_idx != UINT32_MAX && prev_vdm_old == old_vdm - 1 &&
+                   prev_vdm_new > 0);
+            vdm_map[old_vdm] = prev_vdm_new;
+
+            uint64_t copy_vdm_abs = sync_resolved_abs_dep(
+               base_vdm, sync->barrier[HK_SYNC_VDM], sync->prior[HK_SYNC_VDM]);
+            if (copy_vdm_abs >= base_vdm + prev_vdm_old) {
+               /* cs_copy's VDM prefix covered cs_prod and may also have
+                * subsumed an earlier VDM dependency (e.g. a prior writer or
+                * reader of RT_B). Clamp to the VDM immediately preceding
+                * cs_prod so RT_B ordering is preserved without introducing a
+                * self-wait. */
+               copy_vdm_abs = base_vdm + prev_vdm_old - 1;
+            }
+            if (copy_vdm_abs > base_vdm) {
+               const uint32_t off = (uint32_t)(copy_vdm_abs - base_vdm);
+               assert(off < prev_vdm_old);
+               copy_vdm_abs = base_vdm + vdm_map[off];
+            }
+            if (copy_vdm_abs <= q->retired_ord[HK_SYNC_VDM])
+               copy_vdm_abs = 0;
+
+            uint64_t copy_cdm_abs = sync_resolved_abs_dep(
+               base_cdm, sync->barrier[HK_SYNC_CDM], sync->prior[HK_SYNC_CDM]);
+            if (copy_cdm_abs <= q->retired_ord[HK_SYNC_CDM])
+               copy_cdm_abs = 0;
+
+            struct hk_sync_resolved *prod = &resolved[prev_vdm_idx];
+            const uint64_t prod_vdm_cur = sync_resolved_abs_dep(
+               base_vdm, prod->barrier[HK_SYNC_VDM], prod->prior[HK_SYNC_VDM]);
+            const uint64_t prod_cdm_cur = sync_resolved_abs_dep(
+               base_cdm, prod->barrier[HK_SYNC_CDM], prod->prior[HK_SYNC_CDM]);
+            if (copy_vdm_abs > prod_vdm_cur || copy_cdm_abs > prod_cdm_cur) {
+               if (!prod->ta_split) {
+                  memcpy(prod->barrier_ta, prod->barrier,
+                         sizeof(prod->barrier_ta));
+                  memcpy(prod->prior_ta, prod->prior, sizeof(prod->prior_ta));
+                  prod->ta_split = true;
+               }
+               sync_raise_vdm_dep(&prod->barrier[HK_SYNC_VDM],
+                                  &prod->prior[HK_SYNC_VDM], base_vdm,
+                                  copy_vdm_abs);
+               sync_raise_vdm_dep(&prod->barrier[HK_SYNC_CDM],
+                                  &prod->prior[HK_SYNC_CDM], base_cdm,
+                                  copy_cdm_abs);
+            }
+
+            sync->index = 0;
+            stripped_count++;
+            continue;
+         }
+
+         if (cs->type == HK_CS_CDM && sync->index == 0)
+            continue;
+
+         if (stripped_count > 0) {
+            sync_remap_vdm_ref_strip(&sync->barrier[HK_SYNC_VDM],
+                                     &sync->prior[HK_SYNC_VDM], base_vdm,
+                                     vdm_map, old_vdm);
+            if (cs->type == HK_CS_VDM) {
+               if (sync->ta_split) {
+                  sync_remap_vdm_ref_strip(&sync->barrier_ta[HK_SYNC_VDM],
+                                           &sync->prior_ta[HK_SYNC_VDM],
+                                           base_vdm, vdm_map, old_vdm);
+               } else {
+                  memcpy(sync->barrier_ta, sync->barrier,
+                         sizeof(sync->barrier_ta));
+                  memcpy(sync->prior_ta, sync->prior, sizeof(sync->prior_ta));
+               }
+            }
+         }
+
+         if (cs->type == HK_CS_VDM) {
+            old_vdm++;
+            assert(old_vdm <= *sq_vdm_count);
+            vdm_map[old_vdm] = ++new_vdm;
+            sync->index = new_vdm;
+            prev_vdm_idx = idx;
+            prev_vdm_old = old_vdm;
+            prev_vdm_new = new_vdm;
+         }
+      }
+   }
+
+   assert(stream_idx == stream_count);
+   assert(old_vdm == *sq_vdm_count);
+
+   if (stripped_count > 0) {
+      const uint64_t old_submitted = q->submitted[HK_SYNC_VDM];
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         sync_remap_vdm_ord_strip(&q->last_absolute[k][HK_SYNC_VDM], base_vdm,
+                                  vdm_map, old_vdm);
+         sync_remap_vdm_ord_strip(&q->tail[k][HK_SYNC_VDM], base_vdm, vdm_map,
+                                  old_vdm);
+      }
+      for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
+         sync_remap_vdm_ord_strip(&q->last_heap_slot[hs][HK_SYNC_VDM],
+                                  base_vdm, vdm_map, old_vdm);
+      }
+
+      bool prev_valid = false;
+      uint32_t prev_slot = 0;
+      const uint32_t ring_count = q->recent_vdm_att_count;
+      const uint32_t ring_start =
+         (q->recent_vdm_att_next + HK_SYNC_RECENT_VDM_ATT - ring_count) %
+         HK_SYNC_RECENT_VDM_ATT;
+      for (uint32_t k = 0; k < ring_count; ++k) {
+         const uint32_t slot = (ring_start + k) % HK_SYNC_RECENT_VDM_ATT;
+         struct hk_sync_vdm_att *e = &q->recent_vdm_att[slot];
+         if (e->ordinal <= base_vdm)
+            continue;
+         const uint64_t off = e->ordinal - base_vdm;
+         if (off > old_vdm)
+            continue;
+         assert(vdm_map[off] > 0);
+         const uint64_t mapped = base_vdm + vdm_map[off];
+         if (prev_valid && q->recent_vdm_att[prev_slot].ordinal == mapped) {
+            struct hk_sync_vdm_att *p = &q->recent_vdm_att[prev_slot];
+            undo_save_vdm_att(q, prev_slot);
+            p->att_bloom |= e->att_bloom;
+            if (p->atts_exact && e->atts_exact) {
+               if (!hk_sync_att_list_union(&p->written_atts, &e->written_atts))
+                  p->atts_exact = false;
+            } else {
+               p->atts_exact = false;
+            }
+            undo_save_vdm_att(q, slot);
+            e->ordinal = 0;
+         } else {
+            if (e->ordinal != mapped) {
+               undo_save_vdm_att(q, slot);
+               e->ordinal = mapped;
+            }
+            prev_slot = slot;
+            prev_valid = true;
+         }
+      }
+      sync_remap_vdm_ord_strip(&q->recent_vdm_att_evicted, base_vdm, vdm_map,
+                               old_vdm);
+
+      q->submitted[HK_SYNC_VDM] = base_vdm + new_vdm;
+      if (q->retired_count) {
+         const unsigned last_ret =
+            (q->retired_next + HK_SYNC_RETIRED_RING - 1) % HK_SYNC_RETIRED_RING;
+         if (q->retired[last_ret].ord[HK_SYNC_VDM] == old_submitted) {
+            undo_save_retired(q, last_ret);
+            q->retired[last_ret].ord[HK_SYNC_VDM] = q->submitted[HK_SYNC_VDM];
+         }
+      }
+      *sq_vdm_count = new_vdm;
+   }
+
+   return stripped_count;
+}
+
 /* Reserve both arrays before skipping conflict waits or creating a worker
  * job. Slot zero names the prior submission and a leading timestamp carrier
  * may add one more CDM command after selection. */
@@ -11666,7 +12059,7 @@ hk_sync_write_stamp_redirects(struct hk_cmd_buffer *const *cmdbufs,
             const size_t size = r->count * sizeof(*r->table);
             if (clear)
                memset(r->table, 0, size);
-            util_flush_range_no_fence(r->table, size);
+            util_flush_inval_range_no_fence(r->table, size);
             any = true;
          }
       }

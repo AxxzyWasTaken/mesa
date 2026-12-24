@@ -362,7 +362,7 @@ test_m5_dispatch(enum agx_chip chip)
          scoped);
    desc.ordering_memory_scope = scoped;
    CHECK(agx3_m5_native_compute_program_bind(chip, &desc, &program));
-   const uint32_t tail = scoped ? 0x6000017c : 0x60000160;
+   const uint32_t tail = scoped ? 0x60000170 : 0x60000160;
    struct agx3_compute_direct_grid grid = {
       .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
       .size = {1024,1,1}, .local_size = {64,1,1}, .dimensions = 1,

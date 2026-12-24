@@ -313,9 +313,38 @@ agx3_ioto_uniform_program_body_generate(
    for (size_t i = 0; i < desc->range_count; ++i) {
       const struct agx3_ioto_uniform_range *range = &desc->ranges[i];
       const size_t reloc_start = core.relocation_count;
+      const bool range_patchable =
+         desc->patchable || (i < 64 && (desc->patchable_mask & (UINT64_C(1) << i)) != 0);
+      struct agx_ioto_load_cache_entry range_cache[1];
+      struct agx_ioto_load_cache_entry *saved_cache = NULL;
+      size_t saved_cache_count = 0;
+      size_t saved_cache_capacity = 0;
+      bool saved_fixed_base_valid = false;
+      bool saved_long_ldimm = false;
+      uint32_t saved_rounds = 0;
+      if (range_patchable) {
+         if (desc->patchable) {
+            agx_ioto_load_core_forget_bases(&core);
+         } else {
+            /* Isolate this range in a one-entry scratch base cache so it
+             * neither reuses earlier static bases nor exposes its own base to
+             * later static ranges. Every validated uniform range spans at most
+             * 1024 bytes (<= INT16_MAX), so one base covers all its chunks in
+             * a round. */
+            saved_cache = core.cache;
+            saved_cache_count = core.cache_count;
+            saved_cache_capacity = core.cache_capacity;
+            saved_fixed_base_valid = core.fixed_base_valid;
+            saved_long_ldimm = core.long_ldimm;
+            saved_rounds = core.completed_rounds;
+            core.cache = range_cache;
+            core.cache_count = 0;
+            core.cache_capacity = saved_cache_capacity ? 1 : 0;
+            core.fixed_base_valid = false;
+            core.long_ldimm = true;
+         }
+      }
       uint32_t dword = 0;
-      if (desc->patchable)
-         agx_ioto_load_core_forget_bases(&core);
       const uint32_t dword_count = range->size_halfs / 2;
       while (dword < dword_count) {
          const uint8_t count =
@@ -348,6 +377,23 @@ agx3_ioto_uniform_program_body_generate(
 
          cprog_dest_half += 2u * (2u * count);
          dword += count;
+      }
+      if (range_patchable && !desc->patchable) {
+         core.cache = saved_cache;
+         core.cache_capacity = saved_cache_capacity;
+         core.fixed_base_valid = saved_fixed_base_valid;
+         core.long_ldimm = saved_long_ldimm;
+         if (core.completed_rounds == saved_rounds) {
+            core.cache_count = saved_cache_count;
+         } else if (core.fixed_base_valid && core.cache_capacity > 0) {
+            core.cache[0] = (struct agx_ioto_load_cache_entry){
+               .address = core.fixed_base_address,
+               .base_half = core.fixed_base_half,
+            };
+            core.cache_count = 1;
+         } else {
+            core.cache_count = 0;
+         }
       }
       if (core.relocations) {
          for (size_t r = reloc_start; r < core.relocation_count; ++r)

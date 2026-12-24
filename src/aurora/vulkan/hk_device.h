@@ -89,10 +89,17 @@ struct hk_rc_sampler {
    /* Index of this hardware sampler in the hardware sampler heap */
    uint16_t index;
 
+   /* Reference counts of live VkSamplers using this slot that are / are not
+    * provably 1:1 pixel-copy safe (protected by the heap mutex). */
+   uint16_t copy_1to1_safe_refs;
+   uint16_t copy_1to1_unsafe_refs;
+
    /* A VK_EXT_descriptor_buffer capture/replay sampler uses it: the index
     * goes back to the replay pool (hk_descriptor_table_remove_replay()). */
    bool replay;
 };
+
+#define HK_SAMPLER_HEAP_MAX_SLOTS 4096u
 
 struct hk_sampler_heap {
    simple_mtx_t lock;
@@ -101,6 +108,10 @@ struct hk_sampler_heap {
 
    /* Map of agx_sampler_packed to hk_rc_sampler */
    struct hash_table *ht;
+
+   /* Bit i is set iff slot i is live and every VkSampler referencing it is
+    * provably safe for 1:1 fullscreen copy fusion. */
+   BITSET_DECLARE(copy_1to1_safe, HK_SAMPLER_HEAP_MAX_SLOTS);
 };
 
 /* Executable memory for shader binaries and launch setups, bump-allocated
@@ -365,6 +376,12 @@ struct hk_device {
       uint64_t map_min_va;
       uint64_t map_max_end;
    } sparse_buffers;
+   /* The buffers with a descriptor buffer usage and an address, for the extent
+    * of a bound one (hk_descriptor_buffer_end()). */
+   struct {
+      struct u_rwlock lock;
+      struct list_head list;
+   } descriptor_buffers;
    /* Memory that can have a second GPU address (struct hk_alias_range), by
     * address. */
    struct {
@@ -400,10 +417,14 @@ struct hk_device {
       bool initialized;
       bool enabled;
       uint32_t stopping;
+      /* The limits of pending_* and, separately, of recover_*
+       * (hk_reopt_try_reserve()). */
+      uint32_t max_jobs;
+      uint64_t max_bytes;
       uint32_t pending_jobs;
       uint64_t pending_bytes;
       /* The same for shaders loaded in Tier 0, see hk_tier1_recover(). There
-       * can be hundreds as soon as a program starts. New shaders must not wait
+       * can be thousands as soon as a program starts. New shaders must not wait
        * behind them: once pending_jobs is at its limit, the application's
        * thread compiles Tier 1. */
       struct util_queue recover_queue;
@@ -1117,6 +1138,11 @@ VkResult hk_sampler_heap_add_at(struct hk_device *dev,
                                 const struct hk_native_sampler_descriptor *desc,
                                 uint32_t index, struct hk_rc_sampler **out);
 void hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc);
+void hk_sampler_heap_note_copy_1to1_safe(struct hk_device *dev,
+                                         struct hk_rc_sampler *rc, bool safe,
+                                         int delta);
+bool hk_sampler_heap_is_copy_1to1_safe(struct hk_device *dev,
+                                       uint16_t raw_index);
 
 static inline struct agx_scratch *
 hk_device_scratch_locked(struct hk_device *dev, mesa_shader_stage stage)

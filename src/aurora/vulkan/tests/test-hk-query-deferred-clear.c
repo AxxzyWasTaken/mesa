@@ -3327,6 +3327,95 @@ test_lazy_general_deferred_clear_vdm(void)
    util_dynarray_fini(&cmd.render_pack_undef_alias_images);
 }
 
+static void
+test_pending_z_store_hold_buffer_hardening(void)
+{
+   struct hk_device dev = {0};
+   dev.dev.chip = AGX_CHIP_G17P;
+   struct hk_cmd_pool pool = {0};
+   list_inithead(&pool.free_cs);
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.pool = &pool.vk;
+   list_inithead(&cmd.control_streams);
+
+   struct hk_cs prev_cs = {0};
+   struct hk_device_memory z_mem = {0};
+   struct hk_image z_img = {0};
+   z_img.vk.image_type = VK_IMAGE_TYPE_2D;
+   z_img.vk.extent = (VkExtent3D){64, 64, 1};
+   z_img.vk.array_layers = z_img.vk.mip_levels = 1;
+   z_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   z_img.plane_count = 1;
+   z_img.planes[0].mem = &z_mem;
+   z_img.planes[0].addr = 0x40000000ULL;
+   z_img.planes[0].layout.size_B = 0x10000ULL;
+
+   /* 1. Disjoint buffer range preserves pending_z_store and arms hold;
+    * zero-size range also preserves pending_z_store. */
+   cmd.state.pending_z_store.cs = &prev_cs;
+   cmd.state.pending_z_store.image = &z_img;
+   cmd.state.pending_z_store.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+   cmd.state.deferred_clear_hold = false;
+   hk_deferred_clears_hold_buffer(&cmd, 0x40010000ULL, 0x4000ULL);
+   assert(cmd.state.pending_z_store.cs == &prev_cs);
+   assert(cmd.state.deferred_clear_hold);
+
+   hk_deferred_clears_hold_buffer(&cmd, 0, 0);
+   assert(cmd.state.pending_z_store.cs == &prev_cs);
+   assert(cmd.state.deferred_clear_hold);
+
+   /* 2. A subsequent overlapping range drops pending_z_store AND clears
+    * deferred_clear_hold when no deferred clears remain. */
+   hk_deferred_clears_hold_buffer(&cmd, 0x40008000ULL, 0x1000ULL);
+   assert(cmd.state.pending_z_store.cs == NULL);
+   assert(!cmd.state.deferred_clear_hold);
+
+   /* 3. Zero address and wrapping [addr, addr + size) fail closed. */
+   const struct {
+      uint64_t addr;
+      uint64_t size;
+   } bad_ranges[] = {
+      {0, 64},
+      {UINT64_MAX - 32, 64},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(bad_ranges); ++i) {
+      cmd.state.pending_z_store.cs = &prev_cs;
+      cmd.state.pending_z_store.image = &z_img;
+      cmd.state.deferred_clear_hold = false;
+      hk_deferred_clears_hold_buffer(&cmd, bad_ranges[i].addr,
+                                     bad_ranges[i].size);
+      assert(cmd.state.pending_z_store.cs == NULL);
+      assert(!cmd.state.deferred_clear_hold);
+   }
+
+   /* 4. Unknown / external / sparse depth images fail closed even for a
+    * disjoint buffer VA. */
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      struct hk_device_memory m = {0};
+      struct hk_image img = z_img;
+      img.planes[0].mem = &m;
+      if (mode == 0)
+         img.planes[0].mem = NULL;
+      else if (mode == 1)
+         m.alias_import = true;
+      else if (mode == 2)
+         m.alias_fd = true;
+      else if (mode == 3)
+         m.vk.export_handle_types =
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+      else
+         img.vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+
+      cmd.state.pending_z_store.cs = &prev_cs;
+      cmd.state.pending_z_store.image = &img;
+      cmd.state.deferred_clear_hold = false;
+      hk_deferred_clears_hold_buffer(&cmd, 0x50000000ULL, 0x1000ULL);
+      assert(cmd.state.pending_z_store.cs == NULL);
+      assert(!cmd.state.deferred_clear_hold);
+   }
+}
+
 int
 main(void)
 {
@@ -3342,5 +3431,6 @@ main(void)
    test_local_att_narrowing_and_chaining();
    test_disjoint_multi_clear_accumulation();
    test_lazy_general_deferred_clear_vdm();
+   test_pending_z_store_hold_buffer_hardening();
    return 0;
 }

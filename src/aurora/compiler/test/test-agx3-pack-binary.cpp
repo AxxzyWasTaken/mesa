@@ -7892,7 +7892,8 @@ m5_has_stage_copy(const std::vector<uint8_t> &code, uint16_t dest,
 
 TEST_F(AGX3PackBinary, M5Explicit3DSamplesUseDisjointBanks)
 {
-   for (auto stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
+   for (auto stage :
+        {MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE, MESA_SHADER_VERTEX}) {
       for (auto level : {M5_3D_IMMEDIATE, M5_3D_PACKED, M5_3D_SCALAR16}) {
          for (bool register_texture : {false, true}) {
             for (unsigned count : {2u, 8u}) {
@@ -7900,6 +7901,10 @@ TEST_F(AGX3PackBinary, M5Explicit3DSamplesUseDisjointBanks)
                SCOPED_TRACE(level);
                SCOPED_TRACE(register_texture);
                SCOPED_TRACE(count);
+               const unsigned span =
+                  (stage == MESA_SHADER_VERTEX && level != M5_3D_IMMEDIATE)
+                     ? 16u
+                     : 8u;
                key.dev.chip = AGX_CHIP_G17S;
                key.fs.ignore_tib_dependencies = true;
                agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
@@ -7915,7 +7920,7 @@ TEST_F(AGX3PackBinary, M5Explicit3DSamplesUseDisjointBanks)
                ASSERT_EQ(samples.size(), count);
                for (unsigned i = 0; i < count; ++i) {
                   SCOPED_TRACE(i);
-                  EXPECT_EQ(samples[i].coord, 8 * i);
+                  EXPECT_EQ(samples[i].coord, span * i);
                   EXPECT_EQ(samples[i].texture_kind,
                             samples[0].texture_kind);
                   if (level == M5_3D_IMMEDIATE)
@@ -7923,17 +7928,18 @@ TEST_F(AGX3PackBinary, M5Explicit3DSamplesUseDisjointBanks)
                   else
                      EXPECT_EQ(samples[i].lod_mode, samples[0].lod_mode);
                   /* Z at bank + 4; a register level at bank + 6. */
-                  EXPECT_TRUE(m5_has_stage_copy(code, 8 * i + 4, 68));
+                  EXPECT_TRUE(m5_has_stage_copy(code, span * i + 4, 68));
                   if (level == M5_3D_PACKED)
-                     EXPECT_TRUE(m5_has_stage_copy(code, 8 * i + 6,
+                     EXPECT_TRUE(m5_has_stage_copy(code, span * i + 6,
                                                    100 + 2 * i));
                   else if (level == M5_3D_SCALAR16)
-                     EXPECT_TRUE(m5_has_stage_copy(code, 8 * i + 6,
+                     EXPECT_TRUE(m5_has_stage_copy(code, span * i + 6,
                                                    100 + 2 * i, true));
                }
                /* No sample waits for an earlier one to free its bank. */
                EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
-               EXPECT_GE(b->shader->agx3_staging_halfs, 8 * count);
+               EXPECT_GE(b->shader->agx3_staging_halfs, span * count);
+               EXPECT_LE(b->shader->agx3_staging_halfs, 256u);
             }
          }
       }
@@ -7973,14 +7979,17 @@ TEST_F(AGX3PackBinary, M5Explicit3DBankPredicate)
 }
 
 /* Forms outside the plain explicit-level group keep bank 0: a sparse
- * fragment sample, a fragment gradient, an immediate offset, and the same
- * plain sample on AGX3B. Three such samples use no more staging than one.
- * G18G samples leave through agx3_emit_texture_sample_g17g() before the
- * relocation test, and the planner excludes them as well. */
+ * fragment sample, a fragment gradient, an immediate offset, the same
+ * plain sample on AGX3B, and a mesh-stage register-level sample (whose
+ * compiler_d cap is AGX3_G17G_MESH_COMPILER_D_MAX). Three such samples use
+ * no more staging than one. G18G samples leave through
+ * agx3_emit_texture_sample_g17g() before the relocation test, and the
+ * planner excludes them as well. */
 TEST_F(AGX3PackBinary, M5Explicit3DFixedFormsKeepBankZero)
 {
-   for (unsigned form = 0; form < 4; ++form) {
+   for (unsigned form = 0; form < 5; ++form) {
       const bool agx3b = form == 3;
+      const bool mesh = form == 4;
       unsigned halfs[2] = {};
       for (unsigned count : {1u, 3u}) {
          SCOPED_TRACE(form);
@@ -7990,7 +7999,7 @@ TEST_F(AGX3PackBinary, M5Explicit3DFixedFormsKeepBankZero)
          key.fs.ignore_tib_dependencies = true;
          agx_builder *b = builder(agx3b ? AGX_ISA_ENCODING_AGX3B
                                         : AGX_ISA_ENCODING_AGX3C);
-         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->stage = mesh ? MESA_SHADER_MESH : MESA_SHADER_FRAGMENT;
          for (unsigned i = 0; i < count; ++i) {
             agx_instr *I = m5_explicit_3d_sample(
                b, 16 + 16 * i,
@@ -30507,5 +30516,158 @@ TEST_F(AGX3PackBinary, SaturatedAbsoluteMinifloatAddPacksOnEveryAgx3)
             }
          }
       }
+   }
+}
+
+TEST_F(AGX3PackBinary, LodGradForwardsKilledGprCopies)
+{
+   for (auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc == AGX_ISA_ENCODING_AGX3B ? "AGX3B" : "AGX3C");
+      const uint16_t srcs[4] = {16, 18, 28, 30}; /* r8, r9, r14, r15 */
+
+      auto build_and_pack = [&](bool grad_discard, bool use_mov,
+                                bool dup_src) -> std::vector<uint8_t> {
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         for (unsigned c = 0; c < 4; ++c) {
+            agx_index dst = agx_register(32 + 2 * c, AGX_SIZE_32);
+            agx_index src =
+               agx_register(dup_src && c < 2 ? srcs[0] : srcs[c], AGX_SIZE_32);
+            src.discard = (dup_src && c == 1) || (!dup_src && c == 0);
+            if (use_mov)
+               agx_mov_to(b, dst, src);
+            else
+               agx_bitop_to(b, dst, src, agx_immediate(0), AGX3_SEL_TT_MOV);
+         }
+         agx_index dest = agx_register(48, AGX_SIZE_32);
+         dest.channels_m1 = 3;
+         agx_index coord = agx_register(8, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_index grad = agx_register(32, AGX_SIZE_32);
+         grad.channels_m1 = 3;
+         grad.discard = grad_discard;
+         agx_instr *S = agx_texture_sample_to(
+            b, dest, coord, grad, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_GRAD, 0,
+            false, false, false, AGX_GATHER_NONE, false);
+         S->mask = 15;
+         agx_stop(b);
+         return pack(b);
+      };
+
+      const auto keep = build_and_pack(false, false, false);
+      const auto fwd_bitop = build_and_pack(true, false, false);
+      const auto fwd_mov = build_and_pack(true, true, false);
+
+      /* All 4 redundant 32-bit GPR copies must be elided (4 B each on AGX3B,
+       * 12 B each on AGX3C). */
+      const unsigned copy_bytes = enc == AGX_ISA_ENCODING_AGX3C ? 12u : 4u;
+      EXPECT_EQ(fwd_bitop.size() + 4u * copy_bytes, keep.size());
+      EXPECT_EQ(fwd_mov.size() + 4u * copy_bytes, keep.size());
+
+      static const uint16_t grad_bank[4] = {
+         AGX3_TEX_GRADIENT_BANK_DDX_X, AGX3_TEX_GRADIENT_BANK_DDY_X,
+         AGX3_TEX_GRADIENT_BANK_DDX_Y, AGX3_TEX_GRADIENT_BANK_DDY_Y,
+      };
+      for (unsigned c = 0; c < 4; ++c) {
+         uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+         const bool disc = (c == 0);
+         const bool cache = enc == AGX_ISA_ENCODING_AGX3C ? !disc : false;
+         ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, grad_bank[c], srcs[c], 1, 0,
+                                               cache, disc, bytes, &len));
+         EXPECT_NE(std::search(fwd_bitop.begin(), fwd_bitop.end(), bytes,
+                               bytes + len),
+                   fwd_bitop.end())
+            << "missing forwarded lane " << c;
+      }
+
+      /* Duplicate source across two gradient lanes must clear discard on both
+       * staging copies so lane 0 never discards before lane 1 reads it. */
+      const auto dup_fwd = build_and_pack(true, false, true);
+      const auto dup_keep = build_and_pack(false, false, true);
+      EXPECT_EQ(dup_fwd.size() + 4u * copy_bytes, dup_keep.size());
+      for (unsigned c = 0; c < 2; ++c) {
+         uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+         const bool cache = enc == AGX_ISA_ENCODING_AGX3C;
+         ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, grad_bank[c], srcs[0], 1, 0,
+                                               cache, false, bytes, &len));
+         EXPECT_NE(
+            std::search(dup_fwd.begin(), dup_fwd.end(), bytes, bytes + len),
+            dup_fwd.end())
+            << "missing non-discarding dup lane " << c;
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, LodGradCopyForwardRejectsHazards)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+
+   /* Case 1: copy source overlaps coord operand (src[0] = r4..r5 = halves 8..11). */
+   {
+      auto run = [&](bool overlap) {
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_bitop_to(b, agx_register(32, AGX_SIZE_32),
+                      agx_register(overlap ? 8 : 16, AGX_SIZE_32),
+                      agx_immediate(0), AGX3_SEL_TT_MOV);
+         agx_index dest = agx_register(48, AGX_SIZE_32);
+         dest.channels_m1 = 3;
+         agx_index coord = agx_register(8, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_index grad = agx_register(32, AGX_SIZE_32);
+         grad.channels_m1 = 3;
+         grad.discard = true;
+         agx_instr *S = agx_texture_sample_to(
+            b, dest, coord, grad, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_GRAD, 0,
+            false, false, false, AGX_GATHER_NONE, false);
+         S->mask = 15;
+         agx_stop(b);
+         return pack(b);
+      };
+      EXPECT_EQ(run(false).size() + 4u, run(true).size());
+   }
+
+   /* Case 2: intra-run hazard (copy source inside grad range r16..r19),
+    * intervening ALU breaking contiguity, or copy targeting outside grad range
+    * must not forward. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
+      auto run = [&](bool grad_discard) {
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         if (mode == 0) {
+            agx_bitop_to(b, agx_register(32, AGX_SIZE_32),
+                         agx_register(34, AGX_SIZE_32), agx_immediate(0),
+                         AGX3_SEL_TT_MOV);
+         } else if (mode == 1) {
+            agx_bitop_to(b, agx_register(32, AGX_SIZE_32),
+                         agx_register(16, AGX_SIZE_32), agx_immediate(0),
+                         AGX3_SEL_TT_MOV);
+            agx_fadd_to(b, agx_register(40, AGX_SIZE_32),
+                        agx_register(40, AGX_SIZE_32),
+                        agx_register(42, AGX_SIZE_32));
+         } else {
+            agx_bitop_to(b, agx_register(40, AGX_SIZE_32),
+                         agx_register(16, AGX_SIZE_32), agx_immediate(0),
+                         AGX3_SEL_TT_MOV);
+         }
+         agx_index dest = agx_register(48, AGX_SIZE_32);
+         dest.channels_m1 = 3;
+         agx_index coord = agx_register(8, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_index grad = agx_register(32, AGX_SIZE_32);
+         grad.channels_m1 = 3;
+         grad.discard = grad_discard;
+         agx_instr *S = agx_texture_sample_to(
+            b, dest, coord, grad, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_GRAD, 0,
+            false, false, false, AGX_GATHER_NONE, false);
+         S->mask = 15;
+         agx_stop(b);
+         return pack(b);
+      };
+      EXPECT_EQ(run(true).size(), run(false).size());
    }
 }

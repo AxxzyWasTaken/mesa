@@ -706,6 +706,146 @@ test_relocation_aliasing_and_overflow(void)
    return true;
 }
 
+static bool
+test_patchable_mask_isolation(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S};
+
+   for (size_t c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      /* 1. Same-round isolation: ranges 1 and 2 are masked patchable while
+       * ranges 0 and 3 are static and within INT16_MAX of each other.
+       * Range 1 intentionally lies near range 0 (must NOT reuse range 0's
+       * base), range 2 has a small address (must emit long LDIMMs), and
+       * range 3 must still reuse range 0's cached base across both masked
+       * ranges. */
+      const struct agx3_ioto_uniform_range same_round[] = {
+         {.start_halfs = 0, .size_halfs = 4, .address = UINT64_C(0x1000000000)},
+         {.start_halfs = 4, .size_halfs = 4, .address = UINT64_C(0x1000000040)},
+         {.start_halfs = 8, .size_halfs = 4, .address = UINT64_C(0x0000002000)},
+         {.start_halfs = 12, .size_halfs = 4, .address = UINT64_C(0x1000000080)},
+      };
+      struct {
+         uint8_t body[2048];
+         struct agx_ioto_inflight_load loads[64];
+         struct agx_ioto_inflight_load sort[64];
+         struct agx_ioto_load_cache_entry cache[64];
+         struct agx_ioto_load_relocation relocs[32];
+      } f_mask, f_glob;
+      size_t reloc_mask = 0, reloc_glob = 0;
+      size_t written_mask = 0, copy_mask = 0;
+      size_t written_glob = 0, copy_glob = 0;
+
+      struct agx3_ioto_uniform_program_workspace ws_mask = {
+         .body = f_mask.body, .body_capacity = sizeof(f_mask.body),
+         .loads = f_mask.loads, .load_capacity = ARRAY_SIZE(f_mask.loads),
+         .sort = f_mask.sort, .sort_capacity = ARRAY_SIZE(f_mask.sort),
+         .cache = f_mask.cache, .cache_capacity = ARRAY_SIZE(f_mask.cache),
+         .relocations = f_mask.relocs,
+         .relocation_capacity = ARRAY_SIZE(f_mask.relocs),
+         .relocation_count = &reloc_mask,
+      };
+      struct agx3_ioto_uniform_program_desc d_mask = {
+         .ranges = same_round,
+         .range_count = ARRAY_SIZE(same_round),
+         .patchable_mask = (UINT64_C(1) << 1) | (UINT64_C(1) << 2),
+      };
+      CHECK(agx3_ioto_uniform_program_body_generate(
+         chip, &d_mask, ws_mask, &written_mask, &copy_mask));
+      CHECK(reloc_mask == 3);
+      CHECK(f_mask.relocs[0].range_index == 0 &&
+            f_mask.relocs[0].address == same_round[0].address);
+      CHECK(f_mask.relocs[1].range_index == 1 &&
+            f_mask.relocs[1].address == same_round[1].address &&
+            f_mask.relocs[1].low_length == 8 &&
+            f_mask.relocs[1].high_length == 8);
+      CHECK(f_mask.relocs[2].range_index == 2 &&
+            f_mask.relocs[2].address == same_round[2].address &&
+            f_mask.relocs[2].low_length == 8 &&
+            f_mask.relocs[2].high_length == 8);
+
+      struct agx3_ioto_uniform_program_workspace ws_glob = {
+         .body = f_glob.body, .body_capacity = sizeof(f_glob.body),
+         .loads = f_glob.loads, .load_capacity = ARRAY_SIZE(f_glob.loads),
+         .sort = f_glob.sort, .sort_capacity = ARRAY_SIZE(f_glob.sort),
+         .cache = f_glob.cache, .cache_capacity = ARRAY_SIZE(f_glob.cache),
+         .relocations = f_glob.relocs,
+         .relocation_capacity = ARRAY_SIZE(f_glob.relocs),
+         .relocation_count = &reloc_glob,
+      };
+      struct agx3_ioto_uniform_program_desc d_glob = {
+         .ranges = same_round,
+         .range_count = ARRAY_SIZE(same_round),
+         .patchable = true,
+      };
+      CHECK(agx3_ioto_uniform_program_body_generate(
+         chip, &d_glob, ws_glob, &written_glob, &copy_glob));
+      CHECK(reloc_glob == 4);
+      CHECK(written_mask < written_glob);
+
+      /* 2. Round rollover inside a masked patchable range must invalidate
+       * earlier static cached bases so subsequent static ranges re-emit their
+       * base in the new round, while a preloaded fixed base still survives. */
+      const struct agx3_ioto_uniform_range rollover[] = {
+         {.start_halfs = 0, .size_halfs = 8, .address = UINT64_C(0x1000000000)},
+         {.start_halfs = 8, .size_halfs = 240, .address = UINT64_C(0x2000000000)},
+         {.start_halfs = 248, .size_halfs = 8, .address = UINT64_C(0x1000000040)},
+      };
+      struct {
+         uint8_t body[8192];
+         struct agx_ioto_inflight_load loads[128];
+         struct agx_ioto_inflight_load sort[128];
+         struct agx_ioto_load_cache_entry cache[128];
+         struct agx_ioto_load_relocation relocs[64];
+      } f_roll;
+      size_t reloc_roll = 0, written_roll = 0, copy_roll = 0;
+      struct agx3_ioto_uniform_program_workspace ws_roll = {
+         .body = f_roll.body, .body_capacity = sizeof(f_roll.body),
+         .loads = f_roll.loads, .load_capacity = ARRAY_SIZE(f_roll.loads),
+         .sort = f_roll.sort, .sort_capacity = ARRAY_SIZE(f_roll.sort),
+         .cache = f_roll.cache, .cache_capacity = ARRAY_SIZE(f_roll.cache),
+         .relocations = f_roll.relocs,
+         .relocation_capacity = ARRAY_SIZE(f_roll.relocs),
+         .relocation_count = &reloc_roll,
+      };
+      struct agx3_ioto_uniform_program_desc d_roll = {
+         .ranges = rollover,
+         .range_count = ARRAY_SIZE(rollover),
+         .patchable_mask = UINT64_C(1) << 1,
+      };
+      CHECK(agx3_ioto_uniform_program_body_generate(
+         chip, &d_roll, ws_roll, &written_roll, &copy_roll));
+      bool saw_r0 = false, saw_r1 = false, saw_r2 = false;
+      for (size_t r = 0; r < reloc_roll; ++r) {
+         if (f_roll.relocs[r].range_index == 0)
+            saw_r0 = true;
+         else if (f_roll.relocs[r].range_index == 1)
+            saw_r1 = true;
+         else if (f_roll.relocs[r].range_index == 2)
+            saw_r2 = true;
+      }
+      CHECK(saw_r0 && saw_r1 && saw_r2);
+
+      /* With a preloaded fixed base covering ranges 0 and 2, range 1 must
+       * still materialize its own base while range 2 reuses the fixed base
+       * after rollover. */
+      struct agx3_ioto_uniform_program_desc d_pre = d_roll;
+      d_pre.initial_gpr_dwords = 2;
+      d_pre.preloaded_base_valid = true;
+      d_pre.preloaded_base_half = 0;
+      d_pre.preloaded_base_address = UINT64_C(0x1000000000);
+      reloc_roll = 0;
+      CHECK(agx3_ioto_uniform_program_body_generate(
+         chip, &d_pre, ws_roll, &written_roll, &copy_roll));
+      CHECK(reloc_roll >= 2);
+      for (size_t r = 0; r < reloc_roll; ++r)
+         CHECK(f_roll.relocs[r].range_index == 1 &&
+               f_roll.relocs[r].low_length == 8 &&
+               f_roll.relocs[r].high_length == 8);
+   }
+   return true;
+}
+
 int
 main(void)
 {
@@ -714,7 +854,8 @@ main(void)
        !test_preloaded_base_survives_rollover() || !test_fail_closed() ||
        !test_cprog_publication() || !test_cprog_publication_refusals() ||
        !test_cprog_rollover() || !test_cprog_program_body() ||
-       !test_relocation_aliasing_and_overflow())
+       !test_relocation_aliasing_and_overflow() ||
+       !test_patchable_mask_isolation())
       return 1;
 
    printf("agx3_ioto_uniform_program: %u checks passed\n", checks);

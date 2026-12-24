@@ -79,6 +79,15 @@ cost_instr(const agx_context *ctx, agx_instr *I)
        * jmp_exec_none, while short bounds checks (e.g. 2 loads + 5 ALU = 25)
        * and standalone SFU ops stay jump-free. */
       return agx_isa_is_agx3(ctx->key->dev.encoding) ? 16 : 1;
+   case AGX_OPCODE_INTERP_AGX3:
+   case AGX_OPCODE_ITER:
+   case AGX_OPCODE_ITERPROJ:
+   case AGX_OPCODE_LDCF:
+      /* Varying interpolation runs on the dedicated interpolator unit at lower
+       * throughput than regular ALU. Weighting it at 8 on AGX3 keeps a lone
+       * guarded interp jump-free (8 < COST_JMP_AGX3 * 2 = 10) while emitting
+       * bn for 1 interp + >= 2 ALU or >= 2 interps. */
+      return agx_isa_is_agx3(ctx->key->dev.encoding) ? 8 : 1;
    default:
       return 1;
    }

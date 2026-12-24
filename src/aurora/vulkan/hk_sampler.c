@@ -704,6 +704,44 @@ hk_CreateSampler(VkDevice device,
 
    *pSampler = hk_sampler_to_handle(sampler);
 
+   sampler->copy_1to1_safe =
+      !info->compareEnable &&
+      !info->unnormalizedCoordinates &&
+      (!info->anisotropyEnable || info->maxAnisotropy <= 1.0f) &&
+      info->minLod <= 0.0f &&
+      info->maxLod >= 0.0f &&
+      api_mip_lod_bias == 0.0f &&
+      (info->magFilter == VK_FILTER_NEAREST ||
+       info->magFilter == VK_FILTER_LINEAR) &&
+      (info->minFilter == VK_FILTER_NEAREST ||
+       info->minFilter == VK_FILTER_LINEAR) &&
+      (!d3d_nearest_mip || info->magFilter == info->minFilter) &&
+      sampler->vk.ycbcr_conversion == NULL &&
+      reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE &&
+      !needs_minmax_emu &&
+      !custom_border &&
+      !deferred_rgba4_border &&
+      !sampler->has_border &&
+      ((info->magFilter == VK_FILTER_NEAREST &&
+        info->minFilter == VK_FILTER_NEAREST) ||
+       (info->addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
+        info->addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER));
+   sampler->copy_1to1_safe_noted = true;
+   for (uint8_t plane = 0; plane < sampler->plane_count; ++plane) {
+      const bool plane_safe = plane == 0 && sampler->copy_1to1_safe;
+      hk_sampler_heap_note_copy_1to1_safe(dev, sampler->planes[plane].hw,
+                                          plane_safe, +1);
+      if (sampler->planes[plane].unbiased)
+         hk_sampler_heap_note_copy_1to1_safe(
+            dev, sampler->planes[plane].unbiased, plane_safe, +1);
+   }
+   if (sampler->rgba4_clamp_1_hw)
+      hk_sampler_heap_note_copy_1to1_safe(dev, sampler->rgba4_clamp_1_hw, false,
+                                          +1);
+   if (sampler->rgba4_clamp_1_unbiased)
+      hk_sampler_heap_note_copy_1to1_safe(dev, sampler->rgba4_clamp_1_unbiased,
+                                          false, +1);
+
    return VK_SUCCESS;
 }
 
@@ -716,6 +754,23 @@ hk_DestroySampler(VkDevice device, VkSampler _sampler,
 
    if (!sampler)
       return;
+
+   if (sampler->copy_1to1_safe_noted) {
+      for (uint8_t plane = 0; plane < sampler->plane_count; ++plane) {
+         const bool plane_safe = plane == 0 && sampler->copy_1to1_safe;
+         hk_sampler_heap_note_copy_1to1_safe(dev, sampler->planes[plane].hw,
+                                             plane_safe, -1);
+         if (sampler->planes[plane].unbiased)
+            hk_sampler_heap_note_copy_1to1_safe(
+               dev, sampler->planes[plane].unbiased, plane_safe, -1);
+      }
+      if (sampler->rgba4_clamp_1_hw)
+         hk_sampler_heap_note_copy_1to1_safe(dev, sampler->rgba4_clamp_1_hw,
+                                             false, -1);
+      if (sampler->rgba4_clamp_1_unbiased)
+         hk_sampler_heap_note_copy_1to1_safe(
+            dev, sampler->rgba4_clamp_1_unbiased, false, -1);
+   }
 
    for (uint8_t plane = 0; plane < sampler->plane_count; plane++) {
       hk_sampler_heap_remove(dev, sampler->planes[plane].hw);

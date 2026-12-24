@@ -1466,3 +1466,84 @@ TEST(NirIntegerLicm, Agx3SinkConvIfConstLoads)
       ralloc_free(b.shader);
    }
 }
+
+/* An if before a loop whose results are only read after the loop moves there
+ * as a whole, with what is computed from its results. It stays when the loop
+ * reads a result, when the if or the loop writes memory, or when its inputs
+ * would fill more registers in the loop than its results.
+ */
+enum sink_if_case {
+   SINK_IF_MOVES,
+   SINK_IF_READ_IN_LOOP,
+   SINK_IF_STORES,
+   SINK_IF_LOOP_STORES,
+   SINK_IF_NO_GAIN,
+   NUM_SINK_IF_CASES,
+};
+
+TEST(NirIntegerLICM, SinksWholeIfPastLoop)
+{
+   for (unsigned c = 0; c < NUM_SINK_IF_CASES; ++c) {
+      SCOPED_TRACE(c);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sink-if-past-loop");
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *in = nir_load_global(&b, 4, 32, ptr, .align_mul = 16);
+      nir_def *x = nir_channel(&b, in, 0);
+
+      nir_if *nif = nir_push_if(&b, nir_flt_imm(&b, x, 1.0));
+      nir_def *lit = c == SINK_IF_NO_GAIN
+                        ? nir_fdot4(&b, in, in)
+                        : nir_fmul(&b, in, nir_replicate(&b, x, 4));
+      if (c == SINK_IF_STORES)
+         nir_store_global(&b, x, nir_iadd_imm(&b, ptr, 64), .align_mul = 4);
+      nir_push_else(&b, NULL);
+      nir_def *unlit = nir_imm_zero(&b, lit->num_components, 32);
+      nir_pop_if(&b, NULL);
+      nir_def *scaled = nir_fmul_imm(&b, nir_if_phi(&b, lit, unlit), 0.5);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *hot[52];
+      for (unsigned i = 0; i < ARRAY_SIZE(hot); ++i) {
+         hot[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, ptr, 128 + i * 4),
+                                  .align_mul = 4);
+      }
+      nir_def *acc = hot[0];
+      for (unsigned i = 1; i < ARRAY_SIZE(hot); ++i)
+         acc = nir_fadd(&b, acc, hot[i]);
+      if (c == SINK_IF_READ_IN_LOOP)
+         acc = nir_fadd(&b, acc, nir_channel(&b, scaled, 0));
+      if (c == SINK_IF_LOOP_STORES)
+         nir_store_global(&b, acc, nir_iadd_imm(&b, ptr, 64), .align_mul = 4);
+      nir_break_if(&b, nir_flt_imm(&b, acc, 0.0));
+      nir_pop_loop(&b, loop);
+
+      nir_def *sum =
+         nir_fadd(&b, scaled, nir_replicate(&b, acc, lit->num_components));
+      if (c != SINK_IF_NO_GAIN)
+         sum = nir_fmul(&b, sum, in);
+      nir_store_global(&b, sum, ptr, .align_mul = 16);
+      nir_validate_shader(b.shader, "before");
+
+      auto after_loop = [&]() {
+         for (nir_cf_node *n = &nif->cf_node; n; n = nir_cf_node_prev(n)) {
+            if (n->type == nir_cf_node_loop)
+               return true;
+         }
+         return false;
+      };
+
+      agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3B, false);
+      EXPECT_FALSE(after_loop());
+      agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3B, true);
+      EXPECT_EQ(after_loop(), c == SINK_IF_MOVES);
+      nir_validate_shader(b.shader, "after");
+
+      if (c == SINK_IF_MOVES) {
+         EXPECT_EQ(nir_def_block(scaled),
+                   nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node)));
+      }
+      ralloc_free(b.shader);
+   }
+}

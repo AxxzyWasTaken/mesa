@@ -2497,6 +2497,102 @@ test_g17p_tiling_order(void)
    T("no pass of a staged chain takes fragment barriers", flagged == 0);
 }
 
+/* What the tiling of a render waited for where naming any render waits for
+ * the previous one (hk_sync_queue::ta_waits_previous). */
+static void
+test_g17p_tiling_waited(void)
+{
+   T("nothing has waited yet", !hk_drm_g17p_tiling_waited(40, 0, 0) &&
+                                  !hk_drm_g17p_tiling_waited(0, 0, 0));
+   /* Render 41 was staged: its tiling named render 38 and waited for 40. */
+   T("a render the earlier tiling waited for need not be named",
+     hk_drm_g17p_tiling_waited(41, 40, 41) &&
+        hk_drm_g17p_tiling_waited(43, 39, 41));
+   T("the render whose tiling waited has not finished itself",
+     !hk_drm_g17p_tiling_waited(41, 41, 41));
+   T("a render that need not tile after it learns nothing from it",
+     !hk_drm_g17p_tiling_waited(40, 39, 41));
+
+   /* Every chain of LEN renders with each choice of what the two halves need,
+    * of a narrower compute prefix and of the size, through the choice in
+    * hk_queue.c with and without the rule, and through what drm/aurora
+    * promises: tiling that names a render starts after the previous render has
+    * finished, and tiling kicks run in the order of the whole prefixes. */
+   enum { LEN = 5 };
+   unsigned radix[LEN], chains = 1;
+   for (unsigned n = 0; n < LEN; ++n) {
+      /* 0 <= vertex <= whole <= n, a compute split, and the size */
+      radix[n] = (n + 1) * (n + 2) / 2 * 4;
+      chains *= radix[n];
+   }
+
+   unsigned lost = 0, later = 0, earlier = 0, large_changed = 0;
+   for (unsigned id = 0; id < chains; ++id) {
+      /* What had finished when each render's tiling started, and whether the
+       * tiling named a render. */
+      uint64_t done[2][LEN + 1] = {{0}};
+      bool names[2][LEN + 1] = {{false}};
+      for (unsigned rule = 0; rule < 2; ++rule) {
+         uint64_t cover = 0, waited = 0;
+         unsigned rest = id;
+         for (unsigned n = 0; n < LEN; ++n) {
+            const unsigned pick = rest % radix[n];
+            rest /= radix[n];
+            const bool small = pick & 1, cdm = pick & 2;
+            uint64_t whole = 0, vertex = pick >> 2;
+            while (vertex > whole)
+               vertex -= ++whole;
+
+            uint64_t named = vertex;
+            if (rule && small &&
+                hk_drm_g17p_tiling_waited(whole, vertex, waited)) {
+               named = 0;
+               hk_drm_g17p_tiling_cover_staged(vertex, &cover);
+            } else if (cdm) {
+               uint16_t barrier = DRM_ASAHI_BARRIER_NONE;
+               if (small) {
+                  hk_drm_g17p_tiling_drop_covered(0, n, whole, vertex, &barrier,
+                                                  &named, &cover);
+               } else {
+                  hk_drm_g17p_tiling_cover_staged(vertex, &cover);
+               }
+            } else {
+               uint64_t next = cover;
+               if (hk_drm_g17p_tiling_ordered(0, n, whole, vertex,
+                                              vertex == 0 && whole != 0,
+                                              &next)) {
+                  named = 0;
+               } else if (hk_drm_g17p_stage_render_prefix(
+                             DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2, true,
+                             whole, vertex)) {
+                  hk_drm_g17p_tiling_cover_staged(vertex, &cover);
+               } else {
+                  cover = next;
+               }
+            }
+            if (named)
+               waited = n + 1;
+
+            uint64_t ready = named ? n : 0;
+            for (unsigned p = 1; p <= whole; ++p)
+               ready = MAX2(ready, done[rule][p]);
+            done[rule][n + 1] = ready;
+            names[rule][n + 1] = named != 0;
+            lost += ready < vertex;
+            if (rule) {
+               later += ready > done[0][n + 1];
+               earlier += ready < done[0][n + 1];
+               large_changed += !small && names[0][n + 1] != names[1][n + 1];
+            }
+         }
+      }
+   }
+   T("no chain tiles before a render its vertex half needs", lost == 0);
+   T("no chain tiles later than without the rule", later == 0);
+   T("some chains tile earlier with it", earlier > 0);
+   T("a render that may overflow names what it named", large_changed == 0);
+}
+
 /* Sibling kernel queues: once siblings have run compute work, the primary
  * kernel queue's compute ordinals run ahead of the queue's own (base 20,
  * kernel queue 50). Both prefixes of a split render, the whole one and the
@@ -4781,6 +4877,133 @@ test_all_graphics_chains(void)
                   "%s: COMPUTE_SHADER -> ALL_GRAPHICS adds no wait for a %s",
                   chip_name, work_names[first_work]);
          T(name, same);
+      }
+
+      /* Render A writing memory -> FRAGMENT_SHADER/MEMORY_WRITE to
+       * ALL_GRAPHICS/SHADER_SAMPLED_READ -> separate COMPUTE_SHADER/
+       * MEMORY_WRITE to VERTEX_INPUT/VERTEX_ATTRIBUTE_READ -> Render B with
+       * hk_sync_vertex_vb(). ALL_GRAPHICS includes DRAW_INDIRECT, which is in
+       * COMPUTE_SHADER's first execution scope, so both halves and the
+       * resolved tiling prefix on a split queue must wait for A. Controls:
+       * VERTEX_SHADER chains directly; a procedural draw without VB/IB, an
+       * attachment-only render A, and ACCELERATION_STRUCTURE_BUILD (which has
+       * no stage before it) keep tiling split on AGX3. */
+      const struct {
+         const char *name;
+         VkPipelineStageFlags2 second_src;
+         bool mem_write;
+         bool use_vb;
+         bool agx3_vtx_wait;
+      } vtx_vb_cases[] = {
+         {"COMPUTE_SHADER -> VERTEX_INPUT with memory write", comp, true, true,
+          true},
+         {"VERTEX_SHADER -> VERTEX_INPUT control with memory write",
+          VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, true, true, true},
+         {"COMPUTE_SHADER -> VERTEX_INPUT procedural draw without VB", comp,
+          true, false, false},
+         {"COMPUTE_SHADER -> VERTEX_INPUT after attachment-only render", comp,
+          false, true, false},
+         {"ACCELERATION_STRUCTURE_BUILD -> VERTEX_INPUT does not chain",
+          as_build, true, true, false},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(vtx_vb_cases); ++i) {
+         struct hk_cmd_buffer *cmd = timestamp_cmd(chip, true);
+         const bool img_class = hk_sync_image_class(cmd);
+         struct hk_cs *first = add(cmd, false);
+         if (vtx_vb_cases[i].mem_write)
+            hk_sync_note_memory_write(cmd, first);
+         record_barrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, all_gfx,
+                        sampled);
+         record_barrier(cmd, vtx_vb_cases[i].second_src,
+                        VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                        VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
+         struct hk_cs *later = add(cmd, false);
+         if (vtx_vb_cases[i].use_vb)
+            hk_sync_vertex_vb(cmd, later);
+
+         const bool expect_vtx = !img_class || vtx_vb_cases[i].agx3_vtx_wait;
+         snprintf(name, sizeof(name), "%s: %s (recorded deps)", chip_name,
+                  vtx_vb_cases[i].name);
+         T(name,
+           later->sync.dep[HK_SYNC_VDM].cut == first &&
+           later->sync.dep_ta[HK_SYNC_VDM].cut == (expect_vtx ? first : NULL));
+
+         for (unsigned split_mode = 0; split_mode < 2; ++split_mode) {
+            struct hk_queue *q = new_queue(split_mode == 0);
+            if (split_mode == 1) {
+               q->sync.serialize = true;
+               q->sync.stage_overlap = true;
+            }
+            const bool ok = submit(q, cmd);
+            const struct hk_sync_resolved *r = &later->sync.resolved;
+            const uint64_t whole = hk_drm_render_prefix(
+               0, r->barrier[HK_SYNC_VDM], r->prior[HK_SYNC_VDM]);
+            const uint64_t vertex = hk_drm_render_prefix(
+               0, r->barrier_ta[HK_SYNC_VDM], r->prior_ta[HK_SYNC_VDM]);
+            const bool frag_barriers = hk_drm_stage_overlap_fragment_barriers(
+               true, false, 1, r->ta_split, r->barrier[HK_SYNC_VDM],
+               r->prior[HK_SYNC_VDM], r->barrier_ta[HK_SYNC_VDM],
+               r->prior_ta[HK_SYNC_VDM]);
+            const bool staged_ta = hk_drm_g17p_stage_render_prefix(
+               DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2, r->ta_split, whole,
+               vertex);
+            uint64_t cover = 0;
+            const bool tiling_ordered =
+               hk_drm_g17p_tiling_ordered(0, 1, whole, vertex, false, &cover);
+            snprintf(name, sizeof(name), "%s: %s (%s resolved tiling prefix)",
+                     chip_name, vtx_vb_cases[i].name,
+                     split_mode == 0 ? "exact" : "stage_overlap");
+            T(name,
+              ok && whole == 1u && vertex == (expect_vtx ? 1u : 0u) &&
+              r->ta_split == !expect_vtx &&
+              frag_barriers == !expect_vtx &&
+              staged_ta == !expect_vtx &&
+              tiling_ordered == !expect_vtx);
+         }
+      }
+
+      /* The same ALL_GRAPHICS -> COMPUTE_SHADER -> VERTEX_INPUT/VB chain
+       * across two command buffers (one submission and two submissions). */
+      for (unsigned mem_write = 0; mem_write < 2; ++mem_write) {
+         for (unsigned separate = 0; separate < 2; ++separate) {
+            struct hk_cmd_buffer *cmds[] = {timestamp_cmd(chip, true),
+                                            timestamp_cmd(chip, true)};
+            const bool img_class = hk_sync_image_class(cmds[0]);
+            struct hk_cs *first = add(cmds[0], false);
+            if (mem_write)
+               hk_sync_note_memory_write(cmds[0], first);
+            record_barrier(cmds[0], VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                           all_gfx, sampled);
+            record_barrier(cmds[1], comp, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                           VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
+            struct hk_cs *later = add(cmds[1], false);
+            hk_sync_vertex_vb(cmds[1], later);
+
+            struct hk_queue *q = new_queue(true);
+            const bool ok =
+               separate ? submit(q, cmds[0]) && submit(q, cmds[1])
+                        : hk_sync_resolve_submit(q, cmds, 2, false, false, 0,
+                                                 NULL);
+            const struct hk_sync_resolved *r = &later->sync.resolved;
+            const uint64_t base = separate ? 1u : 0u;
+            const uint32_t vdm_before = separate ? 0u : 1u;
+            const uint64_t whole = hk_drm_render_prefix(
+               base, r->barrier[HK_SYNC_VDM], r->prior[HK_SYNC_VDM]);
+            const uint64_t vertex = hk_drm_render_prefix(
+               base, r->barrier_ta[HK_SYNC_VDM], r->prior_ta[HK_SYNC_VDM]);
+            const bool expect_vtx = !img_class || mem_write;
+            uint64_t cover = 0;
+            const bool tiling_ordered = hk_drm_g17p_tiling_ordered(
+               base, vdm_before, whole, vertex, false, &cover);
+            snprintf(name, sizeof(name),
+                     "%s: 2-CB %s ALL_GRAPHICS/COMPUTE -> VERTEX_INPUT/VB (%s)",
+                     chip_name, mem_write ? "mem-write" : "att-only",
+                     separate ? "two submits" : "one submit");
+            T(name,
+              ok && whole == 1u && vertex == (expect_vtx ? 1u : 0u) &&
+              r->ta_split == !expect_vtx &&
+              tiling_ordered == !expect_vtx);
+         }
       }
    }
 }
@@ -15723,6 +15946,169 @@ test_g18g_native_barrier_narrowing(void)
      r2->sync.dep[HK_SYNC_VDM].cut == r1);
 }
 
+static void
+test_split_plane_tile_hazard(void)
+{
+   const int img_ds = 1;
+   const VkRect2D area_full = {.offset = {0, 0}, .extent = {64, 64}};
+   const uint64_t z_lo = 0x100000, z_hi = 0x200000;
+   const uint64_t s_lo = 0x200000, s_hi = 0x240000;
+
+   /* Intra-CB: disjoint exact plane VA spans on the same VkImage (split D32S8)
+    * do not trigger a tile hazard, while same-plane, overlapping, or inexact
+    * footprints still do. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+      ((struct hk_device *)cmd->vk.base.device)->load_hazard_frag = false;
+
+      /* r1 writes depth plane 0 without loading it. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, z_lo, z_hi);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      /* r2 loads stencil plane 1 only -> disjoint plane VA, no tile wait. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, s_lo, s_hi);
+      hk_sync_pass_footprints_done(cmd);
+      T("split D32S8 stencil load does not tile-wait on depth-only write",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == NULL &&
+        cmd->sync.pass_tile_wait_frag == NULL);
+      hk_sync_end_rendering(cmd, false);
+
+      /* r3 clears depth plane 0 and loads stencil plane 1 -> still no wait. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, z_lo, z_hi);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, s_lo, s_hi);
+      hk_sync_pass_footprints_done(cmd);
+      T("depth clear + stencil load does not tile-wait on depth-only write",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == NULL &&
+        cmd->sync.pass_tile_wait_frag == NULL);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Same-plane depth load MUST wait on r1. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, z_lo, z_hi);
+      hk_sync_pass_footprints_done(cmd);
+      T("same-plane depth load tile-waits on r1",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r1);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Partially overlapping VA on same VkImage MUST wait on r1. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, 0x180000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      T("overlapping plane VA tile-waits on r1",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r1);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Inexact consumer footprint MUST wait on r1 conservatively. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                             false, true);
+      hk_sync_pass_footprints_done(cmd);
+      T("inexact consumer footprint tile-waits on r1 conservatively",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r1);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Inexact producer footprint MUST still block exact plane 1 consumer. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r_inexact = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, s_lo, s_hi);
+      hk_sync_pass_footprints_done(cmd);
+      T("exact plane 1 load tile-waits on inexact producer conservatively",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r_inexact);
+      hk_sync_end_rendering(cmd, false);
+   }
+
+   /* Cross-CB (same submit) and cross-submit (recent_conflict): disjoint
+    * plane VAs on the same VkImage do not wait, while same-plane does. */
+   {
+      struct hk_queue *q = new_queue(true);
+      q->sync.load_hazard_frag = false;
+
+      struct hk_cmd_buffer *cb1 = new_cmd();
+      hk_sync_begin_rendering(cb1, false);
+      hk_sync_pass_footprint_va(cb1, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, z_lo, z_hi);
+      hk_sync_pass_footprints_done(cb1);
+      struct hk_cs *r1 = add(cb1, false);
+      hk_sync_end_rendering(cb1, false);
+
+      struct hk_cmd_buffer *cb2 = new_cmd();
+      hk_sync_begin_rendering(cb2, false);
+      hk_sync_pass_footprint_va(cb2, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, s_lo, s_hi);
+      hk_sync_pass_footprints_done(cb2);
+      struct hk_cs *r2 = add(cb2, false);
+      hk_sync_end_rendering(cb2, false);
+
+      struct hk_cmd_buffer *pair[] = {cb1, cb2};
+      T("cross-CB split-plane submit resolves",
+        hk_sync_resolve_submit(q, pair, 2, false, false, 0, NULL));
+      T("cross-CB stencil load does not wait on depth-only write",
+        r1->sync.resolved.index == 1 && r2->sync.resolved.index == 2 &&
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+
+      /* Next submit on fresh queue: submit 1 writes depth plane 0 only,
+       * submit 2 loads stencil plane 1 (no wait), submit 3 loads depth plane 0
+       * (waits on submit 1). */
+      struct hk_queue *q2 = new_queue(true);
+      q2->sync.load_hazard_frag = false;
+
+      struct hk_cmd_buffer *s1 = new_cmd();
+      hk_sync_begin_rendering(s1, false);
+      hk_sync_pass_footprint_va(s1, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, z_lo, z_hi);
+      hk_sync_pass_footprints_done(s1);
+      add(s1, false);
+      hk_sync_end_rendering(s1, false);
+      q2->drm.timeline_value = 1;
+      T("cross-submit depth write resolves", submit(q2, s1));
+
+      struct hk_cmd_buffer *s2 = new_cmd();
+      hk_sync_begin_rendering(s2, false);
+      hk_sync_pass_footprint_va(s2, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, s_lo, s_hi);
+      hk_sync_pass_footprints_done(s2);
+      struct hk_cs *rs2 = add(s2, false);
+      hk_sync_end_rendering(s2, false);
+      q2->drm.timeline_value = 2;
+      T("cross-submit stencil load resolves", submit(q2, s2));
+      T("cross-submit stencil load does not wait on prior depth-only write",
+        rs2->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+        rs2->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      struct hk_cmd_buffer *s3 = new_cmd();
+      hk_sync_begin_rendering(s3, false);
+      hk_sync_pass_footprint_va(s3, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, z_lo, z_hi);
+      hk_sync_pass_footprints_done(s3);
+      struct hk_cs *rs3 = add(s3, false);
+      hk_sync_end_rendering(s3, false);
+      q2->drm.timeline_value = 3;
+      T("cross-submit depth load resolves", submit(q2, s3));
+      T("cross-submit depth load waits on prior depth write",
+        rs3->sync.resolved.prior[HK_SYNC_VDM] == 2 &&
+        rs3->sync.resolved.prior_ta[HK_SYNC_VDM] == 2);
+   }
+}
+
 int
 main(void)
 {
@@ -15759,6 +16145,7 @@ main(void)
    test_discard_transition_carry();
    test_g17p_vertex_after_memory_writers();
    test_g17p_tiling_order();
+   test_g17p_tiling_waited();
    test_sibling_prefix();
    test_chain_first_skips_empty_buffers();
    test_timestamp_carrier_with_lowered_wait();
@@ -16789,6 +17176,7 @@ main(void)
         hk_sync_host_flush_prefix(&uq->sync, HK_SYNC_GFX, prior_base, sq_count,
                                   fb, fp));
       uq->sync.ta_cover = 999;
+      uq->sync.ta_waited = 999;
 
       T("undo detached after resolve", uq->sync.undo == NULL);
       T("undo small stays inline",
@@ -17604,6 +17992,7 @@ main(void)
    test_fs2cs_deferred_waits();
    test_pass_footprints_reverse_scan();
    test_g18g_native_barrier_narrowing();
+   test_split_plane_tile_hazard();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
