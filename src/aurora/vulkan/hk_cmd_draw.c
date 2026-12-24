@@ -32734,7 +32734,7 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
 
 static __attribute__((hot)) void
 hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
-             struct hk_robust_index_batch *batch)
+             struct hk_robust_index_batch *batch, bool pre_predicated)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
@@ -32788,8 +32788,9 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
     * copy it or zero its counts from the execution-time predicate. This also
     * predicates IA/pipeline-stat accounting and every later geometry lowering
     * because they all consume the patched record. */
-   if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
-                                        cmd->conditional_meta)) {
+   if (!pre_predicated &&
+       hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                       cmd->conditional_meta)) {
       uint64_t source = draw_.b.ptr;
       const uint32_t words = draw_.indexed ? 5 : 4;
       conditional_direct_indexed =
@@ -33252,7 +33253,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
 }
 
 static __attribute__((hot)) void
-hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw)
+hk_draw_ex(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw,
+           bool pre_predicated)
 {
    hk_fs2cs_flush_pending(cmd);
    hk_fs2cs_end_deferred_cdm(cmd);
@@ -33261,8 +33263,14 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw)
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const bool outer = gfx->single_instance;
    gfx->single_instance = !agx_is_indirect(draw.b) && draw.b.count[1] == 1;
-   hk_draw_impl(cmd, draw_id, draw, NULL);
+   hk_draw_impl(cmd, draw_id, draw, NULL, pre_predicated);
    gfx->single_instance = outer;
+}
+
+static __attribute__((hot)) void
+hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw)
+{
+   hk_draw_ex(cmd, draw_id, draw, false);
 }
 
 /* Populate the chip-specific G17P mesh VDM state template for hw_vs. */
@@ -34730,7 +34738,8 @@ hk_g17p_normalize_indirect_draw(const struct hk_cmd_buffer *cmd,
  */
 static bool
 hk_g17p_indirect_state_eligible(struct hk_cmd_buffer *cmd,
-                                const struct agx_draw *draw, bool allow_robust)
+                                const struct agx_draw *draw, bool allow_robust,
+                                bool allow_conditional)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -34771,8 +34780,9 @@ hk_g17p_indirect_state_eligible(struct hk_cmd_buffer *cmd,
             fs->info.fs.has_input_attachments, false))))
       return false;
 
-   if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
-                                       cmd->conditional_meta) ||
+   if ((!allow_conditional &&
+        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                        cmd->conditional_meta)) ||
        !libagx_vdm_dbias_locked(
           cmd->current_cs.gfx,
           cmd->current_cs.gfx ? cmd->current_cs.gfx->cr.dbias_is_int
@@ -34803,10 +34813,11 @@ hk_g17p_indirect_state_eligible(struct hk_cmd_buffer *cmd,
 static bool
 hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
                                   const struct agx_draw *draw,
-                                  bool allow_robust)
+                                  bool allow_robust, bool allow_conditional)
 {
    return !hk_draw_statistics_active(cmd) &&
-          hk_g17p_indirect_state_eligible(cmd, draw, allow_robust);
+          hk_g17p_indirect_state_eligible(cmd, draw, allow_robust,
+                                          allow_conditional);
 }
 
 /* Re-emit the HAL200 bind tail (and optionally its 4-byte draw-state selector)
@@ -34993,7 +35004,8 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
  * (checked once, on the first record that is), otherwise through hk_draw(). */
 static inline void
 hk_draw_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
-                        struct agx_draw draw, int *eligible)
+                        struct agx_draw draw, int *eligible,
+                        bool pre_predicated)
 {
    if (*eligible != 0) {
       struct agx_draw normalized = draw;
@@ -35002,8 +35014,10 @@ hk_draw_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
        * nothing recorded since. */
       const bool continuing = *eligible > 0;
       if (*eligible < 0) {
-         *eligible =
-            hk_g17p_indirect_records_eligible(cmd, &normalized, false) ? 1 : -1;
+         *eligible = hk_g17p_indirect_records_eligible(cmd, &normalized, false,
+                                                       pre_predicated)
+                        ? 1
+                        : -1;
       }
       /* A zero indirect address is refused by the general path. */
       if (*eligible > 0 && normalized.b.ptr &&
@@ -35014,7 +35028,7 @@ hk_draw_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
          return;
       }
    }
-   hk_draw(cmd, draw_id, draw);
+   hk_draw_ex(cmd, draw_id, draw, pre_predicated);
 }
 
 static inline uint64_t
@@ -35793,13 +35807,13 @@ hk_agx3_indirect_coalesce_precheck(struct hk_cmd_buffer *cmd,
 
    struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
    struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
-   if (!hw_vs || hw_vs != sw_vs || sw_vs->b.info.uses_draw_id ||
-       hw_vs->info.writes_external_memory)
+   if (!hw_vs || hw_vs != sw_vs)
       return;
 
    *can_compact_empty_out = true;
 
-   if (gfx->generate_primitive_id || !sw_vs->info.vs.instance_index_only)
+   if (sw_vs->b.info.uses_draw_id || hw_vs->info.writes_external_memory ||
+       gfx->generate_primitive_id || !sw_vs->info.vs.instance_index_only)
       return;
 
    switch (dyn->ia.primitive_topology) {
@@ -35867,8 +35881,14 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    if (mesa_prim_has_adjacency(
           vk_topology_to_mesa(dyn->ia.primitive_topology)))
       return hk_indirect_gpu_refuse(cmd, "adjacency");
-   if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
-                                       cmd->conditional_meta))
+   const bool conditional = hk_conditional_render_is_active(
+      &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
+   const uint64_t predicate_addr =
+      conditional ? cmd->state.conditional.address : 0;
+   const uint32_t predicate_inverted =
+      conditional && cmd->state.conditional.inverted ? 1u : 0u;
+   if (conditional && (!predicate_addr || (predicate_addr & 3u) != 0 ||
+                       predicate_addr >= va_limit - sizeof(uint32_t)))
       return hk_indirect_gpu_refuse(cmd, "conditional rendering");
    if (hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return hk_indirect_gpu_refuse(cmd, "sample count without attachments");
@@ -35876,6 +35896,8 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    /* Counting the primitives of a draw with restart takes a pass over its
     * indices, which hk_ia_update_multi() does not have. */
    const bool counts_statistics = hk_draw_statistics_active(cmd);
+   if (conditional && counts_statistics)
+      return hk_indirect_gpu_refuse(cmd, "conditional rendering with statistics");
    if (counts_statistics && indexed && dyn->ia.primitive_restart_enable)
       return hk_indirect_gpu_refuse(cmd, "statistics with primitive restart");
    if (hk_cmd_late_lazy_vs_api(cmd) != NULL)
@@ -35931,7 +35953,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
       return true;
 
    if (needs_idx_robust ||
-       !hk_g17p_indirect_state_eligible(cmd, &first_draw, false)) {
+       !hk_g17p_indirect_state_eligible(cmd, &first_draw, false, true)) {
       hk_agx3_close_dangling_bind_tail(cmd, cs, tail_emitted);
       return vk_command_buffer_has_error(&cmd->vk) ||
              hk_indirect_gpu_refuse(cmd, "graphics state");
@@ -35944,9 +35966,8 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
    const bool uses_draw_id = republishes && sw_vs->b.info.uses_draw_id;
    const bool coalesce =
-      can_compact_empty && linked_vs && !linked_vs->sw_indexing &&
-      !uses_draw_id;
-   const bool allow_merge = coalesce && can_merge_runs;
+      can_compact_empty && linked_vs && !linked_vs->sw_indexing;
+   const bool allow_merge = coalesce && can_merge_runs && !uses_draw_id;
    const uint32_t param_offset_B =
       indexed ? offsetof(VkDrawIndexedIndirectCommand, vertexOffset)
               : offsetof(VkDrawIndirectCommand, firstVertex);
@@ -36326,6 +36347,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
             draw_ids_gpu
                ? (draw_ids_gpu + (uint64_t)draw_base * sizeof(uint32_t))
                : 0,
+         .predicate_buffer = predicate_addr,
          .max_draw_count = slices[s].draws,
          .in_stride_B = stride,
          .vdm_record_dwords = vdm_record_dwords,
@@ -36337,6 +36359,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
          .ioto_stride_B = ioto_stride_B,
          .reloc_count = reloc_count,
          .draw_id_base = first_record + draw_base,
+         .predicate_inverted = predicate_inverted,
       };
       if (reloc_count)
          memcpy(desc.relocs, relocs, reloc_count * sizeof(relocs[0]));
@@ -36508,7 +36531,66 @@ hk_note_indirect_cpu_draws(struct hk_cmd_buffer *cmd, uint32_t draw_count,
 static uint32_t
 hk_agx2_emit_indirect_multi(struct hk_cmd_buffer *cmd, uint64_t base,
                             uint32_t stride, uint32_t first,
-                            uint32_t draw_count, bool indexed);
+                            uint32_t draw_count, bool indexed,
+                            bool pre_predicated);
+
+/* When conditional rendering is active on a multi-draw indirect command that
+ * was not handled by hk_agx3_draw_indirect_gpu() (e.g. AGX2, or AGX3 with
+ * GS/tess/multiview/XFB/statistics/robustness), predicate all records in one
+ * parallel compute dispatch instead of N serialized KERNEL(1) dispatches.
+ * Returning true lets callers skip per-draw predication over the copied buffer
+ * and unlocks the hoisted AGX2/AGX3 multi-draw emitters while keeping
+ * cmd->state.conditional.active intact for render-pack / sync bookkeeping. */
+static bool
+hk_batch_conditional_indirect(struct hk_cmd_buffer *cmd, uint64_t *base,
+                              uint32_t first_draw, uint32_t draw_count,
+                              uint32_t *stride, bool indexed)
+{
+   if (!hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                        cmd->conditional_meta))
+      return false;
+
+   if (first_draw != 0 || draw_count < 2)
+      return false;
+
+   const uint32_t words = indexed ? 5u : 4u;
+   const uint32_t out_stride = words * sizeof(uint32_t);
+   const uint64_t pred_addr = cmd->state.conditional.address;
+   if (!*base || (*base & 3u) != 0 || !pred_addr || (pred_addr & 3u) != 0 ||
+       (*stride % 4u) != 0 || *stride < out_stride ||
+       draw_count > HK_CMD_SLAB_MAX_SIZE / out_stride)
+      return false;
+
+   const uint64_t range_B =
+      (uint64_t)(draw_count - 1u) * *stride + out_stride;
+   if (*base > UINT64_MAX - range_B)
+      return false;
+
+   /* Order pending transfers to both the indirect buffer and the active
+    * predicate buffer before the pre-graphics compute pass reads them. */
+   hk_xfer_check_draw(cmd, *base, *base + range_B);
+
+   const struct agx_ptr patched =
+      hk_pool_alloc(cmd, draw_count * out_stride, 4);
+   if (!patched.gpu)
+      return false;
+
+   libagx_conditional_render_multi(
+      cmd, agx_1d(draw_count), AGX_BARRIER_ALL | AGX_PREGFX, patched.gpu,
+      *base, pred_addr, *stride / 4u, indexed ? 1u : 0u,
+      cmd->state.conditional.inverted ? 1u : 0u);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   /* If draw 0 lands directly in an already-open graphics stream without
+    * calling hk_flush_gfx_state(), preserve conditional render-pack safety. */
+   if (!cmd->in_meta && cmd->current_cs.gfx)
+      cmd->current_cs.gfx->render_pack_unsafe = true;
+
+   *base = patched.gpu;
+   *stride = out_stride;
+   return true;
+}
 
 /* Draw the records from first_draw on; the ones before are done. */
 static void
@@ -36541,14 +36623,18 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
    if (drawCount >= HK_PREAMBLE_HOIST_MIN_DRAWS)
       cmd->state.gfx.g17p_hoist_preamble_requested = true;
 
-   if (try_gpu_coalesce &&
-       drawCount < HK_INDIRECT_VDM_COALESCE_MIN_DIRECT_DRAWS) {
+   const bool conditional = hk_conditional_render_is_active(
+      &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
+   const uint32_t min_gpu_draws =
+      conditional ? 2u : HK_INDIRECT_VDM_COALESCE_MIN_DIRECT_DRAWS;
+
+   if (try_gpu_coalesce && drawCount < min_gpu_draws) {
       hk_indirect_gpu_refuse(cmd, "few records");
    } else if (try_gpu_coalesce) {
       assert(first_draw == 0);
       first_draw = hk_agx3_draw_indirect_gpu(
          cmd, base, 0, drawCount, stride, false,
-         !hk_indirect_builds_programs_on_gpu(cmd, drawCount));
+         !conditional && !hk_indirect_builds_programs_on_gpu(cmd, drawCount));
       if (first_draw == drawCount) {
          cmd->state.gfx.g17p_hoist_preamble_requested = prev_hoist_req;
          cmd->state.gfx.g17p_hoisted_preamble_va = prev_hoist_va;
@@ -36558,6 +36644,14 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
    if (try_gpu_coalesce)
       hk_note_indirect_cpu_draws(cmd, drawCount - first_draw, stride);
 
+   const bool pre_predicated = hk_batch_conditional_indirect(
+      cmd, &base, first_draw, drawCount, &stride, false);
+   if (vk_command_buffer_has_error(&cmd->vk)) {
+      cmd->state.gfx.g17p_hoist_preamble_requested = prev_hoist_req;
+      cmd->state.gfx.g17p_hoisted_preamble_va = prev_hoist_va;
+      return;
+   }
+
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
                      AGX_CS_GENERATION_AGX2;
@@ -36566,12 +36660,12 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
    unsigned fast_attempts = 0;
    for (unsigned draw_id = first_draw; draw_id < drawCount; ++draw_id) {
       uint64_t addr = base + (uint64_t)stride * draw_id;
-      hk_draw_indirect_record(cmd, draw_id, agx_draw_indirect(addr),
-                              &eligible);
+      hk_draw_indirect_record(cmd, draw_id, agx_draw_indirect(addr), &eligible,
+                              pre_predicated);
       if (agx2 && draw_id == 0 && drawCount > 1 &&
           !vk_command_buffer_has_error(&cmd->vk)) {
-         const uint32_t next =
-            hk_agx2_emit_indirect_multi(cmd, base, stride, 1, drawCount, false);
+         const uint32_t next = hk_agx2_emit_indirect_multi(
+            cmd, base, stride, 1, drawCount, false, pre_predicated);
          draw_id = next - 1;
          continue;
       }
@@ -36660,6 +36754,12 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
          return false;
    }
 
+   const bool pre_predicated =
+      hk_batch_conditional_indirect(cmd, &buffer, 0, draw_count, &stride, true);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return true;
+   first.b.ptr = buffer;
+
    const uint32_t chunk_size =
       total_jobs > UINT16_MAX ? UINT16_MAX : (uint32_t)total_jobs;
    struct hk_robust_index_batch batch = {
@@ -36671,13 +36771,13 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
    if (!batch.jobs.cpu)
       return true;
 
-   hk_draw_impl(cmd, 0, first, &batch);
+   hk_draw_impl(cmd, 0, first, &batch, pre_predicated);
    if (vk_command_buffer_has_error(&cmd->vk))
       return true;
 
    const bool eligible =
       agx_chip_agx3_path(dev->dev.chip) && batch.count == 1 &&
-      hk_g17p_indirect_records_eligible(cmd, &first, true);
+      hk_g17p_indirect_records_eligible(cmd, &first, true, pre_predicated);
 
    unsigned fast_attempts = 0;
    for (uint32_t i = 1; i < draw_count; ++i) {
@@ -36687,7 +36787,7 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
          hk_g17p_emit_indirect_record(
             cmd, i, draw, hk_gfx_republishes_render_state(cmd), i > 1, &batch);
       } else {
-         hk_draw_impl(cmd, i, draw, &batch);
+         hk_draw_impl(cmd, i, draw, &batch, pre_predicated);
       }
       if (vk_command_buffer_has_error(&cmd->vk))
          return true;
@@ -36746,14 +36846,18 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
       return;
    }
 
-   if (try_gpu_coalesce &&
-       drawCount < HK_INDIRECT_VDM_COALESCE_MIN_DIRECT_DRAWS) {
+   const bool conditional = hk_conditional_render_is_active(
+      &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
+   const uint32_t min_gpu_draws =
+      conditional ? 2u : HK_INDIRECT_VDM_COALESCE_MIN_DIRECT_DRAWS;
+
+   if (try_gpu_coalesce && drawCount < min_gpu_draws) {
       hk_indirect_gpu_refuse(cmd, "few records");
    } else if (try_gpu_coalesce) {
       assert(first_draw == 0);
       first_draw = hk_agx3_draw_indirect_gpu(
          cmd, buffer, 0, drawCount, stride, true,
-         !hk_indirect_builds_programs_on_gpu(cmd, drawCount));
+         !conditional && !hk_indirect_builds_programs_on_gpu(cmd, drawCount));
       if (first_draw == drawCount) {
          cmd->state.gfx.g17p_hoist_preamble_requested = prev_hoist_req;
          cmd->state.gfx.g17p_hoisted_preamble_va = prev_hoist_va;
@@ -36762,6 +36866,14 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
    }
    if (try_gpu_coalesce)
       hk_note_indirect_cpu_draws(cmd, drawCount - first_draw, stride);
+
+   const bool pre_predicated = hk_batch_conditional_indirect(
+      cmd, &buffer, first_draw, drawCount, &stride, true);
+   if (vk_command_buffer_has_error(&cmd->vk)) {
+      cmd->state.gfx.g17p_hoist_preamble_requested = prev_hoist_req;
+      cmd->state.gfx.g17p_hoisted_preamble_va = prev_hoist_va;
+      return;
+   }
 
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -36776,11 +36888,11 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
       hk_draw_indirect_record(
          cmd, draw_id,
          agx_draw_indexed_indirect(addr, buf.addr, buf.range, 0, 0),
-         &eligible);
+         &eligible, pre_predicated);
       if (agx2 && draw_id == 0 && drawCount > 1 &&
           !vk_command_buffer_has_error(&cmd->vk)) {
          const uint32_t next = hk_agx2_emit_indirect_multi(
-            cmd, buffer, stride, 1, drawCount, true);
+            cmd, buffer, stride, 1, drawCount, true, pre_predicated);
          draw_id = next - 1;
          continue;
       }
@@ -37065,7 +37177,8 @@ hk_agx2_emit_indirect_count_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 static uint32_t
 hk_agx2_emit_indirect_multi(struct hk_cmd_buffer *cmd, uint64_t base,
                             uint32_t stride, uint32_t first,
-                            uint32_t draw_count, bool indexed)
+                            uint32_t draw_count, bool indexed,
+                            bool pre_predicated)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -37092,7 +37205,7 @@ hk_agx2_emit_indirect_multi(struct hk_cmd_buffer *cmd, uint64_t base,
               : agx_draw_indirect(base + (uint64_t)first * stride);
    hk_g17p_normalize_indirect_draw(cmd, &draw);
 
-   if (!hk_g17p_indirect_records_eligible(cmd, &draw, false))
+   if (!hk_g17p_indirect_records_eligible(cmd, &draw, false, pre_predicated))
       return first;
 
    const enum agx_chip records = agx_vdm_index_list_record_chip(dev->dev.chip);
@@ -37300,7 +37413,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
       struct agx_draw draw0 =
          indexed ? agx_draw_indexed_indirect(in, ib.addr, ib.range, 0, 0)
                  : agx_draw_indirect(in);
-      hk_draw_indirect_record(cmd, 0, draw0, &eligible);
+      hk_draw_indirect_record(cmd, 0, draw0, &eligible, false);
       if (vk_command_buffer_has_error(&cmd->vk))
          goto out;
 
@@ -37344,7 +37457,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
       const enum agx_chip record_chip =
          agx_vdm_index_list_record_chip(dev->dev.chip);
       struct agx_vdm_index_list_indirect_words tmpl;
-      if (ib_ok && hk_g17p_indirect_records_eligible(cmd, &next_draw, false) &&
+      if (ib_ok && hk_g17p_indirect_records_eligible(cmd, &next_draw, false, false) &&
           agx_vdm_index_list_indirect_pack_words(
              record_chip, (uint8_t)gfx->topology, indexed, next_draw.restart,
              (uint8_t)next_draw.index_size,
@@ -37450,7 +37563,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
                  : agx_draw_indirect(in + stride);
       hk_g17p_normalize_indirect_draw(cmd, &draw);
 
-      if (hk_g17p_indirect_records_eligible(cmd, &draw, false)) {
+      if (hk_g17p_indirect_records_eligible(cmd, &draw, false, false)) {
          const enum agx_chip records =
             agx_vdm_index_list_record_chip(dev->dev.chip);
          uint32_t record_size = agx_vdm_draw_size(records, draw);
@@ -37499,7 +37612,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
       hk_g17p_normalize_indirect_draw(cmd, &tpl);
       unsigned fast_attempts = 2;
       if (agx_chip_agx3_path(dev->dev.chip) &&
-          hk_g17p_indirect_records_eligible(cmd, &tpl, false))
+          hk_g17p_indirect_records_eligible(cmd, &tpl, false, false))
          fast_attempts = 0;
 
       for (uint32_t draw_id = 1; draw_id < maxDrawCount; ++draw_id) {
@@ -37528,7 +37641,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
             indexed ? agx_draw_indexed_indirect(addr, ib.addr, ib.range, 0, 0)
                     : agx_draw_indirect(addr);
 
-         hk_draw_indirect_record(cmd, draw_id, draw, &eligible);
+         hk_draw_indirect_record(cmd, draw_id, draw, &eligible, false);
          if (vk_command_buffer_has_error(&cmd->vk))
             goto out;
 
