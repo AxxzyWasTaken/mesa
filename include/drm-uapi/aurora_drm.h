@@ -144,8 +144,11 @@ enum drm_aurora_cap_flags {
  * on earlier dispatches must be explicit, including for end timestamps.
  *
  * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
- * earlier render on this queue, as a compute packet does. On HAL200, tiling
- * still waits for the previous fragment on its own pair. On HAL300, tiling
+ * earlier render on this queue, as a compute packet does. On Classic,
+ * fragment-only render priors emit an explicit fragment-stage barrier and
+ * partial renders stay ordered behind prior fragment work
+ * (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS). On HAL200, tiling still waits
+ * for the previous fragment on its own pair. On HAL300 and HAL400, tiling
  * honors its own render count on the same render pair while fragment
  * dependencies and overlapping attachment writes remain ordered on the
  * fragment stage. On the other pair, overlapping attachment writes remain
@@ -183,6 +186,15 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_SPLIT_EMPTY_TILES: render packets accept
  * DRM_AURORA_RENDER_SPLIT_EMPTY_TILES. Without this bit the flag is refused
  * with EINVAL.
+ *
+ * DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS: every fragment pass of a render
+ * command, including partial renders the firmware runs when the tiler heap
+ * overflows, stays ordered behind its fragment priors: earlier fragment work
+ * on the queue and the prior renders/computes named by frag_prior_render and
+ * frag_prior_compute. Userspace may therefore order fragment-stage attachment
+ * loads and stores against earlier work without waiting in the tiling stage.
+ * Advertised on Classic, HAL300, and HAL400; not advertised on HAL200 or
+ * Tier 3.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -243,6 +255,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_IDLE_VM_RECLAIM			= 1ULL << 27,
 	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
 	DRM_AURORA_FEAT_SPLIT_EMPTY_TILES		= 1ULL << 29,
+	DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS		= 1ULL << 30,
 };
 
 enum drm_aurora_sched_tier {
