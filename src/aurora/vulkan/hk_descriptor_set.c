@@ -373,7 +373,8 @@ hk_descriptor_set_note_gfx_att_img(struct hk_descriptor_set *set,
 
 static inline void
 hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
-                                const struct vk_image *vk_img)
+                                const struct vk_image *vk_img,
+                                VkImageAspectFlags view_aspects)
 {
    if (!vk_img || !set->layout || binding >= set->layout->binding_count)
       return;
@@ -420,8 +421,19 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
           (image->plane_count > 1 && !hk_split_depth_stencil(vk_img->format))) {
          __atomic_store_n(&set->gfx_img_view_unsafe, true, __ATOMIC_RELAXED);
       } else {
-         if (bloom)
-            __atomic_fetch_or(&set->gfx_img_view_bloom, bloom, __ATOMIC_RELAXED);
+         uint64_t view_bloom = bloom;
+         if (hk_split_depth_stencil(vk_img->format) && image->plane_count == 2) {
+            uint64_t aspect_bloom = 0;
+            if (view_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+               aspect_bloom |= hk_sync_image_bloom(image->planes[0].addr);
+            if (view_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+               aspect_bloom |= hk_sync_image_bloom(image->planes[1].addr);
+            if (aspect_bloom)
+               view_bloom = aspect_bloom;
+         }
+         if (view_bloom)
+            __atomic_fetch_or(&set->gfx_img_view_bloom, view_bloom,
+                              __ATOMIC_RELAXED);
          hk_descriptor_set_note_gfx_att_img(set, vk_img);
       }
    }
@@ -447,6 +459,10 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
       }
       alias_gen = __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
    }
+   /* gfx_img_view_bloom/unsafe intentionally excludes non-attachment images
+    * even when they alias memory (has_va_alias != 0): every attachment-level
+    * consumer checks has_va_alias directly on the attachment image, and
+    * attachment-capable views already recorded their plane bloom above. */
    if (__atomic_load_n(&image->has_va_alias, __ATOMIC_SEQ_CST) != 0) {
       if (vs)
          __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
@@ -497,7 +513,8 @@ hk_descriptor_set_note_vs_image_infos(struct hk_descriptor_set *set,
          (const void *)((const uint8_t *)data + i * data_stride);
       if (info->imageView != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_image_view, view, info->imageView);
-         hk_descriptor_set_note_vs_image(set, binding, view->vk.image);
+         hk_descriptor_set_note_vs_image(set, binding, view->vk.image,
+                                         view->vk.aspects);
       }
    }
 }

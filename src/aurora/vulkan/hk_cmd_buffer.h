@@ -3448,7 +3448,15 @@ struct hk_cs {
    /* Plane-VA bloom of VkImageView descriptors read by graphics shaders in
     * this render pass (excludes VkBufferView texel buffers). */
    uint64_t m5_read_img_view_bloom;
-   uint32_t m5_read_img_view_desc_gen;
+   uint64_t m5_read_img_view_desc_gen;
+   /* Command-buffer reorder-fence epoch when this VDM stream began. */
+   uint32_t reorder_fence_epoch;
+   /* True if any draw recorded into this VDM stream used a pass type other
+    * than pure AGX_PASS_TYPE_TRANSLUCENT or wrote gl_FragDepth. */
+   bool vdm_has_non_translucent;
+   /* Guards hk_cs::intra_pack in Section 3 below. */
+   bool intra_pack_has_first;
+   bool intra_pack_valid;
    /* Whether any graphics shader recorded into this depth-only / lazy-clear
     * render pass may read external memory (buffers or images). Used when a
     * later pass adds an untracked non-swapchain image (linear/external) whose
@@ -3900,6 +3908,10 @@ struct hk_cs {
    struct agx_zls_control_packed render_pack_full_zls_control;
    struct hk_render_depth_state render_pack_full_depth;
    struct hk_render_stencil_state render_pack_full_stencil;
+
+   /* Per-VDM snapshot for intra-command-buffer pass hoisting and continuation
+    * packing; guarded by intra_pack_has_first / intra_pack_valid above. */
+   struct hk_vdm_intra_pack intra_pack;
 
    /* Native AGX3 inline occlusion availability records; guarded by
     * oq_pending_count above. */
@@ -5746,6 +5758,11 @@ struct hk_cmd_buffer {
       /* Recording a buffer-only command that does not touch their memory. */
       bool deferred_clear_hold;
 
+      /* Incremented on commands that intra-CB VDM hoisting must never cross
+       * (events, queries, timestamps, conditional rendering, secondary CBs,
+       * host/QFOT/alias-UNDEFINED barriers, buffer markers). */
+      uint32_t reorder_fence_epoch;
+
       /* Suppress consumption of pending resets while recording another reset. */
       bool query_reset_recording;
       bool imm_write_recording;
@@ -7577,6 +7594,8 @@ hk_kill_pending_z_store_aspects(struct hk_cmd_buffer *cmd,
    p->aspects &= ~kill;
    p->cs->cr.process_empty_tiles =
       p->empty_tiles_other || p->empty_tiles_z || p->empty_tiles_s;
+   p->cs->intra_pack_valid = false;
+   p->cs->intra_pack_has_first = false;
    if (!p->aspects)
       p->cs = NULL;
 }
@@ -9660,6 +9679,63 @@ hk_sync_cs_covers_cdm_ro_frag(const struct hk_cmd_buffer *cmd,
    return true;
 }
 
+/* Record the plane-VA bloom of attachment-capable VkImageView descriptors
+ * read by graphics shaders in this render pass (and whether any draw used a
+ * non-translucent pass type or depth export), across all chips supporting
+ * pass merge. Memoized by desc->non_dynbuf_generation. */
+static inline void
+hk_note_gfx_read_image_views(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             const struct hk_shader *hw_vs,
+                             const struct hk_shader *fs,
+                             bool pre_raster_complex)
+{
+   if (cmd->state.gfx.effective_fragment_pass_type !=
+          AGX_PASS_TYPE_TRANSLUCENT ||
+       !fs || fs->info.fs.epilog_key.write_z || fs->info.fs.epilog_key.write_s)
+      cs->vdm_has_non_translucent = true;
+
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!hk_pass_merge_supported(dev->dev.chip))
+      return;
+
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   if (cs->m5_read_img_view_bloom != UINT64_MAX &&
+       (pre_raster_complex ||
+        (hw_vs && hw_vs->info.reads_images) ||
+        (fs && fs->info.reads_images))) {
+      if (unlikely(cmd->in_meta || pre_raster_complex || desc->buffer_active)) {
+         cs->m5_read_img_view_bloom = UINT64_MAX;
+      } else if (unlikely(desc->push_dirty) ||
+                 cs->m5_read_img_view_desc_gen !=
+                    desc->non_dynbuf_generation + 1) {
+         uint64_t view_bloom = 0;
+         uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
+         u_foreach_bit(s, active_sets) {
+            if (desc->push_active & BITFIELD_BIT(s)) {
+               if (!desc->push[s] || desc->push[s]->gfx_img_view_unsafe) {
+                  view_bloom = UINT64_MAX;
+                  break;
+               }
+               view_bloom |= desc->push[s]->gfx_img_view_bloom;
+            } else {
+               const struct hk_descriptor_set *set = desc->sets[s];
+               if (!set || !set->layout || set->layout->has_uab_gfx_images ||
+                   __atomic_load_n(&set->gfx_img_view_unsafe,
+                                   __ATOMIC_RELAXED)) {
+                  view_bloom = UINT64_MAX;
+                  break;
+               }
+               view_bloom |=
+                  __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_RELAXED);
+            }
+         }
+         cs->m5_read_img_view_bloom |= view_bloom;
+         if (likely(!desc->push_dirty))
+            cs->m5_read_img_view_desc_gen = desc->non_dynbuf_generation + 1;
+      }
+   }
+}
+
 /* Record the bloom of images read by any graphics stage of this render so
  * narrowed COLOR_ATTACHMENT_OUTPUT barriers preserve WAR execution order when
  * a later render writes one of those images as an attachment, and materialize
@@ -9671,6 +9747,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         const struct hk_shader *hw_vs,
                         const struct hk_shader *fs, bool pre_raster_complex)
 {
+   hk_note_gfx_read_image_views(cmd, cs, hw_vs, fs, pre_raster_complex);
+
    if (!hk_sync_image_class(cmd))
       return;
 
@@ -9726,43 +9804,6 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                    fs->info.reads_images || fs->info.reads_texel_buffers))))
          cs->m5_shader_reads_external = true;
    }
-   if ((cmd->state.gfx.render.color_att_count == 0 ||
-        cmd->state.gfx.render.lazy_clears.count > 0) &&
-       cs->m5_read_img_view_bloom != UINT64_MAX &&
-       (pre_raster_complex ||
-        (hw_vs && hw_vs->info.reads_images) ||
-        (fs && fs->info.reads_images))) {
-      if (unlikely(pre_raster_complex || desc->buffer_active)) {
-         cs->m5_read_img_view_bloom = UINT64_MAX;
-      } else if (unlikely(desc->push_dirty) ||
-                 cs->m5_read_img_view_desc_gen !=
-                    desc->non_dynbuf_generation + 1) {
-         uint64_t view_bloom = 0;
-         uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
-         u_foreach_bit(s, active_sets) {
-            if (desc->push_active & BITFIELD_BIT(s)) {
-               if (!desc->push[s] || desc->push[s]->gfx_img_view_unsafe) {
-                  view_bloom = UINT64_MAX;
-                  break;
-               }
-               view_bloom |= desc->push[s]->gfx_img_view_bloom;
-            } else {
-               const struct hk_descriptor_set *set = desc->sets[s];
-               if (!set || !set->layout || set->layout->has_uab_gfx_images ||
-                   __atomic_load_n(&set->gfx_img_view_unsafe,
-                                   __ATOMIC_RELAXED)) {
-                  view_bloom = UINT64_MAX;
-                  break;
-               }
-               view_bloom |=
-                  __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_RELAXED);
-            }
-         }
-         cs->m5_read_img_view_bloom |= view_bloom;
-         if (likely(!desc->push_dirty))
-            cs->m5_read_img_view_desc_gen = desc->non_dynbuf_generation + 1;
-      }
-   }
    const bool need_frag_img =
       unlikely(cmd->sync.frag_img_barrier_count) &&
       !hk_sync_cs_covers_frag_img(cmd, cs);
@@ -9802,9 +9843,6 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              bool indexed)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (!hk_sync_image_class(cmd))
-      return;
-
    const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
    const bool non_vs_pre_raster =
       gfx->shaders[MESA_SHADER_TESS_CTRL] ||
@@ -9815,6 +9853,13 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool pre_raster_complex =
       !hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
       non_vs_pre_raster;
+
+   if (!hk_sync_image_class(cmd)) {
+      hk_note_gfx_read_image_views(cmd, cs, hw_vs, hk_bound_fs(cmd),
+                                   pre_raster_complex);
+      return;
+   }
+
    const struct hk_descriptor_state *desc = &gfx->descriptors;
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
