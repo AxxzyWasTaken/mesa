@@ -1189,6 +1189,20 @@ if with_tests
   )
 
   test(
+    'agx3_rt_gen1_instance_push',
+    executable(
+      'agx3_rt_gen1_instance_push_test',
+      files('test/test-agx3-rt-gen1-instance-push.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_scs_touch',
     executable(
       'agx3_scs_touch_test',
