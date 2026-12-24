@@ -4782,6 +4782,133 @@ test_all_graphics_chains(void)
                   chip_name, work_names[first_work]);
          T(name, same);
       }
+
+      /* Render A writing memory -> FRAGMENT_SHADER/MEMORY_WRITE to
+       * ALL_GRAPHICS/SHADER_SAMPLED_READ -> separate COMPUTE_SHADER/
+       * MEMORY_WRITE to VERTEX_INPUT/VERTEX_ATTRIBUTE_READ -> Render B with
+       * hk_sync_vertex_vb(). ALL_GRAPHICS includes DRAW_INDIRECT, which is in
+       * COMPUTE_SHADER's first execution scope, so both halves and the
+       * resolved tiling prefix on a split queue must wait for A. Controls:
+       * VERTEX_SHADER chains directly; a procedural draw without VB/IB, an
+       * attachment-only render A, and ACCELERATION_STRUCTURE_BUILD (which has
+       * no stage before it) keep tiling split on AGX3. */
+      const struct {
+         const char *name;
+         VkPipelineStageFlags2 second_src;
+         bool mem_write;
+         bool use_vb;
+         bool agx3_vtx_wait;
+      } vtx_vb_cases[] = {
+         {"COMPUTE_SHADER -> VERTEX_INPUT with memory write", comp, true, true,
+          true},
+         {"VERTEX_SHADER -> VERTEX_INPUT control with memory write",
+          VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, true, true, true},
+         {"COMPUTE_SHADER -> VERTEX_INPUT procedural draw without VB", comp,
+          true, false, false},
+         {"COMPUTE_SHADER -> VERTEX_INPUT after attachment-only render", comp,
+          false, true, false},
+         {"ACCELERATION_STRUCTURE_BUILD -> VERTEX_INPUT does not chain",
+          as_build, true, true, false},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(vtx_vb_cases); ++i) {
+         struct hk_cmd_buffer *cmd = timestamp_cmd(chip, true);
+         const bool img_class = hk_sync_image_class(cmd);
+         struct hk_cs *first = add(cmd, false);
+         if (vtx_vb_cases[i].mem_write)
+            hk_sync_note_memory_write(cmd, first);
+         record_barrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, all_gfx,
+                        sampled);
+         record_barrier(cmd, vtx_vb_cases[i].second_src,
+                        VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                        VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
+         struct hk_cs *later = add(cmd, false);
+         if (vtx_vb_cases[i].use_vb)
+            hk_sync_vertex_vb(cmd, later);
+
+         const bool expect_vtx = !img_class || vtx_vb_cases[i].agx3_vtx_wait;
+         snprintf(name, sizeof(name), "%s: %s (recorded deps)", chip_name,
+                  vtx_vb_cases[i].name);
+         T(name,
+           later->sync.dep[HK_SYNC_VDM].cut == first &&
+           later->sync.dep_ta[HK_SYNC_VDM].cut == (expect_vtx ? first : NULL));
+
+         for (unsigned split_mode = 0; split_mode < 2; ++split_mode) {
+            struct hk_queue *q = new_queue(split_mode == 0);
+            if (split_mode == 1) {
+               q->sync.serialize = true;
+               q->sync.stage_overlap = true;
+            }
+            const bool ok = submit(q, cmd);
+            const struct hk_sync_resolved *r = &later->sync.resolved;
+            const uint64_t whole = hk_drm_render_prefix(
+               0, r->barrier[HK_SYNC_VDM], r->prior[HK_SYNC_VDM]);
+            const uint64_t vertex = hk_drm_render_prefix(
+               0, r->barrier_ta[HK_SYNC_VDM], r->prior_ta[HK_SYNC_VDM]);
+            const bool frag_barriers = hk_drm_stage_overlap_fragment_barriers(
+               true, false, 1, r->ta_split, r->barrier[HK_SYNC_VDM],
+               r->prior[HK_SYNC_VDM], r->barrier_ta[HK_SYNC_VDM],
+               r->prior_ta[HK_SYNC_VDM]);
+            const bool staged_ta = hk_drm_g17p_stage_render_prefix(
+               DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2, r->ta_split, whole,
+               vertex);
+            uint64_t cover = 0;
+            const bool tiling_ordered =
+               hk_drm_g17p_tiling_ordered(0, 1, whole, vertex, false, &cover);
+            snprintf(name, sizeof(name), "%s: %s (%s resolved tiling prefix)",
+                     chip_name, vtx_vb_cases[i].name,
+                     split_mode == 0 ? "exact" : "stage_overlap");
+            T(name,
+              ok && whole == 1u && vertex == (expect_vtx ? 1u : 0u) &&
+              r->ta_split == !expect_vtx &&
+              frag_barriers == !expect_vtx &&
+              staged_ta == !expect_vtx &&
+              tiling_ordered == !expect_vtx);
+         }
+      }
+
+      /* The same ALL_GRAPHICS -> COMPUTE_SHADER -> VERTEX_INPUT/VB chain
+       * across two command buffers (one submission and two submissions). */
+      for (unsigned mem_write = 0; mem_write < 2; ++mem_write) {
+         for (unsigned separate = 0; separate < 2; ++separate) {
+            struct hk_cmd_buffer *cmds[] = {timestamp_cmd(chip, true),
+                                            timestamp_cmd(chip, true)};
+            const bool img_class = hk_sync_image_class(cmds[0]);
+            struct hk_cs *first = add(cmds[0], false);
+            if (mem_write)
+               hk_sync_note_memory_write(cmds[0], first);
+            record_barrier(cmds[0], VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                           all_gfx, sampled);
+            record_barrier(cmds[1], comp, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                           VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
+            struct hk_cs *later = add(cmds[1], false);
+            hk_sync_vertex_vb(cmds[1], later);
+
+            struct hk_queue *q = new_queue(true);
+            const bool ok =
+               separate ? submit(q, cmds[0]) && submit(q, cmds[1])
+                        : hk_sync_resolve_submit(q, cmds, 2, false, false, 0,
+                                                 NULL);
+            const struct hk_sync_resolved *r = &later->sync.resolved;
+            const uint64_t base = separate ? 1u : 0u;
+            const uint32_t vdm_before = separate ? 0u : 1u;
+            const uint64_t whole = hk_drm_render_prefix(
+               base, r->barrier[HK_SYNC_VDM], r->prior[HK_SYNC_VDM]);
+            const uint64_t vertex = hk_drm_render_prefix(
+               base, r->barrier_ta[HK_SYNC_VDM], r->prior_ta[HK_SYNC_VDM]);
+            const bool expect_vtx = !img_class || mem_write;
+            uint64_t cover = 0;
+            const bool tiling_ordered = hk_drm_g17p_tiling_ordered(
+               base, vdm_before, whole, vertex, false, &cover);
+            snprintf(name, sizeof(name),
+                     "%s: 2-CB %s ALL_GRAPHICS/COMPUTE -> VERTEX_INPUT/VB (%s)",
+                     chip_name, mem_write ? "mem-write" : "att-only",
+                     separate ? "two submits" : "one submit");
+            T(name,
+              ok && whole == 1u && vertex == (expect_vtx ? 1u : 0u) &&
+              r->ta_split == !expect_vtx &&
+              tiling_ordered == !expect_vtx);
+         }
+      }
    }
 }
 
