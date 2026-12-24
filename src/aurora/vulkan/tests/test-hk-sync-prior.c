@@ -7231,6 +7231,13 @@ test_explicit_barrier_narrowing(void)
          .plane_count = 1,
          .planes = {{.addr = va_a}},
       };
+      struct hk_image img_b = {
+         .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+                .tiling = VK_IMAGE_TILING_OPTIMAL},
+         .plane_count = 1,
+         .planes = {{.addr = va_b}},
+      };
+      const VkRect2D area_a = {{0, 0}, {64, 64}};
       const VkAccessFlags2 read_masks[] = {
          VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
          VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
@@ -7240,9 +7247,16 @@ test_explicit_barrier_narrowing(void)
          for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
             const enum agx_chip chip = chips[i];
             struct hk_cmd_buffer *cmd = timestamp_cmd(chip, true);
+            ((struct hk_device *)cmd->vk.base.device)->load_hazard_frag = true;
+            cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             const bool img_cls = hk_sync_image_class(cmd);
 
             hk_sync_begin_rendering(cmd, false);
+            hk_sync_pass_footprint_va_spans(
+               cmd, &img_a.vk, 0, 0, 1, 64, 64, area_a, false, false, true,
+               true, false, va_a, va_a + 0x10000ull, va_a, va_a + 0x10000ull,
+               0, 0);
+            hk_sync_pass_footprints_done(cmd);
             cmd->state.gfx.render.att_bloom = bloom_a;
             struct hk_cs *r0 = add(cmd, false);
             hk_sync_end_rendering(cmd, false);
@@ -7278,6 +7292,11 @@ test_explicit_barrier_narrowing(void)
                  cmd->sync.frag_img_barrier_max_vdm == r0);
 
             hk_sync_begin_rendering(cmd, false);
+            hk_sync_pass_footprint_va_spans(
+               cmd, &img_b.vk, 0, 0, 1, 64, 64, area_a, false, false, true,
+               true, false, va_b, va_b + 0x10000ull, va_b, va_b + 0x10000ull,
+               0, 0);
+            hk_sync_pass_footprints_done(cmd);
             struct hk_cs *r_unrel = add(cmd, false);
             hk_sync_frag_images(cmd, r_unrel, bloom_b);
             hk_sync_end_rendering(cmd, false);
@@ -7286,6 +7305,11 @@ test_explicit_barrier_narrowing(void)
                  r_unrel->sync.dep_ta[HK_SYNC_VDM].cut == NULL);
 
             hk_sync_begin_rendering(cmd, false);
+            hk_sync_pass_footprint_va_spans(
+               cmd, &img_b.vk, 0, 0, 1, 64, 64, area_a, false, false, true,
+               true, false, va_b, va_b + 0x10000ull, va_b, va_b + 0x10000ull,
+               0, 0);
+            hk_sync_pass_footprints_done(cmd);
             struct hk_cs *r_cons = add(cmd, false);
             hk_sync_frag_images(cmd, r_cons, bloom_a);
             hk_sync_end_rendering(cmd, false);
@@ -7297,7 +7321,13 @@ test_explicit_barrier_narrowing(void)
 
       /* Negative: SHADER_STORAGE_WRITE_BIT must not defer. */
       struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      ((struct hk_device *)cmd->vk.base.device)->load_hazard_frag = true;
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
       hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img_a.vk, 0, 0, 1, 64, 64, area_a, false, false, true, true,
+         false, va_a, va_a + 0x10000ull, va_a, va_a + 0x10000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
       cmd->state.gfx.render.att_bloom = bloom_a;
       struct hk_cs *r0 = add(cmd, false);
       hk_sync_end_rendering(cmd, false);
@@ -7323,6 +7353,10 @@ test_explicit_barrier_narrowing(void)
       T("att->frag SHADER_STORAGE_WRITE_BIT does not defer",
         cmd->sync.frag_img_barrier_count == 0);
       hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img_b.vk, 0, 0, 1, 64, 64, area_a, false, false, true, true,
+         false, va_b, va_b + 0x10000ull, va_b, va_b + 0x10000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
       struct hk_cs *r_unrel = add(cmd, false);
       hk_sync_frag_images(cmd, r_unrel, bloom_b);
       hk_sync_end_rendering(cmd, false);
