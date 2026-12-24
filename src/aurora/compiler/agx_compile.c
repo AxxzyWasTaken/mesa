@@ -16897,6 +16897,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    } while (progress);
 
+   bool ztex_progress = false;
    bool tex_tile_progress = false;
    /* G18 preloads the threadgroup memory base into uniform half 8, which
     * frontends only reserve ahead of backend compilation when the shader
@@ -16904,16 +16905,26 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * allocation on G18 when shared_size started at 0. */
    if (nir->info.stage == MESA_SHADER_COMPUTE &&
        !nir->info.workgroup_size_variable && !nir->info.internal &&
-       !nir->info.shared_element_index_agx && !fast_compile &&
-       !(g18_scans && nir->info.shared_size == 0)) {
-      NIR_PASS(tex_tile_progress, nir, agx_nir_opt_workgroup_tex_tile);
-      if (tex_tile_progress) {
+       !fast_compile && !(g18_scans && nir->info.shared_size == 0)) {
+      NIR_PASS(ztex_progress, nir, agx_nir_opt_workgroup_z_invariant_tex);
+      if (ztex_progress) {
          pre_alg_progress = true;
-         has_loops = has_loops || agx_nir_has_loop(nir);
          single_block = false;
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
+      }
+
+      if (!nir->info.shared_element_index_agx) {
+         NIR_PASS(tex_tile_progress, nir, agx_nir_opt_workgroup_tex_tile);
+         if (tex_tile_progress) {
+            pre_alg_progress = true;
+            has_loops = has_loops || agx_nir_has_loop(nir);
+            single_block = false;
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+         }
       }
    }
 
@@ -16934,7 +16945,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       NIR_PASS(_, nir, nir_opt_algebraic);
 
    nir_divergence_analysis(nir);
-   bool sub_progress = shared_sort_opt || tex_tile_progress;
+   bool sub_progress = shared_sort_opt || ztex_progress || tex_tile_progress;
    bool addr_progress = false;
 
    static const nir_lower_subgroups_options subgroups_options = {
