@@ -1057,7 +1057,8 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
 
 static bool
 asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
-                       const struct hk_bg_eot *bg, struct drm_asahi_cmd_render *c)
+                       const struct hk_bg_eot *bg, bool cover_elide_z_load,
+                       struct drm_asahi_cmd_render *c)
 {
    memset(c, 0, sizeof(*c));
 
@@ -1083,10 +1084,23 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    static_assert(sizeof(c->zls_ctrl) == sizeof(cs->cr.zls_control),
                  "Queued and recorded ZLS control sizes must match");
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(cs->cr.zls_control));
-   /* The layer this pass loads holds one value everywhere (struct
-    * hk_zclear_state): start the tiles from it instead of reading it back.
-    * Only the load bit and the background depth change. */
-   if (unlikely(hk_zclear_stream_starts(cs))) {
+   if (unlikely(cover_elide_z_load)) {
+      /* Buffered first draw proved to cover the whole attachment and overwrite
+       * every sample's depth: drop the initial DRAM depth load at submit time
+       * without mutating the shared recording. */
+      struct agx_zls_control_packed word = cs->cr.zls_control;
+      agx_unpack(NULL, &word, ZLS_CONTROL, control);
+      if (control.z_load) {
+         control.z_load = false;
+         agx_pack(&word, ZLS_CONTROL, cfg) {
+            cfg = control;
+         }
+         memcpy(&c->zls_ctrl, &word, sizeof(word));
+      }
+   } else if (unlikely(hk_zclear_stream_starts(cs))) {
+      /* The layer this pass loads holds one value everywhere (struct
+       * hk_zclear_state): start the tiles from it instead of reading it back.
+       * Only the load bit and the background depth change. */
       struct agx_zls_control_packed word = cs->cr.zls_control;
       agx_unpack(NULL, &word, ZLS_CONTROL, control);
       if (control.z_load && !control.s_load && !control.s_store) {
@@ -8644,7 +8658,7 @@ check_ts_aliases:
                detail.text[0] = 0;
                order.detail = &detail;
             }
-            if (unlikely(queue->cover_pending && cs->cover_draw.bg.usc &&
+            if (unlikely(queue->cover_pending && hk_cover_cs_pending(cs) &&
                          cs->cmd == cmdbuf && !cs->stream_owner)) {
                /* Segments can trim or renumber command buffers. Compare
                 * original indices, using the first occurrence on replay. */
@@ -8657,9 +8671,14 @@ check_ts_aliases:
                   }
                }
             }
-            const struct hk_bg_eot *bg = hk_cover_background_ordered(
+            const bool cover_hit = hk_cover_cs_applies_ordered(
                cs, queue->cover_inputs_ready, order, &cover_miss);
-            if (!asahi_fill_vdm_command(dev, cs, bg, &cmd.legacy)) {
+            const struct hk_bg_eot *bg =
+               (cover_hit && cs->cover_draw.bg.usc) ? &cs->cover_draw.bg
+                                                    : &cs->cr.bg.main;
+            const bool cover_elide_z_load = cover_hit && cs->cover_draw.depth;
+            if (!asahi_fill_vdm_command(dev, cs, bg, cover_elide_z_load,
+                                        &cmd.legacy)) {
                hk_queue_reset_submit_payload(queue);
                if (unlikely(anatomy))
                   hk_frame_anatomy_end_submit(anatomy, dev, queue,
@@ -8894,7 +8913,8 @@ check_ts_aliases:
                cmd.legacy.flags |= DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
             if (unlikely(anatomy))
                hk_frame_anatomy_render(anatomy, dev, cs, sync, &cmd.legacy, i,
-                                       nr_vdm + nr_cdm, payload->size, bg, cover_miss,
+                                       nr_vdm + nr_cdm, payload->size, bg,
+                                       cover_elide_z_load, cover_miss,
                                        order.detail);
             header.size = hk_drm_render_command_size(
                agx_chip_agx3_path(dev->dev.chip),

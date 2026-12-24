@@ -3005,6 +3005,7 @@ struct hk_cover_draw {
    int32_t bias;
    uint8_t shape, required, count, index_size, width, components;
    uint8_t mask;
+   bool depth;
    struct hk_bg_eot bg;
 };
 

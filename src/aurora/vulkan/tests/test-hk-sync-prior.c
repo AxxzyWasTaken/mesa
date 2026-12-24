@@ -15946,6 +15946,169 @@ test_g18g_native_barrier_narrowing(void)
      r2->sync.dep[HK_SYNC_VDM].cut == r1);
 }
 
+static void
+test_split_plane_tile_hazard(void)
+{
+   const int img_ds = 1;
+   const VkRect2D area_full = {.offset = {0, 0}, .extent = {64, 64}};
+   const uint64_t z_lo = 0x100000, z_hi = 0x200000;
+   const uint64_t s_lo = 0x200000, s_hi = 0x240000;
+
+   /* Intra-CB: disjoint exact plane VA spans on the same VkImage (split D32S8)
+    * do not trigger a tile hazard, while same-plane, overlapping, or inexact
+    * footprints still do. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+      ((struct hk_device *)cmd->vk.base.device)->load_hazard_frag = false;
+
+      /* r1 writes depth plane 0 without loading it. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, z_lo, z_hi);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      /* r2 loads stencil plane 1 only -> disjoint plane VA, no tile wait. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, s_lo, s_hi);
+      hk_sync_pass_footprints_done(cmd);
+      T("split D32S8 stencil load does not tile-wait on depth-only write",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == NULL &&
+        cmd->sync.pass_tile_wait_frag == NULL);
+      hk_sync_end_rendering(cmd, false);
+
+      /* r3 clears depth plane 0 and loads stencil plane 1 -> still no wait. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, z_lo, z_hi);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, s_lo, s_hi);
+      hk_sync_pass_footprints_done(cmd);
+      T("depth clear + stencil load does not tile-wait on depth-only write",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == NULL &&
+        cmd->sync.pass_tile_wait_frag == NULL);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Same-plane depth load MUST wait on r1. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, z_lo, z_hi);
+      hk_sync_pass_footprints_done(cmd);
+      T("same-plane depth load tile-waits on r1",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r1);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Partially overlapping VA on same VkImage MUST wait on r1. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, 0x180000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      T("overlapping plane VA tile-waits on r1",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r1);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Inexact consumer footprint MUST wait on r1 conservatively. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                             false, true);
+      hk_sync_pass_footprints_done(cmd);
+      T("inexact consumer footprint tile-waits on r1 conservatively",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r1);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Inexact producer footprint MUST still block exact plane 1 consumer. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r_inexact = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, s_lo, s_hi);
+      hk_sync_pass_footprints_done(cmd);
+      T("exact plane 1 load tile-waits on inexact producer conservatively",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r_inexact);
+      hk_sync_end_rendering(cmd, false);
+   }
+
+   /* Cross-CB (same submit) and cross-submit (recent_conflict): disjoint
+    * plane VAs on the same VkImage do not wait, while same-plane does. */
+   {
+      struct hk_queue *q = new_queue(true);
+      q->sync.load_hazard_frag = false;
+
+      struct hk_cmd_buffer *cb1 = new_cmd();
+      hk_sync_begin_rendering(cb1, false);
+      hk_sync_pass_footprint_va(cb1, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, z_lo, z_hi);
+      hk_sync_pass_footprints_done(cb1);
+      struct hk_cs *r1 = add(cb1, false);
+      hk_sync_end_rendering(cb1, false);
+
+      struct hk_cmd_buffer *cb2 = new_cmd();
+      hk_sync_begin_rendering(cb2, false);
+      hk_sync_pass_footprint_va(cb2, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, s_lo, s_hi);
+      hk_sync_pass_footprints_done(cb2);
+      struct hk_cs *r2 = add(cb2, false);
+      hk_sync_end_rendering(cb2, false);
+
+      struct hk_cmd_buffer *pair[] = {cb1, cb2};
+      T("cross-CB split-plane submit resolves",
+        hk_sync_resolve_submit(q, pair, 2, false, false, 0, NULL));
+      T("cross-CB stencil load does not wait on depth-only write",
+        r1->sync.resolved.index == 1 && r2->sync.resolved.index == 2 &&
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+
+      /* Next submit on fresh queue: submit 1 writes depth plane 0 only,
+       * submit 2 loads stencil plane 1 (no wait), submit 3 loads depth plane 0
+       * (waits on submit 1). */
+      struct hk_queue *q2 = new_queue(true);
+      q2->sync.load_hazard_frag = false;
+
+      struct hk_cmd_buffer *s1 = new_cmd();
+      hk_sync_begin_rendering(s1, false);
+      hk_sync_pass_footprint_va(s1, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, z_lo, z_hi);
+      hk_sync_pass_footprints_done(s1);
+      add(s1, false);
+      hk_sync_end_rendering(s1, false);
+      q2->drm.timeline_value = 1;
+      T("cross-submit depth write resolves", submit(q2, s1));
+
+      struct hk_cmd_buffer *s2 = new_cmd();
+      hk_sync_begin_rendering(s2, false);
+      hk_sync_pass_footprint_va(s2, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, s_lo, s_hi);
+      hk_sync_pass_footprints_done(s2);
+      struct hk_cs *rs2 = add(s2, false);
+      hk_sync_end_rendering(s2, false);
+      q2->drm.timeline_value = 2;
+      T("cross-submit stencil load resolves", submit(q2, s2));
+      T("cross-submit stencil load does not wait on prior depth-only write",
+        rs2->sync.resolved.prior[HK_SYNC_VDM] == 0 &&
+        rs2->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      struct hk_cmd_buffer *s3 = new_cmd();
+      hk_sync_begin_rendering(s3, false);
+      hk_sync_pass_footprint_va(s3, &img_ds, 0, 0, 1, 64, 64, area_full,
+                                false, true, true, z_lo, z_hi);
+      hk_sync_pass_footprints_done(s3);
+      struct hk_cs *rs3 = add(s3, false);
+      hk_sync_end_rendering(s3, false);
+      q2->drm.timeline_value = 3;
+      T("cross-submit depth load resolves", submit(q2, s3));
+      T("cross-submit depth load waits on prior depth write",
+        rs3->sync.resolved.prior[HK_SYNC_VDM] == 2 &&
+        rs3->sync.resolved.prior_ta[HK_SYNC_VDM] == 2);
+   }
+}
+
 int
 main(void)
 {
@@ -17829,6 +17992,7 @@ main(void)
    test_fs2cs_deferred_waits();
    test_pass_footprints_reverse_scan();
    test_g18g_native_barrier_narrowing();
+   test_split_plane_tile_hazard();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

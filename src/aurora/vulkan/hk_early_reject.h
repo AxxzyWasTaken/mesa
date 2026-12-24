@@ -22,6 +22,88 @@ hk_stencil_face_writes(const struct vk_stencil_test_face_state *face)
            face->op.depth_fail != VK_STENCIL_OP_KEEP);
 }
 
+/* Whether a stencil op can alter any bit of `wm` when the comparison already
+ * proved (stencil & cm) == (ref & cm) on this branch. */
+static inline bool
+hk_stencil_op_writes_when_equal(VkStencilOp op, uint8_t wm, uint8_t cm,
+                                uint8_t ref)
+{
+   if (op == VK_STENCIL_OP_KEEP)
+      return false;
+   if ((wm & ~cm) == 0) {
+      if (op == VK_STENCIL_OP_REPLACE)
+         return false;
+      if (op == VK_STENCIL_OP_ZERO && (ref & wm) == 0)
+         return false;
+   }
+   return true;
+}
+
+/* Whether a stencil face can modify any bit of an 8-bit stencil attachment,
+ * accounting for unreachable stencil/depth branches and mathematical no-ops
+ * when every written bit is proven equal to the reference value. */
+static inline bool
+hk_stencil_face_may_write(const struct vk_stencil_test_face_state *face,
+                          bool depth_can_fail, bool depth_can_pass)
+{
+   const uint8_t wm = (uint8_t)face->write_mask;
+   if (!wm)
+      return false;
+
+   const uint8_t cm = (uint8_t)face->compare_mask;
+   const uint8_t ref = (uint8_t)face->reference;
+   const VkCompareOp cmp = face->op.compare;
+
+   bool can_fail = true;
+   bool can_pass = true;
+   if (cmp == VK_COMPARE_OP_ALWAYS) {
+      can_fail = false;
+   } else if (cmp == VK_COMPARE_OP_NEVER) {
+      can_pass = false;
+   } else if (cm == 0) {
+      /* (ref & 0) cmp (s & 0) compares 0 against 0. */
+      switch (cmp) {
+      case VK_COMPARE_OP_EQUAL:
+      case VK_COMPARE_OP_LESS_OR_EQUAL:
+      case VK_COMPARE_OP_GREATER_OR_EQUAL:
+         can_fail = false;
+         break;
+      default:
+         can_pass = false;
+         break;
+      }
+   }
+
+   if (can_fail) {
+      const bool fail_writes =
+         cmp == VK_COMPARE_OP_NOT_EQUAL
+            ? hk_stencil_op_writes_when_equal(face->op.fail, wm, cm, ref)
+            : face->op.fail != VK_STENCIL_OP_KEEP;
+      if (fail_writes)
+         return true;
+   }
+   if (can_pass) {
+      if (depth_can_fail) {
+         const bool df_writes =
+            cmp == VK_COMPARE_OP_EQUAL
+               ? hk_stencil_op_writes_when_equal(face->op.depth_fail, wm, cm,
+                                                 ref)
+               : face->op.depth_fail != VK_STENCIL_OP_KEEP;
+         if (df_writes)
+            return true;
+      }
+      if (depth_can_pass) {
+         const bool pass_writes =
+            cmp == VK_COMPARE_OP_EQUAL
+               ? hk_stencil_op_writes_when_equal(face->op.pass, wm, cm, ref)
+               : face->op.pass != VK_STENCIL_OP_KEEP;
+         if (pass_writes)
+            return true;
+      }
+   }
+   return false;
+}
+
 /* Whether the depth/stencil state is strictly read-only and capable of
  * rejecting fragments before a discarding fragment shader runs. Moving the
  * hardware Z/S test into the prolog is unobservable when neither depth nor
