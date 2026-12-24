@@ -4491,6 +4491,14 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args]),
     timeout : 30, suite : ['asahi'])
+  test('hk_draw_cpu_wave2', executable('hk_draw_cpu_wave2_test',
+    files('tests/test-hk-draw-cpu-wave2.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
   test('hk_cmd_publish_bounds', executable('hk_cmd_publish_bounds_test',
     files('tests/test-hk-cmd-publish-bounds.c'),
     hk_entrypoints[0],
