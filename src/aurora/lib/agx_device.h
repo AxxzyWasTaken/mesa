@@ -659,7 +659,8 @@ agx_compute_only(const struct agx_device *dev)
 
 /*
  * Whether every M5 compute barrier takes memory scope: every launch's ordering
- * record (0x6000017c) and every flush recorded for a dependency, whatever
+ * record (0x60000170 on G17D, bit 4 only) and every flush recorded for a
+ * dependency, whatever
  * memory the device can alias (hk_cdm_alias_scope()). Selected by what the
  * kernel reports, a GPU of more than one die, as agx_gather_device_key()
  * already selects multi-die coherency, and only where the scoped ordering
