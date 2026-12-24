@@ -1122,6 +1122,7 @@ if with_tests
          'test/test-lane-function-shuffle.cpp',
          'test/test-agx3c-copy-schedule.cpp',
          'test/test-agx3c-frag-sample-schedule.cpp',
+         'test/test-agx-tile-read-schedule.cpp',
          'test/test-preamble-flag-branches.cpp',
          'test/test-factor-const-mul.cpp',
          'test/test-nonneg-idiv.cpp',
