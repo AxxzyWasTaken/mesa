@@ -619,6 +619,7 @@ agx3_reset_cs_with_weak_barrier(struct fixture *f)
    f->cs.pending_memory_read_flush = false;
    f->cs.pending_indirect_geom_flush = false;
    f->cs.has_unflushed_xfer_write = false;
+   f->cs.has_unflushed_tiled_upload = false;
    f->cs.has_unflushed_xfer_image_write = false;
    f->cs.pending_xfer_visibility_flush = false;
    f->cs.pending_xfer_requires_global_store = false;
@@ -10657,13 +10658,17 @@ test_agx3_memory_read_deferred_cdm_flush(void)
       alias_copy_fixture_fini(f);
    }
 
-   /* 4. Negative controls: explicit descriptor/preprocess/SBT/host barriers,
-    *    live VA aliases, prior image writes (including buffer-only barriers),
-    *    and FULLCDMBARRIER MUST flush immediately. */
+   /* 4. Negative controls: explicit descriptor/preprocess-write/SBT/host
+    *    barriers, live VA aliases, prior image writes (including buffer-only
+    *    barriers), tiled image uploads, and FULLCDMBARRIER MUST flush
+    *    immediately; read-only COMMAND_PREPROCESS_READ_BIT_EXT lowers to
+    *    INDIRECT_COMMAND_READ_BIT (hk_dependency_lower_preprocess()). */
    {
       const VkAccessFlags2 reject_dst[] = {
          VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT,
-         VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT,
+         VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
+            VK_ACCESS_2_MEMORY_WRITE_BIT,
+         VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT,
          VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR,
       };
       for (unsigned i = 0; i < ARRAY_SIZE(reject_dst); ++i) {
@@ -10675,7 +10680,59 @@ test_agx3_memory_read_deferred_cdm_flush(void)
          assert(f->cs.strong_flush_end == f->cs.current);
          assert(!f->cs.pending_memory_read_flush);
          alias_copy_fixture_fini(f);
+
+         alias_copy_fixture_init(f, AGX_CHIP_G17P, 16, 2, 0);
+         record_copy(f, true, true);
+         record_memory_barrier(
+            f,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            catchall_dst_stage, reject_dst[i]);
+         assert(f->cs.stats.flushes == 1);
+         assert(f->cs.strong_flush_end == f->cs.current);
+         assert(!f->cs.pending_memory_read_flush);
+         assert(!f->cs.pending_xfer_visibility_flush);
+         assert(!f->cs.pending_xfer_requires_global_store);
+         alias_copy_fixture_fini(f);
       }
+
+      /* Read-only COMMAND_PREPROCESS_READ_BIT_EXT lowers to
+       * INDIRECT_COMMAND_READ_BIT and defers via pending_indirect_arg_flush. */
+      alias_copy_fixture_init(f, AGX_CHIP_G17P, 16, 2, 0);
+      record_app_launch(f, false);
+      record_memory_barrier(f, catchall_src_stage, catchall_src_access,
+                            catchall_dst_stage,
+                            VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT);
+      assert(f->cs.stats.flushes == 0);
+      assert(f->cs.strong_flush_end == NULL);
+      assert(f->cs.pending_ssbo_image_flush);
+      assert(f->cs.pending_indirect_arg_flush);
+      assert(!f->cs.pending_memory_read_flush);
+      alias_copy_fixture_fini(f);
+
+      /* Tiled image upload stays weak across transfer-only barriers, but a
+       * non-transfer MEMORY_READ barrier flushes immediately. */
+      alias_copy_fixture_init(f, AGX_CHIP_G17P, 16, 2, 0);
+      record_copy(f, true, true);
+      f->cs.has_unflushed_tiled_upload = true;
+      record_memory_barrier(f, VK_PIPELINE_STAGE_2_COPY_BIT,
+                            VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_2_COPY_BIT, 0);
+      assert(f->cs.stats.flushes == 0);
+      assert(f->cs.has_unflushed_tiled_upload);
+      assert(f->cs.pending_xfer_visibility_flush);
+      assert(f->cs.pending_xfer_requires_global_store);
+      record_memory_barrier(
+         f, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+      assert(f->cs.stats.flushes == 1);
+      assert(f->cs.strong_flush_end == f->cs.current);
+      assert(!f->cs.has_unflushed_tiled_upload);
+      assert(!f->cs.pending_memory_read_flush);
+      assert(!f->cs.pending_xfer_visibility_flush);
+      assert(!f->cs.pending_xfer_requires_global_store);
+      alias_copy_fixture_fini(f);
 
       /* HOST stage with MEMORY_READ flushes immediately. */
       alias_copy_fixture_init(f, AGX_CHIP_G17P, 16, 2, 0);

@@ -1060,6 +1060,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          if (memory_scope)
             cs->pending_indirect_geom_flush = false;
          cs->has_unflushed_xfer_write = false;
+         cs->has_unflushed_tiled_upload = false;
          cs->has_unflushed_xfer_image_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
@@ -1112,6 +1113,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          if (memory_scope)
             cs->pending_indirect_geom_flush = false;
          cs->has_unflushed_xfer_write = false;
+         cs->has_unflushed_tiled_upload = false;
          cs->has_unflushed_xfer_image_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
@@ -1147,6 +1149,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       if (memory_scope)
          cs->pending_indirect_geom_flush = false;
       cs->has_unflushed_xfer_write = false;
+      cs->has_unflushed_tiled_upload = false;
       cs->has_unflushed_xfer_image_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
@@ -1338,6 +1341,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->pending_memory_read_flush = false;
    cs->pending_indirect_geom_flush = false;
    cs->has_unflushed_xfer_write = false;
+   cs->has_unflushed_tiled_upload = false;
    cs->has_unflushed_xfer_image_write = false;
    cs->pending_xfer_visibility_flush = false;
    const bool robust_flush_pending = cs->pending_robust_index_flush;
@@ -3534,6 +3538,7 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->pending_memory_read_flush = false;
       cs->pending_indirect_geom_flush = false;
       cs->has_unflushed_xfer_write = false;
+      cs->has_unflushed_tiled_upload = false;
       cs->has_unflushed_xfer_image_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;

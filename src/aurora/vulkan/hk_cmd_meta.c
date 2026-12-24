@@ -6573,6 +6573,8 @@ hk_g17p_tiled_upload(struct hk_cmd_buffer *cmd,
    disp->CmdDispatch(cb, groups[0], groups[1], groups[2]);
    cmd->state.xfer_global_store_recording = was_global_store;
    cmd->state.meta_overlap = was_meta_overlap;
+   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
 }
 
 static_assert(sizeof(struct hk_tiled_upload_region) == 64,
@@ -6910,6 +6912,9 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
    cmd->state.xfer_upload_recording = was_xfer_upload;
    hk_sync_xfer_end(cmd);
 
+   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
+
    if (pending.crossed_barrier) {
       const VkMemoryBarrier2 barrier = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -7146,6 +7151,9 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
       cmd, agx_3d(args.width_el, args.height_el, args.slice_count),
       AGX_BARRIER_OVERLAP, args, variant);
    cmd->state.xfer_global_store_recording = was_global_store;
+   if (args.dest_tiled && cmd->current_cs.cs &&
+       cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
 }
 
 static void

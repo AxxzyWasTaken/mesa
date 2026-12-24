@@ -1689,6 +1689,13 @@ test_deferrable_xfer_visibility(void)
          hk_dependency_is_coherent_xfer_barrier_ex(
             &coh_dep, HK_COHERENT_XFER_ALLOW_MEMORY_READ),
          0);
+   xfer_all_mb.dstAccessMask = VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR;
+   check("coherent_xfer: SHADER_BINDING_TABLE_READ rejected",
+         hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
+   check("coherent_xfer_ex: SHADER_BINDING_TABLE_READ rejected even with ALLOW_MEMORY_READ",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &coh_dep, HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         0);
    xfer_all_mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
    check("coherent_xfer_ex: HOST_READ rejected even with ALLOW_MEMORY_READ",
          hk_dependency_is_coherent_xfer_barrier_ex(

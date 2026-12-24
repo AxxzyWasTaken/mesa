@@ -1218,15 +1218,17 @@ hk_sync_note_gfx_chain(struct hk_cs *cs, const VkDependencyInfo *info)
 }
 
 /* Whether the second scope of a barrier has compute work that may read memory
- * other than through shader loads: a descriptor buffer, or anything
- * (MEMORY_READ). */
+ * other than through shader loads: a descriptor buffer, command preprocess,
+ * ray-tracing shader binding table, or anything (MEMORY_READ). */
 static bool
 barrier_has_cdm_fetch(VkPipelineStageFlags2 dst_stages,
                       VkAccessFlags2 dst_access)
 {
    const VkAccessFlags2 fetch_access =
       VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
-      VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | VK_ACCESS_2_MEMORY_READ_BIT;
+      VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
+      VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
+      VK_ACCESS_2_MEMORY_READ_BIT;
    return (dst_access & fetch_access) &&
           (hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE);
 }

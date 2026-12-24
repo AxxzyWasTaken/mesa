@@ -912,7 +912,8 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
       VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT |
       VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
       VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
-      VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT;
+      VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT |
+      VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR;
    const VkPipelineStageFlags2 xfer_src_stages =
       xfer_stages | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
    const VkAccessFlags2 xfer_src_access =

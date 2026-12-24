@@ -4137,6 +4137,7 @@ hk_barrier_compute_fetch(VkPipelineStageFlags2 dst_stages,
    return (hk_sync_kinds_dst(dst_stages) & HK_SYNC_COMPUTE) &&
           (dst_access & (VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
                          VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
+                         VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
                          VK_ACCESS_2_MEMORY_READ_BIT));
 }
 
@@ -4847,10 +4848,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                cs->current == cs->strong_flush_end) &&
               hk_dependency_is_coherent_xfer_barrier_ex(
                  pDependencyInfo,
-                 !alias_scope ? (HK_COHERENT_XFER_ALLOW_ATT_WRITE |
-                                 HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
-                                 HK_COHERENT_XFER_ALLOW_MEMORY_READ)
-                              : 0)) {
+                 !alias_scope
+                    ? (HK_COHERENT_XFER_ALLOW_ATT_WRITE |
+                       HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
+                       (!cs->has_unflushed_tiled_upload
+                           ? HK_COHERENT_XFER_ALLOW_MEMORY_READ
+                           : 0))
+                    : 0)) {
       /* All prior writes in this CDM stream are coherent global-store
        * transfers (!cdm_stream_has_images) with no VA aliasing. Keep the weak
        * 0x60000160 ordering barrier in place (disallowing overlap) so later
@@ -4858,13 +4862,15 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * ordered, coherent memory while arming pending_xfer_requires_global_store
        * so PBE, image, texel, RT, indirect-arg, or stream-end consumers
        * materialize the strong cache flush. When MEMORY_READ_BIT covers a
-       * compute-capable destination scope, arm pending_memory_read_flush so
-       * descriptor-buffer and ray-tracing SBT launches materialize the flush
-       * too. Where memory may have a second address, only transfers that use
-       * no other address stay deferred (pending_xfer_one_address): everything
-       * else, and the end of the stream, takes the memory-scoped flush. The
-       * record is then no patch site, which would turn it into that flush at
-       * submission. */
+       * compute-capable destination scope after buffer transfers (not tiled
+       * image uploads), arm pending_memory_read_flush so descriptor-buffer and
+       * ray-tracing SBT launches materialize the flush too; non-transfer
+       * MEMORY_READ barriers after tiled image uploads flush immediately,
+       * matching hk_tiled_upload_pending_barrier_keeps(). Where memory may
+       * have a second address, only transfers that use no other address stay
+       * deferred (pending_xfer_one_address): everything else, and the end of
+       * the stream, takes the memory-scoped flush. The record is then no patch
+       * site, which would turn it into that flush at submission. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
