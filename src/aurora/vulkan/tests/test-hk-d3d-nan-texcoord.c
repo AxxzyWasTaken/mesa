@@ -836,10 +836,11 @@ test_nonneg_fsqrt_and_positive_normalize_log_div(void)
 static void
 test_narrowing_float_conversion_overflow(void)
 {
-   nir_builder b = make_fs("narrowing_float_overflow");
-   nir_def *ubo_addr = nir_imm_int64(&b, 0x20000);
-   nir_def *u32_in = nir_load_global_constant(&b, ubo_addr, 4, 1, 32);
-   nir_def *f32_ubo = u32_in;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "narrowing_float_overflow");
+   nir_def *root = nir_load_root_agx(&b);
+   nir_def *f32_ubo = nir_load_global_constant(&b, 1, 32, root);
 
    /* Narrowing f2f16 / f2f16_rtne can overflow finite fp32 (> 65504.0f) to +Inf
     * (or -Inf), so h * 0.0f16 can produce NaN and MUST keep its sanitizer. */
@@ -855,21 +856,21 @@ test_narrowing_float_conversion_overflow(void)
    nir_def *fin_widen = nir_fmul_imm(&b, nir_f2f32(&b, h_rtz), 0.0);
 
    /* Narrowing f2f32 from fp64 can overflow finite fp64 (> FLT_MAX) to +-Inf. */
-   nir_def *f64_ubo = nir_load_global_constant(&b, ubo_addr, 8, 1, 64);
+   nir_def *f64_ubo = nir_load_global_constant(&b, 1, 64, root);
    nir_def *nan_f64 = nir_fmul_imm(&b, nir_f2f32(&b, f64_ubo), 0.0);
 
    nir_tex_instr *t_rtne = emit_tex(
-      &b, nir_vec2(&b, nir_f2f32(&b, nan_rtne), nir_imm_float(&b, 0.5f)),
-      GLSL_SAMPLER_DIM_2D);
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_f2f32(&b, nan_rtne), nir_imm_float(&b, 0.5f)));
    nir_tex_instr *t_def = emit_tex(
-      &b, nir_vec2(&b, nir_f2f32(&b, nan_def), nir_imm_float(&b, 0.5f)),
-      GLSL_SAMPLER_DIM_2D);
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_f2f32(&b, nan_def), nir_imm_float(&b, 0.5f)));
    nir_tex_instr *t_rtz = emit_tex(
-      &b, nir_vec2(&b, nir_f2f32(&b, fin_rtz), fin_widen),
-      GLSL_SAMPLER_DIM_2D);
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_f2f32(&b, fin_rtz), fin_widen));
    nir_tex_instr *t_f64 = emit_tex(
-      &b, nir_vec2(&b, nan_f64, nir_imm_float(&b, 0.5f)),
-      GLSL_SAMPLER_DIM_2D);
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nan_f64, nir_imm_float(&b, 0.5f)));
 
    nir_def *sum = nir_fadd(&b, nir_fadd(&b, &t_rtne->def, &t_def->def),
                            nir_fadd(&b, &t_rtz->def, &t_f64->def));
