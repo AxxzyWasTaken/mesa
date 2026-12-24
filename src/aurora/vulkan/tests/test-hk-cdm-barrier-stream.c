@@ -7844,6 +7844,343 @@ test_agx3_dgc_prep_deferred_flush(void)
 }
 
 static void
+test_pre_gfx_overlap_classes(void)
+{
+   /* 0. hk_cmd_pre_gfx_overlap_class() maps robust_index / indirect_vdm to the
+    *    shared VDM domain while letting an explicit class override. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G17G, 17, 0);
+      assert(hk_cmd_pre_gfx_overlap_class(&f.cmd) == HK_PRE_GFX_OVERLAP_NONE);
+      f.cmd.state.robust_index_recording = true;
+      assert(hk_cmd_pre_gfx_overlap_class(&f.cmd) == HK_PRE_GFX_OVERLAP_VDM);
+      f.cmd.state.robust_index_recording = false;
+      f.cmd.state.indirect_vdm_recording = true;
+      assert(hk_cmd_pre_gfx_overlap_class(&f.cmd) == HK_PRE_GFX_OVERLAP_VDM);
+      f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_ARG_PREP;
+      assert(hk_cmd_pre_gfx_overlap_class(&f.cmd) ==
+             HK_PRE_GFX_OVERLAP_ARG_PREP);
+      fixture_fini(&f);
+   }
+
+   /* 1. AGX3 (G15/G16/G17P/G17G): shared VDM overlap domain, producer->consumer
+    *    DAG transitions, DECOMP dynamic alias patch site, and defer_att guard,
+    *    both with and without DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION. */
+   const struct {
+      enum agx_chip chip;
+      unsigned arch;
+   } agx3_chips[] = {
+      {AGX_CHIP_G15S, 15},
+      {AGX_CHIP_G16G, 16},
+      {AGX_CHIP_G17P, 17},
+      {AGX_CHIP_G17G, 17},
+   };
+
+   const VkMemoryBarrier2 att_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+   };
+   const VkDependencyInfo att_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &att_mb,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3_chips); ++i) {
+      for (unsigned vc = 0; vc < 2; ++vc) {
+         const enum agx_chip chip = agx3_chips[i].chip;
+         struct fixture f;
+         fixture_init(&f, chip, agx3_chips[i].arch, 0);
+         if (vc)
+            f.dev.dev.params.features |=
+               DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+         f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+         f.dev.host_alias.flush_word = 0x6000157cu;
+
+         uint8_t strong_dev[AGX3_CDM_BARRIER_SIZE];
+         uint8_t strong_mem[AGX3_CDM_BARRIER_SIZE];
+         assert(hk_cdm_pack_visibility_flush(&f.dev, false, strong_dev));
+         assert(hk_cdm_pack_visibility_flush(&f.dev, true, strong_mem));
+         const bool expect_mem = hk_cdm_visible_completion(&f.dev);
+
+         /* (a) VDM domain: robust_index, indirect_vdm, and HK_PRE_GFX_OVERLAP_VDM
+          *     overlap freely with 0 intermediate flushes and materialize ONE
+          *     strong visibility flush at stream close. */
+         f.cs.current = f.stream + 64;
+         f.cs.weak_barrier_end = f.cs.current;
+         f.cs.strong_flush_end = NULL;
+         f.cs.memory_flush_end = NULL;
+         f.cs.stats.cmds = 2;
+         f.cs.stats.flushes = 0;
+         f.cs.pending_robust_index_flush = true;
+         f.cs.pending_indirect_vdm_flush = true;
+         f.cs.pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+
+         f.cmd.state.indirect_vdm_recording = true;
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, true);
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.pending_robust_index_flush);
+         assert(f.cs.pending_indirect_vdm_flush);
+         assert(f.cs.pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_VDM);
+
+         f.cmd.state.indirect_vdm_recording = false;
+         f.cmd.state.robust_index_recording = true;
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, true);
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.pending_robust_index_flush);
+         assert(f.cs.pending_indirect_vdm_flush);
+         assert(f.cs.pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_VDM);
+
+         f.cmd.state.robust_index_recording = false;
+         f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, true);
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.pending_robust_index_flush);
+         assert(f.cs.pending_indirect_vdm_flush);
+         assert(f.cs.pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_VDM);
+
+         f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+         assert(f.cs.stats.flushes == 1);
+         assert(!f.cs.pending_robust_index_flush);
+         assert(!f.cs.pending_indirect_vdm_flush);
+         assert(f.cs.pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_NONE);
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert(f.cs.weak_barrier_end == NULL);
+         assert((f.cs.memory_flush_end == f.cs.current) == expect_mem);
+         assert(memcmp((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE,
+                       expect_mem ? strong_mem : strong_dev,
+                       AGX3_CDM_BARRIER_SIZE) == 0);
+
+         /* (b) Producer->consumer DAG transitions: same class keeps 0 flushes;
+          *     every cross-class transition materializes 1 strong flush. */
+         const struct {
+            uint8_t pending_cls;
+            uint8_t next_cls;
+            bool expect_flush;
+         } transitions[] = {
+            {HK_PRE_GFX_OVERLAP_ARG_PREP, HK_PRE_GFX_OVERLAP_ARG_PREP, false},
+            {HK_PRE_GFX_OVERLAP_ARG_PREP, HK_PRE_GFX_OVERLAP_CONDITIONAL, true},
+            {HK_PRE_GFX_OVERLAP_CONDITIONAL, HK_PRE_GFX_OVERLAP_CONDITIONAL,
+             false},
+            {HK_PRE_GFX_OVERLAP_CONDITIONAL, HK_PRE_GFX_OVERLAP_DGC_WIDEN, true},
+            {HK_PRE_GFX_OVERLAP_DGC_WIDEN, HK_PRE_GFX_OVERLAP_DGC_WIDEN, false},
+            {HK_PRE_GFX_OVERLAP_DGC_WIDEN, HK_PRE_GFX_OVERLAP_VDM, true},
+            {HK_PRE_GFX_OVERLAP_DECOMP, HK_PRE_GFX_OVERLAP_DECOMP, false},
+            {HK_PRE_GFX_OVERLAP_VDM, HK_PRE_GFX_OVERLAP_NONE, true},
+         };
+         for (unsigned t = 0; t < ARRAY_SIZE(transitions); ++t) {
+            f.cs.current = f.stream + 128;
+            f.cs.weak_barrier_end = f.cs.current;
+            f.cs.strong_flush_end = NULL;
+            f.cs.memory_flush_end = NULL;
+            f.cs.stats.cmds = 3;
+            f.cs.stats.flushes = 0;
+            f.cs.pending_pre_gfx_overlap_class = transitions[t].pending_cls;
+            f.cmd.state.pre_gfx_overlap_class = transitions[t].next_cls;
+
+            hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+            if (transitions[t].expect_flush) {
+               assert(f.cs.stats.flushes == 1);
+               assert(f.cs.pending_pre_gfx_overlap_class ==
+                      HK_PRE_GFX_OVERLAP_NONE);
+               assert(f.cs.strong_flush_end == f.cs.current);
+               assert(f.cs.weak_barrier_end == NULL);
+               assert((f.cs.memory_flush_end == f.cs.current) == expect_mem);
+            } else {
+               assert(f.cs.stats.flushes == 0);
+               assert(f.cs.pending_pre_gfx_overlap_class ==
+                      transitions[t].pending_cls);
+               assert(f.cs.strong_flush_end == NULL);
+               assert(f.cs.weak_barrier_end == f.cs.current);
+            }
+            f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+         }
+
+         /* (c) pending_dgc_prep_flush flushes before DGC_WIDEN. */
+         f.cs.current = f.stream + 128;
+         f.cs.weak_barrier_end = f.cs.current;
+         f.cs.strong_flush_end = NULL;
+         f.cs.memory_flush_end = NULL;
+         f.cs.stats.cmds = 3;
+         f.cs.stats.flushes = 0;
+         f.cs.pending_dgc_prep_flush = true;
+         f.cmd.state.dgc_prep_recording = false;
+         f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_DGC_WIDEN;
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+         assert(!f.cs.pending_dgc_prep_flush);
+         assert(f.cs.stats.flushes == 1);
+         f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+
+         /* (d) DECOMP -> VDM flushes and records an alias patch site when
+          *     host_alias.dynamic is active and !expect_mem. */
+         f.dev.host_alias.dynamic = true;
+         util_dynarray_clear(&f.cmd.alias_sites);
+         f.cs.alias_sites = 0;
+         f.cs.current = f.stream + 192;
+         f.cs.weak_barrier_end = f.cs.current;
+         f.cs.strong_flush_end = NULL;
+         f.cs.memory_flush_end = NULL;
+         f.cs.stats.cmds = 3;
+         f.cs.stats.flushes = 0;
+         f.cs.pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_DECOMP;
+         f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+         assert(f.cs.stats.flushes == 1);
+         assert(f.cs.pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_NONE);
+         assert((f.cs.alias_sites == 1) == !expect_mem);
+         f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+         f.dev.host_alias.dynamic = false;
+
+         /* (e) hk_cdm_defer_att_barrier() refuses deferral while a pre-gfx
+          *     overlap class is pending. */
+         f.cs.current = f.stream + 192;
+         f.cs.weak_barrier_end = f.cs.current;
+         f.cs.strong_flush_end = NULL;
+         f.cs.stats.cmds = 2;
+         f.cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE;
+         f.cs.pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+         assert(!hk_cdm_defer_att_barrier(&f.cmd, &f.cs, &att_dep));
+
+         util_dynarray_fini(&f.cmd.alias_sites);
+         fixture_fini(&f);
+      }
+   }
+
+   /* 2. AGX2 (G13/G14): overlapping pre_gfx launches defer trailing 0x1ff,
+    *    flush on non-overlapping launch or stream close, and respect
+    *    FULLCDMBARRIER and in_meta. */
+   const struct {
+      enum agx_chip chip;
+      unsigned arch;
+   } agx2_chips[] = {
+      {AGX_CHIP_G13G, 13},
+      {AGX_CHIP_G13X, 13},
+      {AGX_CHIP_G14G, 14},
+      {AGX_CHIP_G14X, 14},
+   };
+   const struct agx_cdm_launch_word_0_packed zero_launch = {0};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(agx2_chips); ++i) {
+      struct fixture f;
+
+      /* (a) Two overlapping VDM launches on pre_gfx: 0 barriers between them,
+       *     ONE 0x1ff at stream close. */
+      fixture_init(&f, agx2_chips[i].chip, agx2_chips[i].arch, 0);
+      f.cmd.current_cs.cs = NULL;
+      f.cmd.current_cs.pre_gfx = &f.cs;
+      f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+
+      hk_dispatch_with_usc_launch(&f.dev, &f.cs, zero_launch, 0x1000,
+                                  agx_1d(64), agx_workgroup(64, 1, 1), true);
+      assert(f.cs.cdm_flush_pending);
+      assert(f.cs.stats.flushes == 0);
+      f.cs.pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+      const size_t len1 = (uint8_t *)f.cs.current - f.stream;
+
+      hk_dispatch_with_usc_launch(&f.dev, &f.cs, zero_launch, 0x1000,
+                                  agx_1d(64), agx_workgroup(64, 1, 1), true);
+      assert(f.cs.cdm_flush_pending);
+      assert(f.cs.stats.flushes == 0);
+      assert((size_t)((uint8_t *)f.cs.current - f.stream) == 2 * len1);
+
+      f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(!f.cs.cdm_flush_pending);
+      assert(f.cs.pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_NONE);
+      assert(f.cs.stats.flushes == 1);
+      uint32_t *end_w = (uint32_t *)f.cs.current - 1;
+      assert(*end_w == barrier_record(0x1ffu));
+      assert(sparse_site_recorded(&f.cmd, end_w));
+      fixture_fini(&f);
+
+      /* (b) Deferred VDM launch followed by a non-overlapping (NONE) launch on
+       *     pre_gfx flushes 0x1ff before the consumer and 0x1ff after it. */
+      fixture_init(&f, agx2_chips[i].chip, agx2_chips[i].arch, 0);
+      f.cmd.current_cs.cs = NULL;
+      f.cmd.current_cs.pre_gfx = &f.cs;
+      f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+      hk_dispatch_with_usc_launch(&f.dev, &f.cs, zero_launch, 0x1000,
+                                  agx_1d(64), agx_workgroup(64, 1, 1), true);
+      assert(f.cs.cdm_flush_pending);
+      f.cs.pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+      void *after_l1 = f.cs.current;
+
+      f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      hk_dispatch_with_usc_launch(&f.dev, &f.cs, zero_launch, 0x1000,
+                                  agx_1d(64), agx_workgroup(64, 1, 1), true);
+      assert(!f.cs.cdm_flush_pending);
+      assert(f.cs.pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_NONE);
+      assert(f.cs.stats.flushes == 2);
+      assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
+      assert(*((uint32_t *)f.cs.current - 1) == barrier_record(0x1ffu));
+      fixture_fini(&f);
+
+      /* (c) FULLCDMBARRIER and in_meta disable AGX2 pre_gfx deferral. */
+      fixture_init(&f, agx2_chips[i].chip, agx2_chips[i].arch,
+                   HK_PERF_FULLCDMBARRIER);
+      f.cmd.current_cs.cs = NULL;
+      f.cmd.current_cs.pre_gfx = &f.cs;
+      f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+      hk_dispatch_with_usc_launch(&f.dev, &f.cs, zero_launch, 0x1000,
+                                  agx_1d(64), agx_workgroup(64, 1, 1), true);
+      assert(!f.cs.cdm_flush_pending);
+      assert(*((uint32_t *)f.cs.current - 1) ==
+             barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+      fixture_fini(&f);
+
+      fixture_init(&f, agx2_chips[i].chip, agx2_chips[i].arch, 0);
+      f.cmd.current_cs.cs = NULL;
+      f.cmd.current_cs.pre_gfx = &f.cs;
+      f.cmd.in_meta = true;
+      f.cmd.state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+      hk_dispatch_with_usc_launch(&f.dev, &f.cs, zero_launch, 0x1000,
+                                  agx_1d(64), agx_workgroup(64, 1, 1), true);
+      assert(!f.cs.cdm_flush_pending);
+      assert(*((uint32_t *)f.cs.current - 1) == barrier_record(0x1ffu));
+      fixture_fini(&f);
+   }
+
+   /* 3. G18G: hk_cdm_end_stream_flush() keeps the inline strong tail when
+    *    !visible_completion and upgrades it in place to memory scope when
+    *    DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION is set. */
+   for (unsigned vc = 0; vc < 2; ++vc) {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+      if (vc)
+         f.dev.dev.params.features |=
+            DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+      uint8_t strong_dev[AGX3_CDM_BARRIER_SIZE];
+      uint8_t strong_mem[AGX3_CDM_BARRIER_SIZE];
+      assert(hk_cdm_pack_visibility_flush(&f.dev, false, strong_dev));
+      assert(hk_cdm_pack_visibility_flush(&f.dev, true, strong_mem));
+
+      f.cs.current = f.stream + 64;
+      memcpy((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE, strong_dev,
+             AGX3_CDM_BARRIER_SIZE);
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.memory_flush_end = NULL;
+      f.cs.stats.cmds = 2;
+      f.cs.stats.flushes = 0;
+      f.cs.pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_VDM;
+
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(f.cs.pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_NONE);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.stats.flushes == 0);
+      assert((f.cs.memory_flush_end == f.cs.current) == (vc != 0));
+      assert(memcmp((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE,
+                    vc ? strong_mem : strong_dev,
+                    AGX3_CDM_BARRIER_SIZE) == 0);
+      fixture_fini(&f);
+   }
+}
+
+static void
 test_g18g_app_dispatch_barrier_elision_guards(void)
 {
    struct fixture f;
@@ -10992,6 +11329,7 @@ main(void)
    test_agx3_rt_pipeline_ssbo_weak_barrier();
    test_agx3_indirect_vdm_deferred_flush();
    test_agx3_dgc_prep_deferred_flush();
+   test_pre_gfx_overlap_classes();
    test_agx3_linear_image_buffer_alias_tracking();
    test_agx3_optimal_image_and_buffer_only_barriers();
    test_agx3_read_only_first_scope();

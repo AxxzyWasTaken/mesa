@@ -84,6 +84,7 @@
 #include "aurora/genxml/agx_pack.h"
 #include "aurora/libagx/compression.h"
 #include "hk_agx3b_decompress.h"
+#include "hk_storage_batch.h"
 #include "hk_native_descriptor_pack.h"
 #include "aurora/libagx/libagx.h"
 #include "aurora/libagx/query.h"
@@ -11140,6 +11141,100 @@ hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
       reset_only, barrier);
 }
 
+static inline bool
+hk_pre_gfx_can_overlap(const struct hk_device *dev)
+{
+   return (agx_chip_is_agx2(dev->dev.chip) ||
+           agx_chip_elide_app_dispatch_barrier(dev->dev.chip)) &&
+          hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER);
+}
+
+struct hk_pre_gfx_overlap_scope {
+   uint8_t prev_class;
+   enum agx_barrier barrier;
+};
+
+static inline enum agx_barrier
+hk_pre_gfx_overlap_begin(struct hk_cmd_buffer *cmd,
+                         enum hk_pre_gfx_overlap_class cls,
+                         struct hk_pre_gfx_overlap_scope *scope)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   scope->prev_class = cmd->state.pre_gfx_overlap_class;
+   if (cls != HK_PRE_GFX_OVERLAP_NONE && hk_pre_gfx_can_overlap(dev)) {
+      cmd->state.pre_gfx_overlap_class = (uint8_t)cls;
+      scope->barrier = AGX_BARRIER_OVERLAP | AGX_PREGFX;
+   } else {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      scope->barrier = AGX_BARRIER_ALL | AGX_PREGFX;
+   }
+   return scope->barrier;
+}
+
+static inline void
+hk_pre_gfx_overlap_end(struct hk_cmd_buffer *cmd,
+                       const struct hk_pre_gfx_overlap_scope *scope)
+{
+   cmd->state.pre_gfx_overlap_class = scope->prev_class;
+}
+
+static void
+hk_pre_gfx_overlap_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!cs || cs->stats.cmds == 0)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (agx_chip_is_agx2(dev->dev.chip)) {
+      if (cs->cdm_flush_pending) {
+         hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
+         hk_cdm_cache_flush(dev, cs);
+      }
+      cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      return;
+   }
+
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
+      cs->overlap_precomp_end = NULL;
+      if (!hk_cdm_visible_completion(dev) ||
+          cs->current == cs->memory_flush_end)
+         cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      return;
+   }
+
+   const uint8_t prev_cls = cs->pending_pre_gfx_overlap_class;
+   const bool need_mem =
+      hk_cdm_visible_completion(dev) || hk_cmd_alias_scope(cmd);
+   if (hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_visibility_flush(dev, cs, need_mem);
+   }
+   if (!need_mem && prev_cls == HK_PRE_GFX_OVERLAP_DECOMP)
+      hk_cdm_note_alias_site(cmd, cs);
+   cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+}
+
+static enum agx_barrier
+hk_pre_gfx_decomp_begin(struct hk_cmd_buffer *cmd,
+                        struct hk_storage_batch *batch,
+                        const struct hk_storage_batch_op *op,
+                        bool can_overlap,
+                        struct hk_pre_gfx_overlap_scope *scope)
+{
+   if (!can_overlap)
+      return hk_pre_gfx_overlap_begin(cmd, HK_PRE_GFX_OVERLAP_NONE, scope);
+
+   const bool first = batch->count == 0;
+   const bool disjoint = hk_storage_batch_add(batch, op);
+   struct hk_cs *pre = cmd->current_cs.pre_gfx;
+   if (!disjoint ||
+       (first && pre &&
+        pre->pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_DECOMP)) {
+      hk_pre_gfx_overlap_flush(cmd, pre);
+   }
+   return hk_pre_gfx_overlap_begin(cmd, HK_PRE_GFX_OVERLAP_DECOMP, scope);
+}
+
 static bool
 hk_agx3_decompress_attachment(struct hk_cmd_buffer *cmd,
                               const struct hk_rendering_state *render,
@@ -11149,7 +11244,8 @@ hk_agx3_decompress_attachment(struct hk_cmd_buffer *cmd,
                               uint32_t layer_count,
                               VkAttachmentLoadOp load_op,
                               VkRenderingFlags rendering_flags,
-                              bool incomplete_render_area)
+                              bool incomplete_render_area,
+                              enum agx_barrier barrier)
 {
    assert(image_plane < image->plane_count);
 
@@ -11167,8 +11263,7 @@ hk_agx3_decompress_attachment(struct hk_cmd_buffer *cmd,
       (load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
        load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
    return hk_agx3_decompress_image_level(
-      cmd, image, image_plane, level, layer, layer_count, discard,
-      AGX_BARRIER_ALL | AGX_PREGFX);
+      cmd, image, image_plane, level, layer, layer_count, discard, barrier);
 }
 
 /* A 2D block store resolves four tile samples through the destination
@@ -12062,6 +12157,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
       perf_debug(cmd, "eMRT render pass");
 
+      struct hk_storage_batch decomp_batch = {0};
+      const bool decomp_can_overlap =
+         hk_pre_gfx_can_overlap(dev) && !hk_cmd_alias_scope(cmd);
       bool decomp_unbarriered = false;
       for (unsigned i = 0; i < render->color_att_count; ++i) {
          /* Resident targets retain compression. Only memory-backed targets
@@ -12115,6 +12213,13 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                unsigned level = view->vk.base_mip_level;
                unsigned layer = view->vk.base_array_layer;
                uint64_t base = hk_image_base_address(image, image_plane);
+               const struct hk_storage_batch_op decomp_op = {
+                  .layout = layout,
+                  .base = base,
+                  .level = level,
+                  .layer = layer,
+                  .layer_count = layer_count,
+               };
 
                /* Native HAL200 and G18G decompress every spilled compressed
                 * colour attachment with libagx_agx3_decompress (at
@@ -12125,11 +12230,18 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                    (agx_chip_g17_m5(dev->dev.chip) &&
                     layout->sample_count_sa == 1 &&
                     ail_get_blocksize_B(layout) == 16)) {
-                  if (!hk_agx3_decompress_attachment(
-                         cmd, render, image, image_plane, level, layer,
-                         layer_count,
-                         pRenderingInfo->pColorAttachments[i].loadOp,
-                         pRenderingInfo->flags, incomplete_render_area)) {
+                  struct hk_pre_gfx_overlap_scope overlap_scope;
+                  const enum agx_barrier decomp_barrier =
+                     hk_pre_gfx_decomp_begin(cmd, &decomp_batch, &decomp_op,
+                                             decomp_can_overlap,
+                                             &overlap_scope);
+                  const bool ok = hk_agx3_decompress_attachment(
+                     cmd, render, image, image_plane, level, layer, layer_count,
+                     pRenderingInfo->pColorAttachments[i].loadOp,
+                     pRenderingInfo->flags, incomplete_render_area,
+                     decomp_barrier);
+                  hk_pre_gfx_overlap_end(cmd, &overlap_scope);
+                  if (!ok) {
                      mesa_loge_once("AGX3: spilled render pass with a "
                                     "compressed attachment (%s, %ux) is "
                                     "unsupported",
@@ -12176,8 +12288,13 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                      return;
                   }
                   const struct ail_tile tile = layout->tilesize_el[level];
+                  struct hk_pre_gfx_overlap_scope overlap_scope;
+                  const enum agx_barrier decomp_barrier =
+                     hk_pre_gfx_decomp_begin(cmd, &decomp_batch, &decomp_op,
+                                             decomp_can_overlap,
+                                             &overlap_scope);
                   libagx_m5_decompress_rgba16f(
-                     cmd, grid, AGX_BARRIER_ALL | AGX_PREGFX,
+                     cmd, grid, decomp_barrier,
                      dev->sampled_images.base_va,
                      dev->samplers.table.bo->va->addr,
                      base + layout->metadata_offset_B,
@@ -12187,6 +12304,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                      align(layout->width_px, tile.width_el),
                      tile.width_el, tile.height_el,
                      util_logbase2(layout->sample_count_sa) - 1);
+                  hk_pre_gfx_overlap_end(cmd, &overlap_scope);
                } else {
                   /* libagx_decompress unpacks AGX2 PBE descriptors and their
                    * software sideband directly; fail closed on non-AGX2
@@ -12208,13 +12326,19 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                         base + layout->metadata_offset_B +
                         layout->level_offsets_compressed_B[level] +
                         (layer * layout->compression_layer_stride_B);
+                     struct hk_pre_gfx_overlap_scope overlap_scope;
+                     const enum agx_barrier decomp_barrier =
+                        hk_pre_gfx_decomp_begin(cmd, &decomp_batch, &decomp_op,
+                                                decomp_can_overlap,
+                                                &overlap_scope);
                      libagx_reset_compression_metadata(
                         cmd, agx_3d(width_tl, height_tl, layer_count),
-                        AGX_BARRIER_ALL | AGX_PREGFX, metadata,
+                        decomp_barrier, metadata,
                         ail_tile_mode_uncompressed(layout->format),
                         layout->compression_layer_stride_B / 8, width_tl,
                         height_tl,
                         hk_compression_metadata_is_dense(width_tl, height_tl));
+                     hk_pre_gfx_overlap_end(cmd, &overlap_scope);
                   } else {
                      struct libagx_decompress_images imgs;
                      memcpy(&imgs.compressed, &view->planes[plane].emrt_texture,
@@ -12225,6 +12349,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                         cmd, grid, AGX_BARRIER_ALL | AGX_PREGFX, layout, layer,
                         level, base,
                         hk_pool_upload(cmd, &imgs, sizeof(imgs), 64));
+                     decomp_batch.count = 0;
                   }
                }
             }
@@ -15930,8 +16055,16 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              AGX_BARRIER_ALL | AGX_PREGFX, state, c_prims,
                              c_inv, prims_generated,
                              c_prims || c_inv || prims_generated);
-      libagx_tessellate(cmd, grid_tess, AGX_BARRIER_ALL | AGX_PREGFX,
-                        info.mode, POLY_TESS_MODE_WITH_COUNTS, state);
+      /* When no geometry shader consumes the tessellated primitives inside
+       * pre_gfx, only VDM reads the generated index/coordinate buffers. */
+      const bool geom = gfx->shaders[MESA_SHADER_GEOMETRY] != NULL;
+      struct hk_pre_gfx_overlap_scope overlap_scope;
+      const enum agx_barrier tess_barrier = hk_pre_gfx_overlap_begin(
+         cmd, geom ? HK_PRE_GFX_OVERLAP_NONE : HK_PRE_GFX_OVERLAP_VDM,
+         &overlap_scope);
+      libagx_tessellate(cmd, grid_tess, tess_barrier, info.mode,
+                        POLY_TESS_MODE_WITH_COUNTS, state);
+      hk_pre_gfx_overlap_end(cmd, &overlap_scope);
    }
 
    return agx_draw_indexed_indirect(gfx->tess.out_draws, hk_heap_base(cmd),
@@ -30666,9 +30799,13 @@ hk_widen_generated_indices(struct hk_cmd_buffer *cmd, struct agx_draw *draw)
    if (!out)
       return false;
 
-   libagx_dgc_widen_indices(cmd, agx_1d(1024), AGX_BARRIER_ALL | AGX_PREGFX,
+   struct hk_pre_gfx_overlap_scope overlap_scope;
+   const enum agx_barrier barrier = hk_pre_gfx_overlap_begin(
+      cmd, HK_PRE_GFX_OVERLAP_DGC_WIDEN, &overlap_scope);
+   libagx_dgc_widen_indices(cmd, agx_1d(1024), barrier,
                             hk_heap(cmd), gen->index_token, draw->b.ptr, out,
                             gen->index_token_is_dxgi, draw->restart);
+   hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
    *draw = agx_draw_indexed_indirect(out, hk_heap_base(cmd), hk_heap_size(cmd),
                                      AGX_INDEX_SIZE_U32, draw->restart);
@@ -31280,11 +31417,15 @@ hk_ia_update_multi(struct hk_cmd_buffer *cmd, uint64_t in, uint64_t count_addr,
       return;
 
    perf_debug(cmd, "Input assembly counters of a multi-draw");
+   struct hk_pre_gfx_overlap_scope overlap_scope;
+   const enum agx_barrier barrier = hk_pre_gfx_overlap_begin(
+      cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
    libagx_increment_ia_multi(
-      cmd, agx_1d(ALIGN_POT(max_draw_count, 32)), AGX_BARRIER_ALL | AGX_PREGFX,
+      cmd, agx_1d(ALIGN_POT(max_draw_count, 32)), barrier,
       ia_vertices, ia_prims, vs_invocations, c_prims, c_inv, in, count_addr,
       first_record, max_draw_count, stride / 4,
       vk_topology_to_mesa(dyn->ia.primitive_topology));
+   hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 }
 
 /* Count records of a multi-draw for the active queries, as hk_draw_impl() does
@@ -31625,11 +31766,14 @@ hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
    }
    /* The rewrite reads the application's index and indirect buffers and
     * writes the driver's heap and the render stream. */
+   const bool overlap = hk_pre_gfx_can_overlap(dev);
+   const enum agx_barrier barrier =
+      (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
    const bool prev_recording = cmd->state.robust_index_recording;
    cmd->state.robust_index_recording = true;
    hk_zclear_internal_begin(cmd);
    libagx_draw_robust_index_batch(cmd, agx_1d(32 * batch->count),
-                                  AGX_BARRIER_ALL | AGX_PREGFX, batch->jobs.gpu,
+                                  barrier, batch->jobs.gpu,
                                   hk_heap(cmd), draw->index_buffer,
                                   draw->index_buffer_range_B, draw->restart,
                                   batch->restart_index,
@@ -31638,6 +31782,10 @@ hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
                                   batch->count);
    hk_zclear_internal_end(cmd);
    cmd->state.robust_index_recording = prev_recording;
+   if (overlap && cmd->current_cs.pre_gfx &&
+       (!agx_chip_is_agx2(dev->dev.chip) ||
+        cmd->current_cs.pre_gfx->cdm_flush_pending))
+      cmd->current_cs.pre_gfx->pending_robust_index_flush = true;
    const size_t used_B =
       (size_t)batch->count * sizeof(struct libagx_robust_index_draw);
    batch->jobs.cpu = (uint8_t *)batch->jobs.cpu + used_B;
@@ -31681,7 +31829,7 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool overlap = agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   const bool overlap = hk_pre_gfx_can_overlap(dev);
    const enum agx_barrier barrier =
       (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
    /* Writes the draws' control stream words and the driver's heap/scratch, and
@@ -31701,7 +31849,9 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       cs->robust_index_pending.index_size);
    hk_zclear_internal_end(cmd);
    cmd->state.robust_index_recording = prev_recording;
-   if (overlap && cmd->current_cs.pre_gfx)
+   if (overlap && cmd->current_cs.pre_gfx &&
+       (!agx_chip_is_agx2(dev->dev.chip) ||
+        cmd->current_cs.pre_gfx->cdm_flush_pending))
       cmd->current_cs.pre_gfx->pending_robust_index_flush = true;
 }
 
@@ -31846,8 +31996,11 @@ hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
    }
 
-   libagx_g17p_patch_mesh_skip(cmd, agx_1d(count),
-                               AGX_BARRIER_ALL | AGX_PREGFX, jobs, count);
+   struct hk_pre_gfx_overlap_scope overlap_scope;
+   const enum agx_barrier barrier = hk_pre_gfx_overlap_begin(
+      cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
+   libagx_g17p_patch_mesh_skip(cmd, agx_1d(count), barrier, jobs, count);
+   hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 }
 
 static void
@@ -32071,14 +32224,18 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (!hk_cmd_ensure_geometry_heap(cmd))
          return;
       /* As hk_flush_robust_index_batch(): driver memory only. */
+      struct hk_pre_gfx_overlap_scope overlap_scope;
+      const enum agx_barrier barrier = hk_pre_gfx_overlap_begin(
+         cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
       hk_zclear_internal_begin(cmd);
       libagx_draw_robust_index(
-         cmd, agx_1d(32), AGX_BARRIER_ALL | AGX_PREGFX, target, hk_heap(cmd),
+         cmd, agx_1d(32), barrier, target, hk_heap(cmd),
          draw.b.ptr, draw.index_buffer, draw.index_buffer_range_B, draw.restart,
          restart_index,
          hk_libagx_record_chip(dev), topology, draw_state_offset,
          tail_emitted, empty_draw_jump, draw.index_size);
       hk_zclear_internal_end(cmd);
+      hk_pre_gfx_overlap_end(cmd, &overlap_scope);
       cs->stats.robust_index_dispatches++;
    }
 }
@@ -34251,14 +34408,18 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
       /* Take the index buffer straight off the draw rather than out
        * of poly_vertex_params, which is only uploaded when the linked
        * vertex shader asked for software indexing. */
+      struct hk_pre_gfx_overlap_scope overlap_scope;
+      const enum agx_barrier barrier = hk_pre_gfx_overlap_begin(
+         cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
       libagx_write_adj_indices(
-         cmd, agx_1d(count), AGX_BARRIER_ALL | AGX_PREGFX, ib,
+         cmd, agx_1d(count), barrier, ib,
          draw.indexed ? agx_draw_index_buffer(draw) : 0,
          draw.indexed ? agx_draw_index_range_el(draw) : 0, count,
          draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
          draw.indexed ? draw.index_bias : draw.start, prim,
          cmd->vk.dynamic_graphics_state.rs.provoking_vertex !=
             VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+      hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
       *out_draw = agx_draw_indexed(count, draw.b.count[1], 0, 0,
                                    draw.start_instance, ib, ib_B,
@@ -34344,8 +34505,12 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          source = hk_pool_upload(cmd, record, words * sizeof(uint32_t), 4);
       }
 
+      struct hk_pre_gfx_overlap_scope overlap_scope;
+      const enum agx_barrier cond_barrier = hk_pre_gfx_overlap_begin(
+         cmd, HK_PRE_GFX_OVERLAP_CONDITIONAL, &overlap_scope);
       const uint64_t patched = hk_apply_conditional_rendering(
-         cmd, source, words, AGX_BARRIER_ALL | AGX_PREGFX);
+         cmd, source, words, cond_barrier);
+      hk_pre_gfx_overlap_end(cmd, &overlap_scope);
       if (!patched)
          return;
 
@@ -34643,14 +34808,18 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                 * the kernel allocates the index buffer from the heap and
                 * names it in the indexed indirect draw it writes. */
 
+               struct hk_pre_gfx_overlap_scope overlap_scope;
+               const enum agx_barrier adj_barrier = hk_pre_gfx_overlap_begin(
+                  cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
                libagx_write_adj_indices_indirect(
-                  cmd, agx_1d(1024), AGX_BARRIER_ALL | AGX_PREGFX,
+                  cmd, agx_1d(1024), adj_barrier,
                   hk_heap(cmd), draw.b.ptr, out_draw,
                   draw.indexed ? draw.index_buffer : 0,
                   draw.indexed ? agx_draw_index_range_el(draw) : 0,
                   draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
                   prim, dyn->rs.provoking_vertex !=
                      VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+               hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
                draw = agx_draw_indexed_indirect(out_draw, hk_heap_base(cmd),
                                                 hk_heap_size(cmd),
@@ -35875,6 +36044,12 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
       return;
    }
    cs->current += AGX_VDM_MESH_DISPATCH_LENGTH;
+   const uint64_t task_inv_stat =
+      (task && !task_kernel && !cmd->in_meta)
+         ? hk_pipeline_stat_addr(
+              cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT)
+         : AGX_SCRATCH_PAGE_ADDRESS;
+   const bool count_task_invocations = hk_stat_enabled(task_inv_stat);
    if (task_kernel) {
       hk_dispatch_task_kernel(cmd, task_kernel, task_flag, grid, cpu_grid,
                               draw_id, count_address, conditional,
@@ -35884,14 +36059,26 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
       if (task_gpu_dispatch) {
          /* libagx_task_setup resolved the draw count, the predicate and the
           * heap allocation into the grid of the task kernel. */
+         struct hk_pre_gfx_overlap_scope overlap_scope;
+         const enum agx_barrier task_barrier = hk_pre_gfx_overlap_begin(
+            cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
          libagx_m5_task_dispatch(
-            cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, dispatch_threads, 0,
+            cmd, agx_1d(1), task_barrier, dispatch_threads, 0,
             task_flag + offsetof(struct libagx_task_record, dispatch), 0, 0,
             draw_id, false, task->b.info.workgroup_size[0],
             task->b.info.workgroup_size[1], task->b.info.workgroup_size[2]);
+         hk_pre_gfx_overlap_end(cmd, &overlap_scope);
       }
    } else if (task_gpu_dispatch) {
-      libagx_m5_task_dispatch(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+      /* When task invocation statistics are active, the count kernel below
+       * reads *task_flag written here, so keep a serial barrier in that case. */
+      struct hk_pre_gfx_overlap_scope overlap_scope;
+      const enum agx_barrier task_barrier = hk_pre_gfx_overlap_begin(
+         cmd,
+         count_task_invocations ? HK_PRE_GFX_OVERLAP_NONE
+                                : HK_PRE_GFX_OVERLAP_VDM,
+         &overlap_scope);
+      libagx_m5_task_dispatch(cmd, agx_1d(1), task_barrier,
                               dispatch_threads, task_flag, grid, count_address,
                               conditional ? cmd->state.conditional.address : 0,
                               draw_id,
@@ -35899,19 +36086,20 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
                               task->b.info.workgroup_size[0],
                               task->b.info.workgroup_size[1],
                               task->b.info.workgroup_size[2]);
+      hk_pre_gfx_overlap_end(cmd, &overlap_scope);
    }
    /* The task kernel counts its own invocations. */
-   if (task && !task_kernel && !cmd->in_meta) {
-      uint64_t stat = hk_pipeline_stat_addr(
-         cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
-      if (hk_stat_enabled(stat)) {
-         /* A native object program can execute more than once for the same
-          * API workgroup. Count the effective launch once per view. */
-         const uint32_t *size = task->info.mesh.local_size;
-         libagx_m5_count_task_invocations(cmd, agx_1d(1),
-            AGX_BARRIER_ALL | AGX_PREGFX, grid, task_flag, stat,
-            size[0] * size[1] * size[2]);
-      }
+   if (count_task_invocations) {
+      /* A native object program can execute more than once for the same
+       * API workgroup. Count the effective launch once per view. */
+      const uint32_t *size = task->info.mesh.local_size;
+      struct hk_pre_gfx_overlap_scope overlap_scope;
+      const enum agx_barrier stat_barrier = hk_pre_gfx_overlap_begin(
+         cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
+      libagx_m5_count_task_invocations(cmd, agx_1d(1), stat_barrier, grid,
+                                       task_flag, task_inv_stat,
+                                       size[0] * size[1] * size[2]);
+      hk_pre_gfx_overlap_end(cmd, &overlap_scope);
    }
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
@@ -37958,9 +38146,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
                                    max_draw_count, stride);
    }
 
-   const bool overlap =
-      agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
-      hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER);
+   const bool overlap = hk_pre_gfx_can_overlap(dev);
    const enum agx_barrier barrier =
       (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
    const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
@@ -37969,7 +38155,9 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
       /* Slices write disjoint VDM/Ioto/draw-ID/coalesced spans; overlap
        * earlier slices and carry the caller's barrier policy on the last. */
       const enum agx_barrier slice_bar =
-         (s + 1u == num_slices) ? barrier : (AGX_PREGFX | AGX_BARRIER_OVERLAP);
+         (!overlap || s + 1u == num_slices)
+            ? barrier
+            : (AGX_PREGFX | AGX_BARRIER_OVERLAP);
       if (coalesce) {
          libagx_build_indirect_vdm_coalesce(
             cmd,
@@ -39223,9 +39411,12 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
 
    uint64_t patched = hk_pool_alloc(cmd, out_stride * maxDrawCount, 4).gpu;
 
-   libagx_predicate_indirect(cmd, agx_1d(maxDrawCount),
-                             AGX_BARRIER_ALL | AGX_PREGFX, patched, in,
-                             count_addr, stride / 4, indexed);
+   struct hk_pre_gfx_overlap_scope overlap_scope;
+   const enum agx_barrier pred_barrier = hk_pre_gfx_overlap_begin(
+      cmd, HK_PRE_GFX_OVERLAP_ARG_PREP, &overlap_scope);
+   libagx_predicate_indirect(cmd, agx_1d(maxDrawCount), pred_barrier, patched,
+                             in, count_addr, stride / 4, indexed);
+   hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
    if (indexed) {
       hk_draw_indexed_indirect_inner(commandBuffer, patched, built,
@@ -39487,9 +39678,13 @@ hk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
    const uint64_t count =
       hk_buffer_address_ro(counter, counterBufferOffset);
 
+   struct hk_pre_gfx_overlap_scope overlap_scope;
+   const enum agx_barrier count_barrier = hk_pre_gfx_overlap_begin(
+      cmd, HK_PRE_GFX_OVERLAP_ARG_PREP, &overlap_scope);
    libagx_draw_indirect_byte_count(
-      cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, draw, count,
+      cmd, agx_1d(1), count_barrier, draw, count,
       counterOffset, vertexStride, instanceCount, firstInstance);
+   hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
    hk_draw_indirect_inner(commandBuffer, draw, 0, 1,
                           sizeof(VkDrawIndirectCommand), false);
@@ -39867,9 +40062,13 @@ hk_CmdDrawIndirectByteCount2EXT(
       hk_address_command_addr(dev, pCounterInfo->addressRange.address,
                               pCounterInfo->addressFlags, true);
 
-   libagx_draw_indirect_byte_count(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+   struct hk_pre_gfx_overlap_scope overlap_scope;
+   const enum agx_barrier count_barrier = hk_pre_gfx_overlap_begin(
+      cmd, HK_PRE_GFX_OVERLAP_ARG_PREP, &overlap_scope);
+   libagx_draw_indirect_byte_count(cmd, agx_1d(1), count_barrier,
                                    draw, count, counterOffset, vertexStride,
                                    instanceCount, firstInstance);
+   hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
    hk_draw_indirect_inner(commandBuffer, draw, 0, 1,
                           sizeof(VkDrawIndirectCommand), false);

@@ -3185,6 +3185,38 @@ struct hk_fs2cs_reads {
  * of its stream) is taken not to overflow the tiler heap. */
 #define HK_G17P_NO_OVERFLOW_PRIMITIVES 256
 
+/* Disjoint producer classes for pre-graphics CDM helper launches that may
+ * overlap via AGX_BARRIER_OVERLAP | AGX_PREGFX and coalesce into a single
+ * visibility flush at producer->consumer boundaries or stream close.
+ *
+ * Launches in the same class are mutually independent (disjoint outputs or
+ * atomic updates) and never read each other's outputs inside pre_gfx. Any
+ * transition to a different class (or to HK_PRE_GFX_OVERLAP_NONE) materializes
+ * one explicit visibility flush before the consumer launches. */
+enum hk_pre_gfx_overlap_class {
+   HK_PRE_GFX_OVERLAP_NONE = 0,
+   /* VDM-only / atomic-stat helpers (robust-index, indirect-VDM builders,
+    * atomic IA/task stats, mesh skip, adjacency index materialization,
+    * M5 task dispatch without task-stat readback, VDM indirect-count
+    * truncation, non-GS tessellation): consumed only by VDM/TA/3D. */
+   HK_PRE_GFX_OVERLAP_VDM,
+   /* Indirect-command argument producers (libagx_predicate_indirect,
+    * libagx_draw_indirect_byte_count): may be consumed by conditional
+    * rendering, DGC widening, robust-index, or VDM. */
+   HK_PRE_GFX_OVERLAP_ARG_PREP,
+   /* Conditional rendering draw-record predication
+    * (libagx_conditional_render): may be consumed by DGC widening,
+    * robust-index, GS/tess setup, or VDM. */
+   HK_PRE_GFX_OVERLAP_CONDITIONAL,
+   /* DGC dynamic index-buffer widening (libagx_dgc_widen_indices): may be
+    * consumed by robust-index, GS/tess, adjacency, or VDM. */
+   HK_PRE_GFX_OVERLAP_DGC_WIDEN,
+   /* Spilled compressed color attachment decompressions in
+    * hk_begin_rendering() (disjointness verified via hk_storage_batch;
+    * disabled under hk_cmd_alias_scope()). */
+   HK_PRE_GFX_OVERLAP_DECOMP,
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -3323,6 +3355,11 @@ struct hk_cs {
     * (libagx_dgc_select_actions / libagx_dgc_patch_roots); materialized before
     * any non-DGC-prep dispatch on the stream or at stream close. */
    bool pending_dgc_prep_flush;
+   /* Deferred strong CDM visibility flush after an overlapping pre-graphics
+    * helper launch of enum hk_pre_gfx_overlap_class; materialized before any
+    * launch of a different class (or HK_PRE_GFX_OVERLAP_NONE) or at stream
+    * close. */
+   uint8_t pending_pre_gfx_overlap_class;
    /* Render stream: a draw runs programs from hk_cmd_buffer::state.
     * indirect_ioto_block. Pre-graphics stream: it waits for the renders whose
     * programs its builders overwrite there. */
@@ -4922,6 +4959,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->link_weak_end = NULL;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
+      if (a->current == a->memory_flush_end)
+         a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
@@ -4959,6 +4998,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->link_weak_end = NULL;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
+      if (a->current == a->memory_flush_end)
+         a->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
       a->pending_gfx_chain = HK_SYNC_GFX_STAGE_NONE;
@@ -6058,6 +6099,9 @@ struct hk_cmd_buffer {
       /* Adding overlapping VK_EXT_device_generated_commands preparation
        * launches (libagx_dgc_select_actions / libagx_dgc_patch_roots). */
       bool dgc_prep_recording;
+      /* Active enum hk_pre_gfx_overlap_class while recording an overlapping
+       * pre-graphics helper launch (HK_PRE_GFX_OVERLAP_NONE otherwise). */
+      uint8_t pre_gfx_overlap_class;
       /* Adding to the pre-graphics stream's pending G17P mesh skip jobs. */
       bool g17p_mesh_skip_recording;
       /* Adding to or flushing pre_gfx::dgc_patch_pending / vdm_truncate_pending. */
@@ -6698,6 +6742,19 @@ hk_cmd_buffer_drop_sparse_sites(struct hk_cmd_buffer *cmd, const void *from,
       sites[kept++] = sites[i];
    }
    cmd->sparse_sites.size = kept * sizeof(*sites);
+}
+
+/* Effective pre-graphics overlap class of the launch currently being recorded.
+ * robust_index_recording and indirect_vdm_recording share the VDM-only overlap
+ * domain so back-to-back VDM helpers never insert redundant cross-flushes. */
+static inline uint8_t
+hk_cmd_pre_gfx_overlap_class(const struct hk_cmd_buffer *cmd)
+{
+   if (cmd->state.pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE)
+      return cmd->state.pre_gfx_overlap_class;
+   if (cmd->state.robust_index_recording || cmd->state.indirect_vdm_recording)
+      return HK_PRE_GFX_OVERLAP_VDM;
+   return HK_PRE_GFX_OVERLAP_NONE;
 }
 
 static inline void
@@ -8289,17 +8346,23 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
    /* Other work for a pre-graphics stream follows the robust-index repairs
     * recorded before it. Launched here, before this call can decide to end
-    * the stream, so the launch never runs inside the stream's own end. */
+    * the stream, so the launch never runs inside the stream's own end.
+    * Clear any active caller overlap class around recursive drains so the
+    * drained work never inherits an unrelated producer class. */
+   const uint8_t saved_overlap_class = cmd->state.pre_gfx_overlap_class;
    if (compute && *ptr && !cmd->state.robust_index_recording) {
       if (unlikely((*ptr)->robust_index_pending.count)) {
+         cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
          hk_flush_robust_index_pending(cmd, *ptr);
+         cmd->state.pre_gfx_overlap_class = saved_overlap_class;
          if (vk_command_buffer_has_error(&cmd->vk))
             return NULL;
       }
       if (ptr == &cmd->current_cs.pre_gfx && *ptr &&
           unlikely((*ptr)->robust_index_only)) {
          (*ptr)->robust_index_only = false;
-         (*ptr)->overlap_precomp_end = NULL;
+         if (hk_cmd_pre_gfx_overlap_class(cmd) != HK_PRE_GFX_OVERLAP_VDM)
+            (*ptr)->overlap_precomp_end = NULL;
          if ((*ptr)->sync.robust_index_pre_gfx) {
             if (cmd->state.indirect_vdm_recording) {
                (*ptr)->sync.robust_index_pre_gfx = false;
@@ -8318,7 +8381,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    }
    if (compute && *ptr && unlikely((*ptr)->g17p_mesh_skip_pending.count) &&
        !cmd->state.g17p_mesh_skip_recording) {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       hk_flush_g17p_mesh_skip_pending(cmd, *ptr);
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
    }
@@ -8337,18 +8402,22 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
    if (compute && *ptr && unlikely((*ptr)->pending_indirect.size) &&
        !cmd->state.pending_indirect_recording) {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       hk_flush_pending_indirect(cmd, *ptr);
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
    }
 
    if (*ptr && (*ptr)->g18_dispatch_sealed) {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       if (unlikely((*ptr)->dgc_patch_pending.count))
          hk_flush_dgc_patch_pending(cmd, *ptr);
       if (*ptr && unlikely((*ptr)->vdm_truncate_pending.count))
          hk_flush_vdm_truncate_pending(cmd, *ptr);
       if (*ptr && (*ptr)->imm_writes.size)
          hk_dispatch_imm_writes(cmd, *ptr);
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
       if (*ptr && (*ptr)->g18_dispatch_sealed)
          *ptr = NULL;
    }
@@ -8373,8 +8442,11 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
        !cmd->state.vdm_truncate_recording &&
        ((cmd->tess_batch.draws && !cmd->tess_batch.recording) ||
         (cmd->gs_batch.draws && !cmd->gs_batch.recording) ||
-        (cmd->mesh_cons_batch.draws && !cmd->mesh_cons_batch.recording)))
+        (cmd->mesh_cons_batch.draws && !cmd->mesh_cons_batch.recording))) {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       hk_tess_batch_flush(cmd);
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
+   }
 
    /* Drain queued imm_writes on the general compute stream before any non-imm
     * compute work or query reset acquires it, and rotate off if draining
@@ -8382,7 +8454,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (compute && ptr == &cmd->current_cs.cs && *ptr &&
        unlikely((*ptr)->imm_writes.size) &&
        (!cmd->state.imm_write_recording || cmd->state.query_reset_recording)) {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       hk_dispatch_imm_writes(cmd, *ptr);
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
       if (*ptr && (*ptr)->g18_dispatch_sealed)
@@ -8492,8 +8566,11 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
    assert(*ptr != NULL);
    if (compute && unlikely((*ptr)->query_reset_pending) &&
-       !cmd->state.query_reset_recording)
+       !cmd->state.query_reset_recording) {
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       hk_flush_query_resets(cmd, *ptr);
+      cmd->state.pre_gfx_overlap_class = saved_overlap_class;
+   }
    if (compute && cmd->state.as_build_recording)
       (*ptr)->as_build = true;
    /* Transfer entry points also reuse an open CDM stream, so note each use,
@@ -10954,6 +11031,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    cs->anatomy_strong_tails++;
    cs->strong_flush_end = cs->current;
    cs->weak_barrier_end = NULL;
+   cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
    if (cmd->vk.base.device &&
        agx_chip_indirect_geometry_flush(hk_cmd_buffer_device(cmd)->dev.chip)) {
       cs->memory_flush_end = cs->current;
