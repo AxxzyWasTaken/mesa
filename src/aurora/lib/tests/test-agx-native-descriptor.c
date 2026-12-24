@@ -248,7 +248,53 @@ test_pbe_reconciled_profiles(void)
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed,
                                &unverified_fmt));
 
-   /* Gen10 admits sRGB stores and 16B-aligned uncompressed MSAA. */
+   /* G18G admits single-sample 2D compressed Interchange scanout targets
+    * identically to Gen10, and rejects uncompressed/mipmapped/zero-stride
+    * Interchange shapes. */
+   struct AGX_PBE ix = {
+      AGX_PBE_header,
+      .dimension = AGX_TEXTURE_DIMENSION_2D,
+      .layout = AGX_LAYOUT_INTERCHANGE,
+      .channels = AGX_CHANNELS_R8G8B8A8,
+      .type = AGX_TEXTURE_TYPE_UNORM,
+      .swizzle_r = AGX_CHANNEL_B,
+      .swizzle_g = AGX_CHANNEL_G,
+      .swizzle_b = AGX_CHANNEL_R,
+      .swizzle_a = AGX_CHANNEL_A,
+      .width = 3024,
+      .height = 1964,
+      .stride = DIV_ROUND_UP(3024, 16) * 16 - 4,
+      .buffer = UINT64_C(0x1000080000),
+      .compressed = true,
+      .extended = true,
+      .acceleration_buffer = UINT64_C(0x1001ec0000),
+   };
+   struct agx_native_pbe_descriptor ix_gen10, ix_g18;
+   assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &ix_gen10, &ix));
+   assert(agx_pack_g18_native_pbe(&ix_g18, &ix));
+   assert(memcmp(&ix_gen10, &ix_g18, sizeof(ix_g18)) == 0);
+
+   struct AGX_PBE ix_10bit = ix;
+   ix_10bit.channels = AGX_CHANNELS_R10G10B10A2;
+   assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &ix_gen10, &ix_10bit));
+   assert(agx_pack_g18_native_pbe(&ix_g18, &ix_10bit));
+   assert(memcmp(&ix_gen10, &ix_g18, sizeof(ix_g18)) == 0);
+
+   struct AGX_PBE ix_bad = ix;
+   ix_bad.compressed = false;
+   ix_bad.extended = false;
+   ix_bad.acceleration_buffer = 0;
+   assert(!agx_pack_g18_native_pbe(&ix_g18, &ix_bad));
+
+   ix_bad = ix;
+   ix_bad.levels = 2;
+   assert(!agx_pack_g18_native_pbe(&ix_g18, &ix_bad));
+
+   ix_bad = ix;
+   ix_bad.stride = 0;
+   assert(!agx_pack_g18_native_pbe(&ix_g18, &ix_bad));
+
+      /* Gen10 admits sRGB stores and 16B-aligned uncompressed MSAA. */
    struct AGX_PBE srgb2d = pbe;
    srgb2d.dimension = AGX_TEXTURE_DIMENSION_2D;
    srgb2d.samples = AGX_SAMPLE_COUNT_2;

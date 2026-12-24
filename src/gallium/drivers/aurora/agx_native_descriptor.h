@@ -199,17 +199,15 @@ agx_gallium_pack_g17p_txf_sampler(enum agx_chip chip,
  *
  * Compositors render straight into an Interchange scanout buffer when the
  * display and the driver both list the modifier, so every chip listed here
- * needs a PBE for it. G18G's packer (agx_pack_g18_native_pbe()) has no
- * single-sample compressed form yet and refuses it, which drops each frame.
- * G18G therefore renders to LINEAR or GPU_TILED instead. Borealis packs its
- * own descriptors and keeps the shared agx_interchange_modifier_supported()
+ * needs a PBE for it. Both Gen9/Gen10 (agx_pack_native_pbe()) and G18G
+ * (agx_pack_g18_native_pbe()) pack single-sample 2D compressed Interchange
+ * targets, matching Borealis's shared agx_interchange_modifier_supported()
  * rule.
  */
 static inline bool
 agx_gallium_interchange_supported(enum agx_chip chip, enum pipe_format format)
 {
-   return !agx_chip_is_agx3d(chip) &&
-          agx_interchange_modifier_supported(chip, format);
+   return agx_interchange_modifier_supported(chip, format);
 }
 
 /* agx_dmabuf_modifier_supported(), limited to what Gallium can render to. */

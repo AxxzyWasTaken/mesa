@@ -1683,10 +1683,10 @@ test_scanout_modifiers_are_storable(void)
       }
    }
 
-   /* G18G has no Interchange store in Gallium, M5 and G17P do. */
-   CHECK(!pack_scanout_target(AGX_CHIP_G18G, AGX_LAYOUT_INTERCHANGE));
-   CHECK(!agx_gallium_interchange_supported(AGX_CHIP_G18G,
-                                            PIPE_FORMAT_B8G8R8A8_UNORM));
+   /* G18G, M5, and G17P all support Interchange scanout stores in Gallium. */
+   CHECK(pack_scanout_target(AGX_CHIP_G18G, AGX_LAYOUT_INTERCHANGE));
+   CHECK(agx_gallium_interchange_supported(AGX_CHIP_G18G,
+                                           PIPE_FORMAT_B8G8R8A8_UNORM));
    CHECK(agx_gallium_interchange_supported(AGX_CHIP_G17S,
                                            PIPE_FORMAT_B8G8R8A8_UNORM));
    CHECK(agx_gallium_interchange_supported(AGX_CHIP_G17P,
