@@ -19,7 +19,8 @@
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
-#include "vk_physical_device.h"
+#include "hk_physical_device.h"
+#include "vk_alloc.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_event.h"
@@ -7085,6 +7086,10 @@ agx3_reset_cs_after_trace_link(struct fixture *f, uint32_t *templates,
    f->cs.calls_stream = true;
    util_dynarray_clear(&f->cmd.alias_sites);
    p_atomic_set(&f->cmd.alias_patched, 0);
+   f->cmd.uploader.main.offset = 0;
+   f->cmd.uploader.root.offset = 0;
+   f->cmd.uploader.usc.offset = 0;
+   f->cmd.ioto.cursor = 0;
    f->cmd.state.cs.cdm_stream_has_images = false;
    f->cmd.state.cs.cdm_stream_has_as_build = false;
    return tail;
@@ -9005,7 +9010,7 @@ test_buffer_has_one_address(void)
 
 struct precomp_barrier_fixture {
    struct fixture base;
-   struct vk_physical_device vk_pdev;
+   struct hk_physical_device physical;
    struct agx_bo prog_bo;
    struct agx_precompiled_shader prog;
    struct agx_bo txf_prog_bo;
@@ -9016,6 +9021,8 @@ struct precomp_barrier_fixture {
    struct agx_va ioto_va;
    struct agx_bo ioto_bo;
    uint8_t main_buf[0x4000];
+   uint8_t root_buf[0x4000];
+   uint8_t usc_buf[0x4000];
    uint8_t ioto_buf[0x4000];
 };
 
@@ -9027,17 +9034,35 @@ precomp_barrier_fixture_init(struct precomp_barrier_fixture *pf,
    memset(pf, 0, sizeof(*pf));
    fixture_init(&pf->base, chip, gpu_gen, perftest);
 
-   pf->vk_pdev.properties.maxComputeSharedMemorySize = 32768;
-   pf->vk_pdev.properties.maxComputeWorkGroupInvocations = 1024;
-   pf->base.dev.vk.physical = &pf->vk_pdev;
+   pf->physical.vk.properties.maxComputeSharedMemorySize = 32768;
+   pf->physical.vk.properties.maxComputeWorkGroupInvocations = 1024;
+   pf->base.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   pf->base.dev.vk.physical = &pf->physical.vk;
+   pf->base.dev.vk.alloc = *vk_default_allocator();
    pf->base.dev.dev.shader_base = UINT64_C(0x100000000);
    pf->base.dev.dev.params.num_clusters_total =
       chip == AGX_CHIP_G17D ? 8 : 2;
+   pf->base.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&pf->base.cmd.control_streams);
    pf->base.cmd.large_bos = UTIL_DYNARRAY_INIT;
 
+   list_inithead(&pf->base.cmd.uploader.main.bos);
    pf->base.cmd.uploader.main.map = pf->main_buf;
    pf->base.cmd.uploader.main.capacity = sizeof(pf->main_buf);
    pf->base.cmd.uploader.main.base = UINT64_C(0x30000000);
+   pf->base.cmd.uploader.main.cpu_cached = true;
+
+   list_inithead(&pf->base.cmd.uploader.root.bos);
+   pf->base.cmd.uploader.root.map = pf->root_buf;
+   pf->base.cmd.uploader.root.capacity = sizeof(pf->root_buf);
+   pf->base.cmd.uploader.root.base = UINT64_C(0x31000000);
+   pf->base.cmd.uploader.root.cpu_cached = true;
+
+   list_inithead(&pf->base.cmd.uploader.usc.bos);
+   pf->base.cmd.uploader.usc.map = pf->usc_buf;
+   pf->base.cmd.uploader.usc.capacity = sizeof(pf->usc_buf);
+   pf->base.cmd.uploader.usc.base = UINT64_C(0x32000000);
+   pf->base.cmd.uploader.usc.cpu_cached = true;
 
    pf->ioto_va = (struct agx_va){
       .addr = UINT64_C(0x10000090000),

@@ -1048,14 +1048,7 @@ brl_sync_mem_barrier_dst_kinds(VkPipelineStageFlags2 dst_stages,
       VK_ACCESS_2_TRANSFER_WRITE_BIT |
       VK_ACCESS_2_HOST_READ_BIT |
       VK_ACCESS_2_HOST_WRITE_BIT;
-   /* ALL_GRAPHICS paired exclusively with non-pre-raster accesses (such as
-    * color/depth attachment writes or input-attachment reads) cannot make any
-    * pre-raster read visible; execution chains and pre-raster memory writers
-    * remain covered by collect_barrier_chain() and hk_sync_vertex_exec(). */
-   const bool only_non_pre_raster =
-      dst_access != 0 && !(dst_access & ~non_pre_raster_access) &&
-      !(dst_stages & (vtx_input_stages | pre_raster_shader_stages));
-   if ((!(dst_access & pre_raster_access) && !only_non_pre_raster) ||
+   if (!(dst_access & pre_raster_access) ||
        (dst_access & ~(pre_raster_access | non_pre_raster_access)))
       return d;
 
