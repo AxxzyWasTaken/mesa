@@ -16,6 +16,7 @@
 
 #include "util/list.h"
 #include "util/u_atomic.h"
+#include "util/u_dynarray.h"
 #include "util/vma.h"
 
 struct hk_descriptor_set_layout;
@@ -129,7 +130,8 @@ struct hk_descriptor_pool {
    struct vk_object_base base;
 
    struct list_head sets;
-   /* Recycled zero-dynamic-descriptor set objects, returned on free/reset. */
+   /* Set objects without dynamic descriptors that can be used again, returned
+    * on free/reset. They still own what hk_descriptor_set_release() frees. */
    struct list_head free_sets;
 
    struct agx_bo *bo;
@@ -140,6 +142,17 @@ struct hk_descriptor_pool {
     * monotonically from linear_offset and reset to 0 on vkResetDescriptorPool. */
    bool linear;
    uint64_t linear_offset;
+
+   /* Only for linear pools, whose sets all end together: a reference on each
+    * layout the sets use, instead of one for each set. The last ones added are
+    * in held_layouts[], by a hash of the pointer. One that was replaced there
+    * is added again when it is next used. */
+   struct util_dynarray layouts;
+   struct hk_descriptor_set_layout *held_layouts[16];
+
+   /* A set allocated since the last reset has dynamic descriptors, so its
+    * object cannot be used again. */
+   bool has_dynamic_sets;
 
    /* True on pools created by hk_CreateDescriptorPool() whose free_sets list is
     * initialized and drained on destruction. */

@@ -1385,6 +1385,12 @@ struct hk_render_registers {
    uint8_t color_compressed_mask;
 };
 
+enum PACKED hk_layout_support {
+   HK_LAYOUT_UNKNOWN = 0,
+   HK_LAYOUT_SUPPORTED,
+   HK_LAYOUT_UNSUPPORTED,
+};
+
 struct hk_rendering_state {
    VkRenderingFlagBits flags;
 
@@ -1411,6 +1417,12 @@ struct hk_rendering_state {
     * The layout is immutable after BeginRendering except for the one
     * attachmentless late-sample transition, which refreshes this value. */
    bool g17p_rt0_layout_supported;
+
+   /* Whether M5 can draw to these colour attachments, once a draw has asked
+    * (hk_m5_draw_mrt_layout_supported()). Whoever changes the attachments or
+    * the tilebuffer layout of a pass that has draws sets this back to
+    * HK_LAYOUT_UNKNOWN. */
+   enum hk_layout_support m5_mrt_layout;
 
    uint32_t color_att_count;
    /* Active attachment subset for the current API render pass instance.
@@ -1819,6 +1831,15 @@ struct hk_g17p_graphics_ioto_cache_entry {
    uint8_t inline_push_count;
    bool inline_has_draw_params;
    uint8_t history_count;
+
+   /* If history_count is not 0, history_order[] has all slots of history[]:
+    * first those in use, from the most to the least recently used one, then
+    * the free ones. history_digest[] is by slot, and hashes what the program
+    * in it was published from. Most draws have a new root and match no slot,
+    * and the digests tell that without a read of the large entries. */
+   uint8_t history_order[HK_G17P_IOTO_HISTORY_SLOTS];
+   uint32_t history_digest[HK_G17P_IOTO_HISTORY_SLOTS];
+
    struct agx3_ioto_uniform_range
       loader_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
@@ -2379,6 +2400,7 @@ struct hk_graphics_state {
       enum pipe_format format;
       unsigned interchange_align;
       uint8_t interchange_shift;
+      uint8_t elsize_B;
    } vb_format_memo[AGX_MAX_VBUFS];
 
    /* The last VertexProgramVariant state update this command buffer encoded,
@@ -6143,6 +6165,13 @@ struct hk_cmd_buffer {
     * lazy twin on a late-sampled-descriptor layout (struct hk_lazy_twin_site),
     * patched before submission if border/minLod emulation activates later. */
    struct util_dynarray lazy_twin_sites;
+   /* A reference on each struct hk_lazy_twin_ref the sites use, until the
+    * sites are dropped. The sites have none of their own: all threads that
+    * record with a shader would write to its counter in each draw. The last
+    * ones added are in lazy_twin_held[], by a hash of the pointer. One that
+    * was replaced there is added again when it is next used. */
+   struct util_dynarray lazy_twin_refs;
+   struct hk_lazy_twin_ref *lazy_twin_held[32];
    struct util_dynarray lazy_twin_bos;
    struct util_dynarray lazy_twin_minmax_uab_sets;
    bool lazy_twin_needs_border;

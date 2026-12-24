@@ -2471,6 +2471,55 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
 static void hk_descriptor_pool_free(struct hk_descriptor_pool *pool,
                                     uint64_t addr, uint64_t size);
 
+/* Hold a reference on the layout of a new set: for a linear pool until all its
+ * sets end, else until this one does. */
+static bool
+hk_descriptor_pool_hold_layout(struct hk_descriptor_pool *pool,
+                               struct hk_descriptor_set_layout *layout)
+{
+   if (!pool->linear) {
+      vk_descriptor_set_layout_ref(&layout->vk);
+      return true;
+   }
+
+   static_assert(ARRAY_SIZE(pool->held_layouts) == 16, "4-bit index");
+   const unsigned index =
+      ((uint64_t)(uintptr_t)layout * UINT64_C(0x9e3779b97f4a7c15)) >> 60;
+   if (likely(pool->held_layouts[index] == layout))
+      return true;
+
+   struct hk_descriptor_set_layout **held = util_dynarray_grow(
+      &pool->layouts, struct hk_descriptor_set_layout *, 1);
+   if (!held)
+      return false;
+   vk_descriptor_set_layout_ref(&layout->vk);
+   *held = layout;
+   pool->held_layouts[index] = layout;
+   return true;
+}
+
+/* Drop the references of a linear pool that has no more sets. */
+static void
+hk_descriptor_pool_drop_layouts(struct hk_device *dev,
+                                struct hk_descriptor_pool *pool)
+{
+   if (!pool->layouts.size)
+      return;
+   util_dynarray_foreach(&pool->layouts, struct hk_descriptor_set_layout *,
+                         layout)
+      vk_descriptor_set_layout_unref(&dev->vk, &(*layout)->vk);
+   util_dynarray_clear(&pool->layouts);
+   memset(pool->held_layouts, 0, sizeof(pool->held_layouts));
+}
+
+/* Free what a set object owns, but not the object. */
+static void
+hk_descriptor_set_release(struct hk_descriptor_set *set)
+{
+   free(set->storage_backings);
+   vk_object_base_finish(&set->base);
+}
+
 static void
 hk_descriptor_set_destroy(struct hk_device *dev,
                           struct hk_descriptor_pool *pool,
@@ -2483,15 +2532,14 @@ hk_descriptor_set_destroy(struct hk_device *dev,
    const bool can_recycle =
       recycle && pool->recycle_sets && set->layout &&
       set->layout->vk.dynamic_descriptor_count == 0;
-   if (set->layout)
+   if (set->layout && !pool->linear)
       vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
-   free(set->storage_backings);
 
    if (can_recycle) {
-      vk_object_base_finish(&set->base);
       list_add(&set->link, &pool->free_sets);
    } else {
-      vk_object_free(&dev->vk, NULL, set);
+      hk_descriptor_set_release(set);
+      vk_free(&dev->vk.alloc, set);
    }
 }
 
@@ -2502,11 +2550,14 @@ hk_destroy_descriptor_pool(struct hk_device *dev,
 {
    list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
       hk_descriptor_set_destroy(dev, pool, set, false, false);
+   hk_descriptor_pool_drop_layouts(dev, pool);
+   util_dynarray_fini(&pool->layouts);
 
    if (pool->recycle_sets) {
       list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->free_sets,
                                link) {
          list_del(&set->link);
+         hk_descriptor_set_release(set);
          vk_free(&dev->vk.alloc, set);
       }
    }
@@ -2546,6 +2597,7 @@ hk_CreateDescriptorPool(VkDevice _device,
 
    list_inithead(&pool->sets);
    list_inithead(&pool->free_sets);
+   util_dynarray_init(&pool->layouts, NULL);
    pool->recycle_sets = true;
    pool->linear =
       !(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
@@ -2791,6 +2843,7 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
        !list_is_empty(&pool->free_sets)) {
       set = list_first_entry(&pool->free_sets, struct hk_descriptor_set, link);
       list_del(&set->link);
+      hk_descriptor_set_release(set);
       memset(set, 0, sizeof(*set));
       vk_object_base_init(&dev->vk, &set->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
    } else {
@@ -2861,8 +2914,12 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       set->cpu_cached = pool->cpu_cached;
    }
 
-   vk_descriptor_set_layout_ref(&layout->vk);
+   if (!hk_descriptor_pool_hold_layout(pool, layout)) {
+      vk_object_free(&dev->vk, NULL, set);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
    set->layout = layout;
+   pool->has_dynamic_sets |= layout->vk.dynamic_descriptor_count > 0;
    set->update_after_bind =
       pool->update_after_bind ||
       hk_descriptor_set_layout_allows_update_after_bind(layout);
@@ -3054,8 +3111,16 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
    if (!dev || !pool)
       return VK_SUCCESS;
 
-   list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
-      hk_descriptor_set_destroy(dev, pool, set, true, false);
+   if (pool->linear && pool->recycle_sets && !pool->has_dynamic_sets) {
+      /* Nothing of a set has to end now, so leave the objects alone. */
+      list_splice(&pool->sets, &pool->free_sets);
+      list_inithead(&pool->sets);
+   } else {
+      list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
+         hk_descriptor_set_destroy(dev, pool, set, true, false);
+   }
+   hk_descriptor_pool_drop_layouts(dev, pool);
+   pool->has_dynamic_sets = false;
    if (!pool->linear) {
       util_vma_heap_finish(&pool->heap);
       if (pool->bo && pool->bo->va && pool->bo->size > 0)

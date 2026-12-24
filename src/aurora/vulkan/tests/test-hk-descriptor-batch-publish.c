@@ -3084,6 +3084,9 @@ test_linear_descriptor_pool_and_freelist(void)
    assert(linear_pool->linear_offset == pool_bytes);
    assert(s0->storage_backings != NULL);
    assert(s1->storage_backings == NULL);
+   /* The pool, and not each set, holds the layouts until it is reset. */
+   assert(p_atomic_read(&cs_layout->vk.ref_cnt) == 2);
+   assert(p_atomic_read(&fs_layout->vk.ref_cnt) == 2);
    s0->update_seq = 7;
    s0->vs_img_bloom = 0x1234;
    s1->update_seq = 9;
@@ -3105,7 +3108,14 @@ test_linear_descriptor_pool_and_freelist(void)
       assert(pool_mem[b] == 0);
    assert(linear_pool->linear_offset == 0);
    assert(list_is_empty(&linear_pool->sets));
-   assert(!list_is_empty(&linear_pool->free_sets));
+   assert(list_length(&linear_pool->free_sets) == 2);
+   assert(p_atomic_read(&cs_layout->vk.ref_cnt) == 1);
+   assert(p_atomic_read(&fs_layout->vk.ref_cnt) == 1);
+
+   /* An empty pool can be reset too. */
+   assert(hk_ResetDescriptorPool(dev, linear_pool_h, 0) == VK_SUCCESS);
+   assert(list_is_empty(&linear_pool->sets));
+   assert(list_length(&linear_pool->free_sets) == 2);
 
    /* Re-allocating reuses recycled set objects and zeroes stale metadata
     * without per-set flushes or fences. */
@@ -3143,6 +3153,7 @@ test_linear_descriptor_pool_and_freelist(void)
    VkDescriptorSet second_h = VK_NULL_HANDLE;
    assert(hk_AllocateDescriptorSets(dev, &alloc_one, &second_h) == VK_SUCCESS);
    assert(hk_descriptor_set_from_handle(second_h)->addr == va.addr + set_stride);
+   assert(p_atomic_read(&cs_layout->vk.ref_cnt) == 2);
 
    /* Dynamic-descriptor sets bypass free_sets recycling on reset. */
    VkDescriptorSetLayout one_dyn = hk_descriptor_set_layout_to_handle(dyn_layout);
@@ -3162,9 +3173,15 @@ test_linear_descriptor_pool_and_freelist(void)
       free_count++;
    assert(free_count == 2);
 
+   assert(p_atomic_read(&dyn_layout->vk.ref_cnt) == 1);
+
+   /* Destroying a pool with sets drops its layouts. */
+   assert(hk_AllocateDescriptorSets(dev, &alloc_two, sets) == VK_SUCCESS);
    linear_pool->bo = NULL;
    linear_pool->mapped_ptr = NULL;
    hk_DestroyDescriptorPool(dev, linear_pool_h, NULL);
+   assert(p_atomic_read(&cs_layout->vk.ref_cnt) == 1);
+   assert(p_atomic_read(&fs_layout->vk.ref_cnt) == 1);
 
    /* Non-linear pool (FREE_DESCRIPTOR_SET_BIT): uses VMA heap for BO space and
     * recycles zero-dynamic set structs across vkFreeDescriptorSets. */

@@ -719,6 +719,7 @@ fixture_finish(struct patch_fixture *f)
 {
    hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
    util_dynarray_fini(&f->cmd.lazy_twin_sites);
+   util_dynarray_fini(&f->cmd.lazy_twin_refs);
    util_dynarray_fini(&f->cmd.lazy_twin_bos);
    util_dynarray_fini(&f->cmd.lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&f->cmd.alias_sites);
@@ -779,6 +780,7 @@ test_compute_end_to_end(enum agx_chip chip)
    const unsigned fast_instrs = hk_only_variant(cs_api)->b.info.stats.instrs;
    CHECK(cs_api->late_desc_lazy_twin);
    CHECK(cs_api->lazy_twin_ref != NULL);
+   const uint32_t idle_refs = p_atomic_read(&cs_api->lazy_twin_ref->refcnt);
    CHECK(cs_api->border_source != NULL);
    CHECK(cs_api->min_lod_source != NULL);
    CHECK(!cs_api->border_emulating && !cs_api->min_lod_emulating);
@@ -874,6 +876,10 @@ test_compute_end_to_end(enum agx_chip chip)
                                  struct hk_lazy_twin_site);
    CHECK(n_sites == 3);
    CHECK(f->cs.lazy_twin_sites == 3);
+   /* The command buffer has one reference for all three sites. */
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_refs,
+                                    struct hk_lazy_twin_ref *) == 1);
+   CHECK(p_atomic_read(&cs_api->lazy_twin_ref->refcnt) == idle_refs + 1);
    CHECK(f->cmd.lazy_twin_needs_border);
    CHECK((f->cmd.lazy_twin_min_lod_mask & min_lod_2d_float) != 0);
 
