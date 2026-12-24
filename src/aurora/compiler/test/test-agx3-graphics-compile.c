@@ -3440,70 +3440,81 @@ test_agx3_txs_level_zero_extent_generalized(void)
    }
 
    /* Gen9 robust txf_ms with AGX_NIR_TEXTURE_HW_TXF_BOUNDS must use word 7
-    * (AGX_GEN10_IMAGE_EXTENT_OFFSET) for its X/Y spatial bounds check. */
+    * (AGX_GEN10_IMAGE_EXTENT_OFFSET) for its X/Y spatial bounds check instead
+    * of emitting the libagx_txs_gen9 descriptor crawl (leaving only the
+    * unrelated libagx_texture_samples_gen9 branch, if any). */
    {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen9 robust 2D_MS txf_ms");
-      nir_def *handle =
-         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
-      nir_def *in = nir_load_ssbo(&b, 3, 32, nir_imm_int(&b, 0),
-                                  nir_imm_int(&b, 0), .align_mul = 16);
-      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
-      tex->op = nir_texop_txf_ms;
-      tex->sampler_dim = GLSL_SAMPLER_DIM_MS;
-      tex->is_array = false;
-      tex->dest_type = nir_type_float32;
-      tex->coord_components = 2;
-      tex->src[0] =
-         nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, in, 2));
-      tex->src[1] =
-         nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_channel(&b, in, 2));
-      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
-      nir_def_init(&tex->instr, &tex->def, 4, 32);
-      nir_builder_instr_insert(&b, &tex->instr);
-      nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
-                     .write_mask = 15, .align_mul = 16);
-      b.shader->info.num_ssbos = 1;
+      unsigned if_counts[2] = {0, 0};
+      unsigned extent_loads[2] = {0, 0};
+      unsigned desc_loads[2] = {0, 0};
 
-      agx_nir_lower_texture_with_buffer_metadata(
-         b.shader,
-         9 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS | AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT,
-         true, 0, false);
-      nir_opt_constant_folding(b.shader);
-      nir_opt_dead_cf(b.shader);
-      nir_opt_dce(b.shader);
-      nir_validate_shader(b.shader, "Gen9 robust 2D_MS txf_ms");
+      for (unsigned use_extent = 0; use_extent < 2; ++use_extent) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "Gen9 robust 2D_MS txf_ms");
+         nir_def *handle =
+            nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+         nir_def *in = nir_load_ssbo(&b, 3, 32, nir_imm_int(&b, 0),
+                                     nir_imm_int(&b, 0), .align_mul = 16);
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+         tex->op = nir_texop_txf_ms;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_MS;
+         tex->is_array = false;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->src[0] =
+            nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, in, 2));
+         tex->src[1] =
+            nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_channel(&b, in, 2));
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                        .write_mask = 15, .align_mul = 16);
+         b.shader->info.num_ssbos = 1;
 
-      unsigned if_count = 0;
-      unsigned extent_loads = 0;
-      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
-      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
-         if (node->type == nir_cf_node_if)
-            if_count++;
-      }
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_load_global_constant)
-               continue;
-            nir_scalar addr = nir_scalar_resolved(intr->src[0].ssa, 0);
-            if (nir_scalar_is_alu(addr) &&
-                nir_scalar_alu_op(addr) == nir_op_iadd) {
-               for (unsigned k = 0; k < 2; ++k) {
-                  nir_scalar s = nir_scalar_chase_alu_src(addr, k);
-                  if (nir_scalar_is_const(s) &&
-                      nir_scalar_as_uint(s) == AGX_GEN10_IMAGE_EXTENT_OFFSET)
-                     extent_loads++;
+         unsigned flags = 9 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS |
+                          (use_extent ? AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT : 0);
+         agx_nir_lower_texture_with_buffer_metadata(b.shader, flags, true, 0,
+                                                    false);
+         nir_opt_constant_folding(b.shader);
+         nir_opt_dead_cf(b.shader);
+         nir_opt_dce(b.shader);
+         nir_validate_shader(b.shader, "Gen9 robust 2D_MS txf_ms");
+
+         nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+         foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+            if (node->type == nir_cf_node_if)
+               if_counts[use_extent]++;
+         }
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_global_constant)
+                  continue;
+               desc_loads[use_extent]++;
+               nir_scalar addr = nir_scalar_resolved(intr->src[0].ssa, 0);
+               if (nir_scalar_is_alu(addr) &&
+                   nir_scalar_alu_op(addr) == nir_op_iadd) {
+                  for (unsigned k = 0; k < 2; ++k) {
+                     nir_scalar s = nir_scalar_chase_alu_src(addr, k);
+                     if (nir_scalar_is_const(s) &&
+                         nir_scalar_as_uint(s) == AGX_GEN10_IMAGE_EXTENT_OFFSET)
+                        extent_loads[use_extent]++;
+                  }
                }
             }
          }
+         ralloc_free(b.shader);
       }
-      ralloc_free(b.shader);
-      if (if_count != 0 || extent_loads != 1) {
-         fprintf(stderr, "txf_ms gen9 robust: if_count=%u extent_loads=%u\n",
-                 if_count, extent_loads);
+
+      if (extent_loads[0] != 0 || extent_loads[1] != 1 ||
+          if_counts[1] >= if_counts[0] || desc_loads[1] >= desc_loads[0]) {
+         fprintf(stderr,
+                 "txf_ms gen9 robust: legacy(if=%u desc=%u ext=%u) fast(if=%u desc=%u ext=%u)\n",
+                 if_counts[0], desc_loads[0], extent_loads[0],
+                 if_counts[1], desc_loads[1], extent_loads[1]);
          return false;
       }
    }
