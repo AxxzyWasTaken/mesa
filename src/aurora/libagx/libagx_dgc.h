@@ -2085,6 +2085,33 @@ libagx_vdm_patch_indirect_count_impl(
    dst[1] = link_w1;
 }
 
+/*
+ * One job of libagx_patch_vdm_indirect_count_batch(): embeds its own mutable
+ * save/restore state for reusable command buffers alongside the immutable
+ * draw-span table, runtime count pointer and pre-packed VDM_STREAM_LINK words.
+ */
+struct libagx_vdm_truncate_job {
+   struct libagx_vdm_truncate_state state;
+   uint64_t spans;
+   uint64_t draw_count;
+   uint32_t num_spans;
+   uint32_t max_draw_count;
+   uint32_t link_w0;
+   uint32_t link_w1;
+};
+static_assert(sizeof(struct libagx_vdm_truncate_job) == 48,
+              "VDM truncate job host/device ABI");
+
+static inline void
+libagx_vdm_patch_indirect_count_job(GLOBAL struct libagx_vdm_truncate_job *job)
+{
+   libagx_vdm_patch_indirect_count_impl(
+      &job->state,
+      (CONST struct libagx_vdm_draw_span *)(uintptr_t)job->spans,
+      (CONST uint32_t *)(uintptr_t)job->draw_count, job->num_spans,
+      job->max_draw_count, job->link_w0, job->link_w1);
+}
+
 #ifndef __OPENCL_VERSION__
 #include "util/u_tristate.h"
 

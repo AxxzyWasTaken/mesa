@@ -161,6 +161,22 @@ libagx_patch_vdm_indirect_count(
 }
 
 /*
+ * Batched form of libagx_patch_vdm_indirect_count(): patches VDM stream-link
+ * truncation sites accumulated across consecutive DrawIndirectCount and
+ * graphics vkCmdExecuteGeneratedCommandsEXT() calls in one pre-graphics launch.
+ */
+KERNEL(64)
+libagx_patch_vdm_indirect_count_batch(
+   global struct libagx_vdm_truncate_job *jobs, uint32_t count)
+{
+   const uint32_t idx = cl_global_id.x;
+   if (idx >= count)
+      return;
+
+   libagx_vdm_patch_indirect_count_job(jobs + idx);
+}
+
+/*
  * G17P indirect mesh draws: launches 1..9 are recorded inline after launch 0
  * for grids exceeding one hardware launch (> 524,287 workgroups or Y > 65,535).
  * When the runtime indirect grid fits in launch 0 or the draw is disabled or
