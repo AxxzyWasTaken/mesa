@@ -616,10 +616,13 @@ count_uniform_mov(agx_block *block)
  * merges identical packs into the preheader. */
 TEST(OptLicm, HoistsAndMergesPackSamplerLodWithOutsideSource)
 {
+   for (enum agx_chip chip : {AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+   SCOPED_TRACE(chip);
    Loop l;
    agx_builder *b = l.b;
    l.key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   l.key.dev.chip = AGX_CHIP_G17C;
+   l.key.dev.chip = chip;
+   l.key.dev.emit_agx3d = (chip == AGX_CHIP_G18G);
 
    b->cursor = agx_after_block(l.entry);
    agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
@@ -656,6 +659,7 @@ TEST(OptLicm, HoistsAndMergesPackSamplerLodWithOutsideSource)
    EXPECT_EQ(count(l.entry, AGX_OPCODE_PACK_SAMPLER_LOD_AGX3), 1u);
    EXPECT_EQ(tex1->src[1].value, p1.value);
    EXPECT_EQ(tex2->src[1].value, p1.value);
+   }
 }
 
 /* When a loop materializes a uniform half-float LOD right before

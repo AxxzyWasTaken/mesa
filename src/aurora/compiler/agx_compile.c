@@ -12270,13 +12270,12 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
       lod = agx_immediate(0);
    }
 
-   /* Reused G17G parameters are packed once in the normal register file.
+   /* Reused G17G/G18G parameters are packed once in the normal register file.
     * CSE shares identical pure producers and liveness preserves the word
     * until its last publication. Single-use half-floats retain the direct
     * staging path. */
    const bool packed_lod =
       b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !agx_is_g18g(&b->shader->key->dev) &&
       reused_lod && lod.type != AGX_INDEX_IMMEDIATE &&
       lod.size == AGX_SIZE_16 &&
       instr->op != nir_texop_txf && instr->op != nir_texop_txf_ms &&

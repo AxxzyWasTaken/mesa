@@ -99,7 +99,6 @@ static bool
 m5_unpacked_scalar_lod(const agx_context *ctx, const agx_instr *I)
 {
    return ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          !agx_is_g18g(&ctx->key->dev) &&
           I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->memory_is_packed &&
           (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
           (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||

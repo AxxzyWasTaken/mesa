@@ -3751,6 +3751,15 @@ agx3_g17g_register_lod(const agx_instr *I)
 }
 
 static bool
+agx3_g18g_packed_lod_reg(const agx_instr *I)
+{
+   return I->memory_is_packed && agx3_tex_plain_reg(I->src[1]) &&
+          I->src[1].size == AGX_SIZE_32 && agx_channels(I->src[1]) == 1 &&
+          !(I->src[1].value & 1) && I->src[1].value < 128 &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D);
+}
+
+static bool
 agx3_g18g_binding_sample(const agx_instr *I)
 {
    /* Native653 covers all nine immediate/register/uniform descriptor pairs
@@ -3785,8 +3794,10 @@ agx3_g18g_binding_sample(const agx_instr *I)
            imm_lod ||
            ((I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
               (I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS)) &&
-            agx3_tex_plain_reg(I->src[1]) &&
-            I->src[1].size == AGX_SIZE_16 && agx_channels(I->src[1]) == 1)) &&
+            (agx3_g18g_packed_lod_reg(I) ||
+             (agx3_tex_plain_reg(I->src[1]) &&
+              I->src[1].size == AGX_SIZE_16 &&
+              agx_channels(I->src[1]) == 1)))) &&
            I->dest[0].size == AGX_SIZE_32 &&
            (I->shadow ? I->mask == 1 : cube ? I->mask == 15
                                              : (I->mask == 1 || I->mask == 15)) &&
@@ -3812,6 +3823,7 @@ agx3_g18g_colour_sample(const agx_instr *I)
            I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
            I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
           (agx3_tex_imm(I->src[1], 0) ||
+           agx3_g18g_packed_lod_reg(I) ||
            (agx3_tex_plain_reg(I->src[1]) &&
             I->src[1].size == AGX_SIZE_16 && agx_channels(I->src[1]) == 1)) &&
           ((I->dest[0].size == AGX_SIZE_32 &&
@@ -3933,6 +3945,9 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
     * share one operand test: a live single-channel 16-bit register. */
    const bool scalar_lod_reg = agx3_tex_plain_reg(I->src[1]) &&
       I->src[1].size == AGX_SIZE_16 && agx_channels(I->src[1]) == 1;
+   const bool packed_lod_reg = g18g && enc == AGX_ISA_ENCODING_AGX3C &&
+      agx3_g18g_packed_lod_reg(I);
+   const bool native_scalar_lod_reg = packed_lod_reg || scalar_lod_reg;
    const bool bias_min_operand = agx3_tex_plain_reg(I->src[1]) &&
       I->src[1].size == AGX_SIZE_32 && agx_channels(I->src[1]) == 1 &&
       (I->src[1].value & 1) == 0 && I->src[1].value < 127;
@@ -4004,14 +4019,14 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       g18g_colour_level || gpu1_query_lod;
    const bool valid_lod = bias_min ?
       (enc == AGX_ISA_ENCODING_AGX3B && bias_min_operand) : explicit_lod ?
-      ((lod_enc_ok && (valid_immediate_lod || scalar_lod_reg)) ||
+      ((lod_enc_ok && (valid_immediate_lod || native_scalar_lod_reg)) ||
        (enc == AGX_ISA_ENCODING_AGX3C && valid_immediate_lod &&
         immediate_level_x64 == 0.0f)) :
       biased_lod
          ? (lod_enc_ok && valid_immediate_bias &&
             immediate_level_x64 != 0.0f)
          : register_bias
-         ? (lod_enc_ok && scalar_lod_reg)
+         ? (lod_enc_ok && native_scalar_lod_reg)
          : gradient_lod
          ? ((enc == AGX_ISA_ENCODING_AGX3B || g18g_gradient) && gradient_operand)
          : (implicit_lod &&
@@ -4322,6 +4337,7 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
     * bank-6 stager stays byte-exact for the unrotated single-sample form. */
    const bool g17g_lod_relay =
       g17g_block && base != 0 && agx3_g17g_register_lod(I) &&
+      !packed_lod_reg &&
       !(g18g && agx3_g18g_rotated_binding_sample(I) &&
         !agx3_g17g_plain_2d_sample(I));
    if (g17g_lod_relay && (lod_relay == 0 || (lod_relay & 1) || lod_relay >= 128))
@@ -4399,9 +4415,16 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
        * carry the cache hint, like its coordinate copies below. G18G reads
        * the word at Y + 2 (AGX3_TEX_G18G_LEVEL_WORD). */
       const bool staged = g18g
-         ? agx3_tex_stage_typed_lod_g18g(coord, I->src[1].value, stage_slot,
-                                         wait_mask, false, true,
-                                         AGX3_TEX_LEVEL_FLOAT, bytes, &len)
+         ? (packed_lod_reg
+               ? agx3_tex_stage_copy_hints(enc,
+                                           coord + AGX3_TEX_G18G_LEVEL_WORD,
+                                           I->src[1].value, stage_slot,
+                                           wait_mask, !I->src[1].discard,
+                                           I->src[1].discard, bytes, &len)
+               : agx3_tex_stage_typed_lod_g18g(coord, I->src[1].value,
+                                               stage_slot, wait_mask, false,
+                                               true, AGX3_TEX_LEVEL_FLOAT,
+                                               bytes, &len))
          : agx3_tex_stage_lod(enc, I->src[1].value, stage_slot, wait_mask,
                               enc == AGX_ISA_ENCODING_AGX3B && I->src[1].cache,
                               enc != AGX_ISA_ENCODING_AGX3B || I->src[1].discard,
@@ -16937,6 +16960,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       bool relay_needed = false;
       for (unsigned i = 0; i < count; ++i)
          relay_needed |= agx3_g17g_staged_block(ordered[i], ctx->key->dev.emit_agx3d) &&
+                         !ordered[i]->memory_is_packed &&
                          !(agx3_g18g_rotated_binding_sample(ordered[i]) &&
                            !agx3_g17g_plain_2d_sample(ordered[i])) &&
                          agx3_g17g_register_lod(ordered[i]) && res[i].slot > 1;
