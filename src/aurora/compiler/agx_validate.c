@@ -518,7 +518,8 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
       } else if (s == 1) {
          /* LOD */
          if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->memory_is_packed &&
-             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+             (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)) {
             assert(I->src[s].size == AGX_SIZE_32 &&
                    agx_channels(I->src[s]) == 1);
             return 2;

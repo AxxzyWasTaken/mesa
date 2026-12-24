@@ -21923,8 +21923,8 @@ hk_tier1_recover(struct hk_device *dev, struct hk_api_shader *obj)
    const size_t job_size =
       obj->tier1_source->nir_size + sizeof(struct hk_tier1_reopt);
    if (hk_reopt_try_reserve(&dev->reopt.recover_jobs, &dev->reopt.recover_bytes,
-                            job_size, HK_REOPT_MAX_PENDING_JOBS,
-                            HK_REOPT_MAX_PENDING_BYTES))
+                            job_size, dev->reopt.max_jobs,
+                            dev->reopt.max_bytes))
       hk_tier1_reopt_start(dev, obj, job_size, true);
 }
 
@@ -26254,9 +26254,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       const bool reopt_room =
          reopt_enabled &&
          __atomic_load_n(&dev->reopt.pending_jobs, __ATOMIC_RELAXED) <
-            HK_REOPT_MAX_PENDING_JOBS &&
+            dev->reopt.max_jobs &&
          __atomic_load_n(&dev->reopt.pending_bytes, __ATOMIC_RELAXED) <
-            HK_REOPT_MAX_PENDING_BYTES;
+            dev->reopt.max_bytes;
 
       /* A cached fragment needs no background job slot. */
       const bool try_tier1 =
@@ -26336,9 +26336,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   tier1_nir_size + sizeof(struct hk_tier1_reopt);
                if (!hk_reopt_try_reserve(&dev->reopt.pending_jobs,
                                          &dev->reopt.pending_bytes,
-                                         reopt_job_size,
-                                         HK_REOPT_MAX_PENDING_JOBS,
-                                         HK_REOPT_MAX_PENDING_BYTES)) {
+                                         reopt_job_size, dev->reopt.max_jobs,
+                                         dev->reopt.max_bytes)) {
                   free(tier1_nir_data);
                   tier1_nir_data = NULL;
                   tier1_nir_size = 0;

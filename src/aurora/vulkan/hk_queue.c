@@ -1057,7 +1057,8 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
 
 static bool
 asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
-                       const struct hk_bg_eot *bg, struct drm_asahi_cmd_render *c)
+                       const struct hk_bg_eot *bg, bool cover_elide_z_load,
+                       struct drm_asahi_cmd_render *c)
 {
    memset(c, 0, sizeof(*c));
 
@@ -1083,10 +1084,23 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    static_assert(sizeof(c->zls_ctrl) == sizeof(cs->cr.zls_control),
                  "Queued and recorded ZLS control sizes must match");
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(cs->cr.zls_control));
-   /* The layer this pass loads holds one value everywhere (struct
-    * hk_zclear_state): start the tiles from it instead of reading it back.
-    * Only the load bit and the background depth change. */
-   if (unlikely(hk_zclear_stream_starts(cs))) {
+   if (unlikely(cover_elide_z_load)) {
+      /* Buffered first draw proved to cover the whole attachment and overwrite
+       * every sample's depth: drop the initial DRAM depth load at submit time
+       * without mutating the shared recording. */
+      struct agx_zls_control_packed word = cs->cr.zls_control;
+      agx_unpack(NULL, &word, ZLS_CONTROL, control);
+      if (control.z_load) {
+         control.z_load = false;
+         agx_pack(&word, ZLS_CONTROL, cfg) {
+            cfg = control;
+         }
+         memcpy(&c->zls_ctrl, &word, sizeof(word));
+      }
+   } else if (unlikely(hk_zclear_stream_starts(cs))) {
+      /* The layer this pass loads holds one value everywhere (struct
+       * hk_zclear_state): start the tiles from it instead of reading it back.
+       * Only the load bit and the background depth change. */
       struct agx_zls_control_packed word = cs->cr.zls_control;
       agx_unpack(NULL, &word, ZLS_CONTROL, control);
       if (control.z_load && !control.s_load && !control.s_store) {
@@ -2601,6 +2615,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
    const bool precise_tile_evictions = queue->sync.precise_tile_evictions;
    const bool direct_single_footprints = queue->sync.direct_single_footprints;
    const bool load_hazard_frag = queue->sync.load_hazard_frag;
+   const bool ta_waits_previous = queue->sync.ta_waits_previous;
 
    memset(&queue->sync, 0, sizeof(queue->sync));
    queue->gpu_wait_generation++;
@@ -2610,6 +2625,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
    queue->sync.precise_tile_evictions = precise_tile_evictions;
    queue->sync.direct_single_footprints = direct_single_footprints;
    queue->sync.load_hazard_frag = load_hazard_frag;
+   queue->sync.ta_waits_previous = ta_waits_previous;
    /* The submission that starts it waits for all sibling work too. */
    memset(queue->sib.submitted[0], 0, sizeof(queue->sib.submitted[0]));
    hk_queue_set_sib_used(queue, false);
@@ -8642,7 +8658,7 @@ check_ts_aliases:
                detail.text[0] = 0;
                order.detail = &detail;
             }
-            if (unlikely(queue->cover_pending && cs->cover_draw.bg.usc &&
+            if (unlikely(queue->cover_pending && hk_cover_cs_pending(cs) &&
                          cs->cmd == cmdbuf && !cs->stream_owner)) {
                /* Segments can trim or renumber command buffers. Compare
                 * original indices, using the first occurrence on replay. */
@@ -8655,9 +8671,14 @@ check_ts_aliases:
                   }
                }
             }
-            const struct hk_bg_eot *bg = hk_cover_background_ordered(
+            const bool cover_hit = hk_cover_cs_applies_ordered(
                cs, queue->cover_inputs_ready, order, &cover_miss);
-            if (!asahi_fill_vdm_command(dev, cs, bg, &cmd.legacy)) {
+            const struct hk_bg_eot *bg =
+               (cover_hit && cs->cover_draw.bg.usc) ? &cs->cover_draw.bg
+                                                    : &cs->cr.bg.main;
+            const bool cover_elide_z_load = cover_hit && cs->cover_draw.depth;
+            if (!asahi_fill_vdm_command(dev, cs, bg, cover_elide_z_load,
+                                        &cmd.legacy)) {
                hk_queue_reset_submit_payload(queue);
                if (unlikely(anatomy))
                   hk_frame_anatomy_end_submit(anatomy, dev, queue,
@@ -8793,7 +8814,9 @@ check_ts_aliases:
              * it has a small known primitive bound and cannot overflow the
              * tiler heap into a partial render whose fragment work could run
              * before frag_prior. FRAGMENT_BARRIERS via ta_cover is for renders
-             * of any size. */
+             * of any size. Such a small render also names no render that the
+             * tiling of one in its whole prefix is known to have waited for
+             * (hk_drm_g17p_tiling_waited()). */
             const bool g17p_no_overflow =
                cs->g17p_pass_begins && cs->g17p_pass_ends &&
                !cs->g17p_mesh_output &&
@@ -8810,7 +8833,22 @@ check_ts_aliases:
                const uint64_t vertex = hk_drm_render_prefix(
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
-               if (g17p_staged) {
+               const bool waited =
+                  g17p_no_overflow &&
+                  hk_drm_g17p_tiling_waited(whole, vertex,
+                                            queue->sync.ta_waited);
+               if (waited) {
+                  if (g17p_staged) {
+                     ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE;
+                     ta_command_prior[HK_SYNC_VDM] = 0;
+                  } else {
+                     cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+                  }
+                  /* Those renders have finished all the same, so the renders
+                   * after this one keep the cover it gave them by waiting. */
+                  hk_drm_g17p_tiling_cover_staged(vertex,
+                                                  &queue->sync.ta_cover);
+               } else if (g17p_staged) {
                   if (g17p_no_overflow &&
                       hk_drm_g17p_tiling_drop_covered(
                          base, nr_vdm, whole, vertex, &ta_vdm_barrier,
@@ -8840,6 +8878,15 @@ check_ts_aliases:
                      queue->sync.ta_cover = next_cover;
                   }
                }
+
+               const bool names_render =
+                  g17p_staged
+                     ? ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+                          ta_command_prior[HK_SYNC_VDM] != 0
+                     : whole != 0 && !(cmd.legacy.flags &
+                                       DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+               if (queue->sync.ta_waits_previous && names_render)
+                  queue->sync.ta_waited = base + nr_vdm + 1;
             }
             if (g17p_staged) {
                cmd.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
@@ -8866,7 +8913,8 @@ check_ts_aliases:
                cmd.legacy.flags |= DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
             if (unlikely(anatomy))
                hk_frame_anatomy_render(anatomy, dev, cs, sync, &cmd.legacy, i,
-                                       nr_vdm + nr_cdm, payload->size, bg, cover_miss,
+                                       nr_vdm + nr_cdm, payload->size, bg,
+                                       cover_elide_z_load, cover_miss,
                                        order.detail);
             header.size = hk_drm_render_command_size(
                agx_chip_agx3_path(dev->dev.chip),
@@ -18172,6 +18220,9 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.precise_tile_evictions = true;
    queue->sync.direct_single_footprints = true;
    queue->sync.load_hazard_frag = dev->load_hazard_frag;
+   queue->sync.ta_waits_previous =
+      dev->dev.aurora_v2 &&
+      agx_aurora_v2_tiling_waits_previous(&dev->dev.aurora_v2->info);
    queue->sync.serialize =
       !dev->dev.aurora_v2 &&
       agx_chip_command_stream_generation(dev->dev.chip) ==

@@ -256,11 +256,24 @@ struct recent_tile_index {
    uint16_t next[HK_SYNC_RECENT_FOOTPRINTS];
 };
 
-/* Tile hazards: see hk_sync.h. */
+static inline bool
+va_ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)
+{
+   return a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1;
+}
+
+/* Tile hazards: see hk_sync.h. Split depth/stencil images share one VkImage
+ * pointer across distinct plane GPU VA spans; when both footprints have exact
+ * complete-plane VA spans that are disjoint, they touch separate planes and
+ * cannot share a tile. */
 static bool
 footprints_share_tile(const struct hk_sync_footprint *a,
                       const struct hk_sync_footprint *b)
 {
+   if (a->va_exact && b->va_exact &&
+       !va_ranges_overlap(a->va_start, a->va_end, b->va_start, b->va_end))
+      return false;
+
    return (a->preserve || b->preserve) &&
           a->image == b->image && a->level == b->level &&
           a->layer0 < b->layer1 && b->layer0 < a->layer1 &&
@@ -277,12 +290,6 @@ footprints_whole_tiles(const struct hk_sync_footprint *a,
                        const struct hk_sync_footprint *b)
 {
    return !a->partial && !b->partial;
-}
-
-static inline bool
-va_ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)
-{
-   return a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1;
 }
 
 /* Exact attachment overlap for pure COLOR_ATTACHMENT_OUTPUT ->

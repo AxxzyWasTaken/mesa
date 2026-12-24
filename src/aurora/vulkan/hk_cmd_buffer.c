@@ -687,6 +687,9 @@ hk_lazy_twin_patch_build_root(
    const uint32_t copy_size =
       MIN2(site->root_size, (uint32_t)sizeof(copy));
    memcpy(&copy, site->root_cpu, copy_size);
+   /* The recorded root can end before these, and the twin can read them: the
+    * min/max emulation loads the sampler state from the sampler heap. */
+   hk_root_set_device_constants(&copy, alloc->dev);
 
    uint64_t const_va = 0;
    if (twin_s->data_size) {
@@ -1518,6 +1521,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    memset(cmd->g17p_vdm_recent_allocations, 0,
           sizeof(cmd->g17p_vdm_recent_allocations));
    memset(cmd->g17p_vdm_recent_bos, 0, sizeof(cmd->g17p_vdm_recent_bos));
+   memset(cmd->gpu_chunks, 0, sizeof(cmd->gpu_chunks));
 
    if (cmd->used_gfx)
       hk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
@@ -3886,26 +3890,33 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
          return true;
    }
 
-   /* Keep queued single-VA tiled uploads open across deferrable transfer
-    * visibility and coherent transfer barriers when no graphics, image, or
-    * app-compute work is open. Overlapping follow-up uploads flush the batch
-    * and emit the accumulated synthetic visibility barrier before queueing. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_tiled_upload_pending *p = &cmd->tiled_upload_pending;
    struct hk_cs *cs = cmd->current_cs.cs;
-   if (!p->single_address_ok || !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
-       HK_PERF(dev, FULLCDMBARRIER) ||
+   if (!p->single_address_ok || HK_PERF(dev, FULLCDMBARRIER) ||
        !hk_cdm_flush_recorded(dev) || cmd->sync.in_pass ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx || cmd->state.as_build_recording ||
-       cmd->state.cs.cdm_stream_has_images || hk_cmd_alias_scope(cmd) ||
        hk_sync_dependency_has_host_access(dep) ||
-       (cs && (!cs->has_unflushed_xfer_write || cs->as_build ||
-               cs->imm_writes.size)))
+       (cs && (cs->as_build || cs->imm_writes.size)))
       return false;
 
-   if (!hk_dependency_is_deferrable_xfer_visibility(dep) &&
-       !hk_dependency_is_coherent_xfer_barrier(dep))
+   /* As for queued buffer copies, a dependency between transfers leaves the
+    * queue open whatever else the stream holds, and even while other memory
+    * has a second address: each upload in the queue reaches its memory through
+    * the only one, so an upload that depends on it overlaps it and flushes the
+    * batch. Any other transfer drains the queue, and the synthetic barrier
+    * behind the batch has memory scope if the device needs it.
+    *
+    * Across deferrable transfer visibility and coherent transfer barriers, the
+    * queue stays open only when no image or app-compute work is open and no
+    * memory has a second address. */
+   if (!hk_dependency_is_xfer_only(dep) &&
+       (!agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
+        cmd->state.cs.cdm_stream_has_images || hk_cmd_alias_scope(cmd) ||
+        (cs && !cs->has_unflushed_xfer_write) ||
+        (!hk_dependency_is_deferrable_xfer_visibility(dep) &&
+         !hk_dependency_is_coherent_xfer_barrier(dep))))
       return false;
 
    /* brl_discard_init_prepare() can turn a buffer or memory barrier
@@ -14376,34 +14387,39 @@ hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
                                        ? cmd->state.pending_z_store.image
                                        : NULL;
    if (z_image) {
-      for (unsigned p = 0; p < z_image->plane_count; ++p) {
-         const uint64_t base = z_image->planes[p].addr;
-         const uint64_t end = base + z_image->planes[p].layout.size_B;
-         if (!base || (addr < end && base < addr + size)) {
-            cmd->state.pending_z_store.cs = NULL;
-            break;
+      if (hk_image_va_unknown_or_external(z_image) ||
+          (size && (!addr || addr + size < addr))) {
+         cmd->state.pending_z_store.cs = NULL;
+      } else if (size) {
+         for (unsigned p = 0; p < z_image->plane_count; ++p) {
+            const uint64_t base = z_image->planes[p].addr;
+            const uint64_t end = base + z_image->planes[p].layout.size_B;
+            if (addr < end && base < addr + size) {
+               cmd->state.pending_z_store.cs = NULL;
+               break;
+            }
          }
       }
    }
 
    if (!cmd->state.deferred_clear_count) {
-      if (cmd->state.pending_z_store.cs)
-         cmd->state.deferred_clear_hold = true;
+      cmd->state.deferred_clear_hold = cmd->state.pending_z_store.cs != NULL;
       return;
    }
 
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
       const struct hk_image *image = cmd->state.deferred_clear[i].image;
-      if ((image->vk.create_flags &
-           (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) &&
-          hk_image_va_unknown_or_external(image)) {
+      if (((image->vk.create_flags &
+            (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) &&
+           hk_image_va_unknown_or_external(image)) ||
+          (size && (!addr || addr + size < addr))) {
          hk_flush_deferred_clears(cmd);
          return;
       }
       for (unsigned p = 0; p < image->plane_count; ++p) {
          const uint64_t base = image->planes[p].addr;
          const uint64_t end = base + image->planes[p].layout.size_B;
-         if (!base || (addr < end && base < addr + size)) {
+         if (!base || (size && addr < end && base < addr + size)) {
             hk_flush_deferred_clears(cmd);
             return;
          }

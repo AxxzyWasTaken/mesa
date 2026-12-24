@@ -5419,6 +5419,42 @@ test_agx3_tiled_upload_pending_barrier_keep_chip(enum agx_chip chip,
    assert(f.cs.stats.flushes == 0);
    assert(f.cs.pending_xfer_requires_global_store);
 
+   /* 4. The transitions around a copy, all between copy stages, keep the batch
+    *    open too, whatever the stream holds: image writes, a strong flush with
+    *    no transfer behind it, or, as long as the batch reaches its memory at
+    *    the only address, other memory with a second address. */
+   VkImageMemoryBarrier2 copy_ib = ro_ib;
+   copy_ib.srcAccessMask = 0;
+   copy_ib.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+   copy_ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   copy_ib.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   copy_ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   const VkDependencyInfo copy_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &copy_ib,
+   };
+   for (unsigned i = 0; i < 8; ++i) {
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = i & 1;
+      if (i & 2)
+         hk_sync_note_xfer_write(&f.cmd, &f.cs);
+      p_atomic_set(&f.dev.alias_live, i >> 2);
+      f.cmd.tiled_upload_pending.crossed_barrier = false;
+      f.cmd.tiled_upload_pending.crossed_dst_stages = 0;
+      f.cmd.tiled_upload_pending.crossed_dst_access = 0;
+      hk_CmdPipelineBarrier2(cb, &copy_dep);
+      assert(f.cmd.tiled_upload_pending.count == 1);
+      assert(f.cmd.tiled_upload_pending.crossed_barrier);
+      assert(f.cmd.tiled_upload_pending.crossed_dst_stages ==
+             VK_PIPELINE_STAGE_2_COPY_BIT);
+      assert(f.cmd.tiled_upload_pending.crossed_dst_access ==
+             VK_ACCESS_2_TRANSFER_WRITE_BIT);
+      /* The barrier still orders the stream before the batch. */
+      assert(!f.cs.app_dispatch_end && !f.cs.overlap_precomp_end);
+   }
+   p_atomic_set(&f.dev.alias_live, 0);
+
    /* Reset fake count cleanly before teardown (avoid flushing NULL table). */
    f.cmd.tiled_upload_pending.count = 0;
    util_dynarray_fini(&f.cmd.alias_sites);

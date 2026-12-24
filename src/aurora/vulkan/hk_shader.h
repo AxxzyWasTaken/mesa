@@ -1200,14 +1200,22 @@ hk_deserialize_nested_nir_with_options(
 nir_shader *hk_deserialize_nested_nir(void *mem_ctx, const void *data,
                                       size_t size, mesa_shader_stage stage);
 
-/* Bound queued Tier 1 re-optimization work well below util_queue's 512-job /
- * 256 MiB blocking watermark so bulk PSO precompile thread pools never sleep
- * on has_space_cond waiting for background reopt workers; once saturated,
- * callers compile Tier 1 directly across all available caller threads.
- * Queued jobs store compressed serialized NIR instead of live ralloc IR trees.
- */
-#define HK_REOPT_MAX_PENDING_JOBS  256u
-#define HK_REOPT_MAX_PENDING_BYTES (32u * 1024u * 1024u)
+/* How much Tier 1 work may wait for the background workers. Past either limit
+ * the application's thread compiles Tier 1 itself, which takes several times as
+ * long as Tier 0, and seconds for the largest shaders. A program that creates
+ * thousands of pipelines at once has to stay below both.
+ *
+ * A job holds compressed serialized NIR, typically 10 to 30 KiB. The bytes
+ * bound the memory. The number of jobs only bounds the queues, which have room
+ * for all of them, so adding a job never waits and never moves the others. */
+#define HK_REOPT_MAX_PENDING_JOBS 16384u
+
+static inline uint64_t
+hk_reopt_max_pending_bytes(uint64_t sysmem_B)
+{
+   const uint64_t MiB = 1024 * 1024;
+   return CLAMP(sysmem_B / 128, 32 * MiB, 192 * MiB);
+}
 
 static inline bool
 hk_reopt_try_reserve(uint32_t *pending_jobs, uint64_t *pending_bytes,

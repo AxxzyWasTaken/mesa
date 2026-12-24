@@ -332,6 +332,7 @@ hk_get_device_extensions(const struct agx_device *dev,
        * spilling graphics shaders (agx_has_descriptor_buffer). */
       .EXT_descriptor_buffer = agx_has_descriptor_buffer(dev),
       .EXT_descriptor_indexing = true,
+      .EXT_discard_rectangles = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = false,
 #endif
@@ -1794,6 +1795,9 @@ hk_get_device_properties(const struct agx_device *dev,
 
       /* VK_EXT_custom_border_color */
       .maxCustomBorderColorSamplers = 1 << 20,
+
+      /* VK_EXT_discard_rectangles */
+      .maxDiscardRectangles = MESA_VK_MAX_DISCARD_RECTANGLES,
 
       /* VK_EXT_descriptor_buffer. A descriptor-buffer set is the same memory
        * a descriptor pool hands out, so every size is the binding stride of

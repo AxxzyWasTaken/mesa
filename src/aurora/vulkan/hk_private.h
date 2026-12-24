@@ -95,6 +95,9 @@ enum hk_cmd_slab_class {
    HK_CMD_SLAB_COUNT,
 };
 
+#define HK_CMD_SLAB_GPU_FIRST HK_CMD_SLAB_VDM_GPU
+#define HK_CMD_SLAB_GPU_COUNT (HK_CMD_SLAB_COUNT - HK_CMD_SLAB_GPU_FIRST)
+
 enum hk_cmd_bo_type {
    HK_CMD_BO_MAIN,
    HK_CMD_BO_USC,

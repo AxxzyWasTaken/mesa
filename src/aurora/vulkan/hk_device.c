@@ -1660,6 +1660,12 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
          hk_twin_prebuild_init(dev);
    }
 
+   /* A replay has no workers, but reserves its jobs all the same. */
+   uint64_t sysmem_B = 0;
+   os_get_total_physical_memory(&sysmem_B);
+   dev->reopt.max_jobs = HK_REOPT_MAX_PENDING_JOBS;
+   dev->reopt.max_bytes = hk_reopt_max_pending_bytes(sysmem_B);
+
    const bool tier0_requested = hk_device_tier0_reopt_requested(
       &instance->vk.app_info, util_get_process_name());
    if (hk_device_tier0_reopt_supported(dev->dev.chip, tier0_requested,
@@ -1668,11 +1674,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
       const unsigned reopt_flags = UTIL_QUEUE_INIT_RESIZE_IF_FULL |
                                    UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY;
-      const bool queue_ok =
-         util_queue_init(&dev->reopt.queue, "hk:reopt", 512, reopt_threads,
-                         reopt_flags, NULL);
-      if (queue_ok && util_queue_init(&dev->reopt.recover_queue, "hk:recover",
-                                      512, 1, reopt_flags, NULL)) {
+      const bool queue_ok = util_queue_init(&dev->reopt.queue, "hk:reopt",
+                                            HK_REOPT_MAX_PENDING_JOBS,
+                                            reopt_threads, reopt_flags, NULL);
+      if (queue_ok &&
+          util_queue_init(&dev->reopt.recover_queue, "hk:recover",
+                          HK_REOPT_MAX_PENDING_JOBS,
+                          MAX2(reopt_threads / 2u, 1u), reopt_flags, NULL)) {
          mtx_init(&dev->reopt.pause_mtx, mtx_plain);
          cnd_init(&dev->reopt.pause_cnd);
          dev->reopt.pause_count = 0;

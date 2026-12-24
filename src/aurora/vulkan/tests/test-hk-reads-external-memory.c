@@ -183,6 +183,8 @@ fixture_init(struct fixture *f, enum agx_chip chip)
                          NULL));
    mtx_init(&dev->reopt.pause_mtx, mtx_plain);
    cnd_init(&dev->reopt.pause_cnd);
+   dev->reopt.max_jobs = HK_REOPT_MAX_PENDING_JOBS;
+   dev->reopt.max_bytes = hk_reopt_max_pending_bytes(0);
    dev->reopt.initialized = true;
    dev->reopt.enabled = true;
 }

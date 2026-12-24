@@ -10,6 +10,7 @@ files_asahi = files(
   'agx_pipe.c',
   'agx_nir_lower_sysvals.c',
   'agx_nir_lower_bindings.c',
+  'agx_nir_lower_corners.c',
   'agx_nir_lower_point_size.c',
   'agx_native_descriptor.c',
   'agx_query.c',
@@ -310,6 +311,37 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  # Copies of depth and stencil images as glCopyImageSubData() makes them.
+  asahi_stencil_copy_test = executable(
+    'asahi-stencil-copy',
+    files('tests/test-agx-stencil-copy.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g13g', 'g16g', 'g17p', 'g17s', 'g17s-kernel', 'g18g']
+    test(
+      'asahi-' + chip + '-stencil-copy',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_stencil_copy_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_blit_reload_test = executable(
     'asahi-blit-reload',
     files('tests/test-agx-blit-reload.c'),
@@ -340,6 +372,68 @@ if with_tests and with_tools.contains('drm-shim')
         'ASAHI_GL_NOOP_SHIM=1',
         'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
       ] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Render targets whose view the compressed texture does not take.
+  asahi_render_view_test = executable(
+    'asahi-render-view',
+    files('tests/test-agx-render-view.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g13g', 'g16g', 'g17p', 'g17s', 'g17s-kernel', 'g18g']
+    test(
+      'asahi-' + chip + '-render-view',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_render_view_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Copies and decompression of multisampled images keep every sample.
+  asahi_msaa_copy_test = executable(
+    'asahi-msaa-copy',
+    files('tests/test-agx-msaa-copy.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g13g', 'g16g', 'g17p', 'g17s', 'g17s-kernel', 'g18g']
+    test(
+      'asahi-' + chip + '-msaa-copy',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_msaa_copy_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
       suite : ['asahi'],
     )
   endforeach
@@ -906,6 +1000,27 @@ if with_tests and with_tools.contains('drm-shim')
       ],
       suite : ['asahi'],
     )
+
+    # The state tracker does this for a driver without clip planes, and that
+    # is the same on every chip.
+    asahi_clip_distance_enable_test = executable(
+      'asahi-clip-distance-enable',
+      files('tests/test-agx-clip-distance-enable.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_dl],
+    )
+    test(
+      'asahi-clip-distance-enable',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_clip_distance_enable_test],
+      env : [
+        'ASAHI_SHIM_CHIP=g13g',
+        'GALLIUM_NOOP=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        '__EGL_VENDOR_LIBRARY_FILENAMES=' + join_paths(meson.project_build_root(), 'src/egl/devenv_glvnd_egl.json'),
+      ],
+      suite : ['asahi'],
+    )
   endif
 
   asahi_submit_test = executable(
@@ -1325,6 +1440,48 @@ if with_tests and with_tools.contains('drm-shim')
             (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
                                'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
       suite : ['asahi'],
+    )
+  endforeach
+
+  # The corners of triangles if the shader sets their size.
+  asahi_corner_point_size_test = executable(
+    'asahi-corner-point-size',
+    files('tests/test-agx-corner-point-size.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  # On M5, the draw module has two ways to run the shaders: with LLVM and
+  # without.
+  foreach run : [['g13g', 'true'], ['g14g', 'true'], ['g15g', 'true'],
+                 ['g15s', 'true'], ['g16g', 'true'], ['g16s', 'true'],
+                 ['g17p', 'true'], ['g17s', 'true'], ['g17s-kernel', 'true'],
+                 ['g17s-kernel', 'false'], ['g18g', 'true']]
+    test(
+      'asahi-' + run[0] + '-corner-point-size' +
+        (run[1] == 'true' ? '' : '-no-llvm'),
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_corner_point_size_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + run[0], 'MESA_SHADER_CACHE_DISABLE=true',
+             'DRAW_USE_LLVM=' + run[1]] +
+            (run[0] == 'g17s-kernel' ? ['ASAHI_SHIM_M5_EXPECT_VALID=1'] : []) +
+            (run[0] == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                                 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
+      suite : ['asahi'],
+      timeout : 120,
     )
   endforeach
 

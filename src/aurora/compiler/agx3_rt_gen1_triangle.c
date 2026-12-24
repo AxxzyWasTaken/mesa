@@ -106,8 +106,8 @@ static void two_product(struct stream *s,unsigned p,unsigned q,unsigned a,unsign
 }
 /* Triangle B's exact path forms the products of its own edges v2-v3 and
  * v1-v3 but not of the edge v1-v2 it shares with A; form those first, in
- * registers the rest of the body never reads (84..93), while the projected
- * coordinates are intact. */
+ * registers that hold nothing here (84..93), while the projected coordinates
+ * are intact. */
 static void prepare_second(struct stream *s){
  prepare_policy(s,true);
  imm32(s,92,UINT32_C(0xbf800000),"negative-one");
@@ -156,17 +156,17 @@ static void finish_second(struct stream *s){
  * non-opaque triangles under COMMIT_OPAQUE are cleanly ignored without touching
  * the instance mask at 1792.
  *
- * Omitting the non-opaque enqueue arm (ops 355..493) also removes the
+ * Omitting the non-opaque enqueue arm (ops 258..423) also removes the
  * scoreboard waits on that path for the asynchronous SCS loads issued at ops
- * 169 (slot 2 -> r18) and 170 (slot 3 -> r74), which are consumed right after
- * the merge at ops 496/501/502. Replace op 494 (clr r19, exclusive to the
- * non-opaque arm; op 354 branches past it to op 495) with a 16-bit
- * `r19 = r19 & 0` carrying wait mask 0x3f so r18/r74 are drained before op 496
+ * 158 (slot 2 -> r18) and 159 (slot 3 -> r74), which are consumed right after
+ * the merge at ops 426/431/432. Replace op 424 (clr r19, exclusive to the
+ * non-opaque arm; op 257 branches past it to op 425) with a 16-bit
+ * `r19 = r19 & 0` carrying wait mask 0x3f so r18/r74 are drained before op 426
  * without adding instructions to the opaque fast path.
  *
- * Only the queue full check and its if/else frame (ops 514..522 and 531)
- * are queue handling. Keep ops 523..530: op 511 loads the default leaf
- * action 0x4000, op 524 selects its replacement and ops 525..530
+ * Only the queue full check and its if/else frame (ops 440..448 and 457)
+ * are queue handling. Keep ops 449..456: op 437 loads the default leaf
+ * action 0x4000, op 450 selects its replacement and ops 451..456
  * conditionally update the hit word at query offset 260. Skipping them
  * left every finished leaf at 0x4000, and traversal measurably ended at
  * the first leaf it finished. */
@@ -175,8 +175,8 @@ static void finish_second(struct stream *s){
 static bool
 agx3b_triangle_compact_skip(unsigned j)
 {
-   return (j >= 355u && j <= 493u) || (j >= 514u && j <= 522u) ||
-          j == 531u;
+   return (j >= 258u && j <= 423u) || (j >= 440u && j <= 448u) ||
+          j == 457u;
 }
 
 static void body(struct stream *s,bool corrected,bool compact){
@@ -184,10 +184,10 @@ static void body(struct stream *s,bool corrected,bool compact){
  for(unsigned j=0;j<TRI_COUNT;j++){
   const struct agx3_rt_gen1_native_op *op=&agx3_rt_gen1_triangle_ops[j];positions[j]=s->size;
   if(compact&&agx3b_triangle_compact_skip(j))continue;
-  if(corrected&&op->offset==620)prepare_policy(s,false);
-  if(corrected&&op->offset==1096)prepare_second(s);
+  if(corrected&&op->offset==556)prepare_policy(s,false);
+  if(corrected&&op->offset==984)prepare_second(s);
   uint8_t bytes[16],n;
-  if(compact&&j==494u){
+  if(compact&&j==424u){
    RT_ENSURE(agx3_alu_bit_imm(AGX_ISA_ENCODING_AGX3B,AGX3_ALU_BAND,true,19,19,0,AGX3_ALU_HINT_NONE,0x3f,bytes,&n));
    append(s,bytes,n,"compact-drain-scoreboard",op->offset);
    continue;
@@ -206,11 +206,11 @@ static void body(struct stream *s,bool corrected,bool compact){
   }
   else RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,op->fields,op->nfields,NULL,0,bytes,&n));
   RT_ENSURE(n==op->size);append(s,bytes,n,agx3_mnemonic_name(op->name),op->offset);
-  if(corrected){switch(op->offset){case 648:residual_zero(s,72,10,76,78,1,512,1024);break;case 700:residual_zero(s,80,82,84,86,2,2048,4096);break;case 722:residual_zero(s,88,18,90,92,4,8192,16384);break;case 908:finish_policy(s,72);break;
+  if(corrected){switch(op->offset){case 584:residual_zero(s,72,10,76,78,1,512,1024);break;case 636:residual_zero(s,80,82,84,86,2,2048,4096);break;case 658:residual_zero(s,88,18,90,92,4,8192,16384);break;case 844:finish_policy(s,72);break;
    /* Triangle B: edge v2-v3 (products 38/16, residuals 24/4), edge v1-v3
     * (76/14, residuals 48/2), then its validity, which the native code
     * leaves in 16. */
-   case 1148:residual_zero(s,38,16,24,4,2,2048,4096);break;case 1170:residual_zero(s,76,14,48,2,4,8192,16384);break;case 1390:finish_second(s);break;default:break;}}
+   case 1036:residual_zero(s,38,16,24,4,2,2048,4096);break;case 1058:residual_zero(s,76,14,48,2,4,8192,16384);break;case 1278:finish_second(s);break;default:break;}}
  }
  for(unsigned j=0;j<TRI_COUNT;j++){
   if(compact&&agx3b_triangle_compact_skip(j))continue;
@@ -246,7 +246,16 @@ agx3b_rt_gen1_compact_triangle_body_generate(uint8_t *out, size_t capacity, size
 {
    return triangle_body_generate(true, out, capacity, length);
 }
-static const uint8_t triangle_constants[92] = {0x00,0x00,0x00,0x40,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x3f,0x00,0x01,0x00,0x02,0x00,0x00,0x40,0x00,0xff,0xff,0xff,0xbf,0x01,0x08,0x01,0x10,0x00,0x20,0x00,0x80,0x00,0x00,0xe0,0x01,0x00,0x00,0xc0,0x7f,0x00,0x00,0x00,0x80,0x00,0x00,0x00,0xc0,0xff,0xff,0xff,0xe0,0xe0,0x0f,0xff,0x0f,0x00,0x10,0x01,0x18,0x01,0x20,0x00,0x28,0x01,0x28,0x00,0x40,0x00,0xc0,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x20,0x00,0x01,0x00,0x80,0x7f,0xff,0xff,0xff,0x7f,0xff,0xff,0x1f,0xfe};
+/* Dword n of the constants is uniform u(4 + 2n) of the program. What a triangle
+ * is tested for by its own state, one of each pair, is a mask in dwords
+ *   5, 11   the ray's cull bit for a triangle whose edge functions add up to a
+ *           negative or a positive number (the leaf's second triangle, which
+ *           runs the other way round, has them swapped)
+ *   20, 21  the control word's SkipTriangles and cull bit for a triangle that
+ *           is not opaque, and for one that is
+ * and dword 9 is the distance of a triangle the ray does not hit, +infinity.
+ * See test/test-agx3-rt-gen1-triangle.c. */
+static const uint8_t triangle_constants[92] = {0x00,0x00,0x00,0x40,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x3f,0x00,0x01,0x00,0x02,0x00,0x00,0x40,0x00,0x00,0x00,0x04,0x00,0x01,0x08,0x01,0x10,0x00,0x20,0x00,0x80,0x00,0x00,0xe0,0x01,0x00,0x00,0x80,0x7f,0x00,0x00,0x00,0x80,0x00,0x00,0x08,0x00,0xff,0xff,0xff,0xe0,0xe0,0x0f,0xff,0x0f,0x00,0x10,0x01,0x18,0x01,0x20,0x00,0x28,0x01,0x28,0x00,0x40,0x00,0xc0,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0x04,0x40,0x00,0x00,0x02,0x40,0xff,0xff,0x1f,0xfe};
 void
 agx3_rt_gen1_triangle_constants(const uint8_t **data, size_t *length)
 {

@@ -283,6 +283,10 @@ hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool, enum hk_cmd_slab_class class,
    if (!size || size > max_size || !alignment || !ptr || !allocation)
       return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
+   /* Otherwise every span would leave a hole behind it that is too small for
+    * any other, and the heap walks all of them for each allocation. */
+   assert(size % alignment == 0);
+
    simple_mtx_lock(&dev->vdm.lock);
    uint64_t addr = 0;
    struct hk_vdm_slab *owner = NULL;
@@ -492,6 +496,84 @@ hk_cmd_pool_free_vdm_span(struct hk_cmd_pool *pool,
       list_del(&old->link);
       pool->num_free_vdm_spans--;
       hk_device_free_span(dev, old);
+   }
+}
+
+void
+hk_cmd_gpu_begin(const struct hk_cmd_buffer *cmd,
+                 struct hk_cmd_gpu_build *build)
+{
+   static_assert(sizeof(build->saved) == sizeof(cmd->gpu_chunks),
+                 "one chunk per GPU-written slab class");
+   memcpy(build->saved, cmd->gpu_chunks, sizeof(build->saved));
+   list_inithead(&build->spans);
+}
+
+VkResult
+hk_cmd_gpu_alloc(struct hk_cmd_buffer *cmd, struct hk_cmd_gpu_build *build,
+                 enum hk_cmd_slab_class class, uint64_t size,
+                 uint32_t alignment, struct hk_cmd_gpu_piece *piece)
+{
+   struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
+
+   /* A span starts at a multiple of HK_CMD_SPAN_SIZE. */
+   assert(hk_cmd_slab_is_gpu_only(class));
+   assert(util_is_power_of_two_nonzero(alignment) &&
+          alignment <= HK_CMD_SPAN_SIZE);
+   if (!size || size > HK_CMD_SLAB_MAX_SIZE)
+      return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   struct hk_cmd_gpu_chunk *chunk =
+      &cmd->gpu_chunks[class - HK_CMD_SLAB_GPU_FIRST];
+   struct hk_vdm_allocation *span = chunk->span;
+   uint64_t offset = align64(chunk->cursor, alignment);
+
+   if (!span || offset + size > span->size) {
+      const bool new_chunk = size <= HK_CMD_GPU_PIECE_MAX;
+      uint64_t span_size = align64(size, HK_CMD_SPAN_SIZE);
+      if (new_chunk) {
+         const uint64_t next_size =
+            span ? MIN2(span->size * 2, HK_CMD_GPU_CHUNK_MAX) : 0;
+         span_size = util_next_power_of_two64(MAX2(span_size, next_size));
+      }
+
+      struct agx_ptr ptr;
+      const VkResult result = hk_cmd_pool_alloc_span(
+         pool, class, span_size, HK_CMD_SPAN_SIZE, &ptr, &span);
+      if (result != VK_SUCCESS)
+         return result;
+
+      list_addtail(&span->link, &build->spans);
+      offset = 0;
+      if (new_chunk)
+         chunk->span = span;
+   }
+
+   if (span == chunk->span)
+      chunk->cursor = offset + size;
+
+   *piece = (struct hk_cmd_gpu_piece){
+      .addr = span->addr + offset,
+      .alias = span->alias ? span->alias + offset : 0,
+   };
+   return VK_SUCCESS;
+}
+
+void
+hk_cmd_gpu_commit(struct hk_cmd_buffer *cmd, struct hk_cmd_gpu_build *build)
+{
+   list_splicetail(&build->spans, &cmd->vdm_allocations);
+   list_inithead(&build->spans);
+}
+
+void
+hk_cmd_gpu_abort(struct hk_cmd_buffer *cmd, struct hk_cmd_gpu_build *build)
+{
+   memcpy(cmd->gpu_chunks, build->saved, sizeof(cmd->gpu_chunks));
+   list_for_each_entry_safe(struct hk_vdm_allocation, span, &build->spans,
+                            link) {
+      list_del(&span->link);
+      hk_device_free_span(hk_cmd_buffer_device(cmd), span);
    }
 }
 

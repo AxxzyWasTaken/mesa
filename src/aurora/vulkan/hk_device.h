@@ -400,10 +400,14 @@ struct hk_device {
       bool initialized;
       bool enabled;
       uint32_t stopping;
+      /* The limits of pending_* and, separately, of recover_*
+       * (hk_reopt_try_reserve()). */
+      uint32_t max_jobs;
+      uint64_t max_bytes;
       uint32_t pending_jobs;
       uint64_t pending_bytes;
       /* The same for shaders loaded in Tier 0, see hk_tier1_recover(). There
-       * can be hundreds as soon as a program starts. New shaders must not wait
+       * can be thousands as soon as a program starts. New shaders must not wait
        * behind them: once pending_jobs is at its limit, the application's
        * thread compiles Tier 1. */
       struct util_queue recover_queue;

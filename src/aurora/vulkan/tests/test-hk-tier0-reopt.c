@@ -224,6 +224,21 @@ test_reopt_budget_reservation(void)
 }
 
 static void
+test_reopt_byte_limit(void)
+{
+   const uint64_t MiB = 1024 * 1024, GiB = 1024 * MiB;
+
+   /* Unknown or small memory keeps the least, large memory stays well below
+    * the 256 MiB of jobs at which util_queue makes the caller wait. */
+   CHECK(hk_reopt_max_pending_bytes(0) == 32 * MiB);
+   CHECK(hk_reopt_max_pending_bytes(2 * GiB) == 32 * MiB);
+   CHECK(hk_reopt_max_pending_bytes(8 * GiB) == 64 * MiB);
+   CHECK(hk_reopt_max_pending_bytes(16 * GiB) == 128 * MiB);
+   CHECK(hk_reopt_max_pending_bytes(24 * GiB) == 192 * MiB);
+   CHECK(hk_reopt_max_pending_bytes(512 * GiB) == 192 * MiB);
+}
+
+static void
 test_reopt_nested_nir_options_roundtrip(void)
 {
    nir_shader_compiler_options custom_opts = agx_nir_options;
@@ -258,6 +273,7 @@ main(void)
    test_fast_compile_cross_chip();
    test_texture_loop();
    test_reopt_budget_reservation();
+   test_reopt_byte_limit();
    test_reopt_nested_nir_options_roundtrip();
    glsl_type_singleton_decref();
    puts("PASS hk_tier0_reopt");

@@ -1355,6 +1355,234 @@ opt_fmulz_abs_min_alu(nir_builder *b, nir_alu_instr *alu, void *data)
    return true;
 }
 
+#define MAX_MINMAX_LEAVES 8
+
+struct minmax_leaves {
+   nir_scalar v[MAX_MINMAX_LEAVES];
+   unsigned count;
+   unsigned abs;
+   unsigned fp_math_ctrl;
+};
+
+static bool
+is_abs(const nir_def *def)
+{
+   const nir_alu_instr *alu = nir_def_as_alu_or_null(def);
+   return alu && alu->op == nir_op_fabs && def->num_components == 1;
+}
+
+/* Whether a phi of absolute values can be the absolute value of a phi */
+static bool
+can_move_abs_after_phi(const nir_phi_instr *phi)
+{
+   const nir_block *block = phi->instr.block;
+   if (block->cf_node.parent->type == nir_cf_node_loop &&
+       block == nir_loop_first_block(nir_cf_node_as_loop(block->cf_node.parent)))
+      return false;
+
+   nir_foreach_phi_src(src, phi) {
+      if (!is_abs(src->src.ssa))
+         return false;
+   }
+   return true;
+}
+
+/* Whether nothing but the minimum or maximum needs the absolute value in a
+ * register. Arithmetic and compares have a modifier for it. */
+static bool
+only_minmax_computes_abs(const nir_def *abs)
+{
+   unsigned minmax = 0;
+
+   nir_foreach_use_including_if(use, abs) {
+      if (nir_src_is_if(use))
+         return false;
+
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type == nir_instr_type_phi) {
+         if (!can_move_abs_after_phi(nir_instr_as_phi(user)))
+            return false;
+         continue;
+      }
+      if (user->type != nir_instr_type_alu)
+         return false;
+
+      switch (nir_instr_as_alu(user)->op) {
+      case nir_op_fadd:
+      case nir_op_fmul:
+      case nir_op_ffma:
+      case nir_op_flt:
+      case nir_op_fge:
+      case nir_op_feq:
+      case nir_op_fneu:
+         break;
+      case nir_op_fmin:
+      case nir_op_fmin_agx:
+      case nir_op_fmax:
+      case nir_op_fmax_agx:
+         if (minmax++)
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+/* phi(|a|, |b|) -> |phi(a, b)| */
+static void
+move_abs_after_phi(nir_builder *b, nir_phi_instr *phi)
+{
+   nir_phi_instr *inner = nir_phi_instr_create(b->shader);
+   nir_def_init(&inner->instr, &inner->def, 1, phi->def.bit_size);
+
+   nir_foreach_phi_src(src, phi) {
+      nir_alu_instr *abs = nir_def_as_alu(src->src.ssa);
+      b->cursor = nir_before_instr(&abs->instr);
+      nir_phi_instr_add_src(inner, src->pred, nir_ssa_for_alu_src(b, abs, 0));
+   }
+
+   nir_block *block = phi->instr.block;
+   nir_instr_insert_before(&phi->instr, &inner->instr);
+   b->cursor = nir_after_phis(block);
+   nir_def_replace(&phi->def, nir_fabs(b, &inner->def));
+}
+
+static void
+move_abs_after_phis(nir_builder *b, nir_def *abs)
+{
+   bool progress;
+   do {
+      progress = false;
+      nir_foreach_use(use, abs) {
+         nir_instr *user = nir_src_use_instr(use);
+         if (user->type == nir_instr_type_phi) {
+            /* This removes the phi, which can read the value more than once */
+            move_abs_after_phi(b, nir_instr_as_phi(user));
+            progress = true;
+            break;
+         }
+      }
+   } while (progress);
+}
+
+/* Gather the values of a tree of minimums or maximums that nothing else reads.
+ * What is computed in another block can run less often, so leave it there. */
+static bool
+gather_minmax_leaves(const nir_block *block, nir_scalar s, bool min,
+                     struct minmax_leaves *leaves)
+{
+   const bool here = nir_def_block(s.def) == block;
+
+   if (here && nir_scalar_is_alu(s) && s.def->num_components == 1 &&
+       list_is_singular(&s.def->uses)) {
+      nir_alu_instr *alu = nir_def_as_alu(s.def);
+
+      if (min ? (alu->op == nir_op_fmin || alu->op == nir_op_fmin_agx)
+              : (alu->op == nir_op_fmax || alu->op == nir_op_fmax_agx)) {
+         leaves->fp_math_ctrl |= alu->fp_math_ctrl;
+         return gather_minmax_leaves(block, nir_scalar_chase_alu_src(s, 0), min,
+                                     leaves) &&
+                gather_minmax_leaves(block, nir_scalar_chase_alu_src(s, 1), min,
+                                     leaves);
+      }
+   }
+
+   if (leaves->count == ARRAY_SIZE(leaves->v))
+      return false;
+
+   leaves->abs += here && is_abs(s.def) && only_minmax_computes_abs(s.def);
+   leaves->v[leaves->count++] = s;
+   return true;
+}
+
+static bool
+block_in_any_loop(const nir_block *block)
+{
+   for (nir_cf_node *p = block->cf_node.parent; p; p = p->parent) {
+      if (p->type == nir_cf_node_loop)
+         return true;
+   }
+   return false;
+}
+
+/*
+ * A compare-select takes modifiers on the values it compares, but not on the
+ * values it selects. So a minimum of absolute values computes each of them
+ * first, and
+ *
+ *    min(|a|, |b|, |c|, |d|) < t
+ *
+ * needs four instructions for them and three for the minimum. Compare each
+ * value instead, which is one instruction per value:
+ *
+ *    |a| < t || |b| < t || |c| < t || |d| < t
+ *
+ * Both are false for a NaN threshold. Otherwise a NaN value does not count in
+ * either: the minimum returns its other operand, and the compare is false. That
+ * does not hold for "t < min(...)", which is why only the compares that are true
+ * if one value passes are rewritten.
+ *
+ * Only do it in loops. Elsewhere it saves a few instructions once, which does not
+ * pay for the registers it can take: large lighting shaders lost threads to it.
+ */
+static bool
+opt_abs_minmax_compare(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if ((alu->op != nir_op_flt && alu->op != nir_op_fge) ||
+       alu->def.num_components != 1 || alu->def.bit_size != 1 ||
+       !block_in_any_loop(alu->instr.block))
+      return false;
+
+   nir_scalar self = nir_get_scalar(&alu->def, 0);
+   for (unsigned i = 0; i < 2; ++i) {
+      const bool min = (alu->op == nir_op_flt) == (i == 0);
+      struct minmax_leaves leaves = {0};
+
+      /* The compare of the minimum is free in a branch or a select, so a single
+       * absolute value gains nothing. */
+      if (!gather_minmax_leaves(alu->instr.block,
+                                nir_scalar_chase_alu_src(self, i), min,
+                                &leaves) ||
+          leaves.abs < 2)
+         continue;
+
+      b->cursor = nir_before_instr(&alu->instr);
+      const unsigned saved_fp_ctrl = b->fp_math_ctrl;
+      b->fp_math_ctrl = alu->fp_math_ctrl | leaves.fp_math_ctrl;
+
+      nir_scalar other = nir_scalar_chase_alu_src(self, 1 - i);
+      nir_def *t = nir_mov_scalar(b, other);
+      nir_def *any = NULL;
+      for (unsigned l = 0; l < leaves.count; ++l) {
+         nir_def *v = nir_mov_scalar(b, leaves.v[l]);
+         nir_def *pass = i == 0 ? nir_build_alu2(b, alu->op, v, t)
+                                : nir_build_alu2(b, alu->op, t, v);
+         any = any ? nir_bcsel(b, pass, nir_imm_true(b), any) : pass;
+      }
+
+      b->fp_math_ctrl = saved_fp_ctrl;
+      nir_def_replace(&alu->def, any);
+
+      for (unsigned l = 0; l < leaves.count; ++l) {
+         if (is_abs(leaves.v[l].def) &&
+             only_minmax_computes_abs(leaves.v[l].def))
+            move_abs_after_phis(b, leaves.v[l].def);
+      }
+      return true;
+   }
+
+   return false;
+}
+
+bool
+agx_nir_opt_abs_minmax_compare(nir_shader *s)
+{
+   return nir_shader_alu_pass(s, opt_abs_minmax_compare,
+                              nir_metadata_control_flow, NULL);
+}
+
 bool
 agx_nir_opt_fmulz_abs_min(nir_shader *s)
 {

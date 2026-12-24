@@ -31,6 +31,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_subgroup_reduce.c',
   'agx_nir_opt_shared_index_sort.c',
   'agx_nir_opt_shared_vec2.c',
+  'agx_nir_opt_workgroup_tex_tile.c',
   'agx_nir_unroll_and_jam.c',
   'agx_nir_unroll_runtime_loops.c',
   'agx_nir_narrow_barriers.c',
@@ -50,6 +51,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_loop_accumulators.c',
   'agx_nir_opt_unobserved_phis.c',
   'agx_nir_opt_guard_alu.c',
+  'agx_nir_opt_merge_loop_exits.c',
   'agx_nir_opt_merge_nested_early_exits.c',
   'agx_nir_opt_tail_merge_if.c',
   'agx_nir_opt_narrow_subword_loads.c',
@@ -69,6 +71,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_conditional_sums.c',
   'agx_nir_pipeline_link_reads.c',
   'agx_nir_opt_guard_selected_loads.c',
+  'agx_nir_opt_guard_mix.c',
   'agx_nir_opt_u8x4_hsum.c',
   'agx_nir_opt_licm.c',
   'agx_nir_opt_phi_loads.c',
@@ -1020,8 +1023,10 @@ if with_tests
          'test/test-uniform-affine-bcsel.cpp',
          'test/test-affine-iv-sr.cpp',
          'test/test-nir-loop-accumulators.cpp',
+         'test/test-merge-loop-exits.cpp',
          'test/test-unobserved-phis.cpp',
          'test/test-guard-alu.cpp',
+         'test/test-guard-mix.cpp',
          'test/test-ra-early-kill.cpp',
          'test/test-ra-uniform-phi.cpp',
          'test/test-register-stats.cpp',
@@ -1044,6 +1049,7 @@ if with_tests
         'test/test-preamble-bases.cpp',
          'test/test-cprog-cleanup.cpp',
          'test/test-agx3c-packed-lod.cpp',
+         'test/test-agx3b-level-word.cpp',
          'test/test-preamble-half-exports.cpp',
          'test/test-preamble-half-loop-operands.cpp',
          'test/test-demote-early-kill.cpp',
@@ -1118,6 +1124,7 @@ if with_tests
          'test/test-lane-function-shuffle.cpp',
          'test/test-agx3c-copy-schedule.cpp',
          'test/test-agx3c-frag-sample-schedule.cpp',
+         'test/test-agx-tile-read-schedule.cpp',
          'test/test-preamble-flag-branches.cpp',
          'test/test-factor-const-mul.cpp',
          'test/test-nonneg-idiv.cpp',
@@ -1132,6 +1139,7 @@ if with_tests
          'test/test-guard-chains.cpp',
       'test/test-workgroup-origin.cpp',
       'test/test-workgroup-z-invariant-tex.cpp',
+      'test/test-workgroup-tex-tile.cpp',
          'test/test-hoist-loads.cpp',
       'test/test-insert-waits.cpp',
          # agx_chip_isa_encoding() (test-native-form-regressions.cpp) lives
@@ -1191,12 +1199,40 @@ if with_tests
   )
 
   test(
+    'agx3_rt_gen1_instance_push',
+    executable(
+      'agx3_rt_gen1_instance_push_test',
+      files('test/test-agx3-rt-gen1-instance-push.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_scs_touch',
     executable(
       'agx3_scs_touch_test',
       files('test/test-agx3-scs-touch.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx3_rt_gen1_triangle',
+    executable(
+      'agx3_rt_gen1_triangle_test',
+      files('test/test-agx3-rt-gen1-triangle.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
     ),

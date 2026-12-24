@@ -3565,6 +3565,192 @@ agx_nir_lower_g17p_2d_to_array(nir_shader *s)
                               nir_metadata_control_flow, NULL);
 }
 
+enum level_uniform {
+   LEVEL_UNIFORM_UNREAD = 0,
+   LEVEL_UNIFORM_LEVEL,
+   LEVEL_UNIFORM_BIAS,
+   LEVEL_UNIFORM_OTHER,
+};
+
+/* What the texture instruction reading `src` does with it: a level or a bias
+ * agx3_lower_scalar_texture_publications() can stage as a word, or else. */
+static enum level_uniform
+level_uniform_use(nir_src *src)
+{
+   if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_tex)
+      return LEVEL_UNIFORM_OTHER;
+
+   nir_tex_instr *tex = nir_instr_as_tex(nir_src_use_instr(src));
+   const bool bias = tex->op == nir_texop_txb;
+   if ((tex->op != nir_texop_txl && !bias) ||
+       tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_shadow ||
+       tex->is_sparse ||
+       nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_lod_bias_min_agx) >= 0)
+      return LEVEL_UNIFORM_OTHER;
+
+   const int level =
+      nir_tex_instr_src_index(tex, bias ? nir_tex_src_bias : nir_tex_src_lod);
+   const int coord = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
+   const int offset = nir_tex_instr_src_index(tex, nir_tex_src_backend2);
+   if (level < 0 || &tex->src[level].src != src || coord < 0 ||
+       (offset >= 0 && !nir_src_is_const(tex->src[offset].src)))
+      return LEVEL_UNIFORM_OTHER;
+
+   nir_def *xyl = tex->src[coord].src.ssa;
+   if (xyl->num_components != (tex->is_array ? 3 : 2))
+      return LEVEL_UNIFORM_OTHER;
+
+   if (tex->is_array) {
+      nir_scalar layer = nir_scalar_resolved(xyl, 2);
+      if (!nir_scalar_is_const(layer) || nir_scalar_as_uint(layer) != 0)
+         return LEVEL_UNIFORM_OTHER;
+   }
+
+   return bias ? LEVEL_UNIFORM_BIAS : LEVEL_UNIFORM_LEVEL;
+}
+
+static enum level_uniform
+level_uniform_load(nir_intrinsic_instr *load, bool preamble)
+{
+   if (preamble || load->def.bit_size != 16 || load->def.num_components != 1)
+      return LEVEL_UNIFORM_OTHER;
+
+   enum level_uniform kind = LEVEL_UNIFORM_UNREAD;
+   nir_foreach_use_including_if(src, &load->def) {
+      const enum level_uniform use = level_uniform_use(src);
+      if (use == LEVEL_UNIFORM_OTHER || (kind && kind != use))
+         return LEVEL_UNIFORM_OTHER;
+      kind = use;
+   }
+   return kind;
+}
+
+/* AGX3B's sampler reads a register level or bias, and the layer of an array,
+ * from one staged word (pack_g17p_lod_field). A level that is the same for the
+ * whole draw, such as the sampler bias D3D adds to every SampleLevel(), would
+ * be moved to a register and packed by every invocation. Let the constant
+ * program store the finished word, which a publication copies straight from
+ * the uniform file.
+ */
+bool
+agx_nir_pack_uniform_levels(nir_shader *s)
+{
+   if (s->info.stage != MESA_SHADER_FRAGMENT &&
+       s->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   nir_function_impl *preamble = NULL;
+   nir_foreach_function_impl(impl, s) {
+      if (impl->function->is_preamble)
+         preamble = impl;
+   }
+   if (!preamble)
+      return false;
+
+   uint8_t kinds[AGX_NUM_UNIFORMS] = {0};
+   bool any = false;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+            if (load->intrinsic != nir_intrinsic_load_preamble)
+               continue;
+
+            const enum level_uniform kind =
+               level_uniform_load(load, impl == preamble);
+            const unsigned base = nir_intrinsic_base(load);
+            const unsigned halves =
+               MAX2(load->def.bit_size / 16, 1) * load->def.num_components;
+            for (unsigned h = base; h < MIN2(base + halves, AGX_NUM_UNIFORMS);
+                 ++h) {
+               if (kind == LEVEL_UNIFORM_UNREAD)
+                  continue;
+               kinds[h] =
+                  !kinds[h] || kinds[h] == kind ? kind : LEVEL_UNIFORM_OTHER;
+            }
+            any |= kind == LEVEL_UNIFORM_LEVEL || kind == LEVEL_UNIFORM_BIAS;
+         }
+      }
+   }
+   if (!any)
+      return false;
+
+   /* The word needs both halves of an aligned uniform, written once. */
+   nir_intrinsic_instr *stores[AGX_NUM_UNIFORMS] = {NULL};
+   nir_foreach_block(block, preamble) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_preamble)
+            continue;
+
+         const unsigned base = nir_intrinsic_base(store);
+         const nir_def *value = store->src[0].ssa;
+         const unsigned halves =
+            MAX2(value->bit_size / 16, 1) * value->num_components;
+         const bool word =
+            value->bit_size == 32 && value->num_components == 1 && !(base & 1);
+         for (unsigned h = base; h < MIN2(base + halves, AGX_NUM_UNIFORMS);
+              ++h) {
+            if (stores[h] || !word)
+               kinds[h] = kinds[h & ~1u] = LEVEL_UNIFORM_OTHER;
+            stores[h] = store;
+         }
+      }
+   }
+
+   bool progress = false;
+   nir_builder b = nir_builder_create(preamble);
+   for (unsigned h = 0; h + 1 < AGX_NUM_UNIFORMS; h += 2) {
+      if ((kinds[h] != LEVEL_UNIFORM_LEVEL && kinds[h] != LEVEL_UNIFORM_BIAS) ||
+          kinds[h + 1] != LEVEL_UNIFORM_UNREAD || !stores[h]) {
+         kinds[h] = LEVEL_UNIFORM_OTHER;
+         continue;
+      }
+
+      b.cursor = nir_before_instr(&stores[h]->instr);
+      nir_def *level = nir_u2u16(&b, stores[h]->src[0].ssa);
+      nir_src_rewrite(
+         &stores[h]->src[0],
+         pack_g17p_lod_field(
+            &b, level, kinds[h] == LEVEL_UNIFORM_BIAS ? -32.0f : 0.0f, 16));
+      progress = true;
+   }
+   if (!progress)
+      return false;
+
+   nir_foreach_function_impl(impl, s) {
+      if (impl != preamble) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+               if (load->intrinsic != nir_intrinsic_load_preamble)
+                  continue;
+               const unsigned base = nir_intrinsic_base(load);
+               if (base >= AGX_NUM_UNIFORMS || (base & 1) ||
+                   (kinds[base] != LEVEL_UNIFORM_LEVEL &&
+                    kinds[base] != LEVEL_UNIFORM_BIAS))
+                  continue;
+
+               load->def.bit_size = 32;
+               nir_foreach_use(src, &load->def) {
+                  nir_instr_as_tex(nir_src_use_instr(src))->backend_flags |=
+                     AGX_TEXTURE_FLAG_LEVEL_WORD;
+               }
+            }
+         }
+      }
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   return true;
+}
+
 bool
 agx_nir_lower_rectangle_lod(nir_shader *s)
 {

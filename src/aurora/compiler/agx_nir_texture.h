@@ -37,6 +37,10 @@
 /* A texel-buffer fetch whose unbound pages already read zero */
 #define AGX_TEXTURE_FLAG_BUFFER_RESIDENT (1 << 9)
 
+/* The level or bias of this 2D sample, plain or of layer 0, is the 32-bit word
+ * the sampler reads it from, layer included (agx_nir_pack_uniform_levels). */
+#define AGX_TEXTURE_FLAG_LEVEL_WORD (1 << 10)
+
 /* Texel buffers lowered to (at most) 16384x16384 2D textures */
 #define AGX_TEXTURE_BUFFER_WIDTH      16384
 #define AGX_TEXTURE_BUFFER_MAX_HEIGHT 16384

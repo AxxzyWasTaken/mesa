@@ -704,6 +704,19 @@ agx_is_reg_layer_array_publication(const agx_instr *I)
    return agx_is_array_publication(I) && I->nr_srcs == 4;
 }
 
+/* Whether an AGX3B 2D sample, plain or of layer 0, takes its level or bias
+ * from the finished word at bank + 6 (AGX_TEXTURE_FLAG_LEVEL_WORD), or a
+ * publication's third source is that word. The publication has the shape of a
+ * 2D array's in both cases. */
+static inline bool
+agx3b_has_level_word(const agx_instr *I)
+{
+   return (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+           I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3) &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY) &&
+          I->memory_is_packed;
+}
+
 static inline uint32_t
 agx_publication_resource(const agx_instr *I)
 {
@@ -828,6 +841,8 @@ bool agx_vs_preserves_loads(const struct agx_vs_schedule *base,
 unsigned agx3c_vertex_remat_target(const struct agx_shader_info *info);
 bool agx3c_vertex_remat_better(const struct agx_shader_info *base,
                                const struct agx_shader_info *trial);
+bool agx_ray_trial_better(const struct agx_shader_info *base,
+                          const struct agx_shader_info *trial);
 
 /* How the AGX3 packer lets a loop's breaks leave it (agx3_slot_core.h). */
 enum agx3_break_joins {
@@ -1648,6 +1663,23 @@ agx3_standalone_layer(const agx_instr *I)
             I->src[1].type == AGX_INDEX_IMMEDIATE));
 }
 
+/* An AGX3C 2D or 3D sample that reads its level or bias as an unpacked half.
+ * This form discards that source (agx3_pack_binary.c), so the value must die at
+ * the sample: do not merge or hoist what defines it, unless the value is packed
+ * first. M5's packer refuses a sample that keeps the value, M6's does not.
+ */
+static inline bool
+agx3c_unpacked_scalar_lod(const agx_context *ctx, const agx_instr *I)
+{
+   return ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->memory_is_packed &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
+          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+          I->src[1].type == AGX_INDEX_NORMAL &&
+          I->src[1].size == AGX_SIZE_16;
+}
+
 static inline bool
 agx3_tex_zero_layer(const agx_instr *I)
 {
@@ -1793,6 +1825,8 @@ bool agx3b_should_retry_texture_cliffs(const struct agx_shader_info *best,
                                        bool skipped_texture_cliff);
 bool agx3b_texture_cliff_retry_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand);
+bool agx3b_compute_occ_preserves_sample_overlap(
+   const struct agx_shader_info *base, const struct agx_shader_info *cand);
 bool agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base);
 bool agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
@@ -1941,6 +1975,10 @@ bool agx_remat_high_pressure_chains(agx_context *ctx);
 unsigned agx_spill_saving_wait_slack(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 bool agx_m5_sampled_sched_better(const struct agx_shader_info *base,
+                                 const struct agx_shader_info *cand);
+bool agx_frag_sink_retry_better(const struct agx_shader_info *base,
+                                const struct agx_shader_info *cand);
+bool agx_same_spills_but_shorter(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand);
 bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
