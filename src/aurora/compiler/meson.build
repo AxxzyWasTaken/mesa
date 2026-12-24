@@ -1089,6 +1089,7 @@ if with_tests
          'test/test-agx3-fsel-uniform.cpp',
          'test/test-agx3-uniform-comparands.cpp',
          'test/test-agx3-cube-scratch.cpp',
+         'test/test-agx3b-backend-parity.cpp',
          'test/test-internal-scratch.cpp',
          'test/test-bg-shader-schedule.cpp',
          'test/test-fminmax-constant-denorm.cpp',
