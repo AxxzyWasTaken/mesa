@@ -703,10 +703,10 @@ TEST(FminmaxSignedZero, ComputeDefersAndPreservesSignedZero)
          struct agx_shader_part out = {};
          ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
 
-         /* AGX3B and AGX3C defer signed-zero fmin/fmax past preprocess so
-          * nir_opt_algebraic folds fmin(fmax(x, 0.0), 1.0) into fsat(x),
-          * which the backend emits as plain fadd.sat(x, -0.0). */
-         if (agx_chip_agx3bc_path(c.chip)) {
+         /* AGX3B, AGX3C, and AGX3D (G18G) defer signed-zero fmin/fmax past
+          * preprocess so nir_opt_algebraic folds fmin(fmax(x, 0.0), 1.0) into
+          * fsat(x), which the backend emits as plain fadd.sat(x, -0.0). */
+         if (agx_chip_agx3_path(c.chip)) {
             EXPECT_GT(count(b.shader, nir_op_fsat), 0u);
             EXPECT_EQ(count(b.shader, nir_op_flt), 0u);
             EXPECT_TRUE(binary_has_fadd_sat_zero(&out, &key.dev, true));
