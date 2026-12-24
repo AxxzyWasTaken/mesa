@@ -1432,12 +1432,21 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     * one sample the write's word has no mask field at all, so there the kill
     * is the only thing that can hold the test back, as
     * fragment_operations.early_fragment.discard_no_early_fragment_tests_stencil
-    * depends on. A deferred epilog is cloned per sample after this point and
-    * coalesces its kills itself (agx_nir_hoist_g17p_zs_writes), so leave that
-    * shape alone. */
+    * depends on.
+    *
+    * A deferred epilog is cloned per sample after this point, and coalesces
+    * its kills itself (agx_nir_hoist_g17p_zs_writes). On AGX3B the coalesced
+    * kill still removes only some of the pixel's samples, and so tests the
+    * others at the interpolated depth before their depth is written. If the
+    * main shader exported its sample mask, each sample's depth/stencil word
+    * and colour stores leave out what the mask does: no kill there either.
+    * With only an API sample mask, the deferred shape stays as it is. */
+   const bool agx3b_sample_mask = key->g17p_tile_formats &&
+                                  !key->m5_coverage &&
+                                  key->link.sample_mask_after_force_early;
    const bool zs_carries_write_samples =
       (key->link.write_z || key->link.write_s) && key->nr_samples > 1 &&
-      !key->defer_monolithic_msaa;
+      (!key->defer_monolithic_msaa || agx3b_sample_mask);
 
    /* When the main shader or prolog already ran depth/stencil tests, a
     * multisampled epilog must not emit a hardware sample_mask kill: on AGX3B,
@@ -2023,6 +2032,22 @@ struct lower_epilog_ctx {
    bool preserve_alpha_one;
 };
 
+/* Does a sample-shaded shader leave its discards to the masks of the epilog's
+ * depth/stencil writes and colour stores? On AGX3B an update that kills some of
+ * a pixel's samples runs the depth/stencil tests on the others, at the
+ * interpolated depth. Killing each sample where it discards then tests the
+ * samples before the epilog writes the depth they should be tested with. */
+static bool
+sample_shaded_zs_masks_discards(const struct lower_epilog_ctx *ctx,
+                                const shader_info *info)
+{
+   const uint64_t zs = BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                       BITFIELD64_BIT(FRAG_RESULT_STENCIL);
+
+   return ctx->preserve_memory_demote && info->fs.uses_sample_shading &&
+          (info->outputs_written & zs);
+}
+
 static bool
 lower_output_to_epilog(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -2049,6 +2074,7 @@ lower_output_to_epilog(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (intr->intrinsic == nir_intrinsic_demote_samples &&
        (b->shader->info.fs.early_fragment_tests ||
         (ctx->preserve_memory_demote && b->shader->info.writes_memory) ||
+        sample_shaded_zs_masks_discards(ctx, &b->shader->info) ||
         (ctx->preserve_early_demote &&
          !b->shader->info.fs.uses_sample_shading &&
          (b->shader->info.outputs_written &
