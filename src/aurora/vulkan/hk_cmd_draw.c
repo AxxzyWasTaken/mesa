@@ -28757,8 +28757,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       (is_native_agx3 || is_hal300) && fs && !fs->local_read_nir &&
       !fs_src->info.agx3_combined_sampler_valid &&
       !hw_vs->info.agx3_combined_sampler_valid &&
-      !fs_src->info.agx3_gen1_fragment_rq && !hw_vs->info.reads_images &&
-      fast->last_vs_program != 0 &&
+      !fs_src->info.agx3_gen1_fragment_rq && fast->last_vs_program != 0 &&
       (is_native_agx3
           ? (gfx->g17p_bind_tail_memo.valid &&
              cs->g17p_bind_tail.state_compact ==
@@ -29061,9 +29060,7 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
       }
    }
 
-   hk_note_gfx_read_images(
-      cmd, cs, fast->hw_vs, fast->fs,
-      !fast->hw_vs || fast->hw_vs->info.writes_external_memory);
+   hk_note_pre_raster_images_ex(cmd, cs, fast->indexed);
 
    *out_p = out;
    return true;
@@ -29713,7 +29710,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
 
    /* Flush pending push descriptors inline when descriptor rebind is armed so
     * push-descriptor root CBV updates stay on the fast direct-draw path. */
-   if (unlikely(desc->push_dirty != 0)) {
+   const bool flushed_push_desc = desc->push_dirty != 0;
+   if (unlikely(flushed_push_desc)) {
       if (!fast->desc_rebind_ready || !dyn_moved_ok ||
           (desc->root_change.dirty_mask & HK_ROOT_DIRTY_BLEND_CONST) ||
           cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
@@ -30149,6 +30147,10 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       if (dyn_moved)
          vk_dynamic_graphics_state_clear_dirty(dyn);
    }
+
+   if (unlikely(flushed_push_desc && fast->hw_vs &&
+                fast->hw_vs->info.reads_images && !desc_rebind_allowed))
+      hk_note_pre_raster_images_ex(cmd, cs, fast->indexed);
 
    *out_p = out;
    return true;

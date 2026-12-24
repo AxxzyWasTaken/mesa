@@ -14376,34 +14376,39 @@ hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
                                        ? cmd->state.pending_z_store.image
                                        : NULL;
    if (z_image) {
-      for (unsigned p = 0; p < z_image->plane_count; ++p) {
-         const uint64_t base = z_image->planes[p].addr;
-         const uint64_t end = base + z_image->planes[p].layout.size_B;
-         if (!base || (addr < end && base < addr + size)) {
-            cmd->state.pending_z_store.cs = NULL;
-            break;
+      if (hk_image_va_unknown_or_external(z_image) ||
+          (size && (!addr || addr + size < addr))) {
+         cmd->state.pending_z_store.cs = NULL;
+      } else if (size) {
+         for (unsigned p = 0; p < z_image->plane_count; ++p) {
+            const uint64_t base = z_image->planes[p].addr;
+            const uint64_t end = base + z_image->planes[p].layout.size_B;
+            if (addr < end && base < addr + size) {
+               cmd->state.pending_z_store.cs = NULL;
+               break;
+            }
          }
       }
    }
 
    if (!cmd->state.deferred_clear_count) {
-      if (cmd->state.pending_z_store.cs)
-         cmd->state.deferred_clear_hold = true;
+      cmd->state.deferred_clear_hold = cmd->state.pending_z_store.cs != NULL;
       return;
    }
 
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
       const struct hk_image *image = cmd->state.deferred_clear[i].image;
-      if ((image->vk.create_flags &
-           (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) &&
-          hk_image_va_unknown_or_external(image)) {
+      if (((image->vk.create_flags &
+            (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) &&
+           hk_image_va_unknown_or_external(image)) ||
+          (size && (!addr || addr + size < addr))) {
          hk_flush_deferred_clears(cmd);
          return;
       }
       for (unsigned p = 0; p < image->plane_count; ++p) {
          const uint64_t base = image->planes[p].addr;
          const uint64_t end = base + image->planes[p].layout.size_B;
-         if (!base || (addr < end && base < addr + size)) {
+         if (!base || (size && addr < end && base < addr + size)) {
             hk_flush_deferred_clears(cmd);
             return;
          }

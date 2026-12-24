@@ -974,6 +974,295 @@ check_two_passes(VkCommandPool pool, VkSampleCountFlagBits samples, bool both)
    return merged;
 }
 
+static VkBuffer
+create_buffer_bound(VkDeviceSize size, VkBufferUsageFlags usage,
+                    VkDeviceMemory mem, VkDeviceMemory *owned_mem)
+{
+   const VkBufferCreateInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = size,
+      .usage = usage,
+   };
+   VkBuffer buf;
+   CHECK(PROC(CreateBuffer)(device, &bi, NULL, &buf) == VK_SUCCESS);
+   VkMemoryRequirements req;
+   PROC(GetBufferMemoryRequirements)(device, buf, &req);
+   if (mem == VK_NULL_HANDLE) {
+      const VkMemoryAllocateInfo alloc = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = req.size,
+         .memoryTypeIndex = ffs(req.memoryTypeBits) - 1,
+      };
+      CHECK(PROC(AllocateMemory)(device, &alloc, NULL, &mem) == VK_SUCCESS);
+      *owned_mem = mem;
+   } else if (owned_mem) {
+      *owned_mem = VK_NULL_HANDLE;
+   }
+   CHECK(PROC(BindBufferMemory)(device, buf, mem, 0) == VK_SUCCESS);
+   return buf;
+}
+
+/* Pending dead depth-store elision must survive disjoint buffer copies (both
+ * queued via hk_copy_pending_flush and direct via hk_copy_buffer_now), fills,
+ * updates, and buffer markers (both deferred transfer-only and immediate
+ * non-transfer-only), while any buffer op aliasing the depth image memory must
+ * keep the depth store intact. */
+static bool
+check_pending_z_store_across_buffer_ops(VkCommandPool pool)
+{
+   struct target color = create_target(NARROW, VK_SAMPLE_COUNT_1_BIT, SIZE, 1, 0);
+   struct target z =
+      create_target(VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, SIZE, 1,
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+
+   VkDeviceMemory src_mem = VK_NULL_HANDLE, dst_mem = VK_NULL_HANDLE,
+                  xfer_mark_mem = VK_NULL_HANDLE, imm_mark_mem = VK_NULL_HANDLE;
+   VkBuffer src_buf = create_buffer_bound(
+      4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      VK_NULL_HANDLE, &src_mem);
+   VkBuffer dst_buf = create_buffer_bound(
+      4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      VK_NULL_HANDLE, &dst_mem);
+   VkBuffer xfer_marker_buf = create_buffer_bound(
+      256, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_NULL_HANDLE, &xfer_mark_mem);
+   VkBuffer imm_marker_buf = create_buffer_bound(
+      256,
+      VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      VK_NULL_HANDLE, &imm_mark_mem);
+   VkBuffer alias_buf = create_buffer_bound(
+      4096,
+      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      z.memory, NULL);
+
+   enum op_kind {
+      OP_QUEUED_COPY_TO_PASS,
+      OP_QUEUED_COPY_TO_CLEAR,
+      OP_DIRECT_COPY,
+      OP_FILL,
+      OP_UPDATE,
+      OP_DEFERRED_MARKER_DRAINED,
+      OP_IMMEDIATE_MARKER,
+      OP_ALIAS_QUEUED_COPY,
+      OP_ALIAS_DIRECT_COPY,
+      OP_ALIAS_FILL,
+      OP_ALIAS_UPDATE,
+      OP_ALIAS_MARKER,
+      OP_COUNT,
+   };
+   static const char *const op_names[OP_COUNT] = {
+      "disjoint queued copy -> pass clear",
+      "disjoint queued copy -> CmdClearDepthStencilImage",
+      "disjoint direct multi-region copy",
+      "disjoint CmdFillBuffer",
+      "disjoint CmdUpdateBuffer",
+      "disjoint deferred marker drained before pass",
+      "disjoint immediate non-transfer-only marker",
+      "aliasing queued copy",
+      "aliasing direct multi-region copy",
+      "aliasing CmdFillBuffer",
+      "aliasing CmdUpdateBuffer",
+      "aliasing immediate marker",
+   };
+
+   const VkRenderingAttachmentInfo c_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = color.view,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = CLEAR,
+      .storeOp = STORE,
+   };
+   const VkRenderingAttachmentInfo z_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = z.view,
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+      .loadOp = CLEAR,
+      .storeOp = STORE,
+   };
+   const VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.extent = {SIZE, SIZE}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &c_att,
+      .pDepthAttachment = &z_att,
+   };
+
+   unsigned dropped_count = 0;
+   for (unsigned op = 0; op < OP_COUNT; ++op) {
+      VkCommandBuffer cb = begin_commands(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+
+      PROC(CmdBeginRendering)(cb, &info);
+      struct hk_cs *cs = cmd->current_cs.gfx;
+      CHECK(cs);
+      cs->stats.cmds = 1;
+      cmd->state.gfx.render.color_written = 1;
+      cmd->state.gfx.render.g17p_zls_touched = VK_IMAGE_ASPECT_DEPTH_BIT;
+      cmd->state.gfx.render.g17p_zls_written = VK_IMAGE_ASPECT_DEPTH_BIT;
+      unsigned waiting;
+      CHECK(end_rendering(cb, &waiting) == 0);
+
+      const bool droppable = cmd->state.pending_z_store.cs == cs;
+      const bool expect_drop = droppable && op < OP_ALIAS_QUEUED_COPY;
+
+      switch (op) {
+      case OP_QUEUED_COPY_TO_PASS:
+      case OP_QUEUED_COPY_TO_CLEAR: {
+         const VkBufferCopy2 r = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+            .size = 256,
+         };
+         const VkCopyBufferInfo2 ci = {
+            .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+            .srcBuffer = src_buf,
+            .dstBuffer = dst_buf,
+            .regionCount = 1,
+            .pRegions = &r,
+         };
+         PROC(CmdCopyBuffer2)(cb, &ci);
+         break;
+      }
+      case OP_DIRECT_COPY: {
+         const VkBufferCopy2 r[2] = {
+            {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .srcOffset = 0, .dstOffset = 0, .size = 128},
+            {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .srcOffset = 256, .dstOffset = 256, .size = 128},
+         };
+         const VkCopyBufferInfo2 ci = {
+            .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+            .srcBuffer = src_buf,
+            .dstBuffer = dst_buf,
+            .regionCount = 2,
+            .pRegions = r,
+         };
+         PROC(CmdCopyBuffer2)(cb, &ci);
+         break;
+      }
+      case OP_FILL:
+         PROC(CmdFillBuffer)(cb, dst_buf, 0, 256, 0x12345678u);
+         break;
+      case OP_UPDATE: {
+         const uint32_t data[4] = {1, 2, 3, 4};
+         PROC(CmdUpdateBuffer)(cb, dst_buf, 0, sizeof(data), data);
+         break;
+      }
+      case OP_DEFERRED_MARKER_DRAINED: {
+         PROC(CmdWriteBufferMarker2AMD)(
+            cb, VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, xfer_marker_buf, 0,
+            0xdeadbeefu);
+         /* A host-visible barrier drains pending transfer-only markers via
+          * hk_marker_pending_write() before the next pass begins. */
+         const VkMemoryBarrier2 mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+            .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &mb,
+         };
+         PROC(CmdPipelineBarrier2)(cb, &dep);
+         break;
+      }
+      case OP_IMMEDIATE_MARKER:
+         PROC(CmdWriteBufferMarker2AMD)(
+            cb, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, imm_marker_buf, 0,
+            0x11223344u);
+         break;
+      case OP_ALIAS_QUEUED_COPY: {
+         const VkBufferCopy2 r = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+            .size = 256,
+         };
+         const VkCopyBufferInfo2 ci = {
+            .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+            .srcBuffer = src_buf,
+            .dstBuffer = alias_buf,
+            .regionCount = 1,
+            .pRegions = &r,
+         };
+         PROC(CmdCopyBuffer2)(cb, &ci);
+         break;
+      }
+      case OP_ALIAS_DIRECT_COPY: {
+         const VkBufferCopy2 r[2] = {
+            {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .srcOffset = 0, .dstOffset = 0, .size = 128},
+            {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .srcOffset = 256, .dstOffset = 256, .size = 128},
+         };
+         const VkCopyBufferInfo2 ci = {
+            .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+            .srcBuffer = alias_buf,
+            .dstBuffer = dst_buf,
+            .regionCount = 2,
+            .pRegions = r,
+         };
+         PROC(CmdCopyBuffer2)(cb, &ci);
+         break;
+      }
+      case OP_ALIAS_FILL:
+         PROC(CmdFillBuffer)(cb, alias_buf, 0, 256, 0xabcdef01u);
+         break;
+      case OP_ALIAS_UPDATE: {
+         const uint32_t data[4] = {5, 6, 7, 8};
+         PROC(CmdUpdateBuffer)(cb, alias_buf, 0, sizeof(data), data);
+         break;
+      }
+      case OP_ALIAS_MARKER:
+         PROC(CmdWriteBufferMarker2AMD)(
+            cb, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, alias_buf, 0,
+            0x55667788u);
+         break;
+      default:
+         UNREACHABLE("invalid op");
+      }
+
+      CHECK(!cmd->state.deferred_clear_hold);
+
+      if (op == OP_QUEUED_COPY_TO_CLEAR) {
+         const VkClearDepthStencilValue ds = {.depth = 1.0f};
+         const VkImageSubresourceRange range = {
+            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .levelCount = 1,
+            .layerCount = 1,
+         };
+         PROC(CmdClearDepthStencilImage)(
+            cb, z.image, VK_IMAGE_LAYOUT_GENERAL, &ds, 1, &range);
+      } else {
+         PROC(CmdBeginRendering)(cb, &info);
+         end_rendering(cb, &waiting);
+      }
+
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zls);
+      const bool dropped = !zls.z_store;
+      const bool ok = dropped == expect_drop;
+      printf("%s pending_z_store (%s): depth store %s%s\n",
+             agx_chip_name(dev->dev.chip), op_names[op],
+             dropped ? "dropped" : "kept", ok ? "" : "   WRONG");
+      failures += !ok;
+      dropped_count += dropped;
+
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   PROC(DestroyBuffer)(device, alias_buf, NULL);
+   PROC(DestroyBuffer)(device, imm_marker_buf, NULL);
+   PROC(DestroyBuffer)(device, xfer_marker_buf, NULL);
+   PROC(DestroyBuffer)(device, dst_buf, NULL);
+   PROC(DestroyBuffer)(device, src_buf, NULL);
+   PROC(FreeMemory)(device, imm_mark_mem, NULL);
+   PROC(FreeMemory)(device, xfer_mark_mem, NULL);
+   PROC(FreeMemory)(device, dst_mem, NULL);
+   PROC(FreeMemory)(device, src_mem, NULL);
+   destroy_target(&z);
+   destroy_target(&color);
+   return dropped_count == OP_ALIAS_QUEUED_COPY;
+}
+
 int
 main(void)
 {
@@ -1011,13 +1300,17 @@ main(void)
    const VkPhysicalDeviceVulkan13Features f13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
       .pNext = &f11,
+      .synchronization2 = VK_TRUE,
       .dynamicRendering = VK_TRUE,
    };
+   const char *const exts[] = {VK_AMD_BUFFER_MARKER_EXTENSION_NAME};
    const VkDeviceCreateInfo device_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &f13,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue,
+      .enabledExtensionCount = ARRAY_SIZE(exts),
+      .ppEnabledExtensionNames = exts,
    };
    CHECK(IPROC(CreateDevice)(pdev, &device_info, NULL, &device) == VK_SUCCESS);
    gdpa = IPROC(GetDeviceProcAddr);
@@ -1091,11 +1384,16 @@ main(void)
       context = "two passes, the second with both colours";
       merged += check_two_passes(pool, samples, true);
    }
+   context = "pending depth store across buffer ops and markers";
+   const bool z_store_ops_ok = check_pending_z_store_across_buffer_ops(pool);
+
    /* The checks above mean nothing if the driver never resolves in the tile. */
    context = "no narrow pass resolves in the tile";
    CHECK(narrow);
    context = "no depth store is dropped after such a resolve";
    CHECK(dropped || !agx_chip_agx3bc_path(dev->dev.chip));
+   context = "pending depth store not dropped across disjoint buffer ops";
+   CHECK(z_store_ops_ok || !agx_chip_agx3bc_path(dev->dev.chip));
    context = "no passes are merged";
    CHECK(merged || !agx_chip_agx3_path(dev->dev.chip));
 
