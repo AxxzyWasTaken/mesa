@@ -13381,14 +13381,25 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 
    agx_usc_words_precomp(t.cpu, &prog->b, uploaded_data, data_size);
 
-   if (cs == cmd->current_cs.cs) {
+   const bool allow_defer =
+      !agx_is_indirect(grid) && (barrier & AGX_BARRIER_OVERLAP) &&
+      !(barrier & AGX_BARRIER_ALL) &&
+      !(barrier & (AGX_PREGFX | AGX_POSTGFX)) &&
+      cs == cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER);
+   const bool pure_global_store =
+      allow_defer && cmd->state.xfer_global_store_recording;
+   if (cs == cmd->current_cs.cs && !pure_global_store) {
+      if (cs->pending_ssbo_image_flush)
+         cmd->state.cs.cdm_barrier_pending = true;
       cmd->state.cs.cdm_barrier_full_needed = true;
       cmd->state.cs.cdm_barrier_war_only = false;
-      cmd->state.cs.cdm_stream_has_images = true;
    }
    hk_dispatch_with_usc_launch(dev, cs, prog->b.launch,
                                agx_usc_addr(&dev->dev, t.gpu), grid,
-                               prog->b.workgroup, false);
+                               prog->b.workgroup, allow_defer);
+   if (cs == cmd->current_cs.cs && !pure_global_store &&
+       cs->current != cs->strong_flush_end)
+      cmd->state.cs.cdm_stream_has_images = true;
 }
 
 uint64_t
