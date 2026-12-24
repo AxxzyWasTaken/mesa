@@ -4788,10 +4788,11 @@ agx_nir_opt_sink_past_loops(nir_shader *shader)
 /*
  * Pure ALU and uniform read-only constant loads eligible for sinking to the
  * dominance LCA of their uses across high-pressure regions without increasing
- * loop depth (skipping expensive SFU/division and divergent memory ops).
+ * loop depth (skipping expensive SFU/division). `sink_loads` adds divergent
+ * constant loads and buffer loads that nothing can write in the meantime.
  */
 static bool
-sink_lca_eligible(const nir_instr *instr)
+sink_lca_eligible(const nir_instr *instr, bool sink_loads)
 {
    switch (instr->type) {
    case nir_instr_type_alu: {
@@ -4828,11 +4829,16 @@ sink_lca_eligible(const nir_instr *instr)
       case nir_intrinsic_load_push_constant:
       case nir_intrinsic_load_kernel_input:
          return true;
+      case nir_intrinsic_load_agx:
+         return sink_loads &&
+                (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) &&
+                !(nir_intrinsic_access(intr) &
+                  (ACCESS_VOLATILE | ACCESS_COHERENT));
       case nir_intrinsic_load_constant_agx:
          /* Uniform constant-memory loads are read-only; descriptor loads carry
           * ACCESS_CAN_SPECULATE | ACCESS_BUFFER_DESCRIPTOR_AGX without
           * ACCESS_CAN_REORDER while buffer value loads carry ACCESS_CAN_REORDER. */
-         return !intr->def.divergent &&
+         return (sink_loads || !intr->def.divergent) &&
                 (nir_intrinsic_access(intr) &
                  (ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE)) != 0 &&
                 (nir_intrinsic_access(intr) &
@@ -4861,9 +4867,9 @@ loop_is_same_or_enclosing(nir_loop *src_loop, nir_loop *target_loop)
 static bool
 sink_lca_instr_ok(const nir_instr *instr, nir_block *blk, nir_block *lca,
                   nir_loop *const *block_loop, const unsigned *block_last_se,
-                  const unsigned *side_effect_prefix)
+                  const unsigned *side_effect_prefix, bool sink_loads)
 {
-   if (sink_lca_eligible(instr))
+   if (sink_lca_eligible(instr, sink_loads))
       return loop_is_same_or_enclosing(block_loop[blk->index],
                                        block_loop[lca->index]);
    if (!sink_tex_is_safe_readonly(instr))
@@ -4922,6 +4928,7 @@ struct sink_lca_cone {
    const unsigned *side_effect_prefix;
    const BITSET_WORD *blk_live_out;
    const struct licm_estimate *est;
+   bool sink_loads;
    bool ok;
 };
 
@@ -4987,7 +4994,8 @@ collect_lca_cone_src(nir_src *src, void *data)
 
    if (prod->block == c->src_block &&
        sink_lca_instr_ok(prod, c->src_block, c->target_lca, c->block_loop,
-                         c->block_last_se, c->side_effect_prefix) &&
+                         c->block_last_se, c->side_effect_prefix,
+                         c->sink_loads) &&
        lca_all_uses_in_cone_or_dom(def, c)) {
       if (c->count >= SINK_LCA_MAX_CONE) {
          c->ok = false;
@@ -5002,14 +5010,6 @@ collect_lca_cone_src(nir_src *src, void *data)
    return c->ok;
 }
 
-/*
- * Sink pure ALU, uniform read-only constant-load, and side-effect-safe
- * explicit-LOD txf/txl cones from early blocks to the dominance LCA of their
- * uses whenever the target LCA is in the same or an enclosing loop for
- * ALU/constants (or the exact same innermost loop for textures, never entering
- * a sibling or deeper loop) and at least one intervening block has high
- * register pressure (>= 96 halves).
- */
 static bool
 sink_conv_if_const_loads(nir_shader *shader, nir_block *blk,
                          const struct licm_estimate *est,
@@ -5042,7 +5042,7 @@ sink_conv_if_const_loads(nir_shader *shader, nir_block *blk,
          continue;
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (intr->intrinsic != nir_intrinsic_load_constant_agx ||
-          !sink_lca_eligible(instr))
+          !sink_lca_eligible(instr, false))
          continue;
 
       nir_def *def = &intr->def;
@@ -5140,9 +5140,23 @@ sink_conv_if_const_loads(nir_shader *shader, nir_block *blk,
    return true;
 }
 
+/*
+ * Sink pure ALU, uniform read-only constant-load, and side-effect-safe
+ * explicit-LOD txf/txl cones from early blocks to the dominance LCA of their
+ * uses whenever the target LCA is in the same or an enclosing loop for
+ * ALU/constants (or the exact same innermost loop for textures, never entering
+ * a sibling or deeper loop) and at least one intervening block has high
+ * register pressure (>= 96 halves).
+ *
+ * With `sink_loads`, sink buffer loads the same way as ALU if nothing can write
+ * what they read. Hit shaders load whole vertices and matrices up front and
+ * then hold them across the texture samples that come before their use. A load
+ * next to its use is cheaper than a spill and a fill, but without spills it may
+ * just wait longer, so this is for shaders that spill.
+ */
 bool
-agx_nir_opt_sink_to_lca_for_encoding(nir_shader *shader,
-                                     enum agx_isa_encoding encoding)
+agx_nir_opt_sink_to_lca_ex(nir_shader *shader, enum agx_isa_encoding encoding,
+                           bool sink_loads)
 {
    bool progress = false;
 
@@ -5255,7 +5269,7 @@ agx_nir_opt_sink_to_lca_for_encoding(nir_shader *shader,
                    is_zero_reg_remat_leaf(instr, false))
                   continue;
 
-               const bool ok_pure = sink_lca_eligible(instr);
+               const bool ok_pure = sink_lca_eligible(instr, sink_loads);
                const bool ok_tex =
                   !ok_pure && sink_tex_is_safe_readonly(instr) &&
                   (block_last_se[blk->index] == UINT32_MAX ||
@@ -5282,7 +5296,8 @@ agx_nir_opt_sink_to_lca_for_encoding(nir_shader *shader,
                   continue;
 
                if (!sink_lca_instr_ok(instr, blk, lca, block_loop,
-                                      block_last_se, side_effect_prefix))
+                                      block_last_se, side_effect_prefix,
+                                      sink_loads))
                   continue;
 
                /* Only sink across a region that has a high-pressure block
@@ -5309,6 +5324,7 @@ agx_nir_opt_sink_to_lca_for_encoding(nir_shader *shader,
                   .side_effect_prefix = side_effect_prefix,
                   .blk_live_out = blk_live_out,
                   .est = &est,
+                  .sink_loads = sink_loads,
                   .ok = true,
                };
                cone.instrs[0] = instr;
@@ -5333,7 +5349,8 @@ agx_nir_opt_sink_to_lca_for_encoding(nir_shader *shader,
                      nir_instr *li = nir_def_instr(leaf);
                      if (li->block == blk &&
                          sink_lca_instr_ok(li, blk, lca, block_loop,
-                                           block_last_se, side_effect_prefix))
+                                           block_last_se, side_effect_prefix,
+                                           sink_loads))
                         has_sinkable_leaf_in_blk = true;
                   }
                }
@@ -5392,6 +5409,13 @@ agx_nir_opt_sink_to_lca_for_encoding(nir_shader *shader,
    }
 
    return progress;
+}
+
+bool
+agx_nir_opt_sink_to_lca_for_encoding(nir_shader *shader,
+                                     enum agx_isa_encoding encoding)
+{
+   return agx_nir_opt_sink_to_lca_ex(shader, encoding, false);
 }
 
 bool

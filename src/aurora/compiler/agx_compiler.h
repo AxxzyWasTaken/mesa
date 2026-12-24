@@ -72,10 +72,16 @@ extern "C" {
  * point, which later rematerialization removes, so do not apply
  * INNER_LOOP_SPILL_OPS here. A kernel that spilled throughout its bounce loop
  * ran slower at each step down.
+ *
+ * With other registers the packer also waits for loads in other places. Do not
+ * refuse the threads for a wait or two more in the loops of a large kernel:
+ * allow one for each NATIVE_PER_LOOP_WAIT native instructions. A short kernel,
+ * in which a loop can be most of the work, may add none.
  */
 #define AGX_M5_RT_STRAIGHT_SPILL_BUDGET    128u
 #define AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS  16u
 #define AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B 192u
+#define AGX_M5_RT_STRAIGHT_SPILL_NATIVE_PER_LOOP_WAIT 4096u
 
 /* An RT kernel of more than INSTRS instructions that still has SPILL_OPS
  * allocator spills with the largest budget keeps that budget. A smaller budget

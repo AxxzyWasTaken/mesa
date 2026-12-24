@@ -1489,6 +1489,23 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
    bad.nr_gprs = 176;
    EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
+   /* A large kernel may wait in its loops a few times more, */
+   wide.stats.loop_cf_drains = 6;
+   agx_shader_info waits = narrow;
+   waits.stats.loop_cf_drains = 6 + 13200 / 4096;
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&wide, &waits));
+   waits.stats.loop_cf_drains++;
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &waits));
+
+   /* and a short one not at all. */
+   agx_shader_info short_wide = wide, short_narrow = narrow;
+   short_wide.stats.native = short_narrow.stats.native = 4095;
+   short_narrow.stats.loop_cf_drains = 6;
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&short_wide, &short_narrow));
+   short_narrow.stats.loop_cf_drains = 7;
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&short_wide, &short_narrow));
+   wide.stats.loop_cf_drains = 0;
+
    /* A kernel that fits the default budget may spill for 30 % more threads. */
    for (unsigned gprs : {152u, 160u}) {
       agx_shader_info fits = wide;

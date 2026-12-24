@@ -193,6 +193,9 @@ bool agx_nir_opt_sink_past_loops_ex(struct nir_shader *shader,
 bool agx_nir_opt_sink_to_lca(struct nir_shader *shader);
 bool agx_nir_opt_sink_to_lca_for_encoding(struct nir_shader *shader,
                                           enum agx_isa_encoding encoding);
+bool agx_nir_opt_sink_to_lca_ex(struct nir_shader *shader,
+                                enum agx_isa_encoding encoding,
+                                bool sink_loads);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
