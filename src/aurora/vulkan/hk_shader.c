@@ -924,6 +924,16 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
     * which would otherwise unroll them into up to 10 copies of each FP64 op. */
    NIR_PASS(_, nir, hk_nir_lower_fp64_subgroups);
 
+   /* Preserve the source evaluation order of gl_Position before
+    * agx_preprocess_nir_*() runs nir_opt_algebraic() and nir_lower_flrp():
+    * use-count-gated reassociations would otherwise evaluate the same
+    * position expression differently between a depth/G-buffer VS and a
+    * forward VS that also exports intermediates as varyings.  Must run
+    * after agx_nir_opt_matrix_chain(), which requires fast-math flags. */
+   if (nir->info.stage == MESA_SHADER_VERTEX &&
+       agx_chip_agx3_path(pre_chip))
+      NIR_PASS(_, nir, agx_nir_preserve_position_order);
+
    /* Optimize but allow copies because we haven't lowered them yet. */
    if (agx_chip_native_agx3(pre_chip) &&
        nir->info.stage != MESA_SHADER_MESH) {
