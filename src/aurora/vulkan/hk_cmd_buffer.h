@@ -2014,7 +2014,15 @@ struct hk_agx3_direct_draw_fast {
    bool is_native_agx3;
    bool is_agx3d;
    bool desc_rebind_ready;
+   /* The vertex program template and everything that
+    * hk_agx3_push_bypass_ioto_prepare() writes are still to be made, by the
+    * first draw that patches the template. */
+   bool vs_template_pending;
+   /* The template no longer has the addresses of the running program. */
    bool vs_template_stale;
+   /* The shaders and the uploaded root let a draw patch the vertex program
+    * instead of uploading the root. */
+   bool root_bypass_ok;
    bool cached_cmd_mem;
    bool vs_has_general_root;
    bool push_bypass_ready;
@@ -4958,8 +4966,8 @@ struct hk_uploader {
    /* Current backing BO is mapped CPU write-back (AGX_BO_WRITEBACK). */
    bool cpu_cached;
 
-   /* Contiguous writes deferred their per-upload cache cleans to
-    * vkEndCommandBuffer() (root uploader). */
+   /* A finished stream chunk was cleaned while recording and still needs the
+    * fence at vkEndCommandBuffer() (stream uploader). */
    bool needs_clean;
 };
 
@@ -5655,6 +5663,18 @@ struct hk_cmd_buffer {
       uint8_t bytes[HK_PPP_RECORD_MAX_BYTES];
    } ppp_record_cache[HK_PPP_RECORD_CACHE_SIZE];
    bool used_ppp_record_cache;
+
+   /* The varying tables uploaded by this recording, found by their bytes. The
+    * PPP state holds a table's address, so shader pairs that link to the same
+    * table share it (hk_cmd_upload_varying_table()). */
+#define HK_VARYING_TABLE_CACHE_SIZE 32u
+#define HK_VARYING_TABLE_MAX_BYTES  128u
+   struct hk_varying_table_cache_entry {
+      uint64_t gpu_addr;
+      uint32_t length;
+      uint32_t words[HK_VARYING_TABLE_MAX_BYTES / 4u];
+   } varying_table_cache[HK_VARYING_TABLE_CACHE_SIZE];
+   bool used_varying_table_cache;
 
    /* 16-entry direct-mapped cache of packed M5 HAL300 graphics cores, keyed on
     * the zero-initialized fields struct with fragment_program normalized to 0
@@ -8070,6 +8090,39 @@ hk_ppp_record_cache_slot(const void *bytes, uint8_t length)
    for (; i < length; ++i)
       h = (h ^ p[i]) * 16777619u;
    return (h ^ (h >> 16)) & (HK_PPP_RECORD_CACHE_SIZE - 1u);
+}
+
+/* Upload a varying table, or find the one with the same bytes that this
+ * recording has already uploaded. Returns 0 if out of memory. */
+static inline uint64_t
+hk_cmd_upload_varying_table(struct hk_cmd_buffer *cmd, const uint32_t *words,
+                            uint32_t size_B, uint32_t align_B)
+{
+   struct hk_varying_table_cache_entry *e = NULL;
+
+   assert(size_B && !(size_B & 3u));
+   if (likely(size_B <= HK_VARYING_TABLE_MAX_BYTES)) {
+      uint32_t h = 2166136261u ^ size_B;
+      for (uint32_t i = 0; i < size_B / 4u; ++i)
+         h = (h ^ words[i]) * 16777619u;
+      e = &cmd->varying_table_cache[(h ^ (h >> 16)) &
+                                    (HK_VARYING_TABLE_CACHE_SIZE - 1u)];
+      if (e->length == size_B && !memcmp(e->words, words, size_B))
+         return e->gpu_addr;
+   }
+
+   struct agx_ptr t = hk_pool_usc_alloc(cmd, size_B, align_B);
+   if (unlikely(!t.cpu))
+      return 0;
+
+   memcpy(t.cpu, words, size_B);
+   if (likely(e)) {
+      e->gpu_addr = t.gpu;
+      e->length = size_B;
+      memcpy(e->words, words, size_B);
+      cmd->used_varying_table_cache = true;
+   }
+   return t.gpu;
 }
 
 static inline bool

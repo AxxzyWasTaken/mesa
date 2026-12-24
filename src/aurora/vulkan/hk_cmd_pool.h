@@ -227,10 +227,6 @@ struct hk_cmd_bo {
     * an uploader switches away from or burns this BO so cache publication does
     * not clean unwritten tail bytes of retired BOs. */
    uint32_t used_size;
-   /* Deferred contiguous root-upload dirty range [dirty_start, dirty_end)
-    * inside HK_CMD_BO_ROOT BOs; inline-flushed hole uploads do not widen it. */
-   uint32_t dirty_start;
-   uint32_t dirty_end;
    struct hk_vdm_allocation *span;
 
    /* Full VA of the G17P VDM alias in the architectural user window. */

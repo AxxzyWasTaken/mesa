@@ -22609,6 +22609,48 @@ hk_link_fs(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
    return true;
 }
 
+/* Link the outputs of the vertex shader to the inputs of the fragment shader.
+ * The address of the table is part of the PPP state. One table for all shader
+ * pairs that agree on it lets that state stay as it is when they alternate. */
+static ATTRIBUTE_NOINLINE bool
+hk_link_varyings(struct hk_cmd_buffer *cmd, const struct hk_shader *hw_vs,
+                 struct hk_linked_shader *linked_fs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const unsigned bindings = linked_fs->b.cf.nr_bindings;
+
+   if (!bindings) {
+      /* No linker call to reset the previous fragment shader's request. */
+      gfx->generate_primitive_id = false;
+      gfx->varyings = 0;
+      return true;
+   }
+
+   uint32_t table[(AGX_CF_BINDING_HEADER_LENGTH +
+                   AGX_MAX_CF_BINDINGS * AGX_CF_BINDING_LENGTH) /
+                  sizeof(uint32_t)];
+   const uint32_t size_B =
+      AGX_CF_BINDING_HEADER_LENGTH + bindings * AGX_CF_BINDING_LENGTH;
+   assert(size_B <= sizeof(table));
+
+   agx_link_varyings_vs_fs(table, &gfx->linked_varyings,
+                           hw_vs->info.uvs.user_size, &linked_fs->b.cf,
+                           gfx->provoking, 0, &gfx->generate_primitive_id);
+
+   if (agx_chip_uses_shade_model_5(dev->dev.chip))
+      agx_cf_bindings_select_perspective(table, &linked_fs->b.cf);
+
+   const bool native_vit = agx_chip_agx3_path(dev->dev.chip);
+   const uint64_t addr =
+      hk_cmd_upload_varying_table(cmd, table, size_B, native_vit ? 64 : 16);
+   if (!addr)
+      return false;
+
+   gfx->varyings = native_vit ? addr : agx_usc_addr(&dev->dev, addr);
+   return true;
+}
+
 static __attribute__((noinline)) void
 hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             uint32_t draw_id, struct agx_draw draw,
@@ -22995,30 +23037,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (!prepared_varyings &&
        ((gfx->dirty & HK_DIRTY_PROVOKING) || vgt_dirty || linked_fs_dirty)) {
-      unsigned bindings = linked_fs->b.cf.nr_bindings;
-      if (bindings) {
-         size_t linkage_size =
-            AGX_CF_BINDING_HEADER_LENGTH + (bindings * AGX_CF_BINDING_LENGTH);
-
-         const bool native_vit = agx_chip_agx3_path(dev->dev.chip);
-         struct agx_ptr t =
-            hk_pool_usc_alloc(cmd, linkage_size, native_vit ? 64 : 16);
-         if (!t.cpu)
-            return;
-
-         agx_link_varyings_vs_fs(
-            t.cpu, &gfx->linked_varyings, hw_vs->info.uvs.user_size,
-            &linked_fs->b.cf, gfx->provoking, 0, &gfx->generate_primitive_id);
-
-         if (agx_chip_uses_shade_model_5(dev->dev.chip))
-            agx_cf_bindings_select_perspective(t.cpu, &linked_fs->b.cf);
-
-         gfx->varyings = native_vit ? t.gpu : agx_usc_addr(&dev->dev, t.gpu);
-      } else {
-         /* No linker call to reset the previous fragment shader's request. */
-         gfx->generate_primitive_id = false;
-         gfx->varyings = 0;
-      }
+      if (!hk_link_varyings(cmd, hw_vs, linked_fs))
+         return;
 
       gfx->dirty |= HK_DIRTY_VARYINGS;
    }
@@ -28676,18 +28696,12 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !hw_vs->b.info.has_preamble ||
       (hw_vs->b.info.agx3_root_uniform_usage_valid &&
        !hw_vs->b.info.agx3_preamble_uses_root_uniform);
-   const bool allow_root_bypass =
+   fast->root_bypass_ok =
       root_growth_ok && vs_preamble_bypass_ok &&
       !(fs_src->info.agx3_root_reads & HK_ROOT_READS_ADDRESS);
-   if (allow_root_bypass || uses_base_param) {
-      hk_agx3_push_bypass_ioto_prepare(cmd, hw_vs, linked_vs, fast);
-      if (!allow_root_bypass) {
-         fast->push_bypass_ready = false;
-         fast->dynbuf_bypass_ready = false;
-         fast->vb_base_bypass_ready = false;
-         fast->vb_clamp_bypass_ready = false;
-      }
-   }
+   /* Only a draw that patches the vertex program reads its template. The first
+    * one makes it (hk_agx3_fast_make_vs_template()). */
+   fast->vs_template_pending = fast->root_bypass_ok || uses_base_param;
 
    fast->vb_attribs_read = sw_vs->info.vs.attribs_read;
    fast->vb_needs_unaligned_check =
@@ -29017,6 +29031,25 @@ enum hk_agx3_bypass_result {
    HK_AGX3_BYPASS_NO_SPACE,
 };
 
+/* Make the vertex program template that arming left pending. Until the first
+ * draw that patches it, the stream runs the program in g17p_ioto[0]: a
+ * descriptor rebind replaces that program and the addresses recorded with it,
+ * so a template made now starts from what is running. */
+static ATTRIBUTE_NOINLINE void
+hk_agx3_fast_make_vs_template(struct hk_cmd_buffer *cmd,
+                              struct hk_agx3_direct_draw_fast *fast)
+{
+   hk_agx3_push_bypass_ioto_prepare(cmd, fast->hw_vs, fast->linked_vs, fast);
+   if (!fast->root_bypass_ok) {
+      fast->push_bypass_ready = false;
+      fast->dynbuf_bypass_ready = false;
+      fast->vb_base_bypass_ready = false;
+      fast->vb_clamp_bypass_ready = false;
+   }
+   fast->vs_template_pending = false;
+   fast->vs_template_stale = false;
+}
+
 static ATTRIBUTE_NOINLINE enum hk_agx3_bypass_result
 hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 struct hk_agx3_direct_draw_fast *fast,
@@ -29056,11 +29089,6 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       (bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_VB_CLAMP) != 0);
    const bool need_bypass =
       need_push || need_dynbuf || need_vb_base || need_vb_clamp;
-   const bool patch_push =
-      need_push && (fast->push_inline_count != 0 || fast->push_range_count != 0);
-   const bool patch_dynbuf = need_dynbuf && fast->dynbuf_range_count != 0;
-   const bool patch_vb_base = need_vb_base && fast->vb_has_base_source;
-   const bool patch_vb_clamp = need_vb_clamp && fast->vb_has_clamp_source;
 
    if (!need_bypass && !patch_draw_params) {
       if (likely(vb_dirty)) {
@@ -29081,10 +29109,18 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !hk_agx3_fs_root_bypass_ok(gfx, fast->linked_fs, fast->hw_vs))
       return HK_AGX3_BYPASS_UNSUPPORTED;
 
-   if (unlikely(fast->vs_template_stale)) {
+   if (unlikely(fast->vs_template_pending)) {
+      hk_agx3_fast_make_vs_template(cmd, fast);
+   } else if (unlikely(fast->vs_template_stale)) {
       hk_agx3_fast_sync_vs_template(cmd, fast);
       fast->vs_template_stale = false;
    }
+
+   const bool patch_push =
+      need_push && (fast->push_inline_count != 0 || fast->push_range_count != 0);
+   const bool patch_dynbuf = need_dynbuf && fast->dynbuf_range_count != 0;
+   const bool patch_vb_base = need_vb_base && fast->vb_has_base_source;
+   const bool patch_vb_clamp = need_vb_clamp && fast->vb_has_clamp_source;
 
    struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
    const bool eff_vb_dirty =

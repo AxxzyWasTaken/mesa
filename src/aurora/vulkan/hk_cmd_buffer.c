@@ -1720,7 +1720,6 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->uploader.root.offset = 0;
    cmd->uploader.root.capacity = 0;
    cmd->uploader.root.cpu_cached = false;
-   cmd->uploader.root.needs_clean = false;
    cmd->uploader.vdm.current_vdm = NULL;
    cmd->uploader.vdm.map = NULL;
    cmd->uploader.vdm.base = 0;
@@ -1918,6 +1917,11 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       for (unsigned i = 0; i < ARRAY_SIZE(cmd->ppp_record_cache); ++i)
          cmd->ppp_record_cache[i].valid = 0;
       cmd->used_ppp_record_cache = false;
+   }
+   if (cmd->used_varying_table_cache) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cmd->varying_table_cache); ++i)
+         cmd->varying_table_cache[i].length = 0;
+      cmd->used_varying_table_cache = false;
    }
    cmd->pass_merge.valid = false;
    cmd->suspended_pass.valid = false;
@@ -2700,8 +2704,8 @@ hk_cmd_buffer_publish_root_uploads(struct hk_cmd_buffer *cmd,
       return;
 
    if (util_has_cache_ops()) {
-      /* Every root range was cleaned when written. Complete those cache
-       * operations once, after recording has made all roots immutable. */
+      /* Roots need no clean (hk_pool_root_alloc()). Complete the stores
+       * once, after recording has made all roots immutable. */
       if (!already_fenced)
          util_post_flush_fence();
       return;
@@ -2769,8 +2773,8 @@ hk_cmd_bo_clean_unlinked_streams(struct hk_cmd_buffer *cmd,
 }
 
 /* Clean everything recording wrote to CPU-cached command memory (see
- * hk_g17p_cached_cmd_memory()) and issue one completion fence covering both
- * these cleans and any per-upload root cleans. */
+ * hk_g17p_cached_cmd_memory()), except root tables (hk_pool_root_alloc()), and
+ * issue one completion fence for these cleans and for the root stores. */
 bool
 hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
 {
@@ -2833,21 +2837,6 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
       }
    }
    cleaned |= hk_ioto_arena_clean(cmd);
-   if (cmd->uploader.root.needs_clean) {
-      list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.root.bos, link) {
-         if (bo->dirty_end > bo->dirty_start) {
-            const uint32_t end = MIN2(bo->dirty_end, bo->size);
-            if (end > bo->dirty_start) {
-               util_flush_range_no_fence((uint8_t *)bo->map + bo->dirty_start,
-                                         end - bo->dirty_start);
-               cleaned = true;
-            }
-            bo->dirty_start = 0;
-            bo->dirty_end = 0;
-         }
-      }
-      cmd->uploader.root.needs_clean = false;
-   }
    if (!cleaned && list_is_empty(&cmd->uploader.root.bos))
       return false;
 

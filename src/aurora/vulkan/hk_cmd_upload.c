@@ -14,41 +14,9 @@ hk_upload_caches_enabled(enum agx_chip chip)
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
 
-static inline struct hk_cmd_bo *
-hk_uploader_find_bo(const struct hk_uploader *uploader, const void *cpu)
-{
-   const uintptr_t p = (uintptr_t)cpu;
-   if (uploader->current_bo) {
-      struct hk_cmd_bo *bo = uploader->current_bo;
-      const uintptr_t base = (uintptr_t)bo->map;
-      if (bo->size <= UINTPTR_MAX - base && p >= base && p < base + bo->size)
-         return bo;
-   }
-   if (!list_is_empty(&uploader->bos)) {
-      struct hk_cmd_bo *bo =
-         list_last_entry(&uploader->bos, struct hk_cmd_bo, link);
-      const uintptr_t base = (uintptr_t)bo->map;
-      if (bo->size <= UINTPTR_MAX - base && p >= base && p < base + bo->size)
-         return bo;
-   }
-   return NULL;
-}
-
-static inline void
-hk_cmd_bo_mark_dirty(struct hk_cmd_bo *bo, uint32_t start, uint32_t size)
-{
-   if (!size)
-      return;
-   const uint32_t end = MIN2(bo->size, start + size);
-   if (bo->dirty_start == bo->dirty_end) {
-      bo->dirty_start = start;
-      bo->dirty_end = end;
-   } else {
-      bo->dirty_start = MIN2(bo->dirty_start, start);
-      bo->dirty_end = MAX2(bo->dirty_end, end);
-   }
-}
-
+/* Root BOs are CPU write-back on M3 and later, and nothing cleans them: only
+ * shaders and the uniform loader read a root, as they read a uniform buffer
+ * that the application puts in HOST_COHERENT | HOST_CACHED memory. */
 static struct agx_ptr
 hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)
@@ -236,50 +204,6 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
       if (g16_off_B < root_size) {
          memcpy((uint8_t *)root_ptr.cpu + g16_off_B,
                 (const uint8_t *)root + g16_off_B, root_size - g16_off_B);
-      }
-   }
-
-   /* CPU write-back roots need explicit CPU-to-GPU publication. Defer cleaning
-    * to hk_cmd_buffer_publish_cached_uploads() by marking the written range
-    * dirty on root_bo so adjacent roots clean each cache line once linearly
-    * after stores drain instead of issuing synchronous inline flushes per
-    * draw/dispatch. */
-   if (root_cached && util_has_cache_ops()) {
-      struct hk_cmd_bo *root_bo =
-         hk_uploader_find_bo(&cmd->uploader.root, root_ptr.cpu);
-      if (likely(root_bo != NULL)) {
-         const uint32_t rel_off =
-            (uint32_t)((const uint8_t *)root_ptr.cpu -
-                       (const uint8_t *)root_bo->map);
-         if (skip_draw_gap) {
-            hk_cmd_bo_mark_dirty(root_bo, rel_off, (uint32_t)cs_end_B);
-            hk_cmd_bo_mark_dirty(root_bo, rel_off + (uint32_t)push_off_B,
-                                 (uint32_t)(head_B - push_off_B));
-         } else if (tail_B >= root_size) {
-            hk_cmd_bo_mark_dirty(root_bo, rel_off, (uint32_t)head_copy_B);
-         } else {
-            const uint32_t dirty_len =
-               (uint32_t)(g16_off_B < root_size ? root_size : tail_head_end_B);
-            hk_cmd_bo_mark_dirty(root_bo, rel_off, dirty_len);
-         }
-         cmd->uploader.root.needs_clean = true;
-      } else if (hk_uploader_find_bo(&cmd->uploader.main, root_ptr.cpu)) {
-         /* Main uploader BOs are cleaned in full at command-buffer publish. */
-         cmd->uploader.main.needs_clean = true;
-      } else if (skip_draw_gap) {
-         util_flush_range_no_fence(root_ptr.cpu, cs_end_B);
-         util_flush_range_no_fence((uint8_t *)root_ptr.cpu + push_off_B,
-                                   head_B - push_off_B);
-      } else if (tail_B >= root_size) {
-         util_flush_range_no_fence(root_ptr.cpu, head_copy_B);
-      } else {
-         util_flush_range_no_fence(root_ptr.cpu, head_copy_B);
-         util_flush_range_no_fence((uint8_t *)root_ptr.cpu + tail_B,
-                                   tail_head_end_B - tail_B);
-         if (g16_off_B < root_size) {
-            util_flush_range_no_fence((uint8_t *)root_ptr.cpu + g16_off_B,
-                                      root_size - g16_off_B);
-         }
       }
    }
 

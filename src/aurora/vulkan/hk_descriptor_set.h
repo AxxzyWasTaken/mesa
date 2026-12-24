@@ -158,10 +158,6 @@ struct hk_descriptor_pool {
     * initialized and drained on destruction. */
    bool recycle_sets;
 
-   /* The pool BO is CPU-cached: every CPU write is cleaned to the point of
-    * coherency as it is made, and queue submission fences those cleans. */
-   bool cpu_cached;
-
    /* True if created with VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT. */
    bool update_after_bind;
 };
@@ -196,8 +192,6 @@ struct hk_descriptor_set {
     * copy into this set, so command-buffer root retention detects in-place
     * descriptor updates. */
    uint32_t update_seq;
-   /* mapped_ptr is in a CPU-cached pool BO (hk_descriptor_pool::cpu_cached). */
-   bool cpu_cached;
 
    /* Exact-image bloom filters for vertex-visible and graphics-visible image
     * descriptors written into this set (monotonic OR of
