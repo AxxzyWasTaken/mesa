@@ -11312,7 +11312,7 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
          count++;
       }
       if (dma_count &&
-          !hk_lazy_twin_dma_ranges(root_cpu, s, root_ptr, ranges,
+          !hk_lazy_twin_dma_ranges(root_cpu, NULL, s, root_ptr, ranges,
                                    HK_G17P_COMPUTE_MAX_RANGES, &count))
          return false;
    }

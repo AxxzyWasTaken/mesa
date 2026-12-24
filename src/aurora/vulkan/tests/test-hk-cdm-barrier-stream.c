@@ -80,6 +80,8 @@ fixture_init(struct fixture *f, enum agx_chip chip, uint32_t gpu_gen,
    f->dev.cdm_barrier_default_mask =
       agx2_cdm_barrier_default_word(chip);
    u_rwlock_init(&f->dev.host_alias.patch_lock);
+   u_rwlock_init(&f->dev.descriptor_buffers.lock);
+   list_inithead(&f->dev.descriptor_buffers.list);
 
    f->pool.vk.base.device = &f->dev.vk;
    list_inithead(&f->pool.free_cs);

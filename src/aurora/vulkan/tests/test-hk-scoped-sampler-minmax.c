@@ -371,6 +371,8 @@ fixture_init(struct scoped_fixture *f, enum agx_chip chip)
    agx_scratch_init(&f->dev.dev, &f->dev.scratch.cs);
    simple_mtx_init(&f->dev.lazy_twin_patch_lock, mtx_plain);
    u_rwlock_init(&f->dev.host_alias.patch_lock);
+   u_rwlock_init(&f->dev.descriptor_buffers.lock);
+   list_inithead(&f->dev.descriptor_buffers.list);
    CHECK(hk_init_internal_shaders(&f->dev.prolog_epilog) == VK_SUCCESS);
    hk_cmd_pending_init(&f->dev);
    hk_fs2cs_cache_init(&f->dev);

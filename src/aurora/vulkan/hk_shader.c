@@ -19350,9 +19350,12 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        (agx_chip_direct_compute_uniform_dma(dev->dev.chip) && cs_dma)) {
       backend_key.g17p_uniform_dma = true;
       backend_key.g17p_dma_root = root;
-      if (vs_dma)
+      if (vs_dma) {
          backend_key.preamble_root_size_B = shader->root_descriptor_size
             ? shader->root_descriptor_size : sizeof(struct hk_root_descriptor_table);
+         backend_key.g17p_dma_push_B = hk_root_descriptor_offset(push);
+         backend_key.g17p_dma_push_size_B = HK_MAX_PUSH_SIZE;
+      }
       backend_key.g17p_dma_set_mask =
          (uint8_t)BITFIELD_MASK(MIN2(set_count, 8));
       backend_key.g17p_dma_static_set_mask =
@@ -30043,13 +30046,22 @@ hk_deserialized_root_valid(const struct hk_shader_info *info,
                  hk_root_descriptor_offset(push), full))
       return false;
 
+   unsigned dma_ranges = 0;
    for (unsigned i = 0; i < b_info->agx3_uniform_dma_count; ++i) {
       const struct agx3_uniform_dma_span *span = &b_info->agx3_uniform_dma[i];
       if (span->source == AGX3_UNIFORM_DMA_POINTER &&
           span->pointer == info->agx3_root_uniform &&
           (uint64_t)span->offset_B + 2 * span->halfs > size)
          return false;
+      if (span->source > AGX3_UNIFORM_DMA_INDEXED ||
+          (span->source == AGX3_UNIFORM_DMA_INDEXED &&
+           !hk_g17p_dma_indexed_valid(span)))
+         return false;
+      dma_ranges += agx3_uniform_dma_source_ranges(span->source);
    }
+   if (dma_ranges > AGX3_UNIFORM_DMA_MAX_RANGES)
+      return false;
+
    const struct hk_root_spans *spans = &info->agx3_root_spans;
    for (unsigned i = 0; i < ARRAY_SIZE(spans->end_B); ++i) {
       if (spans->end_B[i] > full || spans->start_B[i] > spans->end_B[i])

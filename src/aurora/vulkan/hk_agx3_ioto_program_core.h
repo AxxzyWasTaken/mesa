@@ -78,7 +78,7 @@ struct hk_agx3_g17p_graphics_program_desc {
  *   7. promoted constants                  rodata.size_16 != 0
  *   8. Gen1 ray query uniform block        agx3_gen1_fragment_rq
  *      or results of a hoisted preamble    g17p_hoisted_preamble_va
- *   9-32. uniform DMA spans, two each      agx3_uniform_dma_count
+ *   9-32. uniform DMA spans                agx3_uniform_dma_source_ranges()
  *
  * The combined-sampler range is not in that list: it is fragment-only, and
  * a fragment program's own worst case is twenty-nine, as one with ray queries

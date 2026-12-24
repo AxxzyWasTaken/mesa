@@ -2938,7 +2938,10 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
 /* A vertex shader that needs every uniform range a launch can have: the ray
  * query block, an attribute's base and clamp, the first vertex, the draw ID,
  * a texture, root data at a run time offset, constants that are no immediates,
- * and all uniform DMA spans, each of a buffer that ends inside it. */
+ * and as many uniform DMA spans as have two ranges, each of a buffer that ends
+ * inside it. */
+#define SHORT_UBOS (AGX3_UNIFORM_DMA_MAX_RANGES / 2)
+
 static nir_shader *
 build_all_ranges_vertex_shader(void)
 {
@@ -2962,7 +2965,7 @@ build_all_ranges_vertex_shader(void)
       hk_ubo_addr_format(vk_robustness_disabled.uniform_buffers);
    const unsigned comps = nir_address_format_num_components(fmt);
    const unsigned bits = nir_address_format_bit_size(fmt);
-   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+   for (unsigned i = 0; i < SHORT_UBOS; ++i) {
       nir_def *desc = nir_load_vulkan_descriptor(
          &b, comps, bits,
          nir_vulkan_resource_index(
@@ -3008,13 +3011,13 @@ static void
 bind_short_ubos(struct patch_fixture *f, uint64_t distance)
 {
    struct hk_graphics_state *gfx = &f->cmd.state.gfx;
-   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+   for (unsigned i = 0; i < SHORT_UBOS; ++i) {
       gfx->descriptors.root.dynamic_buffers[i] = (struct hk_buffer_address){
          .base_addr = SHORT_UBO_ADDRESS + i * distance,
          .size = 16,
       };
    }
-   gfx->descriptors.dynamic_buffer_end = AGX3_UNIFORM_DMA_MAX_SPANS;
+   gfx->descriptors.dynamic_buffer_end = SHORT_UBOS;
    hk_root_mark_dirty(&gfx->descriptors);
    gfx->root =
       hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -3034,7 +3037,7 @@ test_agx3_all_ranges_ray_query_vertex(enum agx_chip chip)
       &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
    struct hk_descriptor_set_layout *ubo_layout =
-      create_dynamic_ubo_layout(&f->pdev, AGX3_UNIFORM_DMA_MAX_SPANS);
+      create_dynamic_ubo_layout(&f->pdev, SHORT_UBOS);
    struct vk_descriptor_set_layout *layouts[2] = {&late_layout->vk,
                                                   &ubo_layout->vk};
 
@@ -3048,7 +3051,7 @@ test_agx3_all_ranges_ray_query_vertex(enum agx_chip chip)
    CHECK(hw_vs->info.agx3_gen1_fragment_rq);
    CHECK(hw_vs->info.agx3_indexed_sampler_valid);
    CHECK(hw_vs->b.info.rodata.size_16 != 0);
-   CHECK(hw_vs->b.info.agx3_uniform_dma_count == AGX3_UNIFORM_DMA_MAX_SPANS);
+   CHECK(hw_vs->b.info.agx3_uniform_dma_count == SHORT_UBOS);
    /* The budget counts the block and a hoisted preamble as one range. */
    CHECK(!hw_vs->b.info.agx3_preamble_hoistable);
 
@@ -3123,7 +3126,7 @@ test_agx3_all_ranges_ray_query_vertex(enum agx_chip chip)
    check_twin_loads(&recorded, &captured[0], "draw parameters",
                     gfx->draw_params);
    check_twin_loads(&recorded, &captured[0], "draw ID", gfx->draw_id_ptr);
-   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+   for (unsigned i = 0; i < SHORT_UBOS; ++i) {
       check_twin_loads(&recorded, &captured[0], "uniform buffers",
                        SHORT_UBO_ADDRESS + i * 0x400);
    }

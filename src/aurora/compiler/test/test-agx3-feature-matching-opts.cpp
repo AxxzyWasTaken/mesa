@@ -3275,6 +3275,302 @@ TEST(AGX3FeatureMatchingOpts, UniformDmaCopiesFromTheSetWithMostLoads)
    }
 }
 
+/* The push constants that may select a descriptor in the tests below. */
+#define TEST_PUSH_B      880u
+#define TEST_PUSH_SIZE_B 256u
+
+static struct agx_shader_key
+push_indexed_key(enum agx_chip chip)
+{
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, chip);
+   key.no_preamble = true;
+   key.g17p_uniform_dma = true;
+   key.g17p_dma_root = 0;
+   key.g17p_dma_set_mask = 0x3;
+   key.g17p_dma_push_B = TEST_PUSH_B;
+   key.g17p_dma_push_size_B = TEST_PUSH_SIZE_B;
+   key.reserved_preamble = 12;
+   return key;
+}
+
+/* Two dwords at byte offset_B of the set whose pointer is at uniform 4 + 4 *
+ * set, plus a value that differs per vertex so that nothing is folded. */
+static nir_def *
+load_set_dwords(nir_builder *b, unsigned set, nir_def *offset_B)
+{
+   return nir_load_global_constant(
+      b, 2, 32,
+      nir_iadd(b, load_preamble_base(b, 1, 64, 4 + 4 * set),
+               nir_u2u64(b, offset_B)),
+      .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                      ACCESS_CAN_REORDER |
+                                      ACCESS_NON_WRITEABLE),
+      .align_mul = 8);
+}
+
+static nir_def *
+load_root_dword(nir_builder *b, unsigned offset_B)
+{
+   return nir_load_global_constant(
+      b, 1, 32, nir_iadd_imm(b, load_preamble_base(b, 1, 64, 0), offset_B),
+      .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                      ACCESS_CAN_REORDER |
+                                      ACCESS_NON_WRITEABLE),
+      .align_mul = 4);
+}
+
+/* Compile a vertex shader whose position is made of the values that build()
+ * returns, and hand its info to check(). */
+template <typename Build, typename Check>
+static void
+with_vertex_shader(const struct agx_shader_key &key_, Build build, Check check)
+{
+   struct agx_shader_key key = key_;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "push-indexed-vs");
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *sum = build(&b, vid);
+   nir_def *f = nir_u2f32(&b, nir_iadd(&b, sum, vid));
+   for (unsigned c = 0; c < 4; ++c)
+      nir_store_uvs_agx(&b, f, nir_imm_intN_t(&b, c, 16));
+
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_part part = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   check(&part.info);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+static nir_def *
+add_channels(nir_builder *b, nir_def *a, nir_def *v)
+{
+   return nir_iadd(b, a, nir_iadd(b, nir_channel(b, v, 0), nir_channel(b, v, 1)));
+}
+
+static unsigned
+count_indexed(const struct agx_shader_info *info,
+              const struct agx3_uniform_dma_span **last = NULL)
+{
+   unsigned count = 0;
+   for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i) {
+      if (info->agx3_uniform_dma[i].source == AGX3_UNIFORM_DMA_INDEXED) {
+         if (last)
+            *last = &info->agx3_uniform_dma[i];
+         count++;
+      }
+   }
+   return count;
+}
+
+/* Every branch that uses a descriptor loads it again. The launch copies the
+ * element once, and no load of it is left in the vertex program. */
+TEST(AGX3FeatureMatchingOpts, UniformDmaCopiesPushIndexedDescriptorOnce)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      with_vertex_shader(
+         push_indexed_key(chip),
+         [](nir_builder *b, nir_def *vid) {
+            nir_def *zero = nir_imm_int(b, 0);
+            nir_def *sum = zero;
+            for (unsigned i = 0; i < 3; ++i) {
+               nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, vid, 3), i));
+               nir_def *push = load_root_dword(b, TEST_PUSH_B + 12);
+               nir_def *element = nir_umin_imm(b, nir_iadd_imm(b, push, 5), 999);
+               nir_def *offset =
+                  nir_iadd_imm(b, nir_ishl_imm(b, element, 6), 4096 + 16);
+               nir_def *v = nir_imul_imm(
+                  b, add_channels(b, nir_imm_int(b, i),
+                                  load_set_dwords(b, 1, offset)), 7 + i);
+               nir_pop_if(b, NULL);
+               sum = nir_iadd(b, sum, nir_if_phi(b, v, zero));
+            }
+            return sum;
+         },
+         [](const struct agx_shader_info *info) {
+            const struct agx3_uniform_dma_span *span = NULL;
+            ASSERT_EQ(count_indexed(info, &span), 1u);
+            EXPECT_EQ(span->pointer, 8u);
+            EXPECT_EQ(span->descriptor_B, TEST_PUSH_B + 12);
+            EXPECT_EQ(span->offset_B, 4096u + 16u);
+            EXPECT_EQ(span->halfs, 4u);
+            EXPECT_EQ(span->index.add, 5u);
+            EXPECT_EQ(span->index.max, 999u);
+            EXPECT_EQ(span->index.shift, 6u);
+            EXPECT_EQ(info->device_loads, 0u);
+         });
+   }
+}
+
+/* What must not become such a copy, and what must not share one. */
+TEST(AGX3FeatureMatchingOpts, UniformDmaPushIndexedDescriptorLimits)
+{
+   const struct agx_shader_key key = push_indexed_key(AGX_CHIP_G17S);
+
+   /* `element` is the index of a 64-byte element, before scaling. */
+   auto indexed_spans = [](const struct agx_shader_key &k, auto element,
+                           unsigned shift = 6, bool amul = false) {
+      unsigned spans = ~0u;
+      with_vertex_shader(
+         k,
+         [&](nir_builder *b, nir_def *vid) {
+            nir_def *index = element(b, vid);
+            nir_def *offset = amul ? nir_amul_imm(b, index, 1 << shift)
+                                   : nir_ishl_imm(b, index, shift);
+            return add_channels(b, nir_imm_int(b, 0),
+                                load_set_dwords(b, 1, offset));
+         },
+         [&](const struct agx_shader_info *info) {
+            spans = count_indexed(info);
+         });
+      return spans;
+   };
+   auto clamped = [](nir_builder *b, nir_def *) {
+      return nir_umin_imm(b, load_root_dword(b, TEST_PUSH_B), 99);
+   };
+
+   /* The driver scales with an amul. What the load does not shift itself is
+    * part of an imadshl_agx by then, if that is a shift of up to four. */
+   for (unsigned shift : {3u, 4u, 5u, 6u, 7u}) {
+      EXPECT_EQ(indexed_spans(key, clamped, shift), 1u) << shift;
+      EXPECT_EQ(indexed_spans(key, clamped, shift, true), 1u) << shift;
+   }
+
+   /* The driver does not know the push constants. */
+   struct agx_shader_key no_push = key;
+   no_push.g17p_dma_push_size_B = 0;
+   EXPECT_EQ(indexed_spans(no_push, clamped), 0u);
+
+   /* Without a clamp the element could be anywhere. */
+   EXPECT_EQ(indexed_spans(key, [](nir_builder *b, nir_def *) {
+      return load_root_dword(b, TEST_PUSH_B);
+   }), 0u);
+
+   /* Root data below and above the push constants, and an index that differs
+    * per vertex. */
+   for (unsigned offset_B : {TEST_PUSH_B - 4, TEST_PUSH_B + TEST_PUSH_SIZE_B}) {
+      EXPECT_EQ(indexed_spans(key, [=](nir_builder *b, nir_def *) {
+         return nir_umin_imm(b, load_root_dword(b, offset_B), 99);
+      }), 0u);
+   }
+   EXPECT_EQ(indexed_spans(key, [](nir_builder *b, nir_def *vid) {
+      return nir_umin_imm(
+         b, nir_iadd(b, load_root_dword(b, TEST_PUSH_B), vid), 99);
+   }), 0u);
+
+   /* Elements smaller than a load, and offsets that do not fit. */
+   EXPECT_EQ(indexed_spans(key, clamped, 2), 0u);
+   EXPECT_EQ(indexed_spans(key, [](nir_builder *b, nir_def *) {
+      return nir_umin_imm(b, load_root_dword(b, TEST_PUSH_B), 1u << 26);
+   }), 0u);
+
+   /* Two bindings of two elements each, the second right behind the first. A
+    * set can end within the second, so one copy must not hold both. */
+   with_vertex_shader(
+      key,
+      [](nir_builder *b, nir_def *) {
+         nir_def *offset = nir_ishl_imm(
+            b, nir_umin_imm(b, load_root_dword(b, TEST_PUSH_B), 1), 5);
+         nir_def *sum = nir_imm_int(b, 0);
+         for (unsigned B : {0u, 24u, 64u, 88u}) {
+            sum = nir_iadd(b, nir_imul_imm(b, sum, 5),
+                           add_channels(b, nir_imm_int(b, B),
+                                        load_set_dwords(
+                                           b, 1, nir_iadd_imm(b, offset, B))));
+         }
+         return sum;
+      },
+      [](const struct agx_shader_info *info) {
+         EXPECT_EQ(info->device_loads, 0u);
+         EXPECT_GE(count_indexed(info), 2u);
+         for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i) {
+            const struct agx3_uniform_dma_span *sp = &info->agx3_uniform_dma[i];
+            if (sp->source == AGX3_UNIFORM_DMA_INDEXED) {
+               EXPECT_EQ(sp->offset_B / 64,
+                         (sp->offset_B + 2 * sp->halfs - 1) / 64);
+            }
+         }
+      });
+}
+
+/* The spans of one program never need more ranges than the driver has, and
+ * copies that need a single range make use of what is left. */
+TEST(AGX3FeatureMatchingOpts, UniformDmaKeepsToTheRangeBudget)
+{
+   struct agx_shader_key key = push_indexed_key(AGX_CHIP_G17S);
+   key.g17p_dma_static_set_mask = 1u;
+   for (unsigned buffers : {4u, 16u}) {
+      SCOPED_TRACE(testing::Message() << buffers << " buffers");
+      with_vertex_shader(
+         key,
+         [&](nir_builder *b, nir_def *) {
+            nir_def *sum = nir_imm_int(b, 0);
+            /* Two loads each, so that buffers are copied first. */
+            for (unsigned i = 0; i < buffers; ++i) {
+               nir_def *desc = nir_load_global_constant(
+                  b, 4, 32,
+                  nir_iadd_imm(b, load_preamble_base(b, 1, 64, 4), i * 16),
+                  .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                                  ACCESS_BUFFER_BINDING_AGX),
+                  .align_mul = 16);
+               nir_def *ubo = nir_pack_64_2x32_split(
+                  b, nir_channel(b, desc, 0), nir_channel(b, desc, 1));
+               for (unsigned j = 0; j < 2; ++j) {
+                  sum = nir_iadd(
+                     b, nir_imul_imm(b, sum, 3),
+                     nir_load_global_constant(
+                        b, 1, 32, nir_iadd_imm(b, ubo, j * 12),
+                        .align_mul = 4));
+               }
+            }
+            for (unsigned i = 0; i < 24; ++i) {
+               nir_def *element = nir_umin_imm(
+                  b, load_root_dword(b, TEST_PUSH_B + 4 * i), 99);
+               sum = nir_iadd(b, nir_imul_imm(b, sum, 3),
+                              add_channels(b, nir_imm_int(b, 0),
+                                           load_set_dwords(
+                                              b, 1,
+                                              nir_ishl_imm(b, element, 6))));
+            }
+            return sum;
+         },
+         [&](const struct agx_shader_info *info) {
+            unsigned ranges = 0, spans[AGX3_UNIFORM_DMA_INDEXED + 1] = {};
+            for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i) {
+               const enum agx3_uniform_dma_source source =
+                  (enum agx3_uniform_dma_source)info->agx3_uniform_dma[i].source;
+               ASSERT_LE(source, AGX3_UNIFORM_DMA_INDEXED);
+               spans[source]++;
+               ranges += agx3_uniform_dma_source_ranges(source);
+            }
+            EXPECT_LE(info->agx3_uniform_dma_count, AGX3_UNIFORM_DMA_MAX_SPANS);
+            EXPECT_EQ(ranges, AGX3_UNIFORM_DMA_MAX_RANGES);
+
+            /* One span has the push constants of the elements that are still
+             * loaded. An odd range is left beside 11 buffers of 16. */
+            EXPECT_EQ(spans[AGX3_UNIFORM_DMA_POINTER], 1u);
+            EXPECT_EQ(spans[AGX3_UNIFORM_DMA_BUFFER], buffers == 4 ? 4u : 11u);
+            EXPECT_EQ(spans[AGX3_UNIFORM_DMA_INDEXED], buffers == 4 ? 15u : 1u);
+         });
+   }
+}
+
+TEST(AGX3FeatureMatchingOpts, UniformDmaIndexClampsAndWraps)
+{
+   const struct agx3_uniform_dma_index index = {.add = 3, .max = 10, .shift = 5};
+   EXPECT_EQ(agx3_uniform_dma_index_B(&index, 0), 3u << 5);
+   EXPECT_EQ(agx3_uniform_dma_index_B(&index, 7), 10u << 5);
+   EXPECT_EQ(agx3_uniform_dma_index_B(&index, 8), 10u << 5);
+   EXPECT_EQ(agx3_uniform_dma_index_B(&index, UINT32_MAX), 2u << 5);
+   EXPECT_EQ(agx3_uniform_dma_index_B(&index, UINT32_MAX - 3), 10u << 5);
+}
+
 /* G18G graphics stages (VS and FS) form no constant program, so enabling
  * g17p_uniform_dma lowers constant-offset root/push and static-set UBO loads
  * into launch-time uniform DMA spans and packs cleanly as AGX3D without

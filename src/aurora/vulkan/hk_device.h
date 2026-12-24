@@ -365,6 +365,12 @@ struct hk_device {
       uint64_t map_min_va;
       uint64_t map_max_end;
    } sparse_buffers;
+   /* The buffers with a descriptor buffer usage and an address, for the extent
+    * of a bound one (hk_descriptor_buffer_end()). */
+   struct {
+      struct u_rwlock lock;
+      struct list_head list;
+   } descriptor_buffers;
    /* Memory that can have a second GPU address (struct hk_alias_range), by
     * address. */
    struct {
