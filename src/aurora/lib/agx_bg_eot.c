@@ -985,7 +985,8 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
          compiler_key.g17p_mrt_eot_resolve_mask = BITFIELD_BIT(1);
          compiler_key.g17p_mrt_eot_selectors[0] =
             compiler_key.g17p_mrt_eot_selectors[1] =
-               agx_g17p_mrt_eot_selector(key->tib.logical_format[0]);
+               agx_mrt_eot_selector(cache->dev->chip,
+                                    key->tib.logical_format[0]);
       } else if (stores > 1 &&
                  stores <= ARRAY_SIZE(compiler_key.g17p_mrt_eot_selectors)) {
          /* Native1130 (run 1139): Apple's mixed-format end of tile stores
@@ -1004,7 +1005,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
                compiler_key.g17p_mrt_eot_selectors
                   [compiler_key.g17p_mrt_eot_count++] =
                   class >= 0 ? class_selector[class]
-                             : agx_g17p_mrt_eot_selector(format);
+                             : agx_mrt_eot_selector(cache->dev->chip, format);
             }
          }
       }

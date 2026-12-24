@@ -110,6 +110,16 @@ test_bgrx8_mrt_eot_selectors(void)
       }
    }
 
+   /* HAL300 (M5 and G18G) keeps R11G11B10F in packed-float tiles (0x75) and
+    * stores through its own R11G11B10F PBE; HAL200 (G17P) uses raw 32-bit. */
+   if (agx_mrt_eot_selector(AGX_CHIP_G17P, PIPE_FORMAT_R11G11B10_FLOAT) != 0x35 ||
+       agx_mrt_eot_selector(AGX_CHIP_G17G, PIPE_FORMAT_R11G11B10_FLOAT) != 0x75 ||
+       agx_mrt_eot_selector(AGX_CHIP_G18G, PIPE_FORMAT_R11G11B10_FLOAT) != 0x75 ||
+       agx_rt0_pbe_format(AGX_CHIP_G17P, PIPE_FORMAT_R11G11B10_FLOAT) != PIPE_FORMAT_R32_UINT ||
+       agx_rt0_pbe_format(AGX_CHIP_G17G, PIPE_FORMAT_R11G11B10_FLOAT) != PIPE_FORMAT_R11G11B10_FLOAT ||
+       agx_rt0_pbe_format(AGX_CHIP_G18G, PIPE_FORMAT_R11G11B10_FLOAT) != PIPE_FORMAT_R11G11B10_FLOAT)
+      return false;
+
    /* Unsupported formats must still fail closed. */
    if (agx_g17p_mrt_eot_selector(PIPE_FORMAT_NONE) != 0 ||
        agx_g17p_mrt_eot_selector(PIPE_FORMAT_R32G32B32_FLOAT) != 0)

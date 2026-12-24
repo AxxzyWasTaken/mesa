@@ -156,13 +156,9 @@ agx_g17p_configure_rt0_eot_key(enum pipe_format format,
       return;
 
    key->g17p_rt0_eot_words = 0;
-   /* R11G11B10 is a raw I32 word unless the tile keeps M5's packed-float
-    * format. G18G gathers its key as G17G (agx_gather_device_key), so
-    * key->dev.chip alone would pick the M5 rule; its end-of-tile lowering
-    * (agx_bg_eot.c) tests the real chip and stores one raw R32_UINT word, so
-    * the key has to follow agx_is_g18g() to match that store. */
+   /* R11G11B10 is a raw I32 word unless the tile keeps HAL300's packed-float
+    * format (M5 and G18G). */
    const bool rg11b10_raw_word =
-      agx_is_g18g(&key->dev) ||
       !agx_rg11b10_tile_is_packed_float(key->dev.chip);
    key->g17p_rt0_eot_i32 =
       format == PIPE_FORMAT_R32_FLOAT ||

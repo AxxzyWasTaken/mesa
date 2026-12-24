@@ -939,8 +939,8 @@ check_m5_color(void)
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17G, 0, &c));
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17C, 0, &c));
-   /* G18G stores R11G11B10 EOT through R32_UINT, so it stays plain there. */
-   CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
+   /* G18G keeps packed-float R11G11B10 tiles and compresses it too. */
+   CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
    CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G17P, 0, &c));
    CHECK(!hk_g17p_compression_color_format(VK_FORMAT_B10G11R11_UFLOAT_PACK32));
    c.imageType = VK_IMAGE_TYPE_3D;

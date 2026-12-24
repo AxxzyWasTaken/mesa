@@ -13678,13 +13678,6 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
        * packed imageblock. Store those bytes without a second conversion. */
       unsigned pbe_index = 0;
       uint64_t arguments[1 + PIPE_MAX_COLOR_BUFS] = {pbe.gpu};
-      /* Native1130 (run 1139): a mixed-format end of tile stores a packed
-       * R11G11B10F word with IMGWBLK f29 = 3, the class of tiles held in the
-       * attachment's own encoding (RGBA8 Unorm, RGB10A2 Unorm), so its PBE
-       * names the attachment format, as RGB10A2's does. Other G18 layouts keep
-       * the raw-word R32_UINT PBE that pairs with their W32 store. */
-      const bool native_mixed =
-         agx_chip_is_agx3d(dev->chip) && agx_g18g_native_mixed_mask(&key->tib);
       u_foreach_bit(rt, target_mask) {
          struct pipe_image_view view = image_view_for_surface(
             resolve_store ? &resolve_surf : &batch->key.cbufs[rt]);
@@ -13697,7 +13690,7 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
          if (raw_f16 != PIPE_FORMAT_NONE) {
             view.format = raw_f16;
          } else {
-            view.format = agx_chip_is_agx3d(dev->chip) && !native_mixed &&
+            view.format = !agx_rg11b10_tile_is_packed_float(dev->chip) &&
                                 view.format == PIPE_FORMAT_R11G11B10_FLOAT
                              ? PIPE_FORMAT_R32_UINT
                              : util_format_linear(view.format);

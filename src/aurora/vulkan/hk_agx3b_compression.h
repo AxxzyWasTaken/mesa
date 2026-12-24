@@ -735,12 +735,11 @@ hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
       next = following;
    }
 
-   /* B10G11R11_UFLOAT_PACK32 too on M5, unlike G17P and G18G: M5 keeps the
-    * tile word as a packed float and stores it through the format's own class
-    * (agx_rg11b10_tile_is_packed_float()), preserving NaN and infinity. G18G
-    * stores R11G11B10 EOT through R32_UINT (hk_g17p_store_class_matches()). */
+   /* B10G11R11_UFLOAT_PACK32 too on HAL300 (M5 and G18G): both keep the tile
+    * word as a packed float and store it through the format's own class
+    * (agx_rg11b10_tile_is_packed_float()), preserving NaN and infinity. */
    const bool color_1_8b = hk_g17p_compression_color_format(info->format) ||
-                           (agx_chip_g17_m5(chip) &&
+                           (agx_chip_hal300_path(chip) &&
                             info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
    const bool color_16b = hk_g17p_compression_color_format_16b(info->format);
    if (!color_1_8b && !color_16b)
