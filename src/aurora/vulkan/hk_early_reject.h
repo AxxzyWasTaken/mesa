@@ -23,20 +23,16 @@ hk_stencil_face_writes(const struct vk_stencil_test_face_state *face)
 }
 
 /* Whether a stencil op can alter any bit of `wm` when the comparison already
- * proved (stencil & cm) == (ref & cm) on this branch. */
+ * proved (stencil & cm) == (ref & cm) on this branch. `ref` is the value the
+ * test used: a fragment shader that exports a stencil reference replaces the
+ * dynamic one, so nothing here may depend on the dynamic value. */
 static inline bool
-hk_stencil_op_writes_when_equal(VkStencilOp op, uint8_t wm, uint8_t cm,
-                                uint8_t ref)
+hk_stencil_op_writes_when_equal(VkStencilOp op, uint8_t wm, uint8_t cm)
 {
    if (op == VK_STENCIL_OP_KEEP)
       return false;
-   if ((wm & ~cm) == 0) {
-      if (op == VK_STENCIL_OP_REPLACE)
-         return false;
-      if (op == VK_STENCIL_OP_ZERO && (ref & wm) == 0)
-         return false;
-   }
-   return true;
+   /* REPLACE stores the reference that was compared. */
+   return op != VK_STENCIL_OP_REPLACE || (wm & ~cm) != 0;
 }
 
 /* Whether a stencil face can modify any bit of an 8-bit stencil attachment,
@@ -51,7 +47,6 @@ hk_stencil_face_may_write(const struct vk_stencil_test_face_state *face,
       return false;
 
    const uint8_t cm = (uint8_t)face->compare_mask;
-   const uint8_t ref = (uint8_t)face->reference;
    const VkCompareOp cmp = face->op.compare;
 
    bool can_fail = true;
@@ -77,7 +72,7 @@ hk_stencil_face_may_write(const struct vk_stencil_test_face_state *face,
    if (can_fail) {
       const bool fail_writes =
          cmp == VK_COMPARE_OP_NOT_EQUAL
-            ? hk_stencil_op_writes_when_equal(face->op.fail, wm, cm, ref)
+            ? hk_stencil_op_writes_when_equal(face->op.fail, wm, cm)
             : face->op.fail != VK_STENCIL_OP_KEEP;
       if (fail_writes)
          return true;
@@ -86,8 +81,7 @@ hk_stencil_face_may_write(const struct vk_stencil_test_face_state *face,
       if (depth_can_fail) {
          const bool df_writes =
             cmp == VK_COMPARE_OP_EQUAL
-               ? hk_stencil_op_writes_when_equal(face->op.depth_fail, wm, cm,
-                                                 ref)
+               ? hk_stencil_op_writes_when_equal(face->op.depth_fail, wm, cm)
                : face->op.depth_fail != VK_STENCIL_OP_KEEP;
          if (df_writes)
             return true;
@@ -95,7 +89,7 @@ hk_stencil_face_may_write(const struct vk_stencil_test_face_state *face,
       if (depth_can_pass) {
          const bool pass_writes =
             cmp == VK_COMPARE_OP_EQUAL
-               ? hk_stencil_op_writes_when_equal(face->op.pass, wm, cm, ref)
+               ? hk_stencil_op_writes_when_equal(face->op.pass, wm, cm)
                : face->op.pass != VK_STENCIL_OP_KEEP;
          if (pass_writes)
             return true;

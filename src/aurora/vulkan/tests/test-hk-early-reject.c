@@ -480,12 +480,17 @@ check_stencil_face_may_write(void)
    CHECK(hk_stencil_face_may_write(&face, true, true));
    face.write_mask = 0x0f;
    CHECK(!hk_stencil_face_may_write(&face, true, true));
-   /* ZERO is a no-op only when (reference & write_mask) == 0. */
+   /* ZERO writes even with a dynamic reference of 0: the fragment shader may
+    * have exported the value that compared equal. */
    face.op.pass = VK_STENCIL_OP_ZERO;
    face.op.depth_fail = VK_STENCIL_OP_KEEP;
    CHECK(hk_stencil_face_may_write(&face, true, true));
-   face.reference = 0xf0;
-   CHECK(!hk_stencil_face_may_write(&face, true, true));
+   face.reference = 0x0;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+   face.op.pass = VK_STENCIL_OP_KEEP;
+   face.op.depth_fail = VK_STENCIL_OP_ZERO;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+   face.op.depth_fail = VK_STENCIL_OP_KEEP;
    /* Non-idempotent ops still write even under EQUAL. */
    face.op.pass = VK_STENCIL_OP_INCREMENT_AND_CLAMP;
    CHECK(hk_stencil_face_may_write(&face, true, true));
@@ -500,8 +505,6 @@ check_stencil_face_may_write(void)
    face.op.fail = VK_STENCIL_OP_REPLACE;
    CHECK(!hk_stencil_face_may_write(&face, true, true));
    face.op.fail = VK_STENCIL_OP_ZERO;
-   CHECK(!hk_stencil_face_may_write(&face, true, true));
-   face.reference = 0x1;
    CHECK(hk_stencil_face_may_write(&face, true, true));
    face.op.fail = VK_STENCIL_OP_REPLACE;
    face.compare_mask = 0x7f;
