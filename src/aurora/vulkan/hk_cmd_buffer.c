@@ -1887,6 +1887,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
          cmd->state.gfx.g17p_launch_valid_mask[1] = 0;
          cmd->state.gfx.g17p_combined_sampler_valid_mask = 0;
          cmd->state.gfx.g17p_smooth_memo_valid_mask = 0;
+         cmd->state.gfx.g17p_vdm_update_cache_valid_mask = 0;
          cmd->state.gfx.g17p_spilled_rt_descs.valid = false;
          cmd->g17p_gfx_caches_used = false;
       }

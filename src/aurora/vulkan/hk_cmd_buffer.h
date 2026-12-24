@@ -2452,6 +2452,16 @@ struct hk_graphics_state {
       uint64_t pipeline_program;
       bool valid;
    } g17p_vdm_update_memo;
+#define HK_G17P_VDM_UPDATE_CACHE_SLOTS 16u
+   /* 16-entry direct-mapped cache of recent VertexProgramVariant encodings so
+    * alternating vertex shaders reuse prior encodings without re-running
+    * hk_agx3_encode_vdm_state_update_draw(). Guarded by
+    * g17p_vdm_update_cache_valid_mask (cleared on reset/invalidation). */
+   uint16_t g17p_vdm_update_cache_valid_mask;
+   struct {
+      struct hk_g17p_vdm_update_key key;
+      struct agx_vdm_state_update encoded;
+   } g17p_vdm_update_cache[HK_G17P_VDM_UPDATE_CACHE_SLOTS];
 
    /* The last masks of agx_uvs_placement_masks() in
     * hk_fast_link_vs_uvs_stale(), after everything they depend on. The check

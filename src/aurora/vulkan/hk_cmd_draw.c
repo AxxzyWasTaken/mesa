@@ -447,6 +447,7 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
          gfx->g17p_ioto[stage].history_count = 0;
       }
       gfx->g17p_combined_sampler_valid_mask = 0;
+      gfx->g17p_vdm_update_cache_valid_mask = 0;
       gfx->g17p_spilled_rt_descs.valid = false;
    }
    memset(&cmd->sync.xfer_clean, 0, sizeof(cmd->sync.xfer_clean));
@@ -22411,6 +22412,37 @@ hk_cmd_note_mesh_kernel_lazy_twin_site(
    hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
 }
 
+static inline bool
+hk_g17p_vdm_update_key_equal(const struct hk_g17p_vdm_update_key *a,
+                             const struct hk_g17p_vdm_update_key *b)
+{
+   return a->hw_vs == b->hw_vs && a->selector == b->selector &&
+          a->draw_path == b->draw_path && a->provoking == b->provoking &&
+          a->rasterization_enabled == b->rasterization_enabled &&
+          a->primitive_id == b->primitive_id && a->ordinary == b->ordinary &&
+          a->selector_valid == b->selector_valid &&
+          a->hoisted_preamble == b->hoisted_preamble;
+}
+
+static inline unsigned
+hk_g17p_vdm_update_cache_slot(const struct hk_g17p_vdm_update_key *k)
+{
+   static_assert(HK_G17P_VDM_UPDATE_CACHE_SLOTS == 16u,
+                 "VDM update cache hash assumes 16 slots");
+   uint64_t h = (uintptr_t)k->hw_vs;
+   h ^= ((uint64_t)k->selector << 16) ^ ((uint64_t)k->draw_path << 4) ^
+        ((uint64_t)k->provoking << 1) ^ (uint64_t)k->rasterization_enabled ^
+        ((uint64_t)k->primitive_id << 8) ^ ((uint64_t)k->ordinary << 9) ^
+        ((uint64_t)k->selector_valid << 10) ^
+        ((uint64_t)k->hoisted_preamble << 11);
+   h ^= h >> 30;
+   h *= UINT64_C(0xbf58476d1ce4e5b9);
+   h ^= h >> 27;
+   h *= UINT64_C(0x94d049bb133111eb);
+   h ^= h >> 31;
+   return (unsigned)(h & (HK_G17P_VDM_UPDATE_CACHE_SLOTS - 1u));
+}
+
 static bool
 hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              uint8_t **out_p, struct hk_shader *hw_vs,
@@ -22465,24 +22497,39 @@ hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    bool vdm_emitted = false;
    uint8_t *vdm_record = NULL;
    struct agx_vdm_state_vertex_pipeline_pair pair;
-   const struct hk_g17p_vdm_update_key *memo = &gfx->g17p_vdm_update_memo.key;
-   if (pipeline_va_valid && gfx->g17p_vdm_update_memo.valid &&
-       memo->hw_vs == key.hw_vs && memo->selector == key.selector &&
-       memo->draw_path == key.draw_path &&
-       memo->provoking == key.provoking &&
-       memo->rasterization_enabled == key.rasterization_enabled &&
-       memo->primitive_id == key.primitive_id &&
-       memo->ordinary == key.ordinary &&
-       memo->selector_valid == key.selector_valid &&
-       memo->hoisted_preamble == key.hoisted_preamble &&
+   const struct agx_vdm_state_update *cached_encoded = NULL;
+   bool from_cache = false;
+   if (pipeline_va_valid) {
+      if (gfx->g17p_vdm_update_memo.valid &&
+          hk_g17p_vdm_update_key_equal(&gfx->g17p_vdm_update_memo.key, &key)) {
+         cached_encoded = &gfx->g17p_vdm_update_memo.encoded;
+      } else if (gfx->g17p_vdm_update_cache_valid_mask) {
+         const unsigned slot = hk_g17p_vdm_update_cache_slot(&key);
+         if ((gfx->g17p_vdm_update_cache_valid_mask & BITFIELD_BIT(slot)) &&
+             hk_g17p_vdm_update_key_equal(&gfx->g17p_vdm_update_cache[slot].key,
+                                          &key)) {
+            cached_encoded = &gfx->g17p_vdm_update_cache[slot].encoded;
+            from_cache = true;
+         }
+      }
+   }
+   if (cached_encoded &&
        agx_vdm_state_vertex_pipeline_pair_pack(
           dev->dev.chip, pipeline_program,
           program->template_info.raw_state_load_count_18 << 3, &pair)) {
       static_assert(sizeof(pair.bytes) == 8, "pipeline pair is two words");
-      const uint16_t vdm_len = gfx->g17p_vdm_update_memo.encoded.length;
+      const uint16_t vdm_len = cached_encoded->length;
       uint8_t vdm_bytes[AGX_VDM_STATE_UPDATE_LENGTH];
-      memcpy(vdm_bytes, gfx->g17p_vdm_update_memo.encoded.bytes, vdm_len);
+      memcpy(vdm_bytes, cached_encoded->bytes, vdm_len);
       memcpy(vdm_bytes + 8, pair.bytes, sizeof(pair.bytes));
+      if (from_cache) {
+         gfx->g17p_vdm_update_memo.key = key;
+         gfx->g17p_vdm_update_memo.encoded = *cached_encoded;
+         memcpy(gfx->g17p_vdm_update_memo.encoded.bytes + 8, pair.bytes,
+                sizeof(pair.bytes));
+         gfx->g17p_vdm_update_memo.pipeline_program = pipeline_program;
+         gfx->g17p_vdm_update_memo.valid = true;
+      }
       if (hk_cs_should_emit_agx3_vdm_vs(cs, vdm_bytes, vdm_len)) {
          vdm_record = out;
          memcpy(out, vdm_bytes, vdm_len);
@@ -22573,6 +22620,11 @@ hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    gfx->g17p_vdm_update_memo.encoded = encoded;
    gfx->g17p_vdm_update_memo.pipeline_program = pipeline_program;
    gfx->g17p_vdm_update_memo.valid = true;
+   const unsigned vdm_slot = hk_g17p_vdm_update_cache_slot(&key);
+   gfx->g17p_vdm_update_cache[vdm_slot].key = key;
+   gfx->g17p_vdm_update_cache[vdm_slot].encoded = encoded;
+   gfx->g17p_vdm_update_cache_valid_mask |= BITFIELD_BIT(vdm_slot);
+   cmd->g17p_gfx_caches_used = true;
 
 tail:
    if (unlikely(vdm_emitted && vdm_record &&
