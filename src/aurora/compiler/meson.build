@@ -86,6 +86,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_sink_loop_sample_uses.c',
   'agx_nir_opt_pair_cond_tex.c',
   'agx_nir_opt_batch_raymarch_tex.c',
+  'agx_nir_opt_batch_guarded_txf.c',
   'agx_nir_opt_16bit_tex.c',
   'agx_nir_opt_sink_conditional_loads.c',
   'agx_nir_opt_uniform_stride_chains.c',
@@ -1397,6 +1398,18 @@ if with_tests
     executable(
       'agx_nir_pair_cond_tex_test',
       files('test/test-pair-cond-tex.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'agx_nir_batch_guarded_txf',
+    executable(
+      'agx_nir_batch_guarded_txf_test',
+      files('test/test-batch-guarded-txf.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
