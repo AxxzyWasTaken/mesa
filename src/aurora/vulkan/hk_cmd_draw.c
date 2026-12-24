@@ -440,6 +440,7 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
          gfx->g17p_ioto[stage].inline_push_loader = NULL;
          gfx->g17p_ioto[stage].loader_linked = NULL;
          gfx->g17p_ioto[stage].loader_program = 0;
+         gfx->g17p_ioto[stage].mru_digest_program = 0;
          gfx->g17p_ioto[stage].loader_range_count = 0;
          gfx->g17p_ioto[stage].inline_push_count = 0;
          gfx->g17p_ioto[stage].inline_has_draw_params = false;
@@ -29675,6 +29676,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cached->loader = NULL;
          cached->inline_push_loader = fast->inline_push_loader;
          cached->loader_program = ioto_va;
+         cached->mru_digest_program = 0;
          cached->loader_range_count = 0;
          cached->inline_push_count = fast->push_inline_count;
          cached->inline_has_draw_params = fast->draw_params_inline_imm;
@@ -29975,6 +29977,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          fast->arm_loader = fast->loader;
          cached->inline_push_loader = NULL;
          cached->loader_program = ioto_va;
+         cached->mru_digest_program = 0;
          cached->loader_range_count = fast->loader_range_count;
          cached->inline_push_count = 0;
          cached->inline_has_draw_params = false;

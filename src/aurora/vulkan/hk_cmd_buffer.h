@@ -1836,6 +1836,10 @@ struct hk_g17p_graphics_ioto_cache_entry {
    const struct hk_g17p_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *loader_linked;
    uint64_t loader_program;
+   /* Cached digest of the MRU entry, valid iff mru_digest_program matches
+    * loader_program (self-invalidates if a caller mutates loader_program). */
+   uint64_t mru_digest_program;
+   uint32_t mru_digest;
    uint8_t loader_range_count;
    uint8_t inline_push_count;
    bool inline_has_draw_params;
