@@ -38,6 +38,7 @@
  */
 
 #include "agx_nir.h"
+#include "agx_nir_lanes.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "util/hash_table.h"
@@ -148,8 +149,6 @@ alu_op_can_speculate(nir_op op)
    }
 }
 
-static bool lane_dependent(const nir_intrinsic_instr *intr);
-
 /* A value every iteration computes alike from values defined before the
  * loop, without side effects, in the first block: such as a bound read from a
  * uniform block. The first block runs before the loop can exit, so computing
@@ -177,7 +176,8 @@ header_invariant(nir_def *def, nir_loop *loop, unsigned depth)
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (!nir_intrinsic_can_reorder(intr) ||
           !nir_intrinsic_infos[intr->intrinsic].has_dest ||
-          lane_dependent(intr) || intrinsic_has_non_hoistable_access(intr))
+          agx_nir_lane_dependent(intr) ||
+          intrinsic_has_non_hoistable_access(intr))
          return false;
       for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; ++i)
          if (!header_invariant(intr->src[i].ssa, loop, depth - 1))
@@ -216,41 +216,6 @@ rematerialize(nir_builder *b, nir_def *def, nir_loop *loop,
    return result;
 }
 
-/* Operations whose result depends on which invocations run them together:
- * subgroup and quad operations, and the AGX forms the subgroup lowering has
- * already produced before this pass (elect, the active-lane count, quad
- * ballots), plus the AGX operations that act for the whole SIMD-group or
- * workgroup (ray traversal and its shared state, mesh payload barriers,
- * sample-mask demotes). A main loop and a remainder, or two copies of an
- * outer loop, run by different invocations at once would change them. */
-static bool
-lane_dependent(const nir_intrinsic_instr *intr)
-{
-   if (nir_intrinsic_infos[intr->intrinsic].flags &
-       (NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP))
-      return true;
-   switch (intr->intrinsic) {
-   case nir_intrinsic_load_active_subgroup_invocation_agx:
-   case nir_intrinsic_load_active_subgroup_count_agx:
-   case nir_intrinsic_quad_ballot_agx:
-   case nir_intrinsic_is_helper_invocation:
-   case nir_intrinsic_load_helper_invocation:
-   case nir_intrinsic_demote_samples:
-   case nir_intrinsic_intersect_ray_agx:
-   case nir_intrinsic_continue_ray_agx:
-   case nir_intrinsic_intersect_ray_gen1_agx:
-   case nir_intrinsic_continue_ray_gen1_agx:
-   case nir_intrinsic_load_scs_uniform_agx:
-   case nir_intrinsic_store_scs_uniform_agx:
-   case nir_intrinsic_mesh_payload_entry_barrier_agx:
-   case nir_intrinsic_object_payload_exit_barrier_agx:
-   case nir_intrinsic_fence_mesh_uvb_agx:
-      return true;
-   default:
-      return false;
-   }
-}
-
 /* Everything in the loop that is safe to execute F times in a row per
  * main-loop iteration. Returns the number of instructions, or -1. When
  * `top_level_out` is non-NULL, stores the number of instructions directly in
@@ -271,24 +236,8 @@ count_unrollable(nir_loop *loop, nir_if *terminator, int *top_level_out)
             break;
          case nir_instr_type_intrinsic: {
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (lane_dependent(intr))
+            if (agx_nir_lane_dependent(intr))
                return -1;
-            switch (intr->intrinsic) {
-            case nir_intrinsic_barrier:
-            case nir_intrinsic_terminate:
-            case nir_intrinsic_terminate_if:
-            case nir_intrinsic_demote:
-            case nir_intrinsic_demote_if:
-            case nir_intrinsic_ddx:
-            case nir_intrinsic_ddy:
-            case nir_intrinsic_ddx_fine:
-            case nir_intrinsic_ddy_fine:
-            case nir_intrinsic_ddx_coarse:
-            case nir_intrinsic_ddy_coarse:
-               return -1;
-            default:
-               break;
-            }
             break;
          }
          case nir_instr_type_tex:
@@ -986,7 +935,8 @@ loop_invariant(nir_def *def, nir_loop *loop, unsigned depth)
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
       if (!nir_intrinsic_can_reorder(intr) || !info->has_dest ||
-          lane_dependent(intr) || intrinsic_has_non_hoistable_access(intr))
+          agx_nir_lane_dependent(intr) ||
+          intrinsic_has_non_hoistable_access(intr))
          return false;
       const bool safe =
          intr->intrinsic == nir_intrinsic_load_push_constant ||
@@ -1784,7 +1734,7 @@ outer_invariant(nir_def *def, nir_loop *outer, unsigned depth)
    case nir_instr_type_intrinsic: {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
-      if (!info->has_dest || lane_dependent(intr) ||
+      if (!info->has_dest || agx_nir_lane_dependent(intr) ||
           intrinsic_has_non_hoistable_access(intr))
          return false;
       const bool speculatable_read =
@@ -1894,7 +1844,7 @@ splittable_outer(nir_loop *loop)
             break;
          case nir_instr_type_intrinsic: {
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (lane_dependent(intr))
+            if (agx_nir_lane_dependent(intr))
                return false;
             /* A lane may wait on another lane of its subgroup through
              * memory: the two copies would run one after the other. Atomic
@@ -1904,22 +1854,6 @@ splittable_outer(nir_loop *loop)
                  (nir_intrinsic_access(intr) &
                   (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC))))
                return false;
-            switch (intr->intrinsic) {
-            case nir_intrinsic_barrier:
-            case nir_intrinsic_ddx:
-            case nir_intrinsic_ddy:
-            case nir_intrinsic_ddx_fine:
-            case nir_intrinsic_ddy_fine:
-            case nir_intrinsic_ddx_coarse:
-            case nir_intrinsic_ddy_coarse:
-            case nir_intrinsic_terminate:
-            case nir_intrinsic_terminate_if:
-            case nir_intrinsic_demote:
-            case nir_intrinsic_demote_if:
-               return false;
-            default:
-               break;
-            }
             break;
          }
          default:
@@ -1978,24 +1912,8 @@ outer_peelable(nir_loop *outer, nir_if *terminator, nir_loop *inner)
             break;
          case nir_instr_type_intrinsic: {
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (lane_dependent(intr))
+            if (agx_nir_lane_dependent(intr))
                return false;
-            switch (intr->intrinsic) {
-            case nir_intrinsic_barrier:
-            case nir_intrinsic_terminate:
-            case nir_intrinsic_terminate_if:
-            case nir_intrinsic_demote:
-            case nir_intrinsic_demote_if:
-            case nir_intrinsic_ddx:
-            case nir_intrinsic_ddy:
-            case nir_intrinsic_ddx_fine:
-            case nir_intrinsic_ddy_fine:
-            case nir_intrinsic_ddx_coarse:
-            case nir_intrinsic_ddy_coarse:
-               return false;
-            default:
-               break;
-            }
             break;
          }
          case nir_instr_type_tex:
@@ -2969,7 +2887,8 @@ is_loop_invariant_pure(nir_def *def, nir_loop *loop, unsigned depth)
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
       if (!info->has_dest || !nir_intrinsic_can_reorder(intr) ||
-          lane_dependent(intr) || intrinsic_has_non_hoistable_access(intr))
+          agx_nir_lane_dependent(intr) ||
+          intrinsic_has_non_hoistable_access(intr))
          return false;
       const bool safe =
          intr->intrinsic == nir_intrinsic_load_push_constant ||

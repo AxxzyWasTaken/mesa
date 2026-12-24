@@ -7,6 +7,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "agx_compiler.h"
 #include "agx_nir.h"
+#include "agx_nir_lanes.h"
 #include "nir.h"
 #include "nir_builder_opcodes.h"
 #include "nir_intrinsics.h"
@@ -431,24 +432,8 @@ derivative_instr(const nir_instr *instr)
 static bool
 lane_state_instr(const nir_instr *instr)
 {
-   if (instr->type != nir_instr_type_intrinsic || derivative_instr(instr))
-      return false;
-
-   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   if (nir_intrinsic_infos[intr->intrinsic].flags &
-       (NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP))
-      return true;
-
-   switch (intr->intrinsic) {
-   case nir_intrinsic_is_helper_invocation:
-   case nir_intrinsic_load_helper_invocation:
-   case nir_intrinsic_load_active_subgroup_invocation_agx:
-   case nir_intrinsic_load_active_subgroup_count_agx:
-   case nir_intrinsic_quad_ballot_agx:
-      return true;
-   default:
-      return false;
-   }
+   return instr->type == nir_instr_type_intrinsic && !derivative_instr(instr) &&
+          agx_nir_reads_active_lanes(nir_instr_as_intrinsic(instr));
 }
 
 static bool

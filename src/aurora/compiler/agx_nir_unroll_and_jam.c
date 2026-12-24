@@ -278,43 +278,13 @@ instr_is_safe_readonly(nir_instr *instr)
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
-      if ((info->flags & (NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP)) ||
-          !(info->flags & NIR_INTRINSIC_CAN_ELIMINATE))
+      if (!(info->flags & NIR_INTRINSIC_CAN_ELIMINATE))
          return false;
       if (nir_intrinsic_has_access(intr) &&
           (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
          return false;
-      switch (intr->intrinsic) {
-      case nir_intrinsic_load_active_subgroup_invocation_agx:
-      case nir_intrinsic_load_active_subgroup_count_agx:
-      case nir_intrinsic_quad_ballot_agx:
-      case nir_intrinsic_is_helper_invocation:
-      case nir_intrinsic_load_helper_invocation:
-      case nir_intrinsic_demote_samples:
-      case nir_intrinsic_intersect_ray_agx:
-      case nir_intrinsic_continue_ray_agx:
-      case nir_intrinsic_intersect_ray_gen1_agx:
-      case nir_intrinsic_continue_ray_gen1_agx:
-      case nir_intrinsic_load_scs_uniform_agx:
-      case nir_intrinsic_store_scs_uniform_agx:
-      case nir_intrinsic_mesh_payload_entry_barrier_agx:
-      case nir_intrinsic_object_payload_exit_barrier_agx:
-      case nir_intrinsic_fence_mesh_uvb_agx:
-      case nir_intrinsic_barrier:
-      case nir_intrinsic_terminate:
-      case nir_intrinsic_terminate_if:
-      case nir_intrinsic_demote:
-      case nir_intrinsic_demote_if:
-      case nir_intrinsic_ddx:
-      case nir_intrinsic_ddy:
-      case nir_intrinsic_ddx_fine:
-      case nir_intrinsic_ddy_fine:
-      case nir_intrinsic_ddx_coarse:
-      case nir_intrinsic_ddy_coarse:
-         return false;
-      default:
-         return info->has_dest && nir_intrinsic_can_reorder(intr);
-      }
+      /* Nothing that depends on other lanes can be reordered. */
+      return info->has_dest && nir_intrinsic_can_reorder(intr);
    }
    return false;
 }
