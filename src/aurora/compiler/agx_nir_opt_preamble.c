@@ -1075,10 +1075,41 @@ rewrite_cost_agx3c(nir_def *def, const void *data)
    return rewrite_cost_impl(def, true, true, false) * weight;
 }
 
+/* A bound less a constant that an index is compared with. x < sat(n - c) is
+ * x + c < n without the add where x + c cannot wrap, as the robust uniform
+ * buffer lowering uses it. In the main shader the subtraction costs what the
+ * add would. So it is worth a uniform only if one is left over: see
+ * export_reduced_bounds().
+ */
+static bool
+is_reduced_bound(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_usub_sat || alu->def.bit_size != 32 ||
+       alu->def.num_components != 1 || !nir_src_is_const(alu->src[1].src) ||
+       list_is_empty(&alu->def.uses))
+      return false;
+
+   nir_foreach_use_including_if(use, &alu->def) {
+      if (nir_src_is_if(use) ||
+          nir_src_use_instr(use)->type != nir_instr_type_alu)
+         return false;
+
+      const nir_op op = nir_instr_as_alu(nir_src_use_instr(use))->op;
+      if (op != nir_op_ult && op != nir_op_uge)
+         return false;
+   }
+
+   return true;
+}
+
 static bool
 avoid_instr(const nir_instr *instr, const void *data)
 {
-   return false;
+   return is_reduced_bound(instr);
 }
 
 static bool
@@ -1285,19 +1316,22 @@ agx3_avoid_zero_hi_pack_impl(const nir_instr *instr, bool agx3b,
 static bool
 agx3c_avoid_zero_hi_pack(const nir_instr *instr, const void *data)
 {
-   return agx3_avoid_zero_hi_pack_impl(instr, false, true);
+   return is_reduced_bound(instr) ||
+          agx3_avoid_zero_hi_pack_impl(instr, false, true);
 }
 
 static bool
 agx3d_avoid_zero_hi_pack(const nir_instr *instr, const void *data)
 {
-   return agx3_avoid_zero_hi_pack_impl(instr, false, false);
+   return is_reduced_bound(instr) ||
+          agx3_avoid_zero_hi_pack_impl(instr, false, false);
 }
 
 static bool
 agx3b_avoid_instr(const nir_instr *instr, const void *data)
 {
-   return keep_half_loop_operand_in_registers(instr, data) ||
+   return is_reduced_bound(instr) ||
+          keep_half_loop_operand_in_registers(instr, data) ||
           agx3_avoid_zero_hi_pack_impl(instr, true, false);
 }
 
@@ -2203,6 +2237,84 @@ agx3b_promoted_constant_reserve(nir_shader *nir)
    return MIN2(24u, 2u * hot_consts);
 }
 
+/* Give the bounds of is_reduced_bound() the uniforms that nir_opt_preamble()
+ * left free. It has exported the full bound, or the bound is not uniform.
+ *
+ * Each reduced bound is computed next to the store of the full one, so it is
+ * defined wherever that is. Equal values in both arms of an if share a slot
+ * that each arm stores: leave the bounds that read such a slot alone.
+ */
+static void
+export_reduced_bounds(nir_shader *nir, unsigned *used, unsigned limit)
+{
+   nir_function_impl *preamble = nir_shader_get_preamble(nir);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_intrinsic_instr *stores[AGX_NUM_UNIFORMS] = {NULL};
+   BITSET_DECLARE(stored, AGX_NUM_UNIFORMS) = {0};
+   bool progress = false;
+
+   nir_foreach_block(block, preamble) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_preamble ||
+             nir_intrinsic_preamble_class(store) != nir_preamble_class_general)
+            continue;
+
+         const unsigned base = nir_intrinsic_base(store);
+         assert(base < AGX_NUM_UNIFORMS);
+         stores[base] = BITSET_TEST(stored, base) ? NULL : store;
+         BITSET_SET(stored, base);
+      }
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         const unsigned base = ALIGN_POT(*used, 2);
+         if (base + 2 > limit)
+            goto out;
+
+         if (!is_reduced_bound(instr))
+            continue;
+
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         nir_scalar bound =
+            nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
+         nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(bound.def);
+         if (!load || load->intrinsic != nir_intrinsic_load_preamble ||
+             nir_intrinsic_preamble_class(load) != nir_preamble_class_general)
+            continue;
+
+         assert(nir_intrinsic_base(load) < AGX_NUM_UNIFORMS);
+         nir_intrinsic_instr *store = stores[nir_intrinsic_base(load)];
+         if (!store || store->src[0].ssa->bit_size != load->def.bit_size ||
+             store->src[0].ssa->num_components != load->def.num_components)
+            continue;
+
+         nir_builder b = nir_builder_at(nir_after_instr(&store->instr));
+         nir_def *reduced =
+            nir_usub_sat(&b, nir_channel(&b, store->src[0].ssa, bound.comp),
+                         nir_imm_int(&b, nir_alu_src_as_uint(alu->src[1])));
+         nir_store_preamble(&b, reduced, .base = base,
+                            .preamble_class = nir_preamble_class_general);
+
+         b = nir_builder_at(nir_before_instr(instr));
+         nir_def_replace(
+            &alu->def,
+            nir_load_preamble(&b, 1, 32, .base = base,
+                              .preamble_class = nir_preamble_class_general));
+         *used = base + 2;
+         progress = true;
+      }
+   }
+
+out:
+   nir_progress(progress, preamble, nir_metadata_control_flow);
+   nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 bool
 agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
                             bool agx3c, bool agx3d, bool soft_fault,
@@ -2353,6 +2465,12 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       }
    }
    _mesa_set_destroy(promoted_speculative, NULL);
+
+   if (progress) {
+      export_reduced_bounds(
+         nir, &sizes[nir_preamble_class_general],
+         options.preamble_storage_size[nir_preamble_class_general]);
+   }
 
    if (progress && g17p)
       NIR_PASS(_, nir, agx_nir_export_select_flags_as_halves, false);

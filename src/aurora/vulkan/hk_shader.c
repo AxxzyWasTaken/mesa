@@ -9245,6 +9245,7 @@ hk_lower_aligned_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       elements = nir_umin(b, elements, nir_imm_int(b, AGX_ZERO_PAGE_SIZE / 16));
 
       nir_def *record_idx = idx;
+      nir_def *limit = elements;
       uint32_t lane = 0;
       nir_scalar aligned_base;
       uint32_t aligned_off = 0;
@@ -9259,12 +9260,28 @@ hk_lower_aligned_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (peeled && aligned_off != 0) {
          lane = aligned_off & (group_elems - 1);
          const uint32_t record_off = aligned_off & ~(group_elems - 1);
-         nir_def *base_def = nir_channel(b, aligned_base.def, aligned_base.comp);
-         record_idx =
-            record_off ? nir_iadd_imm(b, base_def, record_off) : base_def;
+         record_idx = nir_channel(b, aligned_base.def, aligned_base.comp);
+
+         /* If record_off is below the alignment of the base, neither their
+          * sum nor its masked zero page index can carry. Then
+          * base + record_off < elements is base < sat(elements - record_off),
+          * which has a uniform right side, and the constant can move to the
+          * address like the lane. So the fields of a record share the masked
+          * index. Keep the constant within a load's signed 16-bit byte offset.
+          */
+         const unsigned base_tz = ubo_index_trailing_zeros(aligned_base, 6);
+         const uint32_t max_folded = (INT16_MAX + 1) / 16;
+         STATIC_ASSERT((INT16_MAX + 1) <= AGX_ZERO_PAGE_SIZE);
+         if (record_off != 0 && record_off + group_elems <= max_folded &&
+             (base_tz >= 32 || record_off < (1u << base_tz))) {
+            limit = nir_usub_sat(b, elements, nir_imm_int(b, record_off));
+            lane += record_off;
+         } else if (record_off != 0) {
+            record_idx = nir_iadd_imm(b, record_idx, record_off);
+         }
       }
 
-      nir_def *valid = nir_ult(b, record_idx, elements);
+      nir_def *valid = nir_ult(b, record_idx, limit);
       nir_def *safe = nir_bcsel(b, valid, base,
                                 nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
       nir_def *element =
