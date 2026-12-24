@@ -6755,6 +6755,164 @@ test_agx3_ray_traversal_ssbo_weak_barrier(void)
    }
 }
 
+/* The last launch of a large top-level build is indirect, so it waits in the
+ * batch until the build ends. On G15 the batch starts with a strong flush. That
+ * flush precedes the launch, so the first ray query behind the build still has
+ * to take one of its own. Without a build in the batch, the ray query takes
+ * none. */
+static void
+test_agx3_ray_traversal_batched_as_build_for_chip(enum agx_chip chip,
+                                                  unsigned arch, bool as_build)
+{
+   const bool g15 = agx_chip_indirect_geometry_flush(chip);
+   assert(g15 == (arch == 15));
+   assert(agx_chip_cdm_pure_ssbo_weak(chip));
+
+   struct agx3_cdm_direct_template_sources sources;
+   assert(agx3_cdm_direct_template_sources_compute(true, false, false, &sources));
+   struct agx3_g17p_native_compute_program_desc desc = {
+      .chip = chip,
+      .program_va = UINT64_C(0x100000b0000),
+      .shader_va = UINT64_C(0x10000000100),
+      .launch_sources = sources,
+   };
+   struct agx3_compute_program prog, helper;
+   assert(agx3_g17p_native_compute_program_bind(&desc, &prog));
+   assert(agx3_cdm_direct_template_sources_compute(false, false, false,
+                                                   &desc.launch_sources));
+   desc.program_va = UINT64_C(0x100000c0000);
+   assert(agx3_g17p_native_compute_program_bind(&desc, &helper));
+
+   uint8_t weak[AGX3_CDM_BARRIER_SIZE], strong[AGX3_CDM_BARRIER_SIZE],
+      wide[AGX3_CDM_BARRIER_SIZE];
+   const struct agx3_cdm_barrier_info weak_info = {.chip = chip};
+   assert(agx3_cdm_barrier_pack(&weak_info, weak));
+   const struct agx3_cdm_barrier_info strong_info = {.chip = chip, .flags = 0x5};
+   assert(agx3_cdm_barrier_pack(&strong_info, strong));
+   const struct agx3_cdm_barrier_info wide_info = {
+      .chip = chip, .flags = 0x5, .wide_visibility = g15,
+   };
+   assert(agx3_cdm_barrier_pack(&wide_info, wide));
+
+   const struct hk_shader pure_cs = {
+      .info.stage = MESA_SHADER_COMPUTE,
+   };
+   const struct hk_shader rq_cs = {
+      .info.stage = MESA_SHADER_COMPUTE,
+      .b.info.uses_ray_traversal = true,
+   };
+   VkMemoryBarrier2 ssbo_mb;
+   const VkDependencyInfo ssbo_dep = make_ssbo_dep(&ssbo_mb);
+   const VkMemoryBarrier2 as_to_cs_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      .srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+   };
+   const VkDependencyInfo as_to_cs_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &as_to_cs_mb,
+   };
+
+   struct fixture f;
+   fixture_init(&f, chip, arch, 0);
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   f.dev.dev.params.num_clusters_total = 4;
+   f.cs.pending_indirect = UTIL_DYNARRAY_INIT;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   /* The envelope is a direct launch. The nodes wait for it. */
+   f.cmd.in_meta = as_build;
+   f.cmd.state.as_build_recording = as_build;
+   f.cs.as_build = as_build;
+   append_direct_launch(&f, weak);
+   hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+   assert(f.cs.pending_ssbo_image_flush && f.cs.stats.flushes == 0);
+
+   /* Two launches, as hk_dispatch_g17p_native() queues them. Neither takes the
+    * deferred flush. */
+   for (unsigned i = 0; i < 2; ++i) {
+      const bool needs_flush =
+         hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &pure_cs, NULL) ||
+         hk_g17p_indirect_needs_ssbo_flush(&f.dev, &f.cs, 0,
+                                           AGX_CDM_MODE_INDIRECT_GLOBAL);
+      assert(!needs_flush);
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, needs_flush, false);
+      assert(hk_g17p_append_indirect_helper(&f.cmd, &f.cs, &helper));
+      hk_g17p_queue_indirect(&f.cs, &prog, UINT64_C(0x100001014c0) + i * 24,
+                             true);
+      f.cs.stats.cmds++;
+   }
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cmd.state.cs.cdm_stream_has_as_build == as_build);
+
+   /* The batch is emitted behind the end of the build. */
+   f.cmd.in_meta = false;
+   f.cmd.state.as_build_recording = false;
+   const uint8_t *const launches = f.cs.current;
+   hk_flush_pending_indirect(&f.cmd, &f.cs);
+   assert(!vk_command_buffer_has_error(&f.cmd.vk));
+   assert(!memcmp(launches - sizeof(weak), g15 ? wide : weak, sizeof(weak)));
+   assert(f.cs.stats.flushes == (g15 ? 1 : 0));
+
+   /* The barrier keeps the ordering record behind the launches. */
+   const uint8_t *const end = f.cs.current;
+   assert(end == launches + AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE +
+                    AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
+   hk_CmdPipelineBarrier2(cb, as_build ? &as_to_cs_dep : &ssbo_dep);
+   assert(f.cs.current == end && f.cs.pending_ssbo_image_flush);
+   assert(!memcmp(end - sizeof(weak), weak, sizeof(weak)));
+
+   /* The ray query strengthens that record only behind a build. */
+   hk_agx3_prepare_cdm_dispatch_ex(
+      &f.cmd, &f.cs,
+      hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_cs, NULL),
+      hk_agx3_shader_writes_images_for_cdm(&f.cmd, &rq_cs));
+   const bool flushed = !memcmp(end - sizeof(strong), strong, sizeof(strong));
+   if (flushed != as_build) {
+      fprintf(stderr,
+              "FAIL: chip %u: %s flush between a batch %s and a ray query\n",
+              chip, flushed ? "a needless" : "no",
+              as_build ? "of a build" : "without a build");
+   }
+   assert(flushed == as_build);
+   assert(f.cs.current == end);
+   const unsigned flushes = (g15 ? 1 : 0) + (as_build ? 1 : 0);
+   assert(f.cs.stats.flushes == flushes);
+   assert(!f.cmd.state.cs.cdm_stream_has_as_build);
+   assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+   /* One flush is enough for the ray queries that follow. */
+   append_direct_launch(&f, weak);
+   hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+   assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_cs, NULL));
+   assert(f.cs.stats.flushes == flushes);
+
+   util_dynarray_fini(&f.cs.pending_indirect);
+   fixture_fini(&f);
+}
+
+static void
+test_agx3_ray_traversal_batched_as_build(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      unsigned arch;
+   } chips[] = {
+      {AGX_CHIP_G17P, 17}, {AGX_CHIP_G16G, 16}, {AGX_CHIP_G15G, 15},
+      {AGX_CHIP_G15S, 15}, {AGX_CHIP_G15C, 15},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      test_agx3_ray_traversal_batched_as_build_for_chip(chips[i].chip,
+                                                        chips[i].arch, false);
+      test_agx3_ray_traversal_batched_as_build_for_chip(chips[i].chip,
+                                                        chips[i].arch, true);
+   }
+}
+
 /* The strong flush of a dependency while no memory has a second address. */
 static const uint32_t agx3_strong_word = 0x60001560u;
 
@@ -9317,6 +9475,7 @@ main(void)
    test_fs2cs_deferred_att_barrier();
    test_fs2cs_att_barrier_orders_reads();
    test_agx3_ray_traversal_ssbo_weak_barrier();
+   test_agx3_ray_traversal_batched_as_build();
    test_agx3_rt_pipeline_ssbo_weak_barrier();
    test_agx3_indirect_vdm_deferred_flush();
    test_agx3_linear_image_buffer_alias_tracking();

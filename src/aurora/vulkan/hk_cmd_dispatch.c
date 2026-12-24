@@ -2668,7 +2668,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
-   bool writes_images = false;
+   bool writes_images = false, as_build = false;
    for (unsigned k = 0; k < count; ++k) {
       struct agx3_compute_dispatch_sink sink = {
          .data = (uint8_t *)cs->current,
@@ -2694,6 +2694,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          site->record = sink.data;
       }
       writes_images |= entries[k].writes_images;
+      as_build |= entries[k].as_build;
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       if (!elide_barrier)
          cs->weak_barrier_end = cs->current;
@@ -2702,12 +2703,15 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
    cs->app_dispatch_end = entries[count - 1].can_overlap ? cs->current : NULL;
    cs->overlap_precomp_end = NULL;
-   /* hk_agx3_prepare_cdm_launch() set this when it queued the launch, but a
-    * strong flush recorded since then cleared it: the G15 one above, or one
+   /* hk_agx3_prepare_cdm_launch() set these when it queued the launch, but a
+    * strong flush recorded since then cleared them: the G15 one above, or one
     * that a later launch of the batch needed. Both precede the launch in the
-    * stream, so its image writes still need a flush. */
+    * stream, so its image writes, or the acceleration structure it builds,
+    * still need a flush. */
    if (writes_images && cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_images = true;
+   if (as_build && cs == cmd->current_cs.cs)
+      cmd->state.cs.cdm_stream_has_as_build = true;
 }
 
 bool
@@ -2756,6 +2760,7 @@ hk_g17p_queue_indirect(struct hk_cs *cs,
       .launch = *launch,
       .geometry_va = geometry_va,
       .can_overlap = can_overlap,
+      .as_build = cs->cmd->state.as_build_recording,
    };
    util_dynarray_append(&cs->pending_indirect, entry);
    return util_dynarray_top_ptr(&cs->pending_indirect,
