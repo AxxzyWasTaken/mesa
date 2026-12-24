@@ -539,12 +539,21 @@ hk_GetRenderingAreaGranularityKHR(
    *pGranularity = (VkExtent2D){.width = 1, .height = 1};
 }
 
+/* Whether the pass needs the attachment beyond its own tiles: in memory or in
+ * its resolve target.
+ *
+ * Colour that resolves in the tile (hk_render_may_resolve_in_tile()) doesn't
+ * reach memory because of the resolve. Depth and stencil do: the resolve is a
+ * render after the pass that reads their samples. A shader can't resolve them
+ * in the tile, because the shader instructions we know only access the colour
+ * part of a tile. The depth/stencil hardware may be able to (the Z Resolve and
+ * S Resolve bits of ZLS Control), but no one has verified what these bits do
+ * or how to select a resolve mode. A resolving store also needs an address of
+ * its own. drm_asahi_zls_buffer has one address for loads, stores and partial
+ * renders, and a partial render has to keep all samples. */
 static bool
 is_attachment_stored(const VkRenderingAttachmentInfo *att)
 {
-   /* When resolving, we store the intermediate multisampled image as the
-    * resolve is a separate control stream. This could be optimized.
-    */
    return att->storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
           att->resolveMode != VK_RESOLVE_MODE_NONE;
 }
@@ -4238,9 +4247,14 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  * base/stride/compression and ZLS bits (and depth_dimensions when both planes
  * are absent, via hk_drm_m5_zls_pixels()) satisfies validate_m5_reference_depth
  * and leaves all three partial-render programs without that plane. Not
- * eligible: CLEAR load ops (the clear itself changes the attachment),
- * resolves and passes recorded in secondaries. Suspended/resumed passes are
- * judged per command buffer (hk_g17p_zls_portion_loads()).
+ * eligible: CLEAR load ops (the clear itself changes the attachment) and
+ * passes recorded in secondaries. Suspended/resumed passes are judged per
+ * command buffer (hk_g17p_zls_portion_loads()).
+ * An attachment with a resolve is eligible if the pass keeps what is in memory
+ * (hk_zls_attachment_loads()): the resolve reads the samples from memory after
+ * the pass, and they are the ones that a store would have written again. That
+ * is a pass that tests against the depth of an earlier one and then resolves
+ * it.
  * Depth/stencil input-attachment reads always read from memory rather than
  * on-chip tile storage (hk_barrier_classify_ex() splits on depth/stencil
  * barriers and hk_local_read_descriptors_match() admits only color views), so an untouched elidable attachment leaves memory
@@ -4252,7 +4266,8 @@ hk_g17p_zls_attachment_elidable(const VkRenderingAttachmentInfo *att)
 {
    return !att || !att->imageView ||
           (att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-           att->resolveMode == VK_RESOLVE_MODE_NONE);
+           (att->resolveMode == VK_RESOLVE_MODE_NONE ||
+            hk_zls_attachment_loads(att)));
 }
 
 /* Whether draws may also sample the attachment as a texture. Vulkan has the
@@ -4289,9 +4304,9 @@ hk_g17p_zls_attachment_clear_discard(const VkRenderingAttachmentInfo *att)
 /* A suspended or resumed pass continues in another command buffer, whose use
  * of the attachment this one cannot see. Its own portion still leaves memory
  * as it was when it loads the aspect from memory (LOAD, or the forced reload of
- * a resumed pass) and then neither changes it nor resolves it: drop the store,
- * and the plane too if no draw used it. Memory then holds what the portion
- * loaded, which is what the next portion reloads. A portion that does not load
+ * a resumed pass) and then doesn't change it: drop the store, and the plane too
+ * if no draw used it. Memory then holds what the portion loaded, which is what
+ * the next portion reloads or the resolve reads. A portion that does not load
  * the aspect keeps everything: a clear must reach memory, and render packing
  * can only restore a dropped plane whose full ZLS word loads it
  * (zls_control_compatible()); it ORs the members' stores
@@ -4300,7 +4315,6 @@ static bool
 hk_g17p_zls_portion_loads(const VkRenderingAttachmentInfo *att, bool resuming)
 {
    return att && att->imageView &&
-          att->resolveMode == VK_RESOLVE_MODE_NONE &&
           (resuming || att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
 }
 
@@ -9250,7 +9264,11 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             i < render->color_att_count ? &render->color_att[i]
             : i == render->color_att_count ? &render->depth_att
                                            : &render->stencil_att;
-         const struct hk_image_view *views[] = {att->iview, att->resolve_iview};
+         /* Only a colour resolve is part of the tile's stores. Depth and
+          * stencil resolve after the pass and only in the render area, so how
+          * large their resolve target is doesn't matter to the tile. */
+         const struct hk_image_view *views[] = {
+            att->iview, i < render->color_att_count ? att->resolve_iview : NULL};
          for (unsigned v = 0; v < ARRAY_SIZE(views); ++v) {
             if (!views[v])
                continue;
