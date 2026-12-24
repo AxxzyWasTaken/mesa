@@ -681,17 +681,20 @@ main(void)
       CHECK(((face >> 18) & 0x3u) == 1u);
       CHECK(((face >> 8) & 0xffu) == 0xfu);
 
-      /* Triangles take the line width if they are drawn as lines. */
+      /* Triangles take the line width if only their edges or their corners are
+       * drawn. */
       struct agx_ppp_hal300_graphics_core wide;
       g.line_width_valid = true;
       g.line_width = 0x2f;
-      CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &wide));
-      for (unsigned word = 2; word <= 3; ++word) {
-         const uint8_t *w = wide.bytes + wide.offsets[4] + word * 4;
-         CHECK((w[1] | ((w[2] & 0xcu) << 6)) == 0x12fu);
+      for (g.polygon_mode = 1; g.polygon_mode <= 2; ++g.polygon_mode) {
+         CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &wide));
+         for (unsigned word = 2; word <= 3; ++word) {
+            const uint8_t *w = wide.bytes + wide.offsets[4] + word * 4;
+            CHECK(w[1] == 0x2fu && ((w[2] >> 2) & 3u) == g.polygon_mode);
+         }
       }
-      for (g.polygon_mode = 0; g.polygon_mode <= 2; g.polygon_mode += 2)
-         CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &wide));
+      g.polygon_mode = 0;
+      CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &g, &wide));
       g.polygon_mode = 1;
       g.line_width_valid = false;
       g.line_width = 0;

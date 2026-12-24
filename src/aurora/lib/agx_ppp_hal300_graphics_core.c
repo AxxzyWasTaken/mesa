@@ -153,10 +153,10 @@ agx_ppp_hal300_graphics_core_pack_g18g(
        (lines && !agx_chip_is_agx3d(chip)))
       return false;
 
-   const bool edges = fields->object_type == AGX_PPP_HAL300_TRIANGLES &&
-                      fields->polygon_mode == 1;
+   const bool outline = fields->object_type == AGX_PPP_HAL300_TRIANGLES &&
+                        fields->polygon_mode != 0;
    if (fields->line_width_valid &&
-       (!agx_chip_is_agx3d(chip) || !(lines || edges) ||
+       (!agx_chip_is_agx3d(chip) || !(lines || outline) ||
         fields->line_width > 0xff))
       return false;
 

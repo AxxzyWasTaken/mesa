@@ -304,10 +304,6 @@ main(void)
          struct rect got = {0};
          for (unsigned i = 0; i < ARRAY_SIZE(modes); ++i) {
             const enum mode mode = modes[i];
-            /* M5 and M6 do not draw these at all. */
-            if (mode == WIREFRAME && agx_chip_hal300_path(chip))
-               continue;
-
             pctx->bind_rasterizer_state(pctx, rasterizers[mode]);
             draw(mode == LINES ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES, &got);
 

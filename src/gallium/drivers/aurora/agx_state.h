@@ -1710,6 +1710,8 @@ struct agx_rasterizer {
    struct pipe_rasterizer_state base;
    uint8_t cull[AGX_CULL_LENGTH];
    uint8_t line_width;
+   /* The point size in the format of line_width */
+   uint8_t corner_size;
    uint8_t polygon_mode;
    bool depth_bias;
 };

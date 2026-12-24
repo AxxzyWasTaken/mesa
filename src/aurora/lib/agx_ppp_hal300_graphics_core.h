@@ -24,9 +24,11 @@ struct agx_ppp_hal300_graphics_fields {
     * record itself is separately bound by the depth-bias/scissor block. */
    bool depth_bias_enable;
    bool depth_clip_disable;
+   /* What is drawn of a triangle: 0 all of it, 1 its edges, 2 its corners */
    unsigned polygon_mode;
    bool primitive_msaa;
-   /* Encoded 4:4 fixed-point line width, with the hardware off-by-one. */
+   /* Encoded 4:4 fixed-point line width, with the hardware off-by-one. The
+    * corners of triangles (polygon_mode 2) are this big too. */
    unsigned line_width;
 
    bool no_color_attachment;
@@ -83,8 +85,8 @@ struct agx_ppp_hal300_graphics_fields {
     * On G18 the line width goes into both PPP face words, each carrying
     * (width * 16) - 1 in bits 8..17, clamped to 0xff for lines. On G18G an
     * absent field (line_width_valid clear) preserves width 1; an explicit
-    * width is admitted only for G18 lines, and for G18 triangles that are
-    * drawn as lines (polygon_mode). */
+    * width is admitted only for G18 lines, and for G18 triangles of which only
+    * the edges or the corners are drawn (polygon_mode). */
    bool line_width_valid;
 
    unsigned vertex_varying_components;
