@@ -948,8 +948,6 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    VkDevice device = hk_device_to_handle(dev);
 
    const bool expect_m5 = hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
-   const bool expect_r11 =
-      expect_m5 && agx_rg11b10_tile_is_packed_float(dev->dev.chip);
 
    /* 512x512 and 128x128 6-face B10G11R11_UFLOAT_PACK32 storage cubemaps
     * (single-level, page-aligned layers) and RGBA16F storage cubemaps
@@ -978,8 +976,8 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &cube, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
-      assert(layout->compressed == expect_r11);
-      if (expect_r11) {
+      assert(layout->compressed == expect_m5);
+      if (expect_m5) {
          assert(layout->page_aligned_layers);
          assert(!layout->writeable_image);
          assert(layout->compression_layer_stride_B > 0);
@@ -1160,6 +1158,21 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    dev->vk.enabled_features.sparseImageFloat32Atomics = false;
    dev->vk.enabled_features.sparseImageFloat32AtomicAdd = false;
    dev->vk.enabled_features.sparseImageFloat32AtomicMinMax = false;
+
+   /* Of the 16-bit single-channel storage images, only R16_SFLOAT is
+    * compressed (hk_m5_storage_compression_eligible()). */
+   static const VkFormat r16_formats[] = {
+      VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM,
+      VK_FORMAT_R16_UINT,   VK_FORMAT_R16_SINT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(r16_formats); ++i) {
+      VkImageCreateInfo r16 = r32f;
+      r16.format = r16_formats[i];
+      assert(hk_CreateImage(device, &r16, NULL, &image) == VK_SUCCESS);
+      assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+             (expect_m5 && r16.format == VK_FORMAT_R16_SFLOAT));
+      hk_DestroyImage(device, image, NULL);
+   }
 
    vk_object_base_finish(&dev->vk.base);
    vk_object_base_finish(&instance.vk.base);

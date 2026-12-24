@@ -242,6 +242,34 @@ hk_format_mutable_class_always_compatible(VkFormat format)
 /* Mesa-private WSI image marker (src/vulkan/wsi/wsi_common_private.h). */
 #define HK_G17P_WSI_IMAGE_CREATE_INFO_MESA ((VkStructureType)1000001002)
 
+/* Whether a VkImageCreateInfo chain makes an image that is shared (external
+ * memory, WSI) and so keeps its plain layout contract. Read each header field
+ * by copy: the chain's structures have other types, and Mesa builds with
+ * strict aliasing (gcc -O2 dropped the stores of a stack chain). Copy pNext
+ * straight into next: through a copied VkBaseInStructure, GCC 16's points-to
+ * analysis loses the chain and drops its stores again. */
+static inline bool
+hk_image_chain_is_shared(const void *chain)
+{
+   for (const void *next = chain; next;) {
+      VkStructureType type;
+      const void *following;
+      memcpy(&type, next, sizeof(type));
+      memcpy(&following, (const char *)next + offsetof(VkBaseInStructure, pNext),
+             sizeof(following));
+      if (type == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+         VkExternalMemoryImageCreateInfo external;
+         memcpy(&external, next, sizeof(external));
+         if (external.handleTypes)
+            return true;
+      }
+      if (type == HK_G17P_WSI_IMAGE_CREATE_INFO_MESA)
+         return true;
+      next = following;
+   }
+   return false;
+}
+
 /* Whether plane `plane` of an image created with `info` is compressed on
  * `chip`. There is no opt-out: every eligible HAL200 image takes the
  * compressed path. The generic hk_can_compress() checks (sparse,
@@ -279,27 +307,8 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
    const bool color = color_1_8b || color_16b;
    const bool depth = hk_agx3b_compression_depth_stencil_format(info->format);
 
-   /* Shared images keep their plain layout contract. Read each header field
-    * by copy: the chain's structures have other types, and Mesa builds with
-    * strict aliasing (gcc -O2 dropped the stores of a stack chain). Copy pNext
-    * straight into next: through a copied VkBaseInStructure, GCC 16's
-    * points-to analysis loses the chain and drops its stores again. */
-   for (const void *next = info->pNext; next;) {
-      VkStructureType type;
-      const void *following;
-      memcpy(&type, next, sizeof(type));
-      memcpy(&following, (const char *)next + offsetof(VkBaseInStructure, pNext),
-             sizeof(following));
-      if (type == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
-         VkExternalMemoryImageCreateInfo external;
-         memcpy(&external, next, sizeof(external));
-         if (external.handleTypes)
-            return false;
-      }
-      if (type == HK_G17P_WSI_IMAGE_CREATE_INFO_MESA)
-         return false;
-      next = following;
-   }
+   if (hk_image_chain_is_shared(info->pNext))
+      return false;
 
    VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
@@ -717,30 +726,14 @@ hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
    if (!agx_chip_hal300_path(chip) || plane != 0 || !info)
       return false;
 
-   /* Read the chain as hk_g17p_compression_eligible() does. */
-   for (const void *next = info->pNext; next;) {
-      VkStructureType type;
-      const void *following;
-      memcpy(&type, next, sizeof(type));
-      memcpy(&following, (const char *)next + offsetof(VkBaseInStructure, pNext),
-             sizeof(following));
-      if (type == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
-         VkExternalMemoryImageCreateInfo external;
-         memcpy(&external, next, sizeof(external));
-         if (external.handleTypes)
-            return false;
-      }
-      if (type == HK_G17P_WSI_IMAGE_CREATE_INFO_MESA)
-         return false;
-      next = following;
-   }
+   if (hk_image_chain_is_shared(info->pNext))
+      return false;
 
    /* B10G11R11_UFLOAT_PACK32 too on HAL300 (M5 and G18G): both keep the tile
     * word as a packed float and store it through the format's own class
     * (agx_rg11b10_tile_is_packed_float()), preserving NaN and infinity. */
    const bool color_1_8b = hk_g17p_compression_color_format(info->format) ||
-                           (agx_chip_hal300_path(chip) &&
-                            info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+                           info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
    const bool color_16b = hk_g17p_compression_color_format_16b(info->format);
    if (!color_1_8b && !color_16b)
       return false;
@@ -892,28 +885,6 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
           !(info->usage & ~allowed_usage);
 }
 
-/* Storage compression bit of the R16 UNORM, SNORM, UINT and SINT
- * storage images (hk_m5_storage_compression_eligible() in hk_image.c).
- *
- * It is clear in the default, so these images stay plain. A single-channel
- * 16-bit texel saves little bandwidth compressed, while every shader store
- * merges into a compressed tile and every read decodes one. Images of this
- * class are typically small screen-space targets that a shader writes and
- * a later pass samples many times per pixel (Cyberpunk 2077's screen-space
- * reflection march point-samples a 640x400 R16_UNORM image about a hundred
- * times per pixel), and sampling a compressed image of this class that
- * heavily is slow on this GPU. R16F (bit 2) is a separate class and keeps
- * compressing. */
-#define HK_M5_STORAGE_R16 (1u << 10)
-/* Page-aligned 2D arrays and cube maps (1-8 byte texels,
- * <= HK_M5_STORE_MAX_SLICES layers) with Gen10 compressed storage PBE
- * (single-level on 3D-lowered parts; mipmapped B10G11R11_UFLOAT_PACK32 on
- * parts with agx_chip_m5_layer_operand()). */
-#define HK_M5_STORAGE_LAYERED (1u << 15)
-
-/* Every M5 storage compression class (bits 0-15), less R16. */
-#define HK_M5_STORAGE_COMPRESSION_DEFAULT (0xffffu & ~HK_M5_STORAGE_R16)
-
 /* M5 lossless compression of depth attachments.
  *
  * The native HAL300 framebuffer setup sets ZLS control bits 2 and
@@ -947,23 +918,8 @@ hk_m5_depth_compression_eligible(enum agx_chip chip, unsigned plane,
                         info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
       return false;
 
-   /* Read the chain as hk_g17p_compression_eligible() does. */
-   for (const void *next = info->pNext; next;) {
-      VkStructureType type;
-      const void *following;
-      memcpy(&type, next, sizeof(type));
-      memcpy(&following, (const char *)next + offsetof(VkBaseInStructure, pNext),
-             sizeof(following));
-      if (type == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
-         VkExternalMemoryImageCreateInfo external;
-         memcpy(&external, next, sizeof(external));
-         if (external.handleTypes)
-            return false;
-      }
-      if (type == HK_G17P_WSI_IMAGE_CREATE_INFO_MESA)
-         return false;
-      next = following;
-   }
+   if (hk_image_chain_is_shared(info->pNext))
+      return false;
 
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |

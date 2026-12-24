@@ -13711,10 +13711,7 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
          if (raw_f16 != PIPE_FORMAT_NONE) {
             view.format = raw_f16;
          } else {
-            view.format = !agx_rg11b10_tile_is_packed_float(dev->chip) &&
-                                view.format == PIPE_FORMAT_R11G11B10_FLOAT
-                             ? PIPE_FORMAT_R32_UINT
-                             : util_format_linear(view.format);
+            view.format = util_format_linear(view.format);
          }
          if (!agx_batch_upload_pbe(
                 batch, (struct agx_gallium_pbe_descriptor *)pbe.cpu + pbe_index,

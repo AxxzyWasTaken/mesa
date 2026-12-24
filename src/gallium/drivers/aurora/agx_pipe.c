@@ -891,11 +891,11 @@ agx_gen10_msaa_compression_color_format(enum pipe_format format)
    }
 }
 
-/* Gen10 (AGX3C) private colour compression matching the hardware-verified Gen10
- * compressed PBE, texture, and AIL Gen10 shapes (AGX3D stays plain):
+/* Gen10 (AGX3C and AGX3D) private colour compression matching the
+ * hardware-verified Gen10 compressed PBE, texture, and AIL Gen10 shapes:
  *   - 1x single-layer 2D (single-level or mipmapped, up to 16 levels):
  *     <= 8-byte formats (including R11G11B10_FLOAT) and 16-byte RGBA32 formats;
- *   - 2x/4x multisample single-level, single-layer 2D:
+ *   - 2x/4x multisample single-level, single-layer 2D, on AGX3C only:
  *     agx_gen10_msaa_compression_color_format();
  *   - 1x 2D arrays, cubemaps, and cube arrays (single-level or mipmapped, up
  *     to 16 levels): <= 8-byte formats;
@@ -912,12 +912,6 @@ agx_gen10_private_compression_allowed(const struct agx_device *dev,
    if (!agx_chip_hal300_path(dev->chip) ||
        templ->width0 < 16 || templ->height0 < 16 ||
        (templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)))
-      return false;
-
-   /* G18G stores R11G11B10_FLOAT through an R32_UINT EOT PBE, matching
-    * Borealis (agx_rg11b10_tile_is_packed_float()), so keep it uncompressed. */
-   if (templ->format == PIPE_FORMAT_R11G11B10_FLOAT &&
-       !agx_rg11b10_tile_is_packed_float(dev->chip))
       return false;
 
    const bool color_le8b = agx_g17p_compression_color_format(templ->format);

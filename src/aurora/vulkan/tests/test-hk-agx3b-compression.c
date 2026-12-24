@@ -1342,16 +1342,6 @@ check_g16g_hal200_compression(void)
    CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G16G, 0, &shared));
 }
 
-/* The default storage mask selects every class but R16. */
-static void
-check_m5_storage_default(void)
-{
-   CHECK(!(HK_M5_STORAGE_COMPRESSION_DEFAULT & HK_M5_STORAGE_R16));
-   CHECK(HK_M5_STORAGE_COMPRESSION_DEFAULT & (1u << 11)); /* B10G11R11 */
-   CHECK(HK_M5_STORAGE_COMPRESSION_DEFAULT & HK_M5_STORAGE_LAYERED);
-   CHECK((HK_M5_STORAGE_COMPRESSION_DEFAULT | HK_M5_STORAGE_R16) == 0xffff);
-}
-
 /* VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT (injected by
  * capture/replay layers such as GFXReconstruct on every image) does not affect
  * non-sparse image layout or compression metadata and must preserve HAL200/M5
@@ -1456,7 +1446,6 @@ main(void)
    check_m5_color();
    check_m5_msaa_color();
    check_m5_depth_msaa();
-   check_m5_storage_default();
    check_capture_replay_flag();
    printf("HAL200/M5 compression policy: %u checks passed\n", checks);
    return 0;

@@ -22,7 +22,7 @@
  * the path valid Vulkan takes.
  *
  * Run it with and without the driver compressing the images
- * (ASAHI_MESA_DEBUG=nocompress); AGX_MESA_DEBUG=perf shows which are.
+ * (ASAHI_MESA_DEBUG=nocompress); ASAHI_MESA_DEBUG=perf shows which are.
  *
  * usage: vulkan-storage-alias [format-filter]
  * Exit status 0 = every case exact, 1 = a mismatch, 2 = setup failure.
