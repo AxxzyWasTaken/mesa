@@ -5837,19 +5837,25 @@ agx_ra(agx_context *ctx)
       if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           agx_is_texture_publication(I)) {
-         /* Scalar 3D publication can use the full M5 source register field.
-          * Keep every other publication within the original low-bank range.
-          */
+         /* Scalar publications on M5 (AGX3C) use the wide scalar COPY which
+          * reads the full 256-half GPR file for x/y/ref, while an array layer
+          * in src[3] still uses PACK_SMPIR's 7-bit GPR source. */
          bool wide_scalar = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            ctx->stage == MESA_SHADER_FRAGMENT &&
+            !ctx->key->dev.emit_agx3d &&
             I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
-            I->nr_srcs == 3 && !agx_is_null(I->src[2]);
-         for (unsigned s = 0; s < I->nr_srcs && wide_scalar; ++s)
-            wide_scalar &= !agx_is_null(I->src[s]) &&
-                           I->src[s].size == AGX_SIZE_32;
+            (I->nr_srcs == 3 ||
+             (I->nr_srcs == 4 && I->dim == AGX_DIM_2D_ARRAY));
+         for (unsigned s = 0; s < MIN2(I->nr_srcs, 3u) && wide_scalar; ++s) {
+            if (!agx_is_null(I->src[s]) &&
+                (I->src[s].type == AGX_INDEX_NORMAL ||
+                 I->src[s].type == AGX_INDEX_REGISTER))
+               wide_scalar &= I->src[s].size == AGX_SIZE_32;
+         }
          if (!wide_scalar) {
             agx_foreach_ssa_src(I, s)
                BITSET_SET(texture_gpr, I->src[s].value);
+         } else if (I->nr_srcs == 4 && I->src[3].type == AGX_INDEX_NORMAL) {
+            BITSET_SET(texture_gpr, I->src[3].value);
          }
       }
 

@@ -686,10 +686,22 @@ agx_is_texture_publication(const agx_instr *I)
 }
 
 static inline bool
-agx_is_zero_layer_array_publication(const agx_instr *I)
+agx_is_array_publication(const agx_instr *I)
 {
    return I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
           I->dim == AGX_DIM_2D_ARRAY;
+}
+
+static inline bool
+agx_is_zero_layer_array_publication(const agx_instr *I)
+{
+   return agx_is_array_publication(I) && I->nr_srcs == 3;
+}
+
+static inline bool
+agx_is_reg_layer_array_publication(const agx_instr *I)
+{
+   return agx_is_array_publication(I) && I->nr_srcs == 4;
 }
 
 static inline uint32_t

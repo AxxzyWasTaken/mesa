@@ -695,10 +695,13 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
          return false;
    }
 
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-       ((I->op == AGX_OPCODE_ST_VARY && s == 1) ||
+   if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+        I->op == AGX_OPCODE_ST_VARY && s == 1) ||
+       ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+         (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          !ctx->key->dev.emit_agx3d)) &&
         I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3)) {
-      /* Direct immediate staging (`clr` for 0, `ldimm.ep2` for non-zero)
+      /* Direct immediate staging (`clr` for 0, `ldimm` for non-zero)
        * stages constant vertex outputs and scalar texture publications with
        * zero GPRs and zero uniform slots. */
       return false;

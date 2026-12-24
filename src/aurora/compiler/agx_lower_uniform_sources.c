@@ -359,10 +359,13 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
       return src_index == 1 && size == AGX_SIZE_32 && !(value & 1) &&
              value < 512;
    case AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3:
-      /* AGX3B scalar texture publications can stage aligned 32-bit uniforms
-       * directly via agx3_stage_copy_uniform(). */
-      return encoding == AGX_ISA_ENCODING_AGX3B && size == AGX_SIZE_32 &&
-             !(value & 1) && value < 512;
+      /* AGX3B/AGX3C scalar texture publications can stage aligned 32-bit
+       * uniforms directly via agx3_stage_copy_uniform() for x/y/ref, while
+       * an array layer in src[3] uses PACK_SMPIR from a low GPR. */
+      return (encoding == AGX_ISA_ENCODING_AGX3B ||
+              encoding == AGX_ISA_ENCODING_AGX3C) &&
+             src_index < 3 && size == AGX_SIZE_32 && !(value & 1) &&
+             value < 512;
    case AGX_OPCODE_ZS_EMIT:
    case AGX_OPCODE_ZS_EMIT_AGX3:
    case AGX_OPCODE_ST_TILE:
@@ -2557,10 +2560,14 @@ agx_lower_uniform_sources(agx_context *ctx)
                I->src[s].neg || I->src[s].memory)));
          const bool copy_tex = copy_tex_uniform && (s == 3 || s == 4);
          const bool copy_st_vary_uniform =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-            ((I->op == AGX_OPCODE_ST_VARY && s == 1) ||
-             I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3) &&
-            (ctx->is_preamble || I->src[s].abs || I->src[s].neg ||
+            ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+              I->op == AGX_OPCODE_ST_VARY && s == 1) ||
+             ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+               ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+              I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3)) &&
+            ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+              ctx->key->dev.emit_agx3d) ||
+             ctx->is_preamble || I->src[s].abs || I->src[s].neg ||
              I->src[s].memory || agx_channels(I->src[s]) != 1);
          const bool copy_unary_float_uniform =
             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&

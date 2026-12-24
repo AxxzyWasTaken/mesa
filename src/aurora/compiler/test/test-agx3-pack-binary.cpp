@@ -8624,7 +8624,7 @@ TEST_F(AGX3PackBinary, M5InterleavedArrayBanks)
             m5_array_sample(b, dst);
       };
       outer(64);
-      const unsigned count = shape == TOO_FAR ? 4 : 3;
+      const unsigned count = shape == TOO_FAR ? 8 : 3;
       for (unsigned i = 0; i < count; ++i) {
          const unsigned dest = i == 0 && shape == CLOBBER ? 8 : 32 + 8 * i;
          auto *I = shape == MIXED ? m5_array_fetch(b, dest, 20)
@@ -22386,7 +22386,29 @@ TEST(AGX3VertexExportAlu, StageFullFloatEncodeDecodeDisasmRoundTrip)
       {AGX3_STAGE_FADD_REGISTER, 4, false, false, AGX3_ALU_HINT_NONE},
       {AGX3_STAGE_FADD_UNIFORM, 300, false, false, AGX3_ALU_HINT_NONE},
    };
-   expect_fadd_fail(AGX_ISA_ENCODING_AGX3C, 0, 1, add_ok, 0);
+   /* Verify AGX3C staged FADD round-trip across slots 1..8 and 8-bit waits. */
+   for (uint8_t slot : {uint8_t(1), uint8_t(7), uint8_t(8)}) {
+      for (uint16_t wait : {uint16_t(0), uint16_t(0x01), uint16_t(0x80),
+                            uint16_t(0xc3), uint16_t(0xff)}) {
+         uint8_t out[AGX3_ALU_MAX_LENGTH], len = 0;
+         ASSERT_TRUE(agx3_alu_fadd_stage_full(AGX_ISA_ENCODING_AGX3C, 8, slot,
+                                              add_ok, wait, out, &len));
+         uint64_t fields[AGX3_MAX_FIELDS];
+         memset(fields, 0xff, sizeof(fields));
+         ASSERT_GE(agx3_decode(&agx3c_table, out, len, AGX3_MN_f32add, fields),
+                   0);
+         EXPECT_EQ(fields[9], 5u);
+         EXPECT_EQ(fields[5], 8u);
+         EXPECT_EQ(fields[12], slot);
+         for (unsigned s = 0; s < 8; ++s) {
+            const uint64_t got =
+               fields[52 + s] == UINT64_MAX ? 0u : fields[52 + s];
+            EXPECT_EQ(got, (uint64_t)((wait >> s) & 1u));
+         }
+      }
+   }
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3C, 0, 9, add_ok, 0);
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3C, 0, 1, add_ok, 0x100);
    expect_fadd_fail(AGX_ISA_ENCODING_AGX3D, 0, 1, add_ok, 0);
    expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 256, 1, add_ok, 0);
    expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 3, 1, add_ok, 0);
@@ -22449,8 +22471,53 @@ TEST(AGX3VertexExportAlu, StageFullFloatEncodeDecodeDisasmRoundTrip)
       {AGX3_STAGE_FMA_UNIFORM, 300, false, false, false, false},
       {AGX3_STAGE_FMA_IMMEDIATE, 0x28, false, false, false, false},
    };
-   expect_fma_fail(AGX_ISA_ENCODING_AGX3C, true, 0, 1, fma_ok, 0);
-   expect_fma_fail(AGX_ISA_ENCODING_AGX3C, false, 0, 1, fma_ok, 0);
+   /* Verify AGX3C staged FMUL and FFMA round-trip (slots 1..8, 8-bit waits,
+    * and saturate). */
+   for (uint8_t slot : {uint8_t(1), uint8_t(8)}) {
+      for (uint16_t wait : {uint16_t(0), uint16_t(0x80), uint16_t(0xa5)}) {
+         for (bool sat : {false, true}) {
+            uint8_t out[16], len = 0;
+            ASSERT_TRUE(agx3_stage_mul_full_sat(AGX_ISA_ENCODING_AGX3C, 10,
+                                                slot, fma_ok, sat, wait, out,
+                                                &len));
+            uint64_t fields[AGX3_MAX_FIELDS];
+            memset(fields, 0xff, sizeof(fields));
+            ASSERT_GE(agx3_decode(&agx3c_table, out, len, AGX3_MN_f32mul,
+                                  fields),
+                      0);
+            EXPECT_EQ(fields[9], 5u);
+            EXPECT_EQ(fields[5], 10u);
+            EXPECT_EQ(fields[12], slot);
+            EXPECT_EQ(fields[14] == UINT64_MAX ? 0u : fields[14],
+                      (uint64_t)sat);
+            for (unsigned s = 0; s < 8; ++s) {
+               const uint64_t got =
+                  fields[80 + s] == UINT64_MAX ? 0u : fields[80 + s];
+               EXPECT_EQ(got, (uint64_t)((wait >> s) & 1u));
+            }
+
+            ASSERT_TRUE(agx3_stage_fma_full_sat(AGX_ISA_ENCODING_AGX3C, 12,
+                                                slot, fma_ok, sat, wait, out,
+                                                &len));
+            memset(fields, 0xff, sizeof(fields));
+            ASSERT_GE(agx3_decode(&agx3c_table, out, len, AGX3_MN_f32fma,
+                                  fields),
+                      0);
+            EXPECT_EQ(fields[9], 5u);
+            EXPECT_EQ(fields[5], 12u);
+            EXPECT_EQ(fields[12], slot);
+            EXPECT_EQ(fields[14] == UINT64_MAX ? 0u : fields[14],
+                      (uint64_t)sat);
+            for (unsigned s = 0; s < 8; ++s) {
+               const uint64_t got =
+                  fields[97 + s] == UINT64_MAX ? 0u : fields[97 + s];
+               EXPECT_EQ(got, (uint64_t)((wait >> s) & 1u));
+            }
+         }
+      }
+   }
+   expect_fma_fail(AGX_ISA_ENCODING_AGX3C, true, 0, 9, fma_ok, 0);
+   expect_fma_fail(AGX_ISA_ENCODING_AGX3C, false, 0, 1, fma_ok, 0x100);
    expect_fma_fail(AGX_ISA_ENCODING_AGX3D, true, 0, 1, fma_ok, 0);
 
    const struct agx3_stage_float_src fma_two_imm[3] = {

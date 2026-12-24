@@ -117,10 +117,12 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
                agx_validate_assert(src.size == I->dest[0].size &&
                                    src.size == AGX_SIZE_32);
             }
-         } else if (enc == AGX_ISA_ENCODING_AGX3B &&
-                    ((I->op == AGX_OPCODE_ST_VARY && s == 1) ||
+         } else if ((enc == AGX_ISA_ENCODING_AGX3B &&
+                     I->op == AGX_OPCODE_ST_VARY && s == 1) ||
+                    ((enc == AGX_ISA_ENCODING_AGX3B ||
+                      enc == AGX_ISA_ENCODING_AGX3C) &&
                      I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3)) {
-            /* AGX3B direct immediate staging (`clr` / `ldimm.ep2`) carries an
+            /* AGX3B/AGX3C direct immediate staging (`clr` / `ldimm`) carries an
              * arbitrary 32-bit raw bit pattern in `src.value`. */
             agx_validate_assert(src.size == AGX_SIZE_32 && !src.abs &&
                                 !src.neg && !src.memory &&
