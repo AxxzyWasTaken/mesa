@@ -534,6 +534,11 @@ check_layered_multisample_pbe(void)
    assert((word0 & 0xf) == 8);
    assert(((word0 >> 58) & 3) == 0);
    assert(((word1 >> 44) & 0xffff) == 11);
+
+   semantic.samples = AGX_SAMPLE_COUNT_4;
+   assert(hk_pack_native_pbe(10, &packed, &semantic));
+   memcpy(&word0, (const uint8_t *)packed.opaque, sizeof(word0));
+   assert(((word0 >> 58) & 3) == 1);
 }
 
 static void

@@ -2658,7 +2658,12 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
             cfg.stride = (tex->layout.stride_el[0] / 16) * 16 - 4;
             cfg.levels = 1;
          } else {
-            cfg.page_aligned_layers = tex->layout.page_aligned_layers;
+            /* G18G describes one layer of a multisampled array without the
+             * flag. */
+            cfg.page_aligned_layers =
+               tex->layout.page_aligned_layers &&
+               !(agx_chip_is_agx3d(dev->chip) &&
+                 cfg.dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED);
             cfg.levels = tex->base.b.last_level + 1;
 
             /* The M5 allocator's flag describes padding, so it is clear when
@@ -2800,9 +2805,10 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
       cfg.layer_stride_sw = 0;
    }
 
-   const bool packed = agx_chip_is_agx3d(dev->chip)
-      ? agx_gallium_pack_g18_native_pbe(out, &cfg)
-      : agx_gallium_pack_native_pbe(descriptor_generation, out, &cfg);
+   /* Gallium has always refused a store through an sRGB view on G18G. */
+   const bool packed =
+      !(agx_chip_is_agx3d(dev->chip) && cfg.srgb) &&
+      agx_gallium_pack_native_pbe(descriptor_generation, out, &cfg);
    if (packed && cfg.compressed && batch->seq && block_access)
       p_atomic_set(&tex->last_shared_decompress_seq, 0);
    if (!packed && agx_chip_is_agx3d(dev->chip) &&

@@ -458,7 +458,6 @@ test_agx3_pbe(void)
       CHECK(agx_pbe_agx3_2d_multisample_pack(
          AGX_PBE_AGX3_GENERATION_10, &fields, samples, &expected));
       CHECK(memcmp(native.opaque, expected.bytes, sizeof(expected.bytes)) == 0);
-      CHECK(agx_gallium_pack_g18_native_pbe(&native, &msaa));
       msaa.levels = 2;
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9,
                                           &native, &msaa));
@@ -557,15 +556,13 @@ test_agx3_pbe(void)
    bad[6].dimension = AGX_TEXTURE_DIMENSION_1D;
    bad[7].mode = AGX_IMAGE_MODE_SPARSE;
 
-   /* sRGB on store is supported on both Gen9 and Gen10 (M5), staying off on
-    * G18G's native PBE path. */
+   /* sRGB on store is supported on both Gen9 and Gen10. */
    struct AGX_PBE srgb = rt;
    srgb.srgb = true;
    CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
                                      &srgb));
    CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
                                      &srgb));
-   CHECK(!agx_gallium_pack_g18_native_pbe(&native, &srgb));
 
    for (unsigned i = 0; i < ARRAY_SIZE(bad); ++i) {
       memset(&native, 0xff, sizeof(native));
@@ -775,7 +772,7 @@ test_g17p_compressed_render_target(void)
        * word0[59], word1[63] and the metadata address >> 4 in word2, and the
        * 2x/4x selector at word0[59:58]. The allocator's page_aligned_layers
        * flag of the single layer is dropped, since the Gen10 codec refuses
-       * it on a compressed packet. G18G stays off. */
+       * it on a compressed packet. */
       for (unsigned s = 0; s <= ARRAY_SIZE(ms_counts); ++s) {
          rt = original;
          rt.page_aligned_layers = true;
@@ -851,41 +848,6 @@ test_g17p_compressed_render_target(void)
       rt.unk_mipmapped = true;
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
                                          &rt));
-
-      /* G18G packs single-sample compressed GPU-tiled 2D (single-level and
-       * mipmapped), 2D array (single-level and mipmapped), and single-level 3D
-       * identically to Gen10, while refusing compressed mipmapped 3D. */
-      rt = original;
-      struct agx_gallium_pbe_descriptor g18_native;
-      CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
-                                        &rt));
-      CHECK(agx_gallium_pack_g18_native_pbe(&g18_native, &rt));
-      CHECK(memcmp(g18_native.opaque, native.opaque, sizeof(native.opaque)) == 0);
-      rt.level = 2;
-      rt.levels = 5;
-      rt.unk_mipmapped = true;
-      CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
-                                        &rt));
-      CHECK(agx_gallium_pack_g18_native_pbe(&g18_native, &rt));
-      CHECK(memcmp(g18_native.opaque, native.opaque, sizeof(native.opaque)) == 0);
-      rt.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
-      rt.layers = 4;
-      rt.page_aligned_layers = true;
-      CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
-                                        &rt));
-      CHECK(agx_gallium_pack_g18_native_pbe(&g18_native, &rt));
-      CHECK(memcmp(g18_native.opaque, native.opaque, sizeof(native.opaque)) == 0);
-      rt = original;
-      rt.dimension = AGX_TEXTURE_DIMENSION_3D;
-      rt.layers = 4;
-      rt.page_aligned_layers = true;
-      CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
-                                        &rt));
-      CHECK(agx_gallium_pack_g18_native_pbe(&g18_native, &rt));
-      CHECK(memcmp(g18_native.opaque, native.opaque, sizeof(native.opaque)) == 0);
-      rt.levels = 3;
-      rt.unk_mipmapped = true;
-      CHECK(!agx_gallium_pack_g18_native_pbe(&g18_native, &rt));
 
       /* A compressed packet needs its metadata, the GPU layout and, in 3D, a
        * single level. */
@@ -1631,10 +1593,8 @@ pack_scanout_target(enum agx_chip chip, enum agx_layout layout)
    }
 
    struct agx_gallium_pbe_descriptor packed;
-   return agx_chip_is_agx3d(chip)
-             ? agx_gallium_pack_g18_native_pbe(&packed, &pbe)
-             : agx_gallium_pack_native_pbe(agx_chip_descriptor_generation(chip),
-                                           &packed, &pbe);
+   return agx_gallium_pack_native_pbe(agx_chip_descriptor_generation(chip),
+                                      &packed, &pbe);
 }
 
 /* A compositor renders into whatever scanout layout the driver offers, so a
