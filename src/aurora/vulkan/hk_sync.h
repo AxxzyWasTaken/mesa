@@ -2424,6 +2424,14 @@ void hk_sync_flushed_fill_subresource(struct hk_cmd_buffer *cmd,
 void hk_sync_flushed_fill(struct hk_cmd_buffer *cmd,
                           const struct list_head *after, const void *image,
                           uint32_t width, uint32_t height);
+
+/* The dependency of later work on the fills that replace deferred clear-only
+ * render passes. The barriers recorded between such a pass and its fills do not
+ * name the fills, and this stands for them. attachment_only: none of them made
+ * a cleared image visible outside of attachments, and nothing else shares the
+ * memory of these images. */
+void hk_sync_flushed_fills_barrier(struct hk_cmd_buffer *cmd,
+                                   bool attachment_only);
 void hk_sync_apply_dep(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                        const struct hk_sync_dep dep[HK_SYNC_NUM_SQ]);
 /* Whether a submission records tile-hazard footprints, and whether the
