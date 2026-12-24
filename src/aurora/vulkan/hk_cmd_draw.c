@@ -23257,7 +23257,12 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        IS_DIRTY(CB_ATTACHMENT_COUNT) || IS_DIRTY(CB_BLEND_ENABLES) ||
        IS_DIRTY(CB_BLEND_EQUATIONS) || IS_DIRTY(CB_BLEND_ADVANCED) ||
        IS_DIRTY(COLOR_ATTACHMENT_MAP) ||
-       (gfx->dirty & HK_DIRTY_OCCLUSION) || hk_root_dirty(desc)) {
+       (gfx->dirty & HK_DIRTY_OCCLUSION) ||
+       (fs_may_early_reject &&
+        (vgt_dirty ||
+         hk_line_stipple_active(cmd) !=
+            gfx->fast_link_fs.key.prolog.line_stipple ||
+         fs_stats_enabled != gfx->fast_link_fs.key.prolog.statistics))) {
       /* Only an application given the depthBounds feature by
        * hk_identity_depth_bounds can get here with bounds that need a test.
        * Fail the command buffer instead of drawing without it. */
@@ -23950,6 +23955,35 @@ hk_dyn_only_m5_ppp_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_VP_SCISSORS))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_VP_SCISSORS);
+      if (w)
+         return false;
+   }
+   return true;
+}
+
+static inline bool
+hk_dyn_only_m5_direct_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(dyn->dirty); ++i) {
+      BITSET_WORD w = dyn->dirty[i];
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_CULL_MODE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_CULL_MODE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_FRONT_FACE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_FRONT_FACE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
       if (w)
          return false;
    }
@@ -30116,9 +30150,13 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    const bool only_restart_index_dirty =
       dyn_moved && !fast->restart_enable && !dyn->ia.primitive_restart_enable &&
       dyn_any_dirty && hk_dyn_only_restart_index_dirty(dyn);
+   const bool m5_fast_dyn =
+      !fast->is_native_agx3 && dyn_any_dirty &&
+      hk_dyn_only_m5_direct_fast_dirty(dyn);
    const bool dyn_moved_ok =
       !dyn_moved || only_restart_index_dirty ||
-      (fast->is_native_agx3 && dyn_any_dirty && hk_dyn_g17p_fast_dirty(dyn));
+      (fast->is_native_agx3 && dyn_any_dirty && hk_dyn_g17p_fast_dirty(dyn)) ||
+      m5_fast_dyn;
 
    /* Flush pending push descriptors inline when descriptor rebind is armed so
     * push-descriptor root CBV updates stay on the fast direct-draw path. */
@@ -30166,7 +30204,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       (!desc_rebind_launched_clean && (dirty_mask & HK_ROOT_DIRTY_OTHER) != 0);
    const bool desc_rebind_allowed =
       need_desc_rebind && fast->desc_rebind_ready &&
-      (!dyn_moved || fast->is_native_agx3 || only_restart_index_dirty) &&
+      (!dyn_moved || fast->is_native_agx3 || only_restart_index_dirty ||
+       m5_fast_dyn) &&
       !(dirty_mask & HK_ROOT_DIRTY_BLEND_CONST);
 
    if (unlikely(cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
@@ -30241,6 +30280,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
 
    bool restart_changed = false;
    bool new_restart = false;
+   uint32_t new_restart_index = fast->restart_index;
    bool cull_changed = false;
    uint32_t new_cull_word = 0;
    bool primary_face_changed = false;
@@ -30258,12 +30298,10 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    bool note_depth_use = false;
    bool commit_dbias_is_int = false;
    bool dbias_is_int_val = false;
+   bool m5_ppp_changed = false;
+   struct agx_ppp_hal300_graphics_fields m5_ppp_fields = {0};
    if (unlikely(dyn_moved || blend_dirty_allowed)) {
       new_restart = fast->restart_enable;
-      new_cull_word = cs->g17p_bind_tail.cull_word;
-      new_stencil_ref = cs->g17p_bind_tail.stencil_ref;
-      new_stencil_masks = cs->g17p_bind_tail.stencil_masks;
-      new_depth_bias_enable = cs->g17p_bind_tail.depth_bias_enable;
       stencil_write_mask_dirty =
          dyn_moved &&
          BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK);
@@ -30277,110 +30315,194 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                    hk_g17p_fs_may_read_only_early_reject(dev, hk_bound_fs(cmd))))
          return false;
 
-      check_vp_root =
-         dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
-      emit_vp_payload =
-         check_vp_root ||
-         (dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
       dbias_enable_dirty =
          dyn_moved &&
          BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
-      const bool dbias_factors_dirty =
-         dyn_moved &&
-         BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
-      check_vp_rect =
-         emit_vp_payload || dbias_enable_dirty || dbias_factors_dirty;
 
-      if (unlikely((dbias_enable_dirty || dbias_factors_dirty) &&
-                   dyn->rs.depth_bias.enable)) {
-         dbias_is_int_val = hk_draw_depth_bias_is_int(gfx, dyn);
-         if (cs->cr.dbias_is_int != U_TRISTATE_UNSET &&
-             (cs->cr.dbias_is_int == U_TRISTATE_YES) != dbias_is_int_val)
-            return false;
-         commit_dbias_is_int = true;
-      }
+      if (fast->is_native_agx3) {
+         new_cull_word = cs->g17p_bind_tail.cull_word;
+         new_stencil_ref = cs->g17p_bind_tail.stencil_ref;
+         new_stencil_masks = cs->g17p_bind_tail.stencil_masks;
+         new_depth_bias_enable = cs->g17p_bind_tail.depth_bias_enable;
 
-      if (unlikely(check_vp_rect) && !hk_g17p_viewport_remap_involved(gfx) &&
-          hk_g17p_bind_tail_viewport_dyn_matches(dyn, &gfx->g17p_bind_tail_dyn)) {
-         check_vp_rect = false;
-         check_vp_root = false;
-         emit_vp_payload = false;
-      }
+         check_vp_root =
+            dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+         emit_vp_payload =
+            check_vp_root ||
+            (dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
+         const bool dbias_factors_dirty =
+            dyn_moved &&
+            BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
+         check_vp_rect =
+            emit_vp_payload || dbias_enable_dirty || dbias_factors_dirty;
 
-      if (indexed && dyn_moved &&
-          (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
-           BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX))) {
-         new_restart = dyn->ia.primitive_restart_enable;
-         if (new_restart || fast->restart_enable) {
-            const uint32_t new_restart_index =
-               new_restart ? dyn->ia.primitive_restart_index
-                           : agx_primitive_restart_index(fast->index_size);
-            if (new_restart_index != fast->restart_index)
+         if (unlikely((dbias_enable_dirty || dbias_factors_dirty) &&
+                      dyn->rs.depth_bias.enable)) {
+            dbias_is_int_val = hk_draw_depth_bias_is_int(gfx, dyn);
+            if (cs->cr.dbias_is_int != U_TRISTATE_UNSET &&
+                (cs->cr.dbias_is_int == U_TRISTATE_YES) != dbias_is_int_val)
                return false;
-            if (new_restart != fast->restart_enable)
-               restart_changed = true;
+            commit_dbias_is_int = true;
          }
-      }
 
-      const bool check_cull =
-         dyn_moved &&
-         (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE) ||
-          BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE));
-      if (check_cull) {
-         if (unlikely(!gfx->g17p_bind_tail_memo.valid ||
-                      cs->g17p_bind_tail.state_compact !=
-                         gfx->g17p_bind_tail_memo.state_compact))
-            return false;
-         if (!agx_ppp_hal200_cull_mode_pack(
-                dev->dev.chip, dyn->rs.cull_mode, hk_front_face_ccw(cmd),
-                gfx->g17p_bind_tail_memo.cull_word, &new_cull_word))
-            return false;
-         cull_changed = new_cull_word != cs->g17p_bind_tail.cull_word;
-      }
+         if (unlikely(check_vp_rect) && !hk_g17p_viewport_remap_involved(gfx) &&
+             hk_g17p_bind_tail_viewport_dyn_matches(dyn,
+                                                    &gfx->g17p_bind_tail_dyn)) {
+            check_vp_rect = false;
+            check_vp_root = false;
+            emit_vp_payload = false;
+         }
 
-      const bool check_primary_face =
-         dyn_moved &&
-         (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE) ||
-          BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK) ||
-          stencil_write_mask_dirty || dbias_enable_dirty);
-      if (check_primary_face) {
-         if (unlikely(!gfx->g17p_bind_tail_memo.valid ||
-                      cs->g17p_bind_tail.state_compact !=
-                         gfx->g17p_bind_tail_memo.state_compact))
-            return false;
-         new_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
-         new_stencil_masks = hk_g17p_pack_stencil_masks(cmd);
-         new_depth_bias_enable = hk_g17p_depth_bias_enabled(cmd);
-         primary_face_changed =
-            new_stencil_ref != cs->g17p_bind_tail.stencil_ref ||
-            new_stencil_masks != cs->g17p_bind_tail.stencil_masks ||
-            new_depth_bias_enable != cs->g17p_bind_tail.depth_bias_enable;
-      }
+         if (indexed && dyn_moved &&
+             (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
+              BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX))) {
+            new_restart = dyn->ia.primitive_restart_enable;
+            if (new_restart || fast->restart_enable) {
+               const uint32_t restart_idx =
+                  new_restart ? dyn->ia.primitive_restart_index
+                              : agx_primitive_restart_index(fast->index_size);
+               if (restart_idx != fast->restart_index)
+                  return false;
+               if (new_restart != fast->restart_enable)
+                  restart_changed = true;
+            }
+         }
 
-      if (dyn_moved &&
-          BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) &&
-          memcmp(desc->root.draw.blend_constant, dyn->cb.blend_constants,
-                 sizeof(dyn->cb.blend_constants)) != 0) {
-         if (unlikely(desc_rebind_allowed ||
-                      (dirty_mask & ~HK_ROOT_DIRTY_BLEND_CONST) != 0 ||
-                      vb_dirty))
-            return false;
-         blend_value_changed = true;
-      }
-
-      const bool blend_pending =
-         blend_value_changed ||
-         (blend_dirty_allowed && !desc->root_change.blend_const_launched);
-      if (blend_pending) {
-         if (fast->uses_blend_constant) {
-            if (unlikely(!fast->root_growth_ok ||
-                         !gfx->g17p_bind_tail_memo.valid ||
+         const bool check_cull =
+            dyn_moved &&
+            (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE) ||
+             BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE));
+         if (check_cull) {
+            if (unlikely(!gfx->g17p_bind_tail_memo.valid ||
                          cs->g17p_bind_tail.state_compact !=
                             gfx->g17p_bind_tail_memo.state_compact))
                return false;
-            need_blend_fs = true;
-         } else {
-            need_blend_noop = true;
+            if (!agx_ppp_hal200_cull_mode_pack(
+                   dev->dev.chip, dyn->rs.cull_mode, hk_front_face_ccw(cmd),
+                   gfx->g17p_bind_tail_memo.cull_word, &new_cull_word))
+               return false;
+            cull_changed = new_cull_word != cs->g17p_bind_tail.cull_word;
+         }
+
+         const bool check_primary_face =
+            dyn_moved &&
+            (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE) ||
+             BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK) ||
+             stencil_write_mask_dirty || dbias_enable_dirty);
+         if (check_primary_face) {
+            if (unlikely(!gfx->g17p_bind_tail_memo.valid ||
+                         cs->g17p_bind_tail.state_compact !=
+                            gfx->g17p_bind_tail_memo.state_compact))
+               return false;
+            new_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
+            new_stencil_masks = hk_g17p_pack_stencil_masks(cmd);
+            new_depth_bias_enable = hk_g17p_depth_bias_enabled(cmd);
+            primary_face_changed =
+               new_stencil_ref != cs->g17p_bind_tail.stencil_ref ||
+               new_stencil_masks != cs->g17p_bind_tail.stencil_masks ||
+               new_depth_bias_enable != cs->g17p_bind_tail.depth_bias_enable;
+         }
+
+         if (dyn_moved &&
+             BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) &&
+             memcmp(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+                    sizeof(dyn->cb.blend_constants)) != 0) {
+            if (unlikely(desc_rebind_allowed ||
+                         (dirty_mask & ~HK_ROOT_DIRTY_BLEND_CONST) != 0 ||
+                         vb_dirty))
+               return false;
+            blend_value_changed = true;
+         }
+
+         const bool blend_pending =
+            blend_value_changed ||
+            (blend_dirty_allowed && !desc->root_change.blend_const_launched);
+         if (blend_pending) {
+            if (fast->uses_blend_constant) {
+               if (unlikely(!fast->root_growth_ok ||
+                            !gfx->g17p_bind_tail_memo.valid ||
+                            cs->g17p_bind_tail.state_compact !=
+                               gfx->g17p_bind_tail_memo.state_compact))
+                  return false;
+               need_blend_fs = true;
+            } else {
+               need_blend_noop = true;
+            }
+         }
+      } else {
+         if (unlikely(dbias_enable_dirty && dyn->rs.depth_bias.enable)) {
+            dbias_is_int_val = hk_draw_depth_bias_is_int(gfx, dyn);
+            if (cs->cr.dbias_is_int != U_TRISTATE_UNSET &&
+                (cs->cr.dbias_is_int == U_TRISTATE_YES) != dbias_is_int_val)
+               return false;
+            commit_dbias_is_int = true;
+         }
+
+         if (dyn_moved &&
+             BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) &&
+             memcmp(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+                    sizeof(dyn->cb.blend_constants)) != 0)
+            return false;
+
+         if (indexed && dyn_moved &&
+             (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
+              BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX))) {
+            new_restart = dyn->ia.primitive_restart_enable;
+            if (new_restart) {
+               new_restart_index = dyn->ia.primitive_restart_index;
+               if (!cs->restart_index_set ||
+                   cs->restart_index != new_restart_index)
+                  return false;
+            }
+            if (new_restart != fast->restart_enable ||
+                (new_restart && new_restart_index != fast->restart_index))
+               restart_changed = true;
+         }
+
+         if (!only_restart_index_dirty) {
+            m5_ppp_fields = cs->m5_ppp_emitted;
+            m5_ppp_fields.cull_mode = dyn->rs.cull_mode;
+            m5_ppp_fields.front_face_ccw = hk_front_face_ccw(cmd);
+            const bool stencil_active = hk_stencil_test_enabled(cmd);
+            m5_ppp_fields.front_stencil_reference =
+               stencil_active ? (dyn->ds.stencil.front.reference & 0xffu) : 0;
+            m5_ppp_fields.back_stencil_reference =
+               stencil_active ? (dyn->ds.stencil.back.reference & 0xffu) : 0;
+            if (stencil_active &&
+                (BITSET_TEST(dyn->dirty,
+                             MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK) ||
+                 stencil_write_mask_dirty)) {
+               struct vk_stencil_test_face_state fs_st = dyn->ds.stencil.front;
+               struct vk_stencil_test_face_state bs_st = dyn->ds.stencil.back;
+               fs_st.compare_mask &= 0xffu;
+               fs_st.write_mask &= 0xffu;
+               bs_st.compare_mask &= 0xffu;
+               bs_st.write_mask &= 0xffu;
+               m5_ppp_fields.front_stencil =
+                  hk_pack_stencil_face(fs_st, true).opaque[0];
+               m5_ppp_fields.back_stencil =
+                  hk_pack_stencil_face(bs_st, true).opaque[0];
+            }
+            if (dbias_enable_dirty) {
+               m5_ppp_fields.depth_bias_enable =
+                  !m5_ppp_fields.rasterizer_discard &&
+                  dyn->rs.depth_bias.enable &&
+                  gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE &&
+                  (dyn->rs.depth_bias.constant_factor != 0.0f ||
+                   dyn->rs.depth_bias.slope_factor != 0.0f);
+            }
+            m5_ppp_changed =
+               m5_ppp_fields.cull_mode != cs->m5_ppp_emitted.cull_mode ||
+               m5_ppp_fields.front_face_ccw !=
+                  cs->m5_ppp_emitted.front_face_ccw ||
+               m5_ppp_fields.front_stencil_reference !=
+                  cs->m5_ppp_emitted.front_stencil_reference ||
+               m5_ppp_fields.back_stencil_reference !=
+                  cs->m5_ppp_emitted.back_stencil_reference ||
+               m5_ppp_fields.front_stencil != cs->m5_ppp_emitted.front_stencil ||
+               m5_ppp_fields.back_stencil != cs->m5_ppp_emitted.back_stencil ||
+               m5_ppp_fields.depth_bias_enable !=
+                  cs->m5_ppp_emitted.depth_bias_enable;
          }
       }
    }
@@ -30394,16 +30516,23 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       !desc_rebind_allowed &&
       (vb_dirty || root_bypass_pending || patch_draw_params);
    struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
-   size_t extra_vdm_bytes = 0;
+   static_assert(AGX_VDM_PPP_STATE_CORE_LENGTH >= AGX_PPP_STATE_LENGTH,
+                 "PPP record emission size bound");
+   const size_t m5_ppp_bytes =
+      unlikely(m5_ppp_changed)
+         ? AGX_PPP_HAL300_GRAPHICS_RECORDS * AGX_VDM_PPP_STATE_CORE_LENGTH
+         : 0;
+   size_t extra_vdm_bytes = m5_ppp_bytes;
    if (unlikely(desc_rebind_allowed || any_bypass)) {
-      extra_vdm_bytes =
+      extra_vdm_bytes +=
          AGX_VDM_STATE_UPDATE_LENGTH + AGX_VDM_PPP_STATE_CORE_LENGTH;
    }
    if (unlikely(need_blend_fs))
       extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
    if (unlikely(cull_changed))
       extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
-   if (unlikely(primary_face_changed || dbias_enable_dirty))
+   if (unlikely(primary_face_changed ||
+                (fast->is_native_agx3 && dbias_enable_dirty)))
       extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
    if (unlikely(check_vp_rect))
       extra_vdm_bytes +=
@@ -30489,7 +30618,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    if (unlikely(desc_rebind_allowed)) {
       if (unlikely(!hk_agx3_fast_direct_draw_desc_rebind(
              cmd, cs, fast, base_vertex, base_instance, vb_dirty,
-             patch_draw_params, draw_bytes, &out)))
+             patch_draw_params, draw_bytes + m5_ppp_bytes, &out)))
          goto fail_ppp_rollback;
    } else if (unlikely(any_bypass)) {
       const enum hk_agx3_bypass_result bypass =
@@ -30503,16 +30632,26 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                !blend_value_changed &&
                hk_agx3_fast_direct_draw_desc_rebind(
                   cmd, cs, fast, base_vertex, base_instance, vb_dirty,
-                  patch_draw_params, draw_bytes, &out)))
+                  patch_draw_params, draw_bytes + m5_ppp_bytes, &out)))
             goto fail_ppp_rollback;
       }
    }
 
+   if (unlikely(m5_ppp_changed)) {
+      m5_ppp_fields.fragment_program = cs->m5_ppp_emitted.fragment_program;
+      if (unlikely(!hk_m5_emit_ppp_fields(cmd, cs, &out, &m5_ppp_fields)))
+         return false;
+   }
+
    if (unlikely(restart_changed)) {
       fast->restart_enable = new_restart;
-      fast->draw_header_word =
-         (fast->draw_header_word & ~(UINT32_C(1) << 16)) |
-         (new_restart ? UINT32_C(1) << 16 : 0);
+      if (fast->is_native_agx3) {
+         fast->draw_header_word =
+            (fast->draw_header_word & ~(UINT32_C(1) << 16)) |
+            (new_restart ? UINT32_C(1) << 16 : 0);
+      } else if (new_restart) {
+         fast->restart_index = new_restart_index;
+      }
    }
    if (unlikely(commit_dbias_is_int)) {
       ASSERTED bool succ = u_tristate_set(&cs->cr.dbias_is_int, dbias_is_int_val);
@@ -30795,7 +30934,8 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
       if (unlikely(ib_changed)) {
          const struct agx_draw draw = agx_draw_indexed(
             indexCount, instanceCount, firstIndex, vertexOffset, 0,
-            ib_buf.addr, ib_buf.range, new_index_size, fast->restart_enable);
+            ib_buf.addr, ib_buf.range, new_index_size,
+            cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable);
          if (!agx_vdm_draw_supported(
                 agx_vdm_index_list_record_chip(
                    hk_cmd_buffer_device(cmd)->dev.chip),
