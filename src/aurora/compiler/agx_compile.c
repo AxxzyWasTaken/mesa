@@ -20653,6 +20653,175 @@ agx3_sink_later_sample_payload_copies(agx_context *ctx, agx_block *tail,
 }
 
 static bool
+agx_block_is_top_level(const agx_context *ctx, const agx_block *block)
+{
+   if (!ctx->nir || !ctx->indexed_nir_blocks)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(ctx->nir);
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type != nir_cf_node_block)
+         continue;
+      nir_block *nb = nir_cf_node_as_block(node);
+      if (nb->index < ctx->num_indexed_nir_blocks &&
+          ctx->indexed_nir_blocks[nb->index] == block)
+         return true;
+   }
+   return false;
+}
+
+/* Order the resident tile accesses of a one-sample G18G secondary epilog that
+ * also carries conditional image accesses under a fragment shader interlock
+ * (e.g. a layered framebuffer that spills a colour target). The interlock
+ * holds class pair 0 from the entry block WAIT_PIX until STOP; resident loads
+ * move immediately after that wait in descending partition order, and resident
+ * stores move into descending partition order at the last resident store so
+ * later spilled image accesses keep pair 0 held without extending resident
+ * payload lifetimes across them. */
+static bool
+agx3_order_g18_1x_interlock_tile_ops(agx_context *ctx)
+{
+   agx_block *start_block = agx_start_block(ctx);
+   agx_block *last_block = list_last_entry(&ctx->blocks, agx_block, link);
+   if (!agx_block_is_top_level(ctx, start_block) ||
+       !agx_block_is_top_level(ctx, last_block) ||
+       agx_num_successors(last_block) != 0)
+      return false;
+
+   agx_instr *loads[AGX_MAX_RTS] = {0};
+   agx_instr *stores[AGX_MAX_RTS] = {0};
+   agx_instr *first_wait = NULL;
+   agx_instr *last_store = NULL;
+   agx_instr *stop = NULL;
+   unsigned load_count = 0, store_count = 0, depth_ops = 0;
+
+   agx_foreach_block(ctx, block) {
+      if (block != last_block && !agx_num_successors(block))
+         return false;
+      const bool top_level = agx_block_is_top_level(ctx, block);
+      agx_foreach_instr_in_block(block, I) {
+         const bool colour_started = first_wait || load_count || store_count;
+         switch (I->op) {
+         case AGX_OPCODE_WAIT_PIX:
+            if (I->writeout == 1) {
+               if (block != start_block || depth_ops != 0 || colour_started)
+                  return false;
+               depth_ops = 1;
+               break;
+            }
+            if (depth_ops == 1 || depth_ops == 2)
+               return false;
+            if (!first_wait) {
+               if (block != start_block)
+                  return false;
+               first_wait = I;
+            }
+            break;
+         case AGX_OPCODE_ZS_EMIT_AGX3:
+            if (block != start_block || depth_ops != 1 || colour_started)
+               return false;
+            depth_ops = 2;
+            break;
+         case AGX_OPCODE_SIGNAL_PIX:
+            if (block != start_block || I->writeout != 1 || depth_ops != 2 ||
+                colour_started)
+               return false;
+            depth_ops = 3;
+            break;
+         case AGX_OPCODE_LD_TILE:
+            if (!top_level || !first_wait || load_count >= ARRAY_SIZE(loads) ||
+                I->nr_dests != 1 || I->nr_srcs != 2 || I->explicit_coords ||
+                I->src[0].type != AGX_INDEX_IMMEDIATE ||
+                I->src[0].value != 0xff || !agx_is_null(I->src[1]))
+               return false;
+            for (unsigned i = 0; i < load_count; ++i) {
+               if (loads[i]->pixel_offset == I->pixel_offset)
+                  return false;
+            }
+            loads[load_count++] = I;
+            break;
+         case AGX_OPCODE_ST_TILE:
+            if (!top_level || !first_wait ||
+                store_count >= ARRAY_SIZE(stores) || I->nr_dests != 0 ||
+                I->nr_srcs != 3 || I->explicit_coords ||
+                I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
+                I->src[1].type != AGX_INDEX_IMMEDIATE ||
+                I->src[1].value != 0xff || !agx_is_null(I->src[2]))
+               return false;
+            for (unsigned i = 0; i < store_count; ++i) {
+               if (stores[i]->pixel_offset == I->pixel_offset)
+                  return false;
+            }
+            stores[store_count++] = I;
+            last_store = I;
+            break;
+         case AGX_OPCODE_STOP:
+            if (block != last_block || stop)
+               return false;
+            stop = I;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+
+   if (!stop || !first_wait || !last_store || depth_ops == 1 || depth_ops == 2)
+      return false;
+
+   const BITSET_WORD *partitions = ctx->key->g17p_tile_partitions;
+   const bool keyed = !__bitset_is_empty(
+      partitions, BITSET_WORDS(AGX_G17P_MAX_BYTES_PER_SAMPLE));
+   BITSET_DECLARE(written, AGX_G17P_MAX_BYTES_PER_SAMPLE) = {0};
+   for (unsigned i = 0; i < store_count; ++i) {
+      const unsigned offset = stores[i]->pixel_offset;
+      if (offset >= AGX_G17P_MAX_BYTES_PER_SAMPLE ||
+          (keyed && !BITSET_TEST(partitions, offset)))
+         return false;
+      BITSET_SET(written, offset);
+   }
+   for (unsigned i = 0; i < load_count; ++i) {
+      const unsigned offset = loads[i]->pixel_offset;
+      if (offset >= AGX_G17P_MAX_BYTES_PER_SAMPLE ||
+          !BITSET_TEST(written, offset))
+         return false;
+   }
+
+   /* A lone resident target under an interlock uses the lone-target interlock
+    * bracket, which acquires both classes of its pair at the interlock wait. */
+   if (store_count < 2)
+      return false;
+
+   for (unsigned i = 0; i < load_count; ++i) {
+      for (unsigned j = i + 1; j < load_count; ++j) {
+         if (loads[j]->pixel_offset > loads[i]->pixel_offset)
+            SWAP(loads[i], loads[j]);
+      }
+   }
+   agx_instr *load_anchor = first_wait;
+   for (unsigned i = 0; i < load_count; ++i) {
+      list_del(&loads[i]->link);
+      list_add(&loads[i]->link, &load_anchor->link);
+      load_anchor = loads[i];
+   }
+
+   struct list_head *store_anchor = last_store->link.next;
+   for (unsigned i = 0; i < store_count; ++i) {
+      for (unsigned j = i + 1; j < store_count; ++j) {
+         if (stores[j]->pixel_offset > stores[i]->pixel_offset)
+            SWAP(stores[i], stores[j]);
+      }
+   }
+   for (unsigned i = 0; i < store_count; ++i) {
+      list_del(&stores[i]->link);
+      list_addtail(&stores[i]->link, store_anchor);
+   }
+
+   ctx->agx3_mrt_tile_ops_ordered = true;
+   return true;
+}
+
+static bool
 agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
 {
    /* G18G: this optional pass cannot affect a non-fragment program or a
@@ -20673,6 +20842,10 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
       return false;
 
    agx_block *tail = g18 ? NULL : agx_reconverged_mrt_tail(ctx);
+   if (g18 && ctx->key->secondary && ctx->any_interlock &&
+       !ctx->key->fs.ignore_tib_dependencies &&
+       list_length(&ctx->blocks) > 1 && !tail)
+      return agx3_order_g18_1x_interlock_tile_ops(ctx);
    /* Mandatory M5 inline sample-shaded spilling programs compile as complete
     * primary shaders (secondary=false, no_stop=false, g17p_emrt=true) and need
     * the same multi-block resident-partition ordering as secondary eMRT

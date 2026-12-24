@@ -2809,7 +2809,9 @@ agx_spill_hoist_st_tile(const agx_context *ctx, const agx_instr *I)
     * instructions to remain contiguous right before STOP, with no intervening
     * spills, reloads, or rematerialized ALU. */
    return ctx->agx3_mrt_tile_ops_ordered && I->op == AGX_OPCODE_ST_TILE &&
-          ctx->key->fs.nr_samples <= 1 && !ctx->key->g17p_emrt;
+          ctx->key->fs.nr_samples <= 1 && !ctx->key->g17p_emrt &&
+          !(agx_is_g18g(&ctx->key->dev) && ctx->any_interlock &&
+            list_length(&ctx->blocks) > 1);
 }
 
 static agx_cursor
