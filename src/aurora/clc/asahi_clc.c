@@ -433,10 +433,12 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_predicate_indirect") ||
           !strcmp(func->name, "libagx_build_indirect_vdm") ||
           !strcmp(func->name, "libagx_build_indirect_vdm_coalesce") ||
-          /* Runtime VDM stream truncation for drawIndirectCount: one
-           * invocation, binary search over constant spans, save/restore of one
-           * 8-byte VDM record header with a pre-packed VDM_STREAM_LINK. */
+          /* Runtime VDM stream truncation for drawIndirectCount and counted
+           * generated draw sequences: binary search over constant spans and
+           * save/restore of one 8-byte VDM record header with a pre-packed
+           * VDM_STREAM_LINK, either single-job or batched across calls. */
           !strcmp(func->name, "libagx_patch_vdm_indirect_count") ||
+          !strcmp(func->name, "libagx_patch_vdm_indirect_count_batch") ||
           /* VK_KHR_ray_tracing_pipeline's indirect trace-rays setup.  One
            * invocation, three constant loads, global stores and shifts
            * -- no atomics, no barriers, no printf, no scratch. */
@@ -535,6 +537,7 @@ target_supports_program(const char *target, const nir_function *func)
            * the shape of libagx_write_adj_indices_indirect: a heap allocation,
            * one barrier, then an index load and a 32-bit store each. */
           !strcmp(func->name, "libagx_dgc_patch_roots") ||
+          !strcmp(func->name, "libagx_dgc_patch_roots_batch") ||
           !strcmp(func->name, "libagx_dgc_select_actions") ||
           !strcmp(func->name, "libagx_dgc_widen_indices");
 }
