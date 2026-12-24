@@ -991,86 +991,71 @@ TEST(AgxOptSqrtThresholdGuards, PreambleFltEndpointsCase2ReversedRampSafe)
    }
 }
 
-TEST(AgxOptSqrtThresholdGuards, PreambleFltEndpointsCase1SingleGuardReversedRamp)
+TEST(AgxOptSqrtThresholdGuards, RejectsStandaloneCase1SingleGuards)
 {
-   /* Case 1 (single guard where t has no other uses) for both flt(t, 1.0) and
-    * flt(0.0, t) with a reversed-ramp preamble uniform (scale = -0.5 < 0). */
-   for (bool check_high_endpoint : {true, false}) {
-      nir_shader *s = make_frag_shader("case1_flt_reversed_ramp");
-      nir_function_impl *impl = nir_shader_get_entrypoint(s);
-      nir_builder b = nir_builder_at(nir_after_impl(impl));
+   /* Standalone single guards without a paired if_b blend recomputing t_sunk
+    * cannot safely widen their condition with a margin or !valid fallback and
+    * must be rejected across both const/preamble and flt/fneu forms. */
+   for (bool use_preamble : {false, true}) {
+      for (bool check_high_endpoint : {true, false}) {
+         for (bool use_flt : {false, true}) {
+            nir_shader *s = make_frag_shader("case1_single_guard_reject");
+            nir_function_impl *impl = nir_shader_get_entrypoint(s);
+            nir_builder b = nir_builder_at(nir_after_impl(impl));
 
-      nir_function *pre_fn = nir_function_create(s, "@preamble");
-      pre_fn->is_preamble = true;
-      nir_function_impl *pre = nir_function_impl_create(pre_fn);
-      impl->preamble = pre_fn;
+            nir_def *b_off = nullptr, *scale = nullptr;
+            if (use_preamble) {
+               nir_function *pre_fn = nir_function_create(s, "@preamble");
+               pre_fn->is_preamble = true;
+               nir_function_impl *pre = nir_function_impl_create(pre_fn);
+               impl->preamble = pre_fn;
 
-      nir_builder pb = nir_builder_at(nir_after_impl(pre));
-      nir_store_preamble(&pb, nir_imm_float(&pb, -2.0f), .base = 24,
-                         .preamble_class = nir_preamble_class_general);
-      nir_store_preamble(&pb, nir_imm_float(&pb, -0.5f), .base = 26,
-                         .preamble_class = nir_preamble_class_general);
+               nir_builder pb = nir_builder_at(nir_after_impl(pre));
+               nir_store_preamble(&pb, nir_imm_float(&pb, -2.0f), .base = 24,
+                                  .preamble_class = nir_preamble_class_general);
+               nir_store_preamble(&pb, nir_imm_float(&pb, -0.5f), .base = 26,
+                                  .preamble_class = nir_preamble_class_general);
 
-      nir_def *b_off = nir_load_preamble(&b, 1, 32, .base = 24);
-      nir_def *scale = nir_load_preamble(&b, 1, 32, .base = 26);
+               b_off = nir_load_preamble(&b, 1, 32, .base = 24);
+               scale = nir_load_preamble(&b, 1, 32, .base = 26);
+            } else {
+               b_off = nir_imm_float(&b, -1.0f);
+               scale = nir_imm_float(&b, 1.0f);
+            }
 
-      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
-      nir_def *vx = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
-      nir_def *x = nir_fmul(&b, vx, vx); /* provably >= 0 */
-      nir_def *t = nir_fsat(&b, nir_fmul(&b, nir_fadd(&b, nir_fsqrt(&b, x), b_off),
-                                         scale));
+            nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+            nir_def *vx = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+            nir_def *x = nir_fmul(&b, vx, vx); /* provably >= 0 */
+            nir_def *t =
+               nir_fsat(&b, nir_fmul(&b, nir_fadd(&b, nir_fsqrt(&b, x), b_off),
+                                     scale));
 
-      nir_def *cond = check_high_endpoint
-                         ? nir_flt(&b, t, nir_imm_float(&b, 1.0f))
-                         : nir_flt(&b, nir_imm_float(&b, 0.0f), t);
-      nir_if *nif = nir_push_if(&b, cond);
-      nir_def *r1 = nir_fadd_imm(&b, vx, 1.0f);
-      nir_push_else(&b, nif);
-      nir_def *r2 = nir_imm_float(&b, 0.0f);
-      nir_pop_if(&b, nif);
-      emit_export(&b, nir_if_phi(&b, r1, r2), 8);
+            nir_def *cond = nullptr;
+            if (check_high_endpoint) {
+               cond = use_flt ? nir_flt(&b, t, nir_imm_float(&b, 1.0f))
+                              : nir_fneu_imm(&b, t, 1.0f);
+            } else {
+               cond = use_flt ? nir_flt(&b, nir_imm_float(&b, 0.0f), t)
+                              : nir_fneu_imm(&b, t, 0.0f);
+            }
+            nir_if *nif = nir_push_if(&b, cond);
+            nir_def *r1 = nir_fadd_imm(&b, vx, 1.0f);
+            nir_push_else(&b, nif);
+            nir_def *r2 = nir_imm_float(&b, 0.0f);
+            nir_pop_if(&b, nif);
+            emit_export(&b, nir_if_phi(&b, r1, r2), 8);
 
-      nir_divergence_analysis(s);
-      uint16_t push = 28;
-      EXPECT_TRUE(agx_nir_opt_sqrt_threshold_guards(s, true, 192, &push));
-      nir_validate_shader(s, "after sqrt threshold guards (flt case 1)");
-      EXPECT_EQ(push, 32u);
+            nir_divergence_analysis(s);
+            uint16_t push = 28;
+            EXPECT_FALSE(agx_nir_opt_sqrt_threshold_guards(
+               s, use_preamble, use_preamble ? 192 : 0,
+               use_preamble ? &push : nullptr));
+            EXPECT_EQ(push, 28u);
+            EXPECT_EQ(count_alu_op(s, nir_op_fsqrt), 1u);
 
-      nir_opt_constant_folding(s);
-      nir_opt_copy_prop(s);
-      nir_opt_dce(s);
-
-      float e0_sq = 0.0f, e1_sq = 0.0f;
-      ASSERT_TRUE(find_preamble_store_const_f32(pre, 28, &e0_sq));
-      ASSERT_TRUE(find_preamble_store_const_f32(pre, 30, &e1_sq));
-      EXPECT_TRUE(std::isinf(e0_sq) && e0_sq < 0.0f);
-      EXPECT_TRUE(std::isnan(e1_sq));
-
-      const uint32_t want_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
-      ASSERT_TRUE(nir_def_is_alu(nif->condition.ssa));
-      nir_alu_instr *cond_alu = nir_def_as_alu(nif->condition.ssa);
-      if (check_high_endpoint) {
-         /* Must emit !fge(m2, e1_sq) -> conservative-true when e1_sq is NaN. */
-         EXPECT_EQ(cond_alu->op, nir_op_inot);
-         ASSERT_TRUE(nir_def_is_alu(cond_alu->src[0].src.ssa));
-         nir_alu_instr *fge_a = nir_def_as_alu(cond_alu->src[0].src.ssa);
-         EXPECT_EQ(fge_a->op, nir_op_fge);
-         EXPECT_EQ((uint32_t)fge_a->fp_math_ctrl & want_ctrl, want_ctrl);
-         EXPECT_TRUE(!(1.0f >= e1_sq));
-         EXPECT_TRUE(!(0.0f >= e1_sq));
-         EXPECT_TRUE(!(std::numeric_limits<float>::quiet_NaN() >= e1_sq));
-      } else {
-         /* Must emit flt(e0_sq, m2) -> conservative-true for all non-NaN
-          * m2 > -Inf when e0_sq == -Inf, and false for m2 == NaN. */
-         EXPECT_EQ(cond_alu->op, nir_op_flt);
-         EXPECT_EQ((uint32_t)cond_alu->fp_math_ctrl & want_ctrl, want_ctrl);
-         EXPECT_TRUE(e0_sq < 1.0f);
-         EXPECT_TRUE(e0_sq < 0.0f);
-         EXPECT_TRUE(e0_sq < std::numeric_limits<float>::infinity());
-         EXPECT_FALSE(e0_sq < std::numeric_limits<float>::quiet_NaN());
+            ralloc_free(s);
+         }
       }
-
-      ralloc_free(s);
    }
 }
 
@@ -1079,72 +1064,350 @@ TEST(AgxOptSqrtThresholdGuards, RejectsUnderflowingE1Sq)
    /* When e0 < 0 (raw_e0 = -1.0) and tiny positive e1 underflows e1^2 to 0.0f,
     * raw_e1 == 0.0f must be rejected (const) / marked !valid (preamble) so
     * m2 == 0.0f cannot falsely satisfy fge(0.0f, 0.0f). */
-   {
-      nir_shader *s = make_frag_shader("const_underflow_e1");
+   for (bool use_preamble : {false, true}) {
+      nir_shader *s = make_frag_shader(use_preamble ? "preamble_underflow_e1"
+                                                    : "const_underflow_e1");
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_function_impl *pre = nullptr;
+      nir_def *b_off = nullptr, *scale = nullptr;
+      if (use_preamble) {
+         nir_function *pre_fn = nir_function_create(s, "@preamble");
+         pre_fn->is_preamble = true;
+         pre = nir_function_impl_create(pre_fn);
+         impl->preamble = pre_fn;
+
+         nir_builder pb = nir_builder_at(nir_after_impl(pre));
+         nir_store_preamble(&pb, nir_imm_float(&pb, 1e-25f), .base = 24,
+                            .preamble_class = nir_preamble_class_general);
+         nir_store_preamble(&pb, nir_imm_float(&pb, 0.5e25f), .base = 26,
+                            .preamble_class = nir_preamble_class_general);
+
+         b_off = nir_load_preamble(&b, 1, 32, .base = 24);
+         scale = nir_load_preamble(&b, 1, 32, .base = 26);
+      } else {
+         b_off = nir_imm_float(&b, 1e-25f);
+         scale = nir_imm_float(&b, 0.5e25f);
+      }
+
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 2);
+      nir_def *vx = nir_channel(&b, v, 0);
+      nir_def *vy = nir_channel(&b, v, 1);
+      nir_def *x = nir_fmul(&b, vx, vx);
+      nir_def *t =
+         nir_fsat(&b, nir_fmul(&b, nir_fadd(&b, nir_fsqrt(&b, x), b_off),
+                               scale));
+
+      nir_def *zero_a = nir_imm_float(&b, 0.0f);
+      nir_if *if_a = nir_push_if(&b, nir_flt(&b, t, nir_imm_float(&b, 1.0f)));
+      nir_def *a_val = nir_fadd_imm(&b, vx, 1.0f);
+      nir_pop_if(&b, if_a);
+      nir_def *a_phi = nir_if_phi(&b, a_val, zero_a);
+
+      nir_if *if_b = nir_push_if(&b, nir_flt(&b, nir_imm_float(&b, 0.0f), t));
+      nir_def *diff = nir_fadd(&b, vy, nir_fneg(&b, a_phi));
+      nir_def *blended = nir_ffma(&b, t, diff, a_phi);
+      nir_pop_if(&b, if_b);
+      emit_export(&b, nir_if_phi(&b, blended, a_phi), 8);
+
+      nir_divergence_analysis(s);
+      if (!use_preamble) {
+         EXPECT_FALSE(agx_nir_opt_sqrt_threshold_guards(s, false, 0, nullptr));
+      } else {
+         uint16_t push = 28;
+         EXPECT_TRUE(agx_nir_opt_sqrt_threshold_guards(s, true, 192, &push));
+         nir_validate_shader(s, "after sqrt threshold guards (underflow e1)");
+         nir_opt_constant_folding(s);
+
+         float e0_sq = 0.0f, e1_sq = 0.0f;
+         ASSERT_TRUE(find_preamble_store_const_f32(pre, 28, &e0_sq));
+         ASSERT_TRUE(find_preamble_store_const_f32(pre, 30, &e1_sq));
+         EXPECT_TRUE(std::isinf(e0_sq) && e0_sq < 0.0f);
+         EXPECT_TRUE(std::isnan(e1_sq));
+      }
+      ralloc_free(s);
+   }
+}
+
+TEST(AgxOptSqrtThresholdGuards, RejectsSideEffectsInIfA)
+{
+   /* Case 2 widens if_a in the margin band and on !valid, so any side effect
+    * in if_a->then_list (including inside nested CF) must be rejected. */
+   for (int kind = 0; kind < 4; ++kind) {
+      nir_shader *s = make_frag_shader("case2_side_effect_if_a");
       nir_function_impl *impl = nir_shader_get_entrypoint(s);
       nir_builder b = nir_builder_at(nir_after_impl(impl));
 
       nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
-      nir_def *vx = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 2);
+      nir_def *vx = nir_channel(&b, v, 0);
+      nir_def *vy = nir_channel(&b, v, 1);
       nir_def *x = nir_fmul(&b, vx, vx);
-      nir_def *t = nir_fsat(&b, nir_fmul(&b,
-                                         nir_fadd(&b, nir_fsqrt(&b, x),
-                                                  nir_imm_float(&b, 1e-25f)),
-                                         nir_imm_float(&b, 0.5e25f)));
-      nir_if *nif = nir_push_if(&b, nir_flt(&b, t, nir_imm_float(&b, 1.0f)));
-      nir_def *r1 = nir_fadd_imm(&b, vx, 1.0f);
-      nir_push_else(&b, nif);
-      nir_def *r2 = nir_imm_float(&b, 0.0f);
-      nir_pop_if(&b, nif);
-      emit_export(&b, nir_if_phi(&b, r1, r2), 8);
+      nir_def *t =
+         nir_fsat(&b, nir_fadd(&b, nir_fsqrt(&b, x), nir_imm_float(&b, -1.0f)));
+
+      nir_def *zero_a = nir_imm_float(&b, 0.0f);
+      nir_if *if_a = nir_push_if(&b, nir_fneu_imm(&b, t, 1.0f));
+      nir_def *a_val = nir_fadd_imm(&b, vx, 1.0f);
+      if (kind == 0) {
+         nir_store_global(&b, a_val, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+      } else if (kind == 1) {
+         nir_demote(&b);
+      } else if (kind == 2) {
+         nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
+                             nir_imm_intN_t(&b, 0, 16));
+      } else {
+         nir_if *nested =
+            nir_push_if(&b, nir_flt(&b, vy, nir_imm_float(&b, 0.5f)));
+         nir_store_global(&b, a_val, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+         nir_pop_if(&b, nested);
+      }
+      nir_pop_if(&b, if_a);
+      nir_def *a_phi = nir_if_phi(&b, a_val, zero_a);
+
+      nir_if *if_b = nir_push_if(&b, nir_fneu_imm(&b, t, 0.0f));
+      nir_def *diff = nir_fadd(&b, vy, nir_fneg(&b, a_phi));
+      nir_def *blended = nir_ffma(&b, t, diff, a_phi);
+      nir_pop_if(&b, if_b);
+      emit_export(&b, nir_if_phi(&b, blended, a_phi), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_FALSE(agx_nir_opt_sqrt_threshold_guards(s, false, 0, nullptr))
+         << "side-effect kind " << kind << " in if_a should be rejected";
+      ralloc_free(s);
+   }
+}
+
+TEST(AgxOptSqrtThresholdGuards, RejectsSideEffectsAndNonSpeculatableLoadsInIfB)
+{
+   /* Case 2 widens if_b in the margin band and on !valid, so any side effect,
+    * non-speculatable load, or implicit-derivative tex in b5 must be rejected. */
+   for (int kind = 0; kind < 6; ++kind) {
+      nir_shader *s = make_frag_shader("case2_side_effect_if_b");
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 2);
+      nir_def *vx = nir_channel(&b, v, 0);
+      nir_def *vy = nir_channel(&b, v, 1);
+      nir_def *x = nir_fmul(&b, vx, vx);
+      nir_def *t =
+         nir_fsat(&b, nir_fadd(&b, nir_fsqrt(&b, x), nir_imm_float(&b, -1.0f)));
+
+      nir_def *zero_a = nir_imm_float(&b, 0.0f);
+      nir_if *if_a = nir_push_if(&b, nir_fneu_imm(&b, t, 1.0f));
+      nir_def *a_val = nir_fadd_imm(&b, vx, 1.0f);
+      nir_pop_if(&b, if_a);
+      nir_def *a_phi = nir_if_phi(&b, a_val, zero_a);
+
+      nir_if *if_b = nir_push_if(&b, nir_fneu_imm(&b, t, 0.0f));
+      nir_def *b_val = vy;
+      if (kind == 0) {
+         nir_store_global(&b, b_val, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+      } else if (kind == 1) {
+         nir_demote(&b);
+      } else if (kind == 2) {
+         nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
+                             nir_imm_intN_t(&b, 0, 16));
+      } else if (kind == 3) {
+         nir_def *ssbo = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
+                                       nir_imm_int(&b, 0));
+         b_val = nir_fadd(&b, b_val, ssbo);
+      } else if (kind == 4) {
+         nir_def *g = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x2000),
+                                      .align_mul = 4);
+         b_val = nir_fadd(&b, b_val, g);
+      } else {
+         nir_tex_instr *tex = nir_tex_instr_create(s, 1);
+         tex->op = nir_texop_tex;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->texture_index = 0;
+         tex->sampler_index = 0;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, vx, vy));
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         b_val = nir_fadd(&b, b_val, nir_channel(&b, &tex->def, 0));
+      }
+      nir_def *diff = nir_fadd(&b, b_val, nir_fneg(&b, a_phi));
+      nir_def *blended = nir_ffma(&b, t, diff, a_phi);
+      nir_pop_if(&b, if_b);
+      emit_export(&b, nir_if_phi(&b, blended, a_phi), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_FALSE(agx_nir_opt_sqrt_threshold_guards(s, false, 0, nullptr))
+         << "bad instr kind " << kind << " in b5 should be rejected";
+      ralloc_free(s);
+   }
+}
+
+TEST(AgxOptSqrtThresholdGuards, NonIdentityBlendTailGuardedAtEndpoints)
+{
+   /* Pure blend_tail `res = b_val + t * a_phi` does NOT reduce to a_phi at
+    * t == 0.0 and does NOT cancel a_phi at t == 1.0. Verify Case 2 guards
+    * a_phi -> 0.0 at t_sunk == 1.0 and output -> a_phi at t_sunk == 0.0 inside
+    * blend_then, while collapsing blend_else at t == 1.0, a_phi == 0.0. */
+   nir_shader *s = make_frag_shader("case2_non_identity_blend_tail");
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+   nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+   nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 2);
+   nir_def *vx = nir_channel(&b, v, 0);
+   nir_def *vy = nir_channel(&b, v, 1);
+   nir_def *x = nir_fmul(&b, vx, vx);
+   nir_def *t =
+      nir_fsat(&b, nir_fadd(&b, nir_fsqrt(&b, x), nir_imm_float(&b, -1.0f)));
+
+   nir_def *zero_a = nir_imm_float(&b, 0.0f);
+   nir_if *if_a = nir_push_if(&b, nir_fneu_imm(&b, t, 1.0f));
+   nir_def *a_val = nir_fadd_imm(&b, vx, 1.0f);
+   nir_pop_if(&b, if_a);
+   nir_def *a_phi = nir_if_phi(&b, a_val, zero_a);
+
+   nir_if *if_b = nir_push_if(&b, nir_fneu_imm(&b, t, 0.0f));
+   nir_def *b_val = nir_fadd_imm(&b, vy, 2.0f);
+   nir_def *blended = nir_ffma(&b, t, a_phi, b_val);
+   nir_pop_if(&b, if_b);
+   emit_export(&b, nir_if_phi(&b, blended, a_phi), 8);
+
+   nir_divergence_analysis(s);
+   EXPECT_TRUE(agx_nir_opt_sqrt_threshold_guards(s, false, 0, nullptr));
+   nir_validate_shader(s, "after non-identity blend_tail guard");
+
+   nir_if *if_blend = nullptr;
+   foreach_list_typed(nir_cf_node, node, node, &if_b->then_list) {
+      if (node->type == nir_cf_node_if)
+         if_blend = nir_cf_node_as_if(node);
+   }
+   ASSERT_NE(if_blend, nullptr);
+
+   nir_block *blend_then = nir_if_first_then_block(if_blend);
+   nir_block *blend_else = nir_if_first_else_block(if_blend);
+   nir_block *b_after_blend = nir_if_last_then_block(if_b);
+
+   /* blend_else collapses ffma(1.0, 0.0, b_val) -> b_val (no ffma). */
+   EXPECT_EQ(count_alu_op_in_block(blend_else, nir_op_ffma), 0u);
+
+   /* Find if_blend's phi in b_after_blend and verify its blend_then incoming
+    * value is bcsel(flt(0.0, t_sunk), ffma(t_sunk, masked_a_phi, b_val), a_phi)
+    * where masked_a_phi == bcsel(fneu(t_sunk, 1.0), a_phi, 0.0). */
+   const uint32_t want_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *then_out = nullptr;
+   nir_foreach_phi(phi, b_after_blend) {
+      nir_foreach_phi_src(ps, phi) {
+         if (ps->pred == blend_then)
+            then_out = ps->src.ssa;
+      }
+   }
+   ASSERT_NE(then_out, nullptr);
+   ASSERT_TRUE(nir_def_is_alu(then_out));
+   nir_alu_instr *out_sel = nir_def_as_alu(then_out);
+   EXPECT_EQ(out_sel->op, nir_op_bcsel);
+   EXPECT_EQ(out_sel->src[2].src.ssa, a_phi);
+
+   ASSERT_TRUE(nir_def_is_alu(out_sel->src[0].src.ssa));
+   nir_alu_instr *t_gt_zero = nir_def_as_alu(out_sel->src[0].src.ssa);
+   EXPECT_EQ(t_gt_zero->op, nir_op_flt);
+   EXPECT_EQ((uint32_t)t_gt_zero->fp_math_ctrl & want_ctrl, want_ctrl);
+   ASSERT_TRUE(nir_def_is_const(t_gt_zero->src[0].src.ssa));
+   EXPECT_EQ(nir_src_as_float(t_gt_zero->src[0].src), 0.0);
+   nir_def *t_sunk = t_gt_zero->src[1].src.ssa;
+
+   ASSERT_TRUE(nir_def_is_alu(out_sel->src[1].src.ssa));
+   nir_alu_instr *tail_fma = nir_def_as_alu(out_sel->src[1].src.ssa);
+   EXPECT_EQ(tail_fma->op, nir_op_ffma);
+   EXPECT_EQ(tail_fma->src[0].src.ssa, t_sunk);
+
+   ASSERT_TRUE(nir_def_is_alu(tail_fma->src[1].src.ssa));
+   nir_alu_instr *a_sel = nir_def_as_alu(tail_fma->src[1].src.ssa);
+   EXPECT_EQ(a_sel->op, nir_op_bcsel);
+   EXPECT_EQ(a_sel->src[1].src.ssa, a_phi);
+   ASSERT_TRUE(nir_def_is_const(a_sel->src[2].src.ssa));
+   EXPECT_EQ(nir_src_as_float(a_sel->src[2].src), 0.0);
+
+   ASSERT_TRUE(nir_def_is_alu(a_sel->src[0].src.ssa));
+   nir_alu_instr *t_ne_one = nir_def_as_alu(a_sel->src[0].src.ssa);
+   EXPECT_EQ(t_ne_one->op, nir_op_fneu);
+   EXPECT_EQ((uint32_t)t_ne_one->fp_math_ctrl & want_ctrl, want_ctrl);
+   EXPECT_EQ(t_ne_one->src[0].src.ssa, t_sunk);
+   ASSERT_TRUE(nir_def_is_const(t_ne_one->src[1].src.ssa));
+   EXPECT_EQ(nir_src_as_float(t_ne_one->src[1].src), 1.0);
+
+   ralloc_free(s);
+}
+
+TEST(AgxOptSqrtThresholdGuards, RejectsExternalAPhiUseAndNonTailEndPhi)
+{
+   /* External use of a_phi outside blend_tail and b_end's b6 edge would
+    * observe A_j instead of 0.0 when if_a is over-entered at t == 1.0. */
+   {
+      nir_shader *s = make_frag_shader("case2_external_a_phi_use");
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 2);
+      nir_def *vx = nir_channel(&b, v, 0);
+      nir_def *vy = nir_channel(&b, v, 1);
+      nir_def *x = nir_fmul(&b, vx, vx);
+      nir_def *t =
+         nir_fsat(&b, nir_fadd(&b, nir_fsqrt(&b, x), nir_imm_float(&b, -1.0f)));
+
+      nir_def *zero_a = nir_imm_float(&b, 0.0f);
+      nir_if *if_a = nir_push_if(&b, nir_fneu_imm(&b, t, 1.0f));
+      nir_def *a_val = nir_fadd_imm(&b, vx, 1.0f);
+      nir_pop_if(&b, if_a);
+      nir_def *a_phi = nir_if_phi(&b, a_val, zero_a);
+
+      nir_if *if_b = nir_push_if(&b, nir_fneu_imm(&b, t, 0.0f));
+      nir_def *diff = nir_fadd(&b, vy, nir_fneg(&b, a_phi));
+      nir_def *blended = nir_ffma(&b, t, diff, a_phi);
+      nir_pop_if(&b, if_b);
+      nir_def *res = nir_if_phi(&b, blended, a_phi);
+      emit_export(&b, nir_fadd(&b, res, a_phi), 8);
 
       nir_divergence_analysis(s);
       EXPECT_FALSE(agx_nir_opt_sqrt_threshold_guards(s, false, 0, nullptr));
       ralloc_free(s);
    }
 
+   /* Non-tail live-out phi in b_end would observe b5's value instead of b6's
+    * value when if_b is over-entered at t == 0.0. */
    {
-      nir_shader *s = make_frag_shader("preamble_underflow_e1");
+      nir_shader *s = make_frag_shader("case2_non_tail_end_phi");
       nir_function_impl *impl = nir_shader_get_entrypoint(s);
       nir_builder b = nir_builder_at(nir_after_impl(impl));
 
-      nir_function *pre_fn = nir_function_create(s, "@preamble");
-      pre_fn->is_preamble = true;
-      nir_function_impl *pre = nir_function_impl_create(pre_fn);
-      impl->preamble = pre_fn;
-
-      nir_builder pb = nir_builder_at(nir_after_impl(pre));
-      nir_store_preamble(&pb, nir_imm_float(&pb, 1e-25f), .base = 24,
-                         .preamble_class = nir_preamble_class_general);
-      nir_store_preamble(&pb, nir_imm_float(&pb, 0.5e25f), .base = 26,
-                         .preamble_class = nir_preamble_class_general);
-
-      nir_def *b_off = nir_load_preamble(&b, 1, 32, .base = 24);
-      nir_def *scale = nir_load_preamble(&b, 1, 32, .base = 26);
-
       nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
-      nir_def *vx = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 2);
+      nir_def *vx = nir_channel(&b, v, 0);
+      nir_def *vy = nir_channel(&b, v, 1);
       nir_def *x = nir_fmul(&b, vx, vx);
-      nir_def *t = nir_fsat(&b, nir_fmul(&b, nir_fadd(&b, nir_fsqrt(&b, x), b_off),
-                                         scale));
-      nir_if *nif = nir_push_if(&b, nir_flt(&b, t, nir_imm_float(&b, 1.0f)));
-      nir_def *r1 = nir_fadd_imm(&b, vx, 1.0f);
-      nir_push_else(&b, nif);
-      nir_def *r2 = nir_imm_float(&b, 0.0f);
-      nir_pop_if(&b, nif);
-      emit_export(&b, nir_if_phi(&b, r1, r2), 8);
+      nir_def *t =
+         nir_fsat(&b, nir_fadd(&b, nir_fsqrt(&b, x), nir_imm_float(&b, -1.0f)));
+
+      nir_def *zero_a = nir_imm_float(&b, 0.0f);
+      nir_if *if_a = nir_push_if(&b, nir_fneu_imm(&b, t, 1.0f));
+      nir_def *a_val = nir_fadd_imm(&b, vx, 1.0f);
+      nir_pop_if(&b, if_a);
+      nir_def *a_phi = nir_if_phi(&b, a_val, zero_a);
+
+      nir_if *if_b = nir_push_if(&b, nir_fneu_imm(&b, t, 0.0f));
+      nir_def *b_val = nir_fadd_imm(&b, vy, 2.0f);
+      nir_def *diff = nir_fadd(&b, b_val, nir_fneg(&b, a_phi));
+      nir_def *blended = nir_ffma(&b, t, diff, a_phi);
+      nir_pop_if(&b, if_b);
+      nir_def *res = nir_if_phi(&b, blended, a_phi);
+      nir_def *extra = nir_if_phi(&b, b_val, zero_a);
+      emit_export(&b, nir_fadd(&b, res, extra), 8);
 
       nir_divergence_analysis(s);
-      uint16_t push = 28;
-      EXPECT_TRUE(agx_nir_opt_sqrt_threshold_guards(s, true, 192, &push));
-      nir_validate_shader(s, "after sqrt threshold guards (underflow e1)");
-      nir_opt_constant_folding(s);
-
-      float e0_sq = 0.0f, e1_sq = 0.0f;
-      ASSERT_TRUE(find_preamble_store_const_f32(pre, 28, &e0_sq));
-      ASSERT_TRUE(find_preamble_store_const_f32(pre, 30, &e1_sq));
-      EXPECT_TRUE(std::isinf(e0_sq) && e0_sq < 0.0f);
-      EXPECT_TRUE(std::isnan(e1_sq));
+      EXPECT_FALSE(agx_nir_opt_sqrt_threshold_guards(s, false, 0, nullptr));
       ralloc_free(s);
    }
 }

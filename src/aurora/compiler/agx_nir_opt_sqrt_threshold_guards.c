@@ -53,8 +53,13 @@
  *      `if_a`'s then branch (eliminating 2 SFUs on t == 1.0 pixels).
  *   3. Inside `if_b`, guard `fsqrt(m2)`, `smoothstep()`, and the blend tail
  *      with `if (need_a)`: the `then` arm evaluates one `fsqrt(m2)` + blend
- *      only on transition pixels, while the `else` arm specializes the blend
- *      tail at `t = 1.0, a_phi = 0.0` (collapsing mix(0, B, 1) -> B).
+ *      only on transition pixels (masking `a_phi` to `0.0` at `t_sunk == 1.0`
+ *      and masking each live-out `b_end` phi to its `b6` incoming at
+ *      `t_sunk == 0.0` so margin-band and `!valid` over-entry stay bit-exact),
+ *      while the `else` arm specializes the blend tail at `t = 1.0, a_phi = 0.0`
+ *      (collapsing mix(0, B, 1) -> B). Both `if_a->then_list` and
+ *      `if_b->then_list` are required to be strictly side-effect-free and
+ *      speculatable.
  *   4. Because `need_a == false` requires `fge(m2, e1_sq)` (meaning neither
  *      `m2` nor `e1_sq` is NaN, so `valid` is true and `e0_sq < e1_sq <= m2`,
  *      hence `need_b = flt(e0_sq, m2)` is true), `need_a == false` always
@@ -1114,74 +1119,209 @@ remove_dead_cond_and_chain(const struct sqrt_guard_match *m,
 }
 
 static bool
-try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
-                bool allow_preamble, unsigned max_preamble_halves,
-                uint16_t *push_count)
+alu_op_is_speculatable(nir_op op)
 {
-   nir_block *b_pre = nir_cf_node_as_block(nir_cf_node_prev(&if_a->cf_node));
-   nir_def *t = NULL;
-   double val_a = 0.0;
-   if (!match_endpoint_cond(if_a->condition.ssa, &t, &val_a))
+   switch (op) {
+   case nir_op_idiv:
+   case nir_op_udiv:
+   case nir_op_imod:
+   case nir_op_umod:
+   case nir_op_irem:
       return false;
-
-   struct sqrt_guard_match m;
-   if (!match_clamped_sqrt_factor(t, b_pre, &m))
-      return false;
-
-   if (!chain_intermediates_internal_only(&m))
-      return false;
-
-   /* Case 1: Single guard whose blend factor `t` has no other uses. */
-   bool t_only_used_in_if_a = true;
-   nir_foreach_use_including_if(use, t) {
-      if (!nir_src_is_if(use) &&
-          nir_src_use_instr(use) == nir_def_instr(if_a->condition.ssa))
-         continue;
-      t_only_used_in_if_a = false;
-      break;
-   }
-
-   if (t_only_used_in_if_a) {
-      nir_builder b = nir_builder_at(nir_after_block_before_jump(b_pre));
-      nir_def *e0_sq = NULL, *e1_sq = NULL;
-      if (!build_squared_thresholds(shader, &b, &m, allow_preamble,
-                                    max_preamble_halves, push_count, &e0_sq,
-                                    &e1_sq))
-         return false;
-
-      nir_def *x0 = materialize_scalar(&b, m.x[0]);
-      nir_def *m2 = m.num_roots == 2
-                       ? nir_fmax_agx(&b, x0, materialize_scalar(&b, m.x[1]))
-                       : x0;
-      b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
-      nir_def *new_cond = val_a == 1.0
-                             ? nir_inot(&b, nir_fge(&b, m2, e1_sq))
-                             : nir_flt(&b, e0_sq, m2);
-      b.fp_math_ctrl = nir_fp_fast_math;
-
-      nir_instr *old_cond_a = nir_def_instr(if_a->condition.ssa);
-      nir_src_rewrite(&if_a->condition, new_cond);
-      remove_dead_cond_and_chain(&m, old_cond_a, NULL);
-      if (val_a == 1.0) {
-         nir_block *then_b = nir_if_first_then_block(if_a);
-         for (unsigned i = 0; i < m.num_roots; ++i) {
-            if (rsq_can_sink_into_if(&m, m.rsq[i], if_a))
-               nir_instr_move(nir_before_block(then_b), &m.rsq[i]->instr);
-         }
-      }
+   default:
       return true;
    }
+}
 
-   /* Case 2: Paired endpoint guards:
+static bool
+tex_is_speculatable_pure(const nir_tex_instr *tex)
+{
+   if (nir_tex_instr_has_implicit_derivative(tex))
+      return false;
+
+   if (!tex->can_speculate &&
+       (tex->texture_non_uniform || tex->sampler_non_uniform))
+      return false;
+
+   switch (tex->op) {
+   case nir_texop_txl:
+   case nir_texop_txd:
+   case nir_texop_txf:
+   case nir_texop_txf_ms:
+   case nir_texop_tg4:
+   case nir_texop_txs:
+   case nir_texop_query_levels:
+   case nir_texop_texture_samples:
+   case nir_texop_samples_identical:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+intrinsic_is_speculatable_pure(nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_preamble:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_coord_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_coord_centroid:
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_coord_sample:
+   case nir_intrinsic_load_barycentric_model:
+   case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_barycentric_coord_at_sample:
+   case nir_intrinsic_load_barycentric_at_offset:
+   case nir_intrinsic_load_barycentric_coord_at_offset:
+   case nir_intrinsic_load_frag_coord:
+   case nir_intrinsic_load_frag_coord_xy:
+   case nir_intrinsic_load_frag_coord_z:
+   case nir_intrinsic_load_frag_coord_w:
+   case nir_intrinsic_load_frag_coord_w_rcp:
+   case nir_intrinsic_load_pixel_coord:
+   case nir_intrinsic_load_point_coord:
+   case nir_intrinsic_load_front_face:
+   case nir_intrinsic_load_back_face_agx:
+   case nir_intrinsic_load_layer_id:
+   case nir_intrinsic_load_view_index:
+   case nir_intrinsic_load_primitive_id:
+   case nir_intrinsic_load_sample_id:
+   case nir_intrinsic_load_sample_pos:
+   case nir_intrinsic_load_sample_pos_or_center:
+   case nir_intrinsic_load_sample_mask_in:
+   case nir_intrinsic_load_subgroup_size:
+   case nir_intrinsic_load_subgroup_invocation:
+   case nir_intrinsic_load_subgroup_id:
+   case nir_intrinsic_load_num_subgroups:
+   case nir_intrinsic_load_subgroup_eq_mask:
+   case nir_intrinsic_load_subgroup_ge_mask:
+   case nir_intrinsic_load_subgroup_gt_mask:
+   case nir_intrinsic_load_subgroup_le_mask:
+   case nir_intrinsic_load_subgroup_lt_mask:
+   case nir_intrinsic_load_local_invocation_id:
+   case nir_intrinsic_load_local_invocation_index:
+   case nir_intrinsic_load_global_invocation_id:
+   case nir_intrinsic_load_base_global_invocation_id:
+   case nir_intrinsic_load_global_invocation_index:
+   case nir_intrinsic_load_global_size:
+   case nir_intrinsic_load_workgroup_id:
+   case nir_intrinsic_load_workgroup_index:
+   case nir_intrinsic_load_base_workgroup_id:
+   case nir_intrinsic_load_workgroup_size:
+   case nir_intrinsic_load_num_workgroups:
+   case nir_intrinsic_load_vertex_id:
+   case nir_intrinsic_load_instance_id:
+   case nir_intrinsic_load_coefficients_agx:
+   case nir_intrinsic_load_sysval_agx:
+   case nir_intrinsic_bindless_image_agx:
+   case nir_intrinsic_bindless_sampler_agx:
+   case nir_intrinsic_hk_border_sampler_agx:
+   case nir_intrinsic_convert_alu_types:
+      return true;
+
+   case nir_intrinsic_load_push_constant:
+   case nir_intrinsic_load_uniform: {
+      enum gl_access_qualifier access = nir_intrinsic_access(intr);
+      if (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
+         return false;
+      return nir_src_is_const(intr->src[0]) || (access & ACCESS_CAN_SPECULATE);
+   }
+
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_constant_agx:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_agx:
+   case nir_intrinsic_load_global: {
+      enum gl_access_qualifier access = nir_intrinsic_access(intr);
+      if (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
+         return false;
+      return (access & ACCESS_CAN_SPECULATE) && nir_intrinsic_can_reorder(intr);
+   }
+
+   default:
+      return false;
+   }
+}
+
+static bool
+instr_is_speculatable_pure(const nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+      return alu_op_is_speculatable(nir_instr_as_alu(instr)->op);
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_phi:
+      return true;
+   case nir_instr_type_tex:
+      return tex_is_speculatable_pure(nir_instr_as_tex(instr));
+   case nir_instr_type_intrinsic:
+      return intrinsic_is_speculatable_pure(nir_instr_as_intrinsic(instr));
+   default:
+      return false;
+   }
+}
+
+static bool
+cf_list_is_speculatable_pure(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (!instr_is_speculatable_pure(instr))
+               return false;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (!cf_list_is_speculatable_pure(&nif->then_list) ||
+             !cf_list_is_speculatable_pure(&nif->else_list))
+            return false;
+         break;
+      }
+      default:
+         /* Reject loops and any other non-acyclic CF: speculatively entering
+          * a loop on out-of-range inputs can fail to terminate. */
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+try_opt_if_pair(nir_shader *shader, nir_if *if_a, bool allow_preamble,
+                unsigned max_preamble_halves, uint16_t *push_count)
+{
+   /* Match paired endpoint guards:
     *   if (t != 1.0) { A } else {}
     *   a_phi_j = phi(A_j, 0.0)
     *   if (t != 0.0) { B; blend_tail(a_phi, B, t); } else {}
-    *   res_j = phi(blend_j, a_phi_j)
+    *   res_j = phi(blend_j, else_j)
+    *
+    * Standalone single guards without a paired `if_b` blend recomputing
+    * `t_sunk` cannot safely widen their condition with a margin or `!valid`
+    * fallback and are intentionally rejected.
     */
-   if (val_a != 1.0 || !is_empty_single_block_cf_list(&if_a->else_list))
+   nir_block *b_pre = nir_cf_node_as_block(nir_cf_node_prev(&if_a->cf_node));
+   nir_def *t = NULL;
+   double val_a = 0.0;
+   if (!match_endpoint_cond(if_a->condition.ssa, &t, &val_a) || val_a != 1.0)
+      return false;
+
+   if (!is_empty_single_block_cf_list(&if_a->else_list))
       return false;
 
    nir_block *b_mid = nir_cf_node_as_block(nir_cf_node_next(&if_a->cf_node));
+   if (nir_block_ends_in_jump(b_mid))
+      return false;
+
    nir_cf_node *after_mid = nir_cf_node_next(&b_mid->cf_node);
    if (!after_mid || after_mid->type != nir_cf_node_if)
       return false;
@@ -1198,6 +1338,20 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
    double val_b = 0.0;
    if (!match_endpoint_cond(if_b->condition.ssa, &t_b, &val_b) ||
        t_b != t || val_b != 0.0)
+      return false;
+
+   struct sqrt_guard_match m;
+   if (!match_clamped_sqrt_factor(t, b_pre, &m))
+      return false;
+
+   if (!chain_intermediates_internal_only(&m))
+      return false;
+
+   /* Both arms may be speculatively over-entered (in the margin band or on
+    * `!valid` fallback), so every instruction in `if_a->then_list` and
+    * `if_b->then_list` must be strictly side-effect-free and speculatable. */
+   if (!cf_list_is_speculatable_pure(&if_a->then_list) ||
+       !cf_list_is_speculatable_pure(&if_b->then_list))
       return false;
 
    /* Verify `t` is ONLY used by if_a's condition, if_b's condition, and inside
@@ -1243,12 +1397,14 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
 
    /* Collect the forward transitive closure in b5 of `t` and `a_phis`
     * (`blend_tail`). Every instruction in blend_tail must be pure scalar
-    * fast-math fp32 ALU. */
+    * fast-math fp32 ALU with scalar inputs. */
    nir_foreach_instr(bi, b5)
       bi->pass_flags = 0;
 
    nir_alu_instr *tail[AGX_SQRT_GUARD_MAX_TAIL];
    unsigned num_tail = 0;
+   bool a_phi_used_in_tail[AGX_SQRT_GUARD_MAX_PHIS] = {false};
+   bool any_a_phi_used_in_tail = false;
 
    nir_foreach_instr(bi, b5) {
       bool depends = false;
@@ -1259,21 +1415,23 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
             nir_def *sd = alu->src[s].src.ssa;
             if (sd == t) {
                depends = true;
-               break;
+               continue;
             }
+            bool matched_a_phi = false;
             for (unsigned p = 0; p < num_a_phis; ++p) {
                if (sd == &a_phis[p]->def) {
                   depends = true;
+                  a_phi_used_in_tail[p] = true;
+                  any_a_phi_used_in_tail = true;
+                  matched_a_phi = true;
                   break;
                }
             }
-            if (depends)
-               break;
+            if (matched_a_phi)
+               continue;
             nir_instr *si = nir_def_instr(sd);
-            if (si->block == b5 && (si->pass_flags & 1u)) {
+            if (si->block == b5 && (si->pass_flags & 1u))
                depends = true;
-               break;
-            }
          }
       } else {
          /* Non-ALU instruction in b5 must not depend on t, a_phis, or tail. */
@@ -1296,6 +1454,11 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
       nir_alu_instr *alu = nir_instr_as_alu(bi);
       if (!is_scalar_f32(&alu->def) || !alu_is_fast_math(alu))
          return false;
+      unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
+      for (unsigned s = 0; s < nsrcs; ++s) {
+         if (nir_ssa_alu_instr_src_components(alu, s) != 1)
+            return false;
+      }
       if (num_tail >= AGX_SQRT_GUARD_MAX_TAIL)
          return false;
       bi->pass_flags = 1u;
@@ -1304,6 +1467,91 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
 
    if (num_tail == 0)
       return false;
+
+   /* Verify every a_phi is ONLY consumed inside blend_tail or on b_end's b6
+    * (else) edge; any other use could observe A_j instead of 0.0 when if_a is
+    * speculatively over-entered at t == 1.0. */
+   nir_block *b_end = nir_cf_node_as_block(nir_cf_node_next(&if_b->cf_node));
+   nir_block *b6 = nir_if_first_else_block(if_b);
+   for (unsigned p = 0; p < num_a_phis; ++p) {
+      nir_foreach_use_including_if(use, &a_phis[p]->def) {
+         if (nir_src_is_if(use))
+            return false;
+         nir_instr *ui = nir_src_use_instr(use);
+         if (ui->block == b5 && (ui->pass_flags & 1u))
+            continue;
+         if (ui->block == b_end && ui->type == nir_instr_type_phi) {
+            nir_phi_src *ps = exec_node_data(nir_phi_src, use, src);
+            if (ps->pred == b6)
+               continue;
+         }
+         return false;
+      }
+   }
+
+   /* Verify every non-trivial phi in b_end receives a blend_tail value from b5
+    * so both t_sunk == 0.0 masking and t == 1.0 else-specialization cover all
+    * observable outputs of if_b. */
+   nir_phi_instr *end_phis[AGX_SQRT_GUARD_MAX_PHIS];
+   unsigned end_phi_tail_idx[AGX_SQRT_GUARD_MAX_PHIS];
+   nir_def *end_phi_else[AGX_SQRT_GUARD_MAX_PHIS];
+   unsigned num_end_phis = 0;
+
+   nir_foreach_phi(phi, b_end) {
+      nir_def *src_b5 = NULL;
+      nir_def *src_b6 = NULL;
+      unsigned num_srcs = 0;
+      nir_foreach_phi_src(ps, phi) {
+         num_srcs++;
+         if (ps->pred == b5)
+            src_b5 = ps->src.ssa;
+         else if (ps->pred == b6)
+            src_b6 = ps->src.ssa;
+      }
+      if (num_srcs != 2 || !src_b5 || !src_b6)
+         return false;
+      if (src_b5 == src_b6)
+         continue;
+
+      nir_instr *s5i = nir_def_instr(src_b5);
+      if (s5i->block != b5 || !(s5i->pass_flags & 1u))
+         return false;
+
+      unsigned tidx = num_tail;
+      for (unsigned k = 0; k < num_tail; ++k) {
+         if (&tail[k]->def == src_b5) {
+            tidx = k;
+            break;
+         }
+      }
+      if (tidx >= num_tail || num_end_phis >= AGX_SQRT_GUARD_MAX_PHIS)
+         return false;
+
+      end_phis[num_end_phis] = phi;
+      end_phi_tail_idx[num_end_phis] = tidx;
+      end_phi_else[num_end_phis] = src_b6;
+      num_end_phis++;
+   }
+
+   if (num_end_phis == 0)
+      return false;
+
+   /* Verify no blend_tail instruction escapes b5 except through b_end phis. */
+   for (unsigned i = 0; i < num_tail; ++i) {
+      nir_foreach_use_including_if(use, &tail[i]->def) {
+         if (nir_src_is_if(use))
+            return false;
+         nir_instr *ui = nir_src_use_instr(use);
+         if (ui->block == b5 && (ui->pass_flags & 1u))
+            continue;
+         if (ui->block == b_end && ui->type == nir_instr_type_phi) {
+            nir_phi_src *ps = exec_node_data(nir_phi_src, use, src);
+            if (ps->pred == b5)
+               continue;
+         }
+         return false;
+      }
+   }
 
    /* Build squared thresholds (constant or appended to @preamble). */
    nir_builder b = nir_builder_at(nir_after_block_before_jump(b_pre));
@@ -1328,24 +1576,10 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
    nir_src_rewrite(&if_b->condition, need_b);
    b.fp_math_ctrl = nir_fp_fast_math;
 
-   /* 4. Identify live-out values of blend_tail (used outside blend_tail). */
-   bool tail_live_out[AGX_SQRT_GUARD_MAX_TAIL] = {false};
-   for (unsigned i = 0; i < num_tail; ++i) {
-      nir_foreach_use_including_if(use, &tail[i]->def) {
-         if (nir_src_is_if(use)) {
-            tail_live_out[i] = true;
-            break;
-         }
-         nir_instr *ui = nir_src_use_instr(use);
-         if (ui->block != b5 || !(ui->pass_flags & 1u)) {
-            tail_live_out[i] = true;
-            break;
-         }
-      }
-   }
-
-   /* 5. Insert `if (need_a)` at the end of b5:
-    *    - then: recompute single fsqrt(m2) + clamped factor + move blend_tail
+   /* 3. Insert `if (need_a)` at the end of b5:
+    *    - then: recompute single fsqrt(m2) + clamped factor, mask a_phi to 0.0
+    *      at t_sunk == 1.0, move blend_tail, and mask live-out b_end phi
+    *      results back to their b6 incoming at t_sunk == 0.0
     *    - else: clone blend_tail specialized at t = 1.0, a_phi = 0.0
     */
    b.cursor = nir_after_block(b5);
@@ -1356,13 +1590,46 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
    b.cursor = nir_after_block(blend_then);
    b.fp_math_ctrl = nir_fp_fast_math;
    nir_def *t_sunk = rebuild_t_from_m2(&b, &m, m2);
+
+   nir_def *masked_a_phi[AGX_SQRT_GUARD_MAX_PHIS] = {NULL};
+   if (any_a_phi_used_in_tail) {
+      b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+      nir_def *t_ne_one = nir_fneu_imm(&b, t_sunk, 1.0f);
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_def *zero_a = nir_imm_float(&b, 0.0f);
+      for (unsigned p = 0; p < num_a_phis; ++p) {
+         if (a_phi_used_in_tail[p])
+            masked_a_phi[p] = nir_bcsel(&b, t_ne_one, &a_phis[p]->def, zero_a);
+      }
+   }
+
    for (unsigned i = 0; i < num_tail; ++i) {
       nir_instr_move(nir_after_block(blend_then), &tail[i]->instr);
       unsigned nsrcs = nir_op_infos[tail[i]->op].num_inputs;
       for (unsigned s = 0; s < nsrcs; ++s) {
-         if (tail[i]->src[s].src.ssa == t)
+         nir_def *sd = tail[i]->src[s].src.ssa;
+         if (sd == t) {
             nir_src_rewrite(&tail[i]->src[s].src, t_sunk);
+         } else {
+            for (unsigned p = 0; p < num_a_phis; ++p) {
+               if (masked_a_phi[p] && sd == &a_phis[p]->def) {
+                  nir_src_rewrite(&tail[i]->src[s].src, masked_a_phi[p]);
+                  break;
+               }
+            }
+         }
       }
+   }
+
+   b.cursor = nir_after_block(blend_then);
+   b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *t_gt_zero = nir_flt(&b, nir_imm_float(&b, 0.0f), t_sunk);
+   b.fp_math_ctrl = nir_fp_fast_math;
+   nir_def *then_out[AGX_SQRT_GUARD_MAX_PHIS];
+   for (unsigned q = 0; q < num_end_phis; ++q) {
+      then_out[q] =
+         nir_bcsel(&b, t_gt_zero, &tail[end_phi_tail_idx[q]]->def,
+                   end_phi_else[q]);
    }
 
    /* Else arm (t == 1.0, a_phi == 0.0) */
@@ -1382,7 +1649,8 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
          }
          bool found = false;
          for (unsigned p = 0; p < num_a_phis; ++p) {
-            if (sd == &a_phis[p]->def) {
+            if ((masked_a_phi[p] && sd == masked_a_phi[p]) ||
+                sd == &a_phis[p]->def) {
                mapped_srcs[s] = imm_zero;
                found = true;
                break;
@@ -1409,29 +1677,23 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
 
    nir_pop_if(&b, if_blend);
 
-   /* Emit phis for live-out tail values and rewrite external uses. */
-   for (unsigned i = 0; i < num_tail; ++i) {
-      if (!tail_live_out[i])
-         continue;
-      nir_def *phi = nir_if_phi(&b, &tail[i]->def, else_map[i]);
-      nir_foreach_use_including_if_safe(use, &tail[i]->def) {
-         if (!nir_src_is_if(use)) {
-            nir_instr *ui = nir_src_use_instr(use);
-            if (ui == nir_def_instr(phi) || ui->block == blend_then)
-               continue;
-         }
-         nir_src_rewrite(use, phi);
+   /* Emit phis for each live-out b_end phi and rewrite its b5-split edge. */
+   nir_block *b_after_blend = nir_if_last_then_block(if_b);
+   for (unsigned q = 0; q < num_end_phis; ++q) {
+      nir_def *phi =
+         nir_if_phi(&b, then_out[q], else_map[end_phi_tail_idx[q]]);
+      nir_foreach_phi_src(ps, end_phis[q]) {
+         if (ps->pred == b_after_blend)
+            nir_src_rewrite(&ps->src, phi);
       }
    }
 
-   /* 6. Replace dead 0.0 incoming on a_phi's b3 edge with undef whenever
+   /* 4. Replace dead 0.0 incoming on a_phi's b3 edge with undef whenever
     *    a_phi is only read inside blend_then (where need_a is true) and on
     *    b_end's b6 edge (where need_b is false, which implies need_a is true
     *    because need_a == false requires fge(m2, e1_sq), so neither m2 nor
     *    e1_sq is NaN, valid is true, e0_sq < e1_sq <= m2, and therefore
     *    need_b = flt(e0_sq, m2) is true). */
-   nir_block *b_end = nir_cf_node_as_block(nir_cf_node_next(&if_b->cf_node));
-   nir_block *b6 = nir_if_first_else_block(if_b);
    for (unsigned p = 0; p < num_a_phis; ++p) {
       bool safe_undef = true;
       nir_foreach_use_including_if(use, &a_phis[p]->def) {
@@ -1461,7 +1723,7 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
       }
    }
 
-   /* 7. Remove the now-dead old metric/smoothstep chain and sink eligible
+   /* 5. Remove the now-dead old metric/smoothstep chain and sink eligible
     *    frsq(x_i) into if_a's then branch. */
    remove_dead_cond_and_chain(&m, cond_a_instr, cond_b_instr);
    nir_block *then_a = nir_if_first_then_block(if_a);
@@ -1474,28 +1736,28 @@ try_opt_if_pair(nir_shader *shader, nir_function_impl *impl, nir_if *if_a,
 }
 
 static bool
-walk_cf_list(nir_shader *shader, nir_function_impl *impl,
-             struct exec_list *cf_list, bool allow_preamble,
-             unsigned max_preamble_halves, uint16_t *push_count)
+walk_cf_list(nir_shader *shader, struct exec_list *cf_list,
+             bool allow_preamble, unsigned max_preamble_halves,
+             uint16_t *push_count)
 {
    foreach_list_typed(nir_cf_node, node, node, cf_list) {
       if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         if (try_opt_if_pair(shader, impl, nif, allow_preamble,
-                             max_preamble_halves, push_count))
+         if (try_opt_if_pair(shader, nif, allow_preamble, max_preamble_halves,
+                             push_count))
             return true;
-         if (walk_cf_list(shader, impl, &nif->then_list, allow_preamble,
+         if (walk_cf_list(shader, &nif->then_list, allow_preamble,
                           max_preamble_halves, push_count))
             return true;
-         if (walk_cf_list(shader, impl, &nif->else_list, allow_preamble,
+         if (walk_cf_list(shader, &nif->else_list, allow_preamble,
                           max_preamble_halves, push_count))
             return true;
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         if (walk_cf_list(shader, impl, &loop->body, allow_preamble,
+         if (walk_cf_list(shader, &loop->body, allow_preamble,
                           max_preamble_halves, push_count))
             return true;
-         if (walk_cf_list(shader, impl, &loop->continue_list, allow_preamble,
+         if (walk_cf_list(shader, &loop->continue_list, allow_preamble,
                           max_preamble_halves, push_count))
             return true;
       }
@@ -1514,7 +1776,7 @@ agx_nir_opt_sqrt_threshold_guards(nir_shader *shader, bool allow_preamble,
    for (unsigned iter = 0; iter < 8; ++iter) {
       nir_metadata_require(impl, nir_metadata_dominance |
                                     nir_metadata_divergence);
-      if (!walk_cf_list(shader, impl, &impl->body, allow_preamble,
+      if (!walk_cf_list(shader, &impl->body, allow_preamble,
                         max_preamble_halves, push_count))
          break;
 
