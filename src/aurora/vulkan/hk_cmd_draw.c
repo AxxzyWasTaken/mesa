@@ -2972,7 +2972,8 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
    }
 
    if (!d->fragment || d->writes_sample_mask || d->colour_classes ||
-       d->preloaded_root || d->patchable || d->threadgroup_memory_size_B ||
+       d->preloaded_root || d->patchable || d->patchable_mask ||
+       d->threadgroup_memory_size_B ||
        d->constant_program.code_size || (d->cprog_inputs && d->cprog_inputs->count) ||
        d->uniform_range_count > HK_G17P_PATCH_MAX_RANGES)
       return agx3_g17g_tile_program_generate(dev->dev.chip, d, store, program);
@@ -14299,9 +14300,12 @@ hk_g17p_mono_layout_mismatch(const struct agx_shader_part *a,
                                           &m->info.agx3_uniform_dma[i]))
             return "agx3_uniform_dma";
       }
-   } else if (a->info.agx3_uniform_dma_count &&
-              m->info.push_count > a->info.agx3_uniform_dma[0].dest) {
-      return "push_count over dma";
+   } else if (a->info.agx3_uniform_dma_count) {
+      unsigned min_dest = a->info.agx3_uniform_dma[0].dest;
+      for (unsigned i = 1; i < a->info.agx3_uniform_dma_count; ++i)
+         min_dest = MIN2(min_dest, a->info.agx3_uniform_dma[i].dest);
+      if (m->info.push_count > min_dest)
+         return "push_count over dma";
    }
    if (m->info.rodata.size_16 == 0) {
       if (a->info.rodata.size_16 &&
@@ -22073,6 +22077,10 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .draw_id_ptr = gfx->draw_id_ptr,
       },
    };
+   static_assert(sizeof(site.vs.set_sizes) ==
+                 sizeof(gfx->descriptors.set_sizes), "copied whole");
+   memcpy(site.vs.set_sizes, gfx->descriptors.set_sizes,
+          sizeof(site.vs.set_sizes));
    if (gfx->lazy_vs_bypass.active) {
       site.vs.vb_base_cpu = gfx->lazy_vs_bypass.vb_base_cpu;
       site.vs.vb_base_B = gfx->lazy_vs_bypass.vb_base_B;
@@ -28838,6 +28846,8 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->draw_params_reloc_count = 0;
    fast->draw_params_range = 0;
    fast->dynbuf_range_count = 0;
+   fast->indexed_reloc_count = 0;
+   fast->indexed_range_count = 0;
 
    fast->hw_vs = hw_vs;
    fast->linked_vs = linked_vs;
@@ -29283,6 +29293,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool patch_push =
       need_push && (fast->push_inline_count != 0 || fast->push_range_count != 0);
    const bool patch_dynbuf = need_dynbuf && fast->dynbuf_range_count != 0;
+   const bool patch_indexed = need_push && fast->indexed_range_count != 0;
    const bool patch_vb_base = need_vb_base && fast->vb_has_base_source;
    const bool patch_vb_clamp = need_vb_clamp && fast->vb_has_clamp_source;
 
@@ -29347,6 +29358,22 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
+   uint64_t indexed_addrs[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   bool indexed_changed = false;
+   if (patch_indexed) {
+      for (unsigned d = 0; d < fast->indexed_range_count; ++d) {
+         const struct hk_agx3_indexed_range_sync *ir = &fast->indexed_ranges[d];
+         const uint64_t addr = hk_g17p_dma_indexed_address(
+            ir->span, desc->root.sets[ir->set], desc->set_sizes[ir->set],
+            desc->root.push);
+         if (unlikely(addr & 3))
+            return HK_AGX3_BYPASS_UNSUPPORTED;
+         indexed_addrs[d] = addr;
+         if (addr != cached->loader_ranges[ir->range].address)
+            indexed_changed = true;
+      }
+   }
+
    /* Publish the fragment program before anything about the vertex stage
     * changes, so that a decline below only has this record to take back. */
    uint8_t *out = *out_p;
@@ -29365,8 +29392,8 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          return HK_AGX3_BYPASS_UNSUPPORTED;
    }
 
-   if (patch_push || dynbuf_changed || patch_vb_base || patch_vb_clamp ||
-       patch_draw_params) {
+   if (patch_push || dynbuf_changed || indexed_changed || patch_vb_base ||
+       patch_vb_clamp || patch_draw_params) {
       struct hk_ioto_arena *arena = &cmd->ioto;
       const uint32_t ioto_len = fast->ioto_length;
       const uint32_t mask = HK_IOTO_PROGRAM_ALIGNMENT - 1;
@@ -29387,7 +29414,8 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          goto decline;
 
       if (fast->push_inline_imm) {
-         assert(!patch_dynbuf && !patch_vb_base && !patch_vb_clamp);
+         assert(!patch_dynbuf && !patch_indexed && !patch_vb_base &&
+                !patch_vb_clamp);
          uint8_t *ioto_cpu = arena->map + ioto_off;
          arena->cursor = ioto_off + ioto_len;
          arena->programs++;
@@ -29561,6 +29589,19 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             }
          }
 
+         if (patch_indexed) {
+            for (unsigned r = 0; r < fast->indexed_reloc_count; ++r) {
+               const struct hk_agx3_dynbuf_ioto_reloc *rel =
+                  &fast->indexed_relocs[r];
+               if (unlikely(rel->short_mask)) {
+                  const uint64_t base =
+                     indexed_addrs[rel->dynbuf_idx] + rel->delta;
+                  if (!hk_g17p_patch_reloc_fits(rel->short_mask, base))
+                     goto decline;
+               }
+            }
+         }
+
          if (need_main_upload)
             up->offset = cur_off;
          if (patch_vb_base) {
@@ -29641,6 +29682,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
              (unsigned)fast->vb_has_clamp_source +
              (unsigned)(fast->push_reloc_count != 0) +
              (unsigned)(fast->dynbuf_reloc_count != 0) +
+             (unsigned)(fast->indexed_reloc_count != 0) +
              (unsigned)(fast->draw_params_reloc_count != 0)) > 1u;
          if (!sync_template)
             hk_copy_small_inline(ioto_cpu, fast->ioto_bytes, ioto_len);
@@ -29694,6 +29736,20 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             for (unsigned d = 0; d < fast->dynbuf_range_count; ++d) {
                cached->loader_ranges[fast->dynbuf_ranges[d].range].address =
                   dynbuf_addrs[d];
+            }
+         }
+
+         if (patch_indexed) {
+            for (unsigned r = 0; r < fast->indexed_reloc_count; ++r) {
+               const struct hk_agx3_dynbuf_ioto_reloc *rel =
+                  &fast->indexed_relocs[r];
+               hk_g17p_patch_reloc_apply(
+                  patch_dst, rel->offset, rel->short_mask, rel->dest[0],
+                  rel->dest[1], indexed_addrs[rel->dynbuf_idx] + rel->delta);
+            }
+            for (unsigned d = 0; d < fast->indexed_range_count; ++d) {
+               cached->loader_ranges[fast->indexed_ranges[d].range].address =
+                  indexed_addrs[d];
             }
          }
 

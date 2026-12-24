@@ -285,6 +285,7 @@ hk_agx3_g17p_shared_graphics_desc(
       .imageblock = desc->imageblock,
       .preloaded_root = desc->preloaded_root,
       .patchable = desc->patchable,
+      .patchable_mask = desc->patchable_mask,
       .constant_program = desc->constant_program,
       .cprog_inputs = desc->cprog_inputs,
       .usc_clusters = desc->usc_clusters,

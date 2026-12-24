@@ -26414,7 +26414,7 @@ has_unlowered_printf_address(const nir_shader *nir)
  * cprog_uniform_inputs). A G17P constant program runs once per batch, so a
  * device load left in it is paid per batch, while a copied range is not.
  *
- * Copy two kinds of constant-index loads:
+ * Copy three kinds of loads, the first two with a constant index:
  *
  *  - loads through a buffer descriptor the driver can read when it records
  *    the launch (a dynamic buffer in the root table, or a buffer in a static
@@ -26423,25 +26423,86 @@ has_unlowered_printf_address(const nir_shader *nir)
  *    descriptor is usually left unused;
  *
  *  - loads through the root table or one descriptor set pointer: push data
- *    and descriptors still in use.
+ *    and descriptors still in use;
  *
- * Each source gets the window of at most AGX3_UNIFORM_DMA_MAX_HALFS covering
- * most of its loads; up to AGX3_UNIFORM_DMA_MAX_SPANS windows are placed in the
- * uniforms left after every reserved one and every constant-program result,
- * and each covered load becomes a uniform read. With a constant program, this
+ *  - loads of a descriptor set's element that a push constant selects, as
+ *    bindless shaders read most descriptors. Every branch that uses the
+ *    descriptor loads it again, and all of them become one copy.
+ *
+ * A window is a run of loads from one source, of at most
+ * AGX3_UNIFORM_DMA_MAX_HALFS, without a gap the launch could skip
+ * (AGX3_UNIFORM_DMA_GAP_B). Up to AGX3_UNIFORM_DMA_MAX_SPANS windows, those
+ * covering the most loads first, are placed in the uniforms left after every
+ * reserved one and every constant-program result, and each covered load
+ * becomes a uniform read. With a constant program, this
  * runs once it is formed: it then computes on the copies, and keeps the loads
- * for which no uniforms are left. Only raw 8/16/32-bit formats with a
- * constant, non-negative element index qualify.
+ * for which no uniforms are left. Only raw 8/16/32-bit formats qualify, and
+ * constant indices only if they are not negative.
  */
 #define AGX3_UNIFORM_DMA_MAX_HALFS 128u
+
+/* The launch copies 16 bytes per load. Bytes between two loads that no load
+ * reads are left out from this size on: copying them would take a launch load
+ * and eight uniform halves, which every vertex batch pays for. */
+#define AGX3_UNIFORM_DMA_GAP_B 16u
+
+static unsigned
+agx3_uniform_dma_block_if_depth(const nir_block *block)
+{
+   unsigned depth = 0;
+   for (const nir_cf_node *cf = block->cf_node.parent; cf; cf = cf->parent) {
+      if (cf->type == nir_cf_node_if)
+         ++depth;
+   }
+   return depth;
+}
+
+static unsigned
+agx3_uniform_dma_ioto_round_limit(enum agx_chip chip)
+{
+   switch (agx_chip_ioto_generation(chip)) {
+   case AGX_IOTO_GENERATION_GPU0:
+      return 97u;
+   case AGX_IOTO_GENERATION_GPU1:
+      return 127u;
+   default:
+      return 127u;
+   }
+}
+
+struct agx3_uniform_dma_ioto_state {
+   unsigned round;
+   unsigned cur_gpr;
+   unsigned limit;
+};
+
+static void
+agx3_uniform_dma_ioto_add_range(struct agx3_uniform_dma_ioto_state *st,
+                                unsigned halfs)
+{
+   const unsigned dwords = halfs / 2;
+   unsigned d = 0;
+   while (d < dwords) {
+      const unsigned chunk = MIN2(dwords - d, 4u);
+      const unsigned req = chunk + 2u;
+      if (st->cur_gpr + req >= st->limit) {
+         st->round++;
+         st->cur_gpr = 0;
+      }
+      st->cur_gpr += req;
+      d += chunk;
+   }
+}
 
 struct agx3_uniform_dma_candidate {
    nir_intrinsic_instr *load;
    uint8_t source;
+   uint8_t if_depth;
    uint16_t pointer;
    uint16_t descriptor_B;
    uint32_t offset_B;
    uint32_t size_B;
+   struct agx3_uniform_dma_index index;
 };
 
 static int
@@ -26454,6 +26515,12 @@ agx3_uniform_dma_compare(const void *a_, const void *b_)
       return a->pointer < b->pointer ? -1 : 1;
    if (a->descriptor_B != b->descriptor_B)
       return a->descriptor_B < b->descriptor_B ? -1 : 1;
+   if (a->index.add != b->index.add)
+      return a->index.add < b->index.add ? -1 : 1;
+   if (a->index.max != b->index.max)
+      return a->index.max < b->index.max ? -1 : 1;
+   if (a->index.shift != b->index.shift)
+      return a->index.shift < b->index.shift ? -1 : 1;
    if (a->offset_B != b->offset_B)
       return a->offset_B < b->offset_B ? -1 : 1;
    return a->size_B < b->size_B ? -1 : a->size_B > b->size_B;
@@ -26464,7 +26531,8 @@ agx3_uniform_dma_same_source(const struct agx3_uniform_dma_candidate *a,
                              const struct agx3_uniform_dma_candidate *b)
 {
    return a->source == b->source && a->pointer == b->pointer &&
-          a->descriptor_B == b->descriptor_B;
+          a->descriptor_B == b->descriptor_B &&
+          agx3_uniform_dma_index_equal(&a->index, &b->index);
 }
 
 /* The descriptor set whose pointer uniform is at `base`, -1 for the root
@@ -26499,6 +26567,20 @@ agx3_uniform_dma_pointer(const struct agx_shader_key *key, nir_def *ptr,
    return base;
 }
 
+/* log2 of the element size of a raw 8/16/32-bit load, or -1. */
+static int
+agx3_uniform_dma_format_shift(const nir_intrinsic_instr *intr)
+{
+   const enum pipe_format format = nir_intrinsic_format(intr);
+   if (format == PIPE_FORMAT_R32_UINT && intr->def.bit_size == 32)
+      return 2;
+   if (format == PIPE_FORMAT_R16_UINT && intr->def.bit_size == 16)
+      return 1;
+   if (format == PIPE_FORMAT_R8_UINT && intr->def.bit_size == 8)
+      return 0;
+   return -1;
+}
+
 /* Byte offset of a constant-index raw load_constant_agx, or -1. */
 static int64_t
 agx3_uniform_dma_offset(nir_intrinsic_instr *intr, unsigned *size_B)
@@ -26507,28 +26589,27 @@ agx3_uniform_dma_offset(nir_intrinsic_instr *intr, unsigned *size_B)
       return -1;
 
    const unsigned field = nir_intrinsic_base(intr);
-   if (field & (AGX_NIR_MEMORY_INDEX_BYTES | AGX_NIR_MEMORY_PACKED_COUNT_MASK))
+   const int16_t field_offset_B =
+      (int16_t)(field >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+   const unsigned scale = field & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK;
+   if (scale > 3 && scale != AGX_NIR_MEMORY_INDEX_BYTES)
       return -1;
 
-   unsigned format_shift;
-   const enum pipe_format format = nir_intrinsic_format(intr);
-   if (format == PIPE_FORMAT_R32_UINT && intr->def.bit_size == 32)
-      format_shift = 2;
-   else if (format == PIPE_FORMAT_R16_UINT && intr->def.bit_size == 16)
-      format_shift = 1;
-   else if (format == PIPE_FORMAT_R8_UINT && intr->def.bit_size == 8)
-      format_shift = 0;
-   else
+   const int format_shift = agx3_uniform_dma_format_shift(intr);
+   if (format_shift < 0)
       return -1;
 
+   const unsigned shift =
+      scale == AGX_NIR_MEMORY_INDEX_BYTES ? 0 : format_shift + scale;
    const int64_t index = nir_intrinsic_sign_extend(intr)
                             ? nir_src_as_int(intr->src[1])
                             : (int64_t)nir_src_as_uint(intr->src[1]);
-   if (index < 0 || index > (1 << 20) || field > 3)
+   if (index < -(INT64_C(1) << 24) || index > (INT64_C(1) << 24))
       return -1;
 
-   const uint64_t offset_B = (uint64_t)index << (format_shift + field);
-   if (offset_B > (UINT32_C(1) << 24))
+   const int64_t offset_B = index * (INT64_C(1) << shift) + field_offset_B;
+   if (offset_B < 0 || offset_B > (INT64_C(1) << 24) ||
+       (offset_B & ((1u << format_shift) - 1)) != 0)
       return -1;
 
    *size_B = intr->def.num_components << format_shift;
@@ -26591,14 +26672,18 @@ agx3_uniform_dma_is_usub_sat_size(nir_scalar s,
  *     ult(load_offset_B, size)
  *     ine(size, 0)                                   (when load_offset_B == 0)
  *     uge(size, load_offset_B + 1)
+ *   granule forms, for `ubo_granule` loads within the 64 bytes at G, which may
+ *   see the buffer up to G + 64 (agx_nir_opt_ubo_granule_zero_page()):
+ *     ult(G, size)
+ *     ine(size, 0)                                   (when G == 0)
  * The driver's AGX3_UNIFORM_DMA_BUFFER span copies dwords below the buffer's
- * size and fills the rest from AGX_ZERO_PAGE_ADDRESS, matching both forms up
- * to the 4-byte robust buffer access size alignment. */
+ * size and fills the rest from AGX_ZERO_PAGE_ADDRESS, matching each form up to
+ * its robust buffer access size alignment: 4 bytes, or 64 for `ubo_granule`. */
 static bool
 agx3_uniform_dma_is_bounded_check(nir_scalar valid,
                                   const nir_intrinsic_instr *desc,
                                   unsigned size_comp, uint64_t load_offset_B,
-                                  unsigned load_size_B,
+                                  unsigned load_size_B, bool ubo_granule,
                                   nir_instr **usub_out)
 {
    if (load_size_B < 4 || (load_offset_B & 3) || (load_size_B & 3) ||
@@ -26608,6 +26693,10 @@ agx3_uniform_dma_is_bounded_check(nir_scalar valid,
    valid = nir_scalar_resolved(valid.def, valid.comp);
    if (!nir_scalar_is_alu(valid))
       return false;
+
+   const uint64_t granule_B = ROUND_DOWN_TO(load_offset_B, 64);
+   if (load_offset_B + load_size_B > granule_B + 64)
+      ubo_granule = false;
 
    const nir_op op = nir_scalar_alu_op(valid);
    if (usub_out)
@@ -26623,18 +26712,19 @@ agx3_uniform_dma_is_bounded_check(nir_scalar valid,
           agx3_uniform_dma_is_usub_sat_size(s1, desc, size_comp,
                                             load_size_B - 1, usub_out))
          return true;
-      if ((lhs == load_offset_B + load_size_B - 1 || lhs == load_offset_B) &&
+      if ((lhs == load_offset_B + load_size_B - 1 || lhs == load_offset_B ||
+           (ubo_granule && lhs == granule_B)) &&
           agx3_uniform_dma_scalar_is_desc_comp(s1, desc, size_comp))
          return true;
-   } else if (op == nir_op_ine && load_offset_B == 0) {
-      if ((nir_scalar_is_zero(s1) &&
-           (agx3_uniform_dma_is_usub_sat_size(s0, desc, size_comp,
-                                              load_size_B - 1, usub_out) ||
-            agx3_uniform_dma_scalar_is_desc_comp(s0, desc, size_comp))) ||
-          (nir_scalar_is_zero(s0) &&
-           (agx3_uniform_dma_is_usub_sat_size(s1, desc, size_comp,
-                                              load_size_B - 1, usub_out) ||
-            agx3_uniform_dma_scalar_is_desc_comp(s1, desc, size_comp))))
+   } else if (op == nir_op_ine &&
+              (load_offset_B == 0 || (ubo_granule && granule_B == 0))) {
+      if (!nir_scalar_is_zero(s0) && !nir_scalar_is_zero(s1))
+         return false;
+      const nir_scalar nonzero = nir_scalar_is_zero(s1) ? s0 : s1;
+      if (agx3_uniform_dma_scalar_is_desc_comp(nonzero, desc, size_comp) ||
+          (load_offset_B == 0 &&
+           agx3_uniform_dma_is_usub_sat_size(nonzero, desc, size_comp,
+                                             load_size_B - 1, usub_out)))
          return true;
    } else if (op == nir_op_uge &&
               agx3_uniform_dma_scalar_is_desc_comp(s0, desc, size_comp) &&
@@ -26785,8 +26875,11 @@ agx3_uniform_dma_buffer(const struct agx_shader_key *key, nir_def *ptr,
          return false;
 
       nir_instr *usub = NULL;
+      const bool ubo_granule =
+         nir_intrinsic_access(c->load) & ACCESS_UBO_GRANULE_64_AGX;
       if (!agx3_uniform_dma_is_bounded_check(lo_cond, desc, comp + 2,
-                                             load_offset_B, load_size_B, &usub))
+                                             load_offset_B, load_size_B,
+                                             ubo_granule, &usub))
          return false;
 
       bounded_instrs[bounded_count++] = &pack->instr;
@@ -26835,13 +26928,203 @@ agx3_uniform_dma_buffer(const struct agx_shader_key *key, nir_def *ptr,
    return true;
 }
 
+/* The root byte of the push constant `s` reads, or -1: a load through the root
+ * table, or the uniform a copy already made of one. */
+static int
+agx3_uniform_dma_push_B(const struct agx_shader_key *key,
+                        const struct agx_shader_info *info, nir_scalar s)
+{
+   nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(s.def);
+   if (!load || load->def.bit_size != 32)
+      return -1;
+
+   int64_t offset_B = -1;
+   if (load->intrinsic == nir_intrinsic_load_constant_agx) {
+      unsigned size_B;
+      if (agx3_uniform_dma_pointer(key, load->src[0].ssa, 0) !=
+          key->g17p_dma_root)
+         return -1;
+      offset_B = agx3_uniform_dma_offset(load, &size_B);
+      if (offset_B < 0)
+         return -1;
+      offset_B += 4 * s.comp;
+   } else if (load->intrinsic == nir_intrinsic_load_preamble &&
+              nir_intrinsic_preamble_class(load) ==
+                 nir_preamble_class_general) {
+      const unsigned half = nir_intrinsic_base(load) + 2 * s.comp;
+      for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i) {
+         const struct agx3_uniform_dma_span *span = &info->agx3_uniform_dma[i];
+         if (span->source == AGX3_UNIFORM_DMA_POINTER &&
+             span->pointer == key->g17p_dma_root && half >= span->dest &&
+             half + 2 <= span->dest + span->halfs)
+            offset_B = span->offset_B + 2 * (half - span->dest);
+      }
+   }
+
+   if (offset_B < key->g17p_dma_push_B || (offset_B & 3) ||
+       offset_B + 4 > key->g17p_dma_push_B + key->g17p_dma_push_size_B)
+      return -1;
+   return offset_B;
+}
+
+/* Match a load through a set pointer whose byte offset is
+ *
+ *    (min(push constant + add, max) << shift) + constant
+ *
+ * Without the clamp the sum could wrap, and the element could be anywhere. */
+static bool
+agx3_uniform_dma_indexed(const struct agx_shader_key *key,
+                         const struct agx_shader_info *info,
+                         nir_intrinsic_instr *intr,
+                         struct agx3_uniform_dma_candidate *c)
+{
+   if (nir_src_is_const(intr->src[1]) || intr->src[1].ssa->bit_size != 32)
+      return false;
+
+   const int pointer =
+      agx3_uniform_dma_pointer(key, intr->src[0].ssa, key->g17p_dma_set_mask);
+   if (pointer < 0 || pointer == key->g17p_dma_root)
+      return false;
+
+   const unsigned field = nir_intrinsic_base(intr);
+   const int format_shift = agx3_uniform_dma_format_shift(intr);
+   const int16_t field_offset_B = field >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT;
+   const unsigned scale = field & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK;
+   if (format_shift < 0 || field_offset_B < 0 ||
+       (scale > 3 && scale != AGX_NIR_MEMORY_INDEX_BYTES))
+      return false;
+
+   unsigned shift =
+      scale == AGX_NIR_MEMORY_INDEX_BYTES ? 0 : scale + format_shift;
+   uint64_t offset_B = field_offset_B;
+   uint32_t add = 0, max = 0;
+   bool clamped = false;
+
+   nir_scalar s = nir_scalar_resolved(intr->src[1].ssa, 0);
+   while (nir_scalar_is_alu(s)) {
+      const nir_op op = nir_scalar_alu_op(s);
+
+      /* a * b + (c << d): agx_nir_fuse_algebraic_late makes these of shifts of
+       * up to four. */
+      if (op == nir_op_imadshl_agx && !clamped) {
+         nir_scalar src[4];
+         for (unsigned i = 0; i < ARRAY_SIZE(src); ++i)
+            src[i] = nir_scalar_chase_alu_src(s, i);
+         if (!nir_scalar_is_const(src[0]) || !nir_scalar_is_const(src[1]) ||
+             !nir_scalar_is_const(src[3]))
+            return false;
+
+         const uint32_t value =
+            nir_scalar_as_uint(src[0]) * nir_scalar_as_uint(src[1]);
+         offset_B += (uint64_t)value << shift;
+         shift += nir_scalar_as_uint(src[3]) & 31;
+         if (shift > 24 || offset_B > (UINT32_C(1) << 24))
+            return false;
+         s = nir_scalar_resolved(src[2].def, src[2].comp);
+         continue;
+      }
+
+      if (op != nir_op_iadd && op != nir_op_ishl && op != nir_op_umin)
+         return false;
+
+      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+      if (op != nir_op_ishl && nir_scalar_is_const(x))
+         SWAP(x, y);
+      if (!nir_scalar_is_const(y))
+         return false;
+
+      const uint32_t value = nir_scalar_as_uint(y);
+      if (op == nir_op_iadd && clamped) {
+         add += value;
+      } else if (op == nir_op_iadd) {
+         offset_B += (uint64_t)value << shift;
+      } else if (op == nir_op_ishl && !clamped) {
+         shift += value & 31;
+      } else if (op == nir_op_umin && !clamped) {
+         max = value;
+         clamped = true;
+      } else {
+         return false;
+      }
+      if (shift > 24 || offset_B > (UINT32_C(1) << 24))
+         return false;
+      s = nir_scalar_resolved(x.def, x.comp);
+   }
+
+   /* Elements of whole dwords keep the address of a copy aligned. Each
+    * candidate must stay inside a single stride-aligned element (and a single
+    * 16 KiB page when stride > 16 KiB) so a span cannot straddle a 16 KiB-
+    * aligned set_end and get zeroed by hk_g17p_dma_indexed_address(). */
+   const unsigned size_B = intr->def.num_components << format_shift;
+   const unsigned align_shift = MIN2(shift, 14u);
+   if (!clamped || !max || shift < 2 || !size_B || size_B > (1u << shift) ||
+       ((offset_B + size_B - 1) >> align_shift) != (offset_B >> align_shift) ||
+       (offset_B & ((1u << format_shift) - 1)) != 0 ||
+       ((uint64_t)max << shift) + offset_B > INT32_MAX)
+      return false;
+
+   const int push_B = agx3_uniform_dma_push_B(key, info, s);
+   if (push_B < 0)
+      return false;
+
+   c->source = AGX3_UNIFORM_DMA_INDEXED;
+   c->pointer = pointer;
+   c->descriptor_B = push_B;
+   c->offset_B = offset_B;
+   c->size_B = size_B;
+   c->index = (struct agx3_uniform_dma_index){
+      .add = add,
+      .max = max,
+      .shift = shift,
+   };
+   return true;
+}
+
+/* Append the loads of a set's element that a push constant selects. */
+static void
+agx3_uniform_dma_collect_indexed(nir_shader *nir,
+                                 const struct agx_shader_key *key,
+                                 const struct agx_shader_info *info,
+                                 struct util_dynarray *cands)
+{
+   if (!key->g17p_dma_push_size_B)
+      return;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         const uint8_t if_depth =
+            (uint8_t)MIN2(agx3_uniform_dma_block_if_depth(block), 255u);
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_constant_agx)
+               continue;
+
+            struct agx3_uniform_dma_candidate c = {
+               .load = intr,
+               .if_depth = if_depth,
+            };
+            if (agx3_uniform_dma_indexed(key, info, intr, &c))
+               util_dynarray_append(cands, c);
+         }
+      }
+   }
+}
+
+/* Append the loads of one kind of source. Without `sets`, leave out those
+ * through set pointers, and buffer descriptors in the root table: they go
+ * away if every load through the descriptor is copied. */
 static void
 agx3_uniform_dma_collect(nir_shader *nir, const struct agx_shader_key *key,
-                         enum agx3_uniform_dma_source source,
+                         enum agx3_uniform_dma_source source, bool sets,
                          struct util_dynarray *cands)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
+         const uint8_t if_depth =
+            (uint8_t)MIN2(agx3_uniform_dma_block_if_depth(block), 255u);
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
@@ -26857,6 +27140,7 @@ agx3_uniform_dma_collect(nir_shader *nir, const struct agx_shader_key *key,
             struct agx3_uniform_dma_candidate c = {
                .load = intr,
                .source = AGX3_UNIFORM_DMA_POINTER,
+               .if_depth = if_depth,
                .offset_B = offset_B,
                .size_B = size_B,
             };
@@ -26864,7 +27148,12 @@ agx3_uniform_dma_collect(nir_shader *nir, const struct agx_shader_key *key,
             if (source == AGX3_UNIFORM_DMA_POINTER) {
                const int pointer = agx3_uniform_dma_pointer(
                   key, intr->src[0].ssa, key->g17p_dma_set_mask);
-               if (pointer < 0)
+               if (pointer < 0 ||
+                   (!sets &&
+                    (pointer != key->g17p_dma_root ||
+                     (nir_intrinsic_access(intr) &
+                      (ACCESS_BUFFER_DESCRIPTOR_AGX |
+                       ACCESS_BUFFER_BINDING_AGX)))))
                   continue;
                c.pointer = pointer;
             } else if (!agx3_uniform_dma_buffer(key, intr->src[0].ssa,
@@ -26885,19 +27174,48 @@ agx3_uniform_dma_collect(nir_shader *nir, const struct agx_shader_key *key,
 }
 
 struct agx3_uniform_dma_window {
-   unsigned first, last, count;
+   unsigned first, last, count, uncond_count;
    uint32_t start, end;
 };
 
-/* The window of at most AGX3_UNIFORM_DMA_MAX_HALFS covering the most of the
- * sorted candidates [first, end) of one source not yet taken. */
+static inline bool
+agx3_uniform_dma_in_window(const struct agx3_uniform_dma_candidate *c,
+                           const struct agx3_uniform_dma_window *w)
+{
+   return (c->offset_B & ~3u) >= w->start &&
+          ALIGN_POT(c->offset_B + c->size_B, 4) <= w->end;
+}
+
+/* The window of at most AGX3_UNIFORM_DMA_MAX_HALFS, without a gap of
+ * AGX3_UNIFORM_DMA_GAP_B, covering the most of the sorted candidates
+ * [first, end) of one source not yet taken.
+ *
+ * When `uncond_only` is set, construct windows solely from unconditional
+ * (if_depth == 0) loads and opportunistically absorb any conditional loads
+ * whose aligned byte range already falls inside [start, end) at zero extra
+ * Ioto cost.
+ *
+ * A window of a set's elements holds a single stride-aligned element (and
+ * stays within one 16 KiB page when stride > 16 KiB): the driver reads zeros
+ * for an entire span that ends past the set's last mapped 16 KiB page, so
+ * merging an in-bounds tail load at stride - 4 with a guarded next-element
+ * load at stride would straddle a 16 KiB-aligned set_end and zero the valid
+ * load. */
 static struct agx3_uniform_dma_window
-agx3_uniform_dma_best_window(const struct agx3_uniform_dma_candidate *c,
-                             const bool *taken, unsigned first, unsigned end)
+agx3_uniform_dma_best_window_ex(const struct agx3_uniform_dma_candidate *c,
+                                const bool *taken, unsigned first, unsigned end,
+                                bool uncond_only)
 {
    struct agx3_uniform_dma_window best = {0};
+   const bool indexed = c[first].source == AGX3_UNIFORM_DMA_INDEXED;
+   const unsigned shift = indexed ? c[first].index.shift : 0;
+   const unsigned align_shift = MIN2(shift, 14u);
+   const uint32_t max_B =
+      indexed && shift < 32
+         ? MIN2(2 * AGX3_UNIFORM_DMA_MAX_HALFS, 1u << shift)
+         : 2 * AGX3_UNIFORM_DMA_MAX_HALFS;
    for (unsigned i = first; i < end; ++i) {
-      if (taken[i])
+      if (taken[i] || (uncond_only && c[i].if_depth > 0))
          continue;
 
       struct agx3_uniform_dma_window w = {
@@ -26905,22 +27223,70 @@ agx3_uniform_dma_best_window(const struct agx3_uniform_dma_candidate *c,
          .start = c[i].offset_B & ~3u,
          .end = c[i].offset_B & ~3u,
       };
+      const uint64_t stride_end =
+         indexed && shift < 32
+            ? (((uint64_t)(w.start >> align_shift) + 1u) << align_shift)
+            : UINT64_MAX;
       for (unsigned j = i; j < end; ++j) {
-         if (taken[j])
+         if (taken[j] || (uncond_only && c[j].if_depth > 0))
             continue;
+         if ((c[j].offset_B & ~3u) >= w.end + AGX3_UNIFORM_DMA_GAP_B)
+            break;
          const uint32_t e = ALIGN_POT(c[j].offset_B + c[j].size_B, 4);
          const uint32_t new_end = MAX2(w.end, e);
-         if ((new_end - w.start) / 2 > AGX3_UNIFORM_DMA_MAX_HALFS)
+         if (new_end - w.start > max_B || (uint64_t)new_end > stride_end)
             break;
          w.end = new_end;
          w.last = j;
          w.count++;
+         if (c[j].if_depth == 0)
+            w.uncond_count++;
       }
-      if (w.count > best.count ||
-          (w.count == best.count && w.end - w.start < best.end - best.start))
-         best = w;
+      if (!w.count)
+         continue;
+      if (uncond_only && w.uncond_count > 0) {
+         for (unsigned j = first; j < end; ++j) {
+            if (taken[j] || c[j].if_depth == 0)
+               continue;
+            const uint32_t s_j = c[j].offset_B & ~3u;
+            if (s_j < w.start)
+               continue;
+            if (s_j >= w.end)
+               break;
+            if (ALIGN_POT(c[j].offset_B + c[j].size_B, 4) <= w.end) {
+               w.count++;
+               if (j < w.first)
+                  w.first = j;
+               if (j > w.last)
+                  w.last = j;
+            }
+         }
+      }
+      if (uncond_only) {
+         if (w.uncond_count > best.uncond_count ||
+             (w.uncond_count == best.uncond_count &&
+              (w.count > best.count ||
+               (w.count == best.count &&
+                w.end - w.start < best.end - best.start))))
+            best = w;
+      } else {
+         if (w.count > best.count ||
+             (w.count == best.count && w.end - w.start < best.end - best.start))
+            best = w;
+      }
    }
    return best;
+}
+
+static struct agx3_uniform_dma_window
+agx3_uniform_dma_best_window(const struct agx3_uniform_dma_candidate *c,
+                             const bool *taken, unsigned first, unsigned end)
+{
+   struct agx3_uniform_dma_window u =
+      agx3_uniform_dma_best_window_ex(c, taken, first, end, true);
+   if (u.uncond_count)
+      return u;
+   return agx3_uniform_dma_best_window_ex(c, taken, first, end, false);
 }
 
 /* Whether `size` is the size word of c's buffer descriptor: loaded through
@@ -27407,15 +27773,28 @@ agx3_uniform_dma_layout_copies(nir_shader *nir,
       _mesa_hash_table_destroy(loads, NULL);
 }
 
-/* Place the best windows of `cands` while spans remain, most loads first,
- * at virtual bases from *vdest on. A window is taken only if, with the
- * results it lets go, the packed results and every copy still end within
- * `limit`. */
+/* Virtual uniform allocator for launch uniform DMA spans. Every span of 4 or
+ * more halves starts 4-half aligned so 64-bit uniform pairs stay foldable;
+ * trailing 2-half alignment holes are queued and reused for 2-half (32-bit)
+ * spans so single-dword copies do not waste uniform budget. */
+struct agx3_uniform_dma_alloc {
+   unsigned vdest;
+   unsigned end;
+   unsigned hole_head;
+   unsigned hole_tail;
+   unsigned holes[AGX3_UNIFORM_DMA_MAX_SPANS];
+};
+
+/* Place the best windows of `cands` while spans remain, most loads per half
+ * of uniform space first, at virtual bases from `alloc`. A window is taken
+ * only if, with the results it lets go, the packed results and every copy
+ * still end within `limit`. */
 static void
 agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
                       struct agx_shader_info *info,
                       struct util_dynarray *cands, unsigned limit,
-                      unsigned exports_end, unsigned *vdest, int *set_pointer)
+                      unsigned rodata_reserve, unsigned exports_end,
+                      struct agx3_uniform_dma_alloc *alloc)
 {
    const unsigned n =
       util_dynarray_num_elements(cands, struct agx3_uniform_dma_candidate);
@@ -27427,7 +27806,7 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
    /* Sources as [first, end) runs of the sorted candidates. */
    struct {
       unsigned first, end;
-   } groups[32];
+   } groups[64];
    unsigned group_count = 0;
    for (unsigned g = 0; g < n && group_count < ARRAY_SIZE(groups);) {
       unsigned end = g;
@@ -27436,6 +27815,28 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
       groups[group_count].first = g;
       groups[group_count++].end = end;
       g = end;
+   }
+
+   /* The driver keys a published launch on at most one descriptor set pointer
+    * value: prefer the set with the most unconditional loads, breaking ties on
+    * total loads. */
+   unsigned set_pointer = key->g17p_dma_root, set_uncond = 0, set_loads = 0;
+   for (unsigned g = 0; g < group_count; ++g) {
+      const struct agx3_uniform_dma_candidate *head = &c[groups[g].first];
+      if (head->source != AGX3_UNIFORM_DMA_POINTER ||
+          head->pointer == key->g17p_dma_root)
+         continue;
+      const unsigned loads = groups[g].end - groups[g].first;
+      unsigned uncond = 0;
+      for (unsigned k = groups[g].first; k < groups[g].end; ++k) {
+         if (c[k].if_depth == 0)
+            ++uncond;
+      }
+      if (uncond > set_uncond || (uncond == set_uncond && loads > set_loads)) {
+         set_pointer = head->pointer;
+         set_uncond = uncond;
+         set_loads = loads;
+      }
    }
 
    struct agx3_uniform_dma_layout l;
@@ -27463,16 +27864,38 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
    }
    struct hash_table *copied_ht = NULL;
 
+   unsigned ranges_left = AGX3_UNIFORM_DMA_MAX_RANGES;
+   struct agx3_uniform_dma_ioto_state ioto = {
+      .round = 1,
+      .cur_gpr = 0,
+      .limit = agx3_uniform_dma_ioto_round_limit(key->dev.chip),
+   };
+   if (key->reserved_preamble > 0) {
+      agx3_uniform_dma_ioto_add_range(&ioto, key->reserved_preamble & ~1u);
+      /* Account for fixed non-DMA graphics prefix range splits that share the
+       * same Ioto loader rounds. */
+      agx3_uniform_dma_ioto_add_range(&ioto, 4u);
+      agx3_uniform_dma_ioto_add_range(&ioto, 4u);
+   }
+   if (rodata_reserve > 1)
+      agx3_uniform_dma_ioto_add_range(&ioto, rodata_reserve & ~1u);
+   for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i) {
+      ranges_left -=
+         agx3_uniform_dma_source_ranges(info->agx3_uniform_dma[i].source);
+      agx3_uniform_dma_ioto_add_range(&ioto, info->agx3_uniform_dma[i].halfs);
+   }
+
    while (info->agx3_uniform_dma_count < AGX3_UNIFORM_DMA_MAX_SPANS) {
-      /* Windows of the sources, most loads first. The driver keys a
-       * published launch on at most one descriptor set pointer value. */
+      /* Windows of the sources, unconditional high-density first. */
       struct agx3_uniform_dma_window windows[ARRAY_SIZE(groups)];
       unsigned window_count = 0;
       for (unsigned g = 0; g < group_count; ++g) {
          const struct agx3_uniform_dma_candidate *head = &c[groups[g].first];
          if (head->source == AGX3_UNIFORM_DMA_POINTER &&
-             head->pointer != key->g17p_dma_root && *set_pointer >= 0 &&
-             head->pointer != *set_pointer)
+             head->pointer != key->g17p_dma_root &&
+             head->pointer != set_pointer)
+            continue;
+         if (agx3_uniform_dma_source_ranges(head->source) > ranges_left)
             continue;
          struct agx3_uniform_dma_window w = agx3_uniform_dma_best_window(
             c, taken, groups[g].first, groups[g].end);
@@ -27485,10 +27908,62 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
       while (pick < 0 && window_count) {
          unsigned best = 0;
          for (unsigned i = 1; i < window_count; ++i) {
-            if (windows[i].count > windows[best].count)
+            const bool i_u = windows[i].uncond_count > 0;
+            const bool b_u = windows[best].uncond_count > 0;
+            if (i_u != b_u) {
+               if (i_u)
+                  best = i;
+               continue;
+            }
+            if (i_u) {
+               const uint64_t lhs =
+                  (uint64_t)windows[i].uncond_count *
+                  (windows[best].end - windows[best].start);
+               const uint64_t rhs =
+                  (uint64_t)windows[best].uncond_count *
+                  (windows[i].end - windows[i].start);
+               if (lhs > rhs ||
+                   (lhs == rhs &&
+                    (windows[i].uncond_count > windows[best].uncond_count ||
+                     (windows[i].uncond_count == windows[best].uncond_count &&
+                      (windows[i].count > windows[best].count ||
+                       (windows[i].count == windows[best].count &&
+                        windows[i].end - windows[i].start <
+                           windows[best].end - windows[best].start))))))
+                  best = i;
+               continue;
+            }
+            const uint64_t lhs =
+               (uint64_t)windows[i].count *
+               (windows[best].end - windows[best].start);
+            const uint64_t rhs =
+               (uint64_t)windows[best].count *
+               (windows[i].end - windows[i].start);
+            if (lhs > rhs ||
+                (lhs == rhs &&
+                 (windows[i].count > windows[best].count ||
+                  (windows[i].count == windows[best].count &&
+                   windows[i].end - windows[i].start <
+                      windows[best].end - windows[best].start))))
                best = i;
          }
          const struct agx3_uniform_dma_window *w = &windows[best];
+
+         const unsigned halfs = (w->end - w->start) / 2;
+         if (w->uncond_count == 0) {
+            /* Cold-branch-only spans execute unconditionally on every draw's
+             * Ioto loader while only saving loads on vertices entering the
+             * branch. Never let a conditional-only span add a serial Ioto
+             * memory-wait round or exceed two rounds, and once past round 1
+             * skip single-load conditional-only spans. */
+            struct agx3_uniform_dma_ioto_state next_ioto = ioto;
+            agx3_uniform_dma_ioto_add_range(&next_ioto, halfs);
+            if (next_ioto.round > 2 || next_ioto.round > ioto.round ||
+                (next_ioto.round > 1 && w->count < 2)) {
+               windows[best] = windows[--window_count];
+               continue;
+            }
+         }
 
          /* Results this window would let go: those whose every copied
           * component it holds, so their copies stay contiguous. */
@@ -27501,17 +27976,21 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
          for (unsigned p = 0; p < pair_count; ++p) {
             const unsigned k = pair[p].cand;
             const unsigned e = pair[p].export;
-            if (k < w->first || k > w->last || taken[k])
+            if (k < w->first || k > w->last || taken[k] ||
+                !agx3_uniform_dma_in_window(&c[k], w))
                continue;
             ++held[e];
             if (!--left[e] && held[e] == l.exports[e].pending)
                pick_freed[e] = l.exports[e].copy;
          }
 
-         const unsigned halfs = (w->end - w->start) / 2;
-         const unsigned copies = *vdest - AGX3_UNIFORM_DMA_VIRTUAL;
+         const bool use_hole = halfs == 2 && alloc->hole_head < alloc->hole_tail;
+         const unsigned dest =
+            use_hole ? alloc->holes[alloc->hole_head] : alloc->vdest;
+         const unsigned new_end =
+            MAX2(alloc->end, dest + halfs) - AGX3_UNIFORM_DMA_VIRTUAL;
          if (ALIGN_POT(agx3_uniform_dma_packed_end(&l, pick_freed), 4) +
-                copies + halfs <= limit) {
+                new_end <= limit) {
             pick = best;
             if (l.count)
                memcpy(pending, left, l.count);
@@ -27524,21 +28003,20 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
 
       const struct agx3_uniform_dma_window *w = &windows[pick];
       const unsigned halfs = (w->end - w->start) / 2;
+      const bool use_hole = halfs == 2 && alloc->hole_head < alloc->hole_tail;
+      const unsigned dest =
+         use_hole ? alloc->holes[alloc->hole_head++] : alloc->vdest;
       if (l.count)
          memcpy(freed, pick_freed, l.count * sizeof(freed[0]));
 
       const struct agx3_uniform_dma_candidate *head = &c[w->first];
-      if (head->source == AGX3_UNIFORM_DMA_POINTER &&
-          head->pointer != key->g17p_dma_root)
-         *set_pointer = head->pointer;
-
       if (head->source == AGX3_UNIFORM_DMA_BUFFER) {
          struct agx3_uniform_dma_copied copied;
          copied.count = 0;
          copied.ht = NULL;
          if (w->count <= ARRAY_SIZE(copied.loads)) {
             for (unsigned k = w->first; k <= w->last; ++k) {
-               if (!taken[k]) {
+               if (!taken[k] && agx3_uniform_dma_in_window(&c[k], w)) {
                   copied.loads[copied.count] = c[k].load;
                   copied.cands[copied.count] = &c[k];
                   copied.count++;
@@ -27550,7 +28028,7 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
             else
                _mesa_hash_table_clear(copied_ht, NULL);
             for (unsigned k = w->first; k <= w->last; ++k) {
-               if (!taken[k])
+               if (!taken[k] && agx3_uniform_dma_in_window(&c[k], w))
                   _mesa_hash_table_insert(copied_ht, c[k].load, &c[k]);
             }
             copied.ht = copied_ht;
@@ -27559,13 +28037,13 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
       }
 
       for (unsigned k = w->first; k <= w->last; ++k) {
-         if (taken[k])
+         if (taken[k] || !agx3_uniform_dma_in_window(&c[k], w))
             continue;
          taken[k] = true;
 
          nir_intrinsic_instr *load = c[k].load;
          nir_builder b = nir_builder_at(nir_before_instr(&load->instr));
-         const unsigned offset_B = *vdest * 2 + c[k].offset_B - w->start;
+         const unsigned offset_B = dest * 2 + c[k].offset_B - w->start;
          nir_def *value;
          if (load->def.bit_size == 8) {
             /* Bytes come out of their copied dwords. */
@@ -27591,11 +28069,19 @@ agx3_uniform_dma_take(nir_shader *nir, const struct agx_shader_key *key,
             .source = head->source,
             .pointer = head->pointer,
             .descriptor_B = head->descriptor_B,
-            .dest = *vdest,
+            .dest = dest,
             .halfs = halfs,
             .offset_B = w->start,
+            .index = head->index,
          };
-      *vdest += ALIGN_POT(halfs, 4);
+      ranges_left -= agx3_uniform_dma_source_ranges(head->source);
+      agx3_uniform_dma_ioto_add_range(&ioto, halfs);
+      alloc->end = MAX2(alloc->end, dest + halfs);
+      if (!use_hole) {
+         if ((halfs & 3) == 2 && alloc->hole_tail < ARRAY_SIZE(alloc->holes))
+            alloc->holes[alloc->hole_tail++] = dest + halfs;
+         alloc->vdest += ALIGN_POT(halfs, 4);
+      }
    }
 
    if (copied_ht)
@@ -27979,16 +28465,81 @@ agx3_vertex_preamble_only_forwards(nir_shader *nir,
 }
 
 static unsigned
-agx3_uniform_dma_limit(nir_shader *nir)
+agx3_uniform_dma_limit_for_reserve(nir_shader *nir, unsigned reserve)
 {
    /* Copies end where the constant program's storage does, before the main
     * program's promoted constants, and a fragment shader's uniforms end by
     * AGX3_FRAGMENT_UNIFORM_END. */
-   const unsigned reserve = agx3_uniform_dma_constant_reserve(nir);
    return nir->info.stage == MESA_SHADER_FRAGMENT
              ? AGX3_FRAGMENT_UNIFORM_END -
                   MIN2(reserve, AGX3_FRAGMENT_UNIFORM_END)
              : MIN2(480, AGX_NUM_UNIFORMS - reserve);
+}
+
+/* Order emitted spans by base kind (root -> set -> buffer -> indexed),
+ * grouping spans that share a base contiguously in first-seen base order with
+ * ascending byte offset so agx_ioto_load_core's non-negative-delta base cache
+ * hits across every static span sharing a pointer while preserving first-seen
+ * selection order across distinct buffers. */
+static void
+agx3_uniform_dma_sort_spans(struct agx_shader_info *info, uint16_t root_pointer)
+{
+   const unsigned count = info->agx3_uniform_dma_count;
+   if (count < 2)
+      return;
+
+   uint8_t base_rank[AGX3_UNIFORM_DMA_MAX_SPANS];
+   for (unsigned i = 0; i < count; ++i) {
+      const struct agx3_uniform_dma_span *a = &info->agx3_uniform_dma[i];
+      unsigned rank = i;
+      if (a->source != AGX3_UNIFORM_DMA_INDEXED) {
+         for (unsigned k = 0; k < i; ++k) {
+            const struct agx3_uniform_dma_span *b = &info->agx3_uniform_dma[k];
+            if (a->source == b->source && a->pointer == b->pointer &&
+                (a->source != AGX3_UNIFORM_DMA_BUFFER ||
+                 a->descriptor_B == b->descriptor_B)) {
+               rank = base_rank[k];
+               break;
+            }
+         }
+      }
+      base_rank[i] = (uint8_t)rank;
+   }
+
+   for (unsigned i = 1; i < count; ++i) {
+      const struct agx3_uniform_dma_span cur = info->agx3_uniform_dma[i];
+      const uint8_t cur_rank = base_rank[i];
+      const unsigned cur_grp =
+         cur.source == AGX3_UNIFORM_DMA_POINTER
+            ? (cur.pointer == root_pointer ? 0u : 1u)
+            : (cur.source == AGX3_UNIFORM_DMA_BUFFER ? 2u : 3u);
+      unsigned j = i;
+      while (j > 0) {
+         const struct agx3_uniform_dma_span *prev =
+            &info->agx3_uniform_dma[j - 1];
+         const uint8_t prev_rank = base_rank[j - 1];
+         const unsigned prev_grp =
+            prev->source == AGX3_UNIFORM_DMA_POINTER
+               ? (prev->pointer == root_pointer ? 0u : 1u)
+               : (prev->source == AGX3_UNIFORM_DMA_BUFFER ? 2u : 3u);
+         bool less = false;
+         if (cur_grp != prev_grp)
+            less = cur_grp < prev_grp;
+         else if (cur_rank != prev_rank)
+            less = cur_rank < prev_rank;
+         else if (cur.offset_B != prev->offset_B)
+            less = cur.offset_B < prev->offset_B;
+         else
+            less = cur.dest < prev->dest;
+         if (!less)
+            break;
+         info->agx3_uniform_dma[j] = *prev;
+         base_rank[j] = prev_rank;
+         --j;
+      }
+      info->agx3_uniform_dma[j] = cur;
+      base_rank[j] = cur_rank;
+   }
 }
 
 bool
@@ -28006,33 +28557,42 @@ agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
       return false;
 
    const unsigned exports_end = info->push_count;
-   unsigned vdest = AGX3_UNIFORM_DMA_VIRTUAL;
-   int set_pointer = -1;
+   struct agx3_uniform_dma_alloc alloc = {
+      .vdest = AGX3_UNIFORM_DMA_VIRTUAL,
+      .end = AGX3_UNIFORM_DMA_VIRTUAL,
+   };
    info->agx3_uniform_dma_count = 0;
 
-   unsigned limit = 0;
+   unsigned reserve = 0, limit = 0;
    bool have_limit = false;
 
-   /* Buffers first: copying one also retires its descriptor's loads. */
+   /* Buffers and the root table first: copying a buffer also retires its
+    * descriptor's loads. */
    struct util_dynarray cands = UTIL_DYNARRAY_INIT;
-   agx3_uniform_dma_collect(nir, key, AGX3_UNIFORM_DMA_BUFFER, &cands);
+   agx3_uniform_dma_collect(nir, key, AGX3_UNIFORM_DMA_BUFFER, false, &cands);
+   agx3_uniform_dma_collect(nir, key, AGX3_UNIFORM_DMA_POINTER, false, &cands);
+   agx3_uniform_dma_collect_indexed(nir, key, info, &cands);
    if (util_dynarray_num_elements(&cands, struct agx3_uniform_dma_candidate)) {
-      limit = agx3_uniform_dma_limit(nir);
+      reserve = agx3_uniform_dma_constant_reserve(nir);
+      limit = agx3_uniform_dma_limit_for_reserve(nir, reserve);
       have_limit = true;
-      agx3_uniform_dma_take(nir, key, info, &cands, limit, exports_end, &vdest,
-                            &set_pointer);
+      agx3_uniform_dma_take(nir, key, info, &cands, limit, reserve, exports_end,
+                            &alloc);
    }
 
    if (info->agx3_uniform_dma_count)
       nir_opt_dce(nir);
 
    util_dynarray_clear(&cands);
-   agx3_uniform_dma_collect(nir, key, AGX3_UNIFORM_DMA_POINTER, &cands);
+   agx3_uniform_dma_collect(nir, key, AGX3_UNIFORM_DMA_POINTER, true, &cands);
+   agx3_uniform_dma_collect_indexed(nir, key, info, &cands);
    if (util_dynarray_num_elements(&cands, struct agx3_uniform_dma_candidate)) {
-      if (!have_limit)
-         limit = agx3_uniform_dma_limit(nir);
-      agx3_uniform_dma_take(nir, key, info, &cands, limit, exports_end, &vdest,
-                            &set_pointer);
+      if (!have_limit) {
+         reserve = agx3_uniform_dma_constant_reserve(nir);
+         limit = agx3_uniform_dma_limit_for_reserve(nir, reserve);
+      }
+      agx3_uniform_dma_take(nir, key, info, &cands, limit, reserve, exports_end,
+                            &alloc);
    }
    util_dynarray_fini(&cands);
 
@@ -28060,7 +28620,8 @@ agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
    }
    for (unsigned i = 0; i < info->agx3_uniform_dma_count; ++i)
       info->agx3_uniform_dma[i].dest += start - AGX3_UNIFORM_DMA_VIRTUAL;
-   info->push_count = start + vdest - AGX3_UNIFORM_DMA_VIRTUAL;
+   agx3_uniform_dma_sort_spans(info, key->g17p_dma_root);
+   info->push_count = start + alloc.end - AGX3_UNIFORM_DMA_VIRTUAL;
    assert(info->push_count <= AGX_NUM_UNIFORMS);
    return true;
 }

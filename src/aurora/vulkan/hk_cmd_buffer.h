@@ -1702,6 +1702,9 @@ enum hk_g17p_range_source {
    HK_G17P_RANGE_SOURCE_BUFFER_ZERO,
    HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER,
    HK_G17P_RANGE_SOURCE_SPILLED_RTS,
+   /* The element of a bound descriptor set that a push constant selects
+    * (hk_g17p_dma_indexed_address()). */
+   HK_G17P_RANGE_SOURCE_INDEXED,
    /* No replay recipe for this upload. */
    HK_G17P_RANGE_SOURCE_UPLOADED,
 };
@@ -1779,7 +1782,7 @@ struct hk_g17p_launch {
    bool simple_sources;
    /* These ranges must be checked even when the root is clean. */
    bool recheck_ranges;
-   uint32_t root_src_mask;
+   uint64_t root_src_mask;
    uint16_t push_min_B;
    uint16_t push_size_B;
    /* What a bypassing fragment launch copies of the root: the bytes its shader
@@ -1796,9 +1799,11 @@ struct hk_g17p_launch {
    uint32_t sampler_update_seq;
    uint32_t sampler_count;
    uint8_t source[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   /* Descriptor set of a SET or BUFFER range; HK_G17P_LAUNCH_ROOT_SET for a
-    * BUFFER range whose descriptor is in the root. */
+   /* Descriptor set of a SET, INDEXED or BUFFER range; HK_G17P_LAUNCH_ROOT_SET
+    * for a BUFFER range whose descriptor is in the root. */
    uint8_t set[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   /* Uniform DMA span of an INDEXED range. */
+   uint8_t span[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint16_t start_halfs[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint16_t size_halfs[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    /* Byte of a BUFFER range's descriptor in its root or set. */
@@ -1912,6 +1917,15 @@ struct hk_agx3_dynbuf_range_sync {
    uint8_t range;
 };
 
+/* A range of such a template that reads the descriptor set element a push
+ * constant selects. Its relocations are hk_agx3_dynbuf_ioto_reloc entries with
+ * an index into indexed_ranges[], patched when HK_ROOT_DIRTY_PUSH is set. */
+struct hk_agx3_indexed_range_sync {
+   const struct agx3_uniform_dma_span *span;
+   uint8_t set;
+   uint8_t range;
+};
+
 /* Cached steady-state direct-draw emitter for native AGX3 and M5. It checks
  * command-buffer generations in O(1) on each hk_CmdDraw() / hk_CmdDrawIndexed()
  * call so consecutive draws with
@@ -1999,6 +2013,8 @@ struct hk_agx3_direct_draw_fast {
    uint8_t draw_params_range;
    uint8_t dynbuf_reloc_count;
    uint8_t dynbuf_range_count;
+   uint8_t indexed_reloc_count;
+   uint8_t indexed_range_count;
    uint8_t vb_base_reloc_count;
    uint8_t vb_clamp_reloc_count;
    uint8_t vb_base_range;
@@ -2055,6 +2071,9 @@ struct hk_agx3_direct_draw_fast {
    struct hk_agx3_push_ioto_reloc draw_params_relocs[HK_G17P_PATCH_MAX_RELOCS];
    struct hk_agx3_dynbuf_ioto_reloc dynbuf_relocs[HK_G17P_PATCH_MAX_RELOCS];
    struct hk_agx3_dynbuf_range_sync dynbuf_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct hk_agx3_dynbuf_ioto_reloc indexed_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_indexed_range_sync
+      indexed_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    struct hk_agx3_push_ioto_reloc vb_base_relocs[4];
    struct hk_agx3_push_ioto_reloc vb_clamp_relocs[4];
    struct hk_agx3_vb_slot vb_slots[AGX_MAX_VBUFS];
@@ -4984,7 +5003,7 @@ struct hk_uploader {
    bool needs_clean;
 };
 
-#define HK_G17P_COMPUTE_MAX_RANGES (4u + 2u * AGX3_UNIFORM_DMA_MAX_SPANS)
+#define HK_G17P_COMPUTE_MAX_RANGES (4u + AGX3_UNIFORM_DMA_MAX_RANGES)
 
 /* Materialization record for a G18G oversized-RT-stack launch recorded into a
  * VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT command buffer.  Each
@@ -4997,7 +5016,7 @@ struct hk_rt_stack_replay {
    struct hk_root_descriptor_table root;
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    uint8_t range_count;
-   uint32_t root_range_mask;
+   uint64_t root_range_mask;
    uint64_t shader_va;
    uint32_t shader_binary_size;
    uint32_t scratch_size;
@@ -5024,10 +5043,10 @@ struct hk_g17p_compute_launch_cache {
    uint8_t kind;
    uint16_t range_count;
    uint16_t program_length;
-   uint32_t root_range_mask;
-   uint32_t push_range_mask;
-   uint32_t set_range_mask;
-   uint32_t buffer_range_mask;
+   uint64_t root_range_mask;
+   uint64_t push_range_mask;
+   uint64_t set_range_mask;
+   uint64_t buffer_range_mask;
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
    const void *loader;
@@ -5711,6 +5730,8 @@ struct hk_cmd_buffer {
       } constant_data[MESA_SHADER_STAGES];
       /* vkCmdBindDescriptorBuffersEXT() */
       uint64_t descriptor_buffers[HK_MAX_DESCRIPTOR_BUFFERS];
+      /* Where the VkBuffer at that address ends, 0 if unknown. */
+      uint64_t descriptor_buffer_ends[HK_MAX_DESCRIPTOR_BUFFERS];
       struct hk_conditional_render_state conditional;
 
       /* How the subpass being recorded gets its commands. The runtime begins
@@ -6514,6 +6535,8 @@ struct hk_lazy_twin_site {
          struct hk_fast_link_key_vs link_key;
          uint64_t draw_params;
          uint64_t draw_id_ptr;
+         /* hk_descriptor_state::set_sizes of the draw. */
+         uint32_t set_sizes[HK_MAX_SETS];
          const void *vb_base_cpu;
          const void *vb_clamp_cpu;
          const void *push_cpu;
@@ -6739,6 +6762,7 @@ uint64_t hk_lazy_twin_upload_agx2_fs_usc(
    const struct hk_shader *s, const struct hk_linked_shader *linked,
    uint64_t root_ptr, const struct hk_lazy_twin_site *site);
 bool hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
+                             const uint32_t *set_sizes,
                              const struct hk_shader *s, uint64_t root_ptr,
                              struct agx3_ioto_uniform_range *ranges,
                              size_t max_ranges, size_t *count_io);
@@ -9359,8 +9383,8 @@ struct hk_agx3_multi_draw_ioto_tpl {
    uint16_t length;
    bool cached_cmd_mem;
    uint8_t dyn_reloc_count;
-   uint32_t draw_params_mask;
-   uint32_t draw_id_mask;
+   uint64_t draw_params_mask;
+   uint64_t draw_id_mask;
    struct hk_agx3_multi_draw_ioto_reloc dyn_relocs[HK_G17P_PATCH_MAX_RELOCS];
 };
 
@@ -9930,6 +9954,60 @@ hk_g17p_dma_set_base_from_index(const struct hk_cmd_buffer *cmd, int8_t set_idx)
 
    const uint64_t base = cmd->state.gfx.descriptors.root.sets[set_idx];
    return base ? base : AGX_ZERO_PAGE_ADDRESS;
+}
+
+/* The address an AGX3_UNIFORM_DMA_INDEXED span reads: the element that the push
+ * constants select in the set of set_B bytes at set_addr. An application may
+ * leave a push constant that a draw does not use undefined, so the element can
+ * lie past the end of the set, where nothing may be mapped: read the zero page
+ * there. Each span stays within one stride-aligned element (and one 16 KiB
+ * page when stride > 16 KiB), so when it starts in the set it cannot straddle
+ * a 16 KiB-aligned set_end to zero an in-bounds prefix, and any trailing bytes
+ * past a non-page-aligned set_end stay within the set's last mapped page. */
+static inline uint64_t
+hk_g17p_dma_indexed_address(const struct agx3_uniform_dma_span *span,
+                            uint64_t set_addr, uint32_t set_B,
+                            const uint8_t push[HK_MAX_PUSH_SIZE])
+{
+   assert(span->source == AGX3_UNIFORM_DMA_INDEXED);
+   uint32_t value;
+   memcpy(&value,
+          push + (span->descriptor_B - hk_root_descriptor_offset(push)),
+          sizeof(value));
+   const uint64_t offset =
+      agx3_uniform_dma_index_B(&span->index, value) + span->offset_B;
+   if (!set_addr || offset >= set_B || set_addr > UINT64_MAX - set_B)
+      return AGX_ZERO_PAGE_ADDRESS;
+   const uint64_t set_end = set_addr + set_B;
+   if (set_end > UINT64_MAX - UINT64_C(16383))
+      return AGX_ZERO_PAGE_ADDRESS;
+   const uint64_t address = set_addr + offset;
+   const uint64_t page_end = ALIGN_POT(set_end, UINT64_C(16384));
+   return 2u * (uint64_t)span->halfs <= page_end - address
+             ? address
+             : AGX_ZERO_PAGE_ADDRESS;
+}
+
+/* Whether the push constant and the uniforms an AGX3_UNIFORM_DMA_INDEXED span
+ * names exist, and the span stays within one stride-aligned element (and one
+ * 16 KiB page when stride > 16 KiB). */
+static inline bool
+hk_g17p_dma_indexed_valid(const struct agx3_uniform_dma_span *span)
+{
+   const unsigned push_B = hk_root_descriptor_offset(push);
+   if (span->descriptor_B < push_B ||
+       span->descriptor_B + 4u > push_B + HK_MAX_PUSH_SIZE ||
+       (span->descriptor_B & 3) || (span->offset_B & 3) ||
+       !span->halfs || (span->halfs & 1) ||
+       span->index.shift < 2 || span->index.shift >= 32)
+      return false;
+
+   const unsigned align_shift = MIN2((unsigned)span->index.shift, 14u);
+   const uint64_t end_B =
+      (uint64_t)span->offset_B + 2u * (uint64_t)span->halfs;
+   const uint64_t stride_end =
+      ((uint64_t)(span->offset_B >> align_shift) + 1u) << align_shift;
+   return end_B <= stride_end;
 }
 
 struct agx3_ioto_uniform_range;

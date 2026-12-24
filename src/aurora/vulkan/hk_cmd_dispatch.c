@@ -1770,10 +1770,10 @@ hk_g17p_compute_shader_supported(const struct agx_device *adev,
  * legacy USC builder uploads.  Ioto copies these byte-identical ranges into
  * the uniform file before launching the compute-stage binary. */
 struct hk_g17p_compute_range_meta {
-   uint32_t root_range_mask;
-   uint32_t push_range_mask;
-   uint32_t set_range_mask;
-   uint32_t buffer_range_mask;
+   uint64_t root_range_mask;
+   uint64_t push_range_mask;
+   uint64_t set_range_mask;
+   uint64_t buffer_range_mask;
    bool has_non_fast_dma;
    uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];
    uint16_t buf_desc_offsets[HK_G17P_COMPUTE_MAX_RANGES];
@@ -1941,10 +1941,10 @@ hk_g17p_compute_uniform_ranges_ex(
                                 hk_shader_root_size(s), &ranges[0]))
       return false;
 
-   uint32_t root_mask = BITFIELD_BIT(0);
-   uint32_t push_mask = 0;
-   uint32_t set_mask = 0;
-   uint32_t buffer_mask = 0;
+   uint64_t root_mask = BITFIELD64_BIT(0);
+   uint64_t push_mask = 0;
+   uint64_t set_mask = 0;
+   uint64_t buffer_mask = 0;
    bool has_non_fast_dma = false;
    size_t count = 1;
    if (texture_pointers) {
@@ -1979,14 +1979,14 @@ hk_g17p_compute_uniform_ranges_ex(
          if (meta_out) {
             for (size_t i = dma_start; i < count; ++i) {
                if (sources[i] == HK_G17P_RANGE_SOURCE_ROOT) {
-                  root_mask |= BITFIELD_BIT(i);
+                  root_mask |= BITFIELD64_BIT(i);
                } else if (sources[i] == HK_G17P_RANGE_SOURCE_PUSH) {
-                  root_mask |= BITFIELD_BIT(i);
-                  push_mask |= BITFIELD_BIT(i);
+                  root_mask |= BITFIELD64_BIT(i);
+                  push_mask |= BITFIELD64_BIT(i);
                } else if (sources[i] == HK_G17P_RANGE_SOURCE_SET) {
-                  set_mask |= BITFIELD_BIT(i);
+                  set_mask |= BITFIELD64_BIT(i);
                } else if (sources[i] == HK_G17P_RANGE_SOURCE_BUFFER) {
-                  buffer_mask |= BITFIELD_BIT(i);
+                  buffer_mask |= BITFIELD64_BIT(i);
                } else {
                   has_non_fast_dma = true;
                }
@@ -1996,7 +1996,7 @@ hk_g17p_compute_uniform_ranges_ex(
                const unsigned dma_root_uniform = s->info.agx3_root_uniform;
                for (unsigned k = 0; k < dma_count; ++k) {
                   const size_t idx = dma_start + k;
-                  const uint32_t bit = BITFIELD_BIT(idx);
+                  const uint64_t bit = BITFIELD64_BIT(idx);
                   const struct agx3_uniform_dma_span *span =
                      &s->b.info.agx3_uniform_dma[k];
                   if (set_mask & bit) {
@@ -2236,9 +2236,9 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          bool patch_ranges_ok = true;
          for (unsigned i = 0; i < cache->range_count; ++i) {
             ranges[i] = cache->ranges[i];
-            if (cache->root_range_mask & BITFIELD_BIT(i)) {
+            if (cache->root_range_mask & BITFIELD64_BIT(i)) {
                ranges[i].address += delta;
-            } else if (!same_np && (cache->set_range_mask & BITFIELD_BIT(i))) {
+            } else if (!same_np && (cache->set_range_mask & BITFIELD64_BIT(i))) {
                const uint64_t set_base = desc->root.sets[cache->set_ids[i]];
                const uint32_t off_B = cache->set_offsets[i];
                if (set_base > UINT64_MAX - off_B) {
@@ -2253,7 +2253,7 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                }
                ranges[i].address = addr;
             } else if (!same_np &&
-                       (cache->buffer_range_mask & BITFIELD_BIT(i))) {
+                       (cache->buffer_range_mask & BITFIELD64_BIT(i))) {
                struct hk_buffer_address buffer;
                const int set =
                   cache->set_ids[i] == HK_G17P_LAUNCH_ROOT_SET
@@ -6115,11 +6115,11 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
              ce->key.range_count == rc && rc <= AGX3D_IOTO_PATCH_MAX_RANGES &&
              ce->len > 0 && ce->len <= sizeof(g18_cs_cache->bytes[0])) {
             const uint64_t delta = root - fcache->root_ptr;
-            const uint32_t rmask = fcache->root_range_mask;
+            const uint64_t rmask = fcache->root_range_mask;
             uint64_t fast_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
             bool ok = true;
             for (unsigned r = 0; r < rc; ++r) {
-               const bool is_root = (rmask & BITFIELD_BIT(r)) != 0;
+               const bool is_root = (rmask & BITFIELD64_BIT(r)) != 0;
                const uint64_t addr =
                   fcache->ranges[r].address + (is_root ? delta : 0);
                fast_addrs[r] = addr;
@@ -6823,7 +6823,7 @@ hk_g18_materialize_rt_stack_launch(
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    for (unsigned r = 0; r < replay->range_count; ++r) {
       ranges[r] = replay->ranges[r];
-      if (replay->root_range_mask & BITFIELD_BIT(r)) {
+      if (replay->root_range_mask & BITFIELD64_BIT(r)) {
          if (ranges[r].address < replay->orig_root_va)
             return false;
          const uint64_t off = ranges[r].address - replay->orig_root_va;
@@ -9090,23 +9090,23 @@ hk_select_gemm_cmat(struct hk_cmd_buffer *cmd, struct hk_api_shader *api,
 
 static bool
 hk_g17p_cs_loader_has_patch_conflict(const struct hk_g17p_loader *l,
-                                     uint32_t group_a_mask,
-                                     uint32_t group_b_mask,
-                                     uint32_t indep_mask)
+                                     uint64_t group_a_mask,
+                                     uint64_t group_b_mask,
+                                     uint64_t indep_mask)
 {
    if (!l->plan.shared)
       return false;
    for (unsigned i = 0; i < l->plan.range_count; ++i) {
       const unsigned leader = l->plan.leader[i];
-      if ((indep_mask & BITFIELD_BIT(i)) && leader != i)
+      if ((indep_mask & BITFIELD64_BIT(i)) && leader != i)
          return true;
-      if ((indep_mask & BITFIELD_BIT(leader)) && i != leader)
+      if ((indep_mask & BITFIELD64_BIT(leader)) && i != leader)
          return true;
-      if (((group_a_mask & BITFIELD_BIT(i)) != 0) !=
-          ((group_a_mask & BITFIELD_BIT(leader)) != 0))
+      if (((group_a_mask & BITFIELD64_BIT(i)) != 0) !=
+          ((group_a_mask & BITFIELD64_BIT(leader)) != 0))
          return true;
-      if (((group_b_mask & BITFIELD_BIT(i)) != 0) !=
-          ((group_b_mask & BITFIELD_BIT(leader)) != 0))
+      if (((group_b_mask & BITFIELD64_BIT(i)) != 0) !=
+          ((group_b_mask & BITFIELD64_BIT(leader)) != 0))
          return true;
    }
    return false;
@@ -9117,8 +9117,8 @@ hk_g17p_cs_loader_for_fast(struct hk_device *dev, struct hk_shader *s,
                            struct hk_linked_shader *linked,
                            const struct hk_g17p_compute_launch_cache *cache,
                            const struct hk_g17p_loader *l,
-                           uint32_t group_a_mask, uint32_t group_b_mask,
-                           uint32_t indep_mask)
+                           uint64_t group_a_mask, uint64_t group_b_mask,
+                           uint64_t indep_mask)
 {
    if (hk_g17p_cs_loader_has_patch_conflict(l, group_a_mask, group_b_mask,
                                             indep_mask)) {
@@ -9143,14 +9143,14 @@ hk_g17p_cs_loader_for_fast(struct hk_device *dev, struct hk_shader *s,
 static bool
 hk_g17p_cs_collect_set_relocs(const struct hk_g17p_loader *l,
                               const struct hk_g17p_compute_launch_cache *cache,
-                              uint32_t set_mask,
+                              uint64_t set_mask,
                               struct hk_agx3_set_ioto_reloc out[HK_G17P_PATCH_MAX_RELOCS],
                               uint8_t *count_out)
 {
    uint8_t count = 0;
    for (unsigned r = 0; r < l->plan.reloc_count; ++r) {
       const struct hk_g17p_patch_reloc *rel = &l->plan.relocs[r];
-      if (!(set_mask & BITFIELD_BIT(rel->range)))
+      if (!(set_mask & BITFIELD64_BIT(rel->range)))
          continue;
       const uint8_t set = cache->set_ids[rel->range];
       if (set >= HK_MAX_SETS || count >= HK_G17P_PATCH_MAX_RELOCS)
@@ -9736,9 +9736,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             !s->info.agx3_txf_texture_valid &&
             !s->info.agx3_storage_image_valid &&
             !s->info.agx3_sampled_storage_valid;
-         const uint32_t set_mask =
+         const uint64_t set_mask =
             non_push_desc_safe ? cache->set_range_mask : 0;
-         const uint32_t push_mask = cache->push_range_mask;
+         const uint64_t push_mask = cache->push_range_mask;
          const bool uses_root_uniform =
             !s->b.info.agx3_root_uniform_usage_valid ||
             s->b.info.agx3_main_uses_root_uniform ||
@@ -9748,10 +9748,10 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          const uint64_t push_lo_va =
             cache->root_ptr + hk_root_descriptor_offset(push);
          const uint64_t push_hi_va = push_lo_va + HK_MAX_PUSH_SIZE;
-         const uint32_t other_root_mask =
-            cache->root_range_mask & ~push_mask & ~BITFIELD_BIT(0);
+         const uint64_t other_root_mask =
+            cache->root_range_mask & ~push_mask & ~BITFIELD64_BIT(0);
          for (unsigned i = 0; other_root_mask && i < cache->range_count; ++i) {
-            if (!(other_root_mask & BITFIELD_BIT(i)))
+            if (!(other_root_mask & BITFIELD64_BIT(i)))
                continue;
             const uint64_t r_lo = cache->ranges[i].address;
             const uint64_t r_hi = r_lo + 2u * (uint64_t)cache->ranges[i].size_halfs;
@@ -9769,9 +9769,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          const bool want_sets_slice =
             !late_lazy && root_ptr_unused && other_root_mask == 0 &&
             non_push_desc_safe &&
-            (cache->root_range_mask & BITFIELD_BIT(0)) != 0 &&
+            (cache->root_range_mask & BITFIELD64_BIT(0)) != 0 &&
             s->info.set_count > 0 && cache->ranges[0].address == cache->root_ptr;
-         const uint32_t root_non_push_mask =
+         const uint64_t root_non_push_mask =
             non_push_desc_safe ? (cache->root_range_mask & ~push_mask) : 0;
          const bool want_root_non_push =
             want_push && non_push_desc_safe && !want_sets_slice &&
@@ -9787,8 +9787,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             fast->desc_rebind_ready = non_push_desc_safe;
          } else if (want_push || want_sets_slice ||
                     (root_ptr_unused && other_root_mask == 0 && want_set_dma)) {
-            const uint32_t root_group_mask =
-               want_sets_slice    ? BITFIELD_BIT(0)
+            const uint64_t root_group_mask =
+               want_sets_slice    ? BITFIELD64_BIT(0)
                : want_root_non_push ? root_non_push_mask
                                     : 0;
             const struct hk_g17p_loader *pl = hk_g17p_cs_loader_for_fast(
@@ -9804,7 +9804,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                      cache->root_ptr + hk_root_descriptor_offset(push);
                   push_ok = true;
                   for (unsigned i = 0; i < cache->range_count; ++i) {
-                     if (!(push_mask & BITFIELD_BIT(i)))
+                     if (!(push_mask & BITFIELD64_BIT(i)))
                         continue;
                      const uint64_t addr = cache->ranges[i].address;
                      const uint32_t len_B = 2u * cache->ranges[i].size_halfs;
@@ -9823,7 +9823,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                      for (unsigned r = 0; r < pl->plan.reloc_count; ++r) {
                         const struct hk_g17p_patch_reloc *rel =
                            &pl->plan.relocs[r];
-                        if (!(push_mask & BITFIELD_BIT(rel->range)))
+                        if (!(push_mask & BITFIELD64_BIT(rel->range)))
                            continue;
                         const uint32_t rel_B =
                            (uint32_t)(cache->ranges[rel->range].address -
@@ -9847,7 +9847,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                   for (unsigned r = 0; r < pl->plan.reloc_count; ++r) {
                      const struct hk_g17p_patch_reloc *rel =
                         &pl->plan.relocs[r];
-                     if (!(root_group_mask & BITFIELD_BIT(rel->range)))
+                     if (!(root_group_mask & BITFIELD64_BIT(rel->range)))
                         continue;
                      const uint64_t addr = cache->ranges[rel->range].address;
                      if (root0_rel_count >= ARRAY_SIZE(fast->root0_relocs) ||
@@ -9915,7 +9915,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
              !fast->desc_rebind_ready &&
              (fast->root_patch_ready || set_mask != 0) && l->length &&
              l->length <= sizeof(fast->ioto_bytes)) {
-            const uint32_t root_mask = cache->root_range_mask;
+            const uint64_t root_mask = cache->root_range_mask;
             const struct hk_g17p_loader *rl = hk_g17p_cs_loader_for_fast(
                dev, s, linked, cache, l, root_mask, 0, set_mask);
             if (rl) {
@@ -9923,7 +9923,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                bool rels_ok = true;
                for (unsigned r = 0; r < rl->plan.reloc_count; ++r) {
                   const struct hk_g17p_patch_reloc *rel = &rl->plan.relocs[r];
-                  if (!(root_mask & BITFIELD_BIT(rel->range)))
+                  if (!(root_mask & BITFIELD64_BIT(rel->range)))
                      continue;
                   const uint64_t addr = cache->ranges[rel->range].address;
                   if (addr < cache->root_ptr ||
@@ -10246,7 +10246,7 @@ hk_agx3_fast_direct_dispatch_repatch_root(
       struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
       for (unsigned i = 0; i < cache->range_count; ++i) {
          ranges[i] = cache->ranges[i];
-         if (non_push_changed && (cache->set_range_mask & BITFIELD_BIT(i))) {
+         if (non_push_changed && (cache->set_range_mask & BITFIELD64_BIT(i))) {
             const uint64_t set_base = desc->root.sets[cache->set_ids[i]];
             const uint32_t off_B = cache->set_offsets[i];
             if (unlikely(set_base > UINT64_MAX - off_B))
@@ -10271,7 +10271,7 @@ hk_agx3_fast_direct_dispatch_repatch_root(
          const struct hk_g17p_patch_reloc *rel =
             &l->plan.relocs[l->plan.short_relocs[k]];
          uint64_t addr = ranges[rel->range].address;
-         if (cache->root_range_mask & BITFIELD_BIT(rel->range)) {
+         if (cache->root_range_mask & BITFIELD64_BIT(rel->range)) {
             if (!have_cand_root)
                return false;
             addr += cand_delta;
@@ -10290,7 +10290,7 @@ hk_agx3_fast_direct_dispatch_repatch_root(
           (non_push_changed && cache->set_range_mask != 0)) {
          const uint64_t delta = root_ptr - cache->root_ptr;
          for (unsigned i = 0; i < cache->range_count; ++i) {
-            if (cache->root_range_mask & BITFIELD_BIT(i))
+            if (cache->root_range_mask & BITFIELD64_BIT(i))
                ranges[i].address += delta;
          }
          if (unlikely(!hk_g17p_patch_plan_fits(&l->plan, ranges)))
@@ -11312,7 +11312,7 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
          count++;
       }
       if (dma_count &&
-          !hk_lazy_twin_dma_ranges(root_cpu, s, root_ptr, ranges,
+          !hk_lazy_twin_dma_ranges(root_cpu, NULL, s, root_ptr, ranges,
                                    HK_G17P_COMPUTE_MAX_RANGES, &count))
          return false;
    }

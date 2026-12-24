@@ -2665,18 +2665,22 @@ test_compute_relocation_transactional_guards(void)
    return 0;
 }
 
-/* The largest vertex layout of the collector: twenty ranges that fill the
+/* The largest vertex layout of the collector: all ranges, which fill the
  * uniform file. The launch has no path without a patchable loader, so the
  * program and its relocations must fit whether the ranges share bases or each
  * have their own. */
 static int
-test_g17p_twenty_range_vertex_loader(void)
+test_g17p_largest_vertex_loader(void)
 {
    /* The ray query block, heap pointers, attribute bases and clamps, draw
-    * parameters, draw ID, root and constants, then six spans in two parts. */
+    * parameters, draw ID, root and constants, then fifty-six DMA ranges
+    * filling the 512-half uniform file within the 128-chunk limit. */
    static const uint16_t sizes[] = {
-      168, 8, 64, 32, 4, 2, 36, 6, 16, 16, 16, 16,
-      16,  16, 16, 16, 16, 16, 16, 16,
+      168, 8, 64, 32, 4, 2, 36, 6,
+      4,   4, 4,  4,  4, 4, 4,  4, 4, 4, 4, 4, 4, 4, 4, 4,
+      4,   4, 4,  4,  4, 4, 4,  4, 4, 4, 4, 4, 4, 4, 4, 4,
+      4,   4, 4,  4,  4, 4, 4,  4,
+      2,   2, 2,  2,  2, 2, 2,  2, 2, 2, 2, 2, 2, 2, 2, 2,
    };
    static const enum agx_chip chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P,
@@ -2691,7 +2695,7 @@ test_g17p_twenty_range_vertex_loader(void)
       };
       halfs += sizes[i];
    }
-   CHECK(ARRAY_SIZE(sizes) == 20 && halfs == 512);
+   CHECK(ARRAY_SIZE(sizes) == HK_AGX3_G17P_GRAPHICS_MAX_RANGES && halfs == 512);
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
       for (unsigned independent = 0; independent < 2; ++independent) {
@@ -2733,6 +2737,104 @@ test_g17p_twenty_range_vertex_loader(void)
                           t.program.length));
          }
       }
+   }
+   return 0;
+}
+
+/* Per-range independence mask: static root/UBO/zero-page ranges share bases
+ * and compact LDIMMs while only masked (indexed/dynamic) ranges isolate their
+ * bases, even when an independent range aliases AGX_ZERO_PAGE_ADDRESS or a
+ * static cluster on the template draw. */
+static int
+test_g17p_patchable_mask_and_plan(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S};
+   const uint64_t root_va = UINT64_C(0x10001990240);
+   const uint64_t ubo_va = UINT64_C(0x12002000100);
+   const uint64_t zero_va = UINT64_C(0x0000002000);
+   const struct agx3_ioto_uniform_range ranges[] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = root_va},
+      {.start_halfs = 8, .size_halfs = 8, .address = root_va + 0x100},
+      {.start_halfs = 16, .size_halfs = 8, .address = root_va + 0x200},
+      {.start_halfs = 24, .size_halfs = 8, .address = root_va + 0x300},
+      {.start_halfs = 32, .size_halfs = 8, .address = ubo_va},
+      {.start_halfs = 40, .size_halfs = 8, .address = ubo_va + 0x80},
+      {.start_halfs = 48, .size_halfs = 4, .address = zero_va},
+      /* Masked independent ranges intentionally aliasing zero_va & root_va. */
+      {.start_halfs = 52, .size_halfs = 4, .address = zero_va},
+      {.start_halfs = 56, .size_halfs = 4, .address = root_va + 0x40},
+      /* Trailing static range in the root cluster after masked ranges. */
+      {.start_halfs = 60, .size_halfs = 8, .address = root_va + 0x400},
+   };
+   const uint64_t ind_mask = BITFIELD64_BIT(7) | BITFIELD64_BIT(8);
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const struct hk_agx3_g17p_graphics_program_desc base_desc = {
+         .program_va = UINT64_C(0x10001990240),
+         .shader_va = UINT64_C(0x10000000080),
+         .uniform_ranges = ranges,
+         .uniform_range_count = ARRAY_SIZE(ranges),
+         .shader_binary_size = 512,
+         .nr_gprs = 16,
+         .compiler_d_valid = true,
+         .compiler_d = 128,
+         .imageblock = AGX_IOTO_G17P_IMAGEBLOCK_8B_1X_32X32,
+         .usc_clusters = 20,
+      };
+      struct hk_agx3_g17p_graphics_program_desc glob_desc = base_desc;
+      glob_desc.patchable = true;
+      struct hk_agx3_g17p_graphics_program_desc mask_desc = base_desc;
+      mask_desc.patchable_mask = ind_mask;
+
+      static struct agx3_g17p_graphics_program_template t_glob, t_mask;
+      CHECK(hk_agx3_g17p_graphics_program_template_generate(
+         chips[c], &glob_desc, &t_glob));
+      CHECK(hk_agx3_g17p_graphics_program_template_generate(
+         chips[c], &mask_desc, &t_mask));
+
+      CHECK(t_glob.relocation_count == ARRAY_SIZE(ranges));
+      CHECK(t_mask.relocation_count == 5);
+      CHECK(t_mask.program.length < t_glob.program.length);
+
+      struct hk_g17p_patch_plan plan;
+      CHECK(hk_g17p_patch_plan_init_mask(
+         &plan, ranges, ARRAY_SIZE(ranges), t_mask.relocations,
+         t_mask.relocation_count, t_mask.program.length, ind_mask));
+      CHECK(plan.shared);
+      CHECK(plan.leader[0] == 0 && plan.leader[1] == 0 && plan.leader[2] == 0 &&
+            plan.leader[3] == 0 && plan.leader[9] == 0);
+      CHECK(plan.leader[4] == 4 && plan.leader[5] == 4);
+      CHECK(plan.leader[6] == 6);
+      CHECK(plan.leader[7] == 7 && plan.leader[8] == 8);
+
+      /* Retarget root cluster coherently and move both independent ranges to
+       * completely unrelated 48-bit addresses. */
+      struct agx3_ioto_uniform_range moved[ARRAY_SIZE(ranges)];
+      memcpy(moved, ranges, sizeof(moved));
+      const uint64_t root_shift = UINT64_C(0x40000);
+      moved[0].address += root_shift;
+      moved[1].address += root_shift;
+      moved[2].address += root_shift;
+      moved[3].address += root_shift;
+      moved[9].address += root_shift;
+      moved[7].address = UINT64_C(0x34000000100);
+      moved[8].address = UINT64_C(0x56000000200);
+
+      CHECK(hk_g17p_patch_plan_fits(&plan, moved));
+      hk_g17p_patch_plan_apply(&plan, moved, t_mask.program.bytes);
+
+      struct hk_agx3_g17p_graphics_program_desc moved_desc = mask_desc;
+      moved_desc.uniform_ranges = moved;
+      static struct agx3_g17p_graphics_program_template expected;
+      CHECK(hk_agx3_g17p_graphics_program_template_generate(
+         chips[c], &moved_desc, &expected));
+      CHECK(t_mask.program.length == expected.program.length &&
+            memcmp(t_mask.program.bytes, expected.program.bytes,
+                   t_mask.program.length) == 0);
+
+      /* Breaking a static cluster's relative offset must be rejected. */
+      moved[1].address += UINT64_C(0x100000);
+      CHECK(!hk_g17p_patch_plan_fits(&plan, moved));
    }
    return 0;
 }
@@ -2779,7 +2881,8 @@ main(int argc, char **argv)
        test_rodata_and_blend_va_bounds() ||
        test_compute_imageblock_stride_truncation() ||
        test_compute_relocation_transactional_guards() ||
-       test_g17p_twenty_range_vertex_loader())
+       test_g17p_largest_vertex_loader() ||
+       test_g17p_patchable_mask_and_plan())
       return 1;
 
    printf("Borealis AGX3 Ioto program core: %u checks passed\n", checks);
