@@ -906,6 +906,27 @@ if with_tests and with_tools.contains('drm-shim')
       ],
       suite : ['asahi'],
     )
+
+    # The state tracker does this for a driver without clip planes, and that
+    # is the same on every chip.
+    asahi_clip_distance_enable_test = executable(
+      'asahi-clip-distance-enable',
+      files('tests/test-agx-clip-distance-enable.c'),
+      include_directories : [inc_include],
+      dependencies : [dep_dl],
+    )
+    test(
+      'asahi-clip-distance-enable',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_clip_distance_enable_test],
+      env : [
+        'ASAHI_SHIM_CHIP=g13g',
+        'GALLIUM_NOOP=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        '__EGL_VENDOR_LIBRARY_FILENAMES=' + join_paths(meson.project_build_root(), 'src/egl/devenv_glvnd_egl.json'),
+      ],
+      suite : ['asahi'],
+    )
   endif
 
   asahi_submit_test = executable(

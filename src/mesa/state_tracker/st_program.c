@@ -901,6 +901,12 @@ st_create_common_variant(struct st_context *st,
       NIR_PASS(finalize, state.ir.nir, drop_clip_dist);
    }
 
+   if (key->disable_clip_dist) {
+      assert(!options->unify_interfaces);
+      NIR_PASS(finalize, state.ir.nir, nir_lower_clip_disable,
+               ~key->disable_clip_dist);
+   }
+
    if (!st->screen->caps.gl_clamp &&
          (key->gl_clamp[0] || key->gl_clamp[1] || key->gl_clamp[2])) {
       nir_lower_tex_options tex_opts = {0};
@@ -1016,13 +1022,14 @@ st_get_common_variant(struct st_context *st,
    if (!v) {
       if (prog->variants != NULL) {
          _mesa_perf_debug(st->ctx, MESA_DEBUG_SEVERITY_MEDIUM,
-                          "Compiling %s shader variant (%s%s%s%s%s%s%s)",
+                          "Compiling %s shader variant (%s%s%s%s%s%s%s%s)",
                           _mesa_shader_stage_to_string(prog->info.stage),
                           key->passthrough_edgeflags ? "edgeflags," : "",
                           key->clamp_color ? "clamp_color," : "",
                           key->export_point_size ? "point_size," : "",
                           key->lower_ucp ? "ucp," : "",
                           key->drop_clip_dist ? "drop_clip_dist," : "",
+                          key->disable_clip_dist ? "disable_clip_dist," : "",
                           key->is_draw_shader ? "draw," : "",
                           key->gl_clamp[0] || key->gl_clamp[1] || key->gl_clamp[2] ? "GL_CLAMP," : "");
       }
