@@ -675,7 +675,20 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
    const bool g18_msaa = agx_g18_msaa4_tib(cache->dev, &key->tib);
    const bool g18_resolve =
       g18_msaa && !key->multisample_store;
-   if (g18g && !key->mixed_mrt) {
+   if (key->dual_store_rt0) {
+      if (key->op[0] != AGX_EOT_STORE ||
+          key->tib.nr_samples != 1 || key->tib.layered ||
+          key->tib.spilled[0] ||
+          agx_tilebuffer_offset_B(&key->tib, 0) != 0 ||
+          key->store_and_resolve || key->m5_store_and_resolve ||
+          key->multisample_store || key->resolve_mask)
+         return NULL;
+      for (unsigned rt = 1; rt < ARRAY_SIZE(key->op); ++rt) {
+         if (key->op[rt] != AGX_BG_EOT_NONE)
+            return NULL;
+      }
+   }
+   if (g18g && !key->mixed_mrt && !key->dual_store_rt0) {
       /* The compiler substitutes Apple's 78-byte native text for the G17G RT0
        * store, and it has that text for a U8NORM imageblock only, so the gate
        * is the block store's physical format rather than a list of logical
@@ -716,10 +729,13 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
       m5_stores += key->op[rt] == AGX_EOT_STORE;
    const bool m5_layered_pair = agx_chip_hal300_path(cache->dev->chip) &&
       key->tib.layered && key->m5_store_and_resolve;
+   const bool m5_dual_store = agx_chip_hal300_path(cache->dev->chip) &&
+      key->dual_store_rt0;
    if ((agx_chip_g17_m5(cache->dev->chip) ||
-        (g18g && (key->mixed_mrt || m5_layered_pair))) &&
+        (g18g && (key->mixed_mrt || m5_layered_pair || m5_dual_store))) &&
        m5_stores &&
-       (m5_stores > 1 || key->op[0] != AGX_EOT_STORE || m5_layered_pair)) {
+       (m5_stores > 1 || key->op[0] != AGX_EOT_STORE ||
+        m5_layered_pair || m5_dual_store)) {
       if (agx_tilebuffer_spills(&key->tib))
          return NULL;
       uint8_t selectors[8];
@@ -738,6 +754,11 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
       size_t size;
       if (m5_layered_pair) {
          if (m5_stores != 1 || !key->multisample_store)
+            return NULL;
+         selectors[1] = selectors[0];
+         m5_stores = 2;
+      } else if (m5_dual_store) {
+         if (m5_stores != 1)
             return NULL;
          selectors[1] = selectors[0];
          m5_stores = 2;
@@ -790,7 +811,8 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
 
    const unsigned rgba8_mask = agx_g17p_rgba8_mrt_mask(&key->tib);
    const unsigned active_count = util_bitcount(rgba8_mask);
-   if (agx_chip_native_agx3(cache->dev->chip) && rgba8_mask) {
+   if (agx_chip_native_agx3(cache->dev->chip) && rgba8_mask &&
+       !key->dual_store_rt0) {
       /* EOT partitions are physical offset/sample-stride quotients, not
        * fragment synchronization classes. All these compact offsets stay
        * in partition zero; native PBEs and offset arguments use active order. */
@@ -934,14 +956,14 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
          .image_array = key->tib.layered,
          .explicit_coord = explicit);
 
-      if (key->store_and_resolve) {
-         /* Resolving is non-destructive: first preserve the source samples,
-          * then resolve the same imageblock through a different PBE. The
-          * compiler key supplies each output's native dimension class. */
+      if (key->store_and_resolve || key->dual_store_rt0) {
+         /* Either store-and-resolve (MSAA) or dual-store copy (1x) emits a
+          * second non-destructive store from the same imageblock offset
+          * through PBE1. */
          nir_image_store_block_agx(
             &b, nir_imm_intN_t(&b, 1, 16), nir_imm_int(&b, offset_B), coords,
             .format = physical, .image_dim = GLSL_SAMPLER_DIM_2D,
-            .image_array = false, .explicit_coord = true);
+            .image_array = false, .explicit_coord = explicit);
       }
    }
 
@@ -986,6 +1008,19 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             compiler_key.g17p_mrt_eot_selectors[1] =
                agx_mrt_eot_selector(cache->dev->chip,
                                     key->tib.logical_format[0]);
+      } else if (key->dual_store_rt0) {
+         assert(stores == 1);
+         const uint8_t sel =
+            agx_mrt_eot_selector(cache->dev->chip,
+                                 key->tib.logical_format[0]);
+         if (sel != 0x15 && sel != 0x35 && sel != 0x55 &&
+             sel != 0x75 && sel != 0x95) {
+            ralloc_free(b.shader);
+            return NULL;
+         }
+         compiler_key.g17p_mrt_eot_count = 2;
+         compiler_key.g17p_mrt_eot_selectors[0] = sel;
+         compiler_key.g17p_mrt_eot_selectors[1] = sel;
       } else if (stores > 1 &&
                  stores <= ARRAY_SIZE(compiler_key.g17p_mrt_eot_selectors)) {
          /* Native1130 (run 1139): Apple's mixed-format end of tile stores
@@ -1011,7 +1046,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
    }
 
    compiler_key.g17p_r11g11b10_mrt_eot =
-      agx_chip_native_agx3(cache->dev->chip) &&
+      agx_chip_native_agx3(cache->dev->chip) && !key->dual_store_rt0 &&
       agx_g17p_classify_mrt(&key->tib) == AGX_G17P_MRT_R11G11B10;
 
    return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, NULL, error);

@@ -26,6 +26,7 @@
 
 #include "hk_device.h"
 #include "hk_device_memory.h"
+#include "hk_fs_pixel_copy.h"
 #include "hk_identity_copy4.h"
 #include "hk_meta_gs_cache.h"
 #include "hk_nir_root_size.h"
@@ -271,6 +272,9 @@ struct hk_shader_info {
           * triangle fan to C while the pipeline does not rule those draws out,
           * so it has a hk_shader::first_fan_variant. */
          bool needs_first_fan_variant;
+         /* Pre-lowering proof that the fragment shader is a side-effect-free
+          * 1:1 copy from one static 2D texture to FRAG_RESULT_DATA0. */
+         struct hk_fs_copy_1to1 copy_1to1;
       } fs;
 
       struct {

@@ -162,6 +162,8 @@ hk_files = files(
   'hk_queue_flush.h',
   'hk_frame_anatomy.c',
   'hk_frame_anatomy.h',
+  'hk_fs_pixel_copy.c',
+  'hk_fs_pixel_copy.h',
   'hk_sampler.c',
   'hk_sampler.h',
   'hk_shader.c',
@@ -4294,6 +4296,15 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_meta_resolve_rendering',
       '-Wl,--wrap=hk_cs_init_graphics']),
+    timeout : 30, suite : ['asahi'])
+  test('hk_eot_dual_store_copy', executable('hk_eot_dual_store_copy_test',
+    files('tests/test-hk-eot-dual-store-copy.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_layout],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create']),
     timeout : 30, suite : ['asahi'])
   # Barriers between two render pass instances that may share a stream.
   test('hk_pass_merge_order', executable('hk_pass_merge_order_test',

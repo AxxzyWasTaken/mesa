@@ -1522,6 +1522,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
    struct hk_device *dev = hk_cmd_pool_device(pool);
    p_atomic_set(&cmd->pack_gen, 0);
+   cmd->has_fused_copy = false;
    cmd->submit_flags = 0;
    cmd->submit_summary = (struct hk_cmd_submit_summary){0};
    hk_cmd_buffer_reset_alias_sites(cmd);
@@ -1781,8 +1782,8 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    hk_release_oq_segments(cmd);
 
    /* Reset the small common prefix of `state`, leaving the guarded tail
-    * (deferred_clear, pending_msaa_resolve, cs, gfx) to their individual
-    * guards below. */
+    * (deferred_clear, pending_msaa_resolve, pending_dual_store, cs, gfx) to
+    * their individual guards below. */
    const size_t state_tail =
       offsetof(struct hk_cmd_buffer, state.deferred_clear) -
       offsetof(struct hk_cmd_buffer, state);
@@ -1790,13 +1791,17 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
                     offsetof(struct hk_cmd_buffer, state.deferred_clear) &&
                  offsetof(struct hk_cmd_buffer, state.pending_msaa_resolve) >
                     offsetof(struct hk_cmd_buffer, state.deferred_clear) &&
-                 offsetof(struct hk_cmd_buffer, state.cs) >
+                 offsetof(struct hk_cmd_buffer, state.pending_dual_store) >
                     offsetof(struct hk_cmd_buffer, state.pending_msaa_resolve) &&
+                 offsetof(struct hk_cmd_buffer, state.cs) >
+                    offsetof(struct hk_cmd_buffer, state.pending_dual_store) &&
                  offsetof(struct hk_cmd_buffer, state.gfx) >
                     offsetof(struct hk_cmd_buffer, state.cs),
-                 "deferred_clear, pending_msaa_resolve, cs, and gfx must sit at the tail of state");
+                 "deferred_clear, pending_msaa_resolve, pending_dual_store, cs, and gfx must sit at the tail of state");
    memset(&cmd->state, 0, state_tail);
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_dual_store.cs = NULL;
+   cmd->state.pending_dual_store.copy_pass_active = false;
    cmd->state.fs2cs.pending = false;
    cmd->state.fs2cs.holds_secondary_state = false;
    cmd->state.fs2cs.prev_refused_standalone = false;
@@ -2572,6 +2577,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
       list_addtail(&cmd->dirty_link, &hk_cmd_buffer_pool(cmd)->dirty_cmds);
    cmd->usage_flags = pBeginInfo->flags;
    cmd->has_stamp_redirects = false;
+   cmd->has_fused_copy = false;
    cmd->submit_flags = 0;
    p_atomic_set(&cmd->pack_gen, 0);
    cmd->undef_contents.count = 0;
@@ -2917,14 +2923,18 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
             summary.has_vs_scratch = true;
          if (unlikely(cs->scratch.fs.main || cs->scratch.fs.preamble))
             summary.has_fs_scratch = true;
+         if (unlikely(cs->fused_copy != NULL))
+            summary.has_fused_copy = true;
          summary.est_payload_bytes +=
             sizeof(struct drm_asahi_cmd_header) +
             (has_g18_render_res ? sizeof(struct drm_asahi_cmd_render_g18)
                                 : sizeof(struct drm_asahi_cmd_render_staged));
          if (fragment_attachments) {
+            const uint32_t att_cnt =
+               cs->fragment_attachments.count + (cs->fused_copy != NULL ? 1u : 0u);
             summary.est_payload_bytes +=
                sizeof(struct drm_asahi_cmd_header) +
-               MIN2(cs->fragment_attachments.count, max_att) *
+               MIN2(att_cnt, max_att) *
                   sizeof(struct drm_asahi_attachment);
          }
          if (has_render_res) {
@@ -4306,6 +4316,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (unlikely(cmd->state.pending_msaa_resolve.cs) && !cmd->sync.in_pass &&
        hk_resolve_fold_barrier_orders_fs(pDependencyInfo))
       cmd->state.pending_msaa_resolve.fs_barrier_seen = true;
+   if (unlikely(cmd->state.pending_dual_store.cs) && !cmd->sync.in_pass &&
+       hk_resolve_fold_barrier_orders_fs(pDependencyInfo))
+      cmd->state.pending_dual_store.fs_barrier_seen = true;
 
    /* M5 records its barriers with the native dependency tracker. */
    if (!agx_chip_agx3bc_path(dev->dev.chip)) {
@@ -14378,6 +14391,8 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
    hk_zclear_write_image(cmd, image);
    hk_undef_contents_note_write(cmd, image);
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_dual_store.cs = NULL;
+   cmd->state.pending_dual_store.copy_pass_active = false;
 
    /* The deferred clear overwrites the whole image, whether it becomes a
     * load-op clear or a fill: a pending store of those aspects is dead. */
@@ -14926,6 +14941,8 @@ hk_flush_deferred_clears_impl(struct hk_cmd_buffer *cmd, const char *why,
    /* Whatever observes the deferred clears may also read a pending store. */
    cmd->state.pending_z_store.cs = NULL;
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_dual_store.cs = NULL;
+   cmd->state.pending_dual_store.copy_pass_active = false;
    cmd->state.deferred_clear_hold = false;
    if (!cmd->state.deferred_clear_count || cmd->state.deferred_clear_flushing)
       return;
@@ -15006,6 +15023,11 @@ hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
 {
    cmd->state.pending_z_store.cs = NULL;
    cmd->state.pending_msaa_resolve.cs = NULL;
+   if (!cmd->state.pending_dual_store.copy_pass_active ||
+       cmd->state.deferred_clear_count) {
+      cmd->state.pending_dual_store.cs = NULL;
+      cmd->state.pending_dual_store.copy_pass_active = false;
+   }
    cmd->state.deferred_clear_hold = false;
    if (!cmd->state.deferred_clear_count || cmd->state.deferred_clear_flushing)
       return;

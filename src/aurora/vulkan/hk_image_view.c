@@ -1000,6 +1000,51 @@ hk_image_pack_eot_pbe(struct hk_device *dev, struct hk_image *image,
 }
 
 bool
+hk_image_pack_sampled_1to1_tex(struct hk_device *dev, struct hk_image *image,
+                               uint32_t mip_level, uint32_t level_count,
+                               uint32_t base_layer, VkFormat format,
+                               struct hk_native_texture_descriptor *out)
+{
+   if (!image || image->plane_count != 1 ||
+       image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->vk.samples != 1 ||
+       mip_level >= image->vk.mip_levels ||
+       level_count == 0 ||
+       level_count > image->vk.mip_levels - mip_level ||
+       base_layer >= image->vk.array_layers)
+      return false;
+
+   struct hk_image_view view = {
+      .vk = {
+         .image = &image->vk,
+         .view_type = VK_IMAGE_VIEW_TYPE_2D,
+         .format = format,
+         .view_format = format,
+         .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+         .swizzle = {
+            .r = VK_COMPONENT_SWIZZLE_R,
+            .g = VK_COMPONENT_SWIZZLE_G,
+            .b = VK_COMPONENT_SWIZZLE_B,
+            .a = VK_COMPONENT_SWIZZLE_A,
+         },
+         .base_mip_level = mip_level,
+         .level_count = level_count,
+         .base_array_layer = base_layer,
+         .layer_count = 1,
+         .extent = {
+            .width = u_minify(image->vk.extent.width, mip_level),
+            .height = u_minify(image->vk.extent.height, mip_level),
+            .depth = 1,
+         },
+      },
+      .planes = {
+         [0] = { .image_plane = 0 },
+      },
+   };
+   return pack_texture(dev, &view, 0, HK_DESC_USAGE_SAMPLED, out);
+}
+
+bool
 hk_image_view_pack_uncompressed_eot_pbe(struct hk_device *dev,
                                         const struct hk_image_view *view,
                                         unsigned view_plane, bool layered,

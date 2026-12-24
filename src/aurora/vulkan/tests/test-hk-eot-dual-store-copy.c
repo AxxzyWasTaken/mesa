@@ -1,0 +1,1321 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * CPU-only unit tests for producer-EOT dual-store copy fusion (dual_store_rt0):
+ *  1. agx_bg_eot dual_store_rt0 shader generation across AGX2, AGX3B, AGX3C (M5),
+ *     and AGX3D (G18G), plus invalid-key refusals.
+ *  2. hk_fs_analyze_pixel_copy() NIR recognition (txf, affine UV with const,
+ *     push constants, UBO, textureSize, uint/sint/float, partial channels) and
+ *     refusals (swizzle, arithmetic, discard/demote, side effects, multi-RT,
+ *     multi-tex, non-zero LOD, non-2D, varying coords).
+ *  3. hk_fs_copy_eval_affine_1to1() exact 1:1 checks, UBO/TEX_DIM evaluation,
+ *     >0.0005 texel error refusal, >8192 dimension refusal, Y-flip refusal.
+ *  4. hk_sync_strip_fused_copy_vdms() VDM/CDM dependency hoisting, ta_split,
+ *     no self-wait, cross-submit prior clamp/pruning, recent_vdm_att merge,
+ *     retired[] update, and hk_sync_queue_undo_rollback() exact restore.
+ *  5. Record-time hk_try_fold_image_copy() happy path across all 4 chip
+ *     families plus WAR bloom, AGX2 gfx_reads_images, memory write, VA alias,
+ *     self/depth/stencil alias, format/extent/offset/tiling/ax03 refusals.
+ */
+#undef NDEBUG
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "aurora/genxml/agx_pack.h"
+#include "aurora/lib/agx_bg_eot.h"
+#include "aurora/lib/agx_chip.h"
+#include "aurora/lib/agx_device_aurora.h"
+#include "aurora/lib/agx_tilebuffer.h"
+#include "aurora/layout/layout.h"
+#include "compiler/nir/nir_builder.h"
+#include "hk_cmd_buffer.h"
+#include "hk_cmd_pool.h"
+#include "hk_device.h"
+#include "hk_device_memory.h"
+#include "hk_entrypoints.h"
+#include "hk_fs_pixel_copy.h"
+#include "hk_image.h"
+#include "hk_image_view.h"
+#include "hk_queue.h"
+#include "hk_sync.h"
+#include "util/u_math.h"
+#include "vk_format.h"
+
+static unsigned checks;
+
+#define CHECK(cond)                                                            \
+   do {                                                                        \
+      checks++;                                                                \
+      if (!(cond)) {                                                           \
+         fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+         return 1;                                                             \
+      }                                                                        \
+   } while (0)
+
+struct fake_bo {
+   struct agx_bo bo;
+   struct agx_va va;
+};
+
+static struct fake_bo g_bos[512];
+static unsigned g_bo_count;
+
+struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, size_t size,
+                                    unsigned align, enum agx_bo_flags flags,
+                                    const char *label);
+struct agx_bo *__wrap_hk_code_alloc(struct hk_device *dev, size_t size,
+                                    uint64_t *offset_out);
+
+struct agx_bo *
+__wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
+                     enum agx_bo_flags flags, const char *label)
+{
+   (void)align;
+   (void)flags;
+   (void)label;
+   assert(g_bo_count < ARRAY_SIZE(g_bos));
+   const size_t alloc_size = MAX2(size, (size_t)4096u);
+   struct fake_bo *fake = &g_bos[g_bo_count++];
+   const uint64_t base =
+      dev->shader_base ? dev->shader_base : UINT64_C(0x10000000);
+   fake->va = (struct agx_va){
+      .addr = base + (uint64_t)g_bo_count * 0x100000u,
+      .size_B = alloc_size,
+   };
+   fake->bo = (struct agx_bo){
+      .dev = dev,
+      .va = &fake->va,
+      .size = alloc_size,
+      ._map = calloc(1, alloc_size),
+      .refcnt = 100,
+   };
+   assert(fake->bo._map != NULL);
+   return &fake->bo;
+}
+
+struct agx_bo *
+__wrap_hk_code_alloc(struct hk_device *dev, size_t size, uint64_t *offset_out)
+{
+   *offset_out = 0;
+   return __wrap_agx_bo_create(&dev->dev, size, 0, 0, NULL);
+}
+
+static void
+fake_bos_reset(void)
+{
+   for (unsigned i = 0; i < g_bo_count; ++i) {
+      free(g_bos[i].bo._map);
+      g_bos[i].bo._map = NULL;
+   }
+   g_bo_count = 0;
+}
+
+static void
+init_agx_dev(struct agx_device *dev, enum agx_chip chip)
+{
+   memset(dev, 0, sizeof(*dev));
+   dev->chip = chip;
+   dev->shader_base = UINT64_C(0x10000000);
+   dev->params.max_attachments = 16;
+   dev->params.num_clusters_total = 1;
+   dev->params.chip_id =
+      chip == AGX_CHIP_G13G ? 0x8103 :
+      chip == AGX_CHIP_G17P ? 0x8140 :
+      chip == AGX_CHIP_G17G ? 0x8142 : 0x8152;
+}
+
+static int
+test_agx_bg_eot_dual_store(void)
+{
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G13G, /* AGX2 */
+      AGX_CHIP_G17P, /* AGX3B */
+      AGX_CHIP_G17G, /* AGX3C / M5 */
+      AGX_CHIP_G18G, /* AGX3D / G18G */
+   };
+   static const enum pipe_format fmts[] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R32_FLOAT,
+      PIPE_FORMAT_R8G8B8A8_SRGB,
+      PIPE_FORMAT_R11G11B10_FLOAT,
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct agx_device dev;
+      init_agx_dev(&dev, chips[ci]);
+      struct agx_bg_eot_cache cache;
+      agx_bg_eot_init(&cache, &dev);
+
+      for (unsigned fi = 0; fi < ARRAY_SIZE(fmts); ++fi) {
+         const enum pipe_format fmt = fmts[fi];
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout(&fmt, 1, 1, false);
+         CHECK(!agx_tilebuffer_spills(&tib));
+         CHECK(agx_tilebuffer_offset_B(&tib, 0) == 0);
+
+         struct agx_bg_eot_key single_key = {
+            .tib = tib,
+            .op = {AGX_EOT_STORE},
+         };
+         enum agx_bg_eot_error err = AGX_BG_EOT_NO_ERROR;
+         struct agx_bg_eot_shader *single =
+            agx_get_bg_eot_shader_checked(&cache, &single_key, &err);
+
+         struct agx_bg_eot_key dual_key = single_key;
+         dual_key.dual_store_rt0 = true;
+         err = AGX_BG_EOT_NO_ERROR;
+         struct agx_bg_eot_shader *dual =
+            agx_get_bg_eot_shader_checked(&cache, &dual_key, &err);
+
+         /* RGBA8_UNORM and RGBA16F must succeed on every chip family. */
+         if (fmt == PIPE_FORMAT_R8G8B8A8_UNORM ||
+             fmt == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+            CHECK(dual != NULL);
+            CHECK(err == AGX_BG_EOT_NO_ERROR);
+            CHECK(dual->bo != NULL);
+            CHECK(dual->info.binary_size > 0);
+            if (single != NULL)
+               CHECK(dual != single);
+         } else if (dual != NULL) {
+            CHECK(err == AGX_BG_EOT_NO_ERROR);
+            CHECK(dual->bo != NULL);
+            CHECK(dual->info.binary_size > 0);
+         }
+      }
+
+      /* Invalid keys must be refused cleanly. */
+      const enum pipe_format rgba8 = PIPE_FORMAT_R8G8B8A8_UNORM;
+      struct agx_tilebuffer_layout tib1x =
+         agx_build_tilebuffer_layout(&rgba8, 1, 1, false);
+      struct agx_tilebuffer_layout tib4x =
+         agx_build_tilebuffer_layout(&rgba8, 1, 4, false);
+      const enum pipe_format two_fmts[2] = {rgba8, rgba8};
+      struct agx_tilebuffer_layout tib2rt =
+         agx_build_tilebuffer_layout(two_fmts, 2, 1, false);
+
+      struct agx_bg_eot_key bad_msaa = {
+         .tib = tib4x,
+         .op = {AGX_EOT_STORE},
+         .dual_store_rt0 = true,
+      };
+      CHECK(agx_get_bg_eot_shader_checked(&cache, &bad_msaa, NULL) == NULL);
+
+      struct agx_bg_eot_key bad_layered = {
+         .tib = tib1x,
+         .op = {AGX_EOT_STORE},
+         .dual_store_rt0 = true,
+      };
+      bad_layered.tib.layered = true;
+      CHECK(agx_get_bg_eot_shader_checked(&cache, &bad_layered, NULL) == NULL);
+
+      struct agx_bg_eot_key bad_mrt = {
+         .tib = tib2rt,
+         .op = {AGX_EOT_STORE, AGX_EOT_STORE},
+         .dual_store_rt0 = true,
+      };
+      CHECK(agx_get_bg_eot_shader_checked(&cache, &bad_mrt, NULL) == NULL);
+
+      struct agx_bg_eot_key bad_resolve = {
+         .tib = tib1x,
+         .op = {AGX_EOT_STORE},
+         .dual_store_rt0 = true,
+         .store_and_resolve = true,
+      };
+      CHECK(agx_get_bg_eot_shader_checked(&cache, &bad_resolve, NULL) == NULL);
+
+      struct agx_bg_eot_key bad_spill = {
+         .tib = tib1x,
+         .op = {AGX_EOT_STORE},
+         .dual_store_rt0 = true,
+      };
+      bad_spill.tib.spilled[0] = true;
+      CHECK(agx_get_bg_eot_shader_checked(&cache, &bad_spill, NULL) == NULL);
+
+      agx_bg_eot_cleanup(&cache);
+      fake_bos_reset();
+   }
+
+   return 0;
+}
+
+static nir_variable *
+create_tex_var(nir_shader *s, enum glsl_sampler_dim dim,
+               enum glsl_base_type base_type, unsigned set, unsigned binding,
+               bool combined, const char *name)
+{
+   const struct glsl_type *type =
+      combined ? glsl_sampler_type(dim, false, false, base_type)
+               : glsl_texture_type(dim, false, base_type);
+   nir_variable *var = nir_variable_create(s, nir_var_uniform, type, name);
+   var->data.descriptor_set = set;
+   var->data.binding = binding;
+   return var;
+}
+
+static nir_variable *
+create_sampler_var(nir_shader *s, unsigned set, unsigned binding,
+                   const char *name)
+{
+   nir_variable *var =
+      nir_variable_create(s, nir_var_uniform, glsl_bare_sampler_type(), name);
+   var->data.descriptor_set = set;
+   var->data.binding = binding;
+   return var;
+}
+
+static nir_def *
+emit_tex_2d(nir_builder *b, nir_texop op, nir_variable *tex_var,
+            nir_variable *samp_var, nir_def *coord, nir_def *lod,
+            nir_alu_type dest_type)
+{
+   unsigned num_srcs = 2 + (samp_var ? 1 : 0) + (lod ? 1 : 0);
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, num_srcs);
+   tex->op = op;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = dest_type;
+   tex->coord_components = 2;
+
+   unsigned i = 0;
+   tex->src[i++] =
+      nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+                          &nir_build_deref_var(b, tex_var)->def);
+   if (samp_var) {
+      tex->src[i++] =
+         nir_tex_src_for_ssa(nir_tex_src_sampler_deref,
+                             &nir_build_deref_var(b, samp_var)->def);
+   }
+   tex->src[i++] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   if (lod)
+      tex->src[i++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
+static void
+emit_color_out(nir_builder *b, nir_def *val, unsigned write_mask,
+               nir_alu_type src_type, unsigned location)
+{
+   nir_store_output(b, val, nir_imm_int(b, 0),
+                    .write_mask = write_mask,
+                    .io_semantics = {.location = location, .num_slots = 1},
+                    .src_type = src_type);
+}
+
+static nir_builder
+init_fs_copy_builder(const nir_shader_compiler_options *opts, const char *name)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts, "%s", name);
+   b.shader->info.internal = false;
+   b.shader->info.fs.origin_upper_left = true;
+   return b;
+}
+
+static int
+test_fs_pixel_copy_nir_analysis(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+
+   /* 1. texelFetch(tex, ivec2(gl_FragCoord.xy), 0) float/uint/sint */
+   {
+      static const nir_alu_type types[3] = {
+         nir_type_float32, nir_type_uint32, nir_type_int32,
+      };
+      static const enum glsl_base_type gtypes[3] = {
+         GLSL_TYPE_FLOAT, GLSL_TYPE_UINT, GLSL_TYPE_INT,
+      };
+      static const enum hk_fs_copy_output_type expected_out[3] = {
+         HK_FS_COPY_OUT_FLOAT, HK_FS_COPY_OUT_UINT, HK_FS_COPY_OUT_SINT,
+      };
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_builder b = init_fs_copy_builder(&opts, "txf");
+         nir_variable *tex =
+            create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, gtypes[i], 1, 3,
+                           false, "tex");
+         nir_def *fc = nir_load_frag_coord(&b);
+         nir_def *icoord = nir_f2i32(&b, nir_trim_vector(&b, fc, 2));
+         nir_def *val = emit_tex_2d(&b, nir_texop_txf, tex, NULL, icoord,
+                                    nir_imm_int(&b, 0), types[i]);
+         emit_color_out(&b, val, 0xf, types[i], FRAG_RESULT_DATA0);
+         struct hk_fs_copy_1to1 c = hk_fs_analyze_pixel_copy(b.shader);
+         CHECK(c.kind == HK_FS_COPY_TXF);
+         CHECK(c.output_type == expected_out[i]);
+         CHECK(c.identity_components == 4);
+         CHECK(c.tex_set == 1 && c.tex_binding == 3);
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 2. Affine UV with constant scale */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "affine_const");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 2,
+                        false, "tex");
+      nir_variable *samp = create_sampler_var(b.shader, 0, 5, "samp");
+      nir_def *fc = nir_trim_vector(&b, nir_load_frag_coord(&b), 2);
+      nir_def *uv = nir_fmul(&b, fc, nir_imm_vec2(&b, 1.0f / 1920.0f,
+                                                  1.0f / 1080.0f));
+      nir_def *val = emit_tex_2d(&b, nir_texop_txl, tex, samp, uv,
+                                 nir_imm_float(&b, 0.0f), nir_type_float32);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      struct hk_fs_copy_1to1 c = hk_fs_analyze_pixel_copy(b.shader);
+      CHECK(c.kind == HK_FS_COPY_AFFINE_UV);
+      CHECK(c.identity_components == 4);
+      CHECK(c.tex_set == 0 && c.tex_binding == 2);
+      CHECK(c.samp_set == 0 && c.samp_binding == 5);
+      CHECK(c.pixel_origin_int == 0);
+      CHECK(c.scale[0].src == HK_FS_COPY_SCALAR_CONST);
+      CHECK(c.scale[1].src == HK_FS_COPY_SCALAR_CONST);
+      CHECK(hk_fs_copy_eval_affine_1to1(c.scale, c.bias, c.pixel_origin_int,
+                                        0, NULL, 0, 1920, 1080));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Affine UV with push constants */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "affine_push");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        true, "combined");
+      nir_def *fc = nir_trim_vector(&b, nir_load_frag_coord(&b), 2);
+      nir_def *pc = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, 0),
+                                           .base = 16, .range = 8);
+      nir_def *uv = nir_fmul(&b, fc, pc);
+      nir_def *val = emit_tex_2d(&b, nir_texop_tex, tex, tex, uv, NULL,
+                                 nir_type_float32);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      struct hk_fs_copy_1to1 c = hk_fs_analyze_pixel_copy(b.shader);
+      CHECK(c.kind == HK_FS_COPY_AFFINE_UV);
+      CHECK(c.scale[0].src == HK_FS_COPY_SCALAR_PUSH && c.scale[0].value == 16);
+      CHECK(c.scale[1].src == HK_FS_COPY_SCALAR_PUSH && c.scale[1].value == 20);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Affine UV with UBO scale + bias */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "affine_ubo");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 1,
+                        true, "combined");
+      nir_def *fc = nir_trim_vector(&b, nir_load_frag_coord(&b), 2);
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, 1, 32, nir_imm_int(&b, 0), .desc_set = 2, .binding = 4,
+         .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_def *params = nir_load_ubo(&b, 4, 32, idx, nir_imm_int(&b, 32),
+                                     .align_mul = 16, .align_offset = 0,
+                                     .range_base = 32, .range = 16);
+      nir_def *sc = nir_trim_vector(&b, params, 2);
+      nir_def *bi = nir_channels(&b, params, 0xc);
+      nir_def *uv = nir_ffma(&b, fc, sc, bi);
+      nir_def *val = emit_tex_2d(&b, nir_texop_txl, tex, tex, uv,
+                                 nir_imm_float(&b, 0.0f), nir_type_float32);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      struct hk_fs_copy_1to1 c = hk_fs_analyze_pixel_copy(b.shader);
+      CHECK(c.kind == HK_FS_COPY_AFFINE_UV);
+      CHECK(c.ubo_set == 2 && c.ubo_binding == 4);
+      CHECK(c.ubo_min_offset == 32 && c.ubo_bytes == 16);
+      CHECK(c.scale[0].src == HK_FS_COPY_SCALAR_UBO && c.scale[0].value == 32);
+      CHECK(c.scale[1].src == HK_FS_COPY_SCALAR_UBO && c.scale[1].value == 36);
+      CHECK(c.bias[0].src == HK_FS_COPY_SCALAR_UBO && c.bias[0].value == 40);
+      CHECK(c.bias[1].src == HK_FS_COPY_SCALAR_UBO && c.bias[1].value == 44);
+      const float ubo_floats[4] = {1.0f / 1280.0f, 1.0f / 720.0f, 0.0f, 0.0f};
+      CHECK(hk_fs_copy_eval_affine_1to1(c.scale, c.bias, c.pixel_origin_int,
+                                        c.ubo_min_offset,
+                                        (const uint8_t *)ubo_floats,
+                                        sizeof(ubo_floats), 1280, 720));
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Affine UV with textureSize(tex, 0) divisor */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "affine_txs");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        true, "combined");
+      nir_tex_instr *txs = nir_tex_instr_create(b.shader, 2);
+      txs->op = nir_texop_txs;
+      txs->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txs->dest_type = nir_type_int32;
+      txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+                                        &nir_build_deref_var(&b, tex)->def);
+      txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+      nir_def_init(&txs->instr, &txs->def, 2, 32);
+      nir_builder_instr_insert(&b, &txs->instr);
+
+      nir_def *dim_f = nir_i2f32(&b, &txs->def);
+      nir_def *fc = nir_trim_vector(&b, nir_load_frag_coord(&b), 2);
+      nir_def *uv = nir_fdiv(&b, fc, dim_f);
+      nir_def *val = emit_tex_2d(&b, nir_texop_txl, tex, tex, uv,
+                                 nir_imm_float(&b, 0.0f), nir_type_float32);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      struct hk_fs_copy_1to1 c = hk_fs_analyze_pixel_copy(b.shader);
+      CHECK(c.kind == HK_FS_COPY_AFFINE_UV);
+      CHECK(c.scale[0].src == HK_FS_COPY_SCALAR_TEX_DIM && c.scale[0].inv &&
+            c.scale[0].value == 0);
+      CHECK(c.scale[1].src == HK_FS_COPY_SCALAR_TEX_DIM && c.scale[1].inv &&
+            c.scale[1].value == 1);
+      CHECK(hk_fs_copy_eval_affine_1to1(c.scale, c.bias, c.pixel_origin_int,
+                                        0, NULL, 0, 1920, 1080));
+      CHECK(!hk_fs_copy_eval_affine_1to1(c.scale, c.bias, c.pixel_origin_int,
+                                         0, NULL, 0, 8193, 1080));
+      ralloc_free(b.shader);
+   }
+
+   /* 6. vec3 + const alpha -> identity_components == 3 */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "rgb_const_a");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        false, "tex");
+      nir_def *icoord = nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+      nir_def *val = emit_tex_2d(&b, nir_texop_txf, tex, NULL, icoord,
+                                 nir_imm_int(&b, 0), nir_type_float32);
+      nir_def *rgb1 = nir_vec4(&b, nir_channel(&b, val, 0),
+                               nir_channel(&b, val, 1), nir_channel(&b, val, 2),
+                               nir_imm_float(&b, 1.0f));
+      emit_color_out(&b, rgb1, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      struct hk_fs_copy_1to1 c = hk_fs_analyze_pixel_copy(b.shader);
+      CHECK(c.kind == HK_FS_COPY_TXF);
+      CHECK(c.identity_components == 3);
+      ralloc_free(b.shader);
+   }
+
+   /* Refusal A: swizzled channels (tex.bgra) */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "refuse_swizzle");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        false, "tex");
+      nir_def *icoord = nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+      nir_def *val = emit_tex_2d(&b, nir_texop_txf, tex, NULL, icoord,
+                                 nir_imm_int(&b, 0), nir_type_float32);
+      const unsigned swiz[4] = {2, 1, 0, 3};
+      emit_color_out(&b, nir_swizzle(&b, val, swiz, 4), 0xf, nir_type_float32,
+                     FRAG_RESULT_DATA0);
+      CHECK(hk_fs_analyze_pixel_copy(b.shader).kind == HK_FS_COPY_NONE);
+      ralloc_free(b.shader);
+   }
+
+   /* Refusal B: color arithmetic */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "refuse_arith");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        false, "tex");
+      nir_def *icoord = nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+      nir_def *val = emit_tex_2d(&b, nir_texop_txf, tex, NULL, icoord,
+                                 nir_imm_int(&b, 0), nir_type_float32);
+      emit_color_out(&b, nir_fmul_imm(&b, val, 0.5f), 0xf, nir_type_float32,
+                     FRAG_RESULT_DATA0);
+      CHECK(hk_fs_analyze_pixel_copy(b.shader).kind == HK_FS_COPY_NONE);
+      ralloc_free(b.shader);
+   }
+
+   /* Refusal C: discard / demote */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "refuse_demote");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        false, "tex");
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_demote_if(&b, nir_flt_imm(&b, nir_channel(&b, fc, 0), 8.0f));
+      nir_def *icoord = nir_f2i32(&b, nir_trim_vector(&b, fc, 2));
+      nir_def *val = emit_tex_2d(&b, nir_texop_txf, tex, NULL, icoord,
+                                 nir_imm_int(&b, 0), nir_type_float32);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      CHECK(hk_fs_analyze_pixel_copy(b.shader).kind == HK_FS_COPY_NONE);
+      ralloc_free(b.shader);
+   }
+
+   /* Refusal D: side effect (SSBO store) */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "refuse_ssbo");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        false, "tex");
+      nir_def *icoord = nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+      nir_def *val = emit_tex_2d(&b, nir_texop_txf, tex, NULL, icoord,
+                                 nir_imm_int(&b, 0), nir_type_float32);
+      nir_store_ssbo(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+                     nir_imm_int(&b, 0), .write_mask = 1);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      CHECK(hk_fs_analyze_pixel_copy(b.shader).kind == HK_FS_COPY_NONE);
+      ralloc_free(b.shader);
+   }
+
+   /* Refusal E: multi-RT output */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "refuse_mrt");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        false, "tex");
+      nir_def *icoord = nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+      nir_def *val = emit_tex_2d(&b, nir_texop_txf, tex, NULL, icoord,
+                                 nir_imm_int(&b, 0), nir_type_float32);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA1);
+      CHECK(hk_fs_analyze_pixel_copy(b.shader).kind == HK_FS_COPY_NONE);
+      ralloc_free(b.shader);
+   }
+
+   /* Refusal F: non-zero LOD */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "refuse_lod");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        false, "tex");
+      nir_def *icoord = nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+      nir_def *val = emit_tex_2d(&b, nir_texop_txf, tex, NULL, icoord,
+                                 nir_imm_int(&b, 1), nir_type_float32);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      CHECK(hk_fs_analyze_pixel_copy(b.shader).kind == HK_FS_COPY_NONE);
+      ralloc_free(b.shader);
+   }
+
+   /* Refusal G: interpolated varying UV instead of gl_FragCoord */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "refuse_varying");
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        true, "combined");
+      nir_def *bary = nir_load_barycentric_pixel(&b, INTERP_MODE_SMOOTH);
+      nir_def *uv = nir_load_interpolated_input(
+         &b, 2, 32, bary, nir_imm_int(&b, 0),
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      nir_def *val = emit_tex_2d(&b, nir_texop_txl, tex, tex, uv,
+                                 nir_imm_float(&b, 0.0f), nir_type_float32);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      CHECK(hk_fs_analyze_pixel_copy(b.shader).kind == HK_FS_COPY_NONE);
+      ralloc_free(b.shader);
+   }
+
+   /* Refusal H: lower-left origin */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "refuse_lower_left");
+      b.shader->info.fs.origin_upper_left = false;
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        false, "tex");
+      nir_def *icoord =
+         nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+      nir_def *val = emit_tex_2d(&b, nir_texop_txf, tex, NULL, icoord,
+                                 nir_imm_int(&b, 0), nir_type_float32);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      CHECK(hk_fs_analyze_pixel_copy(b.shader).kind == HK_FS_COPY_NONE);
+      ralloc_free(b.shader);
+   }
+
+   /* Refusal I: internal driver shader */
+   {
+      nir_builder b = init_fs_copy_builder(&opts, "refuse_internal");
+      b.shader->info.internal = true;
+      nir_variable *tex =
+         create_tex_var(b.shader, GLSL_SAMPLER_DIM_2D, GLSL_TYPE_FLOAT, 0, 0,
+                        false, "tex");
+      nir_def *icoord =
+         nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+      nir_def *val = emit_tex_2d(&b, nir_texop_txf, tex, NULL, icoord,
+                                 nir_imm_int(&b, 0), nir_type_float32);
+      emit_color_out(&b, val, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+      CHECK(hk_fs_analyze_pixel_copy(b.shader).kind == HK_FS_COPY_NONE);
+      ralloc_free(b.shader);
+   }
+
+   return 0;
+}
+
+static struct hk_fs_copy_scalar
+sc_const(float v)
+{
+   return (struct hk_fs_copy_scalar){
+      .src = HK_FS_COPY_SCALAR_CONST,
+      .value = fui(v),
+   };
+}
+
+static int
+test_fs_copy_eval_affine_1to1(void)
+{
+   const struct hk_fs_copy_scalar zero[2] = {sc_const(0.0f), sc_const(0.0f)};
+
+   /* Exact half-pixel frag_coord mapping. */
+   const struct hk_fs_copy_scalar s_1080p[2] = {
+      sc_const(1.0f / 1920.0f),
+      sc_const(1.0f / 1080.0f),
+   };
+   CHECK(hk_fs_copy_eval_affine_1to1(s_1080p, zero, 0, 0, NULL, 0, 1920, 1080));
+   CHECK(!hk_fs_copy_eval_affine_1to1(s_1080p, zero, 0, 0, NULL, 0, 1280, 720));
+
+   /* Integer pixel origin (x * (1/w) + 0.5/w). */
+   const struct hk_fs_copy_scalar half_bias[2] = {
+      sc_const(0.5f / 1920.0f),
+      sc_const(0.5f / 1080.0f),
+   };
+   CHECK(hk_fs_copy_eval_affine_1to1(s_1080p, half_bias, 0x3, 0, NULL, 0,
+                                     1920, 1080));
+   CHECK(!hk_fs_copy_eval_affine_1to1(s_1080p, zero, 0x3, 0, NULL, 0,
+                                      1920, 1080));
+
+   /* Boundary error check: 0.0004 texels accepted, 0.0006 texels refused. */
+   const struct hk_fs_copy_scalar tiny_bias[2] = {
+      sc_const(0.0004f / 1920.0f),
+      sc_const(0.0f),
+   };
+   const struct hk_fs_copy_scalar bad_bias[2] = {
+      sc_const(0.0006f / 1920.0f),
+      sc_const(0.0f),
+   };
+   CHECK(hk_fs_copy_eval_affine_1to1(s_1080p, tiny_bias, 0, 0, NULL, 0,
+                                     1920, 1080));
+   CHECK(!hk_fs_copy_eval_affine_1to1(s_1080p, bad_bias, 0, 0, NULL, 0,
+                                      1920, 1080));
+
+   /* Y-flip must be refused. */
+   const struct hk_fs_copy_scalar yflip_scale[2] = {
+      sc_const(1.0f / 1920.0f),
+      sc_const(-1.0f / 1080.0f),
+   };
+   const struct hk_fs_copy_scalar yflip_bias[2] = {
+      sc_const(0.0f),
+      sc_const(1.0f),
+   };
+   CHECK(!hk_fs_copy_eval_affine_1to1(yflip_scale, yflip_bias, 0, 0, NULL, 0,
+                                      1920, 1080));
+
+   /* Max dim boundary: 8192 accepted, 8193 refused. */
+   const struct hk_fs_copy_scalar txs_scale[2] = {
+      {.src = HK_FS_COPY_SCALAR_TEX_DIM, .inv = true, .value = 0},
+      {.src = HK_FS_COPY_SCALAR_TEX_DIM, .inv = true, .value = 1},
+   };
+   CHECK(hk_fs_copy_eval_affine_1to1(txs_scale, zero, 0, 0, NULL, 0,
+                                     HK_FS_COPY_MAX_DIM, HK_FS_COPY_MAX_DIM));
+   CHECK(!hk_fs_copy_eval_affine_1to1(txs_scale, zero, 0, 0, NULL, 0,
+                                      HK_FS_COPY_MAX_DIM + 1, 1024));
+
+   /* UBO bounds & NaN refusal. */
+   const struct hk_fs_copy_scalar ubo_scale[2] = {
+      {.src = HK_FS_COPY_SCALAR_UBO, .value = 16},
+      {.src = HK_FS_COPY_SCALAR_UBO, .value = 20},
+   };
+   const float good_ubo[2] = {1.0f / 640.0f, 1.0f / 480.0f};
+   const float nan_ubo[2] = {NAN, 1.0f / 480.0f};
+   CHECK(hk_fs_copy_eval_affine_1to1(ubo_scale, zero, 0, 16,
+                                     (const uint8_t *)good_ubo,
+                                     sizeof(good_ubo), 640, 480));
+   CHECK(!hk_fs_copy_eval_affine_1to1(ubo_scale, zero, 0, 16,
+                                      (const uint8_t *)good_ubo, 4, 640, 480));
+   CHECK(!hk_fs_copy_eval_affine_1to1(ubo_scale, zero, 0, 16,
+                                      (const uint8_t *)nan_ubo,
+                                      sizeof(nan_ubo), 640, 480));
+
+   /* Unresolved PUSH scalar must be refused. */
+   const struct hk_fs_copy_scalar push_scale[2] = {
+      {.src = HK_FS_COPY_SCALAR_PUSH, .value = 0},
+      sc_const(1.0f / 480.0f),
+   };
+   CHECK(!hk_fs_copy_eval_affine_1to1(push_scale, zero, 0, 0, NULL, 0,
+                                      640, 480));
+
+   return 0;
+}
+
+static struct hk_cs *
+sync_add_cs(struct hk_cmd_buffer *cmd, struct hk_cs *cs, enum hk_cs_type type,
+            uint16_t kind, uint32_t seq)
+{
+   memset(cs, 0, sizeof(*cs));
+   cs->cmd = cmd;
+   cs->type = type;
+   cs->sync.seq = seq;
+   cs->sync.kind = kind;
+   list_addtail(&cs->node, &cmd->control_streams);
+   return cs;
+}
+
+static int
+test_sync_strip_fused_copy_vdms(void)
+{
+   /* Case A + B + D:
+    * Prior submit: submitted[VDM]=5, submitted[CDM]=10, retired_ord={0,0}.
+    * Current submit streams (in order):
+    *   0: CDM1 (prep RT_B)
+    *   1: VDM1 (prior writer of RT_B)
+    *   2: VDM2 (prod RT_A — independent of CDM1 & VDM1)
+    *   3: VDM3 (copy RT_A -> RT_B — depends on VDM2 & CDM1; stripped!)
+    *   4: VDM4 (reads RT_B — depends on VDM3)
+    *   5: CDM2 (reads RT_B — depends on VDM3)
+    */
+   struct hk_device dev = {0};
+   dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev.dev.chip = AGX_CHIP_G17P;
+
+   struct hk_queue queue = {0};
+   queue.sync.exact_prior = true;
+   queue.sync.submitted[HK_SYNC_VDM] = 5;
+   queue.sync.submitted[HK_SYNC_CDM] = 10;
+   queue.sync.last_absolute[HK_SYNC_GFX_FRAG][HK_SYNC_VDM] = 5;
+   queue.sync.tail[HK_SYNC_GFX_FRAG][HK_SYNC_VDM] = 5;
+   queue.sync.retired_count = 1;
+   queue.sync.retired_next = 1;
+   queue.sync.retired[0] = (struct hk_sync_retired){
+      .point = 1,
+      .ord = {5, 10},
+   };
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.base.device = &dev.vk;
+   list_inithead(&cmd.control_streams);
+
+   const void *img_a = (const void *)(uintptr_t)0x1000;
+   const void *img_b = (const void *)(uintptr_t)0x2000;
+   const uint64_t bloom_a = hk_sync_image_bloom(0x100000);
+   const uint64_t bloom_b = hk_sync_image_bloom(0x200000);
+
+   struct hk_cs cs_storage[6];
+   sync_add_cs(&cmd, &cs_storage[0], HK_CS_CDM, HK_SYNC_COMPUTE, 1);
+   sync_add_cs(&cmd, &cs_storage[1], HK_CS_VDM, HK_SYNC_GFX_FRAG, 2);
+   sync_add_cs(&cmd, &cs_storage[2], HK_CS_VDM, HK_SYNC_GFX_FRAG, 3);
+   sync_add_cs(&cmd, &cs_storage[3], HK_CS_VDM, HK_SYNC_GFX_FRAG, 4);
+   sync_add_cs(&cmd, &cs_storage[4], HK_CS_VDM, HK_SYNC_GFX_FRAG, 5);
+   sync_add_cs(&cmd, &cs_storage[5], HK_CS_CDM, HK_SYNC_COMPUTE, 6);
+
+   /* Populate resolved[] directly as hk_sync_resolve_submit_ex() produces it. */
+   struct hk_sync_resolved resolved[6] = {
+      /* 0: CDM1 */
+      {.index = 1,
+       .barrier = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE}},
+      /* 1: VDM1 */
+      {.index = 1,
+       .barrier = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE},
+       .barrier_ta = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE}},
+      /* 2: VDM2 (prod RT_A, independent of VDM1 and CDM1) */
+      {.index = 2,
+       .barrier = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE},
+       .barrier_ta = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE}},
+      /* 3: VDM3 (copy RT_A -> RT_B, depends on VDM2 and CDM1) */
+      {.index = 3,
+       .barrier = {2, 1},
+       .barrier_ta = {2, 1}},
+      /* 4: VDM4 (reads RT_B from VDM3, TA independent) */
+      {.index = 4,
+       .barrier = {3, DRM_ASAHI_BARRIER_NONE},
+       .barrier_ta = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE},
+       .ta_split = true},
+      /* 5: CDM2 (reads RT_B from VDM3) */
+      {.index = 2,
+       .barrier = {3, DRM_ASAHI_BARRIER_NONE}},
+   };
+
+   /* Populate post-resolve queue state as hk_sync_resolve_submit_ex() does. */
+   const uint64_t prior_base[HK_SYNC_NUM_SQ] = {5, 10};
+   uint32_t sq_vdm_count = 4;
+   queue.sync.submitted[HK_SYNC_VDM] = 9;
+   queue.sync.submitted[HK_SYNC_CDM] = 12;
+   queue.sync.last_absolute[HK_SYNC_GFX_FRAG][HK_SYNC_VDM] = 8; /* VDM3 */
+   queue.sync.tail[HK_SYNC_GFX_FRAG][HK_SYNC_VDM] = 9;          /* VDM4 */
+   queue.sync.last_heap_slot[0][HK_SYNC_VDM] = 8;
+   queue.sync.retired_count = 2;
+   queue.sync.retired_next = 2;
+   queue.sync.retired[1] = (struct hk_sync_retired){
+      .point = 2,
+      .ord = {9, 12},
+   };
+
+   /* Add recent_vdm_att entries for VDM1 (ord 6), VDM2 (ord 7, RT_A),
+    * VDM3 (ord 8, RT_B), VDM4 (ord 9). */
+   queue.sync.recent_vdm_att_count = 4;
+   queue.sync.recent_vdm_att_next = 4;
+   queue.sync.recent_vdm_att[0] = (struct hk_sync_vdm_att){
+      .ordinal = 6,
+      .att_bloom = bloom_b,
+      .atts_exact = true,
+   };
+   hk_sync_att_list_add(&queue.sync.recent_vdm_att[0].written_atts,
+                        img_b, 0, 0, 1, HK_SYNC_ATT_COLOR);
+   queue.sync.recent_vdm_att[1] = (struct hk_sync_vdm_att){
+      .ordinal = 7,
+      .att_bloom = bloom_a,
+      .atts_exact = true,
+   };
+   hk_sync_att_list_add(&queue.sync.recent_vdm_att[1].written_atts,
+                        img_a, 0, 0, 1, HK_SYNC_ATT_COLOR);
+   queue.sync.recent_vdm_att[2] = (struct hk_sync_vdm_att){
+      .ordinal = 8,
+      .att_bloom = bloom_b,
+      .atts_exact = true,
+   };
+   hk_sync_att_list_add(&queue.sync.recent_vdm_att[2].written_atts,
+                        img_b, 0, 0, 1, HK_SYNC_ATT_COLOR);
+   queue.sync.recent_vdm_att[3] = (struct hk_sync_vdm_att){
+      .ordinal = 9,
+      .att_bloom = bloom_a,
+      .atts_exact = true,
+   };
+
+   const bool strip_mask[6] = {false, false, false, true, false, false};
+   uint32_t vdm_map[5] = {0};
+   struct hk_cmd_buffer *cmds[1] = {&cmd};
+
+   /* Snapshot pre-strip queue state to verify every mutation by
+    * hk_sync_strip_fused_copy_vdms() is covered by the undo log. */
+   struct hk_sync_queue pre_snapshot = queue.sync;
+   struct hk_sync_queue_undo undo;
+   hk_sync_queue_undo_begin(&queue.sync, &undo);
+
+   const unsigned removed = hk_sync_strip_fused_copy_vdms(
+      &queue.sync, cmds, 1, prior_base, &sq_vdm_count, resolved, 6, strip_mask,
+      vdm_map);
+   CHECK(removed == 1);
+   CHECK(sq_vdm_count == 3);
+   CHECK(queue.sync.submitted[HK_SYNC_VDM] == 8);
+
+   /* VDM2 (prod) hoisted VDM1 (no self-wait on 2!) & CDM1 onto fragment half
+    * while leaving TA unblocked. */
+   CHECK(resolved[2].index == 2);
+   CHECK(resolved[2].ta_split);
+   CHECK(resolved[2].barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+   CHECK(resolved[2].prior_ta[HK_SYNC_VDM] == 0);
+   CHECK(resolved[2].barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+   CHECK(resolved[2].prior_ta[HK_SYNC_CDM] == 0);
+   CHECK(resolved[2].barrier[HK_SYNC_VDM] == 1);
+   CHECK(resolved[2].prior[HK_SYNC_VDM] == 0);
+   CHECK(resolved[2].barrier[HK_SYNC_CDM] == 1);
+   CHECK(resolved[2].prior[HK_SYNC_CDM] == 0);
+
+   /* VDM3 stripped. */
+   CHECK(resolved[3].index == 0);
+
+   /* VDM4 and CDM2 remapped from VDM 3 -> VDM 2. */
+   CHECK(resolved[4].index == 3);
+   CHECK(resolved[4].barrier[HK_SYNC_VDM] == 2);
+   CHECK(resolved[4].barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+   CHECK(resolved[5].barrier[HK_SYNC_VDM] == 2);
+
+   /* Queue-level ordinals and retired[] updated. */
+   CHECK(queue.sync.last_absolute[HK_SYNC_GFX_FRAG][HK_SYNC_VDM] == 7);
+   CHECK(queue.sync.tail[HK_SYNC_GFX_FRAG][HK_SYNC_VDM] == 8);
+   CHECK(queue.sync.last_heap_slot[0][HK_SYNC_VDM] == 7);
+   CHECK(queue.sync.retired[1].ord[HK_SYNC_VDM] == 8);
+
+   /* recent_vdm_att: VDM3 merged into VDM2 (ord 7), VDM3 cleared, VDM4 -> 8. */
+   CHECK(queue.sync.recent_vdm_att[1].ordinal == 7);
+   CHECK(queue.sync.recent_vdm_att[1].att_bloom == (bloom_a | bloom_b));
+   CHECK(queue.sync.recent_vdm_att[1].atts_exact);
+   CHECK(queue.sync.recent_vdm_att[1].written_atts.count == 2);
+   CHECK(queue.sync.recent_vdm_att[2].ordinal == 0);
+   CHECK(queue.sync.recent_vdm_att[3].ordinal == 8);
+
+   /* Undo rollback must restore pre-submit state bit-for-bit. */
+   hk_sync_queue_undo_rollback(&queue.sync, &undo);
+   CHECK(queue.sync.undo == NULL);
+   CHECK(memcmp(&queue.sync, &pre_snapshot, sizeof(pre_snapshot)) == 0);
+
+   /* Case C: prev_vdm_old == 1 with unretired vs retired prior submit. */
+   for (int retired = 0; retired <= 1; ++retired) {
+      struct hk_queue q2 = {0};
+      q2.sync.exact_prior = true;
+      q2.sync.submitted[HK_SYNC_VDM] = 7;
+      q2.sync.retired_ord[HK_SYNC_VDM] = retired ? 5 : 0;
+
+      struct hk_cmd_buffer cmd2 = {0};
+      cmd2.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      cmd2.vk.base.device = &dev.vk;
+      list_inithead(&cmd2.control_streams);
+
+      struct hk_cs s2[2];
+      sync_add_cs(&cmd2, &s2[0], HK_CS_VDM, HK_SYNC_GFX_FRAG, 1);
+      sync_add_cs(&cmd2, &s2[1], HK_CS_VDM, HK_SYNC_GFX_FRAG, 2);
+
+      struct hk_sync_resolved r2[2] = {
+         {.index = 1,
+          .barrier = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE},
+          .barrier_ta = {DRM_ASAHI_BARRIER_NONE, DRM_ASAHI_BARRIER_NONE}},
+         {.index = 2,
+          .barrier = {1, DRM_ASAHI_BARRIER_NONE},
+          .barrier_ta = {1, DRM_ASAHI_BARRIER_NONE}},
+      };
+      const uint64_t base2[HK_SYNC_NUM_SQ] = {5, 0};
+      uint32_t vdm_cnt2 = 2;
+      const bool mask2[2] = {false, true};
+      uint32_t map2[3] = {0};
+      struct hk_cmd_buffer *cmds2[1] = {&cmd2};
+
+      CHECK(hk_sync_strip_fused_copy_vdms(&q2.sync, cmds2, 1, base2, &vdm_cnt2,
+                                          r2, 2, mask2, map2) == 1);
+      CHECK(vdm_cnt2 == 1);
+      CHECK(q2.sync.submitted[HK_SYNC_VDM] == 6);
+      if (!retired) {
+         /* Unretired prior submit 5 preserved on fragment half, TA clear. */
+         CHECK(r2[0].ta_split);
+         CHECK(r2[0].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+         CHECK(r2[0].prior[HK_SYNC_VDM] == 5);
+         CHECK(r2[0].barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+         CHECK(r2[0].prior_ta[HK_SYNC_VDM] == 0);
+      } else {
+         /* Retired prior submit pruned cleanly: no wait, no ta_split. */
+         CHECK(!r2[0].ta_split);
+         CHECK(r2[0].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+         CHECK(r2[0].prior[HK_SYNC_VDM] == 0);
+      }
+   }
+
+   return 0;
+}
+
+struct fold_fixture {
+   struct hk_device dev;
+   struct hk_cmd_pool pool;
+   struct hk_cmd_buffer cmd;
+   struct hk_cs cs;
+   struct hk_device_memory mem;
+   struct hk_image src;
+   struct hk_image dst;
+   struct hk_image z_img;
+   uint8_t stream[0x1000];
+   uint8_t main_upload[0x4000];
+   uint8_t usc_upload[0x4000];
+};
+
+static void
+init_test_image(struct hk_image *img, struct hk_device_memory *mem,
+                VkFormat fmt, uint32_t w, uint32_t h, uint64_t va)
+{
+   memset(img, 0, sizeof(*img));
+   img->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   img->vk.image_type = VK_IMAGE_TYPE_2D;
+   img->vk.format = fmt;
+   img->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   img->vk.extent = (VkExtent3D){w, h, 1};
+   img->vk.mip_levels = 1;
+   img->vk.array_layers = 1;
+   img->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img->plane_count = 1;
+   img->planes[0].addr = va;
+   img->planes[0].mem = mem;
+
+   struct ail_layout *layout = &img->planes[0].layout;
+   *layout = (struct ail_layout){
+      .width_px = w,
+      .height_px = h,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_TWIDDLED,
+      .format = vk_format_to_pipe_format(fmt),
+   };
+   ail_make_miptree(layout);
+}
+
+static void
+fold_fixture_init(struct fold_fixture *f, enum agx_chip chip)
+{
+   memset(f, 0, sizeof(*f));
+   f->dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   init_agx_dev(&f->dev.dev, chip);
+   agx_bg_eot_init(&f->dev.bg_eot, &f->dev.dev);
+
+   f->pool.vk.base.type = VK_OBJECT_TYPE_COMMAND_POOL;
+   f->pool.vk.base.device = &f->dev.vk;
+
+   f->cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   f->cmd.vk.base.device = &f->dev.vk;
+   f->cmd.vk.pool = &f->pool.vk;
+   f->cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&f->cmd.control_streams);
+   list_inithead(&f->cmd.uploader.main.bos);
+   list_inithead(&f->cmd.uploader.usc.bos);
+   list_inithead(&f->cmd.uploader.root.bos);
+   list_inithead(&f->cmd.vdm_allocations);
+   f->cmd.uploader.main.map = f->main_upload;
+   f->cmd.uploader.main.base = f->dev.dev.shader_base + 0x10000000u;
+   f->cmd.uploader.main.capacity = sizeof(f->main_upload);
+   f->cmd.uploader.usc.map = f->usc_upload;
+   f->cmd.uploader.usc.base = f->dev.dev.shader_base + 0x10010000u;
+   f->cmd.uploader.usc.capacity = sizeof(f->usc_upload);
+   struct agx_bo *ioto_bo =
+      __wrap_agx_bo_create(&f->dev.dev, 0x4000, 0, 0, "test_ioto");
+   f->cmd.ioto.bo = ioto_bo;
+   f->cmd.ioto.map = ioto_bo->_map;
+   f->cmd.ioto.base = ioto_bo->va->addr;
+   f->cmd.ioto.capacity = (uint32_t)ioto_bo->size;
+   util_dynarray_init(&f->cmd.large_bos, NULL);
+   util_dynarray_init(&f->cmd.sync_pass_records, NULL);
+   util_dynarray_init(&f->cmd.sparse_sites, NULL);
+   f->cmd.sync.next_seq = 3;
+   f->cmd.pass_merge.valid = true;
+   f->cmd.render_pack.tail_open = true;
+
+   init_test_image(&f->src, &f->mem, VK_FORMAT_R8G8B8A8_UNORM, 256, 256,
+                   0x2000000);
+   init_test_image(&f->dst, &f->mem, VK_FORMAT_R8G8B8A8_UNORM, 256, 256,
+                   0x3000000);
+   init_test_image(&f->z_img, &f->mem, VK_FORMAT_D32_SFLOAT, 256, 256,
+                   0x4000000);
+
+   f->cs.cmd = &f->cmd;
+   f->cs.type = HK_CS_VDM;
+   f->cs.start = f->stream;
+   f->cs.current = f->stream + 64;
+   f->cs.end = f->stream + sizeof(f->stream);
+   f->cs.cr.width = 256;
+   f->cs.cr.height = 256;
+   f->cs.cr.layers = 1;
+   f->cs.stats.cmds = 1;
+   f->cs.target_start = f->src.planes[0].addr;
+   f->cs.target_size = f->src.planes[0].layout.size_B;
+   f->cs.intra_pack_valid = true;
+   f->cs.fragment_attachments.complete = true;
+   hk_drm_attachment_set_add(&f->cs.fragment_attachments, f->src.planes[0].addr,
+                             f->src.planes[0].layout.size_B);
+   list_addtail(&f->cs.node, &f->cmd.control_streams);
+
+   const enum pipe_format pfmt = PIPE_FORMAT_R8G8B8A8_UNORM;
+   struct agx_tilebuffer_layout tib =
+      agx_build_tilebuffer_layout(&pfmt, 1, 1, false);
+   struct hk_native_pbe_descriptor src_pbe = {0};
+   assert(hk_image_pack_eot_pbe_ex(&f->dev, &f->src, 0, 0, false, &src_pbe));
+
+   f->cmd.state.pending_dual_store = (struct hk_pending_dual_store){
+      .cs = &f->cs,
+      .src_image = &f->src,
+      .z_image = &f->z_img,
+      .src_eot_pbe = src_pbe,
+      .tib = tib,
+      .src_format = VK_FORMAT_R8G8B8A8_UNORM,
+      .src_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .src_mip_level = 0,
+      .src_base_layer = 0,
+      .next_seq = f->cmd.sync.next_seq,
+      .alias_gen = f->dev.image_va_alias_gen,
+   };
+}
+
+static void
+fold_fixture_fini(struct fold_fixture *f)
+{
+   util_dynarray_fini(&f->cmd.large_bos);
+   util_dynarray_fini(&f->cmd.sync_pass_records);
+   util_dynarray_fini(&f->cmd.sparse_sites);
+   agx_bg_eot_cleanup(&f->dev.bg_eot);
+   fake_bos_reset();
+}
+
+static VkCopyImageInfo2
+make_copy_info(struct hk_image *src, struct hk_image *dst, uint32_t w,
+               uint32_t h, VkImageCopy2 *region)
+{
+   *region = (VkImageCopy2){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .dstSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .extent = {w, h, 1},
+   };
+   return (VkCopyImageInfo2){
+      .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+      .srcImage = hk_image_to_handle(src),
+      .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .dstImage = hk_image_to_handle(dst),
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = region,
+   };
+}
+
+static int
+test_try_fold_image_copy(void)
+{
+   /* Happy path across all 4 chip families. */
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
+   };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct fold_fixture f;
+      fold_fixture_init(&f, chips[ci]);
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+
+      CHECK(hk_try_fold_image_copy(&f.cmd, &info));
+      CHECK(f.cmd.state.pending_dual_store.cs == NULL);
+      CHECK(f.cs.cr.eot.main.usc != 0);
+      CHECK(f.cs.cr.process_empty_tiles);
+      CHECK(f.cs.target_size == 0);
+      CHECK(!f.cs.intra_pack_valid);
+      CHECK(!f.cmd.pass_merge.valid);
+      CHECK(!f.cmd.render_pack.tail_open);
+      if (agx_uses_fragment_attachments(&f.dev.dev))
+         CHECK(f.cs.fragment_attachments.count == 2);
+      if (agx_chip_g17_m5(chips[ci])) {
+         CHECK(f.cs.cr.eot.main.nr_gprs > 0);
+         CHECK(f.cs.tile_resources.secondary_bytes >=
+               f.cs.cr.eot.main.staging_storage_B);
+      }
+      if (agx_chip_is_agx3d(chips[ci]))
+         CHECK(f.cs.g18_render_resources.tile_registers_16[1] >= 1);
+
+      fold_fixture_fini(&f);
+   }
+
+   /* Refusal 1: AGX3 WAR read_img_bloom hits dst. */
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      f.cs.sync.read_img_bloom = hk_sync_image_bloom(f.dst.planes[0].addr);
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+
+   /* Refusal 2: AGX3 WAR read_img_bloom == UINT64_MAX. */
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17G);
+      f.cs.sync.read_img_bloom = UINT64_MAX;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+
+   /* Refusal 3: AGX2 gfx_reads_images set. */
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G13G);
+      f.cs.gfx_reads_images = true;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+
+   /* Refusal 4: shader writes memory / HK_SYNC_GFX_MEM. */
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      f.cs.sync.kind |= HK_SYNC_GFX_MEM;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+
+   /* Refusal 5: VA alias flag or advanced alias_gen. */
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      f.dst.has_va_alias = true;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      f.dev.image_va_alias_gen++;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+
+   /* Refusal 6: dst aliases src or depth image. */
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.src, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      f.z_img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info =
+         make_copy_info(&f.src, &f.z_img, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+
+   /* Refusal 7: format, extent, offset, linear, ax03 mismatches. */
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      f.dst.vk.format = VK_FORMAT_B8G8R8A8_UNORM;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 128, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      f.dst.ax03 = true;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      f.dst.vk.tiling = VK_IMAGE_TILING_LINEAR;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+
+   return 0;
+}
+
+int
+main(void)
+{
+   glsl_type_singleton_init_or_ref();
+   int ret = 0;
+   ret |= test_agx_bg_eot_dual_store();
+   ret |= test_fs_pixel_copy_nir_analysis();
+   ret |= test_fs_copy_eval_affine_1to1();
+   ret |= test_sync_strip_fused_copy_vdms();
+   ret |= test_try_fold_image_copy();
+   glsl_type_singleton_decref();
+
+   if (ret == 0)
+      printf("PASS: test-hk-eot-dual-store-copy (%u checks)\n", checks);
+   return ret;
+}
