@@ -133,9 +133,9 @@ clamp_d3d_float_rt_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    const unsigned bs = val->bit_size;
    if (is_f16) {
       /* Finite fp16 values are already within [-65504, 65504]. Narrow fp32
-       * via f2f16_rtz: 1-instruction hardware RTZ on AGX3B/AGX3C (replacing
+       * via f2f16_rtz: 1-instruction hardware RTZ on AGX3B/AGX3C/G18G (replacing
        * the RTNE narrowing in agx_emit_local_store_pixel), lowered to exact
-       * software step-back RTZ on AGX2/G18G by agx_nir_lower_f2f16_rtz(). */
+       * software step-back RTZ on AGX2 by agx_nir_lower_f2f16_rtz(). */
       if (bs != 32)
          return false;
 

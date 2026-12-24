@@ -390,7 +390,8 @@ TEST(Fp16Rtz, LowersFp16SubgroupFaddAndFmul)
 
 TEST(Fp16Rtz, CompilesEndToEndAcrossEncodings)
 {
-   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G16G, AGX_CHIP_G17C}) {
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G16G, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
       SCOPED_TRACE(chip);
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "fp16_rtz_e2e");
@@ -417,14 +418,13 @@ TEST(Fp16Rtz, CompilesEndToEndAcrossEncodings)
       nir_store_global(&b, out, nir_iadd_imm(&b, addr, 16), .align_mul = 2);
 
       agx_shader_key key = {};
-      key.dev.chip = chip;
-      key.dev.encoding = (chip == AGX_CHIP_G13G) ? AGX_ISA_ENCODING_AGX2
-                       : (chip == AGX_CHIP_G17C) ? AGX_ISA_ENCODING_AGX3C
-                                                 : AGX_ISA_ENCODING_AGX3B;
+      agx_device_key_set_target(&key.dev, chip);
       key.no_preamble = true;
       key.reserved_preamble = 32;
 
-      if (chip == AGX_CHIP_G17C)
+      if (chip == AGX_CHIP_G18G)
+         agx_preprocess_nir_g18g(b.shader);
+      else if (chip == AGX_CHIP_G17C)
          agx_preprocess_nir_m5(b.shader);
       else if (chip == AGX_CHIP_G16G)
          agx_preprocess_nir_native(b.shader, chip);

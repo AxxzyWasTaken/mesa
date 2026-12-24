@@ -24783,10 +24783,9 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 * only the longest form leaves free. */
                const bool encoded =
                   I->round_toward_zero
-                     ? !ctx->key->dev.emit_agx3d &&
-                          agx3_falu_narrow_f32_rtz(enc, I->dest[0].value,
-                                                   src.value, I->saturate,
-                                                   &runtime, bytes, &len)
+                     ? agx3_falu_narrow_f32_rtz(enc, I->dest[0].value,
+                                                src.value, I->saturate,
+                                                &runtime, bytes, &len)
                   : src.neg ? agx3_falu_narrow_imm_sub_f32(
                                  enc, I->dest[0].value, 0x80, src.value,
                                  &runtime, bytes, &len)

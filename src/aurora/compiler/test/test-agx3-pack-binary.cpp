@@ -16852,6 +16852,53 @@ TEST_F(AGX3PackBinary, NarrowFaddTowardZeroSetsField15)
             EXPECT_EQ(f[0][field], f[1][field]) << field;
       }
    }
+
+   /* G18G (AGX3D) transcodes the 12-byte AGX3C narrowing f32add to 12-byte
+    * AGX3D form 3 preserving field 15 = rtz and all other fields. */
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   for (bool saturate : {false, true}) {
+      uint64_t f[2][AGX3_MAX_FIELDS] = {};
+      for (bool rtz : {false, true}) {
+         SCOPED_TRACE("G18G");
+         SCOPED_TRACE(saturate);
+         SCOPED_TRACE(rtz);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         agx_index source = agx_register(2, AGX_SIZE_32);
+         source.kill = source.discard = true;
+         agx_instr *I = agx_fadd_to(b, agx_register(1, AGX_SIZE_16),
+                                    source, agx_negzero());
+         I->saturate = saturate;
+         I->round_toward_zero = rtz;
+         agx_stop(b);
+         auto packed = pack(b);
+         ASSERT_FALSE(packed.empty());
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         memcpy(util_dynarray_grow_bytes(&bin, 1, packed.size()),
+                packed.data(), packed.size());
+         const char *why = nullptr;
+         unsigned off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off)) << why;
+         const auto *code = static_cast<const uint8_t *>(bin.data);
+         const signed len = agx3d_instr_length(code, bin.size, nullptr);
+         if (rtz) {
+            EXPECT_EQ(len, 12);
+         }
+         ASSERT_GT(len, 0);
+         ASSERT_GE(agx3_decode(&agx3d_table, code, len,
+                               AGX3_MN_f32add, f[rtz]),
+                   0);
+         util_dynarray_fini(&bin);
+         EXPECT_EQ(f[rtz][15], rtz);
+         EXPECT_EQ(f[rtz][2], 1u);
+         EXPECT_EQ(f[rtz][18], 2u);
+         EXPECT_EQ(f[rtz][14], saturate);
+      }
+      for (unsigned field : {2, 9, 10, 11, 14, 18, 25, 26, 27, 29, 30, 31,
+                             34, 42, 43, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+                             59})
+         EXPECT_EQ(f[0][field], f[1][field]) << field;
+   }
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
 }
 
 /* A toward-zero narrowing that cannot take the field-15 form refuses: every
@@ -16871,12 +16918,13 @@ TEST_F(AGX3PackBinary, NarrowFaddTowardZeroRefusesNearestEvenForms)
       pack(b, false);
    }
 
-   /* G18G transcodes AGX3C, and its rounding field is unmeasured. */
+   /* G18G also refuses -x narrowing toward zero (no field 15 on imm-sub). */
    agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
       agx_index source = agx_register(2, AGX_SIZE_32);
       source.kill = source.discard = true;
+      source.neg = true;
       agx_instr *I = agx_fadd_to(b, agx_register(1, AGX_SIZE_16), source,
                                  agx_negzero());
       I->round_toward_zero = true;

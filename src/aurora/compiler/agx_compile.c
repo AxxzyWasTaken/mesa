@@ -15706,10 +15706,10 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
     * large shaders then need more of them. */
    if (nir->info.stage == MESA_SHADER_COMPUTE)
       NIR_PASS(late_progress, nir, agx_nir_cleanup_pack);
-   /* AGX3B and AGX3C other than G18G narrow f32 to f16 toward zero in one
+   /* AGX3B, AGX3C and G18G (AGX3D) narrow f32 to f16 toward zero in one
     * instruction (agx_device_key_native_f2f16_rtz()). Everything else steps
     * back from the round-to-nearest-even result. */
-   if (!agx3b && !(m5 && !g18_scans))
+   if (!agx3b && !m5)
       NIR_PASS(late_progress, nir, agx_nir_lower_f2f16_rtz);
    /* Narrow long-lived 32-bit values provably in [-32768, 32767] to 16-bit
     * signed halves on AGX3B after lower_algebraic_late so imul(ext, 1<<k)
@@ -17579,7 +17579,7 @@ pre_preamble:
     * f2f32 in RTZ lowering (while RTZ lowering itself flushes its own step-back
     * outputs when DenormFlushToZero(16) is also active). */
    if (nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 16))
-      NIR_PASS(_, nir, agx_nir_lower_fp16_rtz_ex, agx3b || (m5 && !g18_scans));
+      NIR_PASS(_, nir, agx_nir_lower_fp16_rtz_ex, agx3b || m5);
 
    /* AGX fp16 hardware preserves denormals on every generation, so shaders
     * requesting DenormFlushToZero(16) flush fp16 operands and results in
