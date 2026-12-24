@@ -28,6 +28,8 @@ permissions:
 
 jobs:
   plan:
+    # The payloads are published in Aurora's repository only, so forks skip this.
+    if: github.repository == 'aurora-silicon/mesa'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
