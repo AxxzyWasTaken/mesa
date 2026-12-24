@@ -4228,6 +4228,48 @@ check_app_shader_internal_and_slow_loop_unroll(void)
    CHECK(fast_loops == 1 && slow_loops == 1);
    ralloc_free(cs2);
 
+   /* 5-tap texelFetch block-store FS2CS draw: imageblock occupies threadgroup
+    * memory, so workgroup_tex_tile must skip it (keeping shared_size == 0)
+    * rather than adding shared memory that AGX3B compute launches reject. */
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "txf5_fs");
+   nir_def *fc = nir_f2i32(&fb, nir_trim_vector(&fb, nir_load_frag_coord(&fb), 2));
+   nir_def *px = nir_channel(&fb, fc, 0);
+   nir_def *py = nir_channel(&fb, fc, 1);
+   nir_def *tex_off = nir_load_preamble(&fb, 1, 16, .base = 32);
+   static const int offs[5][2] = {{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+   nir_def *sum = nir_imm_vec4(&fb, 0, 0, 0, 0);
+   for (unsigned i = 0; i < 5; ++i) {
+      nir_tex_instr *txf = nir_tex_instr_create(fb.shader, 3);
+      txf->op = nir_texop_txf;
+      txf->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txf->dest_type = nir_type_float32;
+      txf->coord_components = 2;
+      txf->src[0] = nir_tex_src_for_ssa(
+         nir_tex_src_coord,
+         nir_vec2(&fb, nir_iadd_imm(&fb, px, offs[i][0]),
+                  nir_iadd_imm(&fb, py, offs[i][1])));
+      txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&fb, 0));
+      txf->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_off);
+      nir_def_init(&txf->instr, &txf->def, 4, 32);
+      nir_builder_instr_insert(&fb, &txf->instr);
+      sum = nir_fadd(&fb, sum, &txf->def);
+   }
+   nir_io_semantics out_sem = {.location = FRAG_RESULT_DATA0, .num_slots = 1};
+   nir_store_output(&fb, sum, nir_imm_int(&fb, 0), .io_semantics = out_sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   nir_shader *cs_txf = hk_nir_build_fs2cs(vs, fb.shader, &key1, vbo_rs, NULL);
+   CHECK(cs_txf != NULL);
+   CHECK(!cs_txf->info.internal);
+   CHECK(cs_txf->info.cs.image_block_size_per_thread_agx != 0);
+   CHECK(cs_txf->info.shared_size == 0);
+   CHECK(!agx_nir_opt_workgroup_tex_tile(cs_txf));
+   CHECK(cs_txf->info.shared_size == 0);
+   ralloc_free(cs_txf);
+   ralloc_free(fb.shader);
+
    ralloc_free(vs);
    ralloc_free(fs);
 }
