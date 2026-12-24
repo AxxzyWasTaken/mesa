@@ -197,6 +197,16 @@ hk_cmd_note_generated_root(struct hk_cmd_buffer *cmd, uint64_t address,
    return true;
 }
 
+/* Whether overlapping DGC preparation kernels (libagx_dgc_select_actions /
+ * libagx_dgc_patch_roots) can elide per-launch strong tails and defer a single
+ * visibility flush until the first non-DGC-prep dispatch or stream close. */
+static bool
+hk_generated_can_overlap(const struct hk_device *dev)
+{
+   return agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+          hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER);
+}
+
 /* Make room for the root tables of the next sequence. The kernel that patches
  * them is launched here: whatever reads the tables is recorded after it, and
  * the entries are only complete once the command buffer is. */
@@ -226,12 +236,22 @@ hk_generated_reserve_roots(struct hk_cmd_buffer *cmd, uint32_t views,
    gen->root_count = 0;
    gen->root_capacity = capacity;
 
-   libagx_dgc_patch_roots(
-      cmd, agx_1d(capacity),
-      gen->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS
-         ? AGX_BARRIER_ALL | AGX_PREGFX
-         : AGX_BARRIER_ALL,
-      gen->desc, roots.gpu);
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool graphics = gen->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
+   const bool overlap = hk_generated_can_overlap(dev);
+   const enum agx_barrier barrier =
+      (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) |
+      (graphics ? AGX_PREGFX : 0);
+   const bool saved_dgc_prep = cmd->state.dgc_prep_recording;
+   cmd->state.dgc_prep_recording = true;
+   libagx_dgc_patch_roots(cmd, agx_1d(capacity), barrier, gen->desc, roots.gpu);
+   cmd->state.dgc_prep_recording = saved_dgc_prep;
+   if (overlap && !vk_command_buffer_has_error(&cmd->vk)) {
+      struct hk_cs *cs =
+         graphics ? cmd->current_cs.pre_gfx : cmd->current_cs.cs;
+      if (cs)
+         cs->pending_dgc_prep_flush = true;
+   }
    return true;
 }
 
@@ -448,10 +468,23 @@ hk_CmdExecuteGeneratedCommandsEXT(
       if (!selected)
          return;
 
-      libagx_dgc_select_actions(
-         cmd, agx_1d(count),
-         graphics ? AGX_BARRIER_ALL | AGX_PREGFX : AGX_BARRIER_ALL, selected,
-         args, info->sequenceCountAddress, args_stride_B / 4, action.words);
+      const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      const bool overlap = hk_generated_can_overlap(dev);
+      const enum agx_barrier barrier =
+         (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) |
+         (graphics ? AGX_PREGFX : 0);
+      const bool saved_dgc_prep = cmd->state.dgc_prep_recording;
+      cmd->state.dgc_prep_recording = true;
+      libagx_dgc_select_actions(cmd, agx_1d(count), barrier, selected, args,
+                                info->sequenceCountAddress, args_stride_B / 4,
+                                action.words);
+      cmd->state.dgc_prep_recording = saved_dgc_prep;
+      if (overlap && !vk_command_buffer_has_error(&cmd->vk)) {
+         struct hk_cs *cs =
+            graphics ? cmd->current_cs.pre_gfx : cmd->current_cs.cs;
+         if (cs)
+            cs->pending_dgc_prep_flush = true;
+      }
 
       args = selected;
       args_stride_B = action.words * 4;

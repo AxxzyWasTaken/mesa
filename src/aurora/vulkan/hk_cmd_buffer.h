@@ -3202,6 +3202,11 @@ struct hk_cs {
     * indirect VDM build launch; materialized before any non-indirect-VDM
     * dispatch on pre_gfx or at stream close. */
    bool pending_indirect_vdm_flush;
+   /* Deferred strong CDM visibility flush after an overlapping
+    * VK_EXT_device_generated_commands preparation launch
+    * (libagx_dgc_select_actions / libagx_dgc_patch_roots); materialized before
+    * any non-DGC-prep dispatch on the stream or at stream close. */
+   bool pending_dgc_prep_flush;
    /* Render stream: a draw runs programs from hk_cmd_buffer::state.
     * indirect_ioto_block. Pre-graphics stream: it waits for the renders whose
     * programs its builders overwrite there. */
@@ -5858,6 +5863,9 @@ struct hk_cmd_buffer {
       bool robust_index_recording;
       /* Adding to the pre-graphics stream's GPU indirect-VDM build. */
       bool indirect_vdm_recording;
+      /* Adding overlapping VK_EXT_device_generated_commands preparation
+       * launches (libagx_dgc_select_actions / libagx_dgc_patch_roots). */
+      bool dgc_prep_recording;
       /* Adding to the pre-graphics stream's pending G17P mesh skip jobs. */
       bool g17p_mesh_skip_recording;
       /* Adding to the pre-graphics stream's lazy Gen9 storage decompression. */

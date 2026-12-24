@@ -13180,6 +13180,22 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       };
       if (prog->info.local_size && direct.size[1] < 2 && direct.size[2] < 2)
          launch.launch_template.word0 &= UINT32_C(0xfff1ffff);
+      const bool cross_class_pending =
+         (cs->pending_dgc_prep_flush && !cmd->state.dgc_prep_recording) ||
+         (cs->pending_indirect_vdm_flush && !cmd->state.indirect_vdm_recording) ||
+         (cs->pending_robust_index_flush && !cmd->state.robust_index_recording);
+      if (cross_class_pending) {
+         cs->overlap_precomp_end = NULL;
+         if (!hk_cdm_visible_completion(dev) ||
+             cs->current == cs->memory_flush_end) {
+            if (!cmd->state.dgc_prep_recording)
+               cs->pending_dgc_prep_flush = false;
+            if (!cmd->state.indirect_vdm_recording)
+               cs->pending_indirect_vdm_flush = false;
+            if (!cmd->state.robust_index_recording)
+               cs->pending_robust_index_flush = false;
+         }
+      }
       const bool overlap =
          (barrier & AGX_BARRIER_OVERLAP) && !(barrier & AGX_BARRIER_ALL) &&
          !HK_PERF(dev, FULLCDMBARRIER) &&
