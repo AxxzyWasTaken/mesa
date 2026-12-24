@@ -11839,7 +11839,7 @@ hk_sync_write_stamp_redirects(struct hk_cmd_buffer *const *cmdbufs,
             const size_t size = r->count * sizeof(*r->table);
             if (clear)
                memset(r->table, 0, size);
-            util_flush_range_no_fence(r->table, size);
+            util_flush_inval_range_no_fence(r->table, size);
             any = true;
          }
       }

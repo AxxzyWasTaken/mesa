@@ -1148,7 +1148,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       }
       memset(map, 0, bo->size);
       if ((flags & AGX_BO_WRITEBACK) && util_has_cache_ops())
-         util_flush_range(map, bo->size);
+         util_flush_inval_range(map, bo->size);
    }
 
    agx_bo_trace(dev,

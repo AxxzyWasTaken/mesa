@@ -638,7 +638,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
          map->resource_base = buffer->va->addr;
          map->page_count = entries;
 
-         agx_bo_assert_range(buffer->sparse_map, 0, map_size_B);
+         agx_bo_sync_for_device(buffer->sparse_map, 0, map_size_B);
 
          if (desc_capture_replay) {
             if (sparse_map_fixed_addr % AIL_PAGESIZE != 0) {

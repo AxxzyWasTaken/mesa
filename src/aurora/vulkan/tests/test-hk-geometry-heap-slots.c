@@ -50,6 +50,14 @@ static int fail_create_on_call; /* 1-based call index to fail, or -1 for all */
 static bool fake_bo_oversize;   /* BOs twice the request, as the BO cache may */
 static int64_t now_ns;
 
+struct flush_rec {
+   const void *start;
+   size_t size;
+};
+
+static struct flush_rec flush_recs[32];
+static uint32_t flush_rec_count;
+
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, size_t size,
                                     unsigned align, enum agx_bo_flags flags,
                                     const char *label);
@@ -63,6 +71,35 @@ void __wrap___vk_log_impl(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
 VkResult __wrap__vk_device_set_lost(struct vk_device *device, const char *file,
                                     int line, const char *msg, ...);
 int64_t __wrap_os_time_get_nano(void);
+void __wrap_util_flush_inval_range(void *start, size_t size);
+
+void
+__wrap_util_flush_inval_range(void *start, size_t size)
+{
+   uint32_t idx = p_atomic_fetch_add(&flush_rec_count, 1);
+   if (idx < ARRAY_SIZE(flush_recs)) {
+      flush_recs[idx].start = start;
+      flush_recs[idx].size = size;
+   }
+}
+
+static void
+reset_flush_recs(void)
+{
+   p_atomic_set(&flush_rec_count, 0);
+   memset(flush_recs, 0, sizeof(flush_recs));
+}
+
+static bool
+flushed_exact(const void *start, size_t size)
+{
+   uint32_t count = p_atomic_read(&flush_rec_count);
+   for (uint32_t i = 0; i < count && i < ARRAY_SIZE(flush_recs); ++i) {
+      if (flush_recs[i].start == start && flush_recs[i].size == size)
+         return true;
+   }
+   return false;
+}
 
 struct agx_bo *
 __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
@@ -222,6 +259,7 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, bool single_queue_reuse
 
    f->rodata_heap_bo.dev = &f->dev.dev;
    f->rodata_heap_bo.flags = AGX_BO_HOST_PTR | AGX_BO_WRITEBACK;
+   f->rodata_heap_bo.size = sizeof(f->rodata_map);
    f->rodata_heap_bo._map = f->rodata_map;
    f->dev.rodata.heap_bo = &f->rodata_heap_bo;
    f->dev.heap_slot_reuse_enabled = single_queue_reuse;
@@ -1042,6 +1080,7 @@ test_heap_rodata_writeback(void)
       sampler_bo.va = &sampler_va;
       f.dev.samplers.table.bo = &sampler_bo;
 
+      reset_flush_recs();
       CHECK(hk_upload_rodata(&f.dev) == VK_SUCCESS);
       CHECK(f.dev.rodata.heap_bo != NULL);
       CHECK((f.dev.rodata.heap_bo->flags & AGX_BO_WRITEBACK) != 0);
@@ -1049,6 +1088,19 @@ test_heap_rodata_writeback(void)
       CHECK(f.dev.rodata.heap_overflow_addr ==
             f.dev.rodata.heap + HK_HEAP_SLOTS * sizeof(struct poly_heap));
       CHECK(f.dev.rodata.heap_overflow != NULL);
+      const size_t heap_total_B =
+         HK_HEAP_SLOTS * (sizeof(struct poly_heap) + sizeof(uint32_t));
+      CHECK(p_atomic_read(&flush_rec_count) == 1);
+      CHECK(flushed_exact(agx_bo_map(f.dev.rodata.heap_bo), heap_total_B));
+
+      /* Lazy slot initialization must also dc civac the updated poly_heap. */
+      reset_flush_recs();
+      CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
+      CHECK(p_atomic_read(&flush_rec_count) == 1);
+      CHECK(flushed_exact(agx_bo_map(f.dev.rodata.heap_bo),
+                          sizeof(struct poly_heap)));
+      agx_bo_unreference(&f.dev.dev, f.dev.heap_slots[0]);
+      f.dev.heap_slots[0] = NULL;
 
       f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
       f.dev.heap_slot_max_B = 512 * MIB;

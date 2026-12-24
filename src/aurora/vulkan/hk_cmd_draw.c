@@ -11496,6 +11496,9 @@ hk_device_alloc_geometry_heap_slot_locked(struct hk_device *dev, uint8_t slot)
       .base = heap->va->addr,
       .size = size,
    };
+   agx_bo_sync_for_device(dev->rodata.heap_bo,
+                          (size_t)slot * sizeof(struct poly_heap),
+                          sizeof(struct poly_heap));
    dev->heap_slot_bytes[slot] = size;
    __atomic_store_n(&dev->heap_slots[slot], heap, __ATOMIC_RELEASE);
    return VK_SUCCESS;
@@ -11638,6 +11641,9 @@ hk_device_resize_idle_heap_slot_locked(struct hk_device *dev, uint8_t slot)
    __atomic_store_n(&dev->heap_slots[slot], NULL, __ATOMIC_RELEASE);
    if (hk_device_alloc_geometry_heap_slot_locked(dev, slot) != VK_SUCCESS) {
       map[slot] = (struct poly_heap){.base = old->va->addr, .size = old_B};
+      agx_bo_sync_for_device(dev->rodata.heap_bo,
+                             (size_t)slot * sizeof(struct poly_heap),
+                             sizeof(struct poly_heap));
       dev->heap_slot_bytes[slot] = old_B;
       __atomic_store_n(&dev->heap_slots[slot], old, __ATOMIC_RELEASE);
       return;

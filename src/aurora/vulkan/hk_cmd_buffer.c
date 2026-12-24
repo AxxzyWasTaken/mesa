@@ -335,7 +335,7 @@ hk_cmd_buffer_patch_alias_sites(struct hk_cmd_buffer *cmd)
    util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site) {
       __atomic_store_n(site->word, site->value, __ATOMIC_RELAXED);
       if (cached)
-         util_flush_range_no_fence(site->word, sizeof(*site->word));
+         util_flush_inval_range_no_fence(site->word, sizeof(*site->word));
    }
 
    __sync_synchronize();
@@ -572,7 +572,7 @@ hk_cmd_buffer_patch_sparse_sites(struct hk_cmd_buffer *cmd)
    util_dynarray_foreach(&cmd->sparse_sites, struct hk_sparse_site, site) {
       __atomic_store_n(site->word, site->value, __ATOMIC_RELAXED);
       if (cpu_cached)
-         util_flush_range_no_fence(site->word, sizeof(*site->word));
+         util_flush_inval_range_no_fence(site->word, sizeof(*site->word));
    }
 
    __sync_synchronize();
@@ -626,7 +626,7 @@ hk_lazy_twin_patch_alloc_bytes(struct hk_lazy_twin_patch_alloc *alloc,
          return (struct agx_ptr){0};
       }
       if (alloc->bo && alloc->cached && alloc->offset)
-         util_flush_range_no_fence(alloc->map, alloc->offset);
+         util_flush_inval_range_no_fence(alloc->map, alloc->offset);
       util_dynarray_append(&alloc->cmd->lazy_twin_bos, bo);
       alloc->bo = bo;
       alloc->map = map;
@@ -1134,7 +1134,7 @@ hk_atomic_store_patch_span(uint8_t *dst, const uint8_t *src, size_t size,
       __atomic_store_n(w + (off / 4), val, __ATOMIC_RELAXED);
    }
    if (cached)
-      util_flush_range_no_fence(dst, size);
+      util_flush_inval_range_no_fence(dst, size);
 }
 
 static inline bool
@@ -1384,7 +1384,7 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    }
 
    if (res == VK_SUCCESS && alloc.bo && alloc.cached && alloc.offset)
-      util_flush_range_no_fence(alloc.map, alloc.offset);
+      util_flush_inval_range_no_fence(alloc.map, alloc.offset);
 
    if (res == VK_SUCCESS && staged_count) {
       u_rwlock_wrlock(&dev->host_alias.patch_lock);
@@ -2726,9 +2726,24 @@ hk_cmd_buffer_publish_root_uploads(struct hk_cmd_buffer *cmd,
       return;
 
    if (util_has_cache_ops()) {
-      /* Roots need no clean (hk_pool_root_alloc()). Complete the stores
-       * once, after recording has made all roots immutable. */
-      if (!already_fenced)
+      /* When hk_cmd_buffer_publish_cached_uploads() ran (AGX3 path), it
+       * already cleaned, invalidated, and fenced cmd->uploader.root.bos. */
+      if (already_fenced)
+         return;
+
+      bool cleaned = false;
+      list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.root.bos, link) {
+         size_t size = MIN2(bo->used_size, bo->size);
+         if (cmd->uploader.root.current_bo == bo ||
+             (cmd->uploader.root.map && cmd->uploader.root.map == bo->map))
+            size = MIN2((size_t)bo->size,
+                        MAX2(size, (size_t)cmd->uploader.root.offset));
+         if (size) {
+            util_flush_inval_range_no_fence(bo->map, size);
+            cleaned = true;
+         }
+      }
+      if (cleaned)
          util_post_flush_fence();
       return;
    }
@@ -2771,8 +2786,8 @@ hk_cmd_bo_clean_unlinked_streams(struct hk_cmd_buffer *cmd,
       if (cs->chunk_only_linked && cs->agx3_vdm_barrier_ptr) {
          const uintptr_t bar = (uintptr_t)cs->agx3_vdm_barrier_ptr;
          if (bar >= base && bar + sizeof(uint32_t) <= limit) {
-            util_flush_range_no_fence(cs->agx3_vdm_barrier_ptr,
-                                      sizeof(uint32_t));
+            util_flush_inval_range_no_fence(cs->agx3_vdm_barrier_ptr,
+                                            sizeof(uint32_t));
             *cleaned = true;
          }
       }
@@ -2787,16 +2802,17 @@ hk_cmd_bo_clean_unlinked_streams(struct hk_cmd_buffer *cmd,
          return false;
       const size_t bytes = current - chunk_start;
       if (bytes) {
-         util_flush_range_no_fence((void *)chunk_start, bytes);
+         util_flush_inval_range_no_fence((void *)chunk_start, bytes);
          *cleaned = true;
       }
    }
    return true;
 }
 
-/* Clean everything recording wrote to CPU-cached command memory (see
- * hk_g17p_cached_cmd_memory()), except root tables (hk_pool_root_alloc()), and
- * issue one completion fence for these cleans and for the root stores. */
+/* Clean and invalidate everything recording wrote to CPU-cached command
+ * memory (see hk_g17p_cached_cmd_memory()), including root descriptor tables
+ * (hk_pool_root_alloc()), so lines are evicted from CPU L2 before GPU
+ * consumption, and issue one completion fence. */
 bool
 hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
 {
@@ -2820,16 +2836,19 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
     * reserved capacity. */
    const struct hk_uploader *current[] = {
       &cmd->uploader.main, &cmd->uploader.streams, &cmd->uploader.usc,
+      &cmd->uploader.root,
+   };
+   struct list_head *const bo_lists[] = {
+      &cmd->uploader.main.bos, &cmd->uploader.usc.bos,
+      &cmd->uploader.root.bos,
    };
    bool cleaned = false;
    if (cmd->uploader.streams.needs_clean) {
       cleaned = true;
       cmd->uploader.streams.needs_clean = false;
    }
-   for (unsigned l = 0; l < 2; ++l) {
-      struct list_head *bos =
-         l == 0 ? &cmd->uploader.main.bos : &cmd->uploader.usc.bos;
-      list_for_each_entry(struct hk_cmd_bo, bo, bos, link) {
+   for (unsigned l = 0; l < ARRAY_SIZE(bo_lists); ++l) {
+      list_for_each_entry(struct hk_cmd_bo, bo, bo_lists[l], link) {
          if (bo->stream_only && !bo->stream_linked &&
              hk_cmd_bo_clean_unlinked_streams(cmd, bo, &cleaned))
             continue;
@@ -2841,7 +2860,7 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
                            MAX2(size, (size_t)current[u]->offset));
          }
          if (size) {
-            util_flush_range_no_fence(bo->map, size);
+            util_flush_inval_range_no_fence(bo->map, size);
             cleaned = true;
          }
       }
@@ -2859,7 +2878,7 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
       }
    }
    cleaned |= hk_ioto_arena_clean(cmd);
-   if (!cleaned && list_is_empty(&cmd->uploader.root.bos))
+   if (!cleaned)
       return false;
 
    util_post_flush_fence();
@@ -12850,7 +12869,7 @@ hk_g18_indirect_stream_alloc(struct hk_cmd_buffer *cmd, const void *noop_tmpl,
    memcpy(root.cpu, noop_tmpl, tmpl_size);
    memset(padding, 0, HK_CS_SPACE_PADDING);
    if (hk_g17p_cached_cmd_memory(&dev->dev)) {
-      util_flush_range_no_fence(padding, HK_CS_SPACE_PADDING);
+      util_flush_inval_range_no_fence(padding, HK_CS_SPACE_PADDING);
       cmd->uploader.streams.needs_clean = true;
    }
    return root;
@@ -13707,7 +13726,7 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          const uintptr_t s = (uintptr_t)old_chunk_start;
          const uintptr_t e = (uintptr_t)link_end;
          if (e > s) {
-            util_flush_range_no_fence(old_chunk_start, e - s);
+            util_flush_inval_range_no_fence(old_chunk_start, e - s);
             cmd->uploader.streams.needs_clean = true;
          }
       }
