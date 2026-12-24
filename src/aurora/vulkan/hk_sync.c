@@ -3334,25 +3334,30 @@ memory_barrier_may_sync_vtx_images(const VkMemoryBarrier2 *b)
 }
 
 static bool
-barrier_is_color_att_only(const VkMemoryBarrier2 *b)
+barrier_is_att_only(const VkMemoryBarrier2 *b)
 {
    if (!b->srcStageMask || !b->dstStageMask)
       return false;
-   if ((b->srcStageMask & ~VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) ||
-       (b->dstStageMask & ~VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT))
+   const VkPipelineStageFlags2 att_stages =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+   if ((b->srcStageMask & ~att_stages) || (b->dstStageMask & ~att_stages))
       return false;
    const VkAccessFlags2 att_access =
       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
    if ((b->srcAccessMask & ~att_access) || (b->dstAccessMask & ~att_access))
       return false;
    return true;
 }
 
 /* Whether a dependency consists of global memory barriers whose scopes hold
- * color attachment output and its accesses alone. */
+ * color and/or depth/stencil attachment stages and their accesses alone. */
 bool
-hk_sync_dependency_is_color_att_only(const VkDependencyInfo *info)
+hk_sync_dependency_is_att_only(const VkDependencyInfo *info)
 {
    if (!info || info->pNext || !info->memoryBarrierCount ||
        !info->pMemoryBarriers || info->bufferMemoryBarrierCount ||
@@ -3361,7 +3366,7 @@ hk_sync_dependency_is_color_att_only(const VkDependencyInfo *info)
 
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       if (info->pMemoryBarriers[i].pNext ||
-          !barrier_is_color_att_only(&info->pMemoryBarriers[i]))
+          !barrier_is_att_only(&info->pMemoryBarriers[i]))
          return false;
    }
    return true;
@@ -3595,7 +3600,7 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
       collect_barrier_chain(b->srcStageMask, b->dstStageMask, src_for_dst);
       if (!s || !d)
          continue;
-      if (color_att_only_mem_out && barrier_is_color_att_only(b)) {
+      if (color_att_only_mem_out && barrier_is_att_only(b)) {
          *color_att_only_mem_out = true;
          att_only_bloom_ok = false;
          continue;
