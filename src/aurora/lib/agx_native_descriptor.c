@@ -506,33 +506,10 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
        ((gen9 || gen10) && interchange &&
         legacy->dimension == AGX_TEXTURE_DIMENSION_2D)) &&
       !multisample;
-   /* Qualified Gen10 compressed 2x/4x MSAA formats: 4-byte (R32F/U32, RG16F,
-    * RGB10A2_UNORM, RGBA8_UNORM/sRGB/SNORM) and 8-byte RGBA16 (UNORM/SNORM/
-    * UINT/FLOAT), sharing the witnessed single-sample compressed PBE packet
-    * plus MSAA dimension/selector. See agx_pbe_agx3_2d_multisample_pack(). */
+   /* agx_pbe_agx3_2d_multisample_pack() has the layouts, sample counts and
+    * formats that Gen10 can compress. */
    const bool compressed_gen10_msaa =
-      gen10 &&
-      legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED &&
-      legacy->layout == AGX_LAYOUT_GPU &&
-      legacy->layers == 1 && legacy->level == 0 && legacy->levels == 1 &&
-      !legacy->unk_mipmapped &&
-      (legacy->samples == AGX_SAMPLE_COUNT_2 ||
-       legacy->samples == AGX_SAMPLE_COUNT_4) &&
-      ((legacy->channels == AGX_CHANNELS_R32 &&
-        (legacy->type == AGX_TEXTURE_TYPE_UINT ||
-         legacy->type == AGX_TEXTURE_TYPE_FLOAT) && !legacy->srgb) ||
-       (legacy->channels == AGX_CHANNELS_R16G16 &&
-        legacy->type == AGX_TEXTURE_TYPE_FLOAT && !legacy->srgb) ||
-       (legacy->channels == AGX_CHANNELS_R10G10B10A2 &&
-        legacy->type == AGX_TEXTURE_TYPE_UNORM && !legacy->srgb) ||
-       (legacy->channels == AGX_CHANNELS_R8G8B8A8 &&
-        (legacy->type == AGX_TEXTURE_TYPE_UNORM ||
-         (legacy->type == AGX_TEXTURE_TYPE_SNORM && !legacy->srgb))) ||
-       (legacy->channels == AGX_CHANNELS_R16G16B16A16 &&
-        (legacy->type == AGX_TEXTURE_TYPE_UNORM ||
-         legacy->type == AGX_TEXTURE_TYPE_SNORM ||
-         legacy->type == AGX_TEXTURE_TYPE_UINT ||
-         legacy->type == AGX_TEXTURE_TYPE_FLOAT) && !legacy->srgb));
+      gen10 && legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED;
 
    const uint32_t max_dimension = gen9 ? 16384u : 32768u;
    if ((!layered && !multisample &&
