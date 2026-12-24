@@ -314,6 +314,22 @@ cmd_init(struct test_fixture *f, struct hk_cmd_buffer *cmd)
    cmd->vk.record_result = VK_SUCCESS;
 }
 
+static struct hk_cmd_buffer *
+cmd_alloc_array(struct test_fixture *f, unsigned count)
+{
+   struct hk_cmd_buffer *cmds = calloc(count, sizeof(*cmds));
+   CHECK(cmds != NULL);
+   for (unsigned i = 0; i < count; ++i)
+      cmd_init(f, &cmds[i]);
+   return cmds;
+}
+
+static struct hk_cmd_buffer *
+cmd_alloc(struct test_fixture *f)
+{
+   return cmd_alloc_array(f, 1);
+}
+
 /* Matches hk_flush_render_pass() end-of-pass clear while keeping held mask. */
 static void
 cmd_end_pass(struct hk_cmd_buffer *cmd)
@@ -417,23 +433,22 @@ test_sequential_reuse(void)
    CHECK(f.rodata_map[0].base == f.dev.heap_slots[0]->va->addr);
    CHECK(f.rodata_map[0].size == HK_GEOMETRY_HEAP_SIZE_B);
 
-   struct hk_cmd_buffer cmd;
-   cmd_init(&f, &cmd);
+   struct hk_cmd_buffer *cmd = cmd_alloc(&f);
 
    for (unsigned i = 0; i < 16; ++i) {
-      CHECK(hk_cmd_ensure_geometry_heap(&cmd));
-      CHECK(cmd.heap_slot_assigned);
-      CHECK(cmd.heap_slot == 0);
-      CHECK(cmd.heap_leased == BITFIELD_BIT(0));
+      CHECK(hk_cmd_ensure_geometry_heap(cmd));
+      CHECK(cmd->heap_slot_assigned);
+      CHECK(cmd->heap_slot == 0);
+      CHECK(cmd->heap_leased == BITFIELD_BIT(0));
       CHECK(f.dev.heap_leases[0] == 1);
 
       /* Second draw in the same pass is an idempotent no-op. */
-      CHECK(hk_cmd_ensure_geometry_heap(&cmd));
-      CHECK(cmd.heap_slot == 0);
+      CHECK(hk_cmd_ensure_geometry_heap(cmd));
+      CHECK(cmd->heap_slot == 0);
       CHECK(f.dev.heap_leases[0] == 1);
 
-      cmd_reset(&cmd);
-      CHECK(cmd.heap_leased == 0);
+      cmd_reset(cmd);
+      CHECK(cmd->heap_leased == 0);
       check_no_leases(&f.dev);
    }
 
@@ -442,6 +457,7 @@ test_sequential_reuse(void)
    for (unsigned s = 1; s < HK_HEAP_SLOTS; ++s)
       CHECK(f.dev.heap_slots[s] == NULL);
 
+   free(cmd);
    fixture_fini(&f);
 }
 
@@ -452,9 +468,8 @@ test_concurrent_live_and_release(void)
    fixture_init(&f, AGX_CHIP_G17P, true);
    CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
 
-   struct hk_cmd_buffer cbs[HK_HEAP_SLOTS];
+   struct hk_cmd_buffer *cbs = cmd_alloc_array(&f, HK_HEAP_SLOTS);
    for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i) {
-      cmd_init(&f, &cbs[i]);
       CHECK(hk_cmd_ensure_geometry_heap(&cbs[i]));
       CHECK(cbs[i].heap_slot == i);
       CHECK(cbs[i].heap_leased == BITFIELD_BIT(i));
@@ -468,19 +483,20 @@ test_concurrent_live_and_release(void)
    cmd_reset(&cbs[3]);
    CHECK(f.dev.heap_leases[3] == 0);
 
-   struct hk_cmd_buffer extra;
-   cmd_init(&f, &extra);
-   CHECK(hk_cmd_ensure_geometry_heap(&extra));
-   CHECK(extra.heap_slot == 3);
-   CHECK(extra.heap_leased == BITFIELD_BIT(3));
+   struct hk_cmd_buffer *extra = cmd_alloc(&f);
+   CHECK(hk_cmd_ensure_geometry_heap(extra));
+   CHECK(extra->heap_slot == 3);
+   CHECK(extra->heap_leased == BITFIELD_BIT(3));
    CHECK(f.dev.heap_leases[3] == 1);
    CHECK(fake_bo_create_calls == HK_HEAP_SLOTS);
 
-   cmd_reset(&extra);
+   cmd_reset(extra);
    for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i)
       cmd_reset(&cbs[i]);
    check_no_leases(&f.dev);
 
+   free(extra);
+   free(cbs);
    fixture_fini(&f);
 }
 
@@ -501,44 +517,43 @@ test_saturated_counterexample(unsigned reset_idx, bool multi_queue)
    f.dev.heap_slot_reuse_enabled = hk_device_has_single_heap_queue(&f.dev);
    CHECK(f.dev.heap_slot_reuse_enabled == !multi_queue);
 
-   struct hk_cmd_buffer fillers[HK_HEAP_SLOTS];
+   struct hk_cmd_buffer *fillers = cmd_alloc_array(&f, HK_HEAP_SLOTS);
    for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i) {
-      cmd_init(&f, &fillers[i]);
       CHECK(hk_cmd_ensure_geometry_heap(&fillers[i]));
       CHECK(fillers[i].heap_slot == i);
    }
 
    cmd_reset(&fillers[reset_idx]);
 
-   struct hk_cmd_buffer a, b;
-   cmd_init(&f, &a);
-   cmd_init(&f, &b);
-   CHECK(hk_cmd_ensure_geometry_heap(&a));
-   CHECK(hk_cmd_ensure_geometry_heap(&b));
+   struct hk_cmd_buffer *pair = cmd_alloc_array(&f, 2);
+   struct hk_cmd_buffer *a = &pair[0];
+   struct hk_cmd_buffer *b = &pair[1];
+   CHECK(hk_cmd_ensure_geometry_heap(a));
+   CHECK(hk_cmd_ensure_geometry_heap(b));
 
-   CHECK(a.heap_slot != b.heap_slot);
+   CHECK(a->heap_slot != b->heap_slot);
    if (multi_queue) {
       /* Exact original round-robin behavior preserved on multi-queue devices. */
-      CHECK(a.heap_slot == 0);
-      CHECK(b.heap_slot == 1);
-      CHECK(a.heap_leased == 0 && b.heap_leased == 0);
+      CHECK(a->heap_slot == 0);
+      CHECK(b->heap_slot == 1);
+      CHECK(a->heap_leased == 0 && b->heap_leased == 0);
       check_no_leases(&f.dev);
    } else {
-      CHECK(a.heap_slot == reset_idx);
-      CHECK(b.heap_slot == (reset_idx + 1) % HK_HEAP_SLOTS);
-      CHECK(f.dev.heap_leases[a.heap_slot] == 1);
-      CHECK(f.dev.heap_leases[b.heap_slot] == 2);
+      CHECK(a->heap_slot == reset_idx);
+      CHECK(b->heap_slot == (reset_idx + 1) % HK_HEAP_SLOTS);
+      CHECK(f.dev.heap_leases[a->heap_slot] == 1);
+      CHECK(f.dev.heap_leases[b->heap_slot] == 2);
    }
 
-   cmd_reset(&a);
-   cmd_reset(&b);
+   cmd_reset(a);
+   cmd_reset(b);
    for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i)
       cmd_reset(&fillers[i]);
    check_no_leases(&f.dev);
 
    if (multi_queue) {
       now_ns += ONE_SECOND_NS + 1;
-      cmd_reset(&a);
+      cmd_reset(a);
       CHECK(p_atomic_read(&f.dev.heap_idle_extra) == 0);
       CHECK(fake_bo_unref_calls == 0);
       for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
@@ -547,6 +562,8 @@ test_saturated_counterexample(unsigned reset_idx, bool multi_queue)
       }
    }
 
+   free(pair);
+   free(fillers);
    fixture_fini(&f);
 }
 
@@ -562,23 +579,23 @@ test_idle_trim(enum test_trim_loss_mode mode)
    static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
-   struct hk_cmd_buffer a, b, live;
-   cmd_init(&f, &a);
-   cmd_init(&f, &b);
-   cmd_init(&f, &live);
-   CHECK(hk_cmd_ensure_geometry_heap(&a) && a.heap_slot == 0);
-   CHECK(hk_cmd_ensure_geometry_heap(&b) && b.heap_slot == 1);
-   CHECK(hk_cmd_ensure_geometry_heap(&live) && live.heap_slot == 2);
+   struct hk_cmd_buffer *cbs = cmd_alloc_array(&f, 3);
+   struct hk_cmd_buffer *a = &cbs[0];
+   struct hk_cmd_buffer *b = &cbs[1];
+   struct hk_cmd_buffer *live = &cbs[2];
+   CHECK(hk_cmd_ensure_geometry_heap(a) && a->heap_slot == 0);
+   CHECK(hk_cmd_ensure_geometry_heap(b) && b->heap_slot == 1);
+   CHECK(hk_cmd_ensure_geometry_heap(live) && live->heap_slot == 2);
    struct agx_bo *slot0 = f.dev.heap_slots[0];
    struct agx_bo *slot1 = f.dev.heap_slots[1];
    struct agx_bo *slot2 = f.dev.heap_slots[2];
 
-   cmd_reset(&a);
-   cmd_reset(&b);
+   cmd_reset(a);
+   cmd_reset(b);
    CHECK(p_atomic_read(&f.dev.heap_idle_extra) == 1);
 
    now_ns += ONE_SECOND_NS;
-   cmd_reset(&a);
+   cmd_reset(a);
    CHECK(f.dev.heap_slots[1] == slot1);
    CHECK(fake_bo_unref_calls == 0);
 
@@ -595,7 +612,7 @@ test_idle_trim(enum test_trim_loss_mode mode)
    }
 
    ++now_ns;
-   cmd_reset(&a);
+   cmd_reset(a);
    CHECK(f.dev.heap_slots[0] == slot0);
    CHECK(f.dev.heap_slots[2] == slot2);
    CHECK(f.dev.heap_slots[1] == (keep ? slot1 : NULL));
@@ -604,17 +621,18 @@ test_idle_trim(enum test_trim_loss_mode mode)
 
    if (!keep) {
       CHECK(f.dev.heap_idle_ns[1] == 0);
-      CHECK(hk_cmd_ensure_geometry_heap(&a) && a.heap_slot == 0);
-      CHECK(hk_cmd_ensure_geometry_heap(&b) && b.heap_slot == 1);
+      CHECK(hk_cmd_ensure_geometry_heap(a) && a->heap_slot == 0);
+      CHECK(hk_cmd_ensure_geometry_heap(b) && b->heap_slot == 1);
       CHECK(f.dev.heap_slots[1] != slot1);
       CHECK(f.rodata_map[1].base == f.dev.heap_slots[1]->va->addr);
       CHECK(f.rodata_map[1].size == HK_GEOMETRY_HEAP_SIZE_B);
-      cmd_reset(&a);
-      cmd_reset(&b);
+      cmd_reset(a);
+      cmd_reset(b);
    }
 
-   cmd_reset(&live);
+   cmd_reset(live);
    check_no_leases(&f.dev);
+   free(cbs);
    fixture_fini(&f);
 }
 
@@ -624,28 +642,28 @@ test_multipass_wraparound_and_double_reset(void)
    static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
-   struct hk_cmd_buffer cmd;
-   cmd_init(&f, &cmd);
+   struct hk_cmd_buffer *cmd = cmd_alloc(&f);
 
    /* 18 heap-using passes in a single command buffer. */
    for (unsigned p = 0; p < 18; ++p) {
-      CHECK(hk_cmd_ensure_geometry_heap(&cmd));
-      CHECK(cmd.heap_slot == p % HK_HEAP_SLOTS);
-      cmd_end_pass(&cmd);
+      CHECK(hk_cmd_ensure_geometry_heap(cmd));
+      CHECK(cmd->heap_slot == p % HK_HEAP_SLOTS);
+      cmd_end_pass(cmd);
    }
 
-   CHECK(cmd.heap_leased == 0xffu);
+   CHECK(cmd->heap_leased == 0xffu);
    for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
       CHECK(f.dev.heap_leases[s] == 1);
 
-   cmd_reset(&cmd);
-   CHECK(cmd.heap_leased == 0);
+   cmd_reset(cmd);
+   CHECK(cmd->heap_leased == 0);
    check_no_leases(&f.dev);
 
    /* Double reset / destroy is a safe no-op. */
-   cmd_reset(&cmd);
+   cmd_reset(cmd);
    check_no_leases(&f.dev);
 
+   free(cmd);
    fixture_fini(&f);
 }
 
@@ -656,55 +674,55 @@ test_oom_and_map_failure_cleanup(void)
    fixture_init(&f, AGX_CHIP_G17P, true);
 
    /* With no allocated slots, an allocation failure sets the recording error. */
-   struct hk_cmd_buffer c0;
-   cmd_init(&f, &c0);
+   struct hk_cmd_buffer *c0 = cmd_alloc(&f);
    fail_create_on_call = 1;
-   CHECK(!hk_cmd_ensure_geometry_heap(&c0));
-   CHECK(c0.vk.record_result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   CHECK(!c0.heap_slot_assigned);
-   CHECK(c0.heap_leased == 0);
+   CHECK(!hk_cmd_ensure_geometry_heap(c0));
+   CHECK(c0->vk.record_result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   CHECK(!c0->heap_slot_assigned);
+   CHECK(c0->heap_leased == 0);
    check_no_leases(&f.dev);
 
    /* A failed slot-1 allocation falls back to allocated slot 0. */
    fail_create_on_call = 0;
-   cmd_reset(&c0);
-   CHECK(hk_cmd_ensure_geometry_heap(&c0));
-   CHECK(c0.heap_slot == 0);
+   cmd_reset(c0);
+   CHECK(hk_cmd_ensure_geometry_heap(c0));
+   CHECK(c0->heap_slot == 0);
    CHECK(f.dev.heap_leases[0] == 1);
 
-   struct hk_cmd_buffer c1;
-   cmd_init(&f, &c1);
+   struct hk_cmd_buffer *c1 = cmd_alloc(&f);
    fail_create_on_call = -1;
-   CHECK(hk_cmd_ensure_geometry_heap(&c1));
-   CHECK(c1.heap_slot == 0);
-   CHECK(c1.heap_leased == BITFIELD_BIT(0));
+   CHECK(hk_cmd_ensure_geometry_heap(c1));
+   CHECK(c1->heap_slot == 0);
+   CHECK(c1->heap_leased == BITFIELD_BIT(0));
    CHECK(f.dev.heap_leases[1] == 0);
    CHECK(f.dev.heap_leases[0] == 2);
 
    /* A second pass in c0 already holds a lease on the fallback slot. */
-   cmd_end_pass(&c0);
-   CHECK(hk_cmd_ensure_geometry_heap(&c0));
-   CHECK(c0.heap_slot == 0);
+   cmd_end_pass(c0);
+   CHECK(hk_cmd_ensure_geometry_heap(c0));
+   CHECK(c0->heap_slot == 0);
    CHECK(f.dev.heap_leases[1] == 0);
    CHECK(f.dev.heap_leases[0] == 2);
 
-   cmd_reset(&c0);
-   cmd_reset(&c1);
+   cmd_reset(c0);
+   cmd_reset(c1);
    check_no_leases(&f.dev);
+   free(c1);
+   free(c0);
    fixture_fini(&f);
 
    /* A failed descriptor map unreferences the unpublished heap BO. */
    fixture_init(&f, AGX_CHIP_G17P, true);
    f.rodata_heap_bo._map = NULL;
-   struct hk_cmd_buffer cmap;
-   cmd_init(&f, &cmap);
-   CHECK(!hk_cmd_ensure_geometry_heap(&cmap));
-   CHECK(cmap.vk.record_result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   struct hk_cmd_buffer *cmap = cmd_alloc(&f);
+   CHECK(!hk_cmd_ensure_geometry_heap(cmap));
+   CHECK(cmap->vk.record_result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    CHECK(fake_bo_create_calls == 1);
    CHECK(fake_bo_unref_calls == 1);
    CHECK(f.dev.heap_slots[0] == NULL);
-   CHECK(cmap.heap_leased == 0);
+   CHECK(cmap->heap_leased == 0);
    check_no_leases(&f.dev);
+   free(cmap);
    fixture_fini(&f);
 }
 
@@ -714,11 +732,9 @@ test_oom_rotates_across_allocated_slots(void)
    static struct test_fixture f;
    fixture_init(&f, AGX_CHIP_G17P, true);
 
-   struct hk_cmd_buffer cbs[3];
-   for (unsigned i = 0; i < ARRAY_SIZE(cbs); ++i) {
-      cmd_init(&f, &cbs[i]);
+   struct hk_cmd_buffer *cbs = cmd_alloc_array(&f, 3);
+   for (unsigned i = 0; i < 3; ++i)
       CHECK(hk_cmd_ensure_geometry_heap(&cbs[i]) && cbs[i].heap_slot == i);
-   }
 
    cmd_reset(&cbs[1]);
    now_ns += ONE_SECOND_NS + 1;
@@ -733,9 +749,10 @@ test_oom_rotates_across_allocated_slots(void)
    CHECK(cbs[1].heap_leased == (BITFIELD_BIT(0) | BITFIELD_BIT(2)));
    CHECK(f.dev.heap_leases[0] == 2 && f.dev.heap_leases[2] == 2);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(cbs); ++i)
+   for (unsigned i = 0; i < 3; ++i)
       cmd_reset(&cbs[i]);
    check_no_leases(&f.dev);
+   free(cbs);
    fixture_fini(&f);
 }
 
@@ -751,13 +768,13 @@ test_agx2_ring_and_growth(void)
       uint32_t status[HK_HEAP_SLOTS] = {0};
       f.dev.rodata.heap_overflow = status;
 
-      struct hk_cmd_buffer a, b;
-      cmd_init(&f, &a);
-      cmd_init(&f, &b);
-      CHECK(hk_cmd_ensure_geometry_heap(&a));
-      CHECK(hk_cmd_ensure_geometry_heap(&b));
-      CHECK(a.heap_slot == 0 && b.heap_slot == 1);
-      CHECK(a.heap_leased == BITFIELD_BIT(0) && b.heap_leased == BITFIELD_BIT(1));
+      struct hk_cmd_buffer *pair = cmd_alloc_array(&f, 2);
+      struct hk_cmd_buffer *a = &pair[0];
+      struct hk_cmd_buffer *b = &pair[1];
+      CHECK(hk_cmd_ensure_geometry_heap(a));
+      CHECK(hk_cmd_ensure_geometry_heap(b));
+      CHECK(a->heap_slot == 0 && b->heap_slot == 1);
+      CHECK(a->heap_leased == BITFIELD_BIT(0) && b->heap_leased == BITFIELD_BIT(1));
       CHECK(fake_bo_create_calls == 2);
 
       /* Overflow on slot 0 grows slot size for subsequent leases on AGX2 too. */
@@ -766,16 +783,17 @@ test_agx2_ring_and_growth(void)
       CHECK(f.dev.heap_slot_size_B == 256 * (UINT64_C(1) << 20));
       CHECK(status[0] == 0);
 
-      cmd_reset(&a);
-      cmd_reset(&b);
+      cmd_reset(a);
+      cmd_reset(b);
       check_no_leases(&f.dev);
 
       /* Idle slot 0 is resized to 256 MiB when leased next. */
-      CHECK(hk_cmd_ensure_geometry_heap(&a));
-      CHECK(a.heap_slot == 0 &&
+      CHECK(hk_cmd_ensure_geometry_heap(a));
+      CHECK(a->heap_slot == 0 &&
             f.dev.heap_slot_bytes[0] == 256 * (UINT64_C(1) << 20));
-      cmd_reset(&a);
+      cmd_reset(a);
       check_no_leases(&f.dev);
+      free(pair);
       fixture_fini(&f);
    }
 }
@@ -784,12 +802,11 @@ static void *
 stress_worker(void *ptr)
 {
    struct test_fixture *f = ptr;
-   struct hk_cmd_buffer cbs[4];
-   for (unsigned i = 0; i < ARRAY_SIZE(cbs); ++i)
-      cmd_init(f, &cbs[i]);
+   const unsigned cb_count = 4;
+   struct hk_cmd_buffer *cbs = cmd_alloc_array(f, cb_count);
 
    for (unsigned iter = 0; iter < 500; ++iter) {
-      for (unsigned i = 0; i < ARRAY_SIZE(cbs); ++i) {
+      for (unsigned i = 0; i < cb_count; ++i) {
          CHECK(hk_cmd_ensure_geometry_heap(&cbs[i]));
          CHECK(cbs[i].heap_slot < HK_HEAP_SLOTS);
          if ((iter + i) % 3 == 0) {
@@ -798,9 +815,10 @@ stress_worker(void *ptr)
             CHECK(cbs[i].heap_slot < HK_HEAP_SLOTS);
          }
       }
-      for (unsigned i = 0; i < ARRAY_SIZE(cbs); ++i)
+      for (unsigned i = 0; i < cb_count; ++i)
          cmd_reset(&cbs[i]);
    }
+   free(cbs);
    return NULL;
 }
 
@@ -844,13 +862,14 @@ test_overflow_grows_slots(void)
    CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
    CHECK(f.dev.heap_slot_bytes[0] == 128 * MIB);
 
-   struct hk_cmd_buffer a, b, c, d;
-   cmd_init(&f, &a);
-   cmd_init(&f, &b);
-   cmd_init(&f, &c);
-   cmd_init(&f, &d);
-   CHECK(hk_cmd_ensure_geometry_heap(&a));
-   CHECK(a.heap_slot == 0 && f.rodata_map[0].size == 128 * MIB);
+   struct hk_cmd_buffer *cbs = cmd_alloc_array(&f, 5);
+   struct hk_cmd_buffer *a = &cbs[0];
+   struct hk_cmd_buffer *b = &cbs[1];
+   struct hk_cmd_buffer *c = &cbs[2];
+   struct hk_cmd_buffer *d = &cbs[3];
+   struct hk_cmd_buffer *e = &cbs[4];
+   CHECK(hk_cmd_ensure_geometry_heap(a));
+   CHECK(a->heap_slot == 0 && f.rodata_map[0].size == 128 * MIB);
 
    /* A's 128 MiB slot overflowed: the slots grow. */
    status[0] = 128;
@@ -860,8 +879,8 @@ test_overflow_grows_slots(void)
    CHECK(one_message("get 256 MiB"));
 
    /* A still holds slot 0 at its old size; B gets a new 256 MiB slot. */
-   CHECK(hk_cmd_ensure_geometry_heap(&b));
-   CHECK(b.heap_slot == 1);
+   CHECK(hk_cmd_ensure_geometry_heap(b));
+   CHECK(b->heap_slot == 1);
    CHECK(f.rodata_map[0].size == 128 * MIB);
    CHECK(f.rodata_map[1].size == 256 * MIB);
    CHECK(f.dev.heap_slot_bytes[1] == 256 * MIB);
@@ -886,9 +905,9 @@ test_overflow_grows_slots(void)
 
    /* Once A is reset, slot 0 is idle and is replaced when next leased. */
    const uint32_t unrefs = fake_bo_unref_calls;
-   cmd_reset(&a);
-   CHECK(hk_cmd_ensure_geometry_heap(&c));
-   CHECK(c.heap_slot == 0);
+   cmd_reset(a);
+   CHECK(hk_cmd_ensure_geometry_heap(c));
+   CHECK(c->heap_slot == 0);
    CHECK(f.rodata_map[0].size == 256 * MIB);
    CHECK(f.dev.heap_slot_bytes[0] == 256 * MIB);
    CHECK(f.dev.heap_slots[0]->size == 256 * MIB);
@@ -913,8 +932,8 @@ test_overflow_grows_slots(void)
    messages = 0;
 
    /* At the cap the draws are left out, and the device stays. */
-   CHECK(hk_cmd_ensure_geometry_heap(&d));
-   CHECK(d.heap_slot == 2 && f.dev.heap_slot_bytes[2] == 512 * MIB);
+   CHECK(hk_cmd_ensure_geometry_heap(d));
+   CHECK(d->heap_slot == 2 && f.dev.heap_slot_bytes[2] == 512 * MIB);
    for (unsigned i = 0; i < 3; ++i) {
       status[2] = 512;
       hk_device_grow_geometry_heap(&f.dev);
@@ -923,19 +942,17 @@ test_overflow_grows_slots(void)
    CHECK(one_message("the largest on this device"));
 
    /* A replacement that cannot be allocated keeps the old slot. */
-   cmd_reset(&b);
-   cmd_reset(&c);
-   cmd_reset(&d);
+   cmd_reset(b);
+   cmd_reset(c);
+   cmd_reset(d);
    fail_create_on_call = -1;
-   struct hk_cmd_buffer e;
-   cmd_init(&f, &e);
-   CHECK(hk_cmd_ensure_geometry_heap(&e));
-   CHECK(e.heap_slot == 0);
+   CHECK(hk_cmd_ensure_geometry_heap(e));
+   CHECK(e->heap_slot == 0);
    CHECK(f.dev.heap_slots[0] != NULL);
    CHECK(f.rodata_map[0].size == 256 * MIB);
    CHECK(f.dev.heap_slot_bytes[0] == 256 * MIB);
    CHECK(f.rodata_map[0].base == f.dev.heap_slots[0]->va->addr);
-   cmd_reset(&e);
+   cmd_reset(e);
    fail_create_on_call = 0;
    check_no_leases(&f.dev);
    fixture_fini(&f);
@@ -950,16 +967,17 @@ test_overflow_grows_slots(void)
    CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
    CHECK(f.dev.heap_slots[0]->size == 256 * MIB);
    CHECK(f.dev.heap_slot_bytes[0] == 128 * MIB);
-   cmd_init(&f, &a);
-   CHECK(hk_cmd_ensure_geometry_heap(&a));
+   cmd_init(&f, a);
+   CHECK(hk_cmd_ensure_geometry_heap(a));
    status[0] = 128;
    hk_device_grow_geometry_heap(&f.dev);
    CHECK(f.dev.heap_slot_size_B == 256 * MIB);
-   cmd_reset(&a);
-   CHECK(hk_cmd_ensure_geometry_heap(&a));
-   CHECK(a.heap_slot == 0 && f.rodata_map[0].size == 256 * MIB);
+   cmd_reset(a);
+   CHECK(hk_cmd_ensure_geometry_heap(a));
+   CHECK(a->heap_slot == 0 && f.rodata_map[0].size == 256 * MIB);
    CHECK(f.dev.heap_slot_bytes[0] == 256 * MIB);
-   cmd_reset(&a);
+   cmd_reset(a);
+   free(cbs);
    fake_bo_oversize = false;
    fixture_fini(&f);
 
@@ -969,9 +987,9 @@ test_overflow_grows_slots(void)
    f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    f.dev.heap_slot_max_B = 512 * MIB;
    f.dev.rodata.heap_overflow = status;
-   struct hk_cmd_buffer held[HK_HEAP_SLOTS], late[2];
+   struct hk_cmd_buffer *held = cmd_alloc_array(&f, HK_HEAP_SLOTS);
+   struct hk_cmd_buffer *late = cmd_alloc_array(&f, 2);
    for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i) {
-      cmd_init(&f, &held[i]);
       CHECK(hk_cmd_ensure_geometry_heap(&held[i]));
       CHECK(held[i].heap_slot == i);
    }
@@ -982,7 +1000,6 @@ test_overflow_grows_slots(void)
    CHECK(hk_cmd_ensure_geometry_heap(&held[5]));
    CHECK(held[5].heap_slot == 5 && f.dev.heap_slot_bytes[5] == 256 * MIB);
    for (unsigned i = 0; i < 2; ++i) {
-      cmd_init(&f, &late[i]);
       CHECK(hk_cmd_ensure_geometry_heap(&late[i]));
       CHECK(late[i].heap_slot == 5);
    }
@@ -991,6 +1008,8 @@ test_overflow_grows_slots(void)
    cmd_reset(&late[0]);
    cmd_reset(&late[1]);
    check_no_leases(&f.dev);
+   free(late);
+   free(held);
    fixture_fini(&f);
 
    /* Round-robin ring (several backing graphics queues): never grows. */
@@ -1032,10 +1051,9 @@ test_overflow_keeps_device(void)
       f.dev.vm_status_mirror.word = &vm_error;
       u_printf_init(&f.dev.dev.printf, NULL, printf_map);
 
-      struct hk_cmd_buffer cmd;
-      cmd_init(&f, &cmd);
-      CHECK(hk_cmd_ensure_geometry_heap(&cmd));
-      CHECK(cmd.heap_slot == 0 && f.dev.heap_slot_bytes[0] == 128 * MIB);
+      struct hk_cmd_buffer *cmd = cmd_alloc(&f);
+      CHECK(hk_cmd_ensure_geometry_heap(cmd));
+      CHECK(cmd->heap_slot == 0 && f.dev.heap_slot_bytes[0] == 128 * MIB);
 
       lost_calls = 0;
       const uint32_t reports[] = {128, 128, 128, 256, 256,
@@ -1051,7 +1069,8 @@ test_overflow_keeps_device(void)
       CHECK(hk_check_status(&f.dev.vk) == VK_ERROR_DEVICE_LOST);
       CHECK(lost_calls == 1);
 
-      cmd_reset(&cmd);
+      cmd_reset(cmd);
+      free(cmd);
       u_printf_destroy(&f.dev.dev.printf);
       fixture_fini(&f);
    }
@@ -1158,10 +1177,9 @@ run_m5_heap_reset_recording_case(enum m5_heap_reset_case mode)
    f.dev.bg_eot.precomp[LIBAGX_WRITE_U32S] = &prog;
    f.dev.bg_eot.precomp[LIBAGX_WRITE_U32S_ORDERED] = &prog;
 
-   struct hk_cmd_buffer cmd;
-   cmd_init(&f, &cmd);
-   list_inithead(&cmd.control_streams);
-   cmd.large_bos = UTIL_DYNARRAY_INIT;
+   struct hk_cmd_buffer *cmd = cmd_alloc(&f);
+   list_inithead(&cmd->control_streams);
+   cmd->large_bos = UTIL_DYNARRAY_INIT;
 
    static uint8_t streams_buf[HK_G17P_VDM_ROOT_SIZE + 4 * HK_M5_CDM_ROOT_SIZE];
    static uint8_t main_buf[4096];
@@ -1170,12 +1188,12 @@ run_m5_heap_reset_recording_case(enum m5_heap_reset_case mode)
    memset(main_buf, 0, sizeof(main_buf));
    memset(ioto_buf, 0, sizeof(ioto_buf));
 
-   cmd.uploader.streams.map = streams_buf;
-   cmd.uploader.streams.capacity = sizeof(streams_buf);
-   cmd.uploader.streams.base = UINT64_C(0x20000000);
-   cmd.uploader.main.map = main_buf;
-   cmd.uploader.main.capacity = sizeof(main_buf);
-   cmd.uploader.main.base = UINT64_C(0x30000000);
+   cmd->uploader.streams.map = streams_buf;
+   cmd->uploader.streams.capacity = sizeof(streams_buf);
+   cmd->uploader.streams.base = UINT64_C(0x20000000);
+   cmd->uploader.main.map = main_buf;
+   cmd->uploader.main.capacity = sizeof(main_buf);
+   cmd->uploader.main.base = UINT64_C(0x30000000);
 
    struct agx_va ioto_va = {
       .addr = UINT64_C(0x10000090000),
@@ -1187,54 +1205,54 @@ run_m5_heap_reset_recording_case(enum m5_heap_reset_case mode)
    ioto_bo.size = sizeof(ioto_buf);
    ioto_bo.flags = AGX_BO_HOST_PTR;
    ioto_bo._map = ioto_buf;
-   cmd.ioto.bo = &ioto_bo;
-   cmd.ioto.map = ioto_buf;
-   cmd.ioto.base = ioto_va.addr;
-   cmd.ioto.capacity = sizeof(ioto_buf);
+   cmd->ioto.bo = &ioto_bo;
+   cmd->ioto.map = ioto_buf;
+   cmd->ioto.base = ioto_va.addr;
+   cmd->ioto.capacity = sizeof(ioto_buf);
 
    /* Begin a render pass using ring slot 0 (encoded heap_slot = 1) and queue
     * its geometry-heap reset onto post_gfx. */
-   hk_sync_begin_rendering(&cmd, false);
-   struct hk_cs *r1 = hk_cs_create(&cmd, false);
+   hk_sync_begin_rendering(cmd, false);
+   struct hk_cs *r1 = hk_cs_create(cmd, false);
    CHECK(r1 != NULL);
-   list_addtail(&r1->node, &cmd.control_streams);
-   cmd.current_cs.gfx = r1;
-   hk_sync_stream_created(&cmd, r1, &cmd.current_cs.gfx, false);
+   list_addtail(&r1->node, &cmd->control_streams);
+   cmd->current_cs.gfx = r1;
+   hk_sync_stream_created(cmd, r1, &cmd->current_cs.gfx, false);
    r1->stats.cmds = 1;
-   hk_sync_heap_slot_used(&cmd, 0);
-   hk_queue_reset_heap(&cmd, f.dev.rodata.heap);
+   hk_sync_heap_slot_used(cmd, 0);
+   hk_queue_reset_heap(cmd, f.dev.rodata.heap);
 
-   struct hk_cs *hr = cmd.current_cs.post_gfx;
-   CHECK(hr != NULL && !vk_command_buffer_has_error(&cmd.vk));
+   struct hk_cs *hr = cmd->current_cs.post_gfx;
+   CHECK(hr != NULL && !vk_command_buffer_has_error(&cmd->vk));
    CHECK(hr->sync.heap_reset_only && hr->sync.kind == 0 &&
          hr->sync.heap_slot == 1);
-   CHECK(cmd.sync.last_any[HK_SYNC_CDM] == NULL);
+   CHECK(cmd->sync.last_any[HK_SYNC_CDM] == NULL);
 
    if (mode == M5_HEAP_RESET_JOIN_NON_HEAP_WRITE) {
-      hk_queue_write(&cmd, UINT64_C(0x40000000), 1, true);
-      CHECK(!vk_command_buffer_has_error(&cmd.vk));
+      hk_queue_write(cmd, UINT64_C(0x40000000), 1, true);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
       CHECK(!hr->sync.heap_reset_only &&
             hr->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM) &&
-            cmd.sync.last_any[HK_SYNC_CDM] == hr);
+            cmd->sync.last_any[HK_SYNC_CDM] == hr);
    } else if (mode == M5_HEAP_RESET_JOIN_POSTGFX_CMD) {
       uint64_t dummy_params = UINT64_C(0x40000000);
-      hk_dispatch_precomp(&cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
+      hk_dispatch_precomp(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
                           LIBAGX_WRITE_U32S, &dummy_params,
                           sizeof(dummy_params));
-      CHECK(!vk_command_buffer_has_error(&cmd.vk));
-      CHECK(cmd.current_cs.post_gfx == hr && hr->stats.cmds == 1);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(cmd->current_cs.post_gfx == hr && hr->stats.cmds == 1);
       CHECK(!hr->sync.heap_reset_only &&
             hr->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM) &&
-            cmd.sync.last_any[HK_SYNC_CDM] == hr);
+            cmd->sync.last_any[HK_SYNC_CDM] == hr);
    }
 
    /* End graphics: triggers hk_cmd_buffer_end_compute_internal(&post_gfx) ->
     * hk_dispatch_imm_writes() -> libagx_write_u32s(AGX_POSTGFX) ->
     * hk_dispatch_precomp_m5() -> hk_cmd_buffer_get_cs_general(). */
-   CHECK(hk_cmd_buffer_end_graphics(&cmd));
-   hk_sync_end_rendering(&cmd, false);
-   CHECK(!vk_command_buffer_has_error(&cmd.vk));
-   CHECK(cmd.current_cs.post_gfx == NULL);
+   CHECK(hk_cmd_buffer_end_graphics(cmd));
+   hk_sync_end_rendering(cmd, false);
+   CHECK(!vk_command_buffer_has_error(&cmd->vk));
+   CHECK(cmd->current_cs.post_gfx == NULL);
    CHECK(hr->stats.calls == 0);
 
    struct hk_queue queue = {0};
@@ -1244,24 +1262,24 @@ run_m5_heap_reset_recording_case(enum m5_heap_reset_case mode)
       CHECK(hr->stats.cmds == 1);
       CHECK(hr->sync.heap_reset_only && hr->sync.kind == 0 &&
             hr->sync.heap_slot == 1);
-      CHECK(cmd.sync.last_any[HK_SYNC_CDM] == NULL);
+      CHECK(cmd->sync.last_any[HK_SYNC_CDM] == NULL);
       CHECK(hk_sync_cs_is_deferrable_heap_reset(&queue, hr));
    } else {
       CHECK(hr->stats.cmds ==
             (mode == M5_HEAP_RESET_JOIN_POSTGFX_CMD ? 2u : 1u));
       CHECK(!hr->sync.heap_reset_only &&
             hr->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM));
-      CHECK(cmd.sync.last_any[HK_SYNC_CDM] == hr);
+      CHECK(cmd->sync.last_any[HK_SYNC_CDM] == hr);
       CHECK(!hk_sync_cs_is_deferrable_heap_reset(&queue, hr));
    }
 
    /* Record an independent CDM stream after the pass and resolve submission. */
-   struct hk_cs *c1 = hk_cmd_buffer_get_cs(&cmd, true);
-   CHECK(c1 != NULL && !vk_command_buffer_has_error(&cmd.vk));
+   struct hk_cs *c1 = hk_cmd_buffer_get_cs(cmd, true);
+   CHECK(c1 != NULL && !vk_command_buffer_has_error(&cmd->vk));
    c1->stats.cmds = 1;
-   hk_cmd_buffer_end_compute(&cmd);
+   hk_cmd_buffer_end_compute(cmd);
 
-   struct hk_cmd_buffer *cmds[] = {&cmd};
+   struct hk_cmd_buffer *cmds[] = {cmd};
    CHECK(hk_sync_resolve_submit(&queue, cmds, 1, false, false, 0, NULL));
 
    if (mode == M5_HEAP_RESET_PURE) {
@@ -1274,7 +1292,7 @@ run_m5_heap_reset_recording_case(enum m5_heap_reset_case mode)
       CHECK(queue.sync.last_heap_slot[0][HK_SYNC_CDM] == 1);
    }
 
-   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
       list_del(&cs->node);
       hk_cs_destroy(cs);
    }
@@ -1282,8 +1300,9 @@ run_m5_heap_reset_recording_case(enum m5_heap_reset_case mode)
       list_del(&cs->node);
       hk_cs_destroy(cs);
    }
-   util_dynarray_fini(&cmd.large_bos);
-   util_dynarray_fini(&cmd.sync_pass_records);
+   util_dynarray_fini(&cmd->large_bos);
+   util_dynarray_fini(&cmd->sync_pass_records);
+   free(cmd);
    fixture_fini(&f);
 }
 
