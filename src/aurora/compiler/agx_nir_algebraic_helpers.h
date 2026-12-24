@@ -281,3 +281,47 @@ agx_is_u16(UNUSED const nir_search_state *state, const nir_alu_instr *instr,
    }
    return true;
 }
+
+/* True when outer 32-bit scalar `ishl(op(ishl(a, m), c), k)` (op in
+ * {ior, iadd}) has constant shifts with 1 <= m, k and m + k < 32 so
+ * `((a << m) op c) << k == (a << (m + k)) op (c << k)` holds bit-exact for all
+ * 32-bit `a` and `c`. */
+static inline bool
+agx_is_nested_const_shift32(const nir_alu_instr *instr)
+{
+   if (instr->op != nir_op_ishl || instr->def.bit_size != 32 ||
+       instr->def.num_components != 1)
+      return false;
+   nir_scalar s_k = nir_scalar_chase_movs(
+      nir_get_scalar(instr->src[1].src.ssa, instr->src[1].swizzle[0]));
+   if (!nir_scalar_is_const(s_k))
+      return false;
+   unsigned k = (unsigned)nir_scalar_as_uint(s_k) & 31u;
+   if (k == 0)
+      return false;
+
+   nir_scalar inner = nir_scalar_chase_movs(
+      nir_get_scalar(instr->src[0].src.ssa, instr->src[0].swizzle[0]));
+   if (!nir_scalar_is_alu(inner))
+      return false;
+   nir_op iop = nir_scalar_alu_op(inner);
+   if (iop != nir_op_ior && iop != nir_op_iadd)
+      return false;
+
+   for (unsigned side = 0; side < 2; side++) {
+      nir_scalar sh =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, side));
+      nir_scalar c =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1 - side));
+      if (!nir_scalar_is_const(c) || !nir_scalar_is_alu(sh) ||
+          nir_scalar_alu_op(sh) != nir_op_ishl)
+         continue;
+      nir_scalar s_m = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sh, 1));
+      if (!nir_scalar_is_const(s_m))
+         continue;
+      unsigned m = (unsigned)nir_scalar_as_uint(s_m) & 31u;
+      if (m > 0 && m + k < 32u)
+         return true;
+   }
+   return false;
+}

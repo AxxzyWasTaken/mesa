@@ -17058,6 +17058,15 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    /* Fold constant byte offsets and redundant shifts exposed by post-address
     * algebraic/subgroup cleanup on AGX3 loads and stores. */
    if (byte_indices || m5) {
+      bool pre_off_masks = false;
+      NIR_PASS(pre_off_masks, nir, agx_nir_fold_aligned_masks);
+      if (pre_off_masks) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_cse);
+      }
+
       bool late_off = false;
       /* The record folds trade a longer byte-index live range for fewer
        * shifts on AGX3C (including G18G). AGX3B has a smaller register budget.
