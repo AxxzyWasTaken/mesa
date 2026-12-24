@@ -963,3 +963,104 @@ TEST(LowerAtomics, G16GlobalFaddRespectsDenormPreserveAndRtz)
       ralloc_free(s_ftz);
    }
 }
+
+TEST(LowerAtomics, G18GGlobalFaddUsesNativeAndRespectsFtzAndRtz)
+{
+   auto make_global_fadd = [&](unsigned fmode, bool uniform_addr,
+                               const char *name) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "%s", name);
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.io_lowered = true;
+      b.shader->info.float_controls_execution_mode = fmode;
+
+      nir_def *lane = nir_u2u64(&b, nir_load_local_invocation_index(&b));
+      nir_def *val_addr =
+         nir_iadd(&b, nir_imm_int64(&b, 0x30000), nir_ishl_imm(&b, lane, 2));
+      nir_def *val = nir_load_global(&b, 1, 32, val_addr, .align_mul = 4);
+      nir_def *dst_addr =
+         uniform_addr
+            ? nir_imm_int64(&b, 0x10000)
+            : nir_iadd(&b, nir_imm_int64(&b, 0x10000),
+                       nir_ishl_imm(&b, lane, 2));
+      nir_def *res = nir_global_atomic(&b, 32, dst_addr, val,
+                                       .atomic_op = nir_atomic_op_fadd);
+      nir_def *out_addr =
+         nir_iadd(&b, nir_imm_int64(&b, 0x20000), nir_ishl_imm(&b, lane, 2));
+      nir_store_global(&b, res, out_addr, .align_mul = 4);
+      return b.shader;
+   };
+
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   key.no_preamble = true;
+
+   /* G18G hardware atomic_fadd preserves fp32 denormals and rounds RTNE, so
+    * both default and DenormPreserve(32) stay on native atomic_fadd (0 loops),
+    * both for divergent addresses and for uniform addresses reduced via
+    * nir_opt_uniform_atomics. */
+   for (bool uniform_addr : {false, true}) {
+      SCOPED_TRACE(uniform_addr ? "uniform" : "divergent");
+      nir_shader *s_def =
+         make_global_fadd(0u, uniform_addr, "g18g-fadd-default");
+      nir_shader *s_dp = make_global_fadd(FLOAT_CONTROLS_DENORM_PRESERVE_FP32,
+                                          uniform_addr, "g18g-fadd-denorm-pres");
+      struct agx_shader_part part_def = {};
+      struct agx_shader_part part_dp = {};
+      ASSERT_TRUE(agx_compile_shader_nir(s_def, &key, &part_def));
+      ASSERT_TRUE(agx_compile_shader_nir(s_dp, &key, &part_dp));
+      ASSERT_NE(part_def.binary, nullptr);
+      ASSERT_NE(part_dp.binary, nullptr);
+
+      EXPECT_EQ(count_atomic_ops(s_def, nir_atomic_op_fadd), 1u);
+      EXPECT_EQ(count_atomic_ops(s_def, nir_atomic_op_cmpxchg), 0u);
+      EXPECT_EQ(count_atomic_ops(s_dp, nir_atomic_op_fadd), 1u);
+      EXPECT_EQ(count_atomic_ops(s_dp, nir_atomic_op_cmpxchg), 0u);
+      EXPECT_EQ(part_def.info.stats.loops, 0u);
+      EXPECT_EQ(part_dp.info.stats.loops, 0u);
+      EXPECT_EQ(part_dp.info.nr_gprs, part_def.info.nr_gprs);
+      EXPECT_EQ(part_dp.info.stats.instrs, part_def.info.stats.instrs);
+      EXPECT_EQ(part_dp.info.binary_size, part_def.info.binary_size);
+
+      /* Under DenormFlushToZero(32) or RoundingModeRTZ(32), G18G routes
+       * through the CAS loop so agx_nir_lower_g18_ftz() / RTZ lowering apply. */
+      const struct {
+         const char *name;
+         unsigned fmode;
+      } cas_cases[] = {
+         {"g18g-fadd-ftz", FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32},
+         {"g18g-fadd-rtz", FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32},
+         {"g18g-fadd-ftz-rtz",
+          FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32 |
+             FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32},
+      };
+
+      for (const auto &tc : cas_cases) {
+         nir_shader *s_cas = make_global_fadd(tc.fmode, uniform_addr, tc.name);
+         struct agx_shader_part part_cas = {};
+         ASSERT_TRUE(agx_compile_shader_nir(s_cas, &key, &part_cas)) << tc.name;
+         ASSERT_NE(part_cas.binary, nullptr) << tc.name;
+
+         EXPECT_EQ(count_atomic_ops(s_cas, nir_atomic_op_fadd), 0u) << tc.name;
+         EXPECT_EQ(count_atomic_ops(s_cas, nir_atomic_op_cmpxchg), 1u)
+            << tc.name;
+         EXPECT_EQ(part_cas.info.stats.loops, 1u) << tc.name;
+         if (!uniform_addr) {
+            EXPECT_GT(part_cas.info.stats.instrs, part_def.info.stats.instrs)
+               << tc.name;
+            EXPECT_GT(part_cas.info.binary_size, part_def.info.binary_size)
+               << tc.name;
+         }
+
+         free(part_cas.binary);
+         ralloc_free(s_cas);
+      }
+
+      free(part_def.binary);
+      free(part_dp.binary);
+      ralloc_free(s_def);
+      ralloc_free(s_dp);
+   }
+}

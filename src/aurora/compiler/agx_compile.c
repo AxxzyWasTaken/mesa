@@ -16879,12 +16879,20 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * the stages where the packer admits those (SR 34/36). Skipping it keeps
     * atomics correct, at one atomic per lane instead of one per subgroup.
     */
+   /* AGX3B/AGX3C hardware atomic_fadd flushes fp32 denormals to zero, while
+    * G18G (AGX3D) preserves them (measured on G18G B1 hardware) and rounds to
+    * nearest-even on all generations. Keep native atomic_fadd (which also
+    * enables nir_opt_uniform_atomics subgroup reduction) whenever hardware
+    * denorm and rounding behaviour match the shader's float-controls mode. */
    const unsigned fmode = nir->info.float_controls_execution_mode;
-   const bool native_fadd = (byte_indices || (m5 && !g18_scans)) &&
-                            !nir_is_denorm_preserve(fmode, 32) &&
-                            !nir_is_rounding_mode_rtz(fmode, 32);
+   const bool hw_ftz_fp32 = !(m5 && g18_scans);
+   const bool native_fadd =
+      (byte_indices || m5) &&
+      !(hw_ftz_fp32 ? nir_is_denorm_preserve(fmode, 32)
+                    : nir_is_denorm_flush_to_zero(fmode, 32)) &&
+      !nir_is_rounding_mode_rtz(fmode, 32);
    NIR_PASS(addr_progress, nir, agx_nir_lower_atomics_ex, native_fadd,
-            !(m5 && g18_scans));
+            hw_ftz_fp32);
 
    if (uniform_atomics) {
       bool uatom = false;
