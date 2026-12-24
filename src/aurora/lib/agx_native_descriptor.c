@@ -650,6 +650,14 @@ agx_pack_g18_native_pbe(struct agx_native_pbe_descriptor *out,
       legacy->dimension == AGX_TEXTURE_DIMENSION_3D;
    const bool layered = g18_layered || array_multisample;
 
+   const bool compressed_1x =
+      legacy->compressed && !multisample &&
+      legacy->layout == AGX_LAYOUT_GPU &&
+      (legacy->dimension == AGX_TEXTURE_DIMENSION_2D ||
+       legacy->dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
+       (legacy->dimension == AGX_TEXTURE_DIMENSION_3D &&
+        legacy->level == 0 && legacy->levels == 1 && !legacy->unk_mipmapped));
+
    if ((!layered && !multisample &&
         legacy->dimension != AGX_TEXTURE_DIMENSION_2D) ||
        legacy->width < 1u || legacy->width > 32768u ||
@@ -670,7 +678,7 @@ agx_pack_g18_native_pbe(struct agx_native_pbe_descriptor *out,
        (multisample ? (legacy->samples != AGX_SAMPLE_COUNT_2 &&
                        legacy->samples != AGX_SAMPLE_COUNT_4)
                     : legacy->samples != AGX_SAMPLE_COUNT_2) ||
-       (legacy->compressed && !multisample) ||
+       (legacy->compressed && !multisample && !compressed_1x) ||
        legacy->mode != AGX_IMAGE_MODE_NORMAL ||
        (!layered && legacy->layers != 1) ||
        (g18_layered && legacy->layout == AGX_LAYOUT_LINEAR) ||
@@ -704,7 +712,8 @@ agx_pack_g18_native_pbe(struct agx_native_pbe_descriptor *out,
       .acceleration_buffer = legacy->acceleration_buffer,
       .stride_B =
          legacy->layout == AGX_LAYOUT_LINEAR ? legacy->stride + 4 : 0,
-      .page_aligned_layers = legacy->page_aligned_layers,
+      .page_aligned_layers =
+         (legacy->compressed && !layered) ? false : legacy->page_aligned_layers,
       .srgb = legacy->srgb,
    };
 

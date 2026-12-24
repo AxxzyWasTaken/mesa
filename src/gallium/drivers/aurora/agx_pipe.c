@@ -909,9 +909,15 @@ static bool
 agx_gen10_private_compression_allowed(const struct agx_device *dev,
                                       const struct pipe_resource *templ)
 {
-   if (!agx_chip_g17_m5(dev->chip) ||
+   if (!agx_chip_hal300_path(dev->chip) ||
        templ->width0 < 16 || templ->height0 < 16 ||
        (templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)))
+      return false;
+
+   /* G18G stores R11G11B10_FLOAT through an R32_UINT EOT PBE, matching
+    * Borealis (agx_rg11b10_tile_is_packed_float()), so keep it uncompressed. */
+   if (templ->format == PIPE_FORMAT_R11G11B10_FLOAT &&
+       !agx_rg11b10_tile_is_packed_float(dev->chip))
       return false;
 
    const bool color_le8b = agx_g17p_compression_color_format(templ->format);
@@ -938,7 +944,9 @@ agx_gen10_private_compression_allowed(const struct agx_device *dev,
          return (color_le8b || color_16b) && templ->last_level < 16;
       }
 
-      return templ->last_level == 0 &&
+      /* G18G multisample rendering/blits keep MSAA storage uncompressed
+       * (agx_g18_msaa4_storage()). */
+      return !agx_chip_is_agx3d(dev->chip) && templ->last_level == 0 &&
              (templ->nr_samples == 2 || templ->nr_samples == 4) &&
              agx_gen10_msaa_compression_color_format(templ->format);
    }

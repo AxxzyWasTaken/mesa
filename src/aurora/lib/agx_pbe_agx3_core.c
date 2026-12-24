@@ -234,21 +234,29 @@ agx_pbe_g18_layered_mip_pack(const struct agx_pbe_agx3_2d_fields *fields,
    if (!out || !fields ||
        (dimension != AGX_PBE_DIMENSION_2D_ARRAY &&
         dimension != AGX_PBE_DIMENSION_3D) ||
-       fields->layout == AGX_PBE_LAYOUT_LINEAR || fields->compressed ||
-       layers < 1 || layers > UINT16_MAX + 1u ||
-       !agx_pbe_g18_2d_mip_pack(fields, level, levels, out))
+       layout_is_strided(fields->layout) ||
+       (fields->compressed &&
+        (fields->layout != AGX_PBE_LAYOUT_GPU ||
+         (dimension == AGX_PBE_DIMENSION_3D && (level || levels != 1)))) ||
+       layers < 1 || layers > UINT16_MAX + 1u)
+      return false;
+
+   struct agx_pbe_agx3_2d_fields base = *fields;
+   if (base.compressed)
+      base.page_aligned_layers = false;
+   if (!agx_pbe_g18_2d_mip_pack(&base, level, levels, out))
       return false;
 
    /* G18 storage targets carry the dimension and the layer/depth count the
     * same way. Native replay528 covers both tiled layouts, one-layer arrays
     * and nonzero depth planes. Native612 adds selected levels in mip chains:
     * the dimension/count and page flag compose with the ordinary 2D mip fields
-    * without rebasing the address or dimensions. The base codec preserves the
-    * layer flag. */
+    * without rebasing the address or dimensions. */
    uint64_t word0 = agx_load_le64(&out->bytes[0]);
    uint64_t word1 = agx_load_le64(&out->bytes[8]);
    word0 = (word0 & ~UINT64_C(0xf)) | dimension;
-   word1 |= (uint64_t)(layers - 1) << 44;
+   word1 |= ((uint64_t)(layers - 1) << 44) |
+            ((uint64_t)fields->page_aligned_layers << 60);
    agx_store_le64(&out->bytes[0], word0);
    agx_store_le64(&out->bytes[8], word1);
    return true;
@@ -525,26 +533,16 @@ agx_pbe_g18_2d_mip_pack(
 {
    if (out)
       memset(out, 0, sizeof(*out));
-   /* Uncompressed only, as when this profile was grounded: word2 below
-    * carries the level fields, not compression metadata. */
-   if (!fields || fields->compressed || !levels || levels > 16 ||
-       level >= levels ||
-       (fields->layout == AGX_PBE_LAYOUT_LINEAR && (level || levels != 1)) ||
+   /* Compressed Gen10/G18 mip levels combine the compressed packet
+    * (word0[61], word1[63], word2[43:0] = metadata >> 4) with the standard
+    * mip-chain fields in word2[51:44], keeping both surface and metadata
+    * addresses at level 0. */
+   if (!fields || !levels || levels > 16 || level >= levels ||
+       (layout_is_strided(fields->layout) && (level || levels != 1)) ||
        !agx_pbe_agx3_2d_pack(AGX_PBE_AGX3_GENERATION_10, fields, out))
       return false;
 
-   /* G18 PBE, native375: unlike Gen9's bit58, G18 marks the chain at word0
-    * bit60. The level and levels-minus-one nibbles are word2[47:44] and
-    * [51:48]. Preserve the base address and dimensions so the hardware
-    * performs native mip-tail addressing. */
-   if (level || levels != 1) {
-      agx_store_le64(&out->bytes[0],
-                     agx_load_le64(&out->bytes[0]) | (UINT64_C(1) << 60));
-      agx_store_le64(&out->bytes[8],
-                     agx_load_le64(&out->bytes[8]) | (UINT64_C(1) << 63));
-      agx_store_le64(&out->bytes[16],
-                     ((uint64_t)level | ((uint64_t)(levels - 1) << 4)) << 44);
-   }
+   mark_mip_chain(AGX_PBE_AGX3_GENERATION_10, out, level, levels);
    return true;
 }
 

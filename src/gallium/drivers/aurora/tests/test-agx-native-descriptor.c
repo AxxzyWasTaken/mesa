@@ -852,8 +852,40 @@ test_g17p_compressed_render_target(void)
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
                                          &rt));
 
+      /* G18G packs single-sample compressed GPU-tiled 2D (single-level and
+       * mipmapped), 2D array (single-level and mipmapped), and single-level 3D
+       * identically to Gen10, while refusing compressed mipmapped 3D. */
       rt = original;
-      CHECK(!agx_gallium_pack_g18_native_pbe(&native, &rt));
+      struct agx_gallium_pbe_descriptor g18_native;
+      CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
+                                        &rt));
+      CHECK(agx_gallium_pack_g18_native_pbe(&g18_native, &rt));
+      CHECK(memcmp(g18_native.opaque, native.opaque, sizeof(native.opaque)) == 0);
+      rt.level = 2;
+      rt.levels = 5;
+      rt.unk_mipmapped = true;
+      CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
+                                        &rt));
+      CHECK(agx_gallium_pack_g18_native_pbe(&g18_native, &rt));
+      CHECK(memcmp(g18_native.opaque, native.opaque, sizeof(native.opaque)) == 0);
+      rt.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+      rt.layers = 4;
+      rt.page_aligned_layers = true;
+      CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
+                                        &rt));
+      CHECK(agx_gallium_pack_g18_native_pbe(&g18_native, &rt));
+      CHECK(memcmp(g18_native.opaque, native.opaque, sizeof(native.opaque)) == 0);
+      rt = original;
+      rt.dimension = AGX_TEXTURE_DIMENSION_3D;
+      rt.layers = 4;
+      rt.page_aligned_layers = true;
+      CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
+                                        &rt));
+      CHECK(agx_gallium_pack_g18_native_pbe(&g18_native, &rt));
+      CHECK(memcmp(g18_native.opaque, native.opaque, sizeof(native.opaque)) == 0);
+      rt.levels = 3;
+      rt.unk_mipmapped = true;
+      CHECK(!agx_gallium_pack_g18_native_pbe(&g18_native, &rt));
 
       /* Outside the proven compressed 2D (with mips), single-level 2D array /
        * 3D, and 2x/4x 2D multisample packets nothing is encoded. */
