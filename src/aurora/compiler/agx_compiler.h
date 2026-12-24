@@ -1961,6 +1961,10 @@ unsigned agx_spill_saving_wait_slack(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 bool agx_m5_sampled_sched_better(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand);
+bool agx_frag_sink_retry_better(const struct agx_shader_info *base,
+                                const struct agx_shader_info *cand);
+bool agx_same_spills_but_shorter(const struct agx_shader_info *base,
+                                 const struct agx_shader_info *cand);
 bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
 bool agx3c_fs_spill_ra_hoist_better(const struct agx_shader_info *base,

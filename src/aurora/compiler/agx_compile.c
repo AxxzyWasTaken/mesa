@@ -29820,6 +29820,27 @@ agx_waits_no_costlier(const struct agx_shader_info *base,
           agx_weighted_waits(cand) <= agx_weighted_waits(base);
 }
 
+/* Whether a program that spills as much as another one is worth having for its
+ * length. A wait for loads or at control flow counts as four instructions more
+ * than it has. */
+bool
+agx_same_spills_but_shorter(const struct agx_shader_info *base,
+                            const struct agx_shader_info *cand)
+{
+   const unsigned base_waits = base->stats.carriers + base->stats.cf_drains;
+   const unsigned cand_waits = cand->stats.carriers + cand->stats.cf_drains;
+
+   return agx_spill_ops(&cand->stats) == agx_spill_ops(&base->stats) &&
+          agx_effective_scratch_B(cand) == agx_effective_scratch_B(base) &&
+          cand->nr_gprs <= base->nr_gprs &&
+          cand->device_loads <= base->device_loads &&
+          cand->shared_loads <= base->shared_loads &&
+          cand->stats.loop_cf_drains <= base->stats.loop_cf_drains &&
+          cand->stats.instrs < base->stats.instrs &&
+          cand->stats.native + 4 * cand_waits <
+             base->stats.native + 4 * base_waits;
+}
+
 bool
 agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                              const struct agx_shader_info *cand)
@@ -29870,6 +29891,32 @@ agx3c_fs_spill_ra_hoist_better(const struct agx_shader_info *base,
           cand->stats.native <= base->stats.native + native_slack &&
           cand->stats.staging_copies <=
              base->stats.staging_copies + staging_slack;
+}
+
+/* Whether a shader compiled with aggressive loop sinking beats the plain one.
+ * More threads always wins. At the same thread count it has to spill less, and
+ * may be longer by four native instructions for each spill or fill that goes
+ * away: sinking makes the register allocator recompute and reload values, which
+ * is worth it only while it costs less than the stack traffic. */
+bool
+agx_frag_sink_retry_better(const struct agx_shader_info *base,
+                           const struct agx_shader_info *cand)
+{
+   const unsigned base_occ =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned cand_occ =
+      agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+   const unsigned base_spills = agx_spill_ops(&base->stats);
+   const unsigned cand_spills = agx_spill_ops(&cand->stats);
+
+   if (cand_occ != base_occ)
+      return cand_occ > base_occ;
+   if (cand_spills == base_spills)
+      return cand->scratch_size < base->scratch_size;
+
+   return cand_spills < base_spills &&
+          cand->stats.native <=
+             base->stats.native + 4 * (base_spills - cand_spills);
 }
 
 bool
@@ -31297,8 +31344,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   carrier_slack = MAX2(carrier_slack,
                                        agx_spill_saving_wait_slack(out, &info));
 
-               take = agx_m5_sampled_sched_better(out, &info) &&
-                      info.stats.carriers <= out->stats.carriers + carrier_slack;
+               take =
+                  (agx_m5_sampled_sched_better(out, &info) &&
+                   info.stats.carriers <= out->stats.carriers + carrier_slack &&
+                   (pi != 3 || agx_frag_sink_retry_better(out, &info))) ||
+                  agx_same_spills_but_shorter(out, &info);
             } else {
                const bool cand_clean =
                   !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
@@ -34704,11 +34754,10 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
                     bool *cprog_rejected)
 {
    /* Run normal baseline compile first so non-spilling fragment shaders and
-    * all other stages are completely untouched. If an AGX3C (!emit_agx3d)
+    * all other stages are completely untouched. If an AGX3 (!emit_agx3d)
     * fragment shader with a loop still spills, retry with aggressive recursive
-    * dom-tree loop sinking (txf/txl + fragment sysvals + Pass C) and accept
-    * only when occupancy strictly improves or spills/scratch strictly drop
-    * without losing occupancy. */
+    * dom-tree loop sinking (ifs + txf/txl + fragment sysvals + Pass C) and
+    * accept only what agx_frag_sink_retry_better() allows. */
    const bool can_retry_frag_sink =
       !key->fast_compile &&
       nir->info.stage == MESA_SHADER_FRAGMENT &&
@@ -34737,23 +34786,14 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
          retry_nir, &retry_key, &retry_out, post_opt_progress, uses_scs,
          opt_select_shifted_half, NULL, true);
       if (retry_ok) {
-         const unsigned base_occ =
-            agx_occupancy_for_register_count(out->info.nr_gprs).max_threads;
-         const unsigned retry_occ =
-            agx_occupancy_for_register_count(retry_out.info.nr_gprs).max_threads;
-         const unsigned base_spills = agx_spill_ops(&out->info.stats);
-         const unsigned retry_spills = agx_spill_ops(&retry_out.info.stats);
-         const unsigned base_scratch = out->info.scratch_size;
-         const unsigned retry_scratch = retry_out.info.scratch_size;
-         const bool better_rescued_tie =
-            rescued_by_ra_hoist &&
-            agx3c_frag_sink_rescued_tie_better(&out->info, &retry_out.info);
-         if (retry_occ > base_occ ||
-             (retry_occ >= base_occ &&
-              (retry_spills < base_spills ||
-               (retry_spills == base_spills &&
-                retry_scratch < base_scratch) ||
-               better_rescued_tie))) {
+         if (agx_frag_sink_retry_better(&out->info, &retry_out.info) ||
+             (rescued_by_ra_hoist &&
+              agx_occupancy_for_register_count(retry_out.info.nr_gprs)
+                    .max_threads >=
+                 agx_occupancy_for_register_count(out->info.nr_gprs)
+                    .max_threads &&
+              agx3c_frag_sink_rescued_tie_better(&out->info,
+                                                 &retry_out.info))) {
             free(out->binary);
             *out = retry_out;
             *key = retry_key;
