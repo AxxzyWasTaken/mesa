@@ -7105,16 +7105,16 @@ static inline void
 hk_m5_ordered_att_img_add(const struct vk_image **imgs, uint8_t *count,
                           const struct vk_image *img)
 {
-   if (!img || *count > HK_MAX_RTS + 2)
+   if (!img || *count > HK_M5_ORDERED_ATT_IMGS_MAX)
       return;
    for (uint8_t i = 0; i < *count; ++i) {
       if (imgs[i] == img)
          return;
    }
-   if (*count < HK_MAX_RTS + 2)
+   if (*count < HK_M5_ORDERED_ATT_IMGS_MAX)
       imgs[(*count)++] = img;
    else
-      *count = HK_MAX_RTS + 3;
+      *count = HK_M5_ORDERED_ATT_IMGS_MAX + 1;
 }
 
 static uint64_t
@@ -7644,12 +7644,12 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    const bool att_available = m->att_available || cs->m5_att_available;
    uint64_t ordered_alias_gen = 0;
    uint64_t ordered_att_bloom = 0;
-   const struct vk_image *ordered_att_imgs[HK_MAX_RTS + 2] = {0};
+   const struct vk_image *ordered_att_imgs[HK_M5_ORDERED_ATT_IMGS_MAX] = {0};
    uint8_t ordered_att_img_count = 0;
    if (ordered || color_added) {
       if (cs->m5_ordered) {
          ordered_att_img_count = cs->m5_ordered_att_img_count;
-         if (ordered_att_img_count <= HK_MAX_RTS + 2) {
+         if (ordered_att_img_count <= HK_M5_ORDERED_ATT_IMGS_MAX) {
             memcpy(ordered_att_imgs, cs->m5_ordered_att_imgs,
                    ordered_att_img_count * sizeof(ordered_att_imgs[0]));
          }
@@ -8019,7 +8019,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    cs->m5_ordered_att_bloom = ordered_att_bloom;
    cs->m5_ordered_alias_gen = ordered_alias_gen;
    cs->m5_ordered_att_img_count = ordered_att_img_count;
-   if (ordered_att_img_count <= HK_MAX_RTS + 2) {
+   if (ordered_att_img_count <= HK_M5_ORDERED_ATT_IMGS_MAX) {
       memcpy(cs->m5_ordered_att_imgs, ordered_att_imgs,
              ordered_att_img_count * sizeof(ordered_att_imgs[0]));
    }

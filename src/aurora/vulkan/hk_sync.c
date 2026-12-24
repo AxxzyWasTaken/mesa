@@ -7119,7 +7119,13 @@ hk_sync_hoist_cdm_before_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs,
    struct hk_sync_state *st = &cmd->sync;
    assert(vdm_cs->type == HK_CS_VDM && cdm_cs->type == HK_CS_CDM);
    assert(vdm_cs->node.next == &cdm_cs->node);
-   assert(cdm_cs == list_last_entry(&cmd->control_streams, struct hk_cs, node));
+#ifndef NDEBUG
+   for (struct list_head *n = cdm_cs->node.next; n != &cmd->control_streams;
+        n = n->next) {
+      const struct hk_cs *tail_cs = list_entry(n, struct hk_cs, node);
+      assert(tail_cs->type == HK_CS_CDM);
+   }
+#endif
    assert(vdm_cs->sync.pre_count == 0);
 
    if (st->lead_ts_vdm == vdm_cs)

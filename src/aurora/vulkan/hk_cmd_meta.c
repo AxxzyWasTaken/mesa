@@ -5349,8 +5349,9 @@ hk_1to1_rgba8_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
          vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
 
       /* Two Gen10 compressed storage-PBE regions targeting the same mip+layer
-       * may share a 16x16 compression block along their border; separate their
-       * CDM dispatches when a prior region touched the same subresource. */
+       * may share a 16x16 compression block along their border; flush CDM
+       * visibility and separate their CDM dispatches with an explicit CDM
+       * dependency when a prior region touched the same subresource. */
       if (mode == HK_1TO1_BLIT_MODE_GEN10 && r > 0) {
          bool same_dst = false;
          for (uint32_t p = 0; p < r; ++p) {
@@ -5359,8 +5360,33 @@ hk_1to1_rgba8_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
                break;
             }
          }
-         if (same_dst)
-            hk_cmd_buffer_end_compute(cmd);
+         if (same_dst) {
+            struct hk_cs *prev_cs = cmd->current_cs.cs;
+            if (prev_cs) {
+               const bool alias_scope = hk_cmd_alias_scope(cmd);
+               if (hk_cdm_visibility_flush_needed(dev, prev_cs, alias_scope)) {
+                  hk_ensure_cs_has_space(cmd, prev_cs, AGX3_CDM_BARRIER_SIZE);
+                  if (!vk_command_buffer_has_error(&cmd->vk))
+                     hk_cdm_visibility_flush(dev, prev_cs, alias_scope);
+               }
+               if (!alias_scope && !vk_command_buffer_has_error(&cmd->vk))
+                  hk_cdm_note_alias_site(cmd, prev_cs);
+               hk_cmd_buffer_end_compute(cmd);
+               if (vk_command_buffer_has_error(&cmd->vk))
+                  return;
+            } else {
+               prev_cs = cmd->sync.last_any[HK_SYNC_CDM];
+            }
+            if (prev_cs) {
+               const enum hk_sync_sq cs_sq = hk_sync_sq(prev_cs);
+               struct hk_cs *next = hk_cmd_buffer_get_cs(cmd, true);
+               if (next) {
+                  struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {0};
+                  dep[cs_sq].cut = prev_cs;
+                  hk_sync_apply_dep(cmd, next, dep);
+               }
+            }
+         }
       }
 
       for (uint32_t l = 0; l < layers; ++l) {
@@ -12928,7 +12954,7 @@ static bool
 hk_hoist_image_overlaps_va(const struct hk_image *image, uint64_t lo,
                            uint64_t hi)
 {
-   if (!image ||
+   if (!image || hk_image_va_unknown_or_external(image) ||
        (image->vk.create_flags &
         (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)))
       return true;
@@ -12970,8 +12996,11 @@ hk_hoist_buffer_not_image_aliased(struct hk_device *dev,
 {
    if (!buffer || !hk_buffer_has_one_address(buffer) ||
        !buffer->va_bind_tracked || !buffer->va_bind_mem ||
-       buffer->vk.create_flags || offset > buffer->vk.size ||
-       size > buffer->vk.size - offset)
+       (buffer->vk.create_flags &
+        (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+         VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+         VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)) ||
+       offset > buffer->vk.size || size > buffer->vk.size - offset)
       return false;
    if (!size)
       return true;
@@ -13041,7 +13070,7 @@ hk_copy_hoist_candidate_ok(const struct hk_cmd_buffer *cmd,
        m->render.m5_attachments_alias_image)
       return false;
 
-   if (a->pass_merge_buf_reads_unsafe ||
+   if (a->pass_merge_buf_reads_unsafe || a->stats.cmds == 0 ||
        a->pass_merge_buf_tracked_cmds != a->stats.cmds)
       return false;
 
@@ -13266,19 +13295,40 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
    }
 
    if (can_hoist) {
-      struct hk_cs *cdm = cmd->current_cs.cs;
-      if (cdm && cdm->type == HK_CS_CDM && hoist_vdm->node.next == &cdm->node &&
-          cdm == list_last_entry(&cmd->control_streams, struct hk_cs, node)) {
+      if (cmd->current_cs.cs && cmd->current_cs.cs->type == HK_CS_CDM) {
+         struct hk_cs *cdm = cmd->current_cs.cs;
          struct hk_device *dev = hk_cmd_buffer_device(cmd);
          const bool alias_scope = hk_cmd_alias_scope(cmd);
          if (hk_cdm_visibility_flush_needed(dev, cdm, alias_scope)) {
             hk_ensure_cs_has_space(cmd, cdm, AGX3_CDM_BARRIER_SIZE);
-            hk_cdm_visibility_flush(dev, cdm, alias_scope);
+            if (!vk_command_buffer_has_error(&cmd->vk))
+               hk_cdm_visibility_flush(dev, cdm, alias_scope);
          }
-         if (!alias_scope)
+         if (!alias_scope && !vk_command_buffer_has_error(&cmd->vk))
             hk_cdm_note_alias_site(cmd, cdm);
          hk_cmd_buffer_end_compute(cmd);
-         hk_sync_hoist_cdm_before_vdm(cmd, hoist_vdm, cdm);
+      }
+
+      const bool has_tail = hoist_vdm->node.next != &cmd->control_streams;
+      bool all_cdm = has_tail && !vk_command_buffer_has_error(&cmd->vk) &&
+                     !cmd->current_cs.cs;
+      if (all_cdm) {
+         for (struct list_head *n = hoist_vdm->node.next;
+              n != &cmd->control_streams; n = n->next) {
+            const struct hk_cs *cs = list_entry(n, struct hk_cs, node);
+            if (cs->type != HK_CS_CDM) {
+               all_cdm = false;
+               break;
+            }
+         }
+      }
+
+      if (all_cdm) {
+         while (hoist_vdm->node.next != &cmd->control_streams) {
+            struct hk_cs *cdm =
+               list_entry(hoist_vdm->node.next, struct hk_cs, node);
+            hk_sync_hoist_cdm_before_vdm(cmd, hoist_vdm, cdm);
+         }
 
          cmd->pass_merge.next_seq = cmd->sync.next_seq;
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
@@ -13296,6 +13346,13 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
             cmd->render_pack.tail_open = false;
             cmd->render_pack.tail_stream = NULL;
          }
+      } else if (has_tail) {
+         /* Unhoisted streams were emitted after hoist_vdm; drop pass-merge
+          * candidacy and drain any markers that stayed pending ahead of the
+          * copy so they do not stay stranded behind unhoisted work. */
+         cmd->pass_merge.valid = false;
+         if (cmd->marker_pending.count)
+            hk_marker_pending_drain(cmd);
       }
    }
 
