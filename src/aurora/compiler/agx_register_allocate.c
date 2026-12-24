@@ -6353,6 +6353,15 @@ agx_ra(agx_context *ctx)
       /* Lower away RA pseudo-instructions */
       agx_builder b = agx_init_builder(ctx, agx_after_instr(ins));
 
+      /* The reciprocal overwrites the RHW it reads, so nothing else can. */
+      if (ins->op == AGX_OPCODE_CENTER_RCP_W_AGX3) {
+         agx_rhw_interp_agx3_to(&b, ins->dest[0], agx_immediate(ins->imm),
+                                agx_zero(), AGX_INTERPOLATION_CENTER);
+         agx_persp_rcp_agx3_to(&b, ins->dest[0], ins->dest[0], ins->imm);
+         agx_remove_instruction(ins);
+         continue;
+      }
+
       if (ins->op == AGX_OPCODE_COLLECT) {
          assert(ins->dest[0].type == AGX_INDEX_REGISTER);
          assert(!ins->dest[0].memory);

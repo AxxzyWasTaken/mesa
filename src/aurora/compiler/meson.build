@@ -999,6 +999,7 @@ if with_tests
          'test/test-spill-fallback.cpp',
          'test/test-spill-repeat-pair.cpp',
          'test/test-spill-far-clean-evict.cpp',
+         'test/test-spill-repeat-varying.cpp',
          'test/test-coarse-ubo-bounds.cpp',
          'test/test-spill-edge-scratch.cpp',
          'test/test-spill-phi-sources.cpp',
