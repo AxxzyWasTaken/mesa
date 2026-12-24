@@ -479,6 +479,7 @@ if with_tests and not with_nir_headers_only
           'tests/opt_varyings_tests_prop_ubo.cpp',
           'tests/opt_varyings_tests_prop_uniform.cpp',
           'tests/opt_varyings_tests_prop_uniform_expr.cpp',
+          'tests/passthrough_gs_tests.cpp',
           'tests/serialize_tests.cpp',
           'tests/range_analysis_tests.cpp',
           'tests/vars_tests.cpp',

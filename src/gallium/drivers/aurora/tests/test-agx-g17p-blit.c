@@ -3368,6 +3368,7 @@ check_xfb_copy_program(struct pipe_context *pctx, bool clip_distances,
    vs.shader->info.known_interpolation_qualifiers = true;
    nir_gather_xfb_info_from_intrinsics(vs.shader);
    nir_shader_gather_info(vs.shader, nir_shader_get_entrypoint(vs.shader));
+   NIR_PASS(_, vs.shader, nir_unlower_io_to_vars, false);
 vs_built:;
    struct pipe_shader_state vs_state = {
       .type = PIPE_SHADER_IR_NIR,
@@ -3433,6 +3434,7 @@ vs_built:;
       .count = mesa_vertices_per_prim(prim),
    };
    struct agx_context *ctx = agx_context(pctx);
+   unsigned clip_planes = 0;
    bool ok = true;
    for (unsigned i = 0; i < 2; ++i) {
       pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
@@ -3446,15 +3448,25 @@ vs_built:;
        */
       ok &= ctx->gs && ctx->gs->gs_copy &&
             ctx->gs->gs_copy->b.info.scratch_size == 0;
+
+      /* The capture must not turn the clip planes off. */
+      if (ctx->gs && ctx->gs->gs_copy) {
+         const struct agx_unlinked_uvs_layout *uvs = &ctx->gs->gs_copy->uvs;
+         clip_planes = uvs->size - uvs->group_offs[UVS_CLIP_DIST];
+      }
+      ok &= clip_planes == (clip_distances ? 2 : 0);
    }
    if (!ok)
-      fprintf(stderr, "XFB copy program%s%s%s: skipped=%u draws=%u scratch=%u\n",
+      fprintf(stderr,
+              "XFB copy program%s%s%s: skipped=%u draws=%u scratch=%u "
+              "clip planes=%u\n",
               clip_distances ? " with clip distances" : "",
               interleaved ? " with interleaved varyings" : "",
               prim == MESA_PRIM_TRIANGLES ? " from triangles" : "",
               ctx->skipped_no_program, ctx->batch ? ctx->batch->draws : 0,
               ctx->gs && ctx->gs->gs_copy ? ctx->gs->gs_copy->b.info.scratch_size
-                                          : 0);
+                                          : 0,
+              clip_planes);
    else
       printf("two transform-feedback draws%s%s%s built without a missing "
              "program or spill\n",
