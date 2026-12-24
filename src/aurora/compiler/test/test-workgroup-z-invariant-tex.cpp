@@ -513,6 +513,274 @@ TEST_F(WorkgroupZInvariantTex, UndefCondDoesNotUseUniformBarrierPath)
    ralloc_free(b.shader);
 }
 
+TEST_F(WorkgroupZInvariantTex, RejectsZDependentPushConstantAndUniformOffsets)
+{
+   for (bool use_uniform : {false, true}) {
+      for (bool inside_then : {false, true}) {
+         SCOPED_TRACE(use_uniform ? "load_uniform" : "load_push_constant");
+         SCOPED_TRACE(inside_then ? "inside_then" : "before_if");
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "zdep-const-offset");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 4;
+         b.shader->info.workgroup_size[1] = 4;
+         b.shader->info.workgroup_size[2] = 4;
+
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *gx = nir_channel(&b, gid, 0);
+         nir_def *gy = nir_channel(&b, gid, 1);
+         nir_def *gz = nir_channel(&b, gid, 2);
+         nir_def *zero = nir_imm_float(&b, 0.0f);
+
+         /* Compute the Z-dependent byte offset before `if` so the region check
+          * specifically exercises scalar_is_inv() on the load's offset src. */
+         nir_def *z_off = nir_ishl_imm(&b, gz, 2);
+         nir_def *bias = NULL;
+         if (!inside_then) {
+            bias = use_uniform ? nir_load_uniform(&b, 1, 32, z_off)
+                               : nir_load_push_constant(&b, 1, 32, z_off);
+         }
+
+         nir_push_if(&b, nir_ult_imm(&b, gz, 3));
+         if (inside_then) {
+            /* Mark speculatable so only Z-invariance of src[0] rejects it. */
+            bias = use_uniform
+                      ? nir_load_uniform(&b, 1, 32, z_off,
+                                         .access = ACCESS_CAN_SPECULATE)
+                      : nir_load_push_constant(&b, 1, 32, z_off,
+                                               .access = ACCESS_CAN_SPECULATE);
+         }
+         nir_def *acc = zero;
+         for (unsigned i = 0; i < 4; i++) {
+            nir_def *coord =
+               nir_vec2(&b, nir_iadd(&b, nir_iadd_imm(&b, gx, i), bias), gy);
+            nir_def *t = build_txf_2d(&b, coord, nir_imm_int(&b, 0), NULL,
+                                      nir_texop_txf, false);
+            acc = nir_fmax(&b, acc, nir_channel(&b, t, 0));
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_def *res = nir_if_phi(&b, acc, zero);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x1000));
+         nir_validate_shader(b.shader, "zdep-const-offset");
+         EXPECT_FALSE(agx_nir_opt_workgroup_z_invariant_tex(b.shader));
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+TEST_F(WorkgroupZInvariantTex, NonUniformPushConstantAndUniformCondUsesBallotPath)
+{
+   for (bool use_uniform : {false, true}) {
+      for (bool use_z_offset : {false, true}) {
+         SCOPED_TRACE(use_uniform ? "load_uniform" : "load_push_constant");
+         SCOPED_TRACE(use_z_offset ? "gid.z" : "gid.x");
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "non-uniform-const-cond");
+         b.shader->info.internal = false;
+         b.shader->info.io_lowered = true;
+         b.shader->info.workgroup_size[0] = 4;
+         b.shader->info.workgroup_size[1] = 4;
+         b.shader->info.workgroup_size[2] = 4;
+
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *gx = nir_channel(&b, gid, 0);
+         nir_def *gy = nir_channel(&b, gid, 1);
+         nir_def *gz = nir_channel(&b, gid, 2);
+         nir_def *zero = nir_imm_float(&b, 0.0f);
+
+         nir_def *off = nir_ishl_imm(&b, use_z_offset ? gz : gx, 2);
+         nir_def *flag = use_uniform ? nir_load_uniform(&b, 1, 32, off)
+                                     : nir_load_push_constant(&b, 1, 32, off);
+         nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+         nir_def *acc = zero;
+         for (unsigned i = 0; i < 4; i++) {
+            nir_def *coord = nir_vec2(&b, nir_iadd_imm(&b, gx, i), gy);
+            nir_def *t = build_txf_2d(&b, coord, nir_imm_int(&b, 0), NULL,
+                                      nir_texop_txf, false);
+            acc = nir_fmax(&b, acc, nir_channel(&b, t, 0));
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_def *res = nir_if_phi(&b, acc, zero);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x1000));
+         nir_validate_shader(b.shader, "before non-uniform const cond");
+
+         EXPECT_TRUE(agx_nir_opt_workgroup_z_invariant_tex(b.shader));
+         nir_validate_shader(b.shader, "after non-uniform const cond");
+         /* Must not treat dynamic-offset load as wg-uniform (no divergent
+          * barrier inside `if (cond)`). */
+         EXPECT_EQ(count_intrinsic(b.shader, nir_intrinsic_ballot), 1u);
+         EXPECT_EQ(count_intrinsic(b.shader, nir_intrinsic_barrier), 2u);
+         EXPECT_EQ(b.shader->info.shared_size, 72u);
+         ralloc_free(b.shader);
+      }
+
+      /* Constant offset remains workgroup-uniform and uses the 1-barrier path. */
+      SCOPED_TRACE(use_uniform ? "load_uniform-const" : "load_push_constant-const");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "uniform-const-cond");
+      b.shader->info.internal = false;
+      b.shader->info.io_lowered = true;
+      b.shader->info.workgroup_size[0] = 4;
+      b.shader->info.workgroup_size[1] = 4;
+      b.shader->info.workgroup_size[2] = 4;
+
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *gx = nir_channel(&b, gid, 0);
+      nir_def *gy = nir_channel(&b, gid, 1);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *flag =
+         use_uniform ? nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0))
+                     : nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+      nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+      nir_def *acc = zero;
+      for (unsigned i = 0; i < 4; i++) {
+         nir_def *coord = nir_vec2(&b, nir_iadd_imm(&b, gx, i), gy);
+         nir_def *t = build_txf_2d(&b, coord, nir_imm_int(&b, 0), NULL,
+                                   nir_texop_txf, false);
+         acc = nir_fmax(&b, acc, nir_channel(&b, t, 0));
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *res = nir_if_phi(&b, acc, zero);
+      nir_store_global(&b, res, nir_imm_int64(&b, 0x1000));
+      nir_validate_shader(b.shader, "before uniform const cond");
+
+      EXPECT_TRUE(agx_nir_opt_workgroup_z_invariant_tex(b.shader));
+      nir_validate_shader(b.shader, "after uniform const cond");
+      EXPECT_EQ(count_intrinsic(b.shader, nir_intrinsic_ballot), 0u);
+      EXPECT_EQ(count_intrinsic(b.shader, nir_intrinsic_barrier), 1u);
+      EXPECT_EQ(b.shader->info.shared_size, 64u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(WorkgroupZInvariantTex,
+       RejectsSpeculativeDynamicPushConstantAndUniformInThenBlock)
+{
+   for (bool use_uniform : {false, true}) {
+      SCOPED_TRACE(use_uniform ? "load_uniform" : "load_push_constant");
+
+      /* 1. Dynamic Z-invariant offset without ACCESS_CAN_SPECULATE -> reject. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "spec-dyn-const-reject");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 4;
+         b.shader->info.workgroup_size[1] = 4;
+         b.shader->info.workgroup_size[2] = 4;
+
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *gx = nir_channel(&b, gid, 0);
+         nir_def *gy = nir_channel(&b, gid, 1);
+         nir_def *gz = nir_channel(&b, gid, 2);
+         nir_def *zero = nir_imm_float(&b, 0.0f);
+         nir_def *x_off = nir_ishl_imm(&b, gx, 2);
+
+         nir_push_if(&b, nir_ult_imm(&b, gz, 3));
+         nir_def *bias = use_uniform ? nir_load_uniform(&b, 1, 32, x_off)
+                                     : nir_load_push_constant(&b, 1, 32, x_off);
+         nir_def *acc = zero;
+         for (unsigned i = 0; i < 4; i++) {
+            nir_def *coord =
+               nir_vec2(&b, nir_iadd(&b, nir_iadd_imm(&b, gx, i), bias), gy);
+            nir_def *t = build_txf_2d(&b, coord, nir_imm_int(&b, 0), NULL,
+                                      nir_texop_txf, false);
+            acc = nir_fmax(&b, acc, nir_channel(&b, t, 0));
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_def *res = nir_if_phi(&b, acc, zero);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x1000));
+         nir_validate_shader(b.shader, "spec-dyn-const-reject");
+         EXPECT_FALSE(agx_nir_opt_workgroup_z_invariant_tex(b.shader));
+         ralloc_free(b.shader);
+      }
+
+      /* 2. Constant offset without ACCESS_CAN_SPECULATE -> allow. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "spec-imm-const-allow");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 4;
+         b.shader->info.workgroup_size[1] = 4;
+         b.shader->info.workgroup_size[2] = 4;
+
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *gx = nir_channel(&b, gid, 0);
+         nir_def *gy = nir_channel(&b, gid, 1);
+         nir_def *gz = nir_channel(&b, gid, 2);
+         nir_def *zero = nir_imm_float(&b, 0.0f);
+
+         nir_push_if(&b, nir_ult_imm(&b, gz, 3));
+         nir_def *bias =
+            use_uniform ? nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 4))
+                        : nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4));
+         nir_def *acc = zero;
+         for (unsigned i = 0; i < 4; i++) {
+            nir_def *coord =
+               nir_vec2(&b, nir_iadd(&b, nir_iadd_imm(&b, gx, i), bias), gy);
+            nir_def *t = build_txf_2d(&b, coord, nir_imm_int(&b, 0), NULL,
+                                      nir_texop_txf, false);
+            acc = nir_fmax(&b, acc, nir_channel(&b, t, 0));
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_def *res = nir_if_phi(&b, acc, zero);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x1000));
+         nir_validate_shader(b.shader, "before spec-imm-const-allow");
+         EXPECT_TRUE(agx_nir_opt_workgroup_z_invariant_tex(b.shader));
+         nir_validate_shader(b.shader, "after spec-imm-const-allow");
+         ralloc_free(b.shader);
+      }
+
+      /* 3. Dynamic Z-invariant offset with ACCESS_CAN_SPECULATE -> allow. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "spec-dyn-const-allow");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 4;
+         b.shader->info.workgroup_size[1] = 4;
+         b.shader->info.workgroup_size[2] = 4;
+
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *gx = nir_channel(&b, gid, 0);
+         nir_def *gy = nir_channel(&b, gid, 1);
+         nir_def *gz = nir_channel(&b, gid, 2);
+         nir_def *zero = nir_imm_float(&b, 0.0f);
+         nir_def *x_off = nir_ishl_imm(&b, gx, 2);
+
+         nir_push_if(&b, nir_ult_imm(&b, gz, 3));
+         nir_def *bias =
+            use_uniform
+               ? nir_load_uniform(&b, 1, 32, x_off,
+                                  .access = ACCESS_CAN_SPECULATE)
+               : nir_load_push_constant(&b, 1, 32, x_off,
+                                        .access = ACCESS_CAN_SPECULATE);
+         nir_def *acc = zero;
+         for (unsigned i = 0; i < 4; i++) {
+            nir_def *coord =
+               nir_vec2(&b, nir_iadd(&b, nir_iadd_imm(&b, gx, i), bias), gy);
+            nir_def *t = build_txf_2d(&b, coord, nir_imm_int(&b, 0), NULL,
+                                      nir_texop_txf, false);
+            acc = nir_fmax(&b, acc, nir_channel(&b, t, 0));
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_def *res = nir_if_phi(&b, acc, zero);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x1000));
+         nir_validate_shader(b.shader, "before spec-dyn-const-allow");
+         EXPECT_TRUE(agx_nir_opt_workgroup_z_invariant_tex(b.shader));
+         nir_validate_shader(b.shader, "after spec-dyn-const-allow");
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 TEST_F(WorkgroupZInvariantTex, G18ZeroSharedDoesNotIntroduceSharedMemory)
 {
    nir_shader *orig = make_4x4x4_pyramid_shader(4, 4, 4, 0, false, 9);

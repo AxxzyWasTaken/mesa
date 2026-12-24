@@ -183,17 +183,19 @@ scalar_is_inv(nir_def *def, unsigned comp, struct inv_ctx *ctx)
       case nir_intrinsic_load_subgroup_size:
       case nir_intrinsic_load_num_subgroups:
       case nir_intrinsic_load_preamble:
-      case nir_intrinsic_load_vbo_base_agx:
-      case nir_intrinsic_load_push_constant:
-      case nir_intrinsic_load_uniform:
+         assert(nir_intrinsic_infos[intr->intrinsic].num_srcs == 0);
          ok = true;
          break;
 
       case nir_intrinsic_load_global_invocation_id:
       case nir_intrinsic_load_local_invocation_id:
+         assert(nir_intrinsic_infos[intr->intrinsic].num_srcs == 0);
          ok = !ctx->require_wg_uniform && comp < 2;
          break;
 
+      case nir_intrinsic_load_vbo_base_agx:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_uniform:
       case nir_intrinsic_load_constant_agx:
       case nir_intrinsic_load_ubo:
       case nir_intrinsic_load_global_constant: {
@@ -346,11 +348,22 @@ instr_allowed_in_region(nir_instr *instr, struct inv_ctx *z_ctx,
       case nir_intrinsic_load_subgroup_size:
       case nir_intrinsic_load_num_subgroups:
       case nir_intrinsic_load_preamble:
-      case nir_intrinsic_load_vbo_base_agx:
-      case nir_intrinsic_load_push_constant:
-      case nir_intrinsic_load_uniform:
       case nir_intrinsic_load_global_invocation_id:
       case nir_intrinsic_load_local_invocation_id:
+         return def_all_comps_inv(&intr->def, z_ctx);
+
+      case nir_intrinsic_load_vbo_base_agx:
+         if (!nir_src_is_const(intr->src[0]))
+            return false;
+         return def_all_comps_inv(&intr->def, z_ctx);
+
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_uniform:
+         /* Avoid speculative OOB reads on inactive `lid.z == 0` lanes when
+          * `cond` is not workgroup-uniform. */
+         if (!nir_src_is_const(intr->src[0]) &&
+             !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
+            return false;
          return def_all_comps_inv(&intr->def, z_ctx);
 
       case nir_intrinsic_load_constant_agx:
