@@ -20107,9 +20107,22 @@ agx3_sink_vertex_outputs(agx_context *ctx)
     * those holes. The packer's sparse protocol retains their actual indices.
     */
    bool user_output = false;
-   for (unsigned i = 4; i < ARRAY_SIZE(stores); ++i)
-      user_output |= stores[i] != NULL;
+   unsigned reg_stores = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(stores); ++i) {
+      if (!stores[i])
+         continue;
+      if (i >= 4)
+         user_output = true;
+      if (stores[i]->src[1].type == AGX_INDEX_NORMAL)
+         reg_stores++;
+   }
    if (!user_output)
+      return false;
+   /* Sinking all scalar vertex outputs to STOP keeps every register-backed
+    * output value live simultaneously until the end of the block. Above 64
+    * scalar register outputs (>128 half-registers), bundling them at STOP
+    * forces spilling; preserve the pressure scheduler's interleaved order. */
+   if (reg_stores > 64)
       return false;
    for (unsigned i = 0; i < ARRAY_SIZE(stores); ++i) {
       if (!stores[i])
