@@ -1336,27 +1336,44 @@ test_compute_stream_ssbo(void)
    ib.srcQueueFamilyIndex = 0;
    ib.dstQueueFamilyIndex = 0;
 
+   const uint32_t allow_att_img =
+      allow_both | HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES;
+
    ib.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
    ib.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
    ib.dstStageMask = cs;
    ib.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
    check("compute_stream_ssbo_ex: image COLOR_ATTACHMENT_WRITE rejected",
          hk_dependency_is_compute_stream_ssbo_ex(&dep, allow_both), 0);
+   check("compute_stream_ssbo_ex: batched image COLOR_ATTACHMENT_WRITE admitted when flagged",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep, allow_att_img), 1);
+   check("compute_stream_ssbo_ex: standalone image COLOR_ATTACHMENT_WRITE rejected even when flagged",
+         hk_dependency_is_compute_stream_ssbo_ex(&img_only, allow_att_img), 0);
+   ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   check("compute_stream_ssbo_ex: layout change with COLOR_ATTACHMENT_WRITE rejected even when flagged",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep, allow_att_img), 0);
+   ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
 
    ib.srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
    ib.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
    check("compute_stream_ssbo_ex: image DEPTH_STENCIL_ATTACHMENT_WRITE rejected",
          hk_dependency_is_compute_stream_ssbo_ex(&dep, allow_both), 0);
+   check("compute_stream_ssbo_ex: batched image DEPTH_STENCIL_ATTACHMENT_WRITE admitted when flagged",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep, allow_att_img), 1);
 
    ib.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
    ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
    check("compute_stream_ssbo_ex: image TRANSFER_WRITE rejected",
          hk_dependency_is_compute_stream_ssbo_ex(&dep, allow_both), 0);
+   check("compute_stream_ssbo_ex: image TRANSFER_WRITE still rejected with allow_att_img",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep, allow_att_img), 0);
 
    ib.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
    ib.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
    check("compute_stream_ssbo_ex: fragment-only image SHADER_WRITE rejected",
          hk_dependency_is_compute_stream_ssbo_ex(&dep, allow_both), 0);
+   check("compute_stream_ssbo_ex: fragment-only image SHADER_WRITE still rejected with allow_att_img",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep, allow_att_img), 0);
 
    /* ALL_COMMANDS + MEMORY_WRITE (without MEMORY_READ) admitted when flagged. */
    VkMemoryBarrier2 all_mw = {
@@ -1648,16 +1665,72 @@ test_deferrable_xfer_visibility(void)
    batched_mb.srcAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
    check("coherent_xfer: COLOR_ATTACHMENT_WRITE srcAccess rejected",
          hk_dependency_is_coherent_xfer_barrier(&batched_dep), 0);
+   check("coherent_xfer_ex: COLOR_ATTACHMENT_WRITE admitted when flagged",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &batched_dep, HK_COHERENT_XFER_ALLOW_ATT_WRITE),
+         1);
    batched_mb.srcAccessMask &= ~VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
 
    batched_mb.srcAccessMask |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
    check("coherent_xfer: DEPTH_STENCIL_ATTACHMENT_WRITE srcAccess rejected",
          hk_dependency_is_coherent_xfer_barrier(&batched_dep), 0);
+   check("coherent_xfer_ex: DEPTH_STENCIL_ATTACHMENT_WRITE admitted when flagged",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &batched_dep, HK_COHERENT_XFER_ALLOW_ATT_WRITE),
+         1);
    batched_mb.srcAccessMask &= ~VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
    batched_mb.srcAccessMask |= VK_ACCESS_2_HOST_WRITE_BIT;
    check("coherent_xfer: HOST_WRITE srcAccess rejected",
          hk_dependency_is_coherent_xfer_barrier(&batched_dep), 0);
+   check("coherent_xfer_ex: HOST_WRITE still rejected when flagged",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &batched_dep, HK_COHERENT_XFER_ALLOW_ATT_WRITE |
+                             HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC),
+         0);
+
+   /* Batched COPY|COMPUTE|attachment barrier without TRANSFER_WRITE in
+    * srcAccessMask requires HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC, while
+    * empty srcAccessMask or non-transfer srcStageMask remain rejected. */
+   VkMemoryBarrier2 xfer_stage_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_SHADER_WRITE_BIT |
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+   };
+   VkDependencyInfo xfer_stage_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &xfer_stage_mb,
+   };
+   const uint32_t allow_coh_all =
+      HK_COHERENT_XFER_ALLOW_ATT_WRITE | HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC;
+   check("coherent_xfer: COPY stage without TRANSFER_WRITE rejected by default",
+         hk_dependency_is_coherent_xfer_barrier(&xfer_stage_dep), 0);
+   check("coherent_xfer_ex: COPY stage with coherent srcAccess admitted when flagged",
+         hk_dependency_is_coherent_xfer_barrier_ex(&xfer_stage_dep,
+                                                   allow_coh_all),
+         1);
+   xfer_stage_mb.srcAccessMask = 0;
+   check("coherent_xfer_ex: empty srcAccess rejected even with XFER_STAGE_SRC",
+         hk_dependency_is_coherent_xfer_barrier_ex(&xfer_stage_dep,
+                                                   allow_coh_all),
+         0);
+   xfer_stage_mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   xfer_stage_mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+   check("coherent_xfer_ex: compute-only srcStage without transfer stage rejected",
+         hk_dependency_is_coherent_xfer_barrier_ex(&xfer_stage_dep,
+                                                   allow_coh_all),
+         0);
 }
 
 /* Dependencies that order only transfers (hk_dependency_is_xfer_only()), which

@@ -1630,10 +1630,33 @@ uint16_t hk_sync_chain_classes(VkPipelineStageFlags2 stages);
 void hk_sync_dependency_chains(const VkDependencyInfo *info, uint16_t *src,
                                uint16_t *dst);
 
+/* Whether a barrier's second scope performs a device-to-host memory domain
+ * operation: names a host access, or MEMORY_READ or MEMORY_WRITE with the
+ * host stage in its destination scope. ALL_COMMANDS does not include the host
+ * stage. A host write needs the earlier device writes written back first as
+ * much as a host read does: a line written back after it would overwrite it. */
+static inline bool
+hk_sync_barrier_has_host_access(VkPipelineStageFlags2 dst_stages,
+                                VkAccessFlags2 dst_access)
+{
+   if (dst_access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT))
+      return true;
+
+   return (dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT) &&
+          (dst_access &
+           (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT));
+}
+
 /* Whether a dependency performs a device-to-host memory domain operation: a
  * barrier names a host access, or MEMORY_READ or MEMORY_WRITE with the host
  * stage in its destination scope. */
 bool hk_sync_dependency_has_host_access(const VkDependencyInfo *info);
+
+/* Whether a memory or buffer barrier of the dependency makes memory visible to
+ * compute work that may read it other than through shader loads, such as
+ * descriptor buffers. The ordering record of a launch does not stand in for the
+ * strong flush there. */
+bool hk_sync_dependency_has_cdm_fetch(const VkDependencyInfo *info);
 
 /* Whether a memory or buffer barrier of the dependency continues the chain of
  * cs, an open compute stream (hk_cs::pending_gfx_chain), to compute work that
@@ -1983,7 +2006,7 @@ hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
 {
    return hk_sync_can_reuse_fs2cs_cs_ex(cmd, from, cs, NULL);
 }
-bool hk_sync_dependency_is_color_att_only(const VkDependencyInfo *info);
+bool hk_sync_dependency_is_att_only(const VkDependencyInfo *info);
 bool hk_sync_dependency_is_disjoint_att_only(struct hk_cmd_buffer *cmd,
                                              const VkDependencyInfo *info,
                                              uint64_t dirty_bloom);

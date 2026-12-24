@@ -196,6 +196,22 @@ hk_g17p_patch_reloc_fits(uint8_t short_mask, uint64_t base)
 }
 
 static inline bool
+hk_g17p_patch_shared_clusters_fit(uint8_t range_count,
+                                  const uint64_t *addresses,
+                                  const uint8_t *leaders,
+                                  const struct agx3_ioto_uniform_range *ranges)
+{
+   for (unsigned i = 0; i < range_count; ++i) {
+      const unsigned l = leaders[i];
+      if (l == i)
+         continue;
+      if (ranges[i].address - addresses[i] != ranges[l].address - addresses[l])
+         return false;
+   }
+   return true;
+}
+
+static inline bool
 hk_g17p_patch_compact_fits(bool shared, uint8_t range_count,
                            const uint64_t *addresses, const uint8_t *leaders,
                            uint8_t short_count, const uint8_t *short_relocs,
@@ -204,11 +220,10 @@ hk_g17p_patch_compact_fits(bool shared, uint8_t range_count,
 {
    if (likely(!shared && !short_count))
       return true;
-   for (unsigned i = 0; shared && i < range_count; ++i) {
-      const unsigned l = leaders[i];
-      if (ranges[i].address - addresses[i] != ranges[l].address - addresses[l])
-         return false;
-   }
+   if (shared &&
+       !hk_g17p_patch_shared_clusters_fit(range_count, addresses, leaders,
+                                          ranges))
+      return false;
 
    for (unsigned k = 0; k < short_count; ++k) {
       const struct hk_g17p_patch_reloc *rel = &relocs[short_relocs[k]];
@@ -217,6 +232,54 @@ hk_g17p_patch_compact_fits(bool shared, uint8_t range_count,
          return false;
    }
    return true;
+}
+
+/* Fast fit check when every short relocation in a non-AGX3D loader encodes
+ * only a 7-bit high half (short_mask == 2, i.e. (base >> 32) < 128).
+ * Testing ((OR_k base_k) >> 39) == 0 is bit-for-bit equivalent without
+ * per-relocation branches. */
+static inline bool
+hk_g17p_patch_compact_fits_short_hi(bool shared, uint8_t range_count,
+                                    const uint64_t *addresses,
+                                    const uint8_t *leaders, uint8_t short_count,
+                                    const uint8_t *short_relocs,
+                                    const struct hk_g17p_patch_reloc *relocs,
+                                    const struct agx3_ioto_uniform_range *ranges)
+{
+   if (shared &&
+       !hk_g17p_patch_shared_clusters_fit(range_count, addresses, leaders,
+                                          ranges))
+      return false;
+
+   uint64_t hi_or = 0;
+   for (unsigned k = 0; k < short_count; ++k) {
+      const struct hk_g17p_patch_reloc *rel = &relocs[short_relocs[k]];
+      hi_or |= ranges[rel->range].address + rel->delta;
+   }
+   return (hi_or >> 39) == 0;
+}
+
+/* Specialized fit check when every relocation in relocs[0..reloc_count-1] has
+ * short_mask == 2: avoids reading short_relocs[] (and cold metadata entirely
+ * when !shared). */
+static inline bool
+hk_g17p_patch_compact_fits_all_short_hi(
+   bool shared, uint8_t range_count, const uint64_t *addresses,
+   const uint8_t *leaders, uint8_t reloc_count,
+   const struct hk_g17p_patch_reloc *relocs,
+   const struct agx3_ioto_uniform_range *ranges)
+{
+   if (shared &&
+       !hk_g17p_patch_shared_clusters_fit(range_count, addresses, leaders,
+                                          ranges))
+      return false;
+
+   uint64_t hi_or = 0;
+   for (unsigned r = 0; r < reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &relocs[r];
+      hi_or |= ranges[rel->range].address + rel->delta;
+   }
+   return (hi_or >> 39) == 0;
 }
 
 static inline bool
@@ -305,6 +368,21 @@ hk_g17p_patch_reloc_apply(uint8_t *restrict bytes, uint16_t offset,
       out[1] = (uint8_t)hi;
    } else {
       hk_g17p_patch_ldimm_long(out, dest1, hi);
+   }
+}
+
+static inline void
+hk_g17p_patch_relocs_apply_short_hi(
+   const struct hk_g17p_patch_reloc *restrict rels, unsigned reloc_count,
+   const struct agx3_ioto_uniform_range *restrict ranges,
+   uint8_t *restrict bytes)
+{
+   for (unsigned r = 0; r < reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &rels[r];
+      const uint64_t base = ranges[rel->range].address + rel->delta;
+      uint8_t *out = bytes + rel->offset;
+      hk_g17p_patch_ldimm_long(out, rel->dest[0], (uint32_t)base);
+      out[9] = (uint8_t)(base >> 32);
    }
 }
 
