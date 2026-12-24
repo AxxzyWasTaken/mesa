@@ -58,6 +58,7 @@
 #include "hk_image_view.h"
 #include "hk_instance.h"
 #include "hk_inline_blend_layout.h"
+#include "hk_nir_single_instance.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_agx3b_ppp_indices.h"
 #include "hk_agx3b_full_frame_scissor.h"
@@ -16285,7 +16286,7 @@ static bool
 hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
                       const struct agx_fs_epilog_key *ekey,
                       const BITSET_WORD *partitions, bool uniform_blend,
-                      cache_key out)
+                      uint64_t zero_flat, cache_key out)
 {
    struct disk_cache *cache = dev->vk.physical->disk_cache;
    if (!cache)
@@ -16296,7 +16297,7 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
       memcpy(parts, partitions, sizeof(parts));
 
    /* Host-uniform metadata follows a cached shader part. */
-   const char magic[8] = "hkmonoD";
+   const char magic[8] = "hkmonoE";
    const uint8_t preopt_flag =
       (shader->g17p_mono_preoptimized ? 1 : 0) |
       (agx_dev_native_graphics_preamble(&dev->dev) ? 4 : 0) |
@@ -16305,7 +16306,7 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
       shader->b.binary ? shader->b.info.rodata.size_16 * 2 : 0;
    const size_t size = sizeof(magic) + sizeof(preopt_flag) +
                        sizeof(shader->g17p_mono_key) + sizeof(*ekey) +
-                       sizeof(parts) + rodata_size +
+                       sizeof(parts) + sizeof(zero_flat) + rodata_size +
                        shader->g17p_mono_nir_size;
    uint8_t *buf = malloc(size);
    if (!buf)
@@ -16322,6 +16323,8 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
    p += sizeof(*ekey);
    memcpy(p, parts, sizeof(parts));
    p += sizeof(parts);
+   memcpy(p, &zero_flat, sizeof(zero_flat));
+   p += sizeof(zero_flat);
    if (rodata_size)
       memcpy(p, (const uint8_t *)shader->b.binary + shader->b.info.rodata.offset,
              rodata_size);
@@ -16653,7 +16656,7 @@ static struct agx_shader_part *
 hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                            const struct agx_fs_epilog_key *ekey,
                            const BITSET_WORD *partitions, bool uniform_blend,
-                           struct hk_g16_host_prog *host,
+                           uint64_t zero_flat, struct hk_g16_host_prog *host,
                            bool *defer_compile)
 {
    /* A refusal of these inputs is final: remember it with the programs. */
@@ -16707,7 +16710,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    const bool host_eval = !inline_samples && !uniform_blend &&
                           hk_g16_host_eval_allowed(dev, ekey);
    disk = hk_g17p_mono_disk_key(dev, shader, ekey, partitions, uniform_blend,
-                                disk_key);
+                                zero_flat, disk_key);
    if (disk) {
       size_t size = 0;
       uint8_t *data =
@@ -16812,8 +16815,10 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       }
    }
 
+   /* Folded inputs make loads uniform, which only the NIR from before the
+    * constant program was formed can still move there. */
    bool use_postopt = simple_epilog && shader->g17p_mono_key.no_preamble &&
-                      shader->g17p_mono_postopt_nir != NULL;
+                      !zero_flat && shader->g17p_mono_postopt_nir != NULL;
    if (use_postopt) {
       nir = nir_shader_clone(mem, shader->g17p_mono_postopt_nir);
    } else {
@@ -16831,6 +16836,20 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
              nir_instr_as_intrinsic(instr)->intrinsic ==
                 nir_intrinsic_load_exported_agx)
             HK_MONO_REFUSE("main reads a prolog export");
+      }
+   }
+
+   /* A flat input that the draw's only instance makes zero mostly indexes the
+    * constants of the instance. With the index known, their loads are the same
+    * for every pixel and run once in the constant program. */
+   bool folded = false;
+   if (zero_flat) {
+      NIR_PASS(folded, nir, hk_nir_fold_zero_flat_inputs, zero_flat);
+      if (folded) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
       }
    }
 
@@ -17052,12 +17071,16 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    if (partitions)
       memcpy(key.g17p_tile_partitions, partitions,
              sizeof(key.g17p_tile_partitions));
+   if (folded)
+      key.fs_varyings_hint = &shader->b.info.varyings.fs;
 
-   /* With uniform exports, first try the program with its own constant
-    * program; if the backend or the native protocol refuses it, build the
-    * program exactly as without. */
+   /* With uniform exports or folded inputs, first try the program with its own
+    * constant program; if the backend or the native protocol refuses it, build
+    * the program exactly as without. */
    nir_shader *without = NULL;
-   if (uniform_exports) {
+   if (uniform_exports ||
+       (folded && key.no_preamble &&
+        agx_dev_native_graphics_preamble(&dev->dev))) {
       without = nir_shader_clone(mem, nir);
       if (!without)
          HK_MONO_FAIL("oom");
@@ -17087,7 +17110,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
          ? agx_compile_shader_nir_postopt(nir, &key, part)
          : preopt
             ? agx_compile_shader_nir_preoptimized(nir, &key, part,
-                                                  epilog_has_alu,
+                                                  epilog_has_alu || folded,
                                                   preamble_newly_enabled)
             : agx_compile_shader_nir(nir, &key, part);
       compile_ns += os_time_get_nano() - compile_start;
@@ -17611,6 +17634,25 @@ hk_fs_prolog_uses_root(const struct agx_fs_prolog_key *key)
    return key->statistics || key->line_stipple || key->discard_rects;
 }
 
+/* The inline-blend program for the key. If the one with the key's zero inputs
+ * folded is refused, the one that reads them is just as right. */
+static struct agx_shader_part *
+hk_fs_mono_part(struct hk_device *dev, struct hk_shader *shader,
+                const struct hk_fast_link_key_fs *key,
+                const BITSET_WORD *partitions, bool uniform_blend,
+                struct hk_g16_host_prog *host, bool *defer_compile)
+{
+   const uint64_t zero_flat = hk_fast_link_key_zero_flat(key);
+   struct agx_shader_part *part = hk_g17p_inline_epilog_part(
+      dev, shader, &key->epilog, partitions, uniform_blend, zero_flat, host,
+      defer_compile);
+   if (part || !zero_flat || (defer_compile && *defer_compile))
+      return part;
+
+   return hk_g17p_inline_epilog_part(dev, shader, &key->epilog, partitions,
+                                     uniform_blend, 0, host, defer_compile);
+}
+
 /* Link an inline-blend program (consumed) for the key. Not published. */
 static struct hk_linked_shader *
 hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
@@ -17696,8 +17738,8 @@ hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
     * runs without the shader's lock; draws of the shader keep linking. A
     * refusal keeps the split variant (and is cached as before). */
    struct hk_g16_host_prog host;
-   struct agx_shader_part *mono = hk_g17p_inline_epilog_part(
-      dev, shader, &key->epilog, partitions, job->uniform_blend, &host, NULL);
+   struct agx_shader_part *mono = hk_fs_mono_part(
+      dev, shader, key, partitions, job->uniform_blend, &host, NULL);
    if (!mono)
       return;
 
@@ -17776,6 +17818,14 @@ hk_fs_mono_drain(struct hk_device *dev, struct hk_shader *shader)
    util_dynarray_fini(&jobs);
 }
 
+static inline bool
+hk_fs_key_needs_prolog(const struct hk_fast_link_key_fs *key)
+{
+   return key->prolog.statistics || key->prolog.run_zs_tests ||
+          key->prolog.cull_distance_size || key->prolog.line_stipple ||
+          key->prolog.discard_rects || key->prolog.api_sample_mask != 0xff;
+}
+
 static struct hk_linked_shader *
 hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                              struct hk_fast_link_key_fs *key,
@@ -17826,10 +17876,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    }
 
    /* TODO: prolog without fs needs to work too... */
-   bool needs_prolog = key->prolog.statistics || key->prolog.run_zs_tests ||
-                       key->prolog.cull_distance_size ||
-                       key->prolog.line_stipple || key->prolog.discard_rects ||
-                       key->prolog.api_sample_mask != 0xff;
+   const bool needs_prolog = hk_fs_key_needs_prolog(key);
 
    struct agx_shader_part *prolog = NULL;
    if (needs_prolog) {
@@ -17908,9 +17955,9 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                          dev->fs_mono_queue_ok &&
                          !shader->info.fs.m5_inline_sample_shading;
       struct hk_g16_host_prog host;
-      struct agx_shader_part *mono = hk_g17p_inline_epilog_part(
-         dev, shader, &key->epilog, g17p_tile_partitions, uniform_blend, &host,
-         defer ? &defer_mono : NULL);
+      struct agx_shader_part *mono =
+         hk_fs_mono_part(dev, shader, key, g17p_tile_partitions, uniform_blend,
+                         &host, defer ? &defer_mono : NULL);
       struct hk_linked_shader *mono_linked =
          mono ? hk_fs_mono_link(dev, shader, key, mono, uniform_blend, &host)
               : NULL;
@@ -22108,7 +22155,25 @@ struct hk_fs_link_inputs {
    bool stencil_attachment;
    bool occlusion;
    bool generated_push;
+   /* The flat inputs of the fragment shader that are zero in the draw. */
+   uint64_t zero_flat;
 };
+
+/* The flat inputs of a fragment shader that are zero in a draw of one instance
+ * with this hardware vertex shader. Only an inline-blend program compiled from
+ * optimized NIR can make use of them, and only if it can move the loads that
+ * depend on them to a constant program. */
+static inline uint64_t
+hk_fs_single_instance_zero_flat(const struct hk_device *dev,
+                                const struct hk_shader *fs,
+                                const struct hk_shader *hw_vs)
+{
+   if (!fs || !hw_vs || !fs->g17p_mono_nir || !fs->g17p_mono_preoptimized ||
+       !agx_dev_native_graphics_preamble(&dev->dev))
+      return 0;
+
+   return fs->info.fs.flat_inputs & hw_vs->info.single_instance_zero;
+}
 
 static inline bool
 hk_g17p_fs_may_read_only_early_reject(const struct hk_device *dev,
@@ -22227,6 +22292,18 @@ hk_fs_stats_enabled(struct hk_cmd_buffer *cmd)
 
    struct hk_api_shader *fs_obj = hk_bound_fs_obj(&cmd->state.gfx);
    return fs_obj != NULL && fs_obj != hk_cmd_buffer_device(cmd)->null_fs;
+}
+
+/* The flat inputs that are zero in the draw being recorded. */
+static inline uint64_t
+hk_cmd_zero_flat_inputs(const struct hk_cmd_buffer *cmd,
+                        const struct hk_shader *fs,
+                        const struct hk_shader *hw_vs)
+{
+   return cmd->state.gfx.single_instance
+             ? hk_fs_single_instance_zero_flat(hk_cmd_buffer_device(cmd), fs,
+                                               hw_vs)
+             : 0;
 }
 
 static struct hk_fs_link_inputs
@@ -23141,6 +23218,12 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    } else {
       key->generated_push = in->generated_push &&
                             hk_g16_host_eval_allowed(dev, &key->epilog);
+      if (in->zero_flat && !key->generated_push && !key->local_read.enabled &&
+          !key->nr_samples_shaded && !hk_fs_key_needs_prolog(key)) {
+         /* Any other key has no inline-blend program to fold them in. */
+         key->zero_flat[0] = (uint32_t)in->zero_flat;
+         key->zero_flat[1] = (uint32_t)(in->zero_flat >> 32);
+      }
    }
 
    return true;
@@ -23175,7 +23258,8 @@ hk_fill_fast_link_key_fs(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
                          struct hk_shader *hw_vs,
                          struct hk_fast_link_key_fs *key, bool report_errors)
 {
-   const struct hk_fs_link_inputs in = hk_cmd_fs_link_inputs(cmd, hw_vs);
+   struct hk_fs_link_inputs in = hk_cmd_fs_link_inputs(cmd, hw_vs);
+   in.zero_flat = hk_cmd_zero_flat_inputs(cmd, fs, hw_vs);
    return hk_fs_link_key_build(hk_cmd_buffer_device(cmd), fs, &in, key,
                                report_errors);
 }
@@ -23224,6 +23308,8 @@ hk_prelink_fragment(struct hk_device *dev, struct hk_api_shader *fs_api,
       .discard_rects = hk_discard_rect_count(dyn),
       .depth_attachment = depth,
       .stencil_attachment = stencil,
+      /* Most draws have one instance. */
+      .zero_flat = hk_fs_single_instance_zero_flat(dev, fs, hw_vs),
    };
    struct hk_fast_link_key_fs key;
    if (hk_fs_link_key_build(dev, fs, &in, &key, false))
@@ -23425,6 +23511,21 @@ hk_fs_clear_fill_stale(const struct hk_cmd_buffer *cmd,
    return (cs->user_color_written_mask & cf_mask) != 0;
 }
 
+/* Whether the linked fragment program is for another number of instances than
+ * the draw being recorded has. No state is dirty then. */
+static inline bool
+hk_fs_instances_stale(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (!gfx->fast_link_fs.valid)
+      return false;
+   if (!gfx->single_instance)
+      return gfx->fast_link_fs.zero_flat != 0;
+   return gfx->fast_link_fs.zero_flat !=
+          hk_cmd_zero_flat_inputs(cmd, gfx->fast_link_fs.shader,
+                                  hk_bound_hw_vs(gfx));
+}
+
 static bool
 hk_gfx_republishes_render_state(struct hk_cmd_buffer *cmd)
 {
@@ -23435,6 +23536,7 @@ hk_gfx_republishes_render_state(struct hk_cmd_buffer *cmd)
    return vk_dynamic_graphics_state_any_dirty(dyn) || gfx->dirty ||
           hk_root_dirty(&gfx->descriptors) || gfx->shaders_dirty ||
           hk_fs_clear_fill_stale(cmd, cmd->current_cs.gfx) ||
+          hk_fs_instances_stale(cmd) ||
           sw_vs->b.info.uses_draw_id || sw_vs->b.info.uses_base_param ||
           (gfx->linked[MESA_SHADER_VERTEX] &&
            gfx->linked[MESA_SHADER_VERTEX]->b.uses_base_param);
@@ -24251,6 +24353,9 @@ hk_fast_link_fs_is_valid(struct hk_cmd_buffer *cmd,
                    gfx->fast_link_fs.key.prolog.cull_distance_size)
       return false;
 
+   if (gfx->fast_link_fs.zero_flat != hk_cmd_zero_flat_inputs(cmd, fs, hw_vs))
+      return false;
+
    if (fs && fs->local_read_nir &&
        gfx->fast_link_fs.desc_gen != desc->generation)
       return false;
@@ -24318,6 +24423,8 @@ hk_link_fs(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
       hk_linked_shader_source(fs, linked)->b.info.reads_tib ||
       linked->uses_local_read_tile;
    gfx->fast_link_fs.desc_gen = gfx->descriptors.generation;
+   gfx->fast_link_fs.zero_flat =
+      hk_cmd_zero_flat_inputs(cmd, fs, hk_bound_hw_vs(gfx));
    return true;
 }
 
@@ -25815,12 +25922,15 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                        bool ordinary_draw_path,
                        bool *g17p_native_bind_tail_emitted_out)
 {
-   if (hk_agx2_flush_root(cmd, cs, ordinary_draw_path, draw_id, draw)) {
+   const bool instances_stale = hk_fs_instances_stale(cmd);
+   if (likely(!instances_stale) &&
+       hk_agx2_flush_root(cmd, cs, ordinary_draw_path, draw_id, draw)) {
       *g17p_native_bind_tail_emitted_out = false;
       return;
    }
 
-   if (hk_g17p_flush_dynamic_state_fast(cmd, cs, draw_id, draw,
+   if (likely(!instances_stale) &&
+       hk_g17p_flush_dynamic_state_fast(cmd, cs, draw_id, draw,
                                         ordinary_draw_path,
                                         g17p_native_bind_tail_emitted_out))
       return;
@@ -25837,7 +25947,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (likely(hk_root_only_flush_supported(dev->dev.chip, cs) &&
               ordinary_draw_path && !dev->frame_anatomy &&
-              m5_dyn_ok &&
+              m5_dyn_ok && !instances_stale &&
               !(gfx->dirty & ~HK_DIRTY_VB) &&
               !gfx->shaders_dirty && !gfx->linked_dirty &&
               !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
@@ -30511,6 +30621,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->hw_vs = hw_vs;
    fast->linked_vs = linked_vs;
    fast->fs = fs_src;
+   fast->single_instance = gfx->fast_link_fs.zero_flat != 0;
    fast->linked_fs = linked_fs;
    fast->last_vs_program = gfx->g17p_ioto[0].loader_program;
    fast->desc_rebind_ready =
@@ -32210,6 +32321,9 @@ hk_agx3_try_fast_direct_draw(struct hk_cmd_buffer *cmd, uint32_t vertexCount,
       return true;
 
    struct hk_agx3_direct_draw_fast *fast = &cmd->state.gfx.direct_draw_fast;
+   if (unlikely(fast->single_instance && instanceCount != 1))
+      return false;
+
    uint8_t *out;
    if (!hk_agx3_fast_direct_draw_begin(cmd, false, firstVertex, firstInstance,
                                        HK_AGX3_FAST_DRAW_MAX_B, &out))
@@ -32239,6 +32353,7 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
    const enum agx_index_size new_index_size = gfx->index.size;
    if (unlikely(!fast->valid || !fast->indexed ||
+                (fast->single_instance && instanceCount != 1) ||
                 new_index_size > AGX_INDEX_SIZE_U32))
       return false;
 
@@ -33002,7 +33117,13 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw)
 {
    hk_fs2cs_flush_pending(cmd);
    hk_fs2cs_end_deferred_cdm(cmd);
+
+   /* The driver's own draws can nest in an application's. */
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const bool outer = gfx->single_instance;
+   gfx->single_instance = !agx_is_indirect(draw.b) && draw.b.count[1] == 1;
    hk_draw_impl(cmd, draw_id, draw, NULL);
+   gfx->single_instance = outer;
 }
 
 /* Populate the chip-specific G17P mesh VDM state template for hw_vs. */
@@ -34485,7 +34606,8 @@ hk_g17p_indirect_state_eligible(struct hk_cmd_buffer *cmd,
        hk_root_dirty(desc) || desc->push_dirty ||
        vk_dynamic_graphics_state_any_dirty(dyn) ||
        !gfx->fast_link_vs.valid || !gfx->fast_link_fs.valid ||
-       hk_fs_clear_fill_stale(cmd, cmd->current_cs.gfx))
+       hk_fs_clear_fill_stale(cmd, cmd->current_cs.gfx) ||
+       hk_fs_instances_stale(cmd))
       return false;
 
    struct hk_api_shader *fs_obj = gfx->shaders[MESA_SHADER_FRAGMENT];

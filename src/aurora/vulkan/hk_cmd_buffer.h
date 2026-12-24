@@ -2108,6 +2108,8 @@ struct hk_agx3_direct_draw_fast {
    bool draw_params_inline_imm;
    bool draw_params_ready;
    bool uses_base_param;
+   /* The fragment program is only right for draws of one instance. */
+   bool single_instance;
    bool dynbuf_bypass_ready;
    bool vb_has_base_source;
    bool vb_has_clamp_source;
@@ -2340,6 +2342,10 @@ struct hk_graphics_state {
     * shaders are flushed, from the topology that later sets provoking. */
    bool first_fan;
 
+   /* hk_draw() is recording a direct draw of one instance. Every other way to
+    * record a draw leaves this false. */
+   bool single_instance;
+
    struct {
       enum agx_visibility_mode mode;
 
@@ -2553,6 +2559,8 @@ struct hk_graphics_state {
       uint8_t app_color_written;
       uint16_t bg_clear_fill_rt;
       bool reads_tib;
+      /* hk_cmd_zero_flat_inputs() of the draw that `key` was built for. */
+      uint64_t zero_flat;
    } fast_link_fs;
 
    /* Saved VkRenderingInfo for a pass-merge continuation with speculative

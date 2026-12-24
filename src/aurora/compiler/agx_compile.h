@@ -925,6 +925,12 @@ struct agx_shader_key {
    uint16_t g17p_rodata_hint_base;
    uint16_t g17p_rodata_hint_size_16;
 
+   /* The coefficient registers of the split main program, when this compile of
+    * it reads only some of its varyings. The driver writes the bindings of a
+    * draw for all of the shader's programs, so each must use the same registers.
+    * NULL to assign them from the varyings read. */
+   const struct agx_varyings_fs *fs_varyings_hint;
+
    union {
       struct agx_fs_shader_key fs;
    };
