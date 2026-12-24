@@ -968,8 +968,9 @@ TEST_F(G17PMSAAEpilog, BroadcastNoopPreservesBoundTargets)
          agx_nir_fs_epilog_g17p(&b, &fs);
          agx_preprocess_nir(b.shader);
          agx_nir_lower_g17p_tile_samples(b.shader, samples);
-         /* A tile load returns one value, so every sample needs its own. */
-         unsigned loads[4] = {}, stores[4] = {};
+         /* At one sample, each target is loaded and stored back. With more,
+          * the lowest covered sample of one target is enough. */
+         unsigned loads = 0, stores = 0;
          nir_foreach_function_impl(impl, b.shader) {
             nir_foreach_block(block, impl) {
                nir_foreach_instr(instr, block) {
@@ -982,30 +983,37 @@ TEST_F(G17PMSAAEpilog, BroadcastNoopPreservesBoundTargets)
                       intr->intrinsic != nir_intrinsic_store_local_pixel_agx)
                      continue;
 
-                  unsigned sample = 0;
-                  if (samples > 1) {
-                     const nir_scalar mask =
-                        nir_scalar_resolved(intr->src[load ? 0 : 1].ssa, 0);
-                     ASSERT_TRUE(nir_scalar_is_alu(mask));
-                     ASSERT_EQ(nir_scalar_alu_op(mask), nir_op_iand);
-                     unsigned bit = 0;
-                     for (unsigned i = 0; i < 2; ++i) {
-                        const nir_scalar arg = nir_scalar_chase_alu_src(mask, i);
-                        if (nir_scalar_is_const(arg))
-                           bit = nir_scalar_as_uint(arg);
-                     }
-                     ASSERT_TRUE(util_is_power_of_two_nonzero(bit));
-                     sample = ffs(bit) - 1;
-                     ASSERT_LT(sample, samples);
-                  }
-                  ++(load ? loads : stores)[sample];
+                  ++(load ? loads : stores);
+                  if (samples == 1)
+                     continue;
+
+                  /* coverage & -coverage */
+                  EXPECT_EQ(nir_intrinsic_target(intr), 0u);
+                  EXPECT_EQ(block->cf_node.parent, &impl->cf_node);
+                  const nir_scalar mask =
+                     nir_scalar_resolved(intr->src[load ? 0 : 1].ssa, 0);
+                  ASSERT_TRUE(nir_scalar_is_alu(mask));
+                  ASSERT_EQ(nir_scalar_alu_op(mask), nir_op_iand);
+                  nir_scalar covered = nir_scalar_chase_alu_src(mask, 0);
+                  nir_scalar negated = nir_scalar_chase_alu_src(mask, 1);
+                  if (nir_scalar_is_alu(covered) &&
+                      nir_scalar_alu_op(covered) == nir_op_ineg)
+                     std::swap(covered, negated);
+                  ASSERT_TRUE(nir_scalar_is_alu(negated));
+                  ASSERT_EQ(nir_scalar_alu_op(negated), nir_op_ineg);
+                  EXPECT_TRUE(nir_scalar_equal(
+                     nir_scalar_chase_alu_src(negated, 0), covered));
+                  while (nir_scalar_is_alu(covered) &&
+                         nir_scalar_alu_op(covered) == nir_op_u2u16)
+                     covered = nir_scalar_chase_alu_src(covered, 0);
+                  ASSERT_TRUE(nir_scalar_is_intrinsic(covered));
+                  EXPECT_EQ(nir_scalar_intrinsic_op(covered),
+                            nir_intrinsic_load_sample_mask);
                }
             }
          }
-         for (unsigned i = 0; i < samples; ++i) {
-            EXPECT_EQ(loads[i], targets) << "sample " << i;
-            EXPECT_EQ(stores[i], targets) << "sample " << i;
-         }
+         EXPECT_EQ(loads, samples == 1 ? targets : 1u);
+         EXPECT_EQ(stores, samples == 1 ? targets : 1u);
          EXPECT_TRUE(b.shader->info.fs.uses_fbfetch_output);
          ralloc_free(b.shader);
       }

@@ -12446,11 +12446,13 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
     * the release behind a store lets the next fragment have that target. A
     * sample loop comes back to the target for its other samples, so it holds
     * the classes of all stored targets until its last store. An eMRT epilog
-    * stores every target in the tile, or is refused at its colour wait. */
+    * stores every target in the tile, or is refused at its colour wait. On
+    * G18G, one loaded and stored sample is one iteration of that loop. */
    p.multisample_combined =
       p.multisample &&
       (stored_partitions == p.count ||
-       (stores_per_partition > 1 && !ctx->key->g17p_emrt));
+       ((stores_per_partition > 1 || (g18_ms && loaded_partitions)) &&
+        !ctx->key->g17p_emrt));
    for (int i = p.count - 1; i >= 0; --i) {
       /* `partitions` already enumerates every framebuffer attachment, so its
        * ordinal is the identity; otherwise the attachment names itself.

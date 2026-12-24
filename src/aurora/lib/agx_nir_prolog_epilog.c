@@ -1297,6 +1297,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     * mask.
     */
    uint8_t colormasks[8] = {0};
+   bool writes_colour = false;
    const bool g18_ms = key->ms_whole_sample && key->nr_samples > 1 &&
                        !key->blend.alpha_to_coverage;
 
@@ -1352,6 +1353,24 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
           BITFIELD_MASK(comps)) {
          force_translucent = true;
          non_unwritten_translucent = true;
+      }
+      const bool no_op = opts.logicop_enable &&
+                         opts.logicop_func == PIPE_LOGICOP_NOOP &&
+                         !util_format_is_float(opts.rt[i].format) &&
+                         !util_format_is_srgb(opts.rt[i].format);
+      writes_colour |= !no_op && (colormasks[i] & BITFIELD_MASK(comps));
+   }
+
+   /* If a multisampled draw writes no target, take that as empty write masks
+    * for all of them. Blending and logic ops would only read the targets, and
+    * an epilog that reads one goes sample by sample.
+    */
+   if (!writes_colour && key->nr_samples > 1) {
+      opts.logicop_enable = false;
+      for (unsigned i = 0; i < ARRAY_SIZE(opts.rt); ++i) {
+         colormasks[i] = 0;
+         opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
+         disable_blend(&opts.rt[i]);
       }
    }
 
@@ -1584,11 +1603,15 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
    }
    unsigned rt_spill = key->link.rt_spill_base;
    struct agx_tilebuffer_lower_info tib_info = {0};
+   /* An epilog that runs once for each sample gets its own sample below. */
+   const bool runs_per_pixel = key->sample_loop_mrt &&
+                               !key->link.sample_shading &&
+                               !key->defer_monolithic_msaa;
    NIR_PASS(_, b->shader, agx_nir_lower_tilebuffer_with_conversions_info, &tib,
             colormasks, &rt_spill, store_samples, &force_translucent,
             preserve_zero_mask, key->lower_srgb, key->lower_r11g11b10,
             key->ms_whole_sample, key->g17p_tile_formats, key->native_epilog,
-            &tib_info);
+            runs_per_pixel, &tib_info);
    non_unwritten_translucent |= tib_info.translucent_other;
    const bool native_spills = key->native_spills && agx_tilebuffer_spills(&tib);
    const unsigned spill_generation = native_spills
@@ -1647,9 +1670,11 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       /* Zero-mask preservation can introduce tile loads after blend lowering.
        * Those loads must retain each sample's previous value. Pure stores can
        * broadcast the pixel-shaded colour to the live coverage mask without a
-       * sample loop. Preserve any sample-shading request already set above. */
+       * sample loop, and an epilog that keeps all targets by putting one
+       * sample back has only that one. Preserve any sample-shading request
+       * already set above. */
       bool preserve_only = false;
-      if (key->sample_loop_mrt) {
+      if (key->sample_loop_mrt && !tib_info.keeps_one_sample) {
          bool reads_tile = false;
          nir_foreach_block(block, b->impl) {
             nir_foreach_instr(instr, block) {
@@ -1659,9 +1684,9 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
                   reads_tile = true;
             }
          }
-         /* A single unwritten attachment also needs its own previous value
-          * at every sample. Broadcasting one loaded value would overwrite
-          * the other samples even though the API shader writes no colour. */
+         /* An unwritten attachment that is stored at every sample needs its
+          * own previous value at each. Broadcasting one loaded value would
+          * overwrite the other samples. */
          preserve_only = reads_tile &&
                          !b->shader->info.fs.uses_sample_shading &&
                          !key->native_epilog;
@@ -2439,7 +2464,8 @@ agx_nir_fs_epilog_g17p_ex(nir_builder *b, const struct agx_fs_epilog_key *key,
       /* A tile load returns one value however many samples its mask names, so
        * an epilog that reads the tile, to blend or to put a colour back, goes
        * sample by sample, with alpha-to-coverage too. One that only stores
-       * stays one masked store for the pixel. */
+       * stays one masked store for the pixel, and one that writes no colour
+       * puts one sample back. */
       agx_nir_fs_epilog_native(b, key, res);
    }
 

@@ -17015,10 +17015,11 @@ agx_g18_msaa4_draw_admitted(struct agx_context *ctx, struct agx_batch *batch,
       (fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_FULL) &&
       !(fs->b.info.g18_sample_mask_forms & AGX_G18_SAMPLE_MASK_OTHER);
    /* The epilog keeps masked-off resident MRTs: it stores what it loaded, or
-    * leaves them alone beside a plain store. Either way the linked program is
-    * translucent even when the API main reads no TIB. Native454 grounds the
-    * per-sample read/modify/write transaction; the compiler still proves
-    * complete sample/partition lifetimes. */
+    * leaves them alone beside a plain store or beside one covered sample that
+    * it puts back. Either way the linked program is translucent even when the
+    * API main reads no TIB. Native454 grounds the per-sample read/modify/write
+    * transaction; the compiler still proves complete sample/partition
+    * lifetimes. */
    const bool resident_mrt_preserve =
       fs &&
       util_bitcount(agx_g18g_ms_mrt_mask(&batch->tilebuffer_layout)) == 3 &&

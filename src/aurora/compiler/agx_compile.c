@@ -20487,7 +20487,8 @@ agx3_order_g18_msaa_tile_ops(agx_context *ctx)
    }
    const unsigned partitions = __bitset_count(offsets, ARRAY_SIZE(offsets));
    /* Pixel-shaded pure stores can broadcast one colour per target through
-    * a common coverage mask. Keep tile reads on the per-sample path. */
+    * a common coverage mask. Keep tile reads on the per-sample path. An epilog
+    * that keeps all targets has one group only, for one covered sample. */
    const bool broadcast = partitions >= 2 && stores == partitions && !loads &&
                           common_coverage && list_length(&ctx->blocks) == 1;
    if (!partitions || partitions > AGX_MAX_RTS ||
@@ -20937,11 +20938,17 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
     * qualified Vulkan sample-shaded load/depth protocol alongside it. */
    const bool lone_sparse_store =
       !keyed && store_count == 1 && stores[0]->colour_target != 0;
+   /* An epilog that keeps all targets loads one covered sample of one target
+    * and stores it back: one group of the unrolled sample loop, in any
+    * partition (agx_nir_lower_tilebuffer.c). */
+   const bool lone_sample_pair =
+      multisample_stores && store_count == 1 && load_count == 1 &&
+      loads[0]->pixel_offset == stores[0]->pixel_offset;
    /* A keyed subset may blend each stored partition while omitted partitions
     * remain untouched. Apple's four-RGBA32Float G17P witness with RT0 masked
     * and RT1..3 blended uses exactly that load/store shape. */
    if (!stop || (keyed && unkeyed_store) ||
-       (!lone_sparse_store &&
+       (!lone_sparse_store && !lone_sample_pair &&
         store_count < (subset && !only_partition0 ? 1 : 2)) ||
        (depth_ops && depth_ops != 3))
       return false;
