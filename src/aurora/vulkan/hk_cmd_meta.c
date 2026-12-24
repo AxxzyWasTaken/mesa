@@ -26,6 +26,7 @@
 #include "hk_agx3b_decompress.h"
 #include "hk_agx3b_meta_copy_core.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
 #include "hk_physical_device.h"
 
 #include "layout.h"

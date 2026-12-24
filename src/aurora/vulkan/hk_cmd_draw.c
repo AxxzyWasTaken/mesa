@@ -31774,7 +31774,7 @@ hk_pass_merge_buf_reads_add_range(struct hk_cs *cs, uint64_t addr,
 }
 
 static bool
-hk_pass_merge_shader_buf_reads_unsafe(const struct hk_api_shader *api,
+hk_pass_merge_shader_buf_reads_unsafe(struct hk_api_shader *api,
                                       const struct hk_shader *bound)
 {
    if (bound && (bound->info.reads_global_memory ||
@@ -31798,11 +31798,11 @@ static void
 hk_note_pass_merge_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   bool indexed)
 {
-   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct hk_descriptor_state *desc = &gfx->descriptors;
 
-   const struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
-   const struct hk_api_shader *fs_api =
+   struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   struct hk_api_shader *fs_api =
       gfx->fbl_fs ? gfx->fbl_fs
       : (gfx->mesh_fs ? gfx->mesh_fs : gfx->shaders[MESA_SHADER_FRAGMENT]);
 
