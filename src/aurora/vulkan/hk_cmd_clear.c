@@ -47,7 +47,7 @@ static void
 hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                       enum pipe_format view_format, const uint32_t *clear_value,
                       const VkImageSubresourceRange *range, bool whole_3d,
-                      bool compressed_only)
+                      bool compressed_only, bool layout_hidden)
 {
    const uint32_t level_count =
       vk_image_subresource_level_count(&image->vk, range);
@@ -261,8 +261,9 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                }
             }
             if (image->g17p_storage_decomp) {
-               hk_g17p_storage_cmd_mark_dirty(cmd, image, level, 1,
-                                              base_array_layer, layer_count);
+               hk_g17p_storage_cmd_mark_dirty_ex(cmd, image, level, 1,
+                                                 base_array_layer, layer_count,
+                                                 layout_hidden);
             }
             if (depth_fill && level == 0 &&
                 !vk_command_buffer_has_error(&cmd->vk)) {
@@ -304,12 +305,22 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
 }
 
 void
+hk_clear_image_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                  enum pipe_format view_format, const uint32_t *clear_value,
+                  const VkImageSubresourceRange *range, bool whole_3d,
+                  bool layout_hidden)
+{
+   hk_clear_image_planes(cmd, image, view_format, clear_value, range, whole_3d,
+                         false, layout_hidden);
+}
+
+void
 hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                enum pipe_format view_format, const uint32_t *clear_value,
                const VkImageSubresourceRange *range, bool whole_3d)
 {
-   hk_clear_image_planes(cmd, image, view_format, clear_value, range, whole_3d,
-                         false);
+   hk_clear_image_ex(cmd, image, view_format, clear_value, range, whole_3d,
+                     false);
 }
 
 void
@@ -317,7 +328,8 @@ hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                               const VkImageSubresourceRange *range)
 {
    const uint32_t zero[4] = {0};
-   hk_clear_image_planes(cmd, image, PIPE_FORMAT_NONE, zero, range, true, true);
+   hk_clear_image_planes(cmd, image, PIPE_FORMAT_NONE, zero, range, true, true,
+                         false);
 }
 
 /* Clear one level of an image with a render of its own for every layer: the
@@ -349,10 +361,12 @@ hk_clear_image_with_render(struct hk_cmd_buffer *cmd, struct hk_image *image,
 /* vkCmdClear*Image(), if it isn't deferred */
 static void
 hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
-                    const VkClearValue *value, uint32_t range_count,
-                    const VkImageSubresourceRange *ranges)
+                    VkImageLayout imageLayout, const VkClearValue *value,
+                    uint32_t range_count, const VkImageSubresourceRange *ranges)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool layout_hidden =
+      !cmd->in_meta && hk_g17p_storage_layout_hides_storage(imageLayout);
 
    for (uint32_t r = 0; r < range_count; r++) {
       VkImageSubresourceRange range = ranges[r];
@@ -366,8 +380,8 @@ hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
       }
 
       if (!agx_chip_raw_metadata_writes_stale(dev->dev.chip)) {
-         hk_clear_image(cmd, image, PIPE_FORMAT_NONE, words, &range,
-                        true /* whole 3D */);
+         hk_clear_image_ex(cmd, image, PIPE_FORMAT_NONE, words, &range,
+                           true /* whole 3D */, layout_hidden);
          continue;
       }
 
@@ -379,8 +393,8 @@ hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                                                   range.baseMipLevel)) {
             hk_clear_image_with_render(cmd, image, value, &range);
          } else {
-            hk_clear_image(cmd, image, PIPE_FORMAT_NONE, words, &range,
-                           true /* whole 3D */);
+            hk_clear_image_ex(cmd, image, PIPE_FORMAT_NONE, words, &range,
+                              true /* whole 3D */, layout_hidden);
          }
       }
    }
@@ -398,8 +412,10 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
    hk_cmd_note_alias_fd_image(cmd, image);
 
    const VkClearValue value = {.color = *pColor};
-   if (hk_defer_clear(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, &value,
-                      rangeCount, pRanges))
+   const bool layout_hidden =
+      !cmd->in_meta && hk_g17p_storage_layout_hides_storage(imageLayout);
+   if (hk_defer_clear_ex(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, &value,
+                         rangeCount, pRanges, layout_hidden))
       return;
 
    if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy)) {
@@ -418,7 +434,7 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
    hk_image_va_range(image, &lo, &hi);
    hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false,
                                 hk_image_att_bloom_cmd(cmd, &image->vk));
-   hk_xfer_clear_image(cmd, image, &value, rangeCount, pRanges);
+   hk_xfer_clear_image(cmd, image, imageLayout, &value, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
 }
 
@@ -446,6 +462,6 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
    hk_image_va_range(image, &lo, &hi);
    hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false,
                                 hk_image_att_bloom_cmd(cmd, &image->vk));
-   hk_xfer_clear_image(cmd, image, &value, rangeCount, pRanges);
+   hk_xfer_clear_image(cmd, image, imageLayout, &value, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
 }
