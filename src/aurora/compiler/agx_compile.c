@@ -5553,7 +5553,8 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       return agx_scs_store_register_indexed_agx3(
          b, agx_src_index(&instr->src[0]), agx_src_index(&instr->src[1]),
          agx_src_index(&instr->src[2]), nir_intrinsic_base(instr),
-         AGX_FORMAT_I32, BITFIELD_MASK(instr->num_components),
+         instr->src[0].ssa->bit_size == 16 ? AGX_FORMAT_I16 : AGX_FORMAT_I32,
+         BITFIELD_MASK(instr->num_components),
          nir_intrinsic_component(instr));
 
    case nir_intrinsic_load_scs_register_agx: {
@@ -28676,7 +28677,7 @@ agx_validate_scs_nir(nir_shader *nir, const struct agx_shader_key *key,
                   break;
                }
                valid = (value->bit_size == 32 ||
-                        (!store && value->bit_size == 16 &&
+                        (value->bit_size == 16 &&
                          (value->num_components == 1 ||
                           key->dev.encoding == AGX_ISA_ENCODING_AGX3B))) &&
                        value->num_components <= 4 &&
