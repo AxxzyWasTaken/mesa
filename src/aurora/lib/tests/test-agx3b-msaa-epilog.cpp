@@ -398,7 +398,7 @@ TEST_F(G17PMSAAEpilog, AlphaCoverageInMainLeavesNoUpdateInTheEpilog)
 
 TEST_F(G17PMSAAEpilog, ForceEarlyAppliesApiMaskBeforeSampleCounting)
 {
-   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       for (unsigned samples : {2u, 4u, 8u}) {
          for (bool early : {false, true}) {
             for (bool sample_shading : {false, true}) {
@@ -417,9 +417,7 @@ TEST_F(G17PMSAAEpilog, ForceEarlyAppliesApiMaskBeforeSampleCounting)
                   nir_intrinsic_instr *last = nir_sample_mask_agx(
                      &b, nir_imm_intN_t(&b, 0xff, 16),
                      nir_imm_intN_t(&b, 0, 16));
-                  const bool changed = early &&
-                     (chip == AGX_CHIP_G17P ||
-                      (chip == AGX_CHIP_G17S && !sample_shading));
+                  const bool changed = early && agx_chip_agx3_path(chip);
                   EXPECT_EQ(agx_nir_apply_api_mask_to_force_early(b.shader, chip),
                             changed);
                   unsigned api_loads = 0;
@@ -2686,23 +2684,25 @@ TEST(G17PMsaaEpilog, AlreadyRanZsSingleSampleKeepsKillOnlyMask)
 TEST(G17PMsaaEpilog, UnrollForceEarlyPreservesApiSampleMask)
 {
    enum mask_mode { MODE_PLAIN, MODE_SYSVAL, MODE_LOWERED_ROOT };
-   for (unsigned samples : {2u, 4u}) {
-      for (mask_mode mode : {MODE_PLAIN, MODE_SYSVAL, MODE_LOWERED_ROOT}) {
-         nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "force-early-unroll");
-         b.shader->info.fs.early_fragment_tests = true;
-         b.shader->info.fs.uses_sample_shading = true;
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (unsigned samples : {2u, 4u, 8u}) {
+         if (samples == 8u && chip != AGX_CHIP_G17S)
+            continue;
+         for (mask_mode mode : {MODE_PLAIN, MODE_SYSVAL, MODE_LOWERED_ROOT}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "force-early-unroll");
+            b.shader->info.fs.early_fragment_tests = true;
+            b.shader->info.fs.uses_sample_shading = true;
 
-         nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
-                             nir_imm_intN_t(&b, 0xff, 16));
-         nir_def *sid = nir_u2f32(&b, nir_load_sample_id(&b));
-         nir_export_agx(&b, nir_vec4(&b, sid, sid, sid, sid),
-                        .base = AGX_ABI_FOUT_COLOUR(0));
+            nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_imm_intN_t(&b, 0xff, 16));
+            nir_def *sid = nir_u2f32(&b, nir_load_sample_id(&b));
+            nir_export_agx(&b, nir_vec4(&b, sid, sid, sid, sid),
+                           .base = AGX_ABI_FOUT_COLOUR(0));
 
-         if (mode != MODE_PLAIN) {
-            EXPECT_TRUE(agx_nir_apply_api_mask_to_force_early(
-               b.shader, AGX_CHIP_G17P));
-         }
+            if (mode != MODE_PLAIN) {
+               EXPECT_TRUE(agx_nir_apply_api_mask_to_force_early(b.shader, chip));
+            }
          if (mode == MODE_LOWERED_ROOT) {
             /* Simulate a caller that already lowered load_api_sample_mask_agx
              * to a root-table load before unrolling. */
@@ -2727,8 +2727,10 @@ TEST(G17PMsaaEpilog, UnrollForceEarlyPreservesApiSampleMask)
          link.loc_written = 1;
          link.size_32 = 1;
          link.colour_comps = 0xf;
-         EXPECT_TRUE(agx_nir_lower_g17p_sample_shading(b.shader, &link,
-                                                       samples));
+         EXPECT_TRUE(agx_nir_lower_g17p_sample_shading_file(
+            b.shader, &link, samples,
+            agx_chip_hal300_path(chip) ? 256u : 128u,
+            agx_chip_hal300_path(chip)));
          nir_validate_shader(b.shader, "unrolled-force-early");
 
          unsigned mask_updates = 0;
@@ -2775,7 +2777,8 @@ TEST(G17PMsaaEpilog, UnrollForceEarlyPreservesApiSampleMask)
             ASSERT_TRUE(nir_src_is_const(mask_intr->src[1]));
             EXPECT_EQ(nir_src_as_uint(mask_intr->src[1]), 0x5u);
          }
-         ralloc_free(b.shader);
+            ralloc_free(b.shader);
+         }
       }
    }
 }

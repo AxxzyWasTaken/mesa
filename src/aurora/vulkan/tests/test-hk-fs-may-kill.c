@@ -3598,10 +3598,9 @@ local_read_msaa_force_early_ssbo_fs(struct hk_device *dev, unsigned samples)
 
 /* Early fragment tests + buffer write + 2x/4x MSAA local_read must keep the
  * on-chip tile-read program across all-ones, partial, and zero pSampleMask on
- * M3/M4 (G15S/G16G/G17P) and M5 (G17S). On native AGX3B, pSampleMask is folded
- * into the forced-early update so all-ones, partial, and zero produce distinct
- * programs, while 0xffffffff matches BITFIELD_MASK(samples). (M5 sample-shaded
- * forced-early API mask folding is tracked separately in #3818.) */
+ * M3/M4 (G15S/G16G/G17P) and M5 (G17S). pSampleMask is folded into the
+ * forced-early update so all-ones, partial, and zero produce distinct
+ * programs, while 0xffffffff matches BITFIELD_MASK(samples). */
 static void
 check_local_read_force_early_msaa_api_mask(enum agx_chip chip)
 {
@@ -3676,11 +3675,9 @@ check_local_read_force_early_msaa_api_mask(enum agx_chip chip)
 
       /* 0xffffffff (default NULL pSampleMask) matches BITFIELD_MASK(samples). */
       CHECK(same_part(parts[0], parts[1]));
-      if (agx_chip_native_agx3(chip)) {
-         CHECK(!same_part(parts[0], parts[2]));
-         CHECK(!same_part(parts[0], parts[3]));
-         CHECK(!same_part(parts[2], parts[3]));
-      }
+      CHECK(!same_part(parts[0], parts[2]));
+      CHECK(!same_part(parts[0], parts[3]));
+      CHECK(!same_part(parts[2], parts[3]));
       for (unsigned m = 0; m < ARRAY_SIZE(masks); ++m) {
          free(parts[m]->binary);
          ralloc_free(parts[m]);
@@ -3688,6 +3685,141 @@ check_local_read_force_early_msaa_api_mask(enum agx_chip chip)
       hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
    }
 
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
+   while (bo_count)
+      free(bos[--bo_count].bo._map);
+   free(dev);
+   free(pdev);
+   mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+   free(instance);
+}
+
+static void
+check_hal300_force_early_sample_shaded(enum agx_chip chip, unsigned samples,
+                                       unsigned rt_count, bool expect_inline)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+
+   const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+   struct hk_descriptor_set_layout *set = calloc(
+      1, sizeof(*set) + sizeof(struct hk_descriptor_set_binding_layout));
+   CHECK(set);
+   set->vk.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT;
+   set->descriptor_generation = generation;
+   set->binding_count = 1;
+   set->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .stage_flags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .array_size = 1,
+      .offset = 0,
+      .stride = sizeof(struct hk_storage_buffer_address),
+   };
+   set->non_variable_descriptor_buffer_size = set->binding[0].stride;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "hal300 force early msaa");
+   b.shader->info.internal = false;
+   b.shader->info.fs.early_fragment_tests = true;
+
+   nir_def *sid = nir_load_sample_id(&b);
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 2, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_storage_buffer);
+   nir_def *ssbo = nir_load_vulkan_descriptor(
+      &b, 2, 32, idx, .desc_type = nir_descriptor_type_storage_buffer);
+   nir_deref_instr *ssbo_deref =
+      nir_build_deref_cast(&b, ssbo, nir_var_mem_ssbo, glsl_uint_type(), 4);
+   nir_store_deref(&b, ssbo_deref, sid, 0x1);
+   b.shader->info.num_ssbos = 1;
+
+   nir_def *f = nir_u2f32(&b, sid);
+   nir_def *col = nir_vec4(&b, f, f, f, nir_imm_float(&b, 1.0f));
+   for (unsigned rt = 0; rt < rt_count; ++rt) {
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "color");
+      out->data.location = FRAG_RESULT_DATA0 + rt;
+      nir_store_var(&b, out, col, 0xf);
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct vk_multisample_state ms = {
+      .rasterization_samples = samples,
+      .sample_shading_enable = true,
+      .min_sample_shading = 1.0f,
+      .sample_mask = (uint16_t)(samples == 2 ? 0x1 : samples == 4 ? 0x5 : 0x55),
+   };
+   struct vk_graphics_pipeline_state state = {.ms = &ms};
+   struct vk_descriptor_set_layout *layouts[] = {&set->vk};
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+      .set_layout_count = 1,
+      .set_layouts = layouts,
+   };
+   struct hk_api_shader *api = NULL;
+   CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                           &dev->vk.alloc, &api) == VK_SUCCESS);
+   free(set);
+
+   struct hk_shader *fs = hk_fs_variant(api, samples);
+   CHECK(fs);
+   CHECK(fs->info.fs.m5_inline_sample_shading == expect_inline);
+
+   /* Verify the fast-linked shader compiles cleanly with a partial pSampleMask
+    * and suppresses the prolog API mask (since the main shader folds it). */
+   VkFormat formats[8];
+   for (unsigned rt = 0; rt < rt_count; ++rt)
+      formats[rt] = expect_inline ? VK_FORMAT_R32G32B32A32_SFLOAT
+                                  : VK_FORMAT_R8G8B8A8_UNORM;
+   const struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
+      dev, formats, sizeof(formats[0]), rt_count, samples, false, false,
+      BITFIELD_MASK(rt_count));
+   struct vk_dynamic_graphics_state dyn;
+   vk_dynamic_graphics_state_init(&dyn);
+   dyn.ms.rasterization_samples = samples;
+   dyn.ms.sample_mask = ms.sample_mask;
+   dyn.cb.attachment_count = rt_count;
+   dyn.cb.color_write_enables = BITFIELD_MASK(rt_count);
+   for (unsigned rt = 0; rt < rt_count; ++rt)
+      dyn.cb.attachments[rt] = (struct vk_color_blend_attachment_state){
+         .write_mask = 0xf,
+      };
+   const struct hk_fs_link_inputs in = {
+      .dyn = &dyn,
+      .tib = &tib,
+      .color_formats = formats,
+      .color_formats_stride = sizeof(formats[0]),
+      .color_att_count = rt_count,
+      .active_color_mask = BITFIELD_MASK(rt_count),
+      .depth_attachment = true,
+   };
+   struct hk_fast_link_key_fs key;
+   CHECK(hk_fs_link_key_build(dev, fs, &in, &key, false));
+   CHECK(key.prolog.api_sample_mask == 0xff);
+   struct hk_linked_shader *linked = hk_get_fast_linked(dev, fs, &key);
+   CHECK(linked);
+   CHECK(linked->b.bo != NULL);
+   if (!expect_inline)
+      CHECK(fs->b.info.binary_size > 0);
+
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
    hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
    while (bo_count)
       free(bos[--bo_count].bo._map);
@@ -3718,6 +3850,12 @@ main(void)
    check_local_read_force_early_msaa_api_mask(AGX_CHIP_G16G);
    check_local_read_force_early_msaa_api_mask(AGX_CHIP_G17P);
    check_local_read_force_early_msaa_api_mask(AGX_CHIP_G17S);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 2, 1, false);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 4, 1, false);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 8, 1, false);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 8, 5, true);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G18G, 2, 1, false);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G18G, 4, 1, false);
    check_chip(AGX_CHIP_G13G, 1);
    check_chip(AGX_CHIP_G14G, 1);
    check_chip(AGX_CHIP_G15S, 2);
