@@ -48,8 +48,17 @@ libagx_dgc_select_actions(global uint32_t *out, constant uint32_t *in,
    out += (uint64_t)sequence * words;
    in += (uint64_t)sequence * stride_el;
 
-   for (uint i = 0; i < words; ++i)
-      out[i] = enabled ? in[i] : 0;
+   if (words == 4u) {
+      vstore4(enabled ? vload4(0, in) : (uint4)(0), 0, out);
+   } else if (words == 3u) {
+      vstore3(enabled ? vload3(0, in) : (uint3)(0), 0, out);
+   } else if (words == 5u) {
+      vstore4(enabled ? vload4(0, in) : (uint4)(0), 0, out);
+      out[4] = enabled ? in[4] : 0u;
+   } else {
+      for (uint i = 0u; i < words; ++i)
+         out[i] = enabled ? in[i] : 0u;
+   }
 }
 
 /*
@@ -99,12 +108,80 @@ libagx_dgc_widen_indices(global struct poly_heap *heap,
 
    uint64_t address = libagx_dgc_load_u64(token);
    uint index_B = libagx_dgc_index_size(token[3], dxgi);
-   uint size_el = index_B ? token[2] / index_B : 0;
+   uint size_el = index_B == 4u   ? (token[2] >> 2)
+                  : index_B == 2u ? (token[2] >> 1)
+                  : index_B == 1u ? token[2]
+                                  : 0u;
    global uint32_t *out = (global uint32_t *)(heap->base + offs_sh);
 
-   /* A 32-bit cursor could wrap before it reaches a 32-bit count. */
-   for (uint64_t i = tid; i < count; i += 1024) {
-      out[i] = libagx_dgc_widen_index(address, size_el, index_B,
-                                      (uint64_t)first + i, restart);
+   /* Split into a 32-bit in-bounds loop with index-size/restart hoisted out
+    * and a zero-fill tail for out-of-bounds or null-buffer elements. Use
+    * difference-based termination so a 32-bit cursor cannot wrap at UINT_MAX. */
+   uint in_count = (address && index_B && first < size_el)
+                      ? min(count, size_el - first)
+                      : 0u;
+
+   if (tid < in_count) {
+      uint i = tid;
+      if (index_B == 4u) {
+         constant uint32_t *src =
+            (constant uint32_t *)(uintptr_t)address + (uint64_t)first;
+         for (;;) {
+            out[i] = src[i];
+            if (in_count - i <= 1024u)
+               break;
+            i += 1024u;
+         }
+      } else if (index_B == 2u) {
+         constant uint16_t *src =
+            (constant uint16_t *)(uintptr_t)address + (uint64_t)first;
+         if (restart) {
+            for (;;) {
+               uint32_t value = src[i];
+               out[i] = value == 0xffffu ? 0xffffffffu : value;
+               if (in_count - i <= 1024u)
+                  break;
+               i += 1024u;
+            }
+         } else {
+            for (;;) {
+               out[i] = src[i];
+               if (in_count - i <= 1024u)
+                  break;
+               i += 1024u;
+            }
+         }
+      } else {
+         constant uint8_t *src =
+            (constant uint8_t *)(uintptr_t)address + (uint64_t)first;
+         if (restart) {
+            for (;;) {
+               uint32_t value = src[i];
+               out[i] = value == 0xffu ? 0xffffffffu : value;
+               if (in_count - i <= 1024u)
+                  break;
+               i += 1024u;
+            }
+         } else {
+            for (;;) {
+               out[i] = src[i];
+               if (in_count - i <= 1024u)
+                  break;
+               i += 1024u;
+            }
+         }
+      }
+   }
+
+   uint tail = count - in_count;
+   if (tid < tail) {
+      global uint32_t *out_tail = out + (uint64_t)in_count;
+      uint i = tid;
+      for (;;) {
+         out_tail[i] = 0u;
+         if (tail - i <= 1024u)
+            break;
+         i += 1024u;
+      }
    }
 }

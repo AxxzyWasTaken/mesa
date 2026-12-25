@@ -423,6 +423,174 @@ test_nir_positive_cases(void)
       ralloc_free(vb.shader);
       ralloc_free(gb.shader);
    }
+
+   /* 7. User varying instance-uniform broadcast + per-vertex scalar ALU:
+    *    VS writes VAR0.xy (per-vertex UV) and VAR1.x (instance_id +
+    *    base_vertex, instance-uniform). GS emits VAR2.xy = in[v].VAR0.xy *
+    *    0.5 + 0.5, VAR2.z = in[0].VAR1.x & 7, VAR2.w = in[0].VAR1.x, and
+    *    LAYER = in[0].VAR1.x. Folds even with static_first_provoking == false. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "var expr vs");
+      vb.shader->info.internal = false;
+      nir_def *fvid = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      nir_def *pos = nir_vec4(&vb, fvid, fvid, nir_imm_float(&vb, 0.0f),
+                              nir_imm_float(&vb, 1.0f));
+      nir_store_output(&vb, pos, nir_imm_int(&vb, 0), .base = 0,
+                       .write_mask = 0xf, .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_POS,
+                                        .num_slots = 1});
+      nir_def *uv = nir_vec2(&vb, fvid, nir_fmul_imm(&vb, fvid, 2.0f));
+      nir_store_output(&vb, uv, nir_imm_int(&vb, 0), .base = 1,
+                       .write_mask = 0x3, .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR0,
+                                        .num_slots = 1});
+      nir_def *slice =
+         nir_iadd(&vb, nir_load_instance_id(&vb), nir_load_base_vertex(&vb));
+      nir_store_output(&vb, slice, nir_imm_int(&vb, 0), .base = 2,
+                       .write_mask = 0x1, .src_type = nir_type_uint32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR1,
+                                        .num_slots = 1});
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      nir_builder gb = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "var expr gs");
+      gb.shader->info.internal = false;
+      gb.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      gb.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      gb.shader->info.gs.vertices_in = 3;
+      gb.shader->info.gs.vertices_out = 3;
+      gb.shader->info.gs.invocations = 1;
+      gb.shader->info.gs.active_stream_mask = 1;
+
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *gp = nir_load_per_vertex_input(
+            &gb, 4, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *in_uv = nir_load_per_vertex_input(
+            &gb, 2, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 1,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+         nir_def *in_slice = nir_load_per_vertex_input(
+            &gb, 1, 32, nir_imm_int(&gb, 0), nir_imm_int(&gb, 0), .base = 2,
+            .dest_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+         nir_def *scaled_uv =
+            nir_fadd_imm(&gb, nir_fmul_imm(&gb, in_uv, 0.5f), 0.5f);
+         nir_def *masked = nir_iand_imm(&gb, in_slice, 7);
+         nir_def *out_var2 = nir_vec4(&gb, nir_channel(&gb, scaled_uv, 0),
+                                      nir_channel(&gb, scaled_uv, 1), masked,
+                                      in_slice);
+         nir_store_output(&gb, gp, nir_imm_int(&gb, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&gb, out_var2, nir_imm_int(&gb, 0), .base = 1,
+                          .write_mask = 0xf, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1});
+         nir_store_output(&gb, in_slice, nir_imm_int(&gb, 0), .base = 2,
+                          .write_mask = 0x1, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_LAYER,
+                                           .num_slots = 1});
+         nir_emit_vertex(&gb, .stream_id = 0);
+      }
+      nir_end_primitive(&gb, .stream_id = 0);
+      nir_shader_gather_info(gb.shader, gb.impl);
+
+      CHECK(hk_nir_try_fold_passthrough_layer_gs(vb.shader, gb.shader, false));
+      CHECK(vb.shader->info.outputs_written ==
+            (VARYING_BIT_POS | VARYING_BIT_VAR(2) | VARYING_BIT_LAYER));
+      CHECK(!nir_writes_slot(vb.shader, VARYING_SLOT_VAR0));
+      CHECK(!nir_writes_slot(vb.shader, VARYING_SLOT_VAR1));
+      CHECK(nir_writes_slot(vb.shader, VARYING_SLOT_VAR2));
+      CHECK(nir_writes_slot(vb.shader, VARYING_SLOT_LAYER));
+      ralloc_free(vb.shader);
+      ralloc_free(gb.shader);
+   }
+
+   /* 8. 16-bit narrowing ALU on user varying + load_first_vertex() + UBO
+    *    load_deref instance-uniform layer. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "f16 ubo deref vs");
+      vb.shader->info.internal = false;
+      nir_def *fvid = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      nir_def *pos = nir_vec4(&vb, fvid, fvid, nir_imm_float(&vb, 0.0f),
+                              nir_imm_float(&vb, 1.0f));
+      nir_store_output(&vb, pos, nir_imm_int(&vb, 0), .base = 0,
+                       .write_mask = 0xf, .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_POS,
+                                        .num_slots = 1});
+      nir_def *uv = nir_vec2(&vb, fvid, nir_fadd_imm(&vb, fvid, 1.0f));
+      nir_store_output(&vb, uv, nir_imm_int(&vb, 0), .base = 1,
+                       .write_mask = 0x3, .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR0,
+                                        .num_slots = 1});
+      nir_def *idx = nir_vulkan_resource_index(
+         &vb, 2, 32, nir_imm_int(&vb, 0), .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &vb, 2, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_deref_instr *ubo_deref =
+         nir_build_deref_cast(&vb, desc, nir_var_mem_ubo, glsl_uint_type(), 4);
+      nir_def *slice =
+         nir_iadd(&vb, nir_load_first_vertex(&vb), nir_load_deref(&vb, ubo_deref));
+      nir_store_output(&vb, slice, nir_imm_int(&vb, 0), .base = 2,
+                       .write_mask = 0x1, .src_type = nir_type_uint32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR1,
+                                        .num_slots = 1});
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      nir_builder gb = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "f16 ubo deref gs");
+      gb.shader->info.internal = false;
+      gb.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      gb.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      gb.shader->info.gs.vertices_in = 3;
+      gb.shader->info.gs.vertices_out = 3;
+      gb.shader->info.gs.invocations = 1;
+      gb.shader->info.gs.active_stream_mask = 1;
+
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *gp = nir_load_per_vertex_input(
+            &gb, 4, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *in_uv = nir_load_per_vertex_input(
+            &gb, 2, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 1,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+         nir_def *in_slice = nir_load_per_vertex_input(
+            &gb, 1, 32, nir_imm_int(&gb, 0), nir_imm_int(&gb, 0), .base = 2,
+            .dest_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+         nir_store_output(&gb, gp, nir_imm_int(&gb, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&gb, nir_f2f16(&gb, in_uv), nir_imm_int(&gb, 0),
+                          .base = 1, .write_mask = 0x3,
+                          .src_type = nir_type_float16,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1,
+                                           .medium_precision = true});
+         nir_store_output(&gb, in_slice, nir_imm_int(&gb, 0), .base = 2,
+                          .write_mask = 0x1, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_LAYER,
+                                           .num_slots = 1});
+         nir_emit_vertex(&gb, .stream_id = 0);
+      }
+      nir_end_primitive(&gb, .stream_id = 0);
+      nir_shader_gather_info(gb.shader, gb.impl);
+
+      CHECK(hk_nir_try_fold_passthrough_layer_gs(vb.shader, gb.shader, false));
+      CHECK(vb.shader->info.outputs_written ==
+            (VARYING_BIT_POS | VARYING_BIT_VAR(2) | VARYING_BIT_LAYER));
+      ralloc_free(vb.shader);
+      ralloc_free(gb.shader);
+   }
 }
 
 static void
@@ -733,6 +901,246 @@ test_nir_negative_cases(void)
       CHECK(!hk_nir_try_fold_passthrough_layer_gs(vs, gs, true));
       ralloc_free(vs);
       ralloc_free(gs);
+   }
+
+   /* 12. Non-uniform in[0] broadcast to a user varying MUST NOT fold even when
+    *     static_first_provoking_tri_list is true (FS may smooth-interpolate). */
+   {
+      nir_shader *vs = build_lowered_vs(false, false);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "nonunif var0 broadcast gs");
+      b.shader->info.internal = false;
+      b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      b.shader->info.gs.vertices_in = 3;
+      b.shader->info.gs.vertices_out = 3;
+      b.shader->info.gs.invocations = 1;
+      b.shader->info.gs.active_stream_mask = 1;
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *pos = nir_load_per_vertex_input(
+            &b, 4, 32, nir_imm_int(&b, v), nir_imm_int(&b, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *nonunif = nir_load_per_vertex_input(
+            &b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .base = 2,
+            .dest_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+         nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&b, nonunif, nir_imm_int(&b, 0), .base = 1,
+                          .write_mask = 0x1, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1});
+         nir_emit_vertex(&b, .stream_id = 0);
+      }
+      nir_end_primitive(&b, .stream_id = 0);
+      nir_shader_gather_info(b.shader, b.impl);
+
+      CHECK(!hk_nir_try_fold_passthrough_layer_gs(vs, b.shader, true));
+      ralloc_free(vs);
+      ralloc_free(b.shader);
+   }
+
+   /* 13. Swapped vertex order (in[2 - v]) on a user varying must NOT fold. */
+   {
+      nir_shader *vs = build_lowered_vs(false, false);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "swap user var gs");
+      b.shader->info.internal = false;
+      b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      b.shader->info.gs.vertices_in = 3;
+      b.shader->info.gs.vertices_out = 3;
+      b.shader->info.gs.invocations = 1;
+      b.shader->info.gs.active_stream_mask = 1;
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *pos = nir_load_per_vertex_input(
+            &b, 4, 32, nir_imm_int(&b, v), nir_imm_int(&b, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *swapped = nir_load_per_vertex_input(
+            &b, 1, 32, nir_imm_int(&b, 2 - v), nir_imm_int(&b, 0), .base = 2,
+            .dest_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+         nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&b, swapped, nir_imm_int(&b, 0), .base = 1,
+                          .write_mask = 0x1, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1});
+         nir_emit_vertex(&b, .stream_id = 0);
+      }
+      nir_end_primitive(&b, .stream_id = 0);
+      nir_shader_gather_info(b.shader, b.impl);
+
+      CHECK(!hk_nir_try_fold_passthrough_layer_gs(vs, b.shader, true));
+      ralloc_free(vs);
+      ralloc_free(b.shader);
+   }
+
+   /* 14. Mutating a fixed identity slot (PSIZ + 1.0) must NOT fold. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "psiz vs");
+      vb.shader->info.internal = false;
+      nir_def *fvid = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      nir_store_output(&vb,
+                       nir_vec4(&vb, fvid, fvid, nir_imm_float(&vb, 0.0f),
+                                nir_imm_float(&vb, 1.0f)),
+                       nir_imm_int(&vb, 0), .base = 0, .write_mask = 0xf,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_POS,
+                                        .num_slots = 1});
+      nir_store_output(&vb, nir_imm_float(&vb, 2.0f), nir_imm_int(&vb, 0),
+                       .base = 1, .write_mask = 0x1,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_PSIZ,
+                                        .num_slots = 1});
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      nir_builder gb = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "mutate psiz gs");
+      gb.shader->info.internal = false;
+      gb.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
+      gb.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
+      gb.shader->info.gs.vertices_in = 1;
+      gb.shader->info.gs.vertices_out = 1;
+      gb.shader->info.gs.invocations = 1;
+      gb.shader->info.gs.active_stream_mask = 1;
+      nir_def *pos = nir_load_per_vertex_input(
+         &gb, 4, 32, nir_imm_int(&gb, 0), nir_imm_int(&gb, 0), .base = 0,
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+      nir_def *psiz = nir_load_per_vertex_input(
+         &gb, 1, 32, nir_imm_int(&gb, 0), nir_imm_int(&gb, 0), .base = 1,
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_PSIZ, .num_slots = 1});
+      nir_store_output(&gb, pos, nir_imm_int(&gb, 0), .base = 0,
+                       .write_mask = 0xf, .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_POS,
+                                        .num_slots = 1});
+      nir_store_output(&gb, nir_fadd_imm(&gb, psiz, 1.0f), nir_imm_int(&gb, 0),
+                       .base = 1, .write_mask = 0x1,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_PSIZ,
+                                        .num_slots = 1});
+      nir_emit_vertex(&gb, .stream_id = 0);
+      nir_end_primitive(&gb, .stream_id = 0);
+      nir_shader_gather_info(gb.shader, gb.impl);
+
+      CHECK(!hk_nir_try_fold_passthrough_layer_gs(vb.shader, gb.shader, true));
+      ralloc_free(vb.shader);
+      ralloc_free(gb.shader);
+   }
+
+   /* 15. Mutable SSBO load_deref must NOT be treated as instance-uniform. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "ssbo deref vs");
+      vb.shader->info.internal = false;
+      nir_def *fvid = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      nir_store_output(&vb,
+                       nir_vec4(&vb, fvid, fvid, nir_imm_float(&vb, 0.0f),
+                                nir_imm_float(&vb, 1.0f)),
+                       nir_imm_int(&vb, 0), .base = 0, .write_mask = 0xf,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_POS,
+                                        .num_slots = 1});
+      nir_def *idx = nir_vulkan_resource_index(
+         &vb, 2, 32, nir_imm_int(&vb, 0), .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &vb, 2, 32, idx, .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *ssbo_deref =
+         nir_build_deref_cast(&vb, desc, nir_var_mem_ssbo, glsl_uint_type(), 4);
+      nir_store_output(&vb, nir_load_deref(&vb, ssbo_deref),
+                       nir_imm_int(&vb, 0), .base = 1, .write_mask = 0x1,
+                       .src_type = nir_type_uint32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR1,
+                                        .num_slots = 1});
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      nir_builder gb = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "ssbo deref gs");
+      gb.shader->info.internal = false;
+      gb.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      gb.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      gb.shader->info.gs.vertices_in = 3;
+      gb.shader->info.gs.vertices_out = 3;
+      gb.shader->info.gs.invocations = 1;
+      gb.shader->info.gs.active_stream_mask = 1;
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *pos = nir_load_per_vertex_input(
+            &gb, 4, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *ssbo_val = nir_load_per_vertex_input(
+            &gb, 1, 32, nir_imm_int(&gb, 0), nir_imm_int(&gb, 0), .base = 1,
+            .dest_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+         nir_store_output(&gb, pos, nir_imm_int(&gb, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&gb, ssbo_val, nir_imm_int(&gb, 0), .base = 1,
+                          .write_mask = 0x1, .src_type = nir_type_uint32,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1});
+         nir_emit_vertex(&gb, .stream_id = 0);
+      }
+      nir_end_primitive(&gb, .stream_id = 0);
+      nir_shader_gather_info(gb.shader, gb.impl);
+
+      CHECK(!hk_nir_try_fold_passthrough_layer_gs(vb.shader, gb.shader, true));
+      ralloc_free(vb.shader);
+      ralloc_free(gb.shader);
+   }
+
+   /* 16. Mismatched float_controls_execution_mode must NOT fold float ALU
+    *     on user varyings. */
+   {
+      nir_shader *vs = build_lowered_vs(true, false);
+      nir_builder gb = nir_builder_init_simple_shader(
+         MESA_SHADER_GEOMETRY, &agx_nir_options, "fc mismatch gs");
+      gb.shader->info.internal = false;
+      gb.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32;
+      gb.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+      gb.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+      gb.shader->info.gs.vertices_in = 3;
+      gb.shader->info.gs.vertices_out = 3;
+      gb.shader->info.gs.invocations = 1;
+      gb.shader->info.gs.active_stream_mask = 1;
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *pos = nir_load_per_vertex_input(
+            &gb, 4, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 0,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *uv = nir_load_per_vertex_input(
+            &gb, 2, 32, nir_imm_int(&gb, v), nir_imm_int(&gb, 0), .base = 1,
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+         nir_store_output(&gb, pos, nir_imm_int(&gb, 0), .base = 0,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS,
+                                           .num_slots = 1});
+         nir_store_output(&gb, nir_fmul_imm(&gb, uv, 0.5f), nir_imm_int(&gb, 0),
+                          .base = 1, .write_mask = 0x3,
+                          .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_VAR2,
+                                           .num_slots = 1});
+         nir_emit_vertex(&gb, .stream_id = 0);
+      }
+      nir_end_primitive(&gb, .stream_id = 0);
+      nir_shader_gather_info(gb.shader, gb.impl);
+
+      CHECK(!hk_nir_try_fold_passthrough_layer_gs(vs, gb.shader, true));
+      ralloc_free(vs);
+      ralloc_free(gb.shader);
    }
 }
 

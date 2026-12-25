@@ -18,15 +18,18 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
    /* From the Vulkan spec:
     *
     *    OpImageQuery*...  return 0 if the bound descriptor is a null descriptor
+    *
+    * Keep this branchless so identical queries on one descriptor CSE and hoist
+    * into the preamble instead of splitting control flow around each texel
+    * fetch. Every field read below lies in the same 32-byte descriptor.
     */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
+   const bool is_null = (d.address == AGX_ZERO_PAGE_ADDRESS);
 
    /* Buffer textures are lowered to 2D so the original size is irrecoverable.
     * Instead, we stash it in the software-defined section.
     */
    if (is_buffer)
-      return d.buffer_size_sw;
+      return is_null ? (uint3)(0) : (uint3)(d.buffer_size_sw);
 
    /* Load standard dimensions */
    uint3 size = (uint3)(d.width, d.height, d.depth);
@@ -59,7 +62,7 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
    if (is_cube)
       size.y = size.x;
 
-   return size;
+   return is_null ? (uint3)(0) : size;
 }
 
 uint
@@ -68,11 +71,8 @@ libagx_texture_samples(constant struct agx_texture_packed *ptr)
    agx_unpack(NULL, ptr, TEXTURE, d);
 
    /* As above */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-
-   /* We may assume the input is multisampled, so just check the samples */
-   return (d.samples == AGX_SAMPLE_COUNT_2) ? 2 : 4;
+   const uint samples = (d.samples == AGX_SAMPLE_COUNT_2) ? 2u : 4u;
+   return (d.address == AGX_ZERO_PAGE_ADDRESS) ? 0u : samples;
 }
 
 uint
@@ -80,10 +80,9 @@ libagx_texture_levels(constant struct agx_texture_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE, d);
 
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-   else
-      return (d.last_level - d.first_level) + 1;
+   return (d.address == AGX_ZERO_PAGE_ADDRESS)
+             ? 0u
+             : ((d.last_level - d.first_level) + 1u);
 }
 
 /*

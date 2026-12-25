@@ -352,16 +352,19 @@ gw_forget_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync)
    gw_invalidate_locked(gw, sync, false);
 }
 
+/* Lock held. The sync is destroyed: forget its records and drop its timeline
+ * entry in a single table lookup. */
 static void
-gw_forget(struct vk_device *vk, const struct vk_sync *sync)
+gw_drop_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync)
 {
-   struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (!gw->enabled && !gw->done_enabled)
-      return;
-
-   simple_mtx_lock(&gw->lock);
-   gw_forget_locked(gw, sync);
-   simple_mtx_unlock(&gw->lock);
+   gw_timeline_drop_locked(gw, sync);
+   gw_unreserve_locked(gw, sync);
+   struct hk_gpu_wait_tag *tag = gw_find(gw, sync);
+   if (tag)
+      tag->sync = NULL;
+   struct hk_sync_done_tag *dtag = gw_done_find(gw, sync);
+   if (dtag)
+      dtag->sync = NULL;
 }
 
 /* The sync is destroyed: forget its records and drop its timeline entry. */
@@ -373,8 +376,7 @@ gw_drop(struct vk_device *vk, const struct vk_sync *sync)
       return;
 
    simple_mtx_lock(&gw->lock);
-   gw_forget_locked(gw, sync);
-   gw_timeline_drop_locked(gw, sync);
+   gw_drop_locked(gw, sync);
    simple_mtx_unlock(&gw->lock);
 }
 
@@ -806,6 +808,30 @@ hk_gpu_waits_finish(struct hk_device *dev)
    simple_mtx_destroy(&dev->gpu_waits.lock);
 }
 
+/* Lock held. Binary waits consume their payloads; timeline waits consume
+ * nothing. */
+static void
+gw_forget_waits_locked(struct hk_gpu_waits *gw, uint32_t wait_count,
+                       const struct vk_sync_wait *waits)
+{
+   for (uint32_t i = 0; i < wait_count; ++i) {
+      const struct vk_sync *sync = waits[i].sync;
+      if (sync->type->signal != gw_signal ||
+          (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
+         continue;
+
+      gw_unreserve_locked(gw, sync);
+      struct hk_sync_done_tag *done = gw_done_find(gw, sync);
+      if (done)
+         done->sync = NULL;
+      if (gw->enabled) {
+         struct hk_gpu_wait_tag *tag = gw_find(gw, sync);
+         if (tag)
+            tag->sync = NULL;
+      }
+   }
+}
+
 VkResult
 hk_gpu_waits_copy_sync_payloads(struct vk_device *vk, uint32_t wait_count,
                                 const struct vk_sync_wait *waits,
@@ -814,7 +840,6 @@ hk_gpu_waits_copy_sync_payloads(struct vk_device *vk, uint32_t wait_count,
 {
    struct hk_device *dev = gw_dev(vk);
    struct hk_gpu_waits *gw = &dev->gpu_waits;
-   hk_gpu_waits_forget_waits(dev, wait_count, waits);
    if (!gw->enabled && !gw->done_enabled)
       return vk_drm_syncobj_copy_payloads(vk, wait_count, waits, signal_count,
                                           signals);
@@ -822,6 +847,7 @@ hk_gpu_waits_copy_sync_payloads(struct vk_device *vk, uint32_t wait_count,
    /* The DRM copy attaches fences via transfer or sync-file ioctls without
     * calling the wrapped operations or waiting on the fences. */
    simple_mtx_lock(&gw->lock);
+   gw_forget_waits_locked(gw, wait_count, waits);
    for (uint32_t i = 0; i < signal_count; ++i)
       gw_forget_locked(gw, signals[i].sync);
    VkResult result = vk_drm_syncobj_copy_payloads(vk, wait_count, waits,
@@ -848,26 +874,53 @@ void
 hk_gpu_waits_forget_signals(struct hk_device *dev, uint32_t signal_count,
                             const struct vk_sync_signal *signals)
 {
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   if (!signal_count || (!gw->enabled && !gw->done_enabled))
+      return;
+
+   simple_mtx_lock(&gw->lock);
    for (uint32_t i = 0; i < signal_count; ++i)
-      gw_forget(&dev->vk, signals[i].sync);
+      gw_forget_locked(gw, signals[i].sync);
+   simple_mtx_unlock(&gw->lock);
 }
 
 void
 hk_gpu_waits_forget_waits(struct hk_device *dev, uint32_t wait_count,
                           const struct vk_sync_wait *waits)
 {
-   for (uint32_t i = 0; i < wait_count; ++i)
-      hk_gpu_waits_take(dev, NULL, waits[i].sync, waits[i].wait_value, NULL);
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   if (!wait_count || (!gw->enabled && !gw->done_enabled))
+      return;
+
+   /* Timeline waits consume nothing; skip the lock when every wait is a
+    * timeline or unwrapped sync. */
+   uint32_t first = 0;
+   while (first < wait_count &&
+          (waits[first].sync->type->signal != gw_signal ||
+           (vk_sync_get_flags(waits[first].sync) & VK_SYNC_IS_TIMELINE)))
+      ++first;
+   if (first == wait_count)
+      return;
+
+   simple_mtx_lock(&gw->lock);
+   gw_forget_waits_locked(gw, wait_count - first, waits + first);
+   simple_mtx_unlock(&gw->lock);
 }
 
 void
 hk_gpu_waits_forget_destroyed(struct hk_device *dev, struct vk_sync *permanent,
                               struct vk_sync *temporary)
 {
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   if ((!permanent && !temporary) || (!gw->enabled && !gw->done_enabled))
+      return;
+
+   simple_mtx_lock(&gw->lock);
    if (permanent)
-      gw_drop(&dev->vk, permanent);
+      gw_drop_locked(gw, permanent);
    if (temporary)
-      gw_drop(&dev->vk, temporary);
+      gw_drop_locked(gw, temporary);
+   simple_mtx_unlock(&gw->lock);
 }
 
 /* Lock held. r is a current reservation; r->sync is not dereferenced. */
@@ -916,6 +969,40 @@ gw_note_signal_locked(struct hk_device *dev, const struct hk_queue *queue,
       tag->submitted[sq] = queue->sync.submitted[sq];
 }
 
+/* Lock held. Caller verified sync is an eligible private timeline semaphore on
+ * a non-virtio device. Returns true when observed completion on the timeline's
+ * sole producer queue proves the counter has already reached >= wait_value. */
+static bool
+gw_done_timeline_completed_locked(struct hk_gpu_waits *gw,
+                                  const struct vk_sync *sync,
+                                  uint64_t wait_value)
+{
+   if (gw->done_timeline_disabled)
+      return false;
+
+   /* Timeline counters are unsigned and monotonic, so 0 is always reached. */
+   if (wait_value == 0)
+      return true;
+
+   struct hk_sync_done_tag *done = gw_done_find(gw, sync);
+   if (!done || !done->is_timeline || done->multi_queue || !done->queue ||
+       !done->hist_count)
+      return false;
+
+   const uint64_t done_point =
+      p_atomic_read(&done->queue->drm.signalled_value);
+   for (uint8_t i = 0; i < done->hist_count; ++i) {
+      const struct hk_sync_done_entry *run = &done->hist[i];
+      if (wait_value > run->last_value)
+         continue;
+      const uint64_t target = MAX2(wait_value, run->first_value);
+      const uint64_t point = run->last_point - (run->last_value - target);
+      if (point && done_point >= point)
+         return true;
+   }
+   return false;
+}
+
 bool
 hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
                   const struct vk_sync *sync, uint64_t wait_value,
@@ -926,13 +1013,23 @@ hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
        sync->type->signal != gw_signal)
       return false;
 
+   const enum vk_sync_flags flags = vk_sync_get_flags(sync);
    bool taken = false;
-   if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
-      /* A timeline wait consumes nothing: only a wait of a queue can take. */
-      if (!gw->enabled || !queue)
+   if (flags & VK_SYNC_IS_TIMELINE) {
+      /* A timeline wait consumes nothing: skip DRM syncs when observed
+       * completion on the producer queue proves the value is already reached,
+       * otherwise lower same-queue waits to exact prior ordinals. */
+      const bool can_done = !dev->dev.is_virtio && gw->done_enabled &&
+                            gw_done_eligible_sync(sync, flags);
+      const bool can_order = gw->enabled && queue && floor;
+      if (!can_done && !can_order)
          return false;
+
       simple_mtx_lock(&gw->lock);
-      taken = gw_timeline_take_locked(gw, queue, sync, wait_value, floor);
+      if (can_done)
+         taken = gw_done_timeline_completed_locked(gw, sync, wait_value);
+      if (!taken && can_order)
+         taken = gw_timeline_take_locked(gw, queue, sync, wait_value, floor);
       simple_mtx_unlock(&gw->lock);
       return taken;
    }
@@ -956,7 +1053,7 @@ hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
 
    struct hk_gpu_wait_tag *tag = gw->enabled ? gw_find(gw, sync) : NULL;
    if (tag) {
-      if (!taken && private && queue && tag->queue == queue &&
+      if (!taken && private && queue && floor && tag->queue == queue &&
           tag->generation == queue->gpu_wait_generation) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
             floor[sq] = MAX2(floor[sq], tag->submitted[sq]);
