@@ -66,6 +66,10 @@ latest_memory_writer(const struct hk_sync_queue *q, uint64_t cap)
          (q->recent_vdm_att_next + HK_SYNC_RECENT_VDM_ATT - i) %
          HK_SYNC_RECENT_VDM_ATT;
       const struct hk_sync_vdm_att *e = &q->recent_vdm_att[slot];
+      /* A copy fused into the render before it left an empty entry
+       * (hk_sync_strip_fused_copy_vdms()). Older renders may still run. */
+      if (!e->ordinal)
+         continue;
       if (e->ordinal <= retired)
          return 0;
       if (e->ordinal <= cap && e->writes_memory)

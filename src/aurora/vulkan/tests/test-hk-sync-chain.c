@@ -877,11 +877,61 @@ test_dropped_midpass_pre_gfx(void)
    hk_sync_end_rendering(cmd, false);
 }
 
+/* Submission takes a copy render out of the queue's history when the render
+ * before it does the copy (hk_sync_strip_fused_copy_vdms()). That must not hide
+ * the renders before the two:
+ *
+ *    memory render; render; copy render; FRAGMENT -> COPY
+ *    memory render
+ *    COPY -> ALL; render
+ */
+static void
+test_fused_copy_in_chain(void)
+{
+   struct hk_device *dev = new_device(AGX_CHIP_G17C);
+
+   for (unsigned fused = 0; fused < 2; ++fused) {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = new_cmd(dev);
+      record_with(cmd, MEMORY_RENDER, &images[0], NULL);
+      record_with(cmd, RENDER, &images[1], NULL);
+      if (fused)
+         record_with(cmd, RENDER, &images[2], NULL);
+      barrier(cmd, MEMORY, FRAGMENT, COPIES);
+      finish(cmd);
+
+      struct hk_sync_resolved resolved[3] = {0};
+      q->drm.timeline_value++;
+      bool ok = hk_sync_resolve_submit(q, &cmd, 1, false, false, 0, resolved);
+      if (fused) {
+         const uint64_t base[HK_SYNC_NUM_SQ] = {0};
+         const bool strip[3] = {false, false, true};
+         uint32_t renders = 3, map[4];
+         ok &= hk_sync_strip_fused_copy_vdms(&q->sync, &cmd, 1, base, &renders,
+                                             resolved, 3, strip, map) == 1;
+      }
+      T("two renders are left", ok && q->sync.submitted[HK_SYNC_VDM] == 2);
+
+      cmd = new_cmd(dev);
+      record_with(cmd, MEMORY_RENDER, &images[0], NULL);
+      submit_one(q, cmd, 0);
+
+      cmd = new_cmd(dev);
+      barrier(cmd, MEMORY, COPIES, ALL);
+      struct hk_cs *cs = record_with(cmd, RENDER, &images[2], NULL);
+      submit_one(q, cmd, 0);
+      T(fused ? "a vertex half waits for the memory writer before a fused copy"
+              : "a vertex half waits for the memory writer in its chain",
+        render_waits(q, cs, true) == 1);
+   }
+}
+
 int
 main(void)
 {
    init_images();
    test_dropped_midpass_pre_gfx();
+   test_fused_copy_in_chain();
    test_split_programs(AGX_CHIP_G17C, true, MEMORY, MEMORY, false);
    test_split_programs(AGX_CHIP_G17P, true, MEMORY, MEMORY, false);
    test_split_programs(AGX_CHIP_G17C, false, MEMORY, MEMORY, false);
