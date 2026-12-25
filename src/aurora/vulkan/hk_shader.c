@@ -33047,6 +33047,43 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    return ok;
 }
 
+static const struct vk_pipeline_robustness_state hk_fs2cs_default_rs = {
+   .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+   .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+   .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+   .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+};
+
+static inline uint32_t
+hk_fs2cs_compile_features(const struct hk_device *dev)
+{
+   /* On AGX3B, force the heap-indexed sampler path (skipping record-time
+    * direct descriptor-set slots) so fused shaders consume the device-global
+    * sampled_images/samplers heaps alongside bindless PBE/block stores. */
+   return agx_chip_native_agx3(dev->dev.chip) ? HK_FEAT_DESCRIPTOR_BUFFER : 0;
+}
+
+static void
+hk_fs2cs_finalize_disk_key(struct hk_device *dev, const char *tag,
+                           size_t tag_len, const cache_key variant,
+                           cache_key out)
+{
+   const struct agx_device_key device = agx_gather_device_key(&dev->dev);
+   const uint32_t target[] = {
+      0x01020304, /* Native byte order of the serialized shader. */
+      hk_sparse_bda_guarded(dev),
+      hk_compute_launch_takes_scratch(&dev->dev),
+      device.chip, device.encoding, device.soft_fault,
+      device.needs_g13x_coherency, device.shader_quad_control, device.emit_agx3d,
+   };
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, tag_len);
+   _mesa_blake3_update(&ctx, target, sizeof(target));
+   _mesa_blake3_update(&ctx, variant, sizeof(cache_key));
+   _mesa_blake3_final(&ctx, out);
+}
+
 /* Hash the generated program after lowering vertex fetches, mapped outputs,
  * format conversions, write masks and blending. This includes the effects of
  * loc_written and broadcast_rt0 without hashing shader IDs or key padding.
@@ -33078,21 +33115,62 @@ hk_fs2cs_disk_key(struct hk_device *dev, nir_shader *nir,
                                    false, 0u, false, variant, NULL))
       return false;
 
-   const struct agx_device_key device = agx_gather_device_key(&dev->dev);
-   const uint32_t target[] = {
-      0x01020304, /* Native byte order of the serialized shader. */
-      hk_sparse_bda_guarded(dev),
-      hk_compute_launch_takes_scratch(&dev->dev),
-      device.chip, device.encoding, device.soft_fault,
-      device.needs_g13x_coherency, device.shader_quad_control, device.emit_agx3d,
-   };
    static const char tag[] = "hk fs2cs v2";
-   struct mesa_blake3 ctx;
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   _mesa_blake3_update(&ctx, target, sizeof(target));
-   _mesa_blake3_update(&ctx, variant, sizeof(variant));
-   _mesa_blake3_final(&ctx, out);
+   hk_fs2cs_finalize_disk_key(dev, tag, sizeof(tag), variant, out);
+   return true;
+}
+
+/* Hash the pre-fusion FS2CS inputs (serialized VS/FS NIR snapshots + canonical
+ * hk_fs2cs_key without shader IDs or padding) so warm disk-cache hits in
+ * hk_fs2cs_get_or_compile() bypass NIR deserialization, hk_nir_build_fs2cs(),
+ * and fused CS NIR re-serialization entirely. */
+static bool
+hk_fs2cs_prefusion_disk_key(struct hk_device *dev, const struct hk_shader *vs,
+                            const struct hk_shader *fs,
+                            const struct hk_fs2cs_key *key, cache_key out)
+{
+#ifdef ENABLE_SHADER_CACHE
+   struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
+   if (!cache || cache->path_init_failed)
+      return false;
+#endif
+
+   if (!vs || !fs || !vs->fs2cs_nir || !vs->fs2cs_nir_size ||
+       !fs->fs2cs_nir || !fs->fs2cs_nir_size)
+      return false;
+
+   uint8_t canonical_key[HK_FS2CS_PREFUSION_KEY_MAX_BYTES];
+   const size_t canonical_size =
+      hk_fs2cs_pack_canonical_key(key, canonical_key, sizeof(canonical_key));
+   if (!canonical_size)
+      return false;
+
+   /* Eligible FS2CS VS/FS shaders forbid ray queries and memory writes
+    * (hk_fs2cs_vs_eligible / hk_fs2cs_fs_eligible). */
+   static const char input_tag[] = "hk fs2cs pre-input v1";
+   const uint64_t vs_size = vs->fs2cs_nir_size;
+   const uint64_t fs_size = fs->fs2cs_nir_size;
+   struct mesa_blake3 pre_ctx;
+   blake3_hash pre_hash;
+   _mesa_blake3_init(&pre_ctx);
+   _mesa_blake3_update(&pre_ctx, input_tag, sizeof(input_tag));
+   _mesa_blake3_update(&pre_ctx, canonical_key, canonical_size);
+   _mesa_blake3_update(&pre_ctx, &vs_size, sizeof(vs_size));
+   _mesa_blake3_update(&pre_ctx, vs->fs2cs_nir, vs->fs2cs_nir_size);
+   _mesa_blake3_update(&pre_ctx, &fs_size, sizeof(fs_size));
+   _mesa_blake3_update(&pre_ctx, fs->fs2cs_nir, fs->fs2cs_nir_size);
+   _mesa_blake3_final(&pre_ctx, pre_hash);
+
+   const uint32_t features = hk_fs2cs_compile_features(dev);
+   cache_key variant;
+   if (!hk_tier1_variant_cache_key_bytes(
+          dev, pre_hash, sizeof(pre_hash), 0, &hk_fs2cs_default_rs, NULL,
+          features, VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT, MESA_SHADER_COMPUTE,
+          key->pbe_set + 1, 0, false, 0u, false, false, false, variant))
+      return false;
+
+   static const char tag[] = "hk fs2cs pre v1";
+   hk_fs2cs_finalize_disk_key(dev, tag, sizeof(tag), variant, out);
    return true;
 }
 
@@ -33110,8 +33188,9 @@ hk_fs2cs_record_hash(const cache_key key, const void *data, size_t size,
 }
 
 static bool
-hk_fs2cs_disk_load(struct hk_device *dev, struct hk_shader *cs,
-                   unsigned set_count, const cache_key key)
+hk_fs2cs_disk_load_record(struct hk_device *dev, struct hk_shader *cs,
+                          unsigned set_count, const cache_key key,
+                          bool has_flags_trailer, bool *uses_txd_out)
 {
    size_t size;
    uint8_t *data =
@@ -33120,7 +33199,8 @@ hk_fs2cs_disk_load(struct hk_device *dev, struct hk_shader *cs,
       return false;
 
    blake3_hash hash;
-   if (size <= sizeof(hash)) {
+   const size_t trailer_size = has_flags_trailer ? 1u : 0u;
+   if (size <= trailer_size + sizeof(hash)) {
       free(data);
       return false;
    }
@@ -33130,6 +33210,15 @@ hk_fs2cs_disk_load(struct hk_device *dev, struct hk_shader *cs,
    if (memcmp(data + size, hash, sizeof(hash)) != 0) {
       free(data);
       return false;
+   }
+
+   bool uses_txd = false;
+   if (has_flags_trailer) {
+      size -= 1u;
+      if (!hk_fs2cs_prefusion_flags_decode(data[size], &uses_txd)) {
+         free(data);
+         return false;
+      }
    }
 
    struct blob_reader blob;
@@ -33145,16 +33234,23 @@ hk_fs2cs_disk_load(struct hk_device *dev, struct hk_shader *cs,
       hk_shader_destroy(dev, cs, true);
       memset(cs, 0, sizeof(*cs));
    }
+   if (ok && uses_txd_out)
+      *uses_txd_out = uses_txd;
    return ok;
 }
 
 static void
-hk_fs2cs_disk_store(struct hk_device *dev, const struct hk_shader *cs,
-                    const cache_key key)
+hk_fs2cs_disk_store_record(struct hk_device *dev, const struct hk_shader *cs,
+                           const cache_key key, bool has_flags_trailer,
+                           bool uses_txd)
 {
    struct blob blob;
    blob_init(&blob);
    hk_shader_serialize(&dev->vk, cs, &blob);
+   if (has_flags_trailer) {
+      const uint8_t flags = hk_fs2cs_prefusion_flags_encode(uses_txd);
+      blob_write_bytes(&blob, &flags, 1);
+   }
    if (!blob.out_of_memory) {
       blake3_hash hash;
       hk_fs2cs_record_hash(key, blob.data, blob.size, hash);
@@ -33163,6 +33259,89 @@ hk_fs2cs_disk_store(struct hk_device *dev, const struct hk_shader *cs,
                         blob.data, blob.size, NULL);
    }
    blob_finish(&blob);
+}
+
+static bool
+hk_fs2cs_compile_nir_into(struct hk_device *dev, struct hk_shader *cs,
+                          nir_shader *cs_nir, unsigned set_count,
+                          uint32_t features)
+{
+   if (agx_chip_is_agx2(dev->dev.chip))
+      agx_preprocess_nir_for_encoding(cs_nir,
+                                      agx_chip_isa_encoding(dev->dev.chip));
+   else
+      agx_preprocess_nir_native(cs_nir, dev->dev.chip);
+
+   VkResult result = hk_compile_nir_impl(dev, NULL, cs_nir, 0,
+                                         &hk_fs2cs_default_rs, NULL, features,
+                                         cs, MESA_SHADER_COMPUTE, true, NULL,
+                                         set_count, 0, true, false, true);
+   if (result != VK_SUCCESS || !cs->only_linked || !cs->only_linked->b.bo) {
+      hk_shader_destroy(dev, cs, true);
+      return false;
+   }
+   return true;
+}
+
+struct hk_shader *
+hk_fs2cs_prefusion_disk_load(struct hk_device *dev, const struct hk_shader *vs,
+                             const struct hk_shader *fs,
+                             const struct hk_fs2cs_key *key, bool *uses_txd_out,
+                             cache_key disk_key_out, bool *cacheable_out)
+{
+   if (uses_txd_out)
+      *uses_txd_out = false;
+   if (cacheable_out)
+      *cacheable_out = false;
+
+   const bool cacheable =
+      hk_fs2cs_prefusion_disk_key(dev, vs, fs, key, disk_key_out);
+   if (cacheable_out)
+      *cacheable_out = cacheable;
+   if (!cacheable) {
+      if (unlikely(hk_fs2cs_stats_enabled()))
+         fprintf(stderr, "[HK_FS2CS] disk=disabled\n");
+      return NULL;
+   }
+
+   struct hk_shader *cs = calloc(1, sizeof(*cs));
+   if (!cs)
+      return NULL;
+
+   const bool hit = hk_fs2cs_disk_load_record(
+      dev, cs, key->pbe_set + 1, disk_key_out, true, uses_txd_out);
+   if (unlikely(hk_fs2cs_stats_enabled()))
+      fprintf(stderr, "[HK_FS2CS] disk=%s\n", hit ? "hit" : "miss");
+   if (!hit) {
+      free(cs);
+      return NULL;
+   }
+   return cs;
+}
+
+void
+hk_fs2cs_prefusion_disk_store(struct hk_device *dev, const struct hk_shader *cs,
+                              bool uses_txd, const cache_key disk_key)
+{
+   hk_fs2cs_disk_store_record(dev, cs, disk_key, true, uses_txd);
+}
+
+struct hk_shader *
+hk_fs2cs_compile_shader_direct(struct hk_device *dev, nir_shader *cs_nir,
+                               unsigned set_count)
+{
+   struct hk_shader *cs = calloc(1, sizeof(*cs));
+   if (!cs) {
+      ralloc_free(cs_nir);
+      return NULL;
+   }
+
+   if (!hk_fs2cs_compile_nir_into(dev, cs, cs_nir, set_count,
+                                  hk_fs2cs_compile_features(dev))) {
+      free(cs);
+      return NULL;
+   }
+   return cs;
 }
 
 struct hk_shader *
@@ -33175,23 +33354,14 @@ hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
       return NULL;
    }
 
-   static const struct vk_pipeline_robustness_state default_rs = {
-      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
-   };
-
-   /* On AGX3B, force the heap-indexed sampler path (skipping record-time
-    * direct descriptor-set slots) so fused shaders consume the device-global
-    * sampled_images/samplers heaps alongside bindless PBE/block stores. */
-   const uint32_t features =
-      agx_chip_native_agx3(dev->dev.chip) ? HK_FEAT_DESCRIPTOR_BUFFER : 0;
+   const uint32_t features = hk_fs2cs_compile_features(dev);
 
    cache_key key;
-   const bool cacheable =
-      hk_fs2cs_disk_key(dev, cs_nir, &default_rs, set_count, features, key);
-   const bool hit = cacheable && hk_fs2cs_disk_load(dev, cs, set_count, key);
+   const bool cacheable = hk_fs2cs_disk_key(
+      dev, cs_nir, &hk_fs2cs_default_rs, set_count, features, key);
+   const bool hit =
+      cacheable &&
+      hk_fs2cs_disk_load_record(dev, cs, set_count, key, false, NULL);
    if (unlikely(hk_fs2cs_stats_enabled()))
       fprintf(stderr, "[HK_FS2CS] disk=%s\n",
               hit ? "hit" : cacheable ? "miss" : "disabled");
@@ -33200,24 +33370,13 @@ hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
       return cs;
    }
 
-   if (agx_chip_is_agx2(dev->dev.chip))
-      agx_preprocess_nir_for_encoding(cs_nir,
-                                      agx_chip_isa_encoding(dev->dev.chip));
-   else
-      agx_preprocess_nir_native(cs_nir, dev->dev.chip);
-
-   VkResult result = hk_compile_nir_impl(dev, NULL, cs_nir, 0, &default_rs,
-                                         NULL, features, cs,
-                                         MESA_SHADER_COMPUTE, true, NULL,
-                                         set_count, 0, true, false, true);
-   if (result != VK_SUCCESS || !cs->only_linked || !cs->only_linked->b.bo) {
-      hk_shader_destroy(dev, cs, true);
+   if (!hk_fs2cs_compile_nir_into(dev, cs, cs_nir, set_count, features)) {
       free(cs);
       return NULL;
    }
 
    if (cacheable)
-      hk_fs2cs_disk_store(dev, cs, key);
+      hk_fs2cs_disk_store_record(dev, cs, key, false, false);
 
    return cs;
 }

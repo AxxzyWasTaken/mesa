@@ -32,6 +32,7 @@ hk_files = files(
   'hk_cmd_draw.c',
   'hk_fs2cs.c',
   'hk_fs2cs.h',
+  'hk_fs2cs_key_core.h',
   'hk_nir_fs2cs.c',
   'hk_nir_single_instance.c',
   'hk_nir_single_instance.h',
@@ -1090,6 +1091,21 @@ if with_tests
             'hk_image_layout_core.c'),
       include_directories : [include_directories('.')],
       c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'hk_inflight_cache',
+    executable(
+      'hk_inflight_cache_test',
+      files('tests/test-hk-inflight-cache.c'),
+      include_directories : [
+        include_directories('.'), inc_include, inc_src, inc_asahi,
+      ],
+      dependencies : [idep_mesautil],
+      c_args : [c_msvc_compat_args, '-UNDEBUG'],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],
