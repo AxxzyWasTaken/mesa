@@ -630,3 +630,73 @@ TEST(G18GFtz, ContrastingNonFtzShaderUnchanged)
    free(part.binary);
    ralloc_free(b.shader);
 }
+
+static unsigned
+count_loops(nir_shader *shader)
+{
+   unsigned loops = 0;
+   nir_foreach_function_impl(impl, shader) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_loop)
+            loops++;
+      }
+   }
+   return loops;
+}
+
+TEST(G18GPreprocessParity, UnrollsLoopsUpTo64AndPreservesComputeBranch)
+{
+   /* 48-iteration loop exceeds the default 32-iteration unroll cap and
+    * requires AGX3 unroll_64 parity in agx_preprocess_nir_g18g(). */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "g18-unroll-48");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *x = nir_load_global(&b, 1, 32, p, .align_mul = 4);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv->instr, &iv->def, 1, 32);
+   nir_phi_instr *acc = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc->instr, &acc->def, 1, 32);
+
+   nir_push_if(&b, nir_ige_imm(&b, &iv->def, 48));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *next_acc = nir_ffma(&b, &acc->def, nir_imm_float(&b, 0.99f), x);
+   nir_def *next_iv = nir_iadd_imm(&b, &iv->def, 1);
+
+   nir_phi_instr_add_src(iv, nir_loop_predecessor_block(loop), zero_i);
+   nir_phi_instr_add_src(iv, nir_loop_last_block(loop), next_iv);
+   nir_phi_instr_add_src(acc, nir_loop_predecessor_block(loop), zero_f);
+   nir_phi_instr_add_src(acc, nir_loop_last_block(loop), next_acc);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &iv->instr);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &acc->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, &acc->def, nir_iadd_imm(&b, p, 4), .align_mul = 4);
+
+   agx_preprocess_nir_g18g(b.shader);
+   nir_validate_shader(b.shader, "g18-unroll-48");
+   EXPECT_EQ(count_loops(b.shader), 0u);
+
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   key.no_preamble = true;
+   key.reserved_preamble = 32;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+   EXPECT_EQ(part.info.scratch_size, 0u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
