@@ -1436,15 +1436,16 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
          return false;
       }
-      const bool multi_tri = fs2cs_needs_multi_tri(
-         topo, count, instance_count, num_tris, indexed, rt_dst_mask != 0);
-      if (fs2cs_block_reject_hit(
-             fs, fs2cs_block_reject_sig(vs->fs2cs_id, render->color_att_count,
-                                        rt_block_fmts, rt_dst_mask,
-                                        rt_blend_mask, multi_tri))) {
-         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
-         return false;
-      }
+   }
+   const bool multi_tri = fs2cs_needs_multi_tri(
+      topo, count, instance_count, num_tris, indexed, rt_dst_mask != 0);
+   if (any_block_store &&
+       fs2cs_block_reject_hit(
+          fs, fs2cs_block_reject_sig(vs->fs2cs_id, render->color_att_count,
+                                     rt_block_fmts, rt_dst_mask, rt_blend_mask,
+                                     multi_tri))) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
+      return false;
    }
    int32_t disp_x0, disp_y0, disp_x1, disp_y1;
    if (any_load_clear) {
@@ -1508,6 +1509,12 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
 
    if (pixels > hk_fs2cs_max_pixels(dev->dev.chip)) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
+      return false;
+   }
+   /* With one triangle, the loop has nothing to repeat. */
+   if (multi_tri && num_tris > 1 &&
+       pixels * num_tris > HK_FS2CS_MULTI_TRI_MAX_PIXEL_TRIS) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }

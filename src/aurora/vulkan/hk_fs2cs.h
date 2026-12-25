@@ -89,6 +89,11 @@ hk_fs2cs_max_pixels(enum agx_chip chip)
 #define HK_FS2CS_MAX_TRIS 8u
 #define HK_FS2CS_MAX_DRAWS 4u
 #define HK_FS2CS_MULTIDRAW_MAX_PIXELS (256u * 256u)
+/* The loop over the triangles of a draw runs the vertex shader and the triangle
+ * setup again for each pixel and each triangle, so its time grows with pixels
+ * times triangles. On M1 it passes the time of a render at about 750k. The
+ * limit is HK_FS2CS_MAX_TRIS triangles at 256x256, or two at 512x512. */
+#define HK_FS2CS_MULTI_TRI_MAX_PIXEL_TRIS (256u * 256u * HK_FS2CS_MAX_TRIS)
 #define HK_FS2CS_NUM_VERTS_MULTI_TRI 0u
 
 enum hk_fs2cs_rt_base_type {

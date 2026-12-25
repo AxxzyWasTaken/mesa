@@ -4553,6 +4553,64 @@ check_multidraw_and_multitri_deferral(void)
    CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
    CHECK(cmd->state.fs2cs.draw_count == 1);
 
+   /* A draw that loops over its triangles has a limit on pixels times
+    * triangles. A refused draw leaves nothing behind. */
+   static const struct {
+      uint32_t w, h, count, instances;
+      bool strip, blend, deferred;
+   } loops[] = {
+      {256, 256, 24, 1, false, false, true},
+      {256, 257, 24, 1, false, false, false},
+      {512, 512, 24, 1, false, false, false},
+      {512, 256, 12, 1, false, false, true},
+      {512, 257, 12, 1, false, false, false},
+      {512, 341, 9, 1, false, false, true},
+      {512, 342, 9, 1, false, false, false},
+      /* Instances count like the triangles of one. */
+      {512, 512, 3, 2, false, false, true},
+      {512, 513, 3, 2, false, false, false},
+      {512, 256, 4, 2, true, false, true},
+      {512, 257, 4, 2, true, false, false},
+      /* Blending puts a quad into the loop, but not three vertices. */
+      {512, 512, 4, 1, true, true, true},
+      {512, 513, 4, 1, true, true, false},
+      {1024, 640, 3, 1, false, true, true},
+      /* One triangle in the loop, and two without it. */
+      {1024, 640, 4, 1, false, false, true},
+      {1024, 640, 4, 1, true, false, true},
+      {1024, 640, 6, 1, false, false, true},
+   };
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15S, AGX_CHIP_G16G,
+      AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      dev->dev.chip = chips[c];
+      for (unsigned i = 0; i < ARRAY_SIZE(loops); ++i) {
+         const uint32_t w = loops[i].w, h = loops[i].h;
+         img->vk.extent = (VkExtent3D){w, h, 1};
+         render->area = (VkRect2D){{0, 0}, {w, h}};
+         dyn->vp.scissors[0] = render->area;
+         dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, w, h, 0.0f, 1.0f};
+         dyn->ia.primitive_topology = loops[i].strip
+                                         ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+                                         : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+         dyn->cb.attachments[0].blend_enable = loops[i].blend;
+         dyn->cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_ONE;
+         dyn->cb.attachments[0].src_alpha_blend_factor = VK_BLEND_FACTOR_ONE;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.draw_count = 0;
+         /* The chip limit still comes first. */
+         const bool deferred =
+            loops[i].deferred && w * h <= hk_fs2cs_max_pixels(chips[c]);
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, loops[i].count,
+                                       loops[i].instances, 0, 0,
+                                       0) == deferred);
+         CHECK(cmd->state.fs2cs.pending == deferred);
+         CHECK(cmd->state.fs2cs.draw_count == (deferred ? 1 : 0));
+      }
+   }
+
    free(cmd->state.fs2cs.multidraw);
    free(iview);
    free(img);
