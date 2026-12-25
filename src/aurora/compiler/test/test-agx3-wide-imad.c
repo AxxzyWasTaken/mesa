@@ -630,15 +630,20 @@ test_agx3b_widening_int_legalization(void)
       false, AGX_OPCODE_MOV_IMM, true, want_umul_wide);
 }
 
-/* A 16x16+32 imad and a half + imm8 iadd, both encoded natively on AGX3B
- * (test-agx3-iadd-core.c), keep their half sources there. AGX3C still widens
- * them first. */
+/* Native widening half-IMAD vs half+imm8 IADD admission across AGX3B, M5
+ * (AGX3C), and G18G (AGX3D):
+ *   - AGX3B: 16x16+32, 32x16+32, 32x16+#0, and iadd h16+#2 all stay native.
+ *   - M5:    16x16+32, 32x16+32, 32x16+#0 stay native; iadd h16+#2 widens.
+ *   - G18G:  16x16+32 and 32x16+#0 stay native; 32x16+32 and iadd h16+#2 widen. */
 static void
-check_native_half_operands(enum agx_isa_encoding encoding, bool want_native)
+check_native_half_operands(enum agx_chip chip, bool want_imad_16x16_add,
+                           bool want_imad_32x16_add, bool want_imad_32x16_mul,
+                           bool want_iadd_imm)
 {
    void *mem = ralloc_context(NULL);
    agx_context *ctx = rzalloc(mem, agx_context);
-   struct agx_shader_key key = {.dev.encoding = encoding};
+   struct agx_shader_key key = {0};
+   agx_device_key_set_target(&key.dev, chip);
    ctx->key = &key;
    ctx->stage = MESA_SHADER_COMPUTE;
    list_inithead(&ctx->blocks);
@@ -647,26 +652,38 @@ check_native_half_operands(enum agx_isa_encoding encoding, bool want_native)
    list_addtail(&blk->link, &ctx->blocks);
 
    agx_builder b = agx_init_builder(ctx, agx_after_block(blk));
-   agx_instr *imad = agx_imad_to(&b, agx_temp(ctx, AGX_SIZE_32),
-                                 agx_temp(ctx, AGX_SIZE_16),
-                                 agx_temp(ctx, AGX_SIZE_16),
-                                 agx_temp(ctx, AGX_SIZE_32), 0);
+   agx_instr *imad_hh_c = agx_imad_to(&b, agx_temp(ctx, AGX_SIZE_32),
+                                      agx_temp(ctx, AGX_SIZE_16),
+                                      agx_temp(ctx, AGX_SIZE_16),
+                                      agx_temp(ctx, AGX_SIZE_32), 0);
+   agx_instr *imad_wh_c = agx_imad_to(&b, agx_temp(ctx, AGX_SIZE_32),
+                                      agx_temp(ctx, AGX_SIZE_32),
+                                      agx_temp(ctx, AGX_SIZE_16),
+                                      agx_temp(ctx, AGX_SIZE_32), 0);
+   agx_instr *imad_wh_0 = agx_imad_to(&b, agx_temp(ctx, AGX_SIZE_32),
+                                      agx_temp(ctx, AGX_SIZE_32),
+                                      agx_temp(ctx, AGX_SIZE_16),
+                                      agx_zero(), 0);
    agx_instr *iadd = agx_iadd_to(&b, agx_temp(ctx, AGX_SIZE_32),
                                  agx_temp(ctx, AGX_SIZE_16), agx_immediate(2), 0);
 
-   CHECK(agx_lower_agx3_widening_int(ctx) == !want_native);
-   CHECK((list_length(&blk->instructions) == 2) == want_native);
-   CHECK((imad->src[0].size == AGX_SIZE_16) == want_native);
-   CHECK((imad->src[1].size == AGX_SIZE_16) == want_native);
-   CHECK((iadd->src[0].size == AGX_SIZE_16) == want_native);
+   const bool any_widened = !want_imad_16x16_add || !want_imad_32x16_add ||
+                            !want_imad_32x16_mul || !want_iadd_imm;
+   CHECK(agx_lower_agx3_widening_int(ctx) == any_widened);
+   CHECK((imad_hh_c->src[0].size == AGX_SIZE_16 &&
+          imad_hh_c->src[1].size == AGX_SIZE_16) == want_imad_16x16_add);
+   CHECK((imad_wh_c->src[1].size == AGX_SIZE_16) == want_imad_32x16_add);
+   CHECK((imad_wh_0->src[1].size == AGX_SIZE_16) == want_imad_32x16_mul);
+   CHECK((iadd->src[0].size == AGX_SIZE_16) == want_iadd_imm);
    ralloc_free(mem);
 }
 
 static void
 test_native_half_operands(void)
 {
-   check_native_half_operands(AGX_ISA_ENCODING_AGX3B, true);
-   check_native_half_operands(AGX_ISA_ENCODING_AGX3C, false);
+   check_native_half_operands(AGX_CHIP_G17P, true, true, true, true);
+   check_native_half_operands(AGX_CHIP_G17S, true, true, true, false);
+   check_native_half_operands(AGX_CHIP_G18G, true, false, true, false);
 }
 
 static nir_builder
@@ -960,6 +977,60 @@ test_wide_multiply_shaders(void)
       CHECK(part.binary != NULL && part.info.binary_size > 0);
       free(part.binary);
       ralloc_free(b.shader);
+   }
+
+   /* Chained 8-term sdot/sudot/udot_4x8 compute shaders must compile and pack
+    * cleanly via native 16x16+32 half-IMADs across AGX2, AGX3B, M5, and G18G. */
+   static const enum agx_chip dot_chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+   static const nir_op dot_ops[] = {
+      nir_op_sdot_4x8_iadd,
+      nir_op_sudot_4x8_iadd,
+      nir_op_udot_4x8_uadd,
+   };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(dot_chips); ++ci) {
+      for (unsigned oi = 0; oi < ARRAY_SIZE(dot_ops); ++oi) {
+         nir_builder b = begin_compute("chained dot_4x8 native half imad");
+         nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *acc = nir_load_global(&b, 1, 32, in, .align_mul = 4);
+         nir_def *acc0 = nir_imm_int(&b, 0);
+         for (unsigned k = 0; k < 8; ++k) {
+            nir_def *x = nir_load_global(
+               &b, 1, 32, nir_iadd_imm(&b, in, 4 + 8 * k), .align_mul = 4);
+            nir_def *y = nir_load_global(
+               &b, 1, 32, nir_iadd_imm(&b, in, 8 + 8 * k), .align_mul = 4);
+            acc = nir_build_alu(&b, dot_ops[oi], x, y, acc, NULL);
+            acc0 = nir_build_alu(&b, dot_ops[oi], x, y, acc0, NULL);
+         }
+         nir_store_global(&b, acc, out, .align_mul = 4);
+         nir_store_global(&b, acc0, nir_iadd_imm(&b, out, 4), .align_mul = 4);
+
+         const enum agx_isa_encoding enc = agx_chip_isa_encoding(dot_chips[ci]);
+         if (enc == AGX_ISA_ENCODING_AGX2)
+            agx_preprocess_nir(b.shader);
+         else if (enc == AGX_ISA_ENCODING_AGX3B)
+            agx_preprocess_nir_g17p(b.shader);
+         else if (dot_chips[ci] == AGX_CHIP_G18G)
+            agx_preprocess_nir_g18g(b.shader);
+         else
+            agx_preprocess_nir_m5_chip(b.shader, dot_chips[ci]);
+
+         struct agx_shader_key key = {
+            .reserved_preamble = 8,
+            .no_preamble = true,
+         };
+         agx_device_key_set_target(&key.dev, dot_chips[ci]);
+         struct agx_shader_part part = {0};
+         CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+         CHECK(part.binary != NULL && part.info.binary_size > 0);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
    }
 }
 

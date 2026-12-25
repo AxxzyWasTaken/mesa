@@ -8460,41 +8460,59 @@ agx_lower_agx3_half_iadd_constants(agx_context *ctx)
 }
 
 /* Encodings whose backend keeps 16-bit imad operands, each widened by its own
- * sign: AGX2 natively, AGX3B through agx3b_native_half_imad(). AGX3C still
- * widens them in agx_lower_agx3_widening_int(). */
+ * sign: AGX2 natively, and AGX3B / AGX3C (M5, G18G) through
+ * agx3_native_half_imad(). */
 static bool
 agx_native_half_imad(const struct agx_device_key *dev)
 {
    return dev->encoding == AGX_ISA_ENCODING_AGX2 ||
-          dev->encoding == AGX_ISA_ENCODING_AGX3B;
+          dev->encoding == AGX_ISA_ENCODING_AGX3B ||
+          dev->encoding == AGX_ISA_ENCODING_AGX3C;
 }
 
-/* AGX3B multiplies register halves into a 32-bit product, each half widened
- * by its own sign (plain = sext, abs = zext), with no addend or a 32-bit
- * register addend: agx3_imad_encode(), witnessed byte-exactly against Apple's
- * int(short a) * int(short b) + int c (test-agx3-iadd-core.c). */
+/* AGX3B and AGX3C (M5 / G18G) multiply register halves into a 32-bit product,
+ * each half widened by its own sign (plain = sext, abs = zext), with no addend
+ * or a 32-bit register addend: agx3_imad_encode() / agx3_imad_encode_g18g(),
+ * witnessed byte-exactly against Apple's int(short a) * int(short b) + int c
+ * (test-agx3-iadd-core.c, test-agx3c-instructions.c, narrow-imad.metal).
+ *
+ * On G18G, agx3_imad_encode_g18g() witnesses 32x16->32 only without a register
+ * addend (g17_half_product requires src_a_16 || no_addend), so keep 32x16+32
+ * explicit there while keeping 16x16+#0, 16x16+32, and 32x16+#0 native. */
 static bool
-agx3b_native_half_imad(const agx_instr *I)
+agx3_native_half_imad(const struct agx_device_key *dev, const agx_instr *I)
 {
    if (I->op != AGX_OPCODE_IMAD || I->dest[0].size != AGX_SIZE_32 ||
        I->shift || I->saturate)
       return false;
 
-   bool half = false;
+   unsigned halves = 0;
    for (unsigned s = 0; s < 2; ++s) {
       const agx_index x = I->src[s];
-      if (x.type != AGX_INDEX_NORMAL || x.neg || agx_channels(x) != 1)
+      if (x.type != AGX_INDEX_NORMAL || x.memory || x.neg ||
+          agx_channels(x) != 1)
          return false;
       if (x.size == AGX_SIZE_16)
-         half = true;
+         halves++;
       else if (x.size != AGX_SIZE_32 || x.abs)
          return false;
    }
 
+   if (!halves)
+      return false;
+
    const agx_index c = I->src[2];
    const bool no_addend = c.type == AGX_INDEX_IMMEDIATE && c.value == 0;
-   return half && !c.abs && !c.neg &&
-          (no_addend || (c.type == AGX_INDEX_NORMAL && c.size == AGX_SIZE_32));
+   if (c.abs || c.neg ||
+       (!no_addend &&
+        (c.type != AGX_INDEX_NORMAL || c.memory ||
+         c.size != AGX_SIZE_32 || agx_channels(c) != 1)))
+      return false;
+
+   if (agx_is_g18g(dev) && !no_addend && halves < 2)
+      return false;
+
+   return true;
 }
 
 /* AGX3B adds an 8-bit immediate to a half register widened by its sign
@@ -8517,7 +8535,7 @@ agx3b_native_half_iadd_imm(const agx_instr *I)
 /* Lower 32-bit integer adds or multiply-adds of half sources -- 16-bit
  * integer arithmetic the optimizer widened, as hk's int16 shaders and
  * dynamically indexed uniform arrays produce -- that have no native
- * mixed-width AGX3 encoding (IMADs other than agx3b_native_half_imad(),
+ * mixed-width AGX3 encoding (IMADs other than agx3_native_half_imad(),
  * immediate IADDs other than agx3b_native_half_iadd_imm(), uniform or
  * saturated IADDs, double-negated IADDs, shifted IADDs outside AGX3C's shift
  * 1..4 non-negated form, and negated mixed-width IADDs on AGX3D). Extend each
@@ -8575,7 +8593,8 @@ agx_lower_agx3_widening_int(agx_context *ctx)
           I->src[0].type == AGX_INDEX_NORMAL && I->src[1].type == AGX_INDEX_NORMAL)
          continue;
       if (agx_native_half_imad(&ctx->key->dev) &&
-          (agx3b_native_half_imad(I) || agx3b_native_half_iadd_imm(I)))
+          (agx3_native_half_imad(&ctx->key->dev, I) ||
+           (agx3b && agx3b_native_half_iadd_imm(I))))
          continue;
 
       /* On AGX3B, shifted IADD of a 16-bit half with zero (`0 + (h << k)`)
