@@ -4666,11 +4666,10 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
    const struct ail_layout *src_layout = &src_image->planes[0].layout;
    const struct ail_layout *dst_layout = &dst_image->planes[0].layout;
    bool raw_unorm8x4 =
-      agx_chip_native_agx3(dev->dev.chip) &&
       src_image->vk.image_type == VK_IMAGE_TYPE_2D &&
       dst_image->vk.image_type == VK_IMAGE_TYPE_2D &&
-      src_image->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
-      dst_image->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
+      src_image->vk.format == dst_image->vk.format &&
+      hk_raw_resolve_unorm8x4_format_supported(src_image->vk.format) &&
       (src_image->vk.samples == VK_SAMPLE_COUNT_2_BIT ||
        src_image->vk.samples == VK_SAMPLE_COUNT_4_BIT) &&
       dst_image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
@@ -4720,6 +4719,10 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
          (uint32_t)region->dstOffset.y <= dst_extent.height &&
          region->extent.height <=
             dst_extent.height - (uint32_t)region->dstOffset.y &&
+         ail_get_level_size_B(src_layout, region->srcSubresource.mipLevel) <=
+            UINT32_MAX &&
+         ail_get_level_size_B(dst_layout, region->dstSubresource.mipLevel) <=
+            UINT32_MAX &&
          (uint64_t)region->extent.width * region->extent.height <= UINT32_MAX;
    }
 
@@ -7620,9 +7623,9 @@ hk_agx3_compressed_buffer_to_image_supported(
    struct hk_device *dev, const struct hk_buffer *buffer,
    const struct hk_image *image, const VkCopyBufferToImageInfo2 *info)
 {
-   if (!agx_isa_is_agx3(agx_chip_isa_encoding(dev->dev.chip)) ||
-       agx_chip_descriptor_generation(dev->dev.chip) !=
-          AGX_DESCRIPTOR_GENERATION_10 ||
+   /* Admission follows the Gen10 compressed storage PBE path; an ISA check
+    * for AGX3B/C misses AGX3D (G18G), which uses the same Gen10 PBE. */
+   if (!hk_agx3_compressed_buf2img_chip_supported(dev->dev.chip) ||
        !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) ||
        info->regionCount == 0 || image->plane_count != 1 ||
        image->vk.image_type != VK_IMAGE_TYPE_2D ||
@@ -8694,7 +8697,8 @@ hk_g17p_comp_src_copy_supported(const struct hk_device *dev,
                                 const struct hk_image *dst,
                                 const VkCopyImageInfo2 *info)
 {
-   if (!agx_chip_native_agx3(dev->dev.chip) || info->regionCount == 0 ||
+   if (!hk_agx3_comp_src_copy_chip_supported(dev->dev.chip) ||
+       info->regionCount == 0 ||
        src == dst ||
        src->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
@@ -8712,7 +8716,6 @@ hk_g17p_comp_src_copy_supported(const struct hk_device *dev,
    const struct ail_layout *dst_layout = &dst->planes[0].layout;
    if (!src_layout->compressed || dst_layout->compressed ||
        src_layout->tiling != AIL_TILING_GPU ||
-       src_layout->policy == AIL_LAYOUT_POLICY_M5 ||
        (dst_layout->tiling != AIL_TILING_GPU &&
         dst_layout->tiling != AIL_TILING_LINEAR))
       return false;
