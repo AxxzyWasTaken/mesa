@@ -1443,8 +1443,22 @@ hk_GetPhysicalDeviceImageFormatProperties2(
             }
          }
 
-         hic_props->optimalDeviceAccess = hic_props->identicalMemoryLayout =
-            !can_compress;
+         /* On kernels that map private DEVICE_LOCAL memory GPU-cached
+          * (DRM_AURORA_VM_PROT_CACHED), HOST_TRANSFER_BIT excludes that memory
+          * type (hk_get_image_memory_requirements()) and demotes non-external
+          * images from GPU L2 + SLC write-back to uncached mappings. Report
+          * optimalDeviceAccess = VK_FALSE for non-block-compressed formats so
+          * clients such as Zink drop HOST_TRANSFER_BIT instead of losing GPU
+          * caching. The Vulkan spec requires optimalDeviceAccess = VK_TRUE for
+          * block-compressed formats. */
+         const bool host_transfer_drops_gpu_cache =
+            agx_has_gpu_cached_binds(&pdev->dev) &&
+            !external_create_info.handleTypes &&
+            !vk_format_is_block_compressed(pImageFormatInfo->format);
+
+         hic_props->identicalMemoryLayout = !can_compress;
+         hic_props->optimalDeviceAccess =
+            !can_compress && !host_transfer_drops_gpu_cache;
          break;
       }
       default:
