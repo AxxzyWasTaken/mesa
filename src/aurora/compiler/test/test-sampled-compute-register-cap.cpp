@@ -1815,6 +1815,122 @@ TEST(M5ComputeRegisterRetry, SampleBatchMustRemoveScratch)
    EXPECT_FALSE(agx_m5_sample_batch_worthwhile(&serial, &bad));
 }
 
+/* End-to-end G18G parity for commit 3376cb7b5582: a straight-line long-texture
+ * compute shader that spills and serializes under the 144-half sampled cap must
+ * engage the 176/184-half batched-sample fallback on G18G (AGX3D) as well as
+ * M5 (G17C), eliminating scratch/spills and restoring sample overlap. */
+TEST(M5ComputeRegisterRetry, G18GDenseSampleBatchEliminatesScratch)
+{
+   glsl_type_singleton_init_or_ref();
+
+   for (enum agx_chip chip : {AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g18g dense sample batch");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid32 = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *gid = nir_u2u64(&b, gid32);
+      nir_def *addr =
+         nir_iadd(&b, nir_imm_int64(&b, 0x10000), nir_imul_imm(&b, gid, 8));
+      nir_def *base = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *delta =
+         nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4), .align_mul = 4);
+
+      /* Keep 16 non-rematerializable vec4 global loads (128 halves) anchored
+       * before and live across a 40-fetch vec4 sequence: under the 136/144-half
+       * sampled cap, pressure-first serializes the vec4 fetches and spills
+       * (>= 8 spill ops); under the 176/184-half batched fallback, it fits all
+       * live values plus overlapped vec4 fetches with zero scratch/spills. */
+      const unsigned n_live_vec4 = 16;
+      std::vector<nir_def *> vals(n_live_vec4);
+      nir_def *pre_sum = base;
+      for (unsigned i = 0; i < n_live_vec4; ++i) {
+         vals[i] = nir_load_global(&b, 4, 32,
+                                   nir_iadd_imm(&b, addr, (i + 1) * 16),
+                                   .align_mul = 16);
+         pre_sum = nir_fadd(&b, pre_sum, nir_channel(&b, vals[i], 0));
+      }
+      /* Anchor loads before the texture block via a store + coord dependency. */
+      nir_store_global(&b, pre_sum, nir_iadd_imm(&b, addr, 4096),
+                       .write_mask = 1, .align_mul = 4);
+      nir_def *coord_bias = nir_f2i32(&b, pre_sum);
+
+      const unsigned n_tex = 40;
+      nir_def *acc_x = base;
+      nir_def *acc_y = delta;
+      nir_def *acc_z = nir_fadd(&b, base, delta);
+      nir_def *acc_w = nir_fsub(&b, base, delta);
+      for (unsigned i = 0; i < n_tex; ++i) {
+         nir_def *texture =
+            nir_bindless_image_agx(&b, nir_imm_int(&b, (i % 4) * 64), .desc_set = 0);
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+         tex->op = nir_texop_txf;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->coord_components = 2;
+         tex->dest_type = nir_type_float32;
+         nir_def *cx = nir_iadd_imm(&b, nir_iadd(&b, gid32, coord_bias), i);
+         nir_def *cy = nir_ixor(&b, gid32, nir_imm_int(&b, i * 3 + 1));
+         tex->src[0] =
+            nir_tex_src_for_ssa(nir_tex_src_backend1, nir_vec2(&b, cx, cy));
+         tex->src[1] =
+            nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_intN_t(&b, 0, 16));
+         tex->src[2] =
+            nir_tex_src_for_ssa(nir_tex_src_texture_handle, texture);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         acc_x = nir_fadd(&b, acc_x, nir_channel(&b, &tex->def, 0));
+         acc_y = nir_fadd(&b, acc_y, nir_channel(&b, &tex->def, 1));
+         acc_z = nir_fadd(&b, acc_z, nir_channel(&b, &tex->def, 2));
+         acc_w = nir_fadd(&b, acc_w, nir_channel(&b, &tex->def, 3));
+      }
+
+      for (int i = (int)n_live_vec4 - 1; i >= 0; --i) {
+         acc_x = nir_fadd(&b, acc_x, nir_channel(&b, vals[i], 0));
+         acc_y = nir_fadd(&b, acc_y, nir_channel(&b, vals[i], 1));
+         acc_z = nir_fadd(&b, acc_z, nir_channel(&b, vals[i], 2));
+         acc_w = nir_fadd(&b, acc_w, nir_channel(&b, vals[i], 3));
+      }
+      nir_def *sum = nir_fadd(&b, nir_fadd(&b, acc_x, acc_y),
+                              nir_fadd(&b, acc_z, acc_w));
+      nir_store_global(&b, sum, addr, .write_mask = 1, .align_mul = 4);
+
+      ASSERT_TRUE(agx_nir_lower_g17p_indexed_samplers(b.shader, true));
+      NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+               lower_test_descriptor_set, nir_metadata_control_flow, NULL);
+      agx_preprocess_nir(b.shader);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.has_scratch = true;
+      key.optional_spills = true;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_GE(part.info.stats.texture_operations, 32u);
+      EXPECT_EQ(part.info.stats.scratch, 0u)
+         << "gprs=" << part.info.nr_gprs
+         << " spill_ops=" << part.info.ra_spill_ops
+         << " overlaps=" << part.info.nonloop_sample_overlaps
+         << " tex=" << part.info.stats.texture_operations;
+      EXPECT_EQ(part.info.ra_spill_ops, 0u);
+      EXPECT_LE(part.info.nr_gprs, 184u);
+      EXPECT_GE(part.info.nonloop_sample_overlaps * 4u,
+                part.info.stats.texture_operations * 3u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
 /* End-to-end M5 RT compute shader with >= 64 B mandatory fixed NIR payload
  * scratch and zero allocator spills: must NOT step up past 160 halves to 512
  * threads and CAN step down to <= 144 / <= 128 halves (704 / 832 threads). */

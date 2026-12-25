@@ -34606,7 +34606,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * against 640 to 768, so insist on eliminating scratch and substantially
     * improving both overlap and issue distance.
     */
-   if (m5_main && m5_compute && retry_remat && m5_hoist &&
+   if ((m5_main || g18g_main) && m5_compute && retry_remat && m5_hoist &&
        !out->uses_ray_traversal && !agx_nir_has_loop(nir) &&
        out->nr_gprs > 128 && out->nr_gprs <= 160 &&
        out->ra_spill_ops >= 8 && !out->spill_base_B &&
