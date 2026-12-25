@@ -1302,6 +1302,13 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       return false;
    }
 
+   /* The dispatch computes gl_FragCoord.z without the depth bias. Nothing else
+    * shows the bias in a pass that leaves depth alone. */
+   if (dyn->rs.depth_bias.enable && fs->b.info.varyings.fs.reads_z) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DYNAMIC_STATE);
+      return false;
+   }
+
    /* Evaluate per-RT blend and write-mask state against the bound FS outputs.
     * Attachments whose mapped output location is not written by the FS must
     * stay untouched (or take LOAD_OP_CLEAR only), so treat them as write_mask 0

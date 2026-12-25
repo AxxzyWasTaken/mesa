@@ -16,6 +16,9 @@
  * do not read an image in VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, so there
  * was a transition since, and the image barrier for it orders the two. A render
  * pass object can do the transition without one.
+ *
+ * The dispatch does not apply the depth bias, so a pass whose fragment shader
+ * reads gl_FragCoord.z with a depth bias has to stay a render.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -93,8 +96,8 @@ draw(VkCommandBuffer cb, VkPipeline pipeline, enum image sampled,
 }
 
 static void
-pass(VkCommandBuffer cb, enum image target, VkImageLayout layout,
-     enum image sampled, enum reads reads)
+pass_with(VkCommandBuffer cb, enum image target, VkImageLayout layout,
+          VkPipeline pipeline, enum image sampled, enum reads reads)
 {
    const VkRenderingAttachmentInfo att = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -111,8 +114,15 @@ pass(VkCommandBuffer cb, enum image target, VkImageLayout layout,
       .pColorAttachments = &att,
    };
    PROC(CmdBeginRendering)(cb, &info);
-   draw(cb, binds[reads].pipeline, sampled, reads);
+   draw(cb, pipeline, sampled, reads);
    PROC(CmdEndRendering)(cb);
+}
+
+static void
+pass(VkCommandBuffer cb, enum image target, VkImageLayout layout,
+     enum image sampled, enum reads reads)
+{
+   pass_with(cb, target, layout, binds[reads].pipeline, sampled, reads);
 }
 
 static void
@@ -398,7 +408,7 @@ shader_module(const uint32_t *code, size_t size)
 /* For the render pass object, or for dynamic rendering without one. */
 static VkPipeline
 create_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout,
-                VkRenderPass rp)
+                VkRenderPass rp, bool depth_bias)
 {
    const VkPipelineShaderStageCreateInfo stages[] = {
       {
@@ -434,6 +444,8 @@ create_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout,
       .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
       .polygonMode = VK_POLYGON_MODE_FILL,
       .cullMode = VK_CULL_MODE_NONE,
+      .depthBiasEnable = depth_bias,
+      .depthBiasSlopeFactor = depth_bias ? 1.0f : 0.0f,
       .lineWidth = 1,
    };
    const VkPipelineMultisampleStateCreateInfo ms = {
@@ -549,7 +561,7 @@ create_binds(enum reads reads, VkSampler sampler, VkShaderModule vs,
    }
 
    binds[reads].pipeline =
-      create_pipeline(vs, fs, binds[reads].layout, VK_NULL_HANDLE);
+      create_pipeline(vs, fs, binds[reads].layout, VK_NULL_HANDLE, false);
 }
 
 static void
@@ -611,6 +623,44 @@ create_render_pass(void)
       CHECK(PROC(CreateFramebuffer)(device, &fb, NULL, &framebuffers[i]) ==
             VK_SUCCESS);
    }
+}
+
+/* Whether a pass that is the first in its command buffer runs as a dispatch. */
+static void
+check_depth_bias(VkCommandPool pool, VkShaderModule vs, VkShaderModule fs,
+                 bool reads_z, bool depth_bias)
+{
+   VkPipeline pipeline =
+      create_pipeline(vs, fs, binds[KNOWN].layout, VK_NULL_HANDLE, depth_bias);
+   VkCommandBuffer cb;
+   const VkCommandBufferAllocateInfo cai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   CHECK(PROC(AllocateCommandBuffers)(device, &cai, &cb) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(PROC(BeginCommandBuffer)(cb, &bi) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   image_barrier(cb, X, VK_PIPELINE_STAGE_2_NONE, 0, VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_GENERAL);
+
+   pass_with(cb, X, VK_IMAGE_LAYOUT_GENERAL, pipeline, SOURCE, KNOWN);
+   hk_fs2cs_release_end(cmd);
+   const struct hk_cs *cs = cmd->current_cs.cs;
+   const bool dispatch = cs && (cs->sync.kind & HK_SYNC_GFX) && cs->stats.cmds;
+   const bool ok = dispatch == !(reads_z && depth_bias);
+   printf("%s depth bias %-3s, gl_FragCoord.z %-8s runs as a %s\n",
+          ok ? "ok  " : "FAIL", depth_bias ? "on" : "off",
+          reads_z ? "read" : "not read", dispatch ? "dispatch" : "render");
+   failed |= !ok;
+
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyPipeline)(device, pipeline, NULL);
 }
 
 int
@@ -712,11 +762,13 @@ main(void)
       shader_module(hk_fs2cs_order_vert, sizeof(hk_fs2cs_order_vert));
    VkShaderModule fs =
       shader_module(hk_fs2cs_order_frag, sizeof(hk_fs2cs_order_frag));
+   VkShaderModule fs_depth = shader_module(hk_fs2cs_order_depth_frag,
+                                           sizeof(hk_fs2cs_order_depth_frag));
    for (enum reads i = 0; i < NUM_READS; ++i)
       create_binds(i, sampler, vs, fs);
    create_render_pass();
    render_pass_pipeline =
-      create_pipeline(vs, fs, binds[KNOWN].layout, render_pass);
+      create_pipeline(vs, fs, binds[KNOWN].layout, render_pass, false);
 
    const VkCommandPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -727,6 +779,8 @@ main(void)
    printf("%s\n", agx_chip_name(dev->dev.chip));
    for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i)
       check(pool, &tests[i]);
+   for (unsigned i = 0; i < 4; ++i)
+      check_depth_bias(pool, vs, i & 1 ? fs_depth : fs, i & 1, i & 2);
 
    PROC(DestroyCommandPool)(device, pool, NULL);
    PROC(DestroyPipeline)(device, render_pass_pipeline, NULL);
@@ -739,6 +793,7 @@ main(void)
    }
    PROC(DestroyShaderModule)(device, vs, NULL);
    PROC(DestroyShaderModule)(device, fs, NULL);
+   PROC(DestroyShaderModule)(device, fs_depth, NULL);
    for (enum image i = 0; i < NUM_IMAGES; ++i) {
       PROC(DestroyFramebuffer)(device, framebuffers[i], NULL);
       PROC(DestroyImageView)(device, views[i], NULL);
