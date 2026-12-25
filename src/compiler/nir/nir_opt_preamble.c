@@ -1141,15 +1141,24 @@ trim_candidates(opt_preamble_ctx *ctx, nir_function_impl *impl,
    }
 }
 
+typedef struct {
+   unsigned start;
+   unsigned end;
+} storage_gap;
+
 /* Give storage to as many candidates as fit, in order. Returns their number. */
 static unsigned
 assign_storage(const opt_preamble_ctx *ctx, def_state **candidates,
-               unsigned num_candidates, bool multiple_classes, unsigned *size)
+               unsigned num_candidates, bool multiple_classes, unsigned *size,
+               storage_gap *gaps, unsigned *num_gaps, unsigned max_gaps)
 {
    const nir_opt_preamble_options *options = ctx->options;
    unsigned num_replaced = 0;
    struct hash_table slots;
    _mesa_pointer_hash_table_init(&slots, NULL);
+
+   if (num_gaps)
+      *num_gaps = 0;
 
    for (unsigned i = 0; i < num_candidates; i++)
       candidates[i]->replaced = false;
@@ -1167,6 +1176,7 @@ assign_storage(const opt_preamble_ctx *ctx, def_state **candidates,
          state->offset = first->offset;
          state->class = first->class;
       } else {
+         const unsigned prev_size = size[c];
          size[c] = ALIGN_POT(size[c], state->align);
 
          assert(c < ARRAY_SIZE(options->preamble_storage_size));
@@ -1177,8 +1187,10 @@ assign_storage(const opt_preamble_ctx *ctx, def_state **candidates,
              * not necessarily mean the others are. This could be optimized but
              * it doesn't really matter.
              */
-            if (!multiple_classes)
+            if (!multiple_classes) {
+               size[c] = prev_size;
                break;
+            }
 
             /* Try falling back on on the default class */
             state->class = nir_preamble_class_general;
@@ -1186,6 +1198,14 @@ assign_storage(const opt_preamble_ctx *ctx, def_state **candidates,
             size[c] = ALIGN_POT(size[c], state->align);
             if (size[c] + state->size > options->preamble_storage_size[c])
                continue;
+         }
+
+         if (!multiple_classes && gaps && num_gaps && size[c] > prev_size &&
+             *num_gaps < max_gaps) {
+            gaps[(*num_gaps)++] = (storage_gap){
+               .start = prev_size,
+               .end = size[c],
+            };
          }
 
          state->offset = size[c];
@@ -1199,6 +1219,162 @@ assign_storage(const opt_preamble_ctx *ctx, def_state **candidates,
 
    _mesa_hash_table_fini(&slots, NULL);
    return num_replaced;
+}
+
+/* Compute which movable definitions still have a non-replaced consumer in main,
+ * without modifying any candidate's finalized component mask.
+ */
+static void
+compute_stays_only(opt_preamble_ctx *ctx, nir_function_impl *impl)
+{
+   nir_foreach_block_reverse(block, impl) {
+      nir_foreach_instr_reverse(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (!def || !ctx->states[def->index].can_move)
+            continue;
+
+         bool used = false;
+         nir_foreach_use_including_if(use, def) {
+            if (nir_src_is_if(use)) {
+               used = true;
+               break;
+            }
+
+            nir_def *use_def = nir_instr_def(nir_src_use_instr(use));
+            if (use_def && ctx->states[use_def->index].can_move &&
+                !ctx->states[use_def->index].stays)
+               continue;
+
+            used = true;
+            break;
+         }
+
+         def_state *state = &ctx->states[def->index];
+         state->stays = used && !state->replaced;
+      }
+   }
+}
+
+/* After monotonic prefix allocation and trimming have converged for a single
+ * storage class, backfill alignment padding gaps and any remaining tail space
+ * with lower-priority candidates that fit without evicting anything already
+ * assigned. Also let unreplaced candidates whose clone was already assigned
+ * reuse that slot at zero extra cost.
+ */
+static void
+fill_storage_gaps(opt_preamble_ctx *ctx, nir_function_impl *impl,
+                  def_state **candidates, unsigned num_candidates, bool trim,
+                  unsigned *size, storage_gap *gaps, unsigned num_gaps,
+                  unsigned max_gaps)
+{
+   const unsigned limit =
+      ctx->options->preamble_storage_size[nir_preamble_class_general];
+
+   struct hash_table slots;
+   _mesa_pointer_hash_table_init(&slots, NULL);
+
+   bool any_unreplaced = false;
+   for (unsigned i = 0; i < num_candidates; i++) {
+      def_state *state = candidates[i];
+      if (state->replaced) {
+         _mesa_hash_table_insert(&slots, state->cloned_instr, state);
+      } else {
+         any_unreplaced = true;
+      }
+   }
+
+   if (!any_unreplaced) {
+      _mesa_hash_table_fini(&slots, NULL);
+      return;
+   }
+
+   /* When trimming is active, skip unreplaced candidates whose uses in main
+    * were already completely eliminated by the assigned prefix.
+    */
+   if (trim) {
+      for (unsigned j = 0; j < impl->ssa_alloc; j++) {
+         if (ctx->states[j].leader)
+            ctx->states[j].replaced = ctx->states[j].leader->replaced;
+      }
+      compute_stays_only(ctx, impl);
+      for (unsigned j = 0; j < impl->ssa_alloc; j++) {
+         def_state *state = &ctx->states[j];
+         if (state->may_replace && state->stays)
+            slot_root(state)->stays = true;
+      }
+   }
+
+   for (unsigned i = 0; i < num_candidates; i++) {
+      def_state *state = candidates[i];
+      if (state->replaced)
+         continue;
+      if (trim && !slot_root(state)->stays)
+         continue;
+
+      assert(state->cloned_instr);
+      struct hash_entry *entry =
+         _mesa_hash_table_search(&slots, state->cloned_instr);
+      if (entry) {
+         const def_state *first = entry->data;
+         state->offset = first->offset;
+         state->class = first->class;
+         state->replaced = true;
+         continue;
+      }
+
+      /* Try alignment padding gaps first. */
+      bool placed = false;
+      for (unsigned g = 0; g < num_gaps; g++) {
+         const unsigned off = ALIGN_POT(gaps[g].start, state->align);
+         if (off + state->size > gaps[g].end)
+            continue;
+
+         const unsigned tail_start = off + state->size;
+         const unsigned gap_start = gaps[g].start;
+         const unsigned gap_end = gaps[g].end;
+
+         if (off > gap_start && tail_start < gap_end) {
+            gaps[g].end = off;
+            if (num_gaps < max_gaps) {
+               gaps[num_gaps++] = (storage_gap){
+                  .start = tail_start,
+                  .end = gap_end,
+               };
+            }
+         } else if (off > gap_start) {
+            gaps[g].end = off;
+         } else {
+            gaps[g].start = tail_start;
+         }
+
+         state->offset = off;
+         state->replaced = true;
+         _mesa_hash_table_insert(&slots, state->cloned_instr, state);
+         placed = true;
+         break;
+      }
+
+      if (placed)
+         continue;
+
+      /* Otherwise try remaining tail space up to the storage limit. */
+      const unsigned prev_size = size[0];
+      const unsigned off = ALIGN_POT(prev_size, state->align);
+      if (off + state->size <= limit) {
+         if (off > prev_size && num_gaps < max_gaps) {
+            gaps[num_gaps++] = (storage_gap){
+               .start = prev_size,
+               .end = off,
+            };
+         }
+         state->offset = off;
+         size[0] = off + state->size;
+         state->replaced = true;
+         _mesa_hash_table_insert(&slots, state->cloned_instr, state);
+      }
+   }
+
+   _mesa_hash_table_fini(&slots, NULL);
 }
 
 static nir_intrinsic_instr *
@@ -1577,8 +1753,11 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
    unsigned initial_size[nir_preamble_num_classes];
    if (trim)
       memcpy(initial_size, size, sizeof(initial_size));
+   storage_gap gaps[256];
+   unsigned num_gaps = 0;
    unsigned num_replaced = assign_storage(&ctx, candidates, num_candidates,
-                                          multiple_classes, size);
+                                          multiple_classes, size, gaps,
+                                          &num_gaps, ARRAY_SIZE(gaps));
 
    for (unsigned i = 0; trim && !multiple_classes && i < 4; i++) {
       for (unsigned j = 0; j < impl->ssa_alloc; j++) {
@@ -1590,10 +1769,16 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
       trim_candidates(&ctx, impl, impl->ssa_alloc);
       memcpy(size, initial_size, sizeof(initial_size));
       num_replaced = assign_storage(&ctx, candidates, num_candidates,
-                                    multiple_classes, size);
+                                    multiple_classes, size, gaps, &num_gaps,
+                                    ARRAY_SIZE(gaps));
       assert(num_replaced >= prev_replaced);
       if (num_replaced == prev_replaced)
          break;
+   }
+
+   if (!multiple_classes) {
+      fill_storage_gaps(&ctx, impl, candidates, num_candidates, trim, size,
+                        gaps, num_gaps, ARRAY_SIZE(gaps));
    }
 
    /* Store the candidates and map them to their stores. Reuse existing stores
