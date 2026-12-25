@@ -140,8 +140,12 @@ hk_local_read_zs_aspect_read(bool active, bool mapped, unsigned index,
  * INDIRECT_COMMAND_READ. vkd3d-proton names both in every transition to or from
  * indirect arguments as soon as the extension is there.
  *
- * A scope that may stand for preprocess writes (COMMAND_PREPROCESS_WRITE,
- * MEMORY_WRITE) stays as it is. */
+ * Explicit COMMAND_PREPROCESS_WRITE always stays as it is. In a destination
+ * scope, MEMORY_WRITE also keeps the scope unlowered. In a batched source
+ * scope that names another stage alongside COMMAND_PREPROCESS, lowering
+ * COMMAND_PREPROCESS -> DRAW_INDIRECT and COMMAND_PREPROCESS_READ ->
+ * INDIRECT_COMMAND_READ preserves MEMORY_WRITE and all other source stages
+ * intact because preprocess never executes GPU writes here. */
 bool hk_dependency_reads_preprocess(const VkDependencyInfo *dep);
 
 /* The same dependency without the scopes that
@@ -221,12 +225,12 @@ enum hk_cdm_ssbo_barrier_flags {
     * (agx_chip_cdm_indirect_arg_weak()). Never admits DRAW_INDIRECT as a
     * producer stage. */
    HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST = 1u << 2,
-   /* Admit batched same-layout VkImageMemoryBarrier2 entries whose
-    * srcAccessMask carries COLOR_ATTACHMENT_WRITE_BIT or
-    * DEPTH_STENCIL_ATTACHMENT_WRITE_BIT when the open CDM stream holds no
-    * graphics/FS2CS work (!fs2cs_stream && !gfx_open); any prior VDM
-    * attachment writes are ordered by hk_sync_pipeline_barrier_info().
-    * TRANSFER_WRITE_BIT and layout changes remain rejected. */
+   /* Admit batched VkImageMemoryBarrier2 entries whose srcAccessMask carries
+    * COLOR_ATTACHMENT_WRITE_BIT or DEPTH_STENCIL_ATTACHMENT_WRITE_BIT when
+    * the open CDM stream holds no graphics/FS2CS work (!fs2cs_stream &&
+    * !gfx_open); any prior VDM attachment writes are ordered by
+    * hk_sync_pipeline_barrier_info(). Layout transitions additionally require
+    * ALLOW_IMAGE_LAYOUT or ALLOW_NON_COMPUTE_IMAGE_LAYOUT. */
    HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES = 1u << 3,
    /* Admit VK_ACCESS_2_MEMORY_READ_BIT in source and destination access scopes
     * when the caller defers non-SSBO consumers (descriptor buffers,
@@ -243,11 +247,28 @@ enum hk_cdm_ssbo_barrier_flags {
     * hk_sync_pipeline_barrier_info(). */
    HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE = 1u << 5,
    /* Admit non-discard VkImageMemoryBarrier2 layout transitions (e.g.
-    * GENERAL -> SHADER_READ_ONLY_OPTIMAL) when deferring optimal-only PBE
-    * image writes across subsequent pure-SSBO dispatches. Still rejects
-    * UNDEFINED, PREINITIALIZED, ZERO_INITIALIZED_EXT, QFOTs, pNext, and
-    * non-compute image writes. */
+    * GENERAL -> SHADER_READ_ONLY_OPTIMAL, plus batched closed-VDM attachment
+    * and closed-transfer transitions when their allow flags are set) when
+    * deferring optimal-only PBE image writes across subsequent pure-SSBO
+    * dispatches. Still rejects UNDEFINED, PREINITIALIZED,
+    * ZERO_INITIALIZED_EXT, newLayout == UNDEFINED, QFOTs, pNext, and
+    * disallowed non-compute image writes. */
    HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT = 1u << 6,
+   /* Admit non-discard VkImageMemoryBarrier2 layout transitions on image
+    * barriers carrying no compute write access and not acting as a
+    * visibility-only dependency half (read-only transitions, or closed-VDM
+    * attachment / closed-transfer transitions when their allow flags are set)
+    * on an open compute stream with no image writes (!cdm_stream_has_images &&
+    * !init && no_linear_image_alias). Image barriers carrying compute write
+    * accesses or srcAccess == 0 && dstAccess != 0 with oldLayout != newLayout
+    * still require HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT (or flush). */
+   HK_CDM_SSBO_BARRIER_ALLOW_NON_COMPUTE_IMAGE_LAYOUT = 1u << 7,
+   /* Admit COPY_BIT / CLEAR_BIT / ALL_TRANSFER_BIT as qualifying destination
+    * stages on pure-SSBO streams (!cdm_stream_has_images && !init &&
+    * !gfx_open) so compute-to-buffer-transfer barriers keep weak ordering
+    * while pending_ssbo_image_flush materializes before any image transfer,
+    * non-pure-global meta op, or stream close. */
+   HK_CDM_SSBO_BARRIER_ALLOW_XFER_DST = 1u << 8,
 };
 
 bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,

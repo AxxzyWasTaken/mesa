@@ -383,24 +383,42 @@ hk_barrier_split_reason_name(enum hk_barrier_split_reason reason)
 }
 
 static bool
-scope_reads_preprocess(VkPipelineStageFlags2 stages, VkAccessFlags2 access)
-{
-   const VkAccessFlags2 writes = VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT |
-                                 VK_ACCESS_2_MEMORY_WRITE_BIT;
-
-   return ((stages & VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT) ||
-           (access & VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT)) &&
-          !(access & writes);
-}
-
-static void
-lower_preprocess_scope(VkPipelineStageFlags2 *stages, VkAccessFlags2 *access)
+scope_reads_preprocess(VkPipelineStageFlags2 stages, VkAccessFlags2 access,
+                       bool is_src)
 {
    const VkPipelineStageFlags2 stage =
       VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
    const VkAccessFlags2 read = VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
 
-   if (!scope_reads_preprocess(*stages, *access))
+   if (!((stages & stage) || (access & read)))
+      return false;
+
+   if (access & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT)
+      return false;
+
+   if (access & VK_ACCESS_2_MEMORY_WRITE_BIT) {
+      /* In a batched source scope that names other stages alongside
+       * COMMAND_PREPROCESS, lowering COMMAND_PREPROCESS -> DRAW_INDIRECT and
+       * COMMAND_PREPROCESS_READ -> INDIRECT_COMMAND_READ leaves MEMORY_WRITE
+       * and all other source stages intact because preprocess executes no GPU
+       * writes here. Keep standalone preprocess+MEMORY_WRITE and all
+       * destination scopes with MEMORY_WRITE unlowered. */
+      if (!is_src || (stages & ~stage) == 0)
+         return false;
+   }
+
+   return true;
+}
+
+static void
+lower_preprocess_scope(VkPipelineStageFlags2 *stages, VkAccessFlags2 *access,
+                       bool is_src)
+{
+   const VkPipelineStageFlags2 stage =
+      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+   const VkAccessFlags2 read = VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+
+   if (!scope_reads_preprocess(*stages, *access, is_src))
       return;
 
    if (*stages & stage)
@@ -410,13 +428,13 @@ lower_preprocess_scope(VkPipelineStageFlags2 *stages, VkAccessFlags2 *access)
 }
 
 #define READS_PREPROCESS(b)                                                    \
-   (scope_reads_preprocess((b)->srcStageMask, (b)->srcAccessMask) ||           \
-    scope_reads_preprocess((b)->dstStageMask, (b)->dstAccessMask))
+   (scope_reads_preprocess((b)->srcStageMask, (b)->srcAccessMask, true) ||     \
+    scope_reads_preprocess((b)->dstStageMask, (b)->dstAccessMask, false))
 
 #define LOWER_PREPROCESS(b)                                                    \
    do {                                                                        \
-      lower_preprocess_scope(&(b)->srcStageMask, &(b)->srcAccessMask);         \
-      lower_preprocess_scope(&(b)->dstStageMask, &(b)->dstAccessMask);         \
+      lower_preprocess_scope(&(b)->srcStageMask, &(b)->srcAccessMask, true);   \
+      lower_preprocess_scope(&(b)->dstStageMask, &(b)->dstAccessMask, false);  \
    } while (0)
 
 bool
@@ -531,13 +549,17 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE) != 0;
    const bool allow_image_layout =
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT) != 0;
+   const bool allow_non_compute_image_layout =
+      (flags & HK_CDM_SSBO_BARRIER_ALLOW_NON_COMPUTE_IMAGE_LAYOUT) != 0;
+   const bool allow_xfer_dst =
+      (flags & HK_CDM_SSBO_BARRIER_ALLOW_XFER_DST) != 0;
 
    if (!dep || dep->pNext != NULL ||
        (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
       return false;
 
    if (!allow_noop_image_barriers && !allow_image_layout &&
-       dep->imageMemoryBarrierCount != 0)
+       !allow_non_compute_image_layout && dep->imageMemoryBarrierCount != 0)
       return false;
 
    if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0 &&
@@ -554,9 +576,13 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
       (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0);
+   const VkPipelineStageFlags2 xfer_dst_stages =
+      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
+      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
    const VkPipelineStageFlags2 compute_dst_stage =
       compute_src_stage |
-      (allow_draw_indirect_dst ? VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT : 0);
+      (allow_draw_indirect_dst ? VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT : 0) |
+      (allow_xfer_dst ? xfer_dst_stages : 0);
    /* Admitted alongside COMPUTE_SHADER_BIT / RAY_TRACING_SHADER_BIT /
     * ACCELERATION_STRUCTURE_BUILD_BIT when no graphics stream or transfer is
     * open (!gfx_open && !cdm_stream_has_images && !xfer_blocks_weak &&
@@ -700,18 +726,18 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
    }
 
    /* Same-layout image barriers (e.g. VK_IMAGE_LAYOUT_GENERAL -> GENERAL under
-    * VK_KHR_unified_image_layouts) batched with compute buffer barriers can
-    * stay deferred when no prior dispatch in the open compute stream wrote an
-    * image (!cdm_stream_has_images), no metadata-init or AX03 acquire runs, and
-    * no graphics/transfer image write is being made visible. */
+    * VK_KHR_unified_image_layouts) and non-discard layout transitions (when
+    * allow_image_layout or allow_non_compute_image_layout is set) batched with
+    * compute buffer barriers can stay deferred when no metadata-init or AX03
+    * acquire runs and no active-stream graphics/transfer write is being made
+    * visible. */
    const VkAccessFlags2 image_att_write_access =
       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
    const VkAccessFlags2 image_non_compute_write_access =
       (allow_xfer_write ? 0 : VK_ACCESS_2_TRANSFER_WRITE_BIT) |
       (allow_att_write_images ? 0 : image_att_write_access);
-   const VkAccessFlags2 image_write_access =
-      image_non_compute_write_access |
+   const VkAccessFlags2 image_compute_write_access =
       VK_ACCESS_2_SHADER_WRITE_BIT |
       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
       VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
@@ -719,11 +745,13 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
 
    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      const bool layout_changed = b->oldLayout != b->newLayout;
       if (b->pNext != NULL ||
           b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
-          (!allow_image_layout && b->oldLayout != b->newLayout) ||
+          (layout_changed && !allow_image_layout &&
+           !allow_non_compute_image_layout) ||
           b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
           b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
           b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
@@ -735,19 +763,18 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
          return false;
       if (b->srcAccessMask & image_non_compute_write_access)
          return false;
-      if ((b->srcAccessMask &
-           (image_att_write_access | VK_ACCESS_2_TRANSFER_WRITE_BIT)) &&
-          b->oldLayout != b->newLayout)
-         return false;
       const bool img_xfer_only_mem_write =
          allow_xfer_write && (b->srcStageMask & xfer_stages) != 0 &&
-         (b->srcStageMask & ~xfer_only_src_stages) == 0 &&
-         b->oldLayout == b->newLayout;
-      const VkAccessFlags2 img_write_check =
+         (b->srcStageMask & ~xfer_only_src_stages) == 0;
+      const VkAccessFlags2 img_compute_write_check =
          img_xfer_only_mem_write
-            ? (image_write_access & ~VK_ACCESS_2_MEMORY_WRITE_BIT)
-            : image_write_access;
-      if ((b->srcAccessMask & img_write_check) &&
+            ? (image_compute_write_access & ~VK_ACCESS_2_MEMORY_WRITE_BIT)
+            : image_compute_write_access;
+      if (layout_changed && !allow_image_layout &&
+          ((b->srcAccessMask & img_compute_write_check) ||
+           (b->srcAccessMask == 0 && b->dstAccessMask != 0)))
+         return false;
+      if ((b->srcAccessMask & img_compute_write_check) &&
           !(b->srcStageMask & compute_src_stage))
          return false;
       has_compute_src |= (b->srcStageMask & compute_src_stage) != 0;

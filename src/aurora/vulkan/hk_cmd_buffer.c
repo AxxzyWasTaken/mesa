@@ -5144,6 +5144,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cmd->state.cs.cdm_stream_has_images &&
       cmd->state.cs.cdm_stream_optimal_images_only &&
       !buffer_only_with_images && !init && no_linear_image_alias;
+   const bool allow_non_compute_image_layout =
+      !cmd->state.cs.cdm_stream_has_images && !init && no_linear_image_alias;
    const uint32_t ssbo_barrier_flags =
       HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
       (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0) |
@@ -5151,10 +5153,16 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       (!init && !gfx_open && !xfer_active_in_cs
           ? HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE
           : 0) |
-      (!cmd->state.cs.cdm_stream_has_images
+      ((!cmd->state.cs.cdm_stream_has_images || defer_optimal_image_writes)
           ? HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ
           : 0) |
       (defer_optimal_image_writes ? HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT : 0) |
+      (allow_non_compute_image_layout
+          ? HK_CDM_SSBO_BARRIER_ALLOW_NON_COMPUTE_IMAGE_LAYOUT
+          : 0) |
+      (!cmd->state.cs.cdm_stream_has_images && !init && !gfx_open
+          ? HK_CDM_SSBO_BARRIER_ALLOW_XFER_DST
+          : 0) |
       (agx_chip_cdm_indirect_arg_weak(dev->dev.chip)
           ? HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST
           : 0);
@@ -5179,7 +5187,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          ? ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
                           (fs2cs_stream ? HK_SYNC_GFX : 0))) &&
             dst_kinds && !xfer_forgets_to_gfx)
-         : ((src_kinds & HK_SYNC_COMPUTE) && (dst_kinds & HK_SYNC_COMPUTE));
+         : ((src_kinds & HK_SYNC_COMPUTE) &&
+            (dst_kinds & (HK_SYNC_COMPUTE |
+                          (!cmd->state.cs.cdm_stream_has_images
+                              ? HK_SYNC_XFER
+                              : 0))));
    const bool weak_alias_ok = !alias_scope || no_cache_flush;
    /* Copies and fills that reach their memory through its only address see
     * each other's writes without memory scope, whatever else is mapped at a
@@ -5261,7 +5273,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             cs->pending_memory_read_flush = true;
       }
       if (pure_ssbo_weak &&
-          (buffer_only_with_images || defer_optimal_image_writes) &&
+          (buffer_only_with_images || defer_optimal_image_writes ||
+           (allow_non_compute_image_layout &&
+            pDependencyInfo->imageMemoryBarrierCount > 0)) &&
           !no_cache_flush && dev->host_alias.dynamic)
          cmd->linear_img_deferred_ro_tex = true;
       if (!no_cache_flush)

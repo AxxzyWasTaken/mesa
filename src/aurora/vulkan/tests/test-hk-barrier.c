@@ -2264,6 +2264,360 @@ test_deferrable_xfer_visibility_flags(void)
    }
 }
 
+static void
+test_preprocess_lowering(void)
+{
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkPipelineStageFlags2 ind = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkPipelineStageFlags2 pre =
+      VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+   const VkAccessFlags2 ind_r = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+   const VkAccessFlags2 pre_r = VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+   const VkAccessFlags2 pre_w = VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT;
+   const VkAccessFlags2 mw = VK_ACCESS_2_MEMORY_WRITE_BIT;
+   const VkAccessFlags2 sr = VK_ACCESS_2_SHADER_READ_BIT;
+
+   /* Batched source scope naming another stage alongside COMMAND_PREPROCESS
+    * lowers COMMAND_PREPROCESS -> DRAW_INDIRECT and COMMAND_PREPROCESS_READ ->
+    * INDIRECT_COMMAND_READ while preserving MEMORY_WRITE and other stages. */
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = all | ind | pre,
+      .srcAccessMask = mw | ind_r | pre_r,
+      .dstStageMask = comp,
+      .dstAccessMask = sr,
+   };
+   VkDependencyInfo in = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   VkDependencyInfo out = {0};
+   VkMemoryBarrier2 out_mb = {0};
+   check("preprocess: batched src with MEMORY_WRITE lowers",
+         hk_dependency_reads_preprocess(&in), 1);
+   hk_dependency_lower_preprocess(&in, &out, &out_mb, NULL, NULL);
+   check("preprocess: lowered srcStageMask clears COMMAND_PREPROCESS",
+         (out_mb.srcStageMask & pre) == 0 &&
+            out_mb.srcStageMask == (all | ind),
+         1);
+   check("preprocess: lowered srcAccessMask preserves MEMORY_WRITE",
+         (out_mb.srcAccessMask & pre_r) == 0 &&
+            out_mb.srcAccessMask == (mw | ind_r),
+         1);
+
+   /* Same for buffer barriers. */
+   VkBufferMemoryBarrier2 bb = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = comp | pre,
+      .srcAccessMask = mw | pre_r,
+      .dstStageMask = comp,
+      .dstAccessMask = sr,
+   };
+   VkDependencyInfo bin = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bb,
+   };
+   VkBufferMemoryBarrier2 out_bb = {0};
+   check("preprocess: batched buffer src with MEMORY_WRITE lowers",
+         hk_dependency_reads_preprocess(&bin), 1);
+   hk_dependency_lower_preprocess(&bin, &out, NULL, &out_bb, NULL);
+   check("preprocess: lowered buffer src replaces pre with DRAW_INDIRECT",
+         out_bb.srcStageMask == (comp | ind) &&
+            out_bb.srcAccessMask == (mw | ind_r),
+         1);
+
+   /* Standalone srcStage == COMMAND_PREPROCESS with MEMORY_WRITE stays unlowered. */
+   mb.srcStageMask = pre;
+   mb.srcAccessMask = mw | pre_r;
+   check("preprocess: standalone src COMMAND_PREPROCESS + MEMORY_WRITE unlowered",
+         hk_dependency_reads_preprocess(&in), 0);
+
+   /* Explicit COMMAND_PREPROCESS_WRITE stays unlowered even in batched src. */
+   mb.srcStageMask = all | pre;
+   mb.srcAccessMask = pre_w | pre_r;
+   check("preprocess: src COMMAND_PREPROCESS_WRITE unlowered",
+         hk_dependency_reads_preprocess(&in), 0);
+
+   /* Destination scope with MEMORY_WRITE stays unlowered even when batched. */
+   mb.srcStageMask = comp;
+   mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+   mb.dstStageMask = all | ind | pre;
+   mb.dstAccessMask = mw | ind_r | pre_r;
+   check("preprocess: dst batched COMMAND_PREPROCESS + MEMORY_WRITE unlowered",
+         hk_dependency_reads_preprocess(&in), 0);
+
+   /* Destination scope with COMMAND_PREPROCESS_WRITE stays unlowered. */
+   mb.dstAccessMask = pre_w;
+   check("preprocess: dst COMMAND_PREPROCESS_WRITE unlowered",
+         hk_dependency_reads_preprocess(&in), 0);
+
+   /* Mixed: batched src with MEMORY_WRITE lowers while dst with MEMORY_WRITE
+    * remains untouched. */
+   mb.srcStageMask = all | pre;
+   mb.srcAccessMask = mw | pre_r;
+   mb.dstStageMask = all | pre;
+   mb.dstAccessMask = mw | pre_r;
+   check("preprocess: mixed batched src lowers even when dst has MEMORY_WRITE",
+         hk_dependency_reads_preprocess(&in), 1);
+   hk_dependency_lower_preprocess(&in, &out, &out_mb, NULL, NULL);
+   check("preprocess: mixed lowers src only and preserves dst unlowered",
+         out_mb.srcStageMask == (all | ind) &&
+            out_mb.srcAccessMask == (mw | ind_r) &&
+            out_mb.dstStageMask == (all | pre) &&
+            out_mb.dstAccessMask == (mw | pre_r),
+         1);
+}
+
+static void
+test_compute_stream_ssbo_layout_and_xfer_dst(void)
+{
+   const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+   const VkPipelineStageFlags2 clear = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+   const VkPipelineStageFlags2 all_xfer = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+   const uint32_t base =
+      HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
+      HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES;
+   const uint32_t allow_att = HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES;
+   const uint32_t allow_xfer_w = HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE;
+   const uint32_t allow_img_layout = HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT;
+   const uint32_t allow_non_cs_layout =
+      HK_CDM_SSBO_BARRIER_ALLOW_NON_COMPUTE_IMAGE_LAYOUT;
+   const uint32_t allow_xfer_dst = HK_CDM_SSBO_BARRIER_ALLOW_XFER_DST;
+
+   VkMemoryBarrier2 cs_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = cs,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = COLOR,
+      .srcAccessMask = CW,
+      .dstStageMask = cs,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_mb,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   };
+
+   /* Batched RTV -> SRV transition requires ALLOW_ATT_WRITE_IMAGES plus either
+    * ALLOW_IMAGE_LAYOUT or ALLOW_NON_COMPUTE_IMAGE_LAYOUT. */
+   check("layout_ex: RTV->SRV rejected without layout flag",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep, base | allow_att), 0);
+   check("layout_ex: RTV->SRV rejected without ALLOW_ATT_WRITE_IMAGES",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep,
+                                                 base | allow_img_layout),
+         0);
+   check("layout_ex: RTV->SRV admitted with ALLOW_IMAGE_LAYOUT | ALLOW_ATT",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, base | allow_att | allow_img_layout),
+         1);
+   check("layout_ex: RTV->SRV admitted with ALLOW_NON_COMPUTE_IMAGE_LAYOUT | ALLOW_ATT",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, base | allow_att | allow_non_cs_layout),
+         1);
+
+   /* Batched DSV -> SRV transition. */
+   ib.srcStageMask = LATE;
+   ib.srcAccessMask = ZW;
+   ib.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+   check("layout_ex: DSV->SRV admitted with ALLOW_NON_COMPUTE_IMAGE_LAYOUT | ALLOW_ATT",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, base | allow_att | allow_non_cs_layout),
+         1);
+   check("layout_ex: DSV->SRV rejected without ALLOW_ATT_WRITE_IMAGES",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep,
+                                                 base | allow_non_cs_layout),
+         0);
+
+   /* Batched COPY_DEST -> SRV transition (TRANSFER_WRITE and transfer-only
+    * MEMORY_WRITE). */
+   ib.srcStageMask = copy;
+   ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   check("layout_ex: COPY_DEST->SRV rejected without layout flag",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep, base | allow_xfer_w), 0);
+   check("layout_ex: COPY_DEST->SRV rejected without ALLOW_XFER_WRITE",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep,
+                                                 base | allow_non_cs_layout),
+         0);
+   check("layout_ex: COPY_DEST->SRV admitted with ALLOW_IMAGE_LAYOUT | ALLOW_XFER_WRITE",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, base | allow_xfer_w | allow_img_layout),
+         1);
+   check("layout_ex: COPY_DEST->SRV admitted with ALLOW_NON_COMPUTE_IMAGE_LAYOUT | ALLOW_XFER_WRITE",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, base | allow_xfer_w | allow_non_cs_layout),
+         1);
+   ib.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+   check("layout_ex: COPY_DEST->SRV transfer-only MEMORY_WRITE admitted",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, base | allow_xfer_w | allow_non_cs_layout),
+         1);
+
+   /* Batched SRV -> UAV read-only transition admitted with
+    * ALLOW_NON_COMPUTE_IMAGE_LAYOUT. */
+   ib.srcStageMask = cs;
+   ib.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+   ib.dstStageMask = cs;
+   ib.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   ib.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+   check("layout_ex: SRV->UAV WAR admitted with ALLOW_NON_COMPUTE_IMAGE_LAYOUT",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep,
+                                                 base | allow_non_cs_layout),
+         1);
+
+   /* Negative guards for ALLOW_NON_COMPUTE_IMAGE_LAYOUT: compute write layout
+    * changes, visibility-only halves (srcAccess==0 && dstAccess!=0),
+    * UNDEFINED / PREINITIALIZED / ZERO_INITIALIZED_EXT, newLayout==UNDEFINED,
+    * QFOTs, and standalone non-compute transitions all reject. */
+   const VkAccessFlags2 compute_writes[] = {
+      VK_ACCESS_2_SHADER_WRITE_BIT,
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+      VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(compute_writes); ++i) {
+      ib.srcStageMask = cs;
+      ib.srcAccessMask = compute_writes[i];
+      ib.dstStageMask = cs;
+      ib.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+      ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+      ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      check("layout_ex: compute write layout change rejected without ALLOW_IMAGE_LAYOUT",
+            hk_dependency_is_compute_stream_ssbo_ex(
+               &dep, base | allow_att | allow_xfer_w | allow_non_cs_layout),
+            0);
+      check("layout_ex: compute write layout change admitted with ALLOW_IMAGE_LAYOUT",
+            hk_dependency_is_compute_stream_ssbo_ex(&dep,
+                                                    base | allow_img_layout),
+            1);
+   }
+
+   ib.srcStageMask = cs;
+   ib.srcAccessMask = 0;
+   ib.dstStageMask = cs;
+   ib.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+   ib.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+   check("layout_ex: visibility-only layout change rejected with ALLOW_NON_COMPUTE_IMAGE_LAYOUT",
+         hk_dependency_is_compute_stream_ssbo_ex(&dep,
+                                                 base | allow_non_cs_layout),
+         0);
+
+   ib.srcStageMask = COLOR;
+   ib.srcAccessMask = CW;
+   ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   check("layout_ex: UNDEFINED oldLayout rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, base | allow_att | allow_img_layout | allow_non_cs_layout),
+         0);
+
+   ib.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+   check("layout_ex: PREINITIALIZED oldLayout rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, base | allow_att | allow_img_layout | allow_non_cs_layout),
+         0);
+
+   ib.oldLayout = VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT;
+   check("layout_ex: ZERO_INITIALIZED_EXT oldLayout rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, base | allow_att | allow_img_layout | allow_non_cs_layout),
+         0);
+
+   ib.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+   ib.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   check("layout_ex: UNDEFINED newLayout rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &dep, base | allow_att | allow_img_layout | allow_non_cs_layout),
+         0);
+
+   ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   VkDependencyInfo standalone_att = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   };
+   check("layout_ex: standalone RTV->SRV without compute producer rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &standalone_att,
+            base | allow_att | allow_img_layout | allow_non_cs_layout),
+         0);
+
+   /* HK_CDM_SSBO_BARRIER_ALLOW_XFER_DST: admits COMPUTE -> COPY/CLEAR/ALL_TRANSFER
+    * while rejecting BLIT, RESOLVE, HOST, and COPY -> COPY (no compute src). */
+   VkMemoryBarrier2 xfer_dst_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = copy,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+   };
+   VkDependencyInfo xfer_dst_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &xfer_dst_mb,
+   };
+   check("xfer_dst: COMPUTE->COPY rejected without ALLOW_XFER_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(&xfer_dst_dep, base), 0);
+   check("xfer_dst: COMPUTE->COPY admitted with ALLOW_XFER_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(&xfer_dst_dep,
+                                                 base | allow_xfer_dst),
+         1);
+   xfer_dst_mb.dstStageMask = clear;
+   xfer_dst_mb.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   check("xfer_dst: COMPUTE->CLEAR admitted with ALLOW_XFER_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(&xfer_dst_dep,
+                                                 base | allow_xfer_dst),
+         1);
+   xfer_dst_mb.dstStageMask = all_xfer;
+   xfer_dst_mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+   check("xfer_dst: COMPUTE->ALL_TRANSFER admitted with ALLOW_XFER_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(&xfer_dst_dep,
+                                                 base | allow_xfer_dst),
+         1);
+
+   xfer_dst_mb.dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+   check("xfer_dst: COMPUTE->BLIT rejected even with ALLOW_XFER_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(&xfer_dst_dep,
+                                                 base | allow_xfer_dst),
+         0);
+   xfer_dst_mb.dstStageMask = VK_PIPELINE_STAGE_2_RESOLVE_BIT;
+   check("xfer_dst: COMPUTE->RESOLVE rejected even with ALLOW_XFER_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(&xfer_dst_dep,
+                                                 base | allow_xfer_dst),
+         0);
+   xfer_dst_mb.dstStageMask = copy | VK_PIPELINE_STAGE_2_HOST_BIT;
+   check("xfer_dst: COMPUTE->COPY|HOST rejected even with ALLOW_XFER_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(&xfer_dst_dep,
+                                                 base | allow_xfer_dst),
+         0);
+   xfer_dst_mb.srcStageMask = copy;
+   xfer_dst_mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   xfer_dst_mb.dstStageMask = copy;
+   check("xfer_dst: COPY->COPY (no compute producer) rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &xfer_dst_dep, base | allow_xfer_w | allow_xfer_dst),
+         0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2304,6 +2658,8 @@ main(int argc, char **argv)
    test_xfer_only();
    test_render_stores();
    test_deferrable_xfer_visibility_flags();
+   test_preprocess_lowering();
+   test_compute_stream_ssbo_layout_and_xfer_dst();
    check_reason_name_oob();
    check_external_access();
    check_external_queue_family();

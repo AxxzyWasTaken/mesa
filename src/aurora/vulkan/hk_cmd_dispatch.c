@@ -3067,9 +3067,8 @@ hk_agx3_shader_accesses_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                        const struct hk_linked_shader *linked)
 {
    return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-          s->info.reads_texel_buffers || s->b.info.uses_ray_traversal ||
-          s->info.writes_images || s->info.reads_images ||
-          s->b.info.texture_state_count != 0 ||
+          s->info.reads_texel_buffers || s->info.writes_images ||
+          s->info.reads_images || s->b.info.texture_state_count != 0 ||
           s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
           s->b.info.uses_txf || (linked && linked->b.uses_txf);
 }
@@ -3393,12 +3392,19 @@ hk_precomp_is_pure_global_mem(enum libagx_program idx,
    case LIBAGX_BUILD_INDIRECT_VDM:
    case LIBAGX_BUILD_INDIRECT_VDM_COALESCE:
    case LIBAGX_PATCH_VDM_INDIRECT_COUNT:
+   case LIBAGX_PATCH_VDM_INDIRECT_COUNT_BATCH:
    case LIBAGX_G17P_PATCH_MESH_SKIP:
    case LIBAGX_DRAW_INDIRECT_BYTE_COUNT:
    case LIBAGX_M5_TASK_DISPATCH:
+   case LIBAGX_INCREMENT_IA_MULTI:
    case LIBAGX_M5_COUNT_TASK_INVOCATIONS:
    case LIBAGX_TASK_SETUP:
+   case LIBAGX_MESH_CONSERVATIVE_PREP:
+   case LIBAGX_MESH_CONSERVATIVE_PREP_BATCH:
+   case LIBAGX_MESH_CONSERVATIVE_FINISH:
+   case LIBAGX_MESH_CONSERVATIVE_FINISH_BATCH:
    case LIBAGX_CONDITIONAL_RENDER:
+   case LIBAGX_CONDITIONAL_RENDER_MULTI:
    case LIBAGX_WRITE_ADJ_INDICES:
    case LIBAGX_WRITE_ADJ_INDICES_INDIRECT:
    case LIBAGX_DRAW_WITHOUT_ADJ:
@@ -3411,8 +3417,16 @@ hk_precomp_is_pure_global_mem(enum libagx_program idx,
    case LIBAGX_DRAW_ROBUST_INDEX_JOBS_0:
    case LIBAGX_DRAW_ROBUST_INDEX_JOBS_1:
    case LIBAGX_DRAW_ROBUST_INDEX_JOBS_2:
+   /* LIBAGX_TRACE_RAYS_SELECT_{SETUP,LAUNCH} read the shader binding table
+    * and launch a linked raygen kernel, so keep them flushing
+    * pending_ssbo_image_flush (see test_trace_rays_select_flush). */
+   case LIBAGX_TRACE_RAYS_INDIRECT_SETUP:
    case LIBAGX_G18_NOOP:
    case LIBAGX_G18_INDIRECT_LAUNCH:
+   case LIBAGX_DGC_PATCH_ROOTS:
+   case LIBAGX_DGC_PATCH_ROOTS_BATCH:
+   case LIBAGX_DGC_SELECT_ACTIONS:
+   case LIBAGX_DGC_WIDEN_INDICES:
    case LIBAGX_INCREMENT_IA:
    case LIBAGX_INCREMENT_IA_RESTART:
    case LIBAGX_INCREMENT_IA_RESTART_NONNULL:
@@ -3433,6 +3447,7 @@ hk_precomp_is_pure_global_mem(enum libagx_program idx,
    case LIBAGX_PREFIX_SUM_GEOM:
    case LIBAGX_PREFIX_SUM_TESS_0:
    case LIBAGX_PREFIX_SUM_TESS_1:
+   case LIBAGX_PREFIX_SUM_TESS_BATCH:
    case LIBAGX_LINE_STIPPLE_SETUP:
    case LIBAGX_COPY_QUERY_0:
    case LIBAGX_COPY_QUERY_1:
@@ -3453,6 +3468,7 @@ hk_precomp_is_pure_global_mem(enum libagx_program idx,
    case LIBAGX_COPY_XFB_COUNTERS:
    case LIBAGX_MERGE_OCCLUSION:
    case LIBAGX_INCREMENT_STATISTIC:
+   case LIBAGX_COUNT_EVENT_RESET:
    case LIBAGX_INCREMENT_CS_INVOCATIONS:
    case LIBAGX_SETUP_INDIRECT_DISPATCH:
    case LIBAGX_WRITE_U32S:
@@ -3460,6 +3476,7 @@ hk_precomp_is_pure_global_mem(enum libagx_program idx,
    case LIBAGX_COPY_TIMESTAMPS:
    case LIBAGX_WRITE_U32:
    case LIBAGX_TESS_SETUP_INDIRECT:
+   case LIBAGX_TESS_SETUP_INDIRECT_BATCH:
    case LIBAGX_TESS_ISOLINE_0:
    case LIBAGX_TESS_ISOLINE_1:
    case LIBAGX_TESS_TRI_0:
@@ -3479,7 +3496,16 @@ hk_precomp_needs_ssbo_flush(struct hk_cmd_buffer *cmd,
                             enum libagx_program idx, struct agx_grid grid,
                             bool g17p)
 {
-   if (cs != cmd->current_cs.cs || !hk_precomp_is_pure_global_mem(idx, prog) ||
+   /* Aligned buffer copies/fills (LIBAGX_COPY_UINT4 / LIBAGX_FILL_UINT4) are
+    * omitted from hk_precomp_is_pure_global_mem() because linear-image meta
+    * callers invoke them without xfer_global_store_recording. When the caller
+    * explicitly sets xfer_global_store_recording, they touch only raw global
+    * buffer memory like LIBAGX_COPY_UINT / LIBAGX_COPY_UCHAR / LIBAGX_FILL. */
+   const bool pure_global =
+      hk_precomp_is_pure_global_mem(idx, prog) ||
+      (cmd->state.xfer_global_store_recording && prog && !prog->info.uses_txf &&
+       (idx == LIBAGX_COPY_UINT4 || idx == LIBAGX_FILL_UINT4));
+   if (cs != cmd->current_cs.cs || !pure_global ||
        cmd->state.cs.cdm_stream_has_images ||
        !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
        hk_cmd_alias_scope(cmd) || HK_PERF(dev, FULLCDMBARRIER))
@@ -4728,15 +4754,9 @@ hk_fs2cs_build_uniform_ranges(struct hk_cmd_buffer *cmd,
    return true;
 }
 
-bool
-hk_fs2cs_needs_ssbo_flush(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
-                          const struct hk_shader *s,
-                          const struct hk_linked_shader *linked)
+static bool
+hk_fs2cs_writes_aliasing_color_att(const struct hk_cmd_buffer *cmd)
 {
-   if (cs->pending_memory_read_flush &&
-       cmd->state.gfx.descriptors.buffer_active != 0)
-      return true;
-
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       const struct hk_image_view *iv = render->color_att[i].iview;
@@ -4747,6 +4767,20 @@ hk_fs2cs_needs_ssbo_flush(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                                      vk_img->external_handle_types))
          return true;
    }
+   return false;
+}
+
+bool
+hk_fs2cs_needs_ssbo_flush(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                          const struct hk_shader *s,
+                          const struct hk_linked_shader *linked)
+{
+   if (cs->pending_memory_read_flush &&
+       cmd->state.gfx.descriptors.buffer_active != 0)
+      return true;
+
+   if (hk_fs2cs_writes_aliasing_color_att(cmd))
+      return true;
 
    return hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked);
 }
@@ -5125,7 +5159,9 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
       cs->stats.cmds++;
       if (cs == cmd->current_cs.cs)
-         hk_cdm_note_image_write(cmd, cs, true);
+         hk_cdm_note_image_write(cmd, cs,
+                                 s->info.reads_texel_buffers ||
+                                    hk_fs2cs_writes_aliasing_color_att(cmd));
       return true;
    }
 
@@ -5163,8 +5199,11 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (s->b.info.rodata.size_16 || s->b.info.has_preamble)
       hk_cmd_buffer_retain_bo(cmd, s->bo);
 
-   hk_agx3_prepare_cdm_dispatch_ex(
-      cmd, cs, hk_fs2cs_needs_ssbo_flush(cmd, cs, s, linked), true);
+   const bool writes_texel_or_alias =
+      s->info.reads_texel_buffers || hk_fs2cs_writes_aliasing_color_att(cmd);
+   hk_agx3_prepare_cdm_launch_ex(
+      cmd, cs, hk_fs2cs_needs_ssbo_flush(cmd, cs, s, linked), true,
+      writes_texel_or_alias, false);
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    const bool can_overlap =
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
@@ -5206,7 +5245,7 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->stats.cmds++;
    cs->fs2cs_flushed = false;
    if (cs == cmd->current_cs.cs)
-      hk_cdm_note_image_write(cmd, cs, true);
+      hk_cdm_note_image_write(cmd, cs, writes_texel_or_alias);
    return true;
 }
 
@@ -5306,8 +5345,11 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (unlikely(cs->pending_indirect.size))
       hk_flush_pending_indirect(cmd, cs);
 
-   hk_agx3_prepare_cdm_dispatch_ex(
-      cmd, cs, hk_fs2cs_needs_ssbo_flush(cmd, cs, s, linked), true);
+   const bool writes_texel_or_alias =
+      s->info.reads_texel_buffers || hk_fs2cs_writes_aliasing_color_att(cmd);
+   hk_agx3_prepare_cdm_launch_ex(
+      cmd, cs, hk_fs2cs_needs_ssbo_flush(cmd, cs, s, linked), true,
+      writes_texel_or_alias, false);
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    const bool can_overlap =
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
@@ -5351,7 +5393,7 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->stats.cmds++;
    cs->fs2cs_flushed = false;
    if (cs == cmd->current_cs.cs)
-      hk_cdm_note_image_write(cmd, cs, true);
+      hk_cdm_note_image_write(cmd, cs, writes_texel_or_alias);
    return true;
 }
 
