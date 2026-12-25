@@ -494,6 +494,9 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
       legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
       array_multisample;
    const bool interchange = legacy->layout == AGX_LAYOUT_INTERCHANGE;
+   /* The extension of a linear image holds its layer count and stride. */
+   const bool linear_array = gen9 && array && legacy->extended &&
+                             legacy->layout == AGX_LAYOUT_LINEAR;
    const bool compressed_gen9 =
       legacy->compressed && gen9 &&
       (legacy->layout == AGX_LAYOUT_GPU ||
@@ -544,12 +547,14 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
         (legacy->layout == AGX_LAYOUT_LINEAR || legacy->level != 0 ||
          legacy->levels != 1 || legacy->unk_mipmapped ||
          (legacy->compressed && !compressed_gen9 && !compressed_gen10_msaa))) ||
-       (legacy->extended != legacy->compressed) ||
+       (legacy->extended != (legacy->compressed || linear_array)) ||
        (legacy->layout == AGX_LAYOUT_LINEAR || interchange
            ? legacy->stride < 12 || legacy->stride > UINT32_MAX - 4
            : legacy->stride != 0) ||
        (!legacy->compressed && legacy->acceleration_buffer) ||
-       legacy->depth_linear != 1 || legacy->layer_stride_linear ||
+       (!linear_array &&
+        (legacy->depth_linear != 1 || legacy->layer_stride_linear)) ||
+       (linear_array && legacy->layers != 1) ||
        legacy->level_offset_sw || legacy->aligned_width_msaa_sw ||
        legacy->sample_count_log2_sw || legacy->tile_width_sw != 1 ||
        legacy->tile_height_sw != 1 || legacy->layer_stride_sw ||
@@ -591,6 +596,10 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
                     agx3_generation, &fields, legacy->layers, samples, &packed)
                : agx_pbe_agx3_2d_multisample_pack(agx3_generation, &fields,
                                                   samples, &packed))
+      : linear_array
+         ? agx_pbe_agx3_2d_linear_array_pack(
+              agx3_generation, &fields, legacy->depth_linear,
+              legacy->layer_stride_linear + 0x80, &packed)
       : layered
          ? (array ? agx_pbe_agx3_2d_array_mip_pack(
                        agx3_generation, &fields, legacy->layers, legacy->level,

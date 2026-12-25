@@ -809,10 +809,13 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          }
 
          /* A single-layer BG/EOT descriptor is 2D even when the API view
-          * is an array. It does not need the linear array-stride extension. */
+          * is an array. It does not need the linear array-stride extension.
+          * A spilled render target is an array even when the API view is 2D,
+          * and Gen9 has linear arrays only with the extension. */
          if (layout->tiling == AIL_TILING_LINEAR &&
-             hk_image_view_type_is_array(view->vk.view_type) &&
-             (layers > 1 || cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY)) {
+             cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY &&
+             (generation == AGX_DESCRIPTOR_GENERATION_9 ||
+              hk_image_view_type_is_array(view->vk.view_type))) {
 
             cfg.depth_linear = layers;
             cfg.layer_stride_linear = (layout->layer_stride_B - 0x80);
@@ -1483,9 +1486,10 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
             const struct ail_layout *layout =
                &image->planes[view->planes[p].image_plane].layout;
             const unsigned level = view->vk.base_mip_level;
+            /* Linear images have no tiles. */
             view->planes[p].emrt_aligned_width =
                align(u_minify(layout->width_px, level),
-                     layout->tilesize_el[level].width_el);
+                     MAX2(layout->tilesize_el[level].width_el, 1));
             VkResult result = hk_image_view_heap_add(
                dev, view, replay, p, HK_VIEW_HEAP_EMRT_READ,
                &view->planes[p].emrt_texture,
