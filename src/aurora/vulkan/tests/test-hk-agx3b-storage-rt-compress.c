@@ -6254,6 +6254,122 @@ test_render_pack_pure_buffer_pregfx_and_contrasting(void)
    mock_device_finish(&m);
 }
 
+static void
+test_deferred_clear_retain_g17p_storage_and_barrier_init(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_a_h = VK_NULL_HANDLE, img_b_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_a_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &img_b_h) == VK_SUCCESS);
+   struct hk_image *img_a = hk_image_from_handle(img_a_h);
+   struct hk_image *img_b = hk_image_from_handle(img_b_h);
+
+   struct hk_device_memory local_mem = {0};
+   img_a->planes[0].mem = &local_mem;
+   img_a->planes[0].addr = UINT64_C(0x9a00000000);
+   img_a->va_bind_tracked = true;
+   img_a->has_va_alias = 0;
+   img_b->planes[0].mem = &local_mem;
+   img_b->planes[0].addr = UINT64_C(0x9b00000000);
+   img_b->va_bind_tracked = true;
+   img_b->has_va_alias = 0;
+
+   hk_g17p_storage_note_storage_view(m.dev, img_a);
+   hk_g17p_storage_note_storage_view(m.dev, img_b);
+
+   struct vk_command_pool pool = { .queue_family_index = 0 };
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &m.dev->vk;
+   cmd.vk.pool = &pool;
+   list_inithead(&cmd.control_streams);
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+
+   struct hk_cs fake_vdm = { .type = HK_CS_VDM };
+
+   /* 1. Kept-VDM deferred clear in strict attachment-only + layout_hidden state
+    * on a non-aliased g17p_storage_decomp image MUST NOT trigger a flush inside
+    * hk_g17p_storage_flush_dirty_compute() (observable via deferred_clear_hold
+    * remaining true and deferred_clear_count staying 1). */
+   cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = img_a,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .vdm_cs = &fake_vdm,
+      .from_gfx = true,
+      .layout_hidden = true,
+      .att_layout_only = true,
+   };
+   cmd.state.deferred_clear_count = 1;
+   cmd.state.deferred_clear_flushing = true;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(cmd.state.deferred_clear_hold);
+   assert(cmd.state.deferred_clear_count == 1);
+
+   /* Exposed (!layout_hidden), aliased (has_va_alias=1), or non-VDM entry MUST
+    * still trigger the flush path (clearing deferred_clear_hold). */
+   cmd.state.deferred_clear[0].layout_hidden = false;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+   cmd.state.deferred_clear[0].layout_hidden = true;
+
+   img_a->has_va_alias = 1;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+   img_a->has_va_alias = 0;
+
+   cmd.state.deferred_clear[0].vdm_cs = NULL;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+   cmd.state.deferred_clear[0].vdm_cs = &fake_vdm;
+
+   /* 2. brl_discard_init_prepare() retains disjoint kept-VDM att_layout_only
+    * deferred clear on img_a when img_b needs a metadata reset, while flushing
+    * when img_a itself is transitioned or barrier_buf_alias_flush triggers! */
+   cmd.state.deferred_clear_flushing = false;
+   cmd.state.deferred_clear[0].carried_across_draw = true;
+   VkImageMemoryBarrier2 bar_b = make_img_barrier(
+      img_b_h, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+   VkDependencyInfo dep_b = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar_b,
+   };
+   uint16_t dst_kinds = 0;
+   assert(brl_discard_init_prepare(&cmd, &dep_b, 0, &dst_kinds));
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(cmd.state.deferred_clear[0].image == img_a);
+   util_dynarray_clear(&cmd.g17p_storage.barrier_ops);
+
+   /* Transitioning img_a itself flushes img_a's deferred clear (leaving its
+    * carried_across_draw kept VDM in place and dropping it from deferred_clear). */
+   VkImageMemoryBarrier2 bar_a = make_img_barrier(
+      img_a_h, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+   VkDependencyInfo dep_a = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar_a,
+   };
+   assert(brl_discard_init_prepare(&cmd, &dep_a, 0, &dst_kinds));
+   assert(cmd.state.deferred_clear_count == 0);
+   util_dynarray_clear(&cmd.g17p_storage.barrier_ops);
+
+   img_a->planes[0].mem = NULL;
+   img_b->planes[0].mem = NULL;
+   hk_DestroyImage(device, img_a_h, NULL);
+   hk_DestroyImage(device, img_b_h, NULL);
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   mock_device_finish(&m);
+}
+
 int
 main(void)
 {
@@ -6295,5 +6411,6 @@ main(void)
    test_merged_pass_and_initial_transition_general_decomp();
    test_clear_preserve_layout_hidden();
    test_render_pack_pure_buffer_pregfx_and_contrasting();
+   test_deferred_clear_retain_g17p_storage_and_barrier_init();
    return 0;
 }

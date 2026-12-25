@@ -9777,11 +9777,15 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
                                        cmd->conditional_meta))
       cmd->sync.indirect = true;
-   if (app)
+   const bool saved_dc_retain = cmd->state.deferred_clear_compute_retain;
+   if (app) {
       cmd->zclear.shader_depth++;
+      cmd->state.deferred_clear_compute_retain = true;
+   }
    dispatch_grid_shader_impl(cmd, s, grid, in_threads);
    if (app)
       cmd->zclear.shader_depth--;
+   cmd->state.deferred_clear_compute_retain = saved_dc_retain;
    cmd->sync.indirect = indirect;
 }
 
@@ -9818,8 +9822,11 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
           !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER))
             ? AGX_BARRIER_NONE
             : AGX_BARRIER_ALL;
+      const bool saved_dc_retain = cmd->state.deferred_clear_compute_retain;
+      cmd->state.deferred_clear_compute_retain = false;
       const uint64_t patched = hk_apply_conditional_rendering(
          cmd, desc->root.cs.group_count_addr, 3, cond_barrier);
+      cmd->state.deferred_clear_compute_retain = saved_dc_retain;
       if (!patched)
          return;
 
