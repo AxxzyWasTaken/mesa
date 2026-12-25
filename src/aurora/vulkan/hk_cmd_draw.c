@@ -16501,6 +16501,15 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
    const uint32_t stage_bit = BITFIELD_BIT(stage);
    const struct hk_api_shader *src_shader = upgraded_tier1 ? tier0_orig : shader;
 
+   if (shader && !shader->no_physical_access)
+      cmd->state.gfx.physical_access_stages |= stage_bit;
+   else
+      cmd->state.gfx.physical_access_stages &= ~stage_bit;
+   if (shader && !shader->cover_no_physical_writes)
+      cmd->state.gfx.physical_write_stages |= stage_bit;
+   else
+      cmd->state.gfx.physical_write_stages &= ~stage_bit;
+
    if (likely(!src_shader || src_shader->fast_bind_only)) {
       cmd->state.gfx.border_free_stages &= ~stage_bit;
       cmd->state.gfx.minmax_free_stages &= ~stage_bit;
@@ -31518,6 +31527,7 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    hk_fs2cs_flush_pending(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
 
    const struct hk_addr_range addr_range =
       hk_buffer_addr_range(buffer, offset, size, true);
@@ -31591,6 +31601,7 @@ hk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
    for (uint32_t i = 0; i < bindingCount; i++) {
       VK_FROM_HANDLE(hk_buffer, buffer, pBuffers[i]);
       hk_cmd_note_alias_fd_buffer(cmd, buffer);
+      hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
       uint32_t idx = firstBinding + i;
 
       uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
@@ -34361,6 +34372,8 @@ hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->current = out;
    cs->stats.calls += draws;
    cs->stats.cmds += draws;
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+      hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    cmd->state.gfx.direct_draw_fast.arm_state = HK_AGX3_ARM_USED;
    if (unlikely(hk_attachmentless_render(cs)))
       hk_note_attachmentless_draws(cmd, cs, draws);
@@ -34965,6 +34978,10 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          continue;
 
       cs->stats.calls++;
+      if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages)) {
+         hk_cs_note_bda_access(cmd, cs,
+                               cmd->state.gfx.physical_write_stages != 0);
+      }
       hk_upload_stat(cmd, draws, 1);
 
       /* Without geometry or tessellation the primitives generated are the
@@ -35370,6 +35387,8 @@ hk_record_mesh_launch_continuation(
    }
    cs->current += AGX_VDM_MESH_DISPATCH_LENGTH;
    cs->stats.calls++;
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+      hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    hk_note_attachmentless_draws(cmd, cs, 1);
    cs->stats.cmds++;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
@@ -35456,6 +35475,8 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
          cs->anatomy_cover_miss = "draw_state(mesh)";
    }
    cs->stats.calls++;
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+      hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    hk_upload_stat(cmd, draws, 1);
    hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images(cmd, cs);
@@ -36168,6 +36189,8 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
          cs->anatomy_cover_miss = "draw_state(mesh)";
    }
    cs->stats.calls++;
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+      hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    hk_upload_stat(cmd, draws, 1);
    hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images_ex(cmd, cs, true);
@@ -36405,6 +36428,8 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
          cs->anatomy_cover_miss = "draw_state(mesh)";
    }
    cs->stats.calls++;
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+      hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    hk_upload_stat(cmd, draws, 1);
    hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images(cmd, cs);
@@ -36445,6 +36470,7 @@ hk_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer, VkBuffer buffer,
    hk_fs2cs_flush_pending(cmd);
    VK_FROM_HANDLE(hk_buffer, src, buffer);
    hk_cmd_note_alias_fd_buffer(cmd, src);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), src);
    const VkDrawIndirect2InfoKHR info = {
       .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
       .addressRange =
@@ -36471,6 +36497,8 @@ hk_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer buff
    VK_FROM_HANDLE(hk_buffer, count, countBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, src);
    hk_cmd_note_alias_fd_buffer(cmd, count);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), src);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), count);
    const VkDrawIndirectCount2InfoKHR info = {
       .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
       .addressRange =
@@ -36985,6 +37013,8 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       return;
 
    cs->stats.calls++;
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+      hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    hk_upload_stat(cmd, draws, 1);
    if (batch) {
       /* A HAL300 Index List carries no restart value: the kernel writes it
@@ -38439,6 +38469,8 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    hk_g17p_note_stream_draw(cmd, cs, first_draw);
 
    cs->stats.calls++;
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
+      hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    cs->stats.cmds++;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
@@ -38725,6 +38757,7 @@ hk_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
 
    hk_draw_indirect_inner(commandBuffer, hk_buffer_address_ro(buffer, offset),
                           0, drawCount, stride, true);
@@ -38955,6 +38988,7 @@ hk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
 
    hk_draw_indexed_indirect_inner(
       commandBuffer, hk_buffer_address_ro(buffer, offset), 0, drawCount, stride,
@@ -39839,6 +39873,8 @@ hk_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    hk_cmd_note_alias_fd_buffer(cmd, count_buffer);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), count_buffer);
 
    hk_draw_indirect_count(
       commandBuffer, hk_buffer_address_ro(buffer, offset),
@@ -39858,6 +39894,8 @@ hk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_buffer, count_buffer, countBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    hk_cmd_note_alias_fd_buffer(cmd, count_buffer);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), count_buffer);
 
    hk_draw_indirect_count(
       commandBuffer, hk_buffer_address_ro(buffer, offset),
@@ -40070,6 +40108,7 @@ hk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
    hk_fs2cs_end_deferred_cdm(cmd);
    VK_FROM_HANDLE(hk_buffer, counter, counterBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, counter);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), counter);
 
    perf_debug(cmd, "Draw indirect byte count");
    hk_m5_pass_merge_end_ordered(cmd, "indirect byte count draw");
@@ -40106,6 +40145,7 @@ hk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0; i < bindingCount; i++) {
       VK_FROM_HANDLE(hk_buffer, buffer, pBuffers[i]);
       hk_cmd_note_alias_fd_buffer(cmd, buffer);
+      hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
       uint32_t idx = firstBinding + i;
       uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
 
@@ -40199,6 +40239,7 @@ hk_xfb_counter_buffer_addrs(struct hk_cmd_buffer *cmd,
       VK_FROM_HANDLE(hk_buffer, buffer,
                      pCounterBuffers ? pCounterBuffers[i] : VK_NULL_HANDLE);
       hk_cmd_note_alias_fd_buffer(cmd, buffer);
+      hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
       addrs[i] =
          buffer
             ? hk_buffer_address_rw(
@@ -40260,6 +40301,7 @@ hk_CmdBeginConditionalRenderingEXT(
    hk_flush_deferred_clears(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, pConditionalRenderingBegin->buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
+   hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
    struct hk_conditional_render_state *conditional =
       &cmd->state.conditional;
 
@@ -40416,6 +40458,7 @@ hk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
    hk_fs2cs_end_deferred_cdm(cmd);
    const uint64_t base = pInfo->addressRange.address;
    const uint64_t stride = pInfo->addressRange.stride;
+   hk_device_memory_note_qcopy_gpu_bound_addr(hk_cmd_buffer_device(cmd), base);
 
    hk_foreach_view(cmd) {
       for (unsigned i = 0; i < pInfo->drawCount; ++i)
@@ -40435,6 +40478,9 @@ hk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
    const uint64_t base = pInfo->addressRange.address;
    const uint64_t stride = pInfo->addressRange.stride;
    const uint64_t count_address = pInfo->countAddressRange.address;
+   hk_device_memory_note_qcopy_gpu_bound_addr(hk_cmd_buffer_device(cmd), base);
+   hk_device_memory_note_qcopy_gpu_bound_addr(hk_cmd_buffer_device(cmd),
+                                              count_address);
 
    hk_foreach_view(cmd) {
       for (unsigned i = 0; i < pInfo->maxDrawCount; ++i)
@@ -40509,16 +40555,28 @@ hk_xfb_counter_range_addrs(uint32_t firstCounterRange,
       addrs[i] = infos ? infos[i].addressRange.address : 0;
 }
 
+static void
+hk_note_xfb_counter_addrs_qcopy(struct hk_cmd_buffer *cmd,
+                                uint32_t counterRangeCount,
+                                const uint64_t *addrs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   for (uint32_t i = 0; i < counterRangeCount; ++i)
+      hk_device_memory_note_qcopy_gpu_bound_addr(dev, addrs[i]);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginTransformFeedback2EXT(
    VkCommandBuffer commandBuffer, uint32_t firstCounterRange,
    uint32_t counterRangeCount,
    const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
 {
-   hk_fs2cs_flush_pending(hk_cmd_buffer_from_handle(commandBuffer));
+   struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    uint64_t addrs[MAX_XFB_BUFFERS];
    hk_xfb_counter_range_addrs(firstCounterRange, counterRangeCount,
                               pCounterInfos, addrs);
+   hk_note_xfb_counter_addrs_qcopy(cmd, counterRangeCount, addrs);
    hk_begin_end_xfb(commandBuffer, firstCounterRange, counterRangeCount, addrs,
                     true);
 }
@@ -40529,14 +40587,14 @@ hk_CmdEndTransformFeedback2EXT(
    uint32_t counterRangeCount,
    const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
 {
-   hk_fs2cs_flush_pending(hk_cmd_buffer_from_handle(commandBuffer));
+   struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    uint64_t addrs[MAX_XFB_BUFFERS];
    hk_xfb_counter_range_addrs(firstCounterRange, counterRangeCount,
                               pCounterInfos, addrs);
-   if (pCounterInfos && counterRangeCount) {
-      VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_note_xfb_counter_addrs_qcopy(cmd, counterRangeCount, addrs);
+   if (pCounterInfos && counterRangeCount)
       p_atomic_set(&hk_cmd_buffer_device(cmd)->cover_physical_writes, true);
-   }
    hk_begin_end_xfb(commandBuffer, firstCounterRange, counterRangeCount, addrs,
                     false);
 }

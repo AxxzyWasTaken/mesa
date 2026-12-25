@@ -1469,6 +1469,9 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    if (pCreateInfo->flags & VK_QUERY_POOL_CREATE_RESET_BIT_KHR)
       host_zero_queries(dev, pool, 0, pool->vk.query_count, false);
 
+   if (timestamp && dev->host_qcopy_enabled)
+      p_atomic_set(&dev->has_timestamp_query_pool, true);
+
    *pQueryPool = hk_query_pool_to_handle(pool);
 
    return VK_SUCCESS;
@@ -3963,15 +3966,13 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
       hk_flush_oq_merges(cmd);
 
-   const bool dst_mem_safe =
-      dev->host_qcopy_enabled && hk_buffer_qcopy_dst_mem_is_safe(dst_buffer);
+   const bool dst_mem_eligible =
+      dev->host_qcopy_enabled && hk_buffer_qcopy_dst_mem_is_eligible(dst_buffer);
    const bool host_qcopy_candidate =
-      dev->host_qcopy_enabled &&
+      dst_mem_eligible &&
       pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP && pool->handle != 0 &&
       pool->bo != NULL && hk_query_pool_map(pool) != NULL &&
-      (dst_buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) == 0 &&
-      dst_buffer->va == NULL && dst_buffer->storage_backing_handle != 0 &&
-      dst_mem_safe && dst_buffer->qcopy_dst_mem->bo != NULL &&
+      dst_buffer->qcopy_dst_mem->bo != NULL &&
       dst_buffer->qcopy_dst_mem->bo->dev->ops.bo_mmap_independent &&
       ((dstOffset | stride) & (word_size - 1)) == 0;
 
@@ -4131,13 +4132,28 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    }
 
    if (dev->host_qcopy_enabled) {
-      if (hk_buffer_may_alias_qcopy_dst(dst_buffer))
+      bool dst_eligible_after = dst_mem_eligible;
+      uint64_t dst_bind_gen = 0;
+      if (host_qcopy_candidate) {
+         dst_bind_gen = hk_device_memory_note_qcopy_dst_use(
+            dev, dst_buffer->qcopy_dst_mem);
+         dst_eligible_after = hk_buffer_qcopy_dst_mem_is_eligible(dst_buffer);
+      }
+      if (hk_cmd_track_qcopy_dst_buf(cmd, dst_buffer))
          hk_cs_note_qcopy_dst_write(cs, dst_addr, dst_span_size);
+      if (dst_buffer->qcopy_dst_mem != NULL || dst_buffer->raw_addr_wrapper) {
+         if (p_atomic_read_relaxed(&dev->has_timestamp_query_pool)) {
+            cs->qcopy_dst_has_write = true;
+         } else if (hk_cdm_host_flush_needed(dev) &&
+                    dst_buffer->qcopy_dst_mem &&
+                    !p_atomic_read_relaxed(
+                       &dst_buffer->qcopy_dst_mem->qcopy_unflushed_gpu_write)) {
+            p_atomic_set(&dst_buffer->qcopy_dst_mem->qcopy_unflushed_gpu_write,
+                         true);
+         }
+      }
       const uint32_t alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
-      const bool dst_gpu_readable =
-         (dst_buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0 ||
-         dst_buffer->va != NULL ||
-         dst_buffer->storage_backing_handle == 0 || !dst_mem_safe;
+      const bool dst_gpu_readable = !dst_eligible_after;
       cs->query_copy_dst_gpu_readable |= dst_gpu_readable;
       if (!dst_gpu_readable) {
          if (!cs->query_copy_alias_gen_valid) {
@@ -4181,7 +4197,14 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
                   .dst_stride = stride,
                   .dst_va = dst_addr,
                   .dst_size = dst_span_size,
+                  .dst_mem = dst_mem,
+                  .dst_bind_gen = dst_bind_gen,
+                  .dst_multi_usage = !hk_buffer_qcopy_dst_mem_is_safe(dst_buffer),
                };
+               if (cs->host_qcopies.size == 0) {
+                  cs->qcopy_mem_barrier_gen = cmd->qcopy_xfer_mem_barrier_gen;
+                  cs->qcopy_exec_barrier_gen = cmd->qcopy_xfer_exec_barrier_gen;
+               }
                if (!cs->host_qcopies.data)
                   cs->host_qcopies = UTIL_DYNARRAY_INIT;
                struct hk_host_qcopy_op *slot = util_dynarray_grow(
@@ -4393,17 +4416,15 @@ hk_cmd_copy_query_pool_results_batch(struct hk_cmd_buffer *cmd,
             cs->stats.query_copy_counters +=
                (uint64_t)q->query_count * reports[i];
             if (dev->host_qcopy_enabled) {
-               if (hk_buffer_may_alias_qcopy_dst(q->dst_buffer))
+               if (hk_cmd_track_qcopy_dst_buf(cmd, q->dst_buffer))
                   hk_cs_note_qcopy_dst_write(cs, spans[i].pointer,
                                              spans[i].size);
+               if (q->dst_buffer->qcopy_dst_mem != NULL ||
+                   q->dst_buffer->raw_addr_wrapper)
+                  cs->qcopy_dst_has_write = true;
                const uint32_t alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
-               const bool dst_mem_safe =
-                  hk_buffer_qcopy_dst_mem_is_safe(q->dst_buffer);
                const bool dst_gpu_readable =
-                  (q->dst_buffer->vk.usage &
-                   ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0 ||
-                  q->dst_buffer->va != NULL ||
-                  q->dst_buffer->storage_backing_handle == 0 || !dst_mem_safe;
+                  !hk_buffer_qcopy_dst_mem_is_eligible(q->dst_buffer);
                cs->query_copy_dst_gpu_readable |= dst_gpu_readable;
                if (!dst_gpu_readable) {
                   if (!cs->query_copy_alias_gen_valid) {

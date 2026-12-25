@@ -186,6 +186,7 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
 
    VK_FROM_HANDLE(hk_buffer, buffer, pCreateInfo->buffer);
+   hk_buffer_note_qcopy_gpu_bound(device, buffer);
    const enum pipe_format raw_format =
       hk_format_to_pipe_format(pCreateInfo->format);
    if (!hk_texel_buffer_format_supported(raw_format))

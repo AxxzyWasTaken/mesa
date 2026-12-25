@@ -9838,6 +9838,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          cmd->state.anatomy_as_mode);
    }
    cs->stats.calls++;
+   if (unlikely(!cmd->in_meta && (!api || !api->no_physical_access)))
+      hk_cs_note_bda_access(cmd, cs, !api || !api->cover_no_physical_writes);
    if (cmd->in_meta)
       cs->render_pack_compute_internal = true;
 
@@ -11123,6 +11125,11 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    cs->pack_dispatches++;
    cs->stats.cmds++;
    cs->stats.calls++;
+   if (unlikely(!fast->api_shader || !fast->api_shader->no_physical_access)) {
+      hk_cs_note_bda_access(cmd, cs,
+                            !fast->api_shader ||
+                               !fast->api_shader->cover_no_physical_writes);
+   }
    return true;
 }
 
@@ -11326,6 +11333,8 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
       cmd->state.cs.cdm_stream_has_images = true;
    }
    dispatch(cmd, grid);
+   if (!cmd->m5_rt_capture && cmd->current_cs.cs)
+      hk_cs_note_bda_access(cmd, cmd->current_cs.cs, true);
 
    cmd->state.conditional.active = conditional_active;
 
@@ -11469,6 +11478,7 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   hk_buffer_note_qcopy_gpu_bound(dev, buffer);
 
    uint64_t sparse_map_addr;
    const uint64_t addr =
@@ -11484,6 +11494,7 @@ hk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    hk_copy_pending_drain(cmd);
    hk_cmd_split_query_access_cs(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   hk_device_memory_note_qcopy_gpu_bound_addr(dev, pInfo->addressRange.address);
 
    /* Arguments in a sparse buffer are read as its buffer command reads them;
     * any other address is bound memory, read directly. */

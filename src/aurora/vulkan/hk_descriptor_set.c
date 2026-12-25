@@ -1406,6 +1406,8 @@ get_storage_buffer_address(const VkDescriptorBufferInfo *const info,
       hk_cover_buffer_write_range(buffer, info->offset,
                                   dynamic ? VK_WHOLE_SIZE : info->range,
                                   HK_COVER_WRITE_STORAGE);
+   hk_buffer_note_qcopy_gpu_bound(
+      container_of(buffer->vk.base.device, struct hk_device, vk), buffer);
    const uint64_t avail = buffer->vk.size - info->offset;
    const uint64_t range =
       info->range == VK_WHOLE_SIZE ? avail : MIN2(info->range, avail);
@@ -3572,6 +3574,7 @@ hk_get_descriptor(struct hk_device *dev,
          .base_addr = AGX_ZERO_PAGE_ADDRESS,
       };
       if (info != NULL && info->address != 0 && info->range != 0) {
+         hk_device_memory_note_qcopy_gpu_bound_addr(dev, info->address);
          desc = (struct hk_buffer_address){
             .base_addr = info->address,
             .size = (uint32_t)MIN2(info->range, (uint64_t)UINT32_MAX),
@@ -3595,6 +3598,7 @@ hk_get_descriptor(struct hk_device *dev,
       };
       if (info != NULL && info->address != 0 && info->range != 0) {
          hk_cover_address_write(dev, info->address, info->range);
+         hk_device_memory_note_qcopy_gpu_bound_addr(dev, info->address);
          desc = (struct hk_storage_buffer_address){
             .base = {
                .base_addr = info->address,
@@ -3771,6 +3775,8 @@ hk_get_descriptor(struct hk_device *dev,
                  agx_chip_descriptor_generation(dev->dev.chip))
                  .stride;
       if (likely(record_size <= dataSize)) {
+         if (info && info->address != 0 && info->range != 0)
+            hk_device_memory_note_qcopy_gpu_bound_addr(dev, info->address);
          if (storage && info)
             hk_cover_address_write(dev, info->address, info->range);
          hk_texel_buffer_descriptor(dev, info, storage, pDescriptor);
