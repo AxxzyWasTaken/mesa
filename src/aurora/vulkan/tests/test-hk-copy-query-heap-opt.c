@@ -29,6 +29,19 @@ test_copy_update_opt(void)
    assert(!hk_tile_copy_worth_pass(HK_TILE_COPY_MIN_BYTES - 1));
    assert(hk_tile_copy_worth_pass(HK_TILE_COPY_MIN_BYTES));
 
+   /* Gen10 compressed compute copy/blit yields to a 3D tile pass above the
+    * chip's pixel cap on graphics-capable queues, and stays on compute below
+    * the cap or on compute/transfer-only queues. */
+   assert(!hk_gen10_compressed_transfer_use_tile_pass(0, 600000, true));
+   assert(!hk_gen10_compressed_transfer_use_tile_pass(599999, 600000, true));
+   assert(!hk_gen10_compressed_transfer_use_tile_pass(600000, 600000, true));
+   assert(hk_gen10_compressed_transfer_use_tile_pass(600001, 600000, true));
+   assert(hk_gen10_compressed_transfer_use_tile_pass(UINT64_MAX, 600000, true));
+   assert(!hk_gen10_compressed_transfer_use_tile_pass(600001, 600000, false));
+   assert(!hk_gen10_compressed_transfer_use_tile_pass(UINT64_MAX, 600000, false));
+   assert(!hk_gen10_compressed_transfer_use_tile_pass(0, 0, true));
+   assert(hk_gen10_compressed_transfer_use_tile_pass(1, 0, true));
+
    /* Small update coalescing window: 4..64 B, 4-byte aligned. */
    assert(!hk_update_buffer_use_imm_writes(0, 0));
    assert(hk_update_buffer_use_imm_writes(0, 4));

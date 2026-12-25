@@ -53,6 +53,22 @@ hk_tile_copy_worth_pass(uint64_t backing_size_B)
    return backing_size_B >= HK_TILE_COPY_MIN_BYTES;
 }
 
+/* Whether a Gen10 compressed-destination scalar storage-PBE compute transfer
+ * (1-pixel/thread 16x16 Morton dispatch in hk_agx3_gen10_copy_compressed_image
+ * or HK_1TO1_BLIT_MODE_GEN10) should yield to the 3D tile renderer on a
+ * graphics-capable queue. Above the HAL300 tile-vs-compute pixel crossover
+ * (hk_fs2cs_max_pixels()), hardware 3D EOT writes whole 16x16 compressed tiles
+ * from the on-chip tilebuffer in one transaction without cross-warp
+ * compression-block contention; below the crossover (or on compute/transfer-
+ * only queues), keeping the transfer in CDM avoids a 3D render-pass kick. */
+static inline bool
+hk_gen10_compressed_transfer_use_tile_pass(uint64_t pass_pixels,
+                                           uint64_t max_compute_pixels,
+                                           bool queue_has_graphics)
+{
+   return queue_has_graphics && pass_pixels > max_compute_pixels;
+}
+
 /* Whether two consecutive VkBufferCopy2 regions are strictly contiguous in
  * both source and destination and can be merged into one wider copy without
  * overflowing 32-bit copy-kernel byte counts or 64-bit offsets. */
