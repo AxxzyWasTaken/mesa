@@ -6425,7 +6425,11 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (!g18 && (internal || s->b.info.local_size)) ||
        (internal && s->info.stage != MESA_SHADER_VERTEX && s->data_size) ||
        (!g18 && agx_is_indirect(grid)) ||
-       (g18_indirect && (!grid.ptr || sparse_indirect)) ||
+       (g18_indirect &&
+        (!grid.ptr || (grid.ptr & 3) != 0 ||
+         (grid.mode != AGX_CDM_MODE_INDIRECT_GLOBAL &&
+          grid.mode != AGX_CDM_MODE_INDIRECT_LOCAL) ||
+         sparse_indirect)) ||
        (s->b.info.uses_ray_traversal && (!g18 || !dev->m5_rt.enabled)) ||
        (g18 && (s->b.info.nr_preamble_gprs ||
                 (scratch_bytes && !agx_g18_compute_resources(&dev->dev)) ||
@@ -6873,7 +6877,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                break;
             }
          }
-         if (g18 && cmd->rt_stack_replay_size) {
+         if (g18 && !g18_indirect && cmd->rt_stack_replay_size) {
             if (range_count > HK_G17P_COMPUTE_MAX_RANGES) {
                vk_command_buffer_set_error(&cmd->vk,
                                            VK_ERROR_FEATURE_NOT_PRESENT);
@@ -7091,119 +7095,45 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_cmd_buffer_retain_bo(cmd, s->bo);
    }
 
-   if (g18_indirect) {
-      free(rt_replay);
-      if (s->b.info.local_size)
-         launch.launch_template.word0 |= UINT32_C(1) << 23;
-      const uint32_t main_scratch =
-         MAX2(s->b.info.scratch_size, linked->b.scratch_size);
-      const uint32_t spectpr_scratch =
-         MAX2(s->b.info.agx3_spectpr_scratch_size,
-              linked->b.agx3_spectpr_scratch_size);
-      const struct drm_asahi_g18_compute_resources target_res = {
-         .version = 2,
-         .flags = 1u,
-         .registers_16 = linked->b.nr_gprs,
-         .scratch_bytes = main_scratch,
-         .spectpr_scratch_bytes = spectpr_scratch,
-         .staging_16 = s->b.info.agx3_staging_halfs,
-         .local_bytes = s->b.info.local_size,
-         .imageblock_stride = s->b.info.imageblock_stride,
-         .local_size = {local_size.x, local_size.y, local_size.z},
-      };
-      struct hk_cs **target =
-         cs == cmd->current_cs.pre_gfx    ? &cmd->current_cs.pre_gfx
-         : cs == cmd->current_cs.post_gfx ? &cmd->current_cs.post_gfx
-                                          : &cmd->current_cs.cs;
-      void *tmpl_cpu = NULL;
-      const bool ind_ok = hk_g18_emit_indirect_launch(
-         cmd, target, &launch, grid, local_size, &target_res, &tmpl_cpu);
-      if (ind_ok) {
-         (*target)->m5_native_rq |= s->b.info.uses_ray_traversal;
-         (*target)->m5_max_workgroup_threads =
-            MAX2((*target)->m5_max_workgroup_threads,
-                 agx_workgroup_threads(local_size));
-      }
-      if (ind_ok &&
-          unlikely(tmpl_cpu && !internal && !cmd->in_meta &&
-                   cmd->state.cs.shader &&
-                   cmd->state.cs.shader->late_desc_lazy_twin &&
-                   (cmd->state.cs.shader->border_source ||
-                    cmd->state.cs.shader->minmax_source ||
-                    cmd->state.cs.shader->min_lod_source ||
-                    cmd->state.cs.shader->lod_bias_source ||
-                    cmd->state.cs.shader->long_texel_source) &&
-                   s == hk_only_variant(cmd->state.cs.shader))) {
-         struct hk_api_shader *api = cmd->state.cs.shader;
-         struct hk_lazy_twin_site site = {
-            .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT,
-            .ref = api->lazy_twin_ref,
-            .cs = *target,
-            .record = tmpl_cpu,
-            .needs_border = api->border_source != NULL,
-            .needs_minmax = api->minmax_source != NULL,
-            .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-            .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
-            .min_lod_unemulated_mask =
-               api->min_lod_source
-                  ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
-                  : 0,
-            .root_gpu = root,
-            .root_cpu = cmd->state.cs.descriptors.uploaded_root.cpu,
-            .root_size = cmd->state.cs.descriptors.uploaded_root_size,
-            .comp = {
-               .texture_pointers = texture_pointers,
-               .local_size = {
-                  cmd->state.cs.lazy_unsplit_local[0]
-                     ? cmd->state.cs.lazy_unsplit_local[0]
-                     : local_size.x,
-                  cmd->state.cs.lazy_unsplit_local[0]
-                     ? cmd->state.cs.lazy_unsplit_local[1]
-                     : local_size.y,
-                  cmd->state.cs.lazy_unsplit_local[0]
-                     ? cmd->state.cs.lazy_unsplit_local[2]
-                     : local_size.z,
-               },
-               .cdm_mode = (uint8_t)grid.mode,
-               .coalesced_local = cmd->state.cs.lazy_coalesced_local,
-               .split_local = cmd->state.cs.lazy_split_local,
-               .in_threads = cmd->state.cs.lazy_in_threads,
-            },
-         };
-         hk_cmd_lazy_twin_site_init_border(
-            cmd, &site, &cmd->state.cs.descriptors, api->border_set_mask);
-         hk_cmd_lazy_twin_site_init_minmax(
-            cmd, &site, &cmd->state.cs.descriptors, api->minmax_set_mask);
-         hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
-      }
-      return;
-   }
-
    /* (rel28b: the native-path homogeneity seal is REVERTED — batching mixed
- * descriptors is where the 3.4x came from; only the precomp helper is
- * sealed away now, in hk_dispatch_precomp.) */
+    * descriptors is where the 3.4x came from; only the precomp helper is
+    * sealed away now, in hk_dispatch_precomp.) */
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
       .data = (uint8_t *)cs->current,
       .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
    };
+   const uint32_t local[3] = {local_size.x, local_size.y, local_size.z};
+   const bool ind_local =
+      g18_indirect && grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL;
    const struct agx3_compute_direct_grid direct = {
       .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
-      .size = {grid.count[0], grid.count[1], grid.count[2]},
-      .local_size = {local_size.x, local_size.y, local_size.z},
-      .dimensions = grid.count[2] != 1 || local_size.z != 1 ? 3
-                  : grid.count[1] != 1 || local_size.y != 1 ? 2 : 1,
+      .size = {
+         g18_indirect ? 0u : grid.count[0],
+         g18_indirect ? 0u : grid.count[1],
+         g18_indirect ? 0u : grid.count[2],
+      },
+      .local_size = {local[0], local[1], local[2]},
+      .dimensions = g18_indirect ? 0
+                  : grid.count[2] != 1 || local[2] != 1 ? 3
+                  : grid.count[1] != 1 || local[1] != 1 ? 2 : 1,
    };
    /* flags=5 (strong flush) between dependent launches: the weak 0x60000160
     * tail barrier does not give write visibility on G18G (hk_cdm_cache_flush
     * notes), and flag-free chained launches hung the CDM (rel24 run 1).
     * The flags=5 chaining is grounded on hardware (rel24b+), unlike the
     * standalone flush word in hk_cdm_cache_flush, whose only grounded G18G
-    * encoding is the flag-free tail. */
+    * encoding is the flag-free tail.
+    *
+    * Indirect Mode-1 (INDIRECT_GLOBAL, 36B) and Mode-2 (INDIRECT_LOCAL, 24B)
+    * records emit inline with the same flags=5 strong tail (never 1D-masked,
+    * keeping word0 bit 23 for threadgroup memory), eliminating per-dispatch
+    * libagx_g18_indirect_launch helpers and g18_dispatch_sealed splits. */
    if (g18) {
       const uint32_t word0_and =
-         (direct.size[1] < 2 && direct.size[2] < 2) ? UINT32_C(0xfff1ffff)
-                                                    : UINT32_MAX;
+         (!g18_indirect && direct.size[1] < 2 && direct.size[2] < 2)
+            ? UINT32_C(0xfff1ffff)
+            : UINT32_MAX;
       const uint32_t word0_or = s->b.info.local_size ? (UINT32_C(1) << 23) : 0;
       launch.launch_template.word0 &= word0_and;
       launch.launch_template.word0 |= word0_or;
@@ -7246,8 +7176,15 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->strong_flush_end = NULL;
    }
    const bool flush_mem = g18 && hk_cmd_alias_scope(cmd);
-   if (!agx3_g17g_native_compute_dispatch_append_ex(&launch, &direct, 5,
-                                                    flush_mem, &sink)) {
+   const bool appended = g18_indirect
+      ? (ind_local
+            ? agx3_g17g_native_indirect_compute_launch_append_ex(
+                 &launch, grid.ptr, 5, flush_mem, &sink)
+            : agx3_g17g_native_indirect_groups_compute_launch_append_ex(
+                 &launch, grid.ptr, local, 5, flush_mem, &sink))
+      : agx3_g17g_native_compute_dispatch_append_ex(&launch, &direct, 5,
+                                                    flush_mem, &sink);
+   if (!appended) {
       if (saved_cur) {
          cs->current = saved_cur;
          cs->strong_flush_end = saved_cur;
@@ -7286,10 +7223,11 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * launches + the small helper last = small plan = stall). Every
        * scalar field takes the running max; local dims come from the launch
        * with the LARGEST x*y*z product (a per-axis max can exceed the
-       * validator's 1024-thread bound, w7P check c). */
+       * validator's 1024-thread bound, w7P check c), or {0,0,0} with flags
+       * bit 3 when any Mode-2 INDIRECT_LOCAL launch is present. */
       const struct drm_asahi_g18_compute_resources launch_res = {
          .version = 2,
-         .flags = 1u,
+         .flags = ind_local ? ((1u << 0) | (1u << 3)) : 1u,
          .registers_16 = linked->b.nr_gprs,
          .scratch_bytes = MAX2(s->b.info.scratch_size, linked->b.scratch_size),
          .spectpr_scratch_bytes =
@@ -7298,7 +7236,11 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .staging_16 = s->b.info.agx3_staging_halfs,
          .local_bytes = s->b.info.local_size,
          .imageblock_stride = s->b.info.imageblock_stride,
-         .local_size = {local_size.x, local_size.y, local_size.z},
+         .local_size = {
+            ind_local ? 0u : local_size.x,
+            ind_local ? 0u : local_size.y,
+            ind_local ? 0u : local_size.z,
+         },
       };
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
       cs->m5_native_rq |= s->b.info.uses_ray_traversal;
@@ -7336,7 +7278,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           s == hk_only_variant(cmd->state.cs.shader))) {
          struct hk_api_shader *api = cmd->state.cs.shader;
          struct hk_lazy_twin_site site = {
-            .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
+            .kind = g18_indirect ? HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT
+                                 : HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
             .ref = api->lazy_twin_ref,
             .cs = cs,
             .record = sink.data,
@@ -7353,7 +7296,11 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .root_size = cmd->state.cs.descriptors.uploaded_root_size,
             .comp = {
                .texture_pointers = texture_pointers,
-               .global_size = {grid.count[0], grid.count[1], grid.count[2]},
+               .global_size = {
+                  g18_indirect ? 0u : grid.count[0],
+                  g18_indirect ? 0u : grid.count[1],
+                  g18_indirect ? 0u : grid.count[2],
+               },
                .local_size = {
                   cmd->state.cs.lazy_unsplit_local[0]
                      ? cmd->state.cs.lazy_unsplit_local[0]
@@ -7365,6 +7312,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      ? cmd->state.cs.lazy_unsplit_local[2]
                      : local_size.z,
                },
+               .cdm_mode = (uint8_t)grid.mode,
                .coalesced_local = cmd->state.cs.lazy_coalesced_local,
                .split_local = cmd->state.cs.lazy_split_local,
                .in_threads = cmd->state.cs.lazy_in_threads,

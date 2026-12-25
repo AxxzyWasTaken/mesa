@@ -14048,22 +14048,23 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          (barrier & AGX_POSTGFX)  ? &cmd->current_cs.post_gfx
          : (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx
                                   : &cmd->current_cs.cs;
-      if (!agx_is_indirect(grid) &&
-          (!grid.count[0] || !grid.count[1] || !grid.count[2]))
+      const bool indirect = agx_is_indirect(grid);
+      const bool ind_local =
+         indirect && grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL;
+      if (!indirect && (!grid.count[0] || !grid.count[1] || !grid.count[2]))
          return;
+      if (indirect &&
+          (!grid.ptr || (grid.ptr & 3) != 0 ||
+           (grid.mode != AGX_CDM_MODE_INDIRECT_GLOBAL && !ind_local))) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
 
       struct agx3_compute_program launch;
       struct drm_asahi_g18_compute_resources prog_res;
       if (!hk_g18_prepare_precomp_launch(cmd, idx, prog, data, data_size,
                                          &launch, &prog_res))
          return;
-
-      if (agx_is_indirect(grid)) {
-         if (hk_g18_emit_indirect_launch(cmd, target, &launch, grid,
-                                         prog->b.workgroup, &prog_res, NULL))
-            hk_cmd_buffer_retain_bo(cmd, prog->bo);
-         return;
-      }
 
       if (*target && (*target)->imm_writes.size && !cmd->sync.pin_cs)
          hk_dispatch_imm_writes(cmd, *target);
@@ -14080,18 +14081,24 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          .data = cs->current,
          .capacity = (size_t)((uint8_t *)cs->end - (uint8_t *)cs->current),
       };
+      const uint32_t local[3] = {
+         prog->b.workgroup.x, prog->b.workgroup.y, prog->b.workgroup.z,
+      };
       const struct agx3_compute_direct_grid direct = {
          .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
-         .size = {grid.count[0], grid.count[1], grid.count[2]},
-         .local_size = {prog->b.workgroup.x, prog->b.workgroup.y,
-                        prog->b.workgroup.z},
-         .dimensions = grid.count[2] != 1 || prog->b.workgroup.z != 1
-                          ? 3
-                          : (grid.count[1] != 1 || prog->b.workgroup.y != 1
-                                ? 2
-                                : 1),
+         .size = {
+            indirect ? 0u : grid.count[0],
+            indirect ? 0u : grid.count[1],
+            indirect ? 0u : grid.count[2],
+         },
+         .local_size = {local[0], local[1], local[2]},
+         .dimensions =
+            indirect ? 0
+            : (grid.count[2] != 1 || local[2] != 1 ? 3
+               : (grid.count[1] != 1 || local[1] != 1 ? 2 : 1)),
       };
-      if (prog->info.local_size && direct.size[1] < 2 && direct.size[2] < 2)
+      if (!indirect && prog->info.local_size && direct.size[1] < 2 &&
+          direct.size[2] < 2)
          launch.launch_template.word0 &= UINT32_C(0xfff1ffff);
       const uint8_t cur_overlap_class = hk_cmd_pre_gfx_overlap_class(cmd);
       const bool cross_class_pending =
@@ -14117,8 +14124,8 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          }
       }
       const bool overlap =
-         (barrier & AGX_BARRIER_OVERLAP) && !(barrier & AGX_BARRIER_ALL) &&
-         !HK_PERF(dev, FULLCDMBARRIER) &&
+         !indirect && (barrier & AGX_BARRIER_OVERLAP) &&
+         !(barrier & AGX_BARRIER_ALL) && !HK_PERF(dev, FULLCDMBARRIER) &&
          prog_res.scratch_bytes <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
          agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
       void *saved_cur = NULL;
@@ -14141,8 +14148,15 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
            cs->pending_dgc_prep_flush || cs->pending_indirect_vdm_flush ||
            cs->pending_robust_index_flush ||
            cs->pending_pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE));
-      if (!agx3_g17g_native_compute_dispatch_append_ex(&launch, &direct, 5,
-                                                       flush_mem, &sink)) {
+      const bool appended = indirect
+         ? (ind_local
+               ? agx3_g17g_native_indirect_compute_launch_append_ex(
+                    &launch, grid.ptr, 5, flush_mem, &sink)
+               : agx3_g17g_native_indirect_groups_compute_launch_append_ex(
+                    &launch, grid.ptr, local, 5, flush_mem, &sink))
+         : agx3_g17g_native_compute_dispatch_append_ex(&launch, &direct, 5,
+                                                       flush_mem, &sink);
+      if (!appended) {
          if (saved_cur) {
             cs->current = saved_cur;
             cs->strong_flush_end = saved_cur;
@@ -14150,6 +14164,12 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          mesa_loge("hk: G18G compute program %u dispatch append failed", idx);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
+      }
+      if (ind_local) {
+         prog_res.flags |= 1u << 3;
+         prog_res.local_size[0] = 0;
+         prog_res.local_size[1] = 0;
+         prog_res.local_size[2] = 0;
       }
       uint8_t *after_launch = (uint8_t *)cs->current + sink.length;
       cs->strong_flush_end = after_launch;

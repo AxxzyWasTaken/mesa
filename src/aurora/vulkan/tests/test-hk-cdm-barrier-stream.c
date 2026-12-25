@@ -8300,6 +8300,75 @@ test_g18g_cdm_barrier_alias_scope_upgrade(void)
 }
 
 static void
+test_g18g_merge_compute_resources_indirect_local(void)
+{
+   const struct drm_asahi_g18_compute_resources direct_64 = {
+      .version = 2,
+      .flags = 1u,
+      .registers_16 = 32,
+      .scratch_bytes = 256,
+      .local_size = {64, 1, 1},
+   };
+   const struct drm_asahi_g18_compute_resources mode1_128 = {
+      .version = 2,
+      .flags = 1u,
+      .registers_16 = 48,
+      .scratch_bytes = 128,
+      .local_size = {128, 1, 1},
+   };
+   const struct drm_asahi_g18_compute_resources mode2_unknown = {
+      .version = 2,
+      .flags = (1u << 0) | (1u << 3),
+      .registers_16 = 64,
+      .scratch_bytes = 512,
+      .local_size = {0, 0, 0},
+   };
+
+   /* 1. Direct + Mode-1: preserves bit 3 clear and keeps largest local_size. */
+   struct drm_asahi_g18_compute_resources r = direct_64;
+   hk_g18_merge_compute_resources(&r, &mode1_128);
+   assert(r.version == 2 && r.flags == 1u);
+   assert(r.registers_16 == 48 && r.scratch_bytes == 256);
+   assert(r.local_size[0] == 128 && r.local_size[1] == 1 && r.local_size[2] == 1);
+
+   /* 2. Direct + Mode-2: sets bit 3 and zeroes local_size for kernel contract. */
+   r = direct_64;
+   hk_g18_merge_compute_resources(&r, &mode2_unknown);
+   assert(r.flags == ((1u << 0) | (1u << 3)));
+   assert(r.registers_16 == 64 && r.scratch_bytes == 512);
+   assert(r.local_size[0] == 0 && r.local_size[1] == 0 && r.local_size[2] == 0);
+
+   /* 3. Mode-2 + Direct: keeps bit 3 set and local_size zeroed. */
+   r = mode2_unknown;
+   hk_g18_merge_compute_resources(&r, &mode1_128);
+   assert(r.flags == ((1u << 0) | (1u << 3)));
+   assert(r.registers_16 == 64 && r.scratch_bytes == 512);
+   assert(r.local_size[0] == 0 && r.local_size[1] == 0 && r.local_size[2] == 0);
+
+   /* 4. Unsealed G18G CDM stream merge combines Direct + Mode-2 inline while
+    *    satisfying the bit-3 local_size == {0,0,0} contract. */
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   list_inithead(&f.cmd.control_streams);
+   uint8_t buf_a[0x1000] = {0}, buf_b[0x1000] = {0};
+   struct hk_cs *sa = alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 44, 1);
+   struct hk_cs *sb = alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 28, 1);
+   sa->g18_compute_resources = direct_64;
+   sb->g18_compute_resources = mode2_unknown;
+   hk_cmd_buffer_merge_control_streams(&f.cmd);
+   assert(list_length(&f.cmd.control_streams) == 1);
+   assert(sa->stats.cmds == 2 && !sa->g18_dispatch_sealed);
+   assert(sa->g18_compute_resources.flags == ((1u << 0) | (1u << 3)));
+   assert(sa->g18_compute_resources.local_size[0] == 0 &&
+          sa->g18_compute_resources.local_size[1] == 0 &&
+          sa->g18_compute_resources.local_size[2] == 0);
+   assert(sa->g18_compute_resources.registers_16 == 64 &&
+          sa->g18_compute_resources.scratch_bytes == 512);
+   destroy_all_control_streams(&f.cmd);
+   fixture_fini(&f);
+}
+
+static void
 test_m5_indirect_arg_weak_barrier(void)
 {
    static const struct {
@@ -12993,6 +13062,7 @@ main(void)
    test_g18g_inpass_and_render_pack_barriers();
    test_g18g_app_dispatch_barrier_elision_guards();
    test_g18g_cdm_barrier_alias_scope_upgrade();
+   test_g18g_merge_compute_resources_indirect_local();
    test_g17p_query_reset_skips_alias_site();
    test_precomp_and_dispatch_explicit_barriers();
    test_defer_flush_g13(AGX_CHIP_G13G);

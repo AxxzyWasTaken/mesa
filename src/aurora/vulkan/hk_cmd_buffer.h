@@ -4970,7 +4970,9 @@ static_assert(HK_G18_BATCH_LAUNCHES <= 1400u,
 /* Combine G18G compute resource requirements across launches in one stream:
  * take the running maximum of every scalar field and keep the local_size of
  * the launch with the largest x*y*z workgroup product (a per-axis max could
- * exceed the 1024-thread validator bound). */
+ * exceed the 1024-thread validator bound). When any launch sets flags bit 3
+ * (local geometry unknown, e.g. Mode-2 INDIRECT_LOCAL), the kernel contract
+ * requires local_size to be zero. */
 static inline void
 hk_g18_merge_compute_resources(struct drm_asahi_g18_compute_resources *dst,
                                const struct drm_asahi_g18_compute_resources *src)
@@ -4979,6 +4981,11 @@ hk_g18_merge_compute_resources(struct drm_asahi_g18_compute_resources *dst,
       return;
    if (!dst->version) {
       *dst = *src;
+      if (dst->flags & (1u << 3)) {
+         dst->local_size[0] = 0;
+         dst->local_size[1] = 0;
+         dst->local_size[2] = 0;
+      }
       return;
    }
 
@@ -5003,7 +5010,11 @@ hk_g18_merge_compute_resources(struct drm_asahi_g18_compute_resources *dst,
    dst->imageblock_stride = MAX2(dst->imageblock_stride, src->imageblock_stride);
    dst->variable_shared_bytes =
       MAX2(dst->variable_shared_bytes, src->variable_shared_bytes);
-   if (src_prod >= dst_prod) {
+   if (dst->flags & (1u << 3)) {
+      dst->local_size[0] = 0;
+      dst->local_size[1] = 0;
+      dst->local_size[2] = 0;
+   } else if (src_prod >= dst_prod) {
       dst->local_size[0] = src->local_size[0];
       dst->local_size[1] = src->local_size[1];
       dst->local_size[2] = src->local_size[2];

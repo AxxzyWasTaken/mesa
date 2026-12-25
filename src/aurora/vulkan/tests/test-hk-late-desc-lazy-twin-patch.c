@@ -813,43 +813,17 @@ test_compute_end_to_end(enum agx_chip chip)
       agx_workgroup(cs_s->b.info.workgroup_size[0],
                     cs_s->b.info.workgroup_size[1],
                     cs_s->b.info.workgroup_size[2]);
-   struct agx_ptr g18_ind_tmpl = {0};
    if (agx_chip_g17_m5(chip)) {
       hk_dispatch_m5_native(&f->cmd, &f->cs, cs_s, ind, wg);
    } else if (agx_chip_is_agx3d(chip)) {
-      /* Standalone fixture has no precompiled libagx_g18_indirect_launch
-       * helper; seed a 48-byte G18G indirect template (matching
-       * hk_g18_emit_indirect_launch()) and register its INDIRECT site. */
-      g18_ind_tmpl = hk_pool_alloc(&f->cmd, 48, 16);
-      CHECK(g18_ind_tmpl.cpu != NULL);
-      memcpy(g18_ind_tmpl.cpu, f->cs.start, 40);
-      uint32_t w0 = 0;
-      memcpy(&w0, g18_ind_tmpl.cpu, sizeof(w0));
-      w0 = util_cpu_to_le32(util_le32_to_cpu(w0) | UINT32_C(0x10000000));
-      memcpy(g18_ind_tmpl.cpu, &w0, sizeof(w0));
-      struct hk_lazy_twin_site ind_site = {
-         .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT,
-         .ref = cs_api->lazy_twin_ref,
-         .cs = &f->cs,
-         .record = g18_ind_tmpl.cpu,
-         .needs_border = cs_api->border_source != NULL,
-         .needs_minmax = cs_api->minmax_source != NULL,
-         .lod_bias_trigger_mask = cs_api->lod_bias_source ? cs_api->lod_bias_trigger_mask : 0,
-         .long_texel_trigger_mask = cs_api->long_texel_source ? cs_api->long_texel_trigger_mask : 0,
-         .min_lod_unemulated_mask =
-            cs_api->min_lod_source
-               ? (cs_api->min_lod_candidate_mask &
-                  ~cs_api->min_lod_emulated_mask)
-               : 0,
-         .root_gpu = f->cmd.state.cs.descriptors.uploaded_root.gpu,
-         .root_cpu = f->cmd.state.cs.descriptors.uploaded_root.cpu,
-         .root_size = f->cmd.state.cs.descriptors.uploaded_root_size,
-         .comp = {
-            .local_size = {wg.x, wg.y, wg.z},
-            .cdm_mode = (uint8_t)ind.mode,
-         },
-      };
-      hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &ind_site);
+      hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s, ind, wg);
+      CHECK(!f->cs.g18_dispatch_sealed);
+      CHECK(f->cs.stats.cmds == 3);
+      CHECK((f->cs.g18_compute_resources.flags & ((1u << 0) | (1u << 3))) ==
+            ((1u << 0) | (1u << 3)));
+      CHECK(f->cs.g18_compute_resources.local_size[0] == 0 &&
+            f->cs.g18_compute_resources.local_size[1] == 0 &&
+            f->cs.g18_compute_resources.local_size[2] == 0);
    } else if (agx_chip_native_agx3(chip)) {
       hk_dispatch_g17p_native(&f->cmd, &f->cs, cs_s, ind, wg);
    } else {
@@ -975,6 +949,9 @@ test_compute_end_to_end(enum agx_chip chip)
             hk_only_variant(resolved)->only_linked->b.nr_gprs);
       CHECK((f->cs.g18_compute_resources.flags & ((1u << 0) | (1u << 3))) ==
             ((1u << 0) | (1u << 3)));
+      CHECK(f->cs.g18_compute_resources.local_size[0] == 0 &&
+            f->cs.g18_compute_resources.local_size[1] == 0 &&
+            f->cs.g18_compute_resources.local_size[2] == 0);
    }
 
    fprintf(stderr,
@@ -6280,6 +6257,162 @@ test_g17p_dma_indexed_address_and_valid(void)
          AGX_ZERO_PAGE_ADDRESS);
 }
 
+/* Verify inline HAL300 Mode-1 (INDIRECT_GLOBAL) and Mode-2 (INDIRECT_LOCAL)
+ * compute dispatch encoding and stream coalescing on G18G:
+ * - Zero libagx_g18_indirect_launch helper kicks (standalone fixture has no
+ *   precompiled libagx table, so any helper fallback would fail).
+ * - Zero g18_dispatch_sealed stream splits before HK_G18_BATCH_LAUNCHES.
+ * - Flags=5 strong tails (0x60001560 / 0x6000157c under alias scope), never
+ *   flags=0 (0x60000160) weak barriers.
+ * - Independent indirect dispatches overlap; pipeline barriers preserve the
+ *   flags=5 strong barrier before indirect argument reads.
+ * - g18_compute_resources keeps local_size for Mode-1 and zeroes local_size
+ *   with flags bit 3 set once Mode-2 joins the stream. */
+static void
+test_g18g_native_indirect_dispatch_coalescing(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G18G);
+   /* Remove gfx_cs from control_streams so pipeline barriers keep the open
+    * CDM stream alive (outside a render pass with no open graphics batch). */
+   list_del(&f->gfx_cs.node);
+   f->cmd.current_cs.gfx = NULL;
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+   struct hk_api_shader *cs_api = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE, build_sampled_2d_compute_shader(), 1,
+      layouts);
+   struct hk_shader *cs_s = hk_only_variant(cs_api);
+   const struct agx_workgroup wg =
+      agx_workgroup(cs_s->b.info.workgroup_size[0],
+                    cs_s->b.info.workgroup_size[1],
+                    cs_s->b.info.workgroup_size[2]);
+
+   f->cmd.state.cs.shader = cs_api;
+   f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+   f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+
+   const uint8_t *base = f->cs.start;
+
+   /* 1. Direct dispatch (40B launch + 4B strong barrier = 44B). */
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(!f->cs.g18_dispatch_sealed && f->cs.stats.cmds == 1);
+   CHECK((uint8_t *)f->cs.current - base == 44u);
+   CHECK(agx3_cmdstream_load_le32(base + 40u) == UINT32_C(0x60001560));
+
+   /* 2. Independent Mode-1 (INDIRECT_GLOBAL) dispatch: elides prior 4B strong
+    *    barrier and appends 36B Mode-1 launch + 4B strong barrier -> 80B. */
+   const uint64_t groups_va_1 = UINT64_C(0x76001000);
+   hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s,
+                           agx_grid_indirect(groups_va_1), wg);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(!f->cs.g18_dispatch_sealed && f->cs.stats.cmds == 2);
+   CHECK(list_length(&f->cmd.control_streams) == 1);
+   CHECK((uint8_t *)f->cs.current - base == 80u);
+   CHECK((agx3_cmdstream_load_le32(base + 40u) >> 27) == 1u);
+   CHECK(agx3_cmdstream_load_le32(base + 56u) == (uint32_t)(groups_va_1 >> 32));
+   CHECK(agx3_cmdstream_load_le32(base + 60u) == (uint32_t)groups_va_1);
+   CHECK(agx3_cmdstream_load_le32(base + 64u) == wg.x &&
+         agx3_cmdstream_load_le32(base + 68u) == wg.y &&
+         agx3_cmdstream_load_le32(base + 72u) == wg.z);
+   CHECK(agx3_cmdstream_load_le32(base + 76u) == UINT32_C(0x60001560));
+   CHECK(f->cs.g18_compute_resources.flags == 1u);
+   CHECK(f->cs.g18_compute_resources.local_size[0] == wg.x &&
+         f->cs.g18_compute_resources.local_size[1] == wg.y &&
+         f->cs.g18_compute_resources.local_size[2] == wg.z);
+
+   /* 3. Pipeline barrier (COMPUTE WRITE -> DRAW_INDIRECT READ) keeps the
+    *    stream open, preserves 0x60001560, and prevents barrier elision. */
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f->cmd), &dep);
+   CHECK(f->cmd.current_cs.cs == &f->cs && !f->cs.g18_dispatch_sealed);
+   CHECK(f->cs.app_dispatch_end == NULL);
+
+   /* 4. Dependent Mode-1 dispatch must NOT elide the 0x60001560 barrier ->
+    *    80B + 36B + 4B = 120B. */
+   const uint64_t groups_va_2 = UINT64_C(0x76002000);
+   hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s,
+                           agx_grid_indirect(groups_va_2), wg);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(!f->cs.g18_dispatch_sealed && f->cs.stats.cmds == 3);
+   CHECK((uint8_t *)f->cs.current - base == 120u);
+   CHECK(agx3_cmdstream_load_le32(base + 76u) == UINT32_C(0x60001560));
+   CHECK((agx3_cmdstream_load_le32(base + 80u) >> 27) == 1u);
+   CHECK(agx3_cmdstream_load_le32(base + 116u) == UINT32_C(0x60001560));
+
+   /* 5. Second independent Mode-1 dispatch overlaps #4 (120B - 4B + 40B = 156B). */
+   const uint64_t groups_va_3 = UINT64_C(0x76003000);
+   hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s,
+                           agx_grid_indirect(groups_va_3), wg);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(!f->cs.g18_dispatch_sealed && f->cs.stats.cmds == 4);
+   CHECK((uint8_t *)f->cs.current - base == 156u);
+   CHECK((agx3_cmdstream_load_le32(base + 116u) >> 27) == 1u);
+   CHECK(agx3_cmdstream_load_le32(base + 152u) == UINT32_C(0x60001560));
+
+   /* 6. Pipeline barrier + active VA alias upgrades trailing barrier to
+    *    0x6000157c, and a following Mode-2 (INDIRECT_LOCAL) dispatch emits
+    *    24B Mode-2 launch + 0x6000157c (156B + 28B = 184B), sets flags bit 3
+    *    and zeroes g18_compute_resources.local_size. */
+   p_atomic_set(&f->dev.alias_live, 1);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f->cmd), &dep);
+   CHECK(agx3_cmdstream_load_le32(base + 152u) == UINT32_C(0x6000157c));
+
+   const uint64_t local_va = UINT64_C(0x76004000);
+   hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s,
+                           agx_grid_indirect_local(local_va),
+                           agx_workgroup(0, 0, 0));
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(!f->cs.g18_dispatch_sealed && f->cs.stats.cmds == 5);
+   CHECK(list_length(&f->cmd.control_streams) == 1);
+   CHECK((uint8_t *)f->cs.current - base == 184u);
+   CHECK((agx3_cmdstream_load_le32(base + 156u) >> 27) == 2u);
+   CHECK(agx3_cmdstream_load_le32(base + 172u) == (uint32_t)(local_va >> 32));
+   CHECK(agx3_cmdstream_load_le32(base + 176u) == (uint32_t)local_va);
+   CHECK(agx3_cmdstream_load_le32(base + 180u) == UINT32_C(0x6000157c));
+   CHECK(f->cs.g18_compute_resources.flags == ((1u << 0) | (1u << 3)));
+   CHECK(f->cs.g18_compute_resources.local_size[0] == 0 &&
+         f->cs.g18_compute_resources.local_size[1] == 0 &&
+         f->cs.g18_compute_resources.local_size[2] == 0);
+
+   /* Verify zero flags=0 (0x60000160) weak barriers anywhere in the stream. */
+   for (size_t off = 0; off < 184u; off += 4)
+      CHECK(agx3_cmdstream_load_le32(base + off) != UINT32_C(0x60000160));
+
+   /* 7. Hitting HK_G18_BATCH_LAUNCHES seals the stream with 0x40000000. */
+   f->cs.stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+   f->cs.app_dispatch_end = NULL;
+   hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s,
+                           agx_grid_indirect(groups_va_1), wg);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(f->cs.g18_dispatch_sealed);
+   CHECK(f->cs.stats.cmds == HK_G18_BATCH_LAUNCHES);
+   CHECK((uint8_t *)f->cs.current - base == 184u + 36u + 4u + 4u);
+   CHECK(agx3_cmdstream_load_le32(base + 184u + 36u) == UINT32_C(0x6000157c));
+   CHECK(agx3_cmdstream_load_le32(base + 184u + 40u) == UINT32_C(0x40000000));
+
+   hk_api_shader_destroy(&f->dev.vk, &cs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6361,6 +6494,7 @@ main(int argc, char **argv)
    test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G18G);
    test_local_read_fs_disables_late_desc_lazy_twin();
    test_g17p_dma_indexed_address_and_valid();
+   test_g18g_native_indirect_dispatch_coalescing();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

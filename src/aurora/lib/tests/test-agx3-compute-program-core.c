@@ -1245,6 +1245,107 @@ test_g17p_native_indirect_groups_launch(void)
    return true;
 }
 
+static bool
+test_g17g_native_indirect_append_ex(void)
+{
+   struct agx3_cdm_direct_template_sources sources;
+   CHECK(agx3_cdm_direct_template_sources_compute(false, false, false, &sources));
+   const uint64_t program_va = UINT64_C(0x11ffff8000);
+   const uint64_t shader_va = UINT64_C(0x11ffff0000);
+   const uint64_t groups_va = UINT64_C(0x11fffc2340);
+   const uint64_t local_va = UINT64_C(0x11fffc4560);
+   const uint32_t local_size[3] = {64, 2, 1};
+
+   const struct agx3_g17p_native_compute_program_desc desc = {
+      .chip = AGX_CHIP_G18G,
+      .program_va = program_va,
+      .shader_va = shader_va,
+      .launch_sources = sources,
+   };
+   struct agx3_compute_program prog;
+   CHECK(agx3_g17g_native_compute_program_bind(&desc, &prog));
+   /* Shared-memory bit 23 must survive Mode-1/Mode-2 indirect packing. */
+   prog.launch_template.word0 |= UINT32_C(1) << 23;
+
+   for (unsigned flush_mem = 0; flush_mem < 2; ++flush_mem) {
+      const uint32_t expected_barrier =
+         flush_mem ? UINT32_C(0x6000157c) : UINT32_C(0x60001560);
+
+      /* Mode-1 INDIRECT_GLOBAL (36B launch + 4B strong flags=5 barrier). */
+      uint8_t m1[AGX3_G17G_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE +
+                 AGX3_CDM_BARRIER_SIZE];
+      struct agx3_compute_dispatch_sink m1_sink = {
+         .data = m1, .capacity = sizeof(m1),
+      };
+      CHECK(agx3_g17g_native_indirect_groups_compute_launch_append_ex(
+         &prog, groups_va, local_size, 5, flush_mem != 0, &m1_sink));
+      CHECK(m1_sink.length == sizeof(m1));
+      CHECK(load_le32(m1 + 0) ==
+            (prog.launch_template.word0 |
+             AGX3_G17G_NATIVE_INDIRECT_GROUPS_MODE));
+      CHECK((load_le32(m1 + 0) & (UINT32_C(1) << 23)) != 0);
+      CHECK(load_le32(m1 + 16) == (uint32_t)(groups_va >> 32));
+      CHECK(load_le32(m1 + 20) == (uint32_t)groups_va);
+      CHECK(load_le32(m1 + 24) == local_size[0]);
+      CHECK(load_le32(m1 + 28) == local_size[1]);
+      CHECK(load_le32(m1 + 32) == local_size[2]);
+      CHECK(load_le32(m1 + AGX3_G17G_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE) ==
+            expected_barrier);
+
+      struct agx3_cdm_indirect_launch_36_info m1_dec;
+      CHECK(agx3_cdm_indirect_launch_36_unpack(
+         AGX_CHIP_G18G, m1, AGX3_G17G_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE,
+         &m1_dec));
+      CHECK((m1_dec.word0_payload >> 27) == 1);
+      CHECK(m1_dec.pipeline == program_va);
+      CHECK(m1_dec.indirect_parameters == groups_va);
+      CHECK(m1_dec.trailing_words[0] == local_size[0] &&
+            m1_dec.trailing_words[1] == local_size[1] &&
+            m1_dec.trailing_words[2] == local_size[2]);
+
+      /* Mode-2 INDIRECT_LOCAL (24B launch + 4B strong flags=5 barrier). */
+      uint8_t m2[AGX3_G17G_NATIVE_INDIRECT_LOCAL_LAUNCH_SIZE +
+                 AGX3_CDM_BARRIER_SIZE];
+      struct agx3_compute_dispatch_sink m2_sink = {
+         .data = m2, .capacity = sizeof(m2),
+      };
+      CHECK(agx3_g17g_native_indirect_compute_launch_append_ex(
+         &prog, local_va, 5, flush_mem != 0, &m2_sink));
+      CHECK(m2_sink.length == sizeof(m2));
+      CHECK(load_le32(m2 + 0) ==
+            (prog.launch_template.word0 |
+             AGX3_G17G_NATIVE_INDIRECT_LOCAL_MODE));
+      CHECK((load_le32(m2 + 0) & (UINT32_C(1) << 23)) != 0);
+      CHECK(load_le32(m2 + 16) == (uint32_t)(local_va >> 32));
+      CHECK(load_le32(m2 + 20) == (uint32_t)local_va);
+      CHECK(load_le32(m2 + AGX3_G17G_NATIVE_INDIRECT_LOCAL_LAUNCH_SIZE) ==
+            expected_barrier);
+
+      struct agx3_cdm_indirect_launch_info m2_dec;
+      CHECK(agx3_cdm_indirect_launch_unpack(
+         AGX_CHIP_G18G, m2, AGX3_G17G_NATIVE_INDIRECT_LOCAL_LAUNCH_SIZE,
+         &m2_dec));
+      CHECK((m2_dec.word0_payload >> 27) == 2);
+      CHECK(m2_dec.pipeline == program_va);
+      CHECK(m2_dec.indirect_parameters == local_va);
+   }
+
+   /* Unbound program must fail closed. */
+   prog.g17g_native_compute_live_bound = false;
+   uint8_t buf[AGX3_G17G_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE +
+               AGX3_CDM_BARRIER_SIZE];
+   memset(buf, 0x5a, sizeof(buf));
+   struct agx3_compute_dispatch_sink fail_sink = {
+      .data = buf, .capacity = sizeof(buf),
+   };
+   CHECK(!agx3_g17g_native_indirect_groups_compute_launch_append_ex(
+      &prog, groups_va, local_size, 5, true, &fail_sink));
+   CHECK(!agx3_g17g_native_indirect_compute_launch_append_ex(
+      &prog, local_va, 5, true, &fail_sink));
+   CHECK(fail_sink.length == 0 && bytes_are(buf, sizeof(buf), 0x5a));
+   return true;
+}
+
 int
 main(void)
 {
@@ -1260,7 +1361,8 @@ main(void)
        !test_direct_launch_mode_bits_rejected() ||
        !test_indirect_grid_va_span_bounds() ||
        !test_indirect_helper_chip_mismatch() ||
-       !test_g17p_native_indirect_groups_launch())
+       !test_g17p_native_indirect_groups_launch() ||
+       !test_g17g_native_indirect_append_ex())
       return 1;
 
    printf("agx3_compute_program_core: %u checks passed\n", checks);
