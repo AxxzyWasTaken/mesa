@@ -1117,7 +1117,23 @@ test_gradient_and_register_bias(void)
                                 &length));
    CHECK(length == 14 &&
          hex_eq(bytes, length, "05800ca090002000010000000100"));
+   /* GLSL's shadow2D() returns a vec4. AGX3B takes every result mask for it,
+    * and the mask field is all that changes. */
+   uint8_t scalar_bytes[AGX3_TEX_MAX_LENGTH];
+   memcpy(scalar_bytes, bytes, sizeof(scalar_bytes));
+   struct agx3_tex_sample_desc vector_shadow = shadow;
+   for (unsigned mask = 2; mask <= 15; ++mask) {
+      vector_shadow.mask = mask;
+      CHECK(agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3B, &vector_shadow,
+                                   bytes, &length));
+      CHECK(length == 14 && memcmp(bytes, scalar_bytes, length) != 0);
+   }
    struct agx3_tex_sample_desc bad_shadow = shadow;
+   bad_shadow.mask = 0;
+   CHECK(!agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3B, &bad_shadow, bytes,
+                                 &length));
+   bad_shadow = shadow;
+   bad_shadow.gather = AGX3_TEX_GATHER_R;
    bad_shadow.mask = 3;
    CHECK(!agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3B, &bad_shadow, bytes,
                                  &length));
@@ -3262,15 +3278,17 @@ test_shadow_lod_witnesses(void)
    CHECK(length == 14 && hex_eq(bytes, length, "05800ca490002102018800001200"));
 
    /* A comparison gather must carry the four-texel mask, and every other
-    * comparison exactly one component. */
+    * comparison on AGX3C exactly one component. */
    d = base;
    d.dest = 0;
    d.mask = 1;
    d.gather = AGX3_TEX_GATHER_R;
    CHECK(!agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3B, &d, bytes, &length));
    d = base;
+   d.sample_abi = AGX3_TEX_SAMPLE_ABI_DRIVER;
+   CHECK(agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
    d.mask = 15;
-   CHECK(!agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3B, &d, bytes, &length));
+   CHECK(!agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
 
    /* Native compute sample_compare(level(0)) retains the packed layer or
     * CEM face and changes f139 to 2. Other explicit levels remain closed.
