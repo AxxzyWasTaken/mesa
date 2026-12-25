@@ -134,14 +134,17 @@ bool agx3_tile_load_g18_mixed(enum agx_isa_encoding enc, uint16_t dest,
  * A compute `lstcol` names the pixel instead of taking the fragment's: x is
  * the 16-bit half `coords` and y the half after it. `data`, `width`,
  * `chan_mask` and `tile_off` mean what they mean for the fragment store; the
- * sample operand is the whole-pixel immediate. `last` marks the program's
- * last imageblock store. The shapes are the ones compiled from our own
- * imageblock compute kernels (8-bit lanes x1 or x4, one 32-bit lane).
+ * sample operand is the whole-pixel immediate. `last_use` marks the payload's
+ * last read: with it set, a later read of the same registers gets undefined
+ * data. `last` marks the program's last imageblock store. The shapes are the
+ * ones compiled from our own imageblock compute kernels (8-bit lanes x1 or x4,
+ * one 32-bit lane).
  */
 bool agx3_tile_store_explicit(enum agx_isa_encoding enc, uint16_t data,
                               enum agx3_tile_width width, uint8_t chan_mask,
-                              uint16_t tile_off, uint16_t coords, bool last,
-                              uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len);
+                              uint16_t tile_off, uint16_t coords, bool last_use,
+                              bool last, uint8_t out[AGX3_TILE_MAX_LENGTH],
+                              uint8_t *len);
 
 /* PIXINFO (AGX3B): the packed sample groups of the coverage word in half
  * `src` into half `dest`, on scoreboard slot `slot` (1..6), waiting on the

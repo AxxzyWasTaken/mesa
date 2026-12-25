@@ -6542,7 +6542,8 @@ agx3_emit_compute_tile_store(struct util_dynarray *emission,
    uint8_t bytes[AGX3_TILE_MAX_LENGTH], length = 0;
    return agx3_tile_store_explicit(enc, value.value,
                                    (enum agx3_tile_width)width, I->mask,
-                                   I->pixel_offset, coords.value, last, bytes,
+                                   I->pixel_offset, coords.value,
+                                   value.kill || value.discard, last, bytes,
                                    &length) &&
           agx3_append(emission, bytes, length);
 }

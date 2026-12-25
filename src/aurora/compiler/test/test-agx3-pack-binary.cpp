@@ -25553,22 +25553,24 @@ TEST(AGX3ComputeImageblock, TileStoreFieldMap)
       enum agx3_tile_width width;
       uint8_t mask;
       uint16_t offset, coords;
-      bool last;
+      bool last_use, last;
    } cases[] = {
       /* Four 8-bit lanes from two fltnorm halves, the whole pixel. */
-      {0, AGX3_TILE_W8, 15, 0, 4, true},
+      {0, AGX3_TILE_W8, 15, 0, 4, true, true},
       /* One 8-bit lane at byte 3, not the last store. */
-      {8, AGX3_TILE_W8, 1, 3, 2, false},
+      {8, AGX3_TILE_W8, 1, 3, 2, true, false},
       /* One 32-bit word at byte 4. */
-      {6, AGX3_TILE_W32, 1, 4, 0, true},
+      {6, AGX3_TILE_W32, 1, 4, 0, true, true},
+      /* A word that a later store reads again. */
+      {6, AGX3_TILE_W32, 1, 0, 0, false, false},
    };
    for (const auto &c : cases) {
       uint8_t got[AGX3_TILE_MAX_LENGTH], len = 0;
       ASSERT_TRUE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, c.data,
                                            c.width, c.mask, c.offset, c.coords,
-                                           c.last, got, &len));
+                                           c.last_use, c.last, got, &len));
       const std::vector<uint8_t> want = compose_b(AGX3_MN_lstcol, {
-         {2, c.data},  {9, 2},   {10, c.width}, {13, 1},  {26, c.mask},
+         {2, c.data},  {9, 2},   {10, c.width}, {13, c.last_use}, {26, c.mask},
          {30, c.coords}, {37, 2}, {38, 1}, {41, c.last}, {43, 1}, {51, 1},
          {52, 1}, {57, c.offset}, {65, 1}, {66, 1},
       });
@@ -25579,20 +25581,20 @@ TEST(AGX3ComputeImageblock, TileStoreFieldMap)
    uint8_t out[AGX3_TILE_MAX_LENGTH], len = 0;
    /* Other shapes and encodings are refused. */
    EXPECT_FALSE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3C, 0,
-                                         AGX3_TILE_W8, 15, 0, 4, true, out,
-                                         &len));
+                                         AGX3_TILE_W8, 15, 0, 4, true, true,
+                                         out, &len));
    EXPECT_FALSE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, 0,
-                                         AGX3_TILE_W16, 15, 0, 4, true, out,
-                                         &len));
+                                         AGX3_TILE_W16, 15, 0, 4, true, true,
+                                         out, &len));
    EXPECT_FALSE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, 0,
-                                         AGX3_TILE_W8, 3, 0, 4, true, out,
-                                         &len));
+                                         AGX3_TILE_W8, 3, 0, 4, true, true,
+                                         out, &len));
    EXPECT_FALSE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, 0,
-                                         AGX3_TILE_W8, 15, 0, 5, true, out,
-                                         &len));
+                                         AGX3_TILE_W8, 15, 0, 5, true, true,
+                                         out, &len));
    EXPECT_FALSE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, 1,
-                                         AGX3_TILE_W32, 1, 0, 4, true, out,
-                                         &len));
+                                         AGX3_TILE_W32, 1, 0, 4, true, true,
+                                         out, &len));
 }
 
 static std::vector<uint8_t>
@@ -25722,6 +25724,7 @@ TEST_F(AGX3PackBinary, ComputeImageblockBlockStorePacks)
    b->shader->stage = MESA_SHADER_COMPUTE;
    agx_index data = agx_register(0, AGX_SIZE_16);
    data.channels_m1 = 1;
+   data.discard = true;
    agx_index coords = agx_register(4, AGX_SIZE_16);
    coords.channels_m1 = 1;
    agx_st_tile(b, data, agx_immediate(1), coords, AGX_FORMAT_U8NORM, 0xf, 0,
@@ -25737,8 +25740,8 @@ TEST_F(AGX3PackBinary, ComputeImageblockBlockStorePacks)
    std::vector<uint8_t> want;
    uint8_t tile[AGX3_TILE_MAX_LENGTH], tile_len = 0;
    ASSERT_TRUE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, 0,
-                                        AGX3_TILE_W8, 15, 0, 4, true, tile,
-                                        &tile_len));
+                                        AGX3_TILE_W8, 15, 0, 4, true, true,
+                                        tile, &tile_len));
    append(want, tile, tile_len);
    struct agx3_encoded_scoped_barrier barrier;
    ASSERT_TRUE(agx3_pack_scoped_barrier(AGX_ISA_ENCODING_AGX3B,
@@ -25790,6 +25793,7 @@ TEST_F(AGX3PackBinary, ComputeImageblockMultiStoreI8AndI32Packs)
                                     : agx_register(2 * i, AGX_SIZE_32);
          if (c.width == AGX3_TILE_W8)
             data.channels_m1 = 1;
+         data.discard = true;
          agx_index coords = agx_register(8 + 2 * i, AGX_SIZE_16);
          coords.channels_m1 = 1;
          agx_st_tile(b, data, agx_immediate(1), coords, c.format, c.mask, 0,
@@ -25798,7 +25802,7 @@ TEST_F(AGX3PackBinary, ComputeImageblockMultiStoreI8AndI32Packs)
          uint8_t tile[AGX3_TILE_MAX_LENGTH], tile_len = 0;
          ASSERT_TRUE(agx3_tile_store_explicit(
             AGX_ISA_ENCODING_AGX3B, 2 * i, c.width, c.mask, 0, 8 + 2 * i,
-            i == 3, tile, &tile_len));
+            true, i == 3, tile, &tile_len));
          append(want, tile, tile_len);
       }
 
@@ -25842,27 +25846,31 @@ TEST_F(AGX3PackBinary, ComputeImageblockDualRtBlockStorePacks)
    coords.channels_m1 = 1;
 
    /* RT0 word 0 at offset 0, RT0 word 1 at offset 4, RT1 U8NORM at offset 8. */
-   agx_st_tile(b, agx_register(0, AGX_SIZE_32), agx_immediate(1), coords,
-               AGX_FORMAT_I32, 0x1, 0, true, 0);
-   agx_st_tile(b, agx_register(2, AGX_SIZE_32), agx_immediate(1), coords,
-               AGX_FORMAT_I32, 0x1, 4, true, 0);
+   agx_index word0 = agx_register(0, AGX_SIZE_32);
+   agx_index word1 = agx_register(2, AGX_SIZE_32);
+   word0.discard = word1.discard = true;
+   agx_st_tile(b, word0, agx_immediate(1), coords, AGX_FORMAT_I32, 0x1, 0,
+               true, 0);
+   agx_st_tile(b, word1, agx_immediate(1), coords, AGX_FORMAT_I32, 0x1, 4,
+               true, 0);
    agx_index rt1_data = agx_register(4, AGX_SIZE_16);
    rt1_data.channels_m1 = 1;
+   rt1_data.discard = true;
    agx_st_tile(b, rt1_data, agx_immediate(1), coords, AGX_FORMAT_U8NORM, 0xf,
                8, true, 0);
 
    uint8_t tile[AGX3_TILE_MAX_LENGTH], tile_len = 0;
    ASSERT_TRUE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, 0,
-                                        AGX3_TILE_W32, 0x1, 0, 12, false, tile,
-                                        &tile_len));
+                                        AGX3_TILE_W32, 0x1, 0, 12, true, false,
+                                        tile, &tile_len));
    append(want, tile, tile_len);
    ASSERT_TRUE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, 2,
-                                        AGX3_TILE_W32, 0x1, 4, 12, false, tile,
-                                        &tile_len));
+                                        AGX3_TILE_W32, 0x1, 4, 12, true, false,
+                                        tile, &tile_len));
    append(want, tile, tile_len);
    ASSERT_TRUE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, 4,
-                                        AGX3_TILE_W8, 0xf, 8, 12, true, tile,
-                                        &tile_len));
+                                        AGX3_TILE_W8, 0xf, 8, 12, true, true,
+                                        tile, &tile_len));
    append(want, tile, tile_len);
 
    agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_IMAGEBLOCK);
@@ -25942,6 +25950,38 @@ TEST_F(AGX3PackBinary, ComputeImageblockDualRtBlockStorePacks)
       EXPECT_FALSE(agx3_pack_binary(bad_b->shader, &out));
       util_dynarray_fini(&out);
    }
+}
+
+/* Two payloads, each stored to two pixels. agx_opt_register_cache() finds the
+ * last read of each, and only these two stores may carry the last-use bit. */
+TEST_F(AGX3PackBinary, ComputeImageblockSharedPayloadKeptUntilLastStore)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = AGX_CHIP_G16G;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   std::vector<uint8_t> want;
+   for (unsigned i = 0; i < 4; ++i) {
+      const unsigned data = 2 * (i / 2), coord = 8 + 2 * i;
+      agx_index coords = agx_register(coord, AGX_SIZE_16);
+      coords.channels_m1 = 1;
+      agx_st_tile(b, agx_register(data, AGX_SIZE_32), agx_immediate(1), coords,
+                  AGX_FORMAT_I32, 0x1, 0, true, 0);
+
+      uint8_t tile[AGX3_TILE_MAX_LENGTH], tile_len = 0;
+      ASSERT_TRUE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, data,
+                                           AGX3_TILE_W32, 0x1, 0, coord,
+                                           i % 2 == 1, i == 3, tile,
+                                           &tile_len));
+      append(want, tile, tile_len);
+   }
+
+   agx_stop(b);
+   agx_opt_register_cache(b->shader);
+   struct agx3_encoded_end end;
+   ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
+   append(want, end.bytes, end.length);
+   EXPECT_EQ(pack(b), want);
 }
 
 TEST_F(AGX3PackBinary, G17PComputeDeviceStoreSetsCoherentPolicy)
