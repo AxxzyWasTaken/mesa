@@ -23,6 +23,28 @@
 
 static bool coord_is_checked(nir_tex_instr *tex, unsigned comp);
 
+static bool
+is_nan_sanitizer_alu(const nir_alu_instr *alu)
+{
+   if (alu->op != nir_op_bcsel)
+      return false;
+   nir_def *cond = alu->src[0].src.ssa;
+   if (nir_def_instr(cond)->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *cmp = nir_instr_as_alu(nir_def_instr(cond));
+   if (cmp->op != nir_op_fneu)
+      return false;
+   if (cmp->src[0].src.ssa != cmp->src[1].src.ssa)
+      return false;
+   if (!nir_src_is_const(alu->src[1].src))
+      return false;
+   if (nir_src_as_float(alu->src[1].src) != 0.0)
+      return false;
+   if (alu->src[2].src.ssa != cmp->src[0].src.ssa)
+      return false;
+   return true;
+}
+
 static unsigned
 count_nan_sanitizers(nir_shader *nir)
 {
@@ -32,24 +54,8 @@ count_nan_sanitizers(nir_shader *nir)
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_alu)
                continue;
-            nir_alu_instr *alu = nir_instr_as_alu(instr);
-            if (alu->op != nir_op_bcsel)
-               continue;
-            nir_def *cond = alu->src[0].src.ssa;
-            if (nir_def_instr(cond)->type != nir_instr_type_alu)
-               continue;
-            nir_alu_instr *cmp = nir_instr_as_alu(nir_def_instr(cond));
-            if (cmp->op != nir_op_fneu)
-               continue;
-            if (cmp->src[0].src.ssa != cmp->src[1].src.ssa)
-               continue;
-            if (!nir_src_is_const(alu->src[1].src))
-               continue;
-            if (nir_src_as_float(alu->src[1].src) != 0.0)
-               continue;
-            if (alu->src[2].src.ssa != cmp->src[0].src.ssa)
-               continue;
-            count++;
+            if (is_nan_sanitizer_alu(nir_instr_as_alu(instr)))
+               count++;
          }
       }
    }
@@ -373,7 +379,7 @@ coord_is_checked(nir_tex_instr *tex, unsigned comp)
 {
    const int idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    nir_scalar s = nir_scalar_resolved(tex->src[idx].src.ssa, comp);
-   return nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel;
+   return nir_scalar_is_alu(s) && is_nan_sanitizer_alu(nir_scalar_as_alu(s));
 }
 
 static unsigned
@@ -1269,6 +1275,335 @@ test_dedup_sibling_if_and_if_else_hoist(void)
    }
 }
 
+static unsigned
+count_alu_op(nir_shader *nir, nir_op op)
+{
+   unsigned count = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == op)
+               count++;
+         }
+      }
+   }
+   return count;
+}
+
+static void
+test_bcsel_float_cmp_guards(void)
+{
+   /* 1. Manual clamps and guarded math skip NaN sanitization, while unsafe
+    *    branch polarities, subnormal thresholds, and <1.0 guarded divides
+    *    multiplied by 0.0 are still sanitized. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "bcsel_cmp_guards");
+      nir_def *uv = load_uv(&b);
+      nir_def *u = nir_channel(&b, uv, 0);
+      nir_def *v = nir_channel(&b, uv, 1);
+      nir_def *x = nir_flog2(&b, u);
+      nir_def *d = nir_flog2(&b, v);
+
+      /* Safe manual clamps and dual unordered guard. */
+      nir_def *cmp_ge = nir_fge(&b, x, nir_imm_float(&b, 0.0f));
+      nir_def *ok_clamp_lo = nir_bcsel(&b, cmp_ge, x, nir_imm_float(&b, 0.0f));
+      nir_def *ok_clamp_hi =
+         nir_bcsel(&b, nir_flt(&b, x, nir_imm_float(&b, 1.0f)), x,
+                   nir_imm_float(&b, 1.0f));
+      nir_def *ok_fltu =
+         nir_bcsel(&b, nir_fltu(&b, x, nir_imm_float(&b, 0.0f)),
+                   nir_imm_float(&b, 0.0f), x);
+
+      /* Safe guarded sqrt, div, rsq, log2, fabs-guarded div, and >=2.0 div*0. */
+      nir_def *ok_sqrt =
+         nir_bcsel(&b, nir_fge(&b, d, nir_imm_float(&b, 0.0f)),
+                   nir_fsqrt(&b, d), nir_imm_float(&b, 0.0f));
+      nir_def *ok_div =
+         nir_bcsel(&b, nir_fge(&b, d, nir_imm_float(&b, 1e-4f)),
+                   nir_fdiv(&b, u, d), nir_imm_float(&b, 0.0f));
+      nir_def *ok_rsq =
+         nir_bcsel(&b, nir_flt(&b, nir_imm_float(&b, 1e-4f), d),
+                   nir_frsq(&b, d), nir_imm_float(&b, 0.0f));
+      nir_def *ok_log =
+         nir_bcsel(&b, nir_fge(&b, d, nir_imm_float(&b, 1e-4f)),
+                   nir_flog2(&b, d), nir_imm_float(&b, 0.0f));
+      nir_def *ok_abs_div =
+         nir_bcsel(&b, nir_flt(&b, nir_imm_float(&b, 1e-4f), nir_fabs(&b, d)),
+                   nir_fdiv(&b, u, d), nir_imm_float(&b, 0.0f));
+      nir_def *ok_div_ge2_mul0 = nir_fmul_imm(
+         &b,
+         nir_bcsel(&b, nir_fge(&b, d, nir_imm_float(&b, 2.0f)),
+                   nir_fdiv(&b, u, d), nir_imm_float(&b, 0.0f)),
+         0.0f);
+
+      nir_tex_instr *t_ok0 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, ok_clamp_lo, ok_clamp_hi));
+      nir_tex_instr *t_ok1 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, ok_fltu, ok_sqrt));
+      nir_tex_instr *t_ok2 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, ok_div, ok_rsq));
+      nir_tex_instr *t_ok3 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, ok_log, ok_abs_div));
+      nir_tex_instr *t_ok4 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, ok_div_ge2_mul0, u));
+
+      /* Unsafe contrasts:
+       * - flt(x, 0) false arm takes NaN
+       * - fgeu(x, 0) true arm takes NaN
+       * - fneu(d, 0) true arm takes NaN and subnormals
+       * - flt(0, d) allows positive subnormals that FTZ to 0 in fdiv
+       * - fge(d, 1e-40) subnormal threshold < min_normal
+       * - fge(d, 1e-4) div * 0.0 can overflow finite u / 1e-4 -> Inf * 0 = NaN
+       */
+      nir_def *bad_wrong_arm =
+         nir_bcsel(&b, nir_flt(&b, x, nir_imm_float(&b, 0.0f)),
+                   nir_imm_float(&b, 0.0f), x);
+      nir_def *bad_fgeu =
+         nir_bcsel(&b, nir_fgeu(&b, x, nir_imm_float(&b, 0.0f)), x,
+                   nir_imm_float(&b, 0.0f));
+      nir_def *bad_fneu_div =
+         nir_bcsel(&b, nir_fneu(&b, d, nir_imm_float(&b, 0.0f)),
+                   nir_fdiv(&b, u, d), nir_imm_float(&b, 0.0f));
+      nir_def *bad_gt0_div =
+         nir_bcsel(&b, nir_flt(&b, nir_imm_float(&b, 0.0f), d),
+                   nir_fdiv(&b, u, d), nir_imm_float(&b, 0.0f));
+      nir_def *bad_subnorm_div =
+         nir_bcsel(&b, nir_fge(&b, d, nir_imm_float(&b, 1e-40f)),
+                   nir_fdiv(&b, u, d), nir_imm_float(&b, 0.0f));
+      nir_def *bad_small_div_mul0 = nir_fmul_imm(
+         &b,
+         nir_bcsel(&b, nir_fge(&b, d, nir_imm_float(&b, 1e-4f)),
+                   nir_fdiv(&b, u, d), nir_imm_float(&b, 0.0f)),
+         0.0f);
+
+      nir_tex_instr *t_bad0 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, bad_wrong_arm, bad_fgeu));
+      nir_tex_instr *t_bad1 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, bad_fneu_div, bad_gt0_div));
+      nir_tex_instr *t_bad2 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, bad_subnorm_div, bad_small_div_mul0));
+
+      nir_def *acc = nir_fadd(&b, &t_ok0->def, &t_ok1->def);
+      acc = nir_fadd(&b, acc, &t_ok2->def);
+      acc = nir_fadd(&b, acc, &t_ok3->def);
+      acc = nir_fadd(&b, acc, &t_ok4->def);
+      acc = nir_fadd(&b, acc, &t_bad0->def);
+      acc = nir_fadd(&b, acc, &t_bad1->def);
+      acc = nir_fadd(&b, acc, &t_bad2->def);
+      nir_store_output(&b, acc, nir_imm_int(&b, 0));
+
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after bcsel_cmp_guards");
+      CHECK(nir_alu_instr_is_nan_preserve(nir_def_as_alu(cmp_ge)));
+      CHECK(!coord_is_checked(t_ok0, 0) && !coord_is_checked(t_ok0, 1));
+      CHECK(!coord_is_checked(t_ok1, 0) && !coord_is_checked(t_ok1, 1));
+      CHECK(!coord_is_checked(t_ok2, 0) && !coord_is_checked(t_ok2, 1));
+      CHECK(!coord_is_checked(t_ok3, 0) && !coord_is_checked(t_ok3, 1));
+      CHECK(!coord_is_checked(t_ok4, 0) && !coord_is_checked(t_ok4, 1));
+      CHECK(coord_is_checked(t_bad0, 0) && coord_is_checked(t_bad0, 1));
+      CHECK(coord_is_checked(t_bad1, 0) && coord_is_checked(t_bad1, 1));
+      CHECK(coord_is_checked(t_bad2, 0) && coord_is_checked(t_bad2, 1));
+      CHECK(count_nan_sanitizers(b.shader) == 6u);
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. nir_opt_algebraic survival: flt(0.0, fabs(x)) must NOT be rewritten to
+    *    unordered fneu(x, 0.0) once we rely on it to drop NF_NAN. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "bcsel_flt_fabs_preserve");
+      nir_def *uv = load_uv(&b);
+      nir_def *x = nir_flog2(&b, nir_channel(&b, uv, 0));
+      nir_def *cmp = nir_flt(&b, nir_imm_float(&b, 0.0f), nir_fabs(&b, x));
+      nir_def *guarded = nir_bcsel(&b, cmp, x, nir_imm_float(&b, 0.0f));
+      nir_tex_instr *tex =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, guarded, nir_channel(&b, uv, 1)));
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+      nir_shader *unlowered = nir_shader_clone(NULL, b.shader);
+      while (nir_opt_algebraic(unlowered))
+         ;
+      nir_opt_dce(unlowered);
+      CHECK(count_alu_op(unlowered, nir_op_flt) == 0u);
+      ralloc_free(unlowered);
+
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after bcsel_flt_fabs_preserve");
+      CHECK(count_nan_sanitizers(b.shader) == 0u);
+      CHECK(nir_alu_instr_is_nan_preserve(nir_def_as_alu(cmp)));
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+
+      while (nir_opt_algebraic(b.shader))
+         ;
+      nir_opt_dce(b.shader);
+      CHECK(count_alu_op(b.shader, nir_op_fneu) == 0u);
+      CHECK(count_alu_op(b.shader, nir_op_flt) == 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. nir_opt_algebraic survival: bcsel(flt(0.0, fsqrt(u)), fsqrt(fsqrt(u)),
+    *    0.0) lowers to fsqrt(fmax(preserve_nan, fsqrt(u), 0.0)) and retains
+    *    the clamp instead of folding it away. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "bcsel_fsqrt_preserve");
+      nir_def *uv = load_uv(&b);
+      nir_def *x = nir_fsqrt(&b, nir_channel(&b, uv, 0));
+      nir_def *cmp = nir_flt(&b, nir_imm_float(&b, 0.0f), x);
+      nir_def *guarded =
+         nir_bcsel(&b, cmp, nir_fsqrt(&b, x), nir_imm_float(&b, 0.0f));
+      nir_tex_instr *tex =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, guarded, nir_channel(&b, uv, 1)));
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+      nir_shader *unlowered = nir_shader_clone(NULL, b.shader);
+      while (nir_opt_algebraic(unlowered))
+         ;
+      nir_opt_dce(unlowered);
+      CHECK(count_clamps(unlowered) == 0u);
+      ralloc_free(unlowered);
+
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after bcsel_fsqrt_preserve");
+      CHECK(count_nan_sanitizers(b.shader) == 0u);
+      CHECK(nir_alu_instr_is_nan_preserve(nir_def_as_alu(cmp)));
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+
+      while (nir_opt_algebraic(b.shader))
+         ;
+      nir_opt_dce(b.shader);
+      CHECK(count_clamps(b.shader) == 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_vector_component_tex_only_dedup(void)
+{
+   /* 1. vec4 tex result where .xy are only used as sanitized spatial coords
+    *    across >200 instructions while .z has both tex and ALU uses and .w has
+    *    only ALU uses. .x and .y each merge to 1 sanitizer; .z splits to 2. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "vec4_comp_dedup");
+      nir_def *uv = load_uv(&b);
+      nir_tex_instr *src_tex =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false, uv);
+      nir_def *v = &src_tex->def;
+      nir_def *vx = nir_channel(&b, v, 0);
+      nir_def *vy = nir_channel(&b, v, 1);
+      nir_def *vz = nir_channel(&b, v, 2);
+      nir_def *vw = nir_channel(&b, v, 3);
+
+      nir_tex_instr *t0 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_3D,
+                                   false, nir_vec3(&b, vx, vy, vz));
+      nir_def *pad = nir_channel(&b, &t0->def, 0);
+      for (unsigned i = 0; i < 200; i++)
+         pad = nir_fadd_imm(&b, pad, 1.0f);
+      nir_tex_instr *t1 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_3D,
+                                   false, nir_vec3(&b, vx, vy, vz));
+
+      nir_def *out = nir_fadd(&b, nir_fadd(&b, &t0->def, &t1->def),
+                              nir_vec4(&b, vz, vw, pad, pad));
+      nir_store_output(&b, out, nir_imm_int(&b, 0));
+
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after vec4_comp_dedup");
+      CHECK(coord_is_checked(t0, 0) && coord_is_checked(t0, 1) &&
+            coord_is_checked(t0, 2));
+      CHECK(coord_is_checked(t1, 0) && coord_is_checked(t1, 1) &&
+            coord_is_checked(t1, 2));
+      /* 1 (.x) + 1 (.y) + 2 (.z split across 200-instr gap) = 4 sanitizers. */
+      CHECK(count_nan_sanitizers(b.shader) == 4u);
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative contrast: .x also used as unsanitized array layer in a 2D
+    *    array tex is NOT tex-only, so it splits across >200 instructions. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "vec4_array_layer_split");
+      nir_def *uv = load_uv(&b);
+      nir_tex_instr *src_tex =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false, uv);
+      nir_def *v = &src_tex->def;
+      nir_def *vx = nir_channel(&b, v, 0);
+      nir_def *vy = nir_channel(&b, v, 1);
+
+      nir_tex_instr *t0 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, true,
+                                   nir_vec3(&b, vx, vy, vx));
+      nir_def *pad = nir_channel(&b, &t0->def, 0);
+      for (unsigned i = 0; i < 200; i++)
+         pad = nir_fadd_imm(&b, pad, 1.0f);
+      nir_tex_instr *t1 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, true,
+                                   nir_vec3(&b, vx, vy, vx));
+
+      nir_def *out = nir_fadd(&b, nir_fadd(&b, &t0->def, &t1->def),
+                              nir_vec4(&b, pad, pad, pad, pad));
+      nir_store_output(&b, out, nir_imm_int(&b, 0));
+
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after vec4_array_layer_split");
+      CHECK(coord_is_checked(t0, 0) && coord_is_checked(t0, 1) &&
+            !coord_is_checked(t0, 2));
+      CHECK(coord_is_checked(t1, 0) && coord_is_checked(t1, 1) &&
+            !coord_is_checked(t1, 2));
+      /* 2 (.x split due to unsanitized array-layer use) + 1 (.y merged) = 3. */
+      CHECK(count_nan_sanitizers(b.shader) == 3u);
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_additional_finite_intrinsics(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options,
+                                                  "extra_finite_intrinsics");
+   nir_def *ubo = nir_load_ubo_vec4(&b, 2, 32, nir_imm_int(&b, 0),
+                                    nir_imm_int(&b, 0));
+   nir_def *did = nir_u2f32(&b, nir_load_draw_id(&b));
+   nir_def *bv = nir_i2f32(&b, nir_load_base_vertex(&b));
+   nir_def *coord = nir_vec2(&b, nir_fadd(&b, nir_channel(&b, ubo, 0), did),
+                             nir_fadd(&b, nir_channel(&b, ubo, 1), bv));
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->is_array = false;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+   CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after extra_finite_intrinsics");
+   CHECK(count_nan_sanitizers(b.shader) == 0u);
+   ralloc_free(b.shader);
+}
+
 static void
 check_drirc_option(const char *engine_name, bool expect_enabled)
 {
@@ -1308,6 +1643,9 @@ main(void)
    test_existing_nan_sanitizer_idempotent();
    test_dedup_same_block_and_dominated();
    test_dedup_sibling_if_and_if_else_hoist();
+   test_bcsel_float_cmp_guards();
+   test_vector_component_tex_only_dedup();
+   test_additional_finite_intrinsics();
    glsl_type_singleton_decref();
 
    check_drirc_option("DXVK", true);

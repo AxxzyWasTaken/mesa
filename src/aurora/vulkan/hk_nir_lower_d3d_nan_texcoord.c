@@ -123,11 +123,8 @@ load_const_nf_state(const nir_load_const_instr *lc, unsigned comp)
 }
 
 static bool
-alu_src_const_float(const nir_alu_instr *alu, unsigned src, unsigned comp,
-                    double *out)
+scalar_const_float(nir_scalar s, double *out)
 {
-   nir_scalar s = nir_scalar_resolved(alu->src[src].src.ssa,
-                                      alu->src[src].swizzle[comp]);
    if (!nir_scalar_is_const(s))
       return false;
 
@@ -137,6 +134,15 @@ alu_src_const_float(const nir_alu_instr *alu, unsigned src, unsigned comp,
 
    *out = nir_scalar_as_float(s);
    return true;
+}
+
+static bool
+alu_src_const_float(const nir_alu_instr *alu, unsigned src, unsigned comp,
+                    double *out)
+{
+   return scalar_const_float(
+      nir_scalar_resolved(alu->src[src].src.ssa, alu->src[src].swizzle[comp]),
+      out);
 }
 
 /* The state of the source components that component comp of the result reads:
@@ -224,19 +230,11 @@ fadd_nf_state(uint8_t a, uint8_t b)
 }
 
 static uint8_t
-fmul_nf_state(const nir_alu_instr *alu, unsigned src0, unsigned src1,
-              unsigned comp, const struct nf_state *state)
+fmul_states_nf_state(uint8_t a, uint8_t b, nir_scalar s0, nir_scalar s1)
 {
-   const uint8_t a = alu_src_nf_state(alu, src0, comp, state);
-   const uint8_t b = alu_src_nf_state(alu, src1, comp, state);
-
    if ((a | b) & NF_NAN)
       return NF_ALL;
 
-   nir_scalar s0 = nir_scalar_resolved(alu->src[src0].src.ssa,
-                                       alu->src[src0].swizzle[comp]);
-   nir_scalar s1 = nir_scalar_resolved(alu->src[src1].src.ssa,
-                                       alu->src[src1].swizzle[comp]);
    if (nir_scalar_equal(s0, s1))
       return ((a & NF_INF) ? NF_POS_INF : 0) | NF_ZERO;
 
@@ -255,12 +253,25 @@ fmul_nf_state(const nir_alu_instr *alu, unsigned src0, unsigned src1,
       return b | NF_ZERO;
 
    double c;
-   if (alu_src_const_float(alu, src1, comp, &c) && !isinf(c) && c < 0.0)
+   if (scalar_const_float(s1, &c) && !isinf(c) && c < 0.0)
       return fneg_nf_state(a) | NF_ZERO;
-   if (alu_src_const_float(alu, src0, comp, &c) && !isinf(c) && c < 0.0)
+   if (scalar_const_float(s0, &c) && !isinf(c) && c < 0.0)
       return fneg_nf_state(b) | NF_ZERO;
 
    return NF_INF | NF_FINITE;
+}
+
+static uint8_t
+fmul_nf_state(const nir_alu_instr *alu, unsigned src0, unsigned src1,
+              unsigned comp, const struct nf_state *state)
+{
+   const uint8_t a = alu_src_nf_state(alu, src0, comp, state);
+   const uint8_t b = alu_src_nf_state(alu, src1, comp, state);
+   nir_scalar s0 = nir_scalar_resolved(alu->src[src0].src.ssa,
+                                       alu->src[src0].swizzle[comp]);
+   nir_scalar s1 = nir_scalar_resolved(alu->src[src1].src.ssa,
+                                       alu->src[src1].swizzle[comp]);
+   return fmul_states_nf_state(a, b, s0, s1);
 }
 
 static uint8_t
@@ -300,6 +311,382 @@ fdiv_nf_state(const nir_alu_instr *alu, unsigned comp,
       out |= NF_INF | NF_NEG;
 
    return out;
+}
+
+struct nf_guard {
+   nir_scalar var;
+   uint8_t state;
+   double min_abs;
+};
+
+struct nf_guard_set {
+   nir_alu_instr *cmp;
+   unsigned guarded_src;
+   uint8_t cmp_srcs_state;
+   struct nf_guard items[3];
+   unsigned count;
+};
+
+/* Extract value-class refinements guaranteed in one arm of a bcsel whose
+ * condition is a distinct-operand float comparison (e.g. manual clamps
+ * x >= lo ? x : lo, guarded divides/rsqrt/log2 w >= eps ? p / w : 0.0, or
+ * abs(w) > eps ? p / w : 0.0). Self-compares (fneu/feq(x, x)) are handled
+ * separately and require nir_fp_preserve_nan to already be set. */
+static bool
+extract_bcsel_cmp_guard(const nir_alu_instr *bcsel, unsigned comp,
+                        const struct nf_state *state,
+                        struct nf_guard_set *out)
+{
+   nir_scalar cond =
+      nir_scalar_resolved(bcsel->src[0].src.ssa, bcsel->src[0].swizzle[comp]);
+   bool inverted = false;
+   if (nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_inot) {
+      cond = nir_scalar_chase_alu_src(cond, 0);
+      inverted = true;
+   }
+   if (!nir_scalar_is_alu(cond))
+      return false;
+
+   nir_alu_instr *cmp = nir_scalar_as_alu(cond);
+   nir_op ord_op;
+   unsigned guarded_src;
+   switch (cmp->op) {
+   case nir_op_flt:
+   case nir_op_fge:
+   case nir_op_feq:
+   case nir_op_fneo:
+      ord_op = cmp->op;
+      guarded_src = 1;
+      break;
+   case nir_op_fltu:
+      ord_op = nir_op_fge;
+      guarded_src = 2;
+      break;
+   case nir_op_fgeu:
+      ord_op = nir_op_flt;
+      guarded_src = 2;
+      break;
+   case nir_op_fneu:
+      ord_op = nir_op_feq;
+      guarded_src = 2;
+      break;
+   case nir_op_fequ:
+      ord_op = nir_op_fneo;
+      guarded_src = 2;
+      break;
+   default:
+      return false;
+   }
+   if (inverted)
+      guarded_src = (guarded_src == 1) ? 2 : 1;
+
+   nir_scalar cmp0 = nir_scalar_chase_alu_src(cond, 0);
+   nir_scalar cmp1 = nir_scalar_chase_alu_src(cond, 1);
+   if (nir_scalar_equal(cmp0, cmp1))
+      return false;
+
+   const unsigned bs = cmp0.def->bit_size;
+   if (bs != 16 && bs != 32 && bs != 64)
+      return false;
+
+   double c0 = 0.0, c1 = 0.0;
+   const bool c0_ok = scalar_const_float(cmp0, &c0);
+   const bool c1_ok = scalar_const_float(cmp1, &c1);
+   if ((c0_ok && isnan(c0)) || (c1_ok && isnan(c1)))
+      return false;
+
+   const double min_norm = float_min_normal(bs);
+   const uint8_t s0 = def_nf_state(state, cmp0.def)[cmp0.comp];
+   const uint8_t s1 = def_nf_state(state, cmp1.def)[cmp1.comp];
+   struct nf_guard g0 = {.var = cmp0, .state = s0 & ~NF_NAN, .min_abs = 0.0};
+   struct nf_guard g1 = {.var = cmp1, .state = s1 & ~NF_NAN, .min_abs = 0.0};
+
+   switch (ord_op) {
+   case nir_op_fge:
+      if (!(s1 & NF_NEG_INF))
+         g0.state &= ~NF_NEG_INF;
+      if (c1_ok && !isinf(c1)) {
+         g0.state &= ~NF_NEG_INF;
+         if (c1 >= 0.0)
+            g0.state &= ~NF_NEG;
+         if (c1 >= min_norm) {
+            g0.state &= ~NF_ZERO;
+            g0.min_abs = c1;
+         }
+      } else if (!c1_ok && !(s1 & (NF_NAN | NF_NEG_INF | NF_NEG))) {
+         g0.state &= ~NF_NEG;
+         if (!(s1 & NF_ZERO))
+            g0.state &= ~NF_ZERO;
+      }
+
+      if (!(s0 & NF_POS_INF))
+         g1.state &= ~NF_POS_INF;
+      if (c0_ok && !isinf(c0)) {
+         g1.state &= ~NF_POS_INF;
+         if (c0 <= -min_norm) {
+            g1.state &= ~NF_ZERO;
+            g1.min_abs = -c0;
+         }
+      }
+      break;
+
+   case nir_op_flt:
+      g0.state &= ~NF_POS_INF;
+      if (c1_ok && !isinf(c1) && c1 <= -min_norm) {
+         g0.state &= ~NF_ZERO;
+         g0.min_abs = -c1;
+      }
+
+      g1.state &= ~NF_NEG_INF;
+      if (c0_ok && !isinf(c0)) {
+         if (c0 >= 0.0)
+            g1.state &= ~NF_NEG;
+         if (c0 >= min_norm) {
+            g1.state &= ~NF_ZERO;
+            g1.min_abs = c0;
+         }
+      } else if (!c0_ok && !(s0 & (NF_NAN | NF_NEG_INF | NF_NEG))) {
+         g1.state &= ~NF_NEG;
+         if (!(s0 & NF_ZERO))
+            g1.state &= ~NF_ZERO;
+      }
+      break;
+
+   case nir_op_feq: {
+      const uint8_t both = (s0 & s1) & ~NF_NAN;
+      g0.state = both;
+      g1.state = both;
+      if (c1_ok && !isinf(c1)) {
+         g0.state = float_nf_state(c1, bs);
+         g0.min_abs = fabs(c1);
+      }
+      if (c0_ok && !isinf(c0)) {
+         g1.state = float_nf_state(c0, bs);
+         g1.min_abs = fabs(c0);
+      }
+      break;
+   }
+
+   case nir_op_fneo:
+      break;
+
+   default:
+      UNREACHABLE("unexpected ordered float comparison");
+   }
+
+   out->cmp = cmp;
+   out->guarded_src = guarded_src;
+   out->cmp_srcs_state = s0 | s1;
+   out->items[0] = g0;
+   out->items[1] = g1;
+   out->count = 2;
+
+   /* Also refine w when guarding fabs(w) >= eps or eps < fabs(w). */
+   if (ord_op == nir_op_fge && nir_scalar_is_alu(cmp0) &&
+       nir_scalar_alu_op(cmp0) == nir_op_fabs) {
+      nir_scalar w = nir_scalar_chase_alu_src(cmp0, 0);
+      uint8_t sw = def_nf_state(state, w.def)[w.comp] & ~NF_NAN;
+      double w_min_abs = 0.0;
+      if (c1_ok && !isinf(c1) && c1 >= min_norm) {
+         sw &= ~NF_ZERO;
+         w_min_abs = c1;
+      } else if (!c1_ok && !(s1 & (NF_NAN | NF_NEG_INF | NF_NEG | NF_ZERO))) {
+         sw &= ~NF_ZERO;
+      }
+      out->items[out->count++] =
+         (struct nf_guard){.var = w, .state = sw, .min_abs = w_min_abs};
+   } else if (ord_op == nir_op_flt && nir_scalar_is_alu(cmp1) &&
+              nir_scalar_alu_op(cmp1) == nir_op_fabs) {
+      nir_scalar w = nir_scalar_chase_alu_src(cmp1, 0);
+      uint8_t sw = def_nf_state(state, w.def)[w.comp] & ~NF_NAN;
+      double w_min_abs = 0.0;
+      if (c0_ok && !isinf(c0) && c0 >= min_norm) {
+         sw &= ~NF_ZERO;
+         w_min_abs = c0;
+      } else if (!c0_ok && !(s0 & (NF_NAN | NF_NEG_INF | NF_NEG | NF_ZERO))) {
+         sw &= ~NF_ZERO;
+      }
+      out->items[out->count++] =
+         (struct nf_guard){.var = w, .state = sw, .min_abs = w_min_abs};
+   }
+
+   return true;
+}
+
+static uint8_t
+eval_guarded_scalar(nir_scalar s, const struct nf_state *state,
+                    const struct nf_guard_set *guards, unsigned depth,
+                    double *min_abs_out)
+{
+   for (unsigned i = 0; i < guards->count; i++) {
+      if (nir_scalar_equal(s, guards->items[i].var)) {
+         if (min_abs_out)
+            *min_abs_out = guards->items[i].min_abs;
+         return guards->items[i].state;
+      }
+   }
+
+   if (depth == 0 || !nir_scalar_is_alu(s))
+      return def_nf_state(state, s.def)[s.comp];
+
+   const nir_alu_instr *alu = nir_scalar_as_alu(s);
+   switch (alu->op) {
+   case nir_op_fneg:
+      return fneg_nf_state(eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0),
+                                               state, guards, depth - 1,
+                                               min_abs_out));
+
+   case nir_op_fabs: {
+      const uint8_t a = eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0),
+                                            state, guards, depth - 1,
+                                            min_abs_out);
+      return (a & (NF_NAN | NF_ZERO)) | ((a & NF_INF) ? NF_POS_INF : 0);
+   }
+
+   case nir_op_fsqrt: {
+      const uint8_t a = eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0),
+                                            state, guards, depth - 1, NULL);
+      if (a & (NF_NAN | NF_NEG | NF_NEG_INF))
+         return NF_ALL;
+      return a & (NF_POS_INF | NF_ZERO);
+   }
+
+   case nir_op_frsq: {
+      const uint8_t a = eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0),
+                                            state, guards, depth - 1, NULL);
+      if (a & (NF_NAN | NF_NEG | NF_NEG_INF | NF_ZERO))
+         return NF_ALL;
+      return NF_ZERO;
+   }
+
+   case nir_op_frcp: {
+      const uint8_t a = eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0),
+                                            state, guards, depth - 1, NULL);
+      if (a & (NF_NAN | NF_ZERO))
+         return NF_ALL;
+      return (a & NF_NEG) ? NF_FINITE : NF_ZERO;
+   }
+
+   case nir_op_flog2: {
+      const uint8_t a = eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0),
+                                            state, guards, depth - 1, NULL);
+      if (a & (NF_NAN | NF_NEG | NF_NEG_INF | NF_ZERO))
+         return NF_ALL;
+      return (a & NF_POS_INF) | NF_FINITE;
+   }
+
+   case nir_op_fdiv: {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      const uint8_t a = eval_guarded_scalar(s0, state, guards, depth - 1, NULL);
+      double b_min_abs = 0.0;
+      const uint8_t b =
+         eval_guarded_scalar(s1, state, guards, depth - 1, &b_min_abs);
+      if (((a | b) & NF_NAN) || (b & NF_ZERO) || ((a & NF_INF) && (b & NF_INF)))
+         return NF_ALL;
+
+      double c = 0.0;
+      const bool b_is_const = scalar_const_float(s1, &c);
+      if (b_is_const) {
+         if (isnan(c) || fabs(c) < float_min_normal(alu->def.bit_size))
+            return NF_ALL;
+         b_min_abs = fabs(c);
+      }
+
+      uint8_t out;
+      if (!(a & NF_INF)) {
+         out = (!(a & NF_NEG) && !(b & NF_NEG)) ? NF_ZERO : NF_FINITE;
+      } else if (b == 0) {
+         out = a | NF_ZERO;
+      } else if (b_is_const && !isinf(c) && c < 0.0) {
+         out = fneg_nf_state(a) | NF_ZERO;
+      } else {
+         out = NF_INF | NF_FINITE;
+      }
+
+      /* Guarded or small constant divisors with magnitude < 1.0 can overflow
+       * finite numerators to +-Inf. */
+      if (b_min_abs < 1.0)
+         out |= NF_INF | NF_NEG;
+      return out;
+   }
+
+   case nir_op_fadd:
+      return fadd_nf_state(
+         eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0), state, guards,
+                             depth - 1, NULL),
+         eval_guarded_scalar(nir_scalar_chase_alu_src(s, 1), state, guards,
+                             depth - 1, NULL));
+
+   case nir_op_fsub:
+      return fadd_nf_state(
+         eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0), state, guards,
+                             depth - 1, NULL),
+         fneg_nf_state(eval_guarded_scalar(nir_scalar_chase_alu_src(s, 1),
+                                           state, guards, depth - 1, NULL)));
+
+   case nir_op_fmul: {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      return fmul_states_nf_state(
+         eval_guarded_scalar(s0, state, guards, depth - 1, NULL),
+         eval_guarded_scalar(s1, state, guards, depth - 1, NULL), s0, s1);
+   }
+
+   case nir_op_ffma: {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar s2 = nir_scalar_chase_alu_src(s, 2);
+      const uint8_t prod = fmul_states_nf_state(
+         eval_guarded_scalar(s0, state, guards, depth - 1, NULL),
+         eval_guarded_scalar(s1, state, guards, depth - 1, NULL), s0, s1);
+      return fadd_nf_state(
+         prod, eval_guarded_scalar(s2, state, guards, depth - 1, NULL));
+   }
+
+   case nir_op_fmax:
+   case nir_op_fmax_agx:
+      return fmax_nf_state(
+         eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0), state, guards,
+                             depth - 1, NULL),
+         eval_guarded_scalar(nir_scalar_chase_alu_src(s, 1), state, guards,
+                             depth - 1, NULL));
+
+   case nir_op_fmin:
+   case nir_op_fmin_agx:
+      return fmin_nf_state(
+         eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0), state, guards,
+                             depth - 1, NULL),
+         eval_guarded_scalar(nir_scalar_chase_alu_src(s, 1), state, guards,
+                             depth - 1, NULL));
+
+   case nir_op_f2f16:
+   case nir_op_f2f16_rtne:
+   case nir_op_f2f16_rtz:
+   case nir_op_f2f32:
+   case nir_op_f2f64: {
+      uint8_t a = eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0), state,
+                                      guards, depth - 1, NULL);
+      if (alu->def.bit_size < alu->src[0].src.ssa->bit_size) {
+         a |= NF_ZERO;
+         if (alu->op != nir_op_f2f16_rtz) {
+            a |= NF_POS_INF;
+            if (a & NF_NEG)
+               a |= NF_NEG_INF;
+         }
+      }
+      return a;
+   }
+
+   case nir_op_ffract: {
+      const uint8_t a = eval_guarded_scalar(nir_scalar_chase_alu_src(s, 0),
+                                            state, guards, depth - 1, NULL);
+      return (a & NF_NONFINITE) ? NF_ALL : NF_ZERO;
+   }
+
+   default:
+      return def_nf_state(state, s.def)[s.comp];
+   }
 }
 
 static bool
@@ -447,8 +834,8 @@ alu_nf_state(const nir_alu_instr *alu, unsigned comp,
 
    /* Selects propagate only from their value operands, not the condition.
     * Also recognize NaN-preserving bcsel(fneu(x, x), fallback, x) and
-    * bcsel(feq(x, x), x, fallback) sanitizers, which clear NF_NAN from x
-    * while preserving +-Inf, sign, and zero/subnormal bits. */
+    * bcsel(feq(x, x), x, fallback) sanitizers, as well as distinct-operand
+    * float-comparison guards (manual clamps and guarded div/sqrt/rsq/log2). */
    case nir_op_bcsel: {
       nir_scalar cond =
          nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[comp]);
@@ -475,6 +862,17 @@ alu_nf_state(const nir_alu_instr *alu, unsigned comp,
             }
          }
       }
+
+      struct nf_guard_set guards;
+      if (extract_bcsel_cmp_guard(alu, comp, state, &guards)) {
+         const unsigned other_src = guards.guarded_src == 1 ? 2 : 1;
+         nir_scalar arm = nir_scalar_resolved(
+            alu->src[guards.guarded_src].src.ssa,
+            alu->src[guards.guarded_src].swizzle[comp]);
+         const uint8_t ref = eval_guarded_scalar(arm, state, &guards, 4, NULL);
+         return ref | alu_src_nf_state(alu, other_src, comp, state);
+      }
+
       return alu_srcs_nf_union(alu, comp, state, 1);
    }
 
@@ -568,7 +966,9 @@ intrinsic_nf_state(const nir_intrinsic_instr *intr, unsigned comp,
     * values used for normal UV computation. */
    case nir_intrinsic_load_interpolated_input:
    case nir_intrinsic_load_input:
+   case nir_intrinsic_load_input_vertex:
    case nir_intrinsic_load_per_vertex_input:
+   case nir_intrinsic_load_per_primitive_input:
    case nir_intrinsic_load_barycentric_pixel:
    case nir_intrinsic_load_barycentric_centroid:
    case nir_intrinsic_load_barycentric_sample:
@@ -581,10 +981,13 @@ intrinsic_nf_state(const nir_intrinsic_instr *intr, unsigned comp,
    case nir_intrinsic_load_point_coord:
    case nir_intrinsic_load_sample_pos:
    case nir_intrinsic_load_sample_pos_from_id:
+   case nir_intrinsic_load_sample_id:
    case nir_intrinsic_load_pixel_coord:
    case nir_intrinsic_load_tess_coord:
    case nir_intrinsic_load_tess_coord_xy:
    case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ubo_vec4:
+   case nir_intrinsic_load_uniform:
    case nir_intrinsic_load_push_constant:
    case nir_intrinsic_load_preamble:
    case nir_intrinsic_load_constant:
@@ -596,10 +999,20 @@ intrinsic_nf_state(const nir_intrinsic_instr *intr, unsigned comp,
    case nir_intrinsic_load_sysval_agx:
    case nir_intrinsic_load_root_agx:
    case nir_intrinsic_load_global_invocation_id:
+   case nir_intrinsic_load_base_global_invocation_id:
    case nir_intrinsic_load_local_invocation_id:
+   case nir_intrinsic_load_local_invocation_index:
    case nir_intrinsic_load_workgroup_id:
+   case nir_intrinsic_load_base_workgroup_id:
+   case nir_intrinsic_load_workgroup_size:
+   case nir_intrinsic_load_num_workgroups:
    case nir_intrinsic_load_vertex_id:
+   case nir_intrinsic_load_base_vertex:
+   case nir_intrinsic_load_first_vertex:
    case nir_intrinsic_load_instance_id:
+   case nir_intrinsic_load_base_instance:
+   case nir_intrinsic_load_draw_id:
+   case nir_intrinsic_load_view_index:
    case nir_intrinsic_load_primitive_id:
       return NF_FINITE;
 
@@ -671,6 +1084,38 @@ instr_nf_state(const nir_instr *instr, unsigned comp,
 static bool
 preserve_clamped_nan(nir_alu_instr *alu, const struct nf_state *state)
 {
+   if (alu->op == nir_op_bcsel) {
+      bool progress = false;
+      for (unsigned c = 0; c < alu->def.num_components; c++) {
+         struct nf_guard_set guards;
+         if (!extract_bcsel_cmp_guard(alu, c, state, &guards))
+            continue;
+
+         const uint8_t raw =
+            alu_src_nf_state(alu, guards.guarded_src, c, state);
+         nir_scalar arm = nir_scalar_resolved(
+            alu->src[guards.guarded_src].src.ssa,
+            alu->src[guards.guarded_src].swizzle[c]);
+         const uint8_t ref = eval_guarded_scalar(arm, state, &guards, 4, NULL);
+         const uint8_t dropped = (raw & NF_NONFINITE) & ~(ref & NF_NONFINITE);
+         if (!dropped)
+            continue;
+
+         unsigned need = 0;
+         if (guards.cmp_srcs_state & NF_NAN)
+            need |= nir_fp_preserve_nan;
+         if (guards.cmp_srcs_state & NF_INF)
+            need |= nir_fp_preserve_inf;
+         need = nir_op_valid_fp_math_ctrl(guards.cmp->op, need);
+
+         if (need & ~guards.cmp->fp_math_ctrl) {
+            guards.cmp->fp_math_ctrl |= need;
+            progress = true;
+         }
+      }
+      return progress;
+   }
+
    switch (alu->op) {
    case nir_op_fsat:
    case nir_op_fclamp_pos:
@@ -767,77 +1212,72 @@ struct coord_use {
    nir_def *sanitized;
 };
 
-/* Returns true if every use of scalar def is a sanitized spatial texture
- * coordinate component (directly or through mov/vec packing). When true,
- * hoisting the sanitizer replaces def immediately with zero extra live
- * registers across the cluster span. */
+/* Returns true if every use of scalar component s is a sanitized spatial
+ * texture coordinate component (directly or through mov/vec packing). Tracking
+ * per component lets vector tex/SSBO loads whose spatial components are
+ * tex-only (while sibling channels have ALU uses) hoist and deduplicate
+ * without adding live registers across the cluster span. */
 static bool
-def_only_used_by_sanitized_tex(nir_def *def, const uint32_t *tex_sanitize_mask,
-                               unsigned depth)
+scalar_only_used_by_sanitized_tex(nir_scalar s,
+                                  const uint32_t *tex_sanitize_mask,
+                                  unsigned depth)
 {
-   if (depth > 4 || def->num_components != 1)
+   if (depth > 4 || !s.def || s.comp >= s.def->num_components)
       return false;
 
-   nir_foreach_use_including_if(src, def) {
+   nir_foreach_use_including_if(src, s.def) {
       if (nir_src_is_if(src))
          return false;
 
       nir_instr *parent = nir_src_use_instr(src);
       if (parent->type == nir_instr_type_tex) {
          nir_tex_instr *tex = nir_instr_as_tex(parent);
-         int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-         if (coord_idx < 0 || &tex->src[coord_idx].src != src)
+         unsigned src_idx = 0;
+         while (src_idx < tex->num_srcs && &tex->src[src_idx].src != src)
+            src_idx++;
+         if (src_idx >= tex->num_srcs)
             return false;
-         if (!(tex_sanitize_mask[tex->instr.index] & BITFIELD_BIT(0)))
+
+         const unsigned used_comps = nir_tex_instr_src_size(tex, src_idx);
+         if (used_comps > 0 && s.comp >= used_comps)
+            continue;
+
+         if (tex->src[src_idx].src_type != nir_tex_src_coord)
+            return false;
+         if (!(tex_sanitize_mask[tex->instr.index] & BITFIELD_BIT(s.comp)))
             return false;
          continue;
       }
 
       if (parent->type == nir_instr_type_alu) {
          nir_alu_instr *alu = nir_instr_as_alu(parent);
-         if (alu->op == nir_op_mov && alu->def.num_components == 1) {
-            if (!def_only_used_by_sanitized_tex(&alu->def, tex_sanitize_mask,
-                                                depth + 1))
-               return false;
+         const unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
+         unsigned src_idx = 0;
+         while (src_idx < num_inputs && &alu->src[src_idx].src != src)
+            src_idx++;
+         if (src_idx >= num_inputs)
+            return false;
+
+         if (!(nir_alu_instr_src_read_mask(alu, src_idx) &
+               BITFIELD_BIT(s.comp)))
+            continue;
+
+         if (alu->op == nir_op_mov) {
+            for (unsigned k = 0; k < alu->def.num_components; k++) {
+               if (alu->src[0].swizzle[k] == s.comp &&
+                   !scalar_only_used_by_sanitized_tex(
+                      nir_get_scalar(&alu->def, k), tex_sanitize_mask,
+                      depth + 1))
+                  return false;
+            }
             continue;
          }
 
-         if (nir_op_is_vec(alu->op) || alu->op == nir_op_mov) {
-            bool ok = true;
-            nir_foreach_use_including_if(vsrc, &alu->def) {
-               if (nir_src_is_if(vsrc)) {
-                  ok = false;
-                  break;
-               }
-               nir_instr *vp = nir_src_use_instr(vsrc);
-               if (vp->type != nir_instr_type_tex) {
-                  ok = false;
-                  break;
-               }
-               nir_tex_instr *vtex = nir_instr_as_tex(vp);
-               int cidx = nir_tex_instr_src_index(vtex, nir_tex_src_coord);
-               if (cidx < 0 || &vtex->src[cidx].src != vsrc) {
-                  ok = false;
-                  break;
-               }
-               uint32_t mask = tex_sanitize_mask[vtex->instr.index];
-               if (!mask) {
-                  ok = false;
-                  break;
-               }
-               for (unsigned k = 0; k < alu->def.num_components; k++) {
-                  nir_def *src_def = (alu->op == nir_op_mov)
-                                        ? alu->src[0].src.ssa
-                                        : alu->src[k].src.ssa;
-                  if (src_def == def && !(mask & BITFIELD_BIT(k))) {
-                     ok = false;
-                     break;
-                  }
-               }
-               if (!ok)
-                  break;
-            }
-            if (!ok)
+         if (nir_op_is_vec(alu->op)) {
+            if (src_idx >= alu->def.num_components ||
+                !scalar_only_used_by_sanitized_tex(
+                   nir_get_scalar(&alu->def, src_idx), tex_sanitize_mask,
+                   depth + 1))
                return false;
             continue;
          }
@@ -1120,8 +1560,8 @@ lower_impl(nir_function_impl *impl)
          }
 
          if (!only_tex_checked && u_first->next_in_slot != UINT32_MAX) {
-            only_tex = def_only_used_by_sanitized_tex(
-               u_first->scalar.def, tex_sanitize_mask, 0);
+            only_tex = scalar_only_used_by_sanitized_tex(
+               u_first->scalar, tex_sanitize_mask, 0);
             only_tex_checked = true;
          }
 
