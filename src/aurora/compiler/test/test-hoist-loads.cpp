@@ -3998,3 +3998,84 @@ TEST_F(HoistLoads, Agx2HoistsExplicitLodTexAndCapsRaAndInFlight)
                 1024u);
    }
 }
+
+TEST_F(HoistLoads, SubpeakOnlyRaCapSkipsPeakBlockAndHoistsSubpeakBlock)
+{
+   struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(agx_chip_name(c.chip));
+      agx_shader_key key = {};
+      key.dev.encoding = c.enc;
+      key.dev.chip = c.chip;
+
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->m5_hoist_ra_cap = 10u | AGX_HOIST_RA_CAP_SUBPEAK_ONLY;
+
+      agx_block *peak_blk = agx_start_block(b->shader);
+      agx_block *nonpeak_blk = agx_test_block(b->shader);
+      agx_block_add_successor(peak_blk, nonpeak_blk);
+
+      /* Peak block: 5 live 32-bit values + fadd chain = 12 halves > cap 10. */
+      agx_index x0 = agx_mov_imm(b, 32, 1);
+      agx_index x1 = agx_mov_imm(b, 32, 2);
+      agx_index x2 = agx_mov_imm(b, 32, 3);
+      agx_index x3 = agx_mov_imm(b, 32, 4);
+      agx_index x4 = agx_mov_imm(b, 32, 5);
+      agx_index s0 = agx_fadd(b, x0, x1);
+      agx_index s1 = agx_fadd(b, x2, x3);
+      agx_index s2 = agx_fadd(b, s0, s1);
+      agx_index s3 = agx_fadd(b, s2, x4);
+      agx_index v0 = load(b, agx_immediate(0), false);
+      agx_unit_test(b, s3);
+      agx_unit_test(b, v0);
+
+      unsigned orig_peak_pos = ~0u, idx = 0;
+      agx_foreach_instr_in_block(peak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            orig_peak_pos = idx;
+         idx++;
+      }
+
+      /* Sub-peak block: <= 6 halves <= cap 10. */
+      agx_builder nb =
+         agx_init_builder(b->shader, agx_after_block(nonpeak_blk));
+      agx_index y0 = agx_mov_imm(&nb, 32, 10);
+      agx_index y1 = agx_mov_imm(&nb, 32, 20);
+      agx_index t0 = agx_fadd(&nb, y0, y1);
+      agx_index t1 = agx_fadd(&nb, t0, y0);
+      agx_index t2 = agx_fadd(&nb, t1, y1);
+      agx_index v1 = load(&nb, agx_immediate(4), false);
+      agx_unit_test(&nb, t2);
+      agx_unit_test(&nb, v1);
+
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+
+      unsigned peak_pos = ~0u;
+      idx = 0;
+      agx_foreach_instr_in_block(peak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            peak_pos = idx;
+         idx++;
+      }
+      unsigned nonpeak_pos = ~0u;
+      idx = 0;
+      agx_foreach_instr_in_block(nonpeak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            nonpeak_pos = idx;
+         idx++;
+      }
+      /* Peak block is skipped completely; sub-peak block hoists to pos 0. */
+      EXPECT_EQ(peak_pos, orig_peak_pos);
+      EXPECT_EQ(nonpeak_pos, 0u);
+      agx_validate(b->shader, "subpeak-only hoist ra cap");
+   }
+}
