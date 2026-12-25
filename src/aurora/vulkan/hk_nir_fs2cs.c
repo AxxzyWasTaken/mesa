@@ -1343,11 +1343,24 @@ lower_fs_io_and_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
+/* An edge for the coverage test: a * (x - x0) + b * (y - y0) + c, positive
+ * inside. An edge with a zero there is covered if it is a top or left one.
+ */
+struct fs2cs_cover_edge {
+   nir_def *a, *b, *c;
+   nir_def *x0, *y0;
+   nir_def *top_left;
+};
+
 struct fs2cs_tri_setup {
    nir_def *a[3], *b[3], *c[3];
    nir_def *ea[3], *eb[3], *ec[3];
    nir_def *abs_rcp_det;
-   nir_def *tl[3];
+   nir_def *margin[3];
+   nir_def *X[3], *Y[3];
+   nir_def *can_snap[3];
+   nir_def *margin_ok;
+   bool round_vertices;
    nir_def *w[3], *z[3];
    nir_def *is_front;
    nir_def *culled;
@@ -1368,11 +1381,69 @@ struct fs2cs_tri_result {
    nir_def *ll[3]; /* linear (noperspective) barycentrics */
 };
 
+/* The rasterizer rounds vertices to 1/256 of a pixel, halves up
+ * (subPixelPrecisionBits = 8), before it tests which pixels they cover.
+ */
+static nir_def *
+emit_snap_subpixel(nir_builder *b, nir_def *v)
+{
+   return nir_fmul_imm(
+      b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, v, 256.0), 0.5)),
+      1.0 / 256.0);
+}
+
+/* Top-left fill rule on an inward edge normal. */
+static nir_def *
+emit_top_left(nir_builder *b, nir_def *a, nir_def *bb)
+{
+   nir_def *f0 = nir_imm_float(b, 0.0f);
+   return nir_ior(b, nir_flt(b, f0, a),
+                  nir_iand(b, nir_feq(b, a, f0), nir_flt(b, f0, bb)));
+}
+
+static nir_def *
+emit_edge_covers(nir_builder *b, const struct fs2cs_cover_edge *e, nir_def *x,
+                 nir_def *y)
+{
+   nir_def *f0 = nir_imm_float(b, 0.0f);
+   uint32_t prev_fp = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+
+   /* Add the rounding error of the second product back. The sum of the two
+    * products of a snapped edge is then zero only on the edge, and never has
+    * the wrong sign.
+    */
+   nir_def *dx = nir_fsub(b, x, e->x0);
+   nir_def *dy = nir_fsub(b, y, e->y0);
+   nir_def *by = nir_fmul(b, e->b, dy);
+   nir_def *err = nir_ffma(b, e->b, dy, nir_fneg(b, by));
+   nir_def *dist =
+      nir_fadd(b, nir_fadd(b, nir_ffma(b, e->a, dx, by), err), e->c);
+
+   nir_def *covers = nir_ior(b, nir_flt(b, f0, dist),
+                             nir_iand(b, nir_feq(b, dist, f0), e->top_left));
+   b->fp_math_ctrl = prev_fp;
+   return covers;
+}
+
+/* Whether the edge covers all pixel centers of a rectangle: the one that is
+ * furthest out decides.
+ */
+static nir_def *
+emit_edge_covers_rect(nir_builder *b, const struct fs2cs_cover_edge *e,
+                      nir_def *cx0, nir_def *cx1, nir_def *cy0, nir_def *cy1)
+{
+   nir_def *f0 = nir_imm_float(b, 0.0f);
+   return emit_edge_covers(b, e,
+                           nir_bcsel(b, nir_fge(b, e->a, f0), cx0, cx1),
+                           nir_bcsel(b, nir_fge(b, e->b, f0), cy0, cy1));
+}
+
 static struct fs2cs_tri_setup
 emit_tri_setup(nir_builder *b, nir_def *pos0, nir_def *pos1, nir_def *pos2,
                nir_def *vp_scale_x, nir_def *vp_scale_y, nir_def *vp_trans_x,
                nir_def *vp_trans_y, nir_def *cull_front, nir_def *cull_back,
-               nir_def *front_ccw, nir_def *z_neg1_to_1)
+               nir_def *front_ccw, nir_def *z_neg1_to_1, bool round_vertices)
 {
    nir_def *x0 = nir_channel(b, pos0, 0), *y0 = nir_channel(b, pos0, 1);
    nir_def *z0 = nir_channel(b, pos0, 2), *w0 = nir_channel(b, pos0, 3);
@@ -1445,13 +1516,48 @@ emit_tri_setup(nir_builder *b, nir_def *pos0, nir_def *pos1, nir_def *pos2,
    nir_def *eb2 = nir_bcsel(b, det_gt0, B2, nir_fneg(b, B2));
    nir_def *ec2 = nir_bcsel(b, det_gt0, C2, nir_fneg(b, C2));
 
-   /* Top-left fill rule on unscaled inward edge normals (ea_i, eb_i). */
-   nir_def *tl0 = nir_ior(b, nir_flt(b, f0, ea0),
-                          nir_iand(b, nir_feq(b, ea0, f0), nir_flt(b, f0, eb0)));
-   nir_def *tl1 = nir_ior(b, nir_flt(b, f0, ea1),
-                          nir_iand(b, nir_feq(b, ea1, f0), nir_flt(b, f0, eb1)));
-   nir_def *tl2 = nir_ior(b, nir_flt(b, f0, ea2),
-                          nir_iand(b, nir_feq(b, ea2, f0), nir_flt(b, f0, eb2)));
+   /* Which vertices the rasterizer can round, see emit_cover_edges(). Leave out
+    * a w that is so far from 1 that the products of two of them overflow or are
+    * flushed to zero. Positive floats compare like integers, and any other w is
+    * above the range too.
+    */
+   const uint32_t w_lo = fui(0x1p-30f), w_hi = fui(0x1p30f);
+   nir_def *clip_x[3] = {x0, x1, x2}, *clip_y[3] = {y0, y1, y2};
+   nir_def *pw[3] = {w0, w1, w2};
+   nir_def *ea[3] = {ea0, ea1, ea2}, *eb[3] = {eb0, eb1, eb2};
+   nir_def *can_snap[3], *margin[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *band = nir_fmul_imm(b, pw[i], AGX_GUARD_BAND);
+      can_snap[i] = nir_iand(
+         b, nir_ult_imm(b, nir_iadd_imm(b, pw[i], -(int64_t)w_lo), w_hi - w_lo),
+         nir_iand(b, nir_fge(b, band, nir_fabs(b, clip_x[i])),
+                  nir_fge(b, band, nir_fabs(b, clip_y[i]))));
+   }
+
+   /* How far from zero an edge equation has to be before rounding the vertices
+    * cannot change its sign. Rounding moves an edge by 1/512 of a pixel at most:
+    * allow for twice that. The other term is for the float error of the
+    * equation, 6 * 2^-22 of the largest product at most: vertices that are
+    * rounded lie in the guard band, and covered pixels in the viewport.
+    */
+   nir_def *reach_x = nir_fadd(
+      b, nir_fabs(b, vp_trans_x),
+      nir_fmul_imm(b, nir_fabs(b, vp_scale_x), AGX_GUARD_BAND));
+   nir_def *reach_y = nir_fadd(
+      b, nir_fabs(b, vp_trans_y),
+      nir_fmul_imm(b, nir_fabs(b, vp_scale_y), AGX_GUARD_BAND));
+   nir_def *float_error =
+      nir_fmul_imm(b, nir_fmul(b, reach_x, reach_y), 0x1p-19);
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *ww = nir_fmul(b, pw[(i + 1) % 3], pw[(i + 2) % 3]);
+      margin[i] = nir_ffma(
+         b, ww, float_error,
+         nir_fmul_imm(b, nir_fadd(b, nir_fabs(b, ea[i]), nir_fabs(b, eb[i])),
+                      1.0 / 256.0));
+   }
+
+   nir_def *margin_ok =
+      nir_iand(b, can_snap[0], nir_iand(b, can_snap[1], can_snap[2]));
 
    nir_def *same_w = nir_iand(
       b, nir_flt(b, f0, w0),
@@ -1488,7 +1594,12 @@ emit_tri_setup(nir_builder *b, nir_def *pos0, nir_def *pos1, nir_def *pos2,
       .eb = {eb0, eb1, eb2},
       .ec = {ec0, ec1, ec2},
       .abs_rcp_det = abs_rcp_det,
-      .tl = {tl0, tl1, tl2},
+      .margin = {margin[0], margin[1], margin[2]},
+      .X = {X0, X1, X2},
+      .Y = {Y0, Y1, Y2},
+      .can_snap = {can_snap[0], can_snap[1], can_snap[2]},
+      .margin_ok = margin_ok,
+      .round_vertices = round_vertices,
       .w = {w0, w1, w2},
       .z = {z0, z1, z2},
       .is_front = is_front,
@@ -1502,6 +1613,64 @@ emit_tri_setup(nir_builder *b, nir_def *pos0, nir_def *pos1, nir_def *pos2,
       .zb = zb,
       .zc = zc,
    };
+}
+
+/* Coverage follows the vertices as the rasterizer rounds them, or an edge
+ * through pixel centers is decided by rounding noise. The rasterizer cuts an
+ * edge that leaves the guard band and rounds the new end: such an edge stays as
+ * it is, which is closer to that than rounding the end far outside. This looks
+ * only at the two ends of an edge, so that both triangles that share it decide
+ * the same.
+ */
+static void
+emit_cover_edges(nir_builder *b, const struct fs2cs_tri_setup *s,
+                 struct fs2cs_cover_edge cover[3])
+{
+   nir_def *f0 = nir_imm_float(b, 0.0f);
+   nir_def *sx[3], *sy[3];
+   uint32_t prev_fp = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+
+   if (!s->round_vertices) {
+      for (unsigned i = 0; i < 3; ++i) {
+         cover[i] = (struct fs2cs_cover_edge){
+            .a = s->ea[i],
+            .b = s->eb[i],
+            .c = s->ec[i],
+            .x0 = f0,
+            .y0 = f0,
+            .top_left = emit_top_left(b, s->ea[i], s->eb[i]),
+         };
+      }
+      b->fp_math_ctrl = prev_fp;
+      return;
+   }
+
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *rcp_w = nir_frcp(
+         b, nir_bcsel(b, s->can_snap[i], s->w[i], nir_imm_float(b, 1.0f)));
+      sx[i] = emit_snap_subpixel(b, nir_fmul(b, s->X[i], rcp_w));
+      sy[i] = emit_snap_subpixel(b, nir_fmul(b, s->Y[i], rcp_w));
+   }
+
+   for (unsigned i = 0; i < 3; ++i) {
+      /* Edge i is the one across from vertex i. */
+      const unsigned v = (i + 1) % 3, u = (i + 2) % 3;
+      nir_def *snap = nir_iand(b, s->can_snap[v], s->can_snap[u]);
+      nir_def *a = nir_fsub(b, sy[v], sy[u]);
+      nir_def *bb = nir_fsub(b, sx[u], sx[v]);
+      a = nir_bcsel(b, s->det_gt0, a, nir_fneg(b, a));
+      bb = nir_bcsel(b, s->det_gt0, bb, nir_fneg(b, bb));
+
+      struct fs2cs_cover_edge *e = &cover[i];
+      e->a = nir_bcsel(b, snap, a, s->ea[i]);
+      e->b = nir_bcsel(b, snap, bb, s->eb[i]);
+      e->c = nir_bcsel(b, snap, f0, s->ec[i]);
+      e->x0 = nir_bcsel(b, snap, sx[v], f0);
+      e->y0 = nir_bcsel(b, snap, sy[v], f0);
+      e->top_left = emit_top_left(b, e->a, e->b);
+   }
+   b->fp_math_ctrl = prev_fp;
 }
 
 static nir_def *
@@ -1591,18 +1760,45 @@ emit_tri_eval_pixel(nir_builder *b, const struct fs2cs_tri_setup *s,
 {
    nir_def *f0 = nir_imm_float(b, 0.0f);
 
-   /* Per-pixel watertight unscaled edge evaluation, then scale by |1/det|
+   /* Unscaled edge equations of the unrounded vertices, then scale by |1/det|
     * for homogeneous barycentrics u_i = E_i / |det|. */
    nir_def *E0 = nir_ffma(b, s->ea[0], px_f, nir_ffma(b, s->eb[0], py_f, s->ec[0]));
    nir_def *E1 = nir_ffma(b, s->ea[1], px_f, nir_ffma(b, s->eb[1], py_f, s->ec[1]));
    nir_def *E2 = nir_ffma(b, s->ea[2], px_f, nir_ffma(b, s->eb[2], py_f, s->ec[2]));
 
-   nir_def *e0 = nir_ior(b, nir_flt(b, f0, E0),
-                         nir_iand(b, nir_feq(b, E0, f0), s->tl[0]));
-   nir_def *e1 = nir_ior(b, nir_flt(b, f0, E1),
-                         nir_iand(b, nir_feq(b, E1, f0), s->tl[1]));
-   nir_def *e2 = nir_ior(b, nir_flt(b, f0, E2),
-                         nir_iand(b, nir_feq(b, E2, f0), s->tl[2]));
+   nir_def *E[3] = {E0, E1, E2};
+   nir_def *inside = nir_imm_true(b);
+   if (s->round_vertices) {
+      /* Away from the edges these equations have the sign that the rounded
+       * vertices give. Only a pixel center closer than that needs the full
+       * test, which costs a lot where every pixel sets up its triangles again.
+       */
+      nir_def *any_out = nir_imm_false(b);
+      for (unsigned i = 0; i < 3; ++i) {
+         inside = nir_iand(b, inside, nir_flt(b, s->margin[i], E[i]));
+         any_out =
+            nir_ior(b, any_out, nir_flt(b, E[i], nir_fneg(b, s->margin[i])));
+      }
+      nir_if *near_edge = nir_push_if(
+         b,
+         nir_inot(b, nir_iand(b, s->margin_ok, nir_ior(b, inside, any_out))));
+      near_edge->control = nir_selection_control_dont_flatten;
+      struct fs2cs_cover_edge cover[3];
+      emit_cover_edges(b, s, cover);
+      nir_def *near_in = nir_iand(
+         b, emit_edge_covers(b, &cover[0], px_f, py_f),
+         nir_iand(b, emit_edge_covers(b, &cover[1], px_f, py_f),
+                  emit_edge_covers(b, &cover[2], px_f, py_f)));
+      nir_pop_if(b, near_edge);
+      inside = nir_if_phi(b, near_in, inside);
+   } else {
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_def *on_edge = nir_iand(b, nir_feq(b, E[i], f0),
+                                     emit_top_left(b, s->ea[i], s->eb[i]));
+         inside = nir_iand(b, inside,
+                           nir_ior(b, nir_flt(b, f0, E[i]), on_edge));
+      }
+   }
 
    nir_def *u0 = nir_fmul(b, E0, s->abs_rcp_det);
    nir_def *u1 = nir_fmul(b, E1, s->abs_rcp_det);
@@ -1620,8 +1816,7 @@ emit_tri_eval_pixel(nir_builder *b, const struct fs2cs_tri_setup *s,
 
    nir_def *covered = nir_iand(
       b, nir_iand(b, nir_inot(b, s->culled), in_clip_xy),
-      nir_iand(b, nir_iand(b, e0, nir_iand(b, e1, e2)),
-               nir_iand(b, w_pos, z_ok)));
+      nir_iand(b, inside, nir_iand(b, w_pos, z_ok)));
 
    nir_def *sum_ok = nir_fneu(b, sum_u, f0);
    nir_def *safe_sum = nir_bcsel(b, sum_ok, sum_u, nir_imm_float(b, 1.0f));
@@ -2596,6 +2791,10 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
    const unsigned num_verts = key->num_verts;
    const bool multi_tri = num_verts == HK_FS2CS_NUM_VERTS_MULTI_TRI;
    const bool block_store = hk_fs2cs_key_uses_block_store(key);
+   /* The rounding costs registers. It can push a block store shader over
+    * HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS, and the pass would become a render.
+    */
+   const bool round_vertices = !block_store;
    uint8_t blk_tile_off[HK_FS2CS_BLOCK_STORE_MAX_RTS] = {0};
    uint8_t blk_stride_B = 0;
    if ((!multi_tri && num_verts != 3 && num_verts != 4 && num_verts != 6) ||
@@ -3137,7 +3336,8 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
 
          struct fs2cs_tri_setup ts = emit_tri_setup(
             &b, tpos[0], tpos[1], tpos[2], vp_scale_x, vp_scale_y, vp_trans_x,
-            vp_trans_y, cull_front, cull_back, front_ccw, z_neg1_to_1);
+            vp_trans_y, cull_front, cull_back, front_ccw, z_neg1_to_1,
+            round_vertices);
          struct fs2cs_tri_result tr = emit_tri_eval_pixel(
             &b, &ts, px_f, py_f, in_clip_xy, depth_clip_disable);
          nir_def *any_cov = nir_vote_any(&b, 1, tr.covered);
@@ -3376,14 +3576,14 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
    struct fs2cs_tri_setup t0s = emit_tri_setup(
       &b, vs_pos[t0_v[0]], vs_pos[t0_v[1]], vs_pos[t0_v[2]], vp_scale_x,
       vp_scale_y, vp_trans_x, vp_trans_y, cull_front, cull_back, front_ccw,
-      z_neg1_to_1);
+      z_neg1_to_1, round_vertices);
 
    struct fs2cs_tri_setup t1s = {0};
    if (has_tri1) {
       t1s = emit_tri_setup(
          &b, vs_pos[t1_v[0]], vs_pos[t1_v[1]], vs_pos[t1_v[2]], vp_scale_x,
          vp_scale_y, vp_trans_x, vp_trans_y, cull_front, cull_back, front_ccw,
-         z_neg1_to_1);
+         z_neg1_to_1, round_vertices);
    }
 
    nir_def *cx0 = nir_fadd_imm(&b, nir_i2f32(&b, disp_x0), 0.5f);
@@ -3469,21 +3669,18 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
    nir_def *affine_geom_ok =
       has_tri1 ? both_ok : nir_iand(&b, nir_inot(&b, t0s.culled), t0s.same_w);
 
-   nir_def *eps_edge = nir_imm_float(&b, 1e-6f);
    nir_def *full_cover;
+   struct fs2cs_cover_edge t0_cover[3], t1_cover[3];
+   emit_cover_edges(&b, &t0s, t0_cover);
+   if (has_tri1)
+      emit_cover_edges(&b, &t1s, t1_cover);
    if (!has_tri1) {
-      nir_def *e0_all = nir_flt(
-         &b, eps_edge,
-         emit_linear_min_rect(&b, t0s.a[0], t0s.b[0], t0s.c[0], cx0, cx1, cy0,
-                              cy1));
-      nir_def *e1_all = nir_flt(
-         &b, eps_edge,
-         emit_linear_min_rect(&b, t0s.a[1], t0s.b[1], t0s.c[1], cx0, cx1, cy0,
-                              cy1));
-      nir_def *e2_all = nir_flt(
-         &b, eps_edge,
-         emit_linear_min_rect(&b, t0s.a[2], t0s.b[2], t0s.c[2], cx0, cx1, cy0,
-                              cy1));
+      nir_def *e0_all = emit_edge_covers_rect(
+         &b, &t0_cover[0], cx0, cx1, cy0, cy1);
+      nir_def *e1_all = emit_edge_covers_rect(
+         &b, &t0_cover[1], cx0, cx1, cy0, cy1);
+      nir_def *e2_all = emit_edge_covers_rect(
+         &b, &t0_cover[2], cx0, cx1, cy0, cy1);
       nir_def *z_all =
          emit_tri_z_all_ok(&b, &t0s, cx0, cx1, cy0, cy1, depth_clip_disable);
       full_cover = nir_iand(
@@ -3502,22 +3699,14 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
        * by t0 or t1. When both triangles share identical affine varying planes,
        * t0's plane is exact across the entire dispatch rectangle. */
       unsigned ext0_idx = key->topology == HK_FS2CS_TOPO_TRI_STRIP ? 1 : 0;
-      nir_def *ext0 = nir_flt(
-         &b, eps_edge,
-         emit_linear_min_rect(&b, t0s.a[ext0_idx], t0s.b[ext0_idx],
-                              t0s.c[ext0_idx], cx0, cx1, cy0, cy1));
-      nir_def *ext1 = nir_flt(
-         &b, eps_edge,
-         emit_linear_min_rect(&b, t0s.a[2], t0s.b[2], t0s.c[2], cx0, cx1, cy0,
-                              cy1));
-      nir_def *ext2 = nir_flt(
-         &b, eps_edge,
-         emit_linear_min_rect(&b, t1s.a[0], t1s.b[0], t1s.c[0], cx0, cx1, cy0,
-                              cy1));
-      nir_def *ext3 = nir_flt(
-         &b, eps_edge,
-         emit_linear_min_rect(&b, t1s.a[1], t1s.b[1], t1s.c[1], cx0, cx1, cy0,
-                              cy1));
+      nir_def *ext0 = emit_edge_covers_rect(
+         &b, &t0_cover[ext0_idx], cx0, cx1, cy0, cy1);
+      nir_def *ext1 = emit_edge_covers_rect(
+         &b, &t0_cover[2], cx0, cx1, cy0, cy1);
+      nir_def *ext2 = emit_edge_covers_rect(
+         &b, &t1_cover[0], cx0, cx1, cy0, cy1);
+      nir_def *ext3 = emit_edge_covers_rect(
+         &b, &t1_cover[1], cx0, cx1, cy0, cy1);
       nir_def *z0_all =
          emit_tri_z_all_ok(&b, &t0s, cx0, cx1, cy0, cy1, depth_clip_disable);
       nir_def *z1_all =
