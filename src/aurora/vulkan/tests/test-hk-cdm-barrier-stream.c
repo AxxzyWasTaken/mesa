@@ -14971,6 +14971,303 @@ test_agx2_va_alias_cdm_barrier_upgrade(void)
    }
 }
 
+static void
+test_agx3_buffer_only_with_images_and_all_gfx_weak(void)
+{
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 agfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   const VkPipelineStageFlags2 color =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkPipelineStageFlags2 depth =
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+   const VkPipelineStageFlags2 copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+   const VkPipelineStageFlags2 cond =
+      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+   const VkAccessFlags2 sw = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   const VkAccessFlags2 sr = VK_ACCESS_2_SHADER_READ_BIT;
+   const VkAccessFlags2 mr = VK_ACCESS_2_MEMORY_READ_BIT;
+   const VkAccessFlags2 cw = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   const VkAccessFlags2 dw = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+   const VkAccessFlags2 xw = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   const VkAccessFlags2 xr = VK_ACCESS_2_TRANSFER_READ_BIT;
+   const VkAccessFlags2 ind = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+   const VkAccessFlags2 cond_r = VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT;
+
+   struct hk_buffer buf = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER},
+         .device_address = 0x10000000ull,
+         .size = 0x10000ull,
+      },
+   };
+   struct hk_image opt_img = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_IMAGE},
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+      },
+      .plane_count = 1,
+      .planes = {{.addr = 0x20000000ull}},
+   };
+
+   const VkBufferMemoryBarrier2 bmb_batched = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = comp,
+      .srcAccessMask = sw,
+      .dstStageMask = comp | agfx | copy | cond,
+      .dstAccessMask = sr | mr | xr | ind | cond_r,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .buffer = hk_buffer_to_handle(&buf),
+      .offset = 0,
+      .size = VK_WHOLE_SIZE,
+   };
+   const VkImageMemoryBarrier2 non_cdm_imgs[3] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = color,
+         .srcAccessMask = cw,
+         .dstStageMask = comp,
+         .dstAccessMask = sr,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&opt_img),
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = depth,
+         .srcAccessMask = dw,
+         .dstStageMask = comp,
+         .dstAccessMask = sr,
+         .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&opt_img),
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = copy,
+         .srcAccessMask = xw,
+         .dstStageMask = comp,
+         .dstAccessMask = sr,
+         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&opt_img),
+      },
+   };
+   const VkDependencyInfo batched_buf_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bmb_batched,
+      .imageMemoryBarrierCount = ARRAY_SIZE(non_cdm_imgs),
+      .pImageMemoryBarriers = non_cdm_imgs,
+   };
+
+   const VkBufferMemoryBarrier2 bmb_all_gfx = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = comp,
+      .srcAccessMask = sw,
+      .dstStageMask = agfx,
+      .dstAccessMask = sr | ind,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .buffer = hk_buffer_to_handle(&buf),
+      .offset = 0,
+      .size = VK_WHOLE_SIZE,
+   };
+   const VkDependencyInfo all_gfx_buf_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bmb_all_gfx,
+   };
+
+   const VkBufferMemoryBarrier2 bmb_copy = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = comp,
+      .srcAccessMask = sw,
+      .dstStageMask = copy,
+      .dstAccessMask = xr,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .buffer = hk_buffer_to_handle(&buf),
+      .offset = 0,
+      .size = VK_WHOLE_SIZE,
+   };
+   const VkDependencyInfo copy_buf_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bmb_copy,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(alias_copy_chips); ++c) {
+      const enum agx_chip chip = alias_copy_chips[c].chip;
+      const unsigned gen = alias_copy_chips[c].gen;
+      const unsigned clusters = alias_copy_chips[c].clusters;
+
+      /* 1. Image-writing stream + buffer barrier batched with RTV/DSV/closed-
+       *    COPY image layout transitions takes buffer_only_with_images:
+       *    0 flushes, !pending_image_write_flush, arms indirect/memory_read
+       *    and late linear-alias patching. */
+      struct fixture f;
+      alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+      f.dev.host_alias.flush_word = memory_flush_record(&f);
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+      emit_native_launch(&f);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cmd.state.cs.cdm_stream_optimal_images_only);
+      f.cmd.linear_img_deferred_ro_tex = false;
+      const uint32_t *bar_tail = (uint32_t *)f.cs.current - 1;
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &batched_buf_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_ssbo_image_flush);
+      assert(!f.cs.pending_image_write_flush);
+      assert(f.cs.pending_indirect_arg_flush);
+      assert(f.cs.pending_memory_read_flush);
+      assert(f.cmd.linear_img_deferred_ro_tex);
+      p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 1);
+      hk_cmd_buffer_patch_alias_sites(&f.cmd);
+      assert(*bar_tail == f.dev.host_alias.flush_word);
+      p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 0);
+      alias_copy_fixture_fini(&f);
+
+      /* 2. Image-writing stream + buffer-only COMPUTE->ALL_GRAPHICS stays weak
+       *    (weak_buf_extra_dst |= HK_SYNC_GFX_INDIRECT) and flushes at close. */
+      alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+      emit_native_launch(&f);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &all_gfx_buf_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_ssbo_image_flush);
+      assert(!f.cs.pending_image_write_flush);
+      assert(f.cs.pending_indirect_arg_flush);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(f.cs.stats.flushes == 1);
+      alias_copy_fixture_fini(&f);
+
+      /* 3. Image-writing stream + buffer-only COMPUTE->COPY stays weak
+       *    (weak_buf_extra_dst |= HK_SYNC_XFER) with !pending_image_write_flush. */
+      alias_copy_fixture_init(&f, chip, gen, clusters, 0);
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+      emit_native_launch(&f);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &copy_buf_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_ssbo_image_flush);
+      assert(!f.cs.pending_image_write_flush);
+      alias_copy_fixture_fini(&f);
+   }
+
+   /* Negative controls on G17P and G17D. */
+   struct fixture f;
+
+   /* (a) Batched compute-write image barrier takes defer_optimal_image_writes
+    *     (sets pending_image_write_flush), NOT buffer_only_with_images. */
+   VkImageMemoryBarrier2 cs_img = non_cdm_imgs[0];
+   cs_img.srcStageMask = comp;
+   cs_img.srcAccessMask = sw;
+   cs_img.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+   cs_img.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   VkDependencyInfo cs_img_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bmb_batched,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &cs_img,
+   };
+   alias_copy_fixture_init(&f, AGX_CHIP_G17P, 17, 1, 0);
+   hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+   emit_native_launch(&f);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &cs_img_dep);
+   assert(f.cs.pending_image_write_flush || f.cs.stats.flushes == 1);
+   alias_copy_fixture_fini(&f);
+
+   /* (b) UNDEFINED layout transition fails closed and flushes. */
+   VkImageMemoryBarrier2 undef_img = non_cdm_imgs[0];
+   undef_img.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   VkDependencyInfo undef_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bmb_batched,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &undef_img,
+   };
+   alias_copy_fixture_init(&f, AGX_CHIP_G17P, 17, 1, 0);
+   hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+   emit_native_launch(&f);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &undef_dep);
+   assert(f.cs.stats.flushes == 1);
+   alias_copy_fixture_fini(&f);
+
+   /* (c) Split visibility (srcAccess==0, dstAccess!=0) does not take
+    *     buffer_only_with_images (flushes or sets pending_image_write_flush). */
+   VkImageMemoryBarrier2 split_vis = non_cdm_imgs[0];
+   split_vis.srcAccessMask = 0;
+   split_vis.dstAccessMask = sr;
+   VkDependencyInfo split_vis_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bmb_batched,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &split_vis,
+   };
+   alias_copy_fixture_init(&f, AGX_CHIP_G17P, 17, 1, 0);
+   hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+   emit_native_launch(&f);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &split_vis_dep);
+   assert(f.cs.stats.flushes == 1 || f.cs.pending_image_write_flush);
+   alias_copy_fixture_fini(&f);
+
+   /* (d) Active xfer write in stream + COPY/TRANSFER_WRITE image barrier flushes. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17P, 17, 1, 0);
+   hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+   emit_native_launch(&f);
+   f.cs.has_unflushed_xfer_write = true;
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &batched_buf_dep);
+   assert(f.cs.stats.flushes == 1);
+   alias_copy_fixture_fini(&f);
+
+   /* (e) Live linear image alias flushes immediately. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17P, 17, 1, 0);
+   p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 1);
+   hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+   emit_native_launch(&f);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &batched_buf_dep);
+   assert(f.cs.stats.flushes == 1);
+   p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 0);
+   alias_copy_fixture_fini(&f);
+
+   /* (f) Global VkMemoryBarrier2 COMPUTE->ALL_GRAPHICS flushes immediately. */
+   const VkMemoryBarrier2 mb_all_gfx = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = comp,
+      .srcAccessMask = sw,
+      .dstStageMask = agfx,
+      .dstAccessMask = sr | ind,
+   };
+   const VkDependencyInfo all_gfx_mem_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb_all_gfx,
+   };
+   alias_copy_fixture_init(&f, AGX_CHIP_G17P, 17, 1, 0);
+   hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+   emit_native_launch(&f);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &all_gfx_mem_dep);
+   assert(f.cs.stats.flushes == 1);
+   alias_copy_fixture_fini(&f);
+
+   /* (g) G17D (dual-die) flushes immediately. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17D, 17, 8, 0);
+   hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
+   emit_native_launch(&f);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &batched_buf_dep);
+   assert(f.cs.stats.flushes == 1);
+   alias_copy_fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -15055,6 +15352,7 @@ main(void)
    test_fs2cs_preserves_optimal_images_only();
    test_agx2_reads_only_and_deferred_vis_flushes();
    test_agx2_copy_pending_and_hoist();
+   test_agx3_buffer_only_with_images_and_all_gfx_weak();
    test_agx2_va_alias_cdm_barrier_upgrade();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;

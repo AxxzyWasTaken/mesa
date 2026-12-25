@@ -2618,6 +2618,103 @@ test_compute_stream_ssbo_layout_and_xfer_dst(void)
          0);
 }
 
+static void
+test_buffer_barrier_all_gfx_and_conditional_indirect(void)
+{
+   const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const uint32_t allow_ind = HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST;
+   const uint32_t base = HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS | allow_ind;
+
+   /* hk_dependency_covers_indirect_read() covers CONDITIONAL_RENDERING. */
+   VkBufferMemoryBarrier2 cond_bmb = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT,
+      .dstAccessMask = VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   VkDependencyInfo cond_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &cond_bmb,
+   };
+   check("covers_indirect_read: CONDITIONAL_RENDERING_READ covered",
+         hk_dependency_covers_indirect_read(&cond_dep), 1);
+   check("compute_stream_ssbo_ex: CONDITIONAL_RENDERING buffer barrier admitted with ALLOW_DRAW_INDIRECT_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(&cond_dep, base), 1);
+   check("compute_stream_ssbo_ex: CONDITIONAL_RENDERING buffer barrier rejected without ALLOW_DRAW_INDIRECT_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &cond_dep, HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS),
+         0);
+
+   /* Buffer-only barrier with dstStageMask = ALL_GRAPHICS admitted when
+    * ALLOW_DRAW_INDIRECT_DST is set, while global VkMemoryBarrier2 with
+    * dstStageMask = ALL_GRAPHICS (no COMPUTE/ALL_COMMANDS) is rejected. */
+   VkBufferMemoryBarrier2 agfx_bmb = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   VkDependencyInfo agfx_buf_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &agfx_bmb,
+   };
+   check("compute_stream_ssbo_ex: buffer COMPUTE->ALL_GRAPHICS admitted with ALLOW_DRAW_INDIRECT_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(&agfx_buf_dep, base), 1);
+   check("compute_stream_ssbo_ex: buffer COMPUTE->ALL_GRAPHICS rejected without ALLOW_DRAW_INDIRECT_DST",
+         hk_dependency_is_compute_stream_ssbo_ex(
+            &agfx_buf_dep, HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS),
+         0);
+
+   VkMemoryBarrier2 agfx_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   VkDependencyInfo agfx_mem_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &agfx_mb,
+   };
+   check("compute_stream_ssbo_ex: global memory COMPUTE->ALL_GRAPHICS rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&agfx_mem_dep, base), 0);
+
+   /* FSR / FDM / ACCELERATION_STRUCTURE_COPY stages admitted with allow_all. */
+   VkBufferMemoryBarrier2 ext_bmb = agfx_bmb;
+   ext_bmb.dstStageMask =
+      cs | VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
+   ext_bmb.dstAccessMask =
+      VK_ACCESS_2_SHADER_READ_BIT |
+      VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+      VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT;
+   VkDependencyInfo ext_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &ext_bmb,
+   };
+   check("compute_stream_ssbo_ex: FSR/FDM/AS_COPY stages admitted",
+         hk_dependency_is_compute_stream_ssbo_ex(&ext_dep, base), 1);
+
+   /* Negative: HOST stage on buffer barrier still rejected. */
+   ext_bmb.dstStageMask |= VK_PIPELINE_STAGE_2_HOST_BIT;
+   check("compute_stream_ssbo_ex: buffer barrier with HOST stage rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&ext_dep, base), 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2660,6 +2757,7 @@ main(int argc, char **argv)
    test_deferrable_xfer_visibility_flags();
    test_preprocess_lowering();
    test_compute_stream_ssbo_layout_and_xfer_dst();
+   test_buffer_barrier_all_gfx_and_conditional_indirect();
    check_reason_name_oob();
    check_external_access();
    check_external_queue_family();

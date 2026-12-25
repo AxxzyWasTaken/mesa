@@ -3258,6 +3258,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
          rm |= HK_SYNC_GFX_FRAG;
       if (sq == HK_SYNC_CDM && cmd->sync.cdm_ro_img_barrier_vtx_count)
          rm |= HK_SYNC_GFX_IMG;
+      if (cmd->sync.def_buf_barrier_vb_mask)
+         rm |= HK_SYNC_GFX_VTX_VB;
       summary.req_mask[sq] = rm;
       summary.last_mask[sq] = lm;
    }
@@ -3330,6 +3332,7 @@ hk_flush_render_stores(struct hk_cmd_buffer *cmd, uint16_t dst_kinds)
    hk_flush_deferred_clears(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
 
@@ -3605,13 +3608,14 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
          vk_command_buffer_set_error(&cmd->vk, patch_res);
    }
 
-   /* Deferred barriers (attachment-only, barrier-skip, and CDM read-only image
-    * barriers) were already classified by hk_render_pack_note_barrier() when
-    * recorded via vkCmdPipelineBarrier2(); folding them into cmd->sync.req at
-    * command-buffer end bumps cmd->sync.epoch for mid-recording caches but
-    * introduces no unclassified dependency for render-pack head/tail edges.
-    * Exclude command buffers using events, where hk_CmdWaitEvents2() records
-    * barriers without calling hk_render_pack_barrier_done(). */
+   /* Deferred barriers (attachment-only, barrier-skip, CDM read-only image,
+    * and placed buffer barriers) were already classified by
+    * hk_render_pack_note_barrier() when recorded via vkCmdPipelineBarrier2();
+    * folding them into cmd->sync.req at command-buffer end bumps
+    * cmd->sync.epoch for mid-recording caches but introduces no unclassified
+    * dependency for render-pack head/tail edges. Exclude command buffers using
+    * events, where hk_CmdWaitEvents2() records barriers without calling
+    * hk_render_pack_barrier_done(). */
    const bool rpack_head_fold_clean =
       !cmd->state.uses_events &&
       cmd->render_pack.head_open &&
@@ -3623,6 +3627,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
    hk_sync_fold_cdm_ro_img_barriers(cmd);
+   hk_sync_fold_def_buf_barriers(cmd);
    if (rpack_head_fold_clean && cmd->render_pack.head_open)
       cmd->render_pack.head_epoch = cmd->sync.epoch;
    if (rpack_tail_fold_clean && cmd->render_pack.tail_open)
@@ -5232,10 +5237,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * creation patches this weak barrier site to strong. */
       const VkAccessFlags2 image_read_only_access =
          VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+         VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
          VK_ACCESS_2_INDEX_READ_BIT |
          VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
          VK_ACCESS_2_UNIFORM_READ_BIT |
          VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+         VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT |
          VK_ACCESS_2_SHADER_READ_BIT |
          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
          VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
@@ -5244,17 +5252,55 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
          VK_ACCESS_2_TRANSFER_READ_BIT |
          VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-      bool images_have_no_mem_work = true;
+      const bool allow_non_cdm_img = !init && !gfx_open && !fs2cs_stream;
+      const VkPipelineStageFlags2 non_cdm_forbidden_src =
+         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+         VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+         VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |
+         VK_PIPELINE_STAGE_2_MICROMAP_BUILD_BIT_EXT |
+         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+         VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+      const VkPipelineStageFlags2 xfer_src_stages =
+         VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+         VK_PIPELINE_STAGE_2_COPY_BIT |
+         VK_PIPELINE_STAGE_2_BLIT_BIT |
+         VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+         VK_PIPELINE_STAGE_2_CLEAR_BIT;
+      const VkAccessFlags2 non_cdm_write_access =
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+         (!xfer_active_in_cs ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0);
+      bool images_have_no_cdm_work = true;
       for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
          const VkImageMemoryBarrier2 *b =
             &pDependencyInfo->pImageMemoryBarriers[i];
-         if ((b->srcAccessMask & ~image_read_only_access) != 0 ||
-             b->dstAccessMask != 0) {
-            images_have_no_mem_work = false;
+         if ((b->srcAccessMask & ~image_read_only_access) == 0 &&
+             b->dstAccessMask == 0)
+            continue;
+         const bool xfer_only_mem_write =
+            !xfer_active_in_cs &&
+            (b->srcStageMask & xfer_src_stages) != 0 &&
+            (b->srcStageMask &
+             ~(xfer_src_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)) == 0;
+         const VkAccessFlags2 allowed_non_cdm_src =
+            image_read_only_access | non_cdm_write_access |
+            (xfer_only_mem_write ? VK_ACCESS_2_MEMORY_WRITE_BIT : 0);
+         const bool non_cdm_img =
+            allow_non_cdm_img &&
+            b->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+            b->oldLayout != VK_IMAGE_LAYOUT_PREINITIALIZED &&
+            b->oldLayout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
+            b->newLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+            (b->srcStageMask & non_cdm_forbidden_src) == 0 &&
+            !(b->srcAccessMask == 0 && b->dstAccessMask != 0) &&
+            (b->srcAccessMask & ~allowed_non_cdm_src) == 0;
+         if (!non_cdm_img) {
+            images_have_no_cdm_work = false;
             break;
          }
       }
-      buffer_only_with_images = images_have_no_mem_work;
+      buffer_only_with_images = images_have_no_cdm_work;
    }
    /* When every PBE write in this open stream wrote non-texel-buffer images
     * (cdm_stream_optimal_images_only) and no linear image aliases a VkBuffer,
@@ -5267,7 +5313,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cmd->state.cs.cdm_stream_optimal_images_only &&
       !buffer_only_with_images && !init && no_linear_image_alias;
    const bool allow_non_compute_image_layout =
-      !cmd->state.cs.cdm_stream_has_images && !init && no_linear_image_alias;
+      (!cmd->state.cs.cdm_stream_has_images || buffer_only_with_images) &&
+      !init && no_linear_image_alias;
+   const bool pure_buf_dep =
+      pDependencyInfo->memoryBarrierCount == 0 &&
+      pDependencyInfo->bufferMemoryBarrierCount > 0;
    const uint32_t ssbo_barrier_flags =
       HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
       (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0) |
@@ -5275,14 +5325,18 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       (!init && !gfx_open && !xfer_active_in_cs
           ? HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE
           : 0) |
-      ((!cmd->state.cs.cdm_stream_has_images || defer_optimal_image_writes)
+      ((!cmd->state.cs.cdm_stream_has_images ||
+        (buffer_only_with_images &&
+         cmd->state.cs.cdm_stream_optimal_images_only) ||
+        defer_optimal_image_writes)
           ? HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ
           : 0) |
       (defer_optimal_image_writes ? HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT : 0) |
       (allow_non_compute_image_layout
           ? HK_CDM_SSBO_BARRIER_ALLOW_NON_COMPUTE_IMAGE_LAYOUT
           : 0) |
-      (!cmd->state.cs.cdm_stream_has_images && !init && !gfx_open
+      ((!cmd->state.cs.cdm_stream_has_images || buffer_only_with_images) &&
+       !init && !gfx_open
           ? HK_CDM_SSBO_BARRIER_ALLOW_XFER_DST
           : 0) |
       (agx_chip_cdm_indirect_arg_weak(dev->dev.chip)
@@ -5302,6 +5356,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                                               ssbo_barrier_flags);
    const bool weak_only =
       no_cache_flush || pure_ssbo_weak || disjoint_fs2cs_att_only;
+   const uint16_t weak_buf_extra_dst =
+      (!cmd->state.cs.cdm_stream_has_images || buffer_only_with_images
+          ? HK_SYNC_XFER
+          : 0) |
+      (pure_buf_dep && agx_chip_cdm_indirect_arg_weak(dev->dev.chip)
+          ? HK_SYNC_GFX_INDIRECT
+          : 0);
    const bool weak_scope_ok =
       disjoint_fs2cs_att_only
          ? true
@@ -5310,10 +5371,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                           (fs2cs_stream ? HK_SYNC_GFX : 0))) &&
             dst_kinds && !xfer_forgets_to_gfx)
          : ((src_kinds & HK_SYNC_COMPUTE) &&
-            (dst_kinds & (HK_SYNC_COMPUTE |
-                          (!cmd->state.cs.cdm_stream_has_images
-                              ? HK_SYNC_XFER
-                              : 0))));
+            (dst_kinds & (HK_SYNC_COMPUTE | weak_buf_extra_dst)));
    const bool weak_alias_ok = !alias_scope || no_cache_flush;
    /* Copies and fills that reach their memory through its only address see
     * each other's writes without memory scope, whatever else is mapped at a

@@ -3869,6 +3869,42 @@ test_empty_bridge_cb_pack(void)
    T("empty bridge cb: deferred clear refused",
      !hk_render_pack_is_empty_bridge(dc));
 
+   struct hk_cmd_buffer *ind_cut = make_empty_bridge_cb();
+   ind_cut->sync.req_vtx_indirect[HK_SYNC_VDM].cut =
+      list_first_entry(&r->control_streams, struct hk_cs, node);
+   T("empty bridge cb: req_vtx_indirect cut refused",
+     !hk_render_pack_is_empty_bridge(ind_cut));
+
+   struct hk_cmd_buffer *def_buf = make_empty_bridge_cb();
+   def_buf->sync.def_buf_barrier_count = 1;
+   T("empty bridge cb: def_buf_barrier_count refused",
+     !hk_render_pack_is_empty_bridge(def_buf));
+
+   /* pre_cs with vtx_indirect refused when earlier render/post carries
+    * req_vtx_indirect tail requirement. */
+   struct hk_render_pack_run_state pstate = {0};
+   struct hk_cs pre_ind = {
+      .type = HK_CS_CDM,
+      .sync = {
+         .kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+         .vtx_indirect = true,
+         .indirect_vdm_pre_gfx = true,
+      },
+   };
+   uint16_t empty_req[HK_SYNC_NUM_KINDS] = {0};
+   T("pre_cs_refusal_ex: allows indirect pre_cs with no tail req",
+     hk_render_pack_pre_cs_refusal_ex(&pstate, &pre_ind, 0, 0, true,
+                                      HK_SYNC_GFX | HK_SYNC_GFX_MEM, empty_req,
+                                      NULL, 0, 0) == NULL);
+   T("pre_cs_refusal_ex: refuses indirect pre_cs after VDM indirect tail req",
+     hk_render_pack_pre_cs_refusal_ex(&pstate, &pre_ind, 0, 0, true,
+                                      HK_SYNC_GFX | HK_SYNC_GFX_MEM, empty_req,
+                                      NULL, HK_SYNC_GFX, 0) != NULL);
+   T("pre_cs_refusal_ex: refuses indirect pre_cs after post indirect tail req",
+     hk_render_pack_pre_cs_refusal_ex(&pstate, &pre_ind, 1, 0, true,
+                                      HK_SYNC_GFX | HK_SYNC_GFX_MEM, empty_req,
+                                      empty_req, 0, HK_SYNC_GFX) != NULL);
+
    struct hk_cmd_buffer *fix = make_empty_bridge_cb();
    fix->render_pack.empty_resume = true;
    T("empty bridge cb: empty resume fixup refused",

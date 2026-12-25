@@ -866,12 +866,21 @@ struct hk_sync_stream {
    bool vtx_mem;
    bool vtx_vb;
    bool vtx_ubo;
+   /* For a render: it issues an indirect draw or uses conditional rendering,
+    * so its vertex half joins req_vtx_indirect (narrowed DRAW_INDIRECT /
+    * CONDITIONAL_RENDERING barriers) as of vtx_indirect_epoch. */
+   bool vtx_indirect;
    uint16_t dep_ta_img_prior;
    uint16_t dep_ta_cdm_img_prior;
+   uint16_t vtx_vb_def_mask;
+   uint16_t vtx_ind_def_mask;
    uint32_t vtx_images_epoch;
    uint32_t vtx_mem_epoch;
    uint32_t vtx_vb_epoch;
    uint32_t vtx_ubo_epoch;
+   uint32_t vtx_indirect_epoch;
+   uint32_t vtx_vb_def_gen;
+   uint32_t vtx_ind_def_gen;
    uint64_t att_bloom;
    uint64_t vtx_img_bloom;
    uint64_t xfer_img_bloom;
@@ -1053,6 +1062,22 @@ struct hk_sync_cdm_ro_img_barrier {
    uint8_t pending_stages;
 };
 
+#define HK_SYNC_MAX_DEF_BUF_BARRIERS 16
+
+#define HK_SYNC_DEF_BUF_VB       (1u << 0)
+#define HK_SYNC_DEF_BUF_INDIRECT (1u << 1)
+
+/* Deferred per-VA-range VkBufferMemoryBarrier2 targeting vertex/index input
+ * and/or indirect/conditional-render argument reads. Stays deferred until a
+ * draw binds an overlapping VB/IB or reads an overlapping indirect/predicate
+ * range, a complex pre-raster draw or pre_gfx helper runs, the table
+ * overflows, or hk_sync_fold_def_buf_barriers() folds it at CB end. */
+struct hk_sync_def_buf_barrier {
+   uint64_t lo, hi;
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   uint8_t flags;
+};
+
 /* Per-command-buffer state. */
 struct hk_sync_state {
    uint32_t next_seq;
@@ -1067,12 +1092,18 @@ struct hk_sync_state {
     * buffer's tail requirement, applied to later command buffers of the same
     * submission at queue submit. */
    struct hk_sync_dep req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   /* Narrowed DRAW_INDIRECT / CONDITIONAL_RENDERING vertex-half requirement
+    * for renders that actually issue indirect draws or conditional rendering
+    * (hk_sync_stream::vtx_indirect), kept separate from HK_SYNC_GFX_INDIRECT
+    * (which tracks ALL_GRAPHICS -> indirect compute dispatch chains). */
+   struct hk_sync_dep req_vtx_indirect[HK_SYNC_NUM_SQ];
 
    /* A self-dependency has both scopes inside the current pass instance.
     * Software graphics stages execute on CDM, so it must order those streams
     * too, without becoming a requirement on work after the pass.
     * pass_req_mask tracks which kinds in pass_req[] are non-zero. */
    struct hk_sync_dep pass_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   struct hk_sync_dep pass_req_vtx_indirect[HK_SYNC_NUM_SQ];
    uint16_t pass_req_mask;
    uint32_t pass_start_seq;
 
@@ -1347,6 +1378,21 @@ struct hk_sync_state {
    bool used_alias_att_bloom;
    uint64_t alias_att_bloom_gen;
 
+   /* True when a VkBufferMemoryBarrier2 in this command buffer omitted
+    * HK_SYNC_GFX_IMG because no linear image aliased a VkBuffer at record
+    * time. Checked at submit against dev->live_linear_image_buffer_aliases so
+    * post-record linear-image alias creation fails closed for vtx_images
+    * renders both within and across command buffers. */
+   bool buf_barrier_skipped_gfx_img;
+
+   /* Bounded deferred VA-range table for VkBufferMemoryBarrier2 entries
+    * targeting vertex/index input and/or indirect/conditional-render reads.
+    * Entries live in def_buf_barriers[] at the tail. */
+   uint8_t def_buf_barrier_count;
+   uint16_t def_buf_barrier_vb_mask;
+   uint16_t def_buf_barrier_ind_mask;
+   uint32_t def_buf_barrier_gen;
+
    /* Count-guarded tail arrays skipped by hk_sync_reset(): every entry is
     * overwritten via a full struct assignment before its count advances, and
     * every reader stays below *_count. */
@@ -1356,6 +1402,8 @@ struct hk_sync_state {
    struct hk_sync_frag_img_barrier frag_img_barriers[HK_SYNC_FRAG_IMG_BARRIERS];
    struct hk_sync_cdm_ro_img_barrier
       cdm_ro_img_barriers[HK_SYNC_CDM_RO_IMG_BARRIERS];
+   struct hk_sync_def_buf_barrier
+      def_buf_barriers[HK_SYNC_MAX_DEF_BUF_BARRIERS];
 };
 
 #define HK_SYNC_RETIRED_RING 64
@@ -1426,6 +1474,8 @@ struct hk_sync_queue {
    uint64_t wait_floor[HK_SYNC_NUM_SQ];
    uint64_t last_absolute[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   uint64_t tail_vtx_indirect[HK_SYNC_NUM_SQ];
+   uint64_t tail_buf_mem_linear_img[HK_SYNC_NUM_SQ];
    uint64_t last_heap_slot[HK_HEAP_SLOTS][HK_SYNC_NUM_SQ];
    /* G17P: the largest render ordinal known to have finished before the tiling
     * kick of render `ta_cover_at` starts (hk_drm_g17p_tiling_ordered()). */
@@ -1805,7 +1855,12 @@ void hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
  * half joins the corresponding HK_SYNC_GFX_VTX_* class. */
 void hk_sync_vertex_mem(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_vb(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_vertex_vb_ranges(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                              bool indexed);
 void hk_sync_vertex_ubo(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_vertex_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_vertex_indirect_range(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                   uint64_t addr, uint64_t size);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_invalidate_usc_anchor(struct hk_cmd_buffer *cmd);
@@ -2017,6 +2072,7 @@ void hk_sync_pass_footprint_inexact(struct hk_cmd_buffer *cmd);
 void hk_sync_fold_att_barrier(struct hk_cmd_buffer *cmd);
 void hk_sync_fold_barrier_skip(struct hk_cmd_buffer *cmd);
 void hk_sync_fold_cdm_ro_img_barriers(struct hk_cmd_buffer *cmd);
+void hk_sync_fold_def_buf_barriers(struct hk_cmd_buffer *cmd);
 void hk_sync_frag_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                          uint64_t read_bloom);
 void hk_sync_note_pass_query(struct hk_cmd_buffer *cmd);
@@ -2298,6 +2354,8 @@ struct hk_sync_absorbed_ts {
 struct hk_sync_cdm_pre_state {
    uint64_t last_abs[HK_SYNC_NUM_KINDS];
    uint64_t tail[HK_SYNC_NUM_KINDS];
+   uint64_t tail_vtx_indirect;
+   uint64_t tail_buf_mem_linear_img;
    uint64_t heap_slot[HK_HEAP_SLOTS];
 };
 
@@ -2309,6 +2367,8 @@ hk_sync_capture_cdm_pre_state(const struct hk_sync_queue *q,
       out->last_abs[k] = q->last_absolute[k][HK_SYNC_CDM];
       out->tail[k] = q->tail[k][HK_SYNC_CDM];
    }
+   out->tail_vtx_indirect = q->tail_vtx_indirect[HK_SYNC_CDM];
+   out->tail_buf_mem_linear_img = q->tail_buf_mem_linear_img[HK_SYNC_CDM];
    for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
       out->heap_slot[hs] = q->last_heap_slot[hs][HK_SYNC_CDM];
 }

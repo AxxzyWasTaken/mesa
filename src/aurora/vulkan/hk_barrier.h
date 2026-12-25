@@ -169,11 +169,13 @@ hk_dependency_covers_indirect_read(const VkDependencyInfo *dep)
 
    const VkPipelineStageFlags2 indirect_dst_stages =
       VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
       VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT |
       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
    const VkAccessFlags2 explicit_indirect_access =
       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+      VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
       VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
    const VkAccessFlags2 indirect_dst_access =
       explicit_indirect_access | VK_ACCESS_2_MEMORY_READ_BIT;
@@ -258,15 +260,17 @@ enum hk_cdm_ssbo_barrier_flags {
     * barriers carrying no compute write access and not acting as a
     * visibility-only dependency half (read-only transitions, or closed-VDM
     * attachment / closed-transfer transitions when their allow flags are set)
-    * on an open compute stream with no image writes (!cdm_stream_has_images &&
-    * !init && no_linear_image_alias). Image barriers carrying compute write
-    * accesses or srcAccess == 0 && dstAccess != 0 with oldLayout != newLayout
-    * still require HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT (or flush). */
+    * when no linear image aliases a buffer (either !cdm_stream_has_images or a
+    * buffer-only barrier with non-CDM image transitions). Image barriers
+    * carrying compute write accesses or srcAccess == 0 && dstAccess != 0 with
+    * oldLayout != newLayout still require
+    * HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT (or flush). */
    HK_CDM_SSBO_BARRIER_ALLOW_NON_COMPUTE_IMAGE_LAYOUT = 1u << 7,
    /* Admit COPY_BIT / CLEAR_BIT / ALL_TRANSFER_BIT as qualifying destination
-    * stages on pure-SSBO streams (!cdm_stream_has_images && !init &&
-    * !gfx_open) so compute-to-buffer-transfer barriers keep weak ordering
-    * while pending_ssbo_image_flush materializes before any image transfer,
+    * stages on pure-SSBO streams (or buffer-only barriers on image-writing
+    * streams with no linear image alias) when !init && !gfx_open so
+    * compute-to-buffer-transfer barriers keep weak ordering while
+    * pending_ssbo_image_flush materializes before any image transfer,
     * non-pure-global meta op, or stream close. */
    HK_CDM_SSBO_BARRIER_ALLOW_XFER_DST = 1u << 8,
 };

@@ -11227,9 +11227,32 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if ((pre_raster_complex || hw_vs->info.reads_external_memory) &&
        (!cs->sync.vtx_mem || cs->sync.vtx_mem_epoch != cmd->sync.epoch))
       hk_sync_vertex_mem(cmd, cs);
-   if ((pre_raster_complex || indexed || hw_vs->info.vs.attribs_read != 0) &&
-       (!cs->sync.vtx_vb || cs->sync.vtx_vb_epoch != cmd->sync.epoch))
-      hk_sync_vertex_vb(cmd, cs);
+   if (pre_raster_complex) {
+      if (!cs->sync.vtx_vb || cs->sync.vtx_vb_epoch != cmd->sync.epoch ||
+          (cmd->sync.def_buf_barrier_vb_mask &&
+           (cs->sync.vtx_vb_def_gen != cmd->sync.def_buf_barrier_gen ||
+            (cmd->sync.def_buf_barrier_vb_mask & ~cs->sync.vtx_vb_def_mask))))
+         hk_sync_vertex_vb(cmd, cs);
+      if (!cs->sync.vtx_indirect ||
+          cs->sync.vtx_indirect_epoch != cmd->sync.epoch ||
+          (cmd->sync.def_buf_barrier_ind_mask &&
+           (cs->sync.vtx_ind_def_gen != cmd->sync.def_buf_barrier_gen ||
+            (cmd->sync.def_buf_barrier_ind_mask & ~cs->sync.vtx_ind_def_mask))))
+         hk_sync_vertex_indirect(cmd, cs);
+   } else if ((indexed || hw_vs->info.vs.attribs_read != 0) &&
+              (!cs->sync.vtx_vb || cs->sync.vtx_vb_epoch != cmd->sync.epoch ||
+               (cmd->sync.def_buf_barrier_vb_mask &&
+                (cs->sync.vtx_vb_def_gen != cmd->sync.def_buf_barrier_gen ||
+                 (cmd->sync.def_buf_barrier_vb_mask &
+                  ~cs->sync.vtx_vb_def_mask))))) {
+      hk_sync_vertex_vb_ranges(cmd, cs, indexed);
+   }
+   if (unlikely(hk_conditional_render_is_active(&cmd->state.conditional,
+                                                cmd->in_meta,
+                                                cmd->conditional_meta))) {
+      hk_sync_vertex_indirect_range(cmd, cs, cmd->state.conditional.address,
+                                    sizeof(uint32_t));
+   }
    if ((pre_raster_complex || hw_vs->info.reads_ubo) &&
        (!cs->sync.vtx_ubo || cs->sync.vtx_ubo_epoch != cmd->sync.epoch))
       hk_sync_vertex_ubo(cmd, cs);

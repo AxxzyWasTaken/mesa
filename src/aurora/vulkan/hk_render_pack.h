@@ -529,6 +529,14 @@ bool hk_render_pack_pre_is_g17p_storage_safe(const struct hk_cs *pre);
 
 /* Whether a later member's leading CDM stream `bs_pre` may be hoisted ahead of
  * earlier members already in `state`. Returns NULL if safe, or a refusal reason. */
+const char *hk_render_pack_pre_cs_refusal_ex(
+   const struct hk_render_pack_run_state *state, const struct hk_cs *bs_pre,
+   unsigned run_post, uint8_t post_heap_slots, bool post_heap_only,
+   uint16_t run_vdm_kinds, const uint16_t run_vdm_tail_req[HK_SYNC_NUM_KINDS],
+   const uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS],
+   uint16_t run_vdm_tail_req_vtx_indirect,
+   uint16_t run_post_tail_req_vtx_indirect);
+
 const char *hk_render_pack_pre_cs_refusal(
    const struct hk_render_pack_run_state *state, const struct hk_cs *bs_pre,
    unsigned run_post, uint8_t post_heap_slots, bool post_heap_only,

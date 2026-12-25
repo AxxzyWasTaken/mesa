@@ -575,14 +575,27 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
       VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |
       (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0);
    const VkPipelineStageFlags2 xfer_dst_stages =
       VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
    const VkPipelineStageFlags2 compute_dst_stage =
       compute_src_stage |
-      (allow_draw_indirect_dst ? VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT : 0) |
+      (allow_draw_indirect_dst
+          ? (VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+             VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT)
+          : 0) |
       (allow_xfer_dst ? xfer_dst_stages : 0);
+   /* Buffer-only dependencies (memoryBarrierCount == 0) may also target
+    * ALL_GRAPHICS (which carries HK_SYNC_GFX_INDIRECT and therefore skips
+    * deferred_gfx_vis in hk_CmdPipelineBarrier2): indirect/descriptor/image
+    * consumers and stream close materialize the deferred strong flush. */
+   const VkPipelineStageFlags2 buf_dst_stage =
+      compute_dst_stage |
+      (dep->memoryBarrierCount == 0 && allow_draw_indirect_dst
+          ? VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+          : 0);
    /* Admitted alongside COMPUTE_SHADER_BIT / RAY_TRACING_SHADER_BIT /
     * ACCELERATION_STRUCTURE_BUILD_BIT when no graphics stream or transfer is
     * open (!gfx_open && !cdm_stream_has_images && !xfer_blocks_weak &&
@@ -601,6 +614,7 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
       (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0) |
       VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
       VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
       VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
@@ -613,6 +627,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT |
       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
       VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
       VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
@@ -622,7 +638,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_PIPELINE_STAGE_2_RESOLVE_BIT |
       VK_PIPELINE_STAGE_2_CLEAR_BIT |
       VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
    const VkPipelineStageFlags2 allowed_src_stages =
       allowed_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
    const VkPipelineStageFlags2 allowed_dst_stages =
@@ -654,9 +671,12 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_ACCESS_2_UNIFORM_READ_BIT |
       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+      VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
       VK_ACCESS_2_INDEX_READ_BIT |
       VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
       VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+      VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT |
       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
@@ -709,7 +729,7 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
       const bool entry_src = (b->srcStageMask & compute_src_stage) != 0;
-      const bool entry_dst = (b->dstStageMask & compute_dst_stage) != 0;
+      const bool entry_dst = (b->dstStageMask & buf_dst_stage) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
       const bool xfer_only_mem_write =

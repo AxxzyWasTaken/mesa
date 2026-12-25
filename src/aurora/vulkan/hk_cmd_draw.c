@@ -35697,6 +35697,14 @@ hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->current = out;
    cs->stats.calls += draws;
    cs->stats.cmds += draws;
+   if (unlikely(cmd->sync.def_buf_barrier_vb_mask &&
+                (cs->sync.vtx_vb_def_gen != cmd->sync.def_buf_barrier_gen ||
+                 (cmd->sync.def_buf_barrier_vb_mask &
+                  ~cs->sync.vtx_vb_def_mask)))) {
+      const struct hk_shader *hw_vs = hk_bound_hw_vs(&cmd->state.gfx);
+      if (indexed || !hw_vs || hw_vs->info.vs.attribs_read != 0)
+         hk_sync_vertex_vb_ranges(cmd, cs, indexed);
+   }
    hk_note_pass_merge_buf_reads(cmd, cs, indexed, 0, 0, draws);
    if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
@@ -36574,6 +36582,12 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          hk_note_pre_raster_images_ex(cmd, cs, draw.indexed);
       else if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
          hk_m5_superset_clear(cmd);
+      if (agx_is_indirect(draw.b)) {
+         const uint64_t ind_sz = draw.indexed
+                                    ? sizeof(VkDrawIndexedIndirectCommand)
+                                    : sizeof(VkDrawIndirectCommand);
+         hk_sync_vertex_indirect_range(cmd, cs, draw.b.ptr, ind_sz);
+      }
       hk_m5_note_render_resources(cmd, cs);
       if (unlikely(dev->frame_anatomy)) {
          hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
@@ -38415,6 +38429,10 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
    }
    hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images_ex(cmd, cs, draw.indexed);
+   hk_sync_vertex_indirect_range(
+      cmd, cs, draw.b.ptr,
+      draw.indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                   : sizeof(VkDrawIndirectCommand));
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
@@ -39039,6 +39057,9 @@ hk_agx3_emit_indirect_multi_spans(struct hk_cmd_buffer *cmd,
          }
          hk_note_pass_merge_buf_reads(cmd, cs, template_draw->indexed,
                                       indirect_lo, indirect_hi, emitted);
+         hk_sync_vertex_indirect_range(
+            cmd, cs, indirect_hi > indirect_lo ? indirect_lo : 0,
+            indirect_hi > indirect_lo ? indirect_hi - indirect_lo : 0);
       }
       hk_m5_superset_note_draw(cmd, cs);
       hk_upload_stat(cmd, draws, emitted);
@@ -39875,6 +39896,19 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    hk_upload_stat(cmd, draws, max_draw_count);
    hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images_ex(cmd, cs, indexed);
+   {
+      const uint64_t elem_sz = indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                       : sizeof(VkDrawIndirectCommand);
+      uint64_t ind_span = 0;
+      if (max_draw_count > 0 &&
+          !__builtin_add_overflow((uint64_t)stride * (max_draw_count - 1),
+                                  elem_sz, &ind_span))
+         hk_sync_vertex_indirect_range(cmd, cs, in, ind_span);
+      else
+         hk_sync_vertex_indirect(cmd, cs);
+      if (count_addr)
+         hk_sync_vertex_indirect_range(cmd, cs, count_addr, sizeof(uint32_t));
+   }
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
@@ -40647,6 +40681,9 @@ hk_agx2_emit_indirect_count_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       hk_note_pass_merge_buf_reads(cmd, cs, draw.indexed, indirect_lo,
                                    indirect_hi, count);
+      hk_sync_vertex_indirect_range(
+         cmd, cs, indirect_hi > indirect_lo ? indirect_lo : 0,
+         indirect_hi > indirect_lo ? indirect_hi - indirect_lo : 0);
    }
    hk_m5_superset_note_draw(cmd, cs);
    hk_upload_stat(cmd, draws, count);
@@ -40961,6 +40998,18 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
             cs->restart_index_set = false;
          hk_note_attachmentless_draws(cmd, cs, remaining);
          hk_note_pre_raster_images_ex(cmd, cs, indexed);
+         {
+            uint64_t ind_span = 0;
+            if (!__builtin_add_overflow(
+                   (uint64_t)stride * (maxDrawCount - 1), (uint64_t)out_stride,
+                   &ind_span))
+               hk_sync_vertex_indirect_range(cmd, cs, in, ind_span);
+            else
+               hk_sync_vertex_indirect(cmd, cs);
+            if (count_addr)
+               hk_sync_vertex_indirect_range(cmd, cs, count_addr,
+                                             sizeof(uint32_t));
+         }
          hk_m5_note_render_resources(cmd, cs);
          if (unlikely(dev->frame_anatomy)) {
             hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));

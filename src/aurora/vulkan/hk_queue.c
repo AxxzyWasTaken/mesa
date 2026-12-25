@@ -16396,6 +16396,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             : 0;
       uint16_t run_vdm_kinds = first ? first->sync.kind : 0;
       uint16_t run_vdm_tail_req[HK_SYNC_NUM_KINDS] = {0};
+      uint16_t run_vdm_tail_req_vtx_indirect = 0;
       uint8_t post_heap_slots =
          first_post && first_post->sync.heap_slot
             ? BITFIELD_BIT(first_post->sync.heap_slot - 1)
@@ -16403,6 +16404,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       bool run_post_heap_only =
          !first_post || hk_render_pack_post_is_heap_reset(first_post);
       uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS] = {0};
+      uint16_t run_post_tail_req_vtx_indirect = 0;
       /* The barriers of the run, which its next member may chain to, and the
        * kinds of the streams in it (hk_sync_note_tails()). */
       struct hk_sync_tails run_barriers = {0};
@@ -16418,6 +16420,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                run_vdm_tail_req[k] |= first->sync.kind;
             run_vdm_tail_req[k] |= cmds[i]->sync.req[k][HK_SYNC_VDM].prior;
          }
+         if (cmds[i]->sync.req_vtx_indirect[HK_SYNC_VDM].cut == first)
+            run_vdm_tail_req_vtx_indirect |= first->sync.kind;
+         run_vdm_tail_req_vtx_indirect |=
+            cmds[i]->sync.req_vtx_indirect[HK_SYNC_VDM].prior;
       }
       if (first_post) {
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
@@ -16427,6 +16433,11 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                 (creq->prior & first_post->sync.kind))
                run_post_tail_req[k] |= first_post->sync.kind;
          }
+         const struct hk_sync_dep *icreq =
+            &cmds[i]->sync.req_vtx_indirect[HK_SYNC_CDM];
+         if (icreq->cut == first_post ||
+             (icreq->prior & first_post->sync.kind))
+            run_post_tail_req_vtx_indirect |= first_post->sync.kind;
       }
       unsigned run_pre = first_pre ? 1 : 0;
       unsigned run_post = first_post ? 1 : 0;
@@ -16523,6 +16534,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          struct hk_render_pack_run_state tmp_state = state;
          uint16_t tmp_vdm_tail_req[HK_SYNC_NUM_KINDS];
          uint16_t tmp_post_tail_req[HK_SYNC_NUM_KINDS];
+         uint16_t tmp_vdm_tail_req_vtx_indirect =
+            run_vdm_tail_req_vtx_indirect;
+         uint16_t tmp_post_tail_req_vtx_indirect =
+            run_post_tail_req_vtx_indirect;
          memcpy(tmp_vdm_tail_req, run_vdm_tail_req, sizeof(tmp_vdm_tail_req));
          memcpy(tmp_post_tail_req, run_post_tail_req,
                 sizeof(tmp_post_tail_req));
@@ -16573,16 +16588,25 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                      tmp_post_tail_req[k] |= (HK_SYNC_GFX | HK_SYNC_GFX_MEM);
                   }
                }
+               tmp_vdm_tail_req_vtx_indirect |=
+                  cmds[t]->sync.req_vtx_indirect[HK_SYNC_VDM].prior;
+               if (run_post > 0 &&
+                   (cmds[t]->sync.req_vtx_indirect[HK_SYNC_CDM].prior &
+                    (HK_SYNC_GFX | HK_SYNC_GFX_MEM))) {
+                  tmp_post_tail_req_vtx_indirect |=
+                     (HK_SYNC_GFX | HK_SYNC_GFX_MEM);
+               }
             }
          }
          if (!why)
             why = hk_render_pack_boundary(&tmp_state, cmds[prev], cmds[b], bs,
                                           first);
          if (!why && bs_pre) {
-            why = hk_render_pack_pre_cs_refusal(
+            why = hk_render_pack_pre_cs_refusal_ex(
                &tmp_state, bs_pre, run_post, post_heap_slots,
                run_post_heap_only, run_vdm_kinds, tmp_vdm_tail_req,
-               tmp_post_tail_req);
+               tmp_post_tail_req, tmp_vdm_tail_req_vtx_indirect,
+               tmp_post_tail_req_vtx_indirect);
          }
          if (!why && bs->sync.heap_slot &&
              (used_heap_slots & BITFIELD_BIT(bs->sync.heap_slot - 1)))
@@ -16681,6 +16705,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          memcpy(run_vdm_tail_req, tmp_vdm_tail_req, sizeof(run_vdm_tail_req));
          memcpy(run_post_tail_req, tmp_post_tail_req,
                 sizeof(run_post_tail_req));
+         run_vdm_tail_req_vtx_indirect = tmp_vdm_tail_req_vtx_indirect;
+         run_post_tail_req_vtx_indirect = tmp_post_tail_req_vtx_indirect;
          run_barriers = tmp_barriers;
          run_kinds[HK_SYNC_VDM] |= bs->sync.kind;
          run_kinds[HK_SYNC_CDM] |= (bs_pre ? bs_pre->sync.kind : 0) |
@@ -16704,6 +16730,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   run_vdm_tail_req[k] |= bs->sync.kind;
                run_vdm_tail_req[k] |= cmds[b]->sync.req[k][HK_SYNC_VDM].prior;
             }
+            if (cmds[b]->sync.req_vtx_indirect[HK_SYNC_VDM].cut == bs)
+               run_vdm_tail_req_vtx_indirect |= bs->sync.kind;
+            run_vdm_tail_req_vtx_indirect |=
+               cmds[b]->sync.req_vtx_indirect[HK_SYNC_VDM].prior;
          }
          if (bs_pre)
             run_pre++;
@@ -16721,6 +16751,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                    (creq->prior & (HK_SYNC_GFX | HK_SYNC_GFX_MEM)))
                   run_post_tail_req[k] |= (HK_SYNC_GFX | HK_SYNC_GFX_MEM);
             }
+            const struct hk_sync_dep *icreq =
+               &cmds[b]->sync.req_vtx_indirect[HK_SYNC_CDM];
+            if ((bs_post && icreq->cut == bs_post) ||
+                (icreq->prior & (HK_SYNC_GFX | HK_SYNC_GFX_MEM)))
+               run_post_tail_req_vtx_indirect |=
+                  (HK_SYNC_GFX | HK_SYNC_GFX_MEM);
          }
          resources += bs->render_resources.size;
          total_draws += bs->stats.cmds;
@@ -16995,6 +17031,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       /* What the members so far make each class of a hoisted compute stream
        * wait for, with the chains between them (hk_render_pack_add_ex()). */
       uint16_t carried_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {0};
+      uint16_t carried_req_vtx_indirect[HK_SYNC_NUM_SQ] = {0};
       unsigned n_pre = 0, n_post = 0, n_stamps = 0;
       struct agx_timestamp_req overflow_reqs[HK_RENDER_PACK_MAX_STAMPS];
       struct agx_timestamp_req lead_req = {0};
@@ -17035,6 +17072,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
                   carried_req[k][sq] |= p->cmd.sync.req[k][sq].prior;
             }
+            for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+               carried_req_vtx_indirect[sq] |=
+                  p->cmd.sync.req_vtx_indirect[sq].prior;
             continue;
          }
          if (list_is_empty(&source->control_streams))
@@ -17070,6 +17110,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
                   carried_req[k][sq] |= p->cmd.sync.req[k][sq].prior;
             }
+            for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+               carried_req_vtx_indirect[sq] |=
+                  p->cmd.sync.req_vtx_indirect[sq].prior;
             continue;
          }
          const struct hk_cs *pre = NULL, *post = NULL;
@@ -17145,6 +17188,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.vtx_mem = pre->sync.vtx_mem;
             dst->sync.vtx_vb = pre->sync.vtx_vb;
             dst->sync.vtx_ubo = pre->sync.vtx_ubo;
+            dst->sync.vtx_indirect = pre->sync.vtx_indirect;
             dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
             dst->sync.robust_index_pre_gfx = pre->sync.robust_index_pre_gfx;
             dst->sync.indirect_vdm_pre_gfx = pre->sync.indirect_vdm_pre_gfx;
@@ -17164,6 +17208,14 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                           carried_req[k][sq], UINT64_MAX);
                   hk_sync_dep_merge_prior(&dst->sync.dep_ta[sq],
                                           carried_req[k][sq], UINT64_MAX);
+               }
+               if (dst->sync.vtx_indirect) {
+                  hk_sync_dep_merge_prior(&dst->sync.dep[sq],
+                                          carried_req_vtx_indirect[sq],
+                                          UINT64_MAX);
+                  hk_sync_dep_merge_prior(&dst->sync.dep_ta[sq],
+                                          carried_req_vtx_indirect[sq],
+                                          UINT64_MAX);
                }
             }
             struct hk_cs *cut =
@@ -17290,6 +17342,23 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                 req->cut == item) {
                         carried_req[k][sq] |= shared_head_vdm->sync.kind;
                      }
+                  }
+               }
+            }
+            for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+               const struct hk_sync_dep *ireq =
+                  &source->sync.req_vtx_indirect[sq];
+               carried_req_vtx_indirect[sq] |=
+                  p->cmd.sync.req_vtx_indirect[sq].prior;
+               if (m == 0 && run->first_after_head && ireq->cut) {
+                  if (ireq->cut == shared_head_vdm ||
+                      ireq->cut == shared_head_pre) {
+                     carried_req_vtx_indirect[sq] |= ireq->cut->sync.kind;
+                     hk_sync_dep_merge_prior(&p->cmd.sync.req_vtx_indirect[sq],
+                                             ireq->cut->sync.kind, UINT64_MAX);
+                  } else if (sq == HK_SYNC_VDM && shared_head_vdm &&
+                             ireq->cut == item) {
+                     carried_req_vtx_indirect[sq] |= shared_head_vdm->sync.kind;
                   }
                }
             }

@@ -7569,9 +7569,6 @@ test_explicit_barrier_narrowing(void)
           VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 0},
          {"ALL_GRAPHICS MEMORY_READ keeps TA ordered",
           VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_MEMORY_READ_BIT},
-         {"ALL_GRAPHICS INDIRECT_COMMAND_READ keeps TA ordered",
-          VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-          VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT},
          {"VERTEX_SHADER + COLOR_ATTACHMENT_WRITE keeps TA ordered",
           VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
           VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT},
@@ -7596,6 +7593,35 @@ test_explicit_barrier_narrowing(void)
          struct hk_cs *r = add(cmd, false);
          hk_sync_end_rendering(cmd, false);
          T(neg_cases[i].name, r->sync.dep_ta[HK_SYNC_CDM].cut == c0);
+      }
+
+      /* ALL_GRAPHICS + INDIRECT_COMMAND_READ narrows to req_vtx_indirect:
+       * direct draws stay TA-split while indirect draws stall TA. */
+      {
+         struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+         struct hk_cs *c0 = add(cmd, true);
+         const VkMemoryBarrier2 mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+            .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &mb,
+         };
+         hk_sync_pipeline_barrier_info(cmd, &dep, hk_sync_image_class(cmd));
+         hk_sync_begin_rendering(cmd, false);
+         struct hk_cs *r = add(cmd, false);
+         T("ALL_GRAPHICS INDIRECT_COMMAND_READ keeps direct draw TA-split",
+           r->sync.dep[HK_SYNC_CDM].cut == c0 &&
+           r->sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+         hk_sync_vertex_indirect(cmd, r);
+         hk_sync_end_rendering(cmd, false);
+         T("ALL_GRAPHICS INDIRECT_COMMAND_READ stalls TA on indirect draw",
+           r->sync.dep_ta[HK_SYNC_CDM].cut == c0);
       }
    }
 
@@ -12669,11 +12695,11 @@ test_ta_gfx_mem_gate(void)
         r_ssbo->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
    }
 
-   /* 3. Negative: indirect / descriptor-buffer / MEMORY_READ barriers and QFOT
-    *    buffer barriers MUST wait on R0 unconditionally. */
+   /* 3. Negative: descriptor-buffer / MEMORY_READ barriers and QFOT buffer
+    *    barriers MUST wait on R0 unconditionally, while INDIRECT_COMMAND_READ
+    *    narrows to req_vtx_indirect (direct draw TA-split, indirect stalls TA). */
    {
       const VkAccessFlags2 unconditional_accesses[] = {
-         VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
          VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT,
          VK_ACCESS_2_MEMORY_READ_BIT,
       };
@@ -12696,7 +12722,34 @@ test_ta_gfx_mem_gate(void)
          hk_sync_note_memory_write(cmd, r0);
          hk_sync_pipeline_barrier_info(cmd, &dep, true);
          struct hk_cs *r1 = add(cmd, false);
-         T("indirect/desc/MEMORY_READ barrier waits on R0 in dep_ta",
+         T("desc/MEMORY_READ barrier waits on R0 in dep_ta",
+           r1->sync.dep_ta[HK_SYNC_VDM].cut == r0);
+      }
+
+      {
+         const VkMemoryBarrier2 mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                             VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &mb,
+         };
+         struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+         struct hk_cs *r0 = add(cmd, false);
+         hk_sync_note_memory_write(cmd, r0);
+         hk_sync_pipeline_barrier_info(cmd, &dep, true);
+         struct hk_cs *r1 = add(cmd, false);
+         T("INDIRECT_COMMAND_READ barrier keeps direct draw TA-split",
+           r1->sync.dep[HK_SYNC_VDM].cut == r0 &&
+           r1->sync.dep_ta[HK_SYNC_VDM].cut == NULL);
+         hk_sync_vertex_indirect(cmd, r1);
+         T("INDIRECT_COMMAND_READ barrier waits on R0 in dep_ta on indirect draw",
            r1->sync.dep_ta[HK_SYNC_VDM].cut == r0);
       }
 
@@ -12812,7 +12865,11 @@ test_ta_gfx_mem_gate(void)
       hk_sync_pipeline_barrier_info(cmd_ind, &dep_shader_read, true);
       hk_sync_pipeline_barrier_info(cmd_ind, &dep_chain_ind, true);
       struct hk_cs *r1_ind = add(cmd_ind, false);
-      T("barrier chain into DRAW_INDIRECT waits on R0 unconditionally in dep_ta",
+      T("barrier chain into DRAW_INDIRECT keeps direct draw TA-split",
+        r1_ind->sync.dep[HK_SYNC_VDM].cut == r0_ind &&
+        r1_ind->sync.dep_ta[HK_SYNC_VDM].cut == NULL);
+      hk_sync_vertex_indirect(cmd_ind, r1_ind);
+      T("barrier chain into DRAW_INDIRECT stalls TA on vtx_indirect",
         r1_ind->sync.dep_ta[HK_SYNC_VDM].cut == r0_ind);
    }
 
@@ -12994,7 +13051,10 @@ test_ta_gfx_mem_gate(void)
         r_gen->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
         r_gen->sync.resolved.ta_split);
 
-      /* INDIRECT_COMMAND_READ barrier STILL stays coarse HK_SYNC_GFX and stalls TA. */
+      /* INDIRECT_COMMAND_READ stays coarse HK_SYNC_GFX in
+       * hk_sync_dependency_kinds() (events), while pipeline barriers narrow it
+       * into req_vtx_indirect so direct draws keep TA-split and indirect draws
+       * stall TA. */
       const VkMemoryBarrier2 mb_ind = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
          .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -13011,7 +13071,7 @@ test_ta_gfx_mem_gate(void)
       };
       uint16_t s_ind = 0, d_ind = 0;
       hk_sync_dependency_kinds(&dep_ind, true, &s_ind, &d_ind);
-      T("INDIRECT_COMMAND_READ stays coarse HK_SYNC_GFX",
+      T("INDIRECT_COMMAND_READ stays coarse HK_SYNC_GFX in dependency_kinds",
         (d_ind & HK_SYNC_GFX) != 0);
       struct hk_cmd_buffer *cb_i = timestamp_cmd(AGX_CHIP_G17P, true);
       struct hk_cs *c_i = add(cb_i, true);
@@ -13020,12 +13080,29 @@ test_ta_gfx_mem_gate(void)
       cb_i->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_proc;
       hk_note_pre_raster_images_ex(cb_i, r_i, false);
       struct hk_queue *q_i = new_queue(true);
-      T("INDIRECT_COMMAND_READ procedural draw resolves", submit(q_i, cb_i));
-      T("INDIRECT_COMMAND_READ stalls TA even for procedural VS",
-        r_i->sync.dep_ta[HK_SYNC_CDM].cut == c_i &&
+      T("INDIRECT_COMMAND_READ procedural direct draw resolves", submit(q_i, cb_i));
+      T("INDIRECT_COMMAND_READ keeps TA-split for procedural direct VS",
+        r_i->sync.dep[HK_SYNC_CDM].cut == c_i &&
+        r_i->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
         r_i->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
-        r_i->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
-        !r_i->sync.resolved.ta_split);
+        r_i->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        r_i->sync.resolved.ta_split);
+
+      struct hk_cmd_buffer *cb_i2 = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_i2 = add(cb_i2, true);
+      hk_sync_pipeline_barrier_info(cb_i2, &dep_ind, true);
+      struct hk_cs *r_i2 = add(cb_i2, false);
+      cb_i2->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_proc;
+      hk_note_pre_raster_images_ex(cb_i2, r_i2, false);
+      hk_sync_vertex_indirect(cb_i2, r_i2);
+      struct hk_queue *q_i2 = new_queue(true);
+      T("INDIRECT_COMMAND_READ indirect draw resolves", submit(q_i2, cb_i2));
+      T("INDIRECT_COMMAND_READ stalls TA when render uses indirect draw",
+        r_i2->sync.vtx_indirect &&
+        r_i2->sync.dep_ta[HK_SYNC_CDM].cut == c_i2 &&
+        r_i2->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+        r_i2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        !r_i2->sync.resolved.ta_split);
 
       /* Explicit VERTEX_INPUT stage without VB/IB access stays coarse HK_SYNC_GFX. */
       const VkMemoryBarrier2 mb_vi_no_vb = {
@@ -18384,8 +18461,11 @@ test_vtx_img_mem_barrier_narrowing(void)
         r2_fs->sync.dep[HK_SYNC_VDM].cut == r1_fs);
    }
 
-   /* 6. VkBufferMemoryBarrier2 with SHADER_READ skips att-only R1 in VS TA
-    * while still waiting on GFX_MEM R0. */
+   /* 6. VkBufferMemoryBarrier2 with SHADER_READ:
+    * - Pure image-only VS without linear image aliases skips even GFX_MEM R0
+    *   in TA while keeping 3D wait on R1.
+    * - Buffer-reading VS (reads_external_memory) or descriptor-buffer/linear
+    *   image alias skips att-only R1 in VS TA and waits on GFX_MEM R0. */
    {
       const VkBufferMemoryBarrier2 bb = {
          .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
@@ -18410,9 +18490,24 @@ test_vtx_img_mem_barrier_narrowing(void)
       hk_sync_pipeline_barrier_info(cmd, &dep_bb, true);
       struct hk_cs *r2 = add(cmd, false);
       hk_note_pre_raster_images(cmd, r2);
-      T("VkBufferMemoryBarrier2 SHADER_READ skips att-only R1 and waits on GFX_MEM R0",
-        r2->sync.dep_ta[HK_SYNC_VDM].cut == r0 &&
+      T("VkBufferMemoryBarrier2 SHADER_READ skips GFX_MEM R0 for pure image VS without linear alias",
+        r2->sync.dep_ta[HK_SYNC_VDM].cut == NULL &&
         r2->sync.dep[HK_SYNC_VDM].cut == r1);
+
+      struct hk_cmd_buffer *cmd_db = timestamp_cmd(AGX_CHIP_G16G, true);
+      hk_cmd_buffer_device(cmd_db)->vk.enabled_extensions.EXT_descriptor_buffer =
+         true;
+      cmd_db->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_img;
+      cmd_db->state.gfx.descriptors.buffer_active = true;
+      struct hk_cs *r0_db = add(cmd_db, false);
+      hk_sync_note_memory_write(cmd_db, r0_db);
+      struct hk_cs *r1_db = add(cmd_db, false);
+      hk_sync_pipeline_barrier_info(cmd_db, &dep_bb, true);
+      struct hk_cs *r2_db = add(cmd_db, false);
+      hk_note_pre_raster_images(cmd_db, r2_db);
+      T("VkBufferMemoryBarrier2 SHADER_READ skips att-only R1 and waits on GFX_MEM R0 with descriptor_buffer",
+        r2_db->sync.dep_ta[HK_SYNC_VDM].cut == r0_db &&
+        r2_db->sync.dep[HK_SYNC_VDM].cut == r1_db);
    }
 
    /* 7. Pure HW-VS hk_sync_vertex_images_readonly() fallback (when excl_atts
@@ -18631,6 +18726,483 @@ test_xfb_stage_barrier_narrowing(void)
         !pre->sync.robust_index_pre_gfx &&
         pre->sync.dep[HK_SYNC_VDM].cut == r1 &&
         submit(q, cmd) && pre->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+   }
+}
+
+static void
+test_buffer_barrier_overlap_and_va_deferral(void)
+{
+   struct hk_api_shader *vs_proc = test_api_shader(MESA_SHADER_VERTEX);
+   vs_proc->variants[HK_VS_VARIANT_HW].info.vs.attribs_read = 0;
+   vs_proc->variants[HK_VS_VARIANT_HW].info.reads_external_memory = false;
+   vs_proc->variants[HK_VS_VARIANT_HW].info.reads_ubo = false;
+
+   struct hk_api_shader *vs_img = test_api_shader(MESA_SHADER_VERTEX);
+   vs_img->variants[HK_VS_VARIANT_HW].info.reads_images = true;
+   vs_img->variants[HK_VS_VARIANT_HW].info.vs.attribs_read = 0;
+   vs_img->variants[HK_VS_VARIANT_HW].info.reads_external_memory = false;
+   vs_img->variants[HK_VS_VARIANT_HW].info.reads_ubo = false;
+
+   struct hk_api_shader *vs_vb = test_api_shader(MESA_SHADER_VERTEX);
+   vs_vb->variants[HK_VS_VARIANT_HW].info.vs.attribs_read = BITFIELD_BIT(0);
+   vs_vb->variants[HK_VS_VARIANT_HW].info.reads_external_memory = false;
+   vs_vb->variants[HK_VS_VARIANT_HW].info.reads_ubo = false;
+
+   struct hk_buffer buf_a = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER},
+         .device_address = 0x10000000ull,
+         .size = 0x10000ull,
+      },
+   };
+   struct hk_buffer buf_b = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER},
+         .device_address = 0x20000000ull,
+         .size = 0x10000ull,
+      },
+   };
+
+   /* 1. VkBufferMemoryBarrier2 omits HK_SYNC_GFX_IMG when no linear image
+    *    aliases a buffer, keeping TA-split on vtx_images renders, and fails
+    *    closed at submit time (in-CB and cross-CB) if a linear alias exists. */
+   {
+      const VkBufferMemoryBarrier2 bmb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = hk_buffer_to_handle(&buf_a),
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb,
+      };
+
+      /* (a) No linear alias: vtx_images VS stays TA-split. */
+      struct hk_cmd_buffer *cb = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cb);
+      dev->host_alias.dynamic = true;
+      p_atomic_set(&dev->live_linear_image_buffer_aliases, 0);
+      struct hk_cs *c = add(cb, true);
+      hk_sync_pipeline_barrier_info(cb, &dep, true);
+      T("buffer barrier records skipped_gfx_img",
+        cb->sync.buf_barrier_skipped_gfx_img);
+      struct hk_cs *r = add(cb, false);
+      cb->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_img;
+      hk_note_pre_raster_images_ex(cb, r, false);
+      struct hk_queue *q = new_queue(true);
+      T("buffer barrier vtx_images no-alias resolves", submit(q, cb));
+      T("buffer barrier vtx_images no-alias keeps TA-split",
+        r->sync.vtx_images && r->sync.dep[HK_SYNC_CDM].cut == c &&
+        r->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        r->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+        r->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        r->sync.resolved.ta_split);
+
+      /* (b) Late dynamic linear alias at submit fails closed in-CB. */
+      struct hk_cmd_buffer *cb_late = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_device *dev_late = hk_cmd_buffer_device(cb_late);
+      dev_late->host_alias.dynamic = true;
+      p_atomic_set(&dev_late->live_linear_image_buffer_aliases, 0);
+      struct hk_cs *c_late = add(cb_late, true);
+      hk_sync_pipeline_barrier_info(cb_late, &dep, true);
+      struct hk_cs *r_late = add(cb_late, false);
+      cb_late->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_img;
+      hk_note_pre_raster_images_ex(cb_late, r_late, false);
+      p_atomic_set(&dev_late->live_linear_image_buffer_aliases, 1);
+      struct hk_queue *q_late = new_queue(true);
+      T("buffer barrier late linear alias in-CB resolves", submit(q_late, cb_late));
+      T("buffer barrier late linear alias in-CB fails closed (!ta_split)",
+        r_late->sync.dep[HK_SYNC_CDM].cut == c_late &&
+        r_late->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+        r_late->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        !r_late->sync.resolved.ta_split);
+
+      /* (c) Non-dynamic had_linear_shader_image fails closed at record time. */
+      struct hk_cmd_buffer *cb_nd = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_device *dev_nd = hk_cmd_buffer_device(cb_nd);
+      dev_nd->host_alias.dynamic = false;
+      p_atomic_set(&dev_nd->had_linear_shader_image, 1);
+      struct hk_cs *c_nd = add(cb_nd, true);
+      hk_sync_pipeline_barrier_info(cb_nd, &dep, true);
+      T("non-dynamic had_linear_shader_image does not skip HK_SYNC_GFX_IMG",
+        !cb_nd->sync.buf_barrier_skipped_gfx_img);
+      struct hk_cs *r_nd = add(cb_nd, false);
+      cb_nd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_img;
+      hk_note_pre_raster_images_ex(cb_nd, r_nd, false);
+      struct hk_queue *q_nd = new_queue(true);
+      T("non-dynamic linear image resolves", submit(q_nd, cb_nd));
+      T("non-dynamic linear image stalls TA",
+        r_nd->sync.dep_ta[HK_SYNC_CDM].cut == c_nd &&
+        !r_nd->sync.resolved.ta_split);
+
+      /* (d) Cross-CB: clean keeps TA-split; late alias stalls via tail_buf_mem_linear_img. */
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_device *dev_x = hk_cmd_buffer_device(cb1);
+      dev_x->host_alias.dynamic = true;
+      p_atomic_set(&dev_x->live_linear_image_buffer_aliases, 0);
+      add(cb1, true);
+      hk_sync_pipeline_barrier_info(cb1, &dep, true);
+      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17P, true);
+      cb2->vk.base.device = cb1->vk.base.device;
+      struct hk_cs *r2 = add(cb2, false);
+      cb2->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_img;
+      hk_note_pre_raster_images_ex(cb2, r2, false);
+      struct hk_queue *qx_clean = new_queue(true);
+      T("cross-CB clean buffer barrier resolves", submit(qx_clean, cb1));
+      T("cross-CB clean vtx_images resolves", submit(qx_clean, cb2));
+      T("cross-CB clean vtx_images keeps TA-split",
+        r2->sync.resolved.prior[HK_SYNC_CDM] == 1 &&
+        r2->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        r2->sync.resolved.ta_split);
+
+      struct hk_queue *qx_alias = new_queue(true);
+      T("cross-CB alias producer resolves", submit(qx_alias, cb1));
+      p_atomic_set(&dev_x->live_linear_image_buffer_aliases, 1);
+      T("cross-CB alias consumer resolves", submit(qx_alias, cb2));
+      T("cross-CB late linear alias fails closed via tail_buf_mem_linear_img",
+        r2->sync.resolved.prior[HK_SYNC_CDM] == 1 &&
+        r2->sync.resolved.prior_ta[HK_SYNC_CDM] == 1 &&
+        !r2->sync.resolved.ta_split);
+
+      /* Same-submit multi-CB: clean keeps TA-split, late alias fails closed. */
+      struct hk_cmd_buffer *mcbs[2] = {cb1, cb2};
+      p_atomic_set(&dev_x->live_linear_image_buffer_aliases, 0);
+      struct hk_queue *qm_clean = new_queue(true);
+      T("multi-CB clean resolves and keeps TA-split",
+        hk_sync_resolve_submit(qm_clean, mcbs, 2, false, false, 0, NULL) &&
+        r2->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        r2->sync.resolved.ta_split);
+      p_atomic_set(&dev_x->live_linear_image_buffer_aliases, 1);
+      struct hk_queue *qm_alias = new_queue(true);
+      T("multi-CB late alias resolves and fails closed",
+        hk_sync_resolve_submit(qm_alias, mcbs, 2, false, false, 0, NULL) &&
+        r2->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        !r2->sync.resolved.ta_split);
+   }
+
+   /* 2. CONDITIONAL_RENDERING & DRAW_INDIRECT narrowing to req_vtx_indirect,
+    *    plus negative guards (stage without matching access, AS_READ). */
+   {
+      const VkMemoryBarrier2 mb_cond = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+                          VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo dep_cond = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb_cond,
+      };
+      struct hk_cmd_buffer *cb_d = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_d = add(cb_d, true);
+      hk_sync_pipeline_barrier_info(cb_d, &dep_cond, true);
+      struct hk_cs *r_d = add(cb_d, false);
+      cb_d->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_proc;
+      hk_note_pre_raster_images_ex(cb_d, r_d, false);
+      struct hk_queue *q_d = new_queue(true);
+      T("CONDITIONAL_RENDERING direct draw resolves", submit(q_d, cb_d));
+      T("CONDITIONAL_RENDERING direct draw stays TA-split",
+        r_d->sync.dep[HK_SYNC_CDM].cut == c_d &&
+        r_d->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        r_d->sync.resolved.ta_split);
+
+      struct hk_cmd_buffer *cb_c = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_c = add(cb_c, true);
+      hk_sync_pipeline_barrier_info(cb_c, &dep_cond, true);
+      struct hk_cs *r_c = add(cb_c, false);
+      cb_c->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_proc;
+      cb_c->state.conditional.active = true;
+      cb_c->state.conditional.address = buf_a.vk.device_address;
+      hk_note_pre_raster_images_ex(cb_c, r_c, false);
+      struct hk_queue *q_c = new_queue(true);
+      T("CONDITIONAL_RENDERING active conditional draw resolves",
+        submit(q_c, cb_c));
+      T("CONDITIONAL_RENDERING active conditional draw stalls TA",
+        r_c->sync.vtx_indirect &&
+        r_c->sync.dep_ta[HK_SYNC_CDM].cut == c_c &&
+        !r_c->sync.resolved.ta_split);
+
+      /* Cross-CB: direct draw keeps TA-split, indirect draw stalls TA. */
+      struct hk_cmd_buffer *xcb1 = timestamp_cmd(AGX_CHIP_G17P, true);
+      add(xcb1, true);
+      hk_sync_pipeline_barrier_info(xcb1, &dep_cond, true);
+      struct hk_cmd_buffer *xcb_dir = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *xr_dir = add(xcb_dir, false);
+      xcb_dir->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_proc;
+      hk_note_pre_raster_images_ex(xcb_dir, xr_dir, false);
+      struct hk_cmd_buffer *xcb_ind = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *xr_ind = add(xcb_ind, false);
+      xcb_ind->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_proc;
+      hk_note_pre_raster_images_ex(xcb_ind, xr_ind, false);
+      hk_sync_vertex_indirect(xcb_ind, xr_ind);
+      struct hk_queue *xq = new_queue(true);
+      T("cross-CB indirect producer resolves", submit(xq, xcb1));
+      T("cross-CB direct consumer resolves", submit(xq, xcb_dir));
+      T("cross-CB direct consumer stays TA-split",
+        xr_dir->sync.resolved.prior[HK_SYNC_CDM] == 1 &&
+        xr_dir->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+        xr_dir->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        xr_dir->sync.resolved.ta_split);
+      T("cross-CB indirect consumer resolves", submit(xq, xcb_ind));
+      T("cross-CB indirect consumer stalls TA via tail_vtx_indirect",
+        xr_ind->sync.resolved.prior[HK_SYNC_CDM] == 1 &&
+        xr_ind->sync.resolved.prior_ta[HK_SYNC_CDM] == 1 &&
+        !xr_ind->sync.resolved.ta_split);
+
+      /* Negative: DRAW_INDIRECT without INDIRECT_COMMAND_READ stays coarse. */
+      const VkMemoryBarrier2 mb_bad_ind = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo dep_bad_ind = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb_bad_ind,
+      };
+      struct hk_cmd_buffer *cb_bi = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_bi = add(cb_bi, true);
+      hk_sync_pipeline_barrier_info(cb_bi, &dep_bad_ind, true);
+      struct hk_cs *r_bi = add(cb_bi, false);
+      cb_bi->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_proc;
+      hk_note_pre_raster_images_ex(cb_bi, r_bi, false);
+      struct hk_queue *q_bi = new_queue(true);
+      T("DRAW_INDIRECT without INDIRECT_COMMAND_READ resolves",
+        submit(q_bi, cb_bi));
+      T("DRAW_INDIRECT without INDIRECT_COMMAND_READ fails closed (!ta_split)",
+        r_bi->sync.dep_ta[HK_SYNC_CDM].cut == c_bi &&
+        !r_bi->sync.resolved.ta_split);
+
+      /* Negative: ACCELERATION_STRUCTURE_READ fails closed for VS ray query. */
+      const VkMemoryBarrier2 mb_as = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         .dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                          VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+      };
+      const VkDependencyInfo dep_as = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb_as,
+      };
+      struct hk_cmd_buffer *cb_as = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_as = add(cb_as, true);
+      hk_sync_pipeline_barrier_info(cb_as, &dep_as, true);
+      struct hk_cs *r_as = add(cb_as, false);
+      cb_as->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_proc;
+      hk_note_pre_raster_images_ex(cb_as, r_as, false);
+      struct hk_queue *q_as = new_queue(true);
+      T("AS_READ barrier resolves", submit(q_as, cb_as));
+      T("AS_READ barrier fails closed to coarse HK_SYNC_GFX",
+        r_as->sync.dep_ta[HK_SYNC_CDM].cut == c_as &&
+        !r_as->sync.resolved.ta_split);
+   }
+
+   /* 3. Per-VA-range placed-buffer deferral (def_buf_barriers[16]). */
+   {
+      const VkBufferMemoryBarrier2 bmb_vb_ind = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                         VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+         .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                          VK_ACCESS_2_INDEX_READ_BIT |
+                          VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = hk_buffer_to_handle(&buf_a),
+         .offset = 0x1000,
+         .size = 0x2000,
+      };
+      const VkDependencyInfo dep_a = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb_vb_ind,
+      };
+
+      /* (a) Disjoint VBO + IBO + indirect stays TA-split. */
+      struct hk_cmd_buffer *cb_dis = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_dis = add(cb_dis, true);
+      hk_sync_pipeline_barrier_info(cb_dis, &dep_a, true);
+      T("placed buffer barrier deferred into def_buf_barriers",
+        cb_dis->sync.def_buf_barrier_count == 1 &&
+        cb_dis->sync.def_buf_barrier_vb_mask == BITFIELD_BIT(0) &&
+        cb_dis->sync.def_buf_barrier_ind_mask == BITFIELD_BIT(0));
+      struct hk_cs *r_dis = add(cb_dis, false);
+      cb_dis->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_vb;
+      cb_dis->state.gfx.bound_vb_mask = BITFIELD_BIT(0);
+      cb_dis->state.gfx.vb[0].addr = buf_b.vk.device_address;
+      cb_dis->state.gfx.vb[0].range = 0x1000;
+      cb_dis->state.gfx.index.buffer.addr = buf_b.vk.device_address + 0x2000;
+      cb_dis->state.gfx.index.buffer.range = 0x1000;
+      hk_note_pre_raster_images_ex(cb_dis, r_dis, true);
+      hk_sync_vertex_indirect_range(cb_dis, r_dis,
+                                    buf_b.vk.device_address + 0x4000, 64);
+      struct hk_queue *q_dis = new_queue(true);
+      T("disjoint VB/IB/indirect resolves", submit(q_dis, cb_dis));
+      T("disjoint VB/IB/indirect stays TA-split",
+        r_dis->sync.dep[HK_SYNC_CDM].cut == c_dis &&
+        r_dis->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        r_dis->sync.resolved.ta_split);
+
+      /* (b) Same-epoch VB rebind: first draw disjoint, second draw overlaps -> stalls TA! */
+      struct hk_cmd_buffer *cb_reb = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_reb = add(cb_reb, true);
+      hk_sync_pipeline_barrier_info(cb_reb, &dep_a, true);
+      struct hk_cs *r_reb = add(cb_reb, false);
+      cb_reb->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_vb;
+      cb_reb->state.gfx.bound_vb_mask = BITFIELD_BIT(0);
+      cb_reb->state.gfx.vb[0].addr = buf_b.vk.device_address;
+      cb_reb->state.gfx.vb[0].range = 0x1000;
+      hk_note_pre_raster_images_ex(cb_reb, r_reb, false);
+      T("first draw with disjoint VB does not stall TA",
+        r_reb->sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+      cb_reb->state.gfx.vb[0].addr = buf_a.vk.device_address + 0x1800;
+      cb_reb->state.gfx.vb[0].range = 0x400;
+      hk_note_pre_raster_images_ex(cb_reb, r_reb, false);
+      struct hk_queue *q_reb = new_queue(true);
+      T("same-epoch overlapping VB rebind resolves", submit(q_reb, cb_reb));
+      T("same-epoch overlapping VB rebind stalls TA",
+        r_reb->sync.dep_ta[HK_SYNC_CDM].cut == c_reb &&
+        !r_reb->sync.resolved.ta_split);
+
+      /* (c) Overlapping IBO stalls TA. */
+      struct hk_cmd_buffer *cb_ib = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_ib = add(cb_ib, true);
+      hk_sync_pipeline_barrier_info(cb_ib, &dep_a, true);
+      struct hk_cs *r_ib = add(cb_ib, false);
+      cb_ib->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_proc;
+      cb_ib->state.gfx.index.buffer.addr = buf_a.vk.device_address + 0x2000;
+      cb_ib->state.gfx.index.buffer.range = 0x1000;
+      hk_note_pre_raster_images_ex(cb_ib, r_ib, true);
+      struct hk_queue *q_ib = new_queue(true);
+      T("overlapping IBO resolves", submit(q_ib, cb_ib));
+      T("overlapping IBO stalls TA",
+        r_ib->sync.dep_ta[HK_SYNC_CDM].cut == c_ib &&
+        !r_ib->sync.resolved.ta_split);
+
+      /* (d) Overlapping indirect range stalls TA. */
+      struct hk_cmd_buffer *cb_ir = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_ir = add(cb_ir, true);
+      hk_sync_pipeline_barrier_info(cb_ir, &dep_a, true);
+      struct hk_cs *r_ir = add(cb_ir, false);
+      cb_ir->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_proc;
+      hk_note_pre_raster_images_ex(cb_ir, r_ir, false);
+      hk_sync_vertex_indirect_range(cb_ir, r_ir,
+                                    buf_a.vk.device_address + 0x2ff0, 32);
+      struct hk_queue *q_ir = new_queue(true);
+      T("overlapping indirect range resolves", submit(q_ir, cb_ir));
+      T("overlapping indirect range stalls TA",
+        r_ir->sync.dep_ta[HK_SYNC_CDM].cut == c_ir &&
+        !r_ir->sync.resolved.ta_split);
+
+      /* (e) Overflow (> 16 distinct buffers) folds cleanly into req[]. */
+      struct hk_buffer ov_bufs[HK_SYNC_MAX_DEF_BUF_BARRIERS + 1];
+      VkBufferMemoryBarrier2 ov_bmbs[HK_SYNC_MAX_DEF_BUF_BARRIERS + 1];
+      for (unsigned i = 0; i < ARRAY_SIZE(ov_bufs); ++i) {
+         ov_bufs[i] = (struct hk_buffer){
+            .vk = {
+               .base = {.type = VK_OBJECT_TYPE_BUFFER},
+               .device_address = 0x30000000ull + (uint64_t)i * 0x10000ull,
+               .size = 0x1000ull,
+            },
+         };
+         ov_bmbs[i] = bmb_vb_ind;
+         ov_bmbs[i].buffer = hk_buffer_to_handle(&ov_bufs[i]);
+         ov_bmbs[i].offset = 0;
+         ov_bmbs[i].size = VK_WHOLE_SIZE;
+      }
+      const VkDependencyInfo dep_ov = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = ARRAY_SIZE(ov_bmbs),
+         .pBufferMemoryBarriers = ov_bmbs,
+      };
+      struct hk_cmd_buffer *cb_ov = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_ov = add(cb_ov, true);
+      hk_sync_pipeline_barrier_info(cb_ov, &dep_ov, true);
+      T("overflow folds def_buf_barriers to zero",
+        cb_ov->sync.def_buf_barrier_count == 0);
+      struct hk_cs *r_ov = add(cb_ov, false);
+      cb_ov->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_vb;
+      cb_ov->state.gfx.bound_vb_mask = BITFIELD_BIT(0);
+      cb_ov->state.gfx.vb[0].addr = buf_b.vk.device_address;
+      cb_ov->state.gfx.vb[0].range = 0x1000;
+      hk_note_pre_raster_images_ex(cb_ov, r_ov, false);
+      struct hk_queue *q_ov = new_queue(true);
+      T("overflow folded VB resolves", submit(q_ov, cb_ov));
+      T("overflow folded VB stalls TA even for disjoint VB",
+        r_ov->sync.dep_ta[HK_SYNC_CDM].cut == c_ov &&
+        !r_ov->sync.resolved.ta_split);
+
+      /* (f) Negative: sparse buffer is not deferred (stalls disjoint VB). */
+      struct hk_buffer sparse_buf = buf_a;
+      sparse_buf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+      VkBufferMemoryBarrier2 bmb_sp = bmb_vb_ind;
+      bmb_sp.buffer = hk_buffer_to_handle(&sparse_buf);
+      const VkDependencyInfo dep_sp = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb_sp,
+      };
+      struct hk_cmd_buffer *cb_sp = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_sp = add(cb_sp, true);
+      hk_sync_pipeline_barrier_info(cb_sp, &dep_sp, true);
+      T("sparse buffer is not deferred",
+        cb_sp->sync.def_buf_barrier_count == 0);
+      struct hk_cs *r_sp = add(cb_sp, false);
+      cb_sp->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_vb;
+      cb_sp->state.gfx.bound_vb_mask = BITFIELD_BIT(0);
+      cb_sp->state.gfx.vb[0].addr = buf_b.vk.device_address;
+      cb_sp->state.gfx.vb[0].range = 0x1000;
+      hk_note_pre_raster_images_ex(cb_sp, r_sp, false);
+      struct hk_queue *q_sp = new_queue(true);
+      T("sparse buffer barrier resolves", submit(q_sp, cb_sp));
+      T("sparse buffer barrier stalls TA even for disjoint VB",
+        r_sp->sync.dep_ta[HK_SYNC_CDM].cut == c_sp &&
+        !r_sp->sync.resolved.ta_split);
+
+      /* (g) End-of-CB fold propagates deferred buffer barrier cross-CB. */
+      struct hk_cmd_buffer *cb_f1 = timestamp_cmd(AGX_CHIP_G17P, true);
+      add(cb_f1, true);
+      hk_sync_pipeline_barrier_info(cb_f1, &dep_a, true);
+      T("deferred before fold", cb_f1->sync.def_buf_barrier_count == 1);
+      hk_sync_fold_def_buf_barriers(cb_f1);
+      T("folded at end of CB", cb_f1->sync.def_buf_barrier_count == 0);
+      struct hk_cmd_buffer *cb_f2 = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *r_f2 = add(cb_f2, false);
+      cb_f2->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_vb;
+      cb_f2->state.gfx.bound_vb_mask = BITFIELD_BIT(0);
+      cb_f2->state.gfx.vb[0].addr = buf_b.vk.device_address;
+      cb_f2->state.gfx.vb[0].range = 0x1000;
+      hk_note_pre_raster_images_ex(cb_f2, r_f2, false);
+      struct hk_queue *q_f = new_queue(true);
+      T("cross-CB folded producer resolves", submit(q_f, cb_f1));
+      T("cross-CB folded VB consumer resolves", submit(q_f, cb_f2));
+      T("cross-CB folded VB consumer stalls TA",
+        r_f2->sync.resolved.prior[HK_SYNC_CDM] == 1 &&
+        r_f2->sync.resolved.prior_ta[HK_SYNC_CDM] == 1 &&
+        !r_f2->sync.resolved.ta_split);
    }
 }
 
@@ -20524,6 +21096,7 @@ main(void)
    test_split_plane_tile_hazard();
    test_vtx_img_mem_barrier_narrowing();
    test_xfb_stage_barrier_narrowing();
+   test_buffer_barrier_overlap_and_va_deferral();
    test_split_render_chain();
    test_split_compute_image_chain();
    test_split_chain_writer();
