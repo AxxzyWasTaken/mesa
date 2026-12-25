@@ -25,6 +25,14 @@ struct agx_tps_slot {
    uint32_t tps_half;
    uint32_t epoch;
    uint32_t value;
+   uint16_t pending_store; /* 1-based index into pending_stores[], or 0 */
+};
+
+struct agx_pending_tps_store {
+   agx_instr *instr;
+   uint32_t base_half;
+   uint8_t live_mask; /* bits set for halves still holding this store */
+   bool read;         /* conservatively set on surviving loads / collisions */
 };
 
 static void
@@ -38,8 +46,9 @@ agx_reset_reg_epoch(uint32_t *epoch, uint32_t reg_epoch[AGX_NUM_REGS])
 
 static void
 agx_reset_tps_epoch(uint32_t *tps_epoch, struct agx_tps_slot *slots,
-                    bool *tps_inited)
+                    bool *tps_inited, unsigned *num_pending_stores)
 {
+   *num_pending_stores = 0;
    if (!*tps_inited)
       return;
    if (++(*tps_epoch) == 0) {
@@ -59,17 +68,49 @@ agx_tps_lookup(const struct agx_tps_slot *slots, bool tps_inited,
 }
 
 static void
+agx_tps_mark_read(const struct agx_tps_slot *slots, bool tps_inited,
+                  uint32_t tps_epoch, uint32_t tps_half,
+                  struct agx_pending_tps_store *pending, unsigned num_pending)
+{
+   if (!tps_inited)
+      return;
+   const struct agx_tps_slot *e = &slots[tps_half & (AGX_TPS_TRACK_SLOTS - 1)];
+   if (e->epoch == tps_epoch && e->tps_half == tps_half &&
+       e->pending_store > 0 && e->pending_store <= num_pending) {
+      pending[e->pending_store - 1].read = true;
+   }
+}
+
+static void
 agx_tps_store(struct agx_tps_slot *slots, bool *tps_inited, uint32_t tps_epoch,
-              uint32_t tps_half, uint32_t val)
+              uint32_t tps_half, uint32_t val, bool is_write,
+              uint16_t new_pending_store, struct agx_pending_tps_store *pending,
+              unsigned num_pending)
 {
    if (!*tps_inited) {
       memset(slots, 0, sizeof(*slots) * AGX_TPS_TRACK_SLOTS);
       *tps_inited = true;
    }
    struct agx_tps_slot *e = &slots[tps_half & (AGX_TPS_TRACK_SLOTS - 1)];
+   if (e->epoch == tps_epoch && e->pending_store > 0 &&
+       e->pending_store <= num_pending) {
+      struct agx_pending_tps_store *ps = &pending[e->pending_store - 1];
+      if (is_write && e->tps_half == tps_half) {
+         assert(tps_half >= ps->base_half && (tps_half - ps->base_half) < 2u);
+         ps->live_mask &= ~(uint8_t)(1u << (tps_half - ps->base_half));
+         if (!ps->read && ps->live_mask == 0 && ps->instr != NULL) {
+            agx_remove_instruction(ps->instr);
+            ps->instr = NULL;
+         }
+      } else {
+         /* Hash collision or non-write update: preserve the earlier store. */
+         ps->read = true;
+      }
+   }
    e->tps_half = tps_half;
    e->epoch = tps_epoch;
    e->value = val;
+   e->pending_store = new_pending_store;
 }
 
 static bool
@@ -134,6 +175,20 @@ agx_op_preserves_tps(enum agx_opcode op)
    case AGX_OPCODE_GET_SR:
    case AGX_OPCODE_GET_SR_COVERAGE:
    case AGX_OPCODE_GET_SR_BARRIER:
+   case AGX_OPCODE_DFDX:
+   case AGX_OPCODE_DFDY:
+   case AGX_OPCODE_GET_COVERAGE_1X_AGX3:
+   case AGX_OPCODE_SAMPLE_MASK:
+   case AGX_OPCODE_SAMPLE_MASK_AGX3:
+   case AGX_OPCODE_ZS_EMIT:
+   case AGX_OPCODE_ZS_EMIT_AGX3:
+   case AGX_OPCODE_SIGNAL_PIX:
+   case AGX_OPCODE_THREADGROUP_BARRIER:
+   case AGX_OPCODE_SCOPED_BARRIER_AGX3:
+   case AGX_OPCODE_MEMORY_BARRIER:
+   case AGX_OPCODE_FLUSH_MEMORY_TO_TEXTURE:
+   case AGX_OPCODE_MATMAD8_AGX3:
+   case AGX_OPCODE_MATMAD16_AGX3:
    case AGX_OPCODE_WAIT:
    case AGX_OPCODE_WAIT_PIX:
    case AGX_OPCODE_UNIT_TEST:
@@ -296,16 +351,20 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
    uint32_t reg_epoch[AGX_NUM_REGS] = {0};
    uint32_t value[AGX_NUM_REGS];
    struct agx_tps_slot tps_slots[AGX_TPS_TRACK_SLOTS];
+   struct agx_pending_tps_store pending_stores[AGX_TPS_TRACK_SLOTS];
+   unsigned num_pending_stores = 0;
    bool tps_inited = false;
 
    agx_foreach_block(ctx, block) {
       agx_reset_reg_epoch(&epoch, reg_epoch);
-      agx_reset_tps_epoch(&tps_epoch, tps_slots, &tps_inited);
+      agx_reset_tps_epoch(&tps_epoch, tps_slots, &tps_inited,
+                          &num_pending_stores);
 
       agx_foreach_instr_in_block_safe(block, I) {
          if (serial >= AGX_VAL_SERIAL_MAX) {
             agx_reset_reg_epoch(&epoch, reg_epoch);
-            agx_reset_tps_epoch(&tps_epoch, tps_slots, &tps_inited);
+            agx_reset_tps_epoch(&tps_epoch, tps_slots, &tps_inited,
+                                &num_pending_stores);
             serial = 0;
          }
 
@@ -334,9 +393,21 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
                   agx_remove_instruction(I);
                   continue;
                }
+               uint16_t new_pending_id = 0;
+               if (num_pending_stores < AGX_TPS_TRACK_SLOTS) {
+                  new_pending_id = (uint16_t)(++num_pending_stores);
+                  pending_stores[new_pending_id - 1] =
+                     (struct agx_pending_tps_store){
+                        .instr = I,
+                        .base_half = tps_half,
+                        .live_mask = (uint8_t)BITFIELD_MASK(stack_count),
+                        .read = false,
+                     };
+               }
                for (unsigned c = 0; c < stack_count; ++c) {
                   agx_tps_store(tps_slots, &tps_inited, tps_epoch, tps_half + c,
-                                src_val[c]);
+                                src_val[c], true, new_pending_id,
+                                pending_stores, num_pending_stores);
                }
                continue;
             }
@@ -450,11 +521,14 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
 
             /* Surviving STACK_LOAD: bind destination and TPS half-slots. */
             for (unsigned c = 0; c < stack_count; ++c) {
+               agx_tps_mark_read(tps_slots, tps_inited, tps_epoch, tps_half + c,
+                                 pending_stores, num_pending_stores);
                uint32_t v = tps_val[c];
                if (!v) {
                   v = ++serial;
                   agx_tps_store(tps_slots, &tps_inited, tps_epoch, tps_half + c,
-                                v);
+                                v, false, 0, pending_stores,
+                                num_pending_stores);
                }
                unsigned dr = dst.value + c;
                value[dr] = v;
@@ -505,7 +579,8 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
              I->op == AGX_OPCODE_IMAGE_LOAD) {
             agx_reset_reg_epoch(&epoch, reg_epoch);
             if (!agx_op_preserves_tps(I->op))
-               agx_reset_tps_epoch(&tps_epoch, tps_slots, &tps_inited);
+               agx_reset_tps_epoch(&tps_epoch, tps_slots, &tps_inited,
+                                   &num_pending_stores);
             continue;
          }
 

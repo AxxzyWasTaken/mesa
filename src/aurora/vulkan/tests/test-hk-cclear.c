@@ -1,0 +1,810 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * Colour images that a fill left at one value (hk_cclear.h): which fills and
+ * passes are noted, and when a submission lets a pass start from the value.
+ */
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "aurora/lib/agx_bo.h"
+#include "util/format/u_format.h"
+#include "hk_cclear.h"
+#include "hk_cmd_buffer.h"
+#include "hk_device.h"
+#include "hk_device_memory.h"
+#include "hk_image.h"
+#include "hk_image_view.h"
+
+/* Every check in this test is an assert(); keep them in NDEBUG builds. */
+#undef NDEBUG
+#include <assert.h>
+
+#define WIDTH   3024
+#define HEIGHT  1964
+#define SIZE_B  (UINT64_C(3072) * 1984 * 4)
+#define NUM_IMG 6
+#define MAX_CBS 6
+
+struct cb {
+   struct hk_cmd_buffer cmd;
+   struct hk_cs compute, render;
+   struct hk_cclear_pass pass;
+   struct hk_bg_eot programs[HK_CCLEAR_ATTACHMENTS + 1];
+};
+
+static struct hk_device dev;
+static struct agx_va mem_va;
+static struct agx_bo mem_bo;
+static struct hk_device_memory mem;
+static struct hk_image img[NUM_IMG];
+static struct hk_image_view view[NUM_IMG];
+static struct cb cb[MAX_CBS];
+
+static const VkClearColorValue SEVEN = {.uint32 = {7, 0, 0, 1}};
+static const VkClearColorValue NINE = {.uint32 = {9, 0, 0, 1}};
+
+static void
+begin_cb(unsigned i)
+{
+   memset(&cb[i], 0, sizeof(cb[i]));
+   struct hk_cmd_buffer *cmd = &cb[i].cmd;
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &dev.vk;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd->control_streams);
+   cmd->zclear.enabled = true;
+}
+
+static void
+reset(void)
+{
+   memset(&dev, 0, sizeof(dev));
+   dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev.dev.chip = AGX_CHIP_G17C;
+
+   memset(&mem, 0, sizeof(mem));
+   mem_va.addr = UINT64_C(0x100000000);
+   mem_bo.va = &mem_va;
+   mem_bo.size = NUM_IMG * SIZE_B;
+   mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+   mem.bo = &mem_bo;
+   simple_mtx_init(&mem.shader_reach.lock, mtx_plain);
+
+   memset(img, 0, sizeof(img));
+   memset(view, 0, sizeof(view));
+   for (unsigned i = 0; i < NUM_IMG; ++i) {
+      img[i].vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img[i].vk.image_type = VK_IMAGE_TYPE_2D;
+      img[i].vk.format = VK_FORMAT_R32_UINT;
+      img[i].vk.extent = (VkExtent3D){WIDTH, HEIGHT, 1};
+      img[i].vk.mip_levels = 1;
+      img[i].vk.array_layers = 1;
+      img[i].vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      img[i].vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      img[i].plane_count = 1;
+      img[i].planes[0].mem = &mem;
+      img[i].planes[0].addr = mem_va.addr + i * SIZE_B;
+      img[i].planes[0].bo_offset_B = i * SIZE_B;
+      img[i].planes[0].layout = (struct ail_layout){
+         .width_px = WIDTH,
+         .height_px = HEIGHT,
+         .depth_px = 1,
+         .levels = 1,
+         .sample_count_sa = 1,
+         .format = PIPE_FORMAT_R32_UINT,
+         .layer_stride_B = SIZE_B,
+         .size_B = SIZE_B,
+      };
+      view[i].vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+      view[i].vk.image = &img[i].vk;
+      view[i].vk.format = VK_FORMAT_R32_UINT;
+      view[i].vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+      view[i].vk.level_count = 1;
+      view[i].vk.layer_count = 1;
+   }
+   for (unsigned i = 0; i < MAX_CBS; ++i)
+      begin_cb(i);
+}
+
+/* Compute work that writes [lo, hi). */
+static void
+compute(unsigned i, uint64_t lo, uint64_t hi)
+{
+   struct hk_cmd_buffer *cmd = &cb[i].cmd;
+   if (!cmd->current_cs.cs) {
+      cb[i].compute.type = HK_CS_CDM;
+      cb[i].compute.cmd = cmd;
+      list_addtail(&cb[i].compute.node, &cmd->control_streams);
+      cmd->current_cs.cs = &cb[i].compute;
+      cmd->sync.next_seq++;
+   }
+   cb[i].compute.stats.cmds++;
+   hk_zclear_write(cmd, lo, hi);
+}
+
+static void
+write_image(unsigned i, unsigned im)
+{
+   const uint64_t lo = img[im].planes[0].addr;
+   compute(i, lo, lo + img[im].planes[0].layout.size_B);
+}
+
+static void
+fill_as(unsigned i, unsigned im, enum pipe_format format,
+        const VkClearColorValue *value)
+{
+   struct hk_cmd_buffer *cmd = &cb[i].cmd;
+   hk_cclear_fills_begin(cmd);
+   hk_cclear_note_fill(cmd, &img[im], format, value);
+   write_image(i, im);
+   hk_cclear_fills_end(cmd);
+}
+
+static void
+fill(unsigned i, unsigned im, VkClearColorValue value)
+{
+   fill_as(i, im, PIPE_FORMAT_NONE, &value);
+}
+
+static VkRenderingAttachmentInfo
+attachment(unsigned im)
+{
+   return (VkRenderingAttachmentInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&view[im]),
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+}
+
+static VkRenderingInfo
+rendering(const VkRenderingAttachmentInfo *att, unsigned count)
+{
+   return (VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea.extent = {WIDTH, HEIGHT},
+      .layerCount = 1,
+      .colorAttachmentCount = count,
+      .pColorAttachments = att,
+   };
+}
+
+/* The pass, with programs as hk_build_value_backgrounds() lays them out.
+ * Returns how many attachments may start from a value. */
+static unsigned
+pass_with(unsigned i, const VkRenderingInfo *info)
+{
+   struct hk_cmd_buffer *cmd = &cb[i].cmd;
+   struct hk_cs *cs = &cb[i].render;
+   cmd->current_cs.cs = NULL;
+   hk_cclear_begin_rendering(cmd, info);
+   hk_zclear_begin_rendering(cmd, info);
+   cmd->zclear.pass_depth--;
+
+   cs->type = HK_CS_VDM;
+   cs->cmd = cmd;
+   cs->cr.bg.main.usc = 0x1000;
+   list_addtail(&cs->node, &cmd->control_streams);
+   cmd->sync.next_seq++;
+
+   struct hk_cclear_state *c = &cmd->cclear;
+   const unsigned count = c->pending_count;
+   if (count) {
+      struct hk_cclear_pass *pass = &cb[i].pass;
+      *pass = (struct hk_cclear_pass){
+         .next = c->passes,
+         .base_usc = cs->cr.bg.main.usc,
+         .count = count,
+         .programs = cb[i].programs,
+      };
+      memcpy(pass->rt, c->pending_rt, sizeof(pass->rt));
+      memcpy(pass->layers, c->pending, sizeof(pass->layers));
+      c->passes = pass;
+      cs->cclear = pass;
+      c->pending_count = 0;
+   }
+   return count;
+}
+
+static unsigned
+pass(unsigned i, unsigned im)
+{
+   const VkRenderingAttachmentInfo att = attachment(im);
+   const VkRenderingInfo info = rendering(&att, 1);
+   return pass_with(i, &info);
+}
+
+static void
+submit_list(const unsigned *list, unsigned count)
+{
+   struct vk_command_buffer *cmds[MAX_CBS + 2];
+   for (unsigned i = 0; i < count; ++i)
+      cmds[i] = &cb[list[i]].cmd.vk;
+   hk_cclear_resolve(&dev, cmds, count);
+}
+
+static void
+submit(unsigned count)
+{
+   const unsigned list[MAX_CBS] = {0, 1, 2, 3, 4, 5};
+   for (unsigned i = 0; i < count; ++i)
+      hk_cclear_end_cmd(&cb[i].cmd);
+   submit_list(list, count);
+}
+
+/* The colour attachments that the pass of a command buffer starts from their
+ * value. */
+static unsigned
+starts(unsigned i)
+{
+   const struct hk_cs *cs = &cb[i].render;
+   const struct hk_bg_eot *bg = hk_cclear_background(cs);
+   if (bg == &cs->cr.bg.main)
+      return 0;
+   assert(bg == cs->cclear->chosen && cs->cclear->chosen_rts);
+   return cs->cclear->chosen_rts;
+}
+
+/* A pass learns the value when it is recorded, from an earlier fill. Fill in
+ * the first command buffer and render in the second. */
+static void
+record_pair(void)
+{
+   reset();
+   fill(0, 0, SEVEN);
+   assert(pass(1, 0) == 1);
+}
+
+static bool
+texel(enum pipe_format format, VkClearColorValue in, VkClearColorValue *out)
+{
+   memset(out, 0xaa, sizeof(*out));
+   return hk_cclear_texel_value(format, &in, out);
+}
+
+static void
+test_texel_values(void)
+{
+   const VkClearColorValue uints = {
+      .uint32 = {1, 0x80000001, 0xffffffff, 70000}};
+   const VkClearColorValue ints = {.int32 = {-1, INT32_MIN, INT32_MAX, 5}};
+   const VkClearColorValue floats = {.float32 = {1.0f, -0.0f, 0.1f, 1e6f}};
+   VkClearColorValue t;
+
+   /* Every bit of a 32-bit integer survives, and what the format lacks reads
+    * as (0, 0, 0, 1). */
+   assert(texel(PIPE_FORMAT_R32_UINT, uints, &t));
+   assert(t.uint32[0] == 1 && !t.uint32[1] && !t.uint32[2] && t.uint32[3] == 1);
+   assert(texel(PIPE_FORMAT_R32_UINT,
+                (VkClearColorValue){.uint32 = {0xffffffff}}, &t));
+   assert(t.uint32[0] == 0xffffffff);
+   /* The bits of a float NaN are an ordinary integer. */
+   assert(texel(PIPE_FORMAT_R32_UINT,
+                (VkClearColorValue){.uint32 = {0x7fa00001}}, &t));
+   assert(t.uint32[0] == 0x7fa00001);
+   assert(texel(PIPE_FORMAT_R32_SINT, ints, &t));
+   assert(t.int32[0] == -1 && t.int32[3] == 1);
+   assert(texel(PIPE_FORMAT_R32G32B32A32_UINT, uints, &t));
+   assert(!memcmp(&t, &uints, sizeof(t)));
+   assert(texel(PIPE_FORMAT_R32G32B32A32_SINT, ints, &t));
+   assert(!memcmp(&t, &ints, sizeof(t)));
+
+   /* The value is what the texel holds, not what the application passed. */
+   const struct {
+      enum pipe_format format;
+      VkClearColorValue in;
+   } narrow[] = {
+      {PIPE_FORMAT_R8_UINT, uints},
+      {PIPE_FORMAT_R16_UINT, uints},
+      {PIPE_FORMAT_R16G16_SINT, ints},
+      {PIPE_FORMAT_R8G8B8A8_UINT, uints},
+      {PIPE_FORMAT_R8G8B8A8_SINT, ints},
+      {PIPE_FORMAT_R16_FLOAT, floats},
+      {PIPE_FORMAT_R16G16B16A16_FLOAT, {.float32 = {0.1f, 1.0f, 0.0f, 2.5f}}},
+      {PIPE_FORMAT_R32_FLOAT, floats},
+      {PIPE_FORMAT_R32G32B32A32_FLOAT, floats},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(narrow); ++i) {
+      uint32_t a[4] = {0}, b[4] = {0};
+      assert(texel(narrow[i].format, narrow[i].in, &t));
+      util_format_pack_rgba(narrow[i].format, a, &narrow[i].in, 1);
+      util_format_pack_rgba(narrow[i].format, b, &t, 1);
+      assert(!memcmp(a, b, sizeof(a)));
+      VkClearColorValue again;
+      assert(texel(narrow[i].format, t, &again));
+      assert(!memcmp(&again, &t, sizeof(t)));
+   }
+
+   /* The tile may round these another way than the fill. */
+   const enum pipe_format refused[] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,    PIPE_FORMAT_R8G8B8A8_SRGB,
+      PIPE_FORMAT_R16G16_SNORM,      PIPE_FORMAT_R16_UNORM,
+      PIPE_FORMAT_R11G11B10_FLOAT,   PIPE_FORMAT_R9G9B9E5_FLOAT,
+      PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_FORMAT_R10G10B10A2_UINT,
+      PIPE_FORMAT_R8G8B8A8_USCALED,  PIPE_FORMAT_R64_UINT,
+      PIPE_FORMAT_Z32_FLOAT,         PIPE_FORMAT_S8_UINT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(refused); ++i)
+      assert(!texel(refused[i], (VkClearColorValue){{0}}, &t));
+
+   /* A value that is too large becomes the largest one, as in the fill. */
+   assert(
+      texel(PIPE_FORMAT_R16_FLOAT, (VkClearColorValue){.float32 = {1e9f}}, &t));
+   assert(t.float32[0] == 65504.0f);
+   /* The smallest values that are normal in each format are fine. */
+   assert(texel(PIPE_FORMAT_R32_FLOAT,
+                (VkClearColorValue){.float32 = {0x1p-126f}}, &t));
+   assert(texel(PIPE_FORMAT_R16_FLOAT,
+                (VkClearColorValue){.float32 = {0x1p-14f}}, &t));
+
+   /* Nor may shaders keep these bits. */
+   const float special[] = {NAN, INFINITY, -INFINITY, 1e-40f};
+   for (unsigned i = 0; i < ARRAY_SIZE(special); ++i) {
+      assert(!texel(PIPE_FORMAT_R32_FLOAT,
+                    (VkClearColorValue){.float32 = {special[i]}}, &t));
+   }
+   assert(!texel(PIPE_FORMAT_R16_FLOAT, (VkClearColorValue){.float32 = {1e-7f}},
+                 &t));
+}
+
+static void
+test_next_command_buffer(void)
+{
+   record_pair();
+   submit(2);
+   assert(starts(1) == 1);
+   assert(cb[1].pass.chosen == &cb[1].programs[0]);
+   assert(cb[1].pass.layers[0].value.uint32[0] == 7);
+   assert(!cb[1].pass.miss);
+
+   /* Command buffers in between that write other memory don't matter. */
+   reset();
+   fill(0, 0, SEVEN);
+   write_image(1, 1);
+   pass(2, 2);
+   assert(pass(3, 0) == 1);
+   submit(4);
+   assert(starts(3) == 1);
+
+   /* Work ahead of the fill doesn't either, even if it wrote the image. */
+   reset();
+   write_image(0, 0);
+   fill(0, 0, SEVEN);
+   assert(pass(1, 0) == 1);
+   submit(2);
+   assert(starts(1) == 1);
+}
+
+static void
+test_pass_must_cover_the_image(void)
+{
+   VkRenderingAttachmentInfo att;
+   VkRenderingInfo info;
+#define TRY(expected, ...)                                                     \
+   do {                                                                        \
+      reset();                                                                 \
+      fill(0, 0, SEVEN);                                                       \
+      att = attachment(0);                                                     \
+      info = rendering(&att, 1);                                               \
+      __VA_ARGS__;                                                             \
+      assert(pass_with(1, &info) == (expected));                               \
+      submit(2);                                                               \
+      assert(starts(1) == (expected));                                         \
+   } while (0)
+
+   TRY(1, );
+   TRY(0, info.renderArea.extent.width--);
+   TRY(0, info.renderArea.extent.height /= 2);
+   TRY(0, info.renderArea.offset.x = 1; info.renderArea.extent.width--);
+   TRY(0, info.renderArea.offset.y = 32; info.renderArea.extent.height -= 32);
+   TRY(0, info.layerCount = 2);
+   TRY(0, info.viewMask = 1);
+   TRY(0, info.flags = VK_RENDERING_RESUMING_BIT);
+   TRY(0, info.flags = VK_RENDERING_SUSPENDING_BIT);
+   TRY(1, info.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+
+   TRY(0, att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+   TRY(0, att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR);
+   TRY(0, att.loadOp = VK_ATTACHMENT_LOAD_OP_NONE);
+   TRY(0, att.storeOp = VK_ATTACHMENT_STORE_OP_NONE);
+   TRY(1, att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE);
+   TRY(0, att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+       att.resolveImageView = hk_image_view_to_handle(&view[1]));
+   TRY(0, att.imageView = VK_NULL_HANDLE);
+   TRY(0, att = attachment(1));
+
+   /* The view has to show the same texels. */
+   TRY(0, view[0].vk.format = VK_FORMAT_R32_SINT);
+   TRY(0, view[0].vk.format = VK_FORMAT_R32_SFLOAT);
+   TRY(0, view[0].vk.format = VK_FORMAT_R8G8B8A8_UINT);
+   TRY(0, view[0].vk.base_mip_level = 1);
+   TRY(0, view[0].vk.base_array_layer = 1);
+   TRY(0, view[0].vk.layer_count = 2);
+   TRY(1, view[0].vk.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+   TRY(0, view[0].vk.view_type = VK_IMAGE_VIEW_TYPE_3D);
+#undef TRY
+}
+
+static void
+test_images_with_one_value(void)
+{
+#define TRY(...)                                                               \
+   do {                                                                        \
+      reset();                                                                 \
+      __VA_ARGS__;                                                             \
+      fill(0, 0, SEVEN);                                                       \
+      assert(!cb[0].cmd.cclear.layer_count);                                   \
+      assert(!pass(1, 0));                                                     \
+      submit(2);                                                               \
+      assert(!starts(1));                                                      \
+   } while (0)
+
+   TRY(img[0].planes[0].layout.compressed = true);
+   TRY(img[0].planes[0].mem = NULL);
+   TRY(img[0].planes[0].layout.sparse_residency = true);
+   TRY(img[0].vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+   TRY(img[0].vk.mip_levels = 2);
+   TRY(img[0].vk.array_layers = 2);
+   TRY(img[0].vk.samples = VK_SAMPLE_COUNT_4_BIT);
+   TRY(img[0].vk.image_type = VK_IMAGE_TYPE_3D);
+   TRY(img[0].vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT);
+   TRY(img[0].planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM);
+   /* A command buffer that may be pending more than once at a time. */
+   TRY(cb[0].cmd.zclear.enabled = false);
+   TRY(cb[0].cmd.state.conditional.active = true);
+#undef TRY
+
+   /* A clear through a view of another format leaves other texels. */
+   reset();
+   fill_as(0, 0, PIPE_FORMAT_R32_SINT, &SEVEN);
+   assert(!cb[0].cmd.cclear.layer_count && !pass(1, 0));
+   reset();
+   fill_as(0, 0, PIPE_FORMAT_R32_UINT, &SEVEN);
+   assert(cb[0].cmd.cclear.layer_count == 1 && pass(1, 0) == 1);
+   /* A clear with a render, or of another aspect. */
+   reset();
+   fill_as(0, 0, PIPE_FORMAT_NONE, NULL);
+   assert(!cb[0].cmd.cclear.layer_count && !pass(1, 0));
+}
+
+static void
+test_later_clears(void)
+{
+   /* In one batch, in two, and in two command buffers: the last one counts. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      reset();
+      fill(0, 0, SEVEN);
+      if (mode == 0) {
+         cb[0].cmd.cclear.layer_count = 0;
+         struct hk_cmd_buffer *cmd = &cb[0].cmd;
+         hk_cclear_fills_begin(cmd);
+         hk_cclear_note_fill(cmd, &img[0], PIPE_FORMAT_NONE, &SEVEN);
+         write_image(0, 0);
+         hk_cclear_note_fill(cmd, &img[0], PIPE_FORMAT_NONE, &NINE);
+         write_image(0, 0);
+         hk_cclear_fills_end(cmd);
+         assert(cmd->cclear.layer_count == 1);
+      } else {
+         fill(mode - 1, 0, NINE);
+      }
+      assert(pass(2, 0) == 1);
+      submit(3);
+      assert(starts(2) == 1);
+      assert(cb[2].pass.layers[0].value.uint32[0] == 9);
+   }
+
+   /* The pass was recorded for another value than the submission has. */
+   reset();
+   fill(0, 0, SEVEN);
+   assert(pass(2, 0) == 1);
+   fill(1, 0, NINE);
+   submit(3);
+   assert(!starts(2) && !strcmp(cb[2].pass.miss, "other value"));
+
+   /* A clear whose value can't be used hides the earlier one. */
+   reset();
+   fill(0, 0, SEVEN);
+   fill_as(1, 0, PIPE_FORMAT_NONE, NULL);
+   assert(pass(2, 0) == 1);
+   submit(3);
+   assert(!starts(2));
+}
+
+static void
+test_other_writes(void)
+{
+   const uint64_t lo = img[0].planes[0].addr;
+
+   /* A copy in between, in its own command buffer or ahead of the pass. */
+   record_pair();
+   begin_cb(2);
+   write_image(2, 0);
+   submit_list((unsigned[]){0, 2, 1}, 3);
+   assert(!starts(1) && !strcmp(cb[1].pass.miss, "not filled"));
+   reset();
+   fill(0, 0, SEVEN);
+   write_image(1, 0);
+   assert(!pass(1, 0));
+
+   /* One byte is enough; the bytes next to the image are not. */
+   const struct {
+      uint64_t lo, hi;
+      bool ok;
+   } ranges[] = {
+      {lo, lo + 1, false},
+      {lo + SIZE_B - 1, lo + SIZE_B, false},
+      {lo - 16, lo, true},
+      {lo + SIZE_B, lo + SIZE_B + 16, true},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(ranges); ++i) {
+      record_pair();
+      compute(2, ranges[i].lo, ranges[i].hi);
+      submit_list((unsigned[]){0, 2, 1}, 3);
+      assert(starts(1) == ranges[i].ok);
+   }
+
+   /* Writes whose destination nobody knows: secondaries, draws that store. */
+   record_pair();
+   hk_zclear_write_all(&cb[2].cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
+   submit_list((unsigned[]){0, 2, 1}, 3);
+   assert(!starts(1));
+   reset();
+   fill(0, 0, SEVEN);
+   hk_zclear_write_all(&cb[1].cmd, HK_ZCLEAR_STAT_ALL_SHADER);
+   assert(!pass(1, 0));
+
+   /* An earlier pass that rendered to it, in another command buffer or in
+    * the same one. */
+   reset();
+   fill(0, 0, SEVEN);
+   assert(pass(1, 0) == 1);
+   assert(pass(2, 0) == 1);
+   submit(3);
+   assert(starts(1) == 1 && !starts(2));
+   const VkRenderingAttachmentInfo att = attachment(0);
+   const VkRenderingInfo info = rendering(&att, 1);
+   hk_cclear_begin_rendering(&cb[1].cmd, &info);
+   assert(!cb[1].cmd.cclear.pending_count);
+}
+
+static void
+test_shaders(void)
+{
+   for (unsigned where = 0; where < 2; ++where) {
+      for (unsigned bound = 0; bound < 2; ++bound) {
+         reset();
+         /* Another image next to it is what a shader can reach. */
+         hk_device_memory_note_binding(&mem, bound ? 0 : SIZE_B,
+                                       bound ? SIZE_B : 2 * SIZE_B, false);
+         fill(0, 0, SEVEN);
+         /* Without a dispatch in between it doesn't matter what is bound. */
+         assert(pass(1, 0) == 1);
+         submit_list((unsigned[]){0, 1}, 2);
+         assert(starts(1) == 1);
+
+         begin_cb(1);
+         hk_zclear_write_shader(&cb[where ? 1 : 2].cmd);
+         assert(pass(1, 0) == 1);
+         submit_list((unsigned[]){0, 2, 1}, 3);
+         assert(starts(1) == !bound);
+         assert(!bound == !cb[1].pass.miss);
+         if (bound)
+            assert(!strcmp(cb[1].pass.miss, "reachable"));
+      }
+   }
+
+   /* A dispatch ahead of the fill, or after the pass, is ordered with it. */
+   reset();
+   hk_device_memory_note_binding(&mem, 0, SIZE_B, false);
+   hk_zclear_write_shader(&cb[0].cmd);
+   fill(0, 0, SEVEN);
+   assert(pass(1, 0) == 1);
+   hk_zclear_write_shader(&cb[1].cmd);
+   submit(2);
+   assert(starts(1) == 1);
+}
+
+static void
+test_fill_must_be_last(void)
+{
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      reset();
+      fill(0, 0, SEVEN);
+      struct hk_cmd_buffer *cmd = &cb[0].cmd;
+      switch (mode) {
+      case 0: /* another launch in the stream of the fill */
+         compute(0, 0x1000, 0x2000);
+         break;
+      case 1: /* another stream */
+         pass(0, 1);
+         break;
+      case 2: /* a pass is open */
+         cmd->current_cs.gfx = &cb[0].render;
+         break;
+      case 3: /* an event or anything else with a place in the order */
+         cmd->sync.next_seq++;
+         break;
+      case 4: /* recording failed */
+         cmd->vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         break;
+      }
+      assert(pass(1, 0) == 1);
+      submit(2);
+      assert(!cmd->cclear.layer_count && !starts(1));
+   }
+
+   /* Clears that are flushed one after the other all are the last work. */
+   reset();
+   for (unsigned i = 0; i < 3; ++i)
+      fill(0, i, SEVEN);
+   VkRenderingAttachmentInfo att[3];
+   for (unsigned i = 0; i < 3; ++i)
+      att[i] = attachment(i);
+   const VkRenderingInfo info = rendering(att, 3);
+   assert(pass_with(1, &info) == 3);
+   submit(2);
+   assert(starts(1) == 7);
+
+   /* But not if something came in between. */
+   reset();
+   fill(0, 0, SEVEN);
+   compute(0, 0x1000, 0x2000);
+   fill(0, 1, SEVEN);
+   assert(cb[0].cmd.cclear.layer_count == 1);
+   assert(cb[0].cmd.cclear.layers[0].lo == img[1].planes[0].addr);
+}
+
+static void
+test_several_attachments(void)
+{
+   /* Which of the attachments are filled in the submission, and which start
+    * from their value then: all, or else one. */
+   for (unsigned filled = 0; filled < 8; ++filled) {
+      reset();
+      VkRenderingAttachmentInfo att[4] = {
+         attachment(3),
+         attachment(0),
+         attachment(1),
+         attachment(2),
+      };
+      for (unsigned i = 0; i < 3; ++i)
+         fill(0, i, SEVEN);
+      const VkRenderingInfo info = rendering(att, 4);
+      assert(pass_with(1, &info) == 3);
+      for (unsigned i = 0; i < 3; ++i) {
+         if (filled & BITFIELD_BIT(i))
+            fill(2, i, SEVEN);
+      }
+      hk_cclear_end_cmd(&cb[2].cmd);
+      submit_list((unsigned[]){2, 1}, 2);
+
+      const struct hk_cclear_pass *p = &cb[1].pass;
+      if (filled == 7) {
+         assert(starts(1) == 0xe && p->chosen == &cb[1].programs[3]);
+      } else if (filled) {
+         const unsigned first = ffs(filled) - 1;
+         assert(starts(1) == BITFIELD_BIT(first + 1));
+         assert(p->chosen == &cb[1].programs[first] && p->miss);
+      } else {
+         assert(!starts(1) && p->miss);
+      }
+   }
+
+   /* More candidates than there are programs for. */
+   reset();
+   VkRenderingAttachmentInfo att[NUM_IMG];
+   for (unsigned i = 0; i < NUM_IMG; ++i) {
+      fill(0, i, SEVEN);
+      att[i] = attachment(i);
+   }
+   const VkRenderingInfo info = rendering(att, NUM_IMG);
+   assert(pass_with(1, &info) == HK_CCLEAR_ATTACHMENTS);
+   submit(2);
+   assert(starts(1) == BITFIELD_MASK(HK_CCLEAR_ATTACHMENTS));
+}
+
+static void
+test_submissions(void)
+{
+   /* Every submission decides again. */
+   record_pair();
+   submit(2);
+   assert(starts(1) == 1);
+   submit_list((unsigned[]){1}, 1);
+   assert(!starts(1));
+   submit_list((unsigned[]){0, 1}, 2);
+   assert(starts(1) == 1);
+   submit_list((unsigned[]){1, 0}, 2);
+   assert(!starts(1));
+
+   /* A command buffer that is there twice has one decision for both. */
+   submit_list((unsigned[]){0, 1, 1}, 3);
+   assert(!starts(1));
+   submit_list((unsigned[]){0, 1, 0, 1}, 4);
+   assert(!starts(1));
+
+   /* The host may take part between two command buffers. */
+   for (unsigned i = 0; i < 3; ++i) {
+      record_pair();
+      cb[i].cmd.state.uses_events = true;
+      submit_list((unsigned[]){0, 2, 1}, 3);
+      assert(!starts(1));
+   }
+
+   /* So may a command buffer whose writes are not noted. */
+   record_pair();
+   cb[2].cmd.zclear.enabled = false;
+   submit_list((unsigned[]){0, 2, 1}, 3);
+   assert(!starts(1));
+
+   /* Memory that something else can write, or at another address. */
+   record_pair();
+   dev.sparse_used = 1;
+   submit(2);
+   assert(!starts(1));
+   record_pair();
+   hk_device_memory_note_binding(&mem, 4 * SIZE_B, 5 * SIZE_B, true);
+   submit(2);
+   assert(!starts(1) && !strcmp(cb[1].pass.miss, "reachable"));
+   record_pair();
+   mem.bo = &(struct agx_bo){.va = &mem_va,
+                             .size = mem_bo.size,
+                             .flags = AGX_BO_SHARED};
+   submit(2);
+   assert(!starts(1) && !strcmp(cb[1].pass.miss, "reachable"));
+
+   /* The background program was replaced after the pass began. */
+   record_pair();
+   cb[1].render.cr.bg.main.usc++;
+   submit(2);
+   assert(cb[1].pass.chosen && !starts(1));
+
+   /* A stream that no such pass begins with. */
+   record_pair();
+   cb[1].render.cclear = NULL;
+   submit(2);
+   assert(!starts(1));
+}
+
+/* An image that is no longer filled stops costing programs. */
+static void
+test_program_budget(void)
+{
+   reset();
+   fill(0, 0, SEVEN);
+   for (unsigned i = 0; i < HK_CCLEAR_PASSES; ++i) {
+      begin_cb(1);
+      assert(pass(1, 0) == 1);
+   }
+   begin_cb(1);
+   assert(!pass(1, 0));
+   begin_cb(0);
+   fill(0, 0, NINE);
+   begin_cb(1);
+   assert(pass(1, 0) == 1);
+   submit(2);
+   assert(starts(1) == 1);
+}
+
+int
+main(void)
+{
+   test_texel_values();
+   test_next_command_buffer();
+   test_pass_must_cover_the_image();
+   test_images_with_one_value();
+   test_later_clears();
+   test_other_writes();
+   test_shaders();
+   test_fill_must_be_last();
+   test_several_attachments();
+   test_submissions();
+   test_program_budget();
+   puts("ok");
+   return 0;
+}

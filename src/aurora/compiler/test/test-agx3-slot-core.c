@@ -1052,6 +1052,223 @@ check_attach_slot_war(void)
    }
 }
 
+/* Stale reg_slots aliases of a slot retired on one control-flow path must not
+ * attach to a live generation of that slot on the joined path, while genuinely
+ * live producers from either path still wait. */
+static void
+check_cf_join_retired_alias(void)
+{
+   struct agx3_slot_result r[16];
+   struct agx3_slot_instr open = st(0), els = st(0), close = st(0);
+   open.nr_srcs = els.nr_srcs = close.nr_srcs = 0;
+   open.cf_push = 1;
+   open.cf_arm = true;
+   els.cf_else = true;
+   close.cf_pop = 1;
+
+   /* Pre-if load on slot 1 retired before the if; then-arm reuses slot 1 for
+    * r4. Neither the else-arm nor code after the if may falsely wait on the
+    * already-retired r0, while r4 still waits slot 1. */
+   {
+      struct agx3_slot_instr p[] = {
+         ld(0), st(0), open, ld(4), els, st(0), close, st(0), st(4),
+      };
+      CHECK(agx3_slot_assign(p, 9, 1, r));
+      CHECK(r[0].slot == 1 && r[1].wait_mask == 1);
+      CHECK(r[3].slot == 1 && r[3].wait_mask == 0);
+      CHECK(r[5].wait_mask == 0);
+      CHECK(r[7].wait_mask == 0);
+      CHECK(r[8].wait_mask == 1);
+   }
+
+   /* Else-arm reuses pre-if retired slot 1 for r4 while then-arm leaves it
+    * idle: post-if read of r0 needs no wait, read of r4 waits slot 1. */
+   {
+      struct agx3_slot_instr p[] = {
+         ld(0), st(0), open, mov(8), els, ld(4), close, st(0), st(4),
+      };
+      CHECK(agx3_slot_assign(p, 9, 1, r));
+      CHECK(r[0].slot == 1 && r[1].wait_mask == 1);
+      CHECK(r[5].slot == 1 && r[5].wait_mask == 0);
+      CHECK(r[7].wait_mask == 0);
+      CHECK(r[8].wait_mask == 1);
+   }
+
+   /* Then-arm keeps pre-if slot 1 live on r0; else-arm retires r0, reuses
+    * slot 1 for r4, and retires r4. At pop, stale r4 from else must be
+    * cleared when joining with live slot 1 from then, so post-if read of r4
+    * emits no wait while r0 still waits slot 1. */
+   {
+      struct agx3_slot_instr p[] = {
+         ld(0), open, mov(8), els, st(0), ld(4), st(4), close, st(4), st(0),
+      };
+      CHECK(agx3_slot_assign(p, 10, 1, r));
+      CHECK(r[0].slot == 1 && r[4].wait_mask == 1);
+      CHECK(r[5].slot == 1 && r[6].wait_mask == 1);
+      CHECK(r[8].wait_mask == 0);
+      CHECK(r[9].wait_mask == 1);
+   }
+
+   /* Loop break join: first break exits with r0 already waited on slot 1,
+    * second break reuses slot 1 for r4 and leaves it pending. After the loop,
+    * r0 needs no wait while r4 waits slot 1. */
+   {
+      struct agx3_slot_instr lpush = {0}, brk = {0}, back = {0}, lpop = {0};
+      lpush.cf_push = 1;
+      lpush.cf_loop = true;
+      brk.cf_break = 1;
+      back.cf = AGX3_SLOT_CF_DRAIN;
+      lpop.cf_pop = 1;
+      struct agx3_slot_instr p[] = {
+         lpush, ld(0), st(0), brk, ld(4), brk, back, lpop, st(0), st(4),
+      };
+      CHECK(agx3_slot_assign(p, 10, 1, r));
+      CHECK(r[1].slot == 1 && r[2].wait_mask == 1);
+      CHECK(r[4].slot == 1 && r[4].wait_mask == 0);
+      CHECK(r[8].wait_mask == 0);
+      CHECK(r[9].wait_mask == 1);
+   }
+
+   /* Negative correctness check: when r0 is STILL pending on at_if and the
+    * then-arm retires r0 and reuses slot 1 for live r4 (no else), BOTH r0 and
+    * r4 are genuinely live on slot 1 after the if and must wait. */
+   {
+      struct agx3_slot_instr p_r0[] = {
+         ld(0), open, st(0), ld(4), close, st(0),
+      };
+      CHECK(agx3_slot_assign(p_r0, 6, 1, r));
+      CHECK(r[0].slot == 1 && r[2].wait_mask == 1 && r[3].slot == 1);
+      CHECK(r[5].wait_mask == 1);
+
+      struct agx3_slot_instr p_r4[] = {
+         ld(0), open, st(0), ld(4), close, st(4),
+      };
+      CHECK(agx3_slot_assign(p_r4, 6, 1, r));
+      CHECK(r[0].slot == 1 && r[2].wait_mask == 1 && r[3].slot == 1);
+      CHECK(r[5].wait_mask == 1);
+   }
+}
+
+/* Consumer-aware live joining avoids serializing a late-consumed async op onto
+ * an imminent consumer's slot when a later-consumed compatible slot exists. */
+static void
+check_consumer_aware_join(void)
+{
+   struct agx3_slot_result r[16];
+
+   /* Ascending consumers: 5 joinable loads across 4 slots. The 5th load
+    * (consumed last at i=9) joins slot 4 (consumed at i=8) instead of wrapping
+    * to slot 1 (consumed earliest at i=5), keeping st(0) unblocked. */
+   {
+      struct agx3_slot_instr p[10];
+      for (unsigned i = 0; i < 5; ++i) {
+         p[i] = ld((uint16_t)(2 * i));
+         p[i].join_class = 1;
+         p[i].join_limit = 4;
+      }
+      for (unsigned i = 0; i < 5; ++i)
+         p[5 + i] = st((uint16_t)(2 * i));
+      CHECK(agx3_slot_assign(p, 10, 4, r));
+      CHECK(r[0].slot == 1 && r[1].slot == 2 && r[2].slot == 3 &&
+            r[3].slot == 4);
+      CHECK(r[4].slot == 4 && r[4].wait_mask == 0);
+      CHECK(r[5].wait_mask == 1);
+      CHECK(r[6].wait_mask == 2);
+      CHECK(r[7].wait_mask == 4);
+      CHECK(r[8].wait_mask == 8);
+      CHECK(r[9].wait_mask == 0);
+   }
+
+   /* Tier 1 (c_fu >= my_fu): pick the smallest c_fu >= my_fu so the joined
+    * slot retires on the new op's consumer with zero extra stall on the older
+    * op and leaves later-consumed slots untouched. */
+   {
+      struct agx3_slot_instr p[10];
+      for (unsigned i = 0; i < 5; ++i) {
+         p[i] = ld((uint16_t)(2 * i));
+         p[i].join_class = 1;
+         p[i].join_limit = 4;
+      }
+      p[5] = st(0); /* slot 1: fu = 5 (< my_fu = 6) */
+      p[6] = st(8); /* p[4]:   my_fu = 6 */
+      p[7] = st(4); /* slot 3: fu = 7 (smallest >= 6) */
+      p[8] = st(2); /* slot 2: fu = 8 */
+      p[9] = st(6); /* slot 4: fu = 9 */
+      CHECK(agx3_slot_assign(p, 10, 4, r));
+      CHECK(r[4].slot == 3 && r[4].wait_mask == 0);
+      CHECK(r[5].wait_mask == 1);
+      CHECK(r[6].wait_mask == 4);
+      CHECK(r[7].wait_mask == 0);
+      CHECK(r[8].wait_mask == 2);
+      CHECK(r[9].wait_mask == 8);
+   }
+
+   /* Respect join_limit: once slot 4 reaches join_limit=2, the next load falls
+    * back to the next latest-consumed compatible slot (slot 3). */
+   {
+      struct agx3_slot_instr p[12];
+      for (unsigned i = 0; i < 6; ++i) {
+         p[i] = ld((uint16_t)(2 * i));
+         p[i].join_class = 1;
+         p[i].join_limit = 2;
+      }
+      for (unsigned i = 0; i < 6; ++i)
+         p[6 + i] = st((uint16_t)(2 * i));
+      CHECK(agx3_slot_assign(p, 12, 4, r));
+      CHECK(r[4].slot == 4 && r[4].wait_mask == 0);
+      CHECK(r[5].slot == 3 && r[5].wait_mask == 0);
+   }
+}
+
+/* Truly idle/waited slots beat unreferenced still-pending slots, while forced
+ * eviction of non-joinable live slots keeps oldest-issued FIFO round-robin
+ * order so latency hiding for younger loads is preserved. */
+static void
+check_idle_slot_preference(void)
+{
+   struct agx3_slot_result r[16];
+
+   /* 5 non-joinable loads across 4 slots: forced eviction at i=4 drains the
+    * oldest in-flight slot (slot 1) in FIFO order rather than stalling early
+    * on a younger slot (slot 3). */
+   {
+      struct agx3_slot_instr p[10];
+      for (unsigned i = 0; i < 5; ++i)
+         p[i] = ld((uint16_t)(2 * i));
+      p[5] = st(4); /* slot 3 */
+      p[6] = st(6); /* slot 4 */
+      p[7] = st(0); /* slot 1 (already retired by eviction at i=4) */
+      p[8] = st(2); /* slot 2 */
+      p[9] = st(8); /* p[4] */
+      CHECK(agx3_slot_assign(p, 10, 4, r));
+      CHECK(r[0].slot == 1 && r[1].slot == 2 && r[2].slot == 3 &&
+            r[3].slot == 4);
+      CHECK(r[4].slot == 1 && r[4].wait_mask == 1);
+      CHECK(r[5].wait_mask == 4);
+      CHECK(r[6].wait_mask == 8);
+      CHECK(r[7].wait_mask == 0);
+      CHECK(r[8].wait_mask == 2);
+      CHECK(r[9].wait_mask == 1);
+   }
+
+   /* Truly idle/waited slot is preferred over an unreferenced still-pending
+    * 0-dst slot with an incompatible join_class, avoiding a stall wait. */
+   {
+      struct agx3_slot_instr op0 = {0};
+      op0.is_async = true;
+      op0.join_class = 1;
+      op0.join_limit = 2;
+      struct agx3_slot_instr op3 = ld(2);
+      op3.join_class = 2;
+      op3.join_limit = 2;
+      struct agx3_slot_instr p[] = { op0, ld(0), st(0), op3, st(2) };
+      CHECK(agx3_slot_assign(p, 5, 2, r));
+      CHECK(r[0].slot == 1 && r[1].slot == 2 && r[2].wait_mask == 2);
+      CHECK(r[3].slot == 2 && r[3].wait_mask == 0);
+      CHECK(r[4].wait_mask == 2);
+   }
+}
+
 int main(void)
 {
    struct agx3_slot_result r[64];
@@ -2406,6 +2623,9 @@ int main(void)
    check_texture_read_loops();
    check_avoid_slots();
    check_attach_slot_war();
+   check_cf_join_retired_alias();
+   check_consumer_aware_join();
+   check_idle_slot_preference();
 
    if (failures){ fprintf(stderr,"agx3_slot_core: %u/%u failed\n",failures,checks); return 1; }
    printf("agx3_slot_core: all %u checks passed\n", checks);

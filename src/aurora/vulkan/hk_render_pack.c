@@ -3963,7 +3963,8 @@ vdm_stream_base_eligible(const struct hk_cmd_buffer *cmd,
       return false;
    if (cs->calls_stream || cs->gen1_native_rq || cs->gen1_native_fragment_rq ||
        cs->gen1_native_vertex_rq || cs->alias_sites || cs->sparse_sites ||
-       cs->as_build || cs->zclear.use || cs->fused_copy != NULL)
+       cs->as_build || cs->zclear.use || cs->cclear != NULL ||
+       cs->fused_copy != NULL)
       return false;
 
    if (!vdm_pass_atts_still_unaliased(&cs->intra_pack.first_pass) ||
