@@ -4568,8 +4568,11 @@ TEST(AGX3VisionOpts, Wave8Agx3bSubgroupBallotLtMaskAndFirstInv)
             bit_counts += (op == nir_op_bit_count);
          }
       }
+      /* Both first_invocation and vote_ieq lower via bit_count(first_bit - 1)
+       * with zero ufind_msb/find_lsb ops, and convergent ballot CSE merges the
+       * two identical active-mask queries into a single shared bit_count. */
       EXPECT_EQ(ufind, 0u);
-      EXPECT_GE(bit_counts, 2u);
+      EXPECT_EQ(bit_counts, 1u);
       ralloc_free(b.shader);
    }
 }

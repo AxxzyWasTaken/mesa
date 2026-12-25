@@ -571,3 +571,315 @@ TEST(BallotCount, FirstInvocationAgx3bActiveLaneExactness)
       EXPECT_EQ(eval_mask(mask), (uint32_t)__builtin_ctz(mask));
    }
 }
+
+TEST(BallotCount, ConvergentUniformIfMergesReadFirstInvocation)
+{
+   for (bool use_g17p : {false, true}) {
+      SCOPED_TRACE(use_g17p);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "conv-uniform-if");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *u0 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      nir_def *u1 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 6), 0);
+      nir_def *u2 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 8), 0);
+      nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_push_if(&b, u0);
+      nir_def *r0 = nir_read_first_invocation(&b, v);
+      nir_pop_if(&b, NULL);
+      nir_def *p0 = nir_if_phi(&b, r0, zero);
+
+      nir_push_if(&b, u1);
+      nir_def *r1 = nir_read_first_invocation(&b, nir_iadd_imm(&b, v, 1));
+      nir_pop_if(&b, NULL);
+      nir_def *p1 = nir_if_phi(&b, r1, zero);
+
+      nir_push_if(&b, u2);
+      nir_def *r2 = nir_read_first_invocation(&b, nir_iadd_imm(&b, v, 2));
+      nir_pop_if(&b, NULL);
+      nir_def *p2 = nir_if_phi(&b, r2, zero);
+
+      nir_store_global(&b, nir_iadd(&b, p0, nir_iadd(&b, p1, p2)),
+                       nir_iadd_imm(&b, addr, 4), .align_mul = 4);
+
+      if (use_g17p)
+         agx_nir_lower_subgroups_g17p(b.shader);
+      else
+         agx_nir_lower_subgroups_m5(b.shader, true, true);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "conv-uniform-if");
+
+      EXPECT_EQ(count_nir_intrinsic(b.shader, nir_intrinsic_ballot), 1u);
+      EXPECT_EQ(count_nir_intrinsic(b.shader, nir_intrinsic_read_invocation), 3u);
+
+      unsigned bit_counts = 0, ufinds = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_op op = nir_instr_as_alu(instr)->op;
+            bit_counts += (op == nir_op_bit_count);
+            ufinds += (op == nir_op_ufind_msb);
+         }
+      }
+      if (use_g17p) {
+         EXPECT_EQ(bit_counts, 1u);
+         EXPECT_EQ(ufinds, 0u);
+      } else {
+         EXPECT_EQ(bit_counts, 0u);
+         EXPECT_EQ(ufinds, 1u);
+      }
+
+      /* End-to-end compile succeeds on both AGX3B and AGX3C. */
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev,
+                                use_g17p ? AGX_CHIP_G17P : AGX_CHIP_G17S);
+      key.fs.nr_samples = 1;
+      key.reserved_preamble = 12;
+      key.no_preamble = true;
+      agx_preprocess_nir_native(b.shader,
+                                use_g17p ? AGX_CHIP_G17P : AGX_CHIP_G17S);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.binary_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(BallotCount, ConvergentPostLoweringBallotAndCtzDeduplicated)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "conv-post-lower-ctz");
+   nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *u0 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+   nir_def *u1 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 6), 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   auto emit_ctz = [&]() -> nir_def * {
+      nir_def *m = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      return nir_bit_count(&b, nir_iand(&b, nir_inot(&b, m),
+                                        nir_iadd_imm(&b, m, -1)));
+   };
+
+   /* Dominating ballot+ctz before uniform ifs is reused with zero hoisting. */
+   nir_def *dom_ctz = emit_ctz();
+
+   nir_push_if(&b, u0);
+   nir_def *c0 = emit_ctz();
+   nir_pop_if(&b, NULL);
+   nir_def *p0 = nir_if_phi(&b, c0, zero);
+
+   nir_push_if(&b, u1);
+   nir_def *c1 = emit_ctz();
+   nir_pop_if(&b, NULL);
+   nir_def *p1 = nir_if_phi(&b, c1, zero);
+
+   nir_store_global(&b, nir_iadd(&b, dom_ctz, nir_iadd(&b, p0, p1)), addr,
+                    .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_convergent_ballot(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "conv-post-lower-ctz");
+
+   EXPECT_EQ(count_nir_intrinsic(b.shader, nir_intrinsic_ballot), 1u);
+   unsigned bit_counts = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_bit_count)
+            bit_counts++;
+      }
+   }
+   EXPECT_EQ(bit_counts, 1u);
+   ralloc_free(b.shader);
+}
+
+TEST(BallotCount, ConvergentBallotRespectsDemoteDivergenceAndLoops)
+{
+   /* 1. Intervening demote_if inside a uniform if must block merging across it. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "conv-demote-barrier");
+      nir_def *u0 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *b0 = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_push_if(&b, u0);
+      nir_demote_if(&b, nir_ieq_imm(&b, lane, 0));
+      nir_pop_if(&b, NULL);
+      nir_def *b1 = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_store_global(&b, nir_iadd(&b, b0, b1), nir_imm_int64(&b, 0x1000),
+                       .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_convergent_ballot(b.shader));
+      EXPECT_EQ(count_nir_intrinsic(b.shader, nir_intrinsic_ballot), 2u);
+      nir_validate_shader(b.shader, "conv-demote-barrier");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Uniform ifs nested inside a divergent if merge within that divergent
+    * arm only, never across the divergent boundary or with the outer mask. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "conv-nested-div");
+      nir_def *u0 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *u1 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 2), 0);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_def *outer_pre = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+
+      nir_push_if(&b, nir_ult_imm(&b, lane, 16));
+      nir_push_if(&b, u0);
+      nir_def *in0 = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_pop_if(&b, NULL);
+      nir_def *ip0 = nir_if_phi(&b, in0, zero);
+
+      nir_push_if(&b, u1);
+      nir_def *in1 = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_pop_if(&b, NULL);
+      nir_def *ip1 = nir_if_phi(&b, in1, zero);
+      nir_def *inner_sum = nir_iadd(&b, ip0, ip1);
+      nir_pop_if(&b, NULL);
+      nir_def *div_res = nir_if_phi(&b, inner_sum, zero);
+
+      /* Reconvergent outer ballot reuses outer_pre. */
+      nir_def *outer_post = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_store_global(&b, nir_iadd(&b, outer_pre, nir_iadd(&b, div_res, outer_post)),
+                       nir_imm_int64(&b, 0x1000), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_convergent_ballot(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "conv-nested-div");
+
+      /* 1 outer ballot (shared by outer_pre & outer_post) + 1 inner ballot
+       * (shared by in0 & in1 inside the divergent if) = 2 total. */
+      EXPECT_EQ(count_nir_intrinsic(b.shader, nir_intrinsic_ballot), 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Intervening loop conservatively breaks the parent epoch. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "conv-loop-barrier");
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *b0 = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_loop *loop = nir_push_loop(&b);
+      nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, loop);
+      nir_def *b1 = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_store_global(&b, nir_iadd(&b, b0, b1), nir_imm_int64(&b, 0x1000),
+                       .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_convergent_ballot(b.shader));
+      EXPECT_EQ(count_nir_intrinsic(b.shader, nir_intrinsic_ballot), 2u);
+      nir_validate_shader(b.shader, "conv-loop-barrier");
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Intervening demote_samples inside a uniform if must block merging. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "conv-demote-samples-barrier");
+      nir_def *u0 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *b0 = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_push_if(&b, u0);
+      nir_demote_samples(&b, lane);
+      nir_pop_if(&b, NULL);
+      nir_def *b1 = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_store_global(&b, nir_iadd(&b, b0, b1), nir_imm_int64(&b, 0x1000),
+                       .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_convergent_ballot(b.shader));
+      EXPECT_EQ(count_nir_intrinsic(b.shader, nir_intrinsic_ballot), 2u);
+      nir_validate_shader(b.shader, "conv-demote-samples-barrier");
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Unlowered nir_jump_return must bail out cleanly without triggering
+    * nir_divergence_analysis()'s unsupported-return assertion. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "conv-unlowered-return");
+      nir_def *b0 = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_def *b1 = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_store_global(&b, nir_iadd(&b, b0, b1), nir_imm_int64(&b, 0x1000),
+                       .align_mul = 4);
+      nir_jump(&b, nir_jump_return);
+
+      EXPECT_FALSE(agx_nir_opt_convergent_ballot(b.shader));
+      EXPECT_EQ(count_nir_intrinsic(b.shader, nir_intrinsic_ballot), 2u);
+      nir_validate_shader(b.shader, "conv-unlowered-return");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(BallotCount, ConvergentBallotRespectsDivergentLoopExitCondition)
+{
+   /* Reproduces:
+    *   uint i = 0; bool late;
+    *   for (;;) { late = i >= 16; if (gl_SubgroupInvocationID == i) break; i++; }
+    *   uvec4 all = subgroupBallot(true);
+    *   if (late) sub = subgroupBallot(true);
+    *
+    * `late` has ssa->divergent == false (uniform within a single iteration),
+    * while nir_src_is_divergent(&nif->condition) == true at the outer `if`
+    * because lanes exit the loop on different iterations. The outer and inner
+    * active-mask queries must NOT be merged.
+    */
+   for (bool test_first_inv : {false, true}) {
+      SCOPED_TRACE(test_first_inv);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "conv-div-loop-exit");
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+      nir_phi_instr_add_src(i_phi, nir_loop_predecessor_block(loop), zero);
+      nir_def *i = &i_phi->def;
+      nir_def *late = nir_uge_imm(&b, i, 16);
+
+      nir_push_if(&b, nir_ieq(&b, lane, i));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *i_next = nir_iadd_imm(&b, i, 1);
+      nir_phi_instr_add_src(i_phi, nir_cursor_current_block(b.cursor), i_next);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &i_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_def *all = test_first_inv
+                        ? nir_first_invocation(&b)
+                        : nir_ballot(&b, 1, 32, nir_imm_true(&b));
+
+      nir_if *outer_if = nir_push_if(&b, late);
+      nir_def *sub = test_first_inv
+                        ? nir_first_invocation(&b)
+                        : nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      nir_pop_if(&b, NULL);
+      nir_def *sub_phi = nir_if_phi(&b, sub, zero);
+
+      nir_store_global(&b, nir_iadd(&b, all, sub_phi),
+                       nir_imm_int64(&b, 0x1000), .align_mul = 4);
+
+      nir_validate_shader(b.shader, "conv-div-loop-exit-pre");
+      nir_divergence_analysis(b.shader);
+      ASSERT_FALSE(late->divergent);
+      ASSERT_TRUE(nir_src_is_divergent(&outer_if->condition));
+
+      EXPECT_FALSE(agx_nir_opt_convergent_ballot(b.shader));
+      EXPECT_EQ(count_nir_intrinsic(b.shader,
+                                    test_first_inv ? nir_intrinsic_first_invocation
+                                                   : nir_intrinsic_ballot),
+                2u);
+      nir_validate_shader(b.shader, "conv-div-loop-exit-post");
+      ralloc_free(b.shader);
+   }
+}

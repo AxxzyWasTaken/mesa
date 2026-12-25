@@ -1137,3 +1137,180 @@ agx_nir_opt_narrow_signed_half(nir_shader *shader)
 
    return progress;
 }
+
+static bool
+all_uses_fold_u16_hi(const nir_def *def, bool agx3b, bool m5, bool g18g)
+{
+   if (list_is_empty(&def->uses))
+      return true;
+
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return false;
+
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *alu = nir_instr_as_alu(user);
+      if (alu->def.num_components != 1)
+         return false;
+
+      switch (alu->op) {
+      case nir_op_u2u8:
+      case nir_op_u2u16:
+      case nir_op_i2i8:
+      case nir_op_i2i16:
+      case nir_op_u2f16:
+      case nir_op_i2f16:
+      case nir_op_u2f32:
+      case nir_op_i2f32:
+         break;
+
+      case nir_op_iadd:
+      case nir_op_isub: {
+         if (alu->def.bit_size != 32)
+            return false;
+         unsigned idx = (use == &alu->src[0].src) ? 0 : 1;
+         nir_alu_src *other = &alu->src[1 - idx];
+         if (g18g) {
+            if (alu->op == nir_op_isub || nir_src_is_const(other->src))
+               return false;
+         } else if (m5 && !agx3b) {
+            if (nir_src_is_const(other->src) &&
+                nir_alu_src_as_uint(*other) <= 255)
+               return false;
+         }
+         break;
+      }
+
+      case nir_op_imul:
+         /* AGX3C (M5) folds zero-extended 16-bit sources directly into IMAD;
+          * AGX3B and G18G refuse mixed-width IMAD in agx_optimizer. */
+         if (!m5 || agx3b || g18g || alu->def.bit_size != 32)
+            return false;
+         break;
+
+      case nir_op_imadshl_agx:
+         if (!m5 || agx3b || g18g || alu->def.bit_size != 32)
+            return false;
+         if (use != &alu->src[0].src && use != &alu->src[1].src)
+            return false;
+         if (!nir_src_is_const(alu->src[3].src) ||
+             nir_alu_src_as_uint(alu->src[3]) != 0)
+            return false;
+         break;
+
+      default:
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+scalar_has_other_use(const nir_def *def, unsigned comp,
+                     const nir_instr *ignore)
+{
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return true;
+      nir_instr *user = nir_src_use_instr(use);
+      if (user == ignore)
+         continue;
+      if (user->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(user);
+         const unsigned src_idx =
+            (const nir_alu_src *)container_of(use, nir_alu_src, src) - alu->src;
+         const unsigned ncomp = nir_ssa_alu_instr_src_components(alu, src_idx);
+         bool uses_comp = false;
+         for (unsigned c = 0; c < ncomp; ++c) {
+            if (alu->src[src_idx].swizzle[c] == comp) {
+               uses_comp = true;
+               break;
+            }
+         }
+         if (!uses_comp)
+            continue;
+      }
+      return true;
+   }
+   return false;
+}
+
+/*
+ * Late cleanup for AGX3 after agx_nir_lower_algebraic_late turns unmasked
+ * extract_u16(x, 1) (originating from x >> 16) into
+ * u2u32(unpack_32_2x16_split_y(x)).
+ *
+ * When x is still live alongside the extract (e.g. bitwise hash mixing
+ * `x ^ (x >> 16)` or bitfield unpack) and a consumer cannot fold a
+ * zero-extended 16-bit half directly (bitwise ops, compares, selects, stores,
+ * or AGX3B/G18G imul/imad), agx_split cannot kill x in place and lowers to
+ * two 16/32-bit moves (split copy + zext mov) instead of a single native
+ * 32-bit shift/bfeil (x >> 16). When x has no other use, RA already emits a
+ * single 6-byte FSCIB zext mov directly from x's high half, so leave it
+ * untouched.
+ */
+bool
+agx_nir_opt_high_half_extract_to_ushr(nir_shader *shader, bool agx3b, bool m5,
+                                      bool g18g)
+{
+   if (!agx3b && !m5)
+      return false;
+
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_u2u32 || alu->def.bit_size != 32 ||
+                alu->def.num_components != 1)
+               continue;
+
+            nir_def *half_def = alu->src[0].src.ssa;
+            if (half_def->bit_size != 16 || half_def->num_components != 1 ||
+                !list_is_singular(&half_def->uses))
+               continue;
+
+            nir_instr *half_instr = nir_def_instr(half_def);
+            if (half_instr->type != nir_instr_type_alu)
+               continue;
+
+            nir_alu_instr *unp = nir_instr_as_alu(half_instr);
+            if (unp->op != nir_op_unpack_32_2x16_split_y)
+               continue;
+
+            nir_def *word_def = unp->src[0].src.ssa;
+            const unsigned word_comp = unp->src[0].swizzle[0];
+            if (word_def->bit_size != 32)
+               continue;
+
+            if (!scalar_has_other_use(word_def, word_comp, half_instr))
+               continue;
+
+            if (all_uses_fold_u16_hi(&alu->def, agx3b, m5, g18g))
+               continue;
+
+            b.cursor = nir_before_instr(instr);
+            nir_def *word = nir_channel(&b, word_def, word_comp);
+            nir_def *shifted = nir_ushr_imm(&b, word, 16);
+            nir_def_replace(&alu->def, shifted);
+            nir_instr_remove(half_instr);
+            impl_progress = true;
+         }
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}

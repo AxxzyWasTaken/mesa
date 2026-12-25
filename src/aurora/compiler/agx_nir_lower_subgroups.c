@@ -6,6 +6,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/list.h"
+#include "util/u_dynarray.h"
 #include "agx_nir.h"
 #include "nir_builder_opcodes.h"
 #include "nir_constant_expressions.h"
@@ -1783,9 +1784,17 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
          s, opt_compute_ballot_lt_mask_count, nir_metadata_control_flow, NULL);
    }
 
+   /* Deduplicate mask-only subgroup queries across convergent uniform control
+    * flow before AGX lowering expands each first_invocation/last_invocation. */
+   progress |= agx_nir_opt_convergent_ballot(s);
+
    /* Then do AGX-only lowerings on top */
    progress |= nir_shader_intrinsics_pass(s, lower, nir_metadata_control_flow,
                                           (void *)&agx_options);
+
+   /* Catch newly exposed identical ballot(true) / active-mask queries across
+    * non-clobbering control flow after lower() expands first/last_invocation. */
+   progress |= agx_nir_opt_convergent_ballot(s);
 
    return progress;
 }
@@ -2049,6 +2058,607 @@ bool
 agx_nir_lower_subgroups_g17p(nir_shader *s)
 {
    return agx_nir_lower_subgroups_for_target(s, true, false, false);
+}
+
+/*
+ * Convergent active-mask CSE and LCA hoisting across uniform control flow and
+ * non-clobbering reconvergent branches.
+ *
+ * nir_opt_cse clears its convergent expression set at every basic block
+ * boundary, so sequential uniform-guarded branches (and reconvergent blocks
+ * separated by a non-clobbering divergent if) repeatedly recompute identical
+ * execution-mask queries (first_invocation, last_invocation, ballot(true),
+ * ballot(active_rank == 0), and load_active_subgroup_count_agx) along with
+ * their derived ctz / popcount / ufind_msb sequences.
+ *
+ * This pass partitions structured control flow into active-mask epochs:
+ *  - Uniform ifs whose bodies cannot alter the active execution mask inherit
+ *    their parent's epoch into both arms.
+ *  - Divergent ifs whose bodies cannot alter the active mask give each arm an
+ *    independent child epoch while keeping the parent epoch alive across
+ *    reconvergence.
+ *  - Loops, jumps, calls, barriers, demote/terminate, demote_samples,
+ *    ray-query/RT mask changes, and sample_mask_agx updates conservatively
+ *    flush the active epoch and isolate nested CF.
+ *
+ * Within each epoch, duplicate mask-only queries are merged at the dominance
+ * LCA of their blocks (reusing an existing query in the LCA when present, or
+ * hoisting one pure query to the end of the LCA).
+ */
+enum agx_conv_kind {
+   AGX_CONV_FIRST_INV = 0,
+   AGX_CONV_LAST_INV,
+   AGX_CONV_BALLOT_TRUE,
+   AGX_CONV_FIRST_BIT,
+   AGX_CONV_ACTIVE_COUNT,
+   AGX_CONV_NUM_KINDS,
+};
+
+struct agx_conv_epoch {
+   struct util_dynarray occ[AGX_CONV_NUM_KINDS];
+};
+
+struct agx_conv_state {
+   nir_function_impl *impl;
+   struct util_dynarray dead_instrs;
+   bool progress;
+};
+
+static bool
+instr_clobbers_active_mask(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_jump:
+   case nir_instr_type_call:
+   case nir_instr_type_cmat_call:
+      return true;
+   case nir_instr_type_intrinsic:
+      break;
+   default:
+      return false;
+   }
+
+   if (nir_instr_can_change_active_invocations(instr))
+      return true;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_barrier:
+   case nir_intrinsic_demote_samples:
+   case nir_intrinsic_sample_mask_agx:
+   case nir_intrinsic_fence_helper_exit_agx:
+   case nir_intrinsic_rt_scs_barrier_agx:
+   case nir_intrinsic_mesh_payload_entry_barrier_agx:
+   case nir_intrinsic_object_payload_exit_barrier_agx:
+   case nir_intrinsic_rt_trace_ray:
+   case nir_intrinsic_rt_execute_callable:
+   case nir_intrinsic_ignore_ray_intersection:
+   case nir_intrinsic_terminate_ray:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_same_block_first_active_cond(nir_intrinsic_instr *ballot)
+{
+   nir_def *cond = ballot->src[0].ssa;
+   if (cond->num_components != 1 || cond->bit_size != 1)
+      return false;
+
+   nir_instr *cond_instr = nir_def_instr(cond);
+   if (cond_instr->block != ballot->instr.block ||
+       cond_instr->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *eq = nir_instr_as_alu(cond_instr);
+   if (eq->op != nir_op_ieq)
+      return false;
+
+   nir_def *rank_def = NULL;
+   for (unsigned i = 0; i < 2; ++i) {
+      if (nir_src_is_const(eq->src[i].src) &&
+          nir_alu_src_as_uint(eq->src[i]) == 0) {
+         rank_def = eq->src[1 - i].src.ssa;
+         break;
+      }
+   }
+   if (!rank_def || rank_def->num_components != 1 || rank_def->bit_size != 16)
+      return false;
+
+   nir_instr *rank_instr = nir_def_instr(rank_def);
+   if (rank_instr->block != ballot->instr.block ||
+       rank_instr->type != nir_instr_type_intrinsic ||
+       nir_instr_as_intrinsic(rank_instr)->intrinsic !=
+          nir_intrinsic_load_active_subgroup_invocation_agx)
+      return false;
+
+   /* Verify no active-mask clobber sits between rank_instr and ballot. */
+   for (nir_instr *it = nir_instr_prev(&ballot->instr); it != NULL;
+        it = nir_instr_prev(it)) {
+      if (it == rank_instr)
+         return true;
+      if (instr_clobbers_active_mask(it))
+         return false;
+   }
+   return false;
+}
+
+static int
+classify_convergent_mask_op(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return -1;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->def.num_components != 1 || intr->def.bit_size != 32)
+      return -1;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_first_invocation:
+      return AGX_CONV_FIRST_INV;
+   case nir_intrinsic_last_invocation:
+      return AGX_CONV_LAST_INV;
+   case nir_intrinsic_load_active_subgroup_count_agx:
+      return AGX_CONV_ACTIVE_COUNT;
+   case nir_intrinsic_ballot:
+      if (nir_src_is_const(intr->src[0]) && nir_src_as_bool(intr->src[0]))
+         return AGX_CONV_BALLOT_TRUE;
+      if (is_same_block_first_active_cond(intr))
+         return AGX_CONV_FIRST_BIT;
+      return -1;
+   default:
+      return -1;
+   }
+}
+
+static bool
+cf_list_clobbers_parent_mask(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr_clobbers_active_mask(instr))
+               return true;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_clobbers_parent_mask(&nif->then_list) ||
+             cf_list_clobbers_parent_mask(&nif->else_list))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop:
+         return true;
+      default:
+         return true;
+      }
+   }
+   return false;
+}
+
+static void
+dynarray_append_unique_def(struct util_dynarray *arr, nir_def *def)
+{
+   util_dynarray_foreach(arr, nir_def *, existing) {
+      if (*existing == def)
+         return;
+   }
+   util_dynarray_append(arr, def);
+}
+
+static void
+dynarray_append_unique_instr(struct util_dynarray *arr, nir_instr *instr)
+{
+   util_dynarray_foreach(arr, nir_instr *, existing) {
+      if (*existing == instr)
+         return;
+   }
+   util_dynarray_append(arr, instr);
+}
+
+static bool
+alu_is_sub_one_of(const nir_alu_instr *alu, const nir_def *b)
+{
+   if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+      return false;
+
+   if (alu->op == nir_op_iadd) {
+      for (unsigned i = 0; i < 2; ++i) {
+         if (alu->src[i].src.ssa == b && alu->src[i].swizzle[0] == 0 &&
+             nir_src_is_const(alu->src[1 - i].src) &&
+             (uint32_t)nir_alu_src_as_uint(alu->src[1 - i]) == 0xffffffffu)
+            return true;
+      }
+   } else if (alu->op == nir_op_isub) {
+      if (alu->src[0].src.ssa == b && alu->src[0].swizzle[0] == 0 &&
+          nir_src_is_const(alu->src[1].src) &&
+          (uint32_t)nir_alu_src_as_uint(alu->src[1]) == 1u)
+         return true;
+   }
+   return false;
+}
+
+static void
+collect_ballot_derived_ops(nir_def *b, struct util_dynarray *ctz_defs,
+                           struct util_dynarray *popcnt_defs,
+                           struct util_dynarray *msb_defs)
+{
+   nir_foreach_use(use, b) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(user);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+         continue;
+
+      if (alu->op == nir_op_bit_count && alu->src[0].swizzle[0] == 0) {
+         if (popcnt_defs)
+            dynarray_append_unique_def(popcnt_defs, &alu->def);
+      } else if (alu->op == nir_op_ufind_msb && alu->src[0].swizzle[0] == 0) {
+         if (msb_defs)
+            dynarray_append_unique_def(msb_defs, &alu->def);
+      } else if (ctz_defs && alu->op == nir_op_inot &&
+                 alu->src[0].swizzle[0] == 0) {
+         /* Match bit_count(iand(inot(b), iadd(b, -1))). */
+         nir_foreach_use(nu, &alu->def) {
+            if (nir_src_is_if(nu))
+               continue;
+            nir_instr *and_i = nir_src_use_instr(nu);
+            if (and_i->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *and_alu = nir_instr_as_alu(and_i);
+            if (and_alu->op != nir_op_iand ||
+                and_alu->def.num_components != 1 ||
+                and_alu->def.bit_size != 32)
+               continue;
+            unsigned not_idx = (nu == &and_alu->src[0].src) ? 0 : 1;
+            if (and_alu->src[not_idx].swizzle[0] != 0 ||
+                and_alu->src[1 - not_idx].swizzle[0] != 0)
+               continue;
+            nir_instr *other_i = nir_def_instr(and_alu->src[1 - not_idx].src.ssa);
+            if (other_i->type != nir_instr_type_alu ||
+                !alu_is_sub_one_of(nir_instr_as_alu(other_i), b))
+               continue;
+
+            nir_foreach_use(au, &and_alu->def) {
+               if (nir_src_is_if(au))
+                  continue;
+               nir_instr *bc_i = nir_src_use_instr(au);
+               if (bc_i->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *bc = nir_instr_as_alu(bc_i);
+               if (bc->op == nir_op_bit_count && bc->def.num_components == 1 &&
+                   bc->def.bit_size == 32 && bc->src[0].swizzle[0] == 0)
+                  dynarray_append_unique_def(ctz_defs, &bc->def);
+            }
+         }
+      }
+   }
+}
+
+static void
+init_conv_epoch(struct agx_conv_epoch *e)
+{
+   for (unsigned k = 0; k < AGX_CONV_NUM_KINDS; ++k)
+      util_dynarray_init(&e->occ[k], NULL);
+}
+
+static void
+fini_conv_epoch(struct agx_conv_epoch *e)
+{
+   for (unsigned k = 0; k < AGX_CONV_NUM_KINDS; ++k)
+      util_dynarray_fini(&e->occ[k]);
+}
+
+static void
+flush_conv_epoch(struct agx_conv_state *st, struct agx_conv_epoch *e)
+{
+   nir_builder b = nir_builder_create(st->impl);
+
+   for (unsigned k = 0; k < AGX_CONV_NUM_KINDS; ++k) {
+      const unsigned n =
+         util_dynarray_num_elements(&e->occ[k], nir_intrinsic_instr *);
+      if (n < 2) {
+         util_dynarray_clear(&e->occ[k]);
+         continue;
+      }
+
+      nir_intrinsic_instr **occs =
+         util_dynarray_begin(&e->occ[k]);
+
+      nir_block *lca = occs[0]->instr.block;
+      for (unsigned i = 1; i < n; ++i)
+         lca = nir_dominance_lca(lca, occs[i]->instr.block);
+      if (!lca) {
+         util_dynarray_clear(&e->occ[k]);
+         continue;
+      }
+
+      /* Prefer an existing occurrence already in the dominance LCA (picking
+       * the earliest by instruction index) to avoid any speculation. */
+      nir_intrinsic_instr *canon = NULL;
+      for (unsigned i = 0; i < n; ++i) {
+         if (occs[i]->instr.block == lca &&
+             (!canon || occs[i]->instr.index < canon->instr.index))
+            canon = occs[i];
+      }
+
+      if (!canon) {
+         if (nir_block_ends_in_jump(lca)) {
+            util_dynarray_clear(&e->occ[k]);
+            continue;
+         }
+         b.cursor = nir_after_block_before_jump(lca);
+         nir_def *def = NULL;
+         switch ((enum agx_conv_kind)k) {
+         case AGX_CONV_FIRST_INV:
+            def = nir_first_invocation(&b);
+            break;
+         case AGX_CONV_LAST_INV:
+            def = nir_last_invocation(&b);
+            break;
+         case AGX_CONV_BALLOT_TRUE:
+            def = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+            break;
+         case AGX_CONV_FIRST_BIT: {
+            nir_def *rank = nir_load_active_subgroup_invocation_agx(&b, 16);
+            def = nir_ballot(&b, 1, 32, nir_ieq_imm(&b, rank, 0));
+            break;
+         }
+         case AGX_CONV_ACTIVE_COUNT:
+            def = nir_load_active_subgroup_count_agx(&b, 32);
+            break;
+         default:
+            UNREACHABLE("invalid convergent mask kind");
+         }
+         canon = nir_def_as_intrinsic(def);
+      }
+
+      /* For ballot(true) and ballot(active_rank == 0), also deduplicate
+       * derived ctz / popcount / ufind_msb consumers right after canon so
+       * they are not recomputed in every uniform branch. */
+      if (k == AGX_CONV_BALLOT_TRUE || k == AGX_CONV_FIRST_BIT) {
+         struct util_dynarray ctz_defs, popcnt_defs, msb_defs;
+         util_dynarray_init(&ctz_defs, NULL);
+         util_dynarray_init(&popcnt_defs, NULL);
+         util_dynarray_init(&msb_defs, NULL);
+
+         for (unsigned i = 0; i < n; ++i) {
+            collect_ballot_derived_ops(
+               &occs[i]->def,
+               k == AGX_CONV_BALLOT_TRUE ? &ctz_defs : NULL,
+               k == AGX_CONV_BALLOT_TRUE ? &popcnt_defs : NULL,
+               &msb_defs);
+         }
+
+         b.cursor = nir_after_instr(&canon->instr);
+
+         if (util_dynarray_num_elements(&ctz_defs, nir_def *) >= 2) {
+            nir_def *canon_ctz = nir_bit_count(
+               &b, nir_iand(&b, nir_inot(&b, &canon->def),
+                            nir_iadd_imm(&b, &canon->def, -1)));
+            util_dynarray_foreach(&ctz_defs, nir_def *, d) {
+               nir_def_rewrite_uses(*d, canon_ctz);
+               dynarray_append_unique_instr(&st->dead_instrs,
+                                            nir_def_instr(*d));
+            }
+         }
+
+         if (util_dynarray_num_elements(&popcnt_defs, nir_def *) >= 2) {
+            nir_def *canon_pop = nir_bit_count(&b, &canon->def);
+            util_dynarray_foreach(&popcnt_defs, nir_def *, d) {
+               nir_def_rewrite_uses(*d, canon_pop);
+               dynarray_append_unique_instr(&st->dead_instrs,
+                                            nir_def_instr(*d));
+            }
+         }
+
+         if (util_dynarray_num_elements(&msb_defs, nir_def *) >= 2) {
+            nir_def *canon_msb = nir_ufind_msb(&b, &canon->def);
+            util_dynarray_foreach(&msb_defs, nir_def *, d) {
+               nir_def_rewrite_uses(*d, canon_msb);
+               dynarray_append_unique_instr(&st->dead_instrs,
+                                            nir_def_instr(*d));
+            }
+         }
+
+         util_dynarray_fini(&ctz_defs);
+         util_dynarray_fini(&popcnt_defs);
+         util_dynarray_fini(&msb_defs);
+      }
+
+      for (unsigned i = 0; i < n; ++i) {
+         if (occs[i] == canon)
+            continue;
+         nir_def_rewrite_uses(&occs[i]->def, &canon->def);
+         dynarray_append_unique_instr(&st->dead_instrs, &occs[i]->instr);
+         st->progress = true;
+      }
+
+      util_dynarray_clear(&e->occ[k]);
+   }
+}
+
+static void
+walk_convergent_cf_list(struct agx_conv_state *st, struct exec_list *cf_list,
+                        struct agx_conv_epoch *inherited)
+{
+   struct agx_conv_epoch local;
+   struct agx_conv_epoch *epoch = inherited;
+   if (!epoch) {
+      init_conv_epoch(&local);
+      epoch = &local;
+   }
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         if (!nir_block_is_reachable(block))
+            break;
+         nir_foreach_instr_safe(instr, block) {
+            if (instr_clobbers_active_mask(instr)) {
+               flush_conv_epoch(st, epoch);
+               continue;
+            }
+            int kind = classify_convergent_mask_op(instr);
+            if (kind >= 0) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               util_dynarray_append(&epoch->occ[kind], intr);
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         const bool clobbers = cf_list_clobbers_parent_mask(&nif->then_list) ||
+                               cf_list_clobbers_parent_mask(&nif->else_list);
+         if (!clobbers && !nir_src_is_divergent(&nif->condition)) {
+            /* Uniform branch with no active-mask clobbers: both arms observe
+             * the exact same execution mask as the enclosing epoch. */
+            walk_convergent_cf_list(st, &nif->then_list, epoch);
+            walk_convergent_cf_list(st, &nif->else_list, epoch);
+         } else {
+            if (clobbers)
+               flush_conv_epoch(st, epoch);
+            /* Divergent (or clobbering) branch: each arm runs in its own
+             * independent epoch; non-clobbering divergent branches preserve
+             * the parent epoch across reconvergence. */
+            walk_convergent_cf_list(st, &nif->then_list, NULL);
+            walk_convergent_cf_list(st, &nif->else_list, NULL);
+         }
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         flush_conv_epoch(st, epoch);
+         walk_convergent_cf_list(st, &loop->body, NULL);
+         if (nir_loop_has_continue_construct(loop))
+            walk_convergent_cf_list(st, &loop->continue_list, NULL);
+         break;
+      }
+      default:
+         flush_conv_epoch(st, epoch);
+         break;
+      }
+   }
+
+   if (!inherited) {
+      flush_conv_epoch(st, epoch);
+      fini_conv_epoch(&local);
+   }
+}
+
+static bool
+cf_list_supports_divergence_analysis(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         if (nir_block_ends_in_jump(block)) {
+            nir_jump_type jt =
+               nir_instr_as_jump(nir_block_last_instr(block))->type;
+            if (jt == nir_jump_return || jt == nir_jump_goto ||
+                jt == nir_jump_goto_if)
+               return false;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (!cf_list_supports_divergence_analysis(&nif->then_list) ||
+             !cf_list_supports_divergence_analysis(&nif->else_list))
+            return false;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (nir_loop_has_continue_construct(loop) ||
+             !cf_list_supports_divergence_analysis(&loop->body))
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+bool
+agx_nir_opt_convergent_ballot(nir_shader *s)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, s) {
+      if (!impl->structured || impl->function->is_preamble) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      /* Fast early-out: skip dominance/divergence work unless at least one
+       * mask-only query kind appears twice in this function. */
+      unsigned counts[AGX_CONV_NUM_KINDS] = {0};
+      bool has_candidate = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            int kind = classify_convergent_mask_op(instr);
+            if (kind >= 0 && ++counts[kind] >= 2) {
+               has_candidate = true;
+               break;
+            }
+         }
+         if (has_candidate)
+            break;
+      }
+
+      if (!has_candidate) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      /* nir_divergence_analysis() asserts on nir_jump_return, goto/goto_if,
+       * and loop continue constructs (for example, standalone SPIR-V callers
+       * running agx_preprocess_nir() before nir_lower_returns /
+       * nir_opt_dead_cf). Bail out cleanly until those are lowered. */
+      if (!cf_list_supports_divergence_analysis(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      nir_metadata_require(impl, nir_metadata_dominance |
+                                    nir_metadata_dominance_lca |
+                                    nir_metadata_divergence |
+                                    nir_metadata_instr_index);
+
+      struct agx_conv_state st = {
+         .impl = impl,
+         .progress = false,
+      };
+      util_dynarray_init(&st.dead_instrs, NULL);
+
+      walk_convergent_cf_list(&st, &impl->body, NULL);
+
+      util_dynarray_foreach(&st.dead_instrs, nir_instr *, ip) {
+         nir_instr *dead = *ip;
+         nir_def *def = nir_instr_def(dead);
+         if (!def || list_is_empty(&def->uses))
+            nir_instr_remove(dead);
+      }
+      util_dynarray_fini(&st.dead_instrs);
+
+      progress |= nir_progress(st.progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
 }
 
 bool

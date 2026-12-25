@@ -16179,6 +16179,9 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
     * large shaders then need more of them. */
    if (nir->info.stage == MESA_SHADER_COMPUTE)
       NIR_PASS(late_progress, nir, agx_nir_cleanup_pack);
+   if (agx3b || m5)
+      NIR_PASS(late_progress, nir, agx_nir_opt_high_half_extract_to_ushr,
+               agx3b, m5, g18_scans);
    /* AGX3B, AGX3C and G18G (AGX3D) narrow f32 to f16 toward zero in one
     * instruction (agx_device_key_native_f2f16_rtz()). Everything else steps
     * back from the round-to-nearest-even result. */
@@ -17836,6 +17839,14 @@ pre_preamble:
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+
+      bool conv_ballot = false;
+      NIR_PASS(conv_ballot, nir, agx_nir_opt_convergent_ballot);
+      if (conv_ballot) {
+         pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }

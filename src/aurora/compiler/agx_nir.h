@@ -78,6 +78,8 @@ bool agx_nir_opt_clamped_words(struct nir_shader *shader);
 bool agx_nir_fold_pixel_coord(struct nir_shader *shader);
 bool agx_nir_fold_extract16_bfe(struct nir_shader *shader);
 bool agx_nir_opt_half_bitfield_extract(struct nir_shader *shader);
+bool agx_nir_opt_high_half_extract_to_ushr(struct nir_shader *shader,
+                                           bool agx3b, bool m5, bool g18g);
 bool agx_nir_opt_bypass_packed_byte_extract(struct nir_shader *shader);
 bool agx_nir_opt_narrow_signed_half(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
@@ -157,6 +159,7 @@ bool agx_nir_lower_subgroups_m5(struct nir_shader *s, bool native_shuffle_xor,
                                 bool native_float_minmax);
 bool agx_nir_lower_subgroups_for_target(struct nir_shader *s, bool g17p,
                                         bool m5, bool g18g);
+bool agx_nir_opt_convergent_ballot(struct nir_shader *s);
 #ifndef NDEBUG
 bool agx_nir_subgroup_intrinsic_needs_lowering(
    const struct nir_shader *s, const struct nir_intrinsic_instr *intr,
