@@ -875,6 +875,7 @@ if with_tests
         'tests/test-primitive-varyings.cpp',
         '../vulkan/hk_nir_widen_16bit_varyings.c',
         'tests/test-dual-source-epilog.cpp',
+        'tests/test-viewport-cut.cpp',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],
       cpp_args : [

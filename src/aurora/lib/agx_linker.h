@@ -274,6 +274,14 @@ struct agx_fs_prolog_key {
    uint8_t discard_rects_inclusive : 1;
    uint8_t pad                     : 3;
 
+   /* The number of viewports, if one ends between the samples of a pixel and
+    * this part kills the samples outside of it: see agx_viewport_cut. The
+    * fragment root table has the address of one of them per viewport, at
+    * viewport_cut_root_B. Zero for all other draws, with that offset zero too.
+    */
+   uint8_t viewport_cuts;
+   unsigned viewport_cut_root_B;
+
    /* If we emulate cull distance, the base offset for our allocated coefficient
     * registers so we don't interfere with the main shader.
     */
@@ -575,7 +583,29 @@ struct agx_fs_epilog_key {
     * conversion rule: finite values > +-MAX_FLOAT clamp instead of
     * overflowing to +-Inf). */
    uint8_t d3d_clamp_float_rt;
+
+   /* As in agx_fs_prolog_key, where this part kills these samples instead of
+    * the prolog (agx_viewport_cuts_in_epilog()). */
+   uint8_t viewport_cuts;
+   unsigned viewport_cut_root_B;
 };
+
+/* Whether the epilog kills the samples outside of the viewports, instead of the
+ * prolog.
+ *
+ * On M3, M4 and A18 Pro only one coverage update of a shader may test depth and
+ * stencil, so a mask has to be a part of the update that the epilog does, like
+ * the API sample mask. For the same reason all AGX3 chips fold that mask into
+ * the first update of a shader with forced early tests, and a kill ahead of it
+ * loses samples (agx_nir_apply_api_mask_to_force_early()). Only the epilog is
+ * left for these.
+ */
+static inline bool
+agx_viewport_cuts_in_epilog(enum agx_chip chip, bool nontrivial_force_early)
+{
+   return agx_chip_native_agx3(chip) ||
+          (agx_chip_agx3_path(chip) && nontrivial_force_early);
+}
 
 static inline enum agx_epilog_clear_fill
 agx_fs_epilog_clear_fill_for_rt(const struct agx_fs_epilog_key *key,

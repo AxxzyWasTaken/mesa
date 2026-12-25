@@ -4,9 +4,12 @@
  * aurora-gl-viewport-edge: draws in viewports that have an edge between two
  * pixels, checked pixel by pixel. Needs the GPU, run it by hand.
  *
- * A triangle that goes past the viewport on all sides must draw a pixel if and
- * only if its center is in the viewport. A line must still draw the pixels at
- * the edges, also between two such triangles in the same render.
+ * A triangle that goes past the viewport on all sides must draw the samples in
+ * the viewport, and no others. With one sample, that is the center of a pixel.
+ * With four, an edge can be between the samples of a pixel, and the resolved
+ * image tells how many of them the triangle has drawn. To see which ones, it is
+ * also drawn with a mask for one sample at a time. A line must still draw the
+ * pixels at the edges, also between two such triangles in the same render.
  *
  * Exit status: 0 pass, 1 fail, 2 error, 77 skipped (no viewport arrays).
  */
@@ -23,7 +26,9 @@
 /* After gl31.h, as it uses its types. */
 #include <GLES2/gl2ext.h>
 
-#define SIZE 128
+#define SIZE        128
+#define MAX_SAMPLES 4
+#define ALL_SAMPLES UINT32_MAX
 
 #define CHECK(cond)                                                            \
    do {                                                                        \
@@ -48,6 +53,13 @@ static uint8_t pixels[SIZE][SIZE][4];
 
 struct viewport {
    float x, y, width, height;
+};
+
+struct target {
+   GLuint fb;
+   int samples;
+   /* In 1/256 pixel. */
+   int positions[MAX_SAMPLES][2];
 };
 
 static GLuint
@@ -77,55 +89,111 @@ draw(const struct viewport *vp, GLenum mode, unsigned count,
 }
 
 static bool
-inside(unsigned p, float start, float size)
+inside(unsigned p, int position, float start, float size)
 {
    /* The hardware rounds to 1/256 pixel. */
    const int a = floorf(start * 256.0f + 0.5f);
    const int b = floorf((start + size) * 256.0f + 0.5f);
-   const int center = p * 256 + 128;
-   return center >= a && center < b;
+   const int at = p * 256 + position;
+   return at >= a && at < b;
 }
 
-static unsigned
-test(const struct viewport *vp, bool with_line)
+/* Draws to @target, and resolves it to @single if they are not the same. */
+static bool
+test(const struct target *target, const struct target *single,
+     const struct viewport *vp, GLbitfield mask, bool with_line)
 {
    static const float triangle[3][2] = {{-160, -160}, {480, -160}, {-160, 480}};
    static const float line[3][2] = {{-20, 50.5f}, {150, 50.5f}};
    const unsigned first = floorf(vp->x), end = floorf(vp->x + vp->width);
+   const int samples = target->samples;
 
+   glBindFramebuffer(GL_FRAMEBUFFER, target->fb);
    glClear(GL_COLOR_BUFFER_BIT);
+   glSampleMaski(0, mask);
    viewport_indexed(0, vp->x, vp->y, vp->width, vp->height);
    draw(vp, GL_TRIANGLES, 3, triangle);
    if (with_line)
       draw(vp, GL_LINES, 2, line);
    draw(vp, GL_TRIANGLES, 3, triangle);
+   if (target != single) {
+      glBindFramebuffer(GL_DRAW_FRAMEBUFFER, single->fb);
+      glBlitFramebuffer(0, 0, SIZE, SIZE, 0, 0, SIZE, SIZE, GL_COLOR_BUFFER_BIT,
+                        GL_NEAREST);
+      glBindFramebuffer(GL_READ_FRAMEBUFFER, single->fb);
+   }
    glReadPixels(0, 0, SIZE, SIZE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
    CHECK(glGetError() == GL_NO_ERROR);
 
-   unsigned bad = 0, x0 = 0, y0 = 0;
+   unsigned bad = 0, too_many = 0, x0 = 0, y0 = 0;
+   int want0 = 0;
    for (unsigned y = 0; y < SIZE; ++y) {
       for (unsigned x = 0; x < SIZE; ++x) {
-         bool want =
-            inside(x, vp->x, vp->width) && inside(y, vp->y, vp->height);
+         int count = 0;
+         for (int s = 0; s < samples; ++s) {
+            count += (mask >> s & 1) &&
+                     inside(x, target->positions[s][0], vp->x, vp->width) &&
+                     inside(y, target->positions[s][1], vp->y, vp->height);
+         }
          /* The line can also draw the pixel that it leaves the viewport in. */
          if (with_line && y == 50) {
             if (x == end)
                continue;
-            want |= x >= first && x < end;
+            if (x >= first && x < end)
+               count = samples;
          }
-         if ((pixels[y][x][0] == 255) != want && !bad++) {
+         /* The resolve can round the average of some of the samples. */
+         const int want = count * 255 / samples, got = pixels[y][x][0];
+         if (abs(got - want) <= (count % samples ? 2 : 0))
+            continue;
+         too_many += got > want;
+         if (!bad++) {
             x0 = x;
             y0 = y;
+            want0 = want;
          }
       }
    }
-   printf("%s triangles%s, viewport {%g, %g, %g, %g}: %u wrong pixels",
-          bad ? "FAIL" : "ok  ", with_line ? " and a line" : "", vp->x, vp->y,
+   printf("%s %dx triangles%s", bad ? "FAIL" : "ok  ", samples,
+          with_line ? " and a line" : "");
+   if (mask != ALL_SAMPLES)
+      printf(", sample mask %#x", mask);
+   printf(", viewport {%g, %g, %g, %g}: %u wrong pixels", vp->x, vp->y,
           vp->width, vp->height, bad);
    if (bad)
-      printf(", the first is (%u, %u)", x0, y0);
+      printf(", %u with too many samples, the first is (%u, %u) = %u, not %d",
+             too_many, x0, y0, pixels[y0][x0][0], want0);
    printf("\n");
-   return bad;
+   return !bad;
+}
+
+static struct target
+create_target(int samples)
+{
+   struct target t = {.samples = samples, .positions = {{128, 128}}};
+   GLuint rb;
+   GLint got;
+
+   glGenRenderbuffers(1, &rb);
+   glBindRenderbuffer(GL_RENDERBUFFER, rb);
+   glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples > 1 ? samples : 0,
+                                    GL_RGBA8, SIZE, SIZE);
+   glGenFramebuffers(1, &t.fb);
+   glBindFramebuffer(GL_FRAMEBUFFER, t.fb);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                             GL_RENDERBUFFER, rb);
+   CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+   glGetIntegerv(GL_SAMPLES, &got);
+   CHECK(got == (samples > 1 ? samples : 0));
+
+   for (int s = 0; samples > 1 && s < samples; ++s) {
+      GLfloat position[2];
+      glGetMultisamplefv(GL_SAMPLE_POSITION, s, position);
+      for (unsigned c = 0; c < 2; ++c)
+         t.positions[s][c] = floorf(position[c] * 256.0f + 0.5f);
+   }
+   CHECK(glGetError() == GL_NO_ERROR);
+   return t;
 }
 
 int
@@ -161,18 +229,13 @@ main(void)
    glUseProgram(program);
    glUniform4f(glGetUniformLocation(program, "color"), 1, 1, 1, 1);
 
-   GLuint tex, fb;
-   glGenTextures(1, &tex);
-   glBindTexture(GL_TEXTURE_2D, tex);
-   glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, SIZE, SIZE);
-   glGenFramebuffers(1, &fb);
-   glBindFramebuffer(GL_FRAMEBUFFER, fb);
-   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                          tex, 0);
-   CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+   const struct target single = create_target(1);
+   const struct target multi = create_target(MAX_SAMPLES);
+   glEnable(GL_SAMPLE_MASK);
 
    static const struct viewport viewports[] = {
-      /* From the bug report, to the center of a pixel, and whole edges. */
+      /* From the bug report, to the center of a pixel, past the target, and
+       * whole edges. */
       {10.7f, 10.7f, 89.5f, 89.5f},
       {10.3f, 10.3f, 90.2f, 90.2f},
       {-20.4f, 20.6f, 200, 90.7f},
@@ -180,9 +243,15 @@ main(void)
    };
    unsigned failures = 0;
    for (unsigned i = 0; i < sizeof(viewports) / sizeof(viewports[0]); ++i) {
-      failures += test(&viewports[i], false) > 0;
-      if (i < 2)
-         failures += test(&viewports[i], true) > 0;
+      const struct viewport *vp = &viewports[i];
+      for (unsigned m = 0; m < 2; ++m) {
+         const struct target *target = m ? &multi : &single;
+         failures += !test(target, &single, vp, ALL_SAMPLES, false);
+         if (i < 2)
+            failures += !test(target, &single, vp, ALL_SAMPLES, true);
+      }
+      for (unsigned s = 0; s < MAX_SAMPLES; ++s)
+         failures += !test(&multi, &single, vp, 1u << s, false);
    }
    printf("%s\n", failures ? "FAIL" : "PASS");
    return failures ? 1 : 0;

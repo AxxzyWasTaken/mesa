@@ -15,12 +15,68 @@
 #include "agx_nir_lower_vbo.h"
 #include "agx_pack.h"
 #include "agx_tilebuffer.h"
+#include "agx_viewport.h"
 #include "libagx.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_builder_opcodes.h"
 #include "nir_lower_blend.h"
 #include "shader_enums.h"
+
+/* A mask of the samples of this pixel that are outside of all viewports which
+ * show the pixel, from the @count records in the table that the root has at
+ * @root_B (struct agx_viewport_cut).
+ *
+ * A fragment shader does not know the viewport of its primitive. With several
+ * of them, a sample is only hidden if none can have drawn it.
+ */
+static nir_def *
+samples_outside_viewports(nir_builder *b, unsigned count, unsigned root_B)
+{
+   nir_def *root = nir_load_preamble(b, 1, 64, .base = AGX_ABI_FUNI_ROOT);
+   nir_def *table = nir_load_global_constant(
+      b, 1, 64, nir_iadd_imm(b, root, root_B), .align_mul = 8);
+   nir_def *coord = nir_load_pixel_coord(b);
+   nir_def *position[2] = {nir_u2u32(b, nir_channel(b, coord, 0)),
+                           nir_u2u32(b, nir_channel(b, coord, 1))};
+   nir_def *hidden = NULL;
+
+   for (unsigned i = 0; i < count; ++i) {
+      nir_def *cut = nir_load_global_constant(
+         b, 4, 32,
+         nir_iadd_imm(b, table, i * sizeof(struct agx_viewport_cut)),
+         .align_mul = 16);
+      nir_def *outside = nir_imm_int(b, 0);
+      nir_def *shown = NULL;
+
+      for (unsigned e = 0; e < 4; ++e) {
+         nir_def *at = position[e & 1];
+         nir_def *edge = nir_channel(b, cut, e);
+         nir_def *pixel = nir_iand_imm(b, edge, 0xffff);
+
+         outside = nir_ior(b, outside,
+                           nir_bcsel(b, nir_ieq(b, at, pixel),
+                                     nir_ushr_imm(b, edge, 16),
+                                     nir_imm_int(b, 0)));
+         if (count > 1) {
+            nir_def *in = e < 2 ? nir_uge(b, at, pixel) : nir_uge(b, pixel, at);
+            shown = shown ? nir_iand(b, shown, in) : in;
+         }
+      }
+
+      if (count > 1)
+         outside = nir_bcsel(b, shown, outside, nir_imm_int(b, 0xffff));
+      hidden = hidden ? nir_iand(b, hidden, outside) : outside;
+   }
+
+   /* No viewport shows the pixel. The scissors have all of them hidden, so this
+    * does not happen, but keep the pixel as it is. */
+   if (count > 1)
+      hidden = nir_bcsel(b, nir_ieq_imm(b, hidden, 0xffff), nir_imm_int(b, 0),
+                         hidden);
+
+   return nir_u2u16(b, hidden);
+}
 
 static bool
 d3d_float_rt_classify(enum pipe_format format, bool *is_f16)
@@ -1113,6 +1169,15 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          nir_load_exported_agx(b, 1, 16, .base = AGX_ABI_FOUT_WRITE_SAMPLES);
    }
 
+   if (key->viewport_cuts) {
+      nir_def *inside = nir_ixor(
+         b, samples_outside_viewports(b, key->viewport_cuts,
+                                      key->viewport_cut_root_B),
+         nir_imm_intN_t(b, 0xff, 16));
+      write_samples =
+         write_samples ? nir_iand(b, write_samples, inside) : inside;
+   }
+
    if (key->defer_api_sample_mask) {
       nir_def *api_mask = nir_imm_intN_t(b, key->api_sample_mask, 16);
       write_samples = write_samples ? nir_iand(b, write_samples, api_mask)
@@ -1736,10 +1801,12 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          preserve_only = reads_tile &&
                          !b->shader->info.fs.uses_sample_shading &&
                          !key->native_epilog;
-         /* Alpha-to-coverage updates the coverage once for the pixel, ahead
-          * of the samples: not every caller joins an update for each. */
-         preserve_only |= key->blend.alpha_to_coverage && !key->native_spills &&
-                          !key->native_epilog;
+         /* Alpha-to-coverage and the edges of a viewport update the coverage
+          * once for the pixel, ahead of the samples: not every caller joins an
+          * update for each. */
+         preserve_only |=
+            (key->blend.alpha_to_coverage || key->viewport_cuts) &&
+            !key->native_spills && !key->native_epilog;
          b->shader->info.fs.uses_sample_shading |= reads_tile;
       }
       if (key->m5_coverage)
@@ -1759,6 +1826,22 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          NIR_PASS(_, b->shader, agx_nir_lower_sample_mask_m5);
       else
          NIR_PASS(_, b->shader, agx_nir_lower_sample_mask);
+   }
+
+   /* The sample loop also has the lookup of the samples outside in it. With
+    * many viewports that costs too much for nir_opt_loop_unroll(). A loop would
+    * then stay around the tile accesses and the depth/stencil write, where
+    * agx_nir_hoist_g17p_zs_writes() cannot move the write. So always unroll it,
+    * as happens without the lookup. Its copies are all the same and become one.
+    */
+   if (key->viewport_cuts) {
+      foreach_list_typed(nir_cf_node, node, node, &b->impl->body) {
+         if (node->type != nir_cf_node_loop)
+            continue;
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (loop->control == nir_loop_control_none)
+            loop->control = nir_loop_control_unroll;
+      }
    }
 
    /* M5 writes whole-pixel depth or stencil alone in one covered-sample
@@ -1825,10 +1908,12 @@ agx_nir_fs_epilog_ex(nir_builder *b, const struct agx_fs_epilog_key *key,
 {
    if (res)
       *res = (struct agx_fs_epilog_result){0};
-   if (!key->g17p_tile_formats && !key->native_epilog)
+   if (!key->g17p_tile_formats && !key->native_epilog) {
+      assert(!key->viewport_cuts && "AGX2 has them in the prolog");
       agx_nir_fs_epilog_agx2(b, key);
-   else
+   } else {
       agx_nir_fs_epilog_native(b, key, res);
+   }
 }
 
 void
@@ -2427,10 +2512,22 @@ agx_nir_fs_prolog(nir_builder *b, const void *key_)
    b->shader->info.stage = MESA_SHADER_FRAGMENT;
    b->shader->info.name = "FS prolog";
 
-   /* First, insert code for any emulated features */
+   /* First, insert code for any emulated features. Kill samples that are NOT
+    * covered by the API mask, or that no viewport contains, all at once.
+    */
+   nir_def *killed = NULL;
+   if (key->viewport_cuts) {
+      killed = samples_outside_viewports(b, key->viewport_cuts,
+                                         key->viewport_cut_root_B);
+   }
+
    if (key->api_sample_mask != 0xff) {
-      /* Kill samples that are NOT covered by the mask */
-      nir_demote_samples(b, nir_imm_intN_t(b, key->api_sample_mask ^ 0xff, 16));
+      nir_def *masked = nir_imm_intN_t(b, key->api_sample_mask ^ 0xff, 16);
+      killed = killed ? nir_ior(b, killed, masked) : masked;
+   }
+
+   if (killed) {
+      nir_demote_samples(b, killed);
       b->shader->info.fs.uses_discard = true;
    }
 
