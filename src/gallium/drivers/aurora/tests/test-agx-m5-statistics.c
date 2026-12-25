@@ -487,6 +487,44 @@ test_many_draws(struct pipe_context *pctx, const char *name,
    pctx->flush(pctx, NULL, 0);
 }
 
+/* M5 does not launch the kernels that copy a result to a buffer and that clear a
+ * buffer. The CPU has to do both, or the batch and the data are lost. */
+static void
+test_buffers(struct pipe_context *pctx, struct pipe_screen *screen,
+             const struct pipe_draw_info *info, unsigned count,
+             uint64_t vertices)
+{
+   uint32_t data[16];
+   memset(data, 0xff, sizeof(data));
+   struct pipe_resource *buf = pipe_buffer_create_with_data(
+      pctx, PIPE_BIND_QUERY_BUFFER, PIPE_USAGE_DEFAULT, sizeof(data), data);
+   CHECK(buf);
+
+   const struct pipe_draw_start_count_bias draw = {.count = count};
+   struct pipe_query *query = pctx->create_query(
+      pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE, PIPE_STAT_QUERY_IA_VERTICES);
+   CHECK(query && pctx->begin_query(pctx, query));
+   pctx->draw_vbo(pctx, info, 0, NULL, &draw, 1);
+   CHECK(pctx->end_query(pctx, query));
+   pctx->get_query_result_resource(pctx, query, PIPE_QUERY_WAIT,
+                                   PIPE_QUERY_TYPE_U64, 0, buf, 8);
+   pctx->destroy_query(pctx, query);
+
+   uint64_t value;
+   pipe_buffer_read(pctx, buf, 8, sizeof(value), &value);
+   expect("query buffer", "input vertices", value, vertices);
+
+   /* 16 bytes at a time, then 4 */
+   const uint32_t clear[] = {0x01020304, 0x05060708};
+   pctx->clear_buffer(pctx, buf, 0, sizeof(data), &clear[0], 4);
+   pctx->clear_buffer(pctx, buf, 4, 8, &clear[1], 4);
+   pipe_buffer_read(pctx, buf, 0, sizeof(data), data);
+   for (unsigned i = 0; i < ARRAY_SIZE(data); ++i)
+      expect("clear of a buffer", "word", data[i], clear[i == 1 || i == 2]);
+
+   pipe_resource_reference(&buf, NULL);
+}
+
 static struct pipe_resource *
 create_target(struct pipe_screen *screen, unsigned samples)
 {
@@ -680,6 +718,9 @@ main(void)
    };
    pctx->bind_gs_state(pctx, gs);
    test_cpu_stages(pctx, "geometry shader", &triangles, 6, expected);
+
+   test_buffers(pctx, screen, &triangles, 6,
+                expected[PIPE_STAT_QUERY_IA_VERTICES]);
 
    /* A vertex that two triangles use can be shaded once or twice. */
    expected[PIPE_STAT_QUERY_VS_INVOCATIONS] = NOT_CHECKED;
