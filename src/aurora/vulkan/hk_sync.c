@@ -5194,6 +5194,7 @@ hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
    cs->sync.heap_reset_only = false;
    cs->sync.kind |= HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   cs->fs2cs_flushed = false;
    note_last(cmd, cs);
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_kinds(cmd, cs->sync.kind, dep);
@@ -6051,6 +6052,8 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
    /* The stream absorbs the requirement of the work it now carries. */
    hk_sync_stream_wait(cs, dep);
    cs->sync.kind |= kinds;
+   if (kinds & HK_SYNC_GFX)
+      cs->fs2cs_flushed = false;
    if (cs->sync.kind != HK_SYNC_GFX)
       cs->sync.kind |= HK_SYNC_GFX_MEM;
    note_last(cmd, cs);
@@ -9089,6 +9092,7 @@ hk_sync_heap_used(struct hk_cmd_buffer *cmd)
       post->sync.heap_reset_only = false;
       if (!(post->sync.kind & HK_SYNC_GFX)) {
          post->sync.kind |= HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+         post->fs2cs_flushed = false;
          note_last(cmd, post);
       }
       hk_sync_stream_wait_all(cmd, post);

@@ -3512,6 +3512,14 @@ struct hk_cs {
     * Cleared on a wide-visibility flush or at stream close (stream merges
     * into an indirect-groups successor upgrade via has_indirect_groups). */
    bool pending_indirect_geom_flush;
+   /* G15 CDM: when pending_indirect_geom_flush was armed while cs->current ==
+    * cs->strong_flush_end in the active uncleaned chunk, points to that
+    * recorded strong flush word (0x60001560) so a later Mode-1 GROUPS_MODE
+    * launch with no intervening pending work can upgrade it in place to
+    * wide-visibility 0x600215fe instead of emitting a second flush. Cleared on
+    * chunk switch (hk_ensure_cs_has_space()), wide flush, stream close, or
+    * merge. */
+   uint32_t *pending_indirect_geom_word;
    /* AGX3 CDM: this stream emits a direct-CDM indirect launch (Mode-1
     * GROUPS_MODE or Mode-2 INDIRECT_LOCAL). On G15, merging a predecessor CDM
     * stream ahead of it must separate them with wide-visibility 0x600215fe. */
@@ -3586,6 +3594,13 @@ struct hk_cs {
    /* Bloom of color attachments written by FS2CS dispatches in this CDM stream
     * since the last strong visibility flush (cleared on strong flush). */
    uint64_t fs2cs_dirty_att_bloom;
+   /* True after a strong visibility flush drained all prior FS2CS /
+    * graphics-kind writes in this CDM stream; cleared whenever new
+    * HK_SYNC_GFX work is appended to the stream. Keeps cs->sync.kind's
+    * HK_SYNC_GFX bit intact for cross-stream queue sync while letting
+    * subsequent pure-compute barriers and stream close stop treating the
+    * stream as holding unflushed FS2CS writes. */
+   bool fs2cs_flushed;
    /* What those dispatches read since then. */
    struct hk_fs2cs_reads fs2cs_reads;
 
@@ -5071,6 +5086,13 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
+      a->pending_indirect_geom_word = NULL;
+      if (a->current == a->strong_flush_end)
+         a->fs2cs_flushed = true;
+      else if (b->sync.kind & HK_SYNC_GFX)
+         a->fs2cs_flushed =
+            ((a->sync.kind & HK_SYNC_GFX) ? a->fs2cs_flushed : true) &&
+            b->fs2cs_flushed;
       a->has_unflushed_xfer_write = false;
       a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
@@ -5110,6 +5132,13 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
+      a->pending_indirect_geom_word = NULL;
+      if (a->current == a->strong_flush_end)
+         a->fs2cs_flushed = true;
+      else if (b->sync.kind & HK_SYNC_GFX)
+         a->fs2cs_flushed =
+            ((a->sync.kind & HK_SYNC_GFX) ? a->fs2cs_flushed : true) &&
+            b->fs2cs_flushed;
       a->has_unflushed_xfer_write = false;
       a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
@@ -7051,6 +7080,13 @@ bool hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
                                        const struct hk_cs *cs,
                                        uint64_t sparse_map_addr,
                                        enum agx_cdm_mode mode);
+void hk_g17p_ensure_indirect_groups_flush(struct hk_cmd_buffer *cmd,
+                                          struct hk_cs *cs,
+                                          bool force_if_cmds);
+bool hk_fs2cs_needs_ssbo_flush(struct hk_cmd_buffer *cmd,
+                               const struct hk_cs *cs,
+                               const struct hk_shader *s,
+                               const struct hk_linked_shader *linked);
 
 /* Whether an indirect compute launch of this mode may join
  * hk_cs::pending_indirect. An acceleration-structure build orders every launch
@@ -9999,6 +10035,13 @@ hk_fs2cs_cs_coalesceable(const struct hk_cs *cs)
           !cs->timestamp.end.event;
 }
 
+static inline bool
+hk_cs_has_unflushed_fs2cs(const struct hk_device *dev, const struct hk_cs *cs)
+{
+   return cs && hk_fs2cs_supported_chip(dev->dev.chip) &&
+          (cs->sync.kind & HK_SYNC_GFX) && !cs->fs2cs_flushed;
+}
+
 static inline void
 hk_fs2cs_end_deferred_cdm(struct hk_cmd_buffer *cmd)
 {
@@ -11248,11 +11291,16 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    cs->anatomy_strong_tails++;
    cs->strong_flush_end = cs->current;
    cs->weak_barrier_end = NULL;
+   cs->pending_ssbo_barrier_end = NULL;
+   cs->pending_ssbo_image_flush = false;
+   cs->pending_indirect_arg_flush = false;
+   cs->pending_memory_read_flush = false;
    cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
    if (cmd->vk.base.device &&
        agx_chip_indirect_geometry_flush(hk_cmd_buffer_device(cmd)->dev.chip)) {
       cs->memory_flush_end = cs->current;
       cs->pending_indirect_geom_flush = false;
+      cs->pending_indirect_geom_word = NULL;
    }
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
