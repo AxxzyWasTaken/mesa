@@ -528,6 +528,85 @@ TEST(M5PackedLOD, G18GSharedPackedLod2DAnd3DTranscodeAndSkipRelay)
    }
 }
 
+/* Two in-flight plain 2D samples with a level or bias each, in a program that
+ * uses registers past half 126, so that no relay fits below half 128. */
+TEST(M5PackedLOD, G18GPlainSamplesStageTheirLevelWithoutARelay)
+{
+   for (bool bias : {false, true}) {
+      for (bool live : {false, true}) {
+         SCOPED_TRACE(::testing::Message() << "bias=" << bias
+                                           << " live=" << live);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = AGX_CHIP_G18G;
+         key.dev.emit_agx3d = true;
+         key.fs.ignore_tib_dependencies = true;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->max_reg = 159;
+
+         for (unsigned i = 0; i < 2; ++i) {
+            agx_index lod = agx_register(6 + i, AGX_SIZE_16);
+            lod.discard = !live;
+            agx_index coords = agx_register(8 + i * 8, AGX_SIZE_32);
+            coords.channels_m1 = 1;
+            coords.discard = true;
+            agx_index result = agx_register(24 + i * 8, AGX_SIZE_32);
+            result.channels_m1 = 3;
+            agx_instr *I = agx_texture_sample_to(
+               b, result, coords, lod, agx_zero(), agx_immediate(i),
+               agx_zero(), agx_null(), AGX_DIM_2D,
+               bias ? AGX_LOD_MODE_AUTO_LOD_BIAS : AGX_LOD_MODE_LOD_MIN, 0,
+               false, false, false, AGX_GATHER_NONE, false);
+            I->mask = 15;
+         }
+         agx_stop(b);
+
+         util_dynarray bin;
+         util_dynarray_init(&bin, mem);
+
+         /* Direct staging consumes its source, so a live one needs the relay. */
+         if (live) {
+            EXPECT_FALSE(agx3_pack_binary(b->shader, &bin));
+            ralloc_free(mem);
+            continue;
+         }
+
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         EXPECT_EQ(b->shader->max_reg, 159u);
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << (why ? why : "?") << " at " << fail_off;
+
+         /* Each level goes to word 4 of the block of its sample's slot. */
+         const uint8_t *code = (const uint8_t *)bin.data;
+         unsigned packs = 0;
+         for (size_t off = 0; off < bin.size;) {
+            const char *display = NULL;
+            const signed len =
+               agx3d_instr_length(code + off, bin.size - off, &display);
+            ASSERT_GT(len, 0);
+            uint64_t f[AGX3_MAX_FIELDS] = {};
+            if (agx3_decode(&agx3d_table, code + off, (unsigned)len,
+                            AGX3_MN_pack_smpir, f) >= 0) {
+               EXPECT_EQ(f[5], 4u + 8u * packs);
+               EXPECT_EQ(f[9], 5u);
+               EXPECT_EQ(f[16], 6u + packs);
+               EXPECT_EQ(f[27], 1u);
+               packs++;
+            }
+            off += (unsigned)len;
+         }
+         EXPECT_EQ(packs, 2u);
+         ralloc_free(mem);
+      }
+   }
+}
+
 TEST(M5PackedLOD, G18GLoopInvariantAndPostCseScalarLodPacks)
 {
    agx_shader_key key = {};
