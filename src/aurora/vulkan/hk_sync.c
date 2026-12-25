@@ -7203,6 +7203,7 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    hk_sync_att_list_intersect(&into->sync.excl_atts, &from->sync.excl_atts);
    into->sync.vtx_img_full |= from->sync.vtx_img_full;
    into->sync.read_img_bloom |= from->sync.read_img_bloom;
+   into->m5_read_img_view_bloom |= from->m5_read_img_view_bloom;
    into->sync.read_img_desc_gen = 0;
    into->sync.read_img_def_gen = 0;
    into->sync.att_exact &= from->sync.att_exact;

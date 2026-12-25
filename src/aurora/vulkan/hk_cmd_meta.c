@@ -13602,11 +13602,13 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
       hk_cmd_buffer_end_compute(cmd);
 
    const bool hold_clears =
-      cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs;
+      cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs ||
+      cmd->state.pending_dual_store.cs;
    if (hold_clears) {
       for (uint32_t i = 0;
            i < pending.batch.count &&
-           (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs);
+           (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs ||
+            cmd->state.pending_dual_store.cs);
            ++i) {
          const struct hk_copy_region *r = &cmd->copy_regions[i];
          hk_deferred_clears_hold_buffer(cmd, r->src, r->size);
@@ -13855,12 +13857,14 @@ hk_copy_buffer_now(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
    if (dev->g17p_storage_decomp.enabled)
       cmd->g17p_storage.writes_buffer_mem = true;
 
-   if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs) {
+   if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs ||
+       cmd->state.pending_dual_store.cs) {
       VK_FROM_HANDLE(hk_buffer, src, info->srcBuffer);
       VK_FROM_HANDLE(hk_buffer, dst, info->dstBuffer);
       for (uint32_t r = 0;
            r < info->regionCount &&
-           (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs);
+           (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs ||
+            cmd->state.pending_dual_store.cs);
            ++r) {
          const VkBufferCopy2 *region = &info->pRegions[r];
          hk_deferred_clears_hold_buffer_range(cmd, src, region->srcOffset,
@@ -14142,7 +14146,8 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
       cmd->g17p_storage.writes_buffer_mem = true;
 
-   if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs) {
+   if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs ||
+       cmd->state.pending_dual_store.cs) {
       VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
       hk_deferred_clears_hold_buffer_range(
          cmd, buffer, dstOffset,
@@ -14215,7 +14220,8 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 
    hk_copy_pending_drain(cmd);
 
-   if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs) {
+   if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs ||
+       cmd->state.pending_dual_store.cs) {
       hk_deferred_clears_hold_buffer_range(cmd, dst_buf, dstOffset, dstRange,
                                            false);
    }
@@ -14435,7 +14441,8 @@ hk_marker_pending_write(struct hk_cmd_buffer *cmd, bool before_render)
       const struct hk_marker_write *w = &m.writes[i];
       /* Clears and pending depth/stencil stores after the markers can stay
        * live when the marker writes disjoint memory. */
-      if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs) {
+      if (cmd->state.deferred_clear_count || cmd->state.pending_z_store.cs ||
+          cmd->state.pending_dual_store.cs) {
          hk_deferred_clears_hold_buffer_range(cmd, w->buffer, w->offset,
                                               sizeof(uint32_t), false);
       }
@@ -14625,8 +14632,9 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
       else
          hk_deferred_clears_hold_buffer_range(cmd, buffer, dstOffset,
                                               sizeof(uint32_t), false);
-   } else if (cmd->state.pending_z_store.cs && !cmd->sync.in_pass &&
-              !cmd->current_cs.gfx) {
+   } else if ((cmd->state.pending_z_store.cs ||
+               cmd->state.pending_dual_store.cs) &&
+              !cmd->sync.in_pass && !cmd->current_cs.gfx) {
       hk_deferred_clears_hold_buffer_range(cmd, buffer, dstOffset,
                                            sizeof(uint32_t), false);
    }

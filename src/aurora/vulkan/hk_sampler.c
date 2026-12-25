@@ -347,6 +347,57 @@ hk_sampler_add(struct hk_device *dev, const struct hk_sampler_capture *replay,
    return hk_sampler_heap_add(dev, desc, out);
 }
 
+static bool
+hk_sampler_info_copy_1to1_safe(const struct hk_physical_device *pdev,
+                               const VkSamplerCreateInfo *info,
+                               VkSamplerReductionMode reduction_mode,
+                               bool d3d_nearest_mip)
+{
+   /* Evaluate strictly on the state encoded in the packed hardware sampler
+    * descriptor so deduplicated heap entries agree across all VkSamplers that
+    * share them. Software-side fields (Gen4 mipLodBias, emulated MIN/MAX
+    * reduction, YCbCr) are checked directly on the bound descriptor by the
+    * dual-store matcher.
+    *
+    * Anisotropy is safe for 1:1 fullscreen affine copies over >= 2x2 surfaces
+    * because du/dx = 1/W, dv/dy = 1/H, du/dy = dv/dx = 0 yields an isotropic
+    * 1:1 Jacobian (P_max = P_min = 1 -> N = 1, lambda = 0). */
+   const bool hw_has_lod_bias =
+      agx_chip_sampler_has_lod_bias(pdev->dev.chip);
+   const bool hw_bias_ok =
+      !hw_has_lod_bias ||
+      info->mipLodBias == 0.0f ||
+      (d3d_nearest_mip &&
+       info->mipLodBias == HK_D3D_NEAREST_MIP_BIAS &&
+       info->magFilter == info->minFilter);
+   const bool point_reduction_noop =
+      info->magFilter == VK_FILTER_NEAREST &&
+      info->minFilter == VK_FILTER_NEAREST &&
+      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+      !info->anisotropyEnable && !info->compareEnable;
+   const bool hw_reduction_ok =
+      !hk_chip_has_native_sampler_minmax(pdev->dev.chip) ||
+      reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE ||
+      point_reduction_noop;
+
+   return !info->compareEnable &&
+          !info->unnormalizedCoordinates &&
+          info->minLod <= 0.0f &&
+          info->maxLod >= 0.0f &&
+          hw_bias_ok &&
+          hw_reduction_ok &&
+          (info->magFilter == VK_FILTER_NEAREST ||
+           info->magFilter == VK_FILTER_LINEAR) &&
+          (info->minFilter == VK_FILTER_NEAREST ||
+           info->minFilter == VK_FILTER_LINEAR) &&
+          (!d3d_nearest_mip || info->mipLodBias == 0.0f ||
+           info->magFilter == info->minFilter) &&
+          ((info->magFilter == VK_FILTER_NEAREST &&
+            info->minFilter == VK_FILTER_NEAREST) ||
+           (info->addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
+            info->addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER));
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateSampler(VkDevice device,
                  const VkSamplerCreateInfo *info /* pCreateInfo */,
@@ -607,6 +658,9 @@ hk_CreateSampler(VkDevice device,
       return result;
    }
 
+   sampler->plane_hw_copy_1to1_safe[sampler->plane_count] =
+      hk_sampler_info_copy_1to1_safe(pdev, hw_info, reduction_mode,
+                                     d3d_nearest_mip);
    sampler->plane_count++;
 
    /* In order to support CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT, we
@@ -651,6 +705,9 @@ hk_CreateSampler(VkDevice device,
             return result;
          }
 
+         sampler->plane_hw_copy_1to1_safe[sampler->plane_count] =
+            hk_sampler_info_copy_1to1_safe(pdev, &plane2_info, reduction_mode,
+                                           d3d_nearest_mip);
          sampler->plane_count++;
       }
    } else if (custom_border || deferred_rgba4_border) {
@@ -677,6 +734,9 @@ hk_CreateSampler(VkDevice device,
          return result;
       }
 
+      sampler->plane_hw_copy_1to1_safe[sampler->plane_count] =
+         hk_sampler_info_copy_1to1_safe(pdev, hw_info, reduction_mode,
+                                        d3d_nearest_mip);
       sampler->plane_count++;
 
       if (deferred_rgba4_border) {
@@ -693,6 +753,9 @@ hk_CreateSampler(VkDevice device,
                               pAllocator);
             return result;
          }
+         sampler->rgba4_hw_copy_1to1_safe =
+            hk_sampler_info_copy_1to1_safe(pdev, info, reduction_mode,
+                                           d3d_nearest_mip);
       }
 
       /* We also need to record the border.
@@ -741,6 +804,9 @@ hk_CreateSampler(VkDevice device,
             hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
             return result;
          }
+         sampler->plane_unbiased_copy_1to1_safe[plane] =
+            hk_sampler_info_copy_1to1_safe(pdev, &minmax_point_info,
+                                           reduction_mode, d3d_nearest_mip);
       }
    } else if (agx_chip_sampler_has_lod_bias(pdev->dev.chip) &&
               info->mipLodBias != 0.0f) {
@@ -769,6 +835,9 @@ hk_CreateSampler(VkDevice device,
             hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
             return result;
          }
+         sampler->plane_unbiased_copy_1to1_safe[plane] =
+            hk_sampler_info_copy_1to1_safe(pdev, &unbiased_info, reduction_mode,
+                                           d3d_nearest_mip);
       }
 
       if (deferred_rgba4_border) {
@@ -786,45 +855,38 @@ hk_CreateSampler(VkDevice device,
                               pAllocator);
             return result;
          }
+         sampler->rgba4_unbiased_copy_1to1_safe =
+            hk_sampler_info_copy_1to1_safe(pdev, &unbiased_info, reduction_mode,
+                                           d3d_nearest_mip);
       }
    }
 
    *pSampler = hk_sampler_to_handle(sampler);
 
    sampler->copy_1to1_safe =
-      !info->compareEnable &&
-      !info->unnormalizedCoordinates &&
-      (!info->anisotropyEnable || info->maxAnisotropy <= 1.0f) &&
-      info->minLod <= 0.0f &&
-      info->maxLod >= 0.0f &&
       api_mip_lod_bias == 0.0f &&
-      (info->magFilter == VK_FILTER_NEAREST ||
-       info->magFilter == VK_FILTER_LINEAR) &&
-      (info->minFilter == VK_FILTER_NEAREST ||
-       info->minFilter == VK_FILTER_LINEAR) &&
-      (!d3d_nearest_mip || info->magFilter == info->minFilter) &&
       sampler->vk.ycbcr_conversion == NULL &&
       reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE &&
       !needs_minmax_emu &&
-      ((info->magFilter == VK_FILTER_NEAREST &&
-        info->minFilter == VK_FILTER_NEAREST) ||
-       (info->addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
-        info->addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER));
+      hk_sampler_info_copy_1to1_safe(pdev, info, reduction_mode,
+                                     d3d_nearest_mip);
    sampler->copy_1to1_safe_noted = true;
    for (uint8_t plane = 0; plane < sampler->plane_count; ++plane) {
-      const bool plane_safe = plane == 0 && sampler->copy_1to1_safe;
-      hk_sampler_heap_note_copy_1to1_safe(dev, sampler->planes[plane].hw,
-                                          plane_safe, +1);
+      hk_sampler_heap_note_copy_1to1_safe(
+         dev, sampler->planes[plane].hw,
+         sampler->plane_hw_copy_1to1_safe[plane], +1);
       if (sampler->planes[plane].unbiased)
          hk_sampler_heap_note_copy_1to1_safe(
-            dev, sampler->planes[plane].unbiased, plane_safe, +1);
+            dev, sampler->planes[plane].unbiased,
+            sampler->plane_unbiased_copy_1to1_safe[plane], +1);
    }
    if (sampler->rgba4_clamp_1_hw)
-      hk_sampler_heap_note_copy_1to1_safe(dev, sampler->rgba4_clamp_1_hw, false,
-                                          +1);
+      hk_sampler_heap_note_copy_1to1_safe(dev, sampler->rgba4_clamp_1_hw,
+                                          sampler->rgba4_hw_copy_1to1_safe, +1);
    if (sampler->rgba4_clamp_1_unbiased)
-      hk_sampler_heap_note_copy_1to1_safe(dev, sampler->rgba4_clamp_1_unbiased,
-                                          false, +1);
+      hk_sampler_heap_note_copy_1to1_safe(
+         dev, sampler->rgba4_clamp_1_unbiased,
+         sampler->rgba4_unbiased_copy_1to1_safe, +1);
 
    return VK_SUCCESS;
 }
@@ -841,19 +903,22 @@ hk_DestroySampler(VkDevice device, VkSampler _sampler,
 
    if (sampler->copy_1to1_safe_noted) {
       for (uint8_t plane = 0; plane < sampler->plane_count; ++plane) {
-         const bool plane_safe = plane == 0 && sampler->copy_1to1_safe;
-         hk_sampler_heap_note_copy_1to1_safe(dev, sampler->planes[plane].hw,
-                                             plane_safe, -1);
+         hk_sampler_heap_note_copy_1to1_safe(
+            dev, sampler->planes[plane].hw,
+            sampler->plane_hw_copy_1to1_safe[plane], -1);
          if (sampler->planes[plane].unbiased)
             hk_sampler_heap_note_copy_1to1_safe(
-               dev, sampler->planes[plane].unbiased, plane_safe, -1);
+               dev, sampler->planes[plane].unbiased,
+               sampler->plane_unbiased_copy_1to1_safe[plane], -1);
       }
       if (sampler->rgba4_clamp_1_hw)
-         hk_sampler_heap_note_copy_1to1_safe(dev, sampler->rgba4_clamp_1_hw,
-                                             false, -1);
+         hk_sampler_heap_note_copy_1to1_safe(
+            dev, sampler->rgba4_clamp_1_hw,
+            sampler->rgba4_hw_copy_1to1_safe, -1);
       if (sampler->rgba4_clamp_1_unbiased)
          hk_sampler_heap_note_copy_1to1_safe(
-            dev, sampler->rgba4_clamp_1_unbiased, false, -1);
+            dev, sampler->rgba4_clamp_1_unbiased,
+            sampler->rgba4_unbiased_copy_1to1_safe, -1);
    }
 
    for (uint8_t plane = 0; plane < sampler->plane_count; plane++) {

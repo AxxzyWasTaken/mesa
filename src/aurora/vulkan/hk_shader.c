@@ -20345,6 +20345,7 @@ hk_first_fan_variant_sync(struct hk_shader *main)
    variant->info.fs.has_input_attachments = main->info.fs.has_input_attachments;
    variant->info.fs.input_attachment_mask = main->info.fs.input_attachment_mask;
    variant->info.fs.uses_sample_shading = main->info.fs.uses_sample_shading;
+   variant->info.fs.copy_1to1 = main->info.fs.copy_1to1;
    variant->info.reads_external_memory = main->info.reads_external_memory;
    variant->info.reads_ubo = main->info.reads_ubo;
    variant->info.reads_global_memory = main->info.reads_global_memory;
@@ -20366,6 +20367,8 @@ hk_fs_finalize_reads_external(struct hk_shader *shader,
       shader->info.agx3_gen1_fragment_rq;
    hk_first_fan_variant_sync(shader);
    if (shader->static_tests_variant) {
+      shader->static_tests_variant->info.fs.copy_1to1 =
+         shader->info.fs.copy_1to1;
       shader->static_tests_variant->info.reads_external_memory =
          shader->info.reads_external_memory;
       shader->static_tests_variant->info.reads_ubo = shader->info.reads_ubo;
@@ -21724,6 +21727,7 @@ struct hk_tier1_source {
    uint8_t static_set_mask;
    bool has_input_attachments;
    uint8_t input_attachment_mask;
+   struct hk_fs_copy_1to1 fs_copy;
    bool g17p_collapsed_sample_shading;
    bool api_reads_external_memory;
    bool api_reads_ubo;
@@ -21889,7 +21893,7 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
-   static const char tag[] = "hk tier1 variant v3";
+   static const char tag[] = "hk tier1 variant v4";
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
    _mesa_blake3_update(&ctx, &binary_version, sizeof(binary_version));
    _mesa_blake3_update(&ctx, &dev->dev.chip, sizeof(dev->dev.chip));
@@ -22195,6 +22199,7 @@ hk_tier1_reopt_compile(struct hk_tier1_reopt *reopt,
    if (reopt->stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs.has_input_attachments |= src->has_input_attachments;
       shader->info.fs.input_attachment_mask = src->input_attachment_mask;
+      shader->info.fs.copy_1to1 = src->fs_copy;
       if (src->g17p_collapsed_sample_shading)
          shader->info.fs.uses_sample_shading = true;
       hk_fs_finalize_reads_external(shader, src->api_reads_external_memory,
@@ -22511,6 +22516,8 @@ hk_tier1_source_deserialize(struct hk_device *dev, struct blob_reader *blob,
    src->nir = (void *)nir;
    src->nir_size = nir_size;
    src->nir_options = hk_tier1_source_nir_options(dev, src, obj->vk.stage);
+   if (obj->vk.stage == MESA_SHADER_FRAGMENT)
+      src->fs_copy = tier0->info.fs.copy_1to1;
 }
 
 bool
@@ -26940,6 +26947,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                .static_set_mask = static_set_mask,
                .has_input_attachments = has_ia,
                .input_attachment_mask = ia_mask,
+               .fs_copy = fs_copy,
                .g17p_collapsed_sample_shading = g17p_collapsed_sample_shading,
                .api_reads_external_memory = api_reads_external_memory,
                .api_reads_ubo = api_reads_ubo,
@@ -32186,6 +32194,17 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          struct hk_shader tier1_shader = {0};
          bool refused;
          if (hk_tier1_variant_load(dev, &tier1_shader, tier1_key, &refused)) {
+            if (obj->vk.stage == MESA_SHADER_FRAGMENT &&
+                tier1_shader.info.fs.copy_1to1.kind == HK_FS_COPY_NONE &&
+                obj->variants[0].info.fs.copy_1to1.kind != HK_FS_COPY_NONE) {
+               tier1_shader.info.fs.copy_1to1 =
+                  obj->variants[0].info.fs.copy_1to1;
+               hk_first_fan_variant_sync(&tier1_shader);
+               if (tier1_shader.static_tests_variant) {
+                  tier1_shader.static_tests_variant->info.fs.copy_1to1 =
+                     tier1_shader.info.fs.copy_1to1;
+               }
+            }
             if (obj->variants[0].fs2cs_nir &&
                 !tier1_shader.info.fs.has_input_attachments &&
                 !tier1_shader.info.writes_external_memory &&

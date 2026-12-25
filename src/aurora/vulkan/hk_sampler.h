@@ -44,12 +44,19 @@ struct hk_sampler {
     * (mag/min filter, anisotropy, comparison, unnormalized coordinates, YCbCr,
     * reduction mode) makes +1/64 a no-op at explicit level 0. */
    bool d3d_nearest_mip_noop_at_zero;
-   /* Provably identity-safe when sampling pixel centers at mip 0 of a 2D
-    * image (isotropic, non-compare, normalized, zero API bias, weighted
-    * average, no border/YCbCr/min-max emulation, and non-border wrap when
-    * linear-filtered). */
+   /* Provably identity-safe when sampling pixel centers at mip 0 of a >= 2x2
+    * 2D image (non-compare, normalized, zero API bias, weighted average, no
+    * border/YCbCr/min-max emulation, and non-border wrap when linear-filtered).
+    * Per-slot booleans record the exact flag passed to
+    * hk_sampler_heap_note_copy_1to1_safe() for each hardware heap entry so
+    * deduplicated slots are evaluated from their own packed hardware state and
+    * unbalanced refcounts cannot occur on destroy. */
    bool copy_1to1_safe;
    bool copy_1to1_safe_noted;
+   bool plane_hw_copy_1to1_safe[2];
+   bool plane_unbiased_copy_1to1_safe[2];
+   bool rgba4_hw_copy_1to1_safe;
+   bool rgba4_unbiased_copy_1to1_safe;
 
    uint8_t plane_count;
    uint16_t lod_bias_fp16;

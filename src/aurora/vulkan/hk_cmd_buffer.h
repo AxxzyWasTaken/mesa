@@ -8678,6 +8678,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (unlikely(cmd->state.pending_msaa_resolve.cs))
       cmd->state.pending_msaa_resolve.cs = NULL;
    if (unlikely(cmd->state.pending_dual_store.cs) &&
+       !cmd->state.deferred_clear_hold &&
        (compute || !cmd->state.pending_dual_store.copy_pass_active ||
         ptr != &cmd->current_cs.gfx)) {
       cmd->state.pending_dual_store.cs = NULL;

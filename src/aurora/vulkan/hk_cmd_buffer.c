@@ -2210,8 +2210,15 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       &cmd->vk.base.device->dispatch_table;
    const struct hk_conditional_render_state primary_conditional =
       cmd->state.conditional;
+   const struct hk_pending_dual_store saved_dual_store =
+      (!cmd->state.deferred_clear_count && !primary_conditional.active &&
+       cmd->state.pending_dual_store.cs != NULL)
+         ? cmd->state.pending_dual_store
+         : (struct hk_pending_dual_store){0};
 
    hk_flush_deferred_clears(cmd);
+   if (saved_dual_store.cs)
+      cmd->state.pending_dual_store = saved_dual_store;
    if (cmd->current_cs.cs) {
       cmd->state.cs.cdm_barrier_full_needed = true;
       cmd->state.cs.cdm_barrier_war_only = false;
@@ -16143,8 +16150,42 @@ hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
       }
    }
 
+   /* The same holds for the images of a pending dual-store copy candidate. */
+   if (cmd->state.pending_dual_store.cs) {
+      const struct hk_image *ds_images[3] = {
+         cmd->state.pending_dual_store.src_image,
+         cmd->state.pending_dual_store.z_image,
+         cmd->state.pending_dual_store.s_image,
+      };
+      for (unsigned k = 0; k < ARRAY_SIZE(ds_images) &&
+                           cmd->state.pending_dual_store.cs; ++k) {
+         const struct hk_image *img = ds_images[k];
+         if (!img)
+            continue;
+         if (hk_image_va_unknown_or_external(img) ||
+             (size && (!addr || addr + size < addr))) {
+            cmd->state.pending_dual_store.cs = NULL;
+            cmd->state.pending_dual_store.copy_pass_active = false;
+            break;
+         }
+         if (size) {
+            for (unsigned p = 0; p < img->plane_count; ++p) {
+               const uint64_t base = img->planes[p].addr;
+               const uint64_t end = base + img->planes[p].layout.size_B;
+               if (addr < end && base < addr + size) {
+                  cmd->state.pending_dual_store.cs = NULL;
+                  cmd->state.pending_dual_store.copy_pass_active = false;
+                  break;
+               }
+            }
+         }
+      }
+   }
+
    if (!cmd->state.deferred_clear_count) {
-      cmd->state.deferred_clear_hold = cmd->state.pending_z_store.cs != NULL;
+      cmd->state.deferred_clear_hold =
+         cmd->state.pending_z_store.cs != NULL ||
+         cmd->state.pending_dual_store.cs != NULL;
       return;
    }
 

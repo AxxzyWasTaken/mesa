@@ -1419,11 +1419,46 @@ test_try_fold_image_copy(void)
       fold_fixture_fini(&f);
    }
 
-   /* Refusal 3: AGX2 gfx_reads_images set. */
+   /* Refusal 3: AGX2 gfx_reads_images set (non-attachment dst). */
    {
       struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G13G);
       f.cs.gfx_reads_images = true;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+
+   /* Attachment-capable dst uses m5_read_img_view_bloom: unrelated texel-buffer
+    * / non-attachment poison on sync.read_img_bloom must not block fusion, while
+    * actual attachment reads or view-bloom overflow must still refuse. */
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      f.dst.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      f.cs.sync.read_img_bloom = UINT64_MAX;
+      f.cs.m5_read_img_view_bloom = 0;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17P);
+      f.dst.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      f.cs.m5_read_img_view_bloom = hk_sync_image_bloom(f.dst.planes[0].addr);
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      fold_fixture_fini(&f);
+   }
+   {
+      struct fold_fixture f;
+      fold_fixture_init(&f, AGX_CHIP_G17G);
+      f.dst.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      f.cs.m5_read_img_view_bloom = UINT64_MAX;
       VkImageCopy2 region;
       VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
       CHECK(!hk_try_fold_image_copy(&f.cmd, &info));

@@ -5045,9 +5045,34 @@ hk_dual_store_war_safe(struct hk_cmd_buffer *cmd,
        (cs_prod->sync.kind & HK_SYNC_GFX_MEM))
       return false;
 
-   if (hk_sync_image_class(cmd)) {
-      const uint64_t dst_bloom =
-         hk_sync_image_bloom(dst_image->planes[0].addr);
+   const uint64_t dst_bloom =
+      hk_sync_image_bloom(dst_image->planes[0].addr);
+   const VkImageCreateFlags view_bloom_unsafe_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+      VK_IMAGE_CREATE_ALIAS_BIT;
+   const bool dst_in_view_bloom =
+      hk_pass_merge_supported(dev->dev.chip) &&
+      (dst_image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0 &&
+      !(dst_image->vk.create_flags & view_bloom_unsafe_flags) &&
+      !dst_image->vk.external_handle_types &&
+      dst_image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
+      !dst_image->swapchain_memory && !dst_image->ax03 &&
+      !dst_image->disjoint && dst_image->plane_count == 1 &&
+      dst_image->planes[0].addr != 0;
+
+   if (dst_in_view_bloom) {
+      /* Attachment-capable optimal non-aliasing images are always hashed into
+       * m5_read_img_view_bloom whenever any graphics draw in cs_prod reads
+       * them (via sampled, storage, or input-attachment descriptors), without
+       * being poisoned to UINT64_MAX by unrelated VkBufferView texel buffers
+       * or non-attachment texture aliases. */
+      if (cs_prod->m5_read_img_view_bloom == UINT64_MAX ||
+          (cs_prod->m5_read_img_view_bloom & dst_bloom) != 0)
+         return false;
+   } else if (hk_sync_image_class(cmd)) {
       if (cs_prod->sync.read_img_bloom == UINT64_MAX ||
           (cs_prod->sync.read_img_bloom & dst_bloom) != 0)
          return false;
@@ -5375,7 +5400,8 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const struct hk_shader *vs = hk_bound_hw_vs(gfx);
 
-   if (!vs || gfx->xfb_enabled || vs->info.writes_external_memory ||
+   if (!vs || cmd->state.conditional.active || gfx->xfb_enabled ||
+       vs->info.writes_external_memory ||
        vs->info.writes_images || fs->info.fs.writes_memory ||
        fs->info.writes_external_memory || fs->info.fs.has_input_attachments ||
        fs->info.fs.may_kill || fs->b.info.reads_tib ||
@@ -5479,7 +5505,8 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
    };
 
    if (c->kind == HK_FS_COPY_AFFINE_UV) {
-      if (render->cr.width > HK_FS_COPY_MAX_DIM ||
+      if (render->cr.width < 2 || render->cr.height < 2 ||
+          render->cr.width > HK_FS_COPY_MAX_DIM ||
           render->cr.height > HK_FS_COPY_MAX_DIM)
          DUAL_STORE_MISS("max_dim");
 
