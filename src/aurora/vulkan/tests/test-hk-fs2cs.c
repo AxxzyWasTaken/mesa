@@ -3981,6 +3981,44 @@ check_agx3b_block_store_rmw_draw_shape(void)
       CHECK(cmd->state.fs2cs.pending == sizes[i].draws);
    }
 
+   /* AGX2 (M1/M2) compressed color targets cannot merge LOAD or partial
+    * renderArea via per-pixel PBE; verify try_defer_draw() refuses them
+    * up front instead of deferring and replaying at EndRendering. */
+   dev->dev.chip = AGX_CHIP_G13G;
+   imgs[0]->vk.extent = (VkExtent3D){128, 128, 1};
+   imgs[0]->planes[0].addr = 0x10000000ull;
+   imgs[0]->planes[0].layout = (struct ail_layout){
+      .width_px = 128,
+      .height_px = 128,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+   };
+   iviews[0]->vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   render->color_att_count = 1;
+   render->area = (VkRect2D){{0, 0}, {128, 128}};
+   dyn->vp.scissors[0] = render->area;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f};
+   /* LOAD on compressed AGX2 RT -> refused early. */
+   render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+   cmd->state.fs2cs.pending = false;
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(!cmd->state.fs2cs.pending);
+   /* DONT_CARE with partial renderArea -> refused early. */
+   render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   render->area = (VkRect2D){{0, 0}, {64, 128}};
+   cmd->state.fs2cs.pending = false;
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(!cmd->state.fs2cs.pending);
+   /* DONT_CARE with full-level renderArea -> admitted. */
+   render->area = (VkRect2D){{0, 0}, {128, 128}};
+   cmd->state.fs2cs.pending = false;
+   CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.pending);
+   cmd->state.fs2cs.pending = false;
    for (unsigned i = 0; i < 3; ++i) {
       free(iviews[i]);
       free(imgs[i]);
@@ -4229,6 +4267,284 @@ check_app_shader_internal_and_slow_loop_unroll(void)
    ralloc_free(fs);
 }
 
+static void
+check_ds_untouched_predicates(void)
+{
+   /* Attachment-level checks: only LOAD/DONT_CARE/NONE + STORE/DONT_CARE/NONE
+    * + RESOLVE_MODE_NONE leave an untouched aspect valid. */
+   const VkAttachmentLoadOp ok_loads[] = {
+      VK_ATTACHMENT_LOAD_OP_LOAD,
+      VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      VK_ATTACHMENT_LOAD_OP_NONE,
+   };
+   const VkAttachmentStoreOp ok_stores[] = {
+      VK_ATTACHMENT_STORE_OP_STORE,
+      VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      VK_ATTACHMENT_STORE_OP_NONE,
+   };
+   for (unsigned l = 0; l < ARRAY_SIZE(ok_loads); ++l) {
+      for (unsigned s = 0; s < ARRAY_SIZE(ok_stores); ++s) {
+         CHECK(hk_fs2cs_ds_attachment_untouched_ok(ok_loads[l], ok_stores[s],
+                                                   VK_RESOLVE_MODE_NONE));
+         CHECK(!hk_fs2cs_ds_attachment_untouched_ok(
+            ok_loads[l], ok_stores[s], VK_RESOLVE_MODE_SAMPLE_ZERO_BIT));
+         CHECK(!hk_fs2cs_ds_attachment_untouched_ok(
+            ok_loads[l], ok_stores[s], VK_RESOLVE_MODE_MIN_BIT));
+      }
+   }
+   CHECK(!hk_fs2cs_ds_attachment_untouched_ok(
+      VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+      VK_RESOLVE_MODE_NONE));
+   CHECK(!hk_fs2cs_ds_attachment_untouched_ok(
+      VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      VK_RESOLVE_MODE_NONE));
+   CHECK(!hk_fs2cs_ds_attachment_untouched_ok(
+      (VkAttachmentLoadOp)99, VK_ATTACHMENT_STORE_OP_STORE,
+      VK_RESOLVE_MODE_NONE));
+   CHECK(!hk_fs2cs_ds_attachment_untouched_ok(
+      VK_ATTACHMENT_LOAD_OP_LOAD, (VkAttachmentStoreOp)99,
+      VK_RESOLVE_MODE_NONE));
+
+   /* Layout feedback-loop checks for depth/stencil attachments. */
+   const VkImageLayout ok_ds_layouts[] = {
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_GENERAL,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(ok_ds_layouts); ++i) {
+      CHECK(hk_fs2cs_ds_layout_ok(ok_ds_layouts[i],
+                                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                     VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT,
+                                  false, 0, VK_IMAGE_ASPECT_DEPTH_BIT));
+      CHECK(!hk_fs2cs_ds_layout_ok(ok_ds_layouts[i],
+                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                   true, 0, VK_IMAGE_ASPECT_DEPTH_BIT));
+   }
+   CHECK(!hk_fs2cs_ds_layout_ok(
+      VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, false, 0,
+      VK_IMAGE_ASPECT_DEPTH_BIT));
+   CHECK(!hk_fs2cs_ds_layout_ok(
+      VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, false, 0,
+      VK_IMAGE_ASPECT_STENCIL_BIT));
+   /* GENERAL + dynamic feedback loop refuses matching aspect with loop usage. */
+   CHECK(!hk_fs2cs_ds_layout_ok(
+      VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+         VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT,
+      false, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_DEPTH_BIT));
+   CHECK(hk_fs2cs_ds_layout_ok(
+      VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+         VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT,
+      false, VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_ASPECT_DEPTH_BIT));
+   CHECK(hk_fs2cs_ds_layout_ok(
+      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      false, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_DEPTH_BIT));
+
+   /* Dynamic state checks. */
+   struct vk_dynamic_graphics_state dyn = {0};
+   dyn.rs.cull_mode = VK_CULL_MODE_NONE;
+
+   /* Neither depth nor stencil active: always untouched regardless of DS state. */
+   dyn.ds.depth.test_enable = true;
+   dyn.ds.depth.write_enable = true;
+   dyn.ds.depth.compare_op = VK_COMPARE_OP_NEVER;
+   dyn.ds.depth.bounds_test.enable = true;
+   dyn.ds.depth.bounds_test.min = 0.2f;
+   dyn.ds.depth.bounds_test.max = 0.8f;
+   dyn.ds.stencil.test_enable = true;
+   dyn.ds.stencil.front.op.compare = VK_COMPARE_OP_NEVER;
+   dyn.ds.stencil.front.op.pass = VK_STENCIL_OP_REPLACE;
+   dyn.ds.stencil.front.write_mask = 0xff;
+   dyn.ds.stencil.back = dyn.ds.stencil.front;
+   CHECK(hk_fs2cs_ds_state_untouched(false, false, &dyn));
+
+   /* Active depth: test disabled allows write_enable/compare_op (Vulkan 1.4). */
+   memset(&dyn, 0, sizeof(dyn));
+   dyn.ds.depth.test_enable = false;
+   dyn.ds.depth.write_enable = true;
+   dyn.ds.depth.compare_op = VK_COMPARE_OP_LESS;
+   CHECK(hk_fs2cs_ds_state_untouched(true, false, &dyn));
+   /* Stencil state is ignored when only depth is bound. */
+   dyn.ds.stencil.test_enable = true;
+   dyn.ds.stencil.front.op.compare = VK_COMPARE_OP_NEVER;
+   dyn.ds.stencil.front.op.pass = VK_STENCIL_OP_REPLACE;
+   dyn.ds.stencil.front.write_mask = 0xff;
+   CHECK(hk_fs2cs_ds_state_untouched(true, false, &dyn));
+
+   /* Active depth with test enabled: only ALWAYS + !write is untouched. */
+   memset(&dyn, 0, sizeof(dyn));
+   dyn.ds.depth.test_enable = true;
+   dyn.ds.depth.write_enable = false;
+   dyn.ds.depth.compare_op = VK_COMPARE_OP_ALWAYS;
+   CHECK(hk_fs2cs_ds_state_untouched(true, false, &dyn));
+
+   dyn.ds.depth.write_enable = true;
+   CHECK(!hk_fs2cs_ds_state_untouched(true, false, &dyn));
+
+   dyn.ds.depth.write_enable = false;
+   dyn.ds.depth.compare_op = VK_COMPARE_OP_LESS;
+   CHECK(!hk_fs2cs_ds_state_untouched(true, false, &dyn));
+   dyn.ds.depth.compare_op = VK_COMPARE_OP_NEVER;
+   CHECK(!hk_fs2cs_ds_state_untouched(true, false, &dyn));
+
+   /* Depth bounds test: [0, 1] is inactive; narrower range is active. */
+   memset(&dyn, 0, sizeof(dyn));
+   dyn.ds.depth.bounds_test.enable = true;
+   dyn.ds.depth.bounds_test.min = 0.0f;
+   dyn.ds.depth.bounds_test.max = 1.0f;
+   CHECK(hk_fs2cs_ds_state_untouched(true, false, &dyn));
+   dyn.ds.depth.bounds_test.min = 0.1f;
+   CHECK(!hk_fs2cs_ds_state_untouched(true, false, &dyn));
+
+   /* Active stencil: test disabled, or ALWAYS + KEEP / zero 8-bit writeMask. */
+   memset(&dyn, 0, sizeof(dyn));
+   CHECK(hk_fs2cs_ds_state_untouched(false, true, &dyn));
+   dyn.ds.stencil.test_enable = true;
+   dyn.ds.stencil.front.op.compare = VK_COMPARE_OP_ALWAYS;
+   dyn.ds.stencil.front.op.pass = VK_STENCIL_OP_KEEP;
+   dyn.ds.stencil.front.op.fail = VK_STENCIL_OP_REPLACE;
+   dyn.ds.stencil.front.op.depth_fail = VK_STENCIL_OP_REPLACE;
+   dyn.ds.stencil.front.write_mask = 0xff;
+   dyn.ds.stencil.back = dyn.ds.stencil.front;
+   CHECK(hk_fs2cs_ds_state_untouched(false, true, &dyn));
+
+   /* Non-KEEP pass op with zero write mask does not write. */
+   dyn.ds.stencil.front.op.pass = VK_STENCIL_OP_REPLACE;
+   dyn.ds.stencil.front.write_mask = 0;
+   CHECK(hk_fs2cs_ds_state_untouched(false, true, &dyn));
+   dyn.ds.stencil.front.write_mask = 0x01;
+   CHECK(!hk_fs2cs_ds_state_untouched(false, true, &dyn));
+
+   /* Non-ALWAYS compare op rejects/reads even with write_mask == 0. */
+   dyn.ds.stencil.front.write_mask = 0;
+   dyn.ds.stencil.front.op.compare = VK_COMPARE_OP_NEVER;
+   CHECK(!hk_fs2cs_ds_state_untouched(false, true, &dyn));
+   dyn.ds.stencil.front.op.compare = VK_COMPARE_OP_EQUAL;
+   CHECK(!hk_fs2cs_ds_state_untouched(false, true, &dyn));
+
+   /* Culled faces do not execute stencil ops. */
+   dyn.rs.cull_mode = VK_CULL_MODE_FRONT_BIT;
+   CHECK(hk_fs2cs_ds_state_untouched(false, true, &dyn));
+   dyn.rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   CHECK(!hk_fs2cs_ds_state_untouched(false, true, &dyn));
+
+   /* Both faces culled: no fragments reach depth/stencil tests, except
+    * non-identity depth bounds which Borealis VDM still rejects. */
+   dyn.rs.cull_mode = VK_CULL_MODE_FRONT_AND_BACK;
+   dyn.ds.depth.test_enable = true;
+   dyn.ds.depth.write_enable = true;
+   dyn.ds.depth.compare_op = VK_COMPARE_OP_LESS;
+   CHECK(hk_fs2cs_ds_state_untouched(true, true, &dyn));
+   dyn.ds.depth.bounds_test.enable = true;
+   dyn.ds.depth.bounds_test.min = 0.2f;
+   dyn.ds.depth.bounds_test.max = 0.8f;
+   CHECK(!hk_fs2cs_ds_state_untouched(true, true, &dyn));
+   CHECK(hk_fs2cs_ds_state_untouched(false, true, &dyn));
+
+   /* Combined Z+S active: both must be untouched. */
+   memset(&dyn, 0, sizeof(dyn));
+   CHECK(hk_fs2cs_ds_state_untouched(true, true, &dyn));
+   dyn.ds.depth.test_enable = true;
+   dyn.ds.depth.compare_op = VK_COMPARE_OP_LESS;
+   CHECK(!hk_fs2cs_ds_state_untouched(true, true, &dyn));
+}
+
+static void
+check_ds_footprint_pruning_and_reuse(void)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_cs *open_cs = calloc(1, sizeof(*open_cs));
+   struct hk_cs *vdm = calloc(1, sizeof(*vdm));
+   CHECK(dev && cmd && open_cs && vdm);
+
+   dev->dev.chip = AGX_CHIP_G17P;
+   dev->dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd->control_streams);
+   util_dynarray_init(&cmd->sync_pass_records, NULL);
+   hk_sync_reset(cmd);
+
+   const int img_c0 = 0, img_c1 = 0, img_ds = 0;
+   const VkRect2D area = {.extent = {128, 128}};
+
+   /* Pass 1 on open_cs recorded color c0 plus an untouched ds footprint. */
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint_va_spans_ex(cmd, &img_c0, 0, 0, 1, 128, 128, area,
+                                      false, false, true, true, true, false,
+                                      0x10000000ull, 0x10100000ull, 0, 0, 0, 0);
+   hk_sync_pass_footprint_va_spans_ex(cmd, &img_ds, 0, 0, 1, 128, 128, area,
+                                      false, true, true, true, true, true,
+                                      0x20000000ull, 0x20100000ull, 0, 0, 0, 0);
+   CHECK(cmd->sync.pass_fp_count == 2);
+   CHECK(!cmd->sync.pass_fp[0].is_zs);
+   CHECK(cmd->sync.pass_fp[1].is_zs);
+
+   /* Pruning drops only is_zs and preserves color entry + pass_fp_exact. */
+   hk_sync_pass_prune_zs_footprints(cmd);
+   CHECK(cmd->sync.pass_fp_count == 1);
+   CHECK(cmd->sync.pass_fp[0].image == &img_c0);
+   CHECK(!cmd->sync.pass_fp[0].is_zs);
+   CHECK(cmd->sync.pass_fp_exact);
+
+   open_cs->type = HK_CS_CDM;
+   list_addtail(&open_cs->node, &cmd->control_streams);
+   cmd->sync.kind_override = HK_SYNC_GFX;
+   hk_sync_stream_created(cmd, open_cs, &cmd->current_cs.cs, true);
+   cmd->sync.kind_override = 0;
+   open_cs->stats.cmds = 1;
+   cmd->current_cs.cs = open_cs;
+   cmd->sync.pass_tile_first = open_cs;
+   cmd->sync.pass_tile_last = open_cs;
+   hk_sync_end_rendering(cmd, false);
+
+   /* Verify only img_c0 was committed to sync_pass_records. */
+   CHECK(util_dynarray_num_elements(&cmd->sync_pass_records,
+                                    struct hk_sync_pass_record) == 1);
+
+   /* Pass 2 writes disjoint color c1 with untouched ds: skipping is_zs keeps
+    * reuse exact and avoids false overlap. */
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint_va_spans_ex(cmd, &img_c1, 0, 0, 1, 128, 128, area,
+                                      false, false, true, true, true, false,
+                                      0x30000000ull, 0x30100000ull, 0, 0, 0, 0);
+   hk_sync_pass_footprint_va_spans_ex(cmd, &img_ds, 0, 0, 1, 128, 128, area,
+                                      false, true, true, true, true, true,
+                                      0x20000000ull, 0x20100000ull, 0, 0, 0, 0);
+   hk_sync_pass_footprints_done(cmd);
+   vdm->type = HK_CS_VDM;
+   list_addtail(&vdm->node, &cmd->control_streams);
+   cmd->current_cs.gfx = vdm;
+   hk_sync_stream_created(cmd, vdm, &cmd->current_cs.gfx, false);
+
+   bool overlaps = true;
+   CHECK(hk_sync_can_reuse_fs2cs_cs_bloom(cmd, vdm, open_cs, 0, 0, &overlaps));
+   CHECK(!overlaps);
+
+   /* Inexact depth/stencil flips pass_fp_exact=false; pruning must NOT restore it. */
+   hk_sync_pass_footprint_inexact(cmd);
+   CHECK(!cmd->sync.pass_fp_exact);
+   hk_sync_pass_prune_zs_footprints(cmd);
+   CHECK(cmd->sync.pass_fp_count == 1);
+   CHECK(!cmd->sync.pass_fp_exact);
+
+   util_dynarray_fini(&cmd->sync_pass_records);
+   free(vdm);
+   free(open_cs);
+   free(cmd);
+   free(dev);
+}
+
 int
 main(void)
 {
@@ -4273,6 +4589,8 @@ main(void)
    check_fs2cs_buffer_active_cdm_ro_paired();
    check_agx3b_block_store_rmw_draw_shape();
    check_app_shader_internal_and_slow_loop_unroll();
+   check_ds_untouched_predicates();
+   check_ds_footprint_pruning_and_reuse();
    check_stats_of_refusals(stats_path);
    check_limits();
 
