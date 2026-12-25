@@ -1430,269 +1430,42 @@ typedef void (*hk_rt_target_cb)(nir_builder *b, uint32_t target, void *data);
 /* Up to this many ranges are tested one after the other. */
 #define HK_RT_SWITCH_CHAIN 3
 
-/* Compact structural signature used to cluster similar RT stages in a
- * multi-arm dispatch switch so prefix hoisting (agx_nir_opt_hoist_if_loads)
- * and tail merging (agx_nir_opt_tail_merge_if) see homogeneous subtrees. */
-#define HK_RT_SIG_LEAD  96
-#define HK_RT_SIG_TRAIL 32
-#define HK_RT_SIG_MAX_OPS 4096
-
-struct hk_rt_stage_sig {
-   uint32_t orig_index;
-   uint32_t used_hit_fields;
-   uint32_t op_count;
-   uint8_t tier; /* 0 = outlier lacking majority_fields, 1 = majority tier */
-   uint8_t lead_len;
-   uint8_t trail_len;
-   uint32_t lead[HK_RT_SIG_LEAD];
-   uint32_t trail[HK_RT_SIG_TRAIL];
-};
-
-static uint32_t
-hk_rt_instr_sig_token(nir_instr *instr)
-{
-   switch (instr->type) {
-   case nir_instr_type_alu: {
-      nir_alu_instr *alu = nir_instr_as_alu(instr);
-      if (alu->op == nir_op_mov)
-         return 0;
-      const uint32_t bs = alu->def.bit_size == 16   ? 1u
-                          : alu->def.bit_size == 64 ? 2u
-                          : alu->def.bit_size == 1  ? 3u
-                                                    : 0u;
-      return (1u << 28) | ((uint32_t)alu->op << 8) | (bs << 4) |
-             ((alu->def.num_components - 1u) & 0xfu);
-   }
-   case nir_instr_type_intrinsic: {
-      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      uint32_t extra = 0;
-      if (nir_intrinsic_infos[intr->intrinsic].has_dest) {
-         const uint32_t bs = intr->def.bit_size == 16   ? 1u
-                             : intr->def.bit_size == 64 ? 2u
-                             : intr->def.bit_size == 1  ? 3u
-                                                        : 0u;
-         extra = (bs << 2) | ((intr->def.num_components - 1u) & 0x3u);
-      }
-      if (nir_intrinsic_has_atomic_op(intr))
-         extra |= (((uint32_t)nir_intrinsic_atomic_op(intr) + 1u) & 0x1fu) << 4;
-      else if (intr->intrinsic == nir_intrinsic_load_deref ||
-               intr->intrinsic == nir_intrinsic_store_deref) {
-         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-         if (deref)
-            extra |= ((uint32_t)deref->modes & 0x1fu) << 4;
-      }
-      return (2u << 28) | ((uint32_t)intr->intrinsic << 10) | (extra & 0x3ffu);
-   }
-   case nir_instr_type_tex: {
-      nir_tex_instr *tex = nir_instr_as_tex(instr);
-      return (3u << 28) | ((uint32_t)tex->op << 12) |
-             ((uint32_t)tex->sampler_dim << 4) | (tex->is_shadow ? 2u : 0u) |
-             (tex->is_array ? 1u : 0u);
-   }
-   default:
-      return 0;
-   }
-}
-
+/*
+ * Emit each range's target once, run by the invocations whose `key` is in the
+ * range. `key` is in [lo, hi].  This is a binary search: a subgroup that agrees
+ * on the key makes log2(n) decisions instead of one per target, and nesting
+ * stays shallow for pipelines with hundreds of shaders.
+ */
 static void
-hk_rt_sig_push_lead(struct hk_rt_stage_sig *sig, uint32_t tok)
+hk_rt_emit_switch(nir_builder *b, nir_def *key,
+                  const struct hk_rt_handle_range *r, uint32_t n, uint32_t lo,
+                  uint32_t hi, hk_rt_target_cb emit, void *data)
 {
-   if (sig->lead_len < HK_RT_SIG_LEAD)
-      sig->lead[sig->lead_len++] = tok;
-}
-
-static void
-hk_rt_sig_push_trail(struct hk_rt_stage_sig *sig, uint32_t tok)
-{
-   if (sig->trail_len < HK_RT_SIG_TRAIL)
-      sig->trail[sig->trail_len++] = tok;
-}
-
-static void
-hk_rt_sig_walk_forward(struct exec_list *list,
-                       struct hk_rt_stage_sig *sig)
-{
-   foreach_list_typed(nir_cf_node, node, node, list) {
-      if (sig->op_count >= HK_RT_SIG_MAX_OPS && sig->lead_len >= HK_RT_SIG_LEAD)
-         return;
-      switch (node->type) {
-      case nir_cf_node_block: {
-         nir_block *block = nir_cf_node_as_block(node);
-         nir_foreach_instr(instr, block) {
-            const uint32_t tok = hk_rt_instr_sig_token(instr);
-            if (!tok)
-               continue;
-            if (sig->op_count < HK_RT_SIG_MAX_OPS)
-               sig->op_count++;
-            hk_rt_sig_push_lead(sig, tok);
-         }
-         break;
-      }
-      case nir_cf_node_if: {
-         nir_if *nif = nir_cf_node_as_if(node);
-         hk_rt_sig_push_lead(sig, (4u << 28) | 1u);
-         hk_rt_sig_walk_forward(&nif->then_list, sig);
-         if (!nir_cf_list_is_empty_block(&nif->else_list)) {
-            hk_rt_sig_push_lead(sig, (4u << 28) | 2u);
-            hk_rt_sig_walk_forward(&nif->else_list, sig);
-         }
-         hk_rt_sig_push_lead(sig, (4u << 28) | 3u);
-         break;
-      }
-      case nir_cf_node_loop: {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         hk_rt_sig_push_lead(sig, (4u << 28) | 4u);
-         hk_rt_sig_walk_forward(&loop->body, sig);
-         hk_rt_sig_push_lead(sig, (4u << 28) | 5u);
-         break;
-      }
-      default:
-         break;
-      }
+   if (n > HK_RT_SWITCH_CHAIN) {
+      const uint32_t mid = n / 2, split = r[mid].first;
+      nir_push_if(b, nir_ult_imm(b, key, split));
+      hk_rt_emit_switch(b, key, r, mid, lo, split - 1, emit, data);
+      nir_push_else(b, NULL);
+      hk_rt_emit_switch(b, key, r + mid, n - mid, split, hi, emit, data);
+      nir_pop_if(b, NULL);
+      return;
    }
-}
+   if (!n)
+      return;
 
-static void
-hk_rt_sig_walk_backward(struct exec_list *list,
-                        struct hk_rt_stage_sig *sig)
-{
-   foreach_list_typed_reverse(nir_cf_node, node, node, list) {
-      if (sig->trail_len >= HK_RT_SIG_TRAIL)
-         return;
-      switch (node->type) {
-      case nir_cf_node_block: {
-         nir_block *block = nir_cf_node_as_block(node);
-         nir_foreach_instr_reverse(instr, block) {
-            const uint32_t tok = hk_rt_instr_sig_token(instr);
-            if (!tok)
-               continue;
-            hk_rt_sig_push_trail(sig, tok);
-            if (sig->trail_len >= HK_RT_SIG_TRAIL)
-               return;
-         }
-         break;
-      }
-      case nir_cf_node_if: {
-         nir_if *nif = nir_cf_node_as_if(node);
-         hk_rt_sig_push_trail(sig, (4u << 28) | 3u);
-         if (!nir_cf_list_is_empty_block(&nif->else_list)) {
-            hk_rt_sig_walk_backward(&nif->else_list, sig);
-            hk_rt_sig_push_trail(sig, (4u << 28) | 2u);
-         }
-         hk_rt_sig_walk_backward(&nif->then_list, sig);
-         hk_rt_sig_push_trail(sig, (4u << 28) | 1u);
-         break;
-      }
-      case nir_cf_node_loop: {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         hk_rt_sig_push_trail(sig, (4u << 28) | 5u);
-         hk_rt_sig_walk_backward(&loop->body, sig);
-         hk_rt_sig_push_trail(sig, (4u << 28) | 4u);
-         break;
-      }
-      default:
-         break;
-      }
+   nir_def *in = hk_rt_in_range(b, key, r, lo, hi);
+   if (!in) {
+      emit(b, r->target, data);
+      return;
    }
-}
-
-static void
-hk_rt_build_stage_sig(const struct hk_rt_stage_call *call, uint32_t orig_index,
-                      struct hk_rt_stage_sig *sig)
-{
-   memset(sig, 0, sizeof(*sig));
-   sig->orig_index = orig_index;
-   sig->used_hit_fields = call->used_hit_fields;
-   sig->tier = 1;
-   if (call->stage) {
-      nir_function_impl *impl = nir_shader_get_entrypoint(call->stage);
-      if (impl) {
-         hk_rt_sig_walk_forward(&impl->body, sig);
-         hk_rt_sig_walk_backward(&impl->body, sig);
-      }
+   nir_push_if(b, in);
+   emit(b, r->target, data);
+   if (n > 1) {
+      nir_push_else(b, NULL);
+      hk_rt_emit_switch(b, key, r + 1, n - 1,
+                        lo >= r->first ? r->last + 1 : lo, hi, emit, data);
    }
-   if (call->ahit) {
-      hk_rt_sig_push_lead(sig, (4u << 28) | 6u);
-      nir_function_impl *impl = nir_shader_get_entrypoint(call->ahit);
-      if (impl)
-         hk_rt_sig_walk_forward(&impl->body, sig);
-   }
-}
-
-static int
-hk_rt_stage_sig_cmp(const void *va, const void *vb)
-{
-   const struct hk_rt_stage_sig *a = va;
-   const struct hk_rt_stage_sig *b = vb;
-   if (a->tier != b->tier)
-      return a->tier < b->tier ? -1 : 1;
-
-   const unsigned min_lead = MIN2(a->lead_len, b->lead_len);
-   for (unsigned i = 0; i < min_lead; ++i) {
-      if (a->lead[i] != b->lead[i])
-         return a->lead[i] < b->lead[i] ? -1 : 1;
-   }
-   if (a->lead_len != b->lead_len)
-      return a->lead_len < b->lead_len ? -1 : 1;
-
-   const unsigned min_trail = MIN2(a->trail_len, b->trail_len);
-   for (unsigned i = 0; i < min_trail; ++i) {
-      if (a->trail[i] != b->trail[i])
-         return a->trail[i] < b->trail[i] ? -1 : 1;
-   }
-   if (a->trail_len != b->trail_len)
-      return a->trail_len < b->trail_len ? -1 : 1;
-
-   if (a->used_hit_fields != b->used_hit_fields)
-      return a->used_hit_fields < b->used_hit_fields ? -1 : 1;
-   if (a->op_count != b->op_count)
-      return a->op_count < b->op_count ? -1 : 1;
-   return a->orig_index < b->orig_index ? -1 : (a->orig_index > b->orig_index ? 1 : 0);
-}
-
-static uint16_t
-hk_rt_sig_similarity(const struct hk_rt_stage_sig *a,
-                     const struct hk_rt_stage_sig *b)
-{
-   if (a->tier != b->tier)
-      return 0;
-
-   unsigned lcp = 0;
-   const unsigned min_lead = MIN2(a->lead_len, b->lead_len);
-   while (lcp < min_lead && a->lead[lcp] == b->lead[lcp])
-      lcp++;
-
-   unsigned lcs = 0;
-   const unsigned min_trail = MIN2(a->trail_len, b->trail_len);
-   while (lcs < min_trail && a->trail[lcs] == b->trail[lcs])
-      lcs++;
-
-   return (uint16_t)(2u * lcp + lcs);
-}
-
-static bool
-hk_rt_ranges_contiguous(const struct hk_rt_handle_range *r, uint32_t n,
-                        uint32_t lo, uint32_t hi)
-{
-   if (!n || lo < r[0].first || hi > r[n - 1].last)
-      return false;
-   for (uint32_t i = 1; i < n; ++i) {
-      if (r[i - 1].last + 1 != r[i].first)
-         return false;
-   }
-   return true;
-}
-
-static nir_def *
-hk_rt_select_word(nir_builder *b, nir_def *idx, const uint32_t *words,
-                  unsigned lo, unsigned hi)
-{
-   if (hi - lo == 1)
-      return nir_imm_int(b, words[lo]);
-   const unsigned mid = lo + (hi - lo) / 2;
-   nir_def *a = hk_rt_select_word(b, idx, words, lo, mid);
-   nir_def *c = hk_rt_select_word(b, idx, words, mid, hi);
-   return nir_bcsel(b, nir_ult_imm(b, idx, mid), a, c);
+   nir_pop_if(b, NULL);
 }
 
 /* Set `out` to the target of the range `key` is in, if any.  Like above, but
@@ -1797,305 +1570,6 @@ static void hk_rt_emit_native_chit(nir_builder *, struct hk_rt_compiler *,
                                    const struct hk_rt_stage_call *,
                                    const void *);
 
-static uint32_t
-hk_rt_dispatch_subtree_fields(const struct hk_rt_dispatch *dispatch,
-                              const struct hk_rt_handle_range *r, uint32_t n,
-                              uint32_t preloaded)
-{
-   if (!n)
-      return 0;
-   uint32_t common = dispatch->calls[r[0].target].used_hit_fields;
-   for (uint32_t i = 1; i < n; ++i)
-      common &= dispatch->calls[r[i].target].used_hit_fields;
-   if (dispatch->emit == hk_rt_emit_native_isec) {
-      common &= ~(HK_RT_HIT_FIELD_TMAX | HK_RT_HIT_FIELD_HIT_KIND |
-                  HK_RT_HIT_FIELD_BARYCENTRICS);
-   }
-   return common & ~preloaded;
-}
-
-static bool
-hk_rt_dispatch_hoist_subtree(nir_builder *b,
-                             const struct hk_rt_dispatch *dispatch,
-                             const struct hk_rt_handle_range *r, uint32_t n,
-                             struct hk_rt_dispatch *out_dispatch,
-                             struct hk_rt_native_hit *out_hit)
-{
-   const struct hk_rt_native_hit *hit = dispatch->data;
-   const bool hoist_record_ptr =
-      dispatch->emit != hk_rt_emit_native_isec && hit->shader_record_ptr != NULL;
-   const uint32_t common_fields =
-      hk_rt_dispatch_subtree_fields(dispatch, r, n, hit->preloaded_fields);
-   if (!hoist_record_ptr && !common_fields)
-      return false;
-
-   *out_hit = *hit;
-   *out_dispatch = *dispatch;
-   out_dispatch->data = out_hit;
-
-   if (hoist_record_ptr) {
-      nir_store_var(b, dispatch->compiler->state.shader_record_ptr,
-                    out_hit->shader_record_ptr, 0x1);
-      out_hit->shader_record_ptr = NULL;
-   }
-
-   if (common_fields) {
-      if (dispatch->emit == hk_rt_emit_native_ahit) {
-         out_hit->geometry = hk_rt_native_load_hit_fields(
-            b, dispatch->compiler, out_hit->query, false, true, common_fields,
-            out_hit->geometry, out_hit->instance_addr,
-            out_hit->preloaded_fields);
-      } else if (dispatch->emit == hk_rt_emit_native_isec) {
-         out_hit->geometry = hk_rt_native_load_hit_fields(
-            b, dispatch->compiler, out_hit->query, false, false, common_fields,
-            out_hit->geometry, out_hit->instance_addr,
-            out_hit->preloaded_fields);
-      } else {
-         const struct hk_rt_committed_hit committed = {
-            .q = out_hit->query,
-            .type = out_hit->type,
-            .sbt_geo = out_hit->geometry,
-            .sbt_instance = out_hit->instance_addr,
-            .preloaded_fields = out_hit->preloaded_fields,
-            .has_isec = out_hit->has_isec,
-         };
-         hk_rt_native_load_committed(b, dispatch->compiler, &committed,
-                                     common_fields);
-      }
-      out_hit->preloaded_fields |= common_fields;
-   }
-   return true;
-}
-
-/*
- * Emit each range's target once, run by the invocations whose `key` is in the
- * range. `key` is in [lo, hi].  This is a binary search: a subgroup that agrees
- * on the key makes log2(n) decisions instead of one per target, and nesting
- * stays shallow for pipelines with hundreds of shaders.
- *
- * When `hoist_dispatch` is non-NULL, contiguous subtrees hoist hit fields
- * shared by all arms in the subtree, peel small low-field outlier groups at the
- * boundary so the remaining majority arms share one hoisted hit-field load, and
- * split along similarity valleys (via `adj_sim`) within a balanced window so
- * structurally similar stages stay grouped in pure subtrees.
- */
-static void
-hk_rt_emit_switch_ex(nir_builder *b, nir_def *key,
-                     const struct hk_rt_handle_range *r, uint32_t n,
-                     uint32_t lo, uint32_t hi, hk_rt_target_cb emit, void *data,
-                     const uint16_t *adj_sim,
-                     const struct hk_rt_dispatch *hoist_dispatch)
-{
-   if (!n)
-      return;
-
-   struct hk_rt_dispatch sub_dispatch;
-   struct hk_rt_native_hit sub_hit;
-   const bool contiguous = n > 1 && hk_rt_ranges_contiguous(r, n, lo, hi);
-   if (hoist_dispatch && contiguous &&
-       hk_rt_dispatch_hoist_subtree(b, hoist_dispatch, r, n, &sub_dispatch,
-                                    &sub_hit)) {
-      hoist_dispatch = &sub_dispatch;
-      data = &sub_dispatch;
-   }
-
-   if (n > HK_RT_SWITCH_CHAIN) {
-      uint32_t mid = n / 2;
-      bool peeled = false;
-      if (hoist_dispatch && contiguous) {
-         const uint32_t max_peel = MIN2(4u, MAX2(1u, n / 4u));
-         const uint32_t preloaded =
-            ((const struct hk_rt_native_hit *)hoist_dispatch->data)
-               ->preloaded_fields;
-         unsigned best_bits = 0;
-         for (uint32_t k = 1; k <= max_peel && n - k >= 2; ++k) {
-            const uint32_t rest = hk_rt_dispatch_subtree_fields(
-               hoist_dispatch, r + k, n - k, preloaded);
-            const unsigned bits = util_bitcount(rest);
-            if (bits > best_bits) {
-               best_bits = bits;
-               mid = k;
-               peeled = true;
-            }
-         }
-         if (!peeled) {
-            for (uint32_t k = 1; k <= max_peel && n - k >= 2; ++k) {
-               const uint32_t rest = hk_rt_dispatch_subtree_fields(
-                  hoist_dispatch, r, n - k, preloaded);
-               const unsigned bits = util_bitcount(rest);
-               if (bits > best_bits) {
-                  best_bits = bits;
-                  mid = n - k;
-                  peeled = true;
-               }
-            }
-         }
-      }
-      if (!peeled && adj_sim) {
-         const uint32_t lo_mid = MAX2(1u, n / 4u);
-         const uint32_t hi_mid = MIN2(n - 1u, n - n / 4u);
-         uint16_t best_sim = UINT16_MAX;
-         uint32_t best_dist = UINT32_MAX;
-         for (uint32_t m = lo_mid; m <= hi_mid; ++m) {
-            const uint16_t sim = adj_sim[m - 1];
-            const uint32_t dist = m > n / 2 ? m - n / 2 : n / 2 - m;
-            if (sim < best_sim || (sim == best_sim && dist < best_dist)) {
-               best_sim = sim;
-               best_dist = dist;
-               mid = m;
-            }
-         }
-      }
-      const uint32_t split = r[mid].first;
-      nir_push_if(b, nir_ult_imm(b, key, split));
-      hk_rt_emit_switch_ex(b, key, r, mid, lo, split - 1, emit, data, adj_sim,
-                           hoist_dispatch);
-      nir_push_else(b, NULL);
-      hk_rt_emit_switch_ex(b, key, r + mid, n - mid, split, hi, emit, data,
-                           adj_sim ? adj_sim + mid : NULL, hoist_dispatch);
-      nir_pop_if(b, NULL);
-      return;
-   }
-
-   /* For a 3-range chain, peel the last range instead of the first when
-    * pairing r[0] and r[1] unlocks more common hit fields or higher similarity
-    * than pairing r[1] and r[2]. */
-   if (n == 3) {
-      bool peel_last = false;
-      unsigned bits_first = 0, bits_last = 0;
-      if (hoist_dispatch && contiguous) {
-         const uint32_t preloaded =
-            ((const struct hk_rt_native_hit *)hoist_dispatch->data)
-               ->preloaded_fields;
-         bits_first = util_bitcount(
-            hk_rt_dispatch_subtree_fields(hoist_dispatch, r + 1, 2, preloaded));
-         bits_last = util_bitcount(
-            hk_rt_dispatch_subtree_fields(hoist_dispatch, r, 2, preloaded));
-      }
-      if (bits_last > bits_first)
-         peel_last = true;
-      else if (bits_last == bits_first && adj_sim && adj_sim[0] > adj_sim[1])
-         peel_last = true;
-
-      if (peel_last) {
-         nir_def *in = hk_rt_in_range(b, key, &r[2], lo, hi);
-         if (!in) {
-            emit(b, r[2].target, data);
-            return;
-         }
-         nir_push_if(b, in);
-         emit(b, r[2].target, data);
-         nir_push_else(b, NULL);
-         hk_rt_emit_switch_ex(b, key, r, 2, lo,
-                              hi <= r[2].last ? r[2].first - 1 : hi, emit, data,
-                              adj_sim, hoist_dispatch);
-         nir_pop_if(b, NULL);
-         return;
-      }
-   }
-
-   nir_def *in = hk_rt_in_range(b, key, r, lo, hi);
-   if (!in) {
-      emit(b, r->target, data);
-      return;
-   }
-   nir_push_if(b, in);
-   emit(b, r->target, data);
-   if (n > 1) {
-      nir_push_else(b, NULL);
-      hk_rt_emit_switch_ex(b, key, r + 1, n - 1,
-                           lo >= r->first ? r->last + 1 : lo, hi, emit, data,
-                           adj_sim ? adj_sim + 1 : NULL, hoist_dispatch);
-   }
-   nir_pop_if(b, NULL);
-}
-
-static void
-hk_rt_emit_switch(nir_builder *b, nir_def *key,
-                  const struct hk_rt_handle_range *r, uint32_t n, uint32_t lo,
-                  uint32_t hi, hk_rt_target_cb emit, void *data)
-{
-   hk_rt_emit_switch_ex(b, key, r, n, lo, hi, emit, data, NULL, NULL);
-}
-
-/* Map `handle` in [ranges[0].first, ranges[n-1].last] to its target call index
- * using a branchless packed 4- or 8-bit immediate table when the handle span is
- * compact (<= 32 handles, <= 255 distinct targets). Returns true if the LUT was
- * emitted, setting `*out_in_span` if an enclosing guard `if` was pushed. */
-static bool
-hk_rt_remap_handle_lut(nir_builder *b, nir_def *handle,
-                       struct hk_rt_handle_range *ranges, uint32_t *n_io,
-                       uint32_t count, uint32_t *lo_io, uint32_t *hi_io,
-                       nir_def **out_key, nir_def **out_in_span)
-{
-   const uint32_t n = *n_io;
-   *out_in_span = NULL;
-   if (!n || !count || count > 255 || (count == 1 && n <= 2))
-      return false;
-
-   const uint32_t first = ranges[0].first;
-   const uint32_t last = ranges[n - 1].last;
-   const uint64_t span64 = (uint64_t)last - (uint64_t)first + 1u;
-   if (span64 > 32)
-      return false;
-
-   const uint32_t span = (uint32_t)span64;
-   const unsigned bits = count <= 15 ? 4u : 8u;
-   const unsigned bits_log2 = bits == 4u ? 2u : 3u;
-   const unsigned per_word = 32u / bits;
-   const unsigned per_word_log2 = bits == 4u ? 3u : 2u;
-   const unsigned num_words = DIV_ROUND_UP(span, per_word);
-   const uint32_t mask = (1u << bits) - 1u;
-
-   uint32_t words[8] = {0};
-   bool filled[32] = {false};
-   for (uint32_t i = 0; i < span; ++i)
-      words[i >> per_word_log2] |=
-         count << ((i & (per_word - 1u)) << bits_log2);
-
-   for (uint32_t i = 0; i < n; ++i) {
-      for (uint64_t h = ranges[i].first; h <= ranges[i].last; ++h) {
-         const uint32_t idx = (uint32_t)(h - first);
-         const unsigned w = idx >> per_word_log2;
-         const unsigned sh = (idx & (per_word - 1u)) << bits_log2;
-         words[w] &= ~(mask << sh);
-         words[w] |= (ranges[i].target & mask) << sh;
-         filled[idx] = true;
-      }
-   }
-
-   bool has_gaps = false;
-   for (uint32_t i = 0; i < span; ++i) {
-      if (!filled[i]) {
-         has_gaps = true;
-         break;
-      }
-   }
-
-   const struct hk_rt_handle_range span_range = {.first = first, .last = last};
-   nir_def *in_span = hk_rt_in_range(b, handle, &span_range, *lo_io, *hi_io);
-   if (in_span)
-      nir_push_if(b, in_span);
-   *out_in_span = in_span;
-
-   nir_def *idx = first ? nir_iadd_imm(b, handle, -(int64_t)first) : handle;
-   nir_def *word =
-      num_words == 1
-         ? nir_imm_int(b, words[0])
-         : hk_rt_select_word(b, nir_ushr_imm(b, idx, per_word_log2), words, 0,
-                             num_words);
-   nir_def *shift =
-      nir_ishl_imm(b, nir_iand_imm(b, idx, per_word - 1u), bits_log2);
-   *out_key = nir_iand_imm(b, nir_ushr(b, word, shift), mask);
-
-   for (uint32_t i = 0; i < count; ++i)
-      ranges[i] = (struct hk_rt_handle_range){i, i, i};
-   *n_io = count;
-   *lo_io = 0;
-   *hi_io = has_gaps ? count : count - 1;
-   return true;
-}
-
 /* Run the stage that the group with this handle has for `which`, if any.
  * `emit` builds each distinct stage's call, once. */
 static void
@@ -2121,183 +1595,20 @@ hk_rt_emit_stage_dispatch(nir_builder *b, struct hk_rt_compiler *compiler,
       hi = ranges[n - 1].last;
    }
 
-   const bool hoist_native_hit =
-      count > 1 &&
-      (emit == hk_rt_emit_native_ahit || emit == hk_rt_emit_native_chit ||
-       emit == hk_rt_emit_native_isec);
-
-   /* Cluster structurally similar stages together when count > 2 so the binary
-    * switch puts homogeneous prefix/tail families into contiguous subtrees and
-    * isolates minimal-field stub arms at the edge for subtree hit-field
-    * hoisting. */
-   struct hk_rt_stage_sig *sigs = NULL;
-   struct hk_rt_stage_sig *sorted_sigs = NULL;
-   uint16_t *adj_sim = NULL;
-   bool clustered = false;
-   if (count > 2 && n > 1) {
-      sigs = calloc(count, sizeof(*sigs));
-      sorted_sigs = calloc(count, sizeof(*sorted_sigs));
-      if (sigs && sorted_sigs) {
-         const uint32_t field_mask =
-            emit == hk_rt_emit_native_isec
-               ? ~(HK_RT_HIT_FIELD_TMAX | HK_RT_HIT_FIELD_HIT_KIND |
-                   HK_RT_HIT_FIELD_BARYCENTRICS)
-               : ~0u;
-         uint32_t root_common = calls[0].used_hit_fields & field_mask;
-         for (uint32_t i = 0; i < count; ++i) {
-            hk_rt_build_stage_sig(&calls[i], i, &sigs[i]);
-            root_common &= calls[i].used_hit_fields & field_mask;
-         }
-
-         uint32_t majority_fields = 0;
-         if (hoist_native_hit) {
-            const uint32_t max_outliers = MIN2(4u, MAX2(1u, count / 4u));
-            const uint32_t min_maj = MAX2(2u, count - max_outliers);
-            const uint32_t candidates = ~root_common & field_mask;
-            u_foreach_bit(bit, candidates) {
-               const uint32_t bit_mask = 1u << bit;
-               uint32_t hits = 0;
-               for (uint32_t i = 0; i < count; ++i)
-                  hits += (calls[i].used_hit_fields & bit_mask) != 0;
-               if (hits >= min_maj)
-                  majority_fields |= bit_mask;
-            }
-            if (majority_fields) {
-               uint32_t n_maj = 0;
-               for (uint32_t i = 0; i < count; ++i) {
-                  if ((calls[i].used_hit_fields & majority_fields) ==
-                      majority_fields)
-                     n_maj++;
-               }
-               if (n_maj >= 2 && n_maj < count) {
-                  for (uint32_t i = 0; i < count; ++i) {
-                     sigs[i].tier =
-                        ((calls[i].used_hit_fields & majority_fields) ==
-                         majority_fields)
-                           ? 1
-                           : 0;
-                  }
-               } else {
-                  majority_fields = 0;
-               }
-            }
-         }
-
-         memcpy(sorted_sigs, sigs, count * sizeof(*sigs));
-         qsort(sorted_sigs, count, sizeof(*sorted_sigs), hk_rt_stage_sig_cmp);
-
-         bool is_identity = true;
-         for (uint32_t i = 0; i < count; ++i) {
-            if (sorted_sigs[i].orig_index != i) {
-               is_identity = false;
-               break;
-            }
-         }
-
-         if (!is_identity) {
-            uint32_t before_score = 0;
-            if (n == count) {
-               for (uint32_t i = 0; i + 1 < n; ++i) {
-                  before_score += hk_rt_sig_similarity(&sigs[ranges[i].target],
-                                                       &sigs[ranges[i + 1].target]);
-               }
-            } else {
-               for (uint32_t i = 0; i + 1 < count; ++i)
-                  before_score += hk_rt_sig_similarity(&sigs[i], &sigs[i + 1]);
-            }
-
-            uint32_t after_score = 0;
-            for (uint32_t i = 0; i + 1 < count; ++i) {
-               after_score +=
-                  hk_rt_sig_similarity(&sorted_sigs[i], &sorted_sigs[i + 1]);
-            }
-
-            /* Check whether tier-0 outliers were not already cleanly isolated
-             * at the start or end of the switch. */
-            bool unlocks_hit_fields = false;
-            if (majority_fields) {
-               const uint32_t max_peel = MIN2(4u, MAX2(1u, count / 4u));
-               uint32_t lead_t0 = 0, trail_t0 = 0, total_t0 = 0;
-               const uint32_t seq_n = n == count ? n : count;
-               for (uint32_t i = 0; i < seq_n; ++i) {
-                  const uint32_t tid = n == count ? ranges[i].target : i;
-                  if (sigs[tid].tier == 0)
-                     total_t0++;
-               }
-               while (lead_t0 < seq_n &&
-                      sigs[n == count ? ranges[lead_t0].target : lead_t0].tier == 0)
-                  lead_t0++;
-               while (trail_t0 < seq_n &&
-                      sigs[n == count ? ranges[seq_n - 1 - trail_t0].target
-                                      : seq_n - 1 - trail_t0].tier == 0)
-                  trail_t0++;
-               const bool already_isolated =
-                  (lead_t0 == total_t0 && lead_t0 <= max_peel) ||
-                  (trail_t0 == total_t0 && trail_t0 <= max_peel);
-               unlocks_hit_fields =
-                  total_t0 > 0 && total_t0 <= max_peel && !already_isolated;
-            }
-
-            const uint64_t span64 =
-               (uint64_t)ranges[n - 1].last - (uint64_t)ranges[0].first + 1u;
-            const bool can_lut = span64 <= 32 && count <= 255;
-            const bool profitable =
-               unlocks_hit_fields ||
-               (n != count && after_score > before_score) ||
-               (can_lut && after_score >= before_score + 16) ||
-               (!can_lut && after_score >= before_score + 64);
-
-            if (profitable) {
-               struct hk_rt_stage_call *orig_calls =
-                  malloc(count * sizeof(*orig_calls));
-               uint32_t *inv = malloc(count * sizeof(*inv));
-               if (orig_calls && inv) {
-                  memcpy(orig_calls, calls, count * sizeof(*calls));
-                  for (uint32_t i = 0; i < count; ++i) {
-                     calls[i] = orig_calls[sorted_sigs[i].orig_index];
-                     inv[sorted_sigs[i].orig_index] = i;
-                  }
-                  for (uint32_t i = 0; i < n; ++i)
-                     ranges[i].target = inv[ranges[i].target];
-                  memcpy(sigs, sorted_sigs, count * sizeof(*sigs));
-                  clustered = true;
-               }
-               free(inv);
-               free(orig_calls);
-            }
-         }
-      }
-   }
-
    nir_def *key = handle;
-   nir_def *in_span = NULL;
-   if (n != count || clustered) {
-      /* Some stage has more than one range, or clustering permuted target IDs:
-       * map the handle to a contiguous call index first. */
-      if (!hk_rt_remap_handle_lut(b, handle, ranges, &n, count, &lo, &hi, &key,
-                                  &in_span)) {
-         nir_variable *call =
-            nir_local_variable_create(b->impl, glsl_uint_type(), "rt.call");
-         nir_store_var(b, call, nir_imm_int(b, count), 0x1);
-         hk_rt_select_target(b, call, handle, ranges, n, lo, hi);
-         for (uint32_t i = 0; i < count; ++i)
-            ranges[i] = (struct hk_rt_handle_range){i, i, i};
+   if (n != count) {
+      /* Some stage has more than one range: find out which stage it is first. */
+      nir_variable *call =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "rt.call");
+      nir_store_var(b, call, nir_imm_int(b, count), 0x1);
+      hk_rt_select_target(b, call, handle, ranges, n, lo, hi);
+      for (uint32_t i = 0; i < count; ++i)
+         ranges[i] = (struct hk_rt_handle_range){i, i, i};
 
-         key = nir_load_var(b, call);
-         n = count;
-         lo = 0;
-         hi = never_null ? count - 1 : count;
-      }
-   }
-
-   if (sigs && n > 1) {
-      adj_sim = calloc(n - 1, sizeof(*adj_sim));
-      if (adj_sim) {
-         for (uint32_t i = 0; i + 1 < n; ++i) {
-            adj_sim[i] = hk_rt_sig_similarity(&sigs[ranges[i].target],
-                                              &sigs[ranges[i + 1].target]);
-         }
-      }
+      key = nir_load_var(b, call);
+      n = count;
+      lo = 0;
+      hi = never_null ? count - 1 : count;
    }
 
    /* Ask once if there may be a stage at all. Every way through the switch
@@ -2317,17 +1628,66 @@ hk_rt_emit_stage_dispatch(nir_builder *b, struct hk_rt_compiler *compiler,
    if (any)
       nir_push_if(b, any);
 
-   hk_rt_emit_switch_ex(b, key, ranges, n, lo, hi, hk_rt_emit_dispatch_target,
-                        &dispatch, adj_sim,
-                        hoist_native_hit ? &dispatch : NULL);
+   bool ranges_contiguous = n > 0;
+   for (uint32_t i = 1; i < n; ++i) {
+      if (ranges[i - 1].last + 1 != ranges[i].first) {
+         ranges_contiguous = false;
+         break;
+      }
+   }
+
+   struct hk_rt_native_hit hoisted_hit;
+   if (count > 1 && ranges_contiguous &&
+       (emit == hk_rt_emit_native_ahit || emit == hk_rt_emit_native_chit ||
+        emit == hk_rt_emit_native_isec)) {
+      hoisted_hit = *(const struct hk_rt_native_hit *)data;
+      dispatch.data = &hoisted_hit;
+
+      if (emit != hk_rt_emit_native_isec && hoisted_hit.shader_record_ptr) {
+         nir_store_var(b, compiler->state.shader_record_ptr,
+                       hoisted_hit.shader_record_ptr, 0x1);
+         hoisted_hit.shader_record_ptr = NULL;
+      }
+
+      uint32_t common_fields = calls[0].used_hit_fields;
+      for (uint32_t i = 1; i < count; ++i)
+         common_fields &= calls[i].used_hit_fields;
+      if (emit == hk_rt_emit_native_isec) {
+         common_fields &= ~(HK_RT_HIT_FIELD_TMAX | HK_RT_HIT_FIELD_HIT_KIND |
+                            HK_RT_HIT_FIELD_BARYCENTRICS);
+      }
+      if (common_fields) {
+         if (emit == hk_rt_emit_native_ahit) {
+            hoisted_hit.geometry = hk_rt_native_load_hit_fields(
+               b, compiler, hoisted_hit.query, false, true, common_fields,
+               hoisted_hit.geometry, hoisted_hit.instance_addr,
+               hoisted_hit.preloaded_fields);
+         } else if (emit == hk_rt_emit_native_isec) {
+            hoisted_hit.geometry = hk_rt_native_load_hit_fields(
+               b, compiler, hoisted_hit.query, false, false, common_fields,
+               hoisted_hit.geometry, hoisted_hit.instance_addr,
+               hoisted_hit.preloaded_fields);
+         } else {
+            const struct hk_rt_committed_hit committed = {
+               .q = hoisted_hit.query,
+               .type = hoisted_hit.type,
+               .sbt_geo = hoisted_hit.geometry,
+               .sbt_instance = hoisted_hit.instance_addr,
+               .preloaded_fields = hoisted_hit.preloaded_fields,
+               .has_isec = hoisted_hit.has_isec,
+            };
+            hk_rt_native_load_committed(b, compiler, &committed, common_fields);
+         }
+         hoisted_hit.preloaded_fields |= common_fields;
+         for (uint32_t i = 0; i < count; ++i)
+            calls[i].used_hit_fields &= ~common_fields;
+      }
+   }
+
+   hk_rt_emit_switch(b, key, ranges, n, lo, hi, hk_rt_emit_dispatch_target,
+                     &dispatch);
    if (any)
       nir_pop_if(b, NULL);
-   if (in_span)
-      nir_pop_if(b, NULL);
-
-   free(adj_sim);
-   free(sorted_sigs);
-   free(sigs);
 }
 
 static void
@@ -3020,69 +2380,18 @@ hk_rt_native_load_sbt_index(nir_builder *b, struct hk_rt_compiler *compiler,
    return sbt_geo;
 }
 
-static bool
-hk_rt_collect_field_ranges(const struct hk_rt_handle_range *ranges, uint32_t n,
-                           const struct hk_rt_stage_call *calls,
-                           uint32_t field_mask,
-                           struct hk_rt_handle_range *out, uint32_t max_out,
-                           uint32_t *out_n)
-{
-   uint32_t m = 0;
-   for (uint32_t i = 0; i < n; ++i) {
-      if (!(calls[ranges[i].target].used_hit_fields & field_mask))
-         continue;
-      if (m > 0 && out[m - 1].last + 1 == ranges[i].first) {
-         out[m - 1].last = ranges[i].last;
-      } else if (m < max_out) {
-         out[m++] = ranges[i];
-      } else {
-         return false;
-      }
-   }
-   *out_n = m;
-   return m > 0;
-}
-
-static bool
-hk_rt_merged_ranges_equal(const struct hk_rt_handle_range *a, uint32_t na,
-                          const struct hk_rt_handle_range *b, uint32_t nb)
-{
-   if (na != nb)
-      return false;
-   for (uint32_t i = 0; i < na; ++i) {
-      if (a[i].first != b[i].first || a[i].last != b[i].last)
-         return false;
-   }
-   return true;
-}
-
-static nir_def *
-hk_rt_in_merged_ranges(nir_builder *b, nir_def *key,
-                       const struct hk_rt_handle_range *merged, uint32_t n)
-{
-   nir_def *in_any = nir_imm_false(b);
-   for (uint32_t i = 0; i < n; ++i) {
-      nir_def *in = hk_rt_in_range(b, key, &merged[i], 0, UINT32_MAX);
-      if (!in)
-         return NULL;
-      in_any = nir_ior(b, in_any, in);
-   }
-   return in_any;
-}
-
 /* Resolve the hit SBT entry for native traversal in a single uniform
  * single_hit branch (marked dont_flatten so agx_nir_opt_flatten_loads does not
  * speculatively issue both the instance SBT index load and the hit SBT load
- * when single_hit is true). Preserves the geometry index and instance address
- * loaded during dynamic SBT lookup for stages that read them, guarding the
- * single_hit fast path strictly to handle ranges whose stages use each field
- * so stub and null hit groups never pay for speculative loads. */
+ * when single_hit is true). When every reachable stage in the subsequent
+ * dispatch reads geometry_index or instance data, preserve those loads across
+ * the branch via PHIs without speculating on null hit groups. */
 static struct hk_sbt_entry
 hk_rt_native_load_hit_sbt_entry(nir_builder *b, struct hk_rt_compiler *compiler,
                                 nir_def *q, bool committed,
                                 enum hk_rt_group_stage which,
                                 mesa_shader_stage stage_filter,
-                                bool allow_preload, bool partial_preload,
+                                bool allow_preload,
                                 nir_def **out_geo, nir_def **out_instance)
 {
    struct hk_rt_shader_state *state = &compiler->state;
@@ -3096,12 +2405,15 @@ hk_rt_native_load_hit_sbt_entry(nir_builder *b, struct hk_rt_compiler *compiler,
    struct hk_rt_handle_range ranges[max_groups];
    uint32_t n = 0;
    uint32_t count = 0;
-   uint32_t any_fields = 0;
+   uint32_t common_fields = 0;
    if (allow_preload && (out_geo || out_instance)) {
       count = hk_rt_collect_stage_calls(compiler, which, stage_filter, calls,
                                         ranges, &n);
-      for (uint32_t i = 0; i < count; ++i)
-         any_fields |= calls[i].used_hit_fields;
+      if (count > 0) {
+         common_fields = calls[0].used_hit_fields;
+         for (uint32_t i = 1; i < count; ++i)
+            common_fields &= calls[i].used_hit_fields;
+      }
    }
 
    const uint32_t geo_mask =
@@ -3111,67 +2423,38 @@ hk_rt_native_load_hit_sbt_entry(nir_builder *b, struct hk_rt_compiler *compiler,
       HK_RT_HIT_FIELD_INSTANCE_ADDR | HK_RT_HIT_FIELD_INSTANCE_ID |
       HK_RT_HIT_FIELD_INSTANCE_CUSTOM_INDEX |
       (state->primitive_addr ? HK_RT_HIT_FIELD_TRI_POS : 0);
-
-   uint32_t geo_arms = 0, inst_arms = 0;
-   for (uint32_t i = 0; i < count; ++i) {
-      geo_arms += (calls[i].used_hit_fields & geo_mask) != 0;
-      inst_arms += (calls[i].used_hit_fields & inst_mask) != 0;
-   }
-
-   /* On the dynamic path, geometry_index is already loaded unconditionally to
-    * compute the SBT index, so preserve it whenever any reachable stage uses
-    * it. Preload instance_address alongside instance_sbt_index when every
-    * stage or a majority of >= 2 stages reads instance state. */
-   const bool want_geo_dyn = out_geo && count > 0 && (any_fields & geo_mask);
-   const bool want_inst_dyn =
+   const bool want_geo = out_geo && count > 0 && (common_fields & geo_mask);
+   const bool want_inst =
       out_instance && compiler->native_agx && count > 0 &&
-      (inst_arms == count || (inst_arms >= 2 && inst_arms * 2 >= count));
+      (common_fields & inst_mask);
 
    if (!state->single_hit) {
       nir_def *geo = hk_rt_native_load_sbt_index(
-         b, compiler, q, committed, NULL, want_inst_dyn ? out_instance : NULL);
+         b, compiler, q, committed, NULL, want_inst ? out_instance : NULL);
       if (out_geo)
          *out_geo = geo;
       return hk_load_sbt_entry(b, nir_load_var(b, state->sbt_index),
                                HK_RT_CMD_HIT_ADDRESS);
    }
 
-   /* On the single_hit fast path, partial-subset handle guarding is only safe
-    * when callers dispatch strictly per stage (so stages outside the guard
-    * never consume the undef phi). Continuation entry loads the union of all
-    * non-leaf stages' hit fields, so restrict it to all-stage fields. */
-   const bool want_geo =
-      partial_preload ? want_geo_dyn : (out_geo && count > 0 && geo_arms == count);
-   const bool want_inst =
-      partial_preload
-         ? want_inst_dyn
-         : (out_instance && compiler->native_agx && count > 0 &&
-            inst_arms == count);
-
    compiler->used_single_hit = true;
+   struct hk_rt_handle_range merged[8];
+   uint32_t merged_n = 0;
+   bool preload_single_hit = (want_geo || want_inst) && n > 0;
    const bool never_null =
-      (want_geo || want_inst) && n > 0 &&
-      hk_rt_never_null(compiler, which, stage_filter);
-   if (never_null)
-      n = hk_rt_fill_handle_gaps(ranges, n);
-
-   struct hk_rt_handle_range geo_merged[8], inst_merged[8];
-   uint32_t geo_n = 0, inst_n = 0;
-   const bool geo_uncond = want_geo && n > 0 && never_null && geo_arms == count;
-   const bool inst_uncond =
-      want_inst && n > 0 && never_null && inst_arms == count;
-   const bool preload_geo =
-      want_geo && n > 0 &&
-      (geo_uncond || hk_rt_collect_field_ranges(ranges, n, calls, geo_mask,
-                                                geo_merged,
-                                                ARRAY_SIZE(geo_merged),
-                                                &geo_n));
-   const bool preload_inst =
-      want_inst && n > 0 &&
-      (inst_uncond || hk_rt_collect_field_ranges(ranges, n, calls, inst_mask,
-                                                 inst_merged,
-                                                 ARRAY_SIZE(inst_merged),
-                                                 &inst_n));
+      preload_single_hit && hk_rt_never_null(compiler, which, stage_filter);
+   if (preload_single_hit && !never_null) {
+      for (uint32_t i = 0; i < n; ++i) {
+         if (merged_n > 0 && merged[merged_n - 1].last + 1 == ranges[i].first) {
+            merged[merged_n - 1].last = ranges[i].last;
+         } else if (merged_n < ARRAY_SIZE(merged)) {
+            merged[merged_n++] = ranges[i];
+         } else {
+            preload_single_hit = false;
+            break;
+         }
+      }
+   }
 
    nir_if *nif = nir_push_if(b, nir_load_var(b, state->single_hit));
    nif->control = nir_selection_control_dont_flatten;
@@ -3179,80 +2462,61 @@ hk_rt_native_load_hit_sbt_entry(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_def *fast_ptr = nir_load_var(b, state->hit_base_record_ptr);
    nir_def *fast_geo = NULL;
    nir_def *fast_inst = NULL;
-
-   const bool share_guard =
-      preload_geo && preload_inst &&
-      ((geo_uncond && inst_uncond) ||
-       (!geo_uncond && !inst_uncond &&
-        hk_rt_merged_ranges_equal(geo_merged, geo_n, inst_merged, inst_n)));
-   if (share_guard) {
-      nir_def *in_any =
-         geo_uncond ? NULL
-                    : hk_rt_in_merged_ranges(b, fast_val, geo_merged, geo_n);
+   if (preload_single_hit) {
+      nir_def *in_any = NULL;
+      if (!never_null) {
+         in_any = nir_imm_false(b);
+         for (uint32_t i = 0; i < merged_n; ++i) {
+            nir_def *in =
+               hk_rt_in_range(b, fast_val, &merged[i], 0, UINT32_MAX);
+            if (!in) {
+               in_any = NULL;
+               break;
+            }
+            in_any = nir_ior(b, in_any, in);
+         }
+      }
       nir_def *undef_geo = NULL, *undef_inst = NULL;
       if (in_any) {
-         undef_geo = nir_undef(b, 1, 32);
-         undef_inst = nir_undef(b, 1, 64);
+         if (want_geo)
+            undef_geo = nir_undef(b, 1, 32);
+         if (want_inst)
+            undef_inst = nir_undef(b, 1, 64);
          nir_push_if(b, in_any);
       }
-      fast_geo = nir_rq_load(b, 1, 32, q, .committed = committed,
-         .ray_query_value = nir_ray_query_value_intersection_geometry_index);
-      fast_inst = nir_rq_load(b, 1, 64, q, .committed = committed,
-         .ray_query_value = nir_ray_query_value_intersection_instance_address);
-      if (in_any) {
-         nir_pop_if(b, NULL);
-         fast_geo = nir_if_phi(b, fast_geo, undef_geo);
-         fast_inst = nir_if_phi(b, fast_inst, undef_inst);
-      }
-   } else {
-      if (preload_geo) {
-         nir_def *in_geo =
-            geo_uncond ? NULL
-                       : hk_rt_in_merged_ranges(b, fast_val, geo_merged, geo_n);
-         nir_def *undef_geo = NULL;
-         if (in_geo) {
-            undef_geo = nir_undef(b, 1, 32);
-            nir_push_if(b, in_geo);
-         }
+      if (want_geo) {
          fast_geo = nir_rq_load(b, 1, 32, q, .committed = committed,
             .ray_query_value = nir_ray_query_value_intersection_geometry_index);
-         if (in_geo) {
-            nir_pop_if(b, NULL);
-            fast_geo = nir_if_phi(b, fast_geo, undef_geo);
-         }
       }
-      if (preload_inst) {
-         nir_def *in_inst =
-            inst_uncond
-               ? NULL
-               : hk_rt_in_merged_ranges(b, fast_val, inst_merged, inst_n);
-         nir_def *undef_inst = NULL;
-         if (in_inst) {
-            undef_inst = nir_undef(b, 1, 64);
-            nir_push_if(b, in_inst);
-         }
+      if (want_inst) {
          fast_inst = nir_rq_load(b, 1, 64, q, .committed = committed,
             .ray_query_value = nir_ray_query_value_intersection_instance_address);
-         if (in_inst) {
-            nir_pop_if(b, NULL);
+      }
+      if (in_any) {
+         nir_pop_if(b, NULL);
+         if (want_geo)
+            fast_geo = nir_if_phi(b, fast_geo, undef_geo);
+         if (want_inst)
             fast_inst = nir_if_phi(b, fast_inst, undef_inst);
-         }
       }
    }
 
    nir_push_else(b, NULL);
    nir_def *dyn_inst = NULL;
    nir_def *dyn_geo = hk_rt_native_load_sbt_index(
-      b, compiler, q, committed, NULL, preload_inst ? &dyn_inst : NULL);
+      b, compiler, q, committed, NULL,
+      (preload_single_hit && want_inst) ? &dyn_inst : NULL);
    struct hk_sbt_entry dyn =
       hk_load_sbt_entry(b, nir_load_var(b, state->sbt_index),
                         HK_RT_CMD_HIT_ADDRESS);
    nir_pop_if(b, nif);
 
-   if (preload_geo)
-      *out_geo = nir_if_phi(b, fast_geo, dyn_geo);
-   if (preload_inst)
-      *out_instance = nir_if_phi(b, fast_inst, dyn_inst);
+   if (preload_single_hit) {
+      if (want_geo)
+         *out_geo = nir_if_phi(b, fast_geo, dyn_geo);
+      if (want_inst)
+         *out_instance = nir_if_phi(b, fast_inst, dyn_inst);
+   }
 
    return (struct hk_sbt_entry){
       .value = nir_if_phi(b, fast_val, dyn.value),
@@ -3461,12 +2725,9 @@ hk_rt_emit_native_ahit(nir_builder *b, struct hk_rt_compiler *compiler,
       nir_store_var(b, compiler->state.shader_record_ptr,
                     hit->shader_record_ptr, 1);
    }
-   const uint32_t fields = call->used_hit_fields & ~hit->preloaded_fields;
-   if (fields) {
-      hk_rt_native_load_hit_fields(b, compiler, hit->query, false, true, fields,
-                                   hit->geometry, hit->instance_addr,
-                                   hit->preloaded_fields);
-   }
+   hk_rt_native_load_hit_fields(b, compiler, hit->query, false, true,
+                                call->used_hit_fields, hit->geometry,
+                                hit->instance_addr, hit->preloaded_fields);
    hk_call_ray_tracing_stage(b, compiler, call->stage, true);
 }
 
@@ -3479,14 +2740,11 @@ hk_rt_emit_native_isec(nir_builder *b, struct hk_rt_compiler *compiler,
     * reportIntersectionEXT overwrites hit_kind/attribs before any paired
     * any-hit runs. */
    const uint32_t fields =
-      call->used_hit_fields &
-      ~(HK_RT_HIT_FIELD_TMAX | HK_RT_HIT_FIELD_HIT_KIND |
-        HK_RT_HIT_FIELD_BARYCENTRICS | hit->preloaded_fields);
-   if (fields) {
-      hk_rt_native_load_hit_fields(b, compiler, hit->query, false, false,
-                                   fields, hit->geometry, hit->instance_addr,
-                                   hit->preloaded_fields);
-   }
+      call->used_hit_fields & ~(HK_RT_HIT_FIELD_TMAX | HK_RT_HIT_FIELD_HIT_KIND |
+                                HK_RT_HIT_FIELD_BARYCENTRICS);
+   hk_rt_native_load_hit_fields(b, compiler, hit->query, false, false, fields,
+                                hit->geometry, hit->instance_addr,
+                                hit->preloaded_fields);
    hk_rt_emit_isec_call(b, compiler, call, NULL);
 }
 
@@ -3506,9 +2764,7 @@ hk_rt_emit_native_chit(nir_builder *b, struct hk_rt_compiler *compiler,
       nir_store_var(b, compiler->state.shader_record_ptr,
                     hit->shader_record_ptr, 0x1);
    }
-   const uint32_t fields = call->used_hit_fields & ~hit->preloaded_fields;
-   if (fields)
-      hk_rt_native_load_committed(b, compiler, &committed, fields);
+   hk_rt_native_load_committed(b, compiler, &committed, call->used_hit_fields);
    hk_call_ray_tracing_stage(b, compiler, call->stage, true);
 }
 
@@ -3603,7 +2859,7 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
          nir_def *sbt_geo = NULL, *sbt_inst = NULL;
          struct hk_sbt_entry hit_entry = hk_rt_native_load_hit_sbt_entry(
             b, compiler, q, false, HK_RT_GROUP_AHIT, MESA_SHADER_NONE, true,
-            true, &sbt_geo, &sbt_inst);
+            &sbt_geo, &sbt_inst);
          nir_store_var(b, state->accept, nir_imm_true(b), 1);
          hk_rt_emit_stage_dispatch(
             b, compiler, hit_entry.value, HK_RT_GROUP_AHIT, MESA_SHADER_NONE,
@@ -3633,7 +2889,7 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
          nir_def *sbt_geo = NULL;
          struct hk_sbt_entry hit_entry = hk_rt_native_load_hit_sbt_entry(
             b, compiler, q, false, HK_RT_GROUP_ISEC, MESA_SHADER_NONE, false,
-            false, &sbt_geo, NULL);
+            &sbt_geo, NULL);
          nir_store_var(b, state->shader_record_ptr, hit_entry.shader_record_ptr, 1);
          const struct hk_rt_native_hit candidate = {
             .query = q, .shader_record_ptr = hit_entry.shader_record_ptr,
@@ -3696,14 +2952,14 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
       if (commit_mode == HK_NATIVE_COMMIT_ENTER_CHIT) {
          struct hk_sbt_entry chit_entry = hk_rt_native_load_hit_sbt_entry(
             b, compiler, q, true, HK_RT_GROUP_RECURSIVE,
-            MESA_SHADER_CLOSEST_HIT, true, false, &committed.sbt_geo,
+            MESA_SHADER_CLOSEST_HIT, true, &committed.sbt_geo,
             &committed.sbt_instance);
          hk_rt_cont_enter(b, compiler, chit_entry, MESA_SHADER_CLOSEST_HIT,
                           &committed);
       } else if (commit_mode == HK_NATIVE_COMMIT_DISPATCH_CHIT) {
          struct hk_sbt_entry chit_entry = hk_rt_native_load_hit_sbt_entry(
             b, compiler, q, true, HK_RT_GROUP_RECURSIVE,
-            MESA_SHADER_CLOSEST_HIT, true, true, &committed.sbt_geo,
+            MESA_SHADER_CLOSEST_HIT, true, &committed.sbt_geo,
             &committed.sbt_instance);
          hk_rt_emit_stage_dispatch(
             b, compiler, chit_entry.value, HK_RT_GROUP_RECURSIVE,
