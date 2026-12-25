@@ -325,3 +325,122 @@ agx_is_nested_const_shift32(const nir_alu_instr *instr)
    }
    return false;
 }
+
+static inline bool
+agx_match_imul_const32(nir_scalar s, nir_scalar *a_out, uint32_t *c_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_imul ||
+       s.def->bit_size != 32 || s.def->num_components != 1)
+      return false;
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+   if (nir_scalar_is_const(s1) && !nir_scalar_is_const(s0)) {
+      *a_out = s0;
+      *c_out = (uint32_t)nir_scalar_as_uint(s1);
+      return true;
+   }
+   if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1)) {
+      *a_out = s1;
+      *c_out = (uint32_t)nir_scalar_as_uint(s0);
+      return true;
+   }
+   return false;
+}
+
+/* True when 32-bit scalar `iadd(imul(a, #c), [ishl(]iadd/isub(b, imul(a, #d))[, #s)])`
+ * cancels the `a` factor modulo 2^32: `c + (d << s) == 0` (iadd) or
+ * `c - (d << s) == 0` (isub). Common in 2D cooperative tile loaders where
+ * `(i / W) * (W << s) + (i % W) << s == i << s`. */
+static inline bool
+agx_is_cancelling_mul_add32(const nir_alu_instr *instr)
+{
+   if (instr->op != nir_op_iadd || instr->def.bit_size != 32 ||
+       instr->def.num_components != 1)
+      return false;
+
+   for (unsigned side = 0; side < 2; ++side) {
+      nir_scalar s_mul = nir_get_scalar(instr->src[side].src.ssa,
+                                        instr->src[side].swizzle[0]);
+      nir_scalar a;
+      uint32_t c = 0;
+      if (!agx_match_imul_const32(s_mul, &a, &c))
+         continue;
+
+      nir_scalar other = nir_scalar_chase_movs(
+         nir_get_scalar(instr->src[1 - side].src.ssa,
+                        instr->src[1 - side].swizzle[0]));
+      unsigned shift = 0;
+      if (nir_scalar_is_alu(other) && nir_scalar_alu_op(other) == nir_op_ishl) {
+         nir_scalar s_sh =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(other, 1));
+         if (!nir_scalar_is_const(s_sh))
+            continue;
+         shift = (unsigned)nir_scalar_as_uint(s_sh) & 31u;
+         other = nir_scalar_chase_movs(nir_scalar_chase_alu_src(other, 0));
+      }
+      if (!nir_scalar_is_alu(other))
+         continue;
+
+      nir_op iop = nir_scalar_alu_op(other);
+      if (iop == nir_op_isub) {
+         nir_scalar a2;
+         uint32_t d = 0;
+         if (agx_match_imul_const32(nir_scalar_chase_alu_src(other, 1), &a2, &d) &&
+             nir_scalar_equal(a, a2) &&
+             (uint32_t)(c - (d << shift)) == 0u)
+            return true;
+      } else if (iop == nir_op_iadd) {
+         unsigned matches = 0;
+         bool cancels = false;
+         for (unsigned k = 0; k < 2; ++k) {
+            nir_scalar a2;
+            uint32_t d = 0;
+            if (agx_match_imul_const32(nir_scalar_chase_alu_src(other, k), &a2, &d) &&
+                nir_scalar_equal(a, a2)) {
+               matches++;
+               if ((uint32_t)(c + (d << shift)) == 0u)
+                  cancels = true;
+            }
+         }
+         if (matches == 1 && cancels)
+            return true;
+      }
+   }
+   return false;
+}
+
+/* True when 32-bit scalar `imadshl_agx(a, #c, imadshl_agx(a, #d, b, 0), #s)`
+ * cancels the `a` factor modulo 2^32: `c + (d << s) == 0`. */
+static inline bool
+agx_is_cancelling_imadshl32(const nir_alu_instr *instr)
+{
+   if (instr->op != nir_op_imadshl_agx || instr->def.bit_size != 32 ||
+       instr->def.num_components != 1)
+      return false;
+   nir_scalar a = nir_scalar_chase_movs(
+      nir_get_scalar(instr->src[0].src.ssa, instr->src[0].swizzle[0]));
+   nir_scalar sc = nir_scalar_chase_movs(
+      nir_get_scalar(instr->src[1].src.ssa, instr->src[1].swizzle[0]));
+   nir_scalar inner = nir_scalar_chase_movs(
+      nir_get_scalar(instr->src[2].src.ssa, instr->src[2].swizzle[0]));
+   nir_scalar ss = nir_scalar_chase_movs(
+      nir_get_scalar(instr->src[3].src.ssa, instr->src[3].swizzle[0]));
+   if (!nir_scalar_is_const(sc) || !nir_scalar_is_const(ss))
+      return false;
+   if (!nir_scalar_is_alu(inner) ||
+       nir_scalar_alu_op(inner) != nir_op_imadshl_agx)
+      return false;
+   nir_scalar a2 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+   nir_scalar sd = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 3));
+   if (!nir_scalar_is_const(sd) || !nir_scalar_is_const(s0) ||
+       nir_scalar_as_uint(s0) != 0u)
+      return false;
+   if (!nir_scalar_equal(a, a2))
+      return false;
+   uint32_t c = (uint32_t)nir_scalar_as_uint(sc);
+   uint32_t d = (uint32_t)nir_scalar_as_uint(sd);
+   unsigned shift = (unsigned)nir_scalar_as_uint(ss) & 31u;
+   return (uint32_t)(c + (d << shift)) == 0u;
+}

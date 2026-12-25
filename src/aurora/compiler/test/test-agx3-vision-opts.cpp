@@ -3433,6 +3433,99 @@ TEST(AGX3VisionOpts, FoldNestedConstShiftOverOrAndAdd)
    ralloc_free(b.shader);
 }
 
+TEST(AGX3VisionOpts, FoldCancellingMulAdd32)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                                  "cancelling_mul_add32");
+   b.shader->info.workgroup_size[0] = 64;
+   nir_def *addr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .range = 16);
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *a = nir_channel(&b, lid, 0);
+   nir_def *x = nir_channel(&b, lid, 1);
+
+   /* Positive 1: (a * 72) + ((x + a * -18) << 2) -> x << 2. */
+   nir_def *p1 = nir_iadd(&b, nir_imul_imm(&b, a, 72u),
+                          nir_ishl_imm(&b, nir_iadd(&b, x, nir_imul_imm(&b, a, (uint32_t)-18)), 2));
+   /* Positive 2: (a * 72) + ((x - a * 18) << 2) -> x << 2. */
+   nir_def *p2 = nir_iadd(&b, nir_imul_imm(&b, a, 72u),
+                          nir_ishl_imm(&b, nir_isub(&b, x, nir_imul_imm(&b, a, 18u)), 2));
+   /* Positive 3: unshifted (a * 18) + (x + a * -18) -> x. */
+   nir_def *p3 = nir_iadd(&b, nir_imul_imm(&b, a, 18u),
+                          nir_iadd(&b, x, nir_imul_imm(&b, a, (uint32_t)-18)));
+   /* Positive 4: unshifted (a * 18) + (x - a * 18) -> x. */
+   nir_def *p4 = nir_iadd(&b, nir_imul_imm(&b, a, 18u),
+                          nir_isub(&b, x, nir_imul_imm(&b, a, 18u)));
+
+   /* Negative 1: non-cancelling constants (72 + (-17 << 2) = 4 != 0). */
+   nir_def *n1 = nir_iadd(&b, nir_imul_imm(&b, a, 72u),
+                          nir_ishl_imm(&b, nir_iadd(&b, x, nir_imul_imm(&b, a, (uint32_t)-17)), 2));
+   /* Negative 2: ambiguous double-imul(a, ...) in inner iadd must not fold. */
+   nir_def *n2 = nir_iadd(&b, nir_imul_imm(&b, a, 72u),
+                          nir_ishl_imm(&b, nir_iadd(&b, nir_imul_imm(&b, a, 5u),
+                                                    nir_imul_imm(&b, a, (uint32_t)-18)), 2));
+
+   nir_store_global(&b, nir_vec4(&b, p1, p2, p3, p4), addr, .write_mask = 15);
+   nir_store_global(&b, nir_vec2(&b, n1, n2), nir_iadd_imm(&b, addr, 16), .write_mask = 3);
+   nir_lower_vars_to_ssa(b.shader);
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_fold_aligned_masks);
+      if (progress) {
+         NIR_PASS(_, b.shader, nir_opt_constant_folding);
+         NIR_PASS(_, b.shader, nir_opt_copy_prop);
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         NIR_PASS(_, b.shader, nir_opt_cse);
+      }
+   } while (progress);
+
+   nir_validate_shader(b.shader, "cancelling_mul_add32");
+   /* Positive cases dropped all 8 of their imuls; only negative cases retain
+    * imuls: n1 (a*72 shared with n2, a*-17) + n2 (a*5, a*-18) = 4 imuls. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 4u);
+   /* p1 and p2 share CSE'd (x << 2); n1 and n2 keep their << 2 = 3 shifts. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_ishl), 3u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_isub), 0u);
+   ralloc_free(b.shader);
+
+   /* Also verify imadshl_agx cancellation in agx_nir_fuse_algebraic_late. */
+   nir_builder b2 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                                   "cancelling_imadshl32");
+   b2.shader->info.workgroup_size[0] = 64;
+   nir_def *addr2 = nir_load_push_constant(&b2, 1, 64, nir_imm_int(&b2, 0), .range = 16);
+   nir_def *lid2 = nir_load_local_invocation_id(&b2);
+   nir_def *a2 = nir_channel(&b2, lid2, 0);
+   nir_def *x2 = nir_channel(&b2, lid2, 1);
+
+   /* Shifted: (a2 * 72) + ((a2 * -18 + x2) << 2) -> x2 << 2. */
+   nir_def *m_in = nir_imadshl_agx(&b2, a2, nir_imm_int(&b2, (uint32_t)-18),
+                                   x2, nir_imm_int(&b2, 0));
+   nir_def *m_sh = nir_imadshl_agx(&b2, a2, nir_imm_int(&b2, 72u),
+                                   m_in, nir_imm_int(&b2, 2));
+   /* Unshifted: (a2 * 18) + ((a2 * -18 + x2) << 0) -> x2. */
+   nir_def *m_un = nir_imadshl_agx(&b2, a2, nir_imm_int(&b2, 18u),
+                                   m_in, nir_imm_int(&b2, 0));
+   /* Negative: non-cancelling (72 + (-17 << 2) != 0). */
+   nir_def *m_neg_in = nir_imadshl_agx(&b2, a2, nir_imm_int(&b2, (uint32_t)-17),
+                                       x2, nir_imm_int(&b2, 0));
+   nir_def *m_neg = nir_imadshl_agx(&b2, a2, nir_imm_int(&b2, 72u),
+                                    m_neg_in, nir_imm_int(&b2, 2));
+
+   nir_store_global(&b2, nir_vec3(&b2, m_sh, m_un, m_neg), addr2, .write_mask = 7);
+   nir_lower_vars_to_ssa(b2.shader);
+
+   EXPECT_TRUE(agx_nir_fuse_algebraic_late(b2.shader));
+   NIR_PASS(_, b2.shader, nir_opt_constant_folding);
+   NIR_PASS(_, b2.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b2.shader, nir_opt_dce);
+   nir_validate_shader(b2.shader, "cancelling_imadshl32");
+   /* Only the negative pair (m_neg_in + m_neg) remains. */
+   EXPECT_EQ(count_alu_op(b2.shader, nir_op_imadshl_agx), 2u);
+   EXPECT_EQ(count_alu_op(b2.shader, nir_op_ishl), 1u);
+   ralloc_free(b2.shader);
+}
+
 /* Runtime-loop interpreter and fixture adapted from 13a65a6e86b0. */
 namespace {
 
