@@ -14517,12 +14517,14 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                hk_device_physical(dev));
    }
 
-   /* Record texel-buffer reads before agx_nir_lower_texture* lowers
-    * GLSL_SAMPLER_DIM_BUF into 2D texture fetches. nir_shader_gather_info()
+   /* Record texel-buffer reads and writes before agx_nir_lower_texture* lowers
+    * GLSL_SAMPLER_DIM_BUF into 2D texture/image ops. nir_shader_gather_info()
     * does not touch nir->info.texture_buffers, and nir_serialize() preserves
     * it across variant sources. */
    if (hk_shader_reads_texel_buffers(nir))
       BITSET_SET(nir->info.texture_buffers, 0);
+   if (hk_shader_writes_texel_buffers(nir))
+      BITSET_SET(nir->info.texture_buffers, 1);
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
       unsigned tex_gen = agx_chip_descriptor_generation(dev->dev.chip);
@@ -17510,6 +17512,41 @@ hk_shader_reads_texel_buffers(const nir_shader *nir)
    return false;
 }
 
+/* Whether a shader may write or atomically modify texel buffer data
+ * (GLSL_SAMPLER_DIM_BUF, VkBufferView). Read-only texel buffer samples/loads
+ * and queries return false so compute shaders reading Buffer<T> SRVs while
+ * writing optimal 2D/3D images do not poison cdm_stream_optimal_images_only.
+ * Fails closed on use_lowered_image_to_global since lowered image atomics and
+ * 64-bit stores leave no image intrinsic behind. */
+bool
+hk_shader_writes_texel_buffers(const nir_shader *nir)
+{
+   if (BITSET_TEST(nir->info.texture_buffers, 1) ||
+       nir->info.use_lowered_image_to_global)
+      return true;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!hk_nir_intrinsic_is_texel_buffer(intr))
+               continue;
+            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+            if (!strstr(name, "image"))
+               continue;
+            if (strstr(name, "_size") || strstr(name, "_samples") ||
+                strstr(name, "descriptor") || strstr(name, "_load") ||
+                !strcmp(name, "bindless_image_agx"))
+               continue;
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
 /* Whether a shader may write or atomically modify image texel data (PBE stores
  * or image atomics/texel-address ops). Read-only texture/image loads and
  * size/sample/descriptor queries return false. Image atomics are lowered to
@@ -18797,6 +18834,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool writes_external_memory = hk_shader_writes_external_memory(nir);
    const bool reads_images = hk_shader_reads_images(nir);
    const bool reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
+   const bool writes_texel_buffers = hk_shader_writes_texel_buffers(nir);
    const bool writes_images = hk_shader_writes_images(nir);
    const bool reads_storage_images = hk_shader_reads_storage_images(nir);
    /* Facts recorded before lowering obscures them. */
@@ -20079,6 +20117,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    shader->info.reads_global_memory = true;
    shader->info.reads_images = reads_images;
    shader->info.reads_texel_buffers = reads_texel_buffers;
+   shader->info.writes_texel_buffers = writes_texel_buffers;
    shader->info.writes_images = writes_images;
    shader->info.reads_storage_images = reads_storage_images;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
@@ -20457,6 +20496,7 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.writes_external_memory = meta->writes_external_memory;
    s->info.reads_images = meta->reads_images;
    s->info.reads_texel_buffers = meta->reads_texel_buffers;
+   s->info.writes_texel_buffers = meta->writes_texel_buffers;
    s->info.writes_images = meta->writes_images;
    s->info.reads_storage_images = meta->reads_storage_images;
    s->info.set_count = meta->set_count;
@@ -21150,6 +21190,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.writes_external_memory = hk_shader_writes_external_memory(nir);
    meta.reads_images = hk_shader_reads_images(nir);
    meta.reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
+   meta.writes_texel_buffers = hk_shader_writes_texel_buffers(nir);
    meta.writes_images = hk_shader_writes_images(nir);
    meta.reads_storage_images = hk_shader_reads_storage_images(nir);
    meta.may_kill = hk_fs_may_kill(nir);

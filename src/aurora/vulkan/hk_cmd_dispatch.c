@@ -3151,7 +3151,7 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
       cmd->in_meta && !cmd->state.xfer_global_store_recording &&
       !(cmd->state.as_build_recording && !cmd->sync.xfer_depth);
    if (meta_blocks || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-       s->info.reads_texel_buffers)
+       s->info.reads_texel_buffers || s->info.writes_texel_buffers)
       return true;
 
    /* Ray traversal reads acceleration-structure memory through the RT unit,
@@ -3206,11 +3206,17 @@ hk_agx3_shader_accesses_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                        const struct hk_shader *s,
                                        const struct hk_linked_shader *linked)
 {
-   return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-          s->info.reads_texel_buffers || s->info.writes_images ||
-          s->info.reads_images || s->b.info.texture_state_count != 0 ||
-          s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
-          s->b.info.uses_txf || (linked && linked->b.uses_txf);
+   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+       s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
+       s->info.writes_images || s->info.reads_images ||
+       s->b.info.texture_state_count != 0 ||
+       s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
+       s->b.info.uses_txf || (linked && linked->b.uses_txf))
+      return true;
+
+   return s->b.info.uses_ray_traversal &&
+          (cmd->state.cs.cdm_stream_has_as_build ||
+           cmd->state.as_build_recording);
 }
 
 __attribute__((hot)) bool
@@ -3234,7 +3240,7 @@ hk_agx3_shader_writes_texel_buffers_for_cdm(const struct hk_cmd_buffer *cmd,
    const bool meta_blocks =
       cmd->in_meta && !(cmd->state.as_build_recording && !cmd->sync.xfer_depth);
    return meta_blocks || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-          s->info.reads_texel_buffers;
+          s->info.writes_texel_buffers;
 }
 
 bool
@@ -3244,8 +3250,8 @@ hk_agx3_shader_is_pure_ssbo_for_xfer(struct hk_cmd_buffer *cmd,
                                      const struct hk_linked_shader *linked)
 {
    if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-       s->info.reads_texel_buffers || s->b.info.uses_ray_traversal ||
-       s->info.writes_images)
+       s->info.reads_texel_buffers || s->info.writes_texel_buffers ||
+       s->b.info.uses_ray_traversal || s->info.writes_images)
       return false;
    if (!cs || cs->has_unflushed_xfer_image_write) {
       const bool accesses_any_image =
@@ -3335,9 +3341,15 @@ hk_agx3_prepare_cdm_launch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        pure_ssbo_xfer_can_skip);
    const bool flush_xfer =
       cs->pending_xfer_visibility_flush && !xfer_can_skip;
+   const bool meta_blocks_image_defer =
+      cmd->in_meta &&
+      (!cmd->state.xfer_global_store_recording ||
+       (cmd->sync.xfer_depth &&
+        (!cmd->sync.xfer_dst.img_bloom_known ||
+         cmd->sync.xfer_dst.img_bloom != 0)));
    const bool flush_image_write =
       cs->pending_image_write_flush &&
-      (needs_flush || writes_images || cmd->in_meta);
+      (needs_flush || writes_images || meta_blocks_image_defer);
    if (flush_xfer || flush_memory_read || flush_image_write ||
        (needs_flush && (cs->current == cs->pending_ssbo_barrier_end ||
                         cs->pending_ssbo_image_flush))) {
@@ -3638,15 +3650,31 @@ hk_precomp_needs_ssbo_flush(struct hk_cmd_buffer *cmd,
 {
    /* Aligned buffer copies/fills (LIBAGX_COPY_UINT4 / LIBAGX_FILL_UINT4) are
     * omitted from hk_precomp_is_pure_global_mem() because linear-image meta
-    * callers invoke them without xfer_global_store_recording. When the caller
-    * explicitly sets xfer_global_store_recording, they touch only raw global
-    * buffer memory like LIBAGX_COPY_UINT / LIBAGX_COPY_UCHAR / LIBAGX_FILL. */
+    * callers invoke them without xfer_global_store_recording, and tiled image
+    * upload/blit/resolve meta paths set xfer_global_store_recording with a
+    * non-zero (or unknown) xfer_dst.img_bloom. Only pure buffer transfers
+    * touch raw global memory like LIBAGX_COPY_UINT / COPY_UCHAR / FILL. */
+   const bool xfer_targets_image =
+      cmd->sync.xfer_depth &&
+      (!cmd->sync.xfer_dst.img_bloom_known ||
+       cmd->sync.xfer_dst.img_bloom != 0);
    const bool pure_global =
       hk_precomp_is_pure_global_mem(idx, prog) ||
-      (cmd->state.xfer_global_store_recording && prog && !prog->info.uses_txf &&
+      (cmd->state.xfer_global_store_recording && !xfer_targets_image &&
+       prog && !prog->info.uses_txf &&
        (idx == LIBAGX_COPY_UINT4 || idx == LIBAGX_FILL_UINT4));
-   if (cs != cmd->current_cs.cs || !pure_global ||
-       cmd->state.cs.cdm_stream_has_images ||
+   const bool no_linear_image_alias =
+      (dev->host_alias.dynamic
+          ? p_atomic_read(&dev->live_linear_image_buffer_aliases) == 0
+          : p_atomic_read(&dev->had_linear_shader_image) == 0) &&
+      (dev->host_alias.dynamic ||
+       !(dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
+         dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
+         dev->vk.enabled_extensions.EXT_descriptor_buffer));
+   const bool images_ok =
+      !cmd->state.cs.cdm_stream_has_images ||
+      (cmd->state.cs.cdm_stream_optimal_images_only && no_linear_image_alias);
+   if (cs != cmd->current_cs.cs || !pure_global || !images_ok ||
        !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
        hk_cmd_alias_scope(cmd) || HK_PERF(dev, FULLCDMBARRIER))
       return true;
@@ -3654,11 +3682,17 @@ hk_precomp_needs_ssbo_flush(struct hk_cmd_buffer *cmd,
    if (agx_is_indirect(grid)) {
       if (cs->pending_xfer_visibility_flush)
          return true;
-      if (g17p)
-         return hk_g17p_indirect_needs_ssbo_flush(dev, cs, 0, grid.mode);
-      return cs->pending_indirect_arg_flush &&
-             !agx_chip_cdm_indirect_arg_weak(dev->dev.chip);
+      if (g17p) {
+         if (hk_g17p_indirect_needs_ssbo_flush(dev, cs, 0, grid.mode))
+            return true;
+      } else if (cs->pending_indirect_arg_flush &&
+                 !agx_chip_cdm_indirect_arg_weak(dev->dev.chip)) {
+         return true;
+      }
    }
+
+   if (cmd->state.cs.cdm_stream_has_images && dev->host_alias.dynamic)
+      cmd->linear_img_deferred_ro_tex = true;
 
    return false;
 }
@@ -5300,7 +5334,7 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->stats.cmds++;
       if (cs == cmd->current_cs.cs)
          hk_cdm_note_image_write(cmd, cs,
-                                 s->info.reads_texel_buffers ||
+                                 s->info.writes_texel_buffers ||
                                     hk_fs2cs_writes_aliasing_color_att(cmd));
       return true;
    }
@@ -5340,7 +5374,7 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_cmd_buffer_retain_bo(cmd, s->bo);
 
    const bool writes_texel_or_alias =
-      s->info.reads_texel_buffers || hk_fs2cs_writes_aliasing_color_att(cmd);
+      s->info.writes_texel_buffers || hk_fs2cs_writes_aliasing_color_att(cmd);
    hk_agx3_prepare_cdm_launch_ex(
       cmd, cs, hk_fs2cs_needs_ssbo_flush(cmd, cs, s, linked), true,
       writes_texel_or_alias, false);
@@ -5486,7 +5520,7 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_flush_pending_indirect(cmd, cs);
 
    const bool writes_texel_or_alias =
-      s->info.reads_texel_buffers || hk_fs2cs_writes_aliasing_color_att(cmd);
+      s->info.writes_texel_buffers || hk_fs2cs_writes_aliasing_color_att(cmd);
    hk_agx3_prepare_cdm_launch_ex(
       cmd, cs, hk_fs2cs_needs_ssbo_flush(cmd, cs, s, linked), true,
       writes_texel_or_alias, false);

@@ -86,9 +86,10 @@ extern "C" {
  * custom-border emulation.
  * 90 / 76 / 70 extend fs.copy_1to1 with array indices and push-constant
  * sampler array indexing.
- * 91 / 77 / 71 add reads_global_memory. */
-#define HK_AGX3_SHADER_BINARY_VERSION 91u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 77u
+ * 91 / 77 / 71 add reads_global_memory.
+ * 92 / 78 / 72 add writes_texel_buffers. */
+#define HK_AGX3_SHADER_BINARY_VERSION 92u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 78u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
@@ -101,8 +102,8 @@ extern "C" {
  * output of a software vertex stage, fs.input_attachment_mask, the source
  * of the viewport twin, fs.copy_1to1 (including array indices and
  * push-constant sampler array indexing), fs.flat_inputs, single_instance_zero,
- * per-shader border_set_mask, and reads_global_memory. */
-#define HK_AGX2_SHADER_BINARY_VERSION 71u
+ * per-shader border_set_mask, reads_global_memory, and writes_texel_buffers. */
+#define HK_AGX2_SHADER_BINARY_VERSION 72u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

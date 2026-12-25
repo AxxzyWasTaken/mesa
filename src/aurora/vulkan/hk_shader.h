@@ -367,6 +367,13 @@ struct hk_shader_info {
     * tracking still inspects this flag alongside reads_images. */
    bool reads_texel_buffers;
 
+   /* The shader may write or atomically modify texel buffers
+    * (GLSL_SAMPLER_DIM_BUF, VkBufferView), or uses lowered image-to-global
+    * operations whose dimension is no longer visible in NIR. Read-only texel
+    * buffer loads/samples leave this false so shaders reading a Buffer<T> SRV
+    * while writing optimal images preserve cdm_stream_optimal_images_only. */
+   bool writes_texel_buffers;
+
    /* The shader may write or atomically modify image texel data (PBE stores or
     * image atomics). Read-only texture/image loads leave this false. */
    bool writes_images;
@@ -477,6 +484,7 @@ struct hk_local_read_shader_meta {
    bool writes_external_memory;
    bool reads_images;
    bool reads_texel_buffers;
+   bool writes_texel_buffers;
    bool writes_images;
    bool reads_storage_images;
    bool agx3_uses_root;
@@ -2440,6 +2448,7 @@ VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
 
 bool hk_shader_reads_images(const nir_shader *nir);
 bool hk_shader_reads_texel_buffers(const nir_shader *nir);
+bool hk_shader_writes_texel_buffers(const nir_shader *nir);
 
 struct hk_descriptor_set_layout;
 struct vk_descriptor_set_layout;

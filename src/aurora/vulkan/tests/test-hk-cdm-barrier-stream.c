@@ -4356,10 +4356,12 @@ test_wave7_cdm_flush_narrowing(void)
       nir_def_init(&tex2d->instr, &tex2d->def, 4, 32);
       nir_builder_instr_insert(&b, &tex2d->instr);
       assert(!hk_shader_reads_texel_buffers(b.shader));
+      assert(!hk_shader_writes_texel_buffers(b.shader));
       assert(!hk_shader_writes_images(b.shader));
       ralloc_free(b.shader);
 
-      /* Buffer txs (size query) is not a texel read; buffer txf IS. */
+      /* Buffer txs (size query) is not a texel read; buffer txf IS a texel
+       * read, NOT a texel write. */
       nir_builder bb =
          nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts, "txs_buf");
       nir_tex_instr *txs = nir_tex_instr_create(bb.shader, 0);
@@ -4369,6 +4371,7 @@ test_wave7_cdm_flush_narrowing(void)
       nir_def_init(&txs->instr, &txs->def, 1, 32);
       nir_builder_instr_insert(&bb, &txs->instr);
       assert(!hk_shader_reads_texel_buffers(bb.shader));
+      assert(!hk_shader_writes_texel_buffers(bb.shader));
 
       nir_tex_instr *txf = nir_tex_instr_create(bb.shader, 1);
       txf->op = nir_texop_txf;
@@ -4379,10 +4382,12 @@ test_wave7_cdm_flush_narrowing(void)
       nir_def_init(&txf->instr, &txf->def, 4, 32);
       nir_builder_instr_insert(&bb, &txf->instr);
       assert(hk_shader_reads_texel_buffers(bb.shader));
+      assert(!hk_shader_writes_texel_buffers(bb.shader));
       /* BITSET persistence after lowering removes DIM_BUF tex ops. */
       BITSET_SET(bb.shader->info.texture_buffers, 0);
       nir_instr_remove(&txf->instr);
       assert(hk_shader_reads_texel_buffers(bb.shader));
+      assert(!hk_shader_writes_texel_buffers(bb.shader));
       ralloc_free(bb.shader);
 
       /* A store to a texel buffer is a PBE write like a store to an image,
@@ -4398,14 +4403,18 @@ test_wave7_cdm_flush_narrowing(void)
          .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
          .access = ACCESS_NON_READABLE, .src_type = nir_type_uint32);
       assert(hk_shader_reads_texel_buffers(bs.shader));
+      assert(hk_shader_writes_texel_buffers(bs.shader));
       assert(hk_shader_writes_images(bs.shader));
+      BITSET_SET(bs.shader->info.texture_buffers, 0);
+      BITSET_SET(bs.shader->info.texture_buffers, 1);
       agx_nir_lower_texture_with_buffer_metadata(bs.shader, 9, true, 0, false);
+      assert(hk_shader_writes_texel_buffers(bs.shader));
       assert(hk_shader_writes_images(bs.shader));
       ralloc_free(bs.shader);
 
       /* Real nir_lower_image_atomics_to_global() sets use_lowered_image_to_global
-       * and leaves no image intrinsic behind; hk_shader_writes_images() MUST
-       * still return true. */
+       * and leaves no image intrinsic behind; hk_shader_writes_images() and
+       * hk_shader_writes_texel_buffers() MUST fail closed. */
       nir_builder ba =
          nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts, "img_atom");
       const struct glsl_type *img_type =
@@ -4424,6 +4433,7 @@ test_wave7_cdm_flush_narrowing(void)
                                  nir_metadata_none, NULL);
       assert(ba.shader->info.use_lowered_image_to_global);
       assert(hk_shader_writes_images(ba.shader));
+      assert(hk_shader_writes_texel_buffers(ba.shader));
       ralloc_free(ba.shader);
       glsl_type_singleton_decref();
    }
@@ -10080,6 +10090,8 @@ precomp_barrier_fixture_init(struct precomp_barrier_fixture *pf,
    pf->base.dev.bg_eot.precomp[LIBAGX_CONDITIONAL_RENDER] = &pf->prog;
    pf->base.dev.bg_eot.precomp[LIBAGX_WRITE_U32S] = &pf->prog;
    pf->base.dev.bg_eot.precomp[LIBAGX_COPY_UINT4] = &pf->prog;
+   pf->base.dev.bg_eot.precomp[LIBAGX_FILL_UINT4] = &pf->prog;
+   pf->base.dev.bg_eot.precomp[LIBAGX_TRACE_RAYS_SELECT_LAUNCH] = &pf->prog;
    pf->base.dev.bg_eot.precomp[LIBAGX_DECOMPRESS_0] = &pf->prog;
 }
 
@@ -10104,10 +10116,12 @@ seed_weak_pending_ssbo(struct fixture *f)
    f->cs.stats.flushes = 0;
    f->cs.anatomy_m5_strong_tails = 0;
    f->cmd.state.cs.cdm_stream_has_images = false;
+   f->cmd.state.cs.cdm_stream_optimal_images_only = false;
    f->cmd.state.cs.cdm_stream_has_as_build = false;
    emit_weak_launch(f);
    f->cs.stats.cmds = 1;
    f->cs.pending_ssbo_image_flush = true;
+   f->cs.pending_image_write_flush = false;
    f->cs.pending_indirect_arg_flush = false;
    f->cs.pending_indirect_geom_flush = false;
    f->cs.pending_xfer_visibility_flush = false;
@@ -10185,6 +10199,88 @@ test_precomp_and_dispatch_explicit_barriers(void)
                                sizeof(dummy_args));
       assert(pf.base.cs.stats.flushes == 1);
       assert(pf.base.cmd.state.cs.cdm_stream_has_images);
+
+      /* Pure global-mem helpers (WRITE_U32S, buffer COPY_UINT4 and FILL_UINT4
+       * under xfer_global_store_recording with no image dest, even inside
+       * in_meta) defer across optimal-only image writes, while SBT-reading
+       * TRACE_RAYS_SELECT_LAUNCH, image-dest transfers, or live linear aliases
+       * fail closed. */
+      pf.base.dev.host_alias.dynamic = true;
+      seed_weak_pending_ssbo(&pf.base);
+      pf.base.cmd.state.cs.cdm_stream_has_images = true;
+      pf.base.cmd.state.cs.cdm_stream_optimal_images_only = true;
+      pf.base.cs.pending_image_write_flush = true;
+      pf.base.cmd.linear_img_deferred_ro_tex = false;
+      hk_dispatch_precomp_g17p(&pf.base.cmd, agx_1d(1), AGX_BARRIER_NONE,
+                               LIBAGX_WRITE_U32S, dummy_args,
+                               sizeof(dummy_args));
+      assert(pf.base.cs.stats.flushes == 0);
+      assert(pf.base.cs.pending_image_write_flush);
+      assert(pf.base.cmd.state.cs.cdm_stream_optimal_images_only);
+      assert(pf.base.cmd.linear_img_deferred_ro_tex);
+
+      pf.base.cmd.in_meta = true;
+      pf.base.cmd.state.xfer_global_store_recording = true;
+      pf.base.cmd.sync.xfer_depth = 1;
+      pf.base.cmd.sync.xfer_dst.img_bloom_known = true;
+      pf.base.cmd.sync.xfer_dst.img_bloom = 0;
+      hk_dispatch_precomp_g17p(&pf.base.cmd, agx_1d(1), AGX_BARRIER_NONE,
+                               LIBAGX_COPY_UINT4, dummy_args,
+                               sizeof(dummy_args));
+      hk_dispatch_precomp_g17p(&pf.base.cmd, agx_1d(1), AGX_BARRIER_NONE,
+                               LIBAGX_FILL_UINT4, dummy_args,
+                               sizeof(dummy_args));
+      assert(pf.base.cs.stats.flushes == 0);
+      assert(pf.base.cs.pending_image_write_flush);
+
+      /* Image-destination transfer (known non-zero bloom OR unknown bloom)
+       * with COPY_UINT4 MUST fail closed. */
+      pf.base.cmd.sync.xfer_dst.img_bloom = 1;
+      hk_dispatch_precomp_g17p(&pf.base.cmd, agx_1d(1), AGX_BARRIER_NONE,
+                               LIBAGX_COPY_UINT4, dummy_args,
+                               sizeof(dummy_args));
+      assert(pf.base.cs.stats.flushes == 1);
+      assert(!pf.base.cs.pending_image_write_flush);
+
+      seed_weak_pending_ssbo(&pf.base);
+      pf.base.cmd.state.cs.cdm_stream_has_images = true;
+      pf.base.cmd.state.cs.cdm_stream_optimal_images_only = true;
+      pf.base.cs.pending_image_write_flush = true;
+      pf.base.cmd.sync.xfer_dst.img_bloom_known = false;
+      pf.base.cmd.sync.xfer_dst.img_bloom = 0;
+      hk_dispatch_precomp_g17p(&pf.base.cmd, agx_1d(1), AGX_BARRIER_NONE,
+                               LIBAGX_FILL_UINT4, dummy_args,
+                               sizeof(dummy_args));
+      assert(pf.base.cs.stats.flushes == 1);
+      assert(!pf.base.cs.pending_image_write_flush);
+      pf.base.cmd.sync.xfer_depth = 0;
+      pf.base.cmd.state.xfer_global_store_recording = false;
+      pf.base.cmd.in_meta = false;
+
+      /* SBT-reading TRACE_RAYS_SELECT_LAUNCH MUST still flush. */
+      seed_weak_pending_ssbo(&pf.base);
+      pf.base.cmd.state.cs.cdm_stream_has_images = true;
+      pf.base.cmd.state.cs.cdm_stream_optimal_images_only = true;
+      pf.base.cs.pending_image_write_flush = true;
+      hk_dispatch_precomp_g17p(&pf.base.cmd, agx_1d(1), AGX_BARRIER_NONE,
+                               LIBAGX_TRACE_RAYS_SELECT_LAUNCH, dummy_args,
+                               sizeof(dummy_args));
+      assert(pf.base.cs.stats.flushes == 1);
+      assert(!pf.base.cs.pending_image_write_flush);
+
+      /* Live linear image alias forces optimal-image precomp deferral closed. */
+      seed_weak_pending_ssbo(&pf.base);
+      pf.base.cmd.state.cs.cdm_stream_has_images = true;
+      pf.base.cmd.state.cs.cdm_stream_optimal_images_only = true;
+      pf.base.cs.pending_image_write_flush = true;
+      p_atomic_set(&pf.base.dev.live_linear_image_buffer_aliases, 1);
+      hk_dispatch_precomp_g17p(&pf.base.cmd, agx_1d(1), AGX_BARRIER_NONE,
+                               LIBAGX_WRITE_U32S, dummy_args,
+                               sizeof(dummy_args));
+      p_atomic_set(&pf.base.dev.live_linear_image_buffer_aliases, 0);
+      assert(pf.base.cs.stats.flushes == 1);
+      assert(!pf.base.cs.pending_image_write_flush);
+      pf.base.dev.host_alias.dynamic = false;
 
       seed_weak_pending_ssbo(&pf.base);
       hk_dispatch_precomp_g17p(&pf.base.cmd, agx_1d(1), AGX_BARRIER_NONE,
@@ -10289,6 +10385,36 @@ test_precomp_and_dispatch_explicit_barriers(void)
                              sizeof(dummy_args));
       assert(pf.base.cs.stats.flushes == 1);
       assert(pf.base.cmd.state.cs.cdm_stream_has_images);
+
+      /* Pure global-mem helpers defer across optimal-only image writes on
+       * single-die M5 (and flush on dual-die G17D). */
+      pf.base.dev.host_alias.dynamic = true;
+      seed_weak_pending_ssbo(&pf.base);
+      pf.base.cmd.state.cs.cdm_stream_has_images = true;
+      pf.base.cmd.state.cs.cdm_stream_optimal_images_only = true;
+      pf.base.cs.pending_image_write_flush = true;
+      pf.base.cmd.linear_img_deferred_ro_tex = false;
+      pf.base.cmd.in_meta = true;
+      pf.base.cmd.state.xfer_global_store_recording = true;
+      pf.base.cmd.sync.xfer_depth = 1;
+      pf.base.cmd.sync.xfer_dst.img_bloom_known = true;
+      pf.base.cmd.sync.xfer_dst.img_bloom = 0;
+      hk_dispatch_precomp_m5(&pf.base.cmd, agx_1d(1), AGX_BARRIER_NONE,
+                             LIBAGX_FILL_UINT4, dummy_args,
+                             sizeof(dummy_args));
+      pf.base.cmd.sync.xfer_depth = 0;
+      pf.base.cmd.sync.xfer_dst.img_bloom_known = false;
+      pf.base.cmd.state.xfer_global_store_recording = false;
+      pf.base.cmd.in_meta = false;
+      pf.base.dev.host_alias.dynamic = false;
+      if (single_die) {
+         assert(pf.base.cs.stats.flushes == 0);
+         assert(pf.base.cs.pending_image_write_flush);
+         assert(pf.base.cmd.linear_img_deferred_ro_tex);
+      } else {
+         assert(pf.base.cs.stats.flushes == 1);
+         assert(!pf.base.cs.pending_image_write_flush);
+      }
 
       precomp_barrier_fixture_fini(&pf);
    }
@@ -11709,6 +11835,15 @@ test_agx3_defer_optimal_image_write_flush(void)
          .stage = MESA_SHADER_COMPUTE,
          .writes_images = true,
          .reads_texel_buffers = false,
+         .writes_texel_buffers = false,
+      },
+   };
+   struct hk_shader texel_srv_opt_writer = {
+      .info = {
+         .stage = MESA_SHADER_COMPUTE,
+         .writes_images = true,
+         .reads_texel_buffers = true,
+         .writes_texel_buffers = false,
       },
    };
    struct hk_shader texel_writer = {
@@ -11716,6 +11851,17 @@ test_agx3_defer_optimal_image_write_flush(void)
          .stage = MESA_SHADER_COMPUTE,
          .writes_images = true,
          .reads_texel_buffers = true,
+         .writes_texel_buffers = true,
+      },
+   };
+   struct hk_shader inline_rq_ssbo = {
+      .info = {
+         .stage = MESA_SHADER_COMPUTE,
+      },
+      .b = {
+         .info = {
+            .uses_ray_traversal = true,
+         },
       },
    };
 
@@ -11738,8 +11884,18 @@ test_agx3_defer_optimal_image_write_flush(void)
             &f.cmd, &ro_tex_shader, NULL));
          assert(!hk_agx3_shader_writes_texel_buffers_for_cdm(
             &f.cmd, &opt_img_writer));
+         assert(!hk_agx3_shader_writes_texel_buffers_for_cdm(
+            &f.cmd, &texel_srv_opt_writer));
          assert(hk_agx3_shader_writes_texel_buffers_for_cdm(
             &f.cmd, &texel_writer));
+         /* Inline ray-query without images/AS-build defers pending_image_write_flush,
+          * but fails closed when an unflushed AS build is in the open stream. */
+         assert(!hk_agx3_shader_accesses_images_for_cdm(
+            &f.cmd, &inline_rq_ssbo, NULL));
+         f.cmd.state.cs.cdm_stream_has_as_build = true;
+         assert(hk_agx3_shader_accesses_images_for_cdm(
+            &f.cmd, &inline_rq_ssbo, NULL));
+         f.cmd.state.cs.cdm_stream_has_as_build = false;
 
          /* 1. Optimal-only image writer sets cdm_stream_optimal_images_only. */
          hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
@@ -11848,6 +12004,39 @@ test_agx3_defer_optimal_image_write_flush(void)
       p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 1);
       hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, true, false, false);
       emit_native_launch(&f);
+      record_memory_barrier(&f, comp, sw, comp, sr);
+      assert(f.cs.stats.flushes == 1 && !f.cs.pending_image_write_flush);
+      alias_copy_fixture_fini(&f);
+
+      /* 8. A compute shader reading a texel buffer SRV while writing an optimal
+       *    image (reads_texel_buffers=true, writes_texel_buffers=false)
+       *    preserves cdm_stream_optimal_images_only so a subsequent pure-SSBO
+       *    dispatch stays deferred, whereas a texel-buffer writer
+       *    (writes_texel_buffers=true) clears it and forces a flush. */
+      alias_copy_fixture_init(&f, chip, gen, clusters, false);
+      hk_agx3_prepare_cdm_launch_ex(
+         &f.cmd, &f.cs, false, true,
+         hk_agx3_shader_writes_texel_buffers_for_cdm(&f.cmd,
+                                                     &texel_srv_opt_writer),
+         false);
+      emit_native_launch(&f);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cmd.state.cs.cdm_stream_optimal_images_only);
+      record_memory_barrier(&f, comp, sw, comp, sr);
+      assert(f.cs.stats.flushes == 0 && f.cs.pending_image_write_flush);
+      hk_agx3_prepare_cdm_launch_ex(&f.cmd, &f.cs, false, false, false, false);
+      emit_native_launch(&f);
+      assert(f.cs.stats.flushes == 0 && f.cs.pending_image_write_flush);
+      alias_copy_fixture_fini(&f);
+
+      alias_copy_fixture_init(&f, chip, gen, clusters, false);
+      hk_agx3_prepare_cdm_launch_ex(
+         &f.cmd, &f.cs, false, true,
+         hk_agx3_shader_writes_texel_buffers_for_cdm(&f.cmd, &texel_writer),
+         false);
+      emit_native_launch(&f);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+      assert(!f.cmd.state.cs.cdm_stream_optimal_images_only);
       record_memory_barrier(&f, comp, sw, comp, sr);
       assert(f.cs.stats.flushes == 1 && !f.cs.pending_image_write_flush);
       alias_copy_fixture_fini(&f);
@@ -13689,10 +13878,25 @@ test_fs2cs_preserves_optimal_images_only(void)
       assert(!pf.base.cmd.state.cs.cdm_stream_optimal_images_only);
       att_img.vk.create_flags = 0;
 
-      /* 4. reads_texel_buffers downgrades cdm_stream_optimal_images_only. */
+      /* 4. Read-only texel buffer SRV (reads_texel_buffers=true,
+       *    writes_texel_buffers=false) preserves cdm_stream_optimal_images_only. */
       pf.base.cmd.state.cs.cdm_stream_has_images = false;
       pf.base.cmd.state.cs.cdm_stream_optimal_images_only = false;
       shader.info.reads_texel_buffers = true;
+      shader.info.writes_texel_buffers = false;
+      ok = chips[i].is_m5
+         ? hk_fs2cs_dispatch_m5(&pf.base.cmd, &pf.base.cs, &shader, &root_copy,
+                                root_alloc.gpu, 2, 2, 8, NULL)
+         : hk_fs2cs_dispatch_g17p(&pf.base.cmd, &pf.base.cs, &shader, &root_copy,
+                                  root_alloc.gpu, 2, 2, 8, NULL);
+      assert(ok);
+      assert(pf.base.cmd.state.cs.cdm_stream_has_images);
+      assert(pf.base.cmd.state.cs.cdm_stream_optimal_images_only);
+
+      /* 5. writes_texel_buffers downgrades cdm_stream_optimal_images_only. */
+      pf.base.cmd.state.cs.cdm_stream_has_images = false;
+      pf.base.cmd.state.cs.cdm_stream_optimal_images_only = false;
+      shader.info.writes_texel_buffers = true;
       ok = chips[i].is_m5
          ? hk_fs2cs_dispatch_m5(&pf.base.cmd, &pf.base.cs, &shader, &root_copy,
                                 root_alloc.gpu, 2, 2, 8, NULL)
