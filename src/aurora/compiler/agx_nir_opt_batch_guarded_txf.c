@@ -29,6 +29,7 @@
  * an in-bounds, L1-cached fetch rather than probing arbitrary or cold memory.
  */
 
+#include <math.h>
 #include "agx_compiler.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
@@ -42,7 +43,10 @@
 #include "util/u_math.h"
 
 #define AGX_BATCH_GUARDED_TXF_MAX_BATCH_TEX       4u
-#define AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF      1u
+#define AGX_BATCH_GUARDED_TXF_MAX_MULTI_BATCH_TEX 8u
+#define AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS     4u
+#define AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF      2u
+#define AGX_BATCH_GUARDED_TXF_MAX_COMMON_SFU      2u
 #define AGX_BATCH_GUARDED_TXF_MAX_CHAIN_STEPS     32u
 #define AGX_BATCH_GUARDED_TXF_MAX_HOIST_ALU       16u
 #define AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS        16u
@@ -114,6 +118,9 @@ load_consts_equal(const nir_load_const_instr *a, const nir_load_const_instr *b)
 }
 
 static bool
+scalar_const_equal(nir_scalar a, nir_scalar b);
+
+static bool
 defs_same_or_equal_const(const nir_def *a, const nir_def *b)
 {
    if (a == b)
@@ -122,10 +129,318 @@ defs_same_or_equal_const(const nir_def *a, const nir_def *b)
       return false;
    const nir_instr *ia = nir_def_instr(a);
    const nir_instr *ib = nir_def_instr(b);
-   return ia->type == nir_instr_type_load_const &&
-          ib->type == nir_instr_type_load_const &&
-          load_consts_equal(nir_instr_as_load_const(ia),
-                            nir_instr_as_load_const(ib));
+   if (ia->type == nir_instr_type_load_const &&
+       ib->type == nir_instr_type_load_const) {
+      return load_consts_equal(nir_instr_as_load_const(ia),
+                               nir_instr_as_load_const(ib));
+   }
+   /* Preamble uniform loads are read-only in main, so identical (base, class,
+    * width) loads in sibling guarded arms denote the same uniform value. */
+   if (ia->type == nir_instr_type_intrinsic &&
+       ib->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *ina = nir_instr_as_intrinsic(ia);
+      const nir_intrinsic_instr *inb = nir_instr_as_intrinsic(ib);
+      return ina->intrinsic == nir_intrinsic_load_preamble &&
+             inb->intrinsic == nir_intrinsic_load_preamble &&
+             nir_intrinsic_base(ina) == nir_intrinsic_base(inb) &&
+             nir_intrinsic_preamble_class(ina) ==
+                nir_intrinsic_preamble_class(inb);
+   }
+   /* Two separate vecN/mov builders over identical scalar channels denote the
+    * same runtime coordinate/value (e.g. a dominating anchor's vec3(x, y, 0)
+    * vs a sibling step's rebuilt vec3(x, y, 0)). */
+   if (ia->type == nir_instr_type_alu && ib->type == nir_instr_type_alu &&
+       nir_op_is_vec_or_mov(nir_instr_as_alu(ia)->op) &&
+       nir_op_is_vec_or_mov(nir_instr_as_alu(ib)->op)) {
+      for (unsigned c = 0; c < a->num_components; ++c) {
+         nir_scalar sa = nir_scalar_resolved((nir_def *)a, c);
+         nir_scalar sb = nir_scalar_resolved((nir_def *)b, c);
+         if (!nir_scalar_equal(sa, sb) && !scalar_const_equal(sa, sb))
+            return false;
+      }
+      return true;
+   }
+   return false;
+}
+
+enum cmp_domain {
+   CMP_DOM_INT_EQ,
+   CMP_DOM_SINT,
+   CMP_DOM_UINT,
+   CMP_DOM_FLOAT,
+};
+
+enum cmp_rel {
+   CMP_EQ,
+   CMP_NE,
+   CMP_LT,
+   CMP_LE,
+   CMP_GT,
+   CMP_GE,
+};
+
+struct cmp_pred {
+   enum cmp_domain dom;
+   enum cmp_rel rel;
+   bool true_on_nan;
+};
+
+static bool
+classify_cmp_op(nir_op op, bool swapped, bool inv, unsigned bit_size,
+                struct cmp_pred *out)
+{
+   switch (op) {
+   case nir_op_ieq:
+      out->dom = CMP_DOM_INT_EQ;
+      out->rel = inv ? CMP_NE : CMP_EQ;
+      out->true_on_nan = false;
+      return true;
+   case nir_op_ine:
+      out->dom = CMP_DOM_INT_EQ;
+      out->rel = inv ? CMP_EQ : CMP_NE;
+      out->true_on_nan = false;
+      return true;
+   case nir_op_ilt:
+      out->dom = CMP_DOM_SINT;
+      out->rel = swapped ? (inv ? CMP_LE : CMP_GT) : (inv ? CMP_GE : CMP_LT);
+      out->true_on_nan = false;
+      return true;
+   case nir_op_ige:
+      out->dom = CMP_DOM_SINT;
+      out->rel = swapped ? (inv ? CMP_GT : CMP_LE) : (inv ? CMP_LT : CMP_GE);
+      out->true_on_nan = false;
+      return true;
+   case nir_op_ult:
+      out->dom = CMP_DOM_UINT;
+      out->rel = swapped ? (inv ? CMP_LE : CMP_GT) : (inv ? CMP_GE : CMP_LT);
+      out->true_on_nan = false;
+      return true;
+   case nir_op_uge:
+      out->dom = CMP_DOM_UINT;
+      out->rel = swapped ? (inv ? CMP_GT : CMP_LE) : (inv ? CMP_LT : CMP_GE);
+      out->true_on_nan = false;
+      return true;
+   case nir_op_feq:
+      if (bit_size != 16 && bit_size != 32 && bit_size != 64)
+         return false;
+      out->dom = CMP_DOM_FLOAT;
+      out->rel = inv ? CMP_NE : CMP_EQ;
+      out->true_on_nan = inv;
+      return true;
+   case nir_op_fneu:
+      if (bit_size != 16 && bit_size != 32 && bit_size != 64)
+         return false;
+      out->dom = CMP_DOM_FLOAT;
+      out->rel = inv ? CMP_EQ : CMP_NE;
+      out->true_on_nan = !inv;
+      return true;
+   case nir_op_flt:
+      if (bit_size != 16 && bit_size != 32 && bit_size != 64)
+         return false;
+      out->dom = CMP_DOM_FLOAT;
+      out->rel = swapped ? (inv ? CMP_LE : CMP_GT) : (inv ? CMP_GE : CMP_LT);
+      out->true_on_nan = inv;
+      return true;
+   case nir_op_fge:
+      if (bit_size != 16 && bit_size != 32 && bit_size != 64)
+         return false;
+      out->dom = CMP_DOM_FLOAT;
+      out->rel = swapped ? (inv ? CMP_GT : CMP_LE) : (inv ? CMP_LT : CMP_GE);
+      out->true_on_nan = inv;
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Return true when (x <ra> ka) and (x <rb> kb) have no common non-NaN solution,
+ * where cmp is -1 if ka < kb, 0 if ka == kb, +1 if ka > kb. */
+static bool
+cmp_rels_disjoint(enum cmp_rel ra, enum cmp_rel rb, int cmp)
+{
+   if (ra > rb) {
+      enum cmp_rel tmp = ra;
+      ra = rb;
+      rb = tmp;
+      cmp = -cmp;
+   }
+
+   switch (ra) {
+   case CMP_EQ:
+      switch (rb) {
+      case CMP_EQ:
+         return cmp != 0;
+      case CMP_NE:
+         return cmp == 0;
+      case CMP_LT:
+         return cmp >= 0;
+      case CMP_LE:
+         return cmp > 0;
+      case CMP_GT:
+         return cmp <= 0;
+      case CMP_GE:
+         return cmp < 0;
+      }
+      return false;
+   case CMP_LT:
+      return (rb == CMP_GT || rb == CMP_GE) && cmp <= 0;
+   case CMP_LE:
+      if (rb == CMP_GT)
+         return cmp <= 0;
+      if (rb == CMP_GE)
+         return cmp < 0;
+      return false;
+   default:
+      return false;
+   }
+}
+
+static bool
+extract_cmp_val_const(const nir_alu_instr *alu, nir_scalar *val_out,
+                      nir_scalar *imm_out, bool *swapped_out)
+{
+   if (alu->def.num_components != 1 || nir_op_infos[alu->op].num_inputs != 2)
+      return false;
+
+   nir_scalar s0 =
+      nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+   nir_scalar s1 =
+      nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+   if (nir_scalar_is_const(s1) && !nir_scalar_is_const(s0)) {
+      *val_out = s0;
+      *imm_out = s1;
+      *swapped_out = false;
+      return true;
+   }
+   if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1)) {
+      *val_out = s1;
+      *imm_out = s0;
+      *swapped_out = true;
+      return true;
+   }
+   return false;
+}
+
+/* Return true when two normalized step conditions can never both be true for
+ * the same lane (e.g. `c` vs `!c`, `mode == 0` vs `mode == 1`, disjoint range
+ * splits like `x < K1` vs `x >= K2` with `K1 <= K2`, or disjoint var-vs-var
+ * splits like `a < b` vs `a >= b`). Batching mutually exclusive branches would
+ * issue extra fetches with zero overlap benefit. */
+static bool
+conds_are_mutually_exclusive(struct bool_cond a, struct bool_cond b)
+{
+   if (a.def == b.def && a.inv != b.inv)
+      return true;
+
+   const nir_instr *ia = nir_def_instr(a.def);
+   const nir_instr *ib = nir_def_instr(b.def);
+   if (ia->type != nir_instr_type_alu || ib->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *aa = nir_instr_as_alu(ia);
+   const nir_alu_instr *ab = nir_instr_as_alu(ib);
+   if (aa->def.num_components != 1 || ab->def.num_components != 1 ||
+       nir_op_infos[aa->op].num_inputs != 2 ||
+       nir_op_infos[ab->op].num_inputs != 2)
+      return false;
+
+   nir_scalar va, vb, ka, kb;
+   bool swa = false, swb = false;
+   if (extract_cmp_val_const(aa, &va, &ka, &swa) &&
+       extract_cmp_val_const(ab, &vb, &kb, &swb)) {
+      if (!nir_scalar_equal(va, vb) || ka.def->bit_size != kb.def->bit_size)
+         return false;
+
+      struct cmp_pred pa, pb;
+      if (!classify_cmp_op(aa->op, swa, a.inv, ka.def->bit_size, &pa) ||
+          !classify_cmp_op(ab->op, swb, b.inv, kb.def->bit_size, &pb))
+         return false;
+
+      int cmp = 0;
+      if (pa.dom == CMP_DOM_FLOAT || pb.dom == CMP_DOM_FLOAT) {
+         if (pa.dom != CMP_DOM_FLOAT || pb.dom != CMP_DOM_FLOAT)
+            return false;
+         if (pa.true_on_nan && pb.true_on_nan)
+            return false;
+         const double da = nir_scalar_as_float(ka);
+         const double db = nir_scalar_as_float(kb);
+         if (isnan(da) || isnan(db))
+            return false;
+         cmp = (da < db) ? -1 : ((da > db) ? 1 : 0);
+      } else if (pa.dom == CMP_DOM_SINT || pb.dom == CMP_DOM_SINT) {
+         if (pa.dom == CMP_DOM_UINT || pb.dom == CMP_DOM_UINT)
+            return false;
+         const int64_t iva = nir_scalar_as_int(ka);
+         const int64_t ivb = nir_scalar_as_int(kb);
+         cmp = (iva < ivb) ? -1 : ((iva > ivb) ? 1 : 0);
+      } else {
+         const uint64_t uva = nir_scalar_as_uint(ka);
+         const uint64_t uvb = nir_scalar_as_uint(kb);
+         cmp = (uva < uvb) ? -1 : ((uva > uvb) ? 1 : 0);
+      }
+
+      return cmp_rels_disjoint(pa.rel, pb.rel, cmp);
+   }
+
+   /* Variable-vs-variable comparison on identical scalar operands (e.g.
+    * `a < b` vs `a >= b` or `a < b` vs `b < a`). */
+   nir_scalar a0 =
+      nir_scalar_resolved(aa->src[0].src.ssa, aa->src[0].swizzle[0]);
+   nir_scalar a1 =
+      nir_scalar_resolved(aa->src[1].src.ssa, aa->src[1].swizzle[0]);
+   nir_scalar b0 =
+      nir_scalar_resolved(ab->src[0].src.ssa, ab->src[0].swizzle[0]);
+   nir_scalar b1 =
+      nir_scalar_resolved(ab->src[1].src.ssa, ab->src[1].swizzle[0]);
+   if (a0.def->bit_size != b0.def->bit_size ||
+       a0.def->bit_size != a1.def->bit_size ||
+       b0.def->bit_size != b1.def->bit_size)
+      return false;
+
+   bool var_swapped = false;
+   if (nir_scalar_equal(a0, b0) && nir_scalar_equal(a1, b1)) {
+      var_swapped = false;
+   } else if (nir_scalar_equal(a0, b1) && nir_scalar_equal(a1, b0)) {
+      var_swapped = true;
+   } else {
+      return false;
+   }
+
+   struct cmp_pred pa, pb;
+   if (!classify_cmp_op(aa->op, false, a.inv, a0.def->bit_size, &pa) ||
+       !classify_cmp_op(ab->op, var_swapped, b.inv, b0.def->bit_size, &pb))
+      return false;
+
+   if (pa.dom == CMP_DOM_FLOAT || pb.dom == CMP_DOM_FLOAT) {
+      if (pa.dom != CMP_DOM_FLOAT || pb.dom != CMP_DOM_FLOAT)
+         return false;
+      if (pa.true_on_nan && pb.true_on_nan)
+         return false;
+   } else if ((pa.dom == CMP_DOM_SINT && pb.dom == CMP_DOM_UINT) ||
+              (pa.dom == CMP_DOM_UINT && pb.dom == CMP_DOM_SINT)) {
+      return false;
+   }
+
+   return cmp_rels_disjoint(pa.rel, pb.rel, 0);
+}
+
+static bool
+alu_is_hoistable_common_sfu(const nir_alu_instr *alu)
+{
+   if (alu->def.num_components != 1 || alu->def.bit_size < 16)
+      return false;
+   switch (alu->op) {
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_fsqrt:
+   case nir_op_fexp2:
+   case nir_op_flog2:
+   case nir_op_fsin:
+   case nir_op_fcos:
+      return true;
+   default:
+      return false;
+   }
 }
 
 static bool
@@ -137,6 +452,18 @@ scalar_const_equal(nir_scalar a, nir_scalar b)
    const nir_load_const_instr *la = nir_instr_as_load_const(nir_def_instr(a.def));
    const nir_load_const_instr *lb = nir_instr_as_load_const(nir_def_instr(b.def));
    return const_comp_equal(la->value[a.comp], lb->value[b.comp], a.def->bit_size);
+}
+
+static bool
+unary_alus_match(const nir_alu_instr *a, const nir_alu_instr *b)
+{
+   if (a->op != b->op || a->fp_math_ctrl != b->fp_math_ctrl ||
+       a->def.num_components != b->def.num_components ||
+       a->def.bit_size != b->def.bit_size)
+      return false;
+   nir_scalar sa = nir_scalar_resolved(a->src[0].src.ssa, a->src[0].swizzle[0]);
+   nir_scalar sb = nir_scalar_resolved(b->src[0].src.ssa, b->src[0].swizzle[0]);
+   return nir_scalar_equal(sa, sb) || scalar_const_equal(sa, sb);
 }
 
 static nir_def *
@@ -439,6 +766,7 @@ struct batch_state {
    void *mem_ctx;
    nir_shader *shader;
    nir_function_impl *impl;
+   bool allow_multi_self;
    struct set *created_guards;
    struct set *hoisted_tex;
 
@@ -561,7 +889,8 @@ struct chain_step {
 
 static bool
 match_guarded_if(const struct batch_state *st, nir_if *nif,
-                 nir_block *hoist_blk, struct chain_step *out)
+                 nir_block *hoist_blk, bool in_tight_outer_if,
+                 struct chain_step *out)
 {
    if (_mesa_set_search(st->created_guards, nif))
       return false;
@@ -582,6 +911,8 @@ match_guarded_if(const struct batch_state *st, nir_if *nif,
       return false;
    nir_block *mid = nir_cf_node_as_block(next);
 
+   const unsigned max_tex_per_if =
+      st->allow_multi_self ? AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF : 1u;
    unsigned t_tex = 0, e_tex = 0;
    bool t_ok = true, e_ok = true;
    nir_tex_instr *t_arr[AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF];
@@ -590,8 +921,7 @@ match_guarded_if(const struct batch_state *st, nir_if *nif,
    nir_foreach_instr(instr, tb) {
       if (instr->type == nir_instr_type_tex) {
          nir_tex_instr *tex = nir_instr_as_tex(instr);
-         if (t_tex >= AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF ||
-             !tex_is_safe_txf(tex)) {
+         if (t_tex >= max_tex_per_if || !tex_is_safe_txf(tex)) {
             t_ok = false;
             break;
          }
@@ -605,8 +935,7 @@ match_guarded_if(const struct batch_state *st, nir_if *nif,
    nir_foreach_instr(instr, eb) {
       if (instr->type == nir_instr_type_tex) {
          nir_tex_instr *tex = nir_instr_as_tex(instr);
-         if (e_tex >= AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF ||
-             !tex_is_safe_txf(tex)) {
+         if (e_tex >= max_tex_per_if || !tex_is_safe_txf(tex)) {
             e_ok = false;
             break;
          }
@@ -637,17 +966,151 @@ match_guarded_if(const struct batch_state *st, nir_if *nif,
    out->num_tex = num_tex;
    out->body_peak = MAX2(st->block_peak[tb->index], st->block_peak[eb->index]);
 
+   bool has_anchored = false;
    for (unsigned i = 0; i < num_tex; ++i) {
       nir_tex_instr *anchor =
          find_best_anchor(st, tex_arr[i], hoist_blk, out->anchor_src_map[i]);
-      if (!anchor)
-         return false;
+      if (anchor)
+         has_anchored = true;
       out->tex[i] = tex_arr[i];
       out->anchor[i] = anchor;
       out->tex_halves += def_halves(&tex_arr[i]->def);
    }
 
+   /* Require either a dominating unconditional anchor on at least one txf in
+    * this step, or (on AGX3 where multi-txf/self-anchored bursts are enabled)
+    * a tight outer divergent guard around the chain. */
+   if (!has_anchored && !(in_tight_outer_if && st->allow_multi_self))
+      return false;
+
    return true;
+}
+
+/* Verify that every self-anchored (anchor == NULL) txf in steps[0..len-1]
+ * has a unique matching txf (same uniform descriptor, dim, format, flags) in
+ * EVERY step r in [0..len-1]. When wrapped in `if (c_0 | ... | c_{len-1})`,
+ * every active lane is then guaranteed to satisfy some c_r == true and thus
+ * has a proven-in-bounds, L1-resident fallback coordinate for that descriptor. */
+static bool
+chunk_self_anchors_valid(const struct chain_step *steps, unsigned len,
+                         bool *has_self_anchor_out)
+{
+   bool any_self = false;
+   for (unsigned j = 0; j < len; ++j) {
+      for (unsigned t = 0; t < steps[j].num_tex; ++t) {
+         if (steps[j].anchor[t])
+            continue;
+         any_self = true;
+         const nir_tex_instr *cand = steps[j].tex[t];
+
+         /* Ensure this step itself does not have two identical unanchored
+          * descriptors (keeps 1-to-1 self-anchor grouping unambiguous). */
+         for (unsigned t2 = t + 1; t2 < steps[j].num_tex; ++t2) {
+            if (!steps[j].anchor[t2] &&
+                txf_matches_anchor(steps[j].tex[t2], cand, NULL))
+               return false;
+         }
+
+         for (unsigned r = 0; r < len; ++r) {
+            if (r == j)
+               continue;
+            unsigned matches = 0;
+            for (unsigned tr = 0; tr < steps[r].num_tex; ++tr) {
+               if (!steps[r].anchor[tr] &&
+                   txf_matches_anchor(steps[r].tex[tr], cand, NULL))
+                  matches++;
+            }
+            if (matches != 1)
+               return false;
+         }
+      }
+   }
+
+   if (has_self_anchor_out)
+      *has_self_anchor_out = any_self;
+   return true;
+}
+
+struct common_sfu_group {
+   nir_alu_instr *alus[AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS];
+};
+
+static bool
+instr_in_dynarray(const struct util_dynarray *arr, const nir_instr *needle);
+
+/* Find up to AGX_BATCH_GUARDED_TXF_MAX_COMMON_SFU unary scalar SFU instructions
+ * whose source dominates `hoist_blk` and which appear identically in EVERY step
+ * of steps[0..len-1] (excluding instructions already in `hoist_order` so we
+ * never move a hoisted coord/cond dependency past its user). Hoisting one copy
+ * into `if (c_0 | ... | c_{len-1})` is zero-speculation (every active lane
+ * would have executed at least one step) and hides SFU latency behind the
+ * batched texture burst. */
+static unsigned
+collect_common_sfu_for_chunk(nir_block *hoist_blk,
+                             const struct chain_step *steps, unsigned len,
+                             const struct util_dynarray *hoist_order,
+                             struct common_sfu_group *out)
+{
+   if (len < 2 || len > AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS)
+      return 0;
+
+   unsigned count = 0;
+   nir_foreach_instr(instr, steps[0].body_blk) {
+      if (count >= AGX_BATCH_GUARDED_TXF_MAX_COMMON_SFU)
+         break;
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      if (hoist_order && instr_in_dynarray(hoist_order, instr))
+         continue;
+      nir_alu_instr *a0 = nir_instr_as_alu(instr);
+      if (!alu_is_hoistable_common_sfu(a0))
+         continue;
+      if (a0->src[0].src.ssa->bit_size != a0->def.bit_size)
+         continue;
+      if (!nir_block_dominates(nir_def_block(a0->src[0].src.ssa), hoist_blk))
+         continue;
+
+      /* Skip if already matched as a duplicate inside steps[0].body_blk. */
+      bool dup = false;
+      for (unsigned prev = 0; prev < count; ++prev) {
+         if (unary_alus_match(out[prev].alus[0], a0)) {
+            dup = true;
+            break;
+         }
+      }
+      if (dup)
+         continue;
+
+      struct common_sfu_group grp;
+      memset(&grp, 0, sizeof(grp));
+      grp.alus[0] = a0;
+
+      bool all_matched = true;
+      for (unsigned j = 1; j < len; ++j) {
+         nir_alu_instr *found = NULL;
+         nir_foreach_instr(ji, steps[j].body_blk) {
+            if (ji->type != nir_instr_type_alu)
+               continue;
+            if (hoist_order && instr_in_dynarray(hoist_order, ji))
+               continue;
+            nir_alu_instr *aj = nir_instr_as_alu(ji);
+            if (unary_alus_match(a0, aj)) {
+               found = aj;
+               break;
+            }
+         }
+         if (!found) {
+            all_matched = false;
+            break;
+         }
+         grp.alus[j] = found;
+      }
+
+      if (all_matched)
+         out[count++] = grp;
+   }
+
+   return count;
 }
 
 static bool
@@ -868,13 +1331,15 @@ scan_freed_src_cb(nir_src *src, void *state)
    return true;
 }
 
-/* Estimate whether hoisting steps[0..m-1] into hoist_blk stays within the
- * shader's register-pressure budget without pushing into a lower occupancy
- * tier or causing spills. */
+/* Estimate whether hoisting steps[0..m-1] (plus optional extra_sfu_halves for
+ * common hoisted SFUs) into hoist_blk stays within the shader's register
+ * pressure budget without pushing into a lower occupancy tier or causing
+ * spills. */
 static bool
 batch_fits_pressure_budget(const struct batch_state *st, nir_block *hoist_blk,
                            const struct chain_step *steps, unsigned m,
-                           const struct util_dynarray *hoist_order)
+                           const struct util_dynarray *hoist_order,
+                           unsigned extra_sfu_halves)
 {
    void *tmp = ralloc_context(NULL);
    struct set *hoisted_instrs = _mesa_pointer_set_create(tmp);
@@ -905,16 +1370,37 @@ batch_fits_pressure_budget(const struct batch_state *st, nir_block *hoist_blk,
          nir_foreach_src(&steps[j].tex[t]->instr, scan_freed_src_cb, &fctx);
    }
 
-   /* Account for hoisted condition defs (1 half each if not already live at
-    * hoist_blk) and any anchor varying scalar channels not already live at
-    * hoist_blk. Resolving vecN channels matches build_scalar_clean_bcsel(). */
+   /* Account for hoisted prep defs in hoist_order that survive past the
+    * batched txfs (step conditions, post-txf body ALU, phis, or later blocks),
+    * self-anchor fallback + fold-peak body-computed coordinates, and anchor
+    * varying scalar channels not already live at hoist_blk. Resolving vecN
+    * channels matches build_scalar_clean_bcsel(). */
    unsigned extra_fixed = 0;
+   unsigned self_fold_coord_halves = 0;
+   struct set *counted_surviving = _mesa_pointer_set_create(tmp);
+   struct set *counted_self_coords = _mesa_pointer_set_create(tmp);
    struct set *counted_anchor_defs = _mesa_pointer_set_create(tmp);
-   for (unsigned j = 0; j < m; ++j) {
-      const nir_def *cdef = steps[j].eff_cond.def;
-      if (!nir_block_dominates(nir_def_block(cdef), hoist_blk))
-         extra_fixed += 1;
 
+   util_dynarray_foreach(hoist_order, nir_instr *, ip) {
+      nir_instr *hi = *ip;
+      nir_def *d = nir_instr_def(hi);
+      if (!d || def_halves(d) == 0 || _mesa_set_search(counted_surviving, d))
+         continue;
+      bool survives = false;
+      nir_foreach_use_including_if(use, d) {
+         if (nir_src_is_if(use) ||
+             !_mesa_set_search(hoisted_instrs, nir_src_use_instr(use))) {
+            survives = true;
+            break;
+         }
+      }
+      if (survives) {
+         _mesa_set_add(counted_surviving, d);
+         extra_fixed += def_halves(d);
+      }
+   }
+
+   for (unsigned j = 0; j < m; ++j) {
       for (unsigned t = 0; t < steps[j].num_tex; ++t) {
          const nir_tex_instr *cand = steps[j].tex[t];
          const nir_tex_instr *anch = steps[j].anchor[t];
@@ -922,6 +1408,70 @@ batch_fits_pressure_budget(const struct batch_state *st, nir_block *hoist_blk,
          const bool has_runtime_b2 =
             b2_idx >= 0 && nir_def_instr(cand->src[b2_idx].src.ssa)->type !=
                               nir_instr_type_load_const;
+         if (!anch) {
+            /* Charge body-computed varying coords that must all be live
+             * simultaneously at the self-anchor fold before txfs retire. */
+            for (unsigned s = 0; s < cand->num_srcs; ++s) {
+               if (!tex_src_can_vary(cand, cand->src[s].src_type,
+                                     has_runtime_b2))
+                  continue;
+               nir_def *ds = cand->src[s].src.ssa;
+               for (unsigned c = 0; c < ds->num_components; ++c) {
+                  nir_scalar sc = nir_scalar_resolved(ds, c);
+                  if (def_is_zero_cost_scalar(sc.def) ||
+                      u_sparse_bitset_test(&hoist_blk->live_out,
+                                           sc.def->index) ||
+                      _mesa_set_search(counted_surviving, sc.def) ||
+                      _mesa_set_search(counted_self_coords, sc.def))
+                     continue;
+                  _mesa_set_add(counted_self_coords, sc.def);
+                  self_fold_coord_halves += DIV_ROUND_UP(sc.def->bit_size, 16);
+               }
+            }
+
+            /* Self-anchored fallback selects among already-hoisted step coords,
+             * holding one fallback register per varying scalar component across
+             * the burst (counted once on j == 0). */
+            if (j == 0) {
+               for (unsigned s = 0; s < cand->num_srcs; ++s) {
+                  if (!tex_src_can_vary(cand, cand->src[s].src_type,
+                                        has_runtime_b2))
+                     continue;
+                  nir_def *d0 = cand->src[s].src.ssa;
+                  unsigned varying_comps = 0;
+                  for (unsigned c = 0; c < d0->num_components; ++c) {
+                     nir_scalar s0 = nir_scalar_resolved(d0, c);
+                     bool differs = false;
+                     for (unsigned r = 1; r < m && !differs; ++r) {
+                        for (unsigned tr = 0; tr < steps[r].num_tex; ++tr) {
+                           if (steps[r].anchor[tr])
+                              continue;
+                           unsigned map_r[AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS];
+                           if (!txf_matches_anchor(steps[r].tex[tr], cand,
+                                                   map_r))
+                              continue;
+                           for (unsigned sr = 0;
+                                sr < steps[r].tex[tr]->num_srcs; ++sr) {
+                              if (map_r[sr] != s)
+                                 continue;
+                              nir_scalar sc = nir_scalar_resolved(
+                                 steps[r].tex[tr]->src[sr].src.ssa, c);
+                              if (!nir_scalar_equal(s0, sc) &&
+                                  !scalar_const_equal(s0, sc))
+                                 differs = true;
+                              break;
+                           }
+                           break;
+                        }
+                     }
+                     if (differs)
+                        varying_comps++;
+                  }
+                  extra_fixed += varying_comps * DIV_ROUND_UP(d0->bit_size, 16);
+               }
+            }
+            continue;
+         }
          for (unsigned s = 0; s < cand->num_srcs; ++s) {
             if (!tex_src_can_vary(cand, cand->src[s].src_type, has_runtime_b2))
                continue;
@@ -971,24 +1521,50 @@ batch_fits_pressure_budget(const struct batch_state *st, nir_block *hoist_blk,
                 st->max_block_out + AGX_BATCH_GUARDED_TXF_HIGH_REG_SLACK)
          : peak_budget;
 
+   /* Peak at the self-anchor fold (before txfs retire) when body-computed
+    * coordinates from all m steps are live simultaneously. */
+   const unsigned fold_peak_live =
+      base_live + self_fold_coord_halves + extra_fixed;
+
    /* Peak right after issuing all m hoisted txfs at the end of hoist_blk. */
-   unsigned after_hoist_live = base_live + total_tex_halves + extra_fixed;
+   unsigned after_hoist_live =
+      base_live + total_tex_halves + extra_fixed + extra_sfu_halves;
    if (after_hoist_live > fctx.freed_halves)
       after_hoist_live -= fctx.freed_halves;
    else
       after_hoist_live = 0;
 
-   bool fits = after_hoist_live <= budget;
+   bool fits = (self_fold_coord_halves == 0 || fold_peak_live <= budget) &&
+               after_hoist_live <= budget;
 
-   /* Peak while executing each body_j with the remaining later txfs still live. */
+   /* Peak while executing each body_j with the remaining later txfs and any
+    * surviving hoisted prep defs from later steps still live. */
    if (fits) {
       unsigned remaining_tex = total_tex_halves;
       for (unsigned j = 0; j < m; ++j) {
          remaining_tex -= steps[j].tex_halves;
+         unsigned surviving_later = 0;
+         util_dynarray_foreach(hoist_order, nir_instr *, ip) {
+            nir_instr *hi = *ip;
+            nir_def *d = nir_instr_def(hi);
+            if (!d || d->bit_size == 1 || !_mesa_set_search(counted_surviving, d))
+               continue;
+            bool from_later = false;
+            for (unsigned k = j; k < m; ++k) {
+               if ((k > j && hi->block == steps[k].body_blk) ||
+                   hi->block == steps[k].mid_blk) {
+                  from_later = true;
+                  break;
+               }
+            }
+            if (from_later)
+               surviving_later += def_halves(d);
+         }
          /* Approximate freed portion proportional to remaining steps. */
          const unsigned freed_remaining =
             (fctx.freed_halves * (m - 1 - j)) / m;
-         unsigned body_live = steps[j].body_peak + remaining_tex;
+         unsigned body_live = steps[j].body_peak + remaining_tex +
+                              surviving_later + extra_sfu_halves;
          if (body_live > freed_remaining)
             body_live -= freed_remaining;
          else
@@ -1004,10 +1580,257 @@ batch_fits_pressure_budget(const struct batch_state *st, nir_block *hoist_blk,
    return fits;
 }
 
+/* Check whether an anchored txf in a guarded burst can safely share the
+ * already-materialized safe varying sources of sibling self-anchored group `g`
+ * (avoiding duplicate bcsel + coord staging when both textures sample the same
+ * tap coordinates). Every step r in [0..m-1] must prove that group `g`'s
+ * varying source tuple is in-bounds for `anch`'s descriptor whenever c_r is
+ * true (either it matches `anch`'s dominating unconditional source tuple, or
+ * step r itself issues a matching txf on `anch`'s descriptor at that exact
+ * tuple). */
+static bool
+anchored_tex_can_share_self_group(
+   const struct chain_step *steps, unsigned m, unsigned cur_j, unsigned cur_t,
+   unsigned g,
+   nir_def *const orig_srcs[AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS]
+                           [AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF]
+                           [AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS],
+   const unsigned self_match_idx[AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS]
+                                [AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF],
+   const unsigned self_src_map[AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS]
+                              [AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF]
+                              [AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS],
+   nir_def *const self_fallback[AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF]
+                               [AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS],
+   int *tex_to_ref_src_out)
+{
+   const nir_tex_instr *tex = steps[cur_j].tex[cur_t];
+   const nir_tex_instr *anch = steps[cur_j].anchor[cur_t];
+   const nir_tex_instr *ref = steps[0].tex[g];
+   const unsigned self_j_t = self_match_idx[cur_j][g];
+
+   const int b2_idx = nir_tex_instr_src_index(tex, nir_tex_src_backend2);
+   const bool has_runtime_b2 =
+      b2_idx >= 0 &&
+      nir_def_instr(tex->src[b2_idx].src.ssa)->type != nir_instr_type_load_const;
+
+   bool any_varying = false;
+   for (unsigned s = 0; s < tex->num_srcs; ++s) {
+      tex_to_ref_src_out[s] = -1;
+      if (!tex_src_can_vary(tex, tex->src[s].src_type, has_runtime_b2))
+         continue;
+      const nir_def *orig_s = orig_srcs[cur_j][cur_t][s];
+      const nir_def *anch_s =
+         anch->src[steps[cur_j].anchor_src_map[cur_t][s]].src.ssa;
+      if (defs_same_or_equal_const(orig_s, anch_s))
+         continue;
+
+      any_varying = true;
+      int mapped = -1;
+      for (unsigned s_ref = 0; s_ref < ref->num_srcs; ++s_ref) {
+         if (!self_fallback[g][s_ref])
+            continue;
+         if (ref->src[s_ref].src_type != tex->src[s].src_type)
+            continue;
+         unsigned s_self_j = self_src_map[cur_j][g][s_ref];
+         if (defs_same_or_equal_const(orig_s, orig_srcs[cur_j][self_j_t][s_self_j])) {
+            mapped = (int)s_ref;
+            break;
+         }
+      }
+      if (mapped < 0)
+         return false;
+      tex_to_ref_src_out[s] = mapped;
+   }
+
+   if (!any_varying)
+      return false;
+
+   /* Verify that for every step r in [0..m-1], the mapped tuple of group g's
+    * pristine original sources in step r is simultaneously in-bounds for
+    * `anch`'s descriptor. */
+   for (unsigned r = 0; r < m; ++r) {
+      const unsigned self_r_t = self_match_idx[r][g];
+
+      /* Case 1: every mapped source in step r equals `anch`'s dominating src. */
+      bool all_match_anchor = true;
+      for (unsigned s = 0; s < tex->num_srcs; ++s) {
+         if (tex_to_ref_src_out[s] < 0)
+            continue;
+         unsigned s_self_r = self_src_map[r][g][tex_to_ref_src_out[s]];
+         const nir_def *anch_s =
+            anch->src[steps[cur_j].anchor_src_map[cur_t][s]].src.ssa;
+         if (!defs_same_or_equal_const(orig_srcs[r][self_r_t][s_self_r],
+                                       anch_s)) {
+            all_match_anchor = false;
+            break;
+         }
+      }
+      if (all_match_anchor)
+         continue;
+
+      /* Case 2: step r itself issues a txf matching `anch` at that exact tuple. */
+      bool found_step_match = false;
+      for (unsigned tr = 0; tr < steps[r].num_tex; ++tr) {
+         const nir_tex_instr *tex_r = steps[r].tex[tr];
+         unsigned map_r[AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS];
+         if (!txf_matches_anchor(tex_r, anch, map_r))
+            continue;
+
+         bool tuple_ok = true;
+         for (unsigned s = 0; s < tex->num_srcs; ++s) {
+            if (!tex_src_can_vary(tex, tex->src[s].src_type, has_runtime_b2))
+               continue;
+            unsigned anch_idx = steps[cur_j].anchor_src_map[cur_t][s];
+            const nir_def *expected_src;
+            if (tex_to_ref_src_out[s] >= 0) {
+               unsigned s_self_r = self_src_map[r][g][tex_to_ref_src_out[s]];
+               expected_src = orig_srcs[r][self_r_t][s_self_r];
+            } else {
+               /* Unmapped varying source stays at orig_srcs[cur_j][cur_t][s]
+                * (equal to anchor's source); require tex_r to use the exact
+                * same source so the full (coord, lod, ...) tuple is proven
+                * simultaneously in-bounds. */
+               expected_src = orig_srcs[cur_j][cur_t][s];
+            }
+
+            bool src_ok = false;
+            for (unsigned sr = 0; sr < tex_r->num_srcs; ++sr) {
+               if (map_r[sr] == anch_idx) {
+                  src_ok = defs_same_or_equal_const(orig_srcs[r][tr][sr],
+                                                    expected_src);
+                  break;
+               }
+            }
+            if (!src_ok) {
+               tuple_ok = false;
+               break;
+            }
+         }
+         if (tuple_ok) {
+            found_step_match = true;
+            break;
+         }
+      }
+      if (!found_step_match)
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+block_inside_cf_node(nir_block *blk, const nir_cf_node *target)
+{
+   for (nir_cf_node *n = &blk->cf_node; n != NULL; n = n->parent) {
+      if (n == target)
+         return true;
+   }
+   return false;
+}
+
+struct wrap_phi_info {
+   nir_phi_instr *phi;
+   nir_def *init_val;
+};
+
+/* Check whether steps[0..m-1] can be moved inside `guard_if = if (c_0 | ... |
+ * c_{m-1})` right after the hoisted txfs/SFUs. Wrapping the entire chunk avoids
+ * undef-initialized txf/SFU merge phis (and their `else` mov_imm #0 copies) and
+ * skips all m inner step ifs on all-false lanes. Checked while dominance
+ * metadata is pristine. */
+static bool
+chunk_collect_wrap_phis(nir_block *hoist_blk, const struct chain_step *steps,
+                        unsigned m, const struct util_dynarray *hoist_order,
+                        struct util_dynarray *esc_out)
+{
+   void *tmp = ralloc_context(NULL);
+   struct util_dynarray resolved;
+   util_dynarray_init(&resolved, tmp);
+
+   for (unsigned j = 0; j < m; ++j) {
+      if (!exec_list_is_empty(&steps[j].other_blk->instr_list))
+         goto fail;
+
+      if (j + 1 < m) {
+         nir_foreach_instr(instr, steps[j].mid_blk) {
+            if (instr->type == nir_instr_type_phi)
+               continue;
+            if (!instr_in_dynarray(hoist_order, instr))
+               goto fail;
+         }
+      }
+
+      nir_foreach_phi(phi, steps[j].mid_blk) {
+         if (phi->def.num_components != 1)
+            goto fail;
+
+         nir_def *src_other = NULL;
+         nir_foreach_phi_src(psrc, phi) {
+            if (psrc->pred == steps[j].other_blk) {
+               src_other = psrc->src.ssa;
+               break;
+            }
+         }
+         if (!src_other)
+            goto fail;
+
+         /* Resolve all-false init value across earlier phis in this chunk. */
+         nir_def *init = src_other;
+         util_dynarray_foreach(&resolved, struct wrap_phi_info, rp) {
+            if (&rp->phi->def == src_other) {
+               init = rp->init_val;
+               break;
+            }
+         }
+
+         nir_instr *init_instr = nir_def_instr(init);
+         if (!nir_block_dominates(init_instr->block, hoist_blk) &&
+             !instr_in_dynarray(hoist_order, init_instr))
+            goto fail;
+
+         struct wrap_phi_info info = {.phi = phi, .init_val = init};
+         util_dynarray_append(&resolved, info);
+
+         /* Record any phi that has a use outside the extracted slice
+          * [steps[0].nif .. steps[m-1].mid_blk phis]. */
+         bool escapes = false;
+         nir_foreach_use_including_if(use, &phi->def) {
+            if (nir_src_is_if(use)) {
+               escapes = true;
+               break;
+            }
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->block == steps[m - 1].mid_blk) {
+               if (ui->type != nir_instr_type_phi) {
+                  escapes = true;
+                  break;
+               }
+            } else if (!block_in_steps_range(steps, m, ui->block)) {
+               escapes = true;
+               break;
+            }
+         }
+         if (escapes)
+            util_dynarray_append(esc_out, info);
+      }
+   }
+
+   ralloc_free(tmp);
+   return true;
+
+fail:
+   ralloc_free(tmp);
+   util_dynarray_clear(esc_out);
+   return false;
+}
+
 static nir_if *
 apply_batch(struct batch_state *st, nir_block *hoist_blk,
             const struct chain_step *steps, unsigned m,
             const struct util_dynarray *hoist_order, bool wrap_in_guard,
+            bool wrap_steps_in_guard, const struct util_dynarray *wrap_esc_phis,
+            const struct common_sfu_group *common_sfus, unsigned num_common_sfus,
             nir_def **eff_conds_out)
 {
    nir_shader *shader = st->shader;
@@ -1050,11 +1873,123 @@ apply_batch(struct batch_state *st, nir_block *hoist_blk,
       guard_if = nir_push_if(&b, any);
    }
 
-   /* 2. Emit anchor-guarded bcsels and move each txf back-to-back. */
-   nir_tex_instr *moved_tex[AGX_BATCH_GUARDED_TXF_MAX_BATCH_TEX];
+   /* Snapshot original txf sources before any rewrite so self-anchor fallbacks
+    * and cross-descriptor coordinate sharing always see pristine inputs. */
+   assert(m <= AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS);
+   nir_def *orig_srcs[AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS]
+                     [AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF]
+                     [AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS];
+   memset(orig_srcs, 0, sizeof(orig_srcs));
+   for (unsigned j = 0; j < m; ++j) {
+      for (unsigned t = 0; t < steps[j].num_tex; ++t) {
+         const nir_tex_instr *tex = steps[j].tex[t];
+         for (unsigned s = 0; s < tex->num_srcs; ++s)
+            orig_srcs[j][t][s] = tex->src[s].src.ssa;
+      }
+   }
+
+   /* Pre-build guaranteed-in-bounds fallback sources for self-anchored txf
+    * groups inside `if (c_0 | ... | c_{m-1})`. Because every active lane has
+    * at least one step r with c_r == true and every step executes a matching
+    * txf, folding `bcsel(c_r, src_r, fallback)` from r = m-2 down to 0 picks
+    * a coordinate already fetched by that lane in this exact burst. */
+   nir_def *self_fallback[AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF]
+                         [AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS];
+   nir_def *self_safe[AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS]
+                     [AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF]
+                     [AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS];
+   unsigned self_match_idx[AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS]
+                          [AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF];
+   unsigned self_src_map[AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS]
+                        [AGX_BATCH_GUARDED_TXF_MAX_TEX_PER_IF]
+                        [AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS];
+   memset(self_fallback, 0, sizeof(self_fallback));
+   memset(self_safe, 0, sizeof(self_safe));
+   memset(self_match_idx, 0, sizeof(self_match_idx));
+   memset(self_src_map, 0, sizeof(self_src_map));
+
+   for (unsigned t0 = 0; t0 < steps[0].num_tex; ++t0) {
+      if (steps[0].anchor[t0])
+         continue;
+      assert(wrap_in_guard);
+      nir_tex_instr *ref = steps[0].tex[t0];
+      self_match_idx[0][t0] = t0;
+      for (unsigned s = 0; s < ref->num_srcs; ++s)
+         self_src_map[0][t0][s] = s;
+
+      for (unsigned r = 1; r < m; ++r) {
+         bool matched = false;
+         for (unsigned tr = 0; tr < steps[r].num_tex; ++tr) {
+            if (steps[r].anchor[tr])
+               continue;
+            unsigned map_r[AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS];
+            if (txf_matches_anchor(steps[r].tex[tr], ref, map_r)) {
+               self_match_idx[r][t0] = tr;
+               /* Invert map_r (tr_src -> ref_src) into ref_src -> tr_src. */
+               for (unsigned s = 0; s < steps[r].tex[tr]->num_srcs; ++s)
+                  self_src_map[r][t0][map_r[s]] = s;
+               matched = true;
+               break;
+            }
+         }
+         if (!matched)
+            UNREACHABLE("self-anchor mismatch");
+      }
+
+      const int b2_idx = nir_tex_instr_src_index(ref, nir_tex_src_backend2);
+      const bool has_runtime_b2 =
+         b2_idx >= 0 && nir_def_instr(ref->src[b2_idx].src.ssa)->type !=
+                           nir_instr_type_load_const;
+
+      for (unsigned s = 0; s < ref->num_srcs; ++s) {
+         if (!tex_src_can_vary(ref, ref->src[s].src_type, has_runtime_b2))
+            continue;
+         nir_def *fb =
+            orig_srcs[m - 1][self_match_idx[m - 1][t0]]
+                     [self_src_map[m - 1][t0][s]];
+         for (unsigned r = m - 1; r-- > 0;) {
+            nir_def *sr =
+               orig_srcs[r][self_match_idx[r][t0]][self_src_map[r][t0][s]];
+            fb = build_scalar_clean_bcsel(&b, eff_conds[r], sr, fb);
+         }
+         self_fallback[t0][s] = fb;
+      }
+   }
+
+   /* 2. Emit anchor-guarded (or self-anchored fallback) bcsels and move each
+    *    txf back-to-back. */
+   nir_tex_instr *moved_tex[AGX_BATCH_GUARDED_TXF_MAX_MULTI_BATCH_TEX];
    unsigned total_moved = 0;
 
    for (unsigned j = 0; j < m; ++j) {
+      /* Materialize safe sources for step j's self-anchored groups once so
+       * any sibling anchored txf sampling the same tap tuple shares them. */
+      for (unsigned g = 0; g < steps[0].num_tex; ++g) {
+         if (steps[0].anchor[g])
+            continue;
+         const nir_tex_instr *ref = steps[0].tex[g];
+         const unsigned self_j_t = self_match_idx[j][g];
+         for (unsigned s_ref = 0; s_ref < ref->num_srcs; ++s_ref) {
+            nir_def *fb = self_fallback[g][s_ref];
+            if (!fb)
+               continue;
+            unsigned s_cur = self_src_map[j][g][s_ref];
+            nir_def *orig_src = orig_srcs[j][self_j_t][s_cur];
+            if (j == 0) {
+               /* For j == 0, `c_0 ? orig_0 : (c_0 ? orig_0 : ...)` == `fb`. */
+               self_safe[j][g][s_ref] = fb;
+            } else if (m == 2) {
+               /* Inside `if (c_0 | c_1)`, `!c_1` implies `c_0`. */
+               nir_def *s0 = orig_srcs[0][g][s_ref];
+               self_safe[j][g][s_ref] =
+                  build_scalar_clean_bcsel(&b, eff_conds[j], orig_src, s0);
+            } else {
+               self_safe[j][g][s_ref] =
+                  build_scalar_clean_bcsel(&b, eff_conds[j], orig_src, fb);
+            }
+         }
+      }
+
       for (unsigned t = 0; t < steps[j].num_tex; ++t) {
          nir_tex_instr *tex = steps[j].tex[t];
          const nir_tex_instr *anch = steps[j].anchor[t];
@@ -1063,28 +1998,139 @@ apply_batch(struct batch_state *st, nir_block *hoist_blk,
             b2_idx >= 0 && nir_def_instr(tex->src[b2_idx].src.ssa)->type !=
                               nir_instr_type_load_const;
 
-         for (unsigned s = 0; s < tex->num_srcs; ++s) {
-            if (!tex_src_can_vary(tex, tex->src[s].src_type, has_runtime_b2))
-               continue;
-            nir_def *orig_src = tex->src[s].src.ssa;
-            nir_def *anch_src = anch->src[steps[j].anchor_src_map[t][s]].src.ssa;
-            if (defs_same_or_equal_const(orig_src, anch_src))
-               continue;
+         if (anch) {
+            /* If this guarded burst also contains a self-anchored group whose
+             * varying tuple is proven in-bounds for `anch` across every step,
+             * share its already-selected safe source to avoid duplicate bcsels
+             * and coordinate staging. */
+            int share_g = -1;
+            int share_map[AGX_BATCH_GUARDED_TXF_MAX_TEX_SRCS];
+            if (wrap_in_guard) {
+               for (unsigned g = 0; g < steps[0].num_tex; ++g) {
+                  if (steps[0].anchor[g])
+                     continue;
+                  if (anchored_tex_can_share_self_group(
+                         steps, m, j, t, g, orig_srcs, self_match_idx,
+                         self_src_map, self_fallback, share_map)) {
+                     share_g = (int)g;
+                     break;
+                  }
+               }
+            }
 
-            nir_def *safe =
-               build_scalar_clean_bcsel(&b, eff_conds[j], orig_src, anch_src);
-            nir_src_rewrite(&tex->src[s].src, safe);
+            for (unsigned s = 0; s < tex->num_srcs; ++s) {
+               if (!tex_src_can_vary(tex, tex->src[s].src_type, has_runtime_b2))
+                  continue;
+               nir_def *orig_src = tex->src[s].src.ssa;
+               nir_def *anch_src =
+                  anch->src[steps[j].anchor_src_map[t][s]].src.ssa;
+               if (defs_same_or_equal_const(orig_src, anch_src))
+                  continue;
+
+               nir_def *safe =
+                  (share_g >= 0 && share_map[s] >= 0)
+                     ? self_safe[j][share_g][share_map[s]]
+                     : build_scalar_clean_bcsel(&b, eff_conds[j], orig_src,
+                                                anch_src);
+               nir_src_rewrite(&tex->src[s].src, safe);
+            }
+         } else {
+            /* Locate this self-anchored txf's group index in steps[0]. */
+            unsigned g = 0;
+            bool found_g = false;
+            for (unsigned t0 = 0; t0 < steps[0].num_tex; ++t0) {
+               if (!steps[0].anchor[t0] && self_match_idx[j][t0] == t) {
+                  g = t0;
+                  found_g = true;
+                  break;
+               }
+            }
+            if (!found_g)
+               UNREACHABLE("self-anchor group missing");
+            const nir_tex_instr *ref = steps[0].tex[g];
+            for (unsigned s_ref = 0; s_ref < ref->num_srcs; ++s_ref) {
+               if (!self_safe[j][g][s_ref])
+                  continue;
+               unsigned s_cur = self_src_map[j][g][s_ref];
+               nir_src_rewrite(&tex->src[s_cur].src, self_safe[j][g][s_ref]);
+            }
          }
 
          nir_instr_move(b.cursor, &tex->instr);
          b.cursor = nir_after_instr(&tex->instr);
          _mesa_set_add(st->hoisted_tex, tex);
+         assert(total_moved < ARRAY_SIZE(moved_tex));
          moved_tex[total_moved++] = tex;
+      }
+   }
+
+   /* Hoist common unary scalar SFUs inside guard_if right after the txfs so
+    * SFU latency overlaps with the in-flight texture burst. */
+   nir_alu_instr *moved_sfus[AGX_BATCH_GUARDED_TXF_MAX_COMMON_SFU];
+   unsigned nr_moved_sfus = 0;
+   if (wrap_in_guard && common_sfus && num_common_sfus > 0) {
+      for (unsigned si = 0; si < num_common_sfus; ++si) {
+         nir_alu_instr *s0 = common_sfus[si].alus[0];
+         s0->no_signed_wrap = false;
+         s0->no_unsigned_wrap = false;
+         nir_instr_move(b.cursor, &s0->instr);
+         b.cursor = nir_after_instr(&s0->instr);
+         moved_sfus[nr_moved_sfus++] = s0;
       }
    }
 
    if (wrap_in_guard) {
       nir_pop_if(&b, guard_if);
+
+      if (wrap_steps_in_guard) {
+         /* Rewrite duplicate common SFUs directly to s0 (which dominates all
+          * steps[0..m-1] once extracted inside guard_if->then_list), then move
+          * [steps[0].nif .. steps[m-1].mid_blk phis] into guard_if->then_list
+          * and merge only the escaping step phis using their true pre-chunk
+          * all-false init values (zero undef mov_imm #0 instructions). */
+         for (unsigned si = 0; si < nr_moved_sfus; ++si) {
+            nir_alu_instr *s0 = moved_sfus[si];
+            for (unsigned j = 1; j < m; ++j) {
+               nir_alu_instr *sj = common_sfus[si].alus[j];
+               nir_def_rewrite_uses(&sj->def, &s0->def);
+               nir_instr_remove(&sj->instr);
+            }
+         }
+
+         nir_cf_list chain;
+         nir_cf_extract(&chain, nir_before_cf_node(&steps[0].nif->cf_node),
+                        nir_after_phis(steps[m - 1].mid_blk));
+         nir_cf_reinsert(&chain, nir_after_cf_list(&guard_if->then_list));
+
+         nir_block *outer_then_last = nir_if_last_then_block(guard_if);
+         nir_block *outer_else = nir_if_first_else_block(guard_if);
+         nir_block *outer_merge =
+            nir_cf_node_as_block(nir_cf_node_next(&guard_if->cf_node));
+
+         if (wrap_esc_phis) {
+            util_dynarray_foreach(wrap_esc_phis, struct wrap_phi_info, ep) {
+               nir_phi_instr *old_phi = ep->phi;
+               nir_phi_instr *new_phi = nir_phi_instr_create(shader);
+               nir_def_init(&new_phi->instr, &new_phi->def,
+                            old_phi->def.num_components, old_phi->def.bit_size);
+               nir_phi_instr_add_src(new_phi, outer_then_last, &old_phi->def);
+               nir_phi_instr_add_src(new_phi, outer_else, ep->init_val);
+               nir_instr_insert(nir_before_block(outer_merge), &new_phi->instr);
+
+               nir_foreach_use_including_if_safe(use, &old_phi->def) {
+                  if (!nir_src_is_if(use) &&
+                      nir_src_use_instr(use) == &new_phi->instr)
+                     continue;
+                  nir_block *ub = nir_src_get_block(use);
+                  if (block_inside_cf_node(ub, &guard_if->cf_node))
+                     continue;
+                  nir_src_rewrite(use, &new_phi->def);
+               }
+            }
+         }
+         return guard_if;
+      }
+
       /* Wire hoisted txf defs through scalar phis (else arm takes undef; lanes
        * with !any never execute any step's body). Keep all phis scalar and at
        * the top of the merge block before any nir_vec reconstruction, since
@@ -1094,8 +2140,8 @@ apply_batch(struct batch_state *st, nir_block *hoist_blk,
       nir_builder tb = nir_builder_at(nir_after_block(then_blk));
       nir_builder eb = nir_builder_at(nir_after_block(else_blk));
 
-      nir_component_mask_t read_masks[AGX_BATCH_GUARDED_TXF_MAX_BATCH_TEX];
-      nir_phi_instr *phis[AGX_BATCH_GUARDED_TXF_MAX_BATCH_TEX]
+      nir_component_mask_t read_masks[AGX_BATCH_GUARDED_TXF_MAX_MULTI_BATCH_TEX];
+      nir_phi_instr *phis[AGX_BATCH_GUARDED_TXF_MAX_MULTI_BATCH_TEX]
                          [NIR_MAX_VEC_COMPONENTS];
       memset(phis, 0, sizeof(phis));
 
@@ -1149,6 +2195,24 @@ apply_batch(struct batch_state *st, nir_block *hoist_blk,
                nir_instr_insert(nir_before_block(merge_blk), &phis[i][c]->instr);
             }
          }
+      }
+
+      /* 3. Wire scalar phis for hoisted common SFUs and remove duplicate
+       *    copies from steps[1..m-1]. */
+      for (unsigned si = 0; si < nr_moved_sfus; ++si) {
+         nir_alu_instr *s0 = moved_sfus[si];
+         nir_phi_instr *phi = nir_phi_instr_create(shader);
+         nir_def_init(&phi->instr, &phi->def, 1, s0->def.bit_size);
+         nir_def_rewrite_uses(&s0->def, &phi->def);
+         for (unsigned j = 1; j < m; ++j) {
+            nir_alu_instr *sj = common_sfus[si].alus[j];
+            nir_def_rewrite_uses(&sj->def, &phi->def);
+            nir_instr_remove(&sj->instr);
+         }
+         nir_phi_instr_add_src(phi, then_blk, &s0->def);
+         nir_phi_instr_add_src(phi, else_blk,
+                               nir_undef(&eb, 1, s0->def.bit_size));
+         nir_instr_insert(nir_before_block(merge_blk), &phi->instr);
       }
    }
 
@@ -1331,7 +2395,8 @@ apply_guarded_flattened_chunk(struct batch_state *st, nir_block *cur_hoist,
    nir_builder b = nir_builder_at(nir_after_block(cur_hoist));
 
    /* 2. Materialize live effective conditions and outer OR guard. */
-   nir_def *eff_conds[AGX_BATCH_GUARDED_TXF_MAX_BATCH_TEX];
+   assert(take <= AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS);
+   nir_def *eff_conds[AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS];
    for (unsigned j = 0; j < take; ++j) {
       struct bool_cond eff = normalize_cond(steps[j].nif->condition.ssa);
       if (!steps[j].body_is_then)
@@ -1537,31 +2602,134 @@ try_flatten_step_if(const struct chain_step *step, nir_def *eff_cond)
    return true;
 }
 
-/* Return true if `arm` consists exclusively of a pure entry block followed by
- * >= 2 consecutive guarded txf ifs (the tight outer-guard shape produced by
- * agx_nir_opt_guard_chains). */
 static bool
-cf_list_is_tight_guarded_chain(struct exec_list *arm)
+block_is_tight_chain_pure(const struct batch_state *st, nir_block *blk,
+                          bool allow_phis)
+{
+   if (nir_block_ends_in_jump(blk))
+      return false;
+   nir_foreach_instr(instr, blk) {
+      if (allow_phis && instr->type == nir_instr_type_phi)
+         continue;
+      if (instr->type == nir_instr_type_tex &&
+          _mesa_set_search(st->hoisted_tex, nir_instr_as_tex(instr)))
+         continue;
+      if (!instr_is_pure_side_effect_free(instr))
+         return false;
+   }
+   return true;
+}
+
+static bool
+block_has_hoisted_tex(const struct batch_state *st, nir_block *blk)
+{
+   nir_foreach_instr(instr, blk) {
+      if (instr->type == nir_instr_type_tex &&
+          _mesa_set_search(st->hoisted_tex, nir_instr_as_tex(instr)))
+         return true;
+   }
+   return false;
+}
+
+static bool
+step_self_anchors_match(const struct chain_step *a, const struct chain_step *b)
+{
+   unsigned a_unanch = 0, b_unanch = 0;
+   for (unsigned t = 0; t < a->num_tex; ++t) {
+      if (!a->anchor[t])
+         a_unanch++;
+   }
+   for (unsigned t = 0; t < b->num_tex; ++t) {
+      if (!b->anchor[t])
+         b_unanch++;
+   }
+   if (a_unanch != b_unanch)
+      return false;
+
+   for (unsigned t = 0; t < a->num_tex; ++t) {
+      if (a->anchor[t])
+         continue;
+      unsigned matches = 0;
+      for (unsigned tb = 0; tb < b->num_tex; ++tb) {
+         if (!b->anchor[tb] && txf_matches_anchor(b->tex[tb], a->tex[t], NULL))
+            matches++;
+      }
+      if (matches != 1)
+         return false;
+   }
+   return true;
+}
+
+static bool
+can_start_valid_pair(const struct batch_state *st,
+                     const struct chain_step *steps, unsigned n_steps,
+                     unsigned start, bool in_tight_outer_if)
+{
+   if (start == 0 || start + 1 >= n_steps)
+      return false;
+
+   nir_block *cur_hoist = steps[start - 1].mid_blk;
+   struct chain_step pair[2] = {steps[start], steps[start + 1]};
+
+   const unsigned max_tex =
+      (pair[0].num_tex > 1 || pair[1].num_tex > 1)
+         ? AGX_BATCH_GUARDED_TXF_MAX_MULTI_BATCH_TEX
+         : AGX_BATCH_GUARDED_TXF_MAX_BATCH_TEX;
+   if (pair[0].num_tex + pair[1].num_tex > max_tex)
+      return false;
+
+   if (conds_are_mutually_exclusive(pair[0].eff_cond, pair[1].eff_cond))
+      return false;
+
+   for (unsigned k = 0; k < 2; ++k) {
+      bool has_anchored = false;
+      for (unsigned t = 0; t < pair[k].num_tex; ++t) {
+         pair[k].anchor[t] = find_best_anchor(st, pair[k].tex[t], cur_hoist,
+                                              pair[k].anchor_src_map[t]);
+         if (pair[k].anchor[t])
+            has_anchored = true;
+      }
+      if (!has_anchored && !(in_tight_outer_if && st->allow_multi_self))
+         return false;
+   }
+
+   if (!chunk_self_anchors_valid(pair, 2, NULL))
+      return false;
+
+   void *tmp = ralloc_context(NULL);
+   struct set *hoist_set = _mesa_pointer_set_create(tmp);
+   struct util_dynarray hoist_order;
+   util_dynarray_init(&hoist_order, tmp);
+
+   bool ok =
+      collect_step_hoist_instrs(pair, 0, cur_hoist, hoist_set, &hoist_order) &&
+      collect_step_hoist_instrs(pair, 1, cur_hoist, hoist_set, &hoist_order) &&
+      batch_fits_pressure_budget(st, cur_hoist, pair, 2, &hoist_order, 0);
+
+   ralloc_free(tmp);
+   return ok;
+}
+
+/* Return true if `arm` consists exclusively of a pure entry block followed by
+ * >= 2 consecutive guarded txf ifs (plus any guard ifs or hoisted txfs already
+ * created by an earlier iteration of this pass), matching the tight
+ * outer-guard shape produced by agx_nir_opt_guard_chains. */
+static bool
+cf_list_is_tight_guarded_chain(const struct batch_state *st,
+                               struct exec_list *arm)
 {
    unsigned num_ifs = 0;
    bool first_block = true;
    foreach_list_typed(nir_cf_node, node, node, arm) {
       if (node->type == nir_cf_node_block) {
          nir_block *blk = nir_cf_node_as_block(node);
-         if (!mid_block_is_side_effect_free(blk))
+         if (!block_is_tight_chain_pure(st, blk, !first_block))
             return false;
-         if (first_block) {
-            first_block = false;
-            if (!exec_list_is_empty(&blk->instr_list)) {
-               /* Allow pure setup ALU in the entry block, no tex/side-effects. */
-               nir_foreach_instr(instr, blk) {
-                  if (!instr_is_pure_side_effect_free(instr))
-                     return false;
-               }
-            }
-         }
+         first_block = false;
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
+         if (_mesa_set_search(st->created_guards, nif))
+            continue;
          nir_block *tb = NULL, *eb = NULL;
          if (!cf_list_is_single_block(&nif->then_list, &tb) ||
              !cf_list_is_single_block(&nif->else_list, &eb))
@@ -1617,7 +2785,8 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
          while (cur && cur->type == nir_cf_node_if &&
                 n_steps < AGX_BATCH_GUARDED_TXF_MAX_CHAIN_STEPS) {
             nir_if *cif = nir_cf_node_as_if(cur);
-            if (!match_guarded_if(st, cif, hoist_blk, &steps[n_steps]))
+            if (!match_guarded_if(st, cif, hoist_blk, in_tight_outer_if,
+                                  &steps[n_steps]))
                break;
             n_steps++;
             nir_block *mid = steps[n_steps - 1].mid_blk;
@@ -1637,6 +2806,11 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
             struct util_dynarray hoist_order;
             bool can_flatten_inline;
             bool can_flatten_guarded;
+            bool has_self_anchor;
+            bool can_wrap_steps;
+            struct util_dynarray wrap_esc_phis;
+            struct common_sfu_group common_sfus[AGX_BATCH_GUARDED_TXF_MAX_COMMON_SFU];
+            unsigned num_common_sfus;
          };
          struct chunk_plan chunks[AGX_BATCH_GUARDED_TXF_MAX_CHAIN_STEPS];
          unsigned num_chunks = 0;
@@ -1654,27 +2828,48 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
 
             unsigned max_fit = 0;
             unsigned tex_accum = 0;
+            bool chunk_multi_tex = false;
             unsigned fit_order_len[AGX_BATCH_GUARDED_TXF_MAX_CHAIN_STEPS + 1];
             fit_order_len[0] = 0;
 
             for (unsigned k = 0; k < remaining; ++k) {
-               if (tex_accum + steps[pos + k].num_tex >
-                   AGX_BATCH_GUARDED_TXF_MAX_BATCH_TEX)
+               if (k >= AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS)
                   break;
+               if (steps[pos + k].num_tex > 1)
+                  chunk_multi_tex = true;
+               const unsigned max_tex =
+                  chunk_multi_tex ? AGX_BATCH_GUARDED_TXF_MAX_MULTI_BATCH_TEX
+                                  : AGX_BATCH_GUARDED_TXF_MAX_BATCH_TEX;
+               if (tex_accum + steps[pos + k].num_tex > max_tex)
+                  break;
+
+               /* Refuse to batch mutually exclusive steps (e.g. `c` vs `!c`,
+                * `mode == 0` vs `mode == 1`, or disjoint range/order splits)
+                * that never overlap on a lane. */
+               if (k > 0) {
+                  bool any_mutex = false;
+                  for (unsigned p = 0; p < k; ++p) {
+                     if (conds_are_mutually_exclusive(
+                            steps[pos + p].eff_cond, steps[pos + k].eff_cond)) {
+                        any_mutex = true;
+                        break;
+                     }
+                  }
+                  if (any_mutex)
+                     break;
+               }
 
                /* Re-match anchors relative to cur_hoist when pos > 0. */
                if (pos > 0) {
-                  bool ok = true;
+                  bool has_anchored = false;
                   for (unsigned t = 0; t < steps[pos + k].num_tex; ++t) {
                      steps[pos + k].anchor[t] = find_best_anchor(
                         st, steps[pos + k].tex[t], cur_hoist,
                         steps[pos + k].anchor_src_map[t]);
-                     if (!steps[pos + k].anchor[t]) {
-                        ok = false;
-                        break;
-                     }
+                     if (steps[pos + k].anchor[t])
+                        has_anchored = true;
                   }
-                  if (!ok)
+                  if (!has_anchored && !(in_tight_outer_if && st->allow_multi_self))
                      break;
                }
 
@@ -1686,10 +2881,13 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
                fit_order_len[k + 1] =
                   util_dynarray_num_elements(&hoist_order, nir_instr *);
 
-               if (k + 1 >= 2 &&
-                   !batch_fits_pressure_budget(st, cur_hoist, &steps[pos],
-                                               k + 1, &hoist_order))
-                  break;
+               if (k + 1 >= 2) {
+                  if (!chunk_self_anchors_valid(&steps[pos], k + 1, NULL))
+                     break;
+                  if (!batch_fits_pressure_budget(st, cur_hoist, &steps[pos],
+                                                  k + 1, &hoist_order, 0))
+                     break;
+               }
 
                max_fit = k + 1;
             }
@@ -1701,23 +2899,46 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
                continue;
             }
 
-            /* Even chunking: if the full remaining chain does not fit in one
-             * batch, split into balanced batches so peak pressure is minimized
-             * for the same round-trip count (e.g., 8 with max_fit=4 -> 4+4;
-             * 5 with max_fit=4 -> 3+2). */
+            /* Even chunking: bound balancing to the compatible run starting at
+             * pos so trailing incompatible steps (e.g. unanchored or mutually
+             * exclusive steps) never shrink an existing burst, and only take a
+             * smaller balanced chunk when the leftover can actually form a
+             * valid >=2-step batch. */
+            unsigned compat_remaining = max_fit;
+            while (compat_remaining < remaining) {
+               const struct chain_step *next_s = &steps[pos + compat_remaining];
+               if (!step_self_anchors_match(&steps[pos], next_s))
+                  break;
+               if (conds_are_mutually_exclusive(
+                      steps[pos + compat_remaining - 1].eff_cond,
+                      next_s->eff_cond))
+                  break;
+               compat_remaining++;
+            }
+
             unsigned take = max_fit;
-            if (max_fit < remaining) {
-               unsigned rounds = DIV_ROUND_UP(remaining, max_fit);
-               unsigned balanced = DIV_ROUND_UP(remaining, rounds);
-               if (balanced >= 2 && balanced < max_fit)
+            if (max_fit < compat_remaining) {
+               unsigned rounds = DIV_ROUND_UP(compat_remaining, max_fit);
+               unsigned balanced = DIV_ROUND_UP(compat_remaining, rounds);
+               if (balanced >= 2 && balanced < max_fit &&
+                   chunk_self_anchors_valid(&steps[pos], balanced, NULL) &&
+                   can_start_valid_pair(st, steps, n_steps, pos + balanced,
+                                        in_tight_outer_if))
                   take = balanced;
+            }
+
+            bool has_self_anchor = false;
+            if (!chunk_self_anchors_valid(&steps[pos], take, &has_self_anchor)) {
+               pos++;
+               continue;
             }
 
             hoist_order.size = fit_order_len[take] * sizeof(nir_instr *);
 
-            bool inline_flat = true;
-            for (unsigned j = 0; j < take; ++j) {
-               if (!step_can_flatten_pre_hoist(&steps[pos + j])) {
+            bool inline_flat = !has_self_anchor;
+            for (unsigned j = 0; j < take && inline_flat; ++j) {
+               if (steps[pos + j].num_tex > 1 ||
+                   !step_can_flatten_pre_hoist(&steps[pos + j])) {
                   inline_flat = false;
                   break;
                }
@@ -1727,13 +2948,39 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
                chunk_can_flatten_guarded(cur_hoist, &steps[pos], take,
                                          &hoist_order);
 
-            chunks[num_chunks++] = (struct chunk_plan){
+            struct chunk_plan plan = {
                .pos = pos,
                .take = take,
                .hoist_order = hoist_order,
                .can_flatten_inline = inline_flat,
                .can_flatten_guarded = guarded_flat,
+               .has_self_anchor = has_self_anchor,
+               .can_wrap_steps = false,
+               .num_common_sfus = 0,
             };
+            util_dynarray_init(&plan.wrap_esc_phis, chain_tmp);
+            if (!in_tight_outer_if || has_self_anchor) {
+               plan.can_wrap_steps = chunk_collect_wrap_phis(
+                  cur_hoist, &steps[pos], take, &hoist_order,
+                  &plan.wrap_esc_phis);
+               if (st->allow_multi_self) {
+                  struct common_sfu_group
+                     cand_sfus[AGX_BATCH_GUARDED_TXF_MAX_COMMON_SFU];
+                  unsigned n_sfu = collect_common_sfu_for_chunk(
+                     cur_hoist, &steps[pos], take, &hoist_order, cand_sfus);
+                  unsigned sfu_halves = 0;
+                  for (unsigned si = 0; si < n_sfu; ++si) {
+                     unsigned h = def_halves(&cand_sfus[si].alus[0]->def);
+                     if (!batch_fits_pressure_budget(st, cur_hoist, &steps[pos],
+                                                     take, &hoist_order,
+                                                     sfu_halves + h))
+                        break;
+                     plan.common_sfus[plan.num_common_sfus++] = cand_sfus[si];
+                     sfu_halves += h;
+                  }
+               }
+            }
+            chunks[num_chunks++] = plan;
 
             if (!in_tight_outer_if)
                break;
@@ -1749,9 +2996,11 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
                nir_block *c0_hoist = chunks[0].pos == 0
                                         ? hoist_blk
                                         : steps[chunks[0].pos - 1].mid_blk;
-               nir_if *guard_if = apply_batch(st, c0_hoist, &steps[chunks[0].pos],
-                                              chunks[0].take,
-                                              &chunks[0].hoist_order, true, NULL);
+               nir_if *guard_if = apply_batch(
+                  st, c0_hoist, &steps[chunks[0].pos], chunks[0].take,
+                  &chunks[0].hoist_order, true, chunks[0].can_wrap_steps,
+                  &chunks[0].wrap_esc_phis, chunks[0].common_sfus,
+                  chunks[0].num_common_sfus, NULL);
                if (guard_if)
                   _mesa_set_add(st->created_guards, guard_if);
                ralloc_free(chain_tmp);
@@ -1759,62 +3008,106 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
                return true;
             }
 
-            /* For tight outer-guarded single-texture chains of bounded length,
-             * flatten tiny pure-accumulate steps so the scheduler can
+            /* For tight outer-guarded single-texture anchored runs of bounded
+             * length, flatten tiny pure-accumulate steps so the scheduler can
              * interleave texture retirement with accumulation without inner CF
-             * walls. Wrap any subsequent chunk after a flattened chunk in its
-             * own `if (any)` guard so adjacent 4-txf chunks never coalesce into
-             * an 8-txf block. */
-            bool can_flatten_chain =
-               n_steps <= AGX_BATCH_GUARDED_TXF_MAX_FLATTEN_STEPS;
-            if (can_flatten_chain) {
-               nir_tex_instr *common_anchor = NULL;
-               for (unsigned c = 0; c < num_chunks && can_flatten_chain; ++c) {
-                  for (unsigned j = 0; j < chunks[c].take && can_flatten_chain;
-                       ++j) {
-                     const struct chain_step *s = &steps[chunks[c].pos + j];
-                     for (unsigned t = 0; t < s->num_tex; ++t) {
-                        if (!common_anchor)
-                           common_anchor = s->anchor[t];
-                        else if (s->anchor[t] != common_anchor) {
-                           can_flatten_chain = false;
-                           break;
-                        }
-                     }
+             * walls. Decide flattening per contiguous anchored 1-txf run so an
+             * adjacent self-anchored or multi-txf chunk never disables
+             * flattening for an independent anchored run, and wrap any
+             * subsequent chunk after a flattened chunk in its own `if (any)`
+             * guard so adjacent 4-txf chunks never coalesce into an 8-txf
+             * block. */
+            bool can_flatten_chunk[AGX_BATCH_GUARDED_TXF_MAX_CHAIN_STEPS] = {
+               false};
+            for (unsigned c = 0; c < num_chunks; ++c) {
+               if (chunks[c].has_self_anchor)
+                  continue;
+               bool all_anch1 = true;
+               for (unsigned j = 0; j < chunks[c].take; ++j) {
+                  const struct chain_step *s = &steps[chunks[c].pos + j];
+                  if (s->num_tex != 1 || !s->anchor[0]) {
+                     all_anch1 = false;
+                     break;
                   }
                }
+               if (!all_anch1)
+                  continue;
+
+               unsigned span_lo = chunks[c].pos;
+               while (span_lo > 0 && steps[span_lo - 1].num_tex == 1 &&
+                      steps[span_lo - 1].anchor[0] != NULL)
+                  span_lo--;
+               unsigned span_hi = chunks[c].pos + chunks[c].take;
+               while (span_hi < n_steps && steps[span_hi].num_tex == 1 &&
+                      steps[span_hi].anchor[0] != NULL)
+                  span_hi++;
+
+               if (span_hi - span_lo > AGX_BATCH_GUARDED_TXF_MAX_FLATTEN_STEPS)
+                  continue;
+
+               nir_tex_instr *common_anchor = steps[span_lo].anchor[0];
+               bool single_anchor = true;
+               for (unsigned s = span_lo + 1; s < span_hi; ++s) {
+                  if (steps[s].anchor[0] != common_anchor) {
+                     single_anchor = false;
+                     break;
+                  }
+               }
+               can_flatten_chunk[c] = single_anchor;
             }
 
-            bool prev_flattened = false;
+            bool prev_flattened =
+               chunks[0].pos == 0 && block_has_hoisted_tex(st, hoist_blk);
             bool cfg_mutated = false;
 
             for (unsigned c = 0; c < num_chunks; ++c) {
+               if (c > 0 &&
+                   chunks[c].pos != chunks[c - 1].pos + chunks[c - 1].take)
+                  prev_flattened = false;
+
+               /* If an earlier chunk mutated the CFG (e.g. flattened its step
+                * phis), stop before a self-anchored chunk so its wrap_esc_phis
+                * and dominance are re-planned cleanly on the next iteration. */
+               if (cfg_mutated && chunks[c].has_self_anchor)
+                  break;
+
                const unsigned cpos = chunks[c].pos;
                const unsigned ctake = chunks[c].take;
                nir_block *cur_hoist = nir_cf_node_as_block(
                   nir_cf_node_prev(&steps[cpos].nif->cf_node));
 
-               if (prev_flattened && can_flatten_chain &&
+               if (prev_flattened && can_flatten_chunk[c] &&
                    chunks[c].can_flatten_guarded) {
                   apply_guarded_flattened_chunk(st, cur_hoist, &steps[cpos],
                                                 ctake, &chunks[c].hoist_order);
                   cfg_mutated = true;
                   prev_flattened = false;
-               } else if (prev_flattened) {
-                  /* Isolate this chunk from the preceding flattened block so
-                   * their txfs do not merge into a single oversized burst. */
-                  nir_if *guard_if = apply_batch(st, cur_hoist, &steps[cpos],
-                                                 ctake, &chunks[c].hoist_order,
-                                                 true, NULL);
+               } else if (prev_flattened || chunks[c].has_self_anchor) {
+                  /* Isolate this chunk in its own `if (c_0 | ... | c_{k-1})`
+                   * guard so self-anchored fallback coords are guaranteed
+                   * in-bounds for every active lane (and flattened chunks
+                   * never coalesce into an oversized burst). When wrapping the
+                   * whole chunk moves step phis into guard_if, return early so
+                   * subsequent chunks re-plan against pristine dominance. */
+                  const bool wrap_steps =
+                     chunks[c].has_self_anchor && chunks[c].can_wrap_steps;
+                  nir_if *guard_if = apply_batch(
+                     st, cur_hoist, &steps[cpos], ctake,
+                     &chunks[c].hoist_order, true, wrap_steps,
+                     &chunks[c].wrap_esc_phis, chunks[c].common_sfus,
+                     chunks[c].num_common_sfus, NULL);
                   if (guard_if)
                      _mesa_set_add(st->created_guards, guard_if);
                   cfg_mutated = true;
                   prev_flattened = false;
+                  if (wrap_steps)
+                     break;
                } else {
-                  nir_def *eff_conds[AGX_BATCH_GUARDED_TXF_MAX_BATCH_TEX];
+                  nir_def *eff_conds[AGX_BATCH_GUARDED_TXF_MAX_BATCH_STEPS];
                   apply_batch(st, cur_hoist, &steps[cpos], ctake,
-                              &chunks[c].hoist_order, false, eff_conds);
-                  if (can_flatten_chain && chunks[c].can_flatten_inline) {
+                              &chunks[c].hoist_order, false, false, NULL, NULL,
+                              0, eff_conds);
+                  if (can_flatten_chunk[c] && chunks[c].can_flatten_inline) {
                      bool flat_all = true;
                      for (unsigned j = 0; j < ctake; ++j) {
                         if (try_flatten_step_if(&steps[cpos + j],
@@ -1852,11 +3145,11 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
       if (nir_src_is_divergent(&first_if->condition)) {
          if (cf_list_is_single_block(&first_if->else_list, &empty_blk) &&
              exec_list_is_empty(&empty_blk->instr_list) &&
-             cf_list_is_tight_guarded_chain(&first_if->then_list)) {
+             cf_list_is_tight_guarded_chain(st, &first_if->then_list)) {
             then_tight = true;
          } else if (cf_list_is_single_block(&first_if->then_list, &empty_blk) &&
                     exec_list_is_empty(&empty_blk->instr_list) &&
-                    cf_list_is_tight_guarded_chain(&first_if->else_list)) {
+                    cf_list_is_tight_guarded_chain(st, &first_if->else_list)) {
             else_tight = true;
          }
       }
@@ -1877,25 +3170,29 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
 }
 
 static bool
-batch_guarded_txf_impl(nir_shader *shader, nir_function_impl *impl)
+batch_guarded_txf_impl(nir_shader *shader, nir_function_impl *impl,
+                       bool allow_multi_self)
 {
    if (impl->function->is_preamble)
       return false;
 
-   /* Fast early-out before computing dominance/liveness: need at least 3 txf
-    * instructions (1 anchor + 2 guarded). */
-   unsigned txf_count = 0;
-   bool has_if = false;
+   /* Fast early-out before computing dominance/liveness: need at least 2
+    * if-guarded blocks containing a txf instruction. */
+   unsigned guarded_txf_blocks = 0;
    nir_foreach_block(block, impl) {
-      if (nir_block_get_following_if(block))
-         has_if = true;
+      if (block->cf_node.parent->type != nir_cf_node_if)
+         continue;
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_tex &&
-             nir_instr_as_tex(instr)->op == nir_texop_txf)
-            txf_count++;
+             nir_instr_as_tex(instr)->op == nir_texop_txf) {
+            guarded_txf_blocks++;
+            break;
+         }
       }
+      if (guarded_txf_blocks >= 2)
+         break;
    }
-   if (!has_if || txf_count < 3)
+   if (guarded_txf_blocks < 2)
       return false;
 
    if (!(impl->valid_metadata & nir_metadata_divergence))
@@ -1916,6 +3213,7 @@ batch_guarded_txf_impl(nir_shader *shader, nir_function_impl *impl)
          .mem_ctx = mem_ctx,
          .shader = shader,
          .impl = impl,
+         .allow_multi_self = allow_multi_self,
          .created_guards = created_guards,
          .hoisted_tex = hoisted_tex,
       };
@@ -1933,7 +3231,9 @@ batch_guarded_txf_impl(nir_shader *shader, nir_function_impl *impl)
          }
       }
 
-      if (util_dynarray_num_elements(&st.anchors, nir_tex_instr *) < 3) {
+      const unsigned min_anchors = allow_multi_self ? 2u : 3u;
+      if (util_dynarray_num_elements(&st.anchors, nir_tex_instr *) <
+          min_anchors) {
          ralloc_free(mem_ctx);
          break;
       }
@@ -1962,11 +3262,12 @@ batch_guarded_txf_impl(nir_shader *shader, nir_function_impl *impl)
 }
 
 bool
-agx_nir_opt_batch_guarded_txf(nir_shader *nir)
+agx_nir_opt_batch_guarded_txf(nir_shader *nir, bool allow_multi_self)
 {
    bool progress = false;
    nir_foreach_function_impl(impl, nir) {
-      const bool impl_progress = batch_guarded_txf_impl(nir, impl);
+      const bool impl_progress =
+         batch_guarded_txf_impl(nir, impl, allow_multi_self);
       progress |= nir_progress(impl_progress, impl, nir_metadata_none);
    }
    return progress;
