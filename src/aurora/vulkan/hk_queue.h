@@ -58,6 +58,13 @@ hk_queue_apply_absorbed_timestamps(const struct hk_sync_absorbed_ts *abs,
  */
 #define HK_ADVERTISED_QUEUES 8u
 
+/* How many submissions may stall on the GPU waiting for a queue's host worker
+ * to copy timestamp aliases (within HK_HOST_TS_ALIAS_WAIT_WINDOW worker jobs of
+ * each other) before the queue permanently writes them with commands of its
+ * own. */
+#define HK_HOST_TS_ALIAS_MAX_WAITS   4
+#define HK_HOST_TS_ALIAS_WAIT_WINDOW 64
+
 struct hk_host_qcopy_worker {
    mtx_t lock;
    cnd_t work_cond;
@@ -84,6 +91,11 @@ struct hk_host_qcopy_worker {
     * submissions on this queue to FIFO-defer their signals behind the worker.
     * Pure ts_alias jobs with signal_count == 0 do not increment this counter. */
    int32_t signal_barrier_inflight;
+   /* Submissions that stalled on the GPU waiting for timestamp aliases this
+    * worker had yet to copy, and the last counted job's host_point; see
+    * HK_HOST_TS_ALIAS_MAX_WAITS. */
+   uint32_t ts_alias_waits;
+   uint64_t ts_alias_wait_point;
 
    /* Active struct hk_host_qcopy_job nodes in FIFO order. */
    struct list_head jobs;
@@ -105,6 +117,26 @@ struct hk_host_qcopy_worker {
    uint64_t stats_conflict_waw_imm;
    uint64_t stats_conflict_alias;
    uint64_t stats_conflict_events;
+   uint64_t stats_conflict_bda;
+   uint64_t stats_demoted_mems;
+   /* Highest CDM ordinal on this queue that wrote to a potential host_qcopy
+    * destination without a memory-scoped visibility flush (relevant only on
+    * hk_cdm_host_flush_needed() chips without COMPUTE_VISIBLE_COMPLETION),
+    * plus the timeline point of the host flush that published it (for
+    * cross-queue readers). */
+   uint64_t unpublished_dst_write_cdm;
+   uint64_t unpublished_flush_point;
+   /* Per-queue tracking of unflushed BDA-writing CDM streams (and the
+    * qcopy_bda_seq at submit time) so a subsequent host flush clears them
+    * without permanently disqualifying host_qcopy. */
+   uint64_t unpublished_bda_cdm;
+   uint64_t unpublished_bda_seq;
+   uint64_t unpublished_bda_flush_point;
+   uint64_t unpublished_bda_flush_seq;
+   /* True after a submission on this queue waited on any semaphore without
+    * emitting a memory-scoped CDM host flush; prevents host_flush elision from
+    * dropping a flush required for another queue's writes. */
+   bool foreign_wait_unflushed;
 };
 
 /* Kernel queues one hk_queue may spread its independent work over. */
@@ -232,6 +264,11 @@ struct hk_queue {
        * semaphore wait that became a prior floor (hk_gpu_waits.h). */
       uint64_t wait_floor_render_point;
 
+      /* Latest timeline point of a submission with a compute command that does
+       * not publish its writes to the CPU by its end
+       * (hk_cmd_buffer::state.unpublished_cdm). */
+      uint64_t unpublished_cdm_point;
+
       /* Latest timeline point of a submission carrying a GPU query reset
        * (vkCmdResetQueryPool), cleared to 0 once observed complete. A submit
        * that ends with compute after a reset clears the queue tail, yet its
@@ -346,6 +383,11 @@ struct hk_queue {
    /* Scratch for submit-time bare CDM timestamp carrier coalescing/absorption. */
    struct util_dynarray absorb_mask;
    struct util_dynarray absorb_ts;
+   /* Scratch for submit-time producer-EOT dual-store copy fusion. */
+   struct util_dynarray fused_vdm_mask;
+   struct util_dynarray fused_prod_mask;
+   struct util_dynarray fused_skip_mask;
+   struct util_dynarray fused_vdm_remap;
 
    /* Rollback log for queue->sync before the submission being built, restored
     * when the kernel refuses it without taking any of it
@@ -707,6 +749,11 @@ void hk_host_qcopy_execute_ops(struct hk_device *dev,
                                unsigned op_count, const int32_t *stop_flag);
 void hk_host_ts_alias_execute(const struct hk_host_ts_alias_op *ops,
                               unsigned op_count);
+void hk_host_qcopy_wait_conflicts(struct hk_device *dev,
+                                  struct hk_queue *self_queue,
+                                  struct hk_cmd_buffer *const *cmds,
+                                  unsigned count, const bool *self_strip_mask,
+                                  unsigned stream_count);
 enum hk_host_qcopy_fb_reason {
    HK_HOST_QCOPY_FB_NONE     = 0,
    HK_HOST_QCOPY_FB_SAME_WAR = 1,
@@ -738,6 +785,7 @@ enum hk_host_qcopy_conflict_bits {
       HK_HOST_QCOPY_CONFLICT_WAW_DST_IMM,
    HK_HOST_QCOPY_CONFLICT_ALIAS             = 1u << 5,
    HK_HOST_QCOPY_CONFLICT_EVENTS            = 1u << 6,
+   HK_HOST_QCOPY_CONFLICT_BDA               = 1u << 7,
 };
 
 uint32_t hk_host_qcopy_ops_conflict_mask(const struct hk_host_qcopy_op *ops,

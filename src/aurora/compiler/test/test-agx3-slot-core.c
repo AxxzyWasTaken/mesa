@@ -816,6 +816,242 @@ check_local_store_after_stack(struct agx3_slot_result *r)
    }
 }
 
+static void
+check_avoid_slots(void)
+{
+   struct agx3_slot_result r[8];
+
+   /* avoid_slots skips forbidden slots (including slot 1) without waiting on
+    * or clearing any live generation in those slots. */
+   {
+      struct agx3_slot_instr p0 = ld(0);
+      struct agx3_slot_instr p1 = ld(2);
+      p1.avoid_slots = 1u << 0; /* forbid slot 1 */
+      struct agx3_slot_instr p2 = ld(4);
+      p2.avoid_slots = (1u << 0) | (1u << 1); /* forbid slots 1 and 2 */
+      struct agx3_slot_instr p3 = alu(6, 0, 2);
+      struct agx3_slot_instr p[] = {p0, p1, p2, p3};
+      CHECK(agx3_slot_assign(p, 4, 6, r));
+      CHECK(r[0].slot == 1);
+      CHECK(r[1].slot == 2 && r[1].wait_mask == 0);
+      CHECK(r[2].slot == 3 && r[2].wait_mask == 0);
+      /* p0 on slot 1 was never cleared by p1/p2 avoiding slot 1. */
+      CHECK(r[3].wait_mask == ((1u << 0) | (1u << 1)));
+   }
+
+   /* Even on the first instruction (when round-robin starts at slot 1),
+    * avoiding slot 1 selects slot 2 cleanly. */
+   {
+      struct agx3_slot_instr p0 = ld(0);
+      p0.avoid_slots = 1u << 0;
+      struct agx3_slot_instr p1 = ld(2);
+      p1.preferred_slot = 1;
+      struct agx3_slot_instr p[] = {p0, p1};
+      CHECK(agx3_slot_assign(p, 2, 6, r));
+      CHECK(r[0].slot == 2 && r[0].wait_mask == 0);
+      CHECK(r[1].slot == 1 && r[1].wait_mask == 0);
+   }
+
+   /* Reject out-of-range avoid_slots or exhausting all allowed slots. */
+   {
+      struct agx3_slot_instr bad_range = ld(0);
+      bad_range.avoid_slots = 1u << 6;
+      CHECK(!agx3_slot_assign(&bad_range, 1, 6, r));
+
+      struct agx3_slot_instr exhausted = ld(0);
+      exhausted.max_slot = 1;
+      exhausted.avoid_slots = 1u << 0;
+      CHECK(!agx3_slot_assign(&exhausted, 1, 6, r));
+   }
+}
+
+static void
+check_attach_slot_war(void)
+{
+   struct agx3_slot_result r[16];
+   const uint16_t res_tok = AGX3_SLOT_RESOURCE_TOKEN_BASE;
+
+   /* Partially staged texture publication: agx3_tex_coord_start allocates a
+    * scoreboard slot, a staged sibling and the publication join that slot via
+    * attach_slot_of without allocating a new slot. Redefining an unfused GPR
+    * source (e.g. shadow dref, halves 8..9) before the sample consumes the
+    * resource must emit a WAR wait on the coord slot; an unrelated GPR write
+    * needs no wait, and the subsequent consumer needs no redundant wait. */
+   {
+      struct agx3_slot_instr start = ld(res_tok);
+      struct agx3_slot_instr stage_y = {0};
+      stage_y.attach_slot_of = 1;
+      struct agx3_slot_instr pub = {0};
+      pub.attach_slot_of = 1;
+      pub.latches_srcs = true;
+      pub.nr_srcs = 2;
+      pub.src[0] = 8;
+      pub.src[1] = 9;
+      struct agx3_slot_instr sample = ld(20);
+      sample.nr_srcs = 1;
+      sample.src[0] = res_tok;
+      struct agx3_slot_instr p[] = {
+         start, stage_y, pub, mov(4), mov(9), sample,
+      };
+      CHECK(agx3_slot_assign(p, 6, 6, r));
+      CHECK(r[0].slot == 1 && r[0].wait_mask == 0);
+      CHECK(r[1].slot == 0 && r[1].wait_mask == 0);
+      CHECK(r[2].slot == 0 && r[2].wait_mask == 0);
+      CHECK(r[3].wait_mask == 0);
+      CHECK(r[4].wait_mask == (1u << (r[0].slot - 1)));
+      CHECK(r[5].wait_mask == 0);
+   }
+
+   /* When the consumer retires the coord slot first, reader_slots for the
+    * attached publication are cleared and later writes to dref need no wait. */
+   {
+      struct agx3_slot_instr start = ld(res_tok);
+      struct agx3_slot_instr stage_y = {0};
+      stage_y.attach_slot_of = 1;
+      struct agx3_slot_instr pub = {0};
+      pub.attach_slot_of = 1;
+      pub.latches_srcs = true;
+      pub.nr_srcs = 2;
+      pub.src[0] = 8;
+      pub.src[1] = 9;
+      struct agx3_slot_instr sample = ld(20);
+      sample.nr_srcs = 1;
+      sample.src[0] = res_tok;
+      struct agx3_slot_instr p[] = {
+         start, stage_y, pub, sample, mov(8), mov(9),
+      };
+      CHECK(agx3_slot_assign(p, 6, 6, r));
+      CHECK(r[3].wait_mask == (1u << (r[0].slot - 1)));
+      CHECK(r[4].wait_mask == 0);
+      CHECK(r[5].wait_mask == 0);
+   }
+
+   /* Multi-tap PCF: two partial publications sharing dref on distinct coord
+    * slots require an overwrite of dref before either sample to wait on both
+    * active coord slots. */
+   {
+      struct agx3_slot_instr start1 = ld(res_tok);
+      struct agx3_slot_instr pub1 = {0};
+      pub1.attach_slot_of = 1;
+      pub1.latches_srcs = true;
+      pub1.nr_srcs = 2;
+      pub1.src[0] = 8;
+      pub1.src[1] = 9;
+      struct agx3_slot_instr start2 = ld(res_tok + 4);
+      struct agx3_slot_instr pub2 = {0};
+      pub2.attach_slot_of = 3;
+      pub2.latches_srcs = true;
+      pub2.nr_srcs = 2;
+      pub2.src[0] = 8;
+      pub2.src[1] = 9;
+      struct agx3_slot_instr sample1 = ld(20);
+      sample1.nr_srcs = 1;
+      sample1.src[0] = res_tok;
+      struct agx3_slot_instr sample2 = ld(24);
+      sample2.nr_srcs = 1;
+      sample2.src[0] = res_tok + 4;
+      struct agx3_slot_instr p[] = {
+         start1, pub1, start2, pub2, mov(8), sample1, sample2,
+      };
+      CHECK(agx3_slot_assign(p, 7, 6, r));
+      CHECK(r[0].slot == 1 && r[1].slot == 0);
+      CHECK(r[2].slot == 2 && r[3].slot == 0);
+      CHECK(r[4].wait_mask ==
+            ((1u << (r[0].slot - 1)) | (1u << (r[2].slot - 1))));
+      CHECK(r[5].wait_mask == 0);
+      CHECK(r[6].wait_mask == 0);
+   }
+
+   /* An intervening wait retires start's slot, and attaching to that slot
+    * re-arms it as pending for both WAR and consumer RAW waits. */
+   {
+      struct agx3_slot_instr start = ld(res_tok);
+      struct agx3_slot_instr fence = {.drain = true};
+      struct agx3_slot_instr pub = {0};
+      pub.attach_slot_of = 1;
+      pub.latches_srcs = true;
+      pub.nr_srcs = 1;
+      pub.src[0] = 8;
+      struct agx3_slot_instr p_war[] = {start, fence, pub, mov(8)};
+      CHECK(agx3_slot_assign(p_war, 4, 6, r));
+      CHECK(r[1].wait_mask == (1u << (r[0].slot - 1)));
+      CHECK(r[3].wait_mask == (1u << (r[0].slot - 1)));
+
+      struct agx3_slot_instr sample = ld(20);
+      sample.nr_srcs = 1;
+      sample.src[0] = res_tok;
+      struct agx3_slot_instr p_raw[] = {start, fence, pub, sample};
+      CHECK(agx3_slot_assign(p_raw, 4, 6, r));
+      CHECK(r[1].wait_mask == (1u << (r[0].slot - 1)));
+      CHECK(r[3].wait_mask == (1u << (r[0].slot - 1)));
+   }
+
+   /* Attached reader_slots survive a structured if-arm join. */
+   {
+      struct agx3_slot_instr open = st(0), close = st(0);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      close.cf_pop = 1;
+      struct agx3_slot_instr start = ld(res_tok);
+      struct agx3_slot_instr pub = {0};
+      pub.attach_slot_of = 2;
+      pub.latches_srcs = true;
+      pub.nr_srcs = 1;
+      pub.src[0] = 8;
+      struct agx3_slot_instr p[] = {open, start, pub, close, mov(8)};
+      CHECK(agx3_slot_assign(p, 5, 6, r));
+      CHECK(r[1].slot == 1 && r[2].slot == 0);
+      CHECK(r[4].wait_mask == (1u << (r[1].slot - 1)));
+   }
+
+   /* Validation rejects malformed attach_slot_of, and accepts late_src_mask
+    * on a non-async instruction that attaches to an async slot. */
+   {
+      struct agx3_slot_instr bad_first = {0};
+      bad_first.attach_slot_of = 1;
+      CHECK(!agx3_slot_assign(&bad_first, 1, 6, r));
+
+      struct agx3_slot_instr start = ld(res_tok);
+      struct agx3_slot_instr bad_self = {0};
+      bad_self.attach_slot_of = 2;
+      struct agx3_slot_instr p_self[] = {start, bad_self};
+      CHECK(!agx3_slot_assign(p_self, 2, 6, r));
+
+      struct agx3_slot_instr bad_fwd = {0};
+      bad_fwd.attach_slot_of = 3;
+      struct agx3_slot_instr p_fwd[] = {start, bad_fwd, mov(4)};
+      CHECK(!agx3_slot_assign(p_fwd, 3, 6, r));
+
+      struct agx3_slot_instr bad_sync_target = {0};
+      bad_sync_target.attach_slot_of = 1;
+      struct agx3_slot_instr p_sync[] = {mov(4), bad_sync_target};
+      CHECK(!agx3_slot_assign(p_sync, 2, 6, r));
+
+      struct agx3_slot_instr bad_async = ld(12);
+      bad_async.attach_slot_of = 1;
+      struct agx3_slot_instr p_async[] = {start, bad_async};
+      CHECK(!agx3_slot_assign(p_async, 2, 6, r));
+
+      struct agx3_slot_instr bad_transient = {0};
+      bad_transient.attach_slot_of = 1;
+      bad_transient.transient_slots = 1u << 0;
+      struct agx3_slot_instr p_trans[] = {start, bad_transient};
+      CHECK(!agx3_slot_assign(p_trans, 2, 6, r));
+
+      struct agx3_slot_instr late_only = {0};
+      late_only.attach_slot_of = 1;
+      late_only.nr_srcs = 2;
+      late_only.src[0] = 8;
+      late_only.src[1] = 10;
+      late_only.late_src_mask = 1u << 0;
+      struct agx3_slot_instr p_late[] = {start, late_only, mov(10), mov(8)};
+      CHECK(agx3_slot_assign(p_late, 4, 6, r));
+      CHECK(r[1].slot == 0);
+      CHECK(r[2].wait_mask == 0);
+      CHECK(r[3].wait_mask == (1u << (r[0].slot - 1)));
+   }
+}
+
 int main(void)
 {
    struct agx3_slot_result r[64];
@@ -2168,6 +2404,8 @@ int main(void)
    check_load_ordering();
    check_texture_read_ordering();
    check_texture_read_loops();
+   check_avoid_slots();
+   check_attach_slot_war();
 
    if (failures){ fprintf(stderr,"agx3_slot_core: %u/%u failed\n",failures,checks); return 1; }
    printf("agx3_slot_core: all %u checks passed\n", checks);

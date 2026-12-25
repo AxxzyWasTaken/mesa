@@ -187,6 +187,9 @@ struct agx3_slot_instr {
    /* 0 = any slot. Otherwise the round-robin choice is limited to slots
     * 1..max_slot, for an encoding that can only name those slots. */
    uint8_t max_slot;
+   /* Bitmask of slots (bit s-1 for slot s) that round-robin allocation must
+    * not assign to this instruction, without retiring or clearing them. */
+   uint16_t avoid_slots;
    /* Optional source index plus one whose completed producer slot may be
     * recycled for this event. This is a preference, never a new wait: the
     * source's actual generation must already be synchronized by dataflow.
@@ -212,6 +215,13 @@ struct agx3_slot_instr {
    uint8_t join_limit;
    bool prefer_join;
    struct agx3_slot_load_order load_order;
+   /* Optional 1-based index of an earlier async instruction whose assigned
+    * scoreboard slot this non-async instruction joins (e.g. a partially
+    * staged texture publication emitting staging COPYs on its
+    * agx3_tex_coord_start's slot). Allocates no new slot (out[i].slot stays
+    * 0), keeps that slot pending, and records latches_srcs / late_src_mask
+    * sources in reader_slots under that slot for WAR tracking. */
+   uint32_t attach_slot_of;
 };
 
 struct agx3_slot_result {

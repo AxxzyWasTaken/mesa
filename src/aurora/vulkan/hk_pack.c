@@ -283,6 +283,7 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
        (cs->g17p_timestamp_query && !query_reset) ||
        cs->gen1_native_rq || cs->as_build || cs->imm_writes.size ||
        cs->pending_indirect.size ||
+       (agx_chip_indirect_geometry_flush(dev->dev.chip) && cs->has_indirect_groups) ||
        cs->g18_dispatch_sealed || cs->cdm_barrier_split)
       return NULL;
 
@@ -790,6 +791,10 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    assert(!cmd->sync_pass_records.size);
    hk_sync_reset(cmd);
+   cmd->qcopy_record_gen = 0;
+   cmd->qcopy_xfer_mem_barrier_gen = 0;
+   cmd->qcopy_xfer_exec_barrier_gen = 0;
+   cmd->qcopy_had_untracked_host_xfer = false;
    cmd->vk.base.device = &dev->vk;
    list_inithead(&cmd->control_streams);
    list_addtail(&cs->node, &cmd->control_streams);
@@ -896,6 +901,33 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       }
    }
    cs->qcopy_dst_write_untracked |= item->qcopy_dst_write_untracked;
+   cs->qcopy_dst_has_write |= item->qcopy_dst_has_write;
+   if (source->qcopy_had_untracked_host_xfer) {
+      if (!packet->qcopy_had_untracked_host_xfer ||
+          source->qcopy_record_gen < packet->qcopy_record_gen)
+         packet->qcopy_record_gen = source->qcopy_record_gen;
+      packet->qcopy_had_untracked_host_xfer = true;
+   }
+   if (item->uses_bda) {
+      cs->uses_bda = true;
+      if (packet->qcopy_xfer_mem_barrier_gen || item->bda_mem_barrier_gen) {
+         cs->bda_mem_barrier_gen = MAX2(
+            cs->bda_mem_barrier_gen,
+            MAX2(packet->qcopy_xfer_mem_barrier_gen, 1u));
+      }
+   }
+   if (item->writes_bda) {
+      cs->writes_bda = true;
+      if (packet->qcopy_xfer_exec_barrier_gen || item->bda_exec_barrier_gen) {
+         cs->bda_exec_barrier_gen = MAX2(
+            cs->bda_exec_barrier_gen,
+            MAX2(packet->qcopy_xfer_exec_barrier_gen, 1u));
+      }
+   }
+   if (source->qcopy_xfer_mem_barrier_gen)
+      packet->qcopy_xfer_mem_barrier_gen++;
+   if (source->qcopy_xfer_exec_barrier_gen)
+      packet->qcopy_xfer_exec_barrier_gen++;
    if (item->qcopy_dst_writes.size && !cs->qcopy_dst_write_untracked) {
       util_dynarray_foreach(&item->qcopy_dst_writes,
                             struct hk_qcopy_dst_write, w) {
@@ -912,6 +944,11 @@ hk_pack_fold_empty_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 {
    if (!packet || !cs || !source || !preceding_kinds)
       return;
+
+   if (source->qcopy_xfer_mem_barrier_gen)
+      packet->qcopy_xfer_mem_barrier_gen++;
+   if (source->qcopy_xfer_exec_barrier_gen)
+      packet->qcopy_xfer_exec_barrier_gen++;
 
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       const struct hk_pack_left left = hk_pack_left(packet, sq);

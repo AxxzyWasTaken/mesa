@@ -43,8 +43,12 @@
 
 #include "util/u_math.h"
 
-static const uint32_t agx3_batch_build_leaf_spv[] = {
-#include "bvh/hk_agx3_batch_build_leaf.spv.h"
+static const uint32_t agx3_range_batch_build_leaf_spv[] = {
+#include "bvh/hk_agx3_range_batch_build_leaf.spv.h"
+};
+
+static const uint32_t agx3c_leaf_morton_spv[] = {
+#include "bvh/hk_agx3c_leaf_morton.spv.h"
 };
 
 static const uint32_t encode_spv[] = {
@@ -1407,18 +1411,19 @@ hk_m5_native_build_config(VkDevice device,
    if (state->build_info->mode ==
        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
-   /* Top-level builds sort instances by 64-bit Morton keys instead of 8 bits
-    * per axis: instances placed across a world-sized box share cells at 8 bits
-    * per axis, and the sort leaves those in arbitrary order. Updates do not
-    * sort. Every M5 build generates its leaves in hk_build_leaves_batched(),
-    * so no build here takes the fused leaf+Morton path that 64-bit keys rule
-    * out. When the leaf count fits in 16-bit indices (<= 65534, reserving
+   /* Top-level builds too large for the fused leaf and Morton pass sort
+    * instances by 64-bit Morton keys instead of 8 bits per axis: instances
+    * placed across a world-sized box share cells at 8 bits per axis, and the
+    * sort leaves those in arbitrary order. A build small enough for the fused
+    * leaf and Morton pass (32-bit keys only) has few to share. Updates do not
+    * sort. When the leaf count fits in 16-bit indices (<= 65534, reserving
     * 0xFFFF for VK_BVH_INVALID_NODE), pack the Morton code and leaf index
     * into 8 bytes. This keeps workgroup sort storage at 16 KiB. The runtime
     * can use an extra Morton bit per axis when the leaf index fits in 13 bits.
     * Larger TLAS builds use the 12-byte 21-bit/axis key64_id_pair path. */
    if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
+       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
+       state->leaf_node_count > LEAF_MORTON_WORKGROUP_SIZE) {
       if (state->leaf_node_count <= VK_PACKED64_MAX_LEAVES)
          state->config.packed_u64_keys = true;
       else
@@ -1736,19 +1741,23 @@ hk_m5_prepare_direct_triangles(VkCommandBuffer commandBuffer,
       const uint64_t scratch = info->scratchData.deviceAddress;
       const uint64_t encode = scratch + state->scratch.header_offset +
                               sizeof(struct vk_ir_header);
+      /* Size the upper bound to cover every leaf job in one pass without
+       * clamping H-PLOC trees that average fewer than four triangles per leaf;
+       * agx3c_legacy_direct_refit_grid.comp launches the exact workgroup count. */
       const uint32_t groups = MAX2(1u, DIV_ROUND_UP(state->leaf_node_count,
-                                                    4u * HK_AGX3_NODE_JOBS_PER_GROUP));
+                                                    HK_AGX3_NODE_JOBS_PER_GROUP));
       if (total_groups > UINT32_MAX - groups) {
          free(tasks);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return false;
       }
-      /* The grid pass adds what the structure keeps. */
+      /* The grid pass adds what the structure keeps. Nothing reads per-node
+       * status after a direct refit, so pass zero to skip those stores. */
       tasks[u] = (struct hk_m5_direct_refit_task){
          .structure = vk_acceleration_structure_get_va(dst),
          .intermediate_bvh = scratch + state->scratch.ir_offset,
          .output_bvh = hk_as_native_va(dst),
-         .node_status = encode + layout.node_status,
+         .node_status = 0,
          .envelope_status = encode + layout.envelope_status,
          .geometries = geom_table.gpu,
          .root_offset = state->leaf_node_count * sizeof(struct vk_ir_triangle_node),
@@ -2237,10 +2246,17 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
    }
 }
 
-struct hk_leaf_task {
+struct hk_leaf_geom_task {
    struct leaf_args leaf;
-   uint32_t first;
    uint32_t count;
+   uint32_t pad;
+};
+
+struct hk_leaf_range_batch_consts {
+   uint64_t tasks;
+   uint64_t group_ends;
+   uint32_t task_count;
+   uint32_t base_group;
 };
 
 static VkResult
@@ -2251,50 +2267,75 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
                         uint32_t build_count, uint32_t build_flags)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   static_assert(sizeof(struct hk_leaf_task) == 96, "leaf task shader ABI");
-   static_assert(offsetof(struct hk_leaf_task, first) == 88, "leaf task first ABI");
+   static_assert(sizeof(struct hk_leaf_geom_task) == 96, "leaf geom task shader ABI");
+   static_assert(offsetof(struct hk_leaf_geom_task, count) == 88, "leaf geom task count ABI");
+   static_assert(sizeof(struct hk_leaf_range_batch_consts) == 24, "leaf range batch consts ABI");
    assert(args->subgroup_size == 32);
+
    uint64_t task_count = 0;
+   uint64_t total_groups = 0;
+   uint32_t single_prims = 0;
    for (unsigned i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+          states[i].fused_leaf_morton ||
           (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
          continue;
       for (unsigned j = 0; j < states[i].build_info->geometryCount; ++j) {
          uint32_t count = states[i].build_range_infos[j].primitiveCount;
-         task_count += DIV_ROUND_UP((uint64_t)count, 32);
+         if (!count)
+            continue;
+         task_count++;
+         single_prims = count;
+         total_groups += DIV_ROUND_UP((uint64_t)count, 32);
       }
    }
    if (!task_count)
       return VK_SUCCESS;
-   if (task_count > SIZE_MAX / sizeof(struct hk_leaf_task))
+   if (task_count > SIZE_MAX / sizeof(struct hk_leaf_geom_task))
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (task_count > UINT32_MAX / sizeof(struct hk_leaf_task))
+   if (task_count > UINT32_MAX / sizeof(struct hk_leaf_geom_task) ||
+       total_groups > UINT32_MAX)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    VkPipeline pipeline;
    VkPipelineLayout layout;
    /* This callback replaces every leaf launch on this device, so the common
     * leaf key remains unique, including all original build-flag variants. */
-   VkResult result = vk_get_bvh_build_pipeline_spv(device, meta,
-      VK_META_OBJECT_KEY_LEAF, agx3_batch_build_leaf_spv,
-      sizeof(agx3_batch_build_leaf_spv), sizeof(uint64_t), args, build_flags,
+   VkResult result = vk_get_bvh_build_pipeline_spv(
+      device, meta, VK_META_OBJECT_KEY_LEAF,
+      agx3_range_batch_build_leaf_spv, sizeof(agx3_range_batch_build_leaf_spv),
+      sizeof(struct hk_leaf_range_batch_consts), args, build_flags,
       &pipeline, false);
    if (result != VK_SUCCESS)
       return result;
-   result = vk_get_bvh_build_pipeline_layout(device, meta, sizeof(uint64_t), &layout);
+   result = vk_get_bvh_build_pipeline_layout(
+      device, meta, sizeof(struct hk_leaf_range_batch_consts), &layout);
    if (result != VK_SUCCESS)
       return result;
 
-   /* Fill the mapped command-pool allocation directly. An AS build can
-    * generate thousands of these tasks before a single dispatch. */
+   /* One descriptor per non-empty geometry instead of one per 32 primitives. */
    struct agx_ptr upload =
-      hk_pool_alloc(cmd, task_count * sizeof(struct hk_leaf_task), 8);
+      hk_pool_alloc(cmd, (uint32_t)task_count * sizeof(struct hk_leaf_geom_task), 8);
    if (!upload.cpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   struct hk_leaf_task *tasks = upload.cpu;
-   uint64_t next = 0;
+   struct hk_leaf_geom_task *tasks = upload.cpu;
+
+   uint32_t *group_ends = NULL;
+   uint64_t group_ends_gpu = 0;
+   if (task_count > 1) {
+      struct agx_ptr ends =
+         hk_pool_alloc(cmd, (uint32_t)task_count * sizeof(uint32_t), 4);
+      if (!ends.cpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      group_ends = ends.cpu;
+      group_ends_gpu = ends.gpu;
+   }
+
+   uint32_t next = 0;
+   uint32_t running_groups = 0;
    for (unsigned i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+          states[i].fused_leaf_morton ||
           (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
          continue;
       states[i].leaf_node_count = 0;
@@ -2318,25 +2359,47 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
          leaf.indirect = states[i].indirect_addr
             ? states[i].indirect_addr + (uint64_t)j * states[i].indirect_stride
             : 0;
-         for (uint64_t first = 0; first < range->primitiveCount; first += 32)
-            tasks[next++] = (struct hk_leaf_task) {
-               .leaf = leaf, .first = first,
-               .count = MIN2(32, range->primitiveCount - first),
-            };
+         tasks[next] = (struct hk_leaf_geom_task){
+            .leaf = leaf,
+            .count = range->primitiveCount,
+         };
+         running_groups += (uint32_t)DIV_ROUND_UP((uint64_t)range->primitiveCount, 32);
+         if (group_ends)
+            group_ends[next] = running_groups;
+         next++;
          states[i].leaf_node_count += range->primitiveCount;
       }
    }
    assert(next == task_count);
+   assert(running_groups == total_groups);
+
    device->dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-   uint32_t limit = MIN2(device->physical->properties.maxComputeWorkGroupCount[0],
-                         UINT32_MAX / 32);
-   for (uint64_t first = 0; first < task_count;) {
-      uint32_t count = MIN2(task_count - first, limit);
-      uint64_t address = upload.gpu + first * sizeof(struct hk_leaf_task);
+   const uint32_t limit = MIN2(device->physical->properties.maxComputeWorkGroupCount[0],
+                               UINT32_MAX / 32);
+   if (task_count == 1 && total_groups <= limit) {
+      const struct hk_leaf_range_batch_consts push = {
+         .tasks = upload.gpu,
+         .group_ends = 0,
+         .task_count = 1,
+         .base_group = 0,
+      };
       device->dispatch_table.CmdPushConstants(commandBuffer, layout,
-         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(address), &address);
+         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+      device->cmd_dispatch_unaligned(commandBuffer, single_prims, 1, 1);
+      return VK_SUCCESS;
+   }
+   for (uint32_t base = 0; base < total_groups;) {
+      const uint32_t count = MIN2((uint32_t)total_groups - base, limit);
+      const struct hk_leaf_range_batch_consts push = {
+         .tasks = upload.gpu,
+         .group_ends = group_ends_gpu,
+         .task_count = (uint32_t)task_count,
+         .base_group = base,
+      };
+      device->dispatch_table.CmdPushConstants(commandBuffer, layout,
+         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
       device->cmd_dispatch_unaligned(commandBuffer, count * 32, 1, 1);
-      first += count;
+      base += count;
    }
    return VK_SUCCESS;
 }
@@ -2349,7 +2412,10 @@ static const struct vk_acceleration_structure_build_ops hk_native_batched_leaf_b
    .init_update_scratch = hk_init_update_scratch,
    .encode = hk_encode_dispatch,
    .build_leaves = hk_build_leaves_batched,
+   .allow_fused_leaf_morton = true,
    .dense_indirect_leaves = true,
+   .leaf_morton_spirv_override = agx3c_leaf_morton_spv,
+   .leaf_morton_spirv_override_size = sizeof(agx3c_leaf_morton_spv),
 };
 
 static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
@@ -2444,15 +2510,15 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
       /* Borealis's BVH node formats do not store propagated cull flags. */
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
-      .morton_sort_kvs_per_thread = dev->m5_native_as ? 4 : 2,
+      .morton_sort_kvs_per_thread = 4,
       .propagate_cull_flags = false,
       /* The native builder refits updates (hk_update_batched). Without
        * this, the common code reports the build scratch size for updates,
        * and the refit's arrival counters land past the application's
        * update scratch. */
       .has_update = dev->m5_native_as,
-      .hploc_shuffle_max_leaves = dev->m5_native_as ? 4096 : 0,
-      .hploc_short_search_tlas = dev->m5_native_as,
+      .hploc_shuffle_max_leaves = 4096,
+      .hploc_short_search_tlas = true,
       /* Sort Morton keys one dispatch per pass, matching GEN1, so later
        * workgroups never spin on earlier ones without forward-progress
        * guarantees. */
@@ -3293,13 +3359,13 @@ hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
       const uint32_t qcopy_count =
          util_dynarray_num_elements(&local.qcopies, struct hk_as_pending_qcopy);
       const struct hk_as_pending_qcopy *qcopies = local.qcopies.data;
-      for (uint32_t i = 0; i < qcopy_count; ++i) {
+      if (qcopy_count == 1) {
          hk_cmd_copy_query_pool_results_immediate(
-            cmd, qcopies[i].pool, qcopies[i].first_query,
-            qcopies[i].query_count, qcopies[i].dst_buffer,
-            qcopies[i].dst_offset, qcopies[i].stride, qcopies[i].flags);
-         if (vk_command_buffer_has_error(&cmd->vk))
-            break;
+            cmd, qcopies[0].pool, qcopies[0].first_query,
+            qcopies[0].query_count, qcopies[0].dst_buffer,
+            qcopies[0].dst_offset, qcopies[0].stride, qcopies[0].flags);
+      } else {
+         hk_cmd_copy_query_pool_results_batch(cmd, qcopies, qcopy_count);
       }
    }
 
@@ -3368,19 +3434,47 @@ hk_as_build_barrier_entry_keeps(bool has_qcopies,
        !((src_access | dst_access) & ~uav_access))
       return true;
 
-   if (!dst_stage || ((src_stage | dst_stage) & ~allowed))
+   /* Compute-queue UAV / buffer-transition barriers (which add TOP_OF_PIPE on
+    * src, DRAW_INDIRECT + INDIRECT_COMMAND_READ on dst, or COPY/TRANSFER/CLEAR
+    * with transfer accesses) and post-build query-begin barriers
+    * (AS_BUILD[|COMPUTE|RT] -> AS_BUILD|COPY with AS_READ|TRANSFER_WRITE).
+    * Both scopes must include AS stages and stay strictly off graphics, host,
+    * and ALL_COMMANDS stages so repeating the dependency on both sides of the
+    * batch preserves ordering without pulling graphics work ahead of builds. */
+   const VkPipelineStageFlags2 copy_clear_stages =
+      copy_stages | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+   const VkPipelineStageFlags2 q_src_stages =
+      uav_stages | copy_clear_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   const VkPipelineStageFlags2 q_dst_stages =
+      uav_stages | copy_clear_stages | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkAccessFlags2 q_src_access =
+      uav_access | VK_ACCESS_2_TRANSFER_READ_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   const VkAccessFlags2 q_dst_access =
+      q_src_access |
+      ((dst_stage & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT)
+          ? VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+          : 0);
+   if ((src_stage & as_stages) && (dst_stage & as_stages) &&
+       !(src_stage & ~q_src_stages) && !(dst_stage & ~q_dst_stages) &&
+       !(src_access & ~q_src_access) && !(dst_access & ~q_dst_access))
+      return true;
+
+   if (!dst_stage)
       return false;
 
    /* Post-build barrier making AS build writes visible to AS reads
     * (e.g. CmdWriteAccelerationStructuresPropertiesKHR or a subsequent TLAS
     * build, which will drain on type/interval change). */
-   if (!(src_stage & ~as_stages) &&
+   if (!(src_stage & ~as_stages) && !(dst_stage & ~allowed) &&
        !(dst_access & ~VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR))
       return true;
 
-   /* Execution-only post-query-copy barrier (COPY/TRANSFER -> AS_BUILD with
-    * dstAccessMask == 0) once at least one AS query copy is pending. */
-   if (has_qcopies && dst_access == 0)
+   /* Execution-only post-query-copy barrier (e.g. COPY(TRANSFER_WRITE) ->
+    * AS_BUILD or COMPUTE|RT with dstAccessMask == 0) once at least one AS
+    * query copy is pending. Graphics stages still drain. */
+   if (has_qcopies && dst_access == 0 && !(src_stage & ~allowed) &&
+       !(dst_stage & ~(uav_stages | copy_stages)))
       return true;
 
    return false;
@@ -3436,6 +3530,16 @@ hk_as_build_pending_note_kept_barrier(struct hk_cmd_buffer *cmd,
       p->kept_dst_stages |= b->dstStageMask;
       p->kept_dst_access |= b->dstAccessMask;
    }
+}
+
+static void
+hk_as_build_pending_promote_kept_barrier(struct hk_as_build_pending *p)
+{
+   p->has_pre_barrier = true;
+   p->pre_src_stages |= p->kept_src_stages;
+   p->pre_src_access |= p->kept_src_access;
+   p->pre_dst_stages |= p->kept_dst_stages;
+   p->pre_dst_access |= p->kept_dst_access;
 }
 
 bool
@@ -3501,6 +3605,28 @@ hk_as_build_pending_try_queue_prop_writes(
       };
    }
 
+   const bool prop_may_alias = hk_as_build_intervals_may_alias(dev, iv, count);
+   /* A queued property write runs ahead of any already-queued query copy in
+    * this batch, so reject if the queried AS could overlap or alias a pending
+    * query copy destination across a kept barrier. */
+   if (pending_qcopies) {
+      if (p->had_kept_barrier && (p->may_alias || prop_may_alias)) {
+         if (iv != stack_iv)
+            free(iv);
+         return false;
+      }
+      for (uint32_t i = 0; i < count; ++i) {
+         for (uint32_t j = 0; j < pending_qcopies; ++j) {
+            if (iv[i].start < existing_qcopies[j].dst_end &&
+                existing_qcopies[j].dst_start < iv[i].end) {
+               if (iv != stack_iv)
+                  free(iv);
+               return false;
+            }
+         }
+      }
+   }
+
    const unsigned saved_props = p->prop_writes.size;
    const unsigned saved_intervals = p->intervals.size;
    struct hk_as_pending_prop_write *dst = util_dynarray_grow(
@@ -3524,7 +3650,7 @@ hk_as_build_pending_try_queue_prop_writes(
       };
    }
    memcpy(dst_iv, iv, count * sizeof(*iv));
-   p->may_alias |= hk_as_build_intervals_may_alias(dev, iv, count);
+   p->may_alias |= prop_may_alias;
    for (uint32_t i = 0; i < count; ++i) {
       if (iv[i].start < p->intervals_min_start)
          p->intervals_min_start = iv[i].start;
@@ -3548,13 +3674,8 @@ hk_as_build_pending_try_queue_prop_writes(
          if (!in_batch)
             external_as = true;
       }
-      if (external_as) {
-         p->has_pre_barrier = true;
-         p->pre_src_stages |= p->kept_src_stages;
-         p->pre_src_access |= p->kept_src_access;
-         p->pre_dst_stages |= p->kept_dst_stages;
-         p->pre_dst_access |= p->kept_dst_access;
-      }
+      if (external_as)
+         hk_as_build_pending_promote_kept_barrier(p);
    }
    if (iv != stack_iv)
       free(iv);
@@ -3634,6 +3755,24 @@ hk_as_build_pending_try_queue_qcopy(
    /* Coalesce contiguous query copies targeting the same pool/buffer/stride. */
    const uint32_t pending_qcopies =
       util_dynarray_num_elements(&p->qcopies, struct hk_as_pending_qcopy);
+   /* Subsequent query copies overlap with earlier ones in the batch, so drain
+    * when a kept barrier separates them and a second address could hide a
+    * write-after-write conflict. The first query copy always runs strictly
+    * after the batch's builds and property writes with flushes in between. */
+   if (p->had_kept_barrier && pending_qcopies && (p->may_alias || may_alias))
+      return false;
+
+   /* If a kept barrier targets copy/transfer stages or transfer writes (e.g.
+    * begin_query_barrier or a compute/transfer UAV barrier), promote it ahead
+    * of the batch so earlier readers/writers of dst_buffer finish before this
+    * query copy writes it. */
+   const bool promote_pre_barrier =
+      p->had_kept_barrier &&
+      ((p->kept_dst_stages & (VK_PIPELINE_STAGE_2_COPY_BIT |
+                              VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                              VK_PIPELINE_STAGE_2_CLEAR_BIT)) ||
+       (p->kept_dst_access & VK_ACCESS_2_TRANSFER_WRITE_BIT));
+
    if (pending_qcopies) {
       struct hk_as_pending_qcopy *prev =
          &((struct hk_as_pending_qcopy *)p->qcopies.data)[pending_qcopies - 1];
@@ -3669,6 +3808,8 @@ hk_as_build_pending_try_queue_qcopy(
          prev->query_count += queryCount;
          prev->dst_end = dst_end;
          p->may_alias |= may_alias;
+         if (promote_pre_barrier)
+            hk_as_build_pending_promote_kept_barrier(p);
          return true;
       }
    }
@@ -3708,6 +3849,8 @@ hk_as_build_pending_try_queue_qcopy(
       p->writes_min_start = dst_addr;
    if (dst_end > p->writes_max_end)
       p->writes_max_end = dst_end;
+   if (promote_pre_barrier)
+      hk_as_build_pending_promote_kept_barrier(p);
    return true;
 }
 
@@ -3918,13 +4061,8 @@ hk_m5_as_build_pending_try_queue(
          p->inputs_max_end = in_max;
    }
 
-   if (saved_infos && p->had_kept_barrier) {
-      p->has_pre_barrier = true;
-      p->pre_src_stages |= p->kept_src_stages;
-      p->pre_src_access |= p->kept_src_access;
-      p->pre_dst_stages |= p->kept_dst_stages;
-      p->pre_dst_access |= p->kept_dst_access;
-   }
+   if (saved_infos && p->had_kept_barrier)
+      hk_as_build_pending_promote_kept_barrier(p);
    p->type = call_type;
    p->has_type = true;
    p->has_unbounded_inputs |= incoming_unbounded;
@@ -4034,6 +4172,28 @@ hk_as_copy_max_bytes(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static enum agx_barrier
+hk_agx3_as_indirect_setup_barrier(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return agx_chip_cdm_indirect_arg_weak(dev->dev.chip) &&
+                !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER)
+             ? AGX_BARRIER_NONE
+             : AGX_BARRIER_ALL;
+}
+
+static enum agx_barrier
+hk_agx3_as_chain_barrier(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+                !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER)
+             ? AGX_BARRIER_NONE
+             : AGX_BARRIER_ALL;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_CmdCopyAccelerationStructureKHR(
    VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR *info)
@@ -4052,6 +4212,8 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
    if (!hk_as_copy_max_bytes(cmd, src, &max_bytes))
       return;
    const uint64_t src_native = hk_as_native_va(src);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       grid = agx_1d((uint32_t)DIV_ROUND_UP(max_bytes, 16));
@@ -4059,18 +4221,24 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
-      libagx_agx3_as_copy_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                         groups.gpu, src_native, max_bytes);
+      libagx_agx3_as_copy_indirect_setup(
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         src_native, max_bytes);
       grid = agx_grid_indirect(groups.gpu);
    }
+   const bool was_as_build = cmd->state.as_build_recording;
+   cmd->state.as_build_recording = true;
    libagx_agx3_as_copy(cmd, grid, AGX_BARRIER_NONE,
                        hk_as_native_va(dst), src_native,
                        vk_acceleration_structure_get_va(dst),
                        vk_acceleration_structure_get_va(src),
                        dst->driver_resource_id);
+   cmd->state.as_build_recording = was_as_build;
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4090,6 +4258,8 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
    if (!hk_as_copy_max_bytes(cmd, src, &max_bytes))
       return;
    const uint64_t src_native = hk_as_native_va(src);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       grid = agx_1d((uint32_t)DIV_ROUND_UP(max_bytes, 16));
@@ -4097,11 +4267,13 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
-      libagx_agx3_as_serialize_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                              groups.gpu, src_native, max_bytes);
+      libagx_agx3_as_serialize_indirect_setup(
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         src_native, max_bytes);
       grid = agx_grid_indirect(groups.gpu);
    }
    uint32_t uuid[4];
@@ -4110,6 +4282,7 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
                             info->dst.deviceAddress, src_native,
                             vk_acceleration_structure_get_va(src),
                             uuid[0], uuid[1], uuid[2], uuid[3]);
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4132,6 +4305,8 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
    uint64_t table = hk_m5_upload_as_table_count(cmd, &count);
    if (!table)
       return;
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid copy_grid, relink_grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       const uint32_t threads = (uint32_t)DIV_ROUND_UP(max_bytes, 16);
@@ -4141,17 +4316,20 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, 2 * sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
       const uint64_t relink_gpu = groups.gpu + sizeof(VkDispatchIndirectCommand);
       libagx_agx3_as_deserialize_indirect_setup(
-         cmd, agx_1d(1), AGX_BARRIER_ALL, groups.gpu, relink_gpu,
-         info->src.deviceAddress, max_bytes);
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         relink_gpu, info->src.deviceAddress, max_bytes);
       copy_grid = agx_grid_indirect(groups.gpu);
       relink_grid = agx_grid_indirect(relink_gpu);
    }
-   libagx_agx3_as_deserialize(cmd, copy_grid, AGX_BARRIER_ALL,
+   const bool was_as_build = cmd->state.as_build_recording;
+   cmd->state.as_build_recording = true;
+   libagx_agx3_as_deserialize(cmd, copy_grid, hk_agx3_as_chain_barrier(cmd),
                               hk_as_native_va(dst), info->src.deviceAddress,
                               vk_acceleration_structure_get_va(dst),
                               dst->driver_resource_id);
@@ -4161,4 +4339,6 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
    libagx_agx3_as_relink(cmd, relink_grid, AGX_BARRIER_NONE,
                          hk_as_native_va(dst), info->src.deviceAddress,
                          table, count);
+   cmd->state.as_build_recording = was_as_build;
+   cmd->state.xfer_global_store_recording = was_xfer;
 }

@@ -127,6 +127,23 @@ util_set_current_thread_affinity(const uint32_t *mask,
 bool
 util_thread_raise_min_util_clamp(unsigned util_min);
 
+/**
+ * Lower the calling thread's maximum utilisation clamp (uclamp.max of
+ * sched_setattr(2)) to at most \p util_max, on the scale where the largest
+ * CPU has a capacity of 1024, and clear its minimum clamp, which it may have
+ * inherited from the thread that created it.
+ *
+ * A lower maximum the thread already has is kept, as are its policy, its
+ * parameters and whether it resets them on fork. Nothing is done for a
+ * \p util_max of 0, or under a seccomp filter, as for
+ * util_thread_raise_min_util_clamp().
+ *
+ * \return  true when \p util_max is 0 or the thread's maximum clamp is at most
+ *          \p util_max
+ */
+bool
+util_thread_lower_max_util_clamp(unsigned util_max);
+
 void
 util_set_current_thread_initial_affinity(void);
 

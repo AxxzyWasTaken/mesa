@@ -227,10 +227,6 @@ struct hk_cmd_bo {
     * an uploader switches away from or burns this BO so cache publication does
     * not clean unwritten tail bytes of retired BOs. */
    uint32_t used_size;
-   /* Deferred contiguous root-upload dirty range [dirty_start, dirty_end)
-    * inside HK_CMD_BO_ROOT BOs; inline-flushed hole uploads do not widen it. */
-   uint32_t dirty_start;
-   uint32_t dirty_end;
    struct hk_vdm_allocation *span;
 
    /* Full VA of the G17P VDM alias in the architectural user window. */
@@ -260,6 +256,36 @@ struct hk_vdm_allocation {
    uint32_t used_size;
 };
 
+/* A recording's memory in the slabs that only the GPU writes: the VDM streams,
+ * vertex programs and tables of the multi-draws that pre-graphics compute
+ * builds. Every such draw needs several pieces, so each slab class hands them
+ * out in order from a chunk. A chunk is a power of two from HK_CMD_SPAN_SIZE to
+ * HK_CMD_GPU_CHUNK_MAX and doubles as the recording grows. A piece larger than
+ * HK_CMD_GPU_PIECE_MAX that the chunk has no room for gets a span of its own,
+ * and the chunk stays in use. All spans live until the recording is reset. */
+#define HK_CMD_GPU_CHUNK_MAX (256 * 1024)
+#define HK_CMD_GPU_PIECE_MAX (HK_CMD_GPU_CHUNK_MAX / 4)
+
+struct hk_cmd_gpu_chunk {
+   struct hk_vdm_allocation *span;
+   uint32_t cursor;
+};
+
+/* The pieces of one multi-draw. The spans leased for them join the recording
+ * with hk_cmd_gpu_commit(); hk_cmd_gpu_abort() returns the spans and the space
+ * in the chunks, for a draw that takes another path after all. A command buffer
+ * has one build at a time. */
+struct hk_cmd_gpu_build {
+   struct hk_cmd_gpu_chunk saved[HK_CMD_SLAB_GPU_COUNT];
+   struct list_head spans;
+};
+
+struct hk_cmd_gpu_piece {
+   uint64_t addr;
+   /* Address in the VDM alias window, or 0 without one. */
+   uint64_t alias;
+};
+
 struct agx_device;
 struct agx_ptr;
 struct hk_device;
@@ -284,6 +310,7 @@ hk_cmd_bo_can_suballoc_span(const struct agx_device *dev,
    return type != HK_CMD_BO_ROOT || hk_g17p_cached_cmd_memory(dev);
 }
 
+struct hk_cmd_buffer;
 struct hk_cmd_pool;
 struct hk_push_descriptor_set;
 
@@ -382,6 +409,16 @@ VkResult hk_cmd_pool_alloc_vdm_span(struct hk_cmd_pool *pool, uint64_t size,
                                     struct hk_vdm_allocation **allocation);
 void hk_cmd_pool_free_vdm_span(struct hk_cmd_pool *pool,
                                struct hk_vdm_allocation *allocation);
+void hk_cmd_gpu_begin(const struct hk_cmd_buffer *cmd,
+                      struct hk_cmd_gpu_build *build);
+VkResult hk_cmd_gpu_alloc(struct hk_cmd_buffer *cmd,
+                          struct hk_cmd_gpu_build *build,
+                          enum hk_cmd_slab_class class, uint64_t size,
+                          uint32_t alignment, struct hk_cmd_gpu_piece *piece);
+void hk_cmd_gpu_commit(struct hk_cmd_buffer *cmd,
+                       struct hk_cmd_gpu_build *build);
+void hk_cmd_gpu_abort(struct hk_cmd_buffer *cmd,
+                      struct hk_cmd_gpu_build *build);
 void hk_device_free_span(struct hk_device *dev,
                          struct hk_vdm_allocation *allocation);
 void hk_device_finish_vdm_slabs(struct hk_device *dev);

@@ -22,6 +22,7 @@
  */
 
 #include "agx_nir.h"
+#include "agx_nir_lanes.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
@@ -166,14 +167,10 @@ intrinsic_disallowed(const nir_intrinsic_instr *intr, bool if_is_divergent)
    }
 
    if (if_is_divergent) {
-      if (nir_intrinsic_has_semantic(
-             intr, NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP))
+      if (agx_nir_reads_active_lanes(intr))
          return true;
 
       switch (intr->intrinsic) {
-      case nir_intrinsic_load_active_subgroup_invocation_agx:
-      case nir_intrinsic_load_active_subgroup_count_agx:
-      case nir_intrinsic_quad_ballot_agx:
       case nir_intrinsic_load_subgroup_invocation:
       case nir_intrinsic_load_subgroup_eq_mask:
       case nir_intrinsic_load_subgroup_ge_mask:
@@ -186,14 +183,6 @@ intrinsic_disallowed(const nir_intrinsic_instr *intr, bool if_is_divergent)
       case nir_intrinsic_sample_mask_agx:
       case nir_intrinsic_terminate:
       case nir_intrinsic_terminate_if:
-      case nir_intrinsic_is_helper_invocation:
-      case nir_intrinsic_load_helper_invocation:
-      case nir_intrinsic_ddx:
-      case nir_intrinsic_ddy:
-      case nir_intrinsic_ddx_fine:
-      case nir_intrinsic_ddy_fine:
-      case nir_intrinsic_ddx_coarse:
-      case nir_intrinsic_ddy_coarse:
       case nir_intrinsic_intersect_ray_agx:
       case nir_intrinsic_continue_ray_agx:
       case nir_intrinsic_intersect_ray_gen1_agx:
@@ -244,7 +233,6 @@ intrinsic_disallowed(const nir_intrinsic_instr *intr, bool if_is_divergent)
       case nir_intrinsic_cmat_copy:
       case nir_intrinsic_cmat_transpose:
       case nir_intrinsic_cmat_get_coordinate:
-      case nir_intrinsic_cmat_muladd_agx:
          return true;
       default:
          break;

@@ -70,45 +70,67 @@ agx_nir_lower_viewport_remap(nir_shader *s, unsigned root_B)
    nir_def *viewport = NULL;
    nir_intrinsic_instr *stores[4];
    unsigned nr_stores = 0;
-   nir_instr *first = NULL, *end = nir_block_last_instr(block);
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
 
-   /* The new position depends on all of the old one and on the viewport. Move
-    * the stores to the end of the block, so that all of these are above them. */
-   nir_foreach_instr_safe(instr, block) {
-      const bool done = instr == end;
-      nir_intrinsic_instr *intr = instr->type == nir_instr_type_intrinsic
-                                     ? nir_instr_as_intrinsic(instr)
-                                     : NULL;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_store_output)
+         continue;
 
-      if (intr && intr->intrinsic == nir_intrinsic_store_output) {
-         const unsigned slot = nir_intrinsic_io_semantics(intr).location;
+      const unsigned slot = nir_intrinsic_io_semantics(intr).location;
+      if (slot == VARYING_SLOT_VIEWPORT) {
+         viewport = intr->src[0].ssa;
+      } else if (slot == VARYING_SLOT_POS) {
+         assert(intr->src[0].ssa->bit_size == 32);
+         assert(nr_stores < ARRAY_SIZE(stores));
+         stores[nr_stores++] = intr;
 
-         if (slot == VARYING_SLOT_VIEWPORT) {
-            viewport = intr->src[0].ssa;
-         } else if (slot == VARYING_SLOT_POS) {
-            assert(intr->src[0].ssa->bit_size == 32);
-            assert(nr_stores < ARRAY_SIZE(stores));
-            stores[nr_stores++] = intr;
-
-            u_foreach_bit(i, nir_intrinsic_write_mask(intr)) {
-               pos[nir_intrinsic_component(intr) + i] =
-                  nir_get_scalar(intr->src[0].ssa, i);
-            }
+         u_foreach_bit(i, nir_intrinsic_write_mask(intr)) {
+            pos[nir_intrinsic_component(intr) + i] =
+               nir_get_scalar(intr->src[0].ssa, i);
          }
-
-         nir_instr_move(nir_after_block(block), instr);
-         first = first ? first : instr;
       }
-
-      if (done)
-         break;
    }
 
    /* Without a position, nothing is drawn. */
    if (!pos[0].def || !pos[1].def || !pos[3].def)
-      return nir_progress(first != NULL, impl, nir_metadata_control_flow);
+      return false;
 
-   nir_builder b = nir_builder_at(nir_before_instr(first));
+   /* The new position depends on x, y, w and, if written, the viewport index.
+    * Place the conditional remap as early as all of those are ready so later
+    * varying computations stay below the branch instead of crossing it live.
+    * Move only the output stores that precede that point across the branch so
+    * every store_output still lands in the final block. */
+   nir_instr *anchor = NULL;
+   nir_foreach_instr(instr, block) {
+      if (instr == nir_def_instr(pos[0].def) ||
+          instr == nir_def_instr(pos[1].def) ||
+          instr == nir_def_instr(pos[3].def) ||
+          (viewport && instr == nir_def_instr(viewport))) {
+         anchor = instr;
+      }
+   }
+
+   const bool after_anchor = anchor && anchor->type != nir_instr_type_phi;
+   if (after_anchor) {
+      nir_instr *move_after = anchor;
+      nir_foreach_instr_safe(instr, block) {
+         if (instr == anchor)
+            break;
+
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_store_output) {
+            nir_instr_move(nir_after_instr(move_after), instr);
+            move_after = instr;
+         }
+      }
+   }
+
+   nir_builder b = nir_builder_at(
+      after_anchor ? nir_after_instr(anchor)
+                   : nir_before_block_after_phis(block));
    nir_def *x = nir_mov_scalar(&b, pos[0]);
    nir_def *y = nir_mov_scalar(&b, pos[1]);
    nir_def *w = nir_mov_scalar(&b, pos[3]);

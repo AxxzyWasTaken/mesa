@@ -67,6 +67,12 @@ struct agx3_compute_program_upload {
    (AGX3_CDM_DIRECT_LAUNCH_SIZE + 4u)
 #define AGX3_G17G_NATIVE_COMPUTE_DISPATCH_SIZE \
    (AGX3_CDM_DIRECT_LAUNCH_SIZE + 4u)
+/* Mode 1 consumes three threadgroup counts from memory and carries the local
+ * workgroup size inline in words 6..8 (9 words = 36 bytes). */
+#define AGX3_G17P_NATIVE_INDIRECT_GROUPS_MODE UINT32_C(0x08000000)
+#define AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE 36u
+#define AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE \
+   (AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE + 4u)
 /* Mode 2 consumes both global and local sizes from six indirect u32 words. */
 #define AGX3_G17P_NATIVE_INDIRECT_MODE UINT32_C(0x10000000)
 /* Six words where the direct record has ten: mode 2 replaces the three global
@@ -180,6 +186,16 @@ bool agx3_g17p_native_compute_dispatch_append(
 bool agx3_g17p_native_compute_dispatch_append_with_barrier(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
+   struct agx3_compute_dispatch_sink *sink);
+
+/* Append one standalone 36-byte mode-1 indirect-groups launch and its
+ * canonical trailing barrier. `groups_va` addresses three u32 workgroup counts
+ * read directly by CDM, and `local_size` supplies the workgroup dimensions in
+ * words 6..8. Admitted on HAL200 (G16G/G17P) and G15 with the HAL200-layout
+ * spill-carrying compute launch (`program->g15_hal200_launch`). */
+bool agx3_g17p_native_indirect_groups_compute_launch_append(
+   const struct agx3_compute_program *program, uint64_t groups_va,
+   const uint32_t local_size[3], uint8_t barrier_flags,
    struct agx3_compute_dispatch_sink *sink);
 
 /* Append one standalone 24-byte indirect launch and its barrier.  `geometry_va`

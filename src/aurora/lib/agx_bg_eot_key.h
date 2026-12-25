@@ -25,13 +25,14 @@ uint8_t agx_g17p_mrt_eot_selector(enum pipe_format format);
 
 enum pipe_format agx_g17p_rt0_pbe_format(enum pipe_format format);
 
-/* M5 keeps an R11G11B10 tile word in the packed-float tile format and stores
- * it through an R11G11B10 PBE, so the image keeps the compression class of
- * the textures that read it. G17P stores the raw word through R32_UINT. */
+/* HAL300 (M5 and M6/G18G) keeps an R11G11B10 tile word in the packed-float
+ * tile format and stores it through an R11G11B10 PBE, so the image keeps the
+ * compression class of the textures that read it. G17P stores the raw word
+ * through R32_UINT. */
 static inline bool
 agx_rg11b10_tile_is_packed_float(enum agx_chip chip)
 {
-   return agx_chip_g17_m5(chip);
+   return agx_chip_hal300_path(chip);
 }
 
 /* The end-of-tile PBE format of a render target on this chip. */

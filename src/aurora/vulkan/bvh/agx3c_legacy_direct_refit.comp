@@ -41,6 +41,23 @@ TYPE(libagx_m5_as_metadata, 8);
 #define VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS false
 #include "leaf.h"
 
+TYPE(uvec3, 4);
+
+#define RO_TYPE(type, align)                                                  \
+   layout(buffer_reference, buffer_reference_align = align, scalar)           \
+   readonly buffer type##_ro_ref                                              \
+   {                                                                          \
+      type value;                                                             \
+   };
+#define RO_REF(type) type##_ro_ref
+#define RO_INDEX(type, ptr, idx) (RO_REF(type)(uint64_t(ptr)) + (idx))
+
+RO_TYPE(hk_m5_direct_refit_task, 8);
+RO_TYPE(hk_m5_direct_refit_range, 4);
+RO_TYPE(hk_m5_retained_job, 8);
+RO_TYPE(vk_bvh_geometry_data, 8);
+RO_TYPE(hk_agx3_envelope_job, 8);
+
 #define JOBS HK_AGX3_NODE_JOBS_PER_GROUP
 layout(local_size_x = 8 * JOBS) in;
 
@@ -84,38 +101,24 @@ root_exponent(float base, float hi)
    precise float extent = hi - base;
    if (!finite(base) || !finite(extent))
       return 255u;
-   precise float unit = extent / 127.0;
+   precise float unit = extent * (1.0 / 127.0);
    uint bits = floatBitsToUint(unit);
    uint e = (bits >> 23) & 255u;
    if (e != 0 && (bits & 0x7fffffu) != 0)
       ++e;
    e = max(e, 1u);
-   /* At the 127 boundary, scaling by this power of two is exact. */
-   while (e < 255u && extent > 127.0 * step_exp(e))
+   /* step_exp(e) is an exact power of two, so 127.0 * step_exp(e) is exact in
+    * f32; unit = extent * (1.0 / 127.0) is within 1 ULP of extent/127, so at
+    * most one bump is needed for extent and at most one more when the top grid
+    * line rounds below hi. */
+   if (e < 255u && extent > 127.0 * step_exp(e))
       ++e;
-   /* The extent can round down onto that boundary, with the top grid line
-    * below the maximum. The next step always has room for it. */
    if (e < 255u) {
       precise float top = base + 127.0 * step_exp(e);
       if (top < hi)
          ++e;
    }
    return e;
-}
-
-bool
-fit_root(vec3 lo, vec3 hi, out uvec3 fit)
-{
-   /* Move each fitted axis to the back. The rounded origin has a zero low
-    * halfword, so its exponent can travel in the same word. */
-   fit = floatBitsToUint(lo);
-   [[dont_unroll]]
-   for (uint a = 0u; a < 3u; ++a) {
-      float origin = origin_down(uintBitsToFloat(fit.x));
-      fit = uvec3(fit.yz, floatBitsToUint(origin) | root_exponent(origin, hi.x));
-      hi = hi.yzx;
-   }
-   return all(notEqual(fit & 255u, uvec3(255u)));
 }
 
 bool
@@ -141,31 +144,37 @@ store_word64(uint64_t address, uint64_t value)
    DEREF(REF(uint64_t)(address)) = value;
 }
 
-uint
-quantize_vertex(float value, float base, uint exponent)
+void
+store96(uint64_t address, uvec3 value)
 {
-   precise float delta = value - base;
-   precise float virtual_base = value - delta;
-   precise float virtual_value = delta + virtual_base;
-   precise float base_error = virtual_base - base;
-   precise float value_error = value - virtual_value;
-   precise float error = value_error + base_error;
-   /* A finite QTB extent gives an exponent in [1, 247], so the
-    * reciprocal step is an exact normal power of two. */
-   precise float q = delta * uintBitsToFloat((254u - exponent) << 23u);
-   float whole = floor(q);
-   if (q == whole && error < 0.0)
-      whole -= 1.0;
-   return uint(clamp(whole, 0.0, 255.0));
+   DEREF(REF(uvec3)(address)) = value;
 }
 
-uint
-quantize_triangle_vertex(vec3 v, vec3 base, uvec3 exponent)
+void
+store_node_status(REF(uint32_t) node_status, uint index, uint status)
 {
-   uint x = quantize_vertex(v.x, base.x, exponent.x);
-   uint y = quantize_vertex(v.y, base.y, exponent.y);
-   uint z = quantize_vertex(v.z, base.z, exponent.z);
-   return (x << 16) | (y << 8) | z;
+   if (uint64_t(node_status) != 0ul)
+      DEREF(INDEX(uint32_t, node_status, index)) = status;
+}
+
+uvec3
+quantize_vertex(vec3 value, vec3 base, vec3 inv_step)
+{
+   precise vec3 delta = value - base;
+   precise vec3 virtual_base = value - delta;
+   precise vec3 virtual_value = delta + virtual_base;
+   precise vec3 base_error = virtual_base - base;
+   precise vec3 value_error = value - virtual_value;
+   precise vec3 error = value_error + base_error;
+   /* A finite QTB extent gives an exponent in [1, 247], so the
+    * reciprocal step is an exact normal power of two. */
+   precise vec3 q = delta * inv_step;
+   vec3 whole = floor(q);
+   for (uint a = 0u; a < 3u; ++a) {
+      if (q[a] == whole[a] && error[a] < 0.0)
+         whole[a] -= 1.0;
+   }
+   return uvec3(clamp(whole, 0.0, 255.0));
 }
 
 uint64_t
@@ -370,20 +379,26 @@ decode_refit_triangle(vk_bvh_geometry_data geom, uint primitive_id,
 }
 
 void
-load_triangle_direct(hk_m5_direct_refit_task task, uint tri_id,
+load_triangle_direct(REF(vk_bvh_geometry_data) geometries, uint geometry_count,
+                     vk_bvh_geometry_data single_geom, uint tri_id,
                      out vec3 v0, out vec3 v1, out vec3 v2,
                      out uint geometry_id, out uint primitive_id,
                      out uint tri_type)
 {
-   uint lo = 0u, hi = task.geometry_count;
-   while (hi - lo > 1u) {
-      uint mid = lo + (hi - lo) / 2u;
-      if (DEREF(INDEX(vk_bvh_geometry_data, task.geometries, mid)).first_id <= tri_id)
-         lo = mid;
-      else
-         hi = mid;
+   vk_bvh_geometry_data geom;
+   if (geometry_count == 1u) {
+      geom = single_geom;
+   } else {
+      uint lo = 0u, hi = geometry_count;
+      while (hi - lo > 1u) {
+         uint mid = lo + (hi - lo) / 2u;
+         if (DEREF(RO_INDEX(vk_bvh_geometry_data, geometries, mid)).first_id <= tri_id)
+            lo = mid;
+         else
+            hi = mid;
+      }
+      geom = DEREF(RO_INDEX(vk_bvh_geometry_data, geometries, lo));
    }
-   vk_bvh_geometry_data geom = DEREF(INDEX(vk_bvh_geometry_data, task.geometries, lo));
    primitive_id = tri_id - geom.first_id;
    decode_refit_triangle(geom, primitive_id, v0, v1, v2);
    geometry_id = geom.geometry_id & ~VK_GEOMETRY_OPAQUE;
@@ -392,11 +407,11 @@ load_triangle_direct(hk_m5_direct_refit_task task, uint tri_id,
 
 /* The address of the IR node at a retained offset in this update's IR. */
 uint64_t
-scratch_node(REF(hk_m5_direct_refit_task) task, uint offset)
+scratch_node(uint64_t intermediate_bvh, uint retained_root_offset,
+             uint root_offset, uint offset)
 {
-   return DEREF(task).intermediate_bvh +
-          uint64_t(m5_move_node(offset, DEREF(task).retained_root_offset,
-                                DEREF(task).root_offset));
+   return intermediate_bvh +
+          uint64_t(m5_move_node(offset, retained_root_offset, root_offset));
 }
 
 void
@@ -406,37 +421,52 @@ main()
    uint lo = 0u, hi = batch.count;
    while (hi - lo > 1u) {
       uint mid = lo + (hi - lo) / 2u;
-      if (DEREF(INDEX(hk_m5_direct_refit_range, batch.ranges, mid)).first_group <= global_group)
+      if (DEREF(RO_INDEX(hk_m5_direct_refit_range, batch.ranges, mid)).first_group <= global_group)
          lo = mid;
       else
          hi = mid;
    }
-   /* Tasks and retained jobs are read-only during refit. Load fields at
-    * their use sites to shorten live ranges across vertex decoding
-    * and quantization.
-    */
-   REF(hk_m5_direct_refit_task) task_ref =
-      INDEX(hk_m5_direct_refit_task, batch.tasks, lo);
-   hk_m5_direct_refit_range range = DEREF(INDEX(hk_m5_direct_refit_range, batch.ranges, lo));
-   uint next_group = DEREF(INDEX(hk_m5_direct_refit_range, batch.ranges, lo + 1u)).first_group;
+   /* Task metadata and retained jobs are read-only during refit and uniform
+    * across the workgroup; keep hot uniform descriptors hoisted so stores and
+    * atomics never force global reloads. */
+   RO_REF(hk_m5_direct_refit_task) task_ref =
+      RO_INDEX(hk_m5_direct_refit_task, batch.tasks, lo);
+   hk_m5_direct_refit_range range = DEREF(RO_INDEX(hk_m5_direct_refit_range, batch.ranges, lo));
+   uint next_group = DEREF(RO_INDEX(hk_m5_direct_refit_range, batch.ranges, lo + 1u)).first_group;
    uint local_group = global_group - range.first_group;
    uint stride = (next_group - range.first_group) * JOBS;
    uint tid = gl_LocalInvocationID.x;
    uint slot = tid / 8u, lane = tid % 8u;
+   uint group_lane = gl_SubgroupInvocationID & ~7u;
    bool indexed = (range.work_count & HK_M5_DIRECT_REFIT_LEAF_INDEX_BIT) != 0u;
    uint work = range.work_count & ~HK_M5_DIRECT_REFIT_LEAF_INDEX_BIT;
+
+   uint64_t plan = DEREF(task_ref).plan;
+   uint node_bound = DEREF(task_ref).node_bound;
+   uint64_t jobs_base = plan + uint64_t(HK_M5_PLAN_JOBS(node_bound));
+   uint64_t output_bvh = DEREF(task_ref).output_bvh;
+   uint64_t intermediate_bvh = DEREF(task_ref).intermediate_bvh;
+   REF(uint32_t) arrivals = DEREF(task_ref).arrivals;
+   REF(uint32_t) node_status = DEREF(task_ref).node_status;
+   uint retained_root_offset = DEREF(task_ref).retained_root_offset;
+   uint root_offset = DEREF(task_ref).root_offset;
+   REF(vk_bvh_geometry_data) geometries = DEREF(task_ref).geometries;
+   uint geometry_count = DEREF(task_ref).geometry_count;
+   vk_bvh_geometry_data single_geom;
+   if (work != 0u && geometry_count == 1u)
+      single_geom = DEREF(RO_INDEX(vk_bvh_geometry_data, geometries, 0u));
 
    bool write_tail = work == 0u && local_group == 0u && tid == 0u;
    for (uint base_j = local_group * JOBS; base_j < work; base_j += stride) {
       uint j = base_j + slot;
       bool live = j < work;
-      REF(hk_m5_retained_job) job_ref;
+      RO_REF(hk_m5_retained_job) job_ref;
       uint count = 0u;
       if (live) {
-         job_ref = m5_retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, j);
+         job_ref = RO_INDEX(hk_m5_retained_job, jobs_base, j);
          if (indexed) {
             j = DEREF(job_ref).leaf_job;
-            job_ref = m5_retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, j);
+            job_ref = RO_INDEX(hk_m5_retained_job, jobs_base, j);
          }
          if (!indexed && DEREF(job_ref).node_kind != HK_AGX3_NODE_LEAF) {
             live = false;
@@ -444,7 +474,7 @@ main()
             count = DEREF(job_ref).child_count;
             if (count < 1u || count > 8u) {
                if (lane == 0u)
-                  DEREF(INDEX(uint32_t, DEREF(task_ref).node_status, j)) = HK_AGX3_LEAF_INVALID_COUNT;
+                  store_node_status(node_status, j, HK_AGX3_LEAF_INVALID_COUNT);
                live = false;
             }
          }
@@ -459,7 +489,8 @@ main()
 
       if (mine) {
          uint tri_id = DEREF(job_ref).triangle_offsets[lane] / SIZEOF(vk_ir_triangle_node);
-         load_triangle_direct(DEREF(task_ref), tri_id, my_vertices[0], my_vertices[1], my_vertices[2],
+         load_triangle_direct(geometries, geometry_count, single_geom, tri_id,
+                              my_vertices[0], my_vertices[1], my_vertices[2],
                               my_geometry_id, my_primitive, my_type);
          for (uint v = 0u; v < 3u; ++v) {
             for (uint a = 0u; a < 3u; ++a) {
@@ -479,7 +510,8 @@ main()
       vec3 node_lo = min(block_lo, subgroupShuffleXor(block_lo, 4u));
       vec3 node_hi = max(block_hi, subgroupShuffleXor(block_hi, 4u));
       if (live && lane == 0u) {
-         refit_bounds(scratch_node(task_ref, DEREF(job_ref).ir_offset)).value =
+         refit_bounds(scratch_node(intermediate_bvh, retained_root_offset,
+                                   root_offset, DEREF(job_ref).ir_offset)).value =
             vk_aabb(node_lo, node_hi);
       }
       if (mine)
@@ -510,9 +542,9 @@ main()
       if (live) {
          if (node_bad != 0u) {
             if (lane == 0u)
-               DEREF(INDEX(uint32_t, DEREF(task_ref).node_status, j)) = node_bad;
+               store_node_status(node_status, j, node_bad);
          } else {
-            uint64_t children = DEREF(task_ref).output_bvh +
+            uint64_t children = output_bvh +
                                 uint64_t(DEREF(job_ref).child_slot) * 64ul;
             if (lane < count) {
                uint64_t geometry = children + uint64_t(blocks + lane) * 64ul;
@@ -536,20 +568,20 @@ main()
                      store32(qtb + uint64_t(w) * 4ul, 0u);
                }
                /* QTB vertex order is v2, v2, v1, v0. */
-               uint64_t vertices = qtb + 16ul + uint64_t(in_block * 12u);
-               uint p2q = quantize_triangle_vertex(my_vertices[2], qbase, qexp);
-               store32(vertices, p2q | (p2q << 24));
-               uint p1q = quantize_triangle_vertex(my_vertices[1], qbase, qexp);
-               store32(vertices + 4ul, (p2q >> 8) | (p1q << 16));
-               uint p0q = quantize_triangle_vertex(my_vertices[0], qbase, qexp);
-               store32(vertices + 8ul, (p1q >> 16) | (p0q << 8));
+               vec3 inv_step = uintBitsToFloat(HK_AGX3_M5_QTB_INV_STEP_BITS(qexp));
+               uvec3 v2 = quantize_vertex(my_vertices[2], qbase, inv_step);
+               uvec3 v1 = quantize_vertex(my_vertices[1], qbase, inv_step);
+               uvec3 v0 = quantize_vertex(my_vertices[0], qbase, inv_step);
+               uvec3 packed = uvec3(HK_AGX3_M5_QTB_WORD0(v2, v2),
+                                    HK_AGX3_M5_QTB_WORD1(v2, v1),
+                                    HK_AGX3_M5_QTB_WORD2(v1, v0));
+               store96(qtb + 16ul + uint64_t(in_block * 12u), packed);
             }
          }
       }
 
       /* Finish the leaf root after the geometry and QTB values die. */
       root_axis_fit = root_fit_axis[tid];
-      uint group_lane = gl_SubgroupInvocationID & ~7u;
       uvec3 root_fit = uvec3(subgroupShuffle(root_axis_fit, group_lane),
                             subgroupShuffle(root_axis_fit, group_lane + 1u),
                             subgroupShuffle(root_axis_fit, group_lane + 2u));
@@ -559,11 +591,11 @@ main()
          vec3 leaf_hi = lane < count ? bounds_hi[tid] : vec3(0.0);
          uint64_t my_root = root_word(lane, count, HK_AGX3_NODE_LEAF, (root_fit.x >> 8) & 255u,
                                       DEREF(job_ref).child_slot, root_fit, my_lo, leaf_hi, ok);
-         uint64_t root = DEREF(task_ref).output_bvh +
+         uint64_t root = output_bvh +
                          uint64_t(DEREF(job_ref).root_slot) * 64ul;
          store_word64(root + uint64_t(lane) * 8ul, my_root);
          if (lane == 0u)
-            DEREF(INDEX(uint32_t, DEREF(task_ref).node_status, j)) = HK_AGX3_LEAF_SUCCESS;
+            store_node_status(node_status, j, HK_AGX3_LEAF_SUCCESS);
       }
 
       /* Propagate cluster bounds up the retained native job tree. Only the
@@ -575,45 +607,48 @@ main()
          if (parent == ~0u) {
             write_tail = true;
          } else {
-            REF(hk_m5_retained_job) pjob = m5_retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, parent);
+            RO_REF(hk_m5_retained_job) pjob = RO_INDEX(hk_m5_retained_job, jobs_base, parent);
             uint counter = (DEREF(pjob).ir_offset -
-                            DEREF(task_ref).retained_root_offset) / SIZEOF(vk_ir_box_node);
-            uint prev = atomicAdd(DEREF(INDEX(uint32_t, DEREF(task_ref).arrivals, counter)), 1u,
+                            retained_root_offset) / SIZEOF(vk_ir_box_node);
+            uint prev = atomicAdd(DEREF(INDEX(uint32_t, arrivals, counter)), 1u,
                                   gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
                                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
             if (prev + 1u == DEREF(pjob).child_count)
                climb = parent;
          }
       }
-      climb = subgroupShuffle(climb, gl_SubgroupInvocationID & ~7u);
+      climb = subgroupShuffle(climb, group_lane);
 
       /* The job capacity also bounds a malformed chain. */
-      for (uint depth = 0u; depth < DEREF(task_ref).node_bound &&
+      for (uint depth = 0u; depth < node_bound &&
                             subgroupAny(climb != ~0u); ++depth) {
+         /* Lane 0 of each climbing 8-lane cluster won the final AcquireRelease
+          * atomicAdd on that inner node's counter. Make all sibling bounds
+          * writes visible to lanes 0..7 without spinning on eight coherent
+          * atomicLoads of the arrival counter. Use a memory-only barrier (not
+          * controlBarrier(gl_ScopeSubgroup, ...)) because subgroupAny(climb)
+          * is divergent across subgroups within the 32-lane workgroup on
+          * 8-lane lavapipe, where any execution-scope barrier suspends the
+          * workgroup coroutine; AGX3 lowers both to the same device fence. */
+         memoryBarrier(gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                       gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+
          bool climbing = climb != ~0u;
-         REF(hk_m5_retained_job) ijob_ref;
+         RO_REF(hk_m5_retained_job) ijob_ref;
          uint icount = 0u;
          vec3 ilo = vec3(INFINITY), ihi = vec3(-INFINITY);
          uint ibad = 0u;
          if (climbing) {
-            ijob_ref = m5_retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, climb);
+            ijob_ref = RO_INDEX(hk_m5_retained_job, jobs_base, climb);
             icount = DEREF(ijob_ref).child_count;
             if (icount < 1u || icount > 8u) {
                if (lane == 0u)
-                  DEREF(INDEX(uint32_t, DEREF(task_ref).node_status, climb)) = HK_AGX3_LEAF_INVALID_COUNT;
+                  store_node_status(node_status, climb, HK_AGX3_LEAF_INVALID_COUNT);
                climbing = false;
             } else if (lane < icount) {
-               /* The winning lane has already issued the final increment.
-                * Each reader acquires that value, which carries all sibling
-                * stores through the acquire-release chain on this counter. */
-               uint icounter = (DEREF(ijob_ref).ir_offset -
-                                DEREF(task_ref).retained_root_offset) / SIZEOF(vk_ir_box_node);
-               while (atomicLoad(DEREF(INDEX(uint32_t, DEREF(task_ref).arrivals, icounter)),
-                                 gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
-                                 gl_SemanticsAcquire | gl_SemanticsMakeVisible) != icount) {
-               }
                vk_aabb cb = read_refit_child_bounds(
-                  scratch_node(task_ref, DEREF(ijob_ref).triangle_offsets[lane]));
+                  scratch_node(intermediate_bvh, retained_root_offset,
+                               root_offset, DEREF(ijob_ref).triangle_offsets[lane]));
                ilo = cb.min;
                ihi = cb.max;
                for (uint a = 0u; a < 3u; ++a) {
@@ -642,21 +677,33 @@ main()
             /* The bound depends on every child's acquired read. Publish
              * it before releasing this counter for the next refit. */
             uint offset = DEREF(ijob_ref).ir_offset;
-            refit_bounds(scratch_node(task_ref, offset)).value = vk_aabb(in_lo, in_hi);
-            uint counter = (offset - DEREF(task_ref).retained_root_offset) /
+            refit_bounds(scratch_node(intermediate_bvh, retained_root_offset,
+                                      root_offset, offset)).value = vk_aabb(in_lo, in_hi);
+            uint counter = (offset - retained_root_offset) /
                            SIZEOF(vk_ir_box_node);
-            atomicStore(DEREF(INDEX(uint32_t, DEREF(task_ref).arrivals, counter)), 0u,
+            atomicStore(DEREF(INDEX(uint32_t, arrivals, counter)), 0u,
                         gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
                         gl_SemanticsRelease | gl_SemanticsMakeAvailable);
          }
 
+         /* Fit one root axis per lane (0..2) and share across the 8-lane cluster. */
+         uint iroot_axis = 0u;
+         if (climbing && iloaded_bad == 0u && lane < 3u) {
+            float ibase = origin_down(in_lo[lane]);
+            uint iexp = root_exponent(ibase, in_hi[lane]);
+            if (iexp == 255u)
+               ibad |= HK_AGX3_LEAF_RANGE;
+            iroot_axis = (floatBitsToUint(ibase) & 0xffff0000u) | iexp;
+         }
+         uvec3 ifit = uvec3(subgroupShuffle(iroot_axis, group_lane),
+                            subgroupShuffle(iroot_axis, group_lane + 1u),
+                            subgroupShuffle(iroot_axis, group_lane + 2u));
          uint64_t iroot = 0ul;
-         if (climbing && iloaded_bad == 0u) {
-            uvec3 ifit;
-            bool iok = fit_root(in_lo, in_hi, ifit);
-            if (iok)
-               iroot = root_word(lane, icount, HK_AGX3_NODE_INNER, 0u, DEREF(ijob_ref).child_slot,
-                                 ifit, ilo, ihi, iok);
+         if (climbing && iloaded_bad == 0u &&
+             all(notEqual(ifit & 255u, uvec3(255u)))) {
+            bool iok = true;
+            iroot = root_word(lane, icount, HK_AGX3_NODE_INNER, 0u, DEREF(ijob_ref).child_slot,
+                              ifit, ilo, ihi, iok);
             if (!iok)
                ibad |= HK_AGX3_LEAF_RANGE;
          }
@@ -667,23 +714,23 @@ main()
          if (climbing) {
             if (inode_bad != 0u) {
                if (lane == 0u)
-                  DEREF(INDEX(uint32_t, DEREF(task_ref).node_status, climb)) = inode_bad;
+                  store_node_status(node_status, climb, inode_bad);
             } else {
-               uint64_t root = DEREF(task_ref).output_bvh +
+               uint64_t root = output_bvh +
                                uint64_t(DEREF(ijob_ref).root_slot) * 64ul;
                store_word64(root + uint64_t(lane) * 8ul, iroot);
                if (lane == 0u)
-                  DEREF(INDEX(uint32_t, DEREF(task_ref).node_status, climb)) = HK_AGX3_LEAF_SUCCESS;
+                  store_node_status(node_status, climb, HK_AGX3_LEAF_SUCCESS);
             }
             if (lane == 0u) {
                uint iparent = uint(DEREF(ijob_ref).parent_word >> 1);
                if (iparent == ~0u) {
                   write_tail = true;
                } else {
-                  REF(hk_m5_retained_job) pjob = m5_retained_job(DEREF(task_ref).plan, DEREF(task_ref).node_bound, iparent);
+                  RO_REF(hk_m5_retained_job) pjob = RO_INDEX(hk_m5_retained_job, jobs_base, iparent);
                   uint counter = (DEREF(pjob).ir_offset -
-                                   DEREF(task_ref).retained_root_offset) / SIZEOF(vk_ir_box_node);
-                  uint prev = atomicAdd(DEREF(INDEX(uint32_t, DEREF(task_ref).arrivals, counter)), 1u,
+                                   retained_root_offset) / SIZEOF(vk_ir_box_node);
+                  uint prev = atomicAdd(DEREF(INDEX(uint32_t, arrivals, counter)), 1u,
                                         gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
                                         gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
                   if (prev + 1u == DEREF(pjob).child_count)
@@ -691,7 +738,7 @@ main()
                }
             }
          }
-         climb = subgroupShuffle(next_climb, gl_SubgroupInvocationID & ~7u);
+         climb = subgroupShuffle(next_climb, group_lane);
       }
    }
 
@@ -699,9 +746,10 @@ main()
       vk_aabb bounds = vk_aabb(vec3(0.0), vec3(0.0));
       if (work != 0u) {
          /* SAVE_PLAN records the root bounds as an IR-relative offset. */
-         REF(hk_agx3_envelope_job) envelope =
-            REF(hk_agx3_envelope_job)(DEREF(task_ref).plan + uint64_t(HK_M5_PLAN_ENVELOPE));
-         bounds = refit_bounds(scratch_node(task_ref,
+         RO_REF(hk_agx3_envelope_job) envelope =
+            RO_REF(hk_agx3_envelope_job)(plan + uint64_t(HK_M5_PLAN_ENVELOPE));
+         bounds = refit_bounds(scratch_node(intermediate_bvh, retained_root_offset,
+                                            root_offset,
                                             uint(uint64_t(DEREF(envelope).bounds)))).value;
       }
       write_envelope(DEREF(task_ref), bounds.min, bounds.max, work == 0u);

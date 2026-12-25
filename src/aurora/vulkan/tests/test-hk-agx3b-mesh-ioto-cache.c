@@ -439,6 +439,34 @@ test_mesh_and_object_loader_caching(void)
    CHECK(m_va1_re != 0 && m_va1_re != m_va1);
    CHECK(cmd->ioto.programs == 8);
 
+   /* 7e. Without a current program, a hit leaves a free history slot, which
+    *     the next demotion takes before it evicts anything. */
+   CHECK(cmd->state.gfx.g17p_ioto[0].history_count == 3);
+   cmd->state.gfx.g17p_ioto[0].loader_program = 0;
+   cmd->state.gfx.root = root3;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va4);
+   CHECK(cmd->state.gfx.g17p_ioto[0].history_count == 2);
+   cmd->state.gfx.root = root0 + 0x1000;
+   const uint64_t m_va5 = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(m_va5 != 0 && cmd->ioto.programs == 9);
+   CHECK(cmd->state.gfx.g17p_ioto[0].history_count == 3);
+   const uint32_t cursor_9 = cmd->ioto.cursor;
+   cmd->state.gfx.root = root2;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va3);
+   cmd->state.gfx.root = root0;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va0);
+   cmd->state.gfx.root = root3;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va4);
+   cmd->state.gfx.root = root0 + 0x1000;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va5);
+   CHECK(cmd->ioto.programs == 9 && cmd->ioto.cursor == cursor_9);
+
    /* 8. Command-buffer reset clears all 3 g17p_ioto slots (including LRU
     *    history) and mesh upload caches cleanly, while cached loaders survive. */
    hk_reset_cmd_buffer_quiesced(cmd, 0, true);

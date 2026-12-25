@@ -231,6 +231,9 @@ hk_upload_rodata(struct hk_device *dev)
    if (!heap_map)
       goto fail;
    memset(heap_map, 0, heap_descs_B + heap_overflow_B);
+   if (agx_bo_sync_for_device(dev->rodata.heap_bo, 0,
+                              heap_descs_B + heap_overflow_B))
+      goto fail;
    dev->rodata.heap = dev->rodata.heap_bo->va->addr;
    dev->rodata.heap_overflow_addr = dev->rodata.heap + heap_descs_B;
    dev->rodata.heap_overflow =
@@ -271,7 +274,11 @@ hk_init_internal_shaders(struct hk_internal_shaders *s)
    if (!s->ht)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   simple_mtx_init(&s->lock, mtx_plain);
+   if (!agx_inflight_cache_sync_init(&s->sync)) {
+      _mesa_hash_table_destroy(s->ht, NULL);
+      s->ht = NULL;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
    return VK_SUCCESS;
 }
 
@@ -279,22 +286,26 @@ void
 hk_destroy_internal_shaders(struct hk_device *dev,
                             struct hk_internal_shaders *s, bool part)
 {
-   hash_table_foreach(s->ht, ent) {
-      if (part) {
-         struct agx_shader_part *part = ent->data;
-         free(part->binary);
+   if (s->ht) {
+      hash_table_foreach(s->ht, ent) {
+         if (part) {
+            struct agx_shader_part *part = ent->data;
+            free(part->binary);
 
-         /* The agx_shader_part itself is ralloc'd against the hash table so
-          * will be freed.
-          */
-      } else {
-         struct hk_api_shader *obj = ent->data;
-         hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
+            /* The agx_shader_part itself is ralloc'd against the hash table so
+             * will be freed.
+             */
+         } else {
+            struct hk_api_shader *obj = ent->data;
+            hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
+         }
       }
+
+      _mesa_hash_table_destroy(s->ht, NULL);
+      s->ht = NULL;
    }
 
-   _mesa_hash_table_destroy(s->ht, NULL);
-   simple_mtx_destroy(&s->lock);
+   agx_inflight_cache_sync_fini(&s->sync);
 }
 
 DERIVE_HASH_TABLE(agx_sampler_packed);
@@ -314,6 +325,7 @@ hk_init_sampler_heap(struct hk_device *dev, struct hk_sampler_heap *h)
    h->ht = agx_sampler_packed_table_create(NULL);
    if (!h->ht)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   memset(h->copy_1to1_safe, 0, sizeof(h->copy_1to1_safe));
 
    VkResult result =
       hk_descriptor_table_init(dev, &h->table, sampler_size, 1024,
@@ -501,6 +513,8 @@ hk_sampler_heap_remove_locked(struct hk_device *dev, struct hk_sampler_heap *h,
    rc->refcount--;
 
    if (rc->refcount == 0) {
+      if (rc->index < HK_SAMPLER_HEAP_MAX_SLOTS)
+         BITSET_CLEAR(h->copy_1to1_safe, rc->index);
       if (rc->replay)
          hk_descriptor_table_remove_replay(dev, &h->table, rc->index);
       else
@@ -521,6 +535,47 @@ hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc)
    simple_mtx_lock(&h->lock);
    hk_sampler_heap_remove_locked(dev, h, rc);
    simple_mtx_unlock(&h->lock);
+}
+
+void
+hk_sampler_heap_note_copy_1to1_safe(struct hk_device *dev,
+                                    struct hk_rc_sampler *rc, bool safe,
+                                    int delta)
+{
+   struct hk_sampler_heap *h = &dev->samplers;
+   if (!rc || !h->ht || rc->index >= HK_SAMPLER_HEAP_MAX_SLOTS)
+      return;
+
+   simple_mtx_lock(&h->lock);
+   if (safe) {
+      if (delta > 0)
+         rc->copy_1to1_safe_refs++;
+      else if (rc->copy_1to1_safe_refs > 0)
+         rc->copy_1to1_safe_refs--;
+   } else {
+      if (delta > 0)
+         rc->copy_1to1_unsafe_refs++;
+      else if (rc->copy_1to1_unsafe_refs > 0)
+         rc->copy_1to1_unsafe_refs--;
+   }
+   if (rc->copy_1to1_safe_refs > 0 && rc->copy_1to1_unsafe_refs == 0)
+      BITSET_SET(h->copy_1to1_safe, rc->index);
+   else
+      BITSET_CLEAR(h->copy_1to1_safe, rc->index);
+   simple_mtx_unlock(&h->lock);
+}
+
+bool
+hk_sampler_heap_is_copy_1to1_safe(struct hk_device *dev, uint16_t raw_index)
+{
+   struct hk_sampler_heap *h = &dev->samplers;
+   if (!h->ht || raw_index >= HK_SAMPLER_HEAP_MAX_SLOTS)
+      return false;
+
+   simple_mtx_lock(&h->lock);
+   const bool safe = BITSET_TEST(h->copy_1to1_safe, raw_index);
+   simple_mtx_unlock(&h->lock);
+   return safe;
 }
 
 /* Register the kernel-maintained VM status mirror so the per-wait
@@ -1037,8 +1092,15 @@ hk_init_g17p_grid_helper(struct hk_device *dev,
    if (!agx_chip_native_indirect_compute(dev->dev.chip))
       return VK_SUCCESS;
 
-   VkResult result = hk_build_g17p_grid_helper(dev, pAllocator, false,
-                                               &dev->g17p_grid_helper);
+   /* HAL200 (G16G/G17P) and G15 with the HAL200-layout spill-carrying launch
+    * emit Mode-1 GROUPS_MODE (0x08000000) directly for non-sparse indirect
+    * dispatches and only need the sparse residency grid helper. Legacy G15
+    * keeps the non-sparse grid helper for Mode-2 launches. */
+   VkResult result = VK_SUCCESS;
+   if (!agx_dev_native_indirect_groups(&dev->dev)) {
+      result = hk_build_g17p_grid_helper(dev, pAllocator, false,
+                                         &dev->g17p_grid_helper);
+   }
 
    /* Only a sparse residency buffer can carry a residency bitmap, so only a
     * device that enabled the feature can ever select this helper; skip
@@ -1352,6 +1414,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled);
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
    simple_mtx_init(&dev->host_seq.lock, mtx_plain);
+   simple_mtx_init(&dev->qcopy_dst_bind_lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);
    dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
@@ -1597,6 +1660,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    list_inithead(&dev->sparse_buffers.list);
    dev->sparse_buffers.map_min_va = UINT64_MAX;
    dev->sparse_buffers.map_max_end = 0;
+   u_rwlock_init(&dev->descriptor_buffers.lock);
+   list_inithead(&dev->descriptor_buffers.list);
    u_rwlock_init(&dev->alias_ranges.lock);
    rb_tree_init(&dev->alias_ranges.tree);
    u_rwlock_init(&dev->shader_binary_cache.lock);
@@ -1660,6 +1725,12 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
          hk_twin_prebuild_init(dev);
    }
 
+   /* A replay has no workers, but reserves its jobs all the same. */
+   uint64_t sysmem_B = 0;
+   os_get_total_physical_memory(&sysmem_B);
+   dev->reopt.max_jobs = HK_REOPT_MAX_PENDING_JOBS;
+   dev->reopt.max_bytes = hk_reopt_max_pending_bytes(sysmem_B);
+
    const bool tier0_requested = hk_device_tier0_reopt_requested(
       &instance->vk.app_info, util_get_process_name());
    if (hk_device_tier0_reopt_supported(dev->dev.chip, tier0_requested,
@@ -1668,11 +1739,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
       const unsigned reopt_flags = UTIL_QUEUE_INIT_RESIZE_IF_FULL |
                                    UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY;
-      const bool queue_ok =
-         util_queue_init(&dev->reopt.queue, "hk:reopt", 512, reopt_threads,
-                         reopt_flags, NULL);
-      if (queue_ok && util_queue_init(&dev->reopt.recover_queue, "hk:recover",
-                                      512, 1, reopt_flags, NULL)) {
+      const bool queue_ok = util_queue_init(&dev->reopt.queue, "hk:reopt",
+                                            HK_REOPT_MAX_PENDING_JOBS,
+                                            reopt_threads, reopt_flags, NULL);
+      if (queue_ok &&
+          util_queue_init(&dev->reopt.recover_queue, "hk:recover",
+                          HK_REOPT_MAX_PENDING_JOBS,
+                          MAX2(reopt_threads / 2u, 1u), reopt_flags, NULL)) {
          mtx_init(&dev->reopt.pause_mtx, mtx_plain);
          cnd_init(&dev->reopt.pause_cnd);
          dev->reopt.pause_count = 0;
@@ -1736,6 +1809,7 @@ fail_dev:
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->qcopy_dst_bind_lock);
    simple_mtx_destroy(&dev->host_seq.lock);
    simple_mtx_destroy(&dev->async_fences.lock);
    goto fail_init;
@@ -1854,6 +1928,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    vk_device_finish(&dev->vk);
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->qcopy_dst_bind_lock);
    simple_mtx_destroy(&dev->host_seq.lock);
    simple_mtx_destroy(&dev->async_fences.lock);
 
@@ -1913,6 +1988,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_scratch_fini(&dev->scratch.cs);
    simple_mtx_destroy(&dev->scratch.lock);
    u_rwlock_destroy(&dev->sparse_buffers.lock);
+   u_rwlock_destroy(&dev->descriptor_buffers.lock);
    u_rwlock_destroy(&dev->alias_ranges.lock);
 
    if (dev->null_fs) {

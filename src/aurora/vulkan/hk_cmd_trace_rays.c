@@ -212,7 +212,7 @@ static inline bool
 hk_trace_rays_single_kick_supported(const struct agx_device *dev)
 {
    const enum agx_chip chip = dev->chip;
-   if (!agx_chip_has_record(chip, AGX_RECORD_CDM_STREAM_LINK))
+   if (!agx_dev_cdm_returning_link(dev))
       return false;
    if (agx_chip_g17_m5(chip))
       return true;
@@ -222,7 +222,9 @@ hk_trace_rays_single_kick_supported(const struct agx_device *dev)
 
 /*
  * Single-kick form of the per-raygen selection, used on M5, HAL200/G16G, and
- * G15 with the HAL200-layout spill-carrying launch (agx_dev_g15_spill_launch()).
+ * G15 with the HAL200-layout spill-carrying launch (agx_dev_g15_spill_launch()),
+ * where the kernel runs a returning Stream Link (agx_dev_cdm_returning_link():
+ * on G15 and G16G only drm/aurora does).
  * It is shaped like Metal's indirect command buffers: the host encodes each
  * kernel's direct launch as a template, one select invocation writes the chosen
  * launch into a slot, and the control stream reaches the slot through a
@@ -300,11 +302,14 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
     * written at. Launch it with a weak tail there and strengthen that below,
     * with memory scope only where every dependency takes it. */
    const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    libagx_trace_rays_select_launch(cmd, agx_1d(1),
                                    m5 ? AGX_BARRIER_NONE : AGX_BARRIER_ALL,
                                    record_addr, record_dims_addr, groups.gpu,
                                    dims_addr, handles_addr, templates.gpu,
                                    slot.gpu, count);
+   cmd->state.xfer_global_store_recording = was_xfer;
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
    if (!cs)
@@ -369,6 +374,35 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static enum agx_barrier
+hk_trace_rays_setup_barrier(struct hk_cmd_buffer *cmd, bool indirect_consumer)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const enum agx_chip chip = dev->dev.chip;
+
+   if (hk_cmd_alias_scope(cmd) || HK_PERF(dev, FULLCDMBARRIER))
+      return AGX_BARRIER_ALL;
+
+   if (indirect_consumer) {
+      /* Single-die AGX3B/AGX3C chips read Mode-1 indirect group counts (or
+       * legacy G15 grid-helper global loads) coherently under the weak
+       * 0x60000160 CDM barrier, except G15 with native Mode-1 GROUPS_MODE
+       * where direct CDM fetch requires the wide-visibility flush. */
+      const bool g15_native_groups =
+         agx_chip_indirect_geometry_flush(chip) &&
+         agx_dev_native_indirect_groups(&dev->dev);
+      return agx_chip_cdm_indirect_arg_weak(chip) && !g15_native_groups
+                ? AGX_BARRIER_NONE
+                : AGX_BARRIER_ALL;
+   }
+
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+      return AGX_BARRIER_ALL;
+
+   return agx_chip_cdm_pure_ssbo_weak(chip) ? AGX_BARRIER_NONE
+                                            : AGX_BARRIER_ALL;
+}
+
 /*
  * Publish the per-kernel threadgroup counts from the GPU and record one
  * indirect dispatch per kernel.  `record_addr` is the record the kernels will
@@ -376,9 +410,10 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
  * `record_dims_addr` is where they must be copied to, or zero when the record
  * already contains them.
  *
- * On M5, HAL200/G16G, and spill-launch G15 this is done in a single kick
- * (hk_trace_rays_single_kick()); the indirect dispatches remain for the other
- * chips and for a pipeline whose kernels could not be templated.
+ * Where hk_trace_rays_single_kick_supported() allows it, this is done in a
+ * single kick (hk_trace_rays_single_kick()); the indirect dispatches remain for
+ * the other devices, among them G15 and G16G on drm/asahi, and for a pipeline
+ * whose kernels could not be templated.
  */
 static void
 hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
@@ -408,9 +443,13 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
    if (!groups_addr)
       return;
 
-   libagx_trace_rays_select_setup(cmd, agx_1d(1), AGX_BARRIER_ALL, record_addr,
-                                  record_dims_addr, groups_addr, dims_addr,
-                                  handles_addr, count);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
+   libagx_trace_rays_select_setup(cmd, agx_1d(1),
+                                  hk_trace_rays_setup_barrier(cmd, true),
+                                  record_addr, record_dims_addr, groups_addr,
+                                  dims_addr, handles_addr, count);
+   cmd->state.xfer_global_store_recording = was_xfer;
 
    /* Exactly one kernel gets threadgroups; the others are empty dispatches. */
    for (uint32_t k = 0; k < count; ++k) {
@@ -539,9 +578,12 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
        * kernel ran. */
       memset(geometry.cpu, 0, AGX3_G17P_INDIRECT_GEOMETRY_SIZE);
 
+      const bool was_xfer = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
       libagx_trace_rays_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_NONE,
                                        record_dims_addr, group_count_addr,
                                        geometry.gpu, dims_addr);
+      cmd->state.xfer_global_store_recording = was_xfer;
 
       /* The CDM fetches the block itself, which on G15 needs the wide
        * visibility flush (agx_chip_indirect_geometry_flush()). Make the tail
@@ -560,9 +602,13 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
       return;
    }
 
-   libagx_trace_rays_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                    record_dims_addr, group_count_addr, 0,
-                                    dims_addr);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
+   libagx_trace_rays_indirect_setup(
+      cmd, agx_1d(1),
+      hk_trace_rays_setup_barrier(cmd, !pipeline->global_stack_stride),
+      record_dims_addr, group_count_addr, 0, dims_addr);
+   cmd->state.xfer_global_store_recording = was_xfer;
 
    if (pipeline->global_stack_stride) {
       /* When simultaneous use isolates the megakernel launch into its own
@@ -613,6 +659,9 @@ hk_CmdTraceRaysIndirectKHR(
    if (!pipeline)
       return;
 
+   hk_device_memory_note_qcopy_gpu_bound_addr(hk_cmd_buffer_device(cmd),
+                                              indirectDeviceAddress);
+
    /* The application's buffer holds only a VkTraceRaysIndirectCommandKHR, so
     * the shader binding tables are assembled here and the three dimensions are
     * copied in by the setup kernel. */
@@ -641,6 +690,9 @@ hk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
       return;
+
+   hk_device_memory_note_qcopy_gpu_bound_addr(hk_cmd_buffer_device(cmd),
+                                              indirectDeviceAddress);
 
    /* The application supplied the whole record, so the kernels can read it
     * where it is; only the threadgroup counts still have to be derived. */

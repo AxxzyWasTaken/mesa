@@ -155,12 +155,22 @@ struct util_cpu_caps_t {
     * frequency floor on big CPUs as low as possible.
     */
    uint16_t big_cpu_min_clamp;
+
+   /**
+    * Capacity of the smallest CPU, or zero when all CPUs have the same
+    * capacity or the capacities are unknown. A thread whose maximum
+    * utilisation clamp is at most this fits every CPU.
+    */
+   uint16_t min_cpu_capacity;
 };
 
 void
 util_cpu_detect_big_cpus(const uint64_t *caps, unsigned num_cpus,
                          int16_t *nr_big_cpus, uint16_t *big_cpu_capacity,
                          uint16_t *big_cpu_min_clamp);
+
+uint16_t
+util_cpu_detect_min_capacity(const uint64_t *caps, unsigned num_cpus);
 
 struct _util_cpu_caps_state_t {
    once_flag once_flag;

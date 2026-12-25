@@ -107,90 +107,126 @@ TEST(InlineMRT, DiscardsBeforeColourTail)
    free(part.binary);
 }
 
-/* A combined program that keeps or blends one colour and writes the same value
- * of another to every sample of a pixel. A tile store that releases its payload
- * leaves zero in the register, so only the last store of the value may release
- * it: an earlier release makes the later samples black. The depth that each
- * sample writes between the tile accesses keeps the program out of the
- * multi-target protocol, which has its own rule for the release. */
+/* An M5 multisample program that writes the same colour value to every sample
+ * of a pixel. A tile store that releases its payload leaves zero in the
+ * register, so only the last store of the value may release it: an earlier
+ * release makes the later samples black. Check both the non-MRT single-target
+ * path (interleaved depth writes keep it out of the MRT and sample-store
+ * protocols) and the ordered two-target MRT protocol (hoisted depth writes). */
 TEST(InlineMRT, M5PayloadSharedBySamplesReleasedOnce)
 {
    for (unsigned samples : {2u, 4u}) {
-      for (bool blended : {false, true}) {
-         SCOPED_TRACE(::testing::Message() << samples << " samples, "
-                                          << (blended ? "blended" : "kept"));
-         nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "kept and shared colour");
-         agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = AGX_CHIP_G17S;
-         key.no_preamble = true;
-         key.reserved_preamble = 16;
-         key.fs.nr_samples = samples;
-         const unsigned kept_B = 0, shared_B = 4;
-         BITSET_SET(key.g17p_tile_partitions, kept_B);
-         BITSET_SET(key.g17p_tile_partitions, shared_B);
+      for (bool mrt : {false, true}) {
+         for (bool blended : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << samples << " samples, "
+                         << (mrt ? "mrt" : "single-target") << ", "
+                         << (blended ? "blended" : "kept"));
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options,
+               "kept and shared colour");
+            agx_shader_key key = {};
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            key.dev.chip = AGX_CHIP_G17S;
+            key.no_preamble = true;
+            key.reserved_preamble = 16;
+            key.fs.nr_samples = samples;
+            const unsigned kept_B = 0, shared_B = mrt ? 4u : 0u;
+            BITSET_SET(key.g17p_tile_partitions, kept_B);
+            if (mrt)
+               BITSET_SET(key.g17p_tile_partitions, shared_B);
 
-         nir_def *cov = nir_u2u16(&b, nir_load_sample_mask(&b));
-         nir_def *shared =
-            nir_fadd_imm(&b, nir_load_preamble(&b, 4, 32, .base = 4), 1.0);
-         nir_def *depth =
-            nir_fadd_imm(&b, nir_load_preamble(&b, 1, 32, .base = 12), 1.0);
-         for (unsigned s = 0; s < samples; ++s) {
-            nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16),
-                             depth, nir_undef(&b, 1, 16), .base = 1);
-            nir_def *sample = nir_iand_imm(&b, cov, BITFIELD_BIT(s));
-            nir_def *kept = nir_load_local_pixel_agx(
-               &b, 4, 32, sample, .base = int(kept_B),
-               .format = PIPE_FORMAT_R8_UNORM, .target = 0);
-            if (blended)
-               kept = nir_fadd(&b, kept, shared);
-            nir_store_local_pixel_agx(&b, kept, sample, nir_undef(&b, 2, 16),
-                                      .base = int(kept_B), .write_mask = 0xf,
-                                      .format = PIPE_FORMAT_R8_UNORM,
-                                      .target = 0);
-            nir_store_local_pixel_agx(&b, shared, sample, nir_undef(&b, 2, 16),
-                                      .base = int(shared_B), .write_mask = 0xf,
-                                      .format = PIPE_FORMAT_R8_UNORM,
-                                      .target = 1);
-         }
-         b.shader->info.outputs_read = BITFIELD64_BIT(FRAG_RESULT_DATA0);
-         b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0) |
-                                          BITFIELD64_BIT(FRAG_RESULT_DATA1);
-         b.shader->info.fs.uses_fbfetch_output = true;
-
-         agx_preprocess_nir(b.shader);
-         agx_shader_part part = {};
-         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-            << agx3_last_pack_refusal();
-
-         /* Fields of a tile store: 2 is the payload register, 13 releases it,
-          * 57 is the offset in the tile. */
-         const uint8_t *code = (uint8_t *)part.binary + part.info.main_offset;
-         std::vector<uint64_t> payload, release;
-         for (unsigned off = 0; off < part.info.main_size;) {
-            const char *name = nullptr;
-            const int len =
-               agx3c_instr_length(code + off, part.info.main_size - off, &name);
-            ASSERT_GT(len, 0) << "offset " << off;
-            uint64_t fields[AGX3_MAX_FIELDS] = {};
-            if (name && !strncmp(name, "lstcol", 6) &&
-                agx3_decode(&agx3c_table, code + off, len, AGX3_MN_lstcol,
-                            fields) >= 0 &&
-                fields[57] == shared_B) {
-               payload.push_back(fields[2]);
-               release.push_back(fields[13]);
+            nir_def *cov = nir_u2u16(&b, nir_load_sample_mask(&b));
+            nir_def *shared =
+               nir_fadd_imm(&b, nir_load_preamble(&b, 4, 32, .base = 4), 1.0);
+            nir_def *depth =
+               nir_fadd_imm(&b, nir_load_preamble(&b, 1, 32, .base = 12), 1.0);
+            if (mrt) {
+               for (unsigned s = 0; s < samples; ++s) {
+                  nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16),
+                                   depth, nir_undef(&b, 1, 16), .base = 1);
+               }
             }
-            off += len;
-         }
+            for (unsigned s = 0; s < samples; ++s) {
+               nir_def *sample = nir_iand_imm(&b, cov, BITFIELD_BIT(s));
+               if (mrt) {
+                  nir_def *kept = nir_load_local_pixel_agx(
+                     &b, 4, 32, sample, .base = int(kept_B),
+                     .format = PIPE_FORMAT_R8_UNORM, .target = 0);
+                  if (blended)
+                     kept = nir_fadd(&b, kept, shared);
+                  nir_store_local_pixel_agx(&b, kept, sample,
+                                            nir_undef(&b, 2, 16),
+                                            .base = int(kept_B),
+                                            .write_mask = 0xf,
+                                            .format = PIPE_FORMAT_R8_UNORM,
+                                            .target = 0);
+                  nir_store_local_pixel_agx(&b, shared, sample,
+                                            nir_undef(&b, 2, 16),
+                                            .base = int(shared_B),
+                                            .write_mask = 0xf,
+                                            .format = PIPE_FORMAT_R8_UNORM,
+                                            .target = 1);
+               } else {
+                  nir_def *sample_depth = depth;
+                  if (blended) {
+                     nir_def *kept = nir_load_local_pixel_agx(
+                        &b, 4, 32, sample, .base = int(shared_B),
+                        .format = PIPE_FORMAT_R8_UNORM, .target = 0);
+                     sample_depth = nir_fadd(&b, depth, nir_channel(&b, kept, 0));
+                  }
+                  nir_store_zs_agx(&b, nir_imm_intN_t(&b, BITFIELD_BIT(s), 16),
+                                   sample_depth, nir_undef(&b, 1, 16),
+                                   .base = 1);
+                  nir_store_local_pixel_agx(&b, shared, sample,
+                                            nir_undef(&b, 2, 16),
+                                            .base = int(shared_B),
+                                            .write_mask = 0xf,
+                                            .format = PIPE_FORMAT_R8_UNORM,
+                                            .target = 0);
+               }
+            }
+            if (mrt || blended) {
+               b.shader->info.outputs_read = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+               b.shader->info.fs.uses_fbfetch_output = true;
+            }
+            b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+            if (mrt)
+               b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA1);
 
-         std::vector<uint64_t> once(samples, 0);
-         once.back() = 1;
-         ASSERT_EQ(payload.size(), samples);
-         EXPECT_EQ(payload, std::vector<uint64_t>(samples, payload[0]));
-         EXPECT_EQ(release, once);
-         free(part.binary);
-         ralloc_free(b.shader);
+            agx_preprocess_nir(b.shader);
+            agx_shader_part part = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+               << agx3_last_pack_refusal();
+
+            /* Fields of a tile store: 2 is the payload register, 13 releases it,
+             * 57 is the offset in the tile. */
+            const uint8_t *code = (uint8_t *)part.binary + part.info.main_offset;
+            std::vector<uint64_t> payload, release;
+            for (unsigned off = 0; off < part.info.main_size;) {
+               const char *name = nullptr;
+               const int len =
+                  agx3c_instr_length(code + off, part.info.main_size - off, &name);
+               ASSERT_GT(len, 0) << "offset " << off;
+               uint64_t fields[AGX3_MAX_FIELDS] = {};
+               if (name && !strncmp(name, "lstcol", 6) &&
+                   agx3_decode(&agx3c_table, code + off, len, AGX3_MN_lstcol,
+                               fields) >= 0 &&
+                   fields[57] == shared_B) {
+                  payload.push_back(fields[2]);
+                  release.push_back(fields[13]);
+               }
+               off += len;
+            }
+
+            std::vector<uint64_t> once(samples, 0);
+            once.back() = 1;
+            ASSERT_EQ(payload.size(), samples);
+            EXPECT_EQ(payload, std::vector<uint64_t>(samples, payload[0]));
+            EXPECT_EQ(release, once);
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
       }
    }
 }

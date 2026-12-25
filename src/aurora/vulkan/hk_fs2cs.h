@@ -20,12 +20,15 @@
 #include <stdint.h>
 
 #include "agx_chip.h"
+#include "agx_inflight_cache_core.h"
 #include "agx_linker.h"
 #include "agx_nir.h"
 #include "agx_nir_lower_vbo.h"
 #include "agx_viewport.h"
+#include "hk_fs2cs_key_core.h"
 #include "hk_native_descriptor_pack.h"
 #include "nir.h"
+#include "util/disk_cache.h"
 #include "util/hash_table.h"
 #include "util/simple_mtx.h"
 #include "util/u_atomic.h"
@@ -213,8 +216,64 @@ struct hk_fs2cs_key {
    uint8_t rt_count;            /* 1..HK_FS2CS_MAX_RTS */
    uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
    uint8_t block_fmt;           /* enum hk_fs2cs_block_fmt (0 = scalar PBE) */
+   uint8_t no_compute_cprog;    /* 1 when compute lacks CProg preambles (G15) */
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
+
+#define HK_FS2CS_PREFUSION_KEY_MAX_BYTES                                       \
+   (HK_FS2CS_PREFUSION_HEADER_BYTES +                                          \
+    AGX_MAX_ATTRIBS * HK_FS2CS_PREFUSION_VELEM_BYTES +                         \
+    HK_FS2CS_MAX_RTS * HK_FS2CS_PREFUSION_RT_BYTES)
+
+/* Pack @key into deterministic canonical bytes excluding vs_id/fs_id and all
+ * struct/bitfield padding. Returns byte length written (0 if invalid or cap
+ * is too small). */
+static inline size_t
+hk_fs2cs_pack_canonical_key(const struct hk_fs2cs_key *key, uint8_t *out,
+                            size_t cap)
+{
+   if (!key || !out || key->rt_count < 1 || key->rt_count > HK_FS2CS_MAX_RTS)
+      return 0;
+
+   const size_t attrib_bytes =
+      key->attribs_read ? (size_t)AGX_MAX_ATTRIBS * HK_FS2CS_PREFUSION_VELEM_BYTES
+                        : 0u;
+   const size_t total = HK_FS2CS_PREFUSION_HEADER_BYTES + attrib_bytes +
+                        (size_t)key->rt_count * HK_FS2CS_PREFUSION_RT_BYTES;
+   if (total > cap)
+      return 0;
+
+   uint8_t *p = out;
+   hk_fs2cs_pack_key_header(p, key->attribs_read, key->num_verts, key->topology,
+                            key->indexed != 0, key->needs_dst_read != 0,
+                            key->dynamic_strides != 0, key->raw_tex_desc != 0,
+                            key->legacy_vbo != 0, key->no_tex_extent_spare != 0,
+                            key->vbo_robustness, key->rt_count, key->pbe_set,
+                            key->block_fmt, key->no_compute_cprog != 0);
+   p += HK_FS2CS_PREFUSION_HEADER_BYTES;
+
+   if (key->attribs_read != 0) {
+      for (unsigned i = 0; i < AGX_MAX_ATTRIBS; ++i) {
+         const struct agx_velem_key *a = &key->attribs[i];
+         hk_fs2cs_pack_velem_fields(p, a->divisor, a->stride, a->offset,
+                                    a->format, a->instanced, a->unaligned,
+                                    a->has_binding, a->binding, a->has_offset,
+                                    a->stride_in_base);
+         p += HK_FS2CS_PREFUSION_VELEM_BYTES;
+      }
+   }
+
+   for (unsigned i = 0; i < key->rt_count; ++i) {
+      const struct hk_fs2cs_rt_key *r = &key->rts[i];
+      hk_fs2cs_pack_rt_fields(p, r->base_type, r->clamp_mode, r->write_mask,
+                              r->fs_loc, r->blend_enable != 0, r->float_rtz,
+                              r->color_op, r->alpha_op, r->src_color,
+                              r->dst_color, r->src_alpha, r->dst_alpha);
+      p += HK_FS2CS_PREFUSION_RT_BYTES;
+   }
+
+   return (size_t)(p - out);
+}
 
 enum hk_fs2cs_refusal {
    HK_FS2CS_REFUSE_DISABLED = 0,
@@ -247,7 +306,7 @@ struct hk_fs2cs_stats {
 };
 
 struct hk_fs2cs_cache {
-   simple_mtx_t lock;
+   struct agx_inflight_cache_sync sync;
    struct hash_table *ht;
    uint64_t next_shader_id;
    struct hk_fs2cs_stats stats;
@@ -451,8 +510,22 @@ struct hk_shader *hk_fs2cs_get_or_compile(struct hk_device *dev,
                                           const struct hk_fs2cs_key *key,
                                           bool *uses_txd_out);
 
-/* Implemented in hk_shader.c: compile fused CS NIR into an hk_shader. */
+/* Implemented in hk_shader.c: compile fused CS NIR into an hk_shader, plus
+ * pre-fusion warm disk-cache load/store helpers for hk_fs2cs_get_or_compile(). */
 struct hk_shader *hk_fs2cs_compile_shader(struct hk_device *dev,
                                           nir_shader *cs_nir,
                                           unsigned set_count);
+struct hk_shader *hk_fs2cs_compile_shader_direct(struct hk_device *dev,
+                                                 nir_shader *cs_nir,
+                                                 unsigned set_count);
+struct hk_shader *hk_fs2cs_prefusion_disk_load(struct hk_device *dev,
+                                               const struct hk_shader *vs,
+                                               const struct hk_shader *fs,
+                                               const struct hk_fs2cs_key *key,
+                                               bool *uses_txd_out,
+                                               cache_key disk_key_out,
+                                               bool *cacheable_out);
+void hk_fs2cs_prefusion_disk_store(struct hk_device *dev,
+                                   const struct hk_shader *cs, bool uses_txd,
+                                   const cache_key disk_key);
 void hk_fs2cs_destroy_shader(struct hk_device *dev, struct hk_shader *cs);

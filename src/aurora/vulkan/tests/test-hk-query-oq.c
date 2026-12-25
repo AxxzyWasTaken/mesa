@@ -85,6 +85,14 @@ hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
    (void)info;
 }
 
+/* No buffer markers are pending here. */
+void
+hk_marker_pending_drain_slow(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* No tiled uploads are queued here. */
 void
 hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
@@ -238,6 +246,22 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
 void
 hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
    (void)cs;

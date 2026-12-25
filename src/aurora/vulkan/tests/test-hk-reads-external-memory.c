@@ -183,6 +183,8 @@ fixture_init(struct fixture *f, enum agx_chip chip)
                          NULL));
    mtx_init(&dev->reopt.pause_mtx, mtx_plain);
    cnd_init(&dev->reopt.pause_cnd);
+   dev->reopt.max_jobs = HK_REOPT_MAX_PENDING_JOBS;
+   dev->reopt.max_bytes = hk_reopt_max_pending_bytes(0);
    dev->reopt.initialized = true;
    dev->reopt.enabled = true;
 }
@@ -373,8 +375,17 @@ build_ssbo_vs(enum agx_chip chip)
    return b.shader;
 }
 
+enum bda_use {
+   BDA_LOAD,
+   BDA_COPY_FROM,
+   BDA_STORE,
+   BDA_ATOMIC,
+   BDA_COPY_TO,
+   BDA_USES,
+};
+
 static nir_shader *
-build_bda_vs(bool write)
+build_bda_vs(enum bda_use use)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &agx_nir_options, "bda vs");
@@ -385,9 +396,33 @@ build_bda_vs(bool write)
    nir_def *off = nir_ishl_imm(&b, nir_u2u64(&b, nir_load_vertex_id(&b)), 4);
    nir_deref_instr *deref = nir_build_deref_cast_with_alignment(
       &b, nir_iadd(&b, ptr, off), nir_var_mem_global, glsl_vec4_type(), 0, 16, 0);
-   emit_pos_out(&b, nir_load_deref(&b, deref));
-   if (write)
+   nir_variable *tmp =
+      nir_local_variable_create(b.impl, glsl_vec4_type(), "tmp");
+   nir_deref_instr *local = nir_build_deref_var(&b, tmp);
+
+   switch (use) {
+   case BDA_COPY_FROM:
+      nir_copy_deref(&b, local, deref);
+      emit_pos_out(&b, nir_load_deref(&b, local));
+      return b.shader;
+   case BDA_COPY_TO:
+      nir_store_deref(&b, local, nir_imm_vec4(&b, 0, 0, 0, 1), 0xf);
+      nir_copy_deref(&b, deref, local);
+      break;
+   case BDA_STORE:
       nir_store_deref(&b, deref, nir_imm_vec4(&b, 0, 0, 0, 1), 0xf);
+      break;
+   case BDA_ATOMIC: {
+      nir_deref_instr *counter = nir_build_deref_cast_with_alignment(
+         &b, ptr, nir_var_mem_global, glsl_uint_type(), 0, 4, 0);
+      nir_deref_atomic(&b, 32, &counter->def, nir_imm_int(&b, 1),
+                       .atomic_op = nir_atomic_op_iadd);
+      break;
+   }
+   default:
+      break;
+   }
+   emit_pos_out(&b, nir_load_deref(&b, deref));
    return b.shader;
 }
 
@@ -751,7 +786,7 @@ check_chip(enum agx_chip chip)
       CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_ubo);
 
       struct hk_api_shader *copy = round_trip(&f, vs);
-      CHECK(vs->cover_no_physical && copy->cover_no_physical);
+      CHECK(vs->cover_no_physical_writes && copy->cover_no_physical_writes);
       CHECK(!copy->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
       CHECK(copy->variants[HK_VS_VARIANT_HW].info.reads_ubo);
       hk_api_shader_destroy(&f.dev->vk, &copy->vk, &f.dev->vk.alloc);
@@ -839,13 +874,15 @@ check_chip(enum agx_chip chip)
       free(ssbo_layout);
    }
 
-   /* 5. Conservatively exclude physical pointers, even a read-only one.
-    * A cached physical store must still disqualify addressable slabs. */
-   for (unsigned write = 0; write < 2; ++write) {
-      struct hk_api_shader *vs = compile_vs_via_ops(&f, build_bda_vs(write), NULL);
+   /* 5. Only writes through a physical pointer disqualify addressable slabs,
+    * including those of a cached shader. */
+   for (enum bda_use use = 0; use < BDA_USES; ++use) {
+      const bool writes = use >= BDA_STORE;
+      struct hk_api_shader *vs = compile_vs_via_ops(&f, build_bda_vs(use), NULL);
       CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
       struct hk_api_shader *copy = round_trip(&f, vs);
-      CHECK(!vs->cover_no_physical && !copy->cover_no_physical);
+      CHECK(vs->cover_no_physical_writes == !writes);
+      CHECK(copy->cover_no_physical_writes == !writes);
       hk_api_shader_destroy(&f.dev->vk, &copy->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
    }

@@ -87,6 +87,25 @@ typedef struct def_state {
     * preamble.
     */
    bool cloned_unconditionally;
+
+   /* Whether storage was assigned, so the main shader will load the value
+    * instead of computing it.
+    */
+   bool replaced;
+
+   /* Whether a movable definition is left in the main shader, given which
+    * definitions are replaced.
+    */
+   bool stays;
+
+   /* The components that are stored, and the size of storing all of them. */
+   nir_component_mask_t components;
+   unsigned full_size;
+
+   /* With trim_unused_components: another definition that uses the same
+    * storage, or NULL. The definitions of one slot form a tree.
+    */
+   struct def_state *slot;
 } def_state;
 
 typedef struct {
@@ -922,6 +941,243 @@ analyze_speculation_for_cf_list(opt_preamble_ctx *ctx, struct exec_list *list)
    return reconstruct_cf_list;
 }
 
+static def_state *
+slot_root(def_state *state)
+{
+   while (state->slot)
+      state = state->slot;
+   return state;
+}
+
+static void
+join_slots(def_state *a, def_state *b)
+{
+   a = slot_root(a);
+   b = slot_root(b);
+   if (a != b)
+      a->slot = b;
+}
+
+/* Candidates whose clones were merged use one store. */
+static void
+join_merged_clones(opt_preamble_ctx *ctx, unsigned num_defs)
+{
+   struct hash_table clones;
+   _mesa_pointer_hash_table_init(&clones, NULL);
+
+   for (unsigned i = 0; i < num_defs; i++) {
+      def_state *state = &ctx->states[i];
+      if (!state->may_replace)
+         continue;
+
+      assert(state->cloned_instr);
+      struct hash_entry *entry =
+         _mesa_hash_table_search(&clones, state->cloned_instr);
+      if (entry)
+         join_slots(state, entry->data);
+      else
+         _mesa_hash_table_insert(&clones, state->cloned_instr, state);
+   }
+
+   _mesa_hash_table_fini(&clones, NULL);
+}
+
+/* Find the components of each movable definition that the main shader reads
+ * once the replaced definitions, and what only they needed, are gone.
+ *
+ * The users of a movable definition that are movable themselves come after it
+ * in program order (can_move_instr() refuses the phis of loops), so one
+ * backward walk is enough.
+ */
+static void
+gather_components_read(opt_preamble_ctx *ctx, nir_function_impl *impl)
+{
+   nir_foreach_block_reverse(block, impl) {
+      nir_foreach_instr_reverse(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (!def || !ctx->states[def->index].can_move)
+            continue;
+
+         nir_component_mask_t read = 0;
+         nir_foreach_use_including_if(use, def) {
+            if (nir_src_is_if(use)) {
+               read |= 1;
+               continue;
+            }
+
+            nir_def *use_def = nir_instr_def(nir_src_use_instr(use));
+            if (use_def && ctx->states[use_def->index].can_move &&
+                !ctx->states[use_def->index].stays)
+               continue;
+
+            read |= nir_src_components_read(use);
+         }
+
+         def_state *state = &ctx->states[def->index];
+         state->stays = read && !state->replaced;
+         state->components = read;
+      }
+   }
+}
+
+/* Store only the components that are read. Every definition of a slot loads
+ * from the same store, so a slot has what any of them needs.
+ */
+static void
+trim_candidates(opt_preamble_ctx *ctx, nir_function_impl *impl,
+                unsigned num_defs)
+{
+   gather_components_read(ctx, impl);
+
+   for (unsigned i = 0; i < num_defs; i++) {
+      def_state *state = &ctx->states[i];
+      if (state->may_replace)
+         slot_root(state)->components |= state->components;
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (!def)
+            continue;
+
+         def_state *state = &ctx->states[def->index];
+         if (!state->may_replace)
+            continue;
+
+         /* The backend can place narrow values and the other classes by rules
+          * that depend on the whole definition. Leave those as they are.
+          */
+         const unsigned num_components = def->num_components;
+         nir_component_mask_t components = slot_root(state)->components;
+         if (!components || def->bit_size < 32 ||
+             state->class != nir_preamble_class_general ||
+             state->full_size % num_components)
+            components = nir_component_mask(num_components);
+
+         state->components = components;
+         state->size = state->full_size / num_components *
+                       util_bitcount(components);
+         if (components == nir_component_mask(num_components))
+            state->size = state->full_size;
+      }
+   }
+}
+
+/* Give storage to as many candidates as fit, in order. Returns their number. */
+static unsigned
+assign_storage(const opt_preamble_ctx *ctx, def_state **candidates,
+               unsigned num_candidates, bool multiple_classes, unsigned *size)
+{
+   const nir_opt_preamble_options *options = ctx->options;
+   unsigned num_replaced = 0;
+   struct hash_table slots;
+   _mesa_pointer_hash_table_init(&slots, NULL);
+
+   for (unsigned i = 0; i < num_candidates; i++)
+      candidates[i]->replaced = false;
+
+   for (unsigned i = 0; i < num_candidates; i++) {
+      def_state *state = candidates[i];
+      nir_preamble_class c = state->class;
+      assert(state->cloned_instr);
+
+      /* Reuse the storage of a candidate with the same clone. */
+      struct hash_entry *entry =
+         _mesa_hash_table_search(&slots, state->cloned_instr);
+      if (entry) {
+         const def_state *first = entry->data;
+         state->offset = first->offset;
+         state->class = first->class;
+      } else {
+         size[c] = ALIGN_POT(size[c], state->align);
+
+         assert(c < ARRAY_SIZE(options->preamble_storage_size));
+
+         if (size[c] + state->size > options->preamble_storage_size[c]) {
+            /* If there's only a single class and it's full, early-exit. If we have
+             * multiple classes, we do not early-exit as one class filling up does
+             * not necessarily mean the others are. This could be optimized but
+             * it doesn't really matter.
+             */
+            if (!multiple_classes)
+               break;
+
+            /* Try falling back on on the default class */
+            state->class = nir_preamble_class_general;
+            c = state->class;
+            size[c] = ALIGN_POT(size[c], state->align);
+            if (size[c] + state->size > options->preamble_storage_size[c])
+               continue;
+         }
+
+         state->offset = size[c];
+         size[c] += state->size;
+         _mesa_hash_table_insert(&slots, state->cloned_instr, state);
+      }
+
+      state->replaced = true;
+      num_replaced++;
+   }
+
+   _mesa_hash_table_fini(&slots, NULL);
+   return num_replaced;
+}
+
+static nir_intrinsic_instr *
+store_candidate(nir_builder *b, const def_state *state)
+{
+   b->cursor = nir_after_instr_and_phis(state->cloned_instr);
+
+   nir_def *value = nir_instr_def(state->cloned_instr);
+   if (state->components != nir_component_mask(value->num_components))
+      value = nir_channels(b, value, state->components);
+
+   return nir_store_preamble(b, value, .base = state->offset,
+                             .preamble_class = state->class);
+}
+
+/* Make the uses of a definition read a load that has only some of its
+ * components.
+ */
+static void
+rewrite_uses_trimmed(nir_builder *b, nir_def *def, nir_def *load,
+                     nir_component_mask_t components)
+{
+   nir_def *vec = NULL;
+
+   nir_foreach_use_including_if_safe(use, def) {
+      assert(!nir_src_is_if(use) && "a scalar is never trimmed");
+
+      if (nir_src_use_instr(use)->type == nir_instr_type_alu &&
+          !(nir_src_components_read(use) & ~components)) {
+         nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(use));
+         nir_alu_src *src = container_of(use, nir_alu_src, src);
+         for (unsigned c = 0; c < NIR_MAX_VEC_COMPONENTS; c++) {
+            if (nir_alu_instr_channel_used(alu, src - alu->src, c))
+               src->swizzle[c] =
+                  util_bitcount(components & BITFIELD_MASK(src->swizzle[c]));
+         }
+         nir_src_rewrite(use, load);
+         continue;
+      }
+
+      /* A store of some components, or an instruction that goes away when its
+       * own uses are rewritten.
+       */
+      if (!vec) {
+         nir_def *undef = nir_undef(b, 1, def->bit_size);
+         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+         unsigned loaded = 0;
+         for (unsigned c = 0; c < def->num_components; c++)
+            comps[c] = components & BITFIELD_BIT(c)
+                          ? nir_channel(b, load, loaded++) : undef;
+         vec = nir_vec(b, comps, def->num_components);
+      }
+      nir_src_rewrite(use, vec);
+   }
+}
+
 static bool
 mark_reconstructed(nir_src *src, void *state)
 {
@@ -1086,6 +1342,7 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
    unsigned candidate_idx = 0;
    unsigned total_size = 0;
    bool multiple_classes = false;
+   bool trim = false;
 
    /* Step 3: Calculate value of candidates by propagating downwards. We try
     * to share the value amongst can_move uses, in case there are multiple.
@@ -1131,6 +1388,10 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
             if (state->benefit > 0) {
                options->def_size(def, &state->size, &state->align,
                                  &state->class);
+               state->full_size = state->size;
+               state->components = nir_component_mask(def->num_components);
+               trim |= options->trim_unused_components &&
+                       def->num_components > 1;
 
                /* A candidate equal to an earlier one shares its storage: the
                 * group is worth the sum of its members and costs one slot.
@@ -1142,6 +1403,7 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
                       (*leader)->align == state->align &&
                       (*leader)->class == state->class) {
                      state->leader = *leader;
+                     join_slots(state, *leader);
                      /* Its computation is reconstructed in the preamble and
                       * stores the shared value under its own conditions.
                       */
@@ -1154,8 +1416,6 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
                      *leader = state;
                }
 
-               total_size = ALIGN_POT(total_size, state->align);
-               total_size += state->size;
                candidates[candidate_idx++] = state;
                state->may_replace = true;
                multiple_classes |= (state->class != nir_preamble_class_general);
@@ -1174,6 +1434,14 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
       free(group_leader);
       free(candidates);
       return false;
+   }
+
+   if (trim)
+      trim_candidates(&ctx, impl, impl->ssa_alloc);
+
+   for (unsigned i = 0; i < num_candidates; i++) {
+      total_size = ALIGN_POT(total_size, candidates[i]->align);
+      total_size += candidates[i]->size;
    }
 
    /* Step 4: If all candidates don't fit in the available space, sort them so
@@ -1215,54 +1483,61 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
    replace_for_cf_list(b, &ctx, &remap_table, &impl->body, &instr_set);
    _mesa_set_fini(&instr_set, NULL);
 
-   /* Iterate through every cloned candidate in the preamble, try to allocate a
-    * store for it, and map these candidates to their corresponding stores in
-    * the preamble. Reuse existing stores where multiple candidates map to the
-    * same cloned instruction in the preamble.
+   /* Allocate storage to the cloned candidates. A candidate that gets some
+    * removes uses from the main shader, which can leave components of others
+    * unread. Trim those, and use the room for the next candidates.
+    *
+    * With a single class, trimming never moves a candidate up, so everything
+    * that had storage keeps it. The components were found assuming no more
+    * than that.
+    */
+   if (trim) {
+      join_merged_clones(&ctx, impl->ssa_alloc);
+      trim_candidates(&ctx, impl, impl->ssa_alloc);
+   }
+
+   /* Without trimming, the caller's array may cover the general class only. */
+   unsigned initial_size[nir_preamble_num_classes];
+   if (trim)
+      memcpy(initial_size, size, sizeof(initial_size));
+   unsigned num_replaced = assign_storage(&ctx, candidates, num_candidates,
+                                          multiple_classes, size);
+
+   for (unsigned i = 0; trim && !multiple_classes && i < 4; i++) {
+      for (unsigned j = 0; j < impl->ssa_alloc; j++) {
+         if (ctx.states[j].leader)
+            ctx.states[j].replaced = ctx.states[j].leader->replaced;
+      }
+
+      const unsigned prev_replaced = num_replaced;
+      trim_candidates(&ctx, impl, impl->ssa_alloc);
+      memcpy(size, initial_size, sizeof(initial_size));
+      num_replaced = assign_storage(&ctx, candidates, num_candidates,
+                                    multiple_classes, size);
+      assert(num_replaced >= prev_replaced);
+      if (num_replaced == prev_replaced)
+         break;
+   }
+
+   /* Store the candidates and map them to their stores. Reuse existing stores
+    * where multiple candidates map to the same cloned instruction in the
+    * preamble.
     */
    struct hash_table candidate_store_map;
    _mesa_pointer_hash_table_init(&candidate_store_map, NULL);
    for (unsigned i = 0; i < num_candidates; i++) {
       def_state *state = candidates[i];
-      nir_preamble_class c = state->class;
+      if (!state->replaced)
+         continue;
 
-      nir_instr *instr = state->cloned_instr;
-      assert(instr);
-
-      struct hash_entry *store_entry = _mesa_hash_table_search(&candidate_store_map, instr);
+      struct hash_entry *store_entry =
+         _mesa_hash_table_search(&candidate_store_map, state->cloned_instr);
       if (store_entry) {
          state->store = store_entry->data;
-         state->offset = nir_intrinsic_base(state->store);
       } else {
-
-         size[c] = ALIGN_POT(size[c], state->align);
-
-         assert(c < ARRAY_SIZE(options->preamble_storage_size));
-
-         if (size[c] + state->size > options->preamble_storage_size[c]) {
-            /* If there's only a single class and it's full, early-exit. If we have
-             * multiple classes, we do not early-exit as one class filling up does
-             * not necessarily mean the others are. This could be optimized but
-             * it doesn't really matter.
-             */
-            if (!multiple_classes)
-               break;
-
-            /* Try falling back on on the default class */
-            state->class = nir_preamble_class_general;
-            c = state->class;
-            size[c] = ALIGN_POT(size[c], state->align);
-            if (size[c] + state->size > options->preamble_storage_size[c])
-               continue;
-         }
-
-         state->offset = size[c];
-         size[c] += state->size;
-
-         b->cursor = nir_after_instr_and_phis(instr);
-         state->store = nir_store_preamble(b, nir_instr_def(instr), .base = state->offset,
-                                           .preamble_class = state->class);
-         _mesa_hash_table_insert(&candidate_store_map, instr, state->store);
+         state->store = store_candidate(b, state);
+         _mesa_hash_table_insert(&candidate_store_map, state->cloned_instr,
+                                 state->store);
       }
    }
 
@@ -1295,10 +1570,7 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
          } else if (leader->cloned_unconditionally) {
             state->store = leader->store;
          } else {
-            b->cursor = nir_after_instr_and_phis(instr);
-            state->store = nir_store_preamble(b, nir_instr_def(instr),
-                                              .base = state->offset,
-                                              .preamble_class = state->class);
+            state->store = store_candidate(b, state);
             _mesa_hash_table_insert(&candidate_store_map, instr, state->store);
          }
       }
@@ -1325,11 +1597,14 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
          b->cursor = nir_after_instr_and_phis(instr);
 
          nir_def *new_def =
-            nir_load_preamble(b, def->num_components, def->bit_size,
-                              .base = state->offset,
+            nir_load_preamble(b, util_bitcount(state->components),
+                              def->bit_size, .base = state->offset,
                               .preamble_class = state->class);
 
-         nir_def_rewrite_uses(def, new_def);
+         if (new_def->num_components == def->num_components)
+            nir_def_rewrite_uses(def, new_def);
+         else
+            rewrite_uses_trimmed(b, def, new_def, state->components);
          nir_instr_free_and_dce(instr);
       }
    }

@@ -47,8 +47,12 @@ struct Prim {
    bool opaque, aabb;
    unsigned instance, leaf;
    bool paired, second;
+   bool front_face;
 
    unsigned index() const { return leaf * 2 + second; }
+   unsigned geo() const { return leaf % 13 + 1; }
+   float u() const { return (leaf + 1) * 0.03125f; }
+   float v() const { return (instance + 1) * 0.0625f; }
 };
 
 /* In the order hardware finds them. */
@@ -100,6 +104,8 @@ private:
    std::vector<Value> defs;
    const Scene *scene = NULL;
    unsigned position = 0;
+   bool in_instance = false;
+   unsigned current_instance = 0;
 
    uint32_t read(uint32_t address, unsigned bytes = 4)
    {
@@ -140,19 +146,35 @@ private:
          const bool opaque =
             !p.aabb && (override == 0x4800 || (p.opaque && override != 0x9000));
 
-         if (count && (*scene)[position - 1].instance != p.instance) {
-            control |= 1;
-            break;
+         if (in_instance && current_instance != p.instance) {
+            if (count) {
+               control |= 1;
+               break;
+            }
+            /* clique_190: copy level-1 tmax back to world on clean exit. */
+            write(PAYLOAD + 24, read(LEVEL_PAYLOAD + 24));
+            in_instance = false;
          }
-         if (p.t > uif(read(PAYLOAD + 24)))
+         if (!in_instance) {
+            /* instance_push: copy world tmax to level-1 and stage node ptr. */
+            write(LEVEL_PAYLOAD + 24, read(PAYLOAD + 24));
+            write_pointer(QUERY + 9152 + LANE * 6, node);
+            in_instance = true;
+            current_instance = p.instance;
+         }
+         const float level_tmax = uif(read(LEVEL_PAYLOAD + 24));
+         if (opaque ? !(p.t < level_tmax) : p.t > level_tmax)
             continue;
          if (cull_no_opaque && !opaque && !p.opaque)
             continue;
          if (opaque) {
             write(QUERY + 256 + LANE * 8, p.index() | 1u << 30);
-            write(QUERY + 260 + LANE * 8, 0);
+            write(QUERY + 260 + LANE * 8,
+                  (p.geo() & 0xffffffu) | (p.front_face ? 1u << 31 : 0));
+            write(QUERY + 512 + LANE * 8, fui(p.u()));
+            write(QUERY + 516 + LANE * 8, fui(p.v()));
             write_pointer(QUERY + 8960 + LANE * 6, node);
-            write((first_hit ? LEVEL_PAYLOAD : PAYLOAD) + 24, fui(p.t));
+            write(LEVEL_PAYLOAD + 24, fui(p.t));
             if (first_hit) {
                position = scene->size();
                break;
@@ -160,6 +182,8 @@ private:
             continue;
          }
          if (count == QUEUE_SIZE) {
+            /* Mid-instance queue overflow: suspend without clique_190, so
+             * PAYLOAD + 24 is not updated from LEVEL_PAYLOAD + 24. */
             control |= 1;
             break;
          }
@@ -168,10 +192,18 @@ private:
          const uint32_t record = QUERY + 1920 + LANE * 200 + count++ * 20;
          write(record, leaf);
          write(record + 4,
-               leaf >> 32 | (type << 11 | (uint32_t)p.second << 10) << 16);
-         write(record + 8, p.aabb ? fui(p.t) : 0);
+               leaf >> 32 |
+               (type << 11 | (uint32_t)p.second << 10 |
+                (uint32_t)p.front_face << 8) << 16);
+         write(record + 8, p.aabb ? fui(p.t) : fui(p.u()));
+         write(record + 12, p.aabb ? 0 : fui(p.v()));
          write(record + 16, p.aabb ? 0 : fui(p.t));
          write_pointer(QUERY + 9152 + LANE * 6, node);
+      }
+      if (in_instance && !first_hit && !(control & 1)) {
+         /* clique_190 on clean end of traversal. */
+         write(PAYLOAD + 24, read(LEVEL_PAYLOAD + 24));
+         in_instance = false;
       }
       write(QUERY + 1792 + LANE * 4, control | count << 21);
    }
@@ -184,8 +216,10 @@ private:
       }
       if (address >= LEAF_VA) {
          const uint64_t offset = address - LEAF_VA, field = offset % 64;
-         return field == 28 || field == 52 ? offset / 64 * 2
-              : field == 56 ? offset / 64 * 2 + 1 : 0;
+         const unsigned leaf = offset / 64;
+         return field == 28 || field == 52 ? leaf * 2
+              : field == 56 ? leaf * 2 + 1
+              : field == 12 || field == 24 || field == 48 ? leaf % 13 + 1 : 0;
       }
       return address == INDEX_VA ? index : 0;
    }
@@ -319,6 +353,8 @@ private:
          ASSERT_LT(which, scenes.size());
          scene = &scenes[which];
          position = 0;
+         in_instance = false;
+         current_instance = 0;
          launches++;
          traverse();
          break;
@@ -538,6 +574,7 @@ protected:
             p.leaf = l;
             p.paired = !p.aabb && below(2);
             p.second = p.paired && below(2);
+            p.front_face = !p.aabb && below(2);
             scene.push_back(p);
             /* The other triangle of the pair at the same distance. */
             if (p.paired && !p.second && below(2)) {
@@ -660,11 +697,11 @@ protected:
       }
    }
 
-   void compile()
+   void compile(enum agx_chip chip = AGX_CHIP_G17P)
    {
       agx_preprocess_nir(b.shader);
       struct agx_shader_key key = {};
-      key.dev.chip = AGX_CHIP_G17P;
+      key.dev.chip = chip;
       key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
       key.no_preamble = true;
       key.has_scratch = true;
@@ -872,4 +909,331 @@ TEST_F(Gen1RqOverlap, TerminatedQueryLaunchesOnce)
    log(Q_COMMITTED, q, true);
    lower();
    run([](const Launches &l) { launched_once(l.total, 2 + l.r_inits); });
+}
+
+/* Single exclusive query exercising committed_in_scs + cand_in_scs across
+ * triangles, AABBs, opaque hits, and queue refills while verifying all
+ * committed hit attributes (geo, front_face, uv, prim, instance_id, t, type). */
+TEST_F(Gen1RqOverlap, ExclusiveScsStateRandom)
+{
+   nir_def *q = query();
+   initialize(q, 0);
+   run_to_end(Q_CANDIDATE, q);
+   nir_def *htype = load(q, nir_ray_query_value_intersection_type, true);
+   nir_def *ht = load(q, nir_ray_query_value_intersection_t, true);
+   nir_def *hprim = load(q, nir_ray_query_value_intersection_primitive_index, true);
+   nir_def *hinst = load(q, nir_ray_query_value_intersection_instance_id, true);
+   nir_def *hgeo = load(q, nir_ray_query_value_intersection_geometry_index, true);
+   nir_def *hff = nir_b2i32(&b, nir_rq_load(&b, 1, 1, q,
+      .ray_query_value = nir_ray_query_value_intersection_front_face,
+      .committed = true));
+   nir_def *huv = nir_rq_load(&b, 2, 32, q,
+      .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+      .committed = true);
+   nir_store_global(&b, nir_vec4(&b, htype, ht, hprim, hinst),
+                    nir_imm_int64(&b, LOG_VA + Q_COMMITTED * 16));
+   nir_store_global(&b, nir_vec4(&b, hgeo, hff,
+                                 nir_channel(&b, huv, 0),
+                                 nir_channel(&b, huv, 1)),
+                    nir_imm_int64(&b, LOG_VA + R_COMMITTED * 16));
+   lower();
+
+   std::mt19937 rng(9123);
+   for (unsigned i = 0; i < 150; ++i) {
+      SCOPED_TRACE(i);
+      const Scene scene = random_scene(rng);
+      Machine machine({scene});
+      machine.run(b.shader);
+      ASSERT_FALSE(HasFatalFailure());
+      EXPECT_EQ(machine.launches, 1u);
+
+      const auto cands = with_tag(machine.events, Q_CANDIDATE);
+      const auto comm0 = with_tag(machine.events, Q_COMMITTED);
+      const auto comm1 = with_tag(machine.events, R_COMMITTED);
+      ASSERT_EQ(comm0.size(), 1u);
+      ASSERT_EQ(comm1.size(), 1u);
+      check(scene, cands, comm0[0], false);
+
+      if (comm0[0].data[0] != 0) {
+         const Prim *win = NULL;
+         for (const Prim &p : scene) {
+            if (p.instance == comm0[0].data[3] && p.index() == comm0[0].data[2]) {
+               win = &p;
+               break;
+            }
+         }
+         ASSERT_NE(win, nullptr);
+         EXPECT_EQ(comm0[0].data[0], win->aabb ? 2u : 1u);
+         EXPECT_EQ(comm1[0].data[0], win->geo());
+         EXPECT_EQ(comm1[0].data[1], win->aabb ? 0u : (unsigned)win->front_face);
+         EXPECT_EQ(uif(comm1[0].data[2]), win->aabb ? 0.0f : win->u());
+         EXPECT_EQ(uif(comm1[0].data[3]), win->aabb ? 0.0f : win->v());
+      } else {
+         EXPECT_EQ(comm1[0].data[0], 0u);
+         EXPECT_EQ(comm1[0].data[1], 0u);
+         EXPECT_EQ(comm1[0].data[2], 0u);
+         EXPECT_EQ(comm1[0].data[3], 0u);
+      }
+      ASSERT_FALSE(HasFailure());
+   }
+   compile(AGX_CHIP_G15S);
+}
+
+/* Mid-instance queue overflow after an opaque hit: PAYLOAD+24 is stale until
+ * instance exit (clique_190), while LEVEL_PAYLOAD+24 tracks the live tmax.
+ * Verify: (0) software-confirmed hit survives refill against exact-tie opaque,
+ * (1) strictly closer opaque hit on refill overrides software-confirmed hit,
+ * (2) initial opaque hit survives refill when all candidates are rejected,
+ * (3) software-generated AABB hit survives refill against exact-tie opaque. */
+TEST_F(Gen1RqOverlap, ExclusiveScsMidInstanceOverflow)
+{
+   nir_def *q = query();
+   nir_def *which = nir_load_global(&b, 1, 32, nir_imm_int64(&b, INDEX_VA));
+   nir_rq_initialize(&b, q, nir_imm_int64(&b, AS_VA), nir_imm_int(&b, 0),
+                     nir_imm_int(&b, 255),
+                     nir_vec3(&b, nir_u2f32(&b, which),
+                              nir_imm_float(&b, 0), nir_imm_float(&b, 0)),
+                     nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                     nir_imm_float(&b, 100));
+   run_to_end(Q_CANDIDATE, q);
+   nir_def *htype = load(q, nir_ray_query_value_intersection_type, true);
+   nir_def *ht = load(q, nir_ray_query_value_intersection_t, true);
+   nir_def *hprim = load(q, nir_ray_query_value_intersection_primitive_index, true);
+   nir_def *hinst = load(q, nir_ray_query_value_intersection_instance_id, true);
+   nir_def *hgeo = load(q, nir_ray_query_value_intersection_geometry_index, true);
+   nir_def *hff = nir_b2i32(&b, nir_rq_load(&b, 1, 1, q,
+      .ray_query_value = nir_ray_query_value_intersection_front_face,
+      .committed = true));
+   nir_def *huv = nir_rq_load(&b, 2, 32, q,
+      .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+      .committed = true);
+   nir_store_global(&b, nir_vec4(&b, htype, ht, hprim, hinst),
+                    nir_imm_int64(&b, LOG_VA + Q_COMMITTED * 16));
+   nir_store_global(&b, nir_vec4(&b, hgeo, hff,
+                                 nir_channel(&b, huv, 0),
+                                 nir_channel(&b, huv, 1)),
+                    nir_imm_int64(&b, LOG_VA + R_COMMITTED * 16));
+   lower();
+
+   auto mk = [](float t, bool opaque, bool aabb, unsigned leaf, bool ff) {
+      Prim p = {};
+      p.t = t;
+      p.opaque = opaque;
+      p.aabb = aabb;
+      p.instance = 0;
+      p.leaf = leaf;
+      p.front_face = ff;
+      return p;
+   };
+
+   /* Scene 0: opaque 6.0 -> 10 cands incl. accepted leaf 3 (idx 6) at 4.0 ->
+    * 11th cand forces mid-instance suspend -> exact-tie opaque leaf 12 at 4.0. */
+   Scene s0;
+   s0.push_back(mk(6.0f, true, false, 0, true));
+   for (unsigned l = 1; l <= 10; ++l)
+      s0.push_back(mk(l == 3 ? 4.0f : 5.5f, false, false, l, l == 3 ? false : true));
+   s0.push_back(mk(5.0f, false, false, 11, false));
+   s0.push_back(mk(4.0f, true, false, 12, true));
+
+   /* Scene 1: same + strictly closer opaque leaf 13 at 3.0 on refill. */
+   Scene s1 = s0;
+   s1.push_back(mk(3.0f, true, false, 13, true));
+
+   /* Scene 2: opaque 6.0 -> 11 rejected cands forcing suspend -> opaque 7.0. */
+   Scene s2;
+   s2.push_back(mk(6.0f, true, false, 0, true));
+   for (unsigned k = 0; k < 11; ++k) {
+      /* Leaves whose index (leaf*2) has (idx % 8) < 6 -> rejected. */
+      unsigned leaf = k * 4 + 1;
+      s2.push_back(mk(5.5f, false, false, leaf, false));
+   }
+   s2.push_back(mk(7.0f, true, false, 50, false));
+
+   /* Scene 3: AABB leaf 3 (idx 6 -> generates t=4.25) + 10 rejected cands ->
+    * mid-instance suspend -> exact-tie opaque leaf 12 at 4.25. */
+   Scene s3;
+   s3.push_back(mk(4.0f, false, true, 3, false));
+   for (unsigned k = 0; k < 10; ++k) {
+      unsigned leaf = k * 4 + 1;
+      s3.push_back(mk(3.5f, false, false, leaf, true));
+   }
+   s3.push_back(mk(4.25f, true, false, 12, true));
+
+   std::vector<Scene> scenes = {s0, s1, s2, s3};
+   struct Expected {
+      unsigned type;
+      float t;
+      unsigned prim, geo, ff;
+      float u, v;
+   } expected[4] = {
+      {1, 4.0f,  6,  3 % 13 + 1, 0, 4 * 0.03125f,  0.0625f},
+      {1, 3.0f, 26, 13 % 13 + 1, 1, 14 * 0.03125f, 0.0625f},
+      {1, 6.0f,  0,  0 % 13 + 1, 1, 1 * 0.03125f,  0.0625f},
+      {2, 4.25f, 6,  3 % 13 + 1, 0, 0.0f,          0.0f},
+   };
+
+   for (unsigned si = 0; si < 4; ++si) {
+      SCOPED_TRACE(si);
+      Machine machine(scenes);
+      machine.index = si;
+      machine.run(b.shader);
+      ASSERT_FALSE(HasFatalFailure());
+      EXPECT_EQ(machine.launches, 1u);
+      const auto comm0 = with_tag(machine.events, Q_COMMITTED);
+      const auto comm1 = with_tag(machine.events, R_COMMITTED);
+      ASSERT_EQ(comm0.size(), 1u);
+      ASSERT_EQ(comm1.size(), 1u);
+      EXPECT_EQ(comm0[0].data[0], expected[si].type);
+      EXPECT_EQ(uif(comm0[0].data[1]), expected[si].t);
+      EXPECT_EQ(comm0[0].data[2], expected[si].prim);
+      EXPECT_EQ(comm0[0].data[3], 0u);
+      EXPECT_EQ(comm1[0].data[0], expected[si].geo);
+      EXPECT_EQ(comm1[0].data[1], expected[si].ff);
+      EXPECT_EQ(uif(comm1[0].data[2]), expected[si].u);
+      EXPECT_EQ(uif(comm1[0].data[3]), expected[si].v);
+   }
+}
+
+/* Exclusive query with TerminateOnFirstHitKHR. */
+TEST_F(Gen1RqOverlap, ExclusiveScsTerminateOnFirstHit)
+{
+   nir_def *q = query();
+   initialize(q, 0, SpvRayFlagsTerminateOnFirstHitKHRMask);
+   run_to_end(Q_CANDIDATE, q);
+   log(Q_COMMITTED, q, true);
+   lower();
+
+   std::mt19937 rng(4242);
+   for (unsigned i = 0; i < 150; ++i) {
+      SCOPED_TRACE(i);
+      const Scene scene = random_scene(rng);
+      Machine machine({scene});
+      machine.run(b.shader);
+      ASSERT_FALSE(HasFatalFailure());
+      EXPECT_EQ(machine.launches, 1u);
+      const auto cands = with_tag(machine.events, Q_CANDIDATE);
+      const auto comm = with_tag(machine.events, Q_COMMITTED);
+      ASSERT_EQ(comm.size(), 1u);
+      check(scene, cands, comm[0], true);
+   }
+}
+
+/* Sequential queries where q0 hits (populating SCS 256/512/8960) and q1 misses,
+ * plus committed reads inside q0's proceed loop before and after confirm. */
+TEST_F(Gen1RqOverlap, ExclusiveScsMissSafetyAndInLoopCommittedRead)
+{
+   nir_def *q0 = query(), *q1 = query();
+   initialize(q0, 0);
+   loop([&] { return nir_rq_proceed(&b, 1, q0); }, [&] {
+      /* Read committed prim before confirm, confirm/generate, then read again
+       * to exercise SCS load-reuse invalidation on 256/512/8960 stores. */
+      nir_def *pre_prim =
+         load(q0, nir_ray_query_value_intersection_primitive_index, true);
+      candidate(Q_CANDIDATE, q0);
+      nir_def *post_prim =
+         load(q0, nir_ray_query_value_intersection_primitive_index, true);
+      nir_def *post_type =
+         load(q0, nir_ray_query_value_intersection_type, true);
+      nir_store_global(&b, nir_vec4(&b, pre_prim, post_prim, post_type,
+                                    nir_imm_int(&b, 0)),
+                       nir_imm_int64(&b, LOG_VA + R_START * 16));
+   });
+   log(Q_COMMITTED, q0, true);
+
+   /* Sequential query q1 on an empty scene: committed reads must return zero,
+    * not q0's stale SCS 256/512/8960 words. */
+   initialize(q1, 1);
+   run_to_end(R_CANDIDATE, q1);
+   nir_def *m_type = load(q1, nir_ray_query_value_intersection_type, true);
+   nir_def *m_t = load(q1, nir_ray_query_value_intersection_t, true);
+   nir_def *m_prim = load(q1, nir_ray_query_value_intersection_primitive_index, true);
+   nir_def *m_inst = load(q1, nir_ray_query_value_intersection_instance_id, true);
+   nir_def *m_geo = load(q1, nir_ray_query_value_intersection_geometry_index, true);
+   nir_def *m_uv = nir_rq_load(&b, 2, 32, q1,
+      .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+      .committed = true);
+   nir_store_global(&b, nir_vec4(&b, m_type, m_t, m_prim, m_inst),
+                    nir_imm_int64(&b, LOG_VA + R_COMMITTED * 16));
+   nir_store_global(&b, nir_vec4(&b, m_geo, nir_channel(&b, m_uv, 0),
+                                 nir_channel(&b, m_uv, 1), nir_imm_int(&b, 0)),
+                    nir_imm_int64(&b, LOG_VA + (R_START + 1) * 16));
+   lower();
+
+   Scene hit_scene;
+   Prim p0 = {};
+   p0.t = 5.0f; p0.opaque = false; p0.aabb = false; p0.instance = 2; p0.leaf = 3;
+   p0.front_face = true; /* idx 6 -> accepted */
+   Prim p1 = {};
+   p1.t = 3.0f; p1.opaque = false; p1.aabb = false; p1.instance = 1; p1.leaf = 7;
+   p1.front_face = false; /* idx 14 -> accepted, closer */
+   hit_scene.push_back(p0);
+   hit_scene.push_back(p1);
+   Scene empty_scene;
+
+   Machine machine({hit_scene, empty_scene});
+   machine.run(b.shader);
+   ASSERT_FALSE(HasFatalFailure());
+   EXPECT_EQ(machine.launches, 2u);
+
+   const auto in_loop = with_tag(machine.events, R_START);
+   ASSERT_EQ(in_loop.size(), 2u);
+   /* Before confirming p0: no committed hit (pre_prim=0); after: prim=6. */
+   EXPECT_EQ(in_loop[0].data[0], 0u);
+   EXPECT_EQ(in_loop[0].data[1], 6u);
+   EXPECT_EQ(in_loop[0].data[2], 1u);
+   /* Before confirming p1: committed prim is still 6; after: prim=14. */
+   EXPECT_EQ(in_loop[1].data[0], 6u);
+   EXPECT_EQ(in_loop[1].data[1], 14u);
+   EXPECT_EQ(in_loop[1].data[2], 1u);
+
+   const auto q1_c0 = with_tag(machine.events, R_COMMITTED);
+   const auto q1_c1 = with_tag(machine.events, R_START + 1);
+   ASSERT_EQ(q1_c0.size(), 1u);
+   ASSERT_EQ(q1_c1.size(), 1u);
+   EXPECT_EQ(q1_c0[0].data[0], 0u);
+   EXPECT_EQ(uif(q1_c0[0].data[1]), 100.0f);
+   EXPECT_EQ(q1_c0[0].data[2], 0u);
+   EXPECT_EQ(q1_c0[0].data[3], 0u);
+   EXPECT_EQ(q1_c1[0].data[0], 0u);
+   EXPECT_EQ(q1_c1[0].data[1], 0u);
+   EXPECT_EQ(q1_c1[0].data[2], 0u);
+}
+
+/* Exercises committed_in_scs=true with cand_in_scs=false (due to reading
+ * candidate_aabb_opaque) and a non-fused proceed loop. */
+TEST_F(Gen1RqOverlap, ExclusiveScsAabbOpaqueAndNonFused)
+{
+   nir_def *q = query();
+   initialize(q, 0);
+   nir_variable *steps = nir_local_variable_create(b.impl, glsl_uint_type(), "steps");
+   nir_store_var(&b, steps, nir_imm_int(&b, 0), 1);
+   nir_push_loop(&b);
+   nir_def *n = nir_load_var(&b, steps);
+   nir_break_if(&b, nir_uge_imm(&b, n, 10000));
+   nir_store_var(&b, steps, nir_iadd_imm(&b, n, 1), 1);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+   nir_def *op = nir_rq_load(&b, 1, 1, q,
+      .ray_query_value = nir_ray_query_value_intersection_candidate_aabb_opaque,
+      .committed = false);
+   nir_store_global(&b, nir_b2i32(&b, op),
+                    nir_imm_int64(&b, LOG_VA + R_START * 16));
+   candidate(Q_CANDIDATE, q);
+   nir_pop_loop(&b, NULL);
+   log(Q_COMMITTED, q, true);
+   lower();
+
+   std::mt19937 rng(7331);
+   for (unsigned i = 0; i < 150; ++i) {
+      SCOPED_TRACE(i);
+      const Scene scene = random_scene(rng);
+      Machine machine({scene});
+      machine.run(b.shader);
+      ASSERT_FALSE(HasFatalFailure());
+      EXPECT_EQ(machine.launches, 1u);
+      const auto cands = with_tag(machine.events, Q_CANDIDATE);
+      const auto comm = with_tag(machine.events, Q_COMMITTED);
+      ASSERT_EQ(comm.size(), 1u);
+      check(scene, cands, comm[0], false);
+   }
+   compile(AGX_CHIP_G15S);
 }

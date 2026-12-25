@@ -545,19 +545,21 @@ agx3_cdm_barrier_wide_visibility_grounded(enum agx_chip chip)
 
 #define AGX3_CDM_BARRIER_WIDE_VISIBILITY UINT32_C(0x0002009e)
 
-/* Cache-scope bits 4:2 of the CDM barrier word, set only on a strong (flags 5)
- * record.  Bit 4 writes the GPU's cached data back to memory: the GPU caches
- * are tagged by virtual address, so without it a write is visible only to
- * later reads through the same mapping, and a read of the same memory
- * through another mapping (a sparse binding and a plain buffer over the same
- * pages, or a sparse buffer's read-only shadow) returns stale memory.  The
- * host reads memory, so host availability needs it too.  Bits 3:2 are the
- * lower cache-scope bits that both Apple-grounded forms set together with
- * bit 4: HAL300's memory-visibility record (0x6000157c) and the G15/G16G
- * wide-visibility word (AGX3_CDM_BARRIER_WIDE_VISIBILITY, bits 7, 4:1 and
- * 17).  On G17P, bit 4 alone was enough on hardware and bits 3:2 alone had no
- * effect; the record keeps the grounded three-bit form. */
+/* Cache-scope bits 4:2 of the CDM barrier word.  Bit 4 writes the GPU's
+ * cached data back to memory: the GPU caches are tagged by virtual address,
+ * so without it a write is visible only to later reads through the same
+ * mapping, and a read of the same memory through another mapping (a sparse
+ * binding and a plain buffer over the same pages, or a sparse buffer's
+ * read-only shadow) returns stale memory.  The host reads memory, so host
+ * availability needs it too.  Bits 3:2 are the lower cache-scope bits that
+ * both Apple-grounded forms set together with bit 4: HAL300's
+ * memory-visibility record (0x6000157c) and the G15/G16G wide-visibility word
+ * (AGX3_CDM_BARRIER_WIDE_VISIBILITY, bits 7, 4:1 and 17).  On G17P, bit 4
+ * alone was enough on hardware and bits 3:2 alone had no effect; strong
+ * flushes keep the grounded three-bit form.  On multi-die M5 (G17D), the
+ * ordering record (flags 0) emits bit 4 alone (0x60000170). */
 #define AGX3_CDM_BARRIER_FLUSH_MEMORY UINT32_C(0x0000001c)
+#define AGX3_CDM_BARRIER_FLUSH_MEMORY_BIT4 UINT32_C(0x00000010)
 
 /* Where the memory-scope flush is grounded: HAL300 (G17G/G17S/G17C) from
  * Apple's emitter, and G17P (HAL200) from a hardware A/B in which only the
@@ -579,6 +581,18 @@ agx3_cdm_barrier_flush_memory_flags(enum agx_chip chip, uint8_t flags)
    return flags == 5 ||
           (flags == 0 &&
            agx_chip_has_record(chip, AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY));
+}
+
+/* Cache-scope bits packed for a memory-scoped barrier.  Chips whose ordering
+ * record carries memory scope (G17D) emit bit 4 alone (0x60000170) for
+ * flags 0; strong flushes (flags 5) keep the grounded three-bit mask. */
+static inline uint32_t
+agx3_cdm_barrier_flush_memory_mask(enum agx_chip chip, uint8_t flags)
+{
+   return flags == 0 &&
+                agx_chip_has_record(chip, AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY)
+             ? AGX3_CDM_BARRIER_FLUSH_MEMORY_BIT4
+             : AGX3_CDM_BARRIER_FLUSH_MEMORY;
 }
 
 static inline uint32_t
@@ -612,7 +626,10 @@ agx3_cdm_barrier_pack(const struct agx3_cdm_barrier_info *info,
       packed, agx3_cdm_barrier_word(info->flags) |
                  (info->wide_visibility ? AGX3_CDM_BARRIER_WIDE_VISIBILITY
                                         : 0) |
-                 (info->flush_memory ? AGX3_CDM_BARRIER_FLUSH_MEMORY : 0));
+                 (info->flush_memory
+                     ? agx3_cdm_barrier_flush_memory_mask(info->chip,
+                                                          info->flags)
+                     : 0));
    return true;
 }
 
@@ -638,21 +655,21 @@ agx3_cdm_barrier_unpack(enum agx_chip chip, const void *packed,
       word &= ~AGX3_CDM_BARRIER_WIDE_VISIBILITY;
    }
 
-   const bool flush_memory = (word & AGX3_CDM_BARRIER_FLUSH_MEMORY) ==
-                             AGX3_CDM_BARRIER_FLUSH_MEMORY;
-   if ((word & AGX3_CDM_BARRIER_FLUSH_MEMORY) &&
-       (!agx3_cdm_barrier_flush_memory_grounded(chip) || !flush_memory))
-      return false;
-   const uint32_t optional_mask = UINT32_C(0x00001c02) |
-                                 (flush_memory ? AGX3_CDM_BARRIER_FLUSH_MEMORY
-                                               : 0);
-   if ((word & ~optional_mask) != UINT32_C(0x60000160))
-      return false;
-
    const uint8_t flags = (uint8_t)(((word >> 12) & 0x1) |
                                    ((word >> 10) & 0x2) |
                                    ((word >> 8) & 0x4) |
                                    ((word << 2) & 0x8));
+   const uint32_t fm_bits = word & AGX3_CDM_BARRIER_FLUSH_MEMORY;
+   const uint32_t expected_fm = agx3_cdm_barrier_flush_memory_mask(chip, flags);
+   const bool flush_memory = fm_bits == expected_fm;
+   if (fm_bits &&
+       (!agx3_cdm_barrier_flush_memory_grounded(chip) || !flush_memory))
+      return false;
+   const uint32_t optional_mask = UINT32_C(0x00001c02) |
+                                 (flush_memory ? expected_fm : 0);
+   if ((word & ~optional_mask) != UINT32_C(0x60000160))
+      return false;
+
    if (!agx3_cdm_barrier_flags_grounded(chip, flags))
       return false;
 

@@ -139,7 +139,8 @@ int
 main(void)
 {
    const char *chip = getenv("ASAHI_SHIM_CHIP");
-   CHECK(chip && !strncmp(chip, "g17s", 4));
+   const bool is_g18g = chip && !strcmp(chip, "g18g");
+   CHECK(is_g18g || (chip && !strncmp(chip, "g17s", 4)));
    const char *no_msaa_zls = getenv("ASAHI_SHIM_NO_M5_MSAA_ZLS_COMPRESSION");
    const bool msaa_zls_expected = !(no_msaa_zls && !strcmp(no_msaa_zls, "1"));
 
@@ -155,10 +156,11 @@ main(void)
    struct pipe_screen *screen = agx_screen_create(fd, NULL, &config);
    CHECK(screen);
    const struct agx_device *dev = agx_device(screen);
-   CHECK(agx_chip_g17_m5(dev->chip));
+   CHECK(is_g18g ? agx_chip_is_agx3d(dev->chip) : agx_chip_g17_m5(dev->chip));
    const bool msaa_zls =
       dev->params.features & DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION;
-   CHECK(msaa_zls == msaa_zls_expected);
+   if (!is_g18g)
+      CHECK(msaa_zls == msaa_zls_expected);
 
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
    CHECK(pipe);
@@ -218,6 +220,133 @@ main(void)
       .scale = {SIZE / 2, SIZE / 2, 1}, .translate = {SIZE / 2, SIZE / 2, 0},
    };
    pipe->set_viewport_states(pipe, 0, 1, &viewport);
+
+   if (is_g18g) {
+      /* On G18G, 1x Z32_FLOAT, Z16_UNORM (2D), and S8_UINT compress, while
+       * multi-layer Z16_UNORM and multisample depth/stencil stay plain. */
+      struct pipe_resource *colour =
+         create(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 1, PIPE_BIND_RENDER_TARGET);
+      struct pipe_resource *z32 =
+         create(screen, PIPE_FORMAT_Z32_FLOAT, 1, PIPE_BIND_DEPTH_STENCIL);
+      struct pipe_resource *z16 =
+         create(screen, PIPE_FORMAT_Z16_UNORM, 1, PIPE_BIND_DEPTH_STENCIL);
+      struct pipe_resource *s8 =
+         create(screen, PIPE_FORMAT_S8_UINT, 1, PIPE_BIND_DEPTH_STENCIL);
+      struct pipe_resource *z32_ms =
+         create(screen, PIPE_FORMAT_Z32_FLOAT, 4, PIPE_BIND_DEPTH_STENCIL);
+      struct pipe_resource *s8_ms =
+         create(screen, PIPE_FORMAT_S8_UINT, 4, PIPE_BIND_DEPTH_STENCIL);
+      CHECK(compressed(z32));
+      CHECK(compressed(z16));
+      CHECK(compressed(s8));
+      CHECK(!compressed(z32_ms));
+      CHECK(!compressed(s8_ms));
+      render(screen, pipe, colour, z32);
+      render(screen, pipe, colour, z16);
+      render(screen, pipe, colour, s8);
+
+      /* Upload + readback through G18G 1x compressed S8_UINT (PBE write). */
+      struct pipe_box sbox;
+      u_box_2d(0, 0, SIZE, SIZE, &sbox);
+      struct pipe_transfer *sxfer = NULL;
+      void *smap = pipe->texture_map(pipe, s8, 0, PIPE_MAP_WRITE, &sbox, &sxfer);
+      CHECK(smap);
+      memset(smap, 0x5a, sxfer->stride * SIZE);
+      pipe->texture_unmap(pipe, sxfer);
+      flush_and_wait(screen, pipe);
+      CHECK(compressed(s8));
+      pipe_resource_reference(&s8_ms, NULL);
+
+      struct pipe_resource arr_t = {
+         .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_Z32_FLOAT,
+         .width0 = SIZE, .height0 = SIZE, .depth0 = 1, .array_size = 4,
+         .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *arr = screen->resource_create(screen, &arr_t);
+      CHECK(arr && compressed(arr));
+      struct pipe_resource cube_t = arr_t;
+      cube_t.target = PIPE_TEXTURE_CUBE;
+      cube_t.array_size = 6;
+      struct pipe_resource *cube = screen->resource_create(screen, &cube_t);
+      CHECK(cube && compressed(cube));
+
+      /* Multi-layer Z16_UNORM stays plain on G18G so agx_g18_layered_d16_native()
+       * keeps admitting layered D16 cube-array renders (e.g. 64x64x18). */
+      struct pipe_resource z16_arr_t = arr_t;
+      z16_arr_t.format = PIPE_FORMAT_Z16_UNORM;
+      struct pipe_resource *z16_arr = screen->resource_create(screen, &z16_arr_t);
+      CHECK(z16_arr && !compressed(z16_arr));
+
+      struct pipe_resource ca_col_t = {
+         .target = PIPE_TEXTURE_CUBE_ARRAY, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 64, .height0 = 64, .depth0 = 1, .array_size = 18,
+         .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource ca_z16_t = {
+         .target = PIPE_TEXTURE_CUBE_ARRAY, .format = PIPE_FORMAT_Z16_UNORM,
+         .width0 = 64, .height0 = 64, .depth0 = 1, .array_size = 18,
+         .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource ca_z32_t = ca_z16_t;
+      ca_z32_t.format = PIPE_FORMAT_Z32_FLOAT;
+      struct pipe_resource *ca_col = screen->resource_create(screen, &ca_col_t);
+      struct pipe_resource *ca_z16 = screen->resource_create(screen, &ca_z16_t);
+      struct pipe_resource *ca_z32 = screen->resource_create(screen, &ca_z32_t);
+      CHECK(ca_col && ca_z16 && !compressed(ca_z16) && ca_z32 && compressed(ca_z32));
+
+      struct pipe_framebuffer_state lfb = {
+         .width = 64, .height = 64, .layers = 18, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = ca_col, .format = ca_col->format,
+                      .first_layer = 0, .last_layer = 17},
+         .zsbuf = {.texture = ca_z16, .format = ca_z16->format,
+                   .first_layer = 0, .last_layer = 17},
+      };
+      union pipe_color_union clear_col = {.f = {0.25f, 0.5f, 0.75f, 1.0f}};
+      pipe->set_framebuffer_state(pipe, &lfb);
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, 0xf, 0, NULL,
+                  &clear_col, 1.0, 0);
+      flush_and_wait(screen, pipe);
+
+      lfb.zsbuf.texture = ca_z32;
+      lfb.zsbuf.format = ca_z32->format;
+      pipe->set_framebuffer_state(pipe, &lfb);
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, 0xf, 0, NULL,
+                  &clear_col, 1.0, 0);
+      flush_and_wait(screen, pipe);
+      pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){0});
+
+      printf("%s: 1x Z32F/Z16(2D)/S8 compressed, multi-layer Z16/4x plain\n", chip);
+
+      pipe_resource_reference(&ca_z32, NULL);
+      pipe_resource_reference(&ca_z16, NULL);
+      pipe_resource_reference(&ca_col, NULL);
+      pipe_resource_reference(&z16_arr, NULL);
+      pipe_resource_reference(&cube, NULL);
+      pipe_resource_reference(&arr, NULL);
+      pipe_resource_reference(&z32_ms, NULL);
+      pipe_resource_reference(&s8, NULL);
+      pipe_resource_reference(&z16, NULL);
+      pipe_resource_reference(&z32, NULL);
+      pipe_resource_reference(&colour, NULL);
+      pipe->bind_vs_state(pipe, NULL);
+      pipe->bind_fs_state(pipe, NULL);
+      pipe->bind_vertex_elements_state(pipe, NULL);
+      pipe->bind_blend_state(pipe, NULL);
+      pipe->bind_depth_stencil_alpha_state(pipe, NULL);
+      pipe->bind_rasterizer_state(pipe, NULL);
+      pipe->set_vertex_buffers(pipe, 0, NULL);
+      pipe->delete_vs_state(pipe, vs);
+      pipe->delete_fs_state(pipe, fs);
+      pipe->delete_vertex_elements_state(pipe, vertex_elements);
+      pipe->delete_blend_state(pipe, blend_state);
+      pipe->delete_depth_stencil_alpha_state(pipe, zsa_state);
+      pipe->delete_rasterizer_state(pipe, raster_state);
+      pipe_resource_reference(&buffer, NULL);
+      pipe->destroy(pipe);
+      screen->destroy(screen);
+      close(fd);
+      return 0;
+   }
 
    static const unsigned sample_counts[] = {1, 2, 4};
    for (unsigned i = 0; i < ARRAY_SIZE(sample_counts); ++i) {

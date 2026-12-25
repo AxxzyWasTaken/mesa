@@ -12,7 +12,7 @@ TEST = os.path.abspath(sys.argv.pop(1))
 BACKENDS = ("MULTI_FILE", "SINGLE_FILE", "DATABASE")
 
 # Two bits for each hint that is a mask.
-HINTS = {"border": 1, "min_lod": 1 << 23 | 1, "sparse_bda": 1, "lod_bias": 3,
+HINTS = {"min_lod": 1 << 23 | 1, "sparse_bda": 1, "lod_bias": 3,
          "long_texel": 3}
 NONE = dict.fromkeys(HINTS, 0)
 
@@ -29,7 +29,7 @@ class Hints:
             self.env["MESA_DISK_CACHE_" + backend] = str(backend == self.backend).lower()
 
     def run_program(self, name, build=1, gpu="16S", env={}, old_long_texel=False,
-                    **hints):
+                    old_border=False, **hints):
         """Set hints in one process and return those that it started with."""
         # Wine passes the Windows path of the program as argv[0].
         argv = [f"Z:\\Games\\{name}", str(build), gpu]
@@ -37,6 +37,8 @@ class Hints:
             argv.append("--no-name")
         if old_long_texel:
             argv.append("--old-long-texel")
+        if old_border:
+            argv.append("--old-border")
         argv += [f"{hint}={bits}" for hint, bits in hints.items()]
         output = subprocess.run(argv, executable=TEST, env=self.env | env,
                                 check=True, stdout=subprocess.PIPE, text=True).stdout
@@ -78,6 +80,11 @@ class Hints:
         self.assertEqual(self.run_program("a.exe"), NONE)
         self.run_program("a.exe", long_texel=2)
         self.assertEqual(self.run_program("a.exe"), NONE | {"long_texel": 2})
+
+    def test_old_border_ignored(self):
+        # Border emulation is descriptor-scoped; stale "border" hints must be ignored.
+        self.run_program("a.exe", old_border=True)
+        self.assertEqual(self.run_program("a.exe"), NONE)
 
     def test_unnamed_program(self):
         for name in ("", None):

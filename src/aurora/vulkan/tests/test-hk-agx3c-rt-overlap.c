@@ -313,10 +313,99 @@ test_trace_rays_select_flush(void)
    fixture_fini(&f);
 }
 
+/* Indirect trace setup on M5: single-die M5 (G17S) uses a weak tail when not
+ * aliased or forced by FULLCDMBARRIER, while dual-die G17D keeps a strong
+ * memory-scoped tail. */
+static void
+test_trace_rays_indirect_setup_barriers(enum agx_chip chip)
+{
+   struct fixture f = {0};
+   fixture_init(&f);
+   f.dev.dev.chip = chip;
+   if (chip == AGX_CHIP_G17D) {
+      f.dev.dev.params.num_clusters_total = 8;
+      f.dev.dev.params.num_dies = 2;
+   }
+   struct hk_cmd_buffer *cmd = f.cmd;
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   f.cs.sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
+   list_addtail(&f.cs.node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.cs, true);
+
+   struct agx_precompiled_shader setup = {
+      .b.workgroup = {1, 1, 1},
+      .bo = f.linked.b.bo,
+      .ptr = f.linked.b.bo->va->addr,
+      .info = {.main_size = 256, .nr_gprs = 16, .agx3_staging_known = true},
+   };
+   f.dev.bg_eot.precomp[LIBAGX_TRACE_RAYS_INDIRECT_SETUP] = &setup;
+
+   f.shader.b.info.uses_ray_traversal = true;
+   f.shader.b.info.ray_traversal_depth_nonzero = true;
+   f.shader.b.info.workgroup_size[0] = 32;
+   f.shader.b.info.workgroup_size[1] = 1;
+   f.shader.b.info.workgroup_size[2] = 1;
+   struct hk_api_shader *api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_COMPUTE, 0));
+   assert(api);
+   api->vk.stage = MESA_SHADER_COMPUTE;
+   api->variants[0] = f.shader;
+   struct hk_rt_kernel kernel = {.shader = api, .raygen_handle_index = 1};
+   struct hk_ray_tracing_pipeline pipeline = {
+      .kernel_count = 1, .kernels = &kernel,
+   };
+   cmd->rt.pipeline = &pipeline;
+
+   const unsigned setup_words = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE / 4;
+   const unsigned indirect_words =
+      (AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE + 12u + AGX3_CDM_BARRIER_SIZE) / 4;
+   const uint32_t weak = 0x60000160, weak_memory = 0x60000170,
+                  strong_memory = 0x6000157c;
+   const bool single_die = chip != AGX_CHIP_G17D;
+
+   uint32_t *start = f.cs.current;
+   hk_CmdTraceRaysIndirect2KHR(cb, 0x123456000ull);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   assert(f.cs.current == start + setup_words + indirect_words);
+   assert(start[setup_words - 1] == (single_die ? weak : strong_memory));
+   assert(((const uint32_t *)f.cs.current)[-1] ==
+          (single_die ? weak : weak_memory));
+   assert(f.cs.anatomy_m5_strong_tails == (single_die ? 0u : 1u));
+   assert(!cmd->state.cs.cdm_stream_has_images);
+
+   if (single_die) {
+      f.dev.may_alias_memory = true;
+      start = f.cs.current;
+      hk_CmdTraceRaysIndirect2KHR(cb, 0x234567000ull);
+      assert(!vk_command_buffer_has_error(&cmd->vk));
+      assert(f.cs.current == start + setup_words + indirect_words);
+      assert(start[setup_words - 1] == strong_memory);
+      assert(f.cs.anatomy_m5_strong_tails == 1u);
+      f.dev.may_alias_memory = false;
+
+      f.dev.perftest = HK_PERF_FULLCDMBARRIER;
+      start = f.cs.current;
+      hk_CmdTraceRaysIndirect2KHR(cb, 0x345678000ull);
+      assert(!vk_command_buffer_has_error(&cmd->vk));
+      assert(f.cs.current == start + setup_words + indirect_words);
+      assert(start[setup_words - 1] == strong_memory);
+      assert(f.cs.anatomy_m5_strong_tails == 2u);
+      f.dev.perftest = 0;
+   }
+
+   cmd->rt.pipeline = NULL;
+   free(api);
+   hk_sync_forget_stream(cmd, &f.cs);
+   list_del(&f.cs.node);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
    test_trace_rays_select_flush();
+   test_trace_rays_indirect_setup_barriers(AGX_CHIP_G17S);
+   test_trace_rays_indirect_setup_barriers(AGX_CHIP_G17D);
 
    struct fixture f = {0};
    fixture_init(&f);

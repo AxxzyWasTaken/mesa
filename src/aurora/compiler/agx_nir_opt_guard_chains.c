@@ -75,6 +75,7 @@
 #include "util/set.h"
 #include "util/u_dynarray.h"
 #include "agx_nir.h"
+#include "agx_nir_lanes.h"
 
 #define MAX_PREFIX_INSTRS        24u
 #define MAX_PREFIX_LOADS         4u
@@ -257,29 +258,18 @@ block_is_phis_only(const nir_block *block)
    return true;
 }
 
+/* Unlike agx_nir_lane_dependent(), this lets ray traversal through. */
 static bool
 instr_is_lane_dependent(const nir_intrinsic_instr *intr)
 {
-   if (nir_intrinsic_infos[intr->intrinsic].flags &
-       (NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP))
+   if (agx_nir_reads_active_lanes(intr))
       return true;
    switch (intr->intrinsic) {
-   case nir_intrinsic_load_active_subgroup_invocation_agx:
-   case nir_intrinsic_load_active_subgroup_count_agx:
-   case nir_intrinsic_quad_ballot_agx:
-   case nir_intrinsic_is_helper_invocation:
-   case nir_intrinsic_load_helper_invocation:
    case nir_intrinsic_demote:
    case nir_intrinsic_demote_if:
    case nir_intrinsic_demote_samples:
    case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:
-   case nir_intrinsic_ddx:
-   case nir_intrinsic_ddy:
-   case nir_intrinsic_ddx_fine:
-   case nir_intrinsic_ddy_fine:
-   case nir_intrinsic_ddx_coarse:
-   case nir_intrinsic_ddy_coarse:
    case nir_intrinsic_barrier:
       return true;
    default:

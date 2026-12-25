@@ -44,6 +44,12 @@ struct hk_sampler {
     * (mag/min filter, anisotropy, comparison, unnormalized coordinates, YCbCr,
     * reduction mode) makes +1/64 a no-op at explicit level 0. */
    bool d3d_nearest_mip_noop_at_zero;
+   /* Provably identity-safe when sampling pixel centers at mip 0 of a 2D
+    * image (isotropic, non-compare, normalized, zero API bias, weighted
+    * average, no border/YCbCr/min-max emulation, and non-border wrap when
+    * linear-filtered). */
+   bool copy_1to1_safe;
+   bool copy_1to1_safe_noted;
 
    uint8_t plane_count;
    uint16_t lod_bias_fp16;
@@ -64,6 +70,10 @@ struct hk_sampler {
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_sampler, vk.base, VkSampler,
                                VK_OBJECT_TYPE_SAMPLER)
+
+VkBorderColor hk_fold_custom_border_color(enum agx_chip chip,
+                                          bool scaled_sampling,
+                                          const VkSamplerCreateInfo *info);
 
 /* VK_EXT_descriptor_buffer capture/replay data of a sampler: each plane's
  * sampler heap indices plus one, 0 for none. */

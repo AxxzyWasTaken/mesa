@@ -555,7 +555,8 @@ hk_frame_anatomy_init(struct hk_device *dev)
            "hardware command index in the submit.\n"
            "# rtN=<format>:<bg><eot>:<api load><api store>:<c|u>[/spill]  bg: "
            "-none C clear L load; eot: -none S store; api load: L C D N; api "
-           "store: S D N; c compressed u uncompressed; '?' unknown\n"
+           "store: S D N; c compressed u uncompressed; '?' unknown; a stream "
+           "without pass=.E stores for the next one, whatever the api store\n"
            "# z/s=<fmt>:<L|-><S|->:<c|u>  (ZLS control as submitted)  "
            "pass=<B|.><E|.> B: stream begins the API pass, E: ends it; '..' "
            "is a continuation; xcb=<n>: n command buffers packed into this "
@@ -765,6 +766,30 @@ hk_fa_hw_char(unsigned op)
 }
 
 void
+hk_frame_anatomy_format_rt_ops(char buf[HK_FA_RT_OPS_SIZE], uint8_t bg,
+                               uint8_t eot)
+{
+   static const char load_c[4] = {'L', 'C', 'D', 'N'};
+   static const char store_c[4] = {'S', 'D', 'N', '?'};
+   if (!(bg & HK_FA_OP_PRESENT)) {
+      memcpy(buf, "??:??", HK_FA_RT_OPS_SIZE);
+      return;
+   }
+
+   /* If a render continues in another pass instance, its background program is
+    * that of the first instance and its end-of-tile program that of the last
+    * one. An attachment whose store the driver left out has no end-of-tile
+    * summary. */
+   const uint8_t store = eot & HK_FA_OP_PRESENT ? eot : bg;
+   buf[0] = hk_fa_hw_char(HK_FA_OP_HW(bg));
+   buf[1] = hk_fa_hw_char(HK_FA_OP_HW(eot));
+   buf[2] = ':';
+   buf[3] = load_c[HK_FA_OP_LOAD(bg)];
+   buf[4] = store_c[HK_FA_OP_STORE(store)];
+   buf[5] = '\0';
+}
+
+void
 hk_frame_anatomy_dump_nir(struct hk_device *dev, const struct hk_shader *shader,
                           struct nir_shader *nir, unsigned stage)
 {
@@ -862,7 +887,8 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                         const struct hk_sync_resolved *sync,
                         struct drm_asahi_cmd_render *c, unsigned cmdbuf_index,
                         unsigned command_index, size_t header_offset,
-                        const struct hk_bg_eot *main_bg, const char *cover_miss,
+                        const struct hk_bg_eot *main_bg,
+                        bool cover_elide_z_load, const char *cover_miss,
                         const struct hk_cover_detail *detail)
 {
    struct hk_frame_anatomy *fa = dev->frame_anatomy;
@@ -907,14 +933,15 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
 
    /* Depth/stencil exactly as the ZLS unit is programmed for this command. */
    agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zls);
+   const bool z_load = zls.z_load && !cover_elide_z_load;
    if (cs->cr.depth.buffer) {
       HK_FA_APPEND(" z=%s:%c%c:%c",
                    zls.z_format == AGX_ZLS_FORMAT_32F ? "z32f" : "z16",
-                   zls.z_load ? 'L' : '-', zls.z_store ? 'S' : '-',
+                   z_load ? 'L' : '-', zls.z_store ? 'S' : '-',
                    cs->cr.depth.meta ? 'c' : 'u');
       /* The load above is recorded; the tiles start from a value the layer
        * holds instead (struct hk_zclear_state). */
-      if (zls.z_load && hk_zclear_stream_starts(cs))
+      if (z_load && hk_zclear_stream_starts(cs))
          HK_FA_APPEND(" zstart=0x%x", cs->zclear.value);
    }
    if (cs->cr.stencil.buffer) {
@@ -926,8 +953,9 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
 
    /* The UAPI's tagged 32-bit USC field truncates the GPU VA. Use the
     * actual submit decision, including for programs above 4 GiB. */
-   const bool buffered = main_bg == &cs->cover_draw.bg;
-   bool load_store = false;
+   const bool buffered_color = main_bg == &cs->cover_draw.bg;
+   const bool buffered = buffered_color || cover_elide_z_load;
+   bool load_store = z_load && zls.z_store && cs->cover_draw.depth;
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
       const enum pipe_format fmt = cs->tib.logical_format[rt];
       const uint8_t bg = main_bg->anatomy_ops[rt];
@@ -935,19 +963,13 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       if (fmt == PIPE_FORMAT_NONE && !(bg & HK_FA_OP_PRESENT))
          continue;
 
-      static const char load_c[4] = {'L', 'C', 'D', 'N'};
-      static const char store_c[4] = {'S', 'D', 'N', '?'};
-      HK_FA_APPEND(" rt%u=%s:", rt,
-                   fmt == PIPE_FORMAT_NONE ? "none" : util_format_short_name(fmt));
-      if (bg & HK_FA_OP_PRESENT) {
-         load_store |= HK_FA_OP_HW(bg) == 2 && HK_FA_OP_HW(eot) == 3;
-         HK_FA_APPEND("%c%c:%c%c", hk_fa_hw_char(HK_FA_OP_HW(bg)),
-                      hk_fa_hw_char(HK_FA_OP_HW(eot)),
-                      load_c[HK_FA_OP_LOAD(bg)], store_c[HK_FA_OP_STORE(bg)]);
-      } else {
-         HK_FA_APPEND("??:??");
-      }
-      HK_FA_APPEND(":%c%s",
+      char ops[HK_FA_RT_OPS_SIZE];
+      hk_frame_anatomy_format_rt_ops(ops, bg, eot);
+      load_store |= (bg & HK_FA_OP_PRESENT) && HK_FA_OP_HW(bg) == 2 &&
+                    HK_FA_OP_HW(eot) == 3;
+      HK_FA_APPEND(" rt%u=%s:%s:%c%s", rt,
+                   fmt == PIPE_FORMAT_NONE ? "none" : util_format_short_name(fmt),
+                   ops,
                    (cs->cr.color_compressed_mask & BITFIELD_BIT(rt)) ? 'c' : 'u',
                    cs->tib.spilled[rt] ? "/spill" : "");
    }
@@ -1081,8 +1103,14 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       HK_FA_APPEND(" vs_other=%u", cs->anatomy_vs_other);
    if (rec->end_copies)
       HK_FA_APPEND(" ec=%u", rec->end_copies);
-   if (buffered)
+   if (buffered_color && cover_elide_z_load)
+      HK_FA_APPEND(" cov=%x+z input=%s", cs->cover_draw.mask,
+                   cs->cover_draw.ubos[0].mem ? "ubo" : "vbo");
+   else if (buffered_color)
       HK_FA_APPEND(" cov=%x input=%s", cs->cover_draw.mask,
+                   cs->cover_draw.ubos[0].mem ? "ubo" : "vbo");
+   else if (cover_elide_z_load)
+      HK_FA_APPEND(" cov=z input=%s",
                    cs->cover_draw.ubos[0].mem ? "ubo" : "vbo");
    else if (cs->anatomy_covered)
       HK_FA_APPEND(" cov=%x", cs->anatomy_covered);
@@ -1288,6 +1316,13 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
    /* apibar= counts the barriers before the stream was created. */
    if (cs->anatomy_bar_in)
       HK_FA_FMT(" bar_in=%u", cs->anatomy_bar_in);
+   if (cs->anatomy_bar_reads_only)
+      HK_FA_FMT(" bar_ro=%u", cs->anatomy_bar_reads_only);
+   if (cs->anatomy_bar_flush_alias || cs->anatomy_bar_flush_images ||
+       cs->anatomy_bar_flush_other)
+      HK_FA_FMT(" bar_flush=alias:%u,images:%u,other:%u",
+                cs->anatomy_bar_flush_alias, cs->anatomy_bar_flush_images,
+                cs->anatomy_bar_flush_other);
    /* Compute programs, as for fragment programs in render records. */
    for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_fs[i].fs; ++i) {
       const struct hk_shader *prog = cs->anatomy_fs[i].fs;

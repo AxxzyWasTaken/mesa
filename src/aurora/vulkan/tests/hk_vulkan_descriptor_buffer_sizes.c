@@ -6,9 +6,12 @@
  * places element i at i times the largest reported size of the binding's
  * types, and copies descriptors only of 4, 8, 16, 32, 48, 64 or 128 bytes
  * (vkd3d_bindless_find_copy_template); any other size leaves its heap
- * unmapped. So every size it reads must be one of those, and each binding's
- * stride must be exactly that size: the offset of a binding that follows 64
- * elements is 64 strides. A multi-plane sampler binding takes one combined
+ * unmapped. So the size of every binding it makes must be one of those, and
+ * each binding's stride must be exactly the reported size: the offset of a
+ * binding that follows 64 elements is 64 strides. Texel buffers it binds only
+ * with images in one mutable binding, so their own size is free. With the
+ * argument "embedded", the properties must also allow its interleaved heap
+ * (check_embedded()). A multi-plane sampler binding takes one combined
  * image sampler descriptor per plane. vkGetDescriptorEXT must define every
  * byte of the reported size, padding included, since applications copy it
  * whole. Nothing executes on the GPU, so the test also runs under the no-op
@@ -96,8 +99,11 @@ binding_stride(VkDescriptorType type, const VkDescriptorType *mutable_types,
 static void
 check_type(const char *name, VkDescriptorType type, VkDeviceSize size)
 {
-   EXPECT(vkd3d_copies(size), "%s descriptor size %llu is not one vkd3d-proton copies",
-          name, (unsigned long long)size);
+   if (type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
+       type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+      EXPECT(vkd3d_copies(size),
+             "%s descriptor size %llu is not one vkd3d-proton copies", name,
+             (unsigned long long)size);
    VkDeviceSize stride = binding_stride(type, NULL, 0, NULL);
    EXPECT(stride == size, "%s binding stride %llu, descriptor size %llu", name,
           (unsigned long long)stride, (unsigned long long)size);
@@ -136,6 +142,162 @@ check_defined(const char *name, const VkDescriptorGetInfoEXT *info,
    EXPECT(memcmp(a, b, size) == 0,
           "%s descriptor leaves bytes of its %llu undefined", name,
           (unsigned long long)size);
+}
+
+static VkDeviceSize
+max2(VkDeviceSize a, VkDeviceSize b)
+{
+   return a > b ? a : b;
+}
+
+/* vkd3d-proton's interleaved resource heap. If the properties allow it
+ * (vkd3d_bindless_supports_embedded_mutable_type() in libs/vkd3d/state.c),
+ * every D3D12 resource descriptor is one element of a mutable binding: a
+ * buffer view has its texel buffer descriptor at the start of the element and
+ * its storage or uniform buffer descriptor at a fixed offset after it. The
+ * shaders reach the latter through a second set over the same memory, bound at
+ * that offset, and copying a descriptor is one memcpy. Otherwise vkd3d-proton
+ * keeps two arrays and per-descriptor metadata, and each copy looks up which
+ * of them to touch. */
+static void
+check_embedded(const VkPhysicalDeviceDescriptorBufferPropertiesEXT *props,
+               const VkPhysicalDeviceLimits *limits, VkDeviceAddress address)
+{
+   const VkDeviceSize buffer_size =
+      max2(props->robustStorageBufferDescriptorSize,
+           props->robustUniformBufferDescriptorSize);
+   VkDeviceSize texel_size =
+      max2(props->robustUniformTexelBufferDescriptorSize,
+           props->robustStorageTexelBufferDescriptorSize);
+   const VkDeviceSize element =
+      max2(max2(props->sampledImageDescriptorSize,
+                props->storageImageDescriptorSize),
+           max2(texel_size, buffer_size));
+   const VkDeviceSize align = props->descriptorBufferOffsetAlignment;
+
+   if (props->sampledImageDescriptorSize > props->storageImageDescriptorSize)
+      texel_size = max2(texel_size, props->storageImageDescriptorSize);
+   const VkDeviceSize raw_offset = (texel_size + align - 1) / align * align;
+
+   /* Raw buffers are storage buffers, without offset buffers. */
+   EXPECT(limits->minStorageBufferOffsetAlignment <= 4,
+          "storage buffer offset alignment %llu",
+          (unsigned long long)limits->minStorageBufferOffsetAlignment);
+   EXPECT((element & (element - 1)) == 0 && element >= 32,
+          "resource heap element of %llu bytes", (unsigned long long)element);
+   const size_t sampler = props->samplerDescriptorSize;
+   EXPECT((sampler & (sampler - 1)) == 0 && sampler >= 16,
+          "sampler descriptor of %zu bytes", sampler);
+   EXPECT(align <= props->robustStorageBufferDescriptorSize,
+          "set offset alignment %llu exceeds the %zu-byte storage buffer "
+          "descriptor", (unsigned long long)align,
+          props->robustStorageBufferDescriptorSize);
+   EXPECT(raw_offset + buffer_size <= element,
+          "buffer descriptor at %llu does not fit the %llu-byte element",
+          (unsigned long long)raw_offset, (unsigned long long)element);
+   if (raw_offset + buffer_size > element || element > 256)
+      return;
+
+   /* The set of typed descriptors has 64 bytes of storage buffers before the
+    * heap, the set of raw ones nothing (vkd3d_bindless_state_add_binding()).
+    * Both strides must be the element and the raw set's offset, which cancels
+    * the difference, must be aligned. */
+   const VkDescriptorType all[] = {
+      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+   };
+   const VkMutableDescriptorTypeListEXT lists[] = {
+      {0, NULL},
+      {sizeof(all) / sizeof(all[0]), all},
+   };
+   VkDeviceSize heap_offset[2];
+   for (unsigned raw = 0; raw < 2; raw++) {
+      const VkDescriptorSetLayoutBinding bindings[] = {
+         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+          64 / props->robustStorageBufferDescriptorSize, VK_SHADER_STAGE_ALL,
+          NULL},
+         {1, VK_DESCRIPTOR_TYPE_MUTABLE_EXT, COUNT, VK_SHADER_STAGE_ALL, NULL},
+      };
+      VkDescriptorSetLayoutBinding raw_binding = bindings[1];
+      raw_binding.binding = 0;
+      const VkMutableDescriptorTypeCreateInfoEXT mutable_info = {
+         .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+         .mutableDescriptorTypeListCount = raw ? 1 : 2,
+         .pMutableDescriptorTypeLists = raw ? &lists[1] : lists,
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &mutable_info,
+         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+         .bindingCount = raw ? 1 : 2,
+         .pBindings = raw ? &raw_binding : bindings,
+      };
+      VkDescriptorSetLayout layout;
+      CHECK(vkCreateDescriptorSetLayout(dev, &info, NULL, &layout));
+      get_binding_offset(dev, layout, raw ? 0 : 1, &heap_offset[raw]);
+      vkDestroyDescriptorSetLayout(dev, layout, NULL);
+   }
+   EXPECT(binding_stride(VK_DESCRIPTOR_TYPE_MUTABLE_EXT, all,
+                         sizeof(all) / sizeof(all[0]), NULL) == element,
+          "resource heap stride is not the %llu-byte element",
+          (unsigned long long)element);
+   EXPECT((heap_offset[0] + raw_offset - heap_offset[1]) % align == 0,
+          "raw set offset %llu is not a multiple of %llu",
+          (unsigned long long)(heap_offset[0] + raw_offset - heap_offset[1]),
+          (unsigned long long)align);
+
+   /* Neither descriptor of a buffer view may write over the other, in the
+    * order vkd3d-proton writes them or the reverse. */
+   PFN_vkGetDescriptorEXT get_descriptor = (PFN_vkGetDescriptorEXT)
+      vkGetDeviceProcAddr(dev, "vkGetDescriptorEXT");
+   for (unsigned storage = 0; storage < 2; storage++) {
+      const VkDescriptorAddressInfoEXT view = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = address,
+         .range = 4096,
+         .format = VK_FORMAT_R32_UINT,
+      };
+      const VkDescriptorGetInfoEXT texel = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+         .type = storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+                         : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+         .data.pStorageTexelBuffer = &view,
+      };
+      const VkDescriptorGetInfoEXT buffer = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .data.pStorageBuffer = &view,
+      };
+      const size_t size = storage
+                             ? props->robustStorageTexelBufferDescriptorSize
+                             : props->robustUniformTexelBufferDescriptorSize;
+      const size_t ssbo_size = props->robustStorageBufferDescriptorSize;
+      uint8_t alone[256], both[2][256];
+      memset(alone, 0xcd, sizeof(alone));
+      get_descriptor(dev, &texel, size, alone);
+      get_descriptor(dev, &buffer, ssbo_size, alone + raw_offset);
+      memset(both, 0xcd, sizeof(both));
+      get_descriptor(dev, &buffer, ssbo_size, both[0] + raw_offset);
+      get_descriptor(dev, &texel, size, both[0]);
+      get_descriptor(dev, &texel, size, both[1]);
+      get_descriptor(dev, &buffer, ssbo_size, both[1] + raw_offset);
+      uint8_t ssbo[256];
+      get_descriptor(dev, &buffer, ssbo_size, ssbo);
+      for (unsigned order = 0; order < 2; order++) {
+         EXPECT(!memcmp(both[order], alone, element) &&
+                   !memcmp(both[order] + raw_offset, ssbo, ssbo_size),
+                "%s texel buffer and storage buffer descriptors overlap",
+                storage ? "storage" : "uniform");
+      }
+      for (size_t b = element; b < sizeof(alone); b++)
+         EXPECT(both[0][b] == 0xcd && both[1][b] == 0xcd,
+                "byte %zu written past the %llu-byte element", b,
+                (unsigned long long)element);
+   }
 }
 
 /* A three-plane YCbCr sampler: one combined image sampler descriptor per
@@ -211,8 +373,9 @@ check_multiplane(const VkPhysicalDeviceDescriptorBufferPropertiesEXT *props)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+   const bool embedded = argc > 1 && !strcmp(argv[1], "embedded");
    const VkApplicationInfo app = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
       .apiVersion = VK_API_VERSION_1_3,
@@ -241,9 +404,13 @@ main(void)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
       .pNext = &mutable_features,
    };
+   VkPhysicalDeviceBufferDeviceAddressFeatures address_features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+      .pNext = &buffer_features,
+   };
    VkPhysicalDeviceVulkan11Features features11 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
-      .pNext = &buffer_features,
+      .pNext = &address_features,
    };
    VkPhysicalDeviceFeatures2 features = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
@@ -337,6 +504,42 @@ main(void)
       props.robustStorageBufferDescriptorSize,
    };
    check_mutable("raw", raw, 2, raw_sizes);
+
+   if (embedded) {
+      const VkBufferCreateInfo buffer_info = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = 4096,
+         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                  VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+                  VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      };
+      VkBuffer buffer;
+      CHECK(vkCreateBuffer(dev, &buffer_info, NULL, &buffer));
+      VkMemoryRequirements req;
+      vkGetBufferMemoryRequirements(dev, buffer, &req);
+      const VkMemoryAllocateFlagsInfo flags_info = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+      };
+      const VkMemoryAllocateInfo alloc_info = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .pNext = &flags_info,
+         .allocationSize = req.size,
+         .memoryTypeIndex = (uint32_t)__builtin_ctz(req.memoryTypeBits),
+      };
+      VkDeviceMemory memory;
+      CHECK(vkAllocateMemory(dev, &alloc_info, NULL, &memory));
+      CHECK(vkBindBufferMemory(dev, buffer, memory, 0));
+      const VkBufferDeviceAddressInfo address_info = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+         .buffer = buffer,
+      };
+      check_embedded(&props, &props2.properties.limits,
+                     vkGetBufferDeviceAddress(dev, &address_info));
+      vkDestroyBuffer(dev, buffer, NULL);
+      vkFreeMemory(dev, memory, NULL);
+   }
 
    if (features11.samplerYcbcrConversion)
       check_multiplane(&props);

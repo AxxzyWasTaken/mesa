@@ -546,6 +546,21 @@ util_cpu_detect_big_cpus(const uint64_t *caps, unsigned num_cpus,
    }
 }
 
+uint16_t
+util_cpu_detect_min_capacity(const uint64_t *caps, unsigned num_cpus)
+{
+   if (!caps || !num_cpus)
+      return 0;
+
+   uint64_t min_cap = caps[0], max_cap = caps[0];
+   for (unsigned i = 1; i < num_cpus; i++) {
+      min_cap = MIN2(min_cap, caps[i]);
+      max_cap = MAX2(max_cap, caps[i]);
+   }
+
+   return min_cap < max_cap ? MIN2(min_cap, UINT16_MAX) : 0;
+}
+
 static void
 get_cpu_topology(bool zen)
 {
@@ -579,6 +594,8 @@ get_cpu_topology(bool zen)
                                &util_cpu_caps.nr_big_cpus,
                                &util_cpu_caps.big_cpu_capacity,
                                &util_cpu_caps.big_cpu_min_clamp);
+      util_cpu_caps.min_cpu_capacity =
+         util_cpu_detect_min_capacity(caps, util_cpu_caps.max_cpus);
    }
    free(caps);
 #endif

@@ -90,10 +90,46 @@ test_shader_hash(void)
    return 0;
 }
 
+static int
+test_rt_ops(void)
+{
+   enum { NONE, CLEAR, LOAD, STORE };
+   const VkAttachmentLoadOp load = VK_ATTACHMENT_LOAD_OP_LOAD;
+   const VkAttachmentLoadOp clear = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   const VkAttachmentLoadOp any = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   const VkAttachmentStoreOp store = VK_ATTACHMENT_STORE_OP_STORE;
+   const VkAttachmentStoreOp discard = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+#define OPS(...) hk_frame_anatomy_encode_op(true, __VA_ARGS__)
+   const struct {
+      uint8_t bg, eot;
+      const char *expected;
+   } cases[] = {
+      {OPS(LOAD, load, store), OPS(STORE, load, store), "LS:LS"},
+      {OPS(CLEAR, clear, store), OPS(STORE, clear, store), "CS:CS"},
+      {OPS(CLEAR, clear, discard), OPS(NONE, clear, discard), "C-:CD"},
+      {OPS(NONE, any, VK_ATTACHMENT_STORE_OP_NONE),
+       OPS(NONE, any, VK_ATTACHMENT_STORE_OP_NONE), "--:DN"},
+      /* The background is of a pass that discards the attachment, the end of
+       * tile of a later one that continues it and stores. */
+      {OPS(NONE, any, discard), OPS(STORE, load, store), "-S:DS"},
+      /* The driver left out the store. */
+      {OPS(NONE, load, store), 0, "--:LS"},
+      {0, 0, "??:??"},
+   };
+#undef OPS
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      char shown[HK_FA_RT_OPS_SIZE];
+      hk_frame_anatomy_format_rt_ops(shown, cases[i].bg, cases[i].eot);
+      CHECK(!strcmp(shown, cases[i].expected));
+   }
+   return 0;
+}
+
 int
 main(void)
 {
    CHECK(test_shader_hash() == 0);
+   CHECK(test_rt_ops() == 0);
 
    /* 1. Ordinary compute stream: rq=0 m5_rq=0 and no M5 RT phase tags. */
    struct hk_cs plain = {0};
@@ -109,6 +145,8 @@ main(void)
    CHECK(strstr(buf, "m5_as_update=") == NULL);
    CHECK(strstr(buf, "strong_tails=") == NULL);
    CHECK(strstr(buf, "bar_in=") == NULL);
+   CHECK(strstr(buf, "bar_ro=") == NULL);
+   CHECK(strstr(buf, "bar_flush=") == NULL);
 
    /* 2. M5 native ray-query + TraceRays stream (gen1_native_rq == false):
     * rq=1 and m5_rq=1 must both be set, and TraceRays must not double-count
@@ -170,6 +208,8 @@ main(void)
    a.anatomy_m5_strong_tails = 1;
    a.anatomy_strong_tails = 3;
    a.anatomy_bar_in = 2;
+   a.anatomy_bar_reads_only = 1;
+   a.anatomy_bar_flush_alias = 1;
    a.anatomy_api_barriers = 1;
    a.anatomy_api_img = 1;
    a.anatomy_api_src = 0x1;
@@ -186,6 +226,9 @@ main(void)
    b.anatomy_m5_strong_tails = 2;
    b.anatomy_strong_tails = 4;
    b.anatomy_bar_in = 5;
+   b.anatomy_bar_reads_only = 2;
+   b.anatomy_bar_flush_images = 2;
+   b.anatomy_bar_flush_other = 1;
    b.anatomy_api_barriers = 6;
    b.anatomy_api_mem = 6;
    b.anatomy_api_src = 0x2;
@@ -212,7 +255,8 @@ main(void)
    CHECK(a.anatomy_api_src == 0x3);
    hk_frame_anatomy_format_compute(buf, sizeof(buf), NULL, 4, 0, 0, &a, false,
                                    0);
-   CHECK(strstr(buf, " strong_tails=7 bar_in=7") != NULL);
+   CHECK(strstr(buf, " strong_tails=7 bar_in=7 bar_ro=3 "
+                     "bar_flush=alias:1,images:2,other:1") != NULL);
 
    printf("hk frame anatomy m5 rt tagging: ok\n");
    return 0;

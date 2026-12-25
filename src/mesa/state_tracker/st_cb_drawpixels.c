@@ -760,7 +760,7 @@ draw_textured_quad(struct gl_context *ctx, GLint x, GLint y, GLfloat z,
    /* Save only states that have no st_atom — they can't be re-derived. */
    cso_save_state(cso, CSO_BIT_STREAM_OUTPUTS);
 
-   /* rasterizer state: just scissor */
+   /* rasterizer state: just scissor and multisampling */
    {
       struct pipe_rasterizer_state rasterizer;
       memset(&rasterizer, 0, sizeof(rasterizer));
@@ -772,6 +772,7 @@ draw_textured_quad(struct gl_context *ctx, GLint x, GLint y, GLfloat z,
       rasterizer.depth_clip_far = !ctx->Transform.DepthClampFar;
       rasterizer.depth_clamp = !rasterizer.depth_clip_far;
       rasterizer.scissor = ctx->Scissor.EnableFlags;
+      rasterizer.multisample = _mesa_is_multisample_enabled(ctx);
       cso_set_rasterizer(cso, &rasterizer);
    }
 

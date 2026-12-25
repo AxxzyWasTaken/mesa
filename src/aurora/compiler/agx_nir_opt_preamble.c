@@ -299,6 +299,9 @@ instr_cost(nir_instr *instr, const void *data)
    }
 }
 
+#define BRANCH_COST             8.0f
+#define BRANCH_AROUND_LOOP_COST 2.0f
+
 /* Uniform slots run out in big shaders. Code under an if may never run, so
  * divide its claim on them per level: otherwise the many small loads of a
  * cold branch outbid the vectors every fragment reads, and the shader spills
@@ -312,6 +315,19 @@ instr_cost(nir_instr *instr, const void *data)
  * (capped at 64) so uniform loads executed or used inside loops outbid
  * top-level single-use loads when the uniform file fills up.
  *
+ * In fragment shaders, the second if only divides the weight by three more, and
+ * deeper ones do not count. Large material shaders nest the ifs of their
+ * features. With the full discount for every level, even a long chain of
+ * descriptor and constant loads in there was worth less than one instruction at
+ * the top level. Now three loads in a row are worth more than that. Raising the
+ * weight further makes more shaders spill.
+ *
+ * The ifs around a loop only halve the weight of what is in the loop. Most of
+ * them check that the loop has anything to do, or are feature switches. Once
+ * they let the loop run, every iteration repeats its loads and may wait for
+ * them. With the full discount, a load in a loop under three such ifs was worth
+ * less than a single instruction at the top level.
+ *
  * Ray tracing kernels inline their hit shaders many ifs deep and repeat one
  * descriptor table load at dozens of sites. Depth says little about how often
  * those run, so never discount below the weight of two ifs there: what the
@@ -319,7 +335,8 @@ instr_cost(nir_instr *instr, const void *data)
 struct preamble_weight_ctx {
    const struct set *branches;
    const nir_cf_node *top_level_guard;
-   bool traces_rays;
+   /* No code is worth less than this, however many ifs it is in. */
+   float min_weight;
    /* Divides the weight for each branch inside the innermost loop. Below 1
     * it raises the weight: 0.25 makes such a value four times as important.
     */
@@ -362,9 +379,11 @@ cf_list_is_single_empty_block(struct exec_list *list)
    return exec_list_is_empty(&nir_cf_node_as_block(node)->instr_list);
 }
 
-/* Detect a single top-level compute bounds guard (e.g. `if (gid < dims)`)
+/* Detect a dominant top-level compute bounds guard (e.g. `if (gid < dims)`)
  * wrapping > 80% of main's blocks so it does not incur the /8 cold-branch
- * penalty and preserves relative priority against speculative inner branches. */
+ * penalty and preserves relative priority against speculative inner branches.
+ * Small setup ifs (such as `if (local_invocation_index == 0)` shared-memory
+ * initialization) preceding the guard are tolerated. */
 static const nir_cf_node *
 find_top_level_compute_guard(nir_shader *nir)
 {
@@ -375,21 +394,26 @@ find_top_level_compute_guard(nir_shader *nir)
    if (!impl)
       return NULL;
 
+   const unsigned total = count_cf_blocks(&impl->body);
+   if (total == 0)
+      return NULL;
+
    nir_if *guard = NULL;
+   unsigned best_blocks = 0;
    foreach_list_typed(nir_cf_node, node, node, &impl->body) {
       if (node->type == nir_cf_node_loop)
          return NULL;
       if (node->type == nir_cf_node_if) {
-         if (guard)
-            return NULL;
-         guard = nir_cf_node_as_if(node);
+         nir_if *nif = nir_cf_node_as_if(node);
+         const unsigned n = count_cf_blocks(&nif->then_list) +
+                            count_cf_blocks(&nif->else_list);
+         if (n > best_blocks) {
+            best_blocks = n;
+            guard = nif;
+         }
       }
    }
    if (!guard)
-      return NULL;
-
-   const unsigned total = count_cf_blocks(&impl->body);
-   if (total == 0)
       return NULL;
 
    const unsigned then_blocks = count_cf_blocks(&guard->then_list);
@@ -405,6 +429,20 @@ find_top_level_compute_guard(nir_shader *nir)
       return &guard->cf_node;
 
    return NULL;
+}
+
+static float
+agx_profile_loop_branch_cost(nir_shader *nir)
+{
+   /* Prefer the uniforms feeding the inner fog walk, where a dependent load
+    * can drain the loop. In the composite pass, leave room for shared values
+    * above the conditional samples. */
+   const struct agx_shader_profile *profile = agx_shader_profile(nir);
+   if (profile->kind == AGX_PROFILE_FOG)
+      return 0.25f;
+   if (profile->remat == AGX_REMAT_COMPOSITE)
+      return 4.0f;
+   return 2.0f;
 }
 
 static float
@@ -429,11 +467,14 @@ execution_weight(nir_block *block, const void *data)
          weight *= 8.0f;
          past_loop = true;
       } else if (is_branch(wctx->branches, node)) {
-         weight /= (in_loop && !past_loop) ? wctx->loop_branch_cost : 8.0f;
+         if (past_loop)
+            weight /= BRANCH_AROUND_LOOP_COST;
+         else
+            weight /= in_loop ? wctx->loop_branch_cost : BRANCH_COST;
       }
    }
    weight = MIN2(weight, 64.0f);
-   return wctx->traces_rays ? MAX2(weight, 1.0f / 64.0f) : weight;
+   return MAX2(weight, wctx->min_weight);
 }
 
 static void
@@ -895,9 +936,144 @@ traces_rays(nir_shader *nir)
 }
 
 static float
+min_execution_weight(nir_shader *nir)
+{
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      return 1.0f / 24.0f;
+
+   return traces_rays(nir) ? 1.0f / 64.0f : 0.0f;
+}
+
+static unsigned
+block_loop_depth(const nir_block *block)
+{
+   unsigned d = 0;
+   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         d++;
+   }
+   return d;
+}
+
+static float
+agx3c_execution_weight(nir_def *def, const void *data)
+{
+   nir_block *def_blk = nir_def_block(def);
+   float weight = execution_weight(def_blk, data);
+   if (!data)
+      return weight;
+
+   const unsigned def_ld = block_loop_depth(def_blk);
+   nir_foreach_use_including_if(use, def) {
+      nir_block *ub = src_use_block(use);
+      if (block_loop_depth(ub) > def_ld) {
+         float w = execution_weight(ub, data);
+         if (w > weight)
+            weight = w;
+      }
+   }
+   return weight;
+}
+
+static bool
+agx3c_is_load_bonus_instr(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_constant_agx:
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_global_constant:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+agx3c_is_addr_pack_instr(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_pack_64_2x32_split && alu->op != nir_op_pack_64_2x32)
+      return false;
+
+   nir_foreach_use(use, &alu->def) {
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type == nir_instr_type_tex)
+         return true;
+      if (parent->type == nir_instr_type_intrinsic) {
+         switch (nir_instr_as_intrinsic(parent)->intrinsic) {
+         case nir_intrinsic_load_constant_agx:
+         case nir_intrinsic_load_agx:
+         case nir_intrinsic_store_agx:
+         case nir_intrinsic_global_atomic_agx:
+         case nir_intrinsic_global_atomic_swap_agx:
+         case nir_intrinsic_bindless_image_agx:
+         case nir_intrinsic_bindless_sampler_agx:
+            return true;
+         default:
+            break;
+         }
+      }
+   }
+   return false;
+}
+
+static float
+agx3c_span_and_use_multiplier(const nir_def *def, bool count_same_block_uses)
+{
+   const nir_block *def_blk = nir_def_block(def);
+   const nir_cf_node *def_loop = enclosing_loop(def_blk);
+   unsigned min_blk = def_blk->index;
+   unsigned max_blk = def_blk->index;
+   unsigned num_uses = 0;
+   const nir_block *seen[4] = {0};
+   unsigned distinct_use_blocks = 0;
+   bool crosses_loop = false;
+
+   nir_foreach_use_including_if(use, def) {
+      num_uses++;
+      const nir_block *ub = src_use_block(use);
+      if (ub->index < min_blk)
+         min_blk = ub->index;
+      if (ub->index > max_blk)
+         max_blk = ub->index;
+      if (enclosing_loop(ub) != def_loop)
+         crosses_loop = true;
+
+      if (distinct_use_blocks < ARRAY_SIZE(seen)) {
+         bool found = false;
+         for (unsigned i = 0; i < distinct_use_blocks; ++i) {
+            if (seen[i] == ub) {
+               found = true;
+               break;
+            }
+         }
+         if (!found)
+            seen[distinct_use_blocks++] = ub;
+      }
+   }
+
+   float mult = 1.0f;
+   if (count_same_block_uses && num_uses >= 2)
+      mult *= 1.0f + 0.25f * (float)MIN2(num_uses - 1, 4u);
+   else if (!count_same_block_uses && distinct_use_blocks >= 2)
+      mult *= 1.0f + 0.25f * (float)(distinct_use_blocks - 1);
+   if (crosses_loop || (max_blk - min_blk >= 4u) || distinct_use_blocks >= 4u)
+      mult *= 1.5f;
+
+   return MIN2(mult, 2.5f);
+}
+
+static float
 instr_cost_agx3c(nir_instr *instr, const void *data)
 {
-   float weight = execution_weight(instr->block, data);
+   nir_def *def = nir_instr_def(instr);
+   float weight = def ? agx3c_execution_weight(def, data)
+                      : execution_weight(instr->block, data);
    if (instr->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       if (alu->def.bit_size <= 32) {
@@ -908,7 +1084,19 @@ instr_cost_agx3c(nir_instr *instr, const void *data)
             return weight;
       }
    }
-   return instr_cost(instr, data) * weight;
+
+   float base = instr_cost(instr, data);
+   if (def && data) {
+      if (agx3c_is_load_bonus_instr(instr)) {
+         base *= agx3c_span_and_use_multiplier(def, false);
+      } else if (agx3c_is_addr_pack_instr(instr)) {
+         base = 12.0f * agx3c_span_and_use_multiplier(def, true);
+      } else if (instr->type == nir_instr_type_alu &&
+                 nir_instr_as_alu(instr)->op == nir_op_bounds_agx) {
+         base *= agx3c_span_and_use_multiplier(def, true);
+      }
+   }
+   return base * weight;
 }
 
 static float
@@ -1037,19 +1225,50 @@ rewrite_cost_agx3c(nir_def *def, const void *data)
       return 1e30f;
    const struct preamble_weight_ctx *wctx = data;
    nir_block *block = nir_def_block(def);
-   float weight = execution_weight(block, data);
+   float weight = agx3c_execution_weight(def, data);
    if (wctx && nir_def_instr(def)->type == nir_instr_type_phi &&
        is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)) &&
        nir_cf_node_prev(&block->cf_node) != wctx->top_level_guard)
       weight /= 8.0f;
 
-   return rewrite_cost_impl(def, true, true, false) * weight;
+   return rewrite_cost_impl(def, true, true, true) * weight;
+}
+
+/* A bound less a constant that an index is compared with. x < sat(n - c) is
+ * x + c < n without the add where x + c cannot wrap, as the robust uniform
+ * buffer lowering uses it. In the main shader the subtraction costs what the
+ * add would. So it is worth a uniform only if one is left over: see
+ * export_reduced_bounds().
+ */
+static bool
+is_reduced_bound(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_usub_sat || alu->def.bit_size != 32 ||
+       alu->def.num_components != 1 || !nir_src_is_const(alu->src[1].src) ||
+       list_is_empty(&alu->def.uses))
+      return false;
+
+   nir_foreach_use_including_if(use, &alu->def) {
+      if (nir_src_is_if(use) ||
+          nir_src_use_instr(use)->type != nir_instr_type_alu)
+         return false;
+
+      const nir_op op = nir_instr_as_alu(nir_src_use_instr(use))->op;
+      if (op != nir_op_ult && op != nir_op_uge)
+         return false;
+   }
+
+   return true;
 }
 
 static bool
 avoid_instr(const nir_instr *instr, const void *data)
 {
-   return false;
+   return is_reduced_bound(instr);
 }
 
 static bool
@@ -1256,19 +1475,22 @@ agx3_avoid_zero_hi_pack_impl(const nir_instr *instr, bool agx3b,
 static bool
 agx3c_avoid_zero_hi_pack(const nir_instr *instr, const void *data)
 {
-   return agx3_avoid_zero_hi_pack_impl(instr, false, true);
+   return is_reduced_bound(instr) ||
+          agx3_avoid_zero_hi_pack_impl(instr, false, true);
 }
 
 static bool
 agx3d_avoid_zero_hi_pack(const nir_instr *instr, const void *data)
 {
-   return agx3_avoid_zero_hi_pack_impl(instr, false, false);
+   return is_reduced_bound(instr) ||
+          agx3_avoid_zero_hi_pack_impl(instr, false, false);
 }
 
 static bool
 agx3b_avoid_instr(const nir_instr *instr, const void *data)
 {
-   return keep_half_loop_operand_in_registers(instr, data) ||
+   return is_reduced_bound(instr) ||
+          keep_half_loop_operand_in_registers(instr, data) ||
           agx3_avoid_zero_hi_pack_impl(instr, true, false);
 }
 
@@ -1287,6 +1509,12 @@ static const nir_opt_preamble_options preamble_options = {
     * so the storage is left for the remaining descriptor work.
     */
    .share_equal_values = true,
+
+   /* Vectorized constant buffer loads have components that nothing reads, or
+    * only what moves to the preamble with them. Large material shaders fill
+    * the storage, so each such component keeps another load in the main shader.
+    */
+   .trim_unused_components = true,
 
    /* hardware size is 512, but it's polite to leave some wiggle room to push
     * hot constants so we don't end up rematerializing all over the place.
@@ -1590,6 +1818,198 @@ agx_nir_export_select_flags_as_halves(nir_shader *nir, bool branches)
    nir_progress(true, pre, nir_metadata_control_flow);
    nir_progress(true, main, nir_metadata_control_flow);
    return true;
+}
+
+static bool
+is_finite_nonzero_f16_bits(uint16_t bits)
+{
+   const uint16_t exp = bits & 0x7c00u;
+   return exp != 0 && exp != 0x7c00u;
+}
+
+/* Match a 32-bit zero-extended FP16 boolean flag stored by opt_preamble_flag:
+ * either `u2u32(bcsel(c, nz_f16, +0.0h))` or a constant-folded
+ * `bcsel(c, 0x0000xxxx, 0x00000000)` where `xxxx` is finite non-zero FP16.
+ * Because +0.0h encodes as 0x00000000 and the non-zero arm encodes as a
+ * non-zero 32-bit word, `fneu(u16, 0.0h)` and `ine(u32, 0)` are identical. */
+static bool
+store_is_word_f16_flag(const nir_intrinsic_instr *store)
+{
+   if (store->src[0].ssa->num_components != 1 ||
+       store->src[0].ssa->bit_size != 32)
+      return false;
+
+   nir_scalar s = nir_scalar_chase_movs(nir_scalar_resolved(store->src[0].ssa, 0));
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   if (nir_scalar_alu_op(s) == nir_op_u2u32) {
+      nir_scalar inner = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (!nir_scalar_is_alu(inner) || nir_scalar_alu_op(inner) != nir_op_bcsel ||
+          inner.def->bit_size != 16)
+         return false;
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 2));
+      if (!nir_scalar_is_const(a) || !nir_scalar_is_const(b))
+         return false;
+      uint16_t va = (uint16_t)nir_scalar_as_uint(a);
+      uint16_t vb = (uint16_t)nir_scalar_as_uint(b);
+      return (va == 0 && is_finite_nonzero_f16_bits(vb)) ||
+             (vb == 0 && is_finite_nonzero_f16_bits(va));
+   }
+
+   if (nir_scalar_alu_op(s) == nir_op_bcsel) {
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 2));
+      if (!nir_scalar_is_const(a) || !nir_scalar_is_const(b))
+         return false;
+      uint32_t va = (uint32_t)nir_scalar_as_uint(a);
+      uint32_t vb = (uint32_t)nir_scalar_as_uint(b);
+      return (va == 0 && (vb >> 16) == 0 && is_finite_nonzero_f16_bits(vb)) ||
+             (vb == 0 && (va >> 16) == 0 && is_finite_nonzero_f16_bits(va));
+   }
+
+   return false;
+}
+
+static bool
+rewrite_preamble_flag_ifs_in_list(nir_builder *b, struct exec_list *cf_list,
+                                  const BITSET_WORD *valid_word)
+{
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool invert = false;
+         nir_scalar cond = nir_scalar_chase_movs(
+            nir_scalar_resolved(nif->condition.ssa, 0));
+         while (nir_scalar_is_alu(cond) &&
+                nir_scalar_alu_op(cond) == nir_op_inot &&
+                cond.def->bit_size == 1 && cond.def->num_components == 1) {
+            invert = !invert;
+            cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+         }
+
+         if (nir_scalar_is_alu(cond) &&
+             (nir_scalar_alu_op(cond) == nir_op_fneu ||
+              nir_scalar_alu_op(cond) == nir_op_feq)) {
+            if (nir_scalar_alu_op(cond) == nir_op_feq)
+               invert = !invert;
+            for (unsigned i = 0; i < 2; ++i) {
+               nir_scalar lhs =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, i));
+               nir_scalar rhs =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1 - i));
+               if (!nir_scalar_is_const(rhs) || rhs.def->bit_size != 16 ||
+                   nir_scalar_as_float(rhs) != 0.0)
+                  continue;
+               if (lhs.def->bit_size != 16 || lhs.def->num_components != 1 ||
+                   lhs.comp != 0)
+                  continue;
+               nir_instr *li = nir_def_instr(lhs.def);
+               if (li->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(li);
+               if (intr->intrinsic != nir_intrinsic_load_preamble ||
+                   nir_intrinsic_preamble_class(intr) !=
+                      nir_preamble_class_general)
+                  continue;
+               unsigned base = nir_intrinsic_base(intr);
+               if (base >= 512 || !BITSET_TEST(valid_word, base))
+                  continue;
+
+               b->cursor = nir_before_cf_node(&nif->cf_node);
+               nir_def *word = nir_load_preamble(b, 1, 32, .base = base);
+               nir_def *new_cond =
+                  invert ? nir_ieq_imm(b, word, 0) : nir_ine_imm(b, word, 0);
+               nir_src_rewrite(&nif->condition, new_cond);
+               progress = true;
+               break;
+            }
+         }
+
+         progress |= rewrite_preamble_flag_ifs_in_list(b, &nif->then_list,
+                                                       valid_word);
+         progress |= rewrite_preamble_flag_ifs_in_list(b, &nif->else_list,
+                                                       valid_word);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |=
+            rewrite_preamble_flag_ifs_in_list(b, &loop->body, valid_word);
+         progress |= rewrite_preamble_flag_ifs_in_list(b, &loop->continue_list,
+                                                       valid_word);
+      }
+   }
+
+   return progress;
+}
+
+/* Late passes (such as guard_uniform_blend and sink_varyings) can turn
+ * `bcsel(fneu(load_preamble_16(base), 0.0h), ...)` into an `if` after
+ * opt_preamble_flag has already run. Lower those branch conditions back to
+ * native 32-bit `ine(load_preamble_32(base), 0)` when `@preamble` uniquely
+ * writes a zero-extended FP16 flag word at `base`. */
+bool
+agx_nir_opt_preamble_flag_ifs(nir_shader *shader)
+{
+   nir_function_impl *main = nir_shader_get_entrypoint(shader);
+   if (!main || !main->preamble || !main->preamble->impl) {
+      if (main)
+         nir_no_progress(main);
+      return false;
+   }
+   nir_function_impl *pre = main->preamble->impl;
+
+   BITSET_DECLARE(valid_word, 512) = {0};
+   BITSET_DECLARE(seen_half, 512) = {0};
+   BITSET_DECLARE(dirty_half, 512) = {0};
+
+   nir_foreach_block(block, pre) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_preamble ||
+             nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+            continue;
+
+         const unsigned base = nir_intrinsic_base(intr);
+         const unsigned halves =
+            MAX2(intr->src[0].ssa->bit_size, 16) *
+            intr->src[0].ssa->num_components / 16;
+         const bool unconditional = block->cf_node.parent == &pre->cf_node;
+         const bool ok = unconditional && !(base & 1u) && base + 2 <= 512 &&
+                         store_is_word_f16_flag(intr);
+
+         for (unsigned h = base; h < MIN2(base + halves, 512u); ++h) {
+            if (BITSET_TEST(seen_half, h))
+               BITSET_SET(dirty_half, h);
+            BITSET_SET(seen_half, h);
+            if (!ok)
+               BITSET_SET(dirty_half, h);
+         }
+         if (ok)
+            BITSET_SET(valid_word, base);
+      }
+   }
+
+   for (unsigned base = 0; base + 1 < 512; ++base) {
+      if (BITSET_TEST(valid_word, base) &&
+          (BITSET_TEST(dirty_half, base) || BITSET_TEST(dirty_half, base + 1)))
+         BITSET_CLEAR(valid_word, base);
+   }
+
+   nir_no_progress(pre);
+   if (BITSET_IS_EMPTY(valid_word)) {
+      nir_no_progress(main);
+      return false;
+   }
+
+   nir_builder b = nir_builder_create(main);
+   bool progress = rewrite_preamble_flag_ifs_in_list(&b, &main->body, valid_word);
+   nir_progress(progress, main, nir_metadata_control_flow);
+   return progress;
 }
 
 /*
@@ -2168,6 +2588,833 @@ agx3b_promoted_constant_reserve(nir_shader *nir)
    return MIN2(24u, 2u * hot_consts);
 }
 
+/* Give the bounds of is_reduced_bound() the uniforms that nir_opt_preamble()
+ * left free. It has exported the full bound, or the bound is not uniform.
+ *
+ * Each reduced bound is computed next to the store of the full one, so it is
+ * defined wherever that is. Equal values in both arms of an if share a slot
+ * that each arm stores: leave the bounds that read such a slot alone.
+ */
+static void
+export_reduced_bounds(nir_shader *nir, unsigned *used, unsigned limit)
+{
+   nir_function_impl *preamble = nir_shader_get_preamble(nir);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_intrinsic_instr *stores[AGX_NUM_UNIFORMS] = {NULL};
+   BITSET_DECLARE(stored, AGX_NUM_UNIFORMS) = {0};
+   bool progress = false;
+
+   nir_foreach_block(block, preamble) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_preamble ||
+             nir_intrinsic_preamble_class(store) != nir_preamble_class_general)
+            continue;
+
+         const unsigned base = nir_intrinsic_base(store);
+         assert(base < AGX_NUM_UNIFORMS);
+         stores[base] = BITSET_TEST(stored, base) ? NULL : store;
+         BITSET_SET(stored, base);
+      }
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         const unsigned base = ALIGN_POT(*used, 2);
+         if (base + 2 > limit)
+            goto out;
+
+         if (!is_reduced_bound(instr))
+            continue;
+
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         nir_scalar bound =
+            nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
+         nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(bound.def);
+         if (!load || load->intrinsic != nir_intrinsic_load_preamble ||
+             nir_intrinsic_preamble_class(load) != nir_preamble_class_general)
+            continue;
+
+         assert(nir_intrinsic_base(load) < AGX_NUM_UNIFORMS);
+         nir_intrinsic_instr *store = stores[nir_intrinsic_base(load)];
+         if (!store || store->src[0].ssa->bit_size != load->def.bit_size ||
+             store->src[0].ssa->num_components != load->def.num_components)
+            continue;
+
+         nir_builder b = nir_builder_at(nir_after_instr(&store->instr));
+         nir_def *reduced =
+            nir_usub_sat(&b, nir_channel(&b, store->src[0].ssa, bound.comp),
+                         nir_imm_int(&b, nir_alu_src_as_uint(alu->src[1])));
+         nir_store_preamble(&b, reduced, .base = base,
+                            .preamble_class = nir_preamble_class_general);
+
+         b = nir_builder_at(nir_before_instr(instr));
+         nir_def_replace(
+            &alu->def,
+            nir_load_preamble(&b, 1, 32, .base = base,
+                              .preamble_class = nir_preamble_class_general));
+         *used = base + 2;
+         progress = true;
+      }
+   }
+
+out:
+   nir_progress(progress, preamble, nir_metadata_control_flow);
+   nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+static bool
+preamble_conds_equal_or_inverse(nir_src a, nir_src b, bool *inverse)
+{
+   *inverse = false;
+   if (nir_srcs_equal(a, b))
+      return true;
+
+   nir_alu_instr *alu = nir_src_as_alu(a);
+   if (alu && alu->op == nir_op_inot) {
+      *inverse = nir_srcs_equal(alu->src[0].src, b);
+      return *inverse;
+   }
+   alu = nir_src_as_alu(b);
+   if (alu && alu->op == nir_op_inot) {
+      *inverse = nir_srcs_equal(alu->src[0].src, a);
+      return *inverse;
+   }
+   return false;
+}
+
+static bool
+preamble_slot_bitset_add(BITSET_WORD *bits, const nir_intrinsic_instr *intr,
+                         bool is_store)
+{
+   if (nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+      return false;
+   const unsigned base = nir_intrinsic_base(intr);
+   const nir_def *v = is_store ? intr->src[0].ssa : &intr->def;
+   const unsigned size = MAX2(v->bit_size, 16) * v->num_components / 16;
+   if (base >= AGX_NUM_UNIFORMS || size > AGX_NUM_UNIFORMS - base)
+      return false;
+   if (size)
+      BITSET_SET_RANGE(bits, base, base + size - 1);
+   return true;
+}
+
+static bool
+preamble_slot_bitset_overlaps(const BITSET_WORD *bits,
+                              const nir_intrinsic_instr *intr, bool is_store)
+{
+   if (nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+      return true;
+   const unsigned base = nir_intrinsic_base(intr);
+   const nir_def *v = is_store ? intr->src[0].ssa : &intr->def;
+   const unsigned size = MAX2(v->bit_size, 16) * v->num_components / 16;
+   if (base >= AGX_NUM_UNIFORMS || size > AGX_NUM_UNIFORMS - base)
+      return true;
+   for (unsigned h = base; h < base + size; h++) {
+      if (BITSET_TEST(bits, h))
+         return true;
+   }
+   return false;
+}
+
+static bool
+preamble_cf_node_collect_between(nir_cf_node *node,
+                                 BITSET_WORD *written_slots,
+                                 BITSET_WORD *read_slots)
+{
+   switch (node->type) {
+   case nir_cf_node_block: {
+      nir_block *block = nir_cf_node_as_block(node);
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_jump ||
+             instr->type == nir_instr_type_call)
+            return false;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_preamble) {
+            if (!preamble_slot_bitset_add(written_slots, intr, true))
+               return false;
+            continue;
+         }
+         if (intr->intrinsic == nir_intrinsic_load_preamble) {
+            if (!preamble_slot_bitset_add(read_slots, intr, false))
+               return false;
+            continue;
+         }
+         if (!(nir_intrinsic_infos[intr->intrinsic].flags &
+               NIR_INTRINSIC_CAN_ELIMINATE))
+            return false;
+         if (nir_intrinsic_has_access(intr) &&
+             (nir_intrinsic_access(intr) &
+              (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+            return false;
+      }
+      return true;
+   }
+   case nir_cf_node_if: {
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, child, node, &nif->then_list) {
+         if (!preamble_cf_node_collect_between(child, written_slots, read_slots))
+            return false;
+      }
+      foreach_list_typed(nir_cf_node, child, node, &nif->else_list) {
+         if (!preamble_cf_node_collect_between(child, written_slots, read_slots))
+            return false;
+      }
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+struct preamble_if_hoist_ctx {
+   nir_block *before_a;
+   unsigned first_b_idx;
+   unsigned last_b_idx;
+   const BITSET_WORD *written_between;
+   const BITSET_WORD *read_between;
+   bool ok;
+};
+
+static bool
+preamble_src_valid_for_hoist(nir_src *src, void *state)
+{
+   struct preamble_if_hoist_ctx *ctx = state;
+   nir_block *def_blk = nir_def_block(src->ssa);
+   if (def_blk->index >= ctx->first_b_idx && def_blk->index <= ctx->last_b_idx)
+      return true;
+   if (nir_block_dominates(def_blk, ctx->before_a))
+      return true;
+   ctx->ok = false;
+   return false;
+}
+
+static bool
+preamble_if_can_hoist_into(nir_if *if_b, nir_block *before_a,
+                           const BITSET_WORD *written_between,
+                           const BITSET_WORD *read_between)
+{
+   if (nir_block_ends_in_jump(nir_if_last_then_block(if_b)) ||
+       nir_block_ends_in_jump(nir_if_last_else_block(if_b)))
+      return false;
+
+   struct preamble_if_hoist_ctx ctx = {
+      .before_a = before_a,
+      .first_b_idx = nir_if_first_then_block(if_b)->index,
+      .last_b_idx = nir_if_last_else_block(if_b)->index,
+      .written_between = written_between,
+      .read_between = read_between,
+      .ok = true,
+   };
+
+   nir_foreach_block_in_cf_node(block, &if_b->cf_node) {
+      if (block->cf_node.parent->type == nir_cf_node_loop)
+         return false;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_jump ||
+             instr->type == nir_instr_type_call)
+            return false;
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_preamble) {
+               if (preamble_slot_bitset_overlaps(written_between, intr, true) ||
+                   preamble_slot_bitset_overlaps(read_between, intr, true))
+                  return false;
+            } else if (intr->intrinsic == nir_intrinsic_load_preamble) {
+               if (preamble_slot_bitset_overlaps(written_between, intr, false))
+                  return false;
+            } else {
+               if (!(nir_intrinsic_infos[intr->intrinsic].flags &
+                     NIR_INTRINSIC_CAN_ELIMINATE))
+                  return false;
+               if (nir_intrinsic_has_access(intr) &&
+                   (nir_intrinsic_access(intr) &
+                    (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+                  return false;
+            }
+         }
+         if (!nir_foreach_src(instr, preamble_src_valid_for_hoist, &ctx))
+            return false;
+      }
+      nir_if *nested = nir_block_get_following_if(block);
+      if (nested &&
+          !preamble_src_valid_for_hoist(&nested->condition, &ctx))
+         return false;
+   }
+
+   nir_block *after_b = nir_cf_node_as_block(nir_cf_node_next(&if_b->cf_node));
+   nir_foreach_phi(phi, after_b) {
+      if (!nir_foreach_src(&phi->instr, preamble_src_valid_for_hoist, &ctx))
+         return false;
+   }
+
+   return ctx.ok;
+}
+
+static void
+preamble_merge_if_branch(nir_if *dest_if, nir_if *src_if, bool dest_then,
+                         bool src_then)
+{
+   nir_block *dest_blk = dest_then ? nir_if_last_then_block(dest_if)
+                                   : nir_if_last_else_block(dest_if);
+   struct exec_list *list = src_then ? &src_if->then_list : &src_if->else_list;
+   nir_cf_list cf_list;
+   nir_cf_extract(&cf_list, nir_before_cf_list(list), nir_after_cf_list(list));
+   nir_cf_reinsert(&cf_list, nir_after_block(dest_blk));
+}
+
+/* Merge independent sibling if-statements in @preamble that test the same
+ * condition (or its logical inverse), even when separated by store_preamble
+ * exports or unrelated uniform blocks. Subsequent CSE then deduplicates
+ * descriptor fetches, range guards, and buffer loads across merged arms. */
+static bool
+merge_preamble_same_cond_ifs_list(nir_function_impl *pre,
+                                  struct exec_list *cf_list)
+{
+   bool progress = false;
+
+   for (nir_cf_node *node = exec_node_data(nir_cf_node,
+                                           exec_list_get_head(cf_list), node);
+        !exec_node_is_tail_sentinel(&node->node);) {
+      nir_cf_node *next_node =
+         exec_node_data(nir_cf_node, exec_node_get_next(&node->node), node);
+      if (node->type != nir_cf_node_if) {
+         node = next_node;
+         continue;
+      }
+
+      nir_if *if_a = nir_cf_node_as_if(node);
+      if (!nir_block_ends_in_jump(nir_if_last_then_block(if_a)) &&
+          !nir_block_ends_in_jump(nir_if_last_else_block(if_a))) {
+         nir_metadata_require(pre,
+                              nir_metadata_block_index | nir_metadata_dominance);
+         nir_block *before_a =
+            nir_cf_node_as_block(nir_cf_node_prev(&if_a->cf_node));
+         nir_block *after_a =
+            nir_cf_node_as_block(nir_cf_node_next(&if_a->cf_node));
+
+         BITSET_DECLARE(written_between, AGX_NUM_UNIFORMS);
+         BITSET_DECLARE(read_between, AGX_NUM_UNIFORMS);
+         BITSET_ZERO(written_between);
+         BITSET_ZERO(read_between);
+
+         bool between_ok = true;
+         for (nir_cf_node *scan = nir_cf_node_next(&if_a->cf_node);
+              between_ok && scan != NULL;) {
+            nir_cf_node *scan_next = nir_cf_node_next(scan);
+            if (scan->type == nir_cf_node_if) {
+               nir_if *if_b = nir_cf_node_as_if(scan);
+               bool inverse = false;
+               if (preamble_conds_equal_or_inverse(if_a->condition,
+                                                   if_b->condition, &inverse) &&
+                   preamble_if_can_hoist_into(if_b, before_a, written_between,
+                                              read_between)) {
+                  preamble_merge_if_branch(if_a, if_b, true, !inverse);
+                  preamble_merge_if_branch(if_a, if_b, false, inverse);
+
+                  nir_block *new_then = nir_if_last_then_block(if_a);
+                  nir_block *new_else = nir_if_last_else_block(if_a);
+                  nir_block *old_then = nir_if_last_then_block(if_b);
+                  nir_block *old_else = nir_if_last_else_block(if_b);
+                  if (inverse)
+                     SWAP(new_then, new_else);
+
+                  nir_block *after_b =
+                     nir_cf_node_as_block(nir_cf_node_next(&if_b->cf_node));
+                  nir_foreach_phi_safe(phi, after_b) {
+                     nir_foreach_phi_src(src, phi) {
+                        if (src->pred == old_then)
+                           src->pred = new_then;
+                        else if (src->pred == old_else)
+                           src->pred = new_else;
+                     }
+                     exec_node_remove(&phi->instr.node);
+                     exec_list_push_head(&after_a->instr_list,
+                                         &phi->instr.node);
+                     phi->instr.block = after_a;
+                  }
+
+                  nir_cf_node_remove(&if_b->cf_node);
+                  nir_progress(true, pre, nir_metadata_none);
+                  nir_metadata_require(
+                     pre, nir_metadata_block_index | nir_metadata_dominance);
+                  progress = true;
+                  /* Re-fetch after_a since nir_cf_node_remove merged the
+                   * blocks flanking if_b, and re-scan cleanly from after_a. */
+                  after_a =
+                     nir_cf_node_as_block(nir_cf_node_next(&if_a->cf_node));
+                  BITSET_ZERO(written_between);
+                  BITSET_ZERO(read_between);
+                  scan = nir_cf_node_next(&if_a->cf_node);
+                  continue;
+               }
+            }
+            between_ok = preamble_cf_node_collect_between(
+               scan, written_between, read_between);
+            scan = scan_next;
+         }
+      }
+
+      progress |= merge_preamble_same_cond_ifs_list(pre, &if_a->then_list);
+      progress |= merge_preamble_same_cond_ifs_list(pre, &if_a->else_list);
+      node = nir_cf_node_next(&if_a->cf_node);
+      if (!node)
+         break;
+   }
+
+   return progress;
+}
+
+static bool
+preamble_src_in_start(nir_src *src, void *state)
+{
+   nir_block *start = state;
+   return nir_def_block(src->ssa) == start;
+}
+
+static bool
+preamble_alu_is_addr_op(nir_op op)
+{
+   switch (op) {
+   case nir_op_mov:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ishl:
+   case nir_op_ushr:
+   case nir_op_ubfe:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_pack_64_2x32_split:
+   case nir_op_pack_64_2x32:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Hoist load_const, undef, and unconditional top-level speculatable constant
+ * loads / address ALU in @preamble to the start block so shared root constants
+ * and descriptor offsets defined in intervening blocks never prevent merging
+ * sibling if-statements with the same condition. */
+static bool
+hoist_preamble_constants(nir_function_impl *pre)
+{
+   nir_block *start = nir_start_block(pre);
+   bool progress = false;
+   nir_foreach_block(block, pre) {
+      if (block == start)
+         continue;
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_load_const &&
+             instr->type != nir_instr_type_undef)
+            continue;
+         nir_instr_move(nir_before_block_after_phis(start), instr);
+         progress = true;
+      }
+   }
+
+   /* Walk unconditional top-level blocks in pre->body and hoist speculatable
+    * constant loads and integer address ALU whose sources already live in
+    * start. Stop at any control-flow jump or non-preamble side effect. */
+   bool top_safe = !nir_block_ends_in_jump(start);
+   foreach_list_typed(nir_cf_node, node, node, &pre->body) {
+      if (!top_safe)
+         break;
+      if (node->type != nir_cf_node_block) {
+         BITSET_DECLARE(w, AGX_NUM_UNIFORMS);
+         BITSET_DECLARE(r, AGX_NUM_UNIFORMS);
+         BITSET_ZERO(w);
+         BITSET_ZERO(r);
+         if (!preamble_cf_node_collect_between(node, w, r))
+            top_safe = false;
+         continue;
+      }
+      nir_block *block = nir_cf_node_as_block(node);
+      if (block == start)
+         continue;
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type == nir_instr_type_jump ||
+             instr->type == nir_instr_type_call) {
+            top_safe = false;
+            break;
+         }
+         bool hoist = false;
+         if (instr->type == nir_instr_type_alu) {
+            hoist = preamble_alu_is_addr_op(nir_instr_as_alu(instr)->op);
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_constant_agx ||
+                intr->intrinsic == nir_intrinsic_load_global_constant) {
+               const enum gl_access_qualifier access =
+                  nir_intrinsic_access(intr);
+               hoist = (access & ACCESS_CAN_SPECULATE) &&
+                       !(access &
+                         (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+            } else if (intr->intrinsic != nir_intrinsic_store_preamble &&
+                       intr->intrinsic != nir_intrinsic_load_preamble &&
+                       !(nir_intrinsic_infos[intr->intrinsic].flags &
+                         NIR_INTRINSIC_CAN_ELIMINATE)) {
+               top_safe = false;
+               break;
+            }
+         }
+         if (hoist && nir_foreach_src(instr, preamble_src_in_start, start)) {
+            nir_instr_move(nir_after_block_before_jump(start), instr);
+            progress = true;
+         }
+      }
+   }
+
+   if (progress)
+      nir_progress(true, pre, nir_metadata_control_flow);
+   return progress;
+}
+
+static bool
+preamble_load_can_subvector_cse(const nir_intrinsic_instr *intr)
+{
+   if (intr->intrinsic != nir_intrinsic_load_agx &&
+       intr->intrinsic != nir_intrinsic_load_constant_agx &&
+       intr->intrinsic != nir_intrinsic_load_global &&
+       intr->intrinsic != nir_intrinsic_load_global_constant)
+      return false;
+   if (!nir_intrinsic_has_access(intr))
+      return false;
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
+      return false;
+   if (intr->intrinsic == nir_intrinsic_load_agx ||
+       intr->intrinsic == nir_intrinsic_load_global) {
+      if ((access & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) !=
+          (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER))
+         return false;
+   }
+   return true;
+}
+
+static bool
+preamble_loads_match_addr(const nir_intrinsic_instr *a,
+                          const nir_intrinsic_instr *b)
+{
+   if (a->intrinsic != b->intrinsic || a->def.bit_size != b->def.bit_size)
+      return false;
+   const unsigned num_srcs = nir_intrinsic_infos[a->intrinsic].num_srcs;
+   for (unsigned s = 0; s < num_srcs; s++) {
+      if (a->src[s].ssa != b->src[s].ssa)
+         return false;
+   }
+   if (a->intrinsic == nir_intrinsic_load_agx ||
+       a->intrinsic == nir_intrinsic_load_constant_agx) {
+      if (nir_intrinsic_base(a) != nir_intrinsic_base(b) ||
+          nir_intrinsic_format(a) != nir_intrinsic_format(b) ||
+          nir_intrinsic_sign_extend(a) != nir_intrinsic_sign_extend(b))
+         return false;
+   }
+   return true;
+}
+
+/* When merging sibling same-condition if-blocks in @preamble brings a narrower
+ * readonly load (e.g. 3x3 normal matrix vec3) and a wider load at the exact
+ * same address (e.g. 4x4 world matrix vec4) into the same block, reuse the
+ * wider load via nir_trim_vector so CSE can deduplicate both loads and their
+ * downstream bounds_agx checks. */
+static bool
+cse_preamble_subvector_loads(nir_function_impl *pre)
+{
+   bool progress = false;
+   nir_foreach_block(block, pre) {
+      /* Bail on any block containing memory stores/atomics/barriers/calls. */
+      bool has_side_effects = false;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call) {
+            has_side_effects = true;
+            break;
+         }
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_preamble ||
+                intr->intrinsic == nir_intrinsic_load_preamble)
+               continue;
+            if (!(nir_intrinsic_infos[intr->intrinsic].flags &
+                  NIR_INTRINSIC_CAN_ELIMINATE)) {
+               has_side_effects = true;
+               break;
+            }
+            if (nir_intrinsic_has_access(intr) &&
+                (nir_intrinsic_access(intr) &
+                 (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))) {
+               has_side_effects = true;
+               break;
+            }
+         }
+      }
+      if (has_side_effects)
+         continue;
+
+      struct util_dynarray loads;
+      util_dynarray_init(&loads, NULL);
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (preamble_load_can_subvector_cse(intr))
+            util_dynarray_append(&loads, intr);
+      }
+      const unsigned n =
+         util_dynarray_num_elements(&loads, nir_intrinsic_instr *);
+      nir_intrinsic_instr **arr = loads.data;
+      bool dead[128] = {false};
+      const unsigned lim = MIN2(n, (unsigned)ARRAY_SIZE(dead));
+      for (unsigned i = 0; i < lim; i++) {
+         if (dead[i])
+            continue;
+         /* Find the widest matching load in the block. */
+         unsigned widest = i;
+         for (unsigned j = i + 1; j < lim; j++) {
+            if (!dead[j] && preamble_loads_match_addr(arr[i], arr[j]) &&
+                arr[j]->num_components > arr[widest]->num_components) {
+               widest = j;
+            }
+         }
+         if (widest != i) {
+            /* All sources of arr[widest] equal arr[i]'s sources, so moving
+             * arr[widest] before arr[i] preserves SSA dominance. */
+            nir_instr_move(nir_before_instr(&arr[i]->instr),
+                           &arr[widest]->instr);
+         }
+         for (unsigned j = i; j < lim; j++) {
+            if (j == widest || dead[j] ||
+                !preamble_loads_match_addr(arr[widest], arr[j]))
+               continue;
+            if (arr[j]->num_components < arr[widest]->num_components) {
+               nir_builder b =
+                  nir_builder_at(nir_after_instr(&arr[widest]->instr));
+               nir_def *trimmed =
+                  nir_trim_vector(&b, &arr[widest]->def, arr[j]->num_components);
+               nir_def_replace(&arr[j]->def, trimmed);
+               dead[j] = true;
+               progress = true;
+            }
+         }
+      }
+      util_dynarray_fini(&loads);
+   }
+   if (progress)
+      nir_progress(true, pre, nir_metadata_control_flow);
+   return progress;
+}
+
+/* After merging sibling same-condition if-blocks and CSEing their loads,
+ * multiple top-level store_preamble exports can write the exact same SSA value
+ * to distinct uniform slots (e.g. a 3x3 normal matrix and 4x4 world matrix
+ * sharing rows). Redirect main's load_preamble users to the first slot and
+ * drop the redundant store_preamble. */
+static bool
+dedup_preamble_stores(nir_shader *nir)
+{
+   nir_function_impl *pre = nir_shader_get_preamble(nir);
+   nir_function_impl *main_impl = nir_shader_get_entrypoint(nir);
+   if (!pre || !main_impl)
+      return false;
+
+   uint16_t write_count[AGX_NUM_UNIFORMS] = {0};
+   BITSET_DECLARE(pre_read, AGX_NUM_UNIFORMS);
+   BITSET_ZERO(pre_read);
+
+   nir_foreach_block(block, pre) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_preamble &&
+             nir_intrinsic_preamble_class(intr) == nir_preamble_class_general) {
+            const unsigned base = nir_intrinsic_base(intr);
+            const nir_def *v = intr->src[0].ssa;
+            const unsigned sz = MAX2(v->bit_size, 16) * v->num_components / 16;
+            if (base < AGX_NUM_UNIFORMS && sz <= AGX_NUM_UNIFORMS - base) {
+               for (unsigned h = base; h < base + sz; h++)
+                  if (write_count[h] < UINT16_MAX)
+                     write_count[h]++;
+            }
+         } else if (intr->intrinsic == nir_intrinsic_load_preamble &&
+                    nir_intrinsic_preamble_class(intr) ==
+                       nir_preamble_class_general) {
+            preamble_slot_bitset_add(pre_read, intr, false);
+         }
+      }
+   }
+
+   /* Collect unconditional top-level general store_preamble instructions whose
+    * slot range is written exactly once and never read inside @preamble. */
+   struct util_dynarray top_stores;
+   util_dynarray_init(&top_stores, NULL);
+   bool top_ok = true;
+   foreach_list_typed(nir_cf_node, node, node, &pre->body) {
+      if (!top_ok)
+         break;
+      if (node->type != nir_cf_node_block) {
+         BITSET_DECLARE(w, AGX_NUM_UNIFORMS);
+         BITSET_DECLARE(r, AGX_NUM_UNIFORMS);
+         BITSET_ZERO(w);
+         BITSET_ZERO(r);
+         if (!preamble_cf_node_collect_between(node, w, r))
+            top_ok = false;
+         continue;
+      }
+      nir_block *block = nir_cf_node_as_block(node);
+      if (nir_block_ends_in_jump(block)) {
+         top_ok = false;
+         break;
+      }
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_preamble ||
+             nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+            continue;
+         const unsigned base = nir_intrinsic_base(intr);
+         const nir_def *v = intr->src[0].ssa;
+         const unsigned sz = MAX2(v->bit_size, 16) * v->num_components / 16;
+         if (!sz || base >= AGX_NUM_UNIFORMS || sz > AGX_NUM_UNIFORMS - base)
+            continue;
+         bool unique_slot = true;
+         for (unsigned h = base; h < base + sz; h++) {
+            if (write_count[h] != 1 || BITSET_TEST(pre_read, h)) {
+               unique_slot = false;
+               break;
+            }
+         }
+         if (unique_slot)
+            util_dynarray_append(&top_stores, intr);
+      }
+   }
+
+   const unsigned n =
+      util_dynarray_num_elements(&top_stores, nir_intrinsic_instr *);
+   nir_intrinsic_instr **arr = top_stores.data;
+
+   /* Map each unique store's halfword range back to its store index and verify
+    * main only reads each candidate duplicate with exact matching base/type. */
+   int16_t slot_owner[AGX_NUM_UNIFORMS];
+   memset(slot_owner, -1, sizeof(slot_owner));
+   for (unsigned i = 0; i < n; i++) {
+      const unsigned base = nir_intrinsic_base(arr[i]);
+      const nir_def *v = arr[i]->src[0].ssa;
+      const unsigned sz = MAX2(v->bit_size, 16) * v->num_components / 16;
+      for (unsigned h = base; h < base + sz; h++)
+         slot_owner[h] = (int16_t)i;
+   }
+
+   bool *exact_main = rzalloc_array(NULL, bool, n);
+   for (unsigned i = 0; i < n; i++)
+      exact_main[i] = true;
+
+   nir_foreach_block(block, main_impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_preamble ||
+             nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+            continue;
+         const unsigned base = nir_intrinsic_base(intr);
+         const unsigned sz =
+            MAX2(intr->def.bit_size, 16) * intr->def.num_components / 16;
+         if (base >= AGX_NUM_UNIFORMS || sz > AGX_NUM_UNIFORMS - base)
+            continue;
+         for (unsigned h = base; h < base + sz; h++) {
+            int16_t owner = slot_owner[h];
+            if (owner < 0)
+               continue;
+            nir_intrinsic_instr *st = arr[owner];
+            const nir_def *sv = st->src[0].ssa;
+            if (nir_intrinsic_base(st) != base ||
+                sv->bit_size != intr->def.bit_size ||
+                sv->num_components != intr->def.num_components) {
+               exact_main[owner] = false;
+            }
+         }
+      }
+   }
+
+   int16_t remap_base[AGX_NUM_UNIFORMS];
+   memset(remap_base, -1, sizeof(remap_base));
+   struct hash_table *first_by_ssa = _mesa_pointer_hash_table_create(NULL);
+   bool progress = false;
+
+   for (unsigned i = 0; i < n; i++) {
+      if (!exact_main[i])
+         continue;
+      nir_intrinsic_instr *st = arr[i];
+      nir_def *val = st->src[0].ssa;
+      struct hash_entry *e = _mesa_hash_table_search(first_by_ssa, val);
+      if (!e) {
+         _mesa_hash_table_insert(first_by_ssa, val, st);
+         continue;
+      }
+      nir_intrinsic_instr *orig = e->data;
+      remap_base[nir_intrinsic_base(st)] = (int16_t)nir_intrinsic_base(orig);
+      nir_instr_remove(&st->instr);
+      progress = true;
+   }
+
+   if (progress) {
+      nir_foreach_block(block, main_impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_preamble ||
+                nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+               continue;
+            const unsigned base = nir_intrinsic_base(intr);
+            if (base < AGX_NUM_UNIFORMS && remap_base[base] >= 0)
+               nir_intrinsic_set_base(intr, (unsigned)remap_base[base]);
+         }
+      }
+      nir_progress(true, pre, nir_metadata_control_flow);
+      nir_progress(true, main_impl, nir_metadata_control_flow);
+   }
+
+   _mesa_hash_table_destroy(first_by_ssa, NULL);
+   ralloc_free(exact_main);
+   util_dynarray_fini(&top_stores);
+   return progress;
+}
+
+static bool
+agx_nir_merge_preamble_same_cond_ifs(nir_shader *nir)
+{
+   nir_function_impl *pre = nir_shader_get_preamble(nir);
+   if (!pre)
+      return false;
+
+   bool any = false;
+   for (unsigned iter = 0; iter < 4; iter++) {
+      hoist_preamble_constants(pre);
+      bool merged = merge_preamble_same_cond_ifs_list(pre, &pre->body);
+      bool sub_cse = cse_preamble_subvector_loads(pre);
+      if (!merged && !sub_cse)
+         break;
+      any = true;
+      nir_opt_cse(nir);
+      nir_opt_dce_impl(pre);
+   }
+   if (any && dedup_preamble_stores(nir)) {
+      nir_opt_cse(nir);
+      nir_opt_dce_impl(pre);
+   }
+   return any;
+}
+
 bool
 agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
                             bool agx3c, bool agx3d, bool soft_fault,
@@ -2240,17 +3487,23 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       branches = surviving_branches(nir, &options, sizes, flatten);
       weight_ctx.branches = branches;
       weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
-      weight_ctx.traces_rays = traces_rays(nir);
+      weight_ctx.min_weight = min_execution_weight(nir);
+      weight_ctx.loop_branch_cost = agx_profile_loop_branch_cost(nir);
       options.cb_data = &weight_ctx;
    } else if (agx3c) {
-      /* Match AGX3B compute/vertex general uniform capacity (504 halves) while
-       * preserving any caller cap (including the 476-half fog reserve) and
-       * reserving room below AGX_NUM_UNIFORMS (512) for hot promoted constants. */
+      /* Match AGX3B general uniform capacity (500 halves for fragment,
+       * reserving the trailing 12 halves below 512 for the fragment epilog
+       * tail; 504 halves for compute/vertex) while preserving any caller
+       * cap (including the 476-half fog reserve) and reserving room below
+       * AGX_NUM_UNIFORMS (512) for hot promoted constants on compute/vertex. */
       const bool agx3c_expanded_stage =
          nir->info.stage == MESA_SHADER_COMPUTE ||
          nir->info.stage == MESA_SHADER_VERTEX;
       if (agx3c_expanded_stage)
          options.preamble_storage_size[nir_preamble_class_general] = 504;
+      else if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         options.preamble_storage_size[nir_preamble_class_general] =
+            AGX3B_FRAGMENT_PREAMBLE_LIMIT;
       if (max_general_uniforms)
          options.preamble_storage_size[nir_preamble_class_general] =
             MIN2(options.preamble_storage_size[nir_preamble_class_general],
@@ -2267,20 +3520,13 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       options.avoid_instr_cb =
          agx3c_non_g18g ? agx3c_avoid_zero_hi_pack : agx3d_avoid_zero_hi_pack;
       if (agx3c_non_g18g) {
+         nir_metadata_require(nir_shader_get_entrypoint(nir),
+                              nir_metadata_block_index);
          branches = surviving_branches(nir, &options, sizes, flatten);
          weight_ctx.branches = branches;
-         weight_ctx.traces_rays = traces_rays(nir);
-
-         /* Prefer the uniforms feeding the inner fog walk, where a
-          * dependent load can drain the loop. In the composite pass,
-          * leave room for shared values above the conditional samples.
-          */
-         const struct agx_shader_profile *profile = agx_shader_profile(nir);
-         if (profile->kind == AGX_PROFILE_FOG)
-            weight_ctx.loop_branch_cost = 0.25f;
-         else if (profile->remat == AGX_REMAT_COMPOSITE)
-            weight_ctx.loop_branch_cost = 4.0f;
-
+         weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
+         weight_ctx.min_weight = min_execution_weight(nir);
+         weight_ctx.loop_branch_cost = agx_profile_loop_branch_cost(nir);
          options.cb_data = &weight_ctx;
       }
    }
@@ -2318,6 +3564,13 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       }
    }
    _mesa_set_destroy(promoted_speculative, NULL);
+
+   if (progress) {
+      agx_nir_merge_preamble_same_cond_ifs(nir);
+      export_reduced_bounds(
+         nir, &sizes[nir_preamble_class_general],
+         options.preamble_storage_size[nir_preamble_class_general]);
+   }
 
    if (progress && g17p)
       NIR_PASS(_, nir, agx_nir_export_select_flags_as_halves, false);

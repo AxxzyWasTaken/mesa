@@ -33,6 +33,7 @@
  */
 
 #include "agx_nir.h"
+#include "agx_nir_lanes.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "util/hash_table.h"
@@ -327,45 +328,6 @@ rematerialize_scalar(nir_builder *b, nir_scalar s, nir_loop *outer,
 }
 
 static bool
-lane_dependent_or_barrier(const nir_intrinsic_instr *intr)
-{
-   if (nir_intrinsic_infos[intr->intrinsic].flags &
-       (NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP))
-      return true;
-   switch (intr->intrinsic) {
-   case nir_intrinsic_barrier:
-   case nir_intrinsic_terminate:
-   case nir_intrinsic_terminate_if:
-   case nir_intrinsic_demote:
-   case nir_intrinsic_demote_if:
-   case nir_intrinsic_ddx:
-   case nir_intrinsic_ddy:
-   case nir_intrinsic_ddx_fine:
-   case nir_intrinsic_ddy_fine:
-   case nir_intrinsic_ddx_coarse:
-   case nir_intrinsic_ddy_coarse:
-   case nir_intrinsic_load_active_subgroup_invocation_agx:
-   case nir_intrinsic_load_active_subgroup_count_agx:
-   case nir_intrinsic_quad_ballot_agx:
-   case nir_intrinsic_is_helper_invocation:
-   case nir_intrinsic_load_helper_invocation:
-   case nir_intrinsic_demote_samples:
-   case nir_intrinsic_intersect_ray_agx:
-   case nir_intrinsic_continue_ray_agx:
-   case nir_intrinsic_intersect_ray_gen1_agx:
-   case nir_intrinsic_continue_ray_gen1_agx:
-   case nir_intrinsic_load_scs_uniform_agx:
-   case nir_intrinsic_store_scs_uniform_agx:
-   case nir_intrinsic_mesh_payload_entry_barrier_agx:
-   case nir_intrinsic_object_payload_exit_barrier_agx:
-   case nir_intrinsic_fence_mesh_uvb_agx:
-      return true;
-   default:
-      return false;
-   }
-}
-
-static bool
 is_const_scalar(nir_scalar s, int64_t val)
 {
    s = nir_scalar_chase_movs(s);
@@ -536,7 +498,7 @@ loop_tree_safe(nir_loop *outer)
    nir_foreach_block_in_cf_node(block, &outer->cf_node) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_intrinsic) {
-            if (lane_dependent_or_barrier(nir_instr_as_intrinsic(instr)))
+            if (agx_nir_lane_dependent(nir_instr_as_intrinsic(instr)))
                return false;
          } else if (instr->type == nir_instr_type_tex) {
             if (nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr)))

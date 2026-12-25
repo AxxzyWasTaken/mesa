@@ -3403,30 +3403,76 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                }
             }
          }
-         /* Wait through the kernel's normal input-fence path before reading
-          * indirect counts, even if the first or every dispatch is empty.
-          * This submission has no output fence and touches no GPU queue.
-          * On an async queue, issue it even without input syncs: an earlier
-          * batch of this context may still be writing the counts, and the
-          * kernel returns from a submission without output syncs only once
-          * every earlier submission of the queue has retired. */
+         /* Before reading GPU-written indirect counts on the CPU
+          * (agx_g18_indirect_empty), retire every earlier submission on this
+          * queue with an explicit output syncobj wait. On drm/aurora (v2 ring),
+          * DRM_IOCTL_AURORA_KICK returns asynchronously even when
+          * out_sync_count == 0, so relying on an out_sync_count == 0 submit
+          * races against GPU prepasses (e.g. libagx_gs_setup_indirect) and
+          * reads stale zeros, dropping the indirect dispatches as empty. */
          bool has_indirect = false;
          for (unsigned i = 0; g18g && i < cdm_dispatch_count; ++i)
             has_indirect |= cdm_dispatch[i].trace_mode != AGX_CDM_MODE_DIRECT;
-         if (has_indirect && (in_sync_count || ctx->async_submit)) {
-            struct drm_asahi_submit wait = {
-               .queue_id = ctx->queue_id,
-               .in_sync_count = in_sync_count,
-               .syncs = (uint64_t)(uintptr_t)syncs,
-            };
-            const int ret = agx_submit_ioctl(dev, &wait, &virt);
-            if (ret) {
-               const int error = ret < -1 ? -ret : (errno ? errno : EIO);
+         uint32_t indirect_wait_syncobj = 0;
+         struct drm_asahi_sync *indirect_wait_syncs = NULL;
+         if (has_indirect) {
+            int sync_err = 0;
+            if (drmSyncobjCreate(dev->fd, 0, &indirect_wait_syncobj))
+               sync_err = errno ? errno : ENOMEM;
+            else {
+               indirect_wait_syncs =
+                  malloc((in_sync_count + 1) * sizeof(*indirect_wait_syncs));
+               if (!indirect_wait_syncs)
+                  sync_err = ENOMEM;
+            }
+            if (sync_err) {
+               if (indirect_wait_syncobj)
+                  drmSyncobjDestroy(dev->fd, indirect_wait_syncobj);
                drmSyncobjDestroy(dev->fd, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
                agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                         shared_bo_count, virt.extres, &cmdbuf,
-                                        error, 0, 0, 0);
+                                        sync_err, 0, 0, 0);
+               return;
+            }
+         }
+         if (has_indirect &&
+             cdm_dispatch[0].trace_mode != AGX_CDM_MODE_DIRECT) {
+            if (in_sync_count)
+               memcpy(indirect_wait_syncs, syncs,
+                      in_sync_count * sizeof(*syncs));
+            indirect_wait_syncs[in_sync_count] = (struct drm_asahi_sync){
+               .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
+               .handle = indirect_wait_syncobj,
+            };
+            struct drm_asahi_submit wait = {
+               .queue_id = ctx->queue_id,
+               .in_sync_count = in_sync_count,
+               .out_sync_count = 1,
+               .syncs = (uint64_t)(uintptr_t)indirect_wait_syncs,
+            };
+            const int submit_ret = agx_submit_ioctl(dev, &wait, &virt);
+            int wait_ret = 0;
+            if (!submit_ret) {
+               wait_ret = agx_syncobj_wait_retry(
+                  dev->fd, &indirect_wait_syncobj, 1, INT64_MAX,
+                  DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+               if (!wait_ret)
+                  drmSyncobjReset(dev->fd, &indirect_wait_syncobj, 1);
+            }
+            const int ret = submit_ret ? submit_ret : wait_ret;
+            if (ret) {
+               const int error = ret < -1 ? -ret : (errno ? errno : EIO);
+               const uint32_t accepted =
+                  (!submit_ret && wait_ret) ? indirect_wait_syncobj : 0;
+               free(indirect_wait_syncs);
+               if (!accepted)
+                  drmSyncobjDestroy(dev->fd, indirect_wait_syncobj);
+               drmSyncobjDestroy(dev->fd, submit_syncobj);
+               u_rwlock_rdunlock(&screen->destroy_lock);
+               agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
+                                        shared_bo_count, virt.extres, &cmdbuf,
+                                        error, accepted, 0, 0);
                return;
             }
             in_sync_count = 0;
@@ -3438,6 +3484,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             if (error) {
                fprintf(stderr, "aurora: cannot resolve indirect dispatch %u: %s\n",
                        i + 1, strerror(error));
+               free(indirect_wait_syncs);
+               if (indirect_wait_syncobj)
+                  drmSyncobjDestroy(dev->fd, indirect_wait_syncobj);
                drmSyncobjDestroy(dev->fd, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
                agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
@@ -3459,28 +3508,56 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             agx_append_split_compute(&cmdbuf, header, one, g18_compute_res,
                                      &cdm_dispatch[i].resources);
 
+            const bool wait_after =
+               g18g && has_indirect && i + 1 < cdm_dispatch_count &&
+               cdm_dispatch[i + 1].trace_mode != AGX_CDM_MODE_DIRECT;
+            struct drm_asahi_sync *prepass_syncs = syncs;
+            if (wait_after) {
+               if (in_sync_count)
+                  memcpy(indirect_wait_syncs, syncs,
+                         in_sync_count * sizeof(*syncs));
+               indirect_wait_syncs[in_sync_count] = (struct drm_asahi_sync){
+                  .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
+                  .handle = indirect_wait_syncobj,
+               };
+               prepass_syncs = indirect_wait_syncs;
+            }
             struct drm_asahi_submit prepass = {
                .flags = 0,
                .queue_id = ctx->queue_id,
                .in_sync_count = in_sync_count,
-               .out_sync_count = 0,
-               .syncs = (uint64_t)(uintptr_t)(syncs),
+               .out_sync_count = wait_after ? 1 : 0,
+               .syncs = (uint64_t)(uintptr_t)(prepass_syncs),
                .cmdbuf = (uint64_t)(uintptr_t)(cmdbuf.data),
                .cmdbuf_size = cmdbuf.size,
             };
-            int prepass_ret = agx_submit_ioctl(dev, &prepass, &virt);
+            const int submit_ret = agx_submit_ioctl(dev, &prepass, &virt);
+            int wait_ret = 0;
+            if (!submit_ret && wait_after) {
+               wait_ret = agx_syncobj_wait_retry(
+                  dev->fd, &indirect_wait_syncobj, 1, INT64_MAX,
+                  DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+               if (!wait_ret)
+                  drmSyncobjReset(dev->fd, &indirect_wait_syncobj, 1);
+            }
+            const int prepass_ret = submit_ret ? submit_ret : wait_ret;
             if (prepass_ret) {
                const int prepass_errno = prepass_ret < -1 ? -prepass_ret
                                          : (errno ? errno : EIO);
+               const uint32_t accepted =
+                  (!submit_ret && wait_ret) ? indirect_wait_syncobj : 0;
                fprintf(stderr,
                        "DRM_IOCTL_ASAHI_SUBMIT compute dispatch %u/%u failed: %s\n",
                        i + 1, m5_split_count,
                        strerror(prepass_errno));
+               free(indirect_wait_syncs);
+               if (indirect_wait_syncobj && !accepted)
+                  drmSyncobjDestroy(dev->fd, indirect_wait_syncobj);
                drmSyncobjDestroy(dev->fd, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
                agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                         shared_bo_count, virt.extres, &cmdbuf,
-                                        prepass_errno, 0, 0, 0);
+                                        prepass_errno, accepted, 0, 0);
                return;
             }
             in_sync_count = 0;
@@ -3497,6 +3574,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                ? agx_g18_indirect_empty(batch, &cdm_dispatch[last], &empty) : 0;
             if (error) {
                fprintf(stderr, "aurora: cannot resolve indirect tail: %s\n", strerror(error));
+               free(indirect_wait_syncs);
+               if (indirect_wait_syncobj)
+                  drmSyncobjDestroy(dev->fd, indirect_wait_syncobj);
                drmSyncobjDestroy(dev->fd, submit_syncobj);
                u_rwlock_rdunlock(&screen->destroy_lock);
                agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
@@ -3519,6 +3599,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                                         &cdm_dispatch[last].resources);
             }
          }
+         free(indirect_wait_syncs);
+         if (indirect_wait_syncobj)
+            drmSyncobjDestroy(dev->fd, indirect_wait_syncobj);
       }
    }
 

@@ -528,6 +528,7 @@ agx_ioto_load_finish_round(struct agx_ioto_load_core *core, bool complete_round,
 
       core->current_gpr_dwords = core->initial_gpr_dwords;
       core->load_count = 0;
+      ++core->completed_rounds;
       /*
        * Apple destroys both EslBuilder address maps at a complete round
        * boundary.  In particular, absolute-address base registers may be

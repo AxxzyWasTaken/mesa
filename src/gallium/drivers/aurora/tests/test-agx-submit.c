@@ -133,6 +133,30 @@ __wrap_drmIoctl(int fd, unsigned long request, void *arg)
    return __real_drmIoctl(fd, request, arg);
 }
 
+struct g18_indirect_wait_step {
+   uint32_t *dst;
+   uint32_t values[6];
+   unsigned count;
+};
+
+static struct {
+   bool active;
+   bool fail_next_wait;
+   uint32_t pending_syncobj;
+   unsigned wait_calls;
+   unsigned submit_calls;
+   struct {
+      unsigned in_sync_count;
+      unsigned out_sync_count;
+      size_t cmdbuf_size;
+      unsigned computes;
+      unsigned renders;
+   } submits[16];
+   struct g18_indirect_wait_step steps[8];
+   unsigned step_count;
+   unsigned step_next;
+} g18_indirect_state;
+
 int __real_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
                          int64_t timeout, unsigned flags, uint32_t *first);
 int __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
@@ -142,6 +166,22 @@ int
 __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
                      int64_t timeout, unsigned flags, uint32_t *first)
 {
+   if (g18_indirect_state.active && timeout != 0 && count == 1 &&
+       handles[0] && handles[0] == g18_indirect_state.pending_syncobj) {
+      g18_indirect_state.wait_calls++;
+      g18_indirect_state.pending_syncobj = 0;
+      if (g18_indirect_state.fail_next_wait) {
+         g18_indirect_state.fail_next_wait = false;
+         errno = EIO;
+         return -EIO;
+      }
+      if (g18_indirect_state.step_next < g18_indirect_state.step_count) {
+         struct g18_indirect_wait_step *st =
+            &g18_indirect_state.steps[g18_indirect_state.step_next++];
+         if (st->dst && st->count)
+            memcpy(st->dst, st->values, st->count * sizeof(uint32_t));
+      }
+   }
    /* Keep submitted batches in flight for the driver's retirement poll. */
    if (timeout == 0 && (hold_submitted || (hold_retirement && first)))
       return -ETIME;
@@ -3258,6 +3298,262 @@ run_clear_absorption_checks(struct pipe_screen *screen)
    }
 }
 
+static int
+g18_indirect_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+                    struct agx_submit_virt *virt)
+{
+   CHECK(g18_indirect_state.submit_calls <
+         ARRAY_SIZE(g18_indirect_state.submits));
+   unsigned idx = g18_indirect_state.submit_calls++;
+   unsigned c_cnt = 0, r_cnt = 0;
+   const uint8_t *data = (const uint8_t *)(uintptr_t)submit->cmdbuf;
+   size_t cursor = 0;
+   while (cursor < submit->cmdbuf_size) {
+      const struct drm_asahi_cmd_header *h = (const void *)(data + cursor);
+      if (h->cmd_type == DRM_ASAHI_CMD_COMPUTE)
+         c_cnt++;
+      else if (h->cmd_type == DRM_ASAHI_CMD_RENDER)
+         r_cnt++;
+      cursor += sizeof(*h) + h->size;
+   }
+   g18_indirect_state.submits[idx].in_sync_count = submit->in_sync_count;
+   g18_indirect_state.submits[idx].out_sync_count = submit->out_sync_count;
+   g18_indirect_state.submits[idx].cmdbuf_size = submit->cmdbuf_size;
+   g18_indirect_state.submits[idx].computes = c_cnt;
+   g18_indirect_state.submits[idx].renders = r_cnt;
+
+   /* Simulate asynchronous drm/aurora submission: do not publish GPU-written
+    * indirect counts here; only publish them when the driver waits on the
+    * explicit output syncobj via drmSyncobjWait(). */
+   if (submit->out_sync_count == 1) {
+      const struct drm_asahi_sync *syncs = (const void *)(uintptr_t)submit->syncs;
+      CHECK(syncs[submit->in_sync_count].sync_type == DRM_ASAHI_SYNC_SYNCOBJ);
+      g18_indirect_state.pending_syncobj = syncs[submit->in_sync_count].handle;
+      CHECK(g18_indirect_state.pending_syncobj != 0);
+   }
+   return 0;
+}
+
+static void
+run_g18_indirect_sync(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   CHECK(dev->chip == AGX_CHIP_G18G);
+   dev->ops.submit = g18_indirect_submit;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+
+   /* 1. Direct -> Direct -> Indirect (local) -> Indirect (local) + Render
+    * (models tessellation + geometry shader prepass on G18G). Indirect grids
+    * start zeroed and are populated only when the driver waits on an explicit
+    * out_sync_count == 1 syncobj. Direct -> Direct keeps out_sync_count == 0. */
+   {
+      memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
+      g18_indirect_state.active = true;
+
+      struct agx_batch *batch = agx_get_batch(ctx);
+      batch->cdm = agx_encoder_allocate(batch, dev);
+      struct agx_ptr ind2 = agx_pool_alloc_aligned(&batch->pool, 24, 16);
+      struct agx_ptr ind3 = agx_pool_alloc_aligned(&batch->pool, 24, 16);
+      uint32_t zero_local[6] = {0, 0, 1, 64, 1, 1};
+      memcpy(ind2.cpu, zero_local, sizeof(zero_local));
+      memcpy(ind3.cpu, zero_local, sizeof(zero_local));
+
+      g18_indirect_state.steps[0] = (struct g18_indirect_wait_step){
+         .dst = ind2.cpu, .values = {1, 1, 1, 64, 1, 1}, .count = 6,
+      };
+      g18_indirect_state.steps[1] = (struct g18_indirect_wait_step){
+         .dst = ind3.cpu, .values = {2, 1, 1, 64, 1, 1}, .count = 6,
+      };
+      g18_indirect_state.step_count = 2;
+
+      struct agx_cdm_dispatch d[4] = {
+         {.start = 0, .end = 32, .trace_mode = AGX_CDM_MODE_DIRECT},
+         {.start = 32, .end = 64, .trace_mode = AGX_CDM_MODE_DIRECT},
+         {.start = 64, .end = 96, .trace_mode = AGX_CDM_MODE_INDIRECT_LOCAL,
+          .trace_indirect = ind2.gpu},
+         {.start = 96, .end = 128, .trace_mode = AGX_CDM_MODE_INDIRECT_LOCAL,
+          .trace_indirect = ind3.gpu},
+      };
+      for (unsigned i = 0; i < 4; ++i)
+         util_dynarray_append(&batch->cdm_dispatch, d[i]);
+      ctx->batch = NULL;
+
+      struct drm_asahi_cmd_compute c = {0};
+      struct drm_asahi_cmd_render r = {0};
+      agx_batch_submit(ctx, batch, &c, &r);
+
+      CHECK(!ctx->any_faults);
+      CHECK(g18_indirect_state.wait_calls == 2);
+      CHECK(g18_indirect_state.submit_calls == 5);
+      /* Direct -> Direct: async, zero extra wait. */
+      CHECK(g18_indirect_state.submits[0].computes == 1 &&
+            g18_indirect_state.submits[0].out_sync_count == 0);
+      /* Direct -> Indirect: explicit out_sync wait before reading ind2. */
+      CHECK(g18_indirect_state.submits[1].computes == 1 &&
+            g18_indirect_state.submits[1].out_sync_count == 1);
+      /* Indirect -> Indirect: non-empty after wait, explicit wait before ind3. */
+      CHECK(g18_indirect_state.submits[2].computes == 1 &&
+            g18_indirect_state.submits[2].out_sync_count == 1);
+      /* Indirect -> Render: non-empty after wait, no extra wait needed. */
+      CHECK(g18_indirect_state.submits[3].computes == 1 &&
+            g18_indirect_state.submits[3].out_sync_count == 0);
+      /* Final render tail carries batch output syncs. */
+      CHECK(g18_indirect_state.submits[4].renders == 1 &&
+            g18_indirect_state.submits[4].out_sync_count >= 3);
+
+      g18_indirect_state.active = false;
+      agx_sync_all(ctx, "g18 indirect tess+gs retirement");
+   }
+
+   /* 2. Indirect-first pure-compute batch (cdm_dispatch[0] is INDIRECT_GLOBAL):
+    * must submit a 0-cmd fence wait with out_sync_count == 1 and wait before
+    * reading the indirect grid, so the non-empty dispatch is submitted. */
+   {
+      memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
+      g18_indirect_state.active = true;
+
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      struct agx_ptr ind0 = agx_pool_alloc_aligned(&batch->pool, 12, 16);
+      uint32_t zero_global[3] = {0, 0, 0};
+      memcpy(ind0.cpu, zero_global, sizeof(zero_global));
+
+      g18_indirect_state.steps[0] = (struct g18_indirect_wait_step){
+         .dst = ind0.cpu, .values = {4, 1, 1, 0, 0, 0}, .count = 3,
+      };
+      g18_indirect_state.step_count = 1;
+
+      struct agx_cdm_dispatch d0 = {
+         .start = 0, .end = 32,
+         .trace_mode = AGX_CDM_MODE_INDIRECT_GLOBAL,
+         .trace_indirect = ind0.gpu,
+      };
+      util_dynarray_append(&batch->cdm_dispatch, d0);
+      ctx->batch = NULL;
+
+      struct drm_asahi_cmd_compute c = {0};
+      agx_batch_submit(ctx, batch, &c, NULL);
+
+      CHECK(!ctx->any_faults);
+      CHECK(g18_indirect_state.wait_calls == 1);
+      CHECK(g18_indirect_state.submit_calls == 2);
+      /* 0-cmd fence wait */
+      CHECK(g18_indirect_state.submits[0].cmdbuf_size == 0 &&
+            g18_indirect_state.submits[0].computes == 0 &&
+            g18_indirect_state.submits[0].out_sync_count == 1);
+      /* Non-empty indirect compute tail */
+      CHECK(g18_indirect_state.submits[1].computes == 1 &&
+            g18_indirect_state.submits[1].out_sync_count >= 3);
+
+      g18_indirect_state.active = false;
+      agx_sync_all(ctx, "g18 indirect-first retirement");
+   }
+
+   /* 3. Truly empty indirect dispatch still skipped after waiting. */
+   {
+      memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
+      g18_indirect_state.active = true;
+
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      struct agx_ptr ind0 = agx_pool_alloc_aligned(&batch->pool, 24, 16);
+      uint32_t zero_local[6] = {0, 0, 1, 64, 1, 1};
+      memcpy(ind0.cpu, zero_local, sizeof(zero_local));
+
+      struct agx_cdm_dispatch d0 = {
+         .start = 0, .end = 32,
+         .trace_mode = AGX_CDM_MODE_INDIRECT_LOCAL,
+         .trace_indirect = ind0.gpu,
+      };
+      util_dynarray_append(&batch->cdm_dispatch, d0);
+      ctx->batch = NULL;
+
+      struct drm_asahi_cmd_compute c = {0};
+      agx_batch_submit(ctx, batch, &c, NULL);
+
+      CHECK(!ctx->any_faults);
+      CHECK(g18_indirect_state.wait_calls == 1);
+      CHECK(g18_indirect_state.submit_calls == 2);
+      CHECK(g18_indirect_state.submits[0].cmdbuf_size == 0 &&
+            g18_indirect_state.submits[0].out_sync_count == 1);
+      /* Empty indirect dispatch skipped; tail still publishes output syncs. */
+      CHECK(g18_indirect_state.submits[1].computes == 0 &&
+            g18_indirect_state.submits[1].out_sync_count >= 3);
+
+      g18_indirect_state.active = false;
+      agx_sync_all(ctx, "g18 empty indirect retirement");
+   }
+
+   /* 4. Contrasting all-direct fast path: zero extra waits or out_sync_count == 1. */
+   {
+      memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
+      g18_indirect_state.active = true;
+
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      for (unsigned i = 0; i < 3; ++i) {
+         struct agx_cdm_dispatch d = {
+            .start = i * 32, .end = (i + 1) * 32,
+            .trace_mode = AGX_CDM_MODE_DIRECT,
+         };
+         util_dynarray_append(&batch->cdm_dispatch, d);
+      }
+      ctx->batch = NULL;
+
+      struct drm_asahi_cmd_compute c = {0};
+      agx_batch_submit(ctx, batch, &c, NULL);
+
+      CHECK(!ctx->any_faults);
+      CHECK(g18_indirect_state.wait_calls == 0);
+      CHECK(g18_indirect_state.submit_calls == 3);
+      CHECK(g18_indirect_state.submits[0].out_sync_count == 0);
+      CHECK(g18_indirect_state.submits[1].out_sync_count == 0);
+      CHECK(g18_indirect_state.submits[2].out_sync_count >= 3);
+
+      g18_indirect_state.active = false;
+      agx_sync_all(ctx, "g18 direct fast-path retirement");
+   }
+
+   /* 5. Wait failure after an accepted prepass submit hands the output syncobj
+    * to agx_retire_failed_submit() and faults the context cleanly without
+    * submitting subsequent dispatches. */
+   {
+      memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
+      g18_indirect_state.active = true;
+      g18_indirect_state.fail_next_wait = true;
+
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      struct agx_ptr ind1 = agx_pool_alloc_aligned(&batch->pool, 24, 16);
+      uint32_t nonzero_local[6] = {1, 1, 1, 64, 1, 1};
+      memcpy(ind1.cpu, nonzero_local, sizeof(nonzero_local));
+
+      struct agx_cdm_dispatch d[2] = {
+         {.start = 0, .end = 32, .trace_mode = AGX_CDM_MODE_DIRECT},
+         {.start = 32, .end = 64, .trace_mode = AGX_CDM_MODE_INDIRECT_LOCAL,
+          .trace_indirect = ind1.gpu},
+      };
+      util_dynarray_append(&batch->cdm_dispatch, d[0]);
+      util_dynarray_append(&batch->cdm_dispatch, d[1]);
+      ctx->batch = NULL;
+      ctx->any_faults = false;
+
+      struct drm_asahi_cmd_compute c = {0};
+      agx_batch_submit(ctx, batch, &c, NULL);
+
+      CHECK(ctx->any_faults);
+      CHECK(g18_indirect_state.wait_calls == 1);
+      CHECK(g18_indirect_state.submit_calls == 1);
+      CHECK(g18_indirect_state.submits[0].out_sync_count == 1);
+
+      g18_indirect_state.active = false;
+      ctx->any_faults = false;
+      agx_sync_all(ctx, "g18 indirect wait-failure retirement");
+   }
+
+   pctx->destroy(pctx);
+}
+
 static void
 run_zls_depth_only_checks(struct pipe_screen *screen)
 {
@@ -4187,6 +4483,10 @@ main(int argc, char **argv)
    }
    if (argc == 2 && !strcmp(argv[1], "g18-compute-resources")) {
       run_g18_compute_resources(screen);
+      goto done;
+   }
+   if (argc == 2 && !strcmp(argv[1], "g18-indirect-sync")) {
+      run_g18_indirect_sync(screen);
       goto done;
    }
    if (argc == 2 && !strcmp(argv[1], "zls-depth-only")) {

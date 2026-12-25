@@ -273,3 +273,132 @@ hk_nir_lower_gs_rast_sw(nir_shader *rast_sw, uint32_t vp_root_offset_B)
    rast_sw->xfb_info = NULL;
    return progress;
 }
+
+/* Expand deferred conservative-rasterization outputs in the terminal block of
+ * the rasterization vertex shader. Keeping the dilation loops to position and
+ * barycentric weights avoids carrying up to 31 interpolated varyings live
+ * across the polygon emission loops and eliminates vertex scratch spills. */
+void
+hk_nir_conservative_expand_outputs(nir_shader *rast,
+                                   const struct poly_passthrough_gs_key *key,
+                                   unsigned vertices_out)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(rast);
+   nir_block *last = nir_impl_last_block(impl);
+   nir_def *weights = NULL, *nopersp = NULL;
+
+   nir_foreach_instr_safe(instr, last) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_store_output)
+         continue;
+      const unsigned loc = nir_intrinsic_io_semantics(intr).location;
+      if (loc == VARYING_SLOT_VAR0) {
+         weights = intr->src[0].ssa;
+         nir_instr_remove(instr);
+      } else if (loc == VARYING_SLOT_VAR1 && (key->barycentrics & 2)) {
+         nopersp = intr->src[0].ssa;
+         nir_instr_remove(instr);
+      }
+   }
+
+   assert(weights && weights->num_components == 4);
+   assert(!(key->barycentrics & 2) || (nopersp && nopersp->num_components == 2));
+
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *k0 = nir_channel(&b, weights, 0);
+   nir_def *k1 = nir_channel(&b, weights, 1);
+   nir_def *k2 = nir_channel(&b, weights, 2);
+   nir_def *deg_v = nir_channel(&b, weights, 3);
+   nir_def *is_deg = nir_ult_imm(&b, deg_v, 3);
+
+   nir_def *gp = nir_load_geometry_param_buffer_poly(&b);
+   nir_def *flat_outputs = nir_load_global(
+      &b, 1, 64,
+      nir_iadd_imm(&b, gp, offsetof(struct poly_geometry_params, flat_outputs)),
+      .align_mul = 8);
+   nir_def *provoking_last = nir_i2b(&b, nir_load_provoking_last(&b));
+
+   const unsigned step = key->prim == MESA_PRIM_TRIANGLES_ADJACENCY ? 2 : 1;
+   const uint64_t inputs =
+      key->outputs & ~(VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1);
+   const uint64_t outputs =
+      (inputs | (key->primitive_id ? VARYING_BIT_PRIMITIVE_ID : 0)) &
+      ~VARYING_BIT_PSIZ;
+
+   u_foreach_bit64(loc, outputs) {
+      if (loc == VARYING_SLOT_POS)
+         continue;
+
+      const unsigned comps = hk_conservative_components(key, loc);
+      const nir_alu_type type = key->output_types[loc];
+
+      if (loc == VARYING_SLOT_PRIMITIVE_ID && key->primitive_id) {
+         nir_def *val = hk_conservative_load_input(&b, key, loc, zero);
+         nir_store_output(&b, val, zero, .src_type = type, .component = 0,
+                          .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+                          .io_semantics.num_slots = 1);
+         continue;
+      }
+
+      nir_def *v[3];
+      for (unsigned i = 0; i < 3; ++i)
+         v[i] = hk_conservative_load_input(&b, key, loc, nir_imm_int(&b, i * step));
+
+      nir_def *flat = nir_bcsel(&b, provoking_last, v[2], v[0]);
+      nir_def *deg_val = nir_bcsel(&b, nir_ieq_imm(&b, deg_v, 0), v[0],
+                                   nir_bcsel(&b, nir_ieq_imm(&b, deg_v, 1), v[1], v[2]));
+      nir_def *interp = NULL;
+      if (loc != VARYING_SLOT_LAYER && loc != VARYING_SLOT_VIEWPORT &&
+          loc != VARYING_SLOT_PRIMITIVE_ID &&
+          nir_alu_type_get_type_size(type) == 32) {
+         interp = nir_fadd(&b,
+                           nir_fadd(&b, nir_fmul(&b, v[0], k0),
+                                    nir_fmul(&b, v[1], k1)),
+                           nir_fmul(&b, v[2], k2));
+      }
+
+      for (unsigned c = 0; c < comps; ++c) {
+         unsigned component = c;
+         const unsigned slot = hk_conservative_output_slot(key, loc, &component);
+         nir_def *channel = nir_channel(&b, flat, c);
+         if (interp) {
+            nir_def *is_flat = nir_ine_imm(
+               &b, nir_iand_imm(&b, flat_outputs, BITFIELD64_BIT(slot)), 0);
+            channel = nir_bcsel(&b, is_flat, channel, nir_channel(&b, interp, c));
+         }
+         channel = nir_bcsel(&b, is_deg, nir_channel(&b, deg_val, c), channel);
+         nir_store_output(&b, channel, zero, .src_type = type,
+                          .component = component, .io_semantics.location = slot,
+                          .io_semantics.num_slots = 1);
+      }
+   }
+
+   if (key->barycentrics & 1) {
+      nir_store_output(&b, nir_vec2(&b, k0, k1), zero, .write_mask = 0x3,
+                       .src_type = nir_type_float32,
+                       .io_semantics.location = POLY_BARYCENTRIC_SLOT,
+                       .io_semantics.num_slots = 1);
+   }
+   if (key->barycentrics & 2) {
+      nir_store_output(&b, nopersp, zero, .write_mask = 0x3,
+                       .src_type = nir_type_float32,
+                       .io_semantics.location = POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT,
+                       .io_semantics.num_slots = 1);
+   }
+
+   poly_nir_lower_gs_rast_inputs(rast, key->prim, vertices_out,
+                                 key->vertex_indices, step);
+
+   uint64_t written = hk_conservative_outputs_written(key, outputs) & ~VARYING_BIT_PSIZ;
+   if (key->vertex_indices)
+      written |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
+   if (key->barycentrics & 1)
+      written |= BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT);
+   if (key->barycentrics & 2)
+      written |= BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT);
+   rast->info.outputs_written = written;
+   nir_progress(true, impl, nir_metadata_none);
+}

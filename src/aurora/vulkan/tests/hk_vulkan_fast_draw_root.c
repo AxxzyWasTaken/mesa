@@ -11,7 +11,8 @@
  * after each one finds the vertex and fragment programs the stream now runs,
  * follows every uniform range they load to the bytes behind it, and compares
  * those with what the application last set: push constants, dynamic offsets,
- * descriptor sets and vertex buffers. Every push constant a program loads is
+ * descriptor sets, the descriptor that a push constant selects and vertex
+ * buffers. Every push constant a program loads is
  * compared again at the end of the command buffer, so memory that a later draw
  * writes over shows as well.
  *
@@ -53,6 +54,15 @@
 #define UBO_STRIDE  256
 #define UBO_SLOTS   16
 #define NUM_SETS1   2
+/* The first slot after the buffers of both dynamic descriptors and set 1. */
+#define UBO_TABLES  (2 * UBO_SLOTS + 2 + NUM_SETS1)
+
+/* The uniform buffers in set 1 that push constant TABLE_PUSH selects from. The
+ * second set has fewer than its layout: an application may leave the push
+ * constant of a draw that does not use the buffer undefined. */
+#define TABLE_SIZE 8
+#define TABLE_PUSH 3
+static const uint32_t table_sizes[NUM_SETS1] = {TABLE_SIZE, 3};
 
 enum fs_mode {
    FS_NONE,
@@ -65,7 +75,8 @@ enum fs_mode {
 };
 
 /* The push constants each mode of the shaders reads. */
-static const uint32_t vs_push_reads[] = {0xf, 0xf, 0, 0xf};
+static const uint32_t vs_push_reads[] = {0xf, 0xf, 0, 0xf,
+                                         0xf, BITFIELD_BIT(TABLE_PUSH)};
 static const uint32_t fs_push_reads[] = {
    [FS_NONE] = 0,
    [FS_PUSH] = BITFIELD_RANGE(4, 6),
@@ -92,6 +103,8 @@ static const struct {
    {3, FS_NONE},         {3, FS_PUSH},             {3, FS_PUSH_SPREAD},
    {3, FS_PUSH_INDEXED}, {3, FS_DYNAMIC_UBO},      {3, FS_SET1_UBO},
    {3, FS_SET1_UBO_DISCARD},
+   {4, FS_NONE},         {4, FS_PUSH},             {4, FS_SET1_UBO},
+   {5, FS_NONE},         {5, FS_PUSH},             {5, FS_DYNAMIC_UBO},
 };
 #define NUM_PIPELINES ARRAY_SIZE(pipeline_modes)
 
@@ -153,7 +166,7 @@ struct state {
    uint64_t chunk;
 
    struct util_dynarray loaded;
-   unsigned draws, fast_draws;
+   unsigned draws, fast_draws, table_reads;
 
    /* For a secondary command buffer. */
    bool defer, little_room;
@@ -258,6 +271,13 @@ check_inline_push(struct state *s, const char *stage, unsigned index,
    REQUIRE(spans == shader->b.info.agx3_uniform_dma_count);
 }
 
+/* The buffer that a descriptor of the table in set 1 names. */
+static uint64_t
+table_va(unsigned set1, unsigned element)
+{
+   return ubo_va + (UBO_TABLES + set1 * TABLE_SIZE + element) * UBO_STRIDE;
+}
+
 /* A half word of the root that a program reads from va. */
 static void
 check_root_bytes(struct state *s, const char *stage, unsigned at, uint64_t va)
@@ -319,11 +339,44 @@ check_program(struct state *s, const char *stage, unsigned index,
 
    const unsigned root = shader->info.agx3_root_uniform;
    uint32_t push_checked = 0;
+   unsigned table_reads = 0;
    for (unsigned i = 0; i < shader->b.info.agx3_uniform_dma_count; ++i) {
       const struct agx3_uniform_dma_span *span =
          &shader->b.info.agx3_uniform_dma[i];
       const bool in_root = span->pointer == root;
       const unsigned set = in_root ? 0 : (span->pointer - root - 4) / 4;
+
+      if (span->source == AGX3_UNIFORM_DMA_INDEXED) {
+         REQUIRE(!in_root && set == 1 &&
+                 span->descriptor_B == push_B + 4 * TABLE_PUSH);
+         push_checked |= BITFIELD_BIT(TABLE_PUSH);
+         table_reads++;
+
+         /* Nothing past the end of the set may be read. */
+         const uint32_t element = MIN2(s->push[TABLE_PUSH], TABLE_SIZE - 1);
+         const uint64_t va = from[span->dest];
+         const struct hk_descriptor_set *bound =
+            hk_descriptor_set_from_handle(sets1[s->set1]);
+         if (element >= table_sizes[s->set1] &&
+             (va == AGX_ZERO_PAGE_ADDRESS ||
+              (va >= set1 && va + 2 * span->halfs <= set1 + bound->size)))
+            continue;
+
+         const uint64_t want =
+            set1 + span->offset_B + ((uint64_t)element << span->index.shift);
+         if (va != want)
+            fail(s, stage, "selected descriptor", element, va, want);
+
+         struct hk_buffer_address got;
+         REQUIRE(2 * span->halfs <= sizeof(got));
+         memset(&got, 0, sizeof(got));
+         memcpy(&got, (const uint8_t *)bound->mapped_ptr + (va - set1),
+                2 * span->halfs);
+         if (got.base_addr != table_va(s->set1, element))
+            fail(s, stage, "selected buffer", element, got.base_addr,
+                 table_va(s->set1, element));
+         continue;
+      }
 
       if (span->source == AGX3_UNIFORM_DMA_BUFFER) {
          struct hk_buffer_address buffer;
@@ -369,6 +422,13 @@ check_program(struct state *s, const char *stage, unsigned index,
          check_root_bytes(s, stage, at, va);
       }
    }
+
+   /* The launch copies the descriptor that a push constant selects, but leaves
+    * the loads of a constant program that computes to that. */
+   if (index == 0 && pipeline_modes[s->pipeline].vs >= 4 &&
+       !shader->b.info.has_preamble && table_reads != 1)
+      fail(s, stage, "copies of the selected descriptor", 0, table_reads, 1);
+   s->table_reads += table_reads;
 
    /* The root's address and the set addresses, for shaders that use them. */
    for (unsigned i = 0; i < shader->info.set_count; ++i) {
@@ -583,8 +643,11 @@ static void
 push_random(struct state *s, unsigned first, unsigned count)
 {
    uint32_t values[PUSH_DWORDS];
-   for (unsigned i = 0; i < count; ++i)
-      values[i] = 0x01010101u * (1 + rnd(3)) + ((first + i) << 8);
+   for (unsigned i = 0; i < count; ++i) {
+      values[i] = first + i == TABLE_PUSH
+                     ? rnd(TABLE_SIZE + 2)
+                     : 0x01010101u * (1 + rnd(3)) + ((first + i) << 8);
+   }
    push_range(s, first, count, values);
 }
 
@@ -966,13 +1029,16 @@ test_random(unsigned seed)
    random_draws(&s, 200);
    vkCmdEndRendering(cbs[0]);
 
-   printf("seed %u: %u draws, %u cached\n", seed, s.draws, s.fast_draws);
+   printf("seed %u: %u draws, %u cached, %u selected descriptors copied\n",
+          seed, s.draws, s.fast_draws, s.table_reads);
    state_finish(&s);
    VK_CHECK(vkEndCommandBuffer(cbs[0]));
    submit_and_free(cbs, 2);
 }
 
 struct counts {
+   /* The constant program of the vertex shader loads from the root. */
+   bool cprog_root;
    unsigned full_draws;
    uint64_t root_uploads, root_bytes;
 };
@@ -990,12 +1056,17 @@ count_push_draws(unsigned pipeline, unsigned first, unsigned draws)
    begin_rendering(cb, 0);
    bind_all(&s);
    for (unsigned i = 0; i < draws; ++i) {
-      const uint32_t value[2] = {i, ~i};
+      uint32_t value[2] = {i, ~i};
+      if (first <= TABLE_PUSH && TABLE_PUSH < first + 2)
+         value[TABLE_PUSH - first] = i % TABLE_SIZE;
       push_range(&s, first, 2, value);
       draw(&s, true, false, 0);
    }
    vkCmdEndRendering(cb);
+   const struct agx_shader_info *vs =
+      &hk_bound_hw_vs(&s.cmd->state.gfx)->b.info;
    const struct counts c = {
+      .cprog_root = vs->has_preamble && vs->agx3_preamble_uses_root_uniform,
       .full_draws = s.draws - s.fast_draws,
       .root_uploads = s.cmd->state.upload_stats.root_uploads,
       .root_bytes = s.cmd->state.upload_stats.root_bytes,
@@ -1042,7 +1113,7 @@ test_counts(void)
    static const struct {
       const char *name;
       unsigned pipeline, first;
-      bool uploads_root;
+      bool uploads_root, cprog_may;
    } cases[] = {
       {"push constants of the vertex shader", 11, 0, false},
       {"push constants of both shaders, vertex shader's change", 12, 0, false},
@@ -1052,13 +1123,19 @@ test_counts(void)
       {"push constants of a fragment shader with a discard", 17, 6},
       {"push constants the fragment shader indexes", 14, 6, true},
       {"push constants of a vertex shader with a dynamic buffer", 2, 0, true},
+      {"push constants of a vertex shader that one selects a buffer for", 18, 2,
+       .cprog_may = true},
+      {"push constant that selects a buffer of the vertex shader", 21, 3,
+       .cprog_may = true},
    };
    unsigned failures = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       const struct counts c =
          count_push_draws(cases[i].pipeline, cases[i].first, draws);
+      const bool uploads_root = cases[i].uploads_root ||
+                                (cases[i].cprog_may && c.cprog_root);
       const bool ok = c.full_draws <= few &&
-                      (cases[i].uploads_root || c.root_uploads <= few);
+                      (uploads_root || c.root_uploads <= few);
       printf("%s: %s: %u draws, %u not cached, %" PRIu64
              " root uploads, %" PRIu64 " bytes\n",
              ok ? "PASS" : "FAIL", cases[i].name, draws, c.full_draws,
@@ -1187,9 +1264,17 @@ create_pipelines(void)
          {1, &entry, sizeof(int), &pipeline_modes[i].vs},
          {1, &entry, sizeof(int), &pipeline_modes[i].fs},
       };
+      /* The driver only copies a descriptor whose index it clamps to the
+       * binding, as robust buffer access asks for. */
+      const VkPipelineRobustnessCreateInfoEXT robust = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT,
+         .uniformBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      };
       const VkPipelineShaderStageCreateInfo stages[2] = {
          {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .pNext = pipeline_modes[i].vs >= 4 ? &robust : NULL,
             .stage = VK_SHADER_STAGE_VERTEX_BIT,
             .module = vert,
             .pName = "main",
@@ -1328,8 +1413,18 @@ create_descriptors(void)
       {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL},
       {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL},
    };
-   const VkDescriptorSetLayoutBinding binding1 = {
-      0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL};
+   const VkDescriptorSetLayoutBinding bindings1[] = {
+      {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL},
+      {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, TABLE_SIZE, VK_SHADER_STAGE_ALL},
+   };
+   const VkDescriptorBindingFlags flags1[] = {
+      0, VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT};
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo flags1_info = {
+      .sType =
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = 2,
+      .pBindingFlags = flags1,
+   };
    const VkDescriptorSetLayoutCreateInfo infos[2] = {
       {
          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -1338,8 +1433,9 @@ create_descriptors(void)
       },
       {
          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-         .bindingCount = 1,
-         .pBindings = &binding1,
+         .pNext = &flags1_info,
+         .bindingCount = 2,
+         .pBindings = bindings1,
       },
    };
    VkDescriptorSetLayout set_layouts[2];
@@ -1363,7 +1459,7 @@ create_descriptors(void)
 
    const VkDescriptorPoolSize sizes[] = {
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2},
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NUM_SETS1},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NUM_SETS1 * (1 + TABLE_SIZE)},
    };
    const VkDescriptorPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -1375,8 +1471,16 @@ create_descriptors(void)
    VK_CHECK(vkCreateDescriptorPool(dev, &pool_info, NULL, &descriptor_pool));
    const VkDescriptorSetLayout all[] = {set_layouts[0], set_layouts[1],
                                         set_layouts[1]};
+   const uint32_t counts[1 + NUM_SETS1] = {0, table_sizes[0], table_sizes[1]};
+   const VkDescriptorSetVariableDescriptorCountAllocateInfo variable = {
+      .sType =
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,
+      .descriptorSetCount = 1 + NUM_SETS1,
+      .pDescriptorCounts = counts,
+   };
    const VkDescriptorSetAllocateInfo alloc = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .pNext = &variable,
       .descriptorPool = descriptor_pool,
       .descriptorSetCount = 1 + NUM_SETS1,
       .pSetLayouts = all,
@@ -1406,6 +1510,22 @@ create_descriptors(void)
       };
       vkUpdateDescriptorSets(dev, 1, &write, 0, NULL);
    }
+   for (unsigned i = 0; i < NUM_SETS1; ++i) {
+      for (unsigned j = 0; j < table_sizes[i]; ++j) {
+         const VkDescriptorBufferInfo buffer = {ubo, table_va(i, j) - ubo_va,
+                                                16};
+         const VkWriteDescriptorSet write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = sets1[i],
+            .dstBinding = 1,
+            .dstArrayElement = j,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .pBufferInfo = &buffer,
+         };
+         vkUpdateDescriptorSets(dev, 1, &write, 0, NULL);
+      }
+   }
 }
 
 int
@@ -1434,8 +1554,14 @@ main(int argc, char **argv)
    vkGetPhysicalDeviceProperties(physical, &props);
    printf("%s\n", props.deviceName);
 
+   VkPhysicalDevicePipelineRobustnessFeaturesEXT robustness = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT,
+      .pipelineRobustness = true,
+   };
    VkPhysicalDeviceVulkan13Features features13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &robustness,
       .dynamicRendering = true,
       .synchronization2 = true,
    };
@@ -1443,6 +1569,10 @@ main(int argc, char **argv)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = &features13,
       .bufferDeviceAddress = true,
+      .descriptorBindingVariableDescriptorCount = true,
+   };
+   const VkPhysicalDeviceFeatures features = {
+      .shaderUniformBufferArrayDynamicIndexing = true,
    };
    const float priority = 1;
    const VkDeviceQueueCreateInfo qci = {
@@ -1450,18 +1580,22 @@ main(int argc, char **argv)
       .queueCount = 1,
       .pQueuePriorities = &priority,
    };
+   const char *extensions[] = {VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME};
    const VkDeviceCreateInfo dci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &features12,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &qci,
+      .enabledExtensionCount = ARRAY_SIZE(extensions),
+      .ppEnabledExtensionNames = extensions,
+      .pEnabledFeatures = &features,
    };
    VK_CHECK(vkCreateDevice(physical, &dci, NULL, &dev));
    vkGetDeviceQueue(dev, 0, 0, &queue);
    /* Count uploads (hk_upload_stat()). */
    hk_device_from_handle(dev)->dev.debug |= AGX_DBG_PERF;
 
-   ubo = create_buffer((2 * UBO_SLOTS + 4) * UBO_STRIDE,
+   ubo = create_buffer((UBO_TABLES + NUM_SETS1 * TABLE_SIZE) * UBO_STRIDE,
                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubo_va, NULL);
    vbo = create_buffer(4096, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vbo_va, NULL);
    ibo = create_buffer(4096, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, NULL, NULL);

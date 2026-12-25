@@ -601,6 +601,40 @@ validate_compact_compute_launch(
    return true;
 }
 
+static bool
+validate_indirect_groups_compute_launch(
+   const struct asahi_g17p_stream_memory *memory, uint64_t address,
+   const struct agx3_cdm_decoded_record *record)
+{
+   const uint32_t mode = record->data.indirect_launch.word0_payload >> 27;
+   const uint64_t pipeline = record->data.indirect_launch.pipeline;
+   const uint64_t parameters = record->data.indirect_launch.parameters;
+
+   if (record->length != AGX3_CDM_INDIRECT_LAUNCH_36_SIZE || mode != 1 ||
+       record->data.indirect_launch.word4_payload != 0 || !pipeline ||
+       (pipeline & 63) ||
+       record->data.indirect_launch.opaque_word3 !=
+          (UINT32_C(0x40000000) | ((pipeline >> 40) & 0xff)) ||
+       !parameters || (parameters & 3) ||
+       !memory->owned(memory->data, parameters, 3 * 4))
+      return fail_at(address, "invalid indirect-groups compute launch");
+
+   for (unsigned axis = 0; axis < 3; ++axis) {
+      const uint32_t local =
+         record->data.indirect_launch.trailing_words[axis];
+      if (!local || local > 0x7ff)
+         return fail_at(address,
+                        "indirect-groups compute launch has invalid local size");
+   }
+
+   struct asahi_g17p_stream_stats shader_stats = {0};
+   if (!validate_ioto_program(memory, pipeline, false, true, &shader_stats))
+      return fail_at(address,
+                     "indirect-groups compute launch Ioto program is invalid");
+
+   return true;
+}
+
 bool
 asahi_g17p_compute_validate(
    const struct asahi_g17p_stream_memory *memory,
@@ -609,11 +643,18 @@ asahi_g17p_compute_validate(
 {
    struct asahi_g17p_compute_stats local = {0};
    bool need_barrier = false;
-   /* need_barrier was set by a direct launch. Honeykrisp's batched
-    * tessellation stages (hk_tess_batch.h) put the direct launches of one
-    * stage back to back; anything else after a launch still needs a barrier
-    * first. */
+   /* need_barrier was set by a direct launch. Batched tessellation stages
+    * (hk_tess_batch.h) and overlapping application dispatches put direct and
+    * Mode-1 indirect-groups launches back to back; anything else after a
+    * launch still needs a barrier first. */
    bool direct_tail = false;
+   /* need_barrier was set by a Mode-1 indirect-groups launch. Like a direct
+    * launch, it may overlap adjacent direct or Mode-1 launches. */
+   bool groups_tail = false;
+   /* need_barrier was set by a compact Mode-2 launch.
+    * hk_flush_pending_indirect() puts the indirect launches of a batch that
+    * may overlap back to back: their grids were written before the batch. */
+   bool indirect_tail = false;
    bool followed_link = false;
 
    if (stats)
@@ -661,14 +702,18 @@ asahi_g17p_compute_validate(
       const uint32_t header = agx3_cmdstream_load_le32(bytes);
       if ((header >> 29) == AGX_CDM_BLOCK_TYPE_LAUNCH &&
           ((header >> 27) & 3) == 2) {
-         if (need_barrier || available < AGX3_CDM_INDIRECT_LAUNCH_SIZE ||
+         if ((need_barrier && !indirect_tail) ||
+             available < AGX3_CDM_INDIRECT_LAUNCH_SIZE ||
              !validate_compact_compute_launch(memory, cursor, bytes))
             return fail_at(cursor, "invalid compact compute launch ordering");
 
          local.launches++;
          local.indirect_launches++;
+         local.unbarriered_launches += need_barrier;
          need_barrier = true;
          direct_tail = false;
+         groups_tail = false;
+         indirect_tail = true;
          cursor += AGX3_CDM_INDIRECT_LAUNCH_SIZE;
          continue;
       }
@@ -680,7 +725,7 @@ asahi_g17p_compute_validate(
 
       switch (record.kind) {
       case AGX3_CDM_RECORD_LAUNCH: {
-         if ((need_barrier && !direct_tail) ||
+         if ((need_barrier && !direct_tail && !groups_tail) ||
              (record.data.launch.word0_payload >> 27) != 0 ||
              (record.data.launch.pipeline & 63) ||
              !record.data.launch.pipeline ||
@@ -708,6 +753,24 @@ asahi_g17p_compute_validate(
             record.data.launch.global_size[2] == 1;
          need_barrier = true;
          direct_tail = true;
+         groups_tail = false;
+         indirect_tail = false;
+         break;
+      }
+
+      case AGX3_CDM_RECORD_INDIRECT_LAUNCH_36: {
+         if ((need_barrier && !direct_tail && !groups_tail) ||
+             !validate_indirect_groups_compute_launch(memory, cursor, &record))
+            return fail_at(cursor,
+                           "invalid indirect-groups compute launch ordering");
+
+         local.launches++;
+         local.indirect_launches++;
+         local.unbarriered_launches += need_barrier;
+         need_barrier = true;
+         direct_tail = false;
+         groups_tail = true;
+         indirect_tail = false;
          break;
       }
 
@@ -735,6 +798,9 @@ asahi_g17p_compute_validate(
          local.indirect_strong_barriers +=
             !direct_tail && record.data.barrier.flags == 0x5;
          need_barrier = false;
+         direct_tail = false;
+         groups_tail = false;
+         indirect_tail = false;
          break;
 
       case AGX3_CDM_RECORD_SSTT_FLUSH_INVALIDATE:
@@ -768,7 +834,10 @@ asahi_g17p_compute_validate(
 
       case AGX3_CDM_RECORD_STREAM_LINK: {
          const uint64_t target = record.data.stream_link.target;
-         if (need_barrier || record.data.stream_link.with_return || (target & 3) ||
+         /* g16/gate.rs refuses it: agx_dev_cdm_returning_link(). */
+         if (record.data.stream_link.with_return)
+            return fail_at(cursor, "compute stream link returns");
+         if (need_barrier || (target & 3) ||
              !memory->owned(memory->data, target, 4))
             return fail_at(cursor, "compute stream link is invalid");
 

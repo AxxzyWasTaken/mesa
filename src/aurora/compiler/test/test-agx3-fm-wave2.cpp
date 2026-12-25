@@ -2122,9 +2122,11 @@ TEST(FmWave2UniformDmaAlloc, LargePreambleOverflowAndMultiSpanReuse)
    ASSERT_EQ(part.info.agx3_uniform_dma_count, 3u);
    for (unsigned i = 0; i < 3; ++i)
       EXPECT_EQ(part.info.agx3_uniform_dma[i].source, AGX3_UNIFORM_DMA_BUFFER);
-   EXPECT_EQ(part.info.agx3_uniform_dma[0].halfs, 78u);
+   /* Windows are selected by load density (loads per byte): d2 (2/12B),
+    * d1 (18/140B), then d0 (20/156B). */
+   EXPECT_EQ(part.info.agx3_uniform_dma[0].halfs, 6u);
    EXPECT_EQ(part.info.agx3_uniform_dma[1].halfs, 70u);
-   EXPECT_EQ(part.info.agx3_uniform_dma[2].halfs, 6u);
+   EXPECT_EQ(part.info.agx3_uniform_dma[2].halfs, 78u);
    free(part.binary);
    ralloc_free(b.shader);
 

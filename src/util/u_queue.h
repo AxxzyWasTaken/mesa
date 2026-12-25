@@ -48,6 +48,10 @@
 extern "C" {
 #endif
 
+/* Nothing on the critical path waits for this queue's threads. Run them at the
+ * lowest priority and, on CPUs of different capacity, let them fit the
+ * smallest ones however busy they are.
+ */
 #define UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY      (1 << 0)
 #define UTIL_QUEUE_INIT_RESIZE_IF_FULL            (1 << 1)
 #define UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY  (1 << 2)

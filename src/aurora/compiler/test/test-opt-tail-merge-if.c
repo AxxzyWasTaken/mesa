@@ -1280,8 +1280,7 @@ test_multi_merge_dominance_and_divergence_refresh(void)
    }
 }
 
-/* quad_ballot_agx carries only CAN_ELIMINATE (no QUADGROUP semantic flag), so
- * it must be explicitly rejected across divergent ifs while remaining legal
+/* quad_ballot_agx must be rejected across divergent ifs while remaining legal
  * across subgroup-uniform ifs. */
 static void
 test_reject_quad_ballot_agx_divergent_if(void)

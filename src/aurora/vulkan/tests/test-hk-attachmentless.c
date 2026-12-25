@@ -232,6 +232,39 @@ test_attachments_and_empty_tiles_excluded(void)
          "area_x1/y1 still clamps to 64x32x1, got %ux%ux%u", w, h, layers);
 }
 
+static void
+test_g18g_partial_depth_render_bounds(void)
+{
+   struct hk_cs cs = make_attachmentless_cs(256, 256, 1);
+   cs.cr.depth.buffer = 0x1000;
+   cs.cr.zls_width = 1920;
+   cs.cr.zls_height = 1080;
+
+   struct agx_device dev = {.chip = AGX_CHIP_G18G};
+   struct agx_aurora_v2_state *fake_v2 = (struct agx_aurora_v2_state *)(uintptr_t)1;
+   uint32_t w = 0, h = 0, layers = 0;
+
+   /* Legacy drm/asahi keeps full ZLS bounds on G18G. */
+   hk_vdm_render_bounds(&dev, &cs, &w, &h, &layers);
+   CHECK(w == 1920 && h == 1080 && layers == 1,
+         "G18G drm/asahi expands depth pass to 1920x1080x1, got %ux%ux%u",
+         w, h, layers);
+
+   /* drm/aurora keeps sub-rectangle render bounds on G18G. */
+   dev.aurora_v2 = fake_v2;
+   hk_vdm_render_bounds(&dev, &cs, &w, &h, &layers);
+   CHECK(w == 256 && h == 256 && layers == 1,
+         "G18G drm/aurora keeps sub-rect 256x256x1, got %ux%ux%u",
+         w, h, layers);
+
+   /* M5 keeps sub-rectangle render bounds regardless of backend. */
+   dev.chip = AGX_CHIP_G17G;
+   dev.aurora_v2 = NULL;
+   hk_vdm_render_bounds(&dev, &cs, &w, &h, &layers);
+   CHECK(w == 256 && h == 256 && layers == 1,
+         "G17G keeps sub-rect 256x256x1, got %ux%ux%u", w, h, layers);
+}
+
 int
 main(void)
 {
@@ -243,6 +276,7 @@ main(void)
    test_multiview_keeps_layers_but_bounds_xy();
    test_untracked_emitter_disqualifies_both();
    test_attachments_and_empty_tiles_excluded();
+   test_g18g_partial_depth_render_bounds();
 
    if (failures) {
       fprintf(stderr, "test-hk-attachmentless: %u failure(s)\n", failures);

@@ -1,0 +1,93 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * Compares what a pass resolved and stored with the samples of a reference
+ * pass that stored all of them and resolved nothing. */
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2DMSArray ref_color;
+layout(set = 0, binding = 1) uniform texture2DMSArray ref_depth;
+layout(set = 0, binding = 2) uniform utexture2DMSArray ref_stencil;
+layout(set = 0, binding = 3) uniform texture2DMSArray ms_color;
+layout(set = 0, binding = 4) uniform texture2DMSArray ms_depth;
+layout(set = 0, binding = 5) uniform utexture2DMSArray ms_stencil;
+layout(set = 0, binding = 6) uniform texture2DArray one_color;
+layout(set = 0, binding = 7) uniform texture2DArray one_depth;
+layout(set = 0, binding = 8) uniform utexture2DArray one_stencil;
+layout(set = 0, binding = 9) buffer Result {
+   uint wrong[6];  /* resolved colour, depth, stencil; stored ones */
+   uint mixed[3];  /* pixels whose samples differ */
+   uint first[6];  /* y << 16 | x of a wrong pixel, for each of wrong[] */
+} result;
+layout(push_constant) uniform PC {
+   ivec4 area;      /* of the pass: x0, y0, x1, y1 */
+   int samples;
+   int color_mode, depth_mode, stencil_mode; /* VkResolveModeFlagBits */
+   int stored;      /* Whether the pass stored its samples */
+} pc;
+
+/* What the test clears the resolve images to before the pass. */
+const vec4 OLD_COLOR = vec4(1.0, 0.0, 1.0, 1.0);
+const float OLD_DEPTH = 0.0625;
+const uint OLD_STENCIL = 0x55u;
+const int ZERO = 1, AVERAGE = 2, LEAST = 4, MOST = 8;
+
+void check(uint i, bool ok, ivec2 p) {
+   if (!ok) {
+      atomicAdd(result.wrong[i], 1u);
+      result.first[i] = uint(p.y) << 16 | uint(p.x);
+   }
+}
+
+void main() {
+   ivec3 p = ivec3(gl_GlobalInvocationID);
+   bool inside = all(greaterThanEqual(p.xy, pc.area.xy)) &&
+                 all(lessThan(p.xy, pc.area.zw));
+
+   vec4 color = OLD_COLOR;
+   float depth = OLD_DEPTH;
+   uint stencil = OLD_STENCIL;
+   if (inside) {
+      vec4 c0 = texelFetch(ref_color, p, 0), sum = c0;
+      float d0 = texelFetch(ref_depth, p, 0).x, dmin = d0, dmax = d0;
+      uint s0 = texelFetch(ref_stencil, p, 0).x, smin = s0, smax = s0;
+      bool mixed_color = false, same = true, same_z = true, same_s = true;
+      for (int s = 0; s < pc.samples; ++s) {
+         vec4 c = texelFetch(ref_color, p, s);
+         float d = texelFetch(ref_depth, p, s).x;
+         uint st = texelFetch(ref_stencil, p, s).x;
+         if (s > 0)
+            sum += c;
+         mixed_color = mixed_color || c != c0;
+         dmin = min(dmin, d); dmax = max(dmax, d);
+         smin = min(smin, st); smax = max(smax, st);
+         if (pc.stored != 0) {
+            same = same && texelFetch(ms_color, p, s) == c;
+            same_z = same_z && texelFetch(ms_depth, p, s).x == d;
+            same_s = same_s && texelFetch(ms_stencil, p, s).x == st;
+         }
+      }
+      check(3, same, p.xy);
+      check(4, same_z, p.xy);
+      check(5, same_s, p.xy);
+      if (mixed_color) atomicAdd(result.mixed[0], 1u);
+      if (dmin != dmax) atomicAdd(result.mixed[1], 1u);
+      if (smin != smax) atomicAdd(result.mixed[2], 1u);
+
+      if (pc.color_mode == AVERAGE) color = sum / float(pc.samples);
+      if (pc.depth_mode != 0)
+         depth = pc.depth_mode == ZERO ? d0 : pc.depth_mode == LEAST ? dmin : dmax;
+      if (pc.stencil_mode != 0)
+         stencil = pc.stencil_mode == ZERO ? s0 : pc.stencil_mode == LEAST ? smin : smax;
+   }
+
+   /* The resolve images can be larger than the others. An average of UNORM8
+    * may round either way. */
+   if (all(lessThan(p.xy, textureSize(one_color, 0).xy)))
+      check(0, all(lessThanEqual(abs(texelFetch(one_color, p, 0) - color), vec4(1.01 / 255.0))), p.xy);
+   if (all(lessThan(p.xy, textureSize(one_depth, 0).xy))) {
+      check(1, texelFetch(one_depth, p, 0).x == depth, p.xy);
+      check(2, texelFetch(one_stencil, p, 0).x == stencil, p.xy);
+   }
+}

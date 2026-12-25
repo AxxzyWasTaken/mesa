@@ -88,6 +88,13 @@ struct hk_descriptor_set_layout {
     * software MIN/MAX reduction emulation (sampler->minmax_flags != 0). */
    bool has_minmax_immutable_sampler;
 
+   /* Precomputed at layout creation: HK_BORDER_SAMPLER_* bitmask of immutable
+    * samplers that require border emulation (HK_BORDER_SAMPLER_CUSTOM for
+    * unconditional custom borders; HK_BORDER_SAMPLER_DEFERRED_RGBA4 for
+    * standalone deferred FLOAT_OPAQUE_BLACK samplers). Combined deferred
+    * samplers are checked per-write against view->is_rgba4. */
+   uint8_t immutable_border_sampler_flags;
+
    /* Size of the descriptor buffer for this descriptor set */
    /* Does not contain the size needed for variable count descriptors */
    uint32_t non_variable_descriptor_buffer_size;
@@ -141,6 +148,9 @@ bool hk_descriptor_stride_align_for_layout(
 /* The size of one descriptor of this type in a descriptor buffer */
 uint32_t hk_descriptor_buffer_size(const struct agx_device *dev,
                                    VkDescriptorType type);
+
+/* The alignment of a set in a descriptor buffer */
+uint32_t hk_descriptor_buffer_offset_alignment(const struct agx_device *dev);
 
 void hk_descriptor_set_layout_hash(struct hk_descriptor_set_layout *layout);
 

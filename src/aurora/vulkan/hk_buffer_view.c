@@ -132,11 +132,24 @@ hk_texel_raw_mode(enum pipe_format format, uint32_t sparse)
 {
    if (hk_texel_rgb32(format))
       return AGX_G17P_BUFFER_TEXTURE_RAW_RGB32;
-   if (!sparse &&
-       (format == PIPE_FORMAT_R32G32B32A32_UINT ||
-        format == PIPE_FORMAT_R32G32B32A32_SINT ||
-        format == PIPE_FORMAT_R32G32B32A32_FLOAT))
-      return AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32;
+   if (!sparse) {
+      switch (format) {
+      case PIPE_FORMAT_R32_UINT:
+      case PIPE_FORMAT_R32_SINT:
+      case PIPE_FORMAT_R32_FLOAT:
+         return AGX_G17P_BUFFER_TEXTURE_RAW_R32;
+      case PIPE_FORMAT_R32G32_UINT:
+      case PIPE_FORMAT_R32G32_SINT:
+      case PIPE_FORMAT_R32G32_FLOAT:
+         return AGX_G17P_BUFFER_TEXTURE_RAW_RG32;
+      case PIPE_FORMAT_R32G32B32A32_UINT:
+      case PIPE_FORMAT_R32G32B32A32_SINT:
+      case PIPE_FORMAT_R32G32B32A32_FLOAT:
+         return AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32;
+      default:
+         break;
+      }
+   }
    return AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
 }
 
@@ -173,6 +186,7 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
 
    VK_FROM_HANDLE(hk_buffer, buffer, pCreateInfo->buffer);
+   hk_buffer_note_qcopy_gpu_bound(device, buffer);
    const enum pipe_format raw_format =
       hk_format_to_pipe_format(pCreateInfo->format);
    if (!hk_texel_buffer_format_supported(raw_format))
@@ -317,7 +331,7 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
          .elements = view->vk.elements,
          .offset_el = tail_offset_el,
          .address = metadata_base,
-         .rgb32 = raw_kind ? raw_kind : hk_texel_raw_mode(format, sparse),
+         .rgb32 = raw_kind ? raw_kind : hk_texel_raw_mode(raw_format, sparse),
          .sparse = sparse,
       };
       /* Gen9 has no AGX2 software tail fields. The shader consumes the
@@ -974,8 +988,10 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
       .offset_el = offset_el,
       .address = info->address,
       .rgb32 = raw_kind  ? raw_kind
-               : storage ? (uint32_t)hk_texel_rgb32(format)
-                         : hk_texel_raw_mode(format, sparse),
+               : storage ? (hk_texel_rgb32(format)
+                               ? AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
+                               : AGX_G17P_BUFFER_TEXTURE_RAW_NONE)
+                         : hk_texel_raw_mode(raw_format, sparse),
       .sparse = sparse,
    };
    static_assert(sizeof(metadata) == 24, "texel-buffer software descriptor ABI");

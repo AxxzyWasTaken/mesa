@@ -270,6 +270,19 @@ util_queue_thread_func(void *input)
 
       /* The nice() function can only set a maximum of 19. */
       setpriority(PRIO_PROCESS, syscall(SYS_gettid), 19);
+
+      /* The nice value sets the thread's share of a CPU, not which CPU
+       * energy-aware scheduling picks: a busy worker does not fit a small CPU
+       * and is moved to a big one, where it competes with the application's
+       * threads. The scheduler lets a thread fit every CPU whose capacity is
+       * at least the thread's maximum clamp, however busy the thread is, so
+       * clamp it to the smallest CPU's capacity. A lower clamp would only slow
+       * the small CPUs down.
+       *
+       * The clamp also limits the CPU frequency, so min_cpu_capacity is zero
+       * (no clamp) when all CPUs have the same capacity.
+       */
+      util_thread_lower_max_util_clamp(util_get_cpu_caps()->min_cpu_capacity);
    }
 
 #endif

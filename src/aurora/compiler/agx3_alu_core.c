@@ -1135,9 +1135,12 @@ agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
                              bool saturate, uint16_t wait_mask,
                              uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
-   if (enc != AGX_ISA_ENCODING_AGX3B || !src || !out || !len ||
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   const unsigned slots = m5 ? 8u : 6u;
+   const uint16_t wait_limit = m5 ? UINT16_C(0xff) : UINT16_C(0x3f);
+   if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || !src || !out || !len ||
        (staging_dest & 1) || staging_dest >= 256 || staging_slot < 1 ||
-       staging_slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
+       staging_slot > slots || (wait_mask & ~wait_limit))
       return false;
 
    unsigned regs = 0, uniforms = 0, imms = 0;
@@ -1168,12 +1171,18 @@ agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
    if (regs == 0 || uniforms > 1 || imms > 1)
       return false;
 
-   const struct agx3_field_kv base[] = {
+   struct agx3_field_kv base[6] = {
       {9, 5}, {10, 2}, {26, 2}, {43, 2},
    };
-   /* Compact f32add.ep1 carries a 3-bit wait code (g238); multiple wait bits
-    * must escalate to ep2/ep3's independent 6-bit wait fields (f52..f57). */
-   const unsigned first_ep = (wait_mask & (wait_mask - 1)) ? 2 : 1;
+   unsigned nbase = 4;
+   if (m5) {
+      base[nbase++] = (struct agx3_field_kv){50, 1};
+      base[nbase++] = (struct agx3_field_kv){51, 48};
+   }
+   /* Compact f32add.ep1 carries a 3-bit wait code; on AGX3B multiple wait
+    * bits escalate to ep2/ep3's independent wait fields. On AGX3C all 8 wait
+    * bits are passed explicitly so compact wait groups only match exact rows. */
+   const unsigned first_ep = m5 ? 1u : ((wait_mask & (wait_mask - 1)) ? 2u : 1u);
    uint8_t best[AGX3_ALU_MAX_LENGTH], best_len = 0;
    for (unsigned swap = 0; swap < 2; ++swap) {
       const struct agx3_stage_fadd_src *sB = &src[swap];
@@ -1190,7 +1199,7 @@ agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
       const uint16_t val_A = sA->kind == AGX3_STAGE_FADD_IMMEDIATE ? 17
                              : sA->kind == AGX3_STAGE_FADD_UNIFORM ? 19
                                                                    : 18;
-      struct agx3_field_kv fields[26] = {
+      struct agx3_field_kv fields[32] = {
          {5, staging_dest}, {12, staging_slot}, {13, 0},
          {42, kind_B}, {val_B, sB->value},
          {25, kind_A}, {val_A, sA->value},
@@ -1214,19 +1223,21 @@ agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
          fields[n++] = (struct agx3_field_kv){30, 1};
       if (sA->neg)
          fields[n++] = (struct agx3_field_kv){31, 1};
-      for (unsigned slot = 0; slot < 6; ++slot) {
-         if (wait_mask & (1u << slot))
-            fields[n++] = (struct agx3_field_kv){(uint16_t)(52 + slot), 1};
+      for (unsigned slot = 0; slot < slots; ++slot) {
+         if (m5 || (wait_mask & (1u << slot)))
+            fields[n++] = (struct agx3_field_kv){(uint16_t)(52 + slot),
+                                                 (wait_mask >> slot) & 1};
       }
       for (unsigned ep = first_ep; ep <= 3; ++ep) {
          uint8_t bytes[AGX3_ALU_MAX_LENGTH], size = 0;
-         if (agx3_bind_compose(enc, AGX3_MN_f32add, ep, base, 4, fields, n,
+         if (agx3_bind_compose(enc, AGX3_MN_f32add, ep, base, nbase, fields, n,
                                bytes, &size)) {
             if (!best_len || size < best_len) {
                memcpy(best, bytes, size);
                best_len = size;
             }
-            break;
+            if (!m5)
+               break;
          }
       }
    }

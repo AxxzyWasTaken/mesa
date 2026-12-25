@@ -7,8 +7,9 @@
  *
  * The hardware does not cut primitives at the viewport, only the scissor does.
  * It must not show a pixel that has no sample in the viewport to filled
- * triangles, or those that go past the viewport fill it. Lines need all pixels
- * that the viewport touches.
+ * triangles, or those that go past the viewport fill it. Without GL_MULTISAMPLE,
+ * only the center of the pixel counts. Lines need all pixels that the viewport
+ * touches.
  */
 #include <fcntl.h>
 #include <math.h>
@@ -174,7 +175,7 @@ static const struct {
 };
 
 /* The rasterizers to switch between. */
-enum mode { FILL, LINES, FILL_SCISSOR, WIREFRAME, NUM_MODES };
+enum mode { FILL, LINES, FILL_SCISSOR, WIREFRAME, FILL_PIXELS, NUM_MODES };
 
 int
 main(void)
@@ -242,7 +243,7 @@ main(void)
          .depth_clip_far = true,
          .clip_halfz = true,
          .line_width = 1.0f,
-         .multisample = true,
+         .multisample = i != FILL_PIXELS,
          .scissor = i == FILL_SCISSOR,
       };
       rasterizers[i] = pctx->create_rasterizer_state(pctx, &rast);
@@ -262,8 +263,6 @@ main(void)
    printf("%s\n", agx_chip_name(chip));
    for (unsigned s = 0; s < ARRAY_SIZE(samples); ++s) {
       const unsigned count = samples[s].count;
-      /* The M6 profile draws only some shaders with more than one sample. */
-      const bool skip = agx_chip_is_agx3d(chip) && count > 1;
       const struct pipe_resource template = {
          .target = PIPE_TEXTURE_2D,
          .format = PIPE_FORMAT_R8G8B8A8_UNORM,
@@ -277,10 +276,6 @@ main(void)
       };
       targets[s] = screen->resource_create(screen, &template);
       CHECK(targets[s]);
-      if (skip) {
-         printf("skip %ux\n", count);
-         continue;
-      }
       const struct pipe_framebuffer_state fb = {
          .width = SIZE,
          .height = SIZE,
@@ -302,22 +297,23 @@ main(void)
 
          /* Everything but the first draw keeps the viewport of the one before,
           * and changes only the primitive or the rasterizer. */
-         static const enum mode modes[] = {FILL, LINES,        FILL,  WIREFRAME,
-                                           FILL, FILL_SCISSOR, LINES, FILL};
+         static const enum mode modes[] = {
+            FILL,  LINES, FILL,        WIREFRAME, FILL, FILL_SCISSOR,
+            LINES, FILL,  FILL_PIXELS, FILL,      FILL_PIXELS,
+         };
          struct rect got = {0};
          for (unsigned i = 0; i < ARRAY_SIZE(modes); ++i) {
             const enum mode mode = modes[i];
-            /* M5 and M6 do not draw these at all. */
-            if (mode == WIREFRAME && agx_chip_hal300_path(chip))
-               continue;
-
             pctx->bind_rasterizer_state(pctx, rasterizers[mode]);
             draw(mode == LINES ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES, &got);
 
-            const unsigned n = mode == LINES || mode == WIREFRAME ? 0 : count;
+            /* The first entry has the center of the pixel. */
+            const unsigned e = mode == FILL_PIXELS ? 0 : s;
+            const unsigned n =
+               mode == LINES || mode == WIREFRAME ? 0 : samples[e].count;
             struct rect want;
-            expected_range(x0, x1, samples[s].x, n, &want.minx, &want.maxx);
-            expected_range(y0, y1, samples[s].y, n, &want.miny, &want.maxy);
+            expected_range(x0, x1, samples[e].x, n, &want.minx, &want.maxx);
+            expected_range(y0, y1, samples[e].y, n, &want.miny, &want.maxy);
             if (mode == FILL_SCISSOR) {
                want.minx = MAX2(want.minx, scissor.minx);
                want.miny = MAX2(want.miny, scissor.miny);
@@ -327,7 +323,7 @@ main(void)
 
             const bool ok = !memcmp(&got, &want, sizeof(got));
             static const char *names[] = {"fill", "lines", "scissor",
-                                          "wireframe"};
+                                          "wireframe", "whole pixels"};
             if (!ok) {
                printf("FAIL %ux, %s, draw %u, %s: [%u, %u) x [%u, %u), "
                       "expected [%u, %u) x [%u, %u)\n",

@@ -49,18 +49,30 @@ agx_g17p_mrt_eot_selector(enum pipe_format format)
    case PIPE_FORMAT_R8G8B8X8_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
    case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_A8R8G8B8_UNORM:
+   case PIPE_FORMAT_A8B8G8R8_UNORM:
+   case PIPE_FORMAT_X8R8G8B8_UNORM:
+   case PIPE_FORMAT_X8B8G8R8_UNORM:
    case PIPE_FORMAT_R8_SNORM:
    case PIPE_FORMAT_R8G8_SNORM:
    case PIPE_FORMAT_R8G8B8A8_SNORM:
    case PIPE_FORMAT_R8G8B8X8_SNORM:
    case PIPE_FORMAT_B8G8R8A8_SNORM:
    case PIPE_FORMAT_B8G8R8X8_SNORM:
+   case PIPE_FORMAT_A8R8G8B8_SNORM:
+   case PIPE_FORMAT_A8B8G8R8_SNORM:
+   case PIPE_FORMAT_X8R8G8B8_SNORM:
+   case PIPE_FORMAT_X8B8G8R8_SNORM:
    case PIPE_FORMAT_R8_SRGB:
    case PIPE_FORMAT_R8G8_SRGB:
    case PIPE_FORMAT_R8G8B8A8_SRGB:
    case PIPE_FORMAT_R8G8B8X8_SRGB:
    case PIPE_FORMAT_B8G8R8A8_SRGB:
    case PIPE_FORMAT_B8G8R8X8_SRGB:
+   case PIPE_FORMAT_A8R8G8B8_SRGB:
+   case PIPE_FORMAT_A8B8G8R8_SRGB:
+   case PIPE_FORMAT_X8R8G8B8_SRGB:
+   case PIPE_FORMAT_X8B8G8R8_SRGB:
    case PIPE_FORMAT_R10G10B10A2_UNORM:
    case PIPE_FORMAT_B10G10R10A2_UNORM:
    /* X2 shares the RGB10A2 tile; only the PBE ignores alpha. */
@@ -156,13 +168,9 @@ agx_g17p_configure_rt0_eot_key(enum pipe_format format,
       return;
 
    key->g17p_rt0_eot_words = 0;
-   /* R11G11B10 is a raw I32 word unless the tile keeps M5's packed-float
-    * format. G18G gathers its key as G17G (agx_gather_device_key), so
-    * key->dev.chip alone would pick the M5 rule; its end-of-tile lowering
-    * (agx_bg_eot.c) tests the real chip and stores one raw R32_UINT word, so
-    * the key has to follow agx_is_g18g() to match that store. */
+   /* R11G11B10 is a raw I32 word unless the tile keeps HAL300's packed-float
+    * format (M5 and G18G). */
    const bool rg11b10_raw_word =
-      agx_is_g18g(&key->dev) ||
       !agx_rg11b10_tile_is_packed_float(key->dev.chip);
    key->g17p_rt0_eot_i32 =
       format == PIPE_FORMAT_R32_FLOAT ||

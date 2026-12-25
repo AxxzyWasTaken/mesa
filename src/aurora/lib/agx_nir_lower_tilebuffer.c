@@ -30,6 +30,8 @@ struct ctx {
    bool preserve_zero_mask;
    /* Targets that the shader keeps are left alone (keeps_without_access()). */
    bool keep_without_access;
+   /* No store writes a colour. One target is put back for all of them. */
+   bool keep_one_target;
    bool lower_srgb;
    bool lower_r11g11b10;
    bool ms_whole_sample;
@@ -109,7 +111,8 @@ nir_fsat_to_format(nir_builder *b, nir_def *x, enum pipe_format format)
 static nir_def *
 load_tilebuffer(nir_builder *b, struct ctx *ctx,
                 uint8_t load_comps, uint8_t bit_size, unsigned rt,
-                enum pipe_format format, enum pipe_format logical_format)
+                enum pipe_format format, enum pipe_format logical_format,
+                nir_def *samples)
 {
    struct agx_tilebuffer_layout *tib = ctx->tib;
    unsigned comps = util_format_get_nr_components(logical_format);
@@ -132,12 +135,14 @@ load_tilebuffer(nir_builder *b, struct ctx *ctx,
    if (f16 && !(ctx->ms_whole_sample && tib->nr_samples > 1))
       format = PIPE_FORMAT_R16_UINT;
 
+   if (!samples)
+      samples = nir_imm_intN_t(b, ALL_SAMPLES, 16);
+
    uint8_t offset_B = agx_tilebuffer_offset_B(tib, rt);
    nir_def *res = nir_load_local_pixel_agx(
       b, MIN2(load_comps, comps),
-      (f16 || integer16) ? 16 : narrow_32 ? 32 : bit_size,
-      nir_imm_intN_t(b, ALL_SAMPLES, 16), .base = offset_B, .format = format,
-      .target = rt);
+      (f16 || integer16) ? 16 : narrow_32 ? 32 : bit_size, samples,
+      .base = offset_B, .format = format, .target = rt);
 
    /* Keep the raw unsigned bits before the existing logical signed
     * extension below (including formats with fewer than16 significant bits). */
@@ -385,26 +390,17 @@ stored_channels(const struct ctx *ctx, nir_intrinsic_instr *store, unsigned rt)
    return mask;
 }
 
-/* Whether a multisampled shader can keep a target by not touching it at all.
- *
- * Loading and storing the same sample puts back what was there, so it changes
- * no value. It is needed for two other reasons. A covered fragment that stores
- * nothing to the tile loses the tile's clear or load, but here another target
- * is stored in every covered pixel. And a layout with targets in memory has to
- * store every target in the tile. Without either, the shader takes the form
- * that it has without an output for the kept target: it waits for the pixel
- * classes of the stored targets only, and stores each once for all samples
- * instead of once for each.
- *
- * Not with a target that is read. Its samples need the loop anyway. */
-static bool
-keeps_without_access(nir_shader *shader, const struct ctx *ctx)
-{
-   if (!ctx->preserve_zero_mask || ctx->tib->nr_samples < 2 ||
-       agx_tilebuffer_spills(ctx->tib))
-      return false;
+/* What the shader does with the colours of the bound targets. */
+struct colour_access {
+   bool reads;
+   /* Some store writes a channel, or one that every covered pixel runs. */
+   bool writes, always_writes;
+};
 
-   bool stores = false;
+static struct colour_access
+gather_colour_access(nir_shader *shader, const struct ctx *ctx)
+{
+   struct colour_access access = {0};
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -412,8 +408,8 @@ keeps_without_access(nir_shader *shader, const struct ctx *ctx)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             const bool store = intr->intrinsic == nir_intrinsic_store_output;
-            if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx)
-               return false;
+            access.reads |=
+               intr->intrinsic == nir_intrinsic_load_local_pixel_agx;
             if (!store && intr->intrinsic != nir_intrinsic_load_output)
                continue;
             const unsigned location = nir_intrinsic_io_semantics(intr).location;
@@ -422,14 +418,125 @@ keeps_without_access(nir_shader *shader, const struct ctx *ctx)
             const unsigned rt = location - FRAG_RESULT_DATA0;
             if (ctx->tib->logical_format[rt] == PIPE_FORMAT_NONE)
                continue;
-            if (!store)
-               return false;
-            stores |= block->cf_node.parent == &impl->cf_node &&
-                      stored_channels(ctx, intr, rt);
+            if (!store) {
+               access.reads = true;
+            } else if (stored_channels(ctx, intr, rt)) {
+               access.writes = true;
+               access.always_writes |=
+                  block->cf_node.parent == &impl->cf_node;
+            }
          }
       }
    }
-   return stores;
+   return access;
+}
+
+/* Whether a multisampled shader can leave targets alone that it keeps.
+ *
+ * Loading and storing the same sample puts back what was there, so it changes
+ * no value. It is needed for two other reasons. A covered fragment that stores
+ * nothing to the tile loses the tile's clear or load, and a layout with targets
+ * in memory has to store every target in the tile. */
+static bool
+keeps_multisampled(const struct ctx *ctx)
+{
+   return ctx->preserve_zero_mask && ctx->tib->nr_samples >= 2 &&
+          !agx_tilebuffer_spills(ctx->tib);
+}
+
+/* Whether a multisampled shader can keep a target by not touching it at all:
+ * another target is stored in every covered pixel. The shader then takes the
+ * form that it has without an output for the kept target: it waits for the
+ * pixel classes of the stored targets only, and stores each once for all
+ * samples instead of once for each.
+ *
+ * Not with a target that is read. Its samples need the loop anyway. */
+static bool
+keeps_without_access(const struct ctx *ctx, const struct colour_access *access)
+{
+   return keeps_multisampled(ctx) && access->always_writes && !access->reads;
+}
+
+/* How a load/store pair moves a target that it puts back. */
+struct preserve_form {
+   enum pipe_format format;
+   unsigned comps, bit_size;
+};
+
+/* The pair must not convert: it moves sRGB as raw U8NORM bytes, and packed
+ * floats as one raw word. Keep pure half-float tile preservation at 16-bit so
+ * the roundtrip stays a raw W16 load/store without F16->F32->F16 NaN
+ * canonicalization. The other formats go at 32-bit, whatever the shader's
+ * output has: reloading 32-bit, RGB10A2, RGB9E5, or 16-bit normalized tiles at
+ * 16-bit truncates the untouched destination or emits an unencodable AGX3 tile
+ * load. */
+static struct preserve_form
+preserve_form(const struct ctx *ctx, unsigned rt)
+{
+   const enum pipe_format logical = ctx->tib->logical_format[rt];
+   if ((ctx->lower_r11g11b10 && (logical == PIPE_FORMAT_R11G11B10_FLOAT ||
+                                 logical == PIPE_FORMAT_R9G9B9E5_FLOAT)) ||
+       (ctx->lower_g17p_formats && logical == PIPE_FORMAT_R11G11B10_FLOAT))
+      return (struct preserve_form){PIPE_FORMAT_R32_UINT, 1, 32};
+
+   const enum pipe_format format =
+      (ctx->lower_srgb || ctx->lower_g17p_formats) &&
+            util_format_is_srgb(logical)
+         ? (enum pipe_format)AIL_ISA_FORMAT_U8NORM
+         : agx_tilebuffer_physical_format(ctx->tib, rt);
+   const bool raw_f16 =
+      format == PIPE_FORMAT_R16_FLOAT && util_format_is_float(logical);
+   return (struct preserve_form){format, util_format_get_nr_components(logical),
+                                 raw_f16 ? 16 : 32};
+}
+
+/* On G17P, a covered fragment with no tile store still dirties the tile and
+ * loses the background clear at EOT. Preserve the destination with a real
+ * load/store pair so fragment and query side effects still run. */
+static void
+preserve_target(nir_builder *b, struct ctx *ctx, unsigned rt,
+                nir_def *load_samples, nir_def *store_samples)
+{
+   const enum pipe_format logical = ctx->tib->logical_format[rt];
+   const struct preserve_form form = preserve_form(ctx, rt);
+   nir_def *value = load_tilebuffer(b, ctx, form.comps, form.bit_size, rt,
+                                    form.format, logical, load_samples);
+   store_tilebuffer(b, ctx->tib, form.format, logical, rt, value,
+                    store_samples, BITFIELD_MASK(form.comps));
+}
+
+/* The target that a load/store pair moves with the fewest registers, then the
+ * one with the fewest bytes in the tile, or -1 if there is none. */
+static int
+cheapest_target(const struct ctx *ctx)
+{
+   int best = -1;
+   unsigned best_bits = 0, best_size_B = 0;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(ctx->tib->logical_format); ++rt) {
+      const enum pipe_format logical = ctx->tib->logical_format[rt];
+      if (logical == PIPE_FORMAT_NONE || ctx->tib->spilled[rt])
+         continue;
+
+      const struct preserve_form form = preserve_form(ctx, rt);
+      const unsigned bits = form.comps * form.bit_size;
+      const unsigned size_B = util_format_get_blocksize(logical);
+      if (best < 0 || bits < best_bits ||
+          (bits == best_bits && size_B < best_size_B)) {
+         best = rt;
+         best_bits = bits;
+         best_size_B = size_B;
+      }
+   }
+   return best;
+}
+
+/* The lowest sample that the fragment covers at this point, or no sample if it
+ * covers none. */
+static nir_def *
+lowest_covered_sample(nir_builder *b)
+{
+   nir_def *covered = nir_u2u16(b, nir_load_sample_mask(b));
+   return nir_iand(b, covered, nir_ineg(b, covered));
 }
 
 static bool
@@ -467,21 +574,17 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       ctx->lower_g17p_formats && logical_format == PIPE_FORMAT_R11G11B10_FLOAT;
    const bool native_rgb9e5 =
       ctx->lower_g17p_formats && logical_format == PIPE_FORMAT_R9G9B9E5_FLOAT;
-   const bool raw_r11g11b10 = lower_r11g11b10 || native_r11g11b10;
    const bool lower_srgb =
       ctx->lower_srgb && util_format_is_srgb(logical_format);
    /* G17P stores an 8-bit sRGB target as U8NORM bytes. The colour stores and
     * reads below keep the sRGB format: the backend encodes and decodes with
     * the native fltnorm/normflt sRGB modes, as Apple's G17P code does. Only
     * the destination-preserving copy, which must not convert at all, moves
-    * the raw bytes as U8NORM. */
-   const bool raw_srgb =
-      (ctx->lower_g17p_formats || ctx->lower_srgb) &&
-      util_format_is_srgb(logical_format);
+    * the raw bytes as U8NORM (preserve_form()). */
    const enum pipe_format lowered_format =
-      raw_r11g11b10
-         ? PIPE_FORMAT_R32_UINT
-         : raw_srgb ? (enum pipe_format)AIL_ISA_FORMAT_U8NORM : format;
+      lower_r11g11b10 ? PIPE_FORMAT_R32_UINT
+      : lower_srgb    ? (enum pipe_format)AIL_ISA_FORMAT_U8NORM
+                      : format;
 
    if (intr->intrinsic == nir_intrinsic_store_output) {
       /* Only write components that actually exist */
@@ -523,30 +626,12 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (agx_tilebuffer_supports_mask(tib, rt))
          write_mask &= nir_intrinsic_write_mask(intr);
 
-      /* On G17P, a covered fragment with no tile store still dirties the tile
-       * and loses the background clear at EOT. Preserve the destination with
-       * a real load/store pair so fragment and query side effects still run. */
+      /* Preserve the destination instead, unless that is done once for all
+       * targets or not needed. */
       if (!write_mask) {
          if (ctx->preserve_zero_mask && !tib->spilled[rt] &&
-             !ctx->keep_without_access) {
-            /* Keep pure half-float tile preservation at 16-bit so the roundtrip
-             * stays a raw W16 load/store without F16->F32->F16 NaN
-             * canonicalization. Do not inherit intr->src[0]'s bit size here:
-             * the shader output is discarded, and reloading 32-bit, RGB10A2,
-             * RGB9E5, or 16-bit normalized tiles at 16-bit truncates the
-             * untouched destination or emits an unencodable AGX3 tile load. */
-            const bool raw_f16 =
-               lowered_format == PIPE_FORMAT_R16_FLOAT &&
-               util_format_is_float(logical_format);
-            nir_def *value = load_tilebuffer(
-               b, ctx, raw_r11g11b10 ? 1 : comps,
-               raw_f16 ? 16 : 32,
-               rt, lowered_format,
-               logical_format);
-            store_tilebuffer(b, tib, lowered_format, logical_format, rt, value,
-                             ctx->write_samples,
-                             raw_r11g11b10 ? 1 : BITFIELD_MASK(comps));
-         }
+             !ctx->keep_without_access && !ctx->keep_one_target)
+            preserve_target(b, ctx, rt, NULL, ctx->write_samples);
          return true;
       }
 
@@ -630,7 +715,7 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          /* G17G/G18 keep their qualified explicit format conversions. */
          def = load_tilebuffer(
             b, ctx, lower_r11g11b10 ? 1 : intr->num_components,
-            32, rt, lowered_format, logical_format);
+            32, rt, lowered_format, logical_format, NULL);
          if (lower_r11g11b10)
             def = nir_trim_vector(
                b, nir_format_unpack_rgba(b, def, logical_format),
@@ -652,7 +737,7 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          def = load_tilebuffer(b, ctx, intr->num_components,
                                (widen_agx3_packed && bit_size != 32) ? 32
                                                                      : bit_size,
-                               rt, format, logical_format);
+                               rt, format, logical_format, NULL);
 
          /* The native unpack produces f32 lanes. */
          if (widen_agx3_packed && bit_size != 32)
@@ -671,7 +756,7 @@ agx_nir_lower_tilebuffer_with_conversions_info(
    unsigned *bindless_base, nir_def *write_samples, bool *translucent,
    bool preserve_zero_mask, bool lower_srgb, bool lower_r11g11b10,
    bool ms_whole_sample, bool lower_g17p_formats, bool x_alpha_one,
-   struct agx_tilebuffer_lower_info *info_out)
+   bool keep_one_sample, struct agx_tilebuffer_lower_info *info_out)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
@@ -695,7 +780,9 @@ agx_nir_lower_tilebuffer_with_conversions_info(
       *bindless_base += (AGX_MAX_RENDER_TARGETS * 2);
    }
 
-   ctx.keep_without_access = keeps_without_access(shader, &ctx);
+   const struct colour_access access = gather_colour_access(shader, &ctx);
+   ctx.keep_without_access = keeps_without_access(&ctx, &access);
+   ctx.keep_one_target = keeps_multisampled(&ctx) && !access.writes;
 
    bool progress =
       nir_shader_intrinsics_pass(shader, pass, nir_metadata_none, &ctx);
@@ -747,30 +834,43 @@ agx_nir_lower_tilebuffer_with_conversions_info(
          tib->nr_samples > 1 && agx_tilebuffer_spills(tib);
 
       if (preserve_zero_mask && exists && !written && !tib->spilled[i] &&
+          !ctx.keep_one_target &&
           (ctx.outputs_written == 0 || emrt_multisample)) {
          nir_function_impl *impl = nir_shader_get_entrypoint(shader);
          nir_builder b = nir_builder_at(nir_after_impl(impl));
-         enum pipe_format logical = tib->logical_format[i];
-         const bool raw_r11g11b10 =
-            (lower_r11g11b10 &&
-             (logical == PIPE_FORMAT_R11G11B10_FLOAT ||
-              logical == PIPE_FORMAT_R9G9B9E5_FLOAT)) ||
-            (lower_g17p_formats && logical == PIPE_FORMAT_R11G11B10_FLOAT);
-         enum pipe_format format = raw_r11g11b10 ? PIPE_FORMAT_R32_UINT :
-            (lower_srgb || lower_g17p_formats) && util_format_is_srgb(logical)
-               ? (enum pipe_format)AIL_ISA_FORMAT_U8NORM
-               : agx_tilebuffer_physical_format(tib, i);
-         unsigned comps = raw_r11g11b10 ? 1 : util_format_get_nr_components(logical);
-         const bool raw_f16 =
-            format == PIPE_FORMAT_R16_FLOAT && util_format_is_float(logical);
-         nir_def *value = load_tilebuffer(&b, &ctx, comps, raw_f16 ? 16 : 32, i,
-                                          format, logical);
-         store_tilebuffer(&b, tib, format, logical, i, value, write_samples,
-                          BITFIELD_MASK(comps));
+         preserve_target(&b, &ctx, i, NULL, write_samples);
          ctx.translucent_other = true;
          nir_progress(true, impl, nir_metadata_control_flow);
          progress = true;
       }
+   }
+
+   /* A multisampled shader that writes no colour only has to store something
+    * in each pixel that it covers. The targets and samples that it leaves
+    * alone keep their values, as they do beside a colour store. So one target
+    * is enough, and where the shader runs once for the pixel, one sample.
+    *
+    * The sample has to be one that the fragment still covers here, behind its
+    * coverage updates and its depth/stencil tests. At a triangle's edge a
+    * fixed one may not be, and then the fragment would store nothing. It need
+    * not be in write_samples: a sample that those leave out gets its own value
+    * back too.
+    *
+    * If the shader reads the tile, its samples need the loop anyway. */
+   bool one_sample = false;
+   const int kept = ctx.keep_one_target ? cheapest_target(&ctx) : -1;
+   if (kept >= 0) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+      one_sample = keep_one_sample && !access.reads;
+      nir_def *sample = one_sample ? lowest_covered_sample(&b) : NULL;
+      preserve_target(&b, &ctx, kept, sample,
+                      one_sample ? sample : write_samples);
+      ctx.translucent_other = true;
+      if (translucent)
+         *translucent = true;
+      nir_progress(true, impl, nir_metadata_control_flow);
+      progress = true;
    }
 
    if (info_out) {
@@ -778,6 +878,7 @@ agx_nir_lower_tilebuffer_with_conversions_info(
          ctx.translucent_other || agx_tilebuffer_spills(tib);
       info_out->has_unwritten_rt = has_unwritten_rt;
       info_out->outputs_written = ctx.outputs_written;
+      info_out->keeps_one_sample = one_sample;
    }
 
    return progress;
@@ -793,7 +894,7 @@ agx_nir_lower_tilebuffer_with_conversions(
    return agx_nir_lower_tilebuffer_with_conversions_info(
       shader, tib, colormasks, bindless_base, write_samples, translucent,
       preserve_zero_mask, lower_srgb, lower_r11g11b10, ms_whole_sample,
-      lower_g17p_formats, x_alpha_one, NULL);
+      lower_g17p_formats, x_alpha_one, false, NULL);
 }
 
 bool

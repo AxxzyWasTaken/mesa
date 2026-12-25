@@ -24,9 +24,11 @@ struct agx_ppp_hal300_graphics_fields {
     * record itself is separately bound by the depth-bias/scissor block. */
    bool depth_bias_enable;
    bool depth_clip_disable;
+   /* What is drawn of a triangle: 0 all of it, 1 its edges, 2 its corners */
    unsigned polygon_mode;
    bool primitive_msaa;
-   /* Encoded 4:4 fixed-point line width, with the hardware off-by-one. */
+   /* Encoded 4:4 fixed-point line width, with the hardware off-by-one. The
+    * corners of triangles (polygon_mode 2) are this big too. */
    unsigned line_width;
 
    bool no_color_attachment;
@@ -83,8 +85,8 @@ struct agx_ppp_hal300_graphics_fields {
     * On G18 the line width goes into both PPP face words, each carrying
     * (width * 16) - 1 in bits 8..17, clamped to 0xff for lines. On G18G an
     * absent field (line_width_valid clear) preserves width 1; an explicit
-    * width is admitted only for G18 lines, and for G18 triangles that are
-    * drawn as lines (polygon_mode). */
+    * width is admitted only for G18 lines, and for G18 triangles of which only
+    * the edges or the corners are drawn (polygon_mode). */
    bool line_width_valid;
 
    unsigned vertex_varying_components;
@@ -178,18 +180,20 @@ struct agx_ppp_hal300_graphics_core {
 
 /* G17G-family parts (agx3c) and G18G. G18G takes its own packer, which reads
  * the fields its J873 captures ground and ignores the G17G-family-only ones
- * (fragment_ti_*, depth_clip_disable, polygon_mode, primitive_msaa,
- * no_color_writes, fragment_depth_mode, fragment_reads_*, layer_output,
- * tag_write_disable, cf_register_count, visibility_*, viewport_count).
+ * (fragment_ti_*, no_color_writes, fragment_depth_mode, fragment_reads_*,
+ * layer_output, tag_write_disable, cf_register_count, visibility_*,
+ * viewport_count).
  * On failure out is untouched. */
 bool agx_ppp_hal300_graphics_core_pack(
    enum agx_chip chip, const struct agx_ppp_hal300_graphics_fields *fields,
    struct agx_ppp_hal300_graphics_core *out);
 
-/* Record index and fragment-program pair layout inside the HAL300 PPP update. */
+/* Record indices and field offsets inside the HAL300 PPP update. */
 #define AGX_PPP_HAL300_PROGRAM_RECORD             1
 #define AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET 16
 #define AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE   8
+#define AGX_PPP_HAL300_SECONDARY_RECORD           5
+#define AGX_PPP_HAL300_SECONDARY_PASS_OFFSET      4
 
 /* Replace the fragment program address in a core packed by
  * agx_ppp_hal300_graphics_core_pack() for the same chip, keeping the pair's

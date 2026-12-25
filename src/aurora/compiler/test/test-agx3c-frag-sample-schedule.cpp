@@ -6,6 +6,8 @@
 #include "agx_test.h"
 #include "agx_test_check.h"
 
+#include <string>
+
 #include <gtest/gtest.h>
 
 namespace {
@@ -1097,4 +1099,151 @@ TEST(Agx3BFragSampleSchedule, ChainedBindlessSkipsNonRelocatableSamples)
    agx_ilp_schedule(s.b->shader);
    EXPECT_EQ(loads_before_first_fadd(s.body), 1u);
    ralloc_free(s.mem);
+}
+
+namespace {
+
+struct test_chip {
+   const char *name;
+   enum agx_isa_encoding encoding;
+   enum agx_chip chip;
+};
+
+static const test_chip test_chips[] = {
+   {"G13G", AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G},
+   {"G16G", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+   {"G17P", AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P},
+   {"G17G", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G},
+   {"G17S", AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+};
+
+enum frag_test { NO_TEST, DISCARD, ALPHA_TEST, DEPTH_WRITE };
+
+/* A fragment test followed by the samples that shade the fragment. The alpha
+ * test reads a texture of its own first. */
+static agx_instr *
+emit_shading_behind_test(frag_schedule_shader *s, enum frag_test test,
+                         unsigned n)
+{
+   agx_builder *b = s->b;
+   b->cursor = agx_after_block(s->entry);
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index fade = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+
+   /* 16-bit results leave room to batch the samples on every chip. */
+   auto sample = [&](unsigned texture) {
+      agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_texture_sample_to(b, texel, coords, agx_immediate(0),
+                            agx_immediate(0), agx_immediate(texture),
+                            agx_immediate(0), agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_AUTO_LOD, 0xf, false, false, false,
+                            AGX_GATHER_NONE, false);
+      agx_instr *sp = agx_split(b, 4, texel);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(b->shader, AGX_SIZE_16);
+      agx_index t0 = agx_fadd(b, sp->dest[0], sp->dest[1]);
+      agx_index t1 = agx_fadd(b, sp->dest[2], sp->dest[3]);
+      return agx_fadd(b, t0, t1);
+   };
+
+   const bool agx3 = agx_isa_is_agx3(s->key.dev.encoding);
+   agx_index value = test == ALPHA_TEST ? sample(15) : fade;
+   agx_instr *I = NULL;
+
+   if (test == DEPTH_WRITE) {
+      I = agx3 ? agx_zs_emit_agx3(b, value, 1)
+               : agx_zs_emit(b, agx_immediate(0xff), value, 1);
+   } else if (test != NO_TEST) {
+      agx_index live = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fcmpsel_to(b, live, value, agx_immediate_f(0.5f), agx_immediate(0),
+                     agx_immediate(1), AGX_FCOND_LT);
+      I = agx3 ? agx_sample_mask_agx3(b, agx_immediate(1), live, 0)
+               : agx_sample_mask(b, agx_immediate(0xff), live);
+   }
+
+   agx_index sum = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < n; ++i)
+      sum = agx_fadd(b, sum, sample(i));
+
+   agx_unit_test(b, sum);
+   return I;
+}
+
+struct sample_placement {
+   /* Samples above the test */
+   unsigned above;
+   /* Samples issued below it before a result is read */
+   unsigned batch;
+};
+
+static sample_placement
+place_samples(agx_block *block, const agx_instr *test)
+{
+   sample_placement p = {};
+   bool below = !test, consumed = false;
+
+   agx_foreach_instr_in_block(block, I) {
+      if (I == test) {
+         below = true;
+      } else if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         p.above += !below;
+         p.batch += below && !consumed;
+      } else if (below && I->op == AGX_OPCODE_SPLIT) {
+         consumed = true;
+      }
+   }
+   return p;
+}
+
+} /* namespace */
+
+/* Fragments that fail the discard or the depth test end there, so the samples
+ * that shade the others must stay below it through both schedules. */
+TEST(FragTestSchedule, ShadingSamplesStayBelowTheTest)
+{
+   for (const test_chip &c : test_chips) {
+      for (enum frag_test test : {DISCARD, ALPHA_TEST, DEPTH_WRITE}) {
+         SCOPED_TRACE(std::string(c.name) + " test " + std::to_string(test));
+         frag_schedule_shader s;
+         frag_shader_init(&s, false);
+         s.key.dev.encoding = c.encoding;
+         s.key.dev.chip = c.chip;
+
+         agx_instr *I = emit_shading_behind_test(&s, test, 6);
+         const unsigned own = test == ALPHA_TEST;
+
+         agx_pressure_schedule(s.b->shader);
+         EXPECT_EQ(place_samples(s.body, I).above, own);
+
+         agx_ilp_schedule(s.b->shader);
+         const sample_placement p = place_samples(s.body, I);
+         EXPECT_EQ(p.above, own);
+         /* They still overlap each other. */
+         EXPECT_GE(p.batch, 4u);
+         ralloc_free(s.mem);
+      }
+   }
+}
+
+/* Without a test, all samples go first. */
+TEST(FragTestSchedule, SamplesBatchWithoutATest)
+{
+   for (const test_chip &c : test_chips) {
+      SCOPED_TRACE(c.name);
+      frag_schedule_shader s;
+      frag_shader_init(&s, false);
+      s.key.dev.encoding = c.encoding;
+      s.key.dev.chip = c.chip;
+
+      emit_shading_behind_test(&s, NO_TEST, 6);
+      agx_pressure_schedule(s.b->shader);
+      agx_ilp_schedule(s.b->shader);
+      EXPECT_GE(place_samples(s.body, NULL).batch, 4u);
+      ralloc_free(s.mem);
+   }
 }

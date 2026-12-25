@@ -127,6 +127,8 @@ static struct {
    VkDeviceMemory memory;
    /* One layer of one level each, [level][layer]; the volume has slices. */
    VkImageView views[2][2];
+   /* All layers of one level each, when arrayLayers > 1. */
+   VkImageView array_views[2];
 } images[NUM_IMAGES];
 
 static VkBuffer buffer, index_buffer;
@@ -245,8 +247,11 @@ memory_barrier(VkCommandBuffer cb)
 struct pass {
    /* The attachments, in the order of their colour slots. */
    unsigned mask;
-   unsigned level, layer;
+   unsigned level, layer, layers;
    VkAttachmentLoadOp load;
+   /* The colours that the pass clears instead. */
+   unsigned clear;
+   VkAttachmentStoreOp color_store;
    /* Leaves out the last column of pixels. */
    bool partial;
    /* The attachments that nothing draws. */
@@ -268,13 +273,16 @@ pass(VkCommandBuffer cb, const struct pass *p)
    VkClearAttachment clears[NUM_IMAGES];
    unsigned count = 0, clear_count = 0;
 
+   const unsigned layers = p->layers ? p->layers : 1;
+
    u_foreach_bit(i, p->mask) {
       const VkRenderingAttachmentInfo att = {
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-         .imageView = images[i].views[p->level][p->layer],
+         .imageView = layers > 1 ? images[i].array_views[p->level]
+                                 : images[i].views[p->level][p->layer],
          .imageLayout = attachment_layout(i),
-         .loadOp = p->load,
-         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .loadOp = p->clear & BITFIELD_BIT(i) ? CLEAR : p->load,
+         .storeOp = i == DEPTH ? VK_ATTACHMENT_STORE_OP_STORE : p->color_store,
       };
       if (i == DEPTH) {
          clears[clear_count] = (VkClearAttachment){
@@ -299,7 +307,7 @@ pass(VkCommandBuffer cb, const struct pass *p)
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .flags = p->flags,
       .renderArea.extent = {extent.width - p->partial, extent.height},
-      .layerCount = 1,
+      .layerCount = layers,
       .colorAttachmentCount = count,
       .pColorAttachments = color,
       .pDepthAttachment = p->mask & BITFIELD_BIT(DEPTH) ? &depth : NULL,
@@ -327,7 +335,7 @@ pass(VkCommandBuffer cb, const struct pass *p)
       /* Writes a part of each attachment, as geometry does. */
       const VkClearRect rect = {
          .rect = {{16, 16}, {extent.width / 2, extent.height / 2}},
-         .layerCount = 1,
+         .layerCount = layers,
       };
       PROC(CmdClearAttachments)(cb, clear_count, clears, 1, &rect);
    }
@@ -547,6 +555,85 @@ discard_depth_only(VkCommandBuffer cb)
 }
 
 static void
+depth_split_aspects(VkCommandBuffer cb)
+{
+   VkImageMemoryBarrier2 b[2] = {
+      image_barrier(DEPTH, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL),
+      image_barrier(DEPTH, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL),
+   };
+   b[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+   b[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+   barriers(cb, b, ARRAY_SIZE(b));
+   PASS(cb, .mask = BITFIELD_BIT(DEPTH), .load = LOAD);
+}
+
+static void
+array_split_layers(VkCommandBuffer cb)
+{
+   VkImageMemoryBarrier2 b[2] = {
+      image_barrier(ARRAY, VK_IMAGE_LAYOUT_UNDEFINED, attachment_layout(ARRAY)),
+      image_barrier(ARRAY, VK_IMAGE_LAYOUT_UNDEFINED, attachment_layout(ARRAY)),
+   };
+   b[0].subresourceRange =
+      (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+   b[1].subresourceRange =
+      (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, 1};
+   barriers(cb, b, ARRAY_SIZE(b));
+   PASS(cb, .mask = BITFIELD_BIT(ARRAY), .level = 0, .layers = 2, .load = LOAD);
+}
+
+static void
+array_split_layers_partial(VkCommandBuffer cb)
+{
+   VkImageMemoryBarrier2 b =
+      image_barrier(ARRAY, VK_IMAGE_LAYOUT_UNDEFINED, attachment_layout(ARRAY));
+   b.subresourceRange =
+      (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+   barriers(cb, &b, 1);
+   PASS(cb, .mask = BITFIELD_BIT(ARRAY), .level = 0, .layers = 2, .load = LOAD);
+}
+
+/* More than 16 split per-subresource barriers before a G-buffer pass: the
+ * split ARRAY and DEPTH barriers coalesce and the 64-entry list retains all
+ * targets. */
+static void
+many_barriers_before_gbuffer(VkCommandBuffer cb)
+{
+   VkImageMemoryBarrier2 b[17];
+   unsigned n = 0;
+   for (unsigned lvl = 0; lvl < 2; ++lvl) {
+      for (unsigned lay = 0; lay < 2; ++lay) {
+         b[n] = image_barrier(ARRAY, VK_IMAGE_LAYOUT_UNDEFINED,
+                              attachment_layout(ARRAY));
+         b[n].subresourceRange = (VkImageSubresourceRange){
+            VK_IMAGE_ASPECT_COLOR_BIT, lvl, 1, lay, 1};
+         ++n;
+      }
+   }
+   const enum image extras[] = {OTHER,   MSAA,    RESOLVED,
+                                SMALL_A, SMALL_B, SMALL_C};
+   for (unsigned i = 0; i < ARRAY_SIZE(extras); ++i) {
+      b[n++] = image_barrier(extras[i], VK_IMAGE_LAYOUT_UNDEFINED,
+                             attachment_layout(extras[i]));
+   }
+   for (enum image i = ALBEDO; i < DEPTH; ++i) {
+      b[n++] =
+         image_barrier(i, VK_IMAGE_LAYOUT_UNDEFINED, attachment_layout(i));
+   }
+   b[n] = image_barrier(DEPTH, VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+   b[n++].subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+   b[n] = image_barrier(DEPTH, VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL);
+   b[n++].subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+   CHECK(n == ARRAY_SIZE(b));
+   barriers(cb, b, n);
+   PASS(cb, .mask = GBUFFER_MASK, .load = LOAD);
+}
+
+static void
 partial_area(VkCommandBuffer cb)
 {
    discard(cb, GBUFFER_MASK);
@@ -721,10 +808,17 @@ static const struct scene scenes[] = {
     STORES(GBUFFER_PLANES)},
    {"depth without stencil", discard_depth_only, .dropped = 1, .left = 1,
     STORES(2)},
+   {"depth and stencil split barriers", depth_split_aspects, .dropped = 2,
+    STORES(2)},
+   {"split per-layer barriers", array_split_layers, .dropped = 1, STORES(1)},
+   {"more than 16 split barriers before G-buffer", many_barriers_before_gbuffer,
+    .dropped = GBUFFER_PLANES, STORES(GBUFFER_PLANES)},
    {"all levels and layers", array_all, .dropped = 1, STORES(1)},
    {"the level and layer rendered to", array_same, .dropped = 1, STORES(1)},
 
    /* What the list must not claim. */
+   {"only one of two layers discarded", array_split_layers_partial, .left = 1,
+    STORES(1)},
    {"no transition from undefined", load_kept_contents, .left = GBUFFER_PLANES,
     STORES(GBUFFER_PLANES)},
    {"the second pass after it", gbuffer_two_passes, .dropped = GBUFFER_PLANES,
@@ -1299,7 +1393,14 @@ check_alias_clear(void)
    finish(&r, cb);
    printf("ok   %-40s %s, loads %u\n", context, kept ? "kept" : "recorded",
           r.loads);
-   CHECK(r.renders == 1 && r.loads == 1);
+   CHECK(r.loads == 1);
+   if (kept && agx_chip_raw_metadata_writes_stale(dev->dev.chip)) {
+      /* Here a render clears compressed images, and the pass waits for it. */
+      CHECK(r.renders == 2);
+      CHECK(last_render(&r)->barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE);
+   } else {
+      CHECK(r.renders == 1);
+   }
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
 }
 
@@ -1357,7 +1458,10 @@ create_draw_pipeline(const struct draw *d)
    VkFormat formats[NUM_IMAGES];
    VkPipelineColorBlendAttachmentState blend[NUM_IMAGES] = {0};
    unsigned count = 0;
-   u_foreach_bit(i, d->mask) {
+   const VkFormat depth_format = d->mask & BITFIELD_BIT(DEPTH)
+                                    ? image_info[DEPTH].format
+                                    : VK_FORMAT_UNDEFINED;
+   u_foreach_bit(i, d->mask & ~BITFIELD_BIT(DEPTH)) {
       formats[count] = image_info[i].format;
       blend[count].colorWriteMask = count < targets_written(d) ? 0xf : 0;
       count++;
@@ -1408,6 +1512,12 @@ create_draw_pipeline(const struct draw *d)
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
       .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
    };
+   const VkPipelineDepthStencilStateCreateInfo ds = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = VK_TRUE,
+      .depthWriteEnable = VK_TRUE,
+      .depthCompareOp = VK_COMPARE_OP_ALWAYS,
+   };
    const VkPipelineColorBlendStateCreateInfo cb = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
       .attachmentCount = count,
@@ -1424,6 +1534,8 @@ create_draw_pipeline(const struct draw *d)
       .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
       .colorAttachmentCount = count,
       .pColorAttachmentFormats = formats,
+      .depthAttachmentFormat = depth_format,
+      .stencilAttachmentFormat = depth_format,
    };
    const VkGraphicsPipelineCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -1435,6 +1547,7 @@ create_draw_pipeline(const struct draw *d)
       .pViewportState = &vp,
       .pRasterizationState = &rs,
       .pMultisampleState = &ms,
+      .pDepthStencilState = depth_format ? &ds : NULL,
       .pColorBlendState = &cb,
       .pDynamicState = &dynamic,
       .layout = layout,
@@ -1561,6 +1674,102 @@ check_draw(const struct draw *d)
    PROC(DestroyPipeline)(device, p, NULL);
 }
 
+/* What the profiler shows for a colour of the last render. */
+static void
+check_shown(VkCommandBuffer cb, unsigned rt, const char *expected)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   const struct hk_cs *last = NULL;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
+      last = cs->type == HK_CS_VDM ? cs : last;
+   CHECK(last);
+   char shown[HK_FA_RT_OPS_SIZE];
+   hk_frame_anatomy_format_rt_ops(shown, last->cr.bg.main.anatomy_ops[rt],
+                                  last->cr.eot.main.anatomy_ops[rt]);
+   if (strcmp(shown, expected))
+      fprintf(stderr, "%s: shows %s, not %s\n", context, shown, expected);
+   CHECK(!strcmp(shown, expected));
+}
+
+/* The profiler shows the load and store ops of the application, also where the
+ * driver built the background program with others. The store in the tile
+ * programs follows the store op. */
+static void
+check_shown_ops(void)
+{
+   struct recording r;
+   tracking = true;
+
+   /* A depth prepass without colours, then a pass that clears one. If a chip
+    * continues the prepass, a draw clears the colour, because the draws before
+    * it may have skipped the background program. */
+   static const struct {
+      const char *name;
+      VkAttachmentStoreOp store;
+      const char *continued, *alone;
+   } cases[] = {
+      {"clear after a prepass, stored", VK_ATTACHMENT_STORE_OP_STORE, "-S:CS",
+       "CS:CS"},
+      {"clear after a prepass, not needed", VK_ATTACHMENT_STORE_OP_DONT_CARE,
+       "--:CD", "C-:CD"},
+      {"clear after a prepass, store op none", VK_ATTACHMENT_STORE_OP_NONE,
+       "--:CN", "C-:CN"},
+   };
+   VkPipeline prepass = create_draw_pipeline(&(struct draw){
+      .mask = BITFIELD_BIT(DEPTH), .shader = ONE_TARGET_DISCARD});
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      context = cases[i].name;
+      VkCommandBuffer cb = begin_commands();
+      PASS(cb, .mask = BITFIELD_BIT(DEPTH), .load = CLEAR, .draw = prepass);
+      const VkMemoryBarrier2 depth = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      };
+      PROC(CmdPipelineBarrier2)(cb,
+                                &(VkDependencyInfo){
+                                   .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                   .memoryBarrierCount = 1,
+                                   .pMemoryBarriers = &depth,
+                                });
+      PASS(cb, .mask = BITFIELD_BIT(ALBEDO) | BITFIELD_BIT(DEPTH),
+           .load = LOAD, .clear = BITFIELD_BIT(ALBEDO),
+           .color_store = cases[i].store, .untouched = BITFIELD_BIT(DEPTH));
+      finish(&r, cb);
+      printf("ok   %-40s %u renders, stores %u\n", context, r.renders,
+             r.stores);
+      if (dev->dev.chip == AGX_CHIP_G17P)
+         CHECK(r.renders == 1);
+      check_shown(cb, 0, r.renders == 1 ? cases[i].continued : cases[i].alone);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+   PROC(DestroyPipeline)(device, prepass, NULL);
+
+   /* The first draw covers the target, so the driver leaves out the load. */
+   context = "load under a full-screen draw";
+   VkPipeline full = create_draw_pipeline(
+      &(struct draw){.mask = LARGE_1, .shader = ONE_TARGET});
+   VkCommandBuffer cb = begin_commands();
+   PASS(cb, .mask = LARGE_1, .load = LOAD, .draw = full);
+   finish(&r, cb);
+   check_shown(cb, 0, "-S:LS");
+   printf("ok   %s\n", context);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyPipeline)(device, full, NULL);
+
+   /* It leaves out both for a colour that nothing touches. */
+   context = "load and store of an untouched colour";
+   record(&r, &(struct scene){.record = untouched_load}, true);
+   check_shown(r.cb, 0, "LS:LS");
+   check_shown(r.cb, 1, "--:LS");
+   printf("ok   %s\n", context);
+   PROC(FreeCommandBuffers)(device, pool, 1, &r.cb);
+}
+
 /* The list itself. */
 static void
 check_list(void)
@@ -1593,28 +1802,69 @@ check_list(void)
    r = whole, r.first_layer = r.end_layer;
    CHECK(!hk_undef_contents_covers(&u, &r));
 
-   /* Halves are not joined. */
+   /* Adjacent levels, layers, and aspects coalesce losslessly. */
    u.count = 0;
    r = whole, r.end_level = 2;
    hk_undef_contents_add(&u, &r);
    r = whole, r.first_level = 2;
    hk_undef_contents_add(&u, &r);
-   CHECK(u.count == 2 && !hk_undef_contents_covers(&u, &whole));
+   CHECK(u.count == 1 && hk_undef_contents_covers(&u, &whole));
 
-   /* A full list keeps what it has and forgets the rest. */
+   /* Out-of-order bridging across layers collapses to one entry. */
+   u.count = 0;
+   r = whole, r.first_layer = 0, r.end_layer = 2;
+   hk_undef_contents_add(&u, &r);
+   r = whole, r.first_layer = 4, r.end_layer = 6;
+   hk_undef_contents_add(&u, &r);
+   CHECK(u.count == 2 && !hk_undef_contents_covers(&u, &whole));
+   r = whole, r.first_layer = 2, r.end_layer = 4;
+   hk_undef_contents_add(&u, &r);
+   CHECK(u.count == 1 && hk_undef_contents_covers(&u, &whole));
+
+   /* Split depth and stencil aspects coalesce on the same subresources. */
+   u.count = 0;
+   const struct hk_undef_range ds = {
+      a, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 2, 0, 2};
+   r = ds, r.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+   hk_undef_contents_add(&u, &r);
+   r = ds, r.aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+   hk_undef_contents_add(&u, &r);
+   CHECK(u.count == 1 && hk_undef_contents_covers(&u, &ds));
+
+   /* Non-coalesceable multi-range coverings still report exact coverage. */
+   u.count = 0;
+   hk_undef_contents_add(
+      &u, &(struct hk_undef_range){a, VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 1});
+   hk_undef_contents_add(
+      &u, &(struct hk_undef_range){a, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, 2});
+   CHECK(u.count == 2);
+   CHECK(hk_undef_contents_covers(
+      &u, &(struct hk_undef_range){a, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2}));
+   CHECK(!hk_undef_contents_covers(
+      &u, &(struct hk_undef_range){a, VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 2}));
+
+   /* A full list of disjoint entries keeps what it has and forgets new
+    * disjoint ones, while still allowing subsumption/coalescing. */
    u.count = 0;
    for (uint32_t i = 0; i < HK_UNDEF_CONTENTS_RANGES + 4; ++i) {
       hk_undef_contents_add(
-         &u, &(struct hk_undef_range){a, VK_IMAGE_ASPECT_COLOR_BIT, i, i + 1, 0,
-                                      1});
+         &u, &(struct hk_undef_range){a, VK_IMAGE_ASPECT_COLOR_BIT, i * 2,
+                                      i * 2 + 1, 0, 1});
    }
    CHECK(u.count == HK_UNDEF_CONTENTS_RANGES);
    for (uint32_t i = 0; i < HK_UNDEF_CONTENTS_RANGES + 4; ++i) {
       CHECK(hk_undef_contents_covers(
-               &u, &(struct hk_undef_range){a, VK_IMAGE_ASPECT_COLOR_BIT, i,
-                                            i + 1, 0, 1}) ==
+               &u, &(struct hk_undef_range){a, VK_IMAGE_ASPECT_COLOR_BIT, i * 2,
+                                            i * 2 + 1, 0, 1}) ==
             (i < HK_UNDEF_CONTENTS_RANGES));
    }
+   hk_undef_contents_add(
+      &u, &(struct hk_undef_range){a, VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                   HK_UNDEF_CONTENTS_RANGES * 2, 0, 1});
+   CHECK(u.count == 1 &&
+         hk_undef_contents_covers(
+            &u, &(struct hk_undef_range){a, VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                         HK_UNDEF_CONTENTS_RANGES * 2, 0, 1}));
    printf("ok   %s\n", context);
 }
 
@@ -1674,6 +1924,19 @@ create_images(VkImageCreateFlags flags)
                                         &images[i].views[level][layer]) ==
                   VK_SUCCESS);
          }
+         if (image_info[i].layers > 1) {
+            const VkImageViewCreateInfo view_info = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+               .image = images[i].image,
+               .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+               .format = image_info[i].format,
+               .subresourceRange = {image_aspects(i), level, 1, 0,
+                                    image_info[i].layers},
+            };
+            CHECK(PROC(CreateImageView)(device, &view_info, NULL,
+                                        &images[i].array_views[level]) ==
+                  VK_SUCCESS);
+         }
       }
    }
 }
@@ -1717,6 +1980,8 @@ destroy_images(void)
       for (unsigned level = 0; level < image_info[i].levels; ++level) {
          for (unsigned layer = 0; layer < image_info[i].layers; ++layer)
             PROC(DestroyImageView)(device, images[i].views[level][layer], NULL);
+         if (image_info[i].layers > 1)
+            PROC(DestroyImageView)(device, images[i].array_views[level], NULL);
       }
       PROC(DestroyImage)(device, images[i].image, NULL);
       if (i != ALBEDO_ALIAS)
@@ -1892,6 +2157,8 @@ main(void)
          check_alias_clear();
       for (unsigned j = 0; j < ARRAY_SIZE(draws); ++j)
          check_draw(&draws[j]);
+      if (!flags[i])
+         check_shown_ops();
       destroy_images();
    }
 

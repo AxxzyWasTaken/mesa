@@ -849,18 +849,30 @@ agx_g18g_native_mixed_format(enum pipe_format format)
    case PIPE_FORMAT_R8G8B8X8_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
    case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_A8R8G8B8_UNORM:
+   case PIPE_FORMAT_A8B8G8R8_UNORM:
+   case PIPE_FORMAT_X8R8G8B8_UNORM:
+   case PIPE_FORMAT_X8B8G8R8_UNORM:
    case PIPE_FORMAT_R8_SNORM:
    case PIPE_FORMAT_R8G8_SNORM:
    case PIPE_FORMAT_R8G8B8A8_SNORM:
    case PIPE_FORMAT_R8G8B8X8_SNORM:
    case PIPE_FORMAT_B8G8R8A8_SNORM:
    case PIPE_FORMAT_B8G8R8X8_SNORM:
+   case PIPE_FORMAT_A8R8G8B8_SNORM:
+   case PIPE_FORMAT_A8B8G8R8_SNORM:
+   case PIPE_FORMAT_X8R8G8B8_SNORM:
+   case PIPE_FORMAT_X8B8G8R8_SNORM:
    case PIPE_FORMAT_R8_SRGB:
    case PIPE_FORMAT_R8G8_SRGB:
    case PIPE_FORMAT_R8G8B8A8_SRGB:
    case PIPE_FORMAT_R8G8B8X8_SRGB:
    case PIPE_FORMAT_B8G8R8A8_SRGB:
    case PIPE_FORMAT_B8G8R8X8_SRGB:
+   case PIPE_FORMAT_A8R8G8B8_SRGB:
+   case PIPE_FORMAT_A8B8G8R8_SRGB:
+   case PIPE_FORMAT_X8R8G8B8_SRGB:
+   case PIPE_FORMAT_X8B8G8R8_SRGB:
    case PIPE_FORMAT_R8_UINT:
    case PIPE_FORMAT_R8G8_UINT:
    case PIPE_FORMAT_R8G8B8A8_UINT:
@@ -1116,16 +1128,19 @@ agx_g18g_native_mixed_layered_tile_bytes(const enum pipe_format *formats,
 
 static unsigned
 agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib,
-                                  bool allow_layered)
+                                  bool allow_layered, bool allow_spills)
 {
    if (!tib || tib->nr_samples != 1 || tib->tile_size != 32 * 32 ||
        (tib->layered && (!allow_layered || tib->sample_size_B > 32)) ||
-       agx_tilebuffer_spills(tib))
+       (!allow_spills && agx_tilebuffer_spills(tib)))
       return 0;
 
+   enum pipe_format resident_formats[AGX_MAX_RENDER_TARGETS];
    unsigned mask = 0;
    for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
-      const enum pipe_format format = tib->logical_format[rt];
+      const enum pipe_format format =
+         tib->spilled[rt] ? PIPE_FORMAT_NONE : tib->logical_format[rt];
+      resident_formats[rt] = format;
       if (format == PIPE_FORMAT_NONE)
          continue;
       if (!agx_g18g_native_mixed_format(format))
@@ -1136,7 +1151,7 @@ agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib,
    uint8_t offset_B[AGX_MAX_RENDER_TARGETS];
    unsigned active;
    const unsigned end = agx_g18g_index_order_offsets(
-      tib->logical_format, AGX_MAX_RENDER_TARGETS, offset_B, &active);
+      resident_formats, AGX_MAX_RENDER_TARGETS, offset_B, &active);
    if (active < 2 || tib->sample_size_B != agx_g18g_native_mixed_sample_B(end))
       return 0;
 
@@ -1150,7 +1165,7 @@ agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib,
 unsigned
 agx_g18g_native_mixed_mask(const struct agx_tilebuffer_layout *tib)
 {
-   const unsigned mask = agx_g18g_native_mixed_layout_mask(tib, false);
+   const unsigned mask = agx_g18g_native_mixed_layout_mask(tib, false, false);
    if (!mask || agx_g18g_owned_by_existing_path(tib->logical_format,
                                                 AGX_MAX_RENDER_TARGETS,
                                                 false))
@@ -1161,7 +1176,7 @@ agx_g18g_native_mixed_mask(const struct agx_tilebuffer_layout *tib)
 unsigned
 agx_g18g_native_mixed_layered_mask(const struct agx_tilebuffer_layout *tib)
 {
-   const unsigned mask = agx_g18g_native_mixed_layout_mask(tib, true);
+   const unsigned mask = agx_g18g_native_mixed_layout_mask(tib, true, false);
    if (!mask || agx_g18g_owned_by_existing_path(tib->logical_format,
                                                 AGX_MAX_RENDER_TARGETS,
                                                 tib->layered))
@@ -1172,14 +1187,21 @@ agx_g18g_native_mixed_layered_mask(const struct agx_tilebuffer_layout *tib)
 unsigned
 agx_g18g_native_mixed_epilog_mask(const struct agx_tilebuffer_layout *tib)
 {
-   return agx_g18g_native_mixed_layout_mask(tib, false);
+   return agx_g18g_native_mixed_layout_mask(tib, false, false);
 }
 
 unsigned
 agx_g18g_native_mixed_layered_epilog_mask(
    const struct agx_tilebuffer_layout *tib)
 {
-   return agx_g18g_native_mixed_layout_mask(tib, true);
+   return agx_g18g_native_mixed_layout_mask(tib, true, false);
+}
+
+unsigned
+agx_g18g_native_mixed_resident_epilog_mask(
+   const struct agx_tilebuffer_layout *tib)
+{
+   return agx_g18g_native_mixed_layout_mask(tib, true, true);
 }
 
 unsigned
@@ -1457,19 +1479,14 @@ agx_g17p_rt0_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
              * texture_size_promotion renders to r8g8b8x8_snorm. */
             phys0 == PIPE_FORMAT_R8_SNORM ||
             phys0 == PIPE_FORMAT_R16_SNORM ||
+            /* Likewise the sRGB tile, which is the same with an alpha channel
+             * that is ignored (GLES3's GL_SRGB8 colour buffer). */
+            phys0 == PIPE_FORMAT_R8G8B8A8_SRGB ||
             tib->logical_format[0] == PIPE_FORMAT_R16G16_UNORM ||
             tib->logical_format[0] == PIPE_FORMAT_R32_UINT ||
             tib->logical_format[0] == PIPE_FORMAT_R8G8_UINT ||
             tib->logical_format[0] == PIPE_FORMAT_R8G8_SINT ||
             tib->logical_format[0] == PIPE_FORMAT_R8G8B8X8_UINT ||
-            tib->logical_format[0] == PIPE_FORMAT_R8_SRGB ||
-            tib->logical_format[0] == PIPE_FORMAT_R8G8_SRGB ||
-            tib->logical_format[0] == PIPE_FORMAT_R8G8B8A8_SRGB ||
-            tib->logical_format[0] == PIPE_FORMAT_B8G8R8A8_SRGB ||
-            /* GLES3's GL_SRGB8 colour buffer: the same 8-byte sRGB tile
-             * with the alpha channel ignored. */
-            tib->logical_format[0] == PIPE_FORMAT_R8G8B8X8_SRGB ||
-            tib->logical_format[0] == PIPE_FORMAT_B8G8R8X8_SRGB ||
             tib->logical_format[0] == PIPE_FORMAT_R8G8B8A8_UINT ||
             tib->logical_format[0] == PIPE_FORMAT_B8G8R8X8_UINT ||
             tib->logical_format[0] == PIPE_FORMAT_B8G8R8A8_UINT ||

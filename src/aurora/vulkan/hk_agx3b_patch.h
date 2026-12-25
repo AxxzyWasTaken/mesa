@@ -32,8 +32,8 @@
 
 /* HK_AGX3_G17P_GRAPHICS_MAX_RANGES: a graphics stage with all its launch
  * copies (hk_g17p_graphics_uniform_ranges()). */
-#define HK_G17P_PATCH_MAX_RANGES  20
-#define HK_G17P_PATCH_MAX_RELOCS  32
+#define HK_G17P_PATCH_MAX_RANGES  64
+#define HK_G17P_PATCH_MAX_RELOCS  128
 #define HK_G17P_PATCH_CLUSTER_GAP ((uint64_t)INT16_MAX + 64)
 
 /* Relocation encoding flags in hk_g17p_patch_reloc::short_mask.
@@ -76,11 +76,12 @@ struct hk_g17p_patch_plan {
 };
 
 static inline bool
-hk_g17p_patch_plan_init(struct hk_g17p_patch_plan *plan,
-                        const struct agx3_ioto_uniform_range *ranges,
-                        unsigned range_count,
-                        const struct agx_ioto_load_relocation *relocs,
-                        unsigned reloc_count, size_t length, bool independent)
+hk_g17p_patch_plan_init_mask(struct hk_g17p_patch_plan *plan,
+                             const struct agx3_ioto_uniform_range *ranges,
+                             unsigned range_count,
+                             const struct agx_ioto_load_relocation *relocs,
+                             unsigned reloc_count, size_t length,
+                             uint64_t independent_mask)
 {
    if (range_count > HK_G17P_PATCH_MAX_RANGES ||
        reloc_count > HK_G17P_PATCH_MAX_RELOCS)
@@ -90,9 +91,14 @@ hk_g17p_patch_plan_init(struct hk_g17p_patch_plan *plan,
    plan->reloc_count = reloc_count;
 
    unsigned order[HK_G17P_PATCH_MAX_RANGES];
+   unsigned static_count = 0;
    for (unsigned i = 0; i < range_count; ++i) {
       plan->address[i] = ranges[i].address;
-      unsigned j = i;
+      if (independent_mask & (UINT64_C(1) << i)) {
+         plan->leader[i] = i;
+         continue;
+      }
+      unsigned j = static_count++;
       while (j && ranges[order[j - 1]].address > ranges[i].address) {
          order[j] = order[j - 1];
          --j;
@@ -104,19 +110,10 @@ hk_g17p_patch_plan_init(struct hk_g17p_patch_plan *plan,
    unsigned leader = 0;
    bool have_cluster = false;
    plan->shared = false;
-   for (unsigned k = 0; k < range_count; ++k) {
+   for (unsigned k = 0; k < static_count; ++k) {
       const unsigned i = order[k];
-      if (independent && ranges[i].size_halfs == 0) {
-         plan->leader[i] = i;
-         continue;
-      }
       const uint64_t start = ranges[i].address;
-      /* Even an independent plan must keep overlapping ranges coupled under one
-       * shared leader: relocation matching below resolves by address, so two
-       * aliased ranges cannot move independently without losing range identity. */
-      if (!have_cluster ||
-          (independent ? start >= end
-                       : start > end + HK_G17P_PATCH_CLUSTER_GAP)) {
+      if (!have_cluster || start > end + HK_G17P_PATCH_CLUSTER_GAP) {
          leader = i;
          end = 0;
          have_cluster = true;
@@ -129,12 +126,22 @@ hk_g17p_patch_plan_init(struct hk_g17p_patch_plan *plan,
    plan->short_count = 0;
    for (unsigned r = 0; r < reloc_count; ++r) {
       const struct agx_ioto_load_relocation *rel = &relocs[r];
-      unsigned i = 0;
-      while (i < range_count &&
-             (rel->address < ranges[i].address ||
-              rel->address - ranges[i].address >=
-                 (uint64_t)ranges[i].size_halfs * 2))
-         ++i;
+      unsigned i = range_count;
+      if (rel->range_index < range_count &&
+          rel->address >= ranges[rel->range_index].address &&
+          rel->address - ranges[rel->range_index].address <
+             (uint64_t)ranges[rel->range_index].size_halfs * 2) {
+         i = rel->range_index;
+      } else {
+         for (unsigned k = 0; k < range_count; ++k) {
+            if (rel->address >= ranges[k].address &&
+                rel->address - ranges[k].address <
+                   (uint64_t)ranges[k].size_halfs * 2) {
+               i = k;
+               break;
+            }
+         }
+      }
       if (i == range_count ||
           (rel->low_length != 2 && rel->low_length != 8) ||
           (rel->high_length != 2 && rel->high_length != 8) ||
@@ -154,6 +161,18 @@ hk_g17p_patch_plan_init(struct hk_g17p_patch_plan *plan,
          plan->short_relocs[plan->short_count++] = r;
    }
    return true;
+}
+
+static inline bool
+hk_g17p_patch_plan_init(struct hk_g17p_patch_plan *plan,
+                        const struct agx3_ioto_uniform_range *ranges,
+                        unsigned range_count,
+                        const struct agx_ioto_load_relocation *relocs,
+                        unsigned reloc_count, size_t length, bool independent)
+{
+   return hk_g17p_patch_plan_init_mask(plan, ranges, range_count, relocs,
+                                       reloc_count, length,
+                                       independent ? ~UINT64_C(0) : 0);
 }
 
 static inline bool
@@ -177,6 +196,22 @@ hk_g17p_patch_reloc_fits(uint8_t short_mask, uint64_t base)
 }
 
 static inline bool
+hk_g17p_patch_shared_clusters_fit(uint8_t range_count,
+                                  const uint64_t *addresses,
+                                  const uint8_t *leaders,
+                                  const struct agx3_ioto_uniform_range *ranges)
+{
+   for (unsigned i = 0; i < range_count; ++i) {
+      const unsigned l = leaders[i];
+      if (l == i)
+         continue;
+      if (ranges[i].address - addresses[i] != ranges[l].address - addresses[l])
+         return false;
+   }
+   return true;
+}
+
+static inline bool
 hk_g17p_patch_compact_fits(bool shared, uint8_t range_count,
                            const uint64_t *addresses, const uint8_t *leaders,
                            uint8_t short_count, const uint8_t *short_relocs,
@@ -185,11 +220,10 @@ hk_g17p_patch_compact_fits(bool shared, uint8_t range_count,
 {
    if (likely(!shared && !short_count))
       return true;
-   for (unsigned i = 0; shared && i < range_count; ++i) {
-      const unsigned l = leaders[i];
-      if (ranges[i].address - addresses[i] != ranges[l].address - addresses[l])
-         return false;
-   }
+   if (shared &&
+       !hk_g17p_patch_shared_clusters_fit(range_count, addresses, leaders,
+                                          ranges))
+      return false;
 
    for (unsigned k = 0; k < short_count; ++k) {
       const struct hk_g17p_patch_reloc *rel = &relocs[short_relocs[k]];
@@ -198,6 +232,54 @@ hk_g17p_patch_compact_fits(bool shared, uint8_t range_count,
          return false;
    }
    return true;
+}
+
+/* Fast fit check when every short relocation in a non-AGX3D loader encodes
+ * only a 7-bit high half (short_mask == 2, i.e. (base >> 32) < 128).
+ * Testing ((OR_k base_k) >> 39) == 0 is bit-for-bit equivalent without
+ * per-relocation branches. */
+static inline bool
+hk_g17p_patch_compact_fits_short_hi(bool shared, uint8_t range_count,
+                                    const uint64_t *addresses,
+                                    const uint8_t *leaders, uint8_t short_count,
+                                    const uint8_t *short_relocs,
+                                    const struct hk_g17p_patch_reloc *relocs,
+                                    const struct agx3_ioto_uniform_range *ranges)
+{
+   if (shared &&
+       !hk_g17p_patch_shared_clusters_fit(range_count, addresses, leaders,
+                                          ranges))
+      return false;
+
+   uint64_t hi_or = 0;
+   for (unsigned k = 0; k < short_count; ++k) {
+      const struct hk_g17p_patch_reloc *rel = &relocs[short_relocs[k]];
+      hi_or |= ranges[rel->range].address + rel->delta;
+   }
+   return (hi_or >> 39) == 0;
+}
+
+/* Specialized fit check when every relocation in relocs[0..reloc_count-1] has
+ * short_mask == 2: avoids reading short_relocs[] (and cold metadata entirely
+ * when !shared). */
+static inline bool
+hk_g17p_patch_compact_fits_all_short_hi(
+   bool shared, uint8_t range_count, const uint64_t *addresses,
+   const uint8_t *leaders, uint8_t reloc_count,
+   const struct hk_g17p_patch_reloc *relocs,
+   const struct agx3_ioto_uniform_range *ranges)
+{
+   if (shared &&
+       !hk_g17p_patch_shared_clusters_fit(range_count, addresses, leaders,
+                                          ranges))
+      return false;
+
+   uint64_t hi_or = 0;
+   for (unsigned r = 0; r < reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &relocs[r];
+      hi_or |= ranges[rel->range].address + rel->delta;
+   }
+   return (hi_or >> 39) == 0;
 }
 
 static inline bool
@@ -286,6 +368,21 @@ hk_g17p_patch_reloc_apply(uint8_t *restrict bytes, uint16_t offset,
       out[1] = (uint8_t)hi;
    } else {
       hk_g17p_patch_ldimm_long(out, dest1, hi);
+   }
+}
+
+static inline void
+hk_g17p_patch_relocs_apply_short_hi(
+   const struct hk_g17p_patch_reloc *restrict rels, unsigned reloc_count,
+   const struct agx3_ioto_uniform_range *restrict ranges,
+   uint8_t *restrict bytes)
+{
+   for (unsigned r = 0; r < reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &rels[r];
+      const uint64_t base = ranges[rel->range].address + rel->delta;
+      uint8_t *out = bytes + rel->offset;
+      hk_g17p_patch_ldimm_long(out, rel->dest[0], (uint32_t)base);
+      out[9] = (uint8_t)(base >> 32);
    }
 }
 

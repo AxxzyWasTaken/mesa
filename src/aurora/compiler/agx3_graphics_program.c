@@ -261,6 +261,7 @@ graphics_program_write_unpublished(
          .preloaded_base_half = AGX3_G17P_GRAPHICS_ROOT_BASE_HALF,
          .preloaded_base_address = 0,
          .patchable = desc->patchable,
+         .patchable_mask = desc->patchable_mask,
       };
       const struct agx3_ioto_uniform_program_workspace workspace = {
          .body = body,
@@ -514,6 +515,7 @@ graphics_program_shape_equal(
        a->compiler_d != b->compiler_d || a->fragment != b->fragment ||
        a->preloaded_root != b->preloaded_root ||
        a->patchable != b->patchable ||
+       a->patchable_mask != b->patchable_mask ||
        a->writes_sample_mask != b->writes_sample_mask ||
        a->colour_classes != b->colour_classes ||
        a->imageblock.sample_size_B != b->imageblock.sample_size_B ||
@@ -656,15 +658,26 @@ agx3_g17p_graphics_program_template_relocate(
       const struct agx_ioto_load_relocation *rel = &program->relocations[r];
       unsigned range = template_desc->uniform_range_count;
       uint64_t range_end;
-      for (unsigned i = 0; i < template_desc->uniform_range_count; ++i) {
-         if (!graphics_range_end(&template_desc->uniform_ranges[i],
-                                 &range_end))
-            return false;
-         if (rel->address >= template_desc->uniform_ranges[i].address &&
-             rel->address <= range_end &&
-             !((rel->address - template_desc->uniform_ranges[i].address) & 3)) {
-            range = i;
-            break;
+      if (rel->range_index < template_desc->uniform_range_count &&
+          graphics_range_end(&template_desc->uniform_ranges[rel->range_index],
+                             &range_end) &&
+          rel->address >= template_desc->uniform_ranges[rel->range_index].address &&
+          rel->address <= range_end &&
+          !((rel->address -
+             template_desc->uniform_ranges[rel->range_index].address) & 3)) {
+         range = rel->range_index;
+      } else {
+         for (unsigned i = 0; i < template_desc->uniform_range_count; ++i) {
+            if (!graphics_range_end(&template_desc->uniform_ranges[i],
+                                    &range_end))
+               return false;
+            if (rel->address >= template_desc->uniform_ranges[i].address &&
+                rel->address <= range_end &&
+                !((rel->address - template_desc->uniform_ranges[i].address) &
+                  3)) {
+               range = i;
+               break;
+            }
          }
       }
       if (range == template_desc->uniform_range_count)
@@ -910,6 +923,7 @@ g18g_graphics_program_generate(
       .ranges = desc->uniform_ranges,
       .range_count = desc->uniform_range_count,
       .patchable = desc->patchable,
+      .patchable_mask = desc->patchable_mask,
    };
    const struct agx3_ioto_uniform_program_workspace workspace = {
       .body = body, .body_capacity = sizeof(body),

@@ -376,6 +376,9 @@ vk_spirv_to_nir(struct vk_device *device,
        nir->info.stage == MESA_SHADER_GEOMETRY)
       nir_shader_gather_xfb_info(nir);
 
+   if (spirv_options_local.nir_pre_invariant)
+      NIR_PASS(_, nir, spirv_options_local.nir_pre_invariant);
+
    NIR_PASS(_, nir, nir_propagate_invariant, false);
 
    return nir;

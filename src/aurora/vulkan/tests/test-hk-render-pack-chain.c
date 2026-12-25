@@ -180,6 +180,9 @@ struct member {
    /* Its vertex shaders sample the first image, and the driver knows that they
     * sample no other. */
    bool samples, known;
+   /* With program::lists, the render binds the first image as an attachment
+    * too, so shaders that sample no known image cannot read that one. */
+   bool binds_first;
    /* The render is two render passes in one stream, with this between. */
    struct barrier inside;
    struct barrier tail[2];
@@ -204,7 +207,20 @@ struct program {
    bool before_draws;
    /* The copy before the run comes before the dispatch, not after it. */
    bool copy_first;
+   /* The renders say which images they bind in attachment-only layouts, and the
+    * vertex shaders whose images are not known write nothing. */
+   bool lists;
+   /* With `lists`, the images (a mask) that the render after the run binds
+    * next to its own. */
+   uint8_t later_binds;
 };
+
+/* The images that the pass of member m binds, as a mask. */
+static uint8_t
+member_binds(const struct member *m)
+{
+   return BITFIELD_BIT(1) | (m->binds_first ? BITFIELD_BIT(0) : 0);
+}
 
 /* The work of a program. That before the run is in one command buffer, and so
  * is that after it. */
@@ -332,7 +348,8 @@ init_pass(struct hk_render_pack_pass *p)
 static void
 record_render(struct hk_cmd_buffer *cmd, unsigned work,
               const struct hk_image *target, bool writes,
-              const struct hk_image *sampled, bool known, bool vtx_exec)
+              const struct hk_image *sampled, bool known, bool vtx_exec,
+              uint8_t binds)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    struct hk_cs *cs = test_alloc(sizeof(*cs));
@@ -361,7 +378,17 @@ record_render(struct hk_cmd_buffer *cmd, unsigned work,
    cmd->render_pack.terminate = bytes + 60;
 
    hk_sync_begin_rendering(cmd, false);
-   cmd->state.gfx.render.att_bloom = hk_image_att_bloom_cmd(cmd, &target->vk);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   render->att_bloom = hk_image_att_bloom_cmd(cmd, &target->vk);
+   render->sync_atts_exact = binds != 0;
+   render->sync_written_atts.count = render->sync_excl_atts.count = 0;
+   u_foreach_bit(i, binds) {
+      render->att_bloom |= hk_image_att_bloom_cmd(cmd, &images[i].vk);
+      hk_sync_att_list_add(&render->sync_written_atts, &images[i], 0, 0, 1,
+                           HK_SYNC_ATT_COLOR);
+      hk_sync_att_list_add(&render->sync_excl_atts, &images[i], 0, 0, 1,
+                           HK_SYNC_ATT_COLOR);
+   }
    list_addtail(&cs->node, &cmd->control_streams);
    struct hk_cs *self = cs;
    hk_sync_stream_created(cmd, cs, &self, false);
@@ -373,6 +400,8 @@ record_render(struct hk_cmd_buffer *cmd, unsigned work,
       cs->sync.read_img_bloom = hk_image_att_bloom(&sampled->vk);
       if (known)
          hk_sync_vertex_images_bloom(cmd, cs, cs->sync.read_img_bloom);
+      else if (binds)
+         hk_sync_vertex_images_readonly(cmd, cs);
       else
          hk_sync_vertex_images(cmd, cs);
    }
@@ -447,7 +476,7 @@ record(struct hk_device *dev, const struct program *p,
    unsigned n = 0;
    struct hk_cmd_buffer *before = cmds[n++] = new_cmd(dev);
    record_render(before, RENDER_BEFORE, &images[0], !p->before_draws, NULL,
-                 false, false);
+                 false, false, p->lists ? BITFIELD_BIT(0) : 0);
    for (unsigned i = 0; i < 2; ++i) {
       const bool copy = p->copy_first != i;
       record_compute(before, copy ? COPY_BEFORE : DISPATCH_BEFORE, copy);
@@ -466,7 +495,8 @@ record(struct hk_device *dev, const struct program *p,
       assert(e->head_open);
       e->head_open = false;
       record_render(cmd, MEMBER + i, &images[1], m->writes,
-                    m->samples ? &images[0] : NULL, m->known, m->vtx_exec);
+                    m->samples ? &images[0] : NULL, m->known, m->vtx_exec,
+                    p->lists ? member_binds(m) : 0);
       hk_render_pack_order_instance(e, false, false);
       e->tail_open = true;
       if (m->inside.set) {
@@ -493,7 +523,8 @@ record(struct hk_device *dev, const struct program *p,
    record_compute(after, DISPATCH_AFTER, false);
    record_compute(after, COPY_AFTER, true);
    record_render(after, RENDER_AFTER, &images[2], false,
-                 p->later_samples ? &images[1] : NULL, p->later_known, false);
+                 p->later_samples ? &images[1] : NULL, p->later_known, false,
+                 p->lists ? BITFIELD_BIT(2) | p->later_binds : 0);
    assert(n <= ARRAY_SIZE(cmds));
 
    for (unsigned i = 0; i < n; ++i) {
@@ -636,7 +667,8 @@ print_barrier(const char *name, const struct barrier *b)
 static void
 print_program(const struct program *p)
 {
-   printf("  %s, %s;", p->before_draws ? "render" : "memory render",
+   printf("  %s%s, %s;", p->lists ? "lists; " : "",
+          p->before_draws ? "render" : "memory render",
           p->copy_first ? "copy, dispatch" : "dispatch, copy");
    print_barrier("", &p->before);
    for (unsigned i = 0; i < p->count; ++i) {
@@ -647,8 +679,8 @@ print_program(const struct program *p)
          printf(" dispatch;");
       print_barrier("", &m->head[0]);
       print_barrier("", &m->head[1]);
-      printf(" %s%s%s %u;", m->known ? "known " : "",
-             m->samples ? "sampling " : "",
+      printf(" %s%s%s%s %u;", m->binds_first ? "binding " : "",
+             m->known ? "known " : "", m->samples ? "sampling " : "",
              m->writes ? "memory render" : "render", i);
       print_barrier("(", &m->inside);
       print_barrier("", &m->tail[0]);
@@ -661,16 +693,19 @@ print_program(const struct program *p)
    }
    printf(" |");
    print_barrier("", &p->later);
-   printf("%s%s\n", p->later_known ? " known" : "",
+   printf("%s%s", p->later_known ? " known" : "",
           p->later_samples ? " sampling render" : "");
+   if (p->later_binds)
+      printf(" binding %x", p->later_binds);
+   printf("\n");
 }
 
-/* Whether a chain of barriers orders the vertex shaders of render `to` after
- * work `from`. If they only read `image` (0: any), the last barrier has to name
- * that image or all memory to make what the work wrote visible to them. */
+/* Whether a chain of barriers orders `stages` (LINK_*) of render `to` after
+ * work `from`. If only some images matter (a mask, 0: any), the last barrier
+ * has to name one of them or all memory to make what the work wrote visible. */
 static bool
-vertex_follows(const struct program *p, unsigned from, unsigned to,
-               uint8_t image)
+follows(const struct program *p, unsigned from, unsigned to, uint8_t to_stages,
+        uint8_t image_mask)
 {
    struct {
       unsigned work;
@@ -714,11 +749,54 @@ vertex_follows(const struct program *p, unsigned from, unsigned to,
       if (!b->set || !(links[b->src].first & after))
          continue;
       after |= links[b->dst].second;
-      if ((links[b->dst].second & LINK_VERTEX) &&
-          (!image || !b->image || b->image == image))
+      if ((links[b->dst].second & to_stages) &&
+          (!image_mask || !b->image ||
+           (image_mask & BITFIELD_BIT(b->image - 1))))
          return true;
    }
    return false;
+}
+
+/* The images (a mask) that render `o` writes, if the driver knows them and the
+ * render writes nothing else, or 0. */
+static uint8_t
+known_writes(const struct program *p, unsigned o)
+{
+   if (!p->lists)
+      return 0;
+   if (o == RENDER_BEFORE)
+      return p->before_draws ? BITFIELD_BIT(0) : 0;
+   if (o < MEMBER || o >= MEMBER + MAX_MEMBERS || p->m[o - MEMBER].writes)
+      return 0;
+   return member_binds(&p->m[o - MEMBER]);
+}
+
+/* The renders (a mask) that write nothing which the vertex shaders of render
+ * `w` can read: they sample no image, only a known one that the render does not
+ * write, or unknown ones while w binds all that the render writes. */
+static uint16_t
+excluded(const struct program *p, unsigned w)
+{
+   const bool member = w >= MEMBER && w < MEMBER + MAX_MEMBERS;
+   if (!member && w != RENDER_AFTER)
+      return 0;
+   const struct member *m = member ? &p->m[w - MEMBER] : NULL;
+   if (member && m->vtx_exec)
+      return 0;
+   const bool samples = member ? m->samples : p->later_samples;
+   const bool known = member ? m->known : p->later_known;
+   const uint8_t binds =
+      member ? member_binds(m) : BITFIELD_BIT(2) | p->later_binds;
+   uint8_t reads = 0;
+   if (samples)
+      reads = known ? BITFIELD_BIT(member ? 0 : 1) : (uint8_t)~binds;
+   uint16_t renders = 0;
+   for (unsigned o = 0; o < NR_WORK; ++o) {
+      const uint8_t writes = known_writes(p, o);
+      if (writes && !(writes & reads))
+         renders |= BITFIELD_BIT(o);
+   }
+   return renders;
 }
 
 /* The waits that packing loses. `other_image` counts those it drops because
@@ -741,6 +819,19 @@ lost_waits(const struct program *p, const struct result *unpacked,
                if (!p->m[i].writes && !(w == RENDER_AFTER && p->later_samples))
                   need &= ~BITFIELD_BIT(MEMBER + i);
             }
+            need &= ~excluded(p, w);
+         }
+         /* Packing narrows an image barrier to the renders that draw to its
+          * image or sample it. On its own, a render waits for the others too,
+          * also because a wait for a position is for all work before it. */
+         if (member || w == RENDER_AFTER) {
+            u_foreach_bit(o, need & ~packed->waits[w][half]) {
+               const uint8_t writes = known_writes(p, o);
+               if (writes &&
+                   !follows(p, o, w, half ? LINK_VERTEX : LINK_GRAPHICS,
+                            writes))
+                  need &= ~BITFIELD_BIT(o);
+            }
          }
          /* If the driver knows the image that the vertex shaders read, it skips
           * work that barriers only order before accesses to another one. When
@@ -749,7 +840,8 @@ lost_waits(const struct program *p, const struct result *unpacked,
          if (half && (member ? p->m[w - MEMBER].known
                              : w == RENDER_AFTER && p->later_known)) {
             u_foreach_bit(o, need & ~packed->waits[w][half]) {
-               if (!vertex_follows(p, o, w, member ? 1 : 2)) {
+               if (!follows(p, o, w, LINK_VERTEX,
+                            BITFIELD_BIT(member ? 0 : 1))) {
                   need &= ~BITFIELD_BIT(o);
                   ++*other_image;
                }
@@ -772,7 +864,7 @@ lost_waits(const struct program *p, const struct result *unpacked,
             u_foreach_bit(o, unpacked->waits[w][half] & merged & ~need)
                through |= unpacked->waits[o][0];
             u_foreach_bit(o, need & through & ~packed->waits[w][half]) {
-               if (!vertex_follows(p, o, w, 0))
+               if (!follows(p, o, w, LINK_VERTEX, 0))
                   need &= ~BITFIELD_BIT(o);
             }
          }
@@ -794,6 +886,9 @@ lost_waits(const struct program *p, const struct result *unpacked,
 
 struct tally {
    unsigned programs, packed, lost, other_image;
+   /* One render whose vertex half overlaps the render before the run, or that
+    * the vertex half of the one after it overlaps, for its attachments. */
+   unsigned overlaps_before, overlapped_after;
 };
 
 static struct result
@@ -809,6 +904,16 @@ check(struct hk_device *dev, struct program *p, struct tally *t)
       unsigned other_image = 0;
       t->lost += lost_waits(p, &unpacked, &packed, &other_image) != 0;
       t->other_image += other_image != 0;
+      if (packed.renders == 1) {
+         const uint16_t before = BITFIELD_BIT(RENDER_BEFORE);
+         const uint16_t run = BITFIELD_RANGE(MEMBER, p->count);
+         t->overlaps_before += (excluded(p, MEMBER) & before) &&
+                               (packed.waits[MEMBER][0] & before) &&
+                               !(packed.waits[MEMBER][1] & before);
+         t->overlapped_after += (excluded(p, RENDER_AFTER) & run) == run &&
+                                (packed.waits[RENDER_AFTER][0] & run) &&
+                                !(packed.waits[RENDER_AFTER][1] & run);
+      }
    }
    return packed;
 }
@@ -1321,6 +1426,64 @@ test_bridge_pairs(struct hk_device *dev)
    }
 }
 
+/* The render before the run draws to an image that the run binds as an
+ * attachment. Vertex shaders whose images are not known cannot read it. */
+static void
+test_excluded_images(struct hk_device *dev)
+{
+   const uint16_t before = BITFIELD_BIT(RENDER_BEFORE);
+
+   /* An image barrier is for the renders that draw to its image. */
+   for (unsigned image = 0; image < 3; ++image) {
+      struct program p = {.count = 2, .before_draws = true, .lists = true};
+      p.m[0].head[0] = (struct barrier){true, COLOR, VERTEX_FRAGMENT, image};
+      struct tally t = {0};
+      const struct result r = check(dev, &p, &t);
+      T("a barrier before renders with attachment lists leaves them one",
+        t.packed == t.programs && !t.lost);
+      T("which waits for the render before unless the barrier is for an image "
+        "that that one does not draw to",
+        !(r.waits[MEMBER][0] & before) == (image == 2));
+      T("and its vertex half does not wait if its shaders sample no image",
+        !(r.waits[MEMBER][1] & before));
+   }
+
+   for (unsigned bound = 0; bound < 4; ++bound) {
+      struct program p = {.count = 2, .before_draws = true, .lists = true};
+      p.before = (struct barrier)B(COLOR, VERTEX_FRAGMENT);
+      for (unsigned i = 0; i < 2; ++i) {
+         p.m[i].samples = true;
+         p.m[i].binds_first = bound & BITFIELD_BIT(i);
+      }
+      struct tally t = {0};
+      const struct result r = check(dev, &p, &t);
+      T("renders with attachment lists are one", t.packed == t.programs);
+      T("which keeps every wait", !t.lost);
+      T("and whose fragment half waits for the render before",
+        r.waits[MEMBER][0] & before);
+      T("its vertex half waits unless every member binds that image",
+        !(r.waits[MEMBER][1] & before) == (bound == 3));
+   }
+
+   /* The render after the run, and what the members bind. */
+   for (unsigned binds = 0; binds < 4; ++binds) {
+      struct program p = {.count = 2, .before_draws = true, .lists = true};
+      p.m[1].binds_first = true;
+      p.later = (struct barrier)B(COLOR, VERTEX_FRAGMENT);
+      p.later_samples = true;
+      p.later_binds = binds;
+      struct tally t = {0};
+      const struct result r = check(dev, &p, &t);
+      const uint16_t run = BITFIELD_RANGE(MEMBER, 2);
+      T("a run before a render with attachment lists is one",
+        t.packed == t.programs && !t.lost);
+      T("the vertex half of a later render waits for it unless it binds all "
+        "that the members write",
+        (r.waits[RENDER_AFTER][0] & run) == run &&
+           !(r.waits[RENDER_AFTER][1] & run) == (binds == 3));
+   }
+}
+
 static uint32_t rng_state = 1;
 
 static uint32_t
@@ -1396,6 +1559,31 @@ test_random(struct hk_device *dev, unsigned count, bool images,
    }
 }
 
+static void
+test_random_lists(struct hk_device *dev, unsigned count, unsigned nr_stages)
+{
+   struct tally t = {0};
+   for (unsigned i = 0; i < count; ++i) {
+      struct program p = random_program(true, nr_stages);
+      p.lists = true;
+      p.before_draws = rnd(4) != 0;
+      for (unsigned m = 0; m < p.count; ++m) {
+         p.m[m].samples |= rnd(2);
+         /* Shaders that are known to sample the first image keep it from being
+          * an attachment. */
+         p.m[m].binds_first = !p.m[m].known && rnd(4);
+      }
+      p.later_binds = p.later_known ? 0 : rnd(4);
+      check(dev, &p, &t);
+   }
+   printf("random programs with attachment lists: %u, %u in one render, %u "
+          "lose a wait, %u overlap the render before, %u the one after\n",
+          t.programs, t.packed, t.lost, t.overlaps_before, t.overlapped_after);
+   T("packing random programs with attachment lists loses no wait", !t.lost);
+   T("and lets vertex halves overlap renders that they cannot read",
+     t.packed && t.overlaps_before && t.overlapped_after);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1426,6 +1614,7 @@ main(int argc, char **argv)
       test_full_barriers(dev);
       test_chain_from_before(dev);
       test_known_images(dev);
+      test_excluded_images(dev);
       test_bridge(dev);
       test_three_members(dev);
       test_one_command_buffer(dev);
@@ -1439,6 +1628,8 @@ main(int argc, char **argv)
       test_random(dev, 20000, true, GRAPHICS);
       test_random(dev, 20000, false, GRAPHICS + 1);
       test_random(dev, 20000, true, GRAPHICS + 1);
+      test_random_lists(dev, 20000, GRAPHICS);
+      test_random_lists(dev, 20000, GRAPHICS + 1);
    }
    free(arena);
    free(dev);

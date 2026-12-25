@@ -183,11 +183,28 @@ struct hk_device_memory {
    bool has_non_clear_buffer_binding;
 
    /* Atomic flags tracking whether any GPU-readable buffer (usage outside
-    * VK_BUFFER_USAGE_TRANSFER_DST_BIT) or any TRANSFER_DST-only query-copy
-    * destination buffer has been bound to this memory object. Only updated
-    * when hk_device::host_qcopy_enabled is true. */
+    * VK_BUFFER_USAGE_TRANSFER_DST_BIT) or any query-copy destination buffer
+    * has been bound/used on this memory object. Only updated when
+    * hk_device::host_qcopy_enabled is true.
+    *
+    * Multi-usage host-coherent readback slabs (e.g. TRANSFER_DST |
+    * TRANSFER_SRC | SHADER_DEVICE_ADDRESS) stay eligible for host_qcopy until
+    * an image, sparse alias, disallowed usage, non-transfer GPU binding
+    * (descriptor/VB/IB/indirect/conditional/XFB), or a real GPU read/write
+    * conflict permanently demotes the memory (qcopy_gpu_conflict_demoted). */
    bool has_gpu_readable_binding;
    bool has_qcopy_dst_binding;
+   bool has_sparse_qcopy_alias;
+   bool has_qcopy_disallowed_usage;
+   bool qcopy_bda_queried;
+   uint64_t qcopy_bda_query_seq;
+   bool qcopy_unflushed_gpu_write;
+   bool qcopy_gpu_conflict_demoted;
+   uint64_t qcopy_dst_bind_gen;
+   uint32_t qcopy_clean_offloads;
+   uint32_t qcopy_bda_conflict_streak;
+   uint32_t qcopy_bda_conflicts;
+   bool qcopy_dst_watched;
 
    /* Live non-disjoint optimal images and non-sparse buffers bound to this
     * memory object, as interval trees of hk_image::va_bind_node and
@@ -326,6 +343,16 @@ hk_cover_input_order(const struct rb_node *a, const struct rb_node *b)
 }
 
 void *hk_device_memory_copy_map(struct hk_device_memory *mem);
+uint64_t hk_device_memory_note_qcopy_dst_use(struct hk_device *dev,
+                                             struct hk_device_memory *mem);
+void hk_device_memory_unwatch_qcopy_dst(struct hk_device *dev,
+                                        struct hk_device_memory *mem);
+void hk_device_memory_note_qcopy_gpu_bound(struct hk_device *dev,
+                                           struct hk_device_memory *mem);
+void hk_device_memory_note_qcopy_gpu_bound_addr(struct hk_device *dev,
+                                                uint64_t addr);
+void hk_device_memory_note_qcopy_bda_queried(struct hk_device *dev,
+                                             struct hk_device_memory *mem);
 
 void hk_device_memory_init_linear_alias(struct hk_device_memory *mem);
 void hk_device_memory_note_buffer_bind(struct hk_device *dev,

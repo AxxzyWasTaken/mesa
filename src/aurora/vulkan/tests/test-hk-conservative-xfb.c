@@ -7,7 +7,8 @@
  * culling by gl_CullDistance to that primitive (issues #3622 and #3658). The
  * stages that do so hand on the patch index of tessellation (issue #3675), and
  * no more words than the hardware interpolates (issues #3763 and #3770). They
- * dilate by the pixels of the viewport that gl_ViewportIndex selects.
+ * dilate by the pixels of the viewport that gl_ViewportIndex selects, and cut
+ * what is outside of the framebuffer (issue #4143).
  *
  * The driver selects, compiles and launches the geometry stages. This file
  * replaces the GPU below it: each dispatch and the final draw run the NIR of
@@ -286,9 +287,12 @@ sim_compile_meta_shader(struct hk_device *dev,
    gs->obj = *out;
    gs->builder = input->builder;
 
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options, NULL);
+   const bool conservative = input->key[0] == HK_META_GS_CONSERVATIVE;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      conservative ? "hk_conservative_defer" : NULL);
    input->builder(&b, key);
+   const unsigned gs_vertices_out = b.shader->info.gs.vertices_out;
    sim_optimize(b.shader);
 
    struct poly_gs_info info;
@@ -296,9 +300,16 @@ sim_compile_meta_shader(struct hk_device *dev,
    nir[HK_GS_VARIANT_MAIN] = b.shader;
    CHECK(hk_nir_lower_gs_ex(
       b.shader, &nir[HK_GS_VARIANT_COUNT], &nir[HK_GS_VARIANT_RAST],
-      &nir[HK_GS_VARIANT_RAST_SW], &nir[HK_GS_VARIANT_PRE], &info, NULL,
-      HK_GS_RAY_QUERY_NONE, hk_gs_side_effects_mode(dev->dev.chip), NULL,
-      false));
+      conservative ? NULL : &nir[HK_GS_VARIANT_RAST_SW],
+      &nir[HK_GS_VARIANT_PRE], &info, NULL, HK_GS_RAY_QUERY_NONE,
+      hk_gs_side_effects_mode(dev->dev.chip), NULL, false));
+   if (conservative) {
+      hk_nir_conservative_expand_outputs(nir[HK_GS_VARIANT_RAST], key,
+                                         gs_vertices_out);
+      nir[HK_GS_VARIANT_RAST_SW] =
+         nir_shader_clone(NULL, nir[HK_GS_VARIANT_RAST]);
+      CHECK(nir[HK_GS_VARIANT_RAST_SW]);
+   }
    const struct poly_gs_info *compiled = &hk_count_gs_variant(gs->obj)->info.gs;
    CHECK(info.shape == compiled->shape && info.mode == compiled->mode);
    CHECK(info.max_indices == compiled->max_indices);
@@ -845,6 +856,8 @@ sim_reset(void)
    dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
    dyn->vp.viewport_count = 1;
    dyn->vp.viewports[0] = (VkViewport){.width = VIEW, .height = VIEW};
+   cmd->state.gfx.render.cr.width = VIEW;
+   cmd->state.gfx.render.cr.height = VIEW;
    cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = sim->vs;
    cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = sim->fs;
 
@@ -894,6 +907,11 @@ sim_rasterize(struct agx_draw draw, struct sim_result *r)
    struct hk_cmd_buffer *cmd = &sim->cmd;
    const struct hk_shader *hw = hk_bound_hw_vs(&cmd->state.gfx);
    const enum mesa_prim prim = hk_rast_prim(cmd);
+   if (sim->draw->conservative &&
+       (sim->dev.dev.chip == AGX_CHIP_G18G ||
+        sim->dev.dev.chip == AGX_CHIP_G17G)) {
+      CHECK(hw->b.info.scratch_size == 0);
+   }
    nir_shader *nir = sim_nir(hw);
    if (agx_is_indirect(draw.b)) {
       const uint32_t *args = sim_ptr(draw.b.ptr, 20, false);
@@ -2228,6 +2246,72 @@ test_viewport_index(void)
    }
 }
 
+/* The emitted triangles end at the framebuffer: long ones are too thin at a cut
+ * corner for the hardware to interpolate well. One that is next to the
+ * framebuffer leaves none. */
+static void
+test_framebuffer_bounds(void)
+{
+   /* An edge goes through row 30, and the triangle is above it. */
+   static const float xy[6][2] = {
+      {-100, -0.2f}, {100, 0.1f}, {0, 110}, {150, 0}, {250, 10}, {160, 120},
+   };
+   struct sim_vertex verts[6];
+   circle_vertices(verts, ARRAY_SIZE(verts));
+   for (unsigned v = 0; v < ARRAY_SIZE(verts); ++v) {
+      memcpy(verts[v].pos, xy[v], sizeof(xy[v]));
+      for (unsigned c = 0; c < 8; ++c)
+         verts[v].dist[c] = 1.0f;
+   }
+
+   for (unsigned i = 0; i < 9; ++i) {
+      const bool xfb = i & 1, clip = i & 2;
+      /* The last one has no gl_ViewportIndex. */
+      const unsigned viewport = i < 4 ? HK_MAX_VIEWPORTS - 1 : 0;
+      for (unsigned v = 0; v < ARRAY_SIZE(verts); ++v)
+         verts[v].viewport = viewport;
+
+      struct sim_draw draw = {
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         .verts = verts,
+         .count = ARRAY_SIZE(verts),
+         .instances = 1,
+         .vs =
+            {
+               .outputs = VARYING_BIT_POS | VARYING_BIT_VAR(0) |
+                          VARYING_BIT_VIEWPORT |
+                          (clip ? VARYING_BIT_CLIP_DIST0 : 0),
+               .clips = clip,
+               .xfb = xfb,
+            },
+         .conservative = true,
+         .capture = xfb,
+         .flat = ~UINT64_C(0),
+         .viewport = viewport,
+      };
+      if (i == 8) {
+         draw.vs = captured_stage;
+         draw.capture = true;
+      }
+      struct sim_result *r = &result[0];
+      sim_run_draw(&draw, r);
+
+      const float end = 1.0f + 1.5f * 2.0f / VIEW;
+      for (unsigned t = 0; t < r->tris; ++t) {
+         for (unsigned v = 0; v < 3; ++v) {
+            const float *pos = r->tri[t][v].pos;
+            const float x = pos[0] / pos[3], y = pos[1] / pos[3];
+            if (!(fabsf(x) <= end && fabsf(y) <= end))
+               fprintf(stderr, "case %u: a vertex at %g %g\n", i, x, y);
+            CHECK(fabsf(x) <= end && fabsf(y) <= end);
+         }
+         CHECK(r->tri[t][0].var[0] < 30.0f);
+      }
+      const struct sim_pixels drawn = sim_shade(r, NULL, 0, NULL);
+      CHECK(pixel_count(&drawn) == (VIEW - 30) * VIEW);
+   }
+}
+
 /* An interface of `vec3s` vec3 outputs and `vec4s` vec4 outputs after them. */
 static struct sim_stage
 narrow_stage(unsigned vec3s, unsigned vec4s, uint64_t others)
@@ -2261,6 +2345,7 @@ test_narrow_outputs(void)
       {31, 1, ALL, 98},
       /* 128 components with gl_Position, all that the API allows. */
       {1, 30, ALL, 124, VARYING_BIT_VIEWPORT, VARYING_BIT_VIEWPORT},
+      {1, 30, DILATE, 124, 0, VARYING_BIT_PRIMITIVE_ID},
       {1, 30, CAPTURE, 124, VARYING_BIT_LAYER, VARYING_BIT_LAYER},
       /* Those leave no word for gl_PrimitiveID. */
       {1, 30, CAPTURE, 124, VARYING_BIT_LAYER, VARYING_BIT_PRIMITIVE_ID},
@@ -2295,7 +2380,11 @@ test_narrow_outputs(void)
       const uint64_t others =
          cases[i].others | (cases[i].culls ? VARYING_BIT_CLIP_DIST0 : 0);
       const bool reads_id = cases[i].read & VARYING_BIT_PRIMITIVE_ID;
-      const bool passes_id = reads_id && cases[i].words < 124;
+      const bool passes_id =
+         reads_id &&
+         (cases[i].words < 124 ||
+          (!cases[i].others && !cases[i].culls &&
+           3 * cases[i].vec3s + 4 * cases[i].vec4s < 124));
       u_foreach_bit(test, cases[i].tests) {
          const bool xfb = test != 0, conservative = test != 1;
          struct sim_draw draw = {
@@ -2601,7 +2690,7 @@ sim_compile_app_gs(hk_internal_builder_t builder, const struct sim_stage *vs)
 
    VkResult result;
    struct hk_api_shader *s =
-      hk_build_meta_shader_locked(&sim->dev, key, &gs, &result);
+      hk_meta_shader_with_key(&sim->dev, key, &gs, &result);
    CHECK(s && result == VK_SUCCESS);
    free(key);
    s->is_passthrough = false;
@@ -2676,6 +2765,7 @@ main(int argc, char **argv)
       {"shared_g13g", AGX_CHIP_G13G, test_shared_location},
       {"shared_g17p", AGX_CHIP_G17P, test_shared_location},
       {"shared_g17g", AGX_CHIP_G17G, test_shared_location},
+      {"shared_g18g", AGX_CHIP_G18G, test_shared_location},
       {"stream_query_g13g", AGX_CHIP_G13G, test_stream_query},
       {"stream_query_g17p", AGX_CHIP_G17P, test_stream_query},
       {"stream_query_g17g", AGX_CHIP_G17G, test_stream_query},
@@ -2703,6 +2793,7 @@ main(int argc, char **argv)
       test_primitive_id();
       test_primitive_id_of_draw();
       test_viewport_index();
+      test_framebuffer_bounds();
       sim_fini();
       tested++;
    }
