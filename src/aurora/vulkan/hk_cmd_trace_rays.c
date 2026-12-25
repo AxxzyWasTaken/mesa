@@ -365,8 +365,9 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
     * kernel variant can write images so a later SSBO-only barrier still flushes
     * raygen PBE writes, while pure-SSBO RT pipelines keep weak CDM barriers. */
    if (cs == cmd->current_cs.cs &&
-       hk_rt_pipeline_writes_images_for_cdm(cmd, pipeline))
-      cmd->state.cs.cdm_stream_has_images = true;
+       hk_rt_pipeline_writes_images_for_cdm(cmd, pipeline)) {
+      hk_cdm_note_image_write(cmd, cs, true);
+   }
    cs->calls_stream = true;
    cs->stats.cmds++;
    if (unlikely(dev->frame_anatomy))

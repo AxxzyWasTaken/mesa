@@ -481,6 +481,15 @@ hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    assert(!cs || !cs->pending_att_flush);
 }
 
+/* Nothing here defers a compute-to-graphics visibility flush. */
+void
+hk_cdm_flush_deferred_gfx_vis(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   assert(!cs || (!cs->pending_gfx_visibility_flush &&
+                  !cs->pending_image_write_flush));
+}
+
 bool
 hk_cdm_visibility_flush_needed(const struct hk_device *dev,
                                const struct hk_cs *cs, bool memory)

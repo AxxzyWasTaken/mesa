@@ -529,12 +529,15 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ) != 0;
    const bool allow_xfer_write =
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE) != 0;
+   const bool allow_image_layout =
+      (flags & HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT) != 0;
 
    if (!dep || dep->pNext != NULL ||
        (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
       return false;
 
-   if (!allow_noop_image_barriers && dep->imageMemoryBarrierCount != 0)
+   if (!allow_noop_image_barriers && !allow_image_layout &&
+       dep->imageMemoryBarrierCount != 0)
       return false;
 
    if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0 &&
@@ -720,9 +723,11 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
-          b->oldLayout != b->newLayout ||
+          (!allow_image_layout && b->oldLayout != b->newLayout) ||
           b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
           b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          b->newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
           (b->srcStageMask & ~allowed_src_stages) != 0 ||
           (b->dstStageMask & ~allowed_dst_stages) != 0 ||
           (b->srcAccessMask & ~allowed_access) != 0 ||
@@ -730,9 +735,14 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
          return false;
       if (b->srcAccessMask & image_non_compute_write_access)
          return false;
+      if ((b->srcAccessMask &
+           (image_att_write_access | VK_ACCESS_2_TRANSFER_WRITE_BIT)) &&
+          b->oldLayout != b->newLayout)
+         return false;
       const bool img_xfer_only_mem_write =
          allow_xfer_write && (b->srcStageMask & xfer_stages) != 0 &&
-         (b->srcStageMask & ~xfer_only_src_stages) == 0;
+         (b->srcStageMask & ~xfer_only_src_stages) == 0 &&
+         b->oldLayout == b->newLayout;
       const VkAccessFlags2 img_write_check =
          img_xfer_only_mem_write
             ? (image_write_access & ~VK_ACCESS_2_MEMORY_WRITE_BIT)

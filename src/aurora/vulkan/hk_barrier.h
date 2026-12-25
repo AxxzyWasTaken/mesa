@@ -242,6 +242,12 @@ enum hk_cdm_ssbo_barrier_flags {
     * closed-stream transfer writes are ordered by
     * hk_sync_pipeline_barrier_info(). */
    HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE = 1u << 5,
+   /* Admit non-discard VkImageMemoryBarrier2 layout transitions (e.g.
+    * GENERAL -> SHADER_READ_ONLY_OPTIMAL) when deferring optimal-only PBE
+    * image writes across subsequent pure-SSBO dispatches. Still rejects
+    * UNDEFINED, PREINITIALIZED, ZERO_INITIALIZED_EXT, QFOTs, pNext, and
+    * non-compute image writes. */
+   HK_CDM_SSBO_BARRIER_ALLOW_IMAGE_LAYOUT = 1u << 6,
 };
 
 bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
