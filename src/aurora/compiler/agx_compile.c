@@ -18145,6 +18145,13 @@ pre_preamble:
    }
    if (!fast_compile && !nir->info.internal &&
        (agx2_late || agx3b || m5)) {
+      bool rle_opt = false;
+      NIR_PASS(rle_opt, nir, agx_nir_opt_run_length_threshold);
+      if (rle_opt) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
       bool shared_red = false;
       NIR_PASS(shared_red, nir, agx_nir_opt_shared_reductions);
       if (shared_red) {
