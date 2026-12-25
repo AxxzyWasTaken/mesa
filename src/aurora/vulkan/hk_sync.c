@@ -934,23 +934,6 @@ hk_sync_chain_classes(VkPipelineStageFlags2 stages)
              : dst;
 }
 
-uint16_t
-hk_sync_wait_dst_kinds(VkPipelineStageFlags2 stages)
-{
-   /* An unspecified stage mask (0) fails closed to every class, matching
-    * queue submission's conservative fallback for zeroed wait masks. */
-   if (!stages) {
-      return hk_sync_full_kinds(HK_SYNC_ALL) | HK_SYNC_GFX_INDIRECT |
-             HK_SYNC_CHAIN_CLASSES;
-   }
-
-   const uint16_t kinds = hk_sync_kinds_dst(stages);
-   uint16_t dst = hk_sync_full_kinds(kinds) | hk_sync_chain_classes(stages);
-   if ((kinds & HK_SYNC_ALL) == HK_SYNC_ALL)
-      dst |= HK_SYNC_GFX_INDIRECT | HK_SYNC_CHAIN_COMPUTE;
-   return dst;
-}
-
 /* The first scope of a barrier: its kinds, and the stages that its chains
  * continue from (hk_sync_first_scope()). */
 static uint16_t
@@ -9435,40 +9418,6 @@ hk_sync_queue_carried(const struct hk_sync_queue *q, unsigned sq)
          kinds |= BITFIELD_BIT(k);
    }
    return kinds;
-}
-
-uint64_t
-hk_sync_queue_stamp_tail(const struct hk_sync_queue *q, unsigned sq)
-{
-   if (!q->exact_prior)
-      return 0;
-   return MIN2(q->tail[util_logbase2(HK_SYNC_COMPUTE)][sq],
-               q->tail[util_logbase2(HK_SYNC_XFER)][sq]);
-}
-
-void
-hk_sync_apply_wait_tails(
-   struct hk_sync_queue *q,
-   const uint64_t wait_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ])
-{
-   if (!q->exact_prior)
-      return;
-
-   const unsigned img_k = util_logbase2(HK_SYNC_GFX_IMG);
-   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-      const uint64_t ret = q->retired_ord[sq];
-      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
-         const uint64_t v = wait_tail[k][sq];
-         if (v <= ret)
-            continue;
-         /* A semaphore wait covers all images up to its ordinal, never a
-          * narrower earlier image-barrier bloom at or above it. */
-         if (sq == HK_SYNC_CDM && k == img_k)
-            q->tail_cdm_img_bloom = UINT64_MAX;
-         if (v > q->tail[k][sq])
-            q->tail[k][sq] = v;
-      }
-   }
 }
 
 /* What a command buffer carries out for a destination class, with the image

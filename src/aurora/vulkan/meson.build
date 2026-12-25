@@ -545,28 +545,6 @@ if with_tests
       suite : ['asahi'],
     )
 
-    # Stage-scoped same-queue semaphore wait lowering.
-    test(
-      'hk_queue_wait_stages',
-      executable(
-        'hk_queue_wait_stages_test',
-        files('tests/test-hk-queue-wait-stages.c', 'hk_sync.c'),
-        include_directories : [
-          include_directories('.'),
-          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
-          inc_virtio_gpu, inc_virtio_vdrm,
-        ],
-        dependencies : [
-          idep_nir_headers, idep_mesautil, idep_libagx,
-          idep_libagx_shaders_h, idep_agx_pack,
-          idep_vulkan_runtime_headers, idep_vulkan_util,
-        ],
-        link_args : [hk_test_ld_args],
-        gnu_symbol_visibility : 'hidden',
-      ),
-      suite : ['asahi'],
-    )
-
     # Timestamp carriers, copies and their launches through the real
     # hk_sync recorder, on CPU-allocated streams; no device or GPU.
     test(
