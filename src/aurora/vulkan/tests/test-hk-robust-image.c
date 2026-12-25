@@ -178,7 +178,7 @@ check_layer_kind(const char *name, enum layer_kind kind, bool expect_saturated)
 {
    static const nir_shader_compiler_options options = {0};
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
-                                                  name);
+                                                  "%s", name);
    b.shader->info.workgroup_size[0] = 8;
    b.shader->info.workgroup_size[1] = 8;
    b.shader->info.workgroup_size[2] = 6;
