@@ -14414,13 +14414,23 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->g17p_bind_tail.valid = false;
 }
 
+static bool
+hk_attachment_clear_is_dead_at_pass_end(const struct hk_attachment *att)
+{
+   return att->store_op != VK_ATTACHMENT_STORE_OP_STORE &&
+          att->resolve_mode == VK_RESOLVE_MODE_NONE;
+}
+
 static void
 clear_attachment_as_image(struct hk_cmd_buffer *cmd,
                           struct hk_rendering_state *render,
-                          struct hk_attachment *att, unsigned aspect)
+                          struct hk_attachment *att, unsigned aspect,
+                          bool skip_unstored)
 {
    struct hk_image_view *view = att->iview;
    if (!att->clear || !view)
+      return;
+   if (skip_unstored && hk_attachment_clear_is_dead_at_pass_end(att))
       return;
 
    /* A depth/stencil attachment uses every aspect of its image whatever the
@@ -14506,9 +14516,12 @@ hk_image_clear_leaves_stale_metadata(const struct hk_device *dev,
 static bool
 hk_attachment_clear_leaves_stale_metadata(const struct hk_device *dev,
                                           const struct hk_attachment *att,
-                                          VkImageAspectFlags aspect)
+                                          VkImageAspectFlags aspect,
+                                          bool skip_unstored)
 {
    if (!att->clear || !att->iview)
+      return false;
+   if (skip_unstored && hk_attachment_clear_is_dead_at_pass_end(att))
       return false;
 
    const struct hk_image_view *view = att->iview;
@@ -14520,17 +14533,21 @@ hk_attachment_clear_leaves_stale_metadata(const struct hk_device *dev,
 /* The same for the clears of a render pass, done as images. */
 static bool
 hk_render_clears_leave_stale_metadata(const struct hk_device *dev,
-                                      const struct hk_rendering_state *render)
+                                      const struct hk_rendering_state *render,
+                                      bool skip_unstored)
 {
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       if (hk_attachment_clear_leaves_stale_metadata(dev, &render->color_att[i],
-                                                    VK_IMAGE_ASPECT_COLOR_BIT))
+                                                    VK_IMAGE_ASPECT_COLOR_BIT,
+                                                    skip_unstored))
          return true;
    }
    return hk_attachment_clear_leaves_stale_metadata(
-             dev, &render->depth_att, VK_IMAGE_ASPECT_DEPTH_BIT) ||
+             dev, &render->depth_att, VK_IMAGE_ASPECT_DEPTH_BIT,
+             skip_unstored) ||
           hk_attachment_clear_leaves_stale_metadata(
-             dev, &render->stencil_att, VK_IMAGE_ASPECT_STENCIL_BIT);
+             dev, &render->stencil_att, VK_IMAGE_ASPECT_STENCIL_BIT,
+             skip_unstored);
 }
 
 static bool
@@ -14547,7 +14564,7 @@ hk_deferred_clear_eligible_ex(struct hk_cmd_buffer *cmd,
                               const struct hk_image *image,
                               VkImageAspectFlags aspects, uint32_t range_count,
                               const VkImageSubresourceRange *ranges,
-                              bool allow_subresource);
+                              bool allow_subresource, bool allow_msaa);
 
 static void
 hk_init_empty_vdm_render_state(struct hk_cs *cs)
@@ -14669,12 +14686,21 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    } cands[HK_MAX_RTS + 1];
    unsigned cand_count = 0;
 
+   /* When the pass ends cleanly here (not suspended and not split into a
+    * continuation stream), cleared attachments whose store_op is DONT_CARE or
+    * NONE and that have no resolve have no observable memory write and can be
+    * skipped rather than blocking deferral of stored attachments. */
+   const bool skip_unstored = cs->g17p_pass_ends;
+
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       const struct hk_attachment *att = &render->color_att[i];
       if (!att->clear || !att->iview)
          continue;
-      if (att->store_op != VK_ATTACHMENT_STORE_OP_STORE)
+      if (att->store_op != VK_ATTACHMENT_STORE_OP_STORE) {
+         if (skip_unstored)
+            continue;
          return false;
+      }
 
       struct hk_image_view *view = att->iview;
       struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
@@ -14700,7 +14726,7 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           render->area.extent.width != level_w ||
           render->area.extent.height != level_h ||
           !hk_deferred_clear_eligible_ex(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT,
-                                         1, &range, true))
+                                         1, &range, true, true))
          return false;
 
       VkClearValue val = {0};
@@ -14717,13 +14743,18 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       };
    }
 
-   const bool has_z = render->depth_att.clear && render->depth_att.iview;
-   const bool has_s = render->stencil_att.clear && render->stencil_att.iview;
+   const bool z_clear = render->depth_att.clear && render->depth_att.iview;
+   const bool s_clear = render->stencil_att.clear && render->stencil_att.iview;
+   const bool z_unstored =
+      z_clear && render->depth_att.store_op != VK_ATTACHMENT_STORE_OP_STORE;
+   const bool s_unstored =
+      s_clear && render->stencil_att.store_op != VK_ATTACHMENT_STORE_OP_STORE;
+   if (!skip_unstored && (z_unstored || s_unstored))
+      return false;
+
+   const bool has_z = z_clear && !z_unstored;
+   const bool has_s = s_clear && !s_unstored;
    if (has_z || has_s) {
-      if ((has_z && render->depth_att.store_op != VK_ATTACHMENT_STORE_OP_STORE) ||
-          (has_s &&
-           render->stencil_att.store_op != VK_ATTACHMENT_STORE_OP_STORE))
-         return false;
 
       struct hk_image_view *z_view = has_z ? render->depth_att.iview : NULL;
       struct hk_image_view *s_view = has_s ? render->stencil_att.iview : NULL;
@@ -14763,7 +14794,8 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           render->area.offset.x != 0 || render->area.offset.y != 0 ||
           render->area.extent.width != level_w ||
           render->area.extent.height != level_h ||
-          !hk_deferred_clear_eligible_ex(cmd, image, aspects, 1, &range, true))
+          !hk_deferred_clear_eligible_ex(cmd, image, aspects, 1, &range, true,
+                                         true))
          return false;
 
       VkClearValue val = {0};
@@ -14892,16 +14924,29 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 
    /* Native AGX3 / HAL300: a multisample clear-only pass stays a render. As
     * compute it is a separate job that every later render's vertex half must
-    * wait for; as a render that writes only its attachments it is not. */
+    * wait for; as a render that writes only its attachments it is not. Still
+    * defer eligible whole-level clears while keeping the VDM alive so a
+    * following render pass that loads or resolves the MSAA attachment absorbs
+    * the clear into LOAD_OP_CLEAR and drops the empty MSAA render completely;
+    * if flushed unabsorbed, hk_deferred_clear_vdm_must_stay() keeps this VDM
+    * intact. */
    const bool m5_ms_clear = agx_chip_agx3_path(dev->dev.chip) &&
                             cs->cr.process_empty_tiles && cs->tib.nr_samples > 1;
    const bool continued_empty = cs->m5_continued_pass;
+   if (m5_ms_clear && !output_only_through_eot && !continuation &&
+       !continued_empty) {
+      if (unlikely(cmd->state.oq_pending_render == cs))
+         hk_flush_oq_pending(cmd);
+      if (!cmd->sync.in_pass_marker_cs && cs->g17p_pass_ends)
+         hk_try_defer_empty_render_clears(cmd, cs, true);
+      hk_init_empty_vdm_render_state(cs);
+      return false;
+   }
    if ((cs->cr.process_empty_tiles && output_only_through_eot) ||
        (native_eot &&
         (continuation || continued_empty ||
          (cs->cr.process_empty_tiles &&
-          (m5_ms_clear ||
-           !agx_get_precompiled(&dev->bg_eot, LIBAGX_FILL_UINT4)))))) {
+          !agx_get_precompiled(&dev->bg_eot, LIBAGX_FILL_UINT4))))) {
       hk_init_empty_vdm_render_state(cs);
       return false;
    }
@@ -14945,10 +14990,12 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
     * between two renders (VDM->CDM->VDM); any other flush (for example
     * vkEndCommandBuffer()) drops it and fills the image as before, unless a
     * fill can't stand in for the render. */
+   const bool pass_ends =
+      cs->g17p_pass_ends && !(render->flags & VK_RENDERING_SUSPENDING_BIT);
    const bool keep_vdm =
-      native_eot && cs->cr.process_empty_tiles && cs->g17p_pass_ends;
+      native_eot && cs->cr.process_empty_tiles && pass_ends;
    const bool only_render_clears =
-      hk_render_clears_leave_stale_metadata(dev, render);
+      hk_render_clears_leave_stale_metadata(dev, render, pass_ends);
    if ((keep_vdm || !only_render_clears) &&
        hk_try_defer_empty_render_clears(cmd, cs, keep_vdm)) {
       if (keep_vdm) {
@@ -14984,14 +15031,15 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    cmd->sync.kind_override = HK_SYNC_GFX;
 
    for (unsigned i = 0; i < render->color_att_count; ++i) {
-      clear_attachment_as_image(cmd, render, &render->color_att[i], ~0);
+      clear_attachment_as_image(cmd, render, &render->color_att[i], ~0,
+                                pass_ends);
    }
 
    clear_attachment_as_image(cmd, render, &render->depth_att,
-                             VK_IMAGE_ASPECT_DEPTH_BIT);
+                             VK_IMAGE_ASPECT_DEPTH_BIT, pass_ends);
 
    clear_attachment_as_image(cmd, render, &render->stencil_att,
-                             VK_IMAGE_ASPECT_STENCIL_BIT);
+                             VK_IMAGE_ASPECT_STENCIL_BIT, pass_ends);
 
    cmd->sync.kind_override = 0;
    bool replaced_with_fills = false;
@@ -15052,10 +15100,16 @@ hk_deferred_clear_subresource_ok(const struct hk_image *image,
                                  uint32_t range_count,
                                  const VkImageSubresourceRange *ranges,
                                  VkImageAspectFlags aspects,
-                                 bool allow_subresource)
+                                 bool allow_subresource, bool allow_msaa)
 {
+   const bool samples_ok =
+      image->vk.samples == VK_SAMPLE_COUNT_1_BIT ||
+      (allow_msaa &&
+       (image->vk.samples == VK_SAMPLE_COUNT_2_BIT ||
+        image->vk.samples == VK_SAMPLE_COUNT_4_BIT ||
+        image->vk.samples == VK_SAMPLE_COUNT_8_BIT));
    if (range_count != 1 || image->vk.image_type != VK_IMAGE_TYPE_2D ||
-       image->vk.extent.depth != 1 || image->vk.samples != 1 ||
+       image->vk.extent.depth != 1 || !samples_ok ||
        image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        ranges[0].aspectMask != aspects ||
        vk_image_subresource_level_count(&image->vk, &ranges[0]) != 1 ||
@@ -15080,7 +15134,7 @@ hk_deferred_clear_eligible_ex(struct hk_cmd_buffer *cmd,
                               const struct hk_image *image,
                               VkImageAspectFlags aspects, uint32_t range_count,
                               const VkImageSubresourceRange *ranges,
-                              bool allow_subresource)
+                              bool allow_subresource, bool allow_msaa)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_physical_device *pdev = hk_device_physical(dev);
@@ -15110,7 +15164,7 @@ hk_deferred_clear_eligible_ex(struct hk_cmd_buffer *cmd,
            VK_QUEUE_GRAPHICS_BIT) &&
           (image->vk.usage & attachment) && aspects_ok &&
           hk_deferred_clear_subresource_ok(image, range_count, ranges, aspects,
-                                           allow_subresource);
+                                           allow_subresource, allow_msaa);
 }
 
 static bool
@@ -15123,7 +15177,7 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
                         struct hk_cs *vdm_cs)
 {
    if (!hk_deferred_clear_eligible_ex(cmd, image, aspects, range_count, ranges,
-                                      allow_subresource))
+                                      allow_subresource, from_gfx))
       return false;
 
    const uint32_t base_mip_level = ranges[0].baseMipLevel;
@@ -15175,30 +15229,32 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
       }
    }
 
-   /* A later clear covering all aspects of the same subresource replaces the
-    * earlier one. */
+   /* A later clear covering earlier entries on the same subresource drops
+    * every covered entry (for example, separate DEPTH and STENCIL clears
+    * followed by a combined DEPTH|STENCIL clear), including their kept VDM
+    * renders, and appends the new clear at the end. */
+   struct hk_cs *dropped_vdm[HK_MAX_DEFERRED_CLEARS];
+   unsigned dropped_vdm_count = 0;
+   unsigned kept = 0;
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
       struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
       if (e->image == image && e->base_mip_level == base_mip_level &&
           e->base_array_layer == base_array_layer &&
           (aspects & e->aspects) == e->aspects) {
-         struct hk_cs *old_vdm = e->vdm_cs;
-         e->aspects = aspects;
-         e->format = format;
-         e->value = *value;
-         e->from_gfx = from_gfx;
-         e->non_att_visible = false;
-         e->layout_hidden = layout_hidden;
-         e->vdm_cs = vdm_cs;
-         if (from_gfx && gfx_dep)
-            memcpy(e->gfx_dep, gfx_dep, sizeof(e->gfx_dep));
-         else
-            memset(e->gfx_dep, 0, sizeof(e->gfx_dep));
-         if (old_vdm && old_vdm != vdm_cs)
-            hk_drop_deferred_clear_vdm(cmd, old_vdm);
-         return true;
+         if (e->vdm_cs && e->vdm_cs != vdm_cs) {
+            bool seen = false;
+            for (unsigned k = 0; k < dropped_vdm_count; ++k)
+               seen |= dropped_vdm[k] == e->vdm_cs;
+            if (!seen)
+               dropped_vdm[dropped_vdm_count++] = e->vdm_cs;
+         }
+         continue;
       }
+      if (kept != i)
+         cmd->state.deferred_clear[kept] = *e;
+      ++kept;
    }
+   cmd->state.deferred_clear_count = kept;
 
    if (cmd->state.deferred_clear_count == HK_MAX_DEFERRED_CLEARS)
       hk_flush_deferred_clears(cmd);
@@ -15218,6 +15274,9 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
    };
    if (from_gfx && gfx_dep)
       memcpy(slot->gfx_dep, gfx_dep, sizeof(slot->gfx_dep));
+
+   for (unsigned i = dropped_vdm_count; i-- > 0;)
+      hk_drop_deferred_clear_vdm(cmd, dropped_vdm[i]);
    return true;
 }
 
@@ -15280,13 +15339,22 @@ hk_defer_clear_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
                   bool layout_hidden)
 {
    if (!hk_defer_clear_internal(cmd, image, aspects, VK_FORMAT_UNDEFINED, value,
-                                range_count, ranges, false, false,
+                                range_count, ranges, false, true,
                                 layout_hidden, NULL, NULL))
       return false;
 
    if (hk_image_clear_leaves_stale_metadata(hk_cmd_buffer_device(cmd), image,
-                                            aspects, ranges[0].baseMipLevel))
-      hk_deferred_clear_record_render(cmd, image, aspects, value, &ranges[0]);
+                                            aspects, ranges[0].baseMipLevel)) {
+      const VkImageSubresourceRange single_range = {
+         .aspectMask = aspects,
+         .baseMipLevel = ranges[0].baseMipLevel,
+         .levelCount = 1,
+         .baseArrayLayer = ranges[0].baseArrayLayer,
+         .layerCount = 1,
+      };
+      hk_deferred_clear_record_render(cmd, image, aspects, value,
+                                      &single_range);
+   }
    return true;
 }
 
@@ -15727,7 +15795,8 @@ hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
 }
 
 /* Whether a fill of any clear that this kept render makes would leave stale
- * metadata. The render then has to stay, for all of its clears. */
+ * metadata or degrade a kept multisample render clear into a compute fill.
+ * The render then has to stay, for all of its clears. */
 static bool
 hk_deferred_clear_vdm_must_stay(const struct hk_cmd_buffer *cmd,
                                 const struct hk_cs *vdm_cs)
@@ -15736,8 +15805,9 @@ hk_deferred_clear_vdm_must_stay(const struct hk_cmd_buffer *cmd,
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
       const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
       if (e->vdm_cs == vdm_cs &&
-          hk_image_clear_leaves_stale_metadata(dev, e->image, e->aspects,
-                                               e->base_mip_level))
+          (e->image->vk.samples > VK_SAMPLE_COUNT_1_BIT ||
+           hk_image_clear_leaves_stale_metadata(dev, e->image, e->aspects,
+                                                e->base_mip_level)))
          return true;
    }
    return false;
@@ -16742,7 +16812,6 @@ hk_deferred_clear_for(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
         att->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE && !load_overwrite) ||
        (att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
         att->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) ||
-       att->resolveMode != VK_RESOLVE_MODE_NONE ||
        (view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D &&
         view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) ||
        view->vk.format != expected_fmt ||
@@ -16919,7 +16988,8 @@ hk_take_deferred_clears_full(struct hk_cmd_buffer *cmd,
          if (z_fill && !z_lazy)
             lazy = false;
          if (info->pDepthAttachment &&
-             info->pDepthAttachment->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+             (info->pDepthAttachment->storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
+              info->pDepthAttachment->resolveMode != VK_RESOLVE_MODE_NONE)) {
             zls_store |= VK_IMAGE_ASPECT_DEPTH_BIT;
             any_store = true;
          }
@@ -16928,8 +16998,9 @@ hk_take_deferred_clears_full(struct hk_cmd_buffer *cmd,
          if (s_fill && !s_lazy)
             lazy = false;
          if (info->pStencilAttachment &&
-             info->pStencilAttachment->storeOp ==
-                VK_ATTACHMENT_STORE_OP_STORE) {
+             (info->pStencilAttachment->storeOp ==
+                 VK_ATTACHMENT_STORE_OP_STORE ||
+              info->pStencilAttachment->resolveMode != VK_RESOLVE_MODE_NONE)) {
             zls_store |= VK_IMAGE_ASPECT_STENCIL_BIT;
             any_store = true;
          }
@@ -16944,7 +17015,8 @@ hk_take_deferred_clears_full(struct hk_cmd_buffer *cmd,
             if (col_fill[j] && !col_lazy[j])
                lazy = false;
             if (info->pColorAttachments[j].storeOp ==
-                VK_ATTACHMENT_STORE_OP_STORE)
+                   VK_ATTACHMENT_STORE_OP_STORE ||
+                info->pColorAttachments[j].resolveMode != VK_RESOLVE_MODE_NONE)
                any_store = true;
          }
       }

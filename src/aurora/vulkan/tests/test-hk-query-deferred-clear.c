@@ -4742,6 +4742,751 @@ test_coalesce_deferred_clear_vdms(void)
    util_dynarray_fini(&cmd.render_pack_undef_alias_images);
 }
 
+static void
+test_empty_pass_unstored_clear_elision(void)
+{
+   struct hk_physical_device pdev = {0};
+   pdev.queue_family_count = 1;
+   pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device dev = {0};
+   dev.vk.physical = &pdev.vk;
+   struct agx_precompiled_shader dummy_fill = {0};
+   dev.bg_eot.precomp[LIBAGX_FILL_UINT4] = &dummy_fill;
+
+   struct hk_cmd_pool pool = {0};
+   pool.vk.queue_family_index = 0;
+   list_inithead(&pool.free_cs);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.pool = &pool.vk;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[1024 * 1024];
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.streams.map = stream_buf;
+   cmd.uploader.streams.capacity = sizeof(stream_buf);
+   cmd.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_render_pack_reset(&cmd.render_pack);
+
+   struct hk_device_memory mem = {0};
+   struct hk_image rt_img = make_clear_test_image(
+      &mem, 0x10000000ULL, 0x100000ULL, 128, 128, VK_FORMAT_R8G8B8A8_UNORM,
+      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1, 1);
+   struct hk_image_view rt_view = make_clear_test_view(
+      &rt_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+   struct hk_image z_img = make_clear_test_image(
+      &mem, 0x20000000ULL, 0x100000ULL, 128, 128, VK_FORMAT_D32_SFLOAT,
+      VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
+      1, 1);
+   struct hk_image_view z_view = make_clear_test_view(
+      &z_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT,
+      VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0);
+
+   /* 1. Across AGX2 (G13G) and AGX3 (G17P/G17S/G18G), an ending empty pass
+    * whose cleared attachments are DONT_CARE or STORE_OP_NONE drops the VDM
+    * with zero fills emitted. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G,
+   };
+   const VkAttachmentStoreOp unstored_ops[] = {
+      VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_NONE,
+   };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      dev.dev.chip = chips[ci];
+      for (unsigned oi = 0; oi < ARRAY_SIZE(unstored_ops); ++oi) {
+         hk_sync_reset(&cmd);
+         cmd.current_cs.cs = NULL;
+         cmd.state.deferred_clear_count = 0;
+         struct hk_cs *cs = record_render(&cmd);
+         cs->g17p_pass_ends = true;
+         cs->cr.process_empty_tiles = false;
+         cs->cr.width = cs->cr.height = 128;
+         cs->tib.nr_samples = 1;
+         cmd.current_cs.gfx = cs;
+         cmd.sync.pass_vdm = cs;
+         cmd.state.gfx.render = (struct hk_rendering_state){
+            .area = {.extent = {128, 128}},
+            .layer_count = 1,
+            .color_att_count = 1,
+            .color_att[0] = {
+               .iview = &rt_view,
+               .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+               .clear = true,
+               .store_op = unstored_ops[oi],
+            },
+            .depth_att = {
+               .iview = &z_view,
+               .vk_format = VK_FORMAT_D32_SFLOAT,
+               .clear = true,
+               .store_op = unstored_ops[oi],
+            },
+         };
+         fill_count = fast_clear_count = 0;
+         cmd.sync.in_pass = true;
+         assert(hk_optimize_empty_vdm(&cmd));
+         cmd.sync.in_pass = false;
+         cmd.current_cs.gfx = NULL;
+         assert(fill_count + fast_clear_count == 0);
+         assert(cmd.state.deferred_clear_count == 0);
+         assert(list_is_empty(&cmd.control_streams));
+      }
+   }
+
+   /* 2. Mixed CLEAR+STORE color + CLEAR+DONT_CARE/NONE depth at pass end
+    * defers color cleanly instead of aborting deferral or filling depth. */
+   dev.dev.chip = AGX_CHIP_G17S;
+   for (unsigned oi = 0; oi < ARRAY_SIZE(unstored_ops); ++oi) {
+      hk_sync_reset(&cmd);
+      cmd.current_cs.cs = NULL;
+      cmd.state.deferred_clear_count = 0;
+      struct hk_cs *cs = record_render(&cmd);
+      cs->g17p_pass_ends = true;
+      cs->cr.process_empty_tiles = true;
+      cs->cr.width = cs->cr.height = 128;
+      cs->tib.nr_samples = 1;
+      cmd.current_cs.gfx = cs;
+      cmd.sync.pass_vdm = cs;
+      cmd.state.gfx.render = (struct hk_rendering_state){
+         .area = {.extent = {128, 128}},
+         .layer_count = 1,
+         .color_att_count = 1,
+         .color_att[0] = {
+            .iview = &rt_view,
+            .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+            .clear = true,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+         .depth_att = {
+            .iview = &z_view,
+            .vk_format = VK_FORMAT_D32_SFLOAT,
+            .clear = true,
+            .store_op = unstored_ops[oi],
+         },
+      };
+      fill_count = fast_clear_count = 0;
+      cmd.sync.in_pass = true;
+      assert(!hk_optimize_empty_vdm(&cmd));
+      cmd.sync.in_pass = false;
+      cmd.current_cs.gfx = NULL;
+      assert(fill_count + fast_clear_count == 0);
+      assert(cmd.state.deferred_clear_count == 1);
+      assert(cmd.state.deferred_clear[0].image == &rt_img);
+      assert(cmd.state.deferred_clear[0].aspects == VK_IMAGE_ASPECT_COLOR_BIT);
+      cmd.state.deferred_clear_count = 0;
+      hk_drop_deferred_clear_vdm(&cmd, cs);
+      list_for_each_entry_safe(struct hk_cs, it, &cmd.control_streams, node) {
+         list_del(&it->node);
+         hk_cs_destroy(it);
+      }
+   }
+
+   /* 3. Negative controls: mid-pass split (g17p_pass_ends = false),
+    * suspending pass, and DONT_CARE with resolve_mode != NONE MUST still
+    * materialize the clear rather than skipping it. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      hk_sync_reset(&cmd);
+      cmd.current_cs.cs = NULL;
+      cmd.state.deferred_clear_count = 0;
+      struct hk_cs *cs = record_render(&cmd);
+      cs->g17p_pass_ends = mode != 0;
+      cs->cr.process_empty_tiles = mode == 2;
+      cs->cr.width = cs->cr.height = 128;
+      cs->tib.nr_samples = 1;
+      cmd.current_cs.gfx = cs;
+      cmd.sync.pass_vdm = cs;
+      cmd.state.gfx.render = (struct hk_rendering_state){
+         .flags = mode == 1 ? VK_RENDERING_SUSPENDING_BIT : 0,
+         .area = {.extent = {128, 128}},
+         .layer_count = 1,
+         .depth_att = {
+            .iview = &z_view,
+            .vk_format = VK_FORMAT_D32_SFLOAT,
+            .clear = true,
+            .store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .resolve_mode = mode == 2 ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+                                      : VK_RESOLVE_MODE_NONE,
+         },
+      };
+      fill_count = fast_clear_count = 0;
+      cmd.sync.in_pass = true;
+      assert(hk_optimize_empty_vdm(&cmd));
+      cmd.sync.in_pass = false;
+      cmd.current_cs.gfx = NULL;
+      assert(fill_count == 1);
+      assert(cmd.state.deferred_clear_count == 0);
+      list_for_each_entry_safe(struct hk_cs, it, &cmd.control_streams, node) {
+         list_del(&it->node);
+         hk_cs_destroy(it);
+      }
+   }
+
+   list_for_each_entry_safe(struct hk_cs, cs, &pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd.sync_pass_records);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_images);
+}
+
+static void
+test_defer_clear_subresource(void)
+{
+   struct hk_physical_device pdev = {0};
+   pdev.queue_family_count = 1;
+   pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device dev = {0};
+   dev.vk.physical = &pdev.vk;
+   dev.dev.chip = AGX_CHIP_G17S;
+
+   struct hk_cmd_pool pool = {0};
+   pool.vk.queue_family_index = 0;
+   list_inithead(&pool.free_cs);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.pool = &pool.vk;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[1024 * 1024];
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.streams.map = stream_buf;
+   cmd.uploader.streams.capacity = sizeof(stream_buf);
+
+   struct hk_device_memory mem = {0};
+   /* 1. Depth-only and stencil-only vkCmdClearDepthStencilImage on D32S8. */
+   struct hk_image ds_img = make_clear_test_image(
+      &mem, 0x10000000ULL, 0x100000ULL, 256, 256, VK_FORMAT_D32_SFLOAT_S8_UINT,
+      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0, 1, 1);
+   struct hk_image_view ds_view = make_clear_test_view(
+      &ds_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT_S8_UINT,
+      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0);
+
+   const VkImageSubresourceRange d_range = {
+      .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   const VkImageSubresourceRange s_range = {
+      .aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   const VkClearValue d_val = {.depthStencil = {.depth = 0.25f, .stencil = 0}};
+   const VkClearValue s_val = {.depthStencil = {.depth = 0.0f, .stencil = 0x7c}};
+   assert(hk_defer_clear(&cmd, &ds_img, VK_IMAGE_ASPECT_DEPTH_BIT, &d_val, 1,
+                         &d_range));
+   assert(hk_defer_clear(&cmd, &ds_img, VK_IMAGE_ASPECT_STENCIL_BIT, &s_val, 1,
+                         &s_range));
+   assert(cmd.state.deferred_clear_count == 2);
+
+   VkRenderingAttachmentInfo ds_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&ds_view),
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingInfo ds_rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.extent = {256, 256}},
+      .layerCount = 1,
+      .pDepthAttachment = &ds_att,
+      .pStencilAttachment = &ds_att,
+   };
+   VkRenderingInfo copy;
+   VkRenderingAttachmentInfo copy_col[HK_MAX_RTS], copy_z, copy_s;
+   const VkRenderingInfo *taken =
+      hk_take_deferred_clears(&cmd, &ds_rp, &copy, copy_col, &copy_z, &copy_s);
+   assert(taken == &copy);
+   assert(taken->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(taken->pDepthAttachment->clearValue.depthStencil.depth == 0.25f);
+   assert(taken->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(taken->pStencilAttachment->clearValue.depthStencil.stencil == 0x7c);
+   assert(cmd.state.deferred_clear_count == 0);
+
+   /* A combined DEPTH|STENCIL clear after separate DEPTH and STENCIL clears
+    * must drop both prior entries instead of leaving the stale stencil entry
+    * behind it. */
+   const VkImageSubresourceRange ds_range = {
+      .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   const VkClearValue ds_val2 = {.depthStencil = {.depth = 0.75f, .stencil = 0x3a}};
+   assert(hk_defer_clear(&cmd, &ds_img, VK_IMAGE_ASPECT_DEPTH_BIT, &d_val, 1,
+                         &d_range));
+   assert(hk_defer_clear(&cmd, &ds_img, VK_IMAGE_ASPECT_STENCIL_BIT, &s_val, 1,
+                         &s_range));
+   assert(cmd.state.deferred_clear_count == 2);
+   assert(hk_defer_clear(&cmd, &ds_img,
+                         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                         &ds_val2, 1, &ds_range));
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(cmd.state.deferred_clear[0].aspects ==
+          (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+   assert(cmd.state.deferred_clear[0].value.depthStencil.depth == 0.75f);
+   assert(cmd.state.deferred_clear[0].value.depthStencil.stencil == 0x3a);
+
+   taken =
+      hk_take_deferred_clears(&cmd, &ds_rp, &copy, copy_col, &copy_z, &copy_s);
+   assert(taken == &copy);
+   assert(taken->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(taken->pDepthAttachment->clearValue.depthStencil.depth == 0.75f);
+   assert(taken->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(taken->pStencilAttachment->clearValue.depthStencil.stencil == 0x3a);
+   assert(cmd.state.deferred_clear_count == 0);
+
+   /* 2. Single-mip clear of a mipmapped render target absorbs only on its mip. */
+   struct hk_image mip_img = make_clear_test_image(
+      &mem, 0x20000000ULL, 0x100000ULL, 256, 256, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 5, 1);
+   struct hk_image_view mip1_view = make_clear_test_view(
+      &mip_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 1, 0);
+   struct hk_image_view mip2_view = make_clear_test_view(
+      &mip_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 2, 0);
+   const VkImageSubresourceRange mip2_range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 2,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   const VkClearValue col_val = {.color = {.float32 = {0.5f, 0.25f, 0.75f, 1.0f}}};
+   assert(hk_defer_clear(&cmd, &mip_img, VK_IMAGE_ASPECT_COLOR_BIT, &col_val, 1,
+                         &mip2_range));
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(cmd.state.deferred_clear[0].base_mip_level == 2);
+
+   VkRenderingAttachmentInfo mip_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&mip1_view),
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingInfo mip_rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.extent = {128, 128}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &mip_att,
+   };
+   assert(hk_take_deferred_clears(&cmd, &mip_rp, &copy, copy_col, &copy_z,
+                                  &copy_s) == &mip_rp);
+   assert(cmd.state.deferred_clear_count == 1);
+
+   mip_att.imageView = hk_image_view_to_handle(&mip2_view);
+   mip_rp.renderArea.extent = (VkExtent2D){64, 64};
+   taken = hk_take_deferred_clears(&cmd, &mip_rp, &copy, copy_col, &copy_z,
+                                   &copy_s);
+   assert(taken == &copy);
+   assert(taken->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(taken->pColorAttachments[0].clearValue.color.float32[0] == 0.5f);
+   assert(cmd.state.deferred_clear_count == 0);
+
+   /* 3. Single-layer clear of a 6-layer array/cubemap absorbs on its layer. */
+   struct hk_image arr_img = make_clear_test_image(
+      &mem, 0x30000000ULL, 0x600000ULL, 128, 128, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, 1, 6);
+   struct hk_image_view layer0_view = make_clear_test_view(
+      &arr_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+   struct hk_image_view layer3_view = make_clear_test_view(
+      &arr_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 3);
+   const VkImageSubresourceRange layer3_range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 3,
+      .layerCount = 1,
+   };
+   assert(hk_defer_clear(&cmd, &arr_img, VK_IMAGE_ASPECT_COLOR_BIT, &col_val, 1,
+                         &layer3_range));
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(cmd.state.deferred_clear[0].base_array_layer == 3);
+
+   VkRenderingAttachmentInfo arr_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&layer0_view),
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingInfo arr_rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.extent = {128, 128}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &arr_att,
+   };
+   assert(hk_take_deferred_clears(&cmd, &arr_rp, &copy, copy_col, &copy_z,
+                                  &copy_s) == &arr_rp);
+   arr_att.imageView = hk_image_view_to_handle(&layer3_view);
+   taken = hk_take_deferred_clears(&cmd, &arr_rp, &copy, copy_col, &copy_z,
+                                   &copy_s);
+   assert(taken == &copy);
+   assert(taken->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(cmd.state.deferred_clear_count == 0);
+
+   /* 4. Multi-mip, multi-layer, and 3D clears remain rejected. */
+   VkImageSubresourceRange multi_mip = mip2_range;
+   multi_mip.levelCount = 2;
+   assert(!hk_defer_clear(&cmd, &mip_img, VK_IMAGE_ASPECT_COLOR_BIT, &col_val,
+                          1, &multi_mip));
+   VkImageSubresourceRange multi_layer = layer3_range;
+   multi_layer.layerCount = 2;
+   assert(!hk_defer_clear(&cmd, &arr_img, VK_IMAGE_ASPECT_COLOR_BIT, &col_val,
+                          1, &multi_layer));
+   struct hk_image vol_img = mip_img;
+   vol_img.vk.image_type = VK_IMAGE_TYPE_3D;
+   vol_img.vk.extent.depth = 4;
+   assert(!hk_defer_clear(&cmd, &vol_img, VK_IMAGE_ASPECT_COLOR_BIT, &col_val,
+                          1, &mip2_range));
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd.sync_pass_records);
+}
+
+static void
+test_msaa_deferred_clear_and_resolve_absorption(void)
+{
+   struct hk_physical_device pdev = {0};
+   pdev.queue_family_count = 1;
+   pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device dev = {0};
+   dev.vk.physical = &pdev.vk;
+   dev.dev.chip = AGX_CHIP_G17S;
+   dev.dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   struct agx_precompiled_shader dummy_fill = {0};
+   dev.bg_eot.precomp[LIBAGX_FILL_UINT4] = &dummy_fill;
+
+   struct hk_cmd_pool pool = {0};
+   pool.vk.queue_family_index = 0;
+   list_inithead(&pool.free_cs);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.pool = &pool.vk;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[1024 * 1024];
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.streams.map = stream_buf;
+   cmd.uploader.streams.capacity = sizeof(stream_buf);
+   cmd.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_render_pack_reset(&cmd.render_pack);
+
+   struct hk_device_memory mem = {0};
+   struct hk_image ms_img = make_clear_test_image(
+      &mem, 0x10000000ULL, 0x400000ULL, 256, 256, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1, 1);
+   ms_img.vk.samples = VK_SAMPLE_COUNT_4_BIT;
+   ms_img.planes[0].layout.sample_count_sa = 4;
+   ms_img.va_bind_tracked = true;
+   struct hk_image_view ms_view = make_clear_test_view(
+      &ms_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+
+   struct hk_image res_img = make_clear_test_image(
+      &mem, 0x20000000ULL, 0x100000ULL, 256, 256, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1, 1);
+   struct hk_image_view res_view = make_clear_test_view(
+      &res_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+
+   struct hk_image alias_res_img = make_clear_test_image(
+      &mem, 0x10000000ULL, 0x100000ULL, 256, 256, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      VK_IMAGE_CREATE_ALIAS_BIT, 1, 1);
+   struct hk_image_view alias_res_view = make_clear_test_view(
+      &alias_res_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+
+   /* 1. Empty 4x MSAA clear-only VDM defers with keep_vdm=true, then absorbs
+    * into a LOAD + DONT_CARE + RESOLVE pass and drops the clear VDM. */
+   hk_sync_reset(&cmd);
+   struct hk_cs *ms_clear = record_render(&cmd);
+   ms_clear->g17p_pass_ends = true;
+   ms_clear->cr.process_empty_tiles = true;
+   ms_clear->cr.width = ms_clear->cr.height = 256;
+   ms_clear->tib.nr_samples = 4;
+   cmd.current_cs.gfx = ms_clear;
+   cmd.sync.pass_vdm = ms_clear;
+   cmd.state.gfx.render = (struct hk_rendering_state){
+      .area = {.extent = {256, 256}},
+      .layer_count = 1,
+      .color_att_count = 1,
+      .color_att[0] = {
+         .iview = &ms_view,
+         .vk_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+         .clear = true,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .clear_colour = {fui(0.125f), fui(0.25f), fui(0.5f), fui(1.0f)},
+      },
+   };
+   fill_count = fast_clear_count = 0;
+   cmd.sync.in_pass = true;
+   assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.sync.in_pass = false;
+   cmd.current_cs.gfx = NULL;
+   assert(fill_count + fast_clear_count == 0);
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(cmd.state.deferred_clear[0].vdm_cs == ms_clear);
+
+   VkRenderingAttachmentInfo ms_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&ms_view),
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+      .resolveImageView = hk_image_view_to_handle(&res_view),
+      .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+   };
+   VkRenderingInfo ms_rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.extent = {256, 256}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &ms_att,
+   };
+   VkRenderingInfo copy;
+   VkRenderingAttachmentInfo copy_col[HK_MAX_RTS], copy_z, copy_s;
+   const VkRenderingInfo *taken =
+      hk_take_deferred_clears(&cmd, &ms_rp, &copy, copy_col, &copy_z, &copy_s);
+   assert(taken == &copy);
+   assert(taken->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(taken->pColorAttachments[0].clearValue.color.float32[0] == 0.125f);
+   assert(cmd.state.deferred_clear_count == 0);
+   assert(list_is_empty(&cmd.control_streams));
+
+   /* 2. Under VK_IMAGE_LAYOUT_GENERAL, LOAD + DONT_CARE + RESOLVE marks
+    * lazy_out.any_store so EndRendering requires process_empty_tiles before
+    * dropping the kept clear VDM. */
+   ms_clear = record_render(&cmd);
+   ms_clear->g17p_pass_ends = true;
+   ms_clear->cr.process_empty_tiles = true;
+   ms_clear->cr.width = ms_clear->cr.height = 256;
+   ms_clear->tib.nr_samples = 4;
+   cmd.current_cs.gfx = ms_clear;
+   cmd.sync.pass_vdm = ms_clear;
+   cmd.sync.in_pass = true;
+   assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.sync.in_pass = false;
+   cmd.current_cs.gfx = NULL;
+   assert(cmd.state.deferred_clear_count == 1);
+
+   ms_att.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+   struct hk_lazy_clear_vdm_list lazy_out = {0};
+   taken = hk_take_deferred_clears_ex(&cmd, &ms_rp, &copy, copy_col, &copy_z,
+                                      &copy_s, &lazy_out);
+   assert(taken == &copy);
+   assert(taken->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(cmd.state.deferred_clear_count == 0);
+   assert(lazy_out.count == 1 && lazy_out.vdms[0] == ms_clear);
+   assert(lazy_out.any_store);
+   hk_drop_deferred_clear_vdm(&cmd, ms_clear);
+
+   /* 3. Negative control: if resolveImageView aliases the cleared MSAA image,
+    * the clear is NOT dropped eagerly or lazily. */
+   ms_clear = record_render(&cmd);
+   ms_clear->g17p_pass_ends = true;
+   ms_clear->cr.process_empty_tiles = true;
+   ms_clear->cr.width = ms_clear->cr.height = 256;
+   ms_clear->tib.nr_samples = 4;
+   cmd.current_cs.gfx = ms_clear;
+   cmd.sync.pass_vdm = ms_clear;
+   cmd.sync.in_pass = true;
+   assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.sync.in_pass = false;
+   cmd.current_cs.gfx = NULL;
+
+   ms_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+   ms_att.resolveImageView = hk_image_view_to_handle(&alias_res_view);
+   taken = hk_take_deferred_clears_ex(&cmd, &ms_rp, &copy, copy_col, &copy_z,
+                                      &copy_s, &lazy_out);
+   assert(taken == &copy);
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(lazy_out.count == 0);
+
+   /* 4. Unabsorbed 4x MSAA clear VDM stays a VDM render when flushed (never
+    * degrades to CDM fills). */
+   fill_count = fast_clear_count = 0;
+   hk_flush_deferred_clears(&cmd);
+   assert(fill_count + fast_clear_count == 0);
+   assert(cmd.state.deferred_clear_count == 0);
+   assert(!list_is_empty(&cmd.control_streams));
+   assert(list_first_entry(&cmd.control_streams, struct hk_cs, node) ==
+          ms_clear);
+   list_for_each_entry_safe(struct hk_cs, it, &cmd.control_streams, node) {
+      list_del(&it->node);
+      hk_cs_destroy(it);
+   }
+
+   /* 5. Direct vkCmdClear*Image (hk_defer_clear) stays 1x-only (Vulkan forbids
+    * CmdClear*Image on multisample images), while 2x MSAA depth clear-only VDM
+    * defers and absorbs into a LOAD + DONT_CARE + RESOLVE depth pass and sets
+    * lazy_out.zls_store_aspects under VK_IMAGE_LAYOUT_GENERAL. */
+   const VkImageSubresourceRange ms_range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   const VkClearValue ms_val = {.color = {.float32 = {0.75f, 0.5f, 0.25f, 1.0f}}};
+   assert(!hk_defer_clear(&cmd, &ms_img, VK_IMAGE_ASPECT_COLOR_BIT, &ms_val, 1,
+                          &ms_range));
+   assert(cmd.state.deferred_clear_count == 0);
+
+   struct hk_image ms_z_img = make_clear_test_image(
+      &mem, 0x30000000ULL, 0x200000ULL, 256, 256, VK_FORMAT_D32_SFLOAT,
+      VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
+      1, 1);
+   ms_z_img.vk.samples = VK_SAMPLE_COUNT_2_BIT;
+   ms_z_img.planes[0].layout.sample_count_sa = 2;
+   ms_z_img.va_bind_tracked = true;
+   struct hk_image_view ms_z_view = make_clear_test_view(
+      &ms_z_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT,
+      VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0);
+   struct hk_image res_z_img = make_clear_test_image(
+      &mem, 0x40000000ULL, 0x100000ULL, 256, 256, VK_FORMAT_D32_SFLOAT,
+      VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
+      1, 1);
+   struct hk_image_view res_z_view = make_clear_test_view(
+      &res_z_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT,
+      VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0);
+
+   struct hk_cs *ms_z_clear = record_render(&cmd);
+   ms_z_clear->g17p_pass_ends = true;
+   ms_z_clear->cr.process_empty_tiles = true;
+   ms_z_clear->cr.width = ms_z_clear->cr.height = 256;
+   ms_z_clear->tib.nr_samples = 2;
+   cmd.current_cs.gfx = ms_z_clear;
+   cmd.sync.pass_vdm = ms_z_clear;
+   cmd.state.gfx.render = (struct hk_rendering_state){
+      .area = {.extent = {256, 256}},
+      .layer_count = 1,
+      .depth_att = {
+         .iview = &ms_z_view,
+         .vk_format = VK_FORMAT_D32_SFLOAT,
+         .clear = true,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .clear_colour = {fui(0.5f), 0, 0, 0},
+      },
+   };
+   cmd.sync.in_pass = true;
+   assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.sync.in_pass = false;
+   cmd.current_cs.gfx = NULL;
+   assert(cmd.state.deferred_clear_count == 1);
+   assert(cmd.state.deferred_clear[0].vdm_cs == ms_z_clear);
+
+   VkRenderingAttachmentInfo ms_z_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&ms_z_view),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+      .resolveImageView = hk_image_view_to_handle(&res_z_view),
+      .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+   };
+   VkRenderingInfo ms_z_rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.extent = {256, 256}},
+      .layerCount = 1,
+      .pDepthAttachment = &ms_z_att,
+   };
+   taken = hk_take_deferred_clears_ex(&cmd, &ms_z_rp, &copy, copy_col, &copy_z,
+                                      &copy_s, &lazy_out);
+   assert(taken == &copy);
+   assert(taken->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+   assert(taken->pDepthAttachment->clearValue.depthStencil.depth == 0.5f);
+   assert(cmd.state.deferred_clear_count == 0);
+   assert(lazy_out.count == 1 && lazy_out.vdms[0] == ms_z_clear);
+   assert(lazy_out.any_store);
+   assert(lazy_out.zls_store_aspects == VK_IMAGE_ASPECT_DEPTH_BIT);
+   hk_drop_deferred_clear_vdm(&cmd, ms_z_clear);
+
+   /* Restore color render state for step 6. */
+   cmd.state.gfx.render = (struct hk_rendering_state){
+      .area = {.extent = {256, 256}},
+      .layer_count = 1,
+      .color_att_count = 1,
+      .color_att[0] = {
+         .iview = &ms_view,
+         .vk_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+         .clear = true,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .clear_colour = {fui(0.125f), fui(0.25f), fui(0.5f), fui(1.0f)},
+      },
+   };
+
+   /* 6. Empty MSAA clear-only pass with direct resolve MUST NOT defer. */
+   ms_clear = record_render(&cmd);
+   ms_clear->g17p_pass_ends = true;
+   ms_clear->cr.process_empty_tiles = true;
+   ms_clear->cr.width = ms_clear->cr.height = 256;
+   ms_clear->tib.nr_samples = 4;
+   cmd.current_cs.gfx = ms_clear;
+   cmd.sync.pass_vdm = ms_clear;
+   cmd.state.gfx.render.g17p_direct_color_resolve = true;
+   cmd.state.gfx.render.color_att[0].resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
+   cmd.sync.in_pass = true;
+   assert(!hk_optimize_empty_vdm(&cmd));
+   cmd.sync.in_pass = false;
+   cmd.current_cs.gfx = NULL;
+   assert(cmd.state.deferred_clear_count == 0);
+
+   list_for_each_entry_safe(struct hk_cs, it, &cmd.control_streams, node) {
+      list_del(&it->node);
+      hk_cs_destroy(it);
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd.sync_pass_records);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_images);
+}
+
 int
 main(void)
 {
@@ -4765,5 +5510,8 @@ main(void)
    test_lazy_general_non_vdm_deferred_clear();
    test_barrier_pending_z_store();
    test_coalesce_deferred_clear_vdms();
+   test_empty_pass_unstored_clear_elision();
+   test_defer_clear_subresource();
+   test_msaa_deferred_clear_and_resolve_absorption();
    return 0;
 }

@@ -107,9 +107,9 @@ static const struct test {
    {"color cube mipmaps", VK_FORMAT_R16G16B16A16_SFLOAT, .levels = 9,
     .layers = 6},
    {"one face of a mipmap", VK_FORMAT_R8G8B8A8_UNORM, .levels = 9, .layers = 6,
-    .one = true, .level = 1, .layer = 4},
+    .one = true, .level = 1, .layer = 4, .waits = true},
    {"the smallest mipmap", VK_FORMAT_R8G8B8A8_UNORM, .levels = 9, .one = true,
-    .level = 8},
+    .level = 8, .waits = true},
    {"3D color", VK_FORMAT_R8G8B8A8_UNORM, .depth = 4},
    {"4x color", VK_FORMAT_R8G8B8A8_UNORM, .samples = 4},
    {"4x depth", VK_FORMAT_D32_SFLOAT, .samples = 4},
@@ -134,12 +134,18 @@ struct target {
    VkDeviceMemory memory;
    VkImageView view;
    VkImageAspectFlags aspects;
+   unsigned width, height;
 };
 
 static struct target
 create_target(const struct test *t)
 {
-   struct target target = {.aspects = vk_format_aspects(t->format)};
+   const unsigned level = t->one ? t->level : 0;
+   struct target target = {
+      .aspects = vk_format_aspects(t->format),
+      .width = MAX2(SIZE >> level, 1),
+      .height = MAX2(SIZE >> level, 1),
+   };
    const bool cube = t->layers == 6 && target.aspects == COLOR;
    const VkImageCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -175,7 +181,8 @@ create_target(const struct test *t)
          .image = target.image,
          .viewType = VK_IMAGE_VIEW_TYPE_2D,
          .format = t->format,
-         .subresourceRange = {target.aspects, 0, 1, 0, 1},
+         .subresourceRange = {target.aspects, level, 1, t->one ? t->layer : 0,
+                              1},
       };
       CHECK(PROC(CreateImageView)(device, &view, NULL, &target.view) ==
             VK_SUCCESS);
@@ -270,7 +277,7 @@ pass(VkCommandBuffer cb, const struct target *t)
    };
    const VkRenderingInfo info = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .renderArea = {{0, 0}, {SIZE, SIZE}},
+      .renderArea = {{0, 0}, {t->width, t->height}},
       .layerCount = 1,
       .colorAttachmentCount = t->aspects == COLOR,
       .pColorAttachments = &att,
@@ -333,8 +340,7 @@ check(VkCommandPool pool, const struct test *t, enum next next)
    }
    /* This is what the test is about: don't let it pass with images that aren't
     * compressed. */
-   const bool plain =
-      t->linear || t->format == VK_FORMAT_S8_UINT || (t->one && t->level == 8);
+   const bool plain = t->linear || (t->one && t->level == 8);
    if (needs_render && !t->samples && !t->depth)
       CHECK(plain == !renders);
 
