@@ -1787,25 +1787,119 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
           !cs->g18_dispatch_sealed && !cs->imm_writes.size &&
           !cs->query_reset_pending && !cs->timestamp.end.handle &&
           !host_barrier) {
+         const bool alias_scope = hk_cmd_alias_scope(cmd);
+         const bool fs2cs_stream = hk_cs_has_unflushed_fs2cs(dev, cs);
+         uint16_t src_kinds = 0, dst_kinds = 0;
+         hk_sync_dependency_kinds(dep, hk_sync_image_class(cmd),
+                                  &src_kinds, &dst_kinds);
+         const bool defer_att = hk_cdm_defer_att_barrier(cmd, cs, dep);
+         const bool disjoint_fs2cs_att_only =
+            !defer_att && fs2cs_stream &&
+            !(cs->sync.kind & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+            !alias_scope &&
+            cs->current == cs->strong_flush_end &&
+            !cs->unflushed_cut && !cs->pending_indirect.size &&
+            !cs->pending_gfx_visibility_flush &&
+            !cs->pending_xfer_visibility_flush &&
+            !cs->has_unflushed_xfer_write &&
+            !cmd->copy_pending.batch.count &&
+            !cmd->tiled_upload_pending.count &&
+            hk_sync_dependency_is_disjoint_att_only(
+               cmd, dep, cs->fs2cs_dirty_att_bloom);
+         if (!defer_att && !disjoint_fs2cs_att_only)
+            hk_cdm_flush_deferred_att(cmd, cs);
+
+         const bool chains_fetch =
+            hk_sync_dependency_chains_cdm_fetch(cs, dep);
+         bool chains_cdm_host = false;
+         const bool chains_cdm =
+            hk_sync_dependency_chains_cdm(cs, dep, &chains_cdm_host);
+         const bool exec_only =
+            !(!gfx_open && !fs2cs_stream
+                 ? hk_dependency_needs_cdm_cache_flush(cmd, dep)
+                 : hk_dependency_needs_cache_flush(cmd, dep));
+         bool chain_fetch = false;
+         const uint16_t chain_links =
+            cs->pending_xfer_visibility_flush
+               ? hk_dependency_chain_links(dep, cs->pending_xfer_reaches,
+                                           &chain_fetch)
+               : 0;
+         const bool xfer_chain =
+            (chain_links & HK_SYNC_XFER) &&
+            (exec_only ||
+             !(src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
+                            (fs2cs_stream ? HK_SYNC_GFX : 0))));
+         const bool xfer_forgets_to_gfx =
+            (src_kinds & HK_SYNC_XFER) &&
+            (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG |
+                          HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_VB |
+                          HK_SYNC_GFX_VTX_UBO)) &&
+            hk_sync_xfer_pending(&cmd->sync);
+
+         /* Preserve app_dispatch_end / overlap_precomp_end across
+          * non-CDM-consuming barriers while NEVER emitting flags=0 weak
+          * barriers on G18G: each launch keeps its inline flags=5 strong
+          * barrier, and only subsequent independent launches elide it. */
+         bool preserve_overlap = false;
+         if (defer_att) {
+            cs->pending_att_flush = true;
+            preserve_overlap = true;
+         } else if (disjoint_fs2cs_att_only) {
+            if (cs->fs2cs_reads.bloom)
+               cs->pending_att_read_order = true;
+            cs->pending_att_flush = true;
+            preserve_overlap = true;
+         } else if (!xfer_chain && !chains_cdm && !chains_fetch &&
+                    cs->has_unflushed_xfer_write &&
+                    !cmd->state.as_build_recording && !cs->as_build &&
+                    !cmd->copy_pending.batch.count &&
+                    !alias_scope &&
+                    cs->current == cs->strong_flush_end &&
+                    hk_dependency_is_deferrable_xfer_visibility(dep)) {
+            cs->pending_xfer_visibility_flush = true;
+            preserve_overlap = true;
+         } else if (!xfer_chain && !chains_cdm && !chains_fetch &&
+                    agx_chip_is_agx3_single_die(dev->dev.chip) &&
+                    !fs2cs_stream && !cmd->state.as_build_recording &&
+                    !cs->as_build && !cmd->copy_pending.batch.count &&
+                    !cmd->tiled_upload_pending.count &&
+                    !cs->has_unflushed_xfer_write && !xfer_forgets_to_gfx &&
+                    !hk_dependency_has_host_dst_stage(dep) &&
+                    !hk_dependency_has_qf_transfer_or_pnext(dep) &&
+                    (src_kinds & HK_SYNC_COMPUTE) && dst_kinds &&
+                    !(dst_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
+                                   HK_SYNC_GFX_INDIRECT)) &&
+                    cs->current == cs->strong_flush_end) {
+            cs->pending_gfx_visibility_flush = true;
+            cs->pending_gfx_visibility_alias |= alias_scope;
+            preserve_overlap = true;
+         }
+
+         if (preserve_overlap) {
+            if (cs->pending_xfer_visibility_flush) {
+               cs->pending_xfer_reaches |= chain_links;
+               if (!exec_only) {
+                  bool direct_fetch = false;
+                  cs->pending_xfer_reaches |= hk_dependency_chain_links(
+                     dep, HK_SYNC_XFER, &direct_fetch);
+                  chain_fetch |= direct_fetch;
+               }
+               cs->pending_xfer_chain |= chain_fetch;
+            }
+            hk_sync_note_gfx_chain(cs, dep);
+            return false;
+         }
+
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
-         if (cs->current == cs->strong_flush_end &&
-             cs->current != cs->memory_flush_end) {
-            if (hk_cmd_alias_scope(cmd) && hk_cdm_memory_scope_form(dev)) {
-               const struct agx3_cdm_barrier_info info = {
-                  .chip = dev->dev.chip,
-                  .flags = 5,
-                  .flush_memory = true,
-               };
-               uint8_t packed[AGX3_CDM_BARRIER_SIZE];
-               if (agx3_cdm_barrier_pack(&info, packed)) {
-                  memcpy((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE, packed,
-                         sizeof(packed));
-                  cs->memory_flush_end = cs->current;
-               }
-            } else {
+         if (cs->current == cs->strong_flush_end) {
+            const bool flush_mem =
+               alias_scope || chains_cdm_host ||
+               cs->pending_gfx_visibility_alias;
+            hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+            hk_cdm_visibility_flush(dev, cs, flush_mem);
+            if (!flush_mem && cs->current != cs->memory_flush_end)
                hk_cdm_note_alias_site(cmd, cs);
-            }
          }
          return false;
       }
@@ -6695,17 +6789,26 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    uint64_t texture_pointers = 0;
    if (s->info.agx3_indexed_sampler_valid) {
       /* The sampled-image heap may be a chunked table (no single BO): its
-       * fixed base_va is the heap address, as on the M5 path. */
+       * fixed base_va is the heap address, as on the M5 path. Reuse the
+       * device-global indexed_heap_pointers table when initialized so
+       * sampled-image compute dispatches avoid per-dispatch pool uploads and
+       * can hit g18_fast_hit. */
       if (!dev->sampled_images.base_va ||
           !dev->samplers.table.bo || !dev->samplers.table.bo->va) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      const uint64_t pointers[] = {
-         dev->sampled_images.base_va,
-         dev->samplers.table.bo->va->addr,
-      };
-      texture_pointers = hk_pool_upload(cmd, pointers, sizeof(pointers), 8);
+      if (dev->rodata.indexed_heap_pointers) {
+         texture_pointers = dev->rodata.indexed_heap_pointers;
+         if (dev->rodata.indexed_heap_pointers_bo)
+            hk_cmd_buffer_retain_bo(cmd, dev->rodata.indexed_heap_pointers_bo);
+      } else {
+         const uint64_t pointers[] = {
+            dev->sampled_images.base_va,
+            dev->samplers.table.bo->va->addr,
+         };
+         texture_pointers = hk_pool_upload(cmd, pointers, sizeof(pointers), 8);
+      }
       if (dev->sampled_images.bo)
          hk_cmd_buffer_retain_bo(cmd, dev->sampled_images.bo);
       hk_cmd_buffer_retain_bo(cmd, dev->samplers.table.bo);
@@ -6889,11 +6992,17 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    bool g18_fast_hit = false;
    struct g18_cs_cache *g18_cs_cache = NULL;
    struct hk_rt_stack_replay *rt_replay = NULL;
+   const bool g18_const_tex_ptrs =
+      !texture_pointers ||
+      (s->info.agx3_indexed_sampler_valid &&
+       !s->info.agx3_storage_image_valid &&
+       dev->rodata.indexed_heap_pointers != 0 &&
+       texture_pointers == dev->rodata.indexed_heap_pointers);
 
-   if (g18 && !internal && !texture_pointers && !cmd->rt_stack_replay_size &&
+   if (g18 && !internal && g18_const_tex_ptrs && !cmd->rt_stack_replay_size &&
        cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.s == s &&
        cmd->g17p_cs_cache.linked == linked &&
-       cmd->g17p_cs_cache.texture_pointers == 0 &&
+       cmd->g17p_cs_cache.texture_pointers == texture_pointers &&
        cmd->g17p_cs_cache.non_push_generation ==
           cmd->state.cs.descriptors.non_push_generation &&
        cmd->state.cs.descriptors.push_dirty == 0) {
@@ -7289,7 +7398,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             usc_up->offset -= (alloc_size - (uint32_t)program.length);
          }
       }
-      if (g18 && !internal && !texture_pointers && g18_cache_gen != 0 &&
+      if (g18 && !internal && g18_const_tex_ptrs && g18_cache_gen != 0 &&
           cmd->state.cs.descriptors.push_dirty == 0) {
          struct hk_g17p_compute_launch_cache *fcache = &cmd->g17p_cs_cache;
          fcache->valid = true;
@@ -7302,7 +7411,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          fcache->linked = linked;
          fcache->loader = g18_cs_cache;
          fcache->root_ptr = root;
-         fcache->texture_pointers = 0;
+         fcache->texture_pointers = texture_pointers;
          fcache->non_push_generation =
             cmd->state.cs.descriptors.non_push_generation;
          memcpy(fcache->ranges, ranges, range_count * sizeof(ranges[0]));
@@ -7314,6 +7423,9 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (s->b.info.rodata.size_16)
          hk_cmd_buffer_retain_bo(cmd, s->bo);
    }
+
+   if (g18)
+      hk_g18_prepare_cdm_launch(cmd, cs);
 
    /* (rel28b: the native-path homogeneity seal is REVERTED — batching mixed
     * descriptors is where the 3.4x came from; only the precomp helper is
@@ -7395,7 +7507,10 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       sink.capacity += AGX3_CDM_BARRIER_SIZE;
       cs->strong_flush_end = NULL;
    }
-   const bool flush_mem = g18 && hk_cmd_alias_scope(cmd);
+   const bool flush_mem =
+      g18 && (hk_cmd_alias_scope(cmd) ||
+              ((cs->stats.cmds + 1 >= HK_G18_BATCH_LAUNCHES || rt_replay) &&
+               cs->pending_gfx_visibility_alias));
    const bool appended = g18_indirect
       ? (ind_local
             ? agx3_g17g_native_indirect_compute_launch_append_ex(
@@ -7466,6 +7581,14 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->m5_native_rq |= s->b.info.uses_ray_traversal;
       cs->m5_max_workgroup_threads =
          MAX2(cs->m5_max_workgroup_threads, agx_workgroup_threads(local_size));
+      if (unlikely(cmd->state.as_build_recording) && cs == cmd->current_cs.cs)
+         cmd->state.cs.cdm_stream_has_as_build = true;
+      if (unlikely(internal || cmd->in_meta || s->info.writes_images) &&
+          (internal || hk_agx3_shader_writes_images_for_cdm(cmd, s))) {
+         hk_cdm_note_image_write(
+            cmd, cs,
+            internal || hk_agx3_shader_writes_texel_buffers_for_cdm(cmd, s));
+      }
       /* Launch-count cap only (the rel30 code cap is retired: the gate
        * showed generation streams never approach the code boundary).
        * Simultaneous-use RT global-stack launches also seal into a dedicated
@@ -10324,6 +10447,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       }
       cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                            ? UINT64_MAX : cs->sib_threads + threads;
+      if (threads > cs->g18_max_dispatch_threads)
+         cs->g18_max_dispatch_threads = threads;
 
       if (selected->b.info.has_loops && loop_bound == 0 && !in_threads &&
           selected->pack_loop_bound.valid &&
@@ -11646,6 +11771,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    }
    cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                         ? UINT64_MAX : cs->sib_threads + threads;
+   if (threads > cs->g18_max_dispatch_threads)
+      cs->g18_max_dispatch_threads = threads;
    uint64_t work = 0;
    cs->pack_loops |= hk_pack_account_dispatch_work_eff_limit(
       threads, fast->instrs, fast->has_loops, 0, fast->max_static_work, &work);
@@ -11850,14 +11977,12 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
    const bool conditional_active = cmd->state.conditional.active;
    cmd->state.conditional.active = false;
 
-   /* On native AGX3 (G15/G16/G17/M5), hk_agx3_prepare_cdm_dispatch_ex() tracks
-    * per-shader image writes and AS-build hazards accurately (and m5_rt_capture
-    * emits nothing into the stream). Keep the conservative pre-launch flags on
-    * AGX2 and AGX3D paths that do not route through prepare_cdm_dispatch_ex. */
+   /* On AGX3-path chips (G15/G16/G17/M5/G18G), hk_agx3_prepare_cdm_dispatch_ex()
+    * and hk_dispatch_g17g_native() track per-shader image writes and AS-build
+    * hazards accurately (and m5_rt_capture emits nothing into the stream).
+    * Keep the conservative pre-launch flags on AGX2 only. */
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool native_agx3_cdm =
-      (agx_chip_g17_m5(dev->dev.chip) || agx_chip_native_agx3(dev->dev.chip)) &&
-      !agx_chip_is_agx3d(dev->dev.chip);
+   const bool native_agx3_cdm = agx_chip_agx3_path(dev->dev.chip);
    if (!cmd->m5_rt_capture && !native_agx3_cdm) {
       cmd->state.cs.cdm_barrier_full_needed = true;
       cmd->state.cs.cdm_barrier_war_only = false;

@@ -3428,6 +3428,19 @@ test_placement(void)
    T("memory", hk_placement_ops(50, 3, 2, false, 0) == 55);
    T("loop", hk_placement_ops(68, 1, 0, true, 1536) == 1537);
    T("unknown loop", hk_placement_ops(68, 1, 0, true, 0) == 0);
+
+   struct agx_device g18_dev = {.chip = AGX_CHIP_G18G};
+   struct agx_device m5_dev = {.chip = AGX_CHIP_G17S};
+   T("G18G saturating dispatch avoids multi-channel",
+     hk_g18_cdm_avoid_multi_channel(&g18_dev, 32768));
+   T("G18G fullscreen dispatch avoids multi-channel",
+     hk_g18_cdm_avoid_multi_channel(&g18_dev, 2073600));
+   T("G18G small dispatch keeps multi-channel",
+     !hk_g18_cdm_avoid_multi_channel(&g18_dev, 16384));
+   T("G18G zero/indirect-only keeps multi-channel",
+     !hk_g18_cdm_avoid_multi_channel(&g18_dev, 0));
+   T("M5 large dispatch keeps multi-channel",
+     !hk_g18_cdm_avoid_multi_channel(&m5_dev, 2073600));
 }
 
 int

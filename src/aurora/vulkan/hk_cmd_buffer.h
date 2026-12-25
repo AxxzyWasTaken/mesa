@@ -3698,10 +3698,12 @@ struct hk_cs {
     * window (hk_m5_rt_window_holds()). */
    uint32_t m5_max_workgroup_threads;
 
-   /* Threads of the application's direct dispatches in this stream, and
-    * whether it holds an indirect one (hk_queue::sib only takes streams with
-    * enough work to overlap). */
+   /* Threads of the application's direct dispatches in this stream, the
+    * largest single direct dispatch's thread count (used on G18G to avoid
+    * destructive multi-channel fan-out on cluster-saturating dispatches while
+    * keeping small-dispatch fan-out), and whether it holds an indirect one. */
    uint64_t sib_threads;
+   uint64_t g18_max_dispatch_threads;
    bool sib_indirect;
    uint16_t placement_ops; /* Only for a single direct dispatch. */
 
@@ -5278,6 +5280,11 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->has_indirect_groups |= b->has_indirect_groups;
    a->pack_loops |= b->pack_loops;
    a->calls_stream |= b->calls_stream;
+   a->sib_indirect |= b->sib_indirect;
+   a->sib_threads = b->sib_threads > UINT64_MAX - a->sib_threads
+                       ? UINT64_MAX : a->sib_threads + b->sib_threads;
+   a->g18_max_dispatch_threads =
+      MAX2(a->g18_max_dispatch_threads, b->g18_max_dispatch_threads);
    /* Indirect launches can leave pack_dispatches unchanged. A merged
     * stream no longer has a single known grid for kernel placement. */
    if (b->sib_indirect || b->sib_threads)
@@ -11420,6 +11427,43 @@ uint32_t hk_cdm_host_write_flush_word(const struct hk_device *dev);
 /* Whether hk_cdm_visibility_flush(dev, cs, memory) would record anything. */
 bool hk_cdm_visibility_flush_needed(const struct hk_device *dev,
                                     const struct hk_cs *cs, bool memory);
+
+/* Before emitting a non-FS2CS G18G CDM launch: materialize any deferred
+ * attachment or upload visibility barrier (for non-upload consumers, chained
+ * transfer barriers, or active VA aliasing) before barrier elision can rewind
+ * the preceding launch's trailing flags=5 strong barrier. */
+static inline void
+hk_g18_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!cs)
+      return;
+
+   if (unlikely(cs->pending_att_flush))
+      hk_cdm_flush_deferred_att(cmd, cs);
+   if (unlikely(cs->pending_xfer_visibility_flush) &&
+       (!cmd->state.xfer_upload_recording || cs->pending_xfer_chain ||
+        hk_cmd_alias_scope(cmd))) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      const bool flush_mem = hk_cmd_alias_scope(cmd);
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
+      if (cs->current == cs->strong_flush_end) {
+         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, cs, flush_mem);
+         if (!flush_mem && cs->current != cs->memory_flush_end)
+            hk_cdm_note_alias_site(cmd, cs);
+      }
+      cs->pending_xfer_visibility_flush = false;
+      cs->pending_xfer_chain = false;
+      cs->pending_xfer_reaches = 0;
+   }
+   if (unlikely(cmd->sync.xfer_depth) && !cmd->sync.in_pass) {
+      cs->has_unflushed_xfer_write = true;
+      if (!cmd->sync.xfer_dst.img_bloom_known ||
+          cmd->sync.xfer_dst.img_bloom != 0)
+         cs->has_unflushed_xfer_image_write = true;
+   }
+}
 
 void hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
                                  struct agx_cdm_launch_word_0_packed launch,

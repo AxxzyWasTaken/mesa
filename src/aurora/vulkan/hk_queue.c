@@ -1066,9 +1066,15 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
       .ts.end.offset = cs->timestamp.end.offset_B,
    };
 
-   if (dev->dev.compute_placement)
-      cmd->flags |= hk_placement_cost(cs->sib_threads, cs->pack_dispatches,
-                                      cs->sib_indirect, cs->placement_ops);
+   if (dev->dev.compute_placement) {
+      if (hk_g18_cdm_avoid_multi_channel(&dev->dev,
+                                         cs->g18_max_dispatch_threads)) {
+         cmd->flags |= AGX_PLACEMENT_LIGHT;
+      } else {
+         cmd->flags |= hk_placement_cost(cs->sib_threads, cs->pack_dispatches,
+                                         cs->sib_indirect, cs->placement_ops);
+      }
+   }
 
    if (cs->uses_sampler_heap && !agx_stream_sampler_state(&dev->dev)) {
       cmd->sampler_heap = dev->samplers.table.bo->va->addr;
@@ -3308,6 +3314,9 @@ hk_sibling_eligible(struct hk_device *dev, const struct hk_queue *queue,
          if (cs->type != HK_CS_CDM || cs->query_access ||
              cs->timestamp.start.handle || cs->timestamp.end.handle ||
              cs->scratch.cs.main || cs->scratch.cs.preamble ||
+             cs->g18_compute_resources.scratch_bytes ||
+             cs->g18_compute_resources.spectpr_scratch_bytes ||
+             cs->g18_compute_resources.constant_scratch_bytes ||
              cs->gen1_native_rq)
             return false;
 
@@ -9497,6 +9506,17 @@ check_ts_aliases:
             free(syncs_heap);
             return vk_device_set_lost(&dev->vk,
                                       "Borealis serialization ordinal overflow");
+         }
+         if (cs->type == HK_CS_CDM && !sib_rewrite &&
+             (dev->dev.params.features &
+              DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) &&
+             hk_g18_cdm_avoid_multi_channel(&dev->dev,
+                                            cs->g18_max_dispatch_threads) &&
+             nr_cdm < DRM_ASAHI_BARRIER_NONE) {
+            const bool historical = queue->sync.exact_prior && nr_cdm == 0;
+            header.cdm_barrier = historical ? DRM_ASAHI_BARRIER_NONE : nr_cdm;
+            command_prior[HK_SYNC_CDM] =
+               historical ? prior_base[HK_SYNC_CDM] : 0;
          }
          assert(header.vdm_barrier == DRM_ASAHI_BARRIER_NONE ||
                 header.vdm_barrier <= nr_vdm);

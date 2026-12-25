@@ -4963,6 +4963,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_barrier_deferred_clears(cmd, pDependencyInfo);
 
       if (cmd->sync.in_pass) {
+         hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
          hk_cdm_flush_deferred_gfx_vis(cmd, cmd->current_cs.cs);
          hk_pipeline_barrier_in_pass(cmd, pDependencyInfo);
          if (cmd->current_cs.cs) {
@@ -5017,8 +5018,27 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       } else {
          hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
       }
-      if (init)
+      if (init) {
+         if (agx_chip_is_agx3d(dev->dev.chip) && cmd->current_cs.cs) {
+            struct hk_cs *open_cs = cmd->current_cs.cs;
+            hk_cdm_flush_deferred_att(cmd, open_cs);
+            hk_cdm_flush_deferred_gfx_vis(cmd, open_cs);
+            open_cs->app_dispatch_end = NULL;
+            open_cs->overlap_precomp_end = NULL;
+            if (open_cs->pending_xfer_visibility_flush &&
+                open_cs->current == open_cs->strong_flush_end) {
+               const bool alias_scope = hk_cmd_alias_scope(cmd);
+               hk_ensure_cs_has_space(cmd, open_cs, AGX3_CDM_BARRIER_SIZE);
+               hk_cdm_visibility_flush(dev, open_cs, alias_scope);
+               if (!alias_scope && open_cs->current != open_cs->memory_flush_end)
+                  hk_cdm_note_alias_site(cmd, open_cs);
+            }
+            open_cs->pending_xfer_visibility_flush = false;
+            open_cs->pending_xfer_chain = false;
+            open_cs->pending_xfer_reaches = 0;
+         }
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
+      }
       if (unlikely(cmd->pass_merge.valid))
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
       if (hk_pass_merge_supported(dev->dev.chip))
@@ -14205,6 +14225,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       struct hk_cs *cs = hk_cmd_buffer_get_cs_general(cmd, target, true);
       if (!cs)
          return;
+      hk_g18_prepare_cdm_launch(cmd, cs);
       if (!(barrier & (AGX_PREGFX | AGX_POSTGFX)))
          cs->render_pack_compute_internal = true;
       if (cs->compute_pair)
@@ -14276,6 +14297,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       const bool will_seal = cs->stats.cmds + 1 >= HK_G18_BATCH_LAUNCHES;
       const bool flush_mem =
          hk_cmd_alias_scope(cmd) ||
+         (will_seal && cs->pending_gfx_visibility_alias) ||
          (will_seal && hk_cdm_visible_completion(dev) &&
           ((overlap && cs == cmd->current_cs.pre_gfx &&
             cmd->state.pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE) ||

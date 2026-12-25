@@ -8286,8 +8286,7 @@ hk_g17p_tiled_upload_enqueue(
       return false;
    /* A host query copy capture (hk_qcopy_dst_capture_begin()) sees only the
     * work its CopyBufferToImage records, so dispatch those uploads now. */
-   if (!(agx_chip_native_agx3(dev->dev.chip) ||
-         agx_chip_g17_m5(dev->dev.chip)) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        cmd->state.deferred_clear_count ||
        (dev->host_qcopy_enabled &&
         hk_cmd_track_qcopy_dst_buf(cmd, src_buffer)) ||

@@ -601,6 +601,16 @@ main(void)
    };
    assert(!hk_queue_sibling_compute_supported(&g13_dev, false));
 
+   /* G18G (AGX3D) keeps cumulative signals enabled but disables sibling
+    * compute kernel queues to avoid ~3x contention on concurrent multi-dispatch
+    * depth>=2 submissions. */
+   struct agx_device g18_dev = {
+      .chip = AGX_CHIP_G18G,
+      .params.features = sib_features,
+   };
+   assert(hk_queue_uses_cumulative_signals(&g18_dev));
+   assert(!hk_queue_sibling_compute_supported(&g18_dev, true));
+
    /* Memory scope on every compute and transfer dependency: an M5 device of
     * more than one die, where the scoped ordering record is grounded (the M5
     * Ultra). There it holds on a device through which no memory can alias;

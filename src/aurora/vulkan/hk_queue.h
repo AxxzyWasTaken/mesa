@@ -676,10 +676,33 @@ hk_placement_cost(uint64_t threads, unsigned dispatches, bool indirect,
    return 0;
 }
 
+/* Whether a G18G (AGX3D) CDM stream should avoid concurrent multi-channel
+ * fan-out on single-cluster hardware: any stream containing a single dispatch
+ * with >= 32K threads (> 3x G18G's single-cluster resident thread capacity,
+ * e.g. tiled_lighting, volumetric_fog, deferred_light) already saturates the
+ * cluster, and fanning out 3 concurrent submits across firmware channels at
+ * depth>=3 causes ~3x throughput collapse on shared-memory/cache-heavy shaders
+ * (tiled_lighting: 6,757 -> 2,212 us; volumetric_fog: 1,174 -> 375 us) while
+ * single-dispatch ALU shaders (deferred_light: 6,579 us) stay 1.00x. Streams
+ * of only small under-occupied dispatches (< 32K threads each, e.g.
+ * small_dispatches) keep multi-channel overlap even when many small dispatches
+ * sum to >= 64K total threads. */
+static inline bool
+hk_g18_cdm_avoid_multi_channel(const struct agx_device *dev,
+                               uint64_t max_dispatch_threads)
+{
+   return agx_chip_is_agx3d(dev->chip) && max_dispatch_threads >= 32768u;
+}
+
 /* Whether a VkQueue should open sibling compute kernel queues to overlap
  * independent compute kicks within the same context. Not where the kernel
  * already spreads each queue's independent compute over several firmware
- * queues (DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL): both would fan out. */
+ * queues (DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL): both would fan out.
+ * Also disabled on G18G (AGX3D): single-cluster G18G hardware already
+ * achieves sub-microsecond sequential kick gaps on one queue, while
+ * round-robining multi-dispatch flags=5 streams across 3 sibling kernel
+ * queues causes ~3x throughput collapse at depth=4 from concurrent cache
+ * flush/drain contention (and disables progress-anchor fast paths). */
 static inline bool
 hk_queue_sibling_compute_supported(const struct agx_device *dev,
                                    bool exact_prior)
@@ -687,6 +710,7 @@ hk_queue_sibling_compute_supported(const struct agx_device *dev,
    const uint64_t required = DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
                              DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS;
    return !dev->is_virtio && !(dev->debug & AGX_DBG_1QUEUE) && exact_prior &&
+          !agx_chip_is_agx3d(dev->chip) &&
           hk_queue_uses_cumulative_signals(dev) &&
           (dev->params.features & required) == required &&
           !(dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);

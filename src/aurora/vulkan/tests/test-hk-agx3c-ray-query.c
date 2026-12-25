@@ -158,6 +158,7 @@ check(bool overlapping, const struct hk_m5_rt_hw_config *hw)
    nir_validate_shader(b.shader, "lowered");
 
    unsigned loads = 0, stores = 0, intersect = 0, cont = 0, enter = 0;
+   unsigned touches = 0, fence_before = 0, fence_after = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -178,6 +179,14 @@ check(bool overlapping, const struct hk_m5_rt_hw_config *hw)
             ++cont;
          if (intr->intrinsic == nir_intrinsic_enter_query_agx)
             ++enter;
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+             (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
+            ++touches;
+            if (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH_FENCE_BEFORE)
+               ++fence_before;
+            if (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH_FENCE_AFTER)
+               ++fence_after;
+         }
       }
    }
    CHECK(loads > 0);
@@ -188,10 +197,14 @@ check(bool overlapping, const struct hk_m5_rt_hw_config *hw)
       CHECK(enter == 1);
       CHECK(intersect > 0);
       CHECK(cont > 0);
+      CHECK(touches == (hw->split_scs ? 9u : 7u));
+      CHECK(fence_before == 1u);
+      CHECK(fence_after == 1u);
    } else {
       CHECK(enter == 0);
       CHECK(intersect == 0);
       CHECK(cont == 0);
+      CHECK(touches == 0u);
    }
 
    /* The M5 backend takes the traversal with the compute key the driver
