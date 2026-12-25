@@ -308,7 +308,7 @@ TEST(LaneFunctionShuffle, ClusteredReduce2AndQuadFloatMinMaxAcrossAllTargets)
          lower_for_sg_target(b.shader, t);
          EXPECT_EQ(count_reduce_cluster(b.shader, cluster), 0u);
          nir_divergence_analysis(b.shader);
-         EXPECT_TRUE(nir_src_is_divergent(store->src[0]));
+         EXPECT_TRUE(nir_src_is_divergent(&store->src[0]));
          ralloc_free(b.shader);
       }
    }
@@ -519,7 +519,7 @@ TEST(LaneFunctionShuffle, ExtendedLaneFunctions16And32Bit)
             EXPECT_EQ(count(b.shader, nir_intrinsic_shuffle), 0u);
             EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 4u);
             nir_divergence_analysis(b.shader);
-            EXPECT_TRUE(nir_src_is_divergent(store->src[0]));
+            EXPECT_TRUE(nir_src_is_divergent(&store->src[0]));
             ralloc_free(b.shader);
          }
       }
